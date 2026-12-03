@@ -15,6 +15,11 @@ function freenetBridge(authToken, userToken, hostedMode, options) {
       : null;
   var MAX_CONNECTIONS = 32;
   var iframe = document.getElementById('app');
+  // The URL the shell last sent the app's frame to. `iframe.src` is set only
+  // for the first load: later hops navigate the frame with
+  // `location.replace` (see navigateFrame), which leaves the attribute as it
+  // was, so this is what relative links resolve against.
+  var iframeUrl = null;
   var connections = new Map();
   var lastClipboard = 0;
   var lastDownload = 0;
@@ -255,6 +260,7 @@ function freenetBridge(authToken, userToken, hostedMode, options) {
       iframeSrc += location.hash.slice(0, 8192);
     }
     iframe.src = iframeSrc;
+    iframeUrl = iframe.src;
     // Seed history state so that back-navigating to the initial entry still
     // has an identifiable __freenet_nav__ record. Using replaceState avoids
     // adding a new entry — we just tag the existing one.
@@ -271,6 +277,26 @@ function freenetBridge(authToken, userToken, hostedMode, options) {
   function sendToIframe(msg) {
     if (!iframe || !iframe.contentWindow) return;
     iframe.contentWindow.postMessage(msg, '*');
+  }
+
+  // Load `path` into the app's frame WITHOUT adding a session-history entry.
+  // Setting `iframe.src` on a frame that has already loaded is a push
+  // navigation of the frame, which adds a joint-history entry of its own
+  // with the top-level URL unchanged (#6550). A same-contract hop then made
+  // two entries (the shell's pushState plus the frame's own), so Back
+  // stepped only the frame back and the address bar kept the later URL; and
+  // the popstate restore's own `iframe.src` push cut off the Forward entry.
+  // The shell's pushState is the only history the hop should make, so the
+  // frame is navigated with `location.replace`, which a parent may call on a
+  // cross-origin (sandboxed, opaque-origin) child.
+  function navigateFrame(path) {
+    var abs = new URL(path, location.href).href;
+    iframeUrl = abs;
+    try {
+      iframe.contentWindow.location.replace(abs);
+    } catch (e) {
+      iframe.src = abs;
+    }
   }
 
   // --- Browser notifications proxy ---------------------------------------
@@ -670,6 +696,29 @@ function freenetBridge(authToken, userToken, hostedMode, options) {
     u.searchParams.set('__sandbox', '1');
     u.searchParams.delete('_freload');
     return u.pathname + u.search + hash;
+  }
+
+  // The query the address bar shows for a SAME-CONTRACT navigation: the
+  // link's own query without the params the node treats as its own, which
+  // must not be reloaded from the address bar: `__sandbox*` and
+  // `authToken*` (prefix match, as `is_sensitive_query_param` in
+  // client_api.rs) and the shell's recovery stamp `_freload`. Names are
+  // compared percent-decoded (URLSearchParams decodes them). Returns `''`
+  // or a string starting with `?`.
+  function addressBarSearch(href) {
+    var u = new URL(href);
+    var drop = [];
+    u.searchParams.forEach(function (_v, name) {
+      if (
+        name.indexOf('__sandbox') === 0 ||
+        name.indexOf('authToken') === 0 ||
+        name === '_freload'
+      ) {
+        drop.push(name);
+      }
+    });
+    for (var i = 0; i < drop.length; i++) u.searchParams.delete(drop[i]);
+    return u.search;
   }
   // reload-url-cap:END
 
@@ -1356,7 +1405,7 @@ function freenetBridge(authToken, userToken, hostedMode, options) {
         // one of two things:
         //
         //   1. SAME-CONTRACT hop (subpage inside the current contract's
-        //      webapp): update iframe.src in place. This preserves the
+        //      webapp): navigate the frame in place. This preserves the
         //      running shell, auth token, and in-memory state — matching
         //      what a multi-page webapp expects for client-side routing.
         //
@@ -1395,7 +1444,7 @@ function freenetBridge(authToken, userToken, hostedMode, options) {
         // history.state or the address bar with arbitrarily large URLs.
         if (msg.href.length > 4096) return;
         try {
-          var resolved = new URL(msg.href, iframe.src);
+          var resolved = new URL(msg.href, iframeUrl || iframe.src);
           // Same-origin only.
           if (resolved.origin !== location.origin) return;
           // In clean-URL mode, a root-relative in-app link (`/about`) is a
@@ -1424,7 +1473,7 @@ function freenetBridge(authToken, userToken, hostedMode, options) {
           var cappedHash = resolved.hash ? resolved.hash.slice(0, 8192) : '';
 
           if (newContractPrefix === contractPrefix) {
-            // SAME-CONTRACT: update iframe.src in place. This preserves
+            // SAME-CONTRACT: navigate the frame in place. This preserves
             // the running shell, auth token, and client-side state.
             //
             // Close any open WebSocket connections from the previous
@@ -1443,17 +1492,20 @@ function freenetBridge(authToken, userToken, hostedMode, options) {
               resolved.href,
               cappedHash,
             );
-            iframe.src = newIframePath;
+            navigateFrame(newIframePath);
             // Push a history entry so back/forward navigate between
             // visited subpages, and update the address bar to the
             // non-sandbox URL. The sandbox flag is intentionally omitted
             // from the outer URL; the shell always re-adds it when
-            // loading the iframe. See issue #3839.
+            // loading the iframe. See issue #3839. The link's query is
+            // kept (minus the node's routing params) so a reload of the
+            // address bar serves the same page (#6550).
             try {
               history.pushState(
                 { __freenet_nav__: true, iframePath: newIframePath },
                 '',
                 addressBarPath(cleanPath, contractPrefix, CLEAN_URLS) +
+                  addressBarSearch(resolved.href) +
                   cappedHash,
               );
             } catch (e) {}
@@ -1737,14 +1789,19 @@ function freenetBridge(authToken, userToken, hostedMode, options) {
         // fired from a bfcache restore where iframe state was retained).
         // This avoids a spurious reload that would tear down live WebSocket
         // connections unnecessarily.
-        if (iframe.src.indexOf(state.iframePath) === -1) {
+        if (
+          (iframeUrl || iframe.src) !==
+          new URL(state.iframePath, location.href).href
+        ) {
           connections.forEach(function (ws) {
             try {
               ws.close();
             } catch (e) {}
           });
           connections.clear();
-          iframe.src = state.iframePath;
+          // Replace, not push: an entry added here would cut off the
+          // Forward entry the user just stepped back from (#6550).
+          navigateFrame(state.iframePath);
         }
         return;
       }

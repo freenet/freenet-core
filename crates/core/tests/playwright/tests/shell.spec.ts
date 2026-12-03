@@ -758,6 +758,8 @@ test("browser Back restores the previous subpage via the popstate handler (#3839
 }) => {
   await page.goto(shellUrl!);
   const frame = await fixtureFrame(page);
+  const startUrl = page.url();
+  const startLength = await page.evaluate(() => history.length);
 
   // Navigate forward to page 2 (in-place hop, pushes a history entry).
   await frame.locator("#same-origin-link").click();
@@ -765,25 +767,69 @@ test("browser Back restores the previous subpage via the popstate handler (#3839
     page.frameLocator("iframe#app").locator("#page2-title"),
   ).toBeVisible();
   await expect(page).toHaveURL(/page2\.html/);
+  // Exactly one entry: the shell's pushState. A frame navigation that adds
+  // an entry of its own is what made Back step only the frame (#6550).
+  expect(await page.evaluate(() => history.length)).toBe(startLength + 1);
 
   // Browser Back must fire the bridge's popstate handler, which restores the
   // iframe to the PREVIOUS subpage (index) rather than leaving it on page 2 or
-  // blanking it. Restoring iframe.src is exactly the behaviour the popstate
-  // handler owns (path_handlers.rs SHELL_BRIDGE_JS popstate listener), so we
-  // assert on the iframe content — the observable effect of that handler.
-  //
-  // We deliberately do NOT assert on the top-level address-bar URL here: the
-  // forward hop used history.pushState, so going back is a popstate event that
-  // only swaps iframe.src and never triggers a document load. Whether/when the
-  // browser's address bar reverts on a scripted history.back() is a browser
-  // history detail, not part of the bridge's contract, and asserting it is
-  // flaky under headless automation. The forward-navigate test above already
-  // pins the address-bar behaviour for the push direction.
-  await page.evaluate(() => window.history.back());
+  // blanking it, and the address bar must show the page the iframe shows
+  // (#6550): reloading or copying it after Back must give index, not page 2.
+  await page.goBack();
   await expect(page.frameLocator("iframe#app").locator("#title")).toBeVisible();
   await expect(
     page.frameLocator("iframe#app").locator("#page2-title"),
   ).toHaveCount(0);
+  await expect(page).toHaveURL(startUrl);
+
+  // Forward returns to page 2, in the iframe and in the address bar. A
+  // restore that navigated the iframe with a new history entry would have
+  // cut the forward entry off, so this also pins that the restore replaces.
+  await page.goForward();
+  await expect(
+    page.frameLocator("iframe#app").locator("#page2-title"),
+  ).toBeVisible();
+  await expect(page).toHaveURL(/page2\.html$/);
+
+  // And Back once more lands on index again, not on a stale extra entry.
+  await page.goBack();
+  await expect(page.frameLocator("iframe#app").locator("#title")).toBeVisible();
+  await expect(page).toHaveURL(startUrl);
+});
+
+test("an in-place hop keeps the link's query in the address bar, without the shell's routing params (#6550)", async ({
+  page,
+}) => {
+  await page.goto(shellUrl!);
+  const frame = await fixtureFrame(page);
+  // A same-contract link carrying an app query, plus the routing params the
+  // node strips (`__sandbox`, `authToken`) and the shell's own recovery stamp
+  // (`_freload`), which must not reach the address bar either.
+  await frame.locator("body").evaluate((body) => {
+    const a = document.createElement("a");
+    a.id = "query-link";
+    a.href = "page2.html?room=abc&__sandbox=1&authToken=x&_freload=1&n=2#sec";
+    a.textContent = "page 2 with a query";
+    body.appendChild(a);
+  });
+  await frame.locator("#query-link").click();
+  await expect(
+    page.frameLocator("iframe#app").locator("#page2-title"),
+  ).toBeVisible();
+  await expect(page).toHaveURL(/\/page2\.html\?room=abc&n=2#sec$/);
+
+  // A reload of that address bar serves the same page with the same query.
+  await page.reload();
+  await expect(
+    page.frameLocator("iframe#app").locator("#page2-title"),
+  ).toBeVisible();
+  await expect(page).toHaveURL(/\/page2\.html\?room=abc&n=2#sec$/);
+  const frameSearch = await page
+    .frameLocator("iframe#app")
+    .locator("body")
+    .evaluate(() => location.search);
+  expect(frameSearch).toContain("room=abc");
+  expect(frameSearch).toContain("n=2");
 });
 
 test("browser tab title reflects the contract's own <title>, with no bespoke sender required", async ({
