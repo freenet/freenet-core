@@ -6354,6 +6354,8 @@ where
             // Clamp consulted HTL to what `remaining` budget can actually
             // cover so an evicting consult neighbor cannot spawn an orphaned
             // downstream chain longer than our remaining deadline (#5829).
+            // Unreachable on `originator_loopback` (which returns before
+            // consulting), so `pre_forward_budget` is always `Some` here.
             let affordable = pre_forward_budget
                 .unwrap_or(GET_RELAY_TERMINAL_BUDGET)
                 .saturating_sub(GET_RELAY_TERMINAL_BUDGET)
@@ -6754,9 +6756,9 @@ where
                         // instead of being re-selected. (AlreadyClaimed above
                         // is deliberately NOT counted — that's dedup, not a
                         // failure.) If the claim window was already shorter
-                        // than a terminal budget because the forward itself
-                        // consumed most of `relay_deadline`, do not blame the
-                        // peer for timeout.
+                        // than `GET_RELAY_MIN_FORWARD_BUDGET` because the
+                        // forward itself consumed most of `relay_deadline`,
+                        // do not blame the peer for timeout.
                         let is_timeout = matches!(e, OrphanStreamError::Timeout);
                         let blame = stream_failure_is_peer_caused(&StreamFailure::Claim(e))
                             && !(is_timeout && claim_timeout < GET_RELAY_MIN_FORWARD_BUDGET);
@@ -17479,7 +17481,7 @@ mod code_hash_first_get_tests {
     /// increasing with `forwarded_htl` up to `max_hops_to_live - 1`, clamps
     /// oversized wire HTLs, and never reaches `OPERATION_TTL`.
     #[test]
-    fn relay_get_round_trip_timeout_strictly_decreases_and_stays_below_operation_ttl() {
+    fn relay_get_round_trip_timeout_strictly_increases_with_htl_and_stays_below_operation_ttl() {
         let max_htl = 10;
         assert_eq!(
             relay_get_round_trip_timeout(0, max_htl),
@@ -17661,8 +17663,8 @@ mod code_hash_first_get_tests {
 
     /// Regression test for #5829: terminal consult runs with a clamped HTL and
     /// shares the relay's remaining deadline when at least
-    /// `GET_RELAY_TERMINAL_BUDGET` remains (positive counterfactual), and is
-    /// skipped when less than `GET_RELAY_TERMINAL_BUDGET` remains.
+    /// `GET_RELAY_MIN_FORWARD_BUDGET` remains (positive counterfactual), and is
+    /// skipped when less than `GET_RELAY_MIN_FORWARD_BUDGET` remains.
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn relay_get_terminal_consult_respects_budget_and_shared_deadline() {
         use crate::message::MessageStats;
@@ -17764,7 +17766,7 @@ mod code_hash_first_get_tests {
                     }
                 })
                 .await
-                .expect("consult forward must fire when >= 12 s remain");
+                .expect("consult forward must fire when >= GET_RELAY_MIN_FORWARD_BUDGET remains");
             assert_eq!(consult_target, Some(consult_addr));
             assert!(matches!(
                 consult_msg,
@@ -17872,7 +17874,7 @@ mod code_hash_first_get_tests {
             assert_ne!(
                 nf_target,
                 Some(consult_addr),
-                "must not forward terminal consult when remaining budget is below terminal budget"
+                "must not forward terminal consult when remaining budget is below GET_RELAY_MIN_FORWARD_BUDGET"
             );
             assert_eq!(nf_target, Some(upstream_addr));
             assert!(matches!(
@@ -18284,6 +18286,326 @@ mod code_hash_first_get_tests {
                 elapsed >= GET_RELAY_TERMINAL_BUDGET
                     && elapsed < GET_RELAY_TERMINAL_BUDGET + std::time::Duration::from_secs(1),
                 "post-header resolution should end at ~12 s relay_deadline, got {elapsed:?}"
+            );
+            assert_eq!(nf_target, Some(upstream_addr));
+            assert!(matches!(
+                nf_msg,
+                NetMessage::V1(NetMessageV1::Get(GetMsg::Response {
+                    id,
+                    result: GetMsgResult::NotFound,
+                    ..
+                })) if id == tx
+            ));
+            driver.await.expect("driver join").expect("driver ok");
+        }
+    }
+
+    /// Edge-case and blame-suppression regression tests for #5829:
+    /// verifies zero-budget early skips, relay-capped `peer_caused == false`
+    /// blame suppression (with `peer_caused == true` counterfactuals when the
+    /// peer actually got its full budget), and the pre-forward
+    /// `GET_RELAY_MIN_FORWARD_BUDGET` guard on regular retries.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn relay_budget_edge_cases_suppress_peer_blame_and_skip_exhausted_forwards() {
+        use crate::message::MessageStats;
+
+        let (op_manager, mut rx, peers, _guards, _store) =
+            op_manager_with_peers_and_store("relay-get-budget-edges", 2).await;
+        let peer_addr = peers[0].socket_addr().unwrap();
+        let peer2_addr = peers[1].socket_addr().unwrap();
+        let (_container, key, code) = clean_contract(0x88);
+        let code_hash = *code.hash();
+        let instance_id = *key.id();
+        let mut held_open = Vec::new();
+
+        // 1. `fetch_remote_code_once_with_deadline`: expired relay_deadline skips dispatch
+        //    without blaming the peer (`reply_timeout.is_zero()`).
+        {
+            let now = op_manager.ring.time_source.now();
+            let err =
+                fetch_remote_code_once_with_deadline(&op_manager, peer_addr, code_hash, Some(now))
+                    .await
+                    .expect_err("zero remaining budget must return skipped error");
+            assert_eq!(err.cause, StreamAbortCause::ClaimTimeout);
+            assert!(
+                !err.peer_caused,
+                "zero remaining budget must not blame peer"
+            );
+            while let Ok(item) = rx.try_recv() {
+                assert!(
+                    !matches!(
+                        item.1,
+                        NetMessage::V1(NetMessageV1::Get(GetMsg::FetchCode { .. }))
+                    ),
+                    "expired relay_deadline must not dispatch FetchCode on the wire"
+                );
+                held_open.push(item.0);
+            }
+        }
+
+        // 2. `fetch_remote_code_once_with_deadline`: relay-capped reply timeout
+        //    suppresses peer blame (`capped_by_relay == true`), while uncapped
+        //    `FETCH_CODE_TIMEOUT` blames the silent peer (`peer_caused == true`).
+        {
+            let now = op_manager.ring.time_source.now();
+            let om = op_manager.clone();
+            let fetch_task = tokio::spawn(async move {
+                fetch_remote_code_once_with_deadline(
+                    &om,
+                    peer_addr,
+                    code_hash,
+                    Some(now + std::time::Duration::from_secs(3)),
+                )
+                .await
+            });
+            let (cb, _msg, target) =
+                tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                    loop {
+                        let item = rx.recv().await.expect("channel open");
+                        if matches!(
+                            item.1,
+                            NetMessage::V1(NetMessageV1::Get(GetMsg::FetchCode { .. }))
+                        ) {
+                            return item;
+                        }
+                        held_open.push(item.0);
+                    }
+                })
+                .await
+                .expect("FetchCode dispatched");
+            assert_eq!(target, Some(peer_addr));
+            held_open.push(cb);
+
+            let err = tokio::time::timeout(std::time::Duration::from_secs(5), fetch_task)
+                .await
+                .expect("capped FetchCode finishes at 3 s")
+                .expect("join")
+                .expect_err("must time out");
+            assert_eq!(err.cause, StreamAbortCause::ClaimTimeout);
+            assert!(
+                !err.peer_caused,
+                "relay-capped FetchCode timeout must suppress peer blame"
+            );
+
+            // Counterfactual: uncapped (`relay_deadline = None`) blames peer.
+            let om = op_manager.clone();
+            let uncapped_task = tokio::spawn(async move {
+                fetch_remote_code_once_with_deadline(&om, peer_addr, code_hash, None).await
+            });
+            let (cb, _msg, _) = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                loop {
+                    let item = rx.recv().await.expect("channel open");
+                    if matches!(
+                        item.1,
+                        NetMessage::V1(NetMessageV1::Get(GetMsg::FetchCode { .. }))
+                    ) {
+                        return item;
+                    }
+                    held_open.push(item.0);
+                }
+            })
+            .await
+            .expect("uncapped FetchCode dispatched");
+            held_open.push(cb);
+            let err = tokio::time::timeout(
+                FETCH_CODE_TIMEOUT + std::time::Duration::from_secs(2),
+                uncapped_task,
+            )
+            .await
+            .expect("uncapped FetchCode finishes at FETCH_CODE_TIMEOUT")
+            .expect("join")
+            .expect_err("must time out");
+            assert!(
+                err.peer_caused,
+                "uncapped silent FetchCode peer must still be blamed"
+            );
+        }
+
+        // 3. `fetch_remote_code_once_with_deadline`: streaming claim timeout when
+        //    capped by `relay_deadline` suppresses peer blame, and zero remaining
+        //    claim budget (`claim_timeout.is_zero()`) returns without blaming peer.
+        for header_delay_secs in [1u64, 3u64] {
+            let now = op_manager.ring.time_source.now();
+            let om = op_manager.clone();
+            let fetch_task = tokio::spawn(async move {
+                fetch_remote_code_once_with_deadline(
+                    &om,
+                    peer_addr,
+                    code_hash,
+                    Some(now + std::time::Duration::from_secs(3)),
+                )
+                .await
+            });
+            let (cb, msg, _) = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                loop {
+                    let item = rx.recv().await.expect("channel open");
+                    if matches!(
+                        item.1,
+                        NetMessage::V1(NetMessageV1::Get(GetMsg::FetchCode { .. }))
+                    ) {
+                        return item;
+                    }
+                    held_open.push(item.0);
+                }
+            })
+            .await
+            .expect("FetchCode dispatched");
+            let code_tx = *msg.id();
+            tokio::time::sleep(std::time::Duration::from_secs(header_delay_secs)).await;
+            let send_res = cb
+                .send(crate::node::WaiterReply::Reply(NetMessage::from(
+                    GetMsg::CodeResponseStreaming {
+                        id: code_tx,
+                        code_hash,
+                        stream_id: StreamId::next(),
+                        total_size: 2048,
+                    },
+                )))
+                .await;
+            if header_delay_secs < 3 {
+                send_res.expect("send CodeResponseStreaming before relay_deadline");
+            }
+            let err = tokio::time::timeout(std::time::Duration::from_secs(5), fetch_task)
+                .await
+                .expect("streaming claim finishes within 3 s deadline")
+                .expect("join")
+                .expect_err("must fail claim");
+            assert_eq!(err.cause, StreamAbortCause::ClaimTimeout);
+            assert!(
+                !err.peer_caused,
+                "relay-capped CodeResponseStreaming claim (delay={header_delay_secs}s) must not blame peer"
+            );
+        }
+
+        // 4. `assemble_code_hash_stream_payload_with_deadline`: zero claim budget
+        //    and shortened claim budget (< GET_RELAY_MIN_FORWARD_BUDGET) suppress
+        //    peer blame, while a full claim window (>= GET_RELAY_MIN_FORWARD_BUDGET)
+        //    still blames the peer.
+        {
+            let now = op_manager.ring.time_source.now();
+            let err_zero = assemble_code_hash_stream_payload_with_deadline(
+                &op_manager,
+                peer_addr,
+                StreamId::next(),
+                key,
+                &instance_id,
+                Some(now),
+            )
+            .await
+            .expect_err("zero claim budget must fail immediately");
+            assert_eq!(err_zero.cause, StreamAbortCause::ClaimTimeout);
+            assert!(!err_zero.peer_caused);
+
+            let err_short = assemble_code_hash_stream_payload_with_deadline(
+                &op_manager,
+                peer_addr,
+                StreamId::next(),
+                key,
+                &instance_id,
+                Some(now + std::time::Duration::from_secs(2)),
+            )
+            .await
+            .expect_err("2 s claim timeout must fail");
+            assert_eq!(err_short.cause, StreamAbortCause::ClaimTimeout);
+            assert!(
+                !err_short.peer_caused,
+                "claim_timeout < GET_RELAY_MIN_FORWARD_BUDGET must not blame peer"
+            );
+
+            let now2 = op_manager.ring.time_source.now();
+            let err_full = assemble_code_hash_stream_payload_with_deadline(
+                &op_manager,
+                peer_addr,
+                StreamId::next(),
+                key,
+                &instance_id,
+                Some(now2 + GET_RELAY_MIN_FORWARD_BUDGET),
+            )
+            .await
+            .expect_err("5 s claim timeout must fail");
+            assert_eq!(err_full.cause, StreamAbortCause::ClaimTimeout);
+            assert!(
+                err_full.peer_caused,
+                "claim_timeout >= GET_RELAY_MIN_FORWARD_BUDGET must still blame peer"
+            );
+        }
+
+        // 5. Pre-forward guard on regular retry: on htl=1 (12 s budget) with two
+        //    peers, peer 1 stalls 8 s then answers NotFound (leaving 4 s < 5 s).
+        //    The relay must NOT forward to peer 2 and must immediately answer
+        //    NotFound upstream.
+        {
+            let upstream_addr: SocketAddr = "127.0.0.1:25313".parse().unwrap();
+            let bridge = MockNetworkBridge::new();
+            let tx = super::route_attempt_driver_tests::tx_without_bloom_false_positive(
+                &op_manager,
+                upstream_addr,
+            );
+            let om_for_task = op_manager.clone();
+            let driver = tokio::spawn(async move {
+                drive_relay_get_inner(
+                    &om_for_task,
+                    &bridge,
+                    tx,
+                    instance_id,
+                    1, // 12 s budget
+                    upstream_addr,
+                    false,
+                    VisitedPeers::new(&tx),
+                    false,
+                    false,
+                )
+                .await
+            });
+
+            let (cb1, _fwd_msg, target1) =
+                tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                    loop {
+                        let item = rx.recv().await.expect("channel open");
+                        if item.1.id() == &tx {
+                            return item;
+                        }
+                        held_open.push(item.0);
+                    }
+                })
+                .await
+                .expect("first forward arrives");
+            assert!(target1 == Some(peer_addr) || target1 == Some(peer2_addr));
+            let other_peer = if target1 == Some(peer_addr) {
+                peer2_addr
+            } else {
+                peer_addr
+            };
+
+            // Stall 8 s so only 4 s (< GET_RELAY_MIN_FORWARD_BUDGET = 5 s) remains.
+            tokio::time::sleep(std::time::Duration::from_secs(8)).await;
+            cb1.send(crate::node::WaiterReply::Reply(NetMessage::from(
+                GetMsg::Response {
+                    id: tx,
+                    instance_id,
+                    result: GetMsgResult::NotFound,
+                    hop_count: 1,
+                },
+            )))
+            .await
+            .expect("send NotFound from first peer");
+
+            let (_nf_cb, nf_msg, nf_target) =
+                tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                    loop {
+                        let item = rx.recv().await.expect("channel open");
+                        if item.1.id() == &tx {
+                            return item;
+                        }
+                        held_open.push(item.0);
+                    }
+                })
+                .await
+                .expect("pre-forward guard answers NotFound upstream without second forward");
+            assert_ne!(
+                nf_target,
+                Some(other_peer),
+                "must not forward to second peer when remaining < GET_RELAY_MIN_FORWARD_BUDGET"
             );
             assert_eq!(nf_target, Some(upstream_addr));
             assert!(matches!(
