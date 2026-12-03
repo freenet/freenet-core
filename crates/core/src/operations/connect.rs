@@ -80,8 +80,11 @@
 //! - refuses with `JoinerOutOfScope`, before routing, a private joiner address filled in
 //!   by an upstream relay it sees on a public address (a host on that relay's LAN).
 //!
-//! A scope reject is reported as `JoinerOutOfScope` whenever the rule removed a neighbour
-//! and nothing in scope was left, so telemetry can tell it from a topology reject.
+//! `JoinerOutOfScope` marks a rejected private joiner only, so telemetry can count the
+//! #6378 case. A public joiner whose only hops the rule removed gets the ordinary
+//! topology reason. "Public address" is this relay's own socket address as the ring
+//! knows it (observed, configured or the listener's), classified by
+//! `is_non_global_observed_ip`.
 //!
 //! `should_accept()` (`ConnectionManager::should_accept`) applies capacity limits and the
 //! Kleinberg gap score (see the `topology` module docs):
@@ -684,11 +687,13 @@ pub(crate) enum RejectReason {
     /// ([`MAX_RELAY_REJECT_RETRIES`] or [`MAX_RELAY_CONNECT_FAILED_RETRIES`])
     /// and stopped backtracking (#6512).
     RetryLimitReached,
-    /// The address-scope rule (`ScopeFilter`, #6378) left no hop for this
-    /// joiner: either its private address was filled in by a relay across the
-    /// internet (refused before any routing), or the rule removed at least one
-    /// neighbour and no in-scope hop or acceptance remained. A policy
-    /// refusal, not a topology condition.
+    /// The joiner's address is private as this relay sees it, and this relay
+    /// has a public address (`ScopeFilter`, #6378): either the address was
+    /// filled in by a relay across the internet (refused before any routing),
+    /// or this relay observed it itself, may not forward it and could not
+    /// accept it. A policy refusal, not a topology condition. A PUBLIC joiner
+    /// whose only hops were removed by the rule gets the ordinary topology
+    /// reason, so this one marks private joiners only.
     JoinerOutOfScope,
 }
 
@@ -954,7 +959,7 @@ impl RelayState {
     /// turned a neighbour away or refused the joiner. info!, not debug!:
     /// release builds compile debug out, and this is the only trace of it.
     fn log_scope_exclusions(&self, scope: &ScopeFilter, outcome: &RelayActions) {
-        if !scope.excluded_any.get() && !scope.joiner_unreachable {
+        if !scope.excluded_any.get() && !scope.joiner_private {
             return;
         }
         let label = if outcome.forward.is_some() {
@@ -967,19 +972,19 @@ impl RelayState {
             "no action"
         };
         // INFO only for the #6378 case: a private joiner this relay observed
-        // itself, for which the rule took away at least one neighbour. Rare,
-        // and only a peer that really reaches this relay on a private address
-        // can cause it. A public joiner passing over a LAN neighbour is
-        // routine on any public relay with one, and the foreign-joiner refusal
-        // can be triggered by anyone sending a request with a private joiner
-        // address, so both stay at debug (#5335).
-        if scope.joiner_private && !scope.joiner_unreachable && scope.excluded_any.get() {
+        // itself and had to reject. Rare, and only a peer that really reaches
+        // this relay on a private address can cause it. A private joiner
+        // accepted here, a public joiner passing over a LAN neighbour (routine
+        // on any public relay with one), and the foreign-joiner refusal (which
+        // anyone sending a request with a private joiner address can trigger)
+        // stay at debug (#5335).
+        if scope.joiner_private && !scope.joiner_unreachable && outcome.rejected.is_some() {
             tracing::info!(
                 joiner_addr = ?scope.joiner,
                 own_addr = ?scope.own,
                 upstream_addr = %self.upstream_addr,
                 outcome = label,
-                "connect: address-scope rule left a private joiner no hop (#6378)"
+                "connect: address-scope rule rejected a private joiner (#6378)"
             );
         } else {
             tracing::debug!(
@@ -1105,7 +1110,11 @@ impl RelayState {
             self.log_scope_exclusions(&scope, &actions);
             return actions;
         }
-        let can_forward = self.forwarded_to.is_none() && self.request.ttl > 0;
+        // A private joiner is never forwarded (`ScopeFilter::joiner_private`).
+        // Enforced here as well as by the selectors' candidate filter, so the
+        // invariant does not rest on every `RelayContext` honouring `scope`.
+        let can_forward =
+            self.forwarded_to.is_none() && self.request.ttl > 0 && !scope.joiner_private;
         let next_hop = if can_forward {
             ctx.select_next_hop(
                 self.request.desired_location,
@@ -1238,6 +1247,22 @@ impl RelayState {
                 ring_distance = ?dist,
                 "connect: acceptance issued at terminus (acceptor addr will be filled by relay)"
             );
+        } else if is_terminus
+            && !self.accepted_locally
+            && self.forwarded_to.is_none()
+            && scope.joiner_private
+        {
+            // A private joiner this relay cannot accept has no other hop
+            // (`ScopeFilter::joiner_private`), so it is refused with the
+            // scope reason at once: routing uphill could only come back
+            // empty, and the TTL or uphill-budget gates below would report
+            // the cause as something else.
+            tracing::debug!(
+                target = %self.request.desired_location,
+                joiner_addr = ?self.request.joiner.socket_addr(),
+                "connect: joiner address out of relay scope — rejecting"
+            );
+            actions.rejected = Some(RejectReason::JoinerOutOfScope);
         } else if is_terminus && !self.accepted_locally && self.forwarded_to.is_none() {
             // At terminus but should_accept() returned false (e.g., already connected
             // or at capacity). Route uphill to give other peers a chance to accept.
@@ -1278,17 +1303,6 @@ impl RelayState {
                     fwd_req.uphill_budget = fwd_req.uphill_budget.saturating_sub(1);
                     self.request.uphill_budget = self.request.uphill_budget.saturating_sub(1);
                     actions.forward = Some((peer, fwd_req));
-                } else if scope.excluded_any.get() {
-                    // The address-scope rule removed at least one neighbour
-                    // and none in scope is left: report it as a scope refusal
-                    // so telemetry can tell the hairpin case (#6378) from an
-                    // ordinary topology reject.
-                    tracing::debug!(
-                        target = %self.request.desired_location,
-                        joiner_addr = ?self.request.joiner.socket_addr(),
-                        "connect: joiner address out of relay scope — rejecting"
-                    );
-                    actions.rejected = Some(RejectReason::JoinerOutOfScope);
                 } else {
                     // debug!, not info!: reaching terminus with no unvisited
                     // uphill candidate is a routine, expected outcome of ring
@@ -4669,7 +4683,11 @@ mod tests {
             "must not route uphill to it either"
         );
         assert!(actions.accept.is_none());
-        assert_eq!(actions.rejected, Some(RejectReason::JoinerOutOfScope));
+        assert_eq!(
+            actions.rejected,
+            Some(RejectReason::NoUphillPeers),
+            "a public joiner's reject keeps the topology reason"
+        );
     }
 
     /// A relay without a public address (an all-LAN network, loopback, every
@@ -4782,6 +4800,67 @@ mod tests {
             actions.forward.map(|(peer, _)| peer.socket_addr())
         );
         assert!(actions.accept.is_none(), "must not accept it either");
+        assert_eq!(actions.rejected, Some(RejectReason::JoinerOutOfScope));
+    }
+
+    /// A private joiner the relay cannot accept is refused with the scope
+    /// reason whatever its remaining TTL or uphill budget: those gates would
+    /// otherwise report `TtlExhausted` or `UphillBudgetExhausted` for a
+    /// joiner that had no hop anyway.
+    #[test]
+    fn a_private_joiner_reject_carries_the_scope_reason_at_any_ttl_or_budget() {
+        for (ttl, budget) in [
+            (5, DEFAULT_UPHILL_BUDGET),
+            (1, DEFAULT_UPHILL_BUDGET),
+            (5, 0),
+        ] {
+            let mut state = relay_state_from(HAIRPIN_JOINER);
+            state.request.ttl = ttl;
+            state.request.uphill_budget = budget;
+            let ctx = TestRelayContext::new(peer_at(PUBLIC_GATEWAY)).accept(false);
+            let actions = run_relay(&mut state, &ctx);
+            assert!(actions.forward.is_none());
+            assert_eq!(
+                actions.rejected,
+                Some(RejectReason::JoinerOutOfScope),
+                "ttl {ttl}, uphill budget {budget}"
+            );
+        }
+    }
+
+    /// The scope reason marks private joiners only. A public joiner at a
+    /// public relay whose only neighbour is on a LAN address is a topology
+    /// reject, or every public relay with a LAN neighbour would report its
+    /// routine rejects as scope refusals and hide the #6378 signal.
+    #[test]
+    fn a_public_joiner_reject_never_carries_the_scope_reason() {
+        for uphill in [vec![], vec![peer_at(LAN_PEER)]] {
+            let mut state = relay_state_from(PUBLIC_JOINER);
+            let ctx = TestRelayContext::new(peer_at(PUBLIC_GATEWAY))
+                .accept(false)
+                .uphill_candidates(uphill.clone());
+            let actions = run_relay(&mut state, &ctx);
+            assert!(actions.forward.is_none());
+            assert_eq!(
+                actions.rejected,
+                Some(RejectReason::NoUphillPeers),
+                "{} uphill candidates",
+                uphill.len()
+            );
+        }
+    }
+
+    /// A relay whose own address is public IPv6 (a dual-stack gateway)
+    /// applies the rule as an IPv4 one does.
+    #[test]
+    fn a_relay_with_a_public_ipv6_address_applies_the_rule() {
+        let mut state = relay_state_from(HAIRPIN_JOINER);
+        let ctx = TestRelayContext::new(peer_at("[2001:db8::28]:31337"))
+            .accept(false)
+            .next_hop_candidates(vec![peer_at(PUBLIC_PEER)])
+            .uphill_candidates(vec![peer_at(PUBLIC_PEER)]);
+        let actions = run_relay(&mut state, &ctx);
+        assert!(actions.forward.is_none());
         assert_eq!(actions.rejected, Some(RejectReason::JoinerOutOfScope));
     }
 
@@ -8025,10 +8104,12 @@ mod tests {
     /// #5335 / #6512: each rejection cause must reach the structured
     /// `connect_rejected` event under its OWN distinct reason string.
     ///
-    /// Four causes are diagnostically distinct: no uphill candidate is a
+    /// Five causes are diagnostically distinct: no uphill candidate is a
     /// topology/connectivity condition, a spent budget is the uphill
     /// amplification bound working as designed, a spent TTL is exhausted
-    /// reach, and retry limit reached is the per-relay backtracking cap.
+    /// reach, retry limit reached is the per-relay backtracking cap, and a
+    /// joiner out of scope is a private joiner the address-scope rule
+    /// refused (#6378; not only at terminus, see `ScopeFilter`).
     #[test]
     fn each_terminus_rejection_cause_reaches_the_event_with_its_own_reason() {
         let no_uphill = reject_actions_no_uphill_peers()
@@ -8120,32 +8201,41 @@ mod tests {
         const SOURCE: &str = include_str!("connect.rs");
         let body = fn_body(SOURCE, "pub(crate) fn handle_request<C: RelayContext>(");
 
-        for (variant, expected_message) in [
-            ("RejectReason::NoUphillPeers", "no uphill peers available"),
+        // Exact site counts: a cause may be assigned at more than one site
+        // (the address-scope refusal is, #6378), but a duplicated or stray
+        // assignment of any cause must still fail here.
+        for (variant, expected_message, expected_sites) in [
+            (
+                "RejectReason::NoUphillPeers",
+                "no uphill peers available",
+                1,
+            ),
             (
                 "RejectReason::UphillBudgetExhausted",
                 "uphill budget exhausted",
+                1,
             ),
-            ("RejectReason::TtlExhausted", "TTL exhausted"),
+            ("RejectReason::TtlExhausted", "TTL exhausted", 1),
             (
                 "RejectReason::RetryLimitReached",
                 "relay retry limit reached",
+                1,
             ),
             (
                 "RejectReason::JoinerOutOfScope",
                 "joiner address out of relay scope",
+                2,
             ),
         ] {
-            // A cause may be assigned at more than one site (the address
-            // scope refusal is, #6378); every site must log its message.
             let assignment = format!("actions.rejected = Some({variant});");
             let sites: Vec<usize> = body
                 .match_indices(assignment.as_str())
                 .map(|(at, _)| at)
                 .collect();
-            assert!(
-                !sites.is_empty(),
-                "expected `{assignment}` in handle_request, found none"
+            assert_eq!(
+                sites.len(),
+                expected_sites,
+                "expected {expected_sites} `{assignment}` in handle_request"
             );
             for at in sites {
                 let macro_start = body[..at]

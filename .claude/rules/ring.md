@@ -689,7 +689,8 @@ desired_location, so the joiner's targeting takes effect:
     address is NEVER forwarded (under hairpin NAT its address is the
     router's, with a port only this relay's flow maps); a private joiner
     address that an upstream seen on a PUBLIC address filled in is refused
-    before routing. Scope rejects carry RejectReason::JoinerOutOfScope.
+    before routing. A rejected PRIVATE joiner carries
+    RejectReason::JoinerOutOfScope; a public joiner keeps the topology reason.
     Exception to "terminus near the target": a joiner left with no in-scope
     hop (any private joiner, or a public one with only private neighbours
     closer) makes THIS relay its terminus: accept if should_accept allows,
