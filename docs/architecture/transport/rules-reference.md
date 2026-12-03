@@ -1627,13 +1627,15 @@ not a whole number is ignored with a WARN at startup (only when
 release's value cannot stop the node. On the command line a negative value
 needs `=` (`--quic-max-paths=-1`): with a space clap reads `-1` as a flag and
 refuses the command line, as for every numeric option.
-The default is the node's connection limit (`connection_limit().max`:
+The default is the node's connection limit (`Config::connection_limit().max`:
 `max-number-of-connections`, lowered to the QUIC connection cap while the
-node may carry data), and a larger value is lowered to it. Without data the
+node may carry data, with desktop peers capping effective QUIC memory at
+2 GiB / 80 connections), and a larger value is lowered to it. Without data the
 limit rarely binds at the default (a permit is held from the offer, so a path
-still closing can briefly hold a slot). With data on a host under about 5 GiB
-the connection limit is itself the QUIC cap, so the ring and quic-max-paths
-are bounded by the same number. A rollback to a release before
+still closing can briefly hold a slot). With data on a desktop peer with
+`max-number-of-connections` above 80, or on a gateway/hosted node under about
+5 GiB, the connection limit is itself the QUIC cap, so the ring and
+`quic-max-paths` are bounded by the same number. A rollback to a release before
 the key drops it: the older binary rewrites `config.toml` without it. It is
 kebab-case from the start, so it has no `CONFIG_KEY_SPELLINGS` entry.
 

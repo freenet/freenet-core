@@ -488,8 +488,7 @@ impl Executor<Runtime> {
             secret_store,
             false,
             runtime_config,
-        )
-        .unwrap();
+        )?;
         // Backs the read-only `local_contract_state` delegate host function.
         rt.set_state_store_db(state_store.storage());
         let hosted_mode = config.ws_api.hosted_mode;

@@ -12202,7 +12202,12 @@ shutdown-drain-secs = 42
         assert_eq!(MemoryProfile::from_roles(true, true), MemoryProfile::Server);
 
         // Desktop caps large hosts at 512 MiB resident / 2 GiB QUIC, and never
-        // raises a smaller host or cgroup limit.
+        // raises a smaller host or cgroup limit (including exact boundaries and 0).
+        assert_eq!(MemoryProfile::Desktop.effective_memory_limit(0), 0);
+        assert_eq!(
+            MemoryProfile::Desktop.effective_memory_limit(DESKTOP_MEMORY_LIMIT_BYTES),
+            DESKTOP_MEMORY_LIMIT_BYTES
+        );
         assert_eq!(
             MemoryProfile::Desktop.effective_memory_limit(64 * GIB),
             512 * MIB
@@ -12211,6 +12216,11 @@ shutdown-drain-secs = 42
             MemoryProfile::Desktop.effective_memory_limit(256 * MIB),
             256 * MIB
         );
+        assert_eq!(MemoryProfile::Desktop.effective_memory_limit_u64(0), 0);
+        assert_eq!(
+            MemoryProfile::Desktop.effective_memory_limit_u64(DESKTOP_MEMORY_LIMIT_BYTES as u64),
+            DESKTOP_MEMORY_LIMIT_BYTES as u64
+        );
         assert_eq!(
             MemoryProfile::Desktop.effective_memory_limit_u64((64 * GIB) as u64),
             (512 * MIB) as u64
@@ -12218,6 +12228,11 @@ shutdown-drain-secs = 42
         assert_eq!(
             MemoryProfile::Desktop.effective_memory_limit_u64((256 * MIB) as u64),
             (256 * MIB) as u64
+        );
+        assert_eq!(MemoryProfile::Desktop.effective_quic_memory_limit(0), 0);
+        assert_eq!(
+            MemoryProfile::Desktop.effective_quic_memory_limit(DESKTOP_QUIC_MEMORY_LIMIT_BYTES),
+            DESKTOP_QUIC_MEMORY_LIMIT_BYTES
         );
         assert_eq!(
             MemoryProfile::Desktop.effective_quic_memory_limit(64 * GIB),

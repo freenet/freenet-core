@@ -1025,7 +1025,7 @@ impl ReDb {
 
     fn initialize_database(
         db: Database,
-        #[allow(unused_variables)] page_cache_bytes: usize,
+        #[cfg_attr(not(test), allow(unused_variables))] page_cache_bytes: usize,
     ) -> Result<Self, redb::Error> {
         let db = Self {
             db: Arc::new(db),
