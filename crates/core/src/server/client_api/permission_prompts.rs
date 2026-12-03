@@ -2872,8 +2872,11 @@ mod tests {
             assert!(!is_caller_trusted(&with_host(bad), None, None), "{bad}");
         }
         assert!(!is_caller_trusted(&HeaderMap::new(), None, None), "no Host");
-        let hosts: AllowedHosts =
-            std::sync::Arc::new(["try.freenet.org".to_string()].into_iter().collect());
+        let hosts: AllowedHosts = crate::server::AllowedHosts::from(
+            ["try.freenet.org".to_string()]
+                .into_iter()
+                .collect::<std::collections::HashSet<String>>(),
+        );
         assert!(is_caller_trusted(
             &with_host("try.freenet.org"),
             Some(&hosts),
@@ -3301,7 +3304,7 @@ mod tests {
             set.insert(lower.clone());
             set.insert(format!("{lower}:{port}"));
         }
-        Arc::new(set)
+        AllowedHosts::from(set)
     }
 
     fn allowed_cidrs_with(list: &[&str]) -> AllowedSourceCidrs {
@@ -3906,7 +3909,7 @@ mod tests {
         let pending = empty_pending();
         let _rx = insert_prompt(&pending, "rt2", "m", vec!["OK"], "d", webapp_caller("c"));
 
-        let hosts: AllowedHosts = Arc::new(HashSet::new());
+        let hosts: AllowedHosts = crate::server::AllowedHosts::from(HashSet::new());
         let cidrs = AllowedSourceCidrs::default();
         let app = super::routes()
             .layer(Extension(HostedMode(false)))
@@ -4001,7 +4004,9 @@ mod tests {
             super::routes()
                 .layer(Extension(HostedMode(false)))
                 .layer(Extension(pending.clone()))
-                .layer(Extension::<AllowedHosts>(Arc::new(HashSet::new())))
+                .layer(Extension::<AllowedHosts>(
+                    crate::server::AllowedHosts::from(HashSet::new()),
+                ))
                 .layer(Extension(AllowedSourceCidrs::default()))
         };
 
@@ -4052,7 +4057,9 @@ mod tests {
         let app = super::routes()
             .layer(Extension(HostedMode(false)))
             .layer(Extension(pending.clone()))
-            .layer(Extension::<AllowedHosts>(Arc::new(HashSet::new())))
+            .layer(Extension::<AllowedHosts>(
+                crate::server::AllowedHosts::from(HashSet::new()),
+            ))
             .layer(Extension(AllowedSourceCidrs::default()));
         let lan = SocketAddr::from(([192, 168, 1, 50], 40000));
         let resp = app
@@ -4117,7 +4124,9 @@ mod tests {
         let app = super::routes()
             .layer(Extension(HostedMode(false)))
             .layer(Extension(pending.clone()))
-            .layer(Extension::<AllowedHosts>(Arc::new(HashSet::new())))
+            .layer(Extension::<AllowedHosts>(
+                crate::server::AllowedHosts::from(HashSet::new()),
+            ))
             .layer(Extension(AllowedSourceCidrs::default()));
 
         // Off-box LAN peer, no Origin: the SSE stream must be refused outright
@@ -4189,11 +4198,12 @@ mod tests {
     /// `ConnectInfo` extension entirely, which is the fail-closed case.
     fn ws_test_app(pending: PendingPrompts, peer: Option<SocketAddr>) -> Router {
         use std::collections::HashSet;
-        use std::sync::Arc;
         let app = super::routes()
             .layer(Extension(HostedMode(false)))
             .layer(Extension(pending))
-            .layer(Extension::<AllowedHosts>(Arc::new(HashSet::new())))
+            .layer(Extension::<AllowedHosts>(
+                crate::server::AllowedHosts::from(HashSet::new()),
+            ))
             .layer(Extension(AllowedSourceCidrs::default()));
         match peer {
             Some(p) => app.layer(Extension(ConnectInfo(p))),
@@ -4270,12 +4280,13 @@ mod tests {
         hosts: &[&str],
     ) -> Router {
         use std::collections::HashSet;
-        use std::sync::Arc;
         let set: HashSet<String> = hosts.iter().map(|h| h.to_string()).collect();
         let app = super::routes()
             .layer(Extension(HostedMode(false)))
             .layer(Extension(pending))
-            .layer(Extension::<AllowedHosts>(Arc::new(set)))
+            .layer(Extension::<AllowedHosts>(
+                crate::server::AllowedHosts::from(set),
+            ))
             .layer(Extension(AllowedSourceCidrs::default()));
         match peer {
             Some(p) => app.layer(Extension(ConnectInfo(p))),
@@ -5209,7 +5220,9 @@ mod tests {
         super::routes()
             .layer(Extension(pending))
             .layer(Extension(HostedMode(hosted)))
-            .layer(Extension::<AllowedHosts>(Arc::new(HashSet::new())))
+            .layer(Extension::<AllowedHosts>(
+                crate::server::AllowedHosts::from(HashSet::new()),
+            ))
             .layer(Extension(AllowedSourceCidrs::default()))
     }
 
@@ -5884,7 +5897,9 @@ mod tests {
         let unflagged = || {
             super::routes()
                 .layer(Extension(pending.clone()))
-                .layer(Extension::<AllowedHosts>(Arc::new(HashSet::new())))
+                .layer(Extension::<AllowedHosts>(
+                    crate::server::AllowedHosts::from(HashSet::new()),
+                ))
                 .layer(Extension(AllowedSourceCidrs::default()))
         };
         for (method, uri, body) in [
@@ -6238,8 +6253,11 @@ mod grant_endpoint_tests {
             !grants_read_trusted(&HeaderMap::new(), None, None),
             "no Host"
         );
-        let allowed: AllowedHosts =
-            std::sync::Arc::new(["node.lan:7509".to_string()].into_iter().collect());
+        let allowed: AllowedHosts = crate::server::AllowedHosts::from(
+            ["node.lan:7509".to_string()]
+                .into_iter()
+                .collect::<std::collections::HashSet<String>>(),
+        );
         assert!(grants_read_trusted(
             &host("node.lan:7509"),
             Some(&allowed),

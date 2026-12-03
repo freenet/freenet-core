@@ -8,6 +8,7 @@
 
 pub(crate) mod app_packaging;
 pub(crate) mod client_api;
+pub(crate) mod custom_domains;
 pub(crate) mod errors;
 mod home_page;
 pub(crate) mod path_handlers;
@@ -345,8 +346,66 @@ pub(crate) async fn serve_client_api_in_with_listener(
     serve_client_api_in_impl(config, Some(listener)).await
 }
 
-/// Hostnames and IPs accepted in the HTTP `Host` header for WebSocket connections.
-pub(crate) type AllowedHosts = Arc<HashSet<String>>;
+/// Hostnames and IPs accepted in the HTTP `Host` header.
+///
+/// The static allowlist (localhost, the bound IP, `allowed-host` entries) plus,
+/// when the operator configured `custom-domain-targets`, the custom-domain
+/// resolver: a custom domain with a verified, unexpired DNS mapping is accepted
+/// exactly like an `allowed-host` entry. Every Host-trust decision goes through
+/// [`crate::client_events::websocket::is_allowed_host`], which consults both.
+///
+/// Deliberately not `Deref<Target = HashSet<String>>`: a caller that tested the
+/// set directly would silently skip the custom-domain half (and anything added
+/// here later), so the only ways in are [`Self::contains`] and
+/// [`Self::contains_static`].
+#[derive(Clone, Default, Debug)]
+pub(crate) struct AllowedHosts {
+    static_hosts: Arc<HashSet<String>>,
+    custom: Option<Arc<custom_domains::CustomDomains>>,
+}
+
+impl AllowedHosts {
+    pub(crate) fn new(static_hosts: HashSet<String>) -> Self {
+        Self {
+            static_hosts: Arc::new(static_hosts),
+            custom: None,
+        }
+    }
+
+    pub(crate) fn with_custom_domains(
+        mut self,
+        custom: Arc<custom_domains::CustomDomains>,
+    ) -> Self {
+        self.custom = Some(custom);
+        self
+    }
+
+    /// The static allowlist, for building the custom-domain resolver's
+    /// exclusion set.
+    pub(crate) fn static_hosts(&self) -> &Arc<HashSet<String>> {
+        &self.static_hosts
+    }
+
+    /// Exact match (lowercase) against the static allowlist only.
+    pub(crate) fn contains_static(&self, host_lower: &str) -> bool {
+        self.static_hosts.contains(host_lower)
+    }
+
+    /// Static allowlist, or a verified custom domain.
+    pub(crate) fn contains(&self, host_lower: &str) -> bool {
+        self.contains_static(host_lower)
+            || self
+                .custom
+                .as_ref()
+                .is_some_and(|c| c.is_verified(host_lower))
+    }
+}
+
+impl From<HashSet<String>> for AllowedHosts {
+    fn from(set: HashSet<String>) -> Self {
+        Self::new(set)
+    }
+}
 
 /// Whether this node runs in hosted mode (P2 of #4381). Injected as an axum
 /// `Extension` so the `connection_info` middleware can decide whether to honor
@@ -612,12 +671,16 @@ async fn serve_client_api_in_impl(
     let (ws_proxy, ws_router) =
         WebSocketProxy::create_router_with_origin_contracts(gw_router, origin_contracts);
 
-    let allowed_hosts: AllowedHosts = Arc::new(build_allowed_hosts(
+    let mut allowed_hosts = AllowedHosts::new(build_allowed_hosts(
         config.address,
         config.port,
         &config.allowed_hosts,
     ));
     tracing::info!(?allowed_hosts, "WebSocket Host header allowlist built");
+    let custom_domains = build_custom_domains(&config.custom_domain_targets, &allowed_hosts);
+    if let Some(custom) = &custom_domains {
+        allowed_hosts = allowed_hosts.with_custom_domains(custom.clone());
+    }
 
     let allowed_source_cidrs = AllowedSourceCidrs(Arc::new(config.allowed_source_cidrs.clone()));
     // Log each range on its own line so ops journald/grep output stays
@@ -730,12 +793,58 @@ async fn serve_client_api_in_impl(
             )
     };
 
+    // Custom domains wrap the WHOLE router: their host-based rewrite must run
+    // before route matching, which an ordinary `.layer` cannot do.
+    let router = match custom_domains {
+        Some(custom) => custom_domains::wrap_router(router, custom),
+        None => router,
+    };
+
     serve_dual_stack(ws_socket, router, pre_bound, &mut server_aborts).await?;
 
     // Hand ownership of the server tasks' abort guard to the proxy so they are
     // torn down when the proxy is dropped on node shutdown (issue #4401).
     let ws_proxy = ws_proxy.with_server_aborts(server_aborts);
     Ok((gw, ws_proxy))
+}
+
+/// Build the custom-domain resolver when `custom-domain-targets` is set.
+/// `None` (feature off) when it is empty, and also when the targets are
+/// invalid or the system DNS configuration cannot be read: refusing every
+/// custom domain is the safe failure, and it is logged at `error!`.
+fn build_custom_domains(
+    targets: &[String],
+    allowed_hosts: &AllowedHosts,
+) -> Option<Arc<custom_domains::CustomDomains>> {
+    if targets.is_empty() {
+        return None;
+    }
+    let dns = match custom_domains::HickoryDns::from_system_config() {
+        Ok(dns) => dns,
+        Err(e) => {
+            tracing::error!(error = %e, "Custom domains DISABLED: no DNS resolver");
+            return None;
+        }
+    };
+    match custom_domains::CustomDomains::new(
+        targets,
+        allowed_hosts.static_hosts().clone(),
+        Arc::new(dns),
+    ) {
+        Ok(custom) => {
+            tracing::warn!(
+                targets = ?custom.targets(),
+                "Custom domains ENABLED: any hostname whose `_freenet` TXT record \
+                 names a contract and that resolves to a target address is served \
+                 that contract"
+            );
+            Some(Arc::new(custom))
+        }
+        Err(e) => {
+            tracing::error!(error = %e, "Custom domains DISABLED: invalid configuration");
+            None
+        }
+    }
 }
 
 /// Serve `router` on `primary`, and — when `primary` is a wildcard/loopback
@@ -1111,10 +1220,10 @@ mod tests {
             axum::http::header::HOST,
             "foo-macbook.local:7509".parse().unwrap(),
         );
+        let hosts: AllowedHosts = crate::server::AllowedHosts::from(hosts);
         assert!(!crate::client_events::websocket::is_host_acceptable(
             &headers, &hosts, &cidrs
         ));
-        let hosts: AllowedHosts = Arc::new(hosts);
         assert!(!crate::server::client_api::is_origin_trusted(
             &headers,
             "http://foo-macbook.local:7509",
@@ -1130,7 +1239,7 @@ mod tests {
             IpAddr::V4(Ipv4Addr::UNSPECIFIED),
             |_, _| vec![],
         );
-        let hosts = builder.build();
+        let hosts = AllowedHosts::from(builder.build());
         assert!(crate::client_events::websocket::is_host_acceptable(
             &headers, &hosts, &cidrs
         ));

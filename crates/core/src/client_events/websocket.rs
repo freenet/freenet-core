@@ -381,9 +381,14 @@ pub(crate) fn is_localhost_origin(origin: &str) -> bool {
 ///
 /// Reused by the permission-prompt endpoints (see [`crate::server::client_api`])
 /// so HTTP and WS layers share the same Host allowlist check.
+///
+/// "Allowed" means the static allowlist, or a custom domain whose DNS mapping
+/// is verified and cached (see [`crate::server::AllowedHosts`] and
+/// `server::custom_domains`). This is the single chokepoint every Host-trust
+/// decision goes through.
 pub(crate) fn is_allowed_host(
     headers: &axum::http::HeaderMap,
-    allowed_hosts: &HashSet<String>,
+    allowed_hosts: &crate::server::AllowedHosts,
 ) -> bool {
     let Some(host_header) = headers
         .get(axum::http::header::HOST)
@@ -454,7 +459,7 @@ pub(crate) fn host_header_ip_in_cidrs(
 /// resolved.
 pub(crate) fn is_host_acceptable(
     headers: &axum::http::HeaderMap,
-    allowed_hosts: &HashSet<String>,
+    allowed_hosts: &crate::server::AllowedHosts,
     allowed_cidrs: &crate::server::AllowedSourceCidrs,
 ) -> bool {
     is_localhost_host(headers)
@@ -529,7 +534,7 @@ fn origin_is_same_ip_literal(origin_str: &str, host_ip: std::net::IpAddr) -> boo
 /// (CIDR membership for WS upgrades), so any ambiguous input must fail
 /// closed. RFC 7230 requires brackets for IPv6 in the Host header;
 /// anything else is either a bug or an attempt to confuse the parser.
-fn parse_host_header_ip(host_header: &str) -> Option<std::net::IpAddr> {
+pub(crate) fn parse_host_header_ip(host_header: &str) -> Option<std::net::IpAddr> {
     let host = host_header.trim();
     // Bracketed IPv6 form: `[...]` or `[...]:port`. The content inside the
     // brackets must parse as IPv6 (not IPv4 — RFC 3986 forbids bracketed
@@ -3748,7 +3753,7 @@ mod tests {
             "ok"
         }
         let allowed_hosts: crate::server::AllowedHosts =
-            std::sync::Arc::new(crate::server::build_allowed_hosts(
+            crate::server::AllowedHosts::from(crate::server::build_allowed_hosts(
                 std::net::Ipv4Addr::LOCALHOST.into(),
                 7509,
                 &["try.freenet.org".to_string()],
@@ -3841,7 +3846,7 @@ mod tests {
         async fn handler(Extension(from_header): Extension<AuthTokenFromHeader>) -> String {
             from_header.0.to_string()
         }
-        let allowed_hosts: crate::server::AllowedHosts = std::sync::Arc::new(
+        let allowed_hosts: crate::server::AllowedHosts = crate::server::AllowedHosts::from(
             crate::server::build_allowed_hosts(std::net::Ipv4Addr::LOCALHOST.into(), 7509, &[]),
         );
         let router = Router::new()
@@ -3931,8 +3936,9 @@ mod tests {
             "ok"
         }
         let extra: Vec<String> = extra_hosts.iter().map(|h| h.to_string()).collect();
-        let allowed_hosts: crate::server::AllowedHosts =
-            std::sync::Arc::new(crate::server::build_allowed_hosts(bind, 7509, &extra));
+        let allowed_hosts: crate::server::AllowedHosts = crate::server::AllowedHosts::from(
+            crate::server::build_allowed_hosts(bind, 7509, &extra),
+        );
         Router::new()
             .route("/v1/contract/command", get(handler))
             .layer(axum::middleware::from_fn(connection_info))
@@ -4700,23 +4706,25 @@ mod tests {
 
     #[test]
     fn test_is_allowed_host() {
-        let allowed: HashSet<String> = [
-            "localhost",
-            "localhost:7509",
-            "127.0.0.1",
-            "127.0.0.1:7509",
-            "[::1]",
-            "[::1]:7509",
-            "myhost",
-            "myhost:7509",
-            "192.168.1.50",
-            "192.168.1.50:7509",
-            "mynode.example.com",
-            "mynode.example.com:7509",
-        ]
-        .iter()
-        .map(|s| s.to_string())
-        .collect();
+        let allowed: crate::server::AllowedHosts = HashSet::<String>::from_iter(
+            [
+                "localhost",
+                "localhost:7509",
+                "127.0.0.1",
+                "127.0.0.1:7509",
+                "[::1]",
+                "[::1]:7509",
+                "myhost",
+                "myhost:7509",
+                "192.168.1.50",
+                "192.168.1.50:7509",
+                "mynode.example.com",
+                "mynode.example.com:7509",
+            ]
+            .iter()
+            .map(|s| s.to_string()),
+        )
+        .into();
 
         // Allowed: host with port
         assert!(is_allowed_host(

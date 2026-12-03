@@ -757,10 +757,32 @@ function check(name, cond) {
   const kb = src.indexOf('function contractConsentKey(');
   const ke = src.indexOf('function contractSnoozeKey(');
   const keyFn = src.slice(kb, ke);
+  // The slice also holds the clean-URL helpers (consentKeyFor etc.), which
+  // read CLEAN_URLS and `iframe` from the bridge's scope: supply both, off.
   const keyFor = (pathname) =>
-    new Function('location', `${keyFn}\nreturn contractConsentKey();`)({
-      pathname,
-    });
+    new Function(
+      'location',
+      'CLEAN_URLS',
+      'iframe',
+      `${keyFn}\nreturn contractConsentKey();`,
+    )({ pathname }, false, null);
+  // Clean-URL mode: the address bar is `/about`, the key comes from data-src.
+  const cleanKeyFor = (pathname, dataSrc) =>
+    new Function(
+      'location',
+      'CLEAN_URLS',
+      'iframe',
+      `${keyFn}\nreturn contractConsentKey();`,
+    )({ pathname }, true, { getAttribute: () => dataSrc });
+  check(
+    'clean-URL mode keys on data-src, not the clean pathname',
+    cleanKeyFor('/about', '/v1/contract/web/AbC123/about?__sandbox=1') ===
+      'freenet_notify:AbC123',
+  );
+  check(
+    'clean-URL mode with no data-src has no key',
+    cleanKeyFor('/v1/contract/web/AbC123/', null) === null,
+  );
   const plain = keyFor('/v1/contract/web/AbC123/');
   check('plain key derived', plain === 'freenet_notify:AbC123');
   check(

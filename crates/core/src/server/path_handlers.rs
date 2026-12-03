@@ -1546,6 +1546,7 @@ pub(super) async fn contract_home(
     sub_path: Option<&str>,
     hosted_mode: bool,
     cache: &WebappCache,
+    custom_domain: Option<&super::custom_domains::CustomDomainRequest>,
 ) -> Result<impl IntoResponse + use<>, WebSocketApiError> {
     let instance_id = ContractInstanceId::from_base58(&key).map_err(|err| {
         debug!("contract_home: Failed to parse contract key: {}", err);
@@ -1582,13 +1583,18 @@ pub(super) async fn contract_home(
     // Return the shell page instead of the contract HTML directly.
     // The shell page wraps the contract in a sandboxed iframe for
     // origin isolation (GHSA-824h-7x5x-wfmf).
-    match shell_page(
+    // Clean-URL mode only for the contract the custom domain maps to. The
+    // custom-domain middleware already refuses every other contract on such a
+    // host; this keeps the shell from ever trusting the extension otherwise.
+    let custom_domain = custom_domain.filter(|c| c.contract == instance_id);
+    match shell_page_for(
         &assigned_token,
         &key,
         api_version,
         query_string,
         sub_path,
         hosted_mode,
+        custom_domain,
     ) {
         Ok(b) => Ok(b.into_response()),
         Err(err) => {
@@ -2359,6 +2365,7 @@ pub(super) fn sanitize_shell_sub_path(sub_path: &str) -> Result<String, WebSocke
 ///
 /// The shell page holds the auth token and proxies WebSocket connections via
 /// postMessage, providing origin isolation between contracts.
+#[cfg(test)]
 fn shell_page(
     auth_token: &AuthToken,
     contract_key: &str,
@@ -2366,6 +2373,49 @@ fn shell_page(
     query_string: Option<String>,
     sub_path: Option<&str>,
     hosted_mode: bool,
+) -> Result<impl IntoResponse, WebSocketApiError> {
+    shell_page_for(
+        auth_token,
+        contract_key,
+        api_version,
+        query_string,
+        sub_path,
+        hosted_mode,
+        None,
+    )
+}
+
+/// The bridge's fourth argument on a custom domain: clean-URL mode and the
+/// public origin cross-contract links go to. `public_origin` is `https://`
+/// plus a validated LDH hostname; it is still JSON-encoded with `<` escaped so
+/// it can never close the surrounding `<script>`.
+#[cfg(test)]
+pub(crate) fn custom_domain_bridge_options_for_test(
+    custom: &super::custom_domains::CustomDomainRequest,
+) -> String {
+    custom_domain_bridge_options(custom)
+}
+
+fn custom_domain_bridge_options(custom: &super::custom_domains::CustomDomainRequest) -> String {
+    serde_json::json!({
+        "cleanUrls": true,
+        "publicOrigin": &*custom.public_origin,
+    })
+    .to_string()
+    .replace('<', "\\u003c")
+}
+
+/// [`shell_page`], plus clean-URL mode when the request arrived on a custom
+/// domain. With `custom_domain == None` the output is byte-identical to
+/// [`shell_page`]'s.
+fn shell_page_for(
+    auth_token: &AuthToken,
+    contract_key: &str,
+    api_version: ApiVersion,
+    query_string: Option<String>,
+    sub_path: Option<&str>,
+    hosted_mode: bool,
+    custom_domain: Option<&super::custom_domains::CustomDomainRequest>,
 ) -> Result<impl IntoResponse, WebSocketApiError> {
     let version_prefix = api_version.prefix();
     // For a deep-link reload (#3841) the iframe must load the requested
@@ -2453,18 +2503,33 @@ fn shell_page(
     // branch that never fires when the bridge is called with one argument. The
     // token is generated client-side from `crypto.getRandomValues` and is NEVER
     // derived from any request input, so there is no injection vector.
-    let (user_token_script, bridge_call) = if hosted_mode {
-        (
+    let (user_token_script, bridge_call) = match (hosted_mode, custom_domain) {
+        (true, None) => (
             format!("<script>\n{SHELL_USER_TOKEN_JS}\n</script>\n"),
             // Third arg `true` puts the bridge in hosted mode so it can fail
             // closed when it has no per-user token (http, or storage failure) —
             // see the hostedNoToken branch in SHELL_BRIDGE_JS.
             format!("freenetBridge(\"{auth_token}\", __freenet_user_token, true);"),
-        )
-    } else {
+        ),
         // Non-hosted: the original 1-arg call. `hostedMode` is undefined, so the
         // fail-closed branch never triggers and behavior is unchanged.
-        (String::new(), format!("freenetBridge(\"{auth_token}\");"))
+        (false, None) => (String::new(), format!("freenetBridge(\"{auth_token}\");")),
+        // Custom domain: the same calls plus the clean-URL options. Only ever
+        // reached for a request the custom-domain middleware verified.
+        (true, Some(custom)) => (
+            format!("<script>\n{SHELL_USER_TOKEN_JS}\n</script>\n"),
+            format!(
+                "freenetBridge(\"{auth_token}\", __freenet_user_token, true, {});",
+                custom_domain_bridge_options(custom)
+            ),
+        ),
+        (false, Some(custom)) => (
+            String::new(),
+            format!(
+                "freenetBridge(\"{auth_token}\", undefined, undefined, {});",
+                custom_domain_bridge_options(custom)
+            ),
+        ),
     };
 
     // Hosted-mode "shell chrome": a thin, host-controlled bar rendered OUTSIDE
@@ -3963,6 +4028,7 @@ mod tests {
                     None,
                     false,
                     &webapp_cache,
+                    None,
                 )
                 .await
                 .map(|_| ())
@@ -8286,6 +8352,7 @@ mod tests {
                     Some("news/"),
                     false,
                     &test_webapp_cache(),
+                    None,
                 )
                 .await
                 .map(|resp| resp.into_response())
@@ -8779,7 +8846,8 @@ mod tests {
     #[test]
     fn bridge_js_appends_user_token_param() {
         assert!(
-            SHELL_BRIDGE_JS.contains("function freenetBridge(authToken, userToken, hostedMode)"),
+            SHELL_BRIDGE_JS
+                .contains("function freenetBridge(authToken, userToken, hostedMode, options)"),
             "bridge function must accept the per-user token and hosted-mode arguments"
         );
         assert!(
@@ -9848,10 +9916,21 @@ mod tests {
         // app-level routing arguments on the link survive the hop. Dropping
         // `resolved.search` previously stripped query parameters that the
         // destination webapp depended on.
+        // The hop goes through `crossContractTarget` (custom domains send it
+        // to the public origin); outside clean-URL mode that helper returns
+        // exactly `path + search + hash`, so both halves are pinned.
+        let flat: String = SHELL_BRIDGE_JS.split_whitespace().collect();
         assert!(
-            SHELL_BRIDGE_JS
-                .contains("window.location.assign(cleanPath + resolved.search + cappedHash)"),
+            flat.contains(
+                "window.location.assign(crossContractTarget(cleanPath,resolved.search,cappedHash,"
+            ),
             "cross-contract branch must preserve the query string via resolved.search"
+        );
+        assert!(
+            flat.contains(
+                "varrel=path+search+hash;returncleanUrls&&publicOrigin?publicOrigin+rel:rel;"
+            ),
+            "crossContractTarget must keep path + query + hash in both modes"
         );
         // Navigate handler must validate same-origin
         assert!(
@@ -11014,8 +11093,12 @@ mod tests {
         );
         // The pushState URL must be the clean path (without __sandbox=1) so the
         // address bar shows the user-visible subpage URL, not the sandbox flag.
+        // `addressBarPath` returns its input unchanged outside clean-URL mode
+        // (custom domains only strip the contract prefix), pinned behaviourally
+        // by shell_bridge_clean_urls.test.mjs.
+        let flat: String = SHELL_BRIDGE_JS.split_whitespace().collect();
         assert!(
-            SHELL_BRIDGE_JS.contains("cleanPath + cappedHash"),
+            flat.contains("addressBarPath(cleanPath,contractPrefix,CLEAN_URLS)+cappedHash"),
             "pushState URL must be the clean (non-sandbox) path"
         );
     }

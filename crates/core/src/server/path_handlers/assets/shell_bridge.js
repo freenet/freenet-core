@@ -1,6 +1,18 @@
-function freenetBridge(authToken, userToken, hostedMode) {
+function freenetBridge(authToken, userToken, hostedMode, options) {
   'use strict';
   var LOCAL_API_ORIGIN = location.origin;
+  // Custom-domain clean-URL mode. The node passes `options` only when it
+  // served this shell on a verified custom domain (shell_page_for in
+  // path_handlers.rs); on every other host the call has at most three
+  // arguments and both values below stay off. In this mode the address bar
+  // shows paths inside the contract (`/about`), not the routing prefix, and a
+  // link to another contract leaves for the public origin, because a custom
+  // domain serves exactly one contract.
+  var CLEAN_URLS = !!(options && options.cleanUrls === true);
+  var PUBLIC_ORIGIN =
+    options && typeof options.publicOrigin === 'string'
+      ? options.publicOrigin
+      : null;
   var MAX_CONNECTIONS = 32;
   var iframe = document.getElementById('app');
   var connections = new Map();
@@ -281,7 +293,21 @@ function freenetBridge(authToken, userToken, hostedMode) {
     // (v1 and v2) so a v2 load isn't stranded. This is a looser, unanchored
     // match than CONTRACT_PREFIX_RE (which is anchored), which is fine because
     // `location.pathname` is server-controlled and can't contain `?`/`#`.
-    var m = location.pathname.match(/\/v[12]\/contract\/web\/([^/?#]+)/);
+    //
+    // In clean-URL mode the address bar carries no prefix (`/about`), so the
+    // key comes from the iframe's `data-src`, which the server rendered with
+    // the full prefix. `consentKeyFor` stops at `?`, so the `__sandbox=1`
+    // query on data-src does not reach the key.
+    var path = CLEAN_URLS
+      ? (iframe && iframe.getAttribute('data-src')) || ''
+      : location.pathname;
+    return consentKeyFor(path);
+  }
+
+  // clean-urls:BEGIN — pure; extracted verbatim and unit-tested by
+  // shell_bridge_clean_urls.test.mjs. Keep it pure (params/locals only).
+  function consentKeyFor(path) {
+    var m = path.match(/\/v[12]\/contract\/web\/([^/?#]+)/);
     if (!m) return null;
     // Canonicalise: percent-encoded spellings of one key (`%41` vs `A`) must
     // share one consent / rate / snooze entry. Fall back to the raw segment
@@ -292,6 +318,24 @@ function freenetBridge(authToken, userToken, hostedMode) {
     } catch (_) {}
     return 'freenet_notify:' + seg;
   }
+
+  // What the address bar shows for a same-contract page. Unchanged outside
+  // clean-URL mode; inside it, the contract prefix is replaced by `/`
+  // (`/v1/contract/web/<id>/about` -> `/about`), which the node routes back
+  // to the same page.
+  function addressBarPath(path, prefix, cleanUrls) {
+    if (!cleanUrls || !prefix || path.indexOf(prefix) !== 0) return path;
+    return '/' + path.slice(prefix.length);
+  }
+
+  // Where a cross-contract link navigates. A custom domain serves only its
+  // own contract (the node 404s any other), so in clean-URL mode the hop goes
+  // to the public origin, where that contract is served under its prefix.
+  function crossContractTarget(path, search, hash, cleanUrls, publicOrigin) {
+    var rel = path + search + hash;
+    return cleanUrls && publicOrigin ? publicOrigin + rel : rel;
+  }
+  // clean-urls:END
 
   function contractSnoozeKey() {
     var k = contractConsentKey();
@@ -1371,7 +1415,8 @@ function freenetBridge(authToken, userToken, hostedMode) {
               history.pushState(
                 { __freenet_nav__: true, iframePath: newIframePath },
                 '',
-                cleanPath + cappedHash,
+                addressBarPath(cleanPath, contractPrefix, CLEAN_URLS) +
+                  cappedHash,
               );
             } catch (e) {}
           } else {
@@ -1393,7 +1438,15 @@ function freenetBridge(authToken, userToken, hostedMode) {
             // a shell that issues an auth token and forwards `invite`
             // into the iframe.
             try {
-              window.location.assign(cleanPath + resolved.search + cappedHash);
+              window.location.assign(
+                crossContractTarget(
+                  cleanPath,
+                  resolved.search,
+                  cappedHash,
+                  CLEAN_URLS,
+                  PUBLIC_ORIGIN,
+                ),
+              );
             } catch (e) {}
           }
         } catch (e) {}

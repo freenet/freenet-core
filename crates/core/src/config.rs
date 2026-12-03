@@ -424,6 +424,7 @@ impl Default for ConfigArgs {
                 per_user_op_rate_limit: None,
                 per_user_op_burst: None,
                 per_user_export_min_interval_secs: None,
+                custom_domain_targets: None,
             },
             secrets: Default::default(),
             log_level: Some(tracing::log::LevelFilter::Info),
@@ -1035,6 +1036,11 @@ impl ConfigArgs {
             self.ws_api
                 .per_user_export_min_interval_secs
                 .get_or_insert(cfg.ws_api.per_user_export_min_interval_secs);
+            if !cfg.ws_api.custom_domain_targets.is_empty() {
+                self.ws_api
+                    .custom_domain_targets
+                    .get_or_insert(cfg.ws_api.custom_domain_targets);
+            }
             // #5798: `freenet local` used to persist its loopback default as
             // `network-address`, and local and network mode share this file, so
             // every later `freenet network` boot inherited it and bound the P2P
@@ -1813,6 +1819,11 @@ impl ConfigArgs {
                     .ws_api
                     .per_user_export_min_interval_secs
                     .unwrap_or_else(default_per_user_export_min_interval_secs),
+                custom_domain_targets: self
+                    .ws_api
+                    .custom_domain_targets
+                    .clone()
+                    .unwrap_or_default(),
                 // Runtime-only: resolve the secrets dir for this mode so the WS
                 // serve layer can stamp per-user activity markers (#4561).
                 secrets_dir: config_paths.secrets_dir(mode),
@@ -4150,6 +4161,18 @@ pub struct WebsocketApiArgs {
         env = "PER_USER_EXPORT_MIN_INTERVAL_SECS"
     )]
     pub per_user_export_min_interval_secs: Option<u64>,
+
+    /// Serve custom domains: hostnames whose `_freenet.<host>` TXT record
+    /// names a web contract (`contract=<id>`) and whose addresses overlap a
+    /// target's. The first target is also the public origin used for links
+    /// to other contracts (`https://<first target>`). Repeatable. Empty (the
+    /// default) turns the feature off entirely.
+    #[arg(long = "custom-domain-target", env = "FREENET_CUSTOM_DOMAIN_TARGET")]
+    #[serde(
+        rename = "custom-domain-targets",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub custom_domain_targets: Option<Vec<String>>,
 }
 
 /// Default telemetry endpoint (telemetry.freenet.org OTLP collector).
@@ -4532,6 +4555,11 @@ pub struct WebsocketApiConfig {
     )]
     pub per_user_export_min_interval_secs: u64,
 
+    /// Hostnames that custom domains must point at (see
+    /// `server::custom_domains`). Empty means custom domains are off.
+    #[serde(default, rename = "custom-domain-targets")]
+    pub custom_domain_targets: Vec<String>,
+
     /// Resolved secrets directory for this node. RUNTIME-ONLY, NOT persisted
     /// (`#[serde(skip)]`, like `TelemetryConfig::is_test_environment`): it is
     /// derived from the full `Config` in `build()` (`config.secrets_dir()`), so
@@ -4705,6 +4733,7 @@ impl From<SocketAddr> for WebsocketApiConfig {
             per_user_op_rate_limit: default_per_user_op_rate_limit(),
             per_user_op_burst: default_per_user_op_burst(),
             per_user_export_min_interval_secs: default_per_user_export_min_interval_secs(),
+            custom_domain_targets: Vec::new(),
             secrets_dir: std::path::PathBuf::new(),
             webapp_cache_dir: default_webapp_cache_dir(),
             exposure: WsApiExposure::default(),
@@ -4730,6 +4759,7 @@ impl Default for WebsocketApiConfig {
             per_user_op_rate_limit: default_per_user_op_rate_limit(),
             per_user_op_burst: default_per_user_op_burst(),
             per_user_export_min_interval_secs: default_per_user_export_min_interval_secs(),
+            custom_domain_targets: Vec::new(),
             secrets_dir: std::path::PathBuf::new(),
             webapp_cache_dir: default_webapp_cache_dir(),
             exposure: WsApiExposure::default(),
@@ -11868,6 +11898,7 @@ shutdown-drain-secs = 42
                 per_user_op_rate_limit: 33,
                 per_user_op_burst: 77,
                 per_user_export_min_interval_secs: 17,
+                custom_domain_targets: vec!["try.example.org".to_string()],
                 // serde-skip runtime field; repopulated by build() and not
                 // asserted in the round-trip (bound to `_` in the destructure).
                 secrets_dir: std::path::PathBuf::new(),
@@ -12161,6 +12192,7 @@ shutdown-drain-secs = 42
             per_user_op_rate_limit,
             per_user_op_burst,
             per_user_export_min_interval_secs,
+            custom_domain_targets,
             secrets_dir: _, // serde-skip runtime field, repopulated by build()
             // serde-skip runtime field, repopulated by build() from
             // `default_webapp_cache_dir()` (env-overridable).
@@ -12198,6 +12230,10 @@ shutdown-drain-secs = 42
         assert_eq!(
             per_user_export_min_interval_secs, seed.ws_api.per_user_export_min_interval_secs,
             "ws_api.per_user_export_min_interval_secs"
+        );
+        assert_eq!(
+            custom_domain_targets, seed.ws_api.custom_domain_targets,
+            "ws_api.custom_domain_targets"
         );
 
         let TelemetryConfig {

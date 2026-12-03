@@ -599,6 +599,7 @@ async fn web_home(
     source_addr: Option<std::net::SocketAddr>,
     host_trusted: bool,
     origin_contracts: Option<&OriginContractMap>,
+    custom_domain: Option<&crate::server::custom_domains::CustomDomainRequest>,
 ) -> Result<axum::response::Response, WebSocketApiError> {
     // Check if this is the sandboxed iframe requesting its content
     let is_sandbox = query_string
@@ -631,6 +632,7 @@ async fn web_home(
         source_addr,
         host_trusted,
         origin_contracts,
+        custom_domain,
     )
     .await
 }
@@ -661,6 +663,8 @@ async fn render_shell_response(
     // Result of [`request_host_trusted`] for this request.
     host_trusted: bool,
     origin_contracts: Option<&OriginContractMap>,
+    // Set when the request arrived on a verified custom domain.
+    custom_domain: Option<&crate::server::custom_domains::CustomDomainRequest>,
 ) -> Result<axum::response::Response, WebSocketApiError> {
     use headers::{Header, HeaderMapExt};
 
@@ -687,6 +691,7 @@ async fn render_shell_response(
         sub_path,
         hosted_mode,
         &config.webapp_cache,
+        custom_domain,
     )
     .await?;
 
@@ -709,6 +714,7 @@ async fn render_shell_response(
             contract_id = %instance_id,
             peer_addr = ?source_addr,
             api_version = %api_version.prefix(),
+            custom_domain = custom_domain.map(|c| c.host.as_str()),
             "Issued app-identity auth token for a contract shell page"
         );
     }
@@ -851,6 +857,7 @@ async fn web_subpages(
     source_addr: Option<std::net::SocketAddr>,
     host_trusted: bool,
     origin_contracts: Option<&OriginContractMap>,
+    custom_domain: Option<&crate::server::custom_domains::CustomDomainRequest>,
 ) -> Result<axum::response::Response, WebSocketApiError> {
     let is_sandbox = query_string
         .as_ref()
@@ -909,6 +916,7 @@ async fn web_subpages(
             source_addr,
             host_trusted,
             origin_contracts,
+            custom_domain,
         )
         .await;
     }
@@ -2303,6 +2311,7 @@ mod tests {
                     None,
                     true,
                     None,
+                    None,
                 )
                 .await
                 .map(|_| ())
@@ -2340,6 +2349,7 @@ mod tests {
             None,
             true,
             None,
+            None,
         )
         .await
         .expect("sandbox document load must redirect, not error");
@@ -2362,6 +2372,7 @@ mod tests {
             false,
             None,
             true,
+            None,
             None,
         )
         .await;
@@ -2406,6 +2417,7 @@ mod tests {
             None,
             false,
             None,
+            None,
         )
         .await
         .expect("a refused shell is a response, not an error");
@@ -2426,6 +2438,7 @@ mod tests {
             false,
             None,
             false,
+            None,
             None,
         )
         .await
@@ -2450,7 +2463,7 @@ mod tests {
             h
         }
         let mut layered = axum::http::Extensions::new();
-        layered.insert::<crate::server::AllowedHosts>(Arc::new(
+        layered.insert::<crate::server::AllowedHosts>(crate::server::AllowedHosts::from(
             crate::server::build_allowed_hosts(
                 std::net::Ipv4Addr::LOCALHOST.into(),
                 7509,
@@ -2511,6 +2524,306 @@ mod tests {
             &bare
         ));
         assert!(!request_host_trusted(&headers(Some("evil.example")), &bare));
+    }
+
+    /// Custom domains, end to end through the real assembled router: the real
+    /// v1/v2 + WebSocket routes, the production extension layers, and
+    /// `custom_domains::wrap_router` in front, with a stub node and static DNS.
+    /// Asserts on what the pipeline emits: the shell rendered for a clean path,
+    /// clean-URL mode only on the custom host, the clean `Location`, cross-app
+    /// isolation before the node is reached, and the WebSocket Origin check.
+    #[tokio::test]
+    async fn custom_domain_serves_its_contract_through_the_real_router() {
+        use freenet_stdlib::client_api::{ClientRequest, ContractRequest, ContractResponse};
+        use freenet_stdlib::prelude::{
+            ContractCode, ContractContainer, ContractWasmAPIVersion, Parameters, WrappedContract,
+            WrappedState,
+        };
+        use futures::FutureExt;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tower::ServiceExt;
+
+        use super::super::custom_domains::{CustomDomains, DnsAnswer, DnsError, DnsResolver};
+
+        let mut archive = tar::Builder::new(std::io::Cursor::new(Vec::new()));
+        for (name, body) in [
+            ("index.html", &b"<html><body>root-cdom</body></html>"[..]),
+            ("page2", b"<html><body>page2-cdom</body></html>"),
+        ] {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(body.len() as u64);
+            header.set_mode(0o644);
+            header.set_cksum();
+            archive.append_data(&mut header, name, body).unwrap();
+        }
+        let state = WrappedState::new(
+            super::super::app_packaging::WebApp::from_data(Vec::new(), archive)
+                .unwrap()
+                .pack()
+                .unwrap(),
+        );
+        let contract = ContractContainer::Wasm(ContractWasmAPIVersion::V1(WrappedContract::new(
+            Arc::new(ContractCode::from(b"cdom-custom-domain-e2e".to_vec())),
+            Parameters::from(vec![]),
+        )));
+        let key = contract.key().id().to_string();
+        let other = ContractInstanceId::new([42u8; 32]).to_string();
+
+        /// DNS: app.example.com -> this contract, pointing at the target.
+        struct StaticDns(String);
+        impl DnsResolver for StaticDns {
+            fn lookup_txt(
+                &self,
+                name: String,
+            ) -> BoxFuture<'static, Result<DnsAnswer<Vec<Vec<u8>>>, DnsError>> {
+                let r = if name == "_freenet.app.example.com" {
+                    Ok(DnsAnswer {
+                        data: vec![format!("contract={}", self.0).into_bytes()],
+                        ttl: std::time::Duration::from_secs(300),
+                    })
+                } else {
+                    Err(DnsError::NotFound)
+                };
+                async move { r }.boxed()
+            }
+            fn lookup_ip(
+                &self,
+                name: String,
+            ) -> BoxFuture<'static, Result<DnsAnswer<Vec<std::net::IpAddr>>, DnsError>>
+            {
+                let r = if name == "app.example.com" || name == "try.freenet.org" {
+                    Ok(DnsAnswer {
+                        data: vec!["203.0.113.1".parse().unwrap()],
+                        ttl: std::time::Duration::from_secs(300),
+                    })
+                } else {
+                    Err(DnsError::NotFound)
+                };
+                async move { r }.boxed()
+            }
+        }
+
+        let cache_root = tempfile::tempdir().unwrap();
+        let origin_contracts: OriginContractMap = Arc::new(DashMap::new());
+        let (mut api, gw_router) = HttpClientApi::as_router_with_origin_contracts(
+            &"127.0.0.1:0".parse().unwrap(),
+            origin_contracts.clone(),
+            crate::contract::user_input::pending_prompts(),
+            cache_root.path().to_path_buf(),
+        );
+        let (_ws_proxy, ws_router) =
+            crate::client_events::websocket::WebSocketProxy::create_router_with_origin_contracts(
+                gw_router,
+                origin_contracts,
+            );
+        let new_connections = Arc::new(AtomicUsize::new(0));
+        let node = {
+            let new_connections = new_connections.clone();
+            tokio::spawn(async move {
+                let mut clients = HashMap::new();
+                while let Some(msg) = api.proxy_server_request.recv().await {
+                    match msg {
+                        ClientConnection::NewConnection { callbacks, .. } => {
+                            new_connections.fetch_add(1, Ordering::SeqCst);
+                            let id = ClientId::next();
+                            if callbacks.try_send(HostCallbackResult::NewId { id }).is_ok() {
+                                clients.insert(id, callbacks);
+                            }
+                        }
+                        ClientConnection::Request { client_id, req, .. } => {
+                            let Some(callbacks) = clients.get(&client_id) else {
+                                continue;
+                            };
+                            if let ClientRequest::ContractOp(ContractRequest::Get { .. }) = *req {
+                                let _sent = callbacks
+                                    .try_send(HostCallbackResult::Result {
+                                        id: client_id,
+                                        result: Ok(HostResponse::ContractResponse(
+                                            ContractResponse::GetResponse {
+                                                key: contract.key(),
+                                                contract: Some(contract.clone()),
+                                                state: state.clone(),
+                                            },
+                                        )),
+                                    })
+                                    .is_ok();
+                            }
+                        }
+                    }
+                }
+            })
+        };
+
+        let static_hosts = crate::server::build_allowed_hosts(
+            std::net::Ipv4Addr::LOCALHOST.into(),
+            7530,
+            &["try.freenet.org".to_string()],
+        );
+        let domains = Arc::new(
+            CustomDomains::new(
+                &["try.freenet.org".to_string()],
+                Arc::new(static_hosts.clone()),
+                Arc::new(StaticDns(key.clone())),
+            )
+            .unwrap(),
+        );
+        let allowed_hosts =
+            crate::server::AllowedHosts::new(static_hosts).with_custom_domains(domains.clone());
+        // The production layer stack (server.rs, loopback branch).
+        let router = ws_router
+            .layer(Extension(crate::server::HostedMode(false)))
+            .layer(Extension(allowed_hosts))
+            .layer(Extension(crate::server::AllowedSourceCidrs::default()));
+        let router = super::super::custom_domains::wrap_router(router, domains);
+
+        let send = |host: &str, uri: &str, document: bool| {
+            let mut req = axum::http::Request::builder()
+                .uri(uri)
+                .header(axum::http::header::HOST, host);
+            if document {
+                req = req.header("sec-fetch-dest", "document");
+            }
+            let req = req.body(axum::body::Body::empty()).unwrap();
+            let router = router.clone();
+            async move {
+                let resp =
+                    tokio::time::timeout(std::time::Duration::from_secs(30), router.oneshot(req))
+                        .await
+                        .expect("request hung")
+                        .unwrap();
+                let status = resp.status();
+                let headers = resp.headers().clone();
+                let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                    .await
+                    .unwrap();
+                (status, headers, String::from_utf8_lossy(&body).into_owned())
+            }
+        };
+        let bearer = |headers: &axum::http::HeaderMap| {
+            headers
+                .get(axum::http::header::AUTHORIZATION)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.strip_prefix("Bearer "))
+                .map(str::to_string)
+                .expect("the shell carries its token")
+        };
+        let clean_opts = r#"{"cleanUrls":true,"publicOrigin":"https://try.freenet.org"}"#;
+
+        // `/` on the custom host is the contract's shell, not the dashboard.
+        let (status, headers, body) = send("app.example.com", "/", true).await;
+        assert_eq!(status, axum::http::StatusCode::OK, "{body}");
+        let token = bearer(&headers);
+        assert!(
+            body.contains(&format!(
+                "freenetBridge(\"{token}\", undefined, undefined, {clean_opts});"
+            )),
+            "clean-URL bridge call: {body}"
+        );
+        assert!(body.contains(&format!("data-src=\"/v1/contract/web/{key}/?__sandbox=1\"")));
+
+        // A deep link renders the shell on that page.
+        let (status, _, body) = send("app.example.com", "/page2?invite=x", true).await;
+        assert_eq!(status, axum::http::StatusCode::OK, "{body}");
+        assert!(
+            body.contains(&format!(
+                "data-src=\"/v1/contract/web/{key}/page2?__sandbox=1&amp;invite=x\""
+            )),
+            "{body}"
+        );
+        assert!(body.contains(clean_opts));
+
+        // The no-slash canonicalising redirect lands on the clean root.
+        let (status, headers, _) =
+            send("app.example.com", &format!("/v1/contract/web/{key}"), false).await;
+        assert_eq!(status, axum::http::StatusCode::PERMANENT_REDIRECT);
+        assert_eq!(headers.get(axum::http::header::LOCATION).unwrap(), "/");
+
+        // A `__sandbox` URL opened top-level redirects to the clean sub-page.
+        let (status, headers, _) =
+            send("app.example.com", "/page2?__sandbox=1&invite=x", true).await;
+        assert!(status.is_redirection(), "{status}");
+        assert_eq!(
+            headers.get(axum::http::header::LOCATION).unwrap(),
+            "/page2?invite=x"
+        );
+
+        // The public host: unchanged prefixed shell, no clean-URL options.
+        let (status, headers, body) =
+            send("try.freenet.org", &format!("/v1/contract/web/{key}/"), true).await;
+        assert_eq!(status, axum::http::StatusCode::OK, "{body}");
+        let token = bearer(&headers);
+        assert!(
+            body.contains(&format!("freenetBridge(\"{token}\");")),
+            "{body}"
+        );
+        assert!(!body.contains(clean_opts) && !body.contains(r#""cleanUrls":true"#));
+        let (_, headers, _) =
+            send("try.freenet.org", &format!("/v1/contract/web/{key}"), false).await;
+        assert_eq!(
+            headers
+                .get(axum::http::header::LOCATION)
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            format!("/v1/contract/web/{key}/")
+        );
+
+        // Another contract never reaches the node on the custom host.
+        let before = new_connections.load(Ordering::SeqCst);
+        for uri in [
+            format!("/v1/contract/web/{other}/"),
+            format!("/v2/contract/web/{other}/page2"),
+        ] {
+            let (status, _, _) = send("app.example.com", &uri, true).await;
+            assert_eq!(status, axum::http::StatusCode::NOT_FOUND, "{uri}");
+        }
+        assert_eq!(new_connections.load(Ordering::SeqCst), before);
+
+        // An unmapped host gets the not-set-up page and never reaches the node.
+        let (status, _, body) = send("unmapped.example.com", "/", true).await;
+        assert_eq!(status, axum::http::StatusCode::NOT_FOUND);
+        assert!(body.contains("not set up for Freenet"));
+        assert_eq!(new_connections.load(Ordering::SeqCst), before);
+
+        // WebSocket upgrade: the Origin of the verified custom host is trusted,
+        // any other is refused by the existing Origin check.
+        let ws = |origin: &str| {
+            axum::http::Request::builder()
+                .uri("/v1/contract/command?encodingProtocol=native")
+                .header(axum::http::header::HOST, "app.example.com")
+                .header(axum::http::header::ORIGIN, origin)
+                .header(axum::http::header::UPGRADE, "websocket")
+                .header(axum::http::header::CONNECTION, "upgrade")
+                .header("sec-websocket-version", "13")
+                .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")
+                .body(axum::body::Body::empty())
+                .unwrap()
+        };
+        let refused = |resp: axum::response::Response| async move {
+            let status = resp.status();
+            let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            status == axum::http::StatusCode::FORBIDDEN
+                && String::from_utf8_lossy(&body).contains("origin are not allowed")
+        };
+        let resp = router
+            .clone()
+            .oneshot(ws("https://app.example.com"))
+            .await
+            .unwrap();
+        assert!(
+            !refused(resp).await,
+            "verified custom origin must pass the Origin check"
+        );
+        let resp = router
+            .clone()
+            .oneshot(ws("https://evil.example.com"))
+            .await
+            .unwrap();
+        assert!(refused(resp).await, "a foreign origin must be refused");
+
+        node.abort();
     }
 
     /// Wiring: the real v1/v2 routes feed the request's `Host` and the
@@ -2599,7 +2912,7 @@ mod tests {
         };
 
         let allowed_hosts: crate::server::AllowedHosts =
-            Arc::new(crate::server::build_allowed_hosts(
+            crate::server::AllowedHosts::from(crate::server::build_allowed_hosts(
                 std::net::Ipv4Addr::LOCALHOST.into(),
                 7509,
                 &["try.freenet.org".to_string()],
@@ -2676,7 +2989,7 @@ mod tests {
     #[tokio::test]
     async fn dashboard_routes_refuse_untrusted_host() {
         use tower::ServiceExt;
-        let allowed_hosts: crate::server::AllowedHosts = Arc::new(
+        let allowed_hosts: crate::server::AllowedHosts = crate::server::AllowedHosts::from(
             crate::server::build_allowed_hosts(std::net::Ipv4Addr::LOCALHOST.into(), 7509, &[]),
         );
         for uri in [
@@ -2799,6 +3112,7 @@ mod tests {
             None,
             true,
             None,
+            None,
         )
         .await
         .expect("web_subpages must convert the inner error into a response, not propagate it");
@@ -2880,6 +3194,7 @@ mod tests {
                     false,
                     None,
                     true,
+                    None,
                     None,
                 )
                 .await
