@@ -811,6 +811,17 @@ pub(crate) async fn remove_dir_all_permissive_async(path: PathBuf) -> std::io::R
         .map_err(std::io::Error::other)?
 }
 
+/// Maximum size of the metadata section of a packed web container state.
+///
+/// The metadata carries the container's signature material. Post-quantum
+/// signatures are far larger than the classical ones this limit was first
+/// sized for: ML-DSA-65 is 3,309 B, ML-DSA-87 is 4,627 B and SLH-DSA-128s is
+/// 7,856 B, and a hybrid set carries several of them. 64 KiB leaves room for
+/// those plus version and key fields. A bound is kept because the check limits
+/// allocation from untrusted state. See freenet/freenet-core#6563 (part of
+/// #6561).
+const MAX_METADATA_SIZE: u64 = 64 * 1024;
+
 impl<'a> TryFrom<&'a [u8]> for WebApp {
     type Error = WebContractError;
 
@@ -819,7 +830,6 @@ impl<'a> TryFrom<&'a [u8]> for WebApp {
             "Attempting to create WebApp from {} bytes of state",
             state.len()
         );
-        const MAX_METADATA_SIZE: u64 = 1024;
         // Decompose the state and extract the compressed web interface
         let total_len = state.len() as u64;
         let mut state = Cursor::new(state);
@@ -829,7 +839,7 @@ impl<'a> TryFrom<&'a [u8]> for WebApp {
             .map_err(|e| WebContractError::UnpackingError(anyhow::anyhow!(e)))?;
         if metadata_size > MAX_METADATA_SIZE {
             return Err(WebContractError::UnpackingError(anyhow::anyhow!(
-                "Exceeded metadata size of 1kB: {} bytes",
+                "Exceeded metadata size of 64 KiB: {} bytes",
                 metadata_size
             )));
         }
@@ -1830,6 +1840,43 @@ mod tests {
         assert!(
             err.to_string().contains("Truncated metadata"),
             "expected pre-allocation truncation check, got: {err}"
+        );
+    }
+
+    /// Packed state: `[u64 BE metadata len][metadata][u64 BE web len][web]`.
+    fn packed_state_with_metadata(metadata_len: usize) -> Vec<u8> {
+        let mut state = Vec::new();
+        state.extend_from_slice(&(metadata_len as u64).to_be_bytes());
+        state.resize(state.len() + metadata_len, 0xAB);
+        state.extend_from_slice(&0u64.to_be_bytes());
+        state
+    }
+
+    #[test]
+    fn metadata_of_32_kib_unpacks() {
+        let state = packed_state_with_metadata(32 * 1024);
+        let app = WebApp::try_from(state.as_slice()).expect("32 KiB metadata must be accepted");
+        assert_eq!(app.metadata.len(), 32 * 1024);
+    }
+
+    #[test]
+    fn metadata_of_exactly_64_kib_unpacks() {
+        let state = packed_state_with_metadata(64 * 1024);
+        let app = WebApp::try_from(state.as_slice()).expect("64 KiB metadata must be accepted");
+        assert_eq!(app.metadata.len(), 64 * 1024);
+    }
+
+    #[test]
+    fn metadata_over_64_kib_is_rejected() {
+        let state = packed_state_with_metadata(64 * 1024 + 1);
+        let err = WebApp::try_from(state.as_slice())
+            .err()
+            .expect("metadata over 64 KiB must be rejected");
+        let msg = err.to_string();
+        assert!(msg.contains("Exceeded metadata size"), "got: {msg}");
+        assert!(
+            msg.contains("64 KiB"),
+            "message must state the limit: {msg}"
         );
     }
 
