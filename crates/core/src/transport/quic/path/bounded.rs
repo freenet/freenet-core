@@ -71,6 +71,13 @@ pub(crate) struct SendDeadlines {
     ///
     /// [`IncomingStream::fragment_gap_limit`]: crate::transport::IncomingStream::fragment_gap_limit
     pub(crate) source_gap: Option<Duration>,
+    /// The longest wait for the source's first chunk before the outbound QUIC
+    /// stream is opened (`QuicPath::send_stream_chunks_bounded`). `None` falls
+    /// back to `gap_for(true)`. Because no outbound stream exists yet, the
+    /// downstream receiver is not running its inter-fragment gap timer, so a
+    /// pipe from a slow QUIC-fed upstream into a fast downstream can wait up
+    /// to the source's full `fragment_gap_limit` before opening (#5643).
+    pub(crate) first_chunk_gap: Option<Duration>,
     /// From the start of the send to its end, whatever the send is doing.
     pub(crate) total: Duration,
     /// The longest wait for the acknowledgement once the end of the stream
@@ -92,6 +99,7 @@ impl SendDeadlines {
             open: timeout,
             gap: None,
             source_gap: None,
+            first_chunk_gap: None,
             total: timeout,
             ack_wait: None,
             ack_wait_covers_backlog: false,
@@ -107,6 +115,7 @@ impl SendDeadlines {
                 open: SHORT_OPEN_TIMEOUT,
                 gap: None,
                 source_gap: None,
+                first_chunk_gap: None,
                 total: SHORT_TOTAL_TIMEOUT,
                 ack_wait: None,
                 ack_wait_covers_backlog: false,
@@ -138,6 +147,7 @@ impl SendDeadlines {
             open: STREAM_OPEN_TIMEOUT,
             gap: Some(STREAM_INACTIVITY_TIMEOUT),
             source_gap: None,
+            first_chunk_gap: None,
             total,
             ack_wait: Some(inbound_stream_age_limit(len).min(total)),
             ack_wait_covers_backlog: false,
@@ -161,6 +171,20 @@ impl SendDeadlines {
             source_gap: Some(limit),
             ..self
         }
+    }
+
+    /// The same, waiting up to `limit` for the first chunk before the outbound
+    /// stream is opened ([`Self::first_chunk_gap`]).
+    pub(crate) fn with_first_chunk_gap(self, limit: Duration) -> Self {
+        Self {
+            first_chunk_gap: Some(limit),
+            ..self
+        }
+    }
+
+    /// The wait for the first chunk before the outbound stream is opened.
+    pub(crate) fn first_chunk_gap(&self) -> Option<Duration> {
+        self.first_chunk_gap.or_else(|| self.gap_for(true))
     }
 
     /// The gap for a send waiting (`on_source`) or not waiting for its source.
@@ -396,10 +420,10 @@ impl SendProgress {
     /// longer and more data would go to UDP. A live lossy path does not need
     /// it: its long waits are quinn's, after the pacer's take, and the write
     /// they end in is a step, so the next take is offered a fresh gap.
-    /// A wait for the source is not a step, though: after a slow chunk the
-    /// next take may be offered little or nothing, and a refusal mid-stream
-    /// drops the message (`Failed(Paced)`). That is #6126's behaviour on main,
-    /// not changed here.
+    /// A non-empty chunk arriving from the source marks a step before leaving
+    /// the source wait (`send_stream_chunks_with`), so the pacer is offered a
+    /// fresh gap for writing that chunk instead of inheriting the time spent
+    /// waiting on the upstream source (#5643).
     pub(super) fn time_left(&self) -> Duration {
         match &self.0.deadlines {
             Some((deadlines, started)) => Duration::from_nanos(
@@ -425,7 +449,8 @@ impl SendProgress {
         self.0.stage.store(STAGE_OPENED, Ordering::Release);
     }
 
-    /// One more part of the message was written.
+    /// One more part of the message was written, or a non-empty source chunk
+    /// arrived in `send_stream_chunks_with` (#5643).
     pub(super) fn step(&self) {
         self.0.last_step.store((self.0.now)(), Ordering::Release);
     }

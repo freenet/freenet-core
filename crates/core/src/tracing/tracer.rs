@@ -2,7 +2,7 @@ use std::io::IsTerminal;
 use std::path::PathBuf;
 use std::sync::OnceLock;
 use tracing::level_filters::LevelFilter;
-use tracing_appender::non_blocking::WorkerGuard;
+use tracing_appender::non_blocking::{NonBlocking, NonBlockingBuilder, WorkerGuard};
 use tracing_appender::rolling::{RollingFileAppender, Rotation};
 use tracing_subscriber::{Layer, Registry};
 
@@ -95,6 +95,45 @@ const LOG_RETENTION_HOURS: u64 = 72; // 3 days
 /// hour, so re-checking the time + size passes hourly keeps the
 /// directory bounded between restarts without wasteful churn.
 const LOG_PRUNE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(3600);
+
+/// Ring-buffer slot limit for the main (`INFO+`) non-blocking file appender.
+///
+/// `tracing_appender::non_blocking()` defaults to `DEFAULT_BUFFERED_LINES_LIMIT`
+/// (128,000 slots), which eagerly allocates a ~3.9 MiB crossbeam channel array
+/// per appender (~7.8 MiB for the main + error pair) at startup even on an idle
+/// desktop peer. Capping the main appender at 4,096 slots (a power of two, ~128
+/// KiB) absorbs bursts well above observed gateway logging rates while keeping
+/// baseline resident memory low.
+const MAIN_LOG_BUFFERED_LINES_LIMIT: usize = 4_096;
+
+/// Ring-buffer slot limit for the error (`WARN+`) non-blocking file appender.
+///
+/// The error layer carries only `WARN+` events (~5% of main log volume after
+/// #5015), so 1,024 slots (~32 KiB) provides ample headroom instead of another
+/// ~3.9 MiB eager allocation.
+const ERROR_LOG_BUFFERED_LINES_LIMIT: usize = 1_024;
+
+/// Worker thread names (at most 15 ASCII bytes so Linux `TASK_COMM_LEN` never
+/// truncates them in `/proc/<pid>/task/*/comm`, `top -H`, or `perf`).
+const MAIN_LOG_THREAD_NAME: &str = "freenet-log";
+const ERROR_LOG_THREAD_NAME: &str = "freenet-log-err";
+
+/// Build a lossy, explicitly bounded non-blocking log writer.
+///
+/// Always keeps `lossy(true)` (matching `tracing_appender::non_blocking`'s
+/// default) so slow disk I/O drops overflow lines rather than blocking network
+/// or event-loop threads.
+fn build_non_blocking_writer<W: std::io::Write + Send + 'static>(
+    writer: W,
+    buffered_lines_limit: usize,
+    thread_name: &str,
+) -> (NonBlocking, WorkerGuard) {
+    NonBlockingBuilder::default()
+        .buffered_lines_limit(buffered_lines_limit)
+        .lossy(true)
+        .thread_name(thread_name)
+        .finish(writer)
+}
 
 /// Which of the two rolling appenders a log file belongs to.
 ///
@@ -789,8 +828,16 @@ pub fn init_tracer(
                 .build(log_dir)
                 .map_err(|e| anyhow::anyhow!("Failed to create error log appender: {e}"))?;
 
-            let (main_writer, main_guard) = tracing_appender::non_blocking(main_appender);
-            let (error_writer, error_guard) = tracing_appender::non_blocking(error_appender);
+            let (main_writer, main_guard) = build_non_blocking_writer(
+                main_appender,
+                MAIN_LOG_BUFFERED_LINES_LIMIT,
+                MAIN_LOG_THREAD_NAME,
+            );
+            let (error_writer, error_guard) = build_non_blocking_writer(
+                error_appender,
+                ERROR_LOG_BUFFERED_LINES_LIMIT,
+                ERROR_LOG_THREAD_NAME,
+            );
 
             // Store guards to keep writers alive; fail if already initialized
             if LOG_GUARDS.set(vec![main_guard, error_guard]).is_err() {
@@ -2538,5 +2585,266 @@ mod cleanup_tests {
             "byte-cap pass must still enforce max_bytes"
         );
         assert!(live.exists(), "live file must still be spared");
+    }
+
+    #[test]
+    fn non_blocking_buffer_limits_are_bounded_powers_of_two() {
+        use super::{
+            ERROR_LOG_BUFFERED_LINES_LIMIT, ERROR_LOG_THREAD_NAME, MAIN_LOG_BUFFERED_LINES_LIMIT,
+            MAIN_LOG_THREAD_NAME,
+        };
+        use tracing_appender::non_blocking::DEFAULT_BUFFERED_LINES_LIMIT;
+
+        const {
+            assert!(MAIN_LOG_BUFFERED_LINES_LIMIT.is_power_of_two());
+            assert!(ERROR_LOG_BUFFERED_LINES_LIMIT.is_power_of_two());
+            assert!(ERROR_LOG_BUFFERED_LINES_LIMIT <= MAIN_LOG_BUFFERED_LINES_LIMIT);
+            assert!(MAIN_LOG_BUFFERED_LINES_LIMIT < DEFAULT_BUFFERED_LINES_LIMIT);
+            assert!(MAIN_LOG_BUFFERED_LINES_LIMIT <= 8_192);
+            assert!(ERROR_LOG_BUFFERED_LINES_LIMIT <= 4_096);
+            // Linux TASK_COMM_LEN - 1 = 15 bytes max without truncation.
+            assert!(MAIN_LOG_THREAD_NAME.len() <= 15);
+            assert!(ERROR_LOG_THREAD_NAME.len() <= 15);
+        }
+    }
+
+    /// Behavioral test proving `build_non_blocking_writer` enforces the custom
+    /// `buffered_lines_limit` (zero drops at exact capacity, exact overflow drop
+    /// count above capacity), stays `lossy(true)` (never blocks the caller when
+    /// full), and flushes all accepted lines on `WorkerGuard` drop.
+    #[test]
+    fn non_blocking_writer_enforces_buffer_limit_and_stays_lossy() {
+        use super::build_non_blocking_writer;
+        use std::io::Write;
+        use std::sync::{Arc, Condvar, Mutex};
+
+        struct GateState {
+            first_write_entered: bool,
+            released: bool,
+            written_lines: usize,
+        }
+
+        struct GatedSink {
+            gate: Arc<(Mutex<GateState>, Condvar)>,
+        }
+
+        impl Write for GatedSink {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                let (lock, cvar) = &*self.gate;
+                let mut state = lock.lock().unwrap_or_else(|p| p.into_inner());
+                if !state.first_write_entered {
+                    state.first_write_entered = true;
+                    cvar.notify_all();
+                    while !state.released {
+                        state = cvar.wait(state).unwrap_or_else(|p| p.into_inner());
+                    }
+                }
+                state.written_lines += buf.iter().filter(|&&b| b == b'\n').count();
+                cvar.notify_all();
+                Ok(buf.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        // Always release the worker sink on unwind so a panicking assertion
+        // does not stall `WorkerGuard::drop`'s shutdown handshake.
+        struct ReleaseOnDrop(Arc<(Mutex<GateState>, Condvar)>);
+        impl Drop for ReleaseOnDrop {
+            fn drop(&mut self) {
+                let (lock, cvar) = &*self.0;
+                let mut state = lock.lock().unwrap_or_else(|p| p.into_inner());
+                state.released = true;
+                cvar.notify_all();
+            }
+        }
+
+        let gate = Arc::new((
+            Mutex::new(GateState {
+                first_write_entered: false,
+                released: false,
+                written_lines: 0,
+            }),
+            Condvar::new(),
+        ));
+        let cap = 4usize;
+        let overflow = 16usize;
+        let (mut writer, worker_guard) = build_non_blocking_writer(
+            GatedSink {
+                gate: Arc::clone(&gate),
+            },
+            cap,
+            "freenet-log-tst",
+        );
+        // Declared AFTER `worker_guard` so LIFO drop order releases the blocked
+        // sink FIRST on panic unwind, before `worker_guard::drop` signals
+        // shutdown and waits on its flush handshake.
+        let release_guard = ReleaseOnDrop(Arc::clone(&gate));
+
+        // Send line 1 and wait until the worker thread is blocked inside `write`
+        // for line 1 (so the bounded channel of `cap` slots is empty and closed
+        // to draining while we flood it).
+        writer.write_all(b"line-0\n").expect("first write succeeds");
+        {
+            let (lock, cvar) = &*gate;
+            let state = lock.lock().unwrap_or_else(|p| p.into_inner());
+            let (state, timeout) = cvar
+                .wait_timeout_while(state, Duration::from_secs(5), |s| !s.first_write_entered)
+                .unwrap_or_else(|p| p.into_inner());
+            assert!(
+                state.first_write_entered && !timeout.timed_out(),
+                "worker thread did not enter write() within 5s"
+            );
+        }
+
+        // Run the exact-capacity + overflow burst on a helper thread with a
+        // bounded wait so a `lossy(false)` regression fails cleanly instead of
+        // deadlocking the test runner forever.
+        let (burst_tx, burst_rx) = std::sync::mpsc::channel();
+        let mut burst_writer = writer.clone();
+        let burst_handle = std::thread::spawn(move || {
+            for i in 0..cap {
+                burst_writer
+                    .write_all(format!("fill-{i}\n").as_bytes())
+                    .expect("writes up to cap must succeed");
+            }
+            let drops_at_cap = burst_writer.error_counter().dropped_lines();
+            for i in 0..overflow {
+                burst_writer
+                    .write_all(format!("overflow-{i}\n").as_bytes())
+                    .expect("lossy non-blocking writer must not fail or block when full");
+            }
+            let drops_after_overflow = burst_writer.error_counter().dropped_lines();
+            let _sent = burst_tx.send((drops_at_cap, drops_after_overflow));
+        });
+
+        let (drops_at_cap, drops_after_overflow) = burst_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("lossy writer blocked on full channel instead of dropping overflow");
+        burst_handle.join().expect("burst writer thread panicked");
+
+        assert_eq!(
+            drops_at_cap, 0,
+            "filling exact channel capacity ({cap}) must drop 0 lines"
+        );
+        assert_eq!(
+            drops_after_overflow, overflow,
+            "custom buffered_lines_limit ({cap}) must drop exactly {overflow} overflow lines"
+        );
+
+        // Unblock the worker and wait until it has popped at least one buffered
+        // slot (`written_lines >= 2`) BEFORE dropping `worker_guard`, so
+        // `WorkerGuard::drop`'s 100ms `send_timeout(Msg::Shutdown)` can never
+        // race a completely full channel on a loaded CI runner.
+        drop(release_guard);
+        {
+            let (lock, cvar) = &*gate;
+            let state = lock.lock().unwrap_or_else(|p| p.into_inner());
+            let (state, timeout) = cvar
+                .wait_timeout_while(state, Duration::from_secs(5), |s| s.written_lines < 2)
+                .unwrap_or_else(|p| p.into_inner());
+            assert!(
+                state.written_lines >= 2 && !timeout.timed_out(),
+                "worker did not begin draining buffered lines within 5s"
+            );
+        }
+
+        drop(writer);
+        drop(worker_guard);
+
+        // Wait on the condvar for all remaining lines to flush (WorkerGuard::drop
+        // synchronizes via shutdown handshake rather than JoinHandle::join).
+        let (lock, cvar) = &*gate;
+        let state = lock.lock().unwrap_or_else(|p| p.into_inner());
+        let (state, timeout) = cvar
+            .wait_timeout_while(state, Duration::from_secs(5), |s| s.written_lines < 1 + cap)
+            .unwrap_or_else(|p| p.into_inner());
+        assert!(
+            !timeout.timed_out(),
+            "worker did not flush all accepted lines within 5s (got {})",
+            state.written_lines
+        );
+        assert_eq!(
+            state.written_lines,
+            1 + cap,
+            "all accepted lines (1 in-flight + {cap} buffered) must flush on guard drop"
+        );
+    }
+
+    /// Source pin: `init_tracer` must construct both non-blocking file writers
+    /// via `build_non_blocking_writer` with `MAIN_LOG_BUFFERED_LINES_LIMIT` and
+    /// `ERROR_LOG_BUFFERED_LINES_LIMIT`, and `build_non_blocking_writer` must
+    /// be the sole `NonBlockingBuilder` site in production code (with explicit
+    /// `buffered_lines_limit` and `lossy(true)`).
+    #[test]
+    fn appenders_must_use_bounded_non_blocking_builder() {
+        let src = include_str!("tracer.rs");
+        let cutoff = src
+            .find("\n#[cfg(test)]\nmod ")
+            .expect("test module anchor not found in tracer.rs");
+
+        let prod_code =
+            crate::contract::source_pin_util::strip_comments_and_literals(&src[..cutoff]);
+        let prod_squashed: String = prod_code.chars().filter(|c| !c.is_whitespace()).collect();
+
+        // Split forbidden needles so this test cannot match itself if refactored.
+        let bare_helper = concat!("non_", "blocking(");
+        let bare_ctor = concat!("NonBlocking::", "new(");
+        assert!(
+            !prod_squashed.contains(bare_helper),
+            "tracer.rs must not call non_blocking() directly (128k-slot default)"
+        );
+        assert!(
+            !prod_squashed.contains(bare_ctor),
+            "tracer.rs must not call NonBlocking::new() directly (128k-slot default)"
+        );
+        assert!(
+            !prod_squashed.contains(".lossy(false)"),
+            "tracer.rs must never configure a blocking (lossy=false) log writer"
+        );
+        assert_eq!(
+            prod_squashed.matches("NonBlockingBuilder::").count(),
+            1,
+            "NonBlockingBuilder must be constructed only inside build_non_blocking_writer"
+        );
+
+        let helper_raw = fn_body(src, "fn build_non_blocking_writer<");
+        let helper_code = crate::contract::source_pin_util::strip_comments_and_literals(helper_raw);
+        let helper_squashed: String = helper_code.chars().filter(|c| !c.is_whitespace()).collect();
+        assert!(
+            helper_squashed.contains("NonBlockingBuilder::default()"),
+            "build_non_blocking_writer must construct NonBlockingBuilder::default()"
+        );
+        assert!(
+            helper_squashed.contains(".buffered_lines_limit(buffered_lines_limit)"),
+            "build_non_blocking_writer must forward buffered_lines_limit to NonBlockingBuilder"
+        );
+        assert!(
+            helper_squashed.contains(".lossy(true)"),
+            "build_non_blocking_writer must explicitly preserve lossy(true)"
+        );
+        assert!(
+            helper_squashed.contains(".finish(writer)"),
+            "build_non_blocking_writer must finish the builder with writer"
+        );
+
+        let init_raw = fn_body(src, "pub fn init_tracer(");
+        let init_code = crate::contract::source_pin_util::strip_comments_and_literals(init_raw);
+        let init_squashed: String = init_code.chars().filter(|c| !c.is_whitespace()).collect();
+        assert!(
+            init_squashed
+                .contains("build_non_blocking_writer(main_appender,MAIN_LOG_BUFFERED_LINES_LIMIT,"),
+            "init_tracer must wire main_appender through build_non_blocking_writer with \
+             MAIN_LOG_BUFFERED_LINES_LIMIT"
+        );
+        assert!(
+            init_squashed.contains(
+                "build_non_blocking_writer(error_appender,ERROR_LOG_BUFFERED_LINES_LIMIT,"
+            ),
+            "init_tracer must wire error_appender through build_non_blocking_writer with \
+             ERROR_LOG_BUFFERED_LINES_LIMIT"
+        );
     }
 }

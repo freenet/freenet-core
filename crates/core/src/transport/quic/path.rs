@@ -1411,8 +1411,10 @@ impl QuicPath {
     /// An estimate, from below, of the gap the receiver of a stream sent on
     /// this path allows between two pieces before it gives up:
     /// [`quic_fragment_gap`] of the path's minimum round trip, under the idle
-    /// limit every reader uses. A pipe into this path waits on its source no
-    /// longer than this. The receiver times its gap from its own smoothed
+    /// limit every reader uses. Once opened, a pipe into this path waits on its
+    /// source between chunks no longer than this (before chunk #1 opens the
+    /// outbound stream, it waits up to the source's `fragment_gap_limit`). The
+    /// receiver times its gap from its own smoothed
     /// round trip; this end's smoothed round trip also carries its own
     /// queueing, so it can sit above the receiver's, and the minimum is used
     /// instead. That errs short, which costs at most a pipe dropped early
@@ -2003,7 +2005,8 @@ impl QuicPath {
     /// [`Self::send_stream_bounded`] does, and tells `observer` the same.
     ///
     /// Waits for the first chunk before anything else, for as long as
-    /// [`SendDeadlines::source_gap`] (or `gap`) and `total` allow, so a source that has nothing
+    /// [`SendDeadlines::first_chunk_gap`] (falling back to `source_gap` / `gap`)
+    /// and `total` allow, so a source that has nothing
     /// yet holds no permit and no stream. `open` runs from when it arrives;
     /// `total` counts the wait. A wait that runs out or a connection lost
     /// during it is [`SendFailure::NotOpened`]. A source that ends or fails
@@ -2032,7 +2035,7 @@ impl QuicPath {
         let started = time.now_nanos();
         let connection = self.connection.inner();
         let wait = deadlines
-            .gap_for(true)
+            .first_chunk_gap()
             .map_or(deadlines.total, |gap| gap.min(deadlines.total));
         // Biased: an unbiased select takes its first arm from tokio's runtime RNG, which a
         // simulation does not seed (see `every_quic_select_is_biased`). A single turn, so nothing
@@ -2107,6 +2110,18 @@ impl QuicPath {
                 None => {
                     source_wait.waiting_on_source(true);
                     let item = send.race(chunks.next()).await;
+                    // Refresh `last_step` before clearing `on_source` when a
+                    // non-empty chunk arrived from the source. Doing so before
+                    // `waiting_on_source(false)` ensures `bounded_send` never
+                    // wakes against a stale pre-wait timestamp when `source_gap`
+                    // exceeds `gap`, and gives `SendProgress::time_left` a fresh
+                    // gap for pacing the write (#5643). Empty chunks are
+                    // excluded so an adversarial source cannot reset inactivity.
+                    let got_non_empty_chunk =
+                        matches!(&item, Ok(Some(Ok(chunk))) if !chunk.is_empty());
+                    if got_non_empty_chunk {
+                        source_wait.step();
+                    }
                     source_wait.waiting_on_source(false);
                     item?
                 }

@@ -1734,6 +1734,56 @@ fn a_pipe_into_a_fast_path_waits_no_longer_than_its_receiver() {
     );
 }
 
+/// Before the first piece arrives, no outbound QUIC stream has been opened yet,
+/// so the fast downstream receiver is not running its 5 s inter-fragment timer.
+/// A pipe from a slow QUIC-fed source (19.2 s gap) into a fast downstream path
+/// (5 s receiver gap) waits up to the source's gap for the first piece (#5643),
+/// then opens the outbound stream and delivers the transfer on QUIC.
+#[test]
+fn a_pipe_from_a_slow_source_into_a_fast_path_waits_for_the_first_piece() {
+    run(
+        "quic-send-pipe-first-chunk-asymmetric",
+        QuicPathLimits::DEFAULT,
+        |mut rig| async move {
+            assert_eq!(
+                rig.route.path().receiver_gap(),
+                Duration::from_secs(5),
+                "premise: a fast downstream path"
+            );
+            let total = 2 * FRAGMENT_PAYLOAD_SIZE;
+            let source = quic_source_on_path(total, Duration::from_millis(800));
+            assert_eq!(
+                source.fragment_gap_limit(),
+                Duration::from_millis(19_200),
+                "premise: a slow upstream path"
+            );
+            rig.e
+                .conn
+                .pipe_stream_to_remote(
+                    StreamId::next(),
+                    crate::transport::IncomingStream::from(source.fork()),
+                    None,
+                    None,
+                )
+                .await;
+            // Wait past the fast downstream's 5 s receiver_gap before piece 1 arrives.
+            rig.path.settle(Duration::from_secs(8)).await;
+            source
+                .push_fragment(1, Bytes::from(vec![1u8; FRAGMENT_PAYLOAD_SIZE]))
+                .unwrap();
+            source
+                .push_fragment(2, Bytes::from(vec![2u8; FRAGMENT_PAYLOAD_SIZE]))
+                .unwrap();
+            rig.path.settle(Duration::from_secs(2)).await;
+            rig.collect_tasks().await;
+            assert_eq!(rig.stats().send_count(SendKind::Pipe, R::Sent), 1);
+            assert_eq!(rig.stats().send_count(SendKind::Pipe, R::NotOpenedUdp), 0);
+            assert_eq!(rig.stats().send_count(SendKind::Pipe, R::Dropped), 0);
+            assert!(rig.udp_data().ids.is_empty(), "delivered on QUIC, not UDP");
+        },
+    );
+}
+
 /// A handle as a QUIC path's reader fills it, on a path with round trip `rtt`.
 fn quic_source_on_path(total: usize, rtt: Duration) -> StreamHandle {
     use crate::transport::peer_connection::streaming::{PathRtt, QuicSourcePath};
@@ -2101,6 +2151,7 @@ fn pipe_ends_are_counted_by_source_and_cause() {
         QuicFedSent,
         UdpFedSourceError,
         QuicFedStall,
+        NativePreOpenStall,
         UdpFedPathClosed,
     }
     for (network, case, source, dropped, end) in [
@@ -2126,6 +2177,13 @@ fn pipe_ends_are_counted_by_source_and_cause() {
             "transfer_failed",
         ),
         (
+            "quic-send-pipe-attr-native-pre-open-stall",
+            Case::NativePreOpenStall,
+            [0, 1, 0, 0],
+            [0, 1, 0],
+            "transfer_failed",
+        ),
+        (
             "quic-send-pipe-attr-path",
             Case::UdpFedPathClosed,
             [0, 0, 0, 1],
@@ -2138,22 +2196,25 @@ fn pipe_ends_are_counted_by_source_and_cause() {
             network,
             QuicPathLimits {
                 counters: Some(node),
+                udp_fallback: !matches!(case, Case::NativePreOpenStall),
                 ..QuicPathLimits::DEFAULT
             },
             QuicPathLimits::DEFAULT,
             move |mut rig| async move {
                 let total = 2 * FRAGMENT_PAYLOAD_SIZE as u64;
                 let handle = match case {
-                    Case::QuicFedSent | Case::QuicFedStall => {
+                    Case::QuicFedSent | Case::QuicFedStall | Case::NativePreOpenStall => {
                         StreamHandle::new_quic(StreamId::next(), total)
                     }
                     Case::UdpFedSourceError | Case::UdpFedPathClosed => {
                         StreamHandle::new(StreamId::next(), total)
                     }
                 };
-                handle
-                    .push_fragment(1, bytes_of(FRAGMENT_PAYLOAD_SIZE))
-                    .unwrap();
+                if !matches!(case, Case::NativePreOpenStall) {
+                    handle
+                        .push_fragment(1, bytes_of(FRAGMENT_PAYLOAD_SIZE))
+                        .unwrap();
+                }
                 if matches!(case, Case::QuicFedSent) {
                     handle
                         .push_fragment(2, bytes_of(FRAGMENT_PAYLOAD_SIZE))
@@ -2173,7 +2234,9 @@ fn pipe_ends_are_counted_by_source_and_cause() {
                 match case {
                     Case::QuicFedSent => {}
                     Case::UdpFedSourceError => handle.cancel(),
-                    Case::QuicFedStall => rig.path.settle(Duration::from_secs(7)).await,
+                    Case::QuicFedStall | Case::NativePreOpenStall => {
+                        rig.path.settle(Duration::from_secs(7)).await
+                    }
                     Case::UdpFedPathClosed => {
                         rig.route
                             .path()

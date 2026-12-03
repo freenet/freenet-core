@@ -34,7 +34,7 @@ use crate::transport::metrics::{
     PipeDropCause, emit_transfer_completed, emit_transfer_failed, emit_transfer_started,
 };
 use crate::transport::quic::path::{
-    BoundedSend, NextStep, QuicSendError, SendDeadlines, SendFailure, SendKind,
+    BoundedSend, NextStep, NotOpened, QuicSendError, SendDeadlines, SendFailure, SendKind,
 };
 use crate::transport::quic::upgrade::data_route::DataRoute;
 use crate::transport::sent_packet_tracker::SentPacketTracker;
@@ -517,18 +517,16 @@ pub(super) async fn pipe_stream_with<T: TimeSource>(
     let bytes = inbound_handle.total_bytes();
     let quic_fed = inbound_handle.is_quic_fed();
     let transfer = PathTransfer::start(stream_id, remote_addr, bytes, time_source);
-    // The source's own gap (5 s for a UDP-fed stream, the source path's gap
-    // for a QUIC-fed one, whose chunks also end when its reader does), but no
-    // longer than an estimate from below of what this path's receiver waits
-    // between two pieces (`QuicPath::receiver_gap`): past its gap the receiver
-    // has given up on the stream, and piping on would write into a stream
-    // nobody assembles and could report it sent. A slow upstream feeding a
-    // fast downstream therefore still fails at about the downstream gap, as
-    // on UDP. Both are taken once, when the pipe starts. A fallback to UDP pipes
-    // with UDP's 5 s.
-    let source_gap = inbound_handle
-        .fragment_gap_limit()
-        .min(route.path().receiver_gap());
+    // Before chunk #1 opens the outbound QUIC stream, the downstream receiver
+    // is not running its inter-fragment gap timer, so wait up to the source's
+    // own `fragment_gap_limit` (`first_chunk_gap`). Once opened, clamp the
+    // inter-chunk wait (`source_gap`) to `QuicPath::receiver_gap`: past that
+    // gap the downstream receiver has given up on the open stream, and piping
+    // on would write into a stream nobody assembles and could report it sent.
+    // Both are taken once when the pipe starts. A fallback to UDP pipes with
+    // UDP's 5 s.
+    let first_chunk_gap = inbound_handle.fragment_gap_limit();
+    let source_gap = first_chunk_gap.min(route.path().receiver_gap());
     let mut attempt = 0;
     let (outcome, stalled) = loop {
         // Fresh reader per attempt: `send_stream_chunks_bounded` consumes
@@ -540,7 +538,8 @@ pub(super) async fn pipe_stream_with<T: TimeSource>(
         let deadlines = route
             .path()
             .stream_deadlines(bytes)
-            .with_source_gap(source_gap);
+            .with_source_gap(source_gap)
+            .with_first_chunk_gap(first_chunk_gap);
         let outcome = route
             .path()
             .send_stream_chunks_bounded(
@@ -641,7 +640,9 @@ fn pipe_drop_cause(outcome: &BoundedSend, stalled: bool) -> PipeDropCause {
         BoundedSend::Failed(SendFailure::Error(
             QuicSendError::Source(_) | QuicSendError::LengthMismatch { .. },
         )) => PipeDropCause::SourceError,
-        BoundedSend::Failed(SendFailure::TimedOut) if stalled => PipeDropCause::SourceStallTimeout,
+        BoundedSend::Failed(
+            SendFailure::TimedOut | SendFailure::NotOpened(NotOpened::TimedOut),
+        ) if stalled => PipeDropCause::SourceStallTimeout,
         BoundedSend::Failed(
             SendFailure::TimedOut
             | SendFailure::NotOpened(_)
@@ -712,7 +713,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::transport::quic::path::{MaybeDelivered, NotOpened};
+    use crate::transport::quic::path::MaybeDelivered;
 
     /// A pipe is counted in `quic_pipe_source_*` exactly when
     /// `QuicPath::settle` counts it `sent` or `dropped`: one that went on UDP
@@ -766,6 +767,22 @@ mod tests {
                 true
             ),
             Some(PipeEnd::Dropped(PipeDropCause::SourceStallTimeout))
+        );
+        assert_eq!(
+            pipe_end(
+                NextStep::GiveUp,
+                &BoundedSend::Failed(SendFailure::NotOpened(NotOpened::TimedOut)),
+                true
+            ),
+            Some(PipeEnd::Dropped(PipeDropCause::SourceStallTimeout))
+        );
+        assert_eq!(
+            pipe_end(
+                NextStep::GiveUp,
+                &BoundedSend::Failed(SendFailure::NotOpened(NotOpened::TimedOut)),
+                false
+            ),
+            Some(PipeEnd::Dropped(PipeDropCause::OwnPath))
         );
     }
 }
