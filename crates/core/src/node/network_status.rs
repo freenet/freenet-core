@@ -2146,6 +2146,9 @@ pub fn record_nat_attempt(success: bool) {
 
 /// Set this node's ring location.
 pub fn set_own_location(location: f64) {
+    if simulated_node() {
+        return;
+    }
     if let Some(status) = status_cell() {
         if let Ok(mut s) = status.write() {
             s.own_location = Some(location);
@@ -3258,6 +3261,20 @@ mod tests {
         set_external_address("127.0.0.1:31340".parse().unwrap());
         crate::ring::topology_registry::clear_current_network_name();
         assert_eq!(external_address(), Some(real));
+    }
+
+    /// A simulated node's ring location stays out of the process singleton too.
+    #[test]
+    fn simulated_node_own_location_is_not_recorded() {
+        let _lock = lock_global_state_for_test();
+        let _scope = ScopedStatus::new();
+        init(31340, HashSet::new(), "test".to_string());
+        set_own_location(0.25);
+        crate::ring::topology_registry::set_current_network_name("status-isolation-loc");
+        set_own_location(0.75);
+        crate::ring::topology_registry::clear_current_network_name();
+        let snapshot = get_snapshot().expect("status initialized");
+        assert_eq!(snapshot.own_location, Some(0.25));
     }
 
     /// A simulated node's join attempts, first ring connection and reaching

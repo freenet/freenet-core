@@ -1212,7 +1212,7 @@ async fn drive_client_connect(
                     ObservedAddrOutcome::Ignored => tracing::info!(
                         tx = %tx,
                         observed_address = %address,
-                        "connect driver: ignoring ObservedAddress (invalid, private overwrite, or remote peer/gateway address)"
+                        "connect driver: ignoring ObservedAddress (invalid/unroutable, remote peer/gateway, non-global downgrade, or connected/configured drift guard)"
                     ),
                 }
             }
