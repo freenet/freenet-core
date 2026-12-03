@@ -511,9 +511,16 @@ impl Drop for RouteAttemptRecorder {
 /// [`AttemptHopGuard`] removes the slot on every exit, including cancellation.
 /// `record_hop` never inserts, so a late relay cannot leak an entry: the
 /// registry holds at most one entry per in-flight attempt.
-#[derive(Default)]
 pub(crate) struct AttemptHopRegistry {
     slots: DashMap<Transaction, AttemptSlot>,
+}
+
+impl Default for AttemptHopRegistry {
+    fn default() -> Self {
+        Self {
+            slots: crate::util::compact_dashmap(),
+        }
+    }
 }
 
 #[derive(Default)]

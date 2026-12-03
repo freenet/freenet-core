@@ -216,6 +216,15 @@ impl OriginContract {
 /// Maps authentication tokens to origin contract metadata.
 pub type OriginContractMap = Arc<DashMap<AuthToken, OriginContract>>;
 
+/// Shared empty fallback [`OriginContractMap`] used when an endpoint runs
+/// without the `OriginContractMap` router extension (standalone test
+/// compositions). Avoids allocating a fresh `DashMap` on every HTTP request.
+pub(crate) fn empty_origin_contracts() -> &'static OriginContractMap {
+    static EMPTY: std::sync::LazyLock<OriginContractMap> =
+        std::sync::LazyLock::new(|| Arc::new(crate::util::compact_dashmap()));
+    &EMPTY
+}
+
 /// Hard ceiling on entries retained in [`OriginContractMap`]. Prevents
 /// unbounded memory growth over the 24-hour token TTL if a client repeatedly
 /// requests contract shell pages.
@@ -323,7 +332,7 @@ impl HttpClientApi {
     /// `HostedMode`, because the permission routes refuse a request without
     /// one, and it leaves a flag set by an outer layer as it is.
     pub fn as_router(socket: &SocketAddr) -> (Self, Router) {
-        let origin_contracts = Arc::new(DashMap::new());
+        let origin_contracts = Arc::new(crate::util::compact_dashmap());
         let (api, router) = Self::as_router_with_origin_contracts(
             socket,
             origin_contracts,

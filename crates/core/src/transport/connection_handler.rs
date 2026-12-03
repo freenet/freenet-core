@@ -12,6 +12,7 @@ use crate::transport::packet_data::UnknownEncryption;
 use crate::transport::symmetric_message::OutboundConnection;
 use crate::util::backoff::ExponentialBackoff;
 use aes_gcm::{Aes128Gcm, KeyInit};
+#[cfg(test)]
 use dashmap::DashSet;
 use futures::{
     Future, FutureExt, TryFutureExt,
@@ -1284,7 +1285,7 @@ async fn next_of_two<U, N>(
 /// Requests a new outbound connection to a remote peer.
 pub struct OutboundConnectionHandler<S = UdpSocket, TS: TimeSource = RealTime> {
     send_queue: mpsc::Sender<(SocketAddr, ConnectionEvent<S, TS>)>,
-    expected_non_gateway: Arc<DashSet<IpAddr>>,
+    expected_non_gateway: Arc<crate::util::CompactDashSet<IpAddr>>,
     /// Whether this transport's QUIC endpoint is alive; `Disabled` when it
     /// has none (`transport-quic` off).
     quic_availability: super::quic::QuicAvailabilityWatch,
@@ -1426,7 +1427,7 @@ impl<S: Socket> OutboundConnectionHandler<S> {
         let (conn_handler_sender, conn_handler_receiver) = mpsc::channel(100);
         let (new_connection_sender, new_connection_notifier) =
             mpsc::channel(INBOUND_CONNECTION_HANDOFF);
-        let expected_non_gateway = Arc::new(DashSet::new());
+        let expected_non_gateway = Arc::new(crate::util::CompactDashSet::new());
         let endpoint_availability = quic_endpoint.as_ref().map_or_else(
             super::quic::QuicAvailabilityWatch::disabled,
             super::quic::QuicEndpoint::availability,
@@ -1783,14 +1784,14 @@ impl<S: Socket> super::OutboundConnector for OutboundConnectionHandler<S> {
 /// handler that registers dialled IPs in the same set. The node reaches it
 /// as `Arc<dyn InboundExpectations>`.
 #[derive(Clone)]
-pub struct ExpectedInboundTracker(Arc<DashSet<IpAddr>>);
+pub struct ExpectedInboundTracker(Arc<crate::util::CompactDashSet<IpAddr>>);
 
 impl ExpectedInboundTracker {
     /// Construct an empty tracker. Test-only; production code obtains one via
     /// `OutboundConnectionHandler::expected_inbound_tracker`.
     #[cfg(test)]
     pub(crate) fn empty_for_test() -> Self {
-        ExpectedInboundTracker(Arc::new(DashSet::new()))
+        ExpectedInboundTracker(Arc::new(crate::util::CompactDashSet::new()))
     }
 
     /// Register an expected inbound connection from the given address.
@@ -1839,7 +1840,7 @@ impl<S: Socket> OutboundConnectionHandler<S, crate::simulation::VirtualTime> {
         let (conn_handler_sender, conn_handler_receiver) = mpsc::channel(100);
         let (new_connection_sender, new_connection_notifier) =
             mpsc::channel(INBOUND_CONNECTION_HANDOFF);
-        let expected_non_gateway = Arc::new(DashSet::new());
+        let expected_non_gateway = Arc::new(crate::util::CompactDashSet::new());
 
         let transport = UdpPacketsListener {
             accepted_keys: AcceptedKeys::default(),
@@ -2064,7 +2065,7 @@ struct UdpPacketsListener<S = UdpSocket, T: TimeSource = RealTime> {
     ledbat_min_ssthresh: Option<usize>,
     /// IPs expected to connect as regular peers (not gateways).
     /// Used to validate connection attempts and prevent gateway impersonation.
-    expected_non_gateway: Arc<DashSet<IpAddr>>,
+    expected_non_gateway: Arc<crate::util::CompactDashSet<IpAddr>>,
     /// Outbound traversals that timed out (failure kind `NoResponse`,
     /// `Undecryptable` or `Incomplete`) in the last 10 s, to classify stray
     /// intros (telemetry only). Bounded by size and TTL.

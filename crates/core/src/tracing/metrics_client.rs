@@ -476,7 +476,7 @@ mod opentelemetry_tracer {
     impl OTEventRegister {
         pub fn new() -> Self {
             if cfg!(test) {
-                UNIQUE_REGISTER.get_or_init(DashMap::new);
+                UNIQUE_REGISTER.get_or_init(crate::util::compact_dashmap);
             }
             let (sender, finished_tx_notifier) = mpsc::channel(100);
             let (log_sender, log_recv) = mpsc::channel(1000);

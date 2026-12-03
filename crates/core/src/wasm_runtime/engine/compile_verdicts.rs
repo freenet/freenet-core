@@ -17,7 +17,7 @@
 
 use std::time::Duration;
 
-use dashmap::{DashMap, DashSet};
+use dashmap::DashMap;
 use tokio::time::Instant;
 
 use super::compile_limits::CompileRefusal;
@@ -63,7 +63,7 @@ pub(crate) struct CompileVerdictCache {
     /// every key, so entries recorded under other limits are never found.
     limits: [u8; 32],
     /// Modules already reported as near a limit (see `first_near_limit_report`).
-    reported: DashSet<[u8; 32]>,
+    reported: crate::util::CompactDashSet<[u8; 32]>,
 }
 
 /// Most code hashes remembered as already reported; the set is cleared when
@@ -85,11 +85,11 @@ impl CompileVerdictCache {
     ) -> Self {
         Self {
             time,
-            entries: DashMap::new(),
+            entries: crate::util::compact_dashmap(),
             ttl,
             capacity,
             limits: super::compile_limits::limits_fingerprint(engine_id),
-            reported: DashSet::new(),
+            reported: crate::util::CompactDashSet::new(),
         }
     }
 

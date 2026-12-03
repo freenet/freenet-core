@@ -79,7 +79,7 @@ pub(crate) struct NativeWaiters<A = QuicIncoming> {
 impl<A> Default for NativeWaiters<A> {
     fn default() -> Self {
         Self {
-            by_addr: DashMap::new(),
+            by_addr: crate::util::compact_dashmap(),
             next_id: AtomicU64::new(0),
         }
     }

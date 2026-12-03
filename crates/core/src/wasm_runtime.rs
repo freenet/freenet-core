@@ -72,9 +72,9 @@ impl SharedStores {
     #[allow(dead_code)]
     pub fn new(max_size: u64) -> Self {
         Self {
-            contract_index: SharedContractIndex::default(),
+            contract_index: std::sync::Arc::new(crate::util::compact_dashmap()),
             contract_code: contract_store::new_code_cache(max_size),
-            delegate_index: SharedDelegateIndex::default(),
+            delegate_index: std::sync::Arc::new(crate::util::compact_dashmap()),
             delegate_code: delegate_store::new_code_cache(max_size),
             clean_delegate_tmp_records: false,
         }
@@ -85,9 +85,9 @@ impl SharedStores {
     /// keeps a single `SOURCE_CODE_CACHE_MAX_BYTES` contract-code cache).
     pub fn with_contract_code(max_size: u64, contract_code: SharedCodeCache) -> Self {
         Self {
-            contract_index: SharedContractIndex::default(),
+            contract_index: std::sync::Arc::new(crate::util::compact_dashmap()),
             contract_code,
-            delegate_index: SharedDelegateIndex::default(),
+            delegate_index: std::sync::Arc::new(crate::util::compact_dashmap()),
             delegate_code: delegate_store::new_code_cache(max_size),
             clean_delegate_tmp_records: false,
         }

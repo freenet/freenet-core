@@ -41,7 +41,7 @@ async fn listener_exit_maps_each_join_result() {
 /// what the listen task returned.
 #[tokio::test]
 async fn udp_handle_shares_one_expected_ip_set_and_reports_the_listener() {
-    let expected = Arc::new(DashSet::new());
+    let expected = Arc::new(crate::util::CompactDashSet::new());
     let (send_queue, _queue) = mpsc::channel(1);
     let outbound = OutboundConnectionHandler::<MockSocket> {
         send_queue,

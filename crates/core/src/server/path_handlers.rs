@@ -66,7 +66,7 @@ use tracing::{debug, instrument};
 /// three-word `tokio::sync::Mutex`, so the memory overhead for a node that
 /// has seen N distinct web contracts is trivially bounded.
 static CONTRACT_CACHE_LOCKS: LazyLock<DashMap<ContractInstanceId, Arc<tokio::sync::Mutex<()>>>> =
-    LazyLock::new(DashMap::new);
+    LazyLock::new(crate::util::compact_dashmap);
 
 async fn acquire_cache_lock(instance_id: &ContractInstanceId) -> tokio::sync::OwnedMutexGuard<()> {
     let mutex = CONTRACT_CACHE_LOCKS
@@ -107,7 +107,7 @@ const PRESENCE_QUERY_TIMEOUT: Duration = Duration::from_secs(5);
 /// each is a single `Instant`, so the footprint is bounded by the number of
 /// distinct web contracts the node has served.
 static CONTRACT_CACHE_REFRESH: LazyLock<DashMap<ContractInstanceId, Instant>> =
-    LazyLock::new(DashMap::new);
+    LazyLock::new(crate::util::compact_dashmap);
 
 /// Per-contract lock serializing the *decision* to issue a staleness-refresh
 /// GET, so a fan-out of concurrent subresource requests after the TTL expiry
@@ -127,7 +127,7 @@ static CONTRACT_CACHE_REFRESH: LazyLock<DashMap<ContractInstanceId, Instant>> =
 /// per-key-collection rule in `.claude/rules/code-style.md`.
 static CONTRACT_REFRESH_LOCKS: LazyLock<
     DashMap<ContractInstanceId, Arc<tokio::sync::Mutex<RefreshState>>>,
-> = LazyLock::new(DashMap::new);
+> = LazyLock::new(crate::util::compact_dashmap);
 
 /// Which terminal-absence answer a suppressed cold fetch should replay.
 ///
@@ -568,7 +568,7 @@ struct CacheAccess {
 /// per-key map (see the per-key-collection rule in
 /// `.claude/rules/code-style.md`).
 static WEBAPP_CACHE_ACCESS: LazyLock<DashMap<ContractInstanceId, CacheAccess>> =
-    LazyLock::new(DashMap::new);
+    LazyLock::new(crate::util::compact_dashmap);
 
 /// What caused a budget sweep to be considered.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

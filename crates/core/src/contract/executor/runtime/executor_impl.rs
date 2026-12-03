@@ -192,8 +192,9 @@ where
                 // interest heartbeat). Bounded; past the bound it keeps warning
                 // rather than going quiet.
                 const REPORTED_CAP: usize = 4096;
-                static REPORTED: std::sync::LazyLock<dashmap::DashSet<ContractInstanceId>> =
-                    std::sync::LazyLock::new(dashmap::DashSet::new);
+                static REPORTED: std::sync::LazyLock<
+                    crate::util::CompactDashSet<ContractInstanceId>,
+                > = std::sync::LazyLock::new(crate::util::CompactDashSet::new);
                 let first_report = REPORTED.len() >= REPORTED_CAP || REPORTED.insert(*key.id());
                 if first_report {
                     tracing::warn!(

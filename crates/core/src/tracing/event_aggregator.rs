@@ -233,7 +233,7 @@ impl WebSocketEventCollector {
     /// its own separated AOF file and EventRegister instance.
     pub async fn new(port: u16) -> Result<Self> {
         let events = Arc::new(RwLock::new(Vec::new()));
-        let peer_labels = Arc::new(DashMap::new());
+        let peer_labels = Arc::new(crate::util::compact_dashmap());
 
         let collector = Self {
             events: events.clone(),

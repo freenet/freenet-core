@@ -174,7 +174,7 @@ impl AppliedPayloads {
         time_source: DynTimeSource,
     ) -> Self {
         Self {
-            entries: DashMap::new(),
+            entries: crate::util::compact_dashmap(),
             hasher: ahash::RandomState::new(),
             cap_per_contract: cap_per_contract.max(1),
             max_age,

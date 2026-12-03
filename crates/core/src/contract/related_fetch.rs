@@ -110,7 +110,7 @@ impl Default for RelatedFetches {
     fn default() -> Self {
         Self {
             counts: parking_lot::Mutex::new(Counts::default()),
-            flights: DashMap::new(),
+            flights: crate::util::compact_dashmap(),
             refused: Default::default(),
         }
     }

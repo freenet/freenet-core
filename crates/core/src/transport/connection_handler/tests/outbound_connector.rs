@@ -8,7 +8,7 @@ fn handler() -> (OutboundConnectionHandler<MockSocket>, Queue) {
     let (send_queue, queue) = mpsc::channel(1);
     let handler = OutboundConnectionHandler {
         send_queue,
-        expected_non_gateway: Arc::new(DashSet::new()),
+        expected_non_gateway: Arc::new(crate::util::CompactDashSet::new()),
         quic_availability: crate::transport::quic::QuicAvailabilityWatch::disabled(),
         upgrade_site: Default::default(),
         egress_cap: None,

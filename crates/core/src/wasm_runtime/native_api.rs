@@ -22,7 +22,7 @@ use crate::contract::storages::Storage;
 /// A hackish way of having the information necessary to compute the address
 /// at which bytes must be written when calling host functions from the WASM modules.
 pub(super) static MEM_ADDR: LazyLock<DashMap<InstanceId, InstanceInfo>> =
-    LazyLock::new(DashMap::default);
+    LazyLock::new(|| crate::util::compact_dashmap_with_shards(crate::util::HOT_DASHMAP_SHARDS));
 
 /// One memoised secret read: the secret's 32-byte hash (the value that names
 /// its on-disk file) paired with the plaintext that hash decrypted to. See
@@ -36,7 +36,7 @@ type SecretReadMemo = Option<([u8; 32], zeroize::Zeroizing<Vec<u8>>)>;
 /// After `process` returns, the runtime reads back the (possibly mutated) context
 /// and removes the entry.
 pub(super) static DELEGATE_ENV: LazyLock<DashMap<InstanceId, DelegateEnvSlot>> =
-    LazyLock::new(DashMap::default);
+    LazyLock::new(crate::util::compact_dashmap);
 
 /// Instance ids whose delegate guest MAY STILL BE EXECUTING.
 ///
@@ -74,8 +74,8 @@ pub(super) static DELEGATE_ENV: LazyLock<DashMap<InstanceId, DelegateEnvSlot>> =
 ///
 /// The registration must therefore stay captured by the closure. Moving it out,
 /// or dropping it before the guest returns, silently reintroduces the hazard.
-pub(super) static LIVE_DELEGATE_GUESTS: LazyLock<dashmap::DashSet<InstanceId>> =
-    LazyLock::new(dashmap::DashSet::default);
+pub(super) static LIVE_DELEGATE_GUESTS: LazyLock<crate::util::CompactDashSet<InstanceId>> =
+    LazyLock::new(crate::util::CompactDashSet::new);
 
 /// Shared, in-memory cache of `DelegateContext` bytes, one entry per delegate
 /// and hosted user (see [`DelegateContextStore`]).
@@ -632,7 +632,7 @@ pub(crate) const DELEGATE_INHERITED_ORIGINS_MAX_AGE: std::time::Duration =
 pub(crate) type SharedInheritedOrigins = Arc<DashMap<DelegateKey, InheritedOriginsEntry>>;
 
 pub(crate) fn new_inherited_origins() -> SharedInheritedOrigins {
-    Arc::new(DashMap::default())
+    Arc::new(crate::util::compact_dashmap())
 }
 
 /// Drop entries idle past `..._TTL` or older than `..._MAX_AGE`, measured
@@ -711,7 +711,7 @@ pub(crate) fn new_delegate_counter() -> SharedDelegateCounter {
 /// See [`SharedDelegateCounter`].
 #[derive(Debug, Default)]
 pub(crate) struct CreatedDelegates {
-    keys: dashmap::DashSet<DelegateKey>,
+    keys: crate::util::CompactDashSet<DelegateKey>,
 }
 
 impl CreatedDelegates {
@@ -821,7 +821,7 @@ pub(super) struct PendingContractData {
 /// Per-instance, per-buffer pending data.
 /// Key: (instance_id, buffer_builder_ptr_offset_in_wasm).
 pub(super) static CONTRACT_IO: LazyLock<DashMap<(InstanceId, i64), PendingContractData>> =
-    LazyLock::new(DashMap::default);
+    LazyLock::new(|| crate::util::compact_dashmap_with_shards(crate::util::HOT_DASHMAP_SHARDS));
 
 /// Host-side fill callback. Resets buffer to position 0, copies next chunk.
 ///

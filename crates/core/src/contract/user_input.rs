@@ -158,7 +158,7 @@ static PROMPT_ADMISSION: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// Get or initialize the global pending prompts registry.
 pub(crate) fn pending_prompts() -> PendingPrompts {
     PENDING_PROMPTS
-        .get_or_init(|| Arc::new(DashMap::new()))
+        .get_or_init(|| Arc::new(crate::util::compact_dashmap()))
         .clone()
 }
 

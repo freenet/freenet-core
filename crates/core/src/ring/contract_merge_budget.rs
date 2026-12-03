@@ -218,7 +218,7 @@ impl ContractMergeBudget {
         max_tracked: usize,
     ) -> Self {
         Self {
-            buckets: DashMap::new(),
+            buckets: crate::util::compact_dashmap(),
             capacity: burst,
             refill_interval,
             max_tracked,

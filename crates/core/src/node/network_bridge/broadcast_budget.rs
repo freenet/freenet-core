@@ -292,7 +292,7 @@ impl BroadcastBudget {
         };
         let now = time_source.now();
         Self {
-            buckets: DashMap::new(),
+            buckets: crate::util::compact_dashmap(),
             overflow: Mutex::new(ContractBucket::new(burst, now)),
             last_overflow_prune: Mutex::new(None),
             time_source,

@@ -1779,7 +1779,9 @@ impl TransportMetrics {
             max_rtt_us: AtomicU64::new(0),
             rtt_sum_us: AtomicU64::new(0),
             rtt_samples: AtomicU32::new(0),
-            per_peer_stats: Default::default(),
+            per_peer_stats: crate::util::decision_dashmap_with_shards(
+                crate::util::VERY_HOT_DASHMAP_SHARDS,
+            ),
             per_peer_tick: AtomicU64::new(0),
             loss: LossCounters::default(),
             nat_detail: NatDetailCounters::default(),

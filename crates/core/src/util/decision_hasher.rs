@@ -11,8 +11,11 @@
 //! so iteration order depends only on the keys and the insertion history.
 //! Every other build keeps `RandomState`, so production behaviour is unchanged.
 //!
-//! Construct these maps with `Default::default()` (`HashMap::default()`,
-//! `DashMap::default()`): `new()` exists only for `RandomState`.
+//! Construct `DecisionHashMap` / `DecisionHashSet` with `Default::default()`
+//! (`new()` exists only for `RandomState`). Construct `DecisionDashMap` with
+//! `compact_decision_dashmap()` or `decision_dashmap_with_shards(...)` from
+//! `crate::util` so shard counts stay both compact and independent of host
+//! `available_parallelism()`.
 //!
 //! A fixed order is still an arbitrary order. A capped loop over one of these
 //! maps that must reach every entry over time needs its own rotation, not a

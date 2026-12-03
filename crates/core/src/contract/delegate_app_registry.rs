@@ -231,12 +231,12 @@ impl AppRegistration {
 /// small (one app, occasionally a few) and we iterate the whole list on every
 /// notification fan-out anyway. Bounded by [`MAX_APPS_PER_DELEGATE`].
 static DELEGATE_APPS: LazyLock<DashMap<DelegateKey, Vec<AppRegistration>>> =
-    LazyLock::new(DashMap::default);
+    LazyLock::new(crate::util::compact_dashmap);
 
 /// `client -> number of delegates it is registered with`, for O(1)
 /// per-client cap enforcement without scanning [`DELEGATE_APPS`].
 static CLIENT_REGISTRATION_COUNTS: LazyLock<DashMap<ClientId, usize>> =
-    LazyLock::new(DashMap::default);
+    LazyLock::new(crate::util::compact_dashmap);
 
 /// Register `client_id`'s notification channel with `delegate_key`, or replace
 /// its channel if already registered.

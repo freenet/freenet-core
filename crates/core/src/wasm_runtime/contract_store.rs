@@ -88,7 +88,12 @@ impl ContractStore {
     /// must share one live index across the pool use
     /// [`ContractStore::new_with_shared_index`] (#4218).
     pub fn new(contracts_dir: PathBuf, max_size: u64, db: Storage) -> RuntimeResult<Self> {
-        Self::new_with_shared_index(contracts_dir, max_size, db, Arc::new(DashMap::new()))
+        Self::new_with_shared_index(
+            contracts_dir,
+            max_size,
+            db,
+            Arc::new(crate::util::compact_dashmap()),
+        )
     }
 
     /// [`ContractStore::new_with_shared_index`] plus a caller-owned

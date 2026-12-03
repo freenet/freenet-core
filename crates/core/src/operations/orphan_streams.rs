@@ -110,9 +110,9 @@ impl OrphanStreamRegistry {
     /// Creates a new empty registry.
     pub fn new() -> Self {
         Self {
-            slots: Default::default(),
-            claimed_streams: DashMap::new(),
-            abandoned: DashMap::new(),
+            slots: crate::util::compact_decision_dashmap(),
+            claimed_streams: crate::util::compact_dashmap(),
+            abandoned: crate::util::compact_dashmap(),
         }
     }
 

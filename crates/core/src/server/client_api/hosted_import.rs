@@ -368,11 +368,10 @@ async fn import_handler(req: axum::extract::Request) -> Response {
     // Origin-contract map is always present (layered in
     // `as_router_with_origin_contracts`); absent only in a standalone test
     // composition, in which case there are no per-contract tokens to exclude.
-    let empty_origin_contracts: OriginContractMap = std::sync::Arc::new(dashmap::DashMap::new());
     let origin_contracts = parts
         .extensions
         .get::<OriginContractMap>()
-        .unwrap_or(&empty_origin_contracts);
+        .unwrap_or_else(|| super::empty_origin_contracts());
 
     if let Err((status, reason)) = import_gate_or_reject(
         headers,

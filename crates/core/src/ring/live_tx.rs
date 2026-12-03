@@ -1,5 +1,5 @@
 use crate::message::Transaction;
-use dashmap::{DashMap, DashSet};
+use dashmap::DashMap;
 use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -149,7 +149,7 @@ pub struct LiveTransactionTracker {
     /// `release_pending_op_slot` → `TransactionCompleted`) — so the set cannot
     /// leak, and tying cleanup to completion alone keeps the gauge race-free
     /// under concurrent rebinds.
-    acquisition_txs: Arc<DashSet<Transaction>>,
+    acquisition_txs: Arc<crate::util::CompactDashSet<Transaction>>,
     /// Bounded two-generation local monotonic start timestamps per transaction,
     /// used for telemetry `elapsed_ms` (#6514). Deliberately NOT cleared by
     /// `remove_finished_transaction` so post-release terminal events (such as
@@ -202,9 +202,13 @@ impl LiveTransactionTracker {
 
     pub(crate) fn new() -> Self {
         Self {
-            tx_per_peer: Arc::new(DashMap::default()),
-            peer_for_tx: Arc::new(DashMap::default()),
-            acquisition_txs: Arc::new(DashSet::default()),
+            tx_per_peer: Arc::new(crate::util::compact_dashmap_with_shards(
+                crate::util::HOT_DASHMAP_SHARDS,
+            )),
+            peer_for_tx: Arc::new(crate::util::compact_dashmap_with_shards(
+                crate::util::HOT_DASHMAP_SHARDS,
+            )),
+            acquisition_txs: Arc::new(crate::util::CompactDashSet::new()),
             tx_start_times: Arc::new(Mutex::new(TxStartTimes::new(
                 TX_START_RETENTION,
                 MAX_TX_START_ENTRIES_PER_GEN,

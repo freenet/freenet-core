@@ -21,7 +21,7 @@
 //! - `acceptor_reliability` (`parking_lot::RwLock<BTreeMap<SocketAddr, AcceptorStats>>`)
 //! - `recently_failed_addrs` (`parking_lot::Mutex<TrackedBackoff<SocketAddr>>`)
 
-use dashmap::{DashMap, DashSet};
+use dashmap::DashMap;
 use parking_lot::Mutex;
 use std::collections::{BTreeMap, btree_map::Entry};
 use std::net::SocketAddr;
@@ -723,7 +723,7 @@ pub(crate) struct ConnectionManager {
     /// transient entry expires while its transport can stay open). Written by
     /// the bridge's `ConnectionMap::insert` / `remove`, the only ways that
     /// map's keys change, so it holds exactly those keys; bounded by it.
-    open_transports: Arc<dashmap::DashSet<SocketAddr>>,
+    open_transports: Arc<crate::util::CompactDashSet<SocketAddr>>,
     /// Configured remote gateway addresses (excluding this node's own public
     /// key). Used by `apply_observed_address` to reject peer-reported external
     /// addresses that collide with a configured remote gateway.
@@ -761,7 +761,7 @@ pub(crate) struct ConnectionManager {
     /// `retry_after` instant, so consecutive reads are always consistent.
     recently_failed_addrs: Arc<parking_lot::Mutex<TrackedBackoff<SocketAddr>>>,
     /// Peers that have advertised readiness to accept non-CONNECT operations.
-    ready_peers: Arc<DashSet<SocketAddr>>,
+    ready_peers: Arc<crate::util::CompactDashSet<SocketAddr>>,
     /// Minimum connections before this peer advertises readiness.
     /// 0 means readiness gating is disabled (all peers treated as ready).
     pub min_ready_connections: usize,
@@ -990,18 +990,18 @@ impl ConnectionManager {
             plumtree_floor_override: None,
             stream_delta_floor_override: None,
             migration_scan_cursor: Arc::new(AtomicUsize::new(0)),
-            transient_connections: Arc::new(DashMap::new()),
-            open_transports: Arc::new(dashmap::DashSet::new()),
+            transient_connections: Arc::new(crate::util::compact_dashmap()),
+            open_transports: Arc::new(crate::util::CompactDashSet::new()),
             remote_gateway_addrs: Arc::new(HashSet::new()),
             transient_in_use: Arc::new(AtomicUsize::new(0)),
             transient_budget,
-            transient_per_source: Arc::new(DashMap::new()),
+            transient_per_source: Arc::new(crate::util::compact_dashmap()),
             transient_source_share: transient_source_share(transient_budget),
             transient_source_refusals: Arc::new(AtomicU64::new(0)),
             transient_evictions: Arc::new(AtomicU64::new(0)),
             transient_order: Arc::new(Mutex::new(std::collections::VecDeque::new())),
             transient_generation: Arc::new(AtomicU64::new(0)),
-            transient_promoted_within_ttl: Arc::new(DashMap::new()),
+            transient_promoted_within_ttl: Arc::new(crate::util::compact_dashmap()),
             transient_ttl,
             min_connections,
             max_connections,
@@ -1017,7 +1017,7 @@ impl ConnectionManager {
                 ExponentialBackoff::new(FAILED_ADDR_BASE_TTL, FAILED_ADDR_MAX_TTL),
                 FAILED_ADDR_MAX_ENTRIES,
             ))),
-            ready_peers: Arc::new(DashSet::new()),
+            ready_peers: Arc::new(crate::util::CompactDashSet::new()),
             min_ready_connections,
             connected_since: Arc::new(RwLock::new(BTreeMap::new())),
             peer_health: Arc::new(Mutex::new(PeerHealthTracker::new())),

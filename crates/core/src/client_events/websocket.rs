@@ -6,8 +6,6 @@ use std::{
     time::Duration,
 };
 
-use dashmap::DashMap;
-
 /// Tracks auth tokens that have already been warned about to avoid log spam.
 /// When a client repeatedly tries to use an invalid token (e.g., after node restart),
 /// we only want to log the warning once per token rather than flooding the logs.
@@ -720,7 +718,7 @@ const PARALLELISM: usize = 256;
 impl WebSocketProxy {
     pub fn create_router(server_routing: Router) -> (Self, Router) {
         // Create a default empty origin contracts map
-        let origin_contracts = Arc::new(DashMap::new());
+        let origin_contracts = Arc::new(crate::util::compact_dashmap());
         Self::create_router_with_origin_contracts(server_routing, origin_contracts)
     }
 

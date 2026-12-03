@@ -66,7 +66,7 @@ const DEDUP_TTL: std::time::Duration = std::time::Duration::from_secs(60);
 impl BroadcastDedupCache {
     pub fn new() -> Self {
         Self {
-            entries: DashMap::new(),
+            entries: crate::util::compact_dashmap(),
         }
     }
 

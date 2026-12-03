@@ -215,7 +215,8 @@ pub(crate) type RttRegistry = DashMap<SocketAddr, Arc<dyn RttSnapshotProvider>>;
 /// when the handle drops. The cross-connection aggregator reads this
 /// registry once per second; nothing in the controller path writes to
 /// it.
-pub(crate) static SHADOW_RTT_REGISTRY: LazyLock<RttRegistry> = LazyLock::new(DashMap::new);
+pub(crate) static SHADOW_RTT_REGISTRY: LazyLock<RttRegistry> =
+    LazyLock::new(crate::util::compact_dashmap);
 
 /// RAII handle that owns a peer's `RollingRttStats` and registers it
 /// with the global shadow registry for the lifetime of the connection.
@@ -385,7 +386,7 @@ impl ConnRttGauge {
 /// by `RollingRttStatsHandle` exactly like [`SHADOW_RTT_REGISTRY`]. Read only
 /// by the telemetry snapshot.
 pub(crate) static CONN_RTT_REGISTRY: LazyLock<DashMap<SocketAddr, Arc<ConnRttGauge>>> =
-    LazyLock::new(DashMap::new);
+    LazyLock::new(crate::util::compact_dashmap);
 
 /// Per-connection RTT distribution across every live connection. Allocates
 /// two small vectors; called once per telemetry snapshot / dashboard read.

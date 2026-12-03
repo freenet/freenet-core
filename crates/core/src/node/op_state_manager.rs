@@ -17,7 +17,7 @@ use std::{
     time::Duration,
 };
 
-use dashmap::{DashMap, DashSet};
+use dashmap::DashMap;
 use either::Either;
 use freenet_stdlib::prelude::{
     CodeHash, ContractCode, ContractInstanceId, ContractKey, WrappedState,
@@ -48,7 +48,6 @@ use super::{
     network_bridge::EventLoopNotificationsSender,
 };
 
-#[derive(Default)]
 struct Ops {
     // No per-op DashMaps remain. CONNECT, GET, PUT, UPDATE, and
     // SUBSCRIBE all run on drivers that own state in task
@@ -56,7 +55,17 @@ struct Ops {
     // set used by the GC sweep. There is deliberately no `completed` set:
     // nothing read it, and since #4110 nothing removed from it, so every
     // finished transaction stayed in memory (ANT-2026-OZWLXLHH).
-    under_progress: DashSet<Transaction>,
+    under_progress: crate::util::CompactDashSet<Transaction>,
+}
+
+impl Default for Ops {
+    fn default() -> Self {
+        Self {
+            under_progress: crate::util::CompactDashSet::with_shard_amount(
+                crate::util::HOT_DASHMAP_SHARDS,
+            ),
+        }
+    }
 }
 
 /// Snapshot of per-map sizes held by `Ops`. Emitted periodically from
@@ -367,7 +376,7 @@ pub(crate) struct OpManager {
     /// already has a live relay driver — prevents the 3^HTL spawn
     /// amplification observed in workflow run 24600634908 (6.8M spawns
     /// in 100s, 63GB RSS).
-    pub(crate) active_relay_get_txs: Arc<DashSet<Transaction>>,
+    pub(crate) active_relay_get_txs: Arc<crate::util::CompactDashSet<Transaction>>,
     /// Bytes of GET responses this node has serialized and not yet finished
     /// sending, per recipient source and node-wide. The relay dedup above
     /// does not bound how many responses one peer can have queued; this does.
@@ -378,7 +387,7 @@ pub(crate) struct OpManager {
     /// amplification risk is structurally lower than GET — the gate
     /// exists primarily for robustness against GC-spawned re-entries
     /// and routing-bloom false-positive retransmissions.
-    pub(crate) active_relay_update_txs: Arc<DashSet<Transaction>>,
+    pub(crate) active_relay_update_txs: Arc<crate::util::CompactDashSet<Transaction>>,
     /// `RequestUpdate*` transactions this node has relayed, remembered past
     /// the driver's lifetime so a request that comes back around a routing
     /// cycle is dropped (#3911). See
@@ -399,7 +408,7 @@ pub(crate) struct OpManager {
     /// — no per-hop retry), so amplification risk is comparable.
     /// Rejects duplicate inbound `PutMsg::Request` for a tx that
     /// already has a live driver.
-    pub(crate) active_relay_put_txs: Arc<DashSet<Transaction>>,
+    pub(crate) active_relay_put_txs: Arc<crate::util::CompactDashSet<Transaction>>,
     /// Related-contract fetches this node has in flight on behalf of other
     /// work (deferred PUT/UPDATE upserts and the last hop of a relayed PUT),
     /// bounded by one node-wide cap with a per-source share and a reserve for
@@ -409,7 +418,7 @@ pub(crate) struct OpManager {
     /// SUBSCRIBE relay forwards once — no per-hop retry — because
     /// the client driver owns cross-peer retry. Rejects duplicate
     /// inbound `SubscribeMsg::Request`.
-    pub(crate) active_relay_subscribe_txs: Arc<DashSet<Transaction>>,
+    pub(crate) active_relay_subscribe_txs: Arc<crate::util::CompactDashSet<Transaction>>,
     /// In-flight CONNECT relay drivers keyed by transaction ID, storing the
     /// `upstream_addr` each active driver is serving. Same-upstream duplicates
     /// are dropped silently while distinct-upstream sibling branches receive an
@@ -855,13 +864,18 @@ impl OpManager {
             Mutex<std::collections::HashMap<ContractInstanceId, Vec<oneshot::Sender<()>>>>,
         > = Arc::new(Mutex::new(std::collections::HashMap::new()));
         let pending_contract_fetches: Arc<DashMap<ContractInstanceId, u64>> =
-            Arc::new(DashMap::new());
-        let active_relay_get_txs: Arc<DashSet<Transaction>> = Arc::new(DashSet::new());
-        let active_relay_update_txs: Arc<DashSet<Transaction>> = Arc::new(DashSet::new());
-        let active_relay_put_txs: Arc<DashSet<Transaction>> = Arc::new(DashSet::new());
-        let active_relay_subscribe_txs: Arc<DashSet<Transaction>> = Arc::new(DashSet::new());
+            Arc::new(crate::util::compact_dashmap());
+        let active_relay_get_txs: Arc<crate::util::CompactDashSet<Transaction>> = Arc::new(
+            crate::util::CompactDashSet::with_shard_amount(crate::util::HOT_DASHMAP_SHARDS),
+        );
+        let active_relay_update_txs: Arc<crate::util::CompactDashSet<Transaction>> =
+            Arc::new(crate::util::CompactDashSet::new());
+        let active_relay_put_txs: Arc<crate::util::CompactDashSet<Transaction>> =
+            Arc::new(crate::util::CompactDashSet::new());
+        let active_relay_subscribe_txs: Arc<crate::util::CompactDashSet<Transaction>> =
+            Arc::new(crate::util::CompactDashSet::new());
         let active_relay_connect_txs: Arc<DashMap<Transaction, SocketAddr>> =
-            Arc::new(DashMap::new());
+            Arc::new(crate::util::compact_dashmap());
 
         // Verify-soon checks of this node's own originated UPDATEs (#6143).
         // Started here so every node builder gets it; the task reaches the
@@ -985,7 +999,7 @@ impl OpManager {
             peer_ready,
             is_gateway,
             contract_waiters,
-            inflight_puts: Arc::new(DashMap::new()),
+            inflight_puts: Arc::new(crate::util::compact_dashmap()),
             contract_store_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             neighbor_hosting,
             outbound_mix: Arc::new(
@@ -3179,10 +3193,10 @@ async fn garbage_cleanup_task(
         Mutex<std::collections::HashMap<ContractInstanceId, Vec<oneshot::Sender<()>>>>,
     >,
     pending_contract_fetches: Arc<DashMap<ContractInstanceId, u64>>,
-    active_relay_get_txs: Arc<DashSet<Transaction>>,
-    active_relay_update_txs: Arc<DashSet<Transaction>>,
-    active_relay_put_txs: Arc<DashSet<Transaction>>,
-    active_relay_subscribe_txs: Arc<DashSet<Transaction>>,
+    active_relay_get_txs: Arc<crate::util::CompactDashSet<Transaction>>,
+    active_relay_update_txs: Arc<crate::util::CompactDashSet<Transaction>>,
+    active_relay_put_txs: Arc<crate::util::CompactDashSet<Transaction>>,
+    active_relay_subscribe_txs: Arc<crate::util::CompactDashSet<Transaction>>,
     active_relay_connect_txs: Arc<DashMap<Transaction, SocketAddr>>,
 ) {
     const CLEANUP_INTERVAL: Duration = Duration::from_secs(5);

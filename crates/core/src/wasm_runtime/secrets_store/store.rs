@@ -338,7 +338,7 @@ impl SecretsStore {
         kek_check::note_state(kek_check);
 
         // Load index from ReDb
-        let key_to_secret_part = Arc::new(DashMap::new());
+        let key_to_secret_part = Arc::new(crate::util::compact_dashmap());
         match db.load_all_secrets_index() {
             Ok(entries) => {
                 for (delegate_key, secret_keys) in entries {
@@ -359,7 +359,7 @@ impl SecretsStore {
         // database simply has no rows here (redb creates the table empty on
         // first open), so old nodes load an empty user index — the Local
         // index above is untouched.
-        let user_key_to_secret_part = Arc::new(DashMap::new());
+        let user_key_to_secret_part = Arc::new(crate::util::compact_dashmap());
         match db.load_all_user_secrets_index() {
             Ok(entries) => {
                 for ((delegate_key, user_bytes), secret_keys) in entries {

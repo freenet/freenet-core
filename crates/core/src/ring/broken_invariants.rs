@@ -281,8 +281,8 @@ pub(crate) struct BrokenInvariantsTracker {
 impl BrokenInvariantsTracker {
     pub fn new(time_source: Arc<dyn TimeSource + Send + Sync>) -> Self {
         Self {
-            flags: Arc::new(DashMap::new()),
-            identity_probe_claims: DashMap::new(),
+            flags: Arc::new(crate::util::compact_dashmap()),
+            identity_probe_claims: crate::util::compact_dashmap(),
             storage: parking_lot::RwLock::new(None),
             time_source,
         }

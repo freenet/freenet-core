@@ -112,7 +112,7 @@ impl Meter {
     /// Creates a new `Meter`.
     pub fn new_with_window_size(running_average_window_size: usize) -> Self {
         Meter {
-            attribution_meters: Default::default(),
+            attribution_meters: crate::util::compact_decision_dashmap(),
             running_average_window_size,
             cached_estimated_usage_rate: RwLock::new(BTreeMap::new()),
         }

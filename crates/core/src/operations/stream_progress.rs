@@ -259,7 +259,7 @@ pub(crate) struct StreamProgressRegistry {
 impl StreamProgressRegistry {
     pub(crate) fn new() -> Self {
         Self {
-            handles: DashMap::new(),
+            handles: crate::util::compact_dashmap(),
         }
     }
 
