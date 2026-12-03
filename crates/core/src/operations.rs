@@ -2500,6 +2500,26 @@ mod routing_dataset_call_site_pins {
         let resolve = fn_body(&production, "resolve");
         assert!(resolve.contains("put_routing_should_terminate("));
         assert!(resolve.contains("selection.overridden"));
+        // An under-connected relay never claims terminus, and the suppression
+        // is produced here, at the decision.
+        assert!(resolve.contains("stop&&!self.under_connected"));
+        assert!(resolve.contains("stop_suppressed:stop&&self.under_connected"));
+        // Only the two real drivers count it; the probes mirror the routing
+        // without recording.
+        for driver in ["drive_relay_put", "drive_relay_put_streaming"] {
+            let body = fn_body(&production, driver);
+            assert!(
+                body.contains("hop.stop_suppressed")
+                    && body.contains("record_put_underconnected_forward()"),
+                "{driver}: must count a suppressed stop"
+            );
+        }
+        for driver in ["drive_relay_probe", "drive_relay_probe_reconcile"] {
+            assert!(
+                !fn_body(&production, driver).contains("record_put_underconnected_forward"),
+                "{driver}: the probes must not count"
+            );
+        }
         let ring = fn_body(&production_ring(), "descended_closest_potentially_hosting");
         assert!(ring.contains("strictly_closer_candidates("));
         assert!(ring.contains("log.record("));

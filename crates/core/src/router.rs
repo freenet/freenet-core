@@ -1409,6 +1409,11 @@ pub(crate) struct RouterSnapshotInfo {
     /// snapshot compatibility. Populated by `Ring` on the snapshot cadence.
     #[serde(default)]
     pub hosting_idle_ttl_evictions_total: Option<u64>,
+    /// PUT relays whose stop rule fired but which are under-connected and
+    /// decided to forward instead. Appended last with `serde(default)`: the
+    /// event log is bincode, so field order is wire order.
+    #[serde(default)]
+    pub put_underconnected_forward_total: Option<u64>,
 }
 
 /// Plain-data lognormality check for one hierarchical log stage (#4485).
@@ -3891,6 +3896,7 @@ impl Router {
             relay_admission_refused_total: None,
             relay_get_overload_not_found_total: None,
             put_finalized_local_after_forward_failure_total: None,
+            put_underconnected_forward_total: None,
         }
     }
 

@@ -2534,6 +2534,38 @@ impl SimNetwork {
         self
     }
 
+    /// Gives the node `label` its own connection limits, leaving the rest of
+    /// the network at the network-wide values. Capping `max` makes a node
+    /// sparse; it does not by itself make it under-connected for PUT purposes,
+    /// since that floor derives from `min(min, max)` (see
+    /// [`Self::with_node_relay_ready_connections`] for that). Call before the
+    /// simulation starts.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn with_node_connection_limits(
+        &mut self,
+        label: &NodeLabel,
+        min: usize,
+        max: usize,
+    ) -> &mut Self {
+        let config = self.node_config_mut(label);
+        config.min_number_of_connections(min);
+        config.max_number_of_connections(max);
+        self
+    }
+
+    /// Gives the node `label` its own readiness threshold
+    /// (`relay_ready_connections`), leaving the rest of the network at the sim
+    /// default of 0 (gate disabled). A node whose threshold is above the
+    /// connections it can reach (its `max_connections`) stays "still joining"
+    /// for good, which is what makes a PUT relay under-connected through the
+    /// production decision (`put_is_underconnected`). Call before the
+    /// simulation starts.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn with_node_relay_ready_connections(&mut self, label: &NodeLabel, n: usize) -> &mut Self {
+        self.node_config_mut(label).relay_ready_connections(Some(n));
+        self
+    }
+
     /// As [`Self::with_native_connect`], for the node `label` only.
     #[cfg(any(test, feature = "testing"))]
     pub fn with_node_native_connect(&mut self, label: &NodeLabel, percent: u8) -> &mut Self {

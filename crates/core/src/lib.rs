@@ -347,6 +347,12 @@ pub mod dev_tool {
     #[cfg(any(test, feature = "testing"))]
     pub use ring::{set_nn_lattice_enabled, set_nn_lattice_force_active};
 
+    // Test hook: PUT relays whose stop rule fired but which were
+    // under-connected and forwarded instead, counted on the calling thread
+    // (the process-wide total is shared with every concurrent simulation).
+    #[cfg(any(test, feature = "testing"))]
+    pub use crate::operations::relay_admission::put_underconnected_forward_total_this_thread;
+
     // Test hook: connection identity decisions since process start, by kind
     // (labels as in the `conn_identity_*` telemetry). Never reset.
     #[cfg(any(test, feature = "testing"))]

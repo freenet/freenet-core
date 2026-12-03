@@ -4600,6 +4600,10 @@ fn event_kind_to_json(kind: &EventKind) -> serde_json::Value {
                         "put_finalized_local_after_forward_failure_total",
                         snapshot.put_finalized_local_after_forward_failure_total,
                     ),
+                    (
+                        "put_underconnected_forward_total",
+                        snapshot.put_underconnected_forward_total,
+                    ),
                     ("connect_accepts_emitted", snapshot.connect_accepts_emitted),
                     ("connect_rejects_emitted", snapshot.connect_rejects_emitted),
                     (
@@ -5782,6 +5786,7 @@ mod tests {
         info.relay_admission_refused_total = Some(31);
         info.relay_get_overload_not_found_total = Some(32);
         info.put_finalized_local_after_forward_failure_total = Some(33);
+        info.put_underconnected_forward_total = Some(34);
         let json = event_kind_to_json(&EventKind::RouterSnapshot(Box::new(info)));
         for (key, want) in [
             ("ring_connections", 21),
@@ -5798,6 +5803,7 @@ mod tests {
             ("relay_admission_refused_total", 31),
             ("relay_get_overload_not_found_total", 32),
             ("put_finalized_local_after_forward_failure_total", 33),
+            ("put_underconnected_forward_total", 34),
         ] {
             assert_eq!(json[key], want, "{key} must reach the OTLP body");
         }

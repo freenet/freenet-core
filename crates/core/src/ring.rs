@@ -2498,6 +2498,8 @@ impl Ring {
                 snapshot.put_finalized_local_after_forward_failure_total = Some(
                     crate::operations::relay_admission::put_finalized_local_after_forward_failure_total(),
                 );
+                snapshot.put_underconnected_forward_total =
+                    Some(crate::operations::relay_admission::put_underconnected_forward_total());
             }
 
             // Connect-event emission counters (firehose-retirement precursor).

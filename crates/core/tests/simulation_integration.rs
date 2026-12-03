@@ -28274,16 +28274,32 @@ struct PutStopRun {
 /// the key. No GETs are issued: a GET caches copies along its path, which
 /// would hide where the PUT stopped.
 fn run_put_stop_sim(seed: u64, cost_window: Option<usize>) -> PutStopRun {
+    run_put_stop_sim_with(seed, cost_window, false, 1_200_000)
+}
+
+/// [`run_put_stop_sim`], optionally with a sparse middle of the ring: every
+/// node except the originator and the node nearest the key keeps at most 4
+/// connections while its readiness threshold (`relay_ready_connections`) is 5,
+/// so it is still joining for the whole run and under-connected through the
+/// production decision (`put_is_underconnected`). The floor half does not
+/// apply to it: with max 4 its floor is `ceil(4 / 3)` = 2, which it reaches.
+/// The unsparse run asserts the rule never fires, so every PUT stop in it is
+/// the P3' stop rule's own.
+fn run_put_stop_sim_with(
+    seed: u64,
+    cost_window: Option<usize>,
+    sparse: bool,
+    state_len: usize,
+) -> PutStopRun {
     use freenet::dev_tool::{Location, NodeLabel, ScheduledOperation, SimNetwork, SimOperation};
     const NUM_NODES: usize = 24;
-    const STATE_LEN: usize = 1_200_000;
 
     setup_deterministic_state(seed);
     let network = format!("put-stop-{seed:x}");
     let contract = SimOperation::create_test_contract(0xC3);
     let contract_key = contract.key();
     let key_loc = Location::from(&contract_key).as_f64();
-    let state = SimOperation::create_large_state(STATE_LEN, 0x5A);
+    let state = SimOperation::create_large_state(state_len, 0x5A);
 
     let wrap = |x: f64| x.rem_euclid(1.0);
     let node_locations: Vec<f64> = (0..NUM_NODES)
@@ -28291,6 +28307,7 @@ fn run_put_stop_sim(seed: u64, cost_window: Option<usize>) -> PutStopRun {
         .collect();
 
     let _hook = cost_window.map(freenet::dev_tool::PutCostPickGuard::farthest_of_closest);
+    let forwards_before = freenet::dev_tool::put_underconnected_forward_total_this_thread();
 
     let rt = create_runtime();
     let mut sim = rt.block_on(async {
@@ -28310,6 +28327,24 @@ fn run_put_stop_sim(seed: u64, cost_window: Option<usize>) -> PutStopRun {
     sim.disable_placement_migration();
     sim.with_streaming_threshold(64 * 1024);
     sim.with_controlled_op_interval(Duration::from_secs(5));
+    if sparse {
+        // Locations are fixed by `node_target_locations`, so the ranking is
+        // known before the network starts: node i sits at `node_locations[i-1]`.
+        let ranked_pre = nodes_by_distance_to_key(
+            &std::iter::once(0.0)
+                .chain(node_locations.iter().copied())
+                .collect::<Vec<_>>(),
+            NUM_NODES,
+            key_loc,
+        );
+        for n in 1..=NUM_NODES {
+            if n != ranked_pre[0] && n != ranked_pre[NUM_NODES - 1] {
+                let label = NodeLabel::node(&network, n);
+                sim.with_node_connection_limits(&label, 13, 4);
+                sim.with_node_relay_ready_connections(&label, 5);
+            }
+        }
+    }
     sim.wait_for_join_convergence_before_ops(1.0, Duration::from_secs(120));
 
     let locs = sim.get_peer_locations();
@@ -28345,6 +28380,20 @@ fn run_put_stop_sim(seed: u64, cost_window: Option<usize>) -> PutStopRun {
         .map(|n| ring_dist(locs[n]))
         .collect();
     host_distances.sort_by(f64::total_cmp);
+    if !sparse {
+        // The counter is per thread, so this relies on `create_runtime` being a
+        // current-thread runtime (the whole sim runs on this thread); under a
+        // multi-thread runtime the `== 0` checks would become vacuous.
+        // Sim regular nodes have min_connections 25 (the harness does not pass
+        // the network's min to them) but max 6, so their floor is
+        // `ceil(min(25, 6) / 3)` = 2 and converged nodes are not
+        // under-connected: the P3' stop rule is what ends these PUTs.
+        assert_eq!(
+            freenet::dev_tool::put_underconnected_forward_total_this_thread(),
+            forwards_before,
+            "seed={seed:x}: the under-connected rule fired in a well-connected network"
+        );
+    }
     PutStopRun {
         host_distances,
         nearest_node_distance: ring_dist(locs[ranked[0]]),
@@ -28398,5 +28447,107 @@ fn test_streamed_put_continues_while_a_closer_peer_exists() {
         "seed={seed:x}: the PUT stopped with a closer peer connected: hosts {:?}, nearest node {:.4}",
         forced.host_distances,
         forced.nearest_node_distance
+    );
+}
+
+/// A PUT whose chain reaches under-connected peers must not stop at one. In
+/// the sparse run every node but the originator and the node nearest the key
+/// keeps at most 4 connections while its readiness threshold is 5, so it is
+/// still joining for the whole run and the rule treats it as under-connected
+/// (the readiness half of `put_is_underconnected`; the floor half is covered by
+/// unit tests, and cannot fire here because max 4 gives a floor of 2, which
+/// these nodes reach). A readiness threshold of 5 also keeps those nodes not
+/// self-ready, so their neighbours exclude them from `k_closest` and
+/// `routing_candidates` for the 60 s not-ready window: the sparse run differs
+/// from the control in routing eligibility as well as in connection count.
+/// That matches the field case (still-joining peers). A hop the chain descended to usually has no connected
+/// peer strictly closer to the key and, before the fix, claimed terminus there.
+///
+/// The assertion is an aggregate over seeds, because whether a seed's chain
+/// meets an under-connected relay, and whether the stop then misplaces the
+/// copy, depends on routing internals that move whenever main's routing
+/// changes (a fixed pair of seeds stopped exercising the rule after one
+/// rebase). So: at least one seed must exercise the rule (counter > 0), and
+/// every seed that did must end with the nearest node holding a copy.
+///
+/// Measured on this readiness topology, nearest node 0.0208 in all, no forced
+/// pick. With the fix (2 runs) every seed fires the counter (seed 0x6D57000C
+/// 3 times, 0x6D570002 once, 0x6D570006 twice) and reaches the nearest node.
+/// With the rule suppression removed, seed 0x6D57000C fails on placement: hosts
+/// are 0.1459 and the originator (0.4792), so the nearest host is 0.1459 with
+/// the counter at 1. Seeds 0x6D570002 and 0x6D570006 still reach the nearest
+/// node without the fix (hosts 0.0208 and 0.4792), so they exercise the rule
+/// but do not discriminate; 0x6D57000C is the one that catches a regression.
+///
+/// The control run (same network, no sparse nodes) reaches the nearest node
+/// and the rule fires zero times in it. `run_put_stop_sim_with` also asserts
+/// that zero for every non-sparse run, so the P3' PUT-stop sims keep
+/// exercising the stop rule itself.
+///
+/// Streaming only: five seeds (0x6D570003..7) at a 32 KiB state, which takes
+/// the non-streaming relay path, all reached the nearest node even without the
+/// fix (the stopping relay's replication copy lands on the nearest node), so
+/// none discriminates and the seeds here all stream. (Measured on the earlier
+/// floor-driven topology, before the readiness-driven one used here.)
+///
+/// GET findability is not asserted here: as the sibling test notes, a GET
+/// caches copies along its path, which would hide where the PUT stopped. Host
+/// placement is the measure; the live finding was GETs missing PUTs that
+/// stopped at peers with few connections.
+#[test_log::test]
+fn test_streamed_put_does_not_stop_at_an_under_connected_relay() {
+    // Above the 64 KiB streaming threshold, so the streaming relay path runs,
+    // at a quarter of the sibling test's state to keep the run short.
+    const STREAMED_STATE_LEN: usize = 300_000;
+    let reaches_nearest = |run: &PutStopRun| {
+        run.host_distances
+            .first()
+            .is_some_and(|d| (d - run.nearest_node_distance).abs() < 1e-3)
+    };
+    // An aggregate over seeds: whether a given seed's chain meets an
+    // under-connected relay depends on routing internals that change with main,
+    // so no single seed is asserted to exercise the rule.
+    let mut exercised = 0;
+    for seed in [0x6D57_000C_u64, 0x6D57_0002, 0x6D57_0006] {
+        let before = freenet::dev_tool::put_underconnected_forward_total_this_thread();
+        let run = run_put_stop_sim_with(seed, None, true, STREAMED_STATE_LEN);
+        let fired = freenet::dev_tool::put_underconnected_forward_total_this_thread() - before;
+        eprintln!(
+            "seed={seed:x}: hosts {:?}, nearest node {:.4}, under-connected forwards {fired}",
+            run.host_distances, run.nearest_node_distance
+        );
+        if fired > 0 {
+            exercised += 1;
+            assert!(
+                reaches_nearest(&run),
+                "seed={seed:x}: the PUT stopped at an under-connected relay: hosts {:?}, nearest node {:.4}",
+                run.host_distances,
+                run.nearest_node_distance
+            );
+        }
+    }
+    assert!(
+        exercised > 0,
+        "no seed exercised an under-connected relay: the scenario no longer tests the rule"
+    );
+
+    let before = freenet::dev_tool::put_underconnected_forward_total_this_thread();
+    let control = run_put_stop_sim_with(0x6D57_0002, None, false, STREAMED_STATE_LEN);
+    let control_fired = freenet::dev_tool::put_underconnected_forward_total_this_thread() - before;
+    eprintln!(
+        "control: hosts {:?}, nearest node {:.4}, under-connected forwards {control_fired}",
+        control.host_distances, control.nearest_node_distance
+    );
+    // Per-thread counter: relies on `create_runtime` being current_thread,
+    // otherwise this `== 0` would be vacuous.
+    assert_eq!(
+        control_fired, 0,
+        "control: no relay is under-connected, so the rule must not fire"
+    );
+    assert!(
+        reaches_nearest(&control),
+        "control: the well-connected network must reach the nearest node (hosts {:?}, nearest {:.4})",
+        control.host_distances,
+        control.nearest_node_distance
     );
 }
