@@ -681,6 +681,7 @@ async fn serve_client_api_in_impl(
         &config.custom_domain_targets,
         config.hosted_mode,
         &allowed_hosts,
+        &config.secrets_dir,
     );
     if let Some(custom) = &custom_domains {
         allowed_hosts = allowed_hosts.with_custom_domains(custom.clone());
@@ -821,10 +822,13 @@ pub(crate) fn apply_outer_layers(
 /// namespace. Without hosted mode every origin shares the node's one
 /// identity, so a domain owner (or a DNS rebinding) could act as the node's
 /// user.
+/// `secrets_dir` is where hosted-mode state lives; the approved certificate
+/// names are kept there. Empty (test composition) keeps them in memory only.
 fn build_custom_domains(
     targets: &[String],
     hosted_mode: bool,
     allowed_hosts: &AllowedHosts,
+    secrets_dir: &std::path::Path,
 ) -> Option<Arc<custom_domains::CustomDomains>> {
     if targets.is_empty() {
         return None;
@@ -848,6 +852,12 @@ fn build_custom_domains(
     };
     match custom_domains::CustomDomains::new(targets, allowed_hosts.static_hosts().clone(), dns) {
         Ok(custom) => {
+            let custom = if secrets_dir.as_os_str().is_empty() {
+                custom
+            } else {
+                custom
+                    .with_approved_names_file(secrets_dir.join(custom_domains::APPROVED_NAMES_FILE))
+            };
             if !custom
                 .targets()
                 .first()
@@ -1060,12 +1070,16 @@ mod tests {
             &["try.freenet.org".to_string()],
         ));
         let targets = ["try.freenet.org".to_string()];
-        assert!(build_custom_domains(&targets, false, &allowed).is_none());
-        assert!(build_custom_domains(&[], true, &allowed).is_none());
+        assert!(
+            build_custom_domains(&targets, false, &allowed, std::path::Path::new("")).is_none()
+        );
+        assert!(build_custom_domains(&[], true, &allowed, std::path::Path::new("")).is_none());
         // The same configuration with hosted mode on starts the feature,
         // where the machine has a usable DNS configuration.
         if custom_domains::HickoryDns::from_system_config().is_ok() {
-            assert!(build_custom_domains(&targets, true, &allowed).is_some());
+            assert!(
+                build_custom_domains(&targets, true, &allowed, std::path::Path::new("")).is_some()
+            );
         }
     }
 

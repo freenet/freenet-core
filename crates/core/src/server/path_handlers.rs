@@ -2361,10 +2361,8 @@ pub(super) fn sanitize_shell_sub_path(sub_path: &str) -> Result<String, WebSocke
     Ok(sub_path.to_string())
 }
 
-/// Generates the shell page HTML that wraps the contract in a sandboxed iframe.
-///
-/// The shell page holds the auth token and proxies WebSocket connections via
-/// postMessage, providing origin isolation between contracts.
+/// Test-only shorthand for [`shell_page_for`] on a request that did not come
+/// in on a custom domain.
 #[cfg(test)]
 fn shell_page(
     auth_token: &AuthToken,
@@ -2405,9 +2403,12 @@ fn custom_domain_bridge_options(custom: &super::custom_domains::CustomDomainRequ
     .replace('<', "\\u003c")
 }
 
-/// [`shell_page`], plus clean-URL mode when the request arrived on a custom
-/// domain. With `custom_domain == None` the output is byte-identical to
-/// [`shell_page`]'s.
+/// Generates the shell page HTML that wraps the contract in a sandboxed iframe.
+///
+/// The shell page holds the auth token and proxies WebSocket connections via
+/// postMessage, providing origin isolation between contracts. When the request
+/// arrived on a custom domain (`custom_domain`), the bridge runs in clean-URL
+/// mode; with `None` the page is what it was before custom domains existed.
 fn shell_page_for(
     auth_token: &AuthToken,
     contract_key: &str,
@@ -2523,6 +2524,10 @@ fn shell_page_for(
                 custom_domain_bridge_options(custom)
             ),
         ),
+        // Not reached in production: custom domains require hosted mode
+        // (`server::build_custom_domains`). Kept so the match stays total
+        // without a panic path; the bridge then has no user token, as on any
+        // non-hosted node.
         (false, Some(custom)) => (
             String::new(),
             format!(

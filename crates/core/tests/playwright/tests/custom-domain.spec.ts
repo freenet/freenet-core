@@ -25,8 +25,17 @@ test.use({
   ignoreHTTPSErrors: true,
 });
 
+// The `@custom-domain` pass is only ever selected by that harness, which
+// always sets FREENET_HTTP_PROXY. Fail rather than skip without it, so the
+// pass can never go green having run nothing. (Not at module level: every
+// pass loads this file, and the others exclude these tests by tag.)
 test.beforeEach(() => {
-  test.skip(!proxy, "needs the custom-domain harness (FREENET_HTTP_PROXY)");
+  if (!proxy) {
+    throw new Error(
+      "custom-domain.spec.ts needs FREENET_HTTP_PROXY from " +
+        "custom_domain_clean_urls_via_playwright (playwright_shell.rs)",
+    );
+  }
 });
 
 async function fixtureFrame(page: Page) {
@@ -36,16 +45,12 @@ async function fixtureFrame(page: Page) {
   return frame;
 }
 
-function pathOf(page: Page): string {
-  return new URL(page.url()).pathname;
-}
-
 test("@custom-domain the root of a custom domain is the app, at a clean URL", async ({
   page,
 }) => {
   await page.goto(`${APP}/`);
   await fixtureFrame(page);
-  expect(page.url()).toBe(`${APP}/`);
+  await expect(page).toHaveURL(`${APP}/`);
 });
 
 test("@custom-domain an in-app link shows the clean path; reload and back/forward keep working", async ({
@@ -66,7 +71,7 @@ test("@custom-domain an in-app link shows the clean path; reload and back/forwar
   await expect(
     page.frameLocator("iframe#app").locator("#page2-title"),
   ).toBeVisible();
-  expect(page.url()).toBe(`${APP}/page2.html`);
+  await expect(page).toHaveURL(`${APP}/page2.html`);
 
   // Back from a fresh document load is an ordinary history step.
   await page.goto(`${APP}/`);
@@ -75,10 +80,10 @@ test("@custom-domain an in-app link shows the clean path; reload and back/forwar
   await expect(
     page.frameLocator("iframe#app").locator("#page2-title"),
   ).toBeVisible();
-  expect(pathOf(page)).toBe("/page2.html");
+  await expect(page).toHaveURL(`${APP}/page2.html`);
   await page.goForward();
   await expect(page.frameLocator("iframe#app").locator("#title")).toBeVisible();
-  expect(pathOf(page)).toBe("/");
+  await expect(page).toHaveURL(`${APP}/`);
 
   // Back across an in-place hop restores the previous page in the iframe,
   // and the address bar never shows the prefix.
@@ -89,9 +94,14 @@ test("@custom-domain an in-app link shows the clean path; reload and back/forwar
   await expect(
     page.frameLocator("iframe#app").locator("#page2-title"),
   ).toBeVisible();
+  await expect(page).toHaveURL(`${APP}/page2.html`);
+  // As on the public host (shell.spec.ts, "browser Back restores the
+  // previous subpage"), Back across an in-place hop is a popstate that swaps
+  // the iframe; where the address bar lands is not part of the bridge's
+  // contract, so only the prefix is ruled out.
   await page.evaluate(() => window.history.back());
   await expect(page.frameLocator("iframe#app").locator("#title")).toBeVisible();
-  expect(page.url()).not.toContain("/contract/web/");
+  await expect(page).not.toHaveURL(/\/contract\/web\//);
 });
 
 test("@custom-domain a link to another contract goes to the public origin", async ({

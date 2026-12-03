@@ -35,6 +35,11 @@ struct MockDns {
     ip_calls: parking_lot::Mutex<HashMap<String, usize>>,
     /// When set, every query waits for this to be notified (or closed).
     gate: parking_lot::Mutex<Option<Arc<tokio::sync::Semaphore>>>,
+    /// Wildcard TXT answers: `_freenet.<one label>.<parent>` with no explicit
+    /// answer gets the one set here for `<parent>`.
+    wildcard_txt: parking_lot::Mutex<HashMap<String, TxtResult>>,
+    /// TXT queries that matched a wildcard (the probes).
+    wildcard_calls: parking_lot::Mutex<usize>,
 }
 
 impl MockDns {
@@ -43,6 +48,12 @@ impl MockDns {
     }
     fn set_ip(&self, name: &str, r: IpResult) {
         self.ip.lock().insert(name.to_string(), r);
+    }
+    fn set_wildcard_txt(&self, parent: &str, r: TxtResult) {
+        self.wildcard_txt.lock().insert(parent.to_string(), r);
+    }
+    fn wildcard_calls(&self) -> usize {
+        *self.wildcard_calls.lock()
     }
     fn txt_calls(&self, name: &str) -> usize {
         self.txt_calls.lock().get(name).copied().unwrap_or(0)
@@ -87,11 +98,20 @@ impl DnsResolver for SharedMock {
             if let Some(g) = gate {
                 let _p = g.acquire().await;
             }
-            m.txt
-                .lock()
-                .get(&name)
-                .cloned()
-                .unwrap_or(Err(DnsError::NotFound))
+            if let Some(r) = m.txt.lock().get(&name).cloned() {
+                return r;
+            }
+            let parent = name
+                .strip_prefix("_freenet.")
+                .and_then(|rest| rest.split_once('.'))
+                .map(|(_, parent)| parent.to_string());
+            match parent.and_then(|p| m.wildcard_txt.lock().get(&p).cloned()) {
+                Some(r) => {
+                    *m.wildcard_calls.lock() += 1;
+                    r
+                }
+                None => Err(DnsError::NotFound),
+            }
         }
         .boxed()
     }
@@ -421,7 +441,7 @@ async fn verified_mapping_expires_with_ttl_and_a_change_takes_effect() {
     );
     assert_eq!(m.txt_calls("_freenet.ttl.example.com"), 1);
 
-    tokio::time::advance(Duration::from_secs(2)).await;
+    tokio::time::advance(Duration::from_secs(2) + TRUST_SKEW).await;
     assert!(
         !d.is_verified("ttl.example.com"),
         "expired entry is not trusted"
@@ -549,7 +569,8 @@ async fn concurrent_lookups_for_one_host_coalesce_into_one_query() {
     // Release the query only once every task holds the shared future: one
     // clone per task plus the in-flight map's own.
     while m.txt_calls("_freenet.busy.example.com") == 0
-        || d.inflight
+        || d.serve
+            .inflight
             .get("busy.example.com")
             .and_then(|f| f.strong_count())
             .unwrap_or(0)
@@ -568,7 +589,10 @@ async fn concurrent_lookups_for_one_host_coalesce_into_one_query() {
     }
     assert_eq!(m.txt_calls("_freenet.busy.example.com"), 1);
     assert_eq!(m.ip_calls("busy.example.com"), 1);
-    assert!(d.inflight.is_empty(), "the in-flight entry is removed");
+    assert!(
+        d.serve.inflight.is_empty(),
+        "the in-flight entry is removed"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -587,13 +611,9 @@ async fn exhausted_lookup_capacity_fails_fast_and_is_not_cached() {
     while m.txt_calls("_freenet.a.example.com") == 0 {
         tokio::task::yield_now().await;
     }
-    let started = std::time::Instant::now();
+    // Fail fast, no queueing: this returns while `a` is still held.
     let v = d.resolve("b.example.com").await;
     assert!(matches!(v, Verdict::Transient(_)), "{v:?}");
-    assert!(
-        started.elapsed() < Duration::from_secs(1),
-        "fail fast, no queueing"
-    );
     assert_eq!(
         m.txt_calls("_freenet.b.example.com"),
         0,
@@ -626,7 +646,7 @@ async fn a_hung_lookup_times_out_as_transient_and_releases_its_permit() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn diagnose_does_a_fresh_lookup_and_refreshes_the_cache() {
+async fn diagnose_does_a_fresh_lookup_and_leaves_the_serving_cache_alone() {
     let m = mock();
     let d = domains(&m);
     assert!(matches!(
@@ -652,7 +672,15 @@ async fn diagnose_does_a_fresh_lookup_and_refreshes_the_cache() {
     );
     assert!(diag.points_at_us);
     assert_eq!(diag.cache_ttl_secs, 300);
-    assert!(d.is_verified("fix.example.com"), "cache refreshed");
+    // A check never changes what serving uses: the old answer stands until
+    // its own TTL ends.
+    assert!(!d.is_verified("fix.example.com"));
+    assert!(d.positive.get("fix.example.com").is_none());
+    assert!(matches!(
+        d.resolve("fix.example.com").await,
+        Verdict::Rejected(_)
+    ));
+    tokio::time::advance(DEFINITE_NEGATIVE_TTL + Duration::from_secs(1)).await;
     assert_eq!(d.resolve("fix.example.com").await, Verdict::Verified(id(3)));
 }
 
@@ -1165,9 +1193,18 @@ async fn ask_endpoint_does_a_bounded_lookup_for_an_unseen_domain() {
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(h.dns.txt_calls("_freenet.fresh.example.com"), 1);
-    // Cached for the following request.
-    send(&h.router, get("fresh.example.com", "/")).await;
+    // A repeated handshake for the name is answered from the ask cache.
+    let (status, _, _) = send(
+        &h.router,
+        ask("127.0.0.1:7530", "fresh.example.com", Some("127.0.0.1:1")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
     assert_eq!(h.dns.txt_calls("_freenet.fresh.example.com"), 1);
+    // It does not fill the serving cache: the first real request looks the
+    // name up itself.
+    send(&h.router, get("fresh.example.com", "/")).await;
+    assert_eq!(h.dns.txt_calls("_freenet.fresh.example.com"), 2);
 }
 
 // ---------------------------------------------------------------------------
@@ -1539,7 +1576,7 @@ async fn check_endpoint_has_its_own_small_pool_and_cannot_starve_serving() {
     // Bounded, so a check that never takes a check permit fails here
     // instead of hanging the test.
     spin_until("the checks hold every check permit", || {
-        d.diagnose_permits.available_permits() == 0
+        d.check.permits.available_permits() == 0
     })
     .await;
     // One more check fails fast, without a query.
@@ -1551,7 +1588,7 @@ async fn check_endpoint_has_its_own_small_pool_and_cannot_starve_serving() {
     assert_eq!(dns.txt_calls(&format!("_freenet.{extra}")), 0, "no query");
     // Serving still has its own permit.
     assert_eq!(
-        d.permits.available_permits(),
+        d.serve.permits.available_permits(),
         1,
         "checks took no serving permit"
     );
@@ -1735,7 +1772,7 @@ async fn an_expired_mapping_is_served_stale_while_refreshes_fail_transiently() {
     m.map("app.example.com", 1, Duration::from_secs(300));
     let d = domains(&m);
     assert_eq!(d.resolve("app.example.com").await, Verdict::Verified(id(1)));
-    tokio::time::advance(Duration::from_secs(301)).await;
+    tokio::time::advance(Duration::from_secs(301) + TRUST_SKEW).await;
     assert!(
         !d.is_verified("app.example.com"),
         "expired, not yet refreshed"
@@ -1824,7 +1861,7 @@ async fn an_expired_mapping_is_served_stale_when_no_lookup_permit_is_free() {
         let d = d.clone();
         tokio::spawn(async move { d.resolve("hog.example.com").await })
     };
-    while d.permits.available_permits() > 0 {
+    while d.serve.permits.available_permits() > 0 {
         tokio::task::yield_now().await;
     }
     // Busy: no refresh possible, the old mapping is served.
@@ -1857,7 +1894,7 @@ async fn each_dns_query_is_bounded_by_the_query_timeout() {
         took >= QUERY_TIMEOUT && took < QUERY_TIMEOUT + Duration::from_secs(1),
         "took {took:?}"
     );
-    assert_eq!(d.permits.available_permits(), 1);
+    assert_eq!(d.serve.permits.available_permits(), 1);
 }
 
 #[tokio::test(start_paused = true)]
@@ -1919,96 +1956,430 @@ async fn a_failing_target_makes_no_overlap_transient_and_is_retried_soon() {
     ));
 }
 
+// ---------------------------------------------------------------------------
+// Certificate budget
+// ---------------------------------------------------------------------------
+
+async fn ask_status(router: &axum::Router, name: &str) -> StatusCode {
+    send(router, ask("127.0.0.1:7530", name, Some("127.0.0.1:40000")))
+        .await
+        .0
+}
+
+/// `n` mapped names, each under its own parent, none served by a wildcard.
+fn map_explicit(m: &MockDns, prefix: &str, n: usize) -> Vec<String> {
+    (0..n)
+        .map(|i| {
+            let name = format!("www.{prefix}{i}.example.org");
+            m.map(&name, 3, Duration::from_secs(300));
+            name
+        })
+        .collect()
+}
+
 #[tokio::test(start_paused = true)]
-async fn ask_limits_newly_authorized_names_per_parent_and_globally() {
+async fn ask_approves_a_bounded_number_of_new_names_an_hour_and_always_renews() {
     let m = mock();
     let d = domains(&m);
     let router = wrap_router(echo_router(Arc::new(AtomicUsize::new(0))), d.clone());
-    let loopback = Some("127.0.0.1:40000");
-    let ask_status = {
-        let router = router.clone();
-        move |name: String| {
-            let router = router.clone();
-            async move {
-                send(&router, ask("127.0.0.1:7530", &name, loopback))
-                    .await
-                    .0
-            }
-        }
-    };
-    for i in 0..=NEW_CERTS_PER_PARENT {
-        m.map(
-            &format!("n{i}.wild.example.com"),
-            1,
-            Duration::from_secs(300),
-        );
+    let names = map_explicit(&m, "p", NEW_CERTS_PER_WINDOW + 1);
+    for name in &names[..NEW_CERTS_PER_WINDOW] {
+        assert_eq!(ask_status(&router, name).await, StatusCode::OK, "{name}");
     }
-    for i in 0..NEW_CERTS_PER_PARENT {
-        assert_eq!(
-            ask_status(format!("n{i}.wild.example.com")).await,
-            StatusCode::OK,
-            "{i}"
-        );
-    }
-    let over = format!("n{NEW_CERTS_PER_PARENT}.wild.example.com");
+    let over = &names[NEW_CERTS_PER_WINDOW];
+    let total_txt = || m.txt_calls.lock().values().sum::<usize>();
+    let before = total_txt();
     assert_eq!(
-        ask_status(over.clone()).await,
+        ask_status(&router, over).await,
         StatusCode::FORBIDDEN,
-        "per-parent limit"
+        "the hourly limit on new names"
     );
-    // Already authorized names are always allowed again.
     assert_eq!(
-        ask_status("n0.wild.example.com".into()).await,
-        StatusCode::OK
+        total_txt(),
+        before + 1,
+        "only the name's own TXT query: a refused name costs no probe"
     );
-    // Another parent has its own budget.
-    m.map("www.example.net", 2, Duration::from_secs(300));
-    assert_eq!(ask_status("www.example.net".into()).await, StatusCode::OK);
-
-    // The global budget: fill it across many parents.
-    let mut granted = NEW_CERTS_PER_PARENT + 1;
-    let mut parent = 0;
-    'fill: loop {
-        for i in 0..NEW_CERTS_PER_PARENT {
-            if granted == NEW_CERTS_GLOBAL {
-                break 'fill;
-            }
-            let name = format!("h{i}.p{parent}.example.org");
-            m.map(&name, 3, Duration::from_secs(300));
-            assert_eq!(ask_status(name).await, StatusCode::OK);
-            granted += 1;
-        }
-        parent += 1;
-    }
-    m.map("fresh.parent.example.com", 4, Duration::from_secs(300));
-    assert_eq!(
-        ask_status("fresh.parent.example.com".into()).await,
-        StatusCode::FORBIDDEN,
-        "global limit"
-    );
+    // A name approved before is always approved again (a renewal).
+    assert_eq!(ask_status(&router, &names[0]).await, StatusCode::OK);
     // The window ends.
     tokio::time::advance(NEW_CERT_WINDOW + Duration::from_secs(1)).await;
-    for i in 0..=NEW_CERTS_PER_PARENT {
-        m.map(
-            &format!("n{i}.wild.example.com"),
-            1,
-            Duration::from_secs(300),
-        );
+    m.map(over, 3, Duration::from_secs(300));
+    assert_eq!(ask_status(&router, over).await, StatusCode::OK);
+}
+
+#[tokio::test(start_paused = true)]
+async fn ask_approves_few_names_served_by_wildcard_dns() {
+    let m = mock();
+    let d = domains(&m);
+    let router = wrap_router(echo_router(Arc::new(AtomicUsize::new(0))), d.clone());
+    // `*.wild.example.com` answers every name: TXT and addresses.
+    m.set_wildcard_txt(
+        "wild.example.com",
+        Ok(DnsAnswer {
+            data: vec![txt(&format!("contract={}", id(1)))],
+            ttl: Duration::from_secs(300),
+        }),
+    );
+    let wild: Vec<String> = (0..=NEW_WILDCARD_CERTS_PER_WINDOW)
+        .map(|i| {
+            let name = format!("n{i}.wild.example.com");
+            m.map(&name, 1, Duration::from_secs(300));
+            name
+        })
+        .collect();
+    for name in &wild[..NEW_WILDCARD_CERTS_PER_WINDOW] {
+        assert_eq!(ask_status(&router, name).await, StatusCode::OK, "{name}");
     }
-    m.map("fresh.parent.example.com", 4, Duration::from_secs(300));
-    assert_eq!(ask_status(over).await, StatusCode::OK);
     assert_eq!(
-        ask_status("fresh.parent.example.com".into()).await,
+        m.wildcard_calls(),
+        1,
+        "one probe per parent while its answer is cached"
+    );
+    assert_eq!(
+        ask_status(&router, &wild[NEW_WILDCARD_CERTS_PER_WINDOW]).await,
+        StatusCode::FORBIDDEN,
+        "the limit on wildcard-backed names"
+    );
+    // Names with explicit records still have room.
+    let explicit = map_explicit(&m, "e", 1);
+    assert_eq!(ask_status(&router, &explicit[0]).await, StatusCode::OK);
+    // A two-label name is never probed (nothing to probe under a TLD).
+    m.map("example.net", 2, Duration::from_secs(300));
+    let probes = m.wildcard_calls();
+    assert_eq!(ask_status(&router, "example.net").await, StatusCode::OK);
+    assert_eq!(m.wildcard_calls(), probes);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_wildcard_probe_refuses_without_recording_the_name() {
+    let m = mock();
+    let d = domains(&m);
+    let router = wrap_router(echo_router(Arc::new(AtomicUsize::new(0))), d.clone());
+    m.map("www.flaky.example.com", 1, Duration::from_secs(300));
+    m.set_wildcard_txt(
+        "flaky.example.com",
+        Err(DnsError::Transient("timeout".into())),
+    );
+    assert_eq!(
+        ask_status(&router, "www.flaky.example.com").await,
+        StatusCode::FORBIDDEN
+    );
+    assert!(!d.cert_budget.is_approved("www.flaky.example.com"));
+    assert!(d.cert_budget.window.lock().new.is_empty());
+    // Once the probe answers, the name is approved.
+    m.wildcard_txt.lock().remove("flaky.example.com");
+    assert_eq!(
+        ask_status(&router, "www.flaky.example.com").await,
         StatusCode::OK
     );
-    assert!(d.cert_budget.window.lock().per_parent.len() <= NEW_CERTS_GLOBAL);
+}
+
+#[tokio::test(start_paused = true)]
+async fn approved_names_survive_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join(APPROVED_NAMES_FILE);
+    let m = mock();
+    let build = || {
+        Arc::new(
+            CustomDomains::new(
+                &[TARGET.to_string()],
+                static_hosts(),
+                Arc::new(SharedMock(m.clone())),
+            )
+            .unwrap()
+            .with_approved_names_file(file.clone()),
+        )
+    };
+    m.map("www.kept.example.com", 1, Duration::from_secs(300));
+    let first = build();
+    let router = wrap_router(echo_router(Arc::new(AtomicUsize::new(0))), first);
+    assert_eq!(
+        ask_status(&router, "www.kept.example.com").await,
+        StatusCode::OK
+    );
+    assert_eq!(
+        std::fs::read_to_string(&file).unwrap(),
+        "www.kept.example.com\n"
+    );
+
+    // A new instance (a restart) with its whole window used up still renews
+    // the name approved before.
+    let second = build();
+    let router = wrap_router(echo_router(Arc::new(AtomicUsize::new(0))), second);
+    for name in map_explicit(&m, "fill", NEW_CERTS_PER_WINDOW) {
+        assert_eq!(ask_status(&router, &name).await, StatusCode::OK);
+    }
+    let fresh = map_explicit(&m, "fresh", 1);
+    assert_eq!(ask_status(&router, &fresh[0]).await, StatusCode::FORBIDDEN);
+    assert_eq!(
+        ask_status(&router, "www.kept.example.com").await,
+        StatusCode::OK,
+        "renewed after the restart"
+    );
+}
+
+#[test]
+fn a_missing_or_corrupt_approved_names_file_is_tolerated() {
+    let dir = tempfile::tempdir().unwrap();
+    let missing = CertBudget::new(Some(dir.path().join("absent.txt")));
+    assert!(missing.approved.lock().names.is_empty());
+
+    let file = dir.path().join(APPROVED_NAMES_FILE);
+    let mut bytes = b"www.good.example.com\n\xff\xfe garbage\n\nnot a host!\n".to_vec();
+    bytes.extend_from_slice(b"  Second.Example.COM.  \n");
+    std::fs::write(&file, bytes).unwrap();
+    let loaded = CertBudget::new(Some(file));
+    assert!(loaded.is_approved("www.good.example.com"));
+    assert!(loaded.is_approved("second.example.com"));
+    assert_eq!(loaded.approved.lock().names.len(), 2);
+
+    // A directory where the file should be: unreadable, starts empty.
+    let unreadable = CertBudget::new(Some(dir.path().to_path_buf()));
+    assert!(unreadable.approved.lock().names.is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn approved_names_stop_being_recorded_at_the_bound() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join(APPROVED_NAMES_FILE);
+    let lines: String = (0..MAX_APPROVED_NAMES)
+        .map(|i| format!("h{i}.example.com\n"))
+        .collect();
+    std::fs::write(&file, &lines).unwrap();
+    let budget = CertBudget::new(Some(file.clone()));
+    assert_eq!(budget.approved.lock().names.len(), MAX_APPROVED_NAMES);
+    // Approved, but neither remembered nor written.
+    assert!(budget.approve("over.example.com", false));
+    assert!(!budget.is_approved("over.example.com"));
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), lines);
+    // Still counted against the window.
+    assert_eq!(budget.window.lock().new.len(), 1);
 }
 
 #[test]
 fn parent_domain_is_the_name_minus_its_first_label() {
-    assert_eq!(parent_domain("a.b.example.com"), "b.example.com");
-    assert_eq!(parent_domain("www.example.com"), "example.com");
-    assert_eq!(parent_domain("example.com"), "example.com");
+    assert_eq!(parent_domain("a.b.example.com"), Some("b.example.com"));
+    assert_eq!(parent_domain("www.example.com"), Some("example.com"));
+    assert_eq!(parent_domain("example.com"), None);
+}
+
+#[test]
+fn the_probe_label_is_random_and_a_valid_label() {
+    let a = random_label();
+    let b = random_label();
+    assert_ne!(a, b);
+    for l in [&a, &b] {
+        assert_eq!(l.len(), 16);
+        assert!(
+            l.bytes()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+        );
+        assert!(normalize_hostname(&format!("{l}.example.com")).is_ok());
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Isolation: only serving touches the serving caches
+// ---------------------------------------------------------------------------
+
+#[tokio::test(start_paused = true)]
+async fn ask_and_check_never_touch_the_serving_caches() {
+    let m = mock();
+    m.map("app.example.com", 1, Duration::from_secs(300));
+    let d = domains(&m);
+    let router = wrap_router(echo_router(Arc::new(AtomicUsize::new(0))), d.clone());
+    // Serving sees a verified mapping that has just expired.
+    assert_eq!(d.resolve("app.example.com").await, Verdict::Verified(id(1)));
+    tokio::time::advance(Duration::from_secs(301)).await;
+    // The domain is now rejected, but only checks and handshakes see that.
+    m.set_txt("_freenet.app.example.com", Err(DnsError::NotFound));
+    assert!(!d.diagnose("app.example.com").await.verified);
+    assert_eq!(
+        ask_status(&router, "app.example.com").await,
+        StatusCode::FORBIDDEN
+    );
+    let entry = d.positive.get("app.example.com").expect("left in place");
+    assert!(
+        !entry
+            .serving_stale
+            .load(std::sync::atomic::Ordering::Acquire)
+    );
+    assert!(d.negative.get("app.example.com").is_none());
+    // Never-seen names leave no serving entry either.
+    m.map("other.example.com", 2, Duration::from_secs(300));
+    assert!(d.diagnose("other.example.com").await.verified);
+    assert_eq!(
+        ask_status(&router, "other.example.com").await,
+        StatusCode::OK
+    );
+    assert!(d.positive.get("other.example.com").is_none());
+    assert!(!d.is_verified("other.example.com"));
+    // Serving's own lookup then sees the rejection.
+    assert!(matches!(
+        d.resolve("app.example.com").await,
+        Verdict::Rejected(_)
+    ));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_flood_of_handshakes_cannot_take_serving_permits() {
+    let m = mock();
+    for i in 0..=MAX_CONCURRENT_ASKS {
+        m.map(&format!("h{i}.example.com"), 1, Duration::from_secs(300));
+    }
+    m.map("app.example.com", 9, Duration::from_secs(300));
+    let d = domains_with(&m, 1, Duration::from_secs(60));
+    d.target_addresses().await.unwrap();
+    let router = wrap_router(echo_router(Arc::new(AtomicUsize::new(0))), d.clone());
+    let gate = m.hold();
+    let mut held = Vec::new();
+    for i in 0..MAX_CONCURRENT_ASKS {
+        let router = router.clone();
+        let name = format!("h{i}.example.com");
+        held.push(tokio::spawn(
+            async move { ask_status(&router, &name).await },
+        ));
+    }
+    spin_until("the handshakes hold every ask permit", || {
+        d.ask.permits.available_permits() == 0
+    })
+    .await;
+    // One more is refused at once, without a query.
+    let extra = format!("h{MAX_CONCURRENT_ASKS}.example.com");
+    assert_eq!(ask_status(&router, &extra).await, StatusCode::FORBIDDEN);
+    assert_eq!(m.txt_calls(&format!("_freenet.{extra}")), 0);
+    // Serving still has its permit and gets its answer.
+    assert_eq!(d.serve.permits.available_permits(), 1);
+    let serving = {
+        let d = d.clone();
+        tokio::spawn(async move { d.resolve("app.example.com").await })
+    };
+    spin_until("serving queries while the handshakes are held", || {
+        m.txt_calls("_freenet.app.example.com") > 0
+    })
+    .await;
+    gate.add_permits(1000);
+    assert_eq!(serving.await.unwrap(), Verdict::Verified(id(9)));
+    for h in held {
+        assert_eq!(h.await.unwrap(), StatusCode::OK);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_cached_transient_failure_still_serves_a_mapping_within_its_grace() {
+    let m = mock();
+    m.map("app.example.com", 1, Duration::from_secs(300));
+    let d = domains(&m);
+    assert_eq!(d.resolve("app.example.com").await, Verdict::Verified(id(1)));
+    tokio::time::advance(Duration::from_secs(301)).await;
+    // Expired, not yet marked stale, with a fresh transient failure cached.
+    d.negative.insert(
+        "app.example.com".to_string(),
+        Arc::new(CachedEntry::new(
+            Verdict::Transient("SERVFAIL".into()),
+            TRANSIENT_NEGATIVE_TTL,
+            TRANSIENT_NEGATIVE_TTL,
+        )),
+    );
+    let calls = m.txt_calls("_freenet.app.example.com");
+    assert_eq!(d.resolve("app.example.com").await, Verdict::Verified(id(1)));
+    assert_eq!(m.txt_calls("_freenet.app.example.com"), calls, "no lookup");
+    assert!(
+        d.is_verified("app.example.com"),
+        "trusted while served stale"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn trust_outlasts_expiry_by_the_skew_only() {
+    let m = mock();
+    m.map("app.example.com", 1, Duration::from_secs(300));
+    let d = domains(&m);
+    assert_eq!(d.resolve("app.example.com").await, Verdict::Verified(id(1)));
+    tokio::time::advance(Duration::from_secs(300) + TRUST_SKEW / 2).await;
+    assert!(
+        d.is_verified("app.example.com"),
+        "an entry that expired after routing still passes the Host check"
+    );
+    tokio::time::advance(TRUST_SKEW).await;
+    assert!(!d.is_verified("app.example.com"));
+}
+
+// ---------------------------------------------------------------------------
+// Bounded DNS text
+// ---------------------------------------------------------------------------
+
+#[test]
+fn dns_text_is_bounded() {
+    assert_eq!(bound_text("short"), "short");
+    let long = "é".repeat(MAX_DNS_TEXT);
+    let cut = bound_text(&long);
+    assert!(cut.len() <= MAX_DNS_TEXT + 3, "{}", cut.len());
+    assert!(cut.ends_with("..."));
+    assert!(long.starts_with(cut.trim_end_matches("...")));
+
+    let huge = "x".repeat(10_000);
+    match parse_txt_records(&[txt(&format!("contract={huge}"))]) {
+        Err(TxtError::InvalidContract(v)) => assert!(v.len() <= MAX_DNS_TEXT + 3),
+        other => panic!("{other:?}"),
+    }
+    let many: Vec<Vec<u8>> = (0..40u8)
+        .map(|i| txt(&format!("contract={}", id(i))))
+        .collect();
+    match parse_txt_records(&many) {
+        Err(TxtError::Ambiguous(ids)) => assert!(ids.len() <= MAX_DNS_ITEMS),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a_diagnosis_keeps_only_bounded_dns_text() {
+    let m = mock();
+    let records: Vec<Vec<u8>> = (0..40).map(|_| vec![b'z'; 5_000]).collect();
+    m.set_txt(
+        "_freenet.big.example.com",
+        Ok(DnsAnswer {
+            data: records,
+            ttl: Duration::from_secs(300),
+        }),
+    );
+    m.set_ip(
+        "big.example.com",
+        Err(DnsError::Transient("y".repeat(5_000))),
+    );
+    let d = domains(&m);
+    let diag = d.diagnose("big.example.com").await;
+    assert!(diag.txt_records.len() <= MAX_DNS_ITEMS);
+    assert!(diag.txt_records.iter().all(|r| r.len() <= MAX_DNS_TEXT + 3));
+    let err = diag.host_lookup_error.unwrap();
+    assert!(err.len() <= MAX_DNS_TEXT + 3, "{}", err.len());
+    assert!(
+        diag.summary.len() < 2 * MAX_DNS_TEXT,
+        "{}",
+        diag.summary.len()
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Smaller checks
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn the_ask_endpoint_refuses_a_request_relayed_by_the_custom_site() {
+    let h = harness();
+    let req = with_header(
+        ask("127.0.0.1:7530", "app.example.com", Some("127.0.0.1:5")),
+        CUSTOM_SITE_HEADER,
+        "1",
+    );
+    let (status, _, _) = send(&h.router, req).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _, _) = send(
+        &h.router,
+        ask("127.0.0.1:7530", "app.example.com", Some("127.0.0.1:5")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "the same request without it");
 }
 
 #[tokio::test]
@@ -2119,26 +2490,32 @@ async fn a_followed_link_to_another_contract_goes_to_the_public_origin() {
     let h = harness();
     let other = id(2);
     let uri = format!("/v1/contract/web/{other}/page?x=1");
-    for (k, v) in [
-        ("sec-fetch-dest", "document"),
-        ("sec-fetch-mode", "navigate"),
+    let doc = with_header(
+        with_header(get("app.example.com", &uri), "sec-fetch-dest", "document"),
+        "sec-fetch-mode",
+        "navigate",
+    );
+    let (status, headers, _) = send(&h.router, doc).await;
+    assert_eq!(status, StatusCode::FOUND);
+    assert_eq!(
+        headers.get(header::LOCATION).unwrap(),
+        &format!("https://{TARGET}{uri}")
+    );
+    // Only `Sec-Fetch-Dest: document` counts. An iframe navigation (mode
+    // `navigate`, destination `iframe`), a navigation with no destination,
+    // and fetches all stay 404.
+    for pairs in [
+        &[("sec-fetch-dest", "iframe"), ("sec-fetch-mode", "navigate")][..],
+        &[("sec-fetch-mode", "navigate")][..],
+        &[("sec-fetch-dest", "script")][..],
+        &[("sec-fetch-mode", "cors")][..],
     ] {
-        let (status, headers, _) =
-            send(&h.router, with_header(get("app.example.com", &uri), k, v)).await;
-        assert_eq!(status, StatusCode::FOUND, "{k}");
-        assert_eq!(
-            headers.get(header::LOCATION).unwrap(),
-            &format!("https://{TARGET}{uri}")
-        );
-    }
-    for (k, v) in [
-        ("sec-fetch-dest", "iframe"),
-        ("sec-fetch-dest", "script"),
-        ("sec-fetch-mode", "cors"),
-    ] {
-        let (status, headers, _) =
-            send(&h.router, with_header(get("app.example.com", &uri), k, v)).await;
-        assert_eq!(status, StatusCode::NOT_FOUND, "{k}={v}");
+        let mut req = get("app.example.com", &uri);
+        for (k, v) in pairs {
+            req = with_header(req, k, v);
+        }
+        let (status, headers, _) = send(&h.router, req).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{pairs:?}");
         assert!(headers.get(header::LOCATION).is_none());
     }
     // A POST navigation is never redirected.
@@ -2214,6 +2591,7 @@ fn only_public_unicast_addresses_are_reported() {
         "255.255.255.255",
         "::1",
         "::",
+        "2002:c0a8:101::1",
         "fc00::1",
         "fd12::1",
         "fe80::1",
@@ -2261,19 +2639,32 @@ fn hickory_errors_are_classified_definite_or_transient() {
     let nodata: NetError = NoRecords::new(q(), ResponseCode::NoError).into();
     assert_eq!(classify_hickory_error(&nx), DnsError::NotFound);
     assert_eq!(classify_hickory_error(&nodata), DnsError::NotFound);
-    for e in [
-        NetError::Dns(hickory_resolver::net::DnsError::ResponseCode(
-            ResponseCode::ServFail,
-        )),
-        NetError::Dns(hickory_resolver::net::DnsError::ResponseCode(
-            ResponseCode::Refused,
-        )),
-        NetError::Timeout,
-        NetError::NoConnections,
-        NetError::from(std::io::Error::other("network down")),
+    // Transient, with a fixed category: never hickory's own text, which can
+    // carry server-provided strings.
+    for (e, want) in [
+        (
+            NetError::Dns(hickory_resolver::net::DnsError::ResponseCode(
+                ResponseCode::ServFail,
+            )),
+            "the DNS server answered Server Failure",
+        ),
+        (
+            NetError::Dns(hickory_resolver::net::DnsError::ResponseCode(
+                ResponseCode::Refused,
+            )),
+            "the DNS server answered Query Refused",
+        ),
+        (NetError::Timeout, "DNS query timed out"),
+        (NetError::NoConnections, "no DNS server could be reached"),
+        (
+            NetError::from(std::io::Error::other("secret <b>detail</b>")),
+            "network error reaching the DNS server",
+        ),
+        (NetError::Msg("server said <script>".into()), "DNS error"),
     ] {
-        assert!(
-            matches!(classify_hickory_error(&e), DnsError::Transient(_)),
+        assert_eq!(
+            classify_hickory_error(&e),
+            DnsError::Transient(want.to_string()),
             "{e}"
         );
     }
@@ -2338,7 +2729,7 @@ async fn origin_trust_ends_after_expiry_plus_grace_and_on_txt_removal() {
 
     // Both expire; app's refresh fails transiently (served stale), gone's
     // TXT record is removed.
-    tokio::time::advance(Duration::from_secs(301)).await;
+    tokio::time::advance(Duration::from_secs(301) + TRUST_SKEW).await;
     assert!(!trusted("app.example.com"), "expired and not refreshed");
     m.set_txt(
         "_freenet.app.example.com",

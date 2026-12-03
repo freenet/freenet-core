@@ -1,17 +1,17 @@
 //! The domain verification page (`/v{1,2}/hosted/domains`) and its JSON check
 //! endpoint (`/v{1,2}/hosted/domains/check?domain=`).
 //!
-//! Served only while custom domains are enabled, and only on one of the node's
-//! own static hosts (try.freenet.org, localhost, its bind address). On a custom
-//! domain these paths are contract space like any other path; the middleware
-//! never calls in here for one.
+//! Served only while custom domains are enabled, and only on the node's own
+//! hosts: a static allowed host (try.freenet.org, localhost, its bind address)
+//! or a custom-domain target. On a custom domain these paths are contract
+//! space like any other path; the middleware never calls in here for one.
 //!
 //! Nothing from the request is put into the HTML. The page renders every
 //! result client-side with `textContent`, from the JSON the check endpoint
 //! returns. The check validates the name before any lookup, and its lookups go
-//! through [`CustomDomains::diagnose`], so they share the cache's in-flight
-//! coalescing and its semaphore (a full semaphore answers "busy", it does not
-//! queue).
+//! through [`CustomDomains::diagnose`]: a pool of their own (a full pool
+//! answers "busy", it does not queue), coalesced only with other checks, and
+//! never cached, so a check cannot change what serving sees.
 
 use std::net::IpAddr;
 use std::sync::Arc;
@@ -173,10 +173,12 @@ pub(super) fn is_public_unicast(addr: IpAddr) -> bool {
         IpAddr::V6(v6) => {
             let seg = v6.segments();
             // Global unicast is 2000::/3; within it, exclude documentation
-            // (2001:db8::/32) and the 2001::/23 special-purpose block.
+            // (2001:db8::/32), the 2001::/23 special-purpose block and 6to4
+            // (2002::/16, which embeds an IPv4 address that may be private).
             (seg[0] & 0xe000) == 0x2000
                 && !(seg[0] == 0x2001 && seg[1] == 0x0db8)
                 && !(seg[0] == 0x2001 && seg[1] < 0x0200)
+                && seg[0] != 0x2002
         }
     }
 }

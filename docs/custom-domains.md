@@ -67,8 +67,10 @@ know the server's addresses.
   `/v1/contract/web/<id>/about`. The browser's address bar shows the short
   path.
 - `/v{1,2}/contract/web/<id>/...` is served only for the mapped contract. For
-  any other contract it is a 404, except that a top-level navigation (a
-  followed link) is redirected to the same path on the server's public origin.
+  any other contract it is a 404, except that a top-level document load
+  (`Sec-Fetch-Dest: document`, such as a followed link) is redirected to the
+  same path on the server's public origin. Iframes, fetches and subresources
+  get the 404.
 - These paths are passed through unchanged (reserved): `/v1/contract/command`
   and `/v2/contract/command` (the WebSocket API), `/permission/*`,
   `/v1/version`, `/v2/version`, `/v{1,2}/hosted/export`,
@@ -97,27 +99,46 @@ custom-domain-targets = ["try.freenet.org"]
 ```
 
 (CLI: `--custom-domain-target`, repeatable; env
-`FREENET_CUSTOM_DOMAIN_TARGET`.) A domain must point at one of the targets.
+`FREENET_CUSTOM_DOMAIN_TARGET`, which takes one value.) A domain must point at
+one of the targets.
 The first target is the public origin, used for links to other apps and in
 the verification page. It should also be an `allowed-host`, or the node logs
 an error, because the public host's own pages would be refused.
 
 The verification page is at `https://<public host>/v1/hosted/domains`. It
-checks a domain and explains any record that is missing or wrong.
+checks a domain with a fresh lookup and explains any record that is missing
+or wrong. A check does not change what the node serves: serving keeps its own
+cached answer until that answer's TTL ends.
+
+The names the node has approved certificates for are kept in
+`custom-domain-certificates.txt` in the node's secrets directory, one per
+line, so renewals after a restart are not counted as new.
+
+**Upgrading:** with custom domains on, a request that carries a forwarding
+header (`X-Forwarded-*`, `Forwarded`, `X-Real-IP`) and whose Host is
+`localhost` or an IP address gets 421. A reverse proxy that rewrites Host to
+the node's address must stop doing so and pass the browser's Host through.
 
 ### Reverse proxy
 
-The node expects a TLS front end on the same machine. For Caddy:
+The node expects a TLS front end on the same machine. For Caddy, with
+`PORT` the node's ws-api port (7530 on try.freenet.org):
 
 ```caddyfile
 {
     on_demand_tls {
-        ask http://127.0.0.1:7509/v1/hosted/custom-domains/authorize
+        ask http://127.0.0.1:PORT/v1/hosted/custom-domains/authorize
     }
 }
 
 # The public host keeps its own site block and path allowlist. Add
-# /v1/hosted/domains* to that allowlist.
+# /v1/hosted/domains* to that allowlist, and make sure a client cannot pass
+# the custom-site header through it:
+try.freenet.org {
+    reverse_proxy 127.0.0.1:PORT {
+        header_up -X-Freenet-Custom-Domain-Site
+    }
+}
 
 # Catch-all site for custom domains.
 https:// {
@@ -126,24 +147,32 @@ https:// {
     }
     @wrong_host not expression {host} == {http.request.tls.server_name}
     respond @wrong_host 421
-    reverse_proxy 127.0.0.1:7509 {
+    reverse_proxy 127.0.0.1:PORT {
         header_up X-Freenet-Custom-Domain-Site 1
     }
 }
 ```
 
+The Host and server-name comparison is case-sensitive. Browsers send both in
+lowercase, so this only refuses a client that sends them in different
+cases.
+
 The node relies on three things here:
 
 1. **Certificates are issued only for names the node approves.** The `ask`
    URL answers 200 only for a verified domain. The node answers it only to a
-   loopback client, with an IP or `localhost` Host and no forwarding headers,
-   which is what Caddy's own `ask` request looks like. Because wildcard DNS can
-   make unlimited names verify, the node approves at most 10 names it has
-   never approved before per parent domain (the name minus its first label)
-   and 60 in total per hour.
+   loopback client, with an IP or `localhost` Host, no forwarding headers and
+   no `X-Freenet-Custom-Domain-Site`, which is what Caddy's own `ask` request
+   looks like. A name approved before is always approved again. Because
+   wildcard DNS can make unlimited names verify, the node approves at most 30
+   new names an hour, and at most 5 of those may be served by wildcard DNS
+   (it asks for `_freenet.<random label>.<parent>`, where the parent is the
+   name minus its first label, and a contract there means a wildcard). Names
+   with explicit records are further limited by Let's Encrypt's own limit of
+   50 certificates per registered domain per week.
 2. **The catch-all site sets `X-Freenet-Custom-Domain-Site: 1`**, and no
-   other site sets it. A request carrying it is never treated as addressed to
-   the node's own hosts.
+   other site passes it through. A request carrying it is never treated as
+   addressed to the node's own hosts.
 3. **The catch-all site refuses a Host that is not the TLS server name**
    (421), so a certificate for one domain cannot carry requests for another.
 
