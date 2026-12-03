@@ -612,10 +612,11 @@ impl IncomingStream {
 /// - It has **no inactivity timer**: if the sender stalls, it waits forever.
 ///   A consumer must bring its own timeout. One that forwards to a QUIC path
 ///   uses [`IncomingStream::fragment_gap_limit`] (the source path's gap for a
-///   stream a QUIC path fills, taken when the pipe starts), but no longer than
-///   an estimate of the gap that path's receiver allows (`QuicPath::receiver_gap`); one that
-///   forwards over UDP (the UDP pipe) keeps 5 s, the gap its UDP receiver
-///   allows.
+///   stream a QUIC path fills, taken when the pipe starts) for the first chunk
+///   before opening the outbound stream, and clamps subsequent inter-chunk waits
+///   to an estimate of the gap that path's receiver allows
+///   (`QuicPath::receiver_gap`); one that forwards over UDP (the UDP pipe) keeps
+///   5 s, the gap its UDP receiver allows.
 /// - Under UDP it ends cleanly only once every declared byte was yielded: a
 ///   sender that filled every fragment slot short gets an `Err` instead
 ///   (#5445). A consumer should still count bytes against

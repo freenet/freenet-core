@@ -928,3 +928,97 @@ fn limit_pacer_and_cap_holds_follow_live_rate_toggles() {
     cap.set_rate(0);
     assert_eq!(child.read().validity, Duration::ZERO);
 }
+
+/// Waiting for a slow source chunk within the gap must not starve the pacer
+/// budget for writing that chunk once it arrives (#5643): chunk #2 arrives
+/// after 4 s (inside the 5 s gap), and a 2 s pacer wait on writing chunk #2
+/// fits in the refreshed 5 s gap instead of failing with `Failed(Paced)`.
+#[test]
+fn a_slow_source_chunk_refreshes_the_gap_for_pacing_the_write() {
+    bounded(|| async move {
+        let _seed = GlobalRng::seed_guard(SEED);
+        let p = paths("quic-pacer-slow-source-step", QuicPathLimits::DEFAULT).await;
+        let pacer = Honest::new(&p.time(), 1, Duration::from_secs(2));
+        p.a.pace_with(pacer.clone());
+        let (a, time) = (p.a.clone(), p.time());
+        let outcome = p
+            .drive(async move {
+                let sleeps = time.clone();
+                let chunks = Box::pin(futures::stream::iter([0u8, 1]).then(move |idx| {
+                    let sleeps = sleeps.clone();
+                    async move {
+                        if idx == 1 {
+                            sleeps.sleep(Duration::from_secs(4)).await;
+                        }
+                        Ok(Bytes::from_static(b"chunk"))
+                    }
+                }));
+                a.send_stream_chunks_bounded(
+                    &time,
+                    SendDeadlines::stream(10),
+                    StreamId::next(),
+                    10,
+                    None,
+                    chunks,
+                    None,
+                )
+                .await
+            })
+            .await;
+        assert!(
+            matches!(outcome, BoundedSend::Sent),
+            "slow source chunk within gap must get a fresh gap for pacing: {outcome:?}"
+        );
+    });
+}
+
+/// When `source_gap` exceeds the path's own `gap`, a chunk arriving past `gap`
+/// (and past `STALL_PROGRESS_WINDOW`) must refresh `last_step` before leaving
+/// the source wait so `bounded_send` does not immediately kill the stream with
+/// `SendFailure::TimedOut` against the stale pre-wait timestamp when the write
+/// yields before `Outgoing::written()` (#5643). Uses `Scripted` with
+/// `refuse_from = usize::MAX` (never refuses, only yields 10 ms) so any failure
+/// is strictly `TimedOut`, not `Paced`.
+#[test]
+fn a_chunk_arriving_past_gap_within_source_gap_completes_instead_of_timing_out() {
+    bounded(|| async move {
+        let _seed = GlobalRng::seed_guard(SEED);
+        let p = paths("quic-path-source-gap-step", QuicPathLimits::DEFAULT).await;
+        let pacer = Scripted::new(&p.time(), usize::MAX, Duration::from_millis(10));
+        p.a.pace_with(pacer);
+        let (a, time) = (p.a.clone(), p.time());
+        let outcome = p
+            .drive(async move {
+                let sleeps = time.clone();
+                let chunks = Box::pin(futures::stream::unfold(0u8, move |stage| {
+                    let sleeps = sleeps.clone();
+                    async move {
+                        match stage {
+                            0 => Some((Ok(Bytes::from_static(b"first")), 1)),
+                            1 => {
+                                sleeps.sleep(Duration::from_secs(12)).await;
+                                Some((Ok(Bytes::from_static(b"second")), 2))
+                            }
+                            _ => None,
+                        }
+                    }
+                }));
+                let deadlines = SendDeadlines::stream(11).with_source_gap(Duration::from_secs(16));
+                a.send_stream_chunks_bounded(
+                    &time,
+                    deadlines,
+                    StreamId::next(),
+                    11,
+                    None,
+                    chunks,
+                    None,
+                )
+                .await
+            })
+            .await;
+        assert!(
+            matches!(outcome, BoundedSend::Sent),
+            "chunk arriving past gap within source_gap must complete instead of timing out: {outcome:?}"
+        );
+    });
+}

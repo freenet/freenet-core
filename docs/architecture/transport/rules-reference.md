@@ -855,8 +855,10 @@ Rate calculation on every rate update (peer_connection::paced_rate; #6047):
   leaves for its stage (with the stream open, its own gap, never the
   connection's window: bounded::SendProgress::time_left; the window would let
   the queue hold about 10 s of the rate instead of 5 s, refusing more opens;
-  a wait for a pipe's source is not a step, so after a slow chunk the next
-  write may be offered little and refused mid-stream, as in #6126),
+  a non-empty chunk arriving from a pipe's source marks a step before leaving
+  the source wait in `send_stream_chunks_with`, so the subsequent paced write
+  is offered a fresh gap instead of inheriting the source-wait elapsed time,
+  #5643),
   and waits in the send's own task; a refused reservation takes
   nothing and ends the send NotOpened(Paced) before the stream opened
   (header and metadata are taken before open_uni) or Failed(Paced) after
@@ -2635,7 +2637,8 @@ Sending (QuicPath::send_short_bounded / send_stream_bounded /
   ack wait of inbound_stream_age_limit(len) after the end is sent, and a
   node sends with QuicPath::stream_deadlines (the gap from the path); a plain
   Duration is one deadline for all of it. A send from a source waits for the
-  first chunk for the gap, counted in total, and open runs from when it arrives.
+  first chunk for `SendDeadlines::first_chunk_gap` (falling back to
+  `source_gap` / `gap`), counted in total, and open runs from when it arrives.
   The gap is judged on CONNECTION progress (bounded::ConnectionWatch): a node
   send runs out of gap only once its own gap has passed AND nothing on the
   connection was newly acknowledged (recycle::AckProgress) for
@@ -2682,8 +2685,11 @@ Sending (QuicPath::send_short_bounded / send_stream_bounded /
   QUIC-fed one, below. Two SeqCst flag handshakes wake the loop to re-arm:
   when a source wait starts and drops an extended deadline (once: a timer
   already armed at the own gap is not re-armed), and when a source wait ends
-  while the timer is armed at a source gap longer than the own gap, so a
-  write that stalls after a slow chunk is caught at the own gap), and nothing
+  while the timer is armed at a source gap longer than the own gap; a non-empty
+  chunk marks a step (`source_wait.step()`) before `waiting_on_source(false)`
+  so `bounded_send` re-arms from the chunk's arrival and `SendProgress::time_left`
+  offers a fresh gap to the pacer (#5643), while empty chunks do not refresh
+  inactivity), and nothing
   without a CappedCubic controller.
   QUIC-fed streams (streaming::StreamHandle::new_quic, QuicSource): the
   reader sets the stream's path (its PathRtt, kept current at each stream
@@ -2694,11 +2700,15 @@ Sending (QuicPath::send_short_bounded / send_stream_bounded /
   idle limit (30 s in production); 5 s before the reader set the path.
   assemble() applies it as its timer, read at each wait, and also ends at
   once on a recorded end; chunks() yields the end as an Err. A QUIC pipe
-  takes min(the source's gap, QuicPath::receiver_gap: the gap the next hop's
+  uses the source's full `fragment_gap_limit` (`SendDeadlines::first_chunk_gap`)
+  while waiting for chunk #1 before opening the outbound QUIC stream (since the
+  downstream receiver is not yet running its inter-fragment gap timer), and
+  clamps post-open inter-chunk waits (`SendDeadlines::source_gap`) to
+  min(the source's gap, QuicPath::receiver_gap: the gap the next hop's
   receiver allows, estimated from below from this path's minimum round trip,
   since this end's srtt includes its own queueing) once, when it starts, so a
   slow upstream feeding a fast downstream still fails at about the downstream
-  gap and rarely pipes into a stream its receiver gave up on; the GET drain window
+  gap once opened and rarely pipes into a stream its receiver gave up on; the GET drain window
   also takes the gap once. A pipe whose sink is UDP (pipe_stream, and a QUIC
   pipe's fallback to UDP) keeps 5 s whatever its source, because its UDP
   receiver gives up at 5 s. End to end, a fast last hop still fails a slow
@@ -2879,9 +2889,9 @@ Inbound adapter: a Stream's payload goes into an ordinary StreamHandle,
     not keep the connection charged in the budget, and reads it as not
     throttled. A relay pipe (pipe_stream_on_path) does NOT wait out a
     throttle of its upstream path: it fails at its source gap as before.
-    The pipe's source gap is already capped at the downstream receiver's
-    gap (QuicPath::receiver_gap), and the downstream node cannot see this
-    node's throttle, so it would give up on the stream at that gap anyway;
+    The pipe's post-open source gap is already capped at the downstream
+    receiver's gap (QuicPath::receiver_gap), and the downstream node cannot see
+    this node's throttle, so it would give up on the stream at that gap anyway;
     waiting longer would write into a stream nobody assembles. The throttle cannot tell why a connection was held back:
     a peer sending flat out into the window it was given marks its own
     connection throttled and pauses its other active streams' idle timers,
