@@ -249,8 +249,9 @@ tikv-jemalloc-ctl = { workspace = true, optional = true }
 
 # mimalloc replaces musl's mallocng on Linux musl release builds, avoiding
 # mallocng's multi-threaded lock contention while purging freed pages back to
-# the OS without 2 MiB transparent huge pages (`no_thp`) and using
-# `local_dynamic_tls` for static-pie compatibility across x86_64 and aarch64.
+# the OS. `no_thp` compiles out explicit `madvise(MADV_HUGEPAGE)` hints (paired
+# with `PR_SET_THP_DISABLE` in `bin/freenet.rs`), and `local_dynamic_tls`
+# ensures static-pie compatibility across x86_64 and aarch64.
 [target.'cfg(all(target_os = "linux", target_env = "musl"))'.dependencies]
 mimalloc = { workspace = true }
 

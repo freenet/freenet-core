@@ -54,6 +54,27 @@ impl Launcher {
     /// The production argument vector for the node binary at `exe`.
     #[cfg(target_os = "linux")]
     pub(crate) fn production_at(exe: PathBuf) -> Self {
+        let env: Vec<(OsString, OsString)> = vec![
+            // mimalloc v3 eagerly commits its 1 GiB arena with
+            // PROT_READ|PROT_WRITE on Linux overcommit systems, which counts
+            // against `VmData` / `RLIMIT_DATA` before `sys::apply_caps`
+            // installs the [624 MiB, 1 GiB] data cap. Disabling eager commit
+            // reserves arenas `PROT_NONE` and commits slices on demand so
+            // `RLIMIT_DATA` tracks real heap usage.
+            #[cfg(target_env = "musl")]
+            (
+                OsString::from("MIMALLOC_ARENA_EAGER_COMMIT"),
+                OsString::from("0"),
+            ),
+            // Keep short-lived compile workers single-threaded before
+            // `sys::harden` installs per-thread `PR_SET_NO_NEW_PRIVS` and
+            // `nice(10)`.
+            #[cfg(target_env = "gnu")]
+            (
+                OsString::from("MALLOC_CONF"),
+                OsString::from("background_thread:false"),
+            ),
+        ];
         Self {
             exe,
             args: vec![
@@ -61,7 +82,7 @@ impl Launcher {
                 super::worker::PARENT_PID_ARG.into(),
                 std::process::id().to_string().into(),
             ],
-            env: Vec::new(),
+            env,
             tolerate_stdout_prefix: false,
             #[cfg(all(test, target_os = "linux"))]
             inherit_cpu_hard_secs: None,

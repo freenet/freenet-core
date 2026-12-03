@@ -25,15 +25,16 @@ unsafe impl Sync for JemallocConfPtr {}
 /// override any option at runtime via `MALLOC_CONF` (parsed left-to-right
 /// after `malloc_conf`).
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
-#[allow(non_upper_case_globals)]
 #[used]
 // SAFETY: jemalloc reads the weak unprefixed `const char *malloc_conf` symbol
 // (enabled by `tikv-jemallocator/unprefixed_malloc_on_supported_platforms`)
 // before `main()`. `JemallocConfPtr` is `#[repr(transparent)]` over
-// `*const c_char`, matching the exact C ABI, and `#[used]` prevents
-// `--gc-sections` from discarding the symbol.
+// `*const c_char`, matching the exact C ABI. `#[used]` prevents rustc/LLVM/LTO
+// from discarding the unreferenced static before link time, while
+// `libjemalloc_pic.a`'s live `obtain_malloc_conf` retains it under
+// `--gc-sections`.
 #[unsafe(export_name = "malloc_conf")]
-static malloc_conf: JemallocConfPtr = JemallocConfPtr(
+static MALLOC_CONF: JemallocConfPtr = JemallocConfPtr(
     c"narenas:4,dirty_decay_ms:2000,muzzy_decay_ms:2000,background_thread:true,max_background_threads:1"
         .as_ptr(),
 );
@@ -2291,6 +2292,14 @@ fn set_secure_umask() {
 #[cfg(not(unix))]
 fn set_secure_umask() {}
 
+#[cfg(all(target_os = "linux", target_env = "musl"))]
+fn disable_transparent_huge_pages() {
+    // SAFETY: `PR_SET_THP_DISABLE` with `(1, 0, 0, 0)` is a process-wide
+    // Linux prctl with no pointer arguments; best-effort ignore any failure on
+    // restricted sandboxes/older kernels.
+    let _rc = unsafe { libc::prctl(libc::PR_SET_THP_DISABLE, 1, 0, 0, 0) };
+}
+
 /// Log the umask override at INFO once the tracing subscriber is up.
 /// Operators who configured a non-default umask via systemd `UMask=`,
 /// a wrapper script, or a login shell see the override in normal logs
@@ -2324,6 +2333,14 @@ fn main() {
     // Defense-in-depth: tighten umask BEFORE the tokio runtime spawns
     // any worker threads. See `set_secure_umask` and issue #4196.
     set_secure_umask();
+
+    // Disable transparent huge pages for linux-musl processes so kernels with
+    // `transparent_hugepage=always` or `khugepaged` do not promote mimalloc's
+    // 2 MiB-aligned anonymous arenas into 2 MiB pages (`libmimalloc-sys`'s
+    // `no_thp` feature omits explicit `madvise(MADV_HUGEPAGE)` calls, while
+    // `PR_SET_THP_DISABLE` blocks kernel-driven promotion as well).
+    #[cfg(all(target_os = "linux", target_env = "musl"))]
+    disable_transparent_huge_pages();
 
     use commands::auto_update::{
         EXIT_CODE_UPDATE_NEEDED, SupervisorStatus, UpdateNeededError, supervisor_status,
@@ -4784,12 +4801,14 @@ mod tests {
             ) -> std::ffi::c_int;
         }
 
-        fn read_mallctl<T: Default>(name: &std::ffi::CStr) -> T {
+        // SAFETY precondition for callers: `T` must match the exact C ABI type
+        // documented for `name` in jemalloc's `src/ctl.c`.
+        unsafe fn read_mallctl<T: Default>(name: &std::ffi::CStr) -> T {
             let mut value = T::default();
             let mut len = std::mem::size_of::<T>();
             // SAFETY: `name` is a valid NUL-terminated jemalloc mallctl key,
-            // `value` has the exact C ABI type documented in jemalloc's
-            // `ctl.c`, and `len` is initialized to `size_of::<T>()`.
+            // caller guarantees `T` matches its C ABI type, and `len` is
+            // initialized to `size_of::<T>()`.
             let rc = unsafe {
                 mallctl(
                     name.as_ptr(),
@@ -4805,29 +4824,55 @@ mod tests {
         }
 
         // Verify the exported static pointer itself is non-null and valid ASCII.
-        assert!(!super::malloc_conf.0.is_null());
-        // SAFETY: `malloc_conf.0` points to a `'static` NUL-terminated C string literal.
-        let conf_str = unsafe { std::ffi::CStr::from_ptr(super::malloc_conf.0) }
+        assert!(!super::MALLOC_CONF.0.is_null());
+        // SAFETY: `MALLOC_CONF.0` points to a `'static` NUL-terminated C string literal.
+        let conf_str = unsafe { std::ffi::CStr::from_ptr(super::MALLOC_CONF.0) }
             .to_str()
-            .expect("malloc_conf must be valid UTF-8");
+            .expect("MALLOC_CONF must be valid UTF-8");
+        assert!(conf_str.is_ascii(), "MALLOC_CONF must be ASCII");
         assert!(conf_str.contains("narenas:4"));
         assert!(conf_str.contains("dirty_decay_ms:2000"));
         assert!(conf_str.contains("muzzy_decay_ms:2000"));
         assert!(conf_str.contains("background_thread:true"));
         assert!(conf_str.contains("max_background_threads:1"));
 
-        // Verify jemalloc actually loaded the exported `malloc_conf` symbol
-        // (catches wrong symbol prefix, linker `--gc-sections` stripping, or
-        // ABI mismatch). Skip exact-value checks only if the caller overrode
-        // options via `MALLOC_CONF` in the test environment.
-        let narenas: std::ffi::c_uint = read_mallctl(c"opt.narenas");
-        let dirty_decay_ms: isize = read_mallctl(c"opt.dirty_decay_ms");
-        let muzzy_decay_ms: isize = read_mallctl(c"opt.muzzy_decay_ms");
-        let opt_bg: bool = read_mallctl(c"opt.background_thread");
-        let live_bg: bool = read_mallctl(c"background_thread");
-        let max_bg: usize = read_mallctl(c"opt.max_background_threads");
+        // If `MALLOC_CONF` is set in the caller's environment (e.g. `prof:true`
+        // or empty string), re-exec this single test with `MALLOC_CONF` removed
+        // so the compiled-in defaults are still strictly verified.
+        if std::env::var_os("MALLOC_CONF").is_some() {
+            let exe = std::env::current_exe().expect("resolve current test binary");
+            let status = std::process::Command::new(exe)
+                .env_remove("MALLOC_CONF")
+                .args(["--exact", "tests::jemalloc_reads_exported_malloc_conf"])
+                .status()
+                .expect("spawn clean-env jemalloc test subprocess");
+            assert!(
+                status.success(),
+                "clean-env jemalloc_reads_exported_malloc_conf subprocess failed: {status}"
+            );
+            return;
+        }
 
-        if std::env::var_os("MALLOC_CONF").is_none() {
+        // Verify jemalloc actually loaded the exported `malloc_conf` symbol
+        // (catches wrong symbol prefix or ABI mismatch; note that `#[used]` is
+        // verified for non-test builds where nothing in Rust references
+        // `MALLOC_CONF`).
+        // SAFETY: C ABI types verified against jemalloc `src/ctl.c`.
+        let narenas: std::ffi::c_uint = unsafe { read_mallctl(c"opt.narenas") };
+        // SAFETY: `opt.dirty_decay_ms` is `ssize_t` (`isize`).
+        let dirty_decay_ms: isize = unsafe { read_mallctl(c"opt.dirty_decay_ms") };
+        // SAFETY: `opt.muzzy_decay_ms` is `ssize_t` (`isize`).
+        let muzzy_decay_ms: isize = unsafe { read_mallctl(c"opt.muzzy_decay_ms") };
+        // SAFETY: `opt.background_thread` is `bool`.
+        let opt_bg: bool = unsafe { read_mallctl(c"opt.background_thread") };
+        // SAFETY: `background_thread` is `bool`.
+        let live_bg: bool = unsafe { read_mallctl(c"background_thread") };
+        // SAFETY: `opt.max_background_threads` is `size_t` (`usize`).
+        let max_bg: usize = unsafe { read_mallctl(c"opt.max_background_threads") };
+
+        // Skip exact-value assertions only if the host explicitly installed a
+        // system-wide `/etc/malloc.conf` override.
+        if !std::path::Path::new("/etc/malloc.conf").exists() {
             assert_eq!(narenas, 4, "jemalloc did not apply opt.narenas=4");
             assert_eq!(
                 dirty_decay_ms, 2000,
@@ -4854,13 +4899,35 @@ mod tests {
     fn mimalloc_is_linked_and_handles_multithreaded_allocations() {
         unsafe extern "C" {
             fn mi_version() -> std::ffi::c_int;
+            fn mi_is_in_heap_region(p: *const std::ffi::c_void) -> bool;
         }
         // SAFETY: `mi_version` takes no arguments and returns an integer
-        // encoding the linked mimalloc version (e.g. 301 for v3.0.1).
+        // encoding the linked mimalloc v3 version (e.g. 30302 for v3.3.2).
         let version = unsafe { mi_version() };
         assert!(
-            version >= 200,
-            "expected linked mimalloc version >= 200, got {version}"
+            version >= 30000,
+            "expected linked mimalloc v3 version >= 30000, got {version}"
+        );
+
+        // Verify `#[global_allocator]` routes Rust heap allocations through
+        // mimalloc (would return false if `#[global_allocator]` fell back to
+        // musl `mallocng`).
+        let main_buf = vec![0x5Au8; 4096];
+        // SAFETY: `main_buf.as_ptr()` is a valid live heap pointer.
+        let main_in_heap = unsafe { mi_is_in_heap_region(main_buf.as_ptr().cast()) };
+        assert!(
+            main_in_heap,
+            "main-thread Vec allocation was not served by mimalloc"
+        );
+        drop(main_buf);
+
+        // Verify startup THP disable sets PR_GET_THP_DISABLE.
+        super::disable_transparent_huge_pages();
+        // SAFETY: `PR_GET_THP_DISABLE` with zero args queries process THP state.
+        let thp_disabled = unsafe { libc::prctl(libc::PR_GET_THP_DISABLE, 0, 0, 0, 0) };
+        assert_eq!(
+            thp_disabled, 1,
+            "expected PR_GET_THP_DISABLE == 1 after disable_transparent_huge_pages()"
         );
 
         let handles: Vec<_> = (0..4)
@@ -4870,6 +4937,12 @@ mod tests {
                     for i in 0..64usize {
                         let mut v = vec![(t ^ i) as u8; 1024 + (i * 137)];
                         v.resize(4096 + i * 64, 0xA5);
+                        // SAFETY: `v.as_ptr()` is a valid live heap pointer.
+                        let worker_in_heap = unsafe { mi_is_in_heap_region(v.as_ptr().cast()) };
+                        assert!(
+                            worker_in_heap,
+                            "worker-thread Vec allocation was not served by mimalloc"
+                        );
                         bufs.push(v);
                     }
                     bufs.into_iter().map(|v| v.len()).sum::<usize>()

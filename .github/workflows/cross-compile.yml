@@ -70,6 +70,12 @@ jobs:
           bash scripts/check-x86-64-baseline.sh \
             target/x86_64-unknown-linux-musl/release/freenet \
             target/x86_64-unknown-linux-musl/release/fdev
+          BASELINE_SENTINELS='mi_malloc_aligned mi_free mi_realloc_aligned' \
+            bash scripts/check-x86-64-baseline.sh \
+            target/x86_64-unknown-linux-musl/release/freenet
+
+      - name: Smoke test x86_64 musl freenet binary
+        run: ./target/x86_64-unknown-linux-musl/release/freenet --version
 
       - name: Upload freenet binary
         uses: actions/upload-artifact@v7
@@ -112,6 +118,9 @@ jobs:
         run: |
           cargo build --release --target aarch64-unknown-linux-musl -p freenet
           cargo build --release --target aarch64-unknown-linux-musl -p fdev
+
+      - name: Smoke test arm64 musl freenet binary
+        run: ./target/aarch64-unknown-linux-musl/release/freenet --version
 
       - name: Upload freenet binary
         uses: actions/upload-artifact@v7
