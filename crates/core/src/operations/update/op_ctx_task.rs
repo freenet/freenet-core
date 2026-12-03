@@ -889,10 +889,10 @@ pub(crate) fn resolve_covered_peers(
     } else {
         // Pre-floor or UNKNOWN sender version. Unknown is the common case, not a
         // corner: a node does not learn its gateway's version until #5167
-        // propagates, and simulations default that ack gate OFF. Gating the list
-        // on this lookup too discarded a claim the message in hand had already
-        // proven honourable, which zeroed suppression on the highest-degree
-        // links in production and entirely in simulation.
+        // propagates, and simulations ran with that ack gate OFF until #6552.
+        // Gating the list on this lookup too discarded a claim the message in
+        // hand had already proven honourable, which zeroed suppression on the
+        // highest-degree links in production and entirely in simulation.
         crate::ring::broadcast_coverage::BroadcastOrigin::relayed_list_only(resolved)
     }
 }

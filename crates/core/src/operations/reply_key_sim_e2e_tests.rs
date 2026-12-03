@@ -758,8 +758,11 @@ fn relay_topo(mismatch_node: usize) -> Topo {
 fn relay_subscribe_forwarding_to_a_mismatching_hop_does_not_subscribe_under_its_key() {
     // The seed and the mismatching node's index are chosen so that the request
     // reaches it through a relay (checked by the preconditions below).
-    let seed: u64 = 0x0688_0000_2003;
-    let mismatch_node: usize = 6;
+    // Re-chosen when simulations began connecting natively by default: the
+    // native mesh differs, and 0x0688_0000_2003 with node 6 put the requester
+    // next to the mismatching node.
+    let seed: u64 = 0x0688_0000_2005;
+    let mismatch_node: usize = 3;
     let topo = relay_topo(mismatch_node);
     let (contract, claimed) = contract_pair(0xB1);
     let requested = contract.key();
@@ -831,8 +834,11 @@ fn relay_get_forwarding_to_a_mismatching_hop_is_a_failed_attempt() {
 fn relay_put_forwarding_to_a_mismatching_hop_is_answered_as_the_storer() {
     // The seed and the mismatching node's index are chosen so that the request
     // reaches it through a relay (checked by the preconditions below).
-    let seed: u64 = 0x0688_0000_2003;
-    let mismatch_node: usize = 6;
+    // Re-chosen when simulations began connecting natively by default: the
+    // native mesh differs, and 0x0688_0000_2003 with node 6 put the requester
+    // next to the mismatching node.
+    let seed: u64 = 0x0688_0000_2004;
+    let mismatch_node: usize = 3;
     let topo = relay_topo(mismatch_node);
     let (contract, claimed) = contract_pair(0x66);
     let requested = contract.key();
@@ -878,8 +884,11 @@ fn relay_put_forwarding_to_a_mismatching_hop_is_answered_as_the_storer() {
 /// threshold, so the mismatching reply is a streaming-path PUT reply.
 #[test_log::test]
 fn relay_streaming_put_forwarding_to_a_mismatching_hop_is_answered_as_the_storer() {
-    let seed: u64 = 0x0688_0000_2003;
-    let mismatch_node: usize = 6;
+    // Re-chosen when simulations began connecting natively by default: the
+    // native mesh differs, and the earlier seeds either put the requester
+    // next to the mismatching node or never routed the request through it.
+    let seed: u64 = 0x0688_0000_2008;
+    let mismatch_node: usize = 3;
     let topo = Topo {
         streaming_threshold: Some(STREAMING_THRESHOLD),
         ..relay_topo(mismatch_node)

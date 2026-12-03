@@ -428,8 +428,8 @@ impl BroadcastOrigin {
     /// node does not learn its gateway's version until #5167 propagates, so the
     /// lookup fails closed on exactly the highest-degree links, and the list is
     /// discarded even though the V2 message in hand proves it is honourable.
-    /// In simulation, where that ack gate defaults OFF, it zeroed suppression
-    /// outright.
+    /// In simulations run with that ack gate off (the default until #6552), it
+    /// zeroed suppression outright.
     pub(crate) fn relayed_list_only(covered: HashSet<PeerKey>) -> Self {
         Self {
             sender: None,
