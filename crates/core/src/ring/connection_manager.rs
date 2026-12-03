@@ -2691,9 +2691,13 @@ impl ConnectionManager {
     ///    transient connection, open transport, or configured remote gateway.
     /// 2. **Keep statically configured addresses pinned (#6515)**: when
     ///    `own_addr` was configured in `NodeConfig` (`OwnAddrState::Configured`),
-    ///    peer observations are always ignored regardless of tier or connectivity.
-    ///    Startup's local fallback (`try_set_own_addr`, `OwnAddrState::Fallback`)
-    ///    is always replaced by the first valid peer observation.
+    ///    gateways ignore all peer observations, and non-gateway configured
+    ///    nodes ignore every observation that changes the IP or ring location
+    ///    while still allowing same-IP NAT port rebinds (`location_changed:
+    ///    false`, keeping `OwnAddrState::Configured`). Startup's local fallback
+    ///    (`try_set_own_addr`, `OwnAddrState::Fallback`) is replaced by the
+    ///    first valid peer observation unless it already holds a public address
+    ///    and the observation is non-global (#6378).
     /// 3. **Never downgrade from public to non-global (#6378, #6515)**:
     ///    non-global means [`crate::server::is_private_ip`] or RFC 6598 CGNAT
     ///    (`100.64.0.0/10`, kept local so `is_private_ip` is not widened for the
@@ -2778,11 +2782,21 @@ impl ConnectionManager {
         let location_from_obs = self.location_from_observation.load(Ordering::Acquire);
         let new_public = is_public(&addr);
 
-        match state {
-            OwnAddrState::Configured(_) => {
-                return ObservedAddrOutcome::Ignored;
+        let next_state = match state {
+            OwnAddrState::Configured(prev) => {
+                // Gateways have a fixed listening IP and port: never alter
+                // either from peer observations. Non-gateway statically
+                // configured nodes keep their configured IP and ring location
+                // permanently pinned, while still adopting same-IP NAT port
+                // rebinds with identical location (keeping `Configured`).
+                let same_ip_same_location =
+                    prev.ip() == addr.ip() && Location::from_address(&prev) == new_location;
+                if self.is_gateway || !same_ip_same_location {
+                    return ObservedAddrOutcome::Ignored;
+                }
+                OwnAddrState::Configured(addr)
             }
-            OwnAddrState::Unset => {}
+            OwnAddrState::Unset => OwnAddrState::Observed(addr),
             OwnAddrState::Fallback(prev) => {
                 // Preserve #6378: if startup's fallback already holds a public
                 // address (e.g. `--public-network-address` without a fixed port
@@ -2791,6 +2805,7 @@ impl ConnectionManager {
                 if is_public(&prev) && !new_public {
                     return ObservedAddrOutcome::Ignored;
                 }
+                OwnAddrState::Observed(addr)
             }
             OwnAddrState::Observed(prev) => {
                 let prev_public = is_public(&prev);
@@ -2807,12 +2822,13 @@ impl ConnectionManager {
                 {
                     return ObservedAddrOutcome::Ignored;
                 }
+                OwnAddrState::Observed(addr)
             }
-        }
+        };
 
         // Same atomicity discipline as `set_own_addr`: hold the lock across
         // the mirror writes.
-        *own_addr = OwnAddrState::Observed(addr);
+        *own_addr = next_state;
         *self.telemetry_learned_addr.write() = Some(addr);
         crate::node::network_status::set_external_address(addr);
 
@@ -4171,29 +4187,56 @@ mod tests {
         assert_eq!(cm.get_stored_location(), loc(&public));
     }
 
-    /// #6515: statically configured `own_addr` (public, private, or CGNAT)
-    /// ignores all peer observations (including same-IP port rebinds and
-    /// public upgrades), while startup's local fallback (`try_set_own_addr`)
-    /// is replaced by the first `ObservedAddress` even with active connections
-    /// or a statically configured `--location`.
+    /// #6515: statically configured `own_addr` keeps its IP and location pinned
+    /// (gateways ignore all observations including port rebinds; non-gateway
+    /// configured nodes still adopt same-IP NAT port rebinds without drifting
+    /// IP/location), while startup's local fallback (`try_set_own_addr`) is
+    /// replaced by the first compatible `ObservedAddress` even with active
+    /// connections or a statically configured `--location`.
     #[test]
     fn configured_addrs_stay_pinned_and_startup_fallback_adopts_observation() {
         let public = v4(136, 62, 52, 28);
         let public_rebind = SocketAddr::from(([136, 62, 52, 28], 61000));
+        let same_prefix_other_host = SocketAddr::from(([136, 62, 52, 99], 61000));
         let other_public = v4(8, 8, 8, 8);
+
+        // Statically configured gateway ignores all observations, including
+        // same-IP port rebinds.
+        let gw = make_connection_manager(Some(public), 1, 10, true);
+        assert_eq!(observe(&gw, other_public), ObservedAddrOutcome::Ignored);
+        assert_eq!(observe(&gw, public_rebind), ObservedAddrOutcome::Ignored);
+        assert_eq!(gw.get_own_addr(), Some(public));
+        assert_eq!(gw.get_stored_location(), loc(&public));
+
+        // Statically configured non-gateway peer ignores differing IPs (even
+        // same-/24) and adopts same-IP NAT port rebinds while keeping its IP
+        // permanently pinned as `Configured`.
         let cm = make_connection_manager(Some(public), 1, 10, false);
         assert_eq!(observe(&cm, other_public), ObservedAddrOutcome::Ignored);
-        assert_eq!(observe(&cm, public_rebind), ObservedAddrOutcome::Ignored);
-        assert_eq!(cm.get_own_addr(), Some(public));
+        assert_eq!(
+            observe(&cm, same_prefix_other_host),
+            ObservedAddrOutcome::Ignored
+        );
+        assert_eq!(
+            observe(&cm, public_rebind),
+            ObservedAddrOutcome::Applied {
+                location_changed: false,
+            }
+        );
+        assert_eq!(cm.get_own_addr(), Some(public_rebind));
         assert_eq!(cm.get_stored_location(), loc(&public));
+        assert_eq!(observe(&cm, other_public), ObservedAddrOutcome::Ignored);
+        assert_eq!(cm.get_own_addr(), Some(public_rebind));
 
-        // Statically configured private or CGNAT `own_addr` (e.g. local/VPN
-        // gateway) must never be overwritten by a public observation either.
-        for static_non_global in [v4(10, 0, 0, 5), v4(100, 64, 1, 5)] {
-            let cm = make_connection_manager(Some(static_non_global), 1, 10, true);
-            assert_eq!(observe(&cm, public), ObservedAddrOutcome::Ignored);
-            assert_eq!(cm.get_own_addr(), Some(static_non_global));
-            assert_eq!(cm.get_stored_location(), loc(&static_non_global));
+        // Statically configured private or CGNAT `own_addr` (gateway or peer)
+        // must never be overwritten by a public observation either.
+        for is_gw in [true, false] {
+            for static_non_global in [v4(10, 0, 0, 5), v4(100, 64, 1, 5)] {
+                let cm = make_connection_manager(Some(static_non_global), 1, 10, is_gw);
+                assert_eq!(observe(&cm, public), ObservedAddrOutcome::Ignored);
+                assert_eq!(cm.get_own_addr(), Some(static_non_global));
+                assert_eq!(cm.get_stored_location(), loc(&static_non_global));
+            }
         }
 
         // Startup fallback (`try_set_own_addr(127.0.0.1:...)` before any
@@ -4259,6 +4302,7 @@ mod tests {
         assert_eq!(cm.get_own_addr(), Some(public));
         assert_eq!(observe(&cm, public_rebind), APPLIED_MOVED);
         assert_eq!(cm.get_own_addr(), Some(public_rebind));
+        assert_eq!(cm.get_stored_location(), loc(&public_rebind));
     }
 
     /// #6515: RFC 6598 CGNAT (`100.64.0.0/10`) boundary addresses (including
