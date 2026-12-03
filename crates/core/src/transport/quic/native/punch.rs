@@ -323,11 +323,11 @@ impl PunchBudget {
         let cap = |n: usize| NonZeroUsize::new(n).unwrap_or(NonZeroUsize::MIN);
         Self {
             state: Mutex::new(BudgetState {
-                destinations: lru::LruCache::new(cap(entries)),
+                destinations: lru::LruCache::sparse(cap(entries)),
                 node: None,
-                proven: lru::LruCache::new(cap(proven)),
-                joined: lru::LruCache::new(cap(joined)),
-                addresses: lru::LruCache::new(cap(proven + joined)),
+                proven: lru::LruCache::sparse(cap(proven)),
+                joined: lru::LruCache::sparse(cap(joined)),
+                addresses: lru::LruCache::sparse(cap(proven + joined)),
                 node_allowance: None,
             }),
         }

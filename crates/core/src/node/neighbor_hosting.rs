@@ -273,7 +273,7 @@ impl NeighborHostingManager {
             my_contracts: Arc::new(DashMap::new()),
             my_contracts_digest: Mutex::new((0, 0)),
             neighbor_contracts: DashMap::new(),
-            hosting_request_throttle: Mutex::new(LruCache::new(
+            hosting_request_throttle: Mutex::new(LruCache::sparse(
                 // infallible: HOSTING_STATE_THROTTLE_CACHE_SIZE is 1024 (> 0).
                 NonZeroUsize::new(HOSTING_STATE_THROTTLE_CACHE_SIZE)
                     .expect("HOSTING_STATE_THROTTLE_CACHE_SIZE must be > 0"),

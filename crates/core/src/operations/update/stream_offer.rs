@@ -350,12 +350,12 @@ impl StreamOfferRegistry {
                 active_total: 0,
                 active_per_peer: HashMap::new(),
                 inflight_size: 0,
-                throttle: LruCache::new(
+                throttle: LruCache::sparse(
                     // infallible: INBOUND_OFFER_THROTTLE_CAPACITY is a non-zero constant
                     NonZeroUsize::new(INBOUND_OFFER_THROTTLE_CAPACITY)
                         .expect("INBOUND_OFFER_THROTTLE_CAPACITY is non-zero"),
                 ),
-                peer_reply_window: LruCache::new(
+                peer_reply_window: LruCache::sparse(
                     // infallible: INBOUND_PEER_REPLY_RATE_CAPACITY is a non-zero constant
                     NonZeroUsize::new(INBOUND_PEER_REPLY_RATE_CAPACITY)
                         .expect("INBOUND_PEER_REPLY_RATE_CAPACITY is non-zero"),

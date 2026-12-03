@@ -173,7 +173,7 @@ impl PendingBroadcastStore {
 
     fn with_capacity(capacity: usize) -> Self {
         Self {
-            entries: Mutex::new(LruCache::new(
+            entries: Mutex::new(LruCache::sparse(
                 NonZeroUsize::new(capacity).expect("capacity is non-zero"),
             )),
             evicted_at_capacity: AtomicU64::new(0),

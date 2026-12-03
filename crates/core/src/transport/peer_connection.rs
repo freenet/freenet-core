@@ -1575,8 +1575,8 @@ impl<S: super::Socket, T: TimeSource> PeerConnection<S, T> {
             time_source,
             dispatch: inbound_dispatch::InboundDispatch {
                 inbound_stream_registry: None,
-                dispatched_msg_hashes: lru::LruCache::new(DEDUP_CACHE_CAPACITY),
-                completed_inbound_streams: lru::LruCache::new(COMPLETED_STREAM_MEMORY),
+                dispatched_msg_hashes: lru::LruCache::sparse(DEDUP_CACHE_CAPACITY),
+                completed_inbound_streams: lru::LruCache::sparse(COMPLETED_STREAM_MEMORY),
             },
             rejected_inbound_streams: inbound_budget::RefusedStreams::default(),
             closed_by_stream_refusals: false,

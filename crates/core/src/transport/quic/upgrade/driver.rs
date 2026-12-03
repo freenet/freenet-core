@@ -425,7 +425,7 @@ struct SeedStore {
 impl SeedStore {
     fn new(entries: NonZeroUsize) -> Self {
         Self {
-            filed: lru::LruCache::new(entries),
+            filed: lru::LruCache::sparse(entries),
         }
     }
 
