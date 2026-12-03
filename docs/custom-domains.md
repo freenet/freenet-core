@@ -98,7 +98,7 @@ feature off. In `config.toml` the keys are top-level (there is no table):
 ```toml
 hosted-mode = true
 allowed-host = ["try.freenet.org", "web.freenet.org"]
-custom-domain-targets = ["try.freenet.org", "web.freenet.org"]
+custom-domain-targets = ["web.freenet.org", "try.freenet.org"]
 ```
 
 (CLI: `--custom-domain-target`, repeatable; env
@@ -107,9 +107,8 @@ one of the targets. No hostname is built into the node: every name comes from
 this list.
 The first target is the public origin, used for links to other apps and as
 the CNAME target the verification page tells domain owners to use. Put the
-name you document first (with the example above the page says
-`try.freenet.org`; listing `web.freenet.org` first makes it say that, and
-moves cross-app links there too). Each target should also be an
+name you document first: with the example above the page names
+`web.freenet.org`, and cross-app links go there too. Each target should also be an
 `allowed-host`; for the first one the node logs an error if it is not,
 because the public host's own pages would be refused.
 
@@ -230,9 +229,10 @@ How it works:
   answer to that exact origin. The shell accepts the answer only from the
   source origin and from the iframe it created, stores the key, and then
   starts as usual. If the source has no key, the shell mints a fresh key as
-  before. It also gives up and mints one if the iframe fails to load, has
-  not loaded after 5 seconds, or has loaded but not answered within 1
-  second (for example a 404 because the proxy does not pass the path).
+  before. It also gives up and mints one if the iframe has not loaded after
+  5 seconds, or has loaded but not answered within 1 second. A 404 (for
+  example because the proxy does not pass the path) and a failed load both
+  count as loaded, since the browser shows an error page in the iframe.
 - A key already stored on the receiving origin is never replaced, and a
   shell that has one does not load the handoff page at all. The handoff
   runs once per origin, whatever its outcome, so "New ID" on the new origin

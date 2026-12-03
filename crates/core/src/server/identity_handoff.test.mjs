@@ -200,7 +200,6 @@ function runReceiver({ origin = WEB, protocol = 'https:', storage }) {
         attrs: {},
         style: {},
         loadListeners: [],
-        errorListeners: [],
         parentNode: null,
         contentWindow: frameWindow,
         setAttribute(k, v) {
@@ -208,7 +207,6 @@ function runReceiver({ origin = WEB, protocol = 'https:', storage }) {
         },
         addEventListener(t, f) {
           if (t === 'load') this.loadListeners.push(f);
-          if (t === 'error') this.errorListeners.push(f);
         },
       };
       frames.push(el);
@@ -252,9 +250,6 @@ function runReceiver({ origin = WEB, protocol = 'https:', storage }) {
     listeners,
     load() {
       frames[0].loadListeners.forEach((f) => f());
-    },
-    error() {
-      frames[0].errorListeners.forEach((f) => f());
     },
     // Delays of the timers still pending.
     pending() {
@@ -426,23 +421,6 @@ console.log('receiver');
       s.getItem('__freenet_identity_handoff__') === '1' &&
       !s.map.has('__freenet_user_token__') &&
       r.frames[0].parentNode === null,
-  );
-}
-{
-  const s = makeStorage();
-  const r = runReceiver({ storage: s });
-  r.error();
-  check(
-    'frame load error: done at once, marked, nothing pending',
-    r.doneCount === 1 &&
-      s.getItem('__freenet_identity_handoff__') === '1' &&
-      r.pending().length === 0 &&
-      r.frames[0].parentNode === null,
-  );
-  r.load();
-  check(
-    'load after an error: no request sent',
-    r.frameWindow.posted.length === 0 && r.doneCount === 1,
   );
 }
 {

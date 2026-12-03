@@ -20,7 +20,8 @@
 //! * **Receiver.** A shell page served on an allowed origin, when it has no key
 //!   yet, loads that page in a hidden iframe and waits for the answer
 //!   (`identity_handoff_receiver.js`): up to 5 s for the frame to load, then up
-//!   to 1 s for the reply, ending at once if the frame fails to load. It then
+//!   to 1 s for the reply once it has (a failed load shows an error page and
+//!   counts as loaded, so it too ends after that 1 s). It then
 //!   loads or mints the key as on any other origin. A key already stored is
 //!   never overwritten, and a shell that has one is not delayed. The handoff
 //!   runs once per receiving origin whatever its outcome, so if that attempt
@@ -336,9 +337,8 @@ pub(crate) async fn handoff_page(
     {
         return not_found();
     }
-    // One line per hit, so the source host's traffic can be told apart from
-    // receivers that never reach it. No key or address is logged.
-    tracing::info!("Served the identity-handoff source page");
+    // Debug level because anyone can request it. No key or address is logged.
+    tracing::debug!("Served the identity-handoff source page");
     handoff.source_page()
 }
 

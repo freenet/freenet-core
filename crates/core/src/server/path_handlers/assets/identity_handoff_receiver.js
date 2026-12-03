@@ -9,11 +9,12 @@
 //
 // `done` is always called exactly once, and it is called synchronously when
 // nothing needs to be fetched, so a shell that already has a key is not
-// delayed. Otherwise the wait ends when the reply arrives, when the handoff
-// frame fails to load, REPLY_GRACE_MS after the frame has loaded without a
-// reply (a 404 or a page that never answers), or LOAD_TIMEOUT_MS after it
-// started if the frame never loads. The caller then loads or mints the key
-// as on any other origin.
+// delayed. Otherwise the wait ends when the reply arrives, REPLY_GRACE_MS
+// after the frame has loaded without a reply, or LOAD_TIMEOUT_MS after it
+// started if the frame never loads. A 404, a page that never answers and a
+// failed load all count as loaded: browsers fire no `error` on an iframe,
+// they show an error page and fire `load`. The caller then loads or mints
+// the key as on any other origin.
 //
 // A key already stored here is never overwritten. The handoff runs once per
 // origin: MARK_KEY records that it ran, whatever the outcome, so after
@@ -116,11 +117,12 @@ function freenetIdentityHandoff(sourceOrigin, done) {
       sourceOrigin,
     );
   });
-  frame.addEventListener('error', end);
   frame.setAttribute('aria-hidden', 'true');
   frame.setAttribute('tabindex', '-1');
   frame.setAttribute('referrerpolicy', 'no-referrer');
   frame.style.display = 'none';
+  // Set src before appendChild: some engines fire `load` for about:blank
+  // otherwise, and the reply grace would replace the load limit too early.
   frame.src = sourceOrigin + HANDOFF_PATH;
   timer = setTimeout(end, LOAD_TIMEOUT_MS);
   document.body.appendChild(frame);
