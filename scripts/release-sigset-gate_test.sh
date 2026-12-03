@@ -52,8 +52,20 @@ pred 0.2.171 0.2.172 v0.2.171 nightly v0.2.172-rc1 v0.2.170
 pred ""      0.2.1   v0.2.5
 
 # ---- needs-first ----
-[ "$(FIRST=0.2.172 gate needs-first 0.2.172)" = no ] && ok "previous == first: no extra check" || bad "needs-first 0.2.172"
-[ "$(FIRST=0.2.172 gate needs-first 0.2.173)" = yes ] && ok "previous newer than first: oldest hybrid release verifies too" || bad "needs-first 0.2.173"
+[ "$(gate needs-first 0.2.172 0.2.172)" = no ] && ok "previous == oldest hybrid: no extra check" || bad "needs-first 0.2.172"
+[ "$(gate needs-first 0.2.173 0.2.172)" = yes ] && ok "previous newer than oldest hybrid: it verifies too" || bad "needs-first 0.2.173"
+[ "$(gate needs-first 0.2.171 '')" = no ] && ok "no published hybrid release: no extra check" || bad "needs-first none"
+
+# ---- first-published: the oldest PUBLISHED hybrid release ----
+fp() { # want tags...
+  local want="$1" out; shift
+  out="$(printf '%s\n' "$@" | FIRST=0.2.172 gate first-published)"
+  [ "$out" = "$want" ] && ok "oldest published hybrid release of [$*] is ${want:-none}" || bad "first-published [$*]: got '$out' want '$want'"
+}
+fp 0.2.172 v0.2.174 v0.2.173 v0.2.172 v0.2.171
+fp 0.2.173 v0.2.175 v0.2.173 v0.2.171        # 0.2.172 pulled: the next one
+fp ""      v0.2.171 v0.2.170
+fp 0.2.180 v0.2.180 v0.3.0 nightly v0.2.172-rc1
 
 # ---- run ----
 tmp="$(mktemp -d)"; trap 'rm -rf "$tmp"' EXIT
@@ -71,10 +83,81 @@ runs 0.2.173 0.2.172 "$tmp/d" bogus "$tmp/good" && bad "run accepted a bogus rol
 runs 0.2.173 0.2.172 "$tmp/d" release "$tmp/bad" && bad "run passed when the previous verifier rejected" || ok "run fails when the previous verifier rejects"
 runs 0.2.173 0.2.172 "$tmp/d" release "$tmp/missing" && bad "run passed with no previous binary" || ok "run fails with no previous binary"
 runs 0.2.174 0.2.171 "$tmp/d" release "$tmp/good" && bad "run skipped past N+1" || ok "run fails instead of skipping past N+1"
-if runs 0.2.175 0.2.174 "$tmp/d" release "$tmp/good" "$tmp/first" && grep -qx "first:verify-release $tmp/d --expect release" "$tmp/calls"; then
+if runs 0.2.175 0.2.174 "$tmp/d" release "$tmp/good" 0.2.173 "$tmp/first" && grep -qx "first:verify-release $tmp/d --expect release" "$tmp/calls"; then
   ok "run also verifies with the oldest hybrid release"; else bad "oldest hybrid release not checked"; fi
-runs 0.2.175 0.2.174 "$tmp/d" release "$tmp/good" && bad "run passed without the oldest hybrid binary" || ok "run fails without the oldest hybrid binary"
-runs 0.2.175 0.2.174 "$tmp/d" release "$tmp/good" "$tmp/firstbad" && bad "run passed when the oldest hybrid verifier rejected" || ok "run fails when the oldest hybrid verifier rejects"
+runs 0.2.175 0.2.174 "$tmp/d" release "$tmp/good" && bad "run passed without the oldest hybrid release" || ok "run fails without the oldest hybrid release"
+runs 0.2.175 0.2.174 "$tmp/d" release "$tmp/good" 0.2.173 "$tmp/missing" && bad "run passed without the oldest hybrid binary" || ok "run fails without the oldest hybrid binary"
+runs 0.2.175 0.2.174 "$tmp/d" release "$tmp/good" 0.2.173 "$tmp/firstbad" && bad "run passed when the oldest hybrid verifier rejected" || ok "run fails when the oldest hybrid verifier rejects"
+if runs 0.2.174 0.2.173 "$tmp/d" release "$tmp/good" 0.2.173 "$tmp/firstbad" && ! grep -q firstbad "$tmp/calls"; then
+  ok "run does not re-verify when the previous release IS the oldest hybrid one"; else bad "needless oldest-hybrid check"; fi
+
+# ---- signing-mode ----
+sm() { # want input message name
+  local out; out="$(printf '%s' "$3" | gate signing-mode "$2")"
+  [ "$out" = "$1" ] && ok "signing-mode: $4" || bad "signing-mode $4: got $out"
+}
+sm false ""    "Release v0.2.180"                                              "plain tag push is a normal release"
+sm false false $'Release v0.2.180\n\nFreenet-Release-Signing: normal'          "another trailer value is normal"
+sm false false "Release v0.2.180 mentions Freenet-Release-Signing: recovery"   "the trailer must be its own line"
+sm true  false $'Release v0.2.180\n\nFreenet-Release-Signing: recovery'        "the tag trailer selects recovery"
+sm true  true  ""                                                              "the dispatch input selects recovery"
+
+# ---- sig-policy (the Ed25519 .sig) ----
+[ "$(gate sig-policy false true 2>/dev/null)" = sign ] && ok "sig-policy: normal release with the key signs" || bad "sig-policy normal+key"
+[ "$(gate sig-policy true true 2>/dev/null)" = sign ] && ok "sig-policy: recovery release with the key still signs .sig" || bad "sig-policy recovery+key"
+out="$(gate sig-policy true false 2>&1)"; rc=$?
+[ "$rc" -eq 0 ] && [[ "$out" == *skip* ]] && [[ "$out" == *"::warning"* ]] && ok "sig-policy: recovery without the key exits 0 with a warning" || bad "sig-policy recovery-no-key: rc=$rc $out"
+gate sig-policy false false >/dev/null 2>&1 && bad "sig-policy: normal release without the key passed" || ok "sig-policy: normal release without the key fails"
+
+# ---- recovery-upload, against a fake gh ----
+fake="$tmp/fakebin"; mkdir -p "$fake"
+cat > "$fake/gh" <<'GH'
+#!/bin/sh
+echo "gh $*" >> "$GH_LOG"
+case "$1 $2" in
+  "release view") printf '%s\n' $DRAFT_ASSETS ;;
+  "release upload") exit "${UPLOAD_RC:-0}" ;;
+esac
+GH
+chmod +x "$fake/gh"
+ru() { # draft_assets upload_rc with_sig ; runs in a fresh dir
+  local d="$tmp/ru.$RANDOM"; mkdir -p "$d"; : > "$tmp/ghlog"; : > "$d/out"
+  [ "$3" = yes ] && printf 'sig' > "$d/SHA256SUMS.txt.sig"
+  (cd "$d" && PATH="$fake:$PATH" GH_LOG="$tmp/ghlog" DRAFT_ASSETS="$1" UPLOAD_RC="$2" GITHUB_OUTPUT="$d/out" \
+     bash "$G" recovery-upload v0.2.180 o/r a.tar.gz SHA256SUMS.txt >/dev/null 2>&1); RU_RC=$?; RU_OUT="$d/out"
+}
+ru "a.tar.gz SHA256SUMS.txt SHA256SUMS.txt.sigset" 0 yes
+[ "$RU_RC" -eq 0 ] && ! grep -q "release upload" "$tmp/ghlog" && [ ! -s "$RU_OUT" ] \
+  && ok "recovery-upload: a draft already holding the .sigset exits 0 and uploads nothing" || bad "recovery-upload sigset present: rc=$RU_RC $(cat "$tmp/ghlog")"
+ru "a.tar.gz" 0 yes
+[ "$RU_RC" -eq 1 ] && grep -qx "gh release upload v0.2.180 a.tar.gz SHA256SUMS.txt SHA256SUMS.txt.sig --repo o/r --clobber" "$tmp/ghlog" \
+  && grep -qx "awaiting_offline_sigset=true" "$RU_OUT" \
+  && ok "recovery-upload: uploads with .sig, records the wait, exits 1" || bad "recovery-upload with sig: rc=$RU_RC $(cat "$tmp/ghlog")"
+ru "" 0 no
+[ "$RU_RC" -eq 1 ] && grep -qx "gh release upload v0.2.180 a.tar.gz SHA256SUMS.txt --repo o/r --clobber" "$tmp/ghlog" \
+  && grep -qx "awaiting_offline_sigset=true" "$RU_OUT" \
+  && ok "recovery-upload: uploads without .sig when there is none, exits 1" || bad "recovery-upload no sig: rc=$RU_RC $(cat "$tmp/ghlog")"
+ru "" 1 yes
+[ "$RU_RC" -ne 0 ] && [ ! -s "$RU_OUT" ] \
+  && ok "recovery-upload: a failed upload does not claim to be waiting (the failure notice still fires)" || bad "recovery-upload failed upload: rc=$RU_RC out=$(cat "$RU_OUT")"
+
+# ---- fixture-manifest ----
+FX="$HERE/../crates/core/src/bin/commands/update/release-keys/fixture"
+fm() { # want_rc content name
+  printf '%b' "$2" > "$tmp/m"
+  if gate fixture-manifest "$tmp/m" >/dev/null 2>&1; then rc=0; else rc=1; fi
+  [ "$rc" -eq "$1" ] && ok "fixture-manifest: $3" || bad "fixture-manifest $3: rc=$rc"
+}
+Z="$(printf '0%.0s' $(seq 64))"
+for role in release recovery; do
+  gate fixture-manifest "$FX/$role/SHA256SUMS.txt" >/dev/null 2>&1 && ok "fixture-manifest: the committed $role fixture passes" || bad "committed $role fixture refused"
+done
+fm 0 "$Z  release-signature-fixture-not-installable\n" "one fixture line passes"
+fm 1 "$Z  freenet-x86_64-unknown-linux-musl.tar.gz\n" "a real asset name is refused"
+fm 1 "$Z  release-signature-fixture-not-installable\n$Z  freenet.exe\n" "a real asset after the fixture line is refused"
+fm 1 "$Z  release-signature-fixture-not-installable" "a missing final newline is refused"
+fm 1 "" "an empty manifest is refused"
+fm 1 "$Z  release-signature-fixture-not-installable-x\n" "a near-miss name is refused"
 
 # The default N in the script must match the one release_keys.rs documents.
 first="$(grep -E '^PQ_SIGNING_FIRST_VERSION_DEFAULT=' "$G" | cut -d= -f2)"
@@ -105,9 +188,29 @@ if [ "$(code "$W" '^[[:space:]]*if .*RECOVERY_SIGNATURE.*= true \]; then EXPECT=
    && [ "$(code "$W" 'EXPECT=recovery' | wc -l)" -eq 1 ]; then
   ok "only recovery mode switches the expected key set"
 else bad "EXPECT=recovery is set somewhere other than the recovery-mode line"; fi
-has "$W" 'PREV_VERSION="\$\(gh api --paginate ' "the previous release is listed with --paginate"
-has "$W" '\| bash "\$GATE" predecessor "\$THIS_VERSION"' "the previous release is the real predecessor"
-has "$W" 'FIRST_BIN="\$\(fetch "\$\(bash "\$GATE" first\)"\)"' "the oldest hybrid release is fetched"
+has "$W" 'gh api --paginate "repos/\$\{\{ github\.repository \}\}/releases\?per_page=100" \\$' "the releases are listed with --paginate"
+has "$W" 'PREV_VERSION="\$\(bash "\$GATE" predecessor "\$THIS_VERSION" < "\$TAGS"\)"' "predecessor comes from the release list"
+has "$W" 'FIRST_VERSION="\$\(bash "\$GATE" first-published < "\$TAGS"\)"' "the oldest hybrid release comes from the same list"
+has "$W" 'FIRST_ARGS=\("\$FIRST_VERSION" "\$\(fetch "\$FIRST_VERSION"\)"\)' "the oldest hybrid release is fetched"
+has "$W" '\|\| \{ echo "::error::could not download v\$1' "fetch() reports a failed download"
+has "$W" 'bash _src/scripts/release-sigset-gate\.sh recovery-upload "\$TAG_NAME"' "recovery uploads go through the tested script"
+has "$W" 'bash _src/scripts/release-sigset-gate\.sh sig-policy "\$\{RECOVERY_SIGNATURE:-false\}" "\$KEY_PRESENT"' "the .sig decision goes through the tested script"
+has "$W" 'MODE="\$\(bash _src/scripts/release-sigset-gate\.sh signing-mode ' "the signing mode goes through the tested script"
+has "$W" '^[[:space:]]*bash scripts/release-sigset-gate\.sh fixture-manifest "\$m"$' "the ceremony job refuses non-fixture manifests"
+has "$W" "^[[:space:]]*needs\.attach-to-release\.outputs\.awaiting_offline_sigset != 'true' &&\$" "the failure notice skips the deliberate recovery stop"
+has "$W" '"\$DRAFT_DIR/SHA256SUMS\.txt" \| sha256sum -c -\)$' "recovery verifies with the draft's own tarball, checked against the draft manifest"
+has "$W" '^[[:space:]]*cp "\$TB/freenet-x86_64-unknown-linux-musl\.tar\.gz" freenet-x86_64-unknown-linux-musl\.tar\.gz$' "recovery hands the draft's tarball to Gate A"
+has "$RW" 'git tag -a "v\$VERSION" -m "Release v\$VERSION" -m "Freenet-Release-Signing: recovery"' "release.yml marks a recovery tag"
+has "$RW" 'RECOVERY_INPUT: \$\{\{ inputs\.recovery_signature \}\}' "release.yml reads its recovery input in one place"
+[ "$(grep -c 'inputs\.recovery_signature' "$RW")" -eq 1 ] && ok "release.yml reads inputs.recovery_signature only in the mode step" || bad "release.yml reads inputs.recovery_signature more than once"
+has "$RW" 'if \[ "\$FREENET_RELEASE_SIGNING_KEY_PRESENT" != "true" \] && \[ "\$RECOVERY_SIGNATURE" = true \]; then' "release.yml lets a recovery cut run without the Ed25519 key"
+has "$RW" '^[[:space:]]*elif \[ "\$FREENET_RELEASE_PQ_SIGNING_SEED_PRESENT" != "true" \]; then$' "release.yml requires the PQ seed except in recovery"
+# A recovery tag written by release.yml is read back as recovery by the gate.
+[ "$(printf 'Release v1.2.3\n\nFreenet-Release-Signing: recovery\n' | gate signing-mode false)" = true ] \
+  && ok "the trailer release.yml writes selects recovery in cross-compile.yml" || bad "release.yml trailer not recognised"
+sign_l="$(code_line 'name: Sign SHA256SUMS\.txt \(ed25519\)')"
+mode_l="$(code_line 'name: Resolve the signing mode')"
+[ -n "$mode_l" ] && [ -n "$sign_l" ] && [ "$mode_l" -lt "$sign_l" ] && ok "the signing mode is resolved before anything is signed" || bad "signing mode at $mode_l, signing at $sign_l"
 has "$W" '^[[:space:]]*ASSETS="\$ASSETS SHA256SUMS\.txt\.sigset"' "the uploaded ASSETS include SHA256SUMS.txt.sigset"
 has "$W" '^[[:space:]]*run: bash _src/scripts/check-release-keys\.sh _src$' "attach-to-release refuses placeholder keys"
 has "$RW" '^[[:space:]]*bash scripts/check-release-keys\.sh$' "release.yml preflight refuses placeholder keys"
@@ -125,10 +228,47 @@ has "$W" '^[[:space:]]*WANT="SHA256SUMS\.txt SHA256SUMS\.txt\.sigset SHA256SUMS\
 has "$W" '^[[:space:]]*WANT="SHA256SUMS\.txt SHA256SUMS\.txt\.sigset"$' "Gate B still requires .sigset in recovery mode"
 has "$W" '^[[:space:]]*name: release-signing-dry-run$' "verify-signing-key uploads the release-signed fixture"
 
-# No step of attach-to-release or Gate B may be made non-blocking: that would
-# turn every signature gate above into a no-op.
-coe="$(awk '/^  (attach-to-release|auto-update-selfupdate-canary|verify-x86_64-macos):$/{f=1;next} /^  [a-z0-9-]+:$/{f=0} f && /^[[:space:]]*continue-on-error:/{print NR}' "$W")"
-[ -z "$coe" ] && ok "no continue-on-error in the signature-gated jobs" || bad "continue-on-error at line(s) $coe"
+# Nothing that verifies a signature may be made non-blocking or conditional.
+# Jobs: the build jobs that verify the fixtures, attach-to-release, Gate B.
+# Steps: every step that runs verify-release, the release-key and signing
+# gates, and Gate A / Gate B themselves. (The canary wiring table also pins
+# several of these; this list is the signature gate's own.)
+neutered() { # prints "line: reason" for every violation
+  awk -v gated="$1" '
+    function flush() {
+      if (inblock && job ~ "^(" gated ")$" && (blk ~ /verify-release/ || blk ~ /name: (Refuse placeholder release keys|Resolve the signing mode|Verify the draft.s signature set|Auto-update pre-flight canary|Published release lists the hybrid signature set|Previous release self-updates to this release)/)) {
+        if (blk ~ /\n[ ]+if:/) print start ": if: on " name
+        if (blk ~ /\n[ ]+continue-on-error:/) print start ": continue-on-error on " name
+      }
+      inblock = 0; blk = ""
+    }
+    /^  [a-z0-9_-]+:$/ { flush(); job = $1; sub(":", "", job); next }
+    /^    continue-on-error:/ && job ~ "^(" gated ")$" { print NR ": job-level continue-on-error in " job }
+    /^      - / { flush(); inblock = 1; start = NR; name = $0 }
+    inblock { blk = blk "\n" $0 }
+    END { flush() }
+  ' "$2"
+}
+GATED='build-x86_64-linux|build-arm64-linux|build-arm64-macos|build-x86_64-windows|verify-x86_64-macos|attach-to-release|auto-update-selfupdate-canary'
+v="$(neutered "$GATED" "$W")"
+[ -z "$v" ] && ok "no signature gate is conditional or continue-on-error" || bad "neutered signature gate(s): $v"
+# The check must be able to go red: mutate a copy three ways.
+for m in 'verify-release crates|        continue-on-error: true' \
+         "name: Verify the draft's signature set with this release's binary|        if: always()" \
+         'name: Auto-update pre-flight canary (blocks publish)|        if: false'; do
+  anchor="${m%%|*}"; ins="${m#*|}"
+  awk -v a="$anchor" -v ins="$ins" '{print} index($0, a) && !done && /^      - /{print ins; done=1} index($0, a) && !done && !/^      - /{hold=1}' "$W" > "$tmp/mut.yml"
+  if ! grep -qF "$ins" "$tmp/mut.yml"; then
+    # anchor is inside a run block: insert the key right after that step's `- name:` line.
+    awk -v a="$anchor" -v ins="$ins" '/^      - /{last=NR} {lines[NR]=$0} index($0, a) && !hit {hit=last} END{for(i=1;i<=NR;i++){print lines[i]; if(i==hit) print ins}}' "$W" > "$tmp/mut.yml"
+  fi
+  [ -n "$(neutered "$GATED" "$tmp/mut.yml")" ] && ok "mutation caught: $ins near '$anchor'" || bad "mutation NOT caught: $ins near '$anchor'"
+done
+awk '{print} /^  attach-to-release:$/{print "    continue-on-error: true"}' "$W" > "$tmp/mut.yml"
+[ -n "$(neutered "$GATED" "$tmp/mut.yml")" ] && ok "mutation caught: job-level continue-on-error" || bad "job-level continue-on-error not caught"
+# The Intel macOS job runs only on release tags, and attach-to-release only there too.
+mac_if="$(awk '/^  verify-x86_64-macos:$/{f=1;next} /^  [a-z0-9_-]+:$/{f=0} f && /^    if:/{print}' "$W")"
+[ "$mac_if" = "    if: startsWith(github.ref, 'refs/tags/v')" ] && ok "verify-x86_64-macos runs only for release tags" || bad "verify-x86_64-macos if: '$mac_if'"
 
 echo "$pass passed, $failn failed"
 [ "$failn" -eq 0 ]

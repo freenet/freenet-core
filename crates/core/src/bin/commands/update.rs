@@ -2086,10 +2086,7 @@ pub(super) fn verify_release_manifest_signature(
             quiet,
         );
     }
-    // A key set that does not decode is a fault in THIS build, not in the
-    // release, so it is a plain error: it must not count against the release.
-    let keysets = release_keys::production_keysets()
-        .map_err(|e| anyhow::anyhow!("{e:#}; refusing to install."))?;
+    let keysets = keyset_load_result(release_keys::production_keysets())?;
     verify_manifest_signature_with(
         manifest_bytes,
         sigset,
@@ -2153,6 +2150,15 @@ fn verify_manifest_signature_with(
         );
     }
     Ok(())
+}
+
+/// A baked-in key set that does not decode is a fault in THIS build, not in
+/// the release, so it becomes a plain error: it must never count against the
+/// release.
+fn keyset_load_result(
+    loaded: anyhow::Result<Vec<(release_keys::TrustedKeyset, freenet_crypto::VerifyingKeySet)>>,
+) -> Result<Vec<(release_keys::TrustedKeyset, freenet_crypto::VerifyingKeySet)>> {
+    loaded.map_err(|e| anyhow::anyhow!("{e:#}; refusing to install."))
 }
 
 /// Classify a refused signature set. A build that cannot verify a required
@@ -6754,6 +6760,18 @@ done
             true,
         )
         .expect("absent signature must be allowed while not required");
+    }
+
+    #[test]
+    fn undecodable_baked_keysets_are_not_a_strike_against_the_release() {
+        use release_keys::TrustedKeyset;
+        let err = keyset_load_result(release_keys::decode_keysets(&[
+            (TrustedKeyset::Release, b"not a key set"),
+            (TrustedKeyset::Recovery, b""),
+        ]))
+        .unwrap_err();
+        assert!(!is_release_verification_failure(&err), "{err:#}");
+        assert!(err.to_string().contains("refusing to install"));
     }
 
     #[test]

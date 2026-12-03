@@ -171,18 +171,27 @@ pub(crate) fn production_keysets() -> anyhow::Result<Vec<(TrustedKeyset, Verifyi
     ])
 }
 
-/// Decode each baked-in key set on its own. One that fails to decode is
-/// logged and left out, so the other can still verify releases; the error is
+/// Decode each baked-in key set on its own. One that fails to decode, or lacks
+/// a key for a REQUIRED algorithm, is logged and left out, so the other can still verify releases; the error is
 /// returned only when none decodes. A failure here is a fault in THIS build,
 /// not in any release, which is why callers must not count it against a
 /// release.
-fn decode_keysets(
+pub(crate) fn decode_keysets(
     entries: &[(TrustedKeyset, &[u8])],
 ) -> anyhow::Result<Vec<(TrustedKeyset, VerifyingKeySet)>> {
     let mut out = Vec::with_capacity(entries.len());
     for (role, bytes) in entries {
         match VerifyingKeySet::from_bytes(bytes) {
-            Ok(keys) => out.push((*role, keys)),
+            // An empty or partial set decodes, but could never verify a
+            // release; treat it like one that does not decode.
+            Ok(keys) => match REQUIRED.iter().find(|alg| keys.get(**alg).is_none()) {
+                None => out.push((*role, keys)),
+                Some(alg) => tracing::error!(
+                    key_set = role.name(),
+                    missing = ?alg,
+                    "The baked-in release key set lacks a required algorithm; this build cannot use it"
+                ),
+            },
             Err(e) => tracing::error!(
                 key_set = role.name(),
                 error = ?e,
@@ -672,12 +681,31 @@ mod tests {
         .unwrap();
         assert_eq!(decoded.len(), 1);
         assert_eq!(decoded[0].0, TrustedKeyset::Recovery);
+        // An empty set decodes as a set, but holds no key: unusable.
         let decoded = decode_keysets(&[
             (TrustedKeyset::Release, &good),
             (TrustedKeyset::Recovery, &[]),
         ])
         .unwrap();
+        assert_eq!(decoded.len(), 1);
         assert_eq!(decoded[0].0, TrustedKeyset::Release);
+        // So is a set with an Ed25519 key only.
+        let ed_only = VerifyingKeySet::new(vec![
+            TestSigner::new(21)
+                .keyset()
+                .get(AlgId::ED25519)
+                .unwrap()
+                .clone(),
+        ])
+        .unwrap()
+        .to_bytes();
+        let decoded = decode_keysets(&[
+            (TrustedKeyset::Release, &ed_only),
+            (TrustedKeyset::Recovery, &good),
+        ])
+        .unwrap();
+        assert_eq!(decoded.len(), 1);
+        assert_eq!(decoded[0].0, TrustedKeyset::Recovery);
         assert!(
             decode_keysets(&[
                 (TrustedKeyset::Release, b"x"),
@@ -689,7 +717,12 @@ mod tests {
 
     #[test]
     fn baked_keysets_decode_and_hold_exactly_the_required_algorithms() {
-        for (role, keys) in production_keysets().unwrap() {
+        let decoded = production_keysets().unwrap();
+        // Both must decode: the tolerant decoder would otherwise hide a broken
+        // committed key set behind the other one.
+        let roles: Vec<TrustedKeyset> = decoded.iter().map(|(r, _)| *r).collect();
+        assert_eq!(roles, [TrustedKeyset::Release, TrustedKeyset::Recovery]);
+        for (role, keys) in decoded {
             let algs: Vec<AlgId> = keys.keys().iter().map(|k| k.alg()).collect();
             assert_eq!(algs, REQUIRED.to_vec(), "{} key set", role.name());
         }

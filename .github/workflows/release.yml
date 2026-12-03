@@ -18,6 +18,16 @@ on:
         required: false
         type: boolean
         default: false
+      # #6564. ONLY when the online release key material is lost or retired.
+      # Missing FREENET_RELEASE_SIGNING_KEY / FREENET_RELEASE_PQ_SIGNING_SEED
+      # become warnings, and the tag carries `Freenet-Release-Signing: recovery`
+      # so cross-compile.yml waits for an OFFLINE signature set from the
+      # recovery key set. docs/RELEASING.md, "Recovery signing".
+      recovery_signature:
+        description: 'RECOVERY ONLY: the online signing keys are lost; publish with an offline recovery-key-set signature (docs/RELEASING.md)'
+        required: false
+        type: boolean
+        default: false
 
 # A release ships EXACTLY `ship_sha` plus a version bump (commit B, parent
 # ship_sha), never whatever main is when the run starts, so main need not be
@@ -51,6 +61,8 @@ jobs:
       # `needs.validate.outputs.live == 'true'`, so an empty or missing value
       # skips it (fail closed). See scripts/resolve_release_mode.sh (#5936).
       live: ${{ steps.mode.outputs.live }}
+      # 'true' for a #6564 recovery-signed release (see the input).
+      recovery_signature: ${{ steps.signing_mode.outputs.recovery_signature }}
 
     steps:
       - name: Checkout code
@@ -164,11 +176,30 @@ jobs:
       # "Sign SHA256SUMS.txt" refuses to publish an unsigned release, and that
       # runs after the tag and ~25 minutes of builds; finding a missing key
       # here costs nothing.
+      # #6564: which signing path this release takes. Normalised to
+      # 'true'/'false' here so every later reader sees one value.
+      - name: Resolve the signing mode
+        id: signing_mode
+        env:
+          RECOVERY_INPUT: ${{ inputs.recovery_signature }}
+        run: |
+          if [ "${RECOVERY_INPUT:-false}" = true ]; then
+            echo "recovery_signature=true" >> "$GITHUB_OUTPUT"
+            echo "::warning title=RECOVERY SIGNING::This release will be published with an OFFLINE signature set from the recovery key set. See docs/RELEASING.md, 'Recovery signing'."
+          else
+            echo "recovery_signature=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Verify the release signing key before anything is created
         if: steps.mode.outputs.live == 'true'
         env:
           FREENET_RELEASE_SIGNING_KEY_PRESENT: ${{ secrets.FREENET_RELEASE_SIGNING_KEY != '' }}
+          RECOVERY_SIGNATURE: ${{ steps.signing_mode.outputs.recovery_signature }}
         run: |
+          if [ "$FREENET_RELEASE_SIGNING_KEY_PRESENT" != "true" ] && [ "$RECOVERY_SIGNATURE" = true ]; then
+            echo "::warning title=No SHA256SUMS.txt.sig::FREENET_RELEASE_SIGNING_KEY is not set. This RECOVERY release will publish no SHA256SUMS.txt.sig, so nodes older than #6564, the install scripts, gateway-auto-update.sh and the Docker builds cannot install it."
+            exit 0
+          fi
           if [ "$FREENET_RELEASE_SIGNING_KEY_PRESENT" != "true" ]; then
             echo "::error title=FREENET_RELEASE_SIGNING_KEY not set::cross-compile.yml refuses to publish an unsigned release, so without this secret the release would stop as a draft after the tag and the builds. Restore the secret and re-run."
             exit 1
@@ -182,13 +213,19 @@ jobs:
         if: steps.mode.outputs.live == 'true'
         env:
           FREENET_RELEASE_PQ_SIGNING_SEED_PRESENT: ${{ secrets.FREENET_RELEASE_PQ_SIGNING_SEED != '' }}
+          RECOVERY_SIGNATURE: ${{ steps.signing_mode.outputs.recovery_signature }}
         run: |
           set -euo pipefail
-          if [ "$FREENET_RELEASE_PQ_SIGNING_SEED_PRESENT" != "true" ]; then
+          if [ "$RECOVERY_SIGNATURE" = true ]; then
+            # The seed is not used: the signature set is made offline. The
+            # baked-in key sets must still be real.
+            echo "Recovery signing: FREENET_RELEASE_PQ_SIGNING_SEED is not needed."
+          elif [ "$FREENET_RELEASE_PQ_SIGNING_SEED_PRESENT" != "true" ]; then
             echo "::error title=FREENET_RELEASE_PQ_SIGNING_SEED not set::cross-compile.yml refuses to publish a release without the hybrid signature set (SHA256SUMS.txt.sigset). Set the secret and re-run. See docs/RELEASING.md."
             exit 1
+          else
+            echo "✅ FREENET_RELEASE_PQ_SIGNING_SEED is present."
           fi
-          echo "✅ FREENET_RELEASE_PQ_SIGNING_SEED is present."
           bash scripts/check-release-keys.sh
 
       - name: Resolve + validate version
@@ -858,7 +895,13 @@ jobs:
             echo "✅ Tag v$VERSION already points at $RELEASE_SHA (re-run); not re-pushing"
             exit 0
           fi
-          git tag -a "v$VERSION" -m "Release v$VERSION"
+          # #6564: the trailer is how cross-compile.yml, started by this tag
+          # push, knows to wait for an offline recovery signature set.
+          if [ "${{ needs.validate.outputs.recovery_signature }}" = true ]; then
+            git tag -a "v$VERSION" -m "Release v$VERSION" -m "Freenet-Release-Signing: recovery"
+          else
+            git tag -a "v$VERSION" -m "Release v$VERSION"
+          fi
           git push origin "v$VERSION"
           echo "✅ Created and pushed tag v$VERSION"
 

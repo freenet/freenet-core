@@ -297,8 +297,9 @@ cascade to fire automatically.
   `FREENET_RELEASE_SIGNING_KEY` plus an ML-DSA-87 key derived from
   `FREENET_RELEASE_PQ_SIGNING_SEED`. The **recovery** key set
   (`recovery-keyset.bin`) comes from a separate offline seed Ian holds and is
-  used only if the release key material is lost (`docs/RELEASING.md`,
-  "Recovery signing").
+  used only if the release key material is lost: `release.yml` with
+  `recovery_signature=true` (`docs/RELEASING.md`, "Recovery signing" and
+  "Rotation after a loss").
 - `SHA256SUMS.txt.sig`: the raw Ed25519 signature, for nodes older than #6564,
   `scripts/install.sh`, `scripts/install.ps1`, `scripts/gateway-auto-update.sh`
   and the Docker builds. Keep it published and correct: rolling back to a
