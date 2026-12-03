@@ -26,6 +26,7 @@ pub struct Connection {
 
 impl Connection {
     /// Creates a new connection with the current timestamp.
+    #[cfg(test)]
     pub fn new(location: PeerKeyLocation) -> Self {
         let now = Instant::now();
         Self::new_with_hosting_now(location, now)
