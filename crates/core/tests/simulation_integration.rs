@@ -13394,10 +13394,29 @@ fn test_serve_during_demandless_copy_served_locally_never_dark() {
 /// per network.
 #[test_log::test]
 fn test_get_retry_reaches_single_host_after_one_timeout() {
+    run_get_retry_single_host("get-retry-single-host-timeout", true);
+}
+
+/// The native counterpart of `test_get_retry_reaches_single_host_after_one_timeout`,
+/// on the transport production runs: the same silent single host, with
+/// native connects. A native path to a peer that stops answering is closed
+/// by the dark-path rule (`transport/quic/recycle.rs`, `dark_close_bound`:
+/// about 30-75 s after the silence begins, depending on the round trip) rather
+/// than kept until the attempt deadline, so the requester's GET need not record
+/// a timeout here (measured: it records none). What this pins is the outcome:
+/// the requester still ends up with the state once the host recovers.
+#[test_log::test]
+fn test_get_reaches_single_host_after_it_goes_silent_on_native_connects() {
+    run_get_retry_single_host("get-retry-single-host-native", false);
+}
+
+/// The scenario of the two single-host GET tests. `udp_connect` runs UDP
+/// connects and also asserts the requester's own GET timed out (the premise of
+/// the retry test); with native connects only the outcome is asserted.
+fn run_get_retry_single_host(network_name: &str, udp_connect: bool) {
     use freenet::dev_tool::{Location, NodeLabel, ScheduledOperation, SimNetwork, SimOperation};
 
     const SEED: u64 = 0x5657_0002_0001;
-    const NETWORK_NAME: &str = "get-retry-single-host-timeout";
     setup_deterministic_state(SEED);
 
     let contract = SimOperation::create_test_contract(0x57);
@@ -13416,7 +13435,7 @@ fn test_get_retry_reaches_single_host_after_one_timeout() {
     let rt = create_runtime();
     let mut sim = rt.block_on(async {
         SimNetwork::new_with_node_locations(
-            NETWORK_NAME,
+            network_name,
             1,
             num_nodes,
             6,
@@ -13429,17 +13448,18 @@ fn test_get_retry_reaches_single_host_after_one_timeout() {
         .await
     });
     sim.disable_placement_migration();
-    // UDP connects: the scenario needs the first attempt to TIME OUT against a
-    // silent host that stays connected. A native path to a silent peer is
-    // closed by the dark-path rule (`ACK_WATCH_WINDOW`, 10 s) well inside the
-    // 60 s attempt deadline, so on native the attempt ends as a disconnect,
-    // not a timeout (and the retry still reaches the host once it recovers).
-    sim.with_udp_connect();
+    // The timeout arm runs UDP connects: it needs the first attempt to TIME
+    // OUT against a silent host that stays connected, and a native path to a
+    // silent peer is closed by the dark-path rule instead (see the native
+    // test's doc).
+    if udp_connect {
+        sim.with_udp_connect();
+    }
     sim.wait_for_join_convergence_before_ops(1.0, Duration::from_secs(120));
     sim.with_controlled_op_interval(Duration::from_secs(5));
 
-    let host = NodeLabel::node(NETWORK_NAME, 1);
-    let requester = NodeLabel::node(NETWORK_NAME, 3);
+    let host = NodeLabel::node(network_name, 1);
+    let requester = NodeLabel::node(network_name, 3);
     let mut operations = vec![ScheduledOperation::new(
         host.clone(),
         SimOperation::SeedHostedContract {
@@ -13452,7 +13472,7 @@ fn test_get_retry_reaches_single_host_after_one_timeout() {
     let filler = *SimOperation::create_test_contract(0x58).key().id();
     for _ in 0..24 {
         operations.push(ScheduledOperation::new(
-            NodeLabel::gateway(NETWORK_NAME, 0),
+            NodeLabel::gateway(network_name, 0),
             SimOperation::Get {
                 contract_id: filler,
                 return_contract_code: false,
@@ -13479,7 +13499,7 @@ fn test_get_retry_reaches_single_host_after_one_timeout() {
     ]);
     for _ in 0..15 {
         operations.push(ScheduledOperation::new(
-            NodeLabel::gateway(NETWORK_NAME, 0),
+            NodeLabel::gateway(network_name, 0),
             SimOperation::Get {
                 contract_id: filler,
                 return_contract_code: false,
@@ -13526,11 +13546,13 @@ fn test_get_retry_reaches_single_host_after_one_timeout() {
     let own_timeouts = result
         .node_originator_route_timeouts(&requester)
         .expect("the requester published its ring");
-    assert!(
-        own_timeouts >= 1,
-        "precondition: the requester's own GET must have timed out against its first hop \
-         (originator timeout labels: {own_timeouts})"
-    );
+    if udp_connect {
+        assert!(
+            own_timeouts >= 1,
+            "precondition: the requester's own GET must have timed out against its first hop \
+             (originator timeout labels: {own_timeouts})"
+        );
+    }
 
     let requester_has_state = result
         .node_storages
@@ -28313,9 +28335,9 @@ fn run_put_stop_sim(seed: u64, cost_window: Option<usize>) -> PutStopRun {
 /// closer peer until none is closer, so a copy lands at the nearest-to-key
 /// node. The old rule tested the cost-ranked pick, stopped at the first
 /// descended hop and left the copy far from the key (red with the override
-/// disabled: hosts at 0.063, 0.271, 0.437 and 0.479, nearest node 0.021). The control run, with the router's
-/// pick left alone, reaches the nearest node, so the forced cost pick is what
-/// the assertion tests.
+/// disabled: hosts at 0.063, 0.271, 0.437 and 0.479, nearest node 0.021).
+/// The control run, with the router's pick left alone, reaches the nearest
+/// node, so the forced cost pick is what the assertion tests.
 ///
 /// Far GETs finding the copy is deliberately not asserted here: on main a far
 /// GET also succeeds (the PUT origin and first hop still hold copies, and a GET
