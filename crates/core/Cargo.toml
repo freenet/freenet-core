@@ -242,10 +242,17 @@ lru = { workspace = true }
 libc = { workspace = true }  # For sendmmsg syscall batching on Linux
 
 # jemalloc replaces glibc malloc to prevent memory fragmentation in long-running processes.
-# Only for linux-gnu targets — musl has its own allocator and jemalloc doesn't build on musl.
+# Only for linux-gnu targets (jemalloc does not build on musl).
 [target.'cfg(all(target_os = "linux", target_env = "gnu"))'.dependencies]
 tikv-jemallocator = { workspace = true }
 tikv-jemalloc-ctl = { workspace = true, optional = true }
+
+# mimalloc replaces musl's mallocng on Linux musl release builds, avoiding
+# mallocng's multi-threaded lock contention while purging freed pages back to
+# the OS without 2 MiB transparent huge pages (`no_thp`) and using
+# `local_dynamic_tls` for static-pie compatibility across x86_64 and aarch64.
+[target.'cfg(all(target_os = "linux", target_env = "musl"))'.dependencies]
+mimalloc = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
 winapi = { workspace = true, features = ["shellapi", "sysinfoapi", "wincon", "winuser", "synchapi", "handleapi", "errhandlingapi", "winerror", "winnt", "minwindef", "psapi", "processthreadsapi"] }

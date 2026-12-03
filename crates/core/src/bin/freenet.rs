@@ -2,6 +2,42 @@
 #[global_allocator]
 static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
+#[cfg(all(target_os = "linux", target_env = "musl"))]
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[repr(transparent)]
+struct JemallocConfPtr(*const std::ffi::c_char);
+
+// SAFETY: `JemallocConfPtr` wraps a `'static` pointer to an immutable
+// NUL-terminated C string literal read by jemalloc during initialization.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+unsafe impl Sync for JemallocConfPtr {}
+
+/// Default jemalloc configuration for `linux-gnu` binaries.
+///
+/// Bounds arena count (`narenas:4` instead of `4 * CPUs`), shortens dirty and
+/// muzzy page decay windows (`2000 ms` instead of `10000 ms`), and enables a
+/// single background purge thread (`background_thread:true`,
+/// `max_background_threads:1`) so idle peers return freed pages to the OS
+/// promptly without spawning per-arena background threads. Operators can still
+/// override any option at runtime via `MALLOC_CONF` (parsed left-to-right
+/// after `malloc_conf`).
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[allow(non_upper_case_globals)]
+#[used]
+// SAFETY: jemalloc reads the weak unprefixed `const char *malloc_conf` symbol
+// (enabled by `tikv-jemallocator/unprefixed_malloc_on_supported_platforms`)
+// before `main()`. `JemallocConfPtr` is `#[repr(transparent)]` over
+// `*const c_char`, matching the exact C ABI, and `#[used]` prevents
+// `--gc-sections` from discarding the symbol.
+#[unsafe(export_name = "malloc_conf")]
+static malloc_conf: JemallocConfPtr = JemallocConfPtr(
+    c"narenas:4,dirty_decay_ms:2000,muzzy_decay_ms:2000,background_thread:true,max_background_threads:1"
+        .as_ptr(),
+);
+
 use anyhow::Context;
 use clap::{Parser, Subcommand};
 use freenet::{
@@ -4733,5 +4769,115 @@ mod tests {
         assert!(
             braced_block(isolated, "ifupdate_attempt_claimable(){").contains("reset_backoff();")
         );
+    }
+
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[test]
+    fn jemalloc_reads_exported_malloc_conf() {
+        unsafe extern "C" {
+            fn mallctl(
+                name: *const std::ffi::c_char,
+                oldp: *mut std::ffi::c_void,
+                oldlenp: *mut usize,
+                newp: *mut std::ffi::c_void,
+                newlen: usize,
+            ) -> std::ffi::c_int;
+        }
+
+        fn read_mallctl<T: Default>(name: &std::ffi::CStr) -> T {
+            let mut value = T::default();
+            let mut len = std::mem::size_of::<T>();
+            // SAFETY: `name` is a valid NUL-terminated jemalloc mallctl key,
+            // `value` has the exact C ABI type documented in jemalloc's
+            // `ctl.c`, and `len` is initialized to `size_of::<T>()`.
+            let rc = unsafe {
+                mallctl(
+                    name.as_ptr(),
+                    std::ptr::from_mut(&mut value).cast::<std::ffi::c_void>(),
+                    &mut len,
+                    std::ptr::null_mut(),
+                    0,
+                )
+            };
+            assert_eq!(rc, 0, "mallctl({name:?}) failed with errno {rc}");
+            assert_eq!(len, std::mem::size_of::<T>());
+            value
+        }
+
+        // Verify the exported static pointer itself is non-null and valid ASCII.
+        assert!(!super::malloc_conf.0.is_null());
+        // SAFETY: `malloc_conf.0` points to a `'static` NUL-terminated C string literal.
+        let conf_str = unsafe { std::ffi::CStr::from_ptr(super::malloc_conf.0) }
+            .to_str()
+            .expect("malloc_conf must be valid UTF-8");
+        assert!(conf_str.contains("narenas:4"));
+        assert!(conf_str.contains("dirty_decay_ms:2000"));
+        assert!(conf_str.contains("muzzy_decay_ms:2000"));
+        assert!(conf_str.contains("background_thread:true"));
+        assert!(conf_str.contains("max_background_threads:1"));
+
+        // Verify jemalloc actually loaded the exported `malloc_conf` symbol
+        // (catches wrong symbol prefix, linker `--gc-sections` stripping, or
+        // ABI mismatch). Skip exact-value checks only if the caller overrode
+        // options via `MALLOC_CONF` in the test environment.
+        let narenas: std::ffi::c_uint = read_mallctl(c"opt.narenas");
+        let dirty_decay_ms: isize = read_mallctl(c"opt.dirty_decay_ms");
+        let muzzy_decay_ms: isize = read_mallctl(c"opt.muzzy_decay_ms");
+        let opt_bg: bool = read_mallctl(c"opt.background_thread");
+        let live_bg: bool = read_mallctl(c"background_thread");
+        let max_bg: usize = read_mallctl(c"opt.max_background_threads");
+
+        if std::env::var_os("MALLOC_CONF").is_none() {
+            assert_eq!(narenas, 4, "jemalloc did not apply opt.narenas=4");
+            assert_eq!(
+                dirty_decay_ms, 2000,
+                "jemalloc did not apply opt.dirty_decay_ms=2000"
+            );
+            assert_eq!(
+                muzzy_decay_ms, 2000,
+                "jemalloc did not apply opt.muzzy_decay_ms=2000"
+            );
+            assert!(opt_bg, "jemalloc did not apply opt.background_thread=true");
+            assert!(
+                live_bg,
+                "jemalloc background_thread should be active at runtime"
+            );
+            assert_eq!(
+                max_bg, 1,
+                "jemalloc did not apply opt.max_background_threads=1"
+            );
+        }
+    }
+
+    #[cfg(all(target_os = "linux", target_env = "musl"))]
+    #[test]
+    fn mimalloc_is_linked_and_handles_multithreaded_allocations() {
+        unsafe extern "C" {
+            fn mi_version() -> std::ffi::c_int;
+        }
+        // SAFETY: `mi_version` takes no arguments and returns an integer
+        // encoding the linked mimalloc version (e.g. 301 for v3.0.1).
+        let version = unsafe { mi_version() };
+        assert!(
+            version >= 200,
+            "expected linked mimalloc version >= 200, got {version}"
+        );
+
+        let handles: Vec<_> = (0..4)
+            .map(|t| {
+                std::thread::spawn(move || {
+                    let mut bufs: Vec<Vec<u8>> = Vec::with_capacity(64);
+                    for i in 0..64usize {
+                        let mut v = vec![(t ^ i) as u8; 1024 + (i * 137)];
+                        v.resize(4096 + i * 64, 0xA5);
+                        bufs.push(v);
+                    }
+                    bufs.into_iter().map(|v| v.len()).sum::<usize>()
+                })
+            })
+            .collect();
+        for h in handles {
+            assert!(h.join().expect("allocator thread panicked") > 0);
+        }
     }
 }
