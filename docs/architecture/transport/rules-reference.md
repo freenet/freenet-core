@@ -1918,8 +1918,8 @@ marks them, so joiners try native gateway joins,
 The version ack (#5161) is on, as in production, so default simulations
 connect natively; `disable_gateway_ack_version()` turns it off for a test of
 the pre-#5161 behaviour. In a test build a loopback punch destination is
-counted per socket address, since every simulated node is `::1` and one shared per-host budget
-would refuse most native setups;
+counted per socket address, since every simulated node is `::1` and one
+shared per-host budget would refuse most native setups;
 `"off"` opts a test back to legacy UDP,
 `with_release_quic_data_share` reads the release's own share instead; an unknown value panics;
 tests that start nodes outside SimNetwork, in `crates/core/tests` and through

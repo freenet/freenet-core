@@ -3305,8 +3305,9 @@ impl SimNetwork {
     /// per-node floor to the always-passing
     /// [`Self::SIM_MIGRATION_ENABLED_FLOOR`], so a joiner learns the version of
     /// the gateway (or ack-racing peer) it connects to. The default (the
-    /// production floor) already passes it in this release; this pins it on
-    /// for a test that must not depend on the floor.
+    /// production floor) passes it while this crate's version is at or above
+    /// that floor; this pins it on for a test that must not depend on the
+    /// floor.
     #[allow(dead_code)]
     pub fn enable_gateway_ack_version(&mut self) -> &mut Self {
         self.set_gateway_ack_version_floor(Some(Self::SIM_MIGRATION_ENABLED_FLOOR))

@@ -13369,7 +13369,9 @@ fn test_serve_during_demandless_copy_served_locally_never_dark() {
     );
 }
 
-/// Retry diversity must not cost a single-host contract its only host.
+/// Retry diversity must not cost a single-host contract its only host. The
+/// UDP-connect arm of the scenario; the native arm is
+/// `test_get_reaches_single_host_after_it_goes_silent_on_native_connects`.
 ///
 /// The one host of a contract sits at the key and is the requester's first
 /// hop. It is crashed (messages silently dropped) when the GET starts and
@@ -13399,12 +13401,15 @@ fn test_get_retry_reaches_single_host_after_one_timeout() {
 
 /// The native counterpart of `test_get_retry_reaches_single_host_after_one_timeout`,
 /// on the transport production runs: the same silent single host, with
-/// native connects. A native path to a peer that stops answering is closed
-/// by the dark-path rule (`transport/quic/recycle.rs`, `dark_close_bound`:
-/// about 30-75 s after the silence begins, depending on the round trip) rather
-/// than kept until the attempt deadline, so the requester's GET need not record
-/// a timeout here (measured: it records none). What this pins is the outcome:
-/// the requester still ends up with the state once the host recovers.
+/// native connects. A native path to a peer that stops answering is closed by
+/// the dark-path rule (`transport/quic/recycle.rs`; `dark_close_bound` puts the
+/// latest close at about 67-74 s after the silence begins) rather than kept to
+/// quinn's idle timeout as a UDP session is. Measured on this seed, the
+/// requester's GET records no timeout here, so the timeout premise of the UDP
+/// arm is not asserted; which mechanism ends the first attempt is not pinned.
+/// What this pins is the outcome, on a network that formed native connections:
+/// the requester still ends up with the state once the host recovers (red if
+/// the host never recovers).
 #[test_log::test]
 fn test_get_reaches_single_host_after_it_goes_silent_on_native_connects() {
     run_get_retry_single_host("get-retry-single-host-native", false);
@@ -13448,6 +13453,7 @@ fn run_get_retry_single_host(network_name: &str, udp_connect: bool) {
         .await
     });
     sim.disable_placement_migration();
+    let native_trace = sim.native_wire_trace();
     // The timeout arm runs UDP connects: it needs the first attempt to TIME
     // OUT against a silent host that stays connected, and a native path to a
     // silent peer is closed by the dark-path rule instead (see the native
@@ -13527,6 +13533,12 @@ fn run_get_retry_single_host(network_name: &str, udp_connect: bool) {
         result.is_node_hosting(&host, &contract_key),
         "the host still holds the seeded contract"
     );
+    if !udp_connect {
+        assert!(
+            native_trace.native_established() > 0,
+            "premise: the native arm must form native connections, or it repeats the UDP arm"
+        );
+    }
 
     // Preconditions. Without them the outcome below says nothing about a
     // timed-out hop: this test once passed because the first attempt never
@@ -20120,6 +20132,15 @@ fn run_node_originated_summary_first_put(network_name: &str, ack: bool) -> (u64,
         result.turmoil_result.is_ok(),
         "ack-version cascade sim failed: {:?}",
         result.turmoil_result.err()
+    );
+
+    // Premise for both arms: the gateway's seeding PUT and the node's PUT both
+    // completed, so `delta_sends == 0` in the ack-off arm means the gate stayed
+    // shut, not that the node's PUT never ran.
+    let put_successes = GlobalTestMetrics::client_put_successes();
+    assert_eq!(
+        put_successes, 2,
+        "premise: both PUTs must complete (ack {ack}); got {put_successes} successes"
     );
 
     let delta_sends = GlobalTestMetrics::put_probe_existing_mesh_delta_sends();
