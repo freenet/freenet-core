@@ -89,6 +89,14 @@ const GET_RELAY_PER_HOP_BUDGET: std::time::Duration = std::time::Duration::from_
 /// even the top relay hop times out before the originator (#5829).
 const GET_RELAY_ORIGINATOR_MARGIN: std::time::Duration = std::time::Duration::from_secs(3);
 
+/// Minimum remaining relay budget required to dispatch a downstream forward or
+/// terminal consult (#5829). Strictly below `GET_RELAY_TERMINAL_BUDGET` (12 s)
+/// so an `htl == 1` relay still forwards cleanly after nonzero wall-clock local
+/// `GetQuery` dwell (and can still consult on a fast `NotFound`), while a severe
+/// stall that leaves `< 5 s` skips forwarding instead of sending a doomed
+/// request or blaming a healthy neighbor.
+const GET_RELAY_MIN_FORWARD_BUDGET: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// Single-hop timeout for `GetMsg::FetchCode` -> `CodeResponse` /
 /// `CodeResponseStreaming` header + first-fragment claim (#5829). `FetchCode`
 /// targets a single neighbor that just answered a GET with a code hash, so
@@ -4416,22 +4424,13 @@ fn extract_code_and_params(
 }
 
 /// Pull verified raw WASM bytes for `code_hash` from a single hop via
-/// `GetMsg::FetchCode` -> `CodeResponse` / `CodeResponseStreaming` (#5707).
-#[cfg(test)]
-async fn fetch_remote_code_once(
-    op_manager: &OpManager,
-    peer_addr: SocketAddr,
-    code_hash: CodeHash,
-) -> Result<Arc<ContractCode<'static>>, AssemblyFailure> {
-    fetch_remote_code_once_with_deadline(op_manager, peer_addr, code_hash, None).await
-}
-
-/// [`fetch_remote_code_once`] bounded by an optional outer `relay_deadline`
-/// (#5829). Shares a single `FETCH_CODE_TIMEOUT` budget (clamped by
-/// `relay_deadline`) across the `FetchCode` reply wait and any
-/// `CodeResponseStreaming` first-fragment claim. On the relay path
-/// (`relay_deadline.is_some()`), stream assembly is also bounded by
-/// `relay_deadline` so a slow-loris code stream cannot overrun the hop budget.
+/// `GetMsg::FetchCode` -> `CodeResponse` / `CodeResponseStreaming` (#5707),
+/// bounded by an optional outer `relay_deadline` (#5829). Shares a single
+/// `FETCH_CODE_TIMEOUT` budget (clamped by `relay_deadline`) across the
+/// `FetchCode` reply wait and any `CodeResponseStreaming` first-fragment claim.
+/// On the relay path (`relay_deadline.is_some()`), stream assembly is also
+/// bounded by `relay_deadline` so a slow-loris code stream cannot overrun the
+/// hop budget.
 async fn fetch_remote_code_once_with_deadline(
     op_manager: &OpManager,
     peer_addr: SocketAddr,
@@ -4626,7 +4625,9 @@ async fn fetch_remote_code_once_with_deadline(
                 handle.fragment_gap_limit(),
             );
             let assembled_result = if let Some(deadline) = relay_deadline {
-                match tokio::time::timeout_at(deadline, assemble_fut).await {
+                let remaining =
+                    deadline.saturating_duration_since(op_manager.ring.time_source.now());
+                match tokio::time::timeout(remaining, assemble_fut).await {
                     Ok(res) => res,
                     Err(_elapsed) => {
                         handle.cancel();
@@ -4634,7 +4635,7 @@ async fn fetch_remote_code_once_with_deadline(
                             message: format!(
                                 "CodeResponseStreaming({code_hash}) assembly from {peer_addr} exceeded relay deadline"
                             ),
-                            cause: StreamAbortCause::ClaimTimeout,
+                            cause: StreamAbortCause::Cancelled,
                             peer_caused: false,
                             fragments_received: Some(handle.received_fragments() as u32),
                             total_fragments: Some(handle.total_fragments() as u32),
@@ -4840,7 +4841,10 @@ async fn assemble_code_hash_stream_payload_with_deadline(
                 crate::node::network_status::record_stream_recv_abort_claim_timeout();
             }
             let mut failure = AssemblyFailure::from_failure(&StreamFailure::Claim(e), None, None);
-            if relay_deadline.is_some() && claim_timeout < GET_RELAY_TERMINAL_BUDGET && is_timeout {
+            if relay_deadline.is_some()
+                && claim_timeout < GET_RELAY_MIN_FORWARD_BUDGET
+                && is_timeout
+            {
                 failure.peer_caused = false;
             }
             return Err(failure);
@@ -4852,7 +4856,8 @@ async fn assemble_code_hash_stream_payload_with_deadline(
         handle.fragment_gap_limit(),
     );
     let assembled_result = if let Some(deadline) = relay_deadline {
-        match tokio::time::timeout_at(deadline, assemble_fut).await {
+        let remaining = deadline.saturating_duration_since(op_manager.ring.time_source.now());
+        match tokio::time::timeout(remaining, assemble_fut).await {
             Ok(res) => res,
             Err(_elapsed) => {
                 handle.cancel();
@@ -4860,7 +4865,7 @@ async fn assemble_code_hash_stream_payload_with_deadline(
                     message: format!(
                         "code-hash stream {stream_id} assembly from {peer_addr} exceeded relay deadline"
                     ),
-                    cause: StreamAbortCause::ClaimTimeout,
+                    cause: StreamAbortCause::Cancelled,
                     peer_caused: false,
                     fragments_received: Some(handle.received_fragments() as u32),
                     total_fragments: Some(handle.total_fragments() as u32),
@@ -6192,7 +6197,7 @@ where
                 let consult_candidate = if last_forward_failed
                     || !did_forward
                     || consult_suppressed
-                    || remaining_budget < GET_RELAY_TERMINAL_BUDGET
+                    || remaining_budget < GET_RELAY_MIN_FORWARD_BUDGET
                 {
                     None
                 } else {
@@ -6316,15 +6321,18 @@ where
         // their upstream expires.
 
         // Guard before emitting telemetry or dispatching on the wire: if local
-        // handler dwell or an earlier attempt left less than a terminal budget
-        // (`GET_RELAY_TERMINAL_BUDGET`), skip forwarding so we neither send a
-        // doomed request nor falsely blame a healthy downstream peer.
+        // handler dwell or an earlier attempt left less than the minimum viable
+        // forward budget (`GET_RELAY_MIN_FORWARD_BUDGET`), skip forwarding so
+        // we neither send a doomed request nor falsely blame a healthy peer.
+        // Strictly smaller than `GET_RELAY_TERMINAL_BUDGET` (12 s) so `htl == 1`
+        // relays still forward normally after real wall-clock local `GetQuery`
+        // latency (#5829).
         let pre_forward_budget = if originator_loopback {
             None
         } else {
             let remaining =
                 relay_deadline.saturating_duration_since(op_manager.ring.time_source.now());
-            if remaining < GET_RELAY_TERMINAL_BUDGET {
+            if remaining < GET_RELAY_MIN_FORWARD_BUDGET {
                 last_forward_failed = true;
                 continue;
             }
@@ -6440,9 +6448,9 @@ where
 
         let attempt_timeout =
             relay_deadline.saturating_duration_since(op_manager.ring.time_source.now());
-        if attempt_timeout < GET_RELAY_TERMINAL_BUDGET {
-            // `register_events().await` consumed the remaining slack; exit to
-            // exhaustion without dispatching a starved wait or blaming `peer`.
+        if attempt_timeout.is_zero() {
+            // `register_events().await` consumed the entire remaining budget;
+            // exit to exhaustion without dispatching a 0 ms wait or blaming `peer`.
             last_forward_failed = true;
             continue;
         }
@@ -6751,7 +6759,7 @@ where
                         // peer for timeout.
                         let is_timeout = matches!(e, OrphanStreamError::Timeout);
                         let blame = stream_failure_is_peer_caused(&StreamFailure::Claim(e))
-                            && !(is_timeout && claim_timeout < GET_RELAY_TERMINAL_BUDGET);
+                            && !(is_timeout && claim_timeout < GET_RELAY_MIN_FORWARD_BUDGET);
                         recorder.record_attempt(Some(&peer), AttemptFailure::SendFailure, blame);
                         // Treat as a failed attempt — try another peer.
                         new_visited.mark_visited(peer_addr);
@@ -16442,6 +16450,14 @@ mod code_hash_first_get_tests {
     use crate::operations::route_attempt::driver_test_support::op_manager_with_peers_and_store;
     use crate::operations::test_utils::MockNetworkBridge;
 
+    async fn fetch_remote_code_once(
+        op_manager: &OpManager,
+        peer_addr: SocketAddr,
+        code_hash: CodeHash,
+    ) -> Result<Arc<ContractCode<'static>>, AssemblyFailure> {
+        fetch_remote_code_once_with_deadline(op_manager, peer_addr, code_hash, None).await
+    }
+
     fn clean_contract(
         param_seed: u8,
     ) -> (ContractContainer, ContractKey, Arc<ContractCode<'static>>) {
@@ -17790,8 +17806,8 @@ mod code_hash_first_get_tests {
         }
 
         // 2. Negative case: on htl=1 (12 s budget), greedy answers NotFound
-        //    after 4 s (leaving 8 s < 12 s). Consult must be skipped and
-        //    NotFound sent straight upstream.
+        //    after 8 s (leaving 4 s < GET_RELAY_MIN_FORWARD_BUDGET = 5 s).
+        //    Consult must be skipped and NotFound sent straight upstream.
         {
             let bridge = MockNetworkBridge::new();
             let tx = super::route_attempt_driver_tests::tx_without_bloom_false_positive(
@@ -17829,7 +17845,7 @@ mod code_hash_first_get_tests {
                 .expect("greedy forward arrives");
             assert_eq!(fwd_target, Some(greedy_addr));
 
-            tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+            tokio::time::sleep(std::time::Duration::from_secs(8)).await;
             cb.send(crate::node::WaiterReply::Reply(NetMessage::from(
                 GetMsg::Response {
                     id: tx,
@@ -17881,21 +17897,23 @@ mod code_hash_first_get_tests {
         let peer_addr = peers[0].socket_addr().unwrap();
         let expected_hash = CodeHash::new([0x7b; 32]);
 
-        // Hold the callback open without replying (silent peer).
+        // Hold the callback open without replying (silent peer), and keep
+        // draining `rx` into `_held_open` so background ring tasks stay parked.
         let _responder = tokio::spawn(async move {
             let mut _held_open = Vec::new();
-            let cb = loop {
+            loop {
                 let (cb, msg, _target) = rx.recv().await.expect("FetchCode arrives");
+                _held_open.push(cb);
                 if matches!(
                     msg,
                     NetMessage::V1(NetMessageV1::Get(GetMsg::FetchCode { .. }))
                 ) {
-                    break cb;
+                    break;
                 }
+            }
+            while let Some((cb, _, _)) = rx.recv().await {
                 _held_open.push(cb);
-            };
-            tokio::time::sleep(std::time::Duration::from_secs(120)).await;
-            drop(cb);
+            }
         });
 
         let started = tokio::time::Instant::now();
@@ -17976,11 +17994,106 @@ mod code_hash_first_get_tests {
         assert!(matches!(err.cause, StreamAbortCause::ClaimTimeout));
     }
 
+    /// Regression test for #5829: under real wall-clock time (non-paused
+    /// runtime), an `htl == 1` relay whose local `GetQuery` takes nonzero wall
+    /// time must still forward `htl = 0` downstream instead of skipping it due
+    /// to a strict `remaining < GET_RELAY_TERMINAL_BUDGET` check.
+    #[tokio::test(flavor = "current_thread")]
+    async fn relay_get_htl_one_forwards_under_real_wall_clock_after_local_lookup() {
+        use crate::message::MessageStats;
+
+        let (op_manager, mut rx, peers, _guards, _store) =
+            op_manager_with_peers_and_store("relay-get-real-clock-htl1", 1).await;
+        let upstream_addr: SocketAddr = "127.0.0.1:25313".parse().unwrap();
+        let downstream_addr = peers[0].socket_addr().unwrap();
+        let tx = super::route_attempt_driver_tests::tx_without_bloom_false_positive(
+            &op_manager,
+            upstream_addr,
+        );
+        let instance_id = ContractInstanceId::new([0x7e; 32]);
+        let bridge = MockNetworkBridge::new();
+        let om_for_task = op_manager.clone();
+        let driver = tokio::spawn(async move {
+            drive_relay_get_inner(
+                &om_for_task,
+                &bridge,
+                tx,
+                instance_id,
+                1,
+                upstream_addr,
+                false,
+                VisitedPeers::new(&tx),
+                false,
+                false,
+            )
+            .await
+        });
+
+        let mut held_open = Vec::new();
+        let (fwd_cb, fwd_msg, fwd_target) =
+            tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                loop {
+                    let item = rx.recv().await.expect("channel open");
+                    if item.1.id() == &tx {
+                        return item;
+                    }
+                    held_open.push(item.0);
+                }
+            })
+            .await
+            .expect("htl=1 relay must forward under real wall clock");
+        assert_eq!(
+            fwd_target,
+            Some(downstream_addr),
+            "htl=1 relay must forward downstream after nonzero local lookup time, not short-circuit to upstream"
+        );
+        assert!(matches!(
+            fwd_msg,
+            NetMessage::V1(NetMessageV1::Get(GetMsg::Request { id, htl: 0, .. })) if id == tx
+        ));
+
+        fwd_cb
+            .send(crate::node::WaiterReply::Reply(NetMessage::from(
+                GetMsg::Response {
+                    id: tx,
+                    instance_id,
+                    result: GetMsgResult::NotFound,
+                    hop_count: 1,
+                },
+            )))
+            .await
+            .expect("send NotFound reply");
+
+        let (_nf_cb, nf_msg, nf_target) =
+            tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                loop {
+                    let item = rx.recv().await.expect("channel open");
+                    if item.1.id() == &tx {
+                        return item;
+                    }
+                    held_open.push(item.0);
+                }
+            })
+            .await
+            .expect("upstream NotFound arrives");
+        assert_eq!(nf_target, Some(upstream_addr));
+        assert!(matches!(
+            nf_msg,
+            NetMessage::V1(NetMessageV1::Get(GetMsg::Response {
+                id,
+                result: GetMsgResult::NotFound,
+                ..
+            })) if id == tx
+        ));
+        driver.await.expect("driver join").expect("driver ok");
+    }
+
     /// Regression test for #5829: on a relay hop, missing streams on
-    /// `ResponseStreaming`, `ResponseCodeHashStreaming`, and silent `FetchCode`
-    /// after `ResponseCodeHash` must all terminate at `relay_deadline` (12 s at
+    /// `ResponseStreaming`, `ResponseCodeHashStreaming`, mid-assembly slow-loris
+    /// stalls on `ResponseCodeHashStreaming`, and silent `FetchCode` after
+    /// `ResponseCodeHash` must all terminate at `relay_deadline` (12 s at
     /// `htl = 1`) rather than stalling 60 s (`STREAM_CLAIM_TIMEOUT`) or
-    /// overrunning the hop budget.
+    /// 300 s (`max_inbound_stream_age`).
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn relay_get_post_header_stream_and_fetch_code_respect_relay_deadline() {
         use crate::message::MessageStats;
@@ -17998,12 +18111,14 @@ mod code_hash_first_get_tests {
         enum PostHeaderCase {
             StreamingMissingStream,
             CodeHashStreamingMissingStream,
+            CodeHashStreamingSlowLorisAssembly,
             CodeHashSilentFetchCode,
         }
 
         for case in [
             PostHeaderCase::StreamingMissingStream,
             PostHeaderCase::CodeHashStreamingMissingStream,
+            PostHeaderCase::CodeHashStreamingSlowLorisAssembly,
             PostHeaderCase::CodeHashSilentFetchCode,
         ] {
             let bridge = MockNetworkBridge::new();
@@ -18043,7 +18158,8 @@ mod code_hash_first_get_tests {
                 .expect("forwarded GET arrives");
             assert_eq!(fwd_target, Some(downstream_addr));
 
-            let (reply_delay_secs, reply_msg) = match case {
+            let expect_fetch_code = matches!(case, PostHeaderCase::CodeHashSilentFetchCode);
+            let (reply_delay_secs, reply_msg, partial_handle) = match case {
                 PostHeaderCase::StreamingMissingStream => (
                     4,
                     NetMessage::from(GetMsg::ResponseStreaming {
@@ -18054,6 +18170,7 @@ mod code_hash_first_get_tests {
                         total_size: 4096,
                         includes_contract: true,
                     }),
+                    None,
                 ),
                 PostHeaderCase::CodeHashStreamingMissingStream => (
                     4,
@@ -18065,7 +18182,51 @@ mod code_hash_first_get_tests {
                         total_size: 4096,
                         hop_count: 1,
                     }),
+                    None,
                 ),
+                PostHeaderCase::CodeHashStreamingSlowLorisAssembly => {
+                    // Register a stream with 1 of 2 fragments delivered so
+                    // `claim_or_wait` succeeds immediately, then stall assembly
+                    // past `relay_deadline` (using a long fragment gap limit so
+                    // `relay_deadline`, not fragment inactivity, must cancel it).
+                    let sid = StreamId::next();
+                    let handle =
+                        crate::transport::peer_connection::streaming::StreamHandle::new_quic(
+                            sid, 4096,
+                        );
+                    handle.quic_source().expect("quic source").set_path(
+                        crate::transport::peer_connection::streaming::QuicSourcePath {
+                            rtt: Arc::new(
+                                crate::transport::peer_connection::streaming::PathRtt::new(
+                                    std::time::Duration::from_millis(800),
+                                ),
+                            ),
+                            idle: std::time::Duration::from_secs(30),
+                            throttle: None,
+                        },
+                    );
+                    handle
+                        .push_fragment(1, bytes::Bytes::from(vec![0u8; 2048]))
+                        .expect("push fragment 1");
+                    let handle_ref = handle.clone();
+                    op_manager.orphan_stream_registry().register_test_orphan(
+                        downstream_addr,
+                        sid,
+                        handle,
+                    );
+                    (
+                        4,
+                        NetMessage::from(GetMsg::ResponseCodeHashStreaming {
+                            id: tx,
+                            instance_id,
+                            key,
+                            stream_id: sid,
+                            total_size: 4096,
+                            hop_count: 1,
+                        }),
+                        Some(handle_ref),
+                    )
+                }
                 PostHeaderCase::CodeHashSilentFetchCode => (
                     8,
                     NetMessage::from(GetMsg::ResponseCodeHash {
@@ -18076,6 +18237,7 @@ mod code_hash_first_get_tests {
                         params: params.clone(),
                         hop_count: 1,
                     }),
+                    None,
                 ),
             };
             tokio::time::sleep(std::time::Duration::from_secs(reply_delay_secs)).await;
@@ -18086,6 +18248,7 @@ mod code_hash_first_get_tests {
 
             // Must finish at the shared 12 s relay_deadline and answer NotFound
             // upstream (holding any silent FetchCode callback open meanwhile).
+            let mut saw_fetch_code = false;
             let (_nf_cb, nf_msg, nf_target) =
                 tokio::time::timeout(std::time::Duration::from_secs(15), async {
                     loop {
@@ -18093,11 +18256,29 @@ mod code_hash_first_get_tests {
                         if item.1.id() == &tx {
                             return item;
                         }
+                        if matches!(
+                            item.1,
+                            NetMessage::V1(NetMessageV1::Get(GetMsg::FetchCode { .. }))
+                        ) {
+                            saw_fetch_code = true;
+                        }
                         held_open.push(item.0);
                     }
                 })
                 .await
                 .expect("post-header stall must finish within relay_deadline (#5829)");
+            if expect_fetch_code {
+                assert!(
+                    saw_fetch_code,
+                    "ResponseCodeHash case must have dispatched FetchCode before relay_deadline"
+                );
+            }
+            if let Some(handle_ref) = partial_handle {
+                assert!(
+                    handle_ref.is_cancelled(),
+                    "slow-loris stream assembly exceeding relay_deadline must cancel the handle"
+                );
+            }
             let elapsed = started.elapsed();
             assert!(
                 elapsed >= GET_RELAY_TERMINAL_BUDGET
