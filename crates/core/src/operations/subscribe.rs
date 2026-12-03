@@ -10,7 +10,8 @@
 //!
 //! The wire-format types, the originator-shared helpers
 //! (`InitialRequest`, `prepare_initial_request`,
-//! `complete_local_subscription`, `wait_for_contract_with_timeout_for_relay`),
+//! `complete_local_subscription`, `wait_for_contract_with_timeout_for_relay`,
+//! `wait_for_inflight_put_for_relay`),
 //! the inbound `Unsubscribe` handler, and
 //! `register_downstream_subscriber` survive here because the
 //! drivers consume them.
@@ -148,6 +149,116 @@ pub(super) async fn wait_for_contract_with_timeout_for_relay(
     }
 
     has_contract_for_relay(op_manager, instance_id, originator_loopback).await
+}
+
+/// Check local contract availability for a relay SUBSCRIBE hop, waiting up to
+/// `timeout_ms` only when a PUT for `instance_id` is in flight on this node
+/// (#6513).
+///
+/// Without an in-flight PUT, this returns `LocalContractWait::Missing` after a
+/// single local check (0 ms sleep) so intermediate hops forward immediately
+/// instead of sleeping `CONTRACT_WAIT_TIMEOUT_MS` per hop.
+///
+/// If an in-flight PUT finishes storing while poll 1 is running, the snapshot
+/// taken before poll 1 ensures poll 2 still observes the stored contract. If
+/// the last in-flight PUT exits without storing (error, skip, or cancel), the
+/// completion watch channel wakes the wait immediately instead of burning the
+/// remaining timeout.
+pub(super) async fn wait_for_inflight_put_for_relay(
+    op_manager: &OpManager,
+    instance_id: ContractInstanceId,
+    timeout_ms: u64,
+    originator_loopback: bool,
+) -> Result<LocalContractWait, OpError> {
+    let put_was_inflight = op_manager.has_inflight_put(&instance_id);
+    let store_seq_before = op_manager.contract_store_seq();
+    match has_contract_for_relay(op_manager, instance_id, originator_loopback).await? {
+        LocalContractWait::Missing => {}
+        other @ (LocalContractWait::Found(_) | LocalContractWait::HandlerOverloaded) => {
+            return Ok(other);
+        }
+    }
+
+    let mut put_done = op_manager.subscribe_inflight_put_done(&instance_id);
+    let store_seq_after = op_manager.contract_store_seq();
+    if !put_was_inflight && put_done.is_none() && store_seq_after == store_seq_before {
+        return Ok(LocalContractWait::Missing);
+    }
+
+    // If a PUT completed during poll 1 (`put_done` is `None`), check storage
+    // once without allocating a `contract_waiters` entry. Track
+    // `contract_store_seq` across poll 2 too, so a replacement PUT that both
+    // starts and commits strictly during poll 2 is still caught.
+    if put_done.is_none() {
+        let poll2_seq_before = op_manager.contract_store_seq();
+        match has_contract_for_relay(op_manager, instance_id, originator_loopback).await? {
+            LocalContractWait::Missing => {}
+            other @ (LocalContractWait::Found(_) | LocalContractWait::HandlerOverloaded) => {
+                return Ok(other);
+            }
+        }
+        put_done = op_manager.subscribe_inflight_put_done(&instance_id);
+        if put_done.is_none() && op_manager.contract_store_seq() != poll2_seq_before {
+            return has_contract_for_relay(op_manager, instance_id, originator_loopback).await;
+        }
+    }
+
+    let Some(mut done_rx) = put_done else {
+        return Ok(LocalContractWait::Missing);
+    };
+
+    // Single shared deadline and single `contract_waiters` registration across
+    // any sequential replacement PUTs (e.g. `RequestCodeHash -> NeedCode ->
+    // Request`), bounding total wait to `timeout_ms` without duplicate storage
+    // polls or orphaned `oneshot::Sender` entries on generation turnover.
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
+    let mut notifier = op_manager.wait_for_contract(instance_id);
+    match has_contract_for_relay(op_manager, instance_id, originator_loopback).await? {
+        LocalContractWait::Missing => {}
+        other @ (LocalContractWait::Found(_) | LocalContractWait::HandlerOverloaded) => {
+            return Ok(other);
+        }
+    }
+
+    loop {
+        let woke_by_done = crate::deterministic_select! {
+            _ = &mut notifier => false,
+            _ = done_rx.changed() => true,
+            _ = tokio::time::sleep_until(deadline) => false,
+        };
+
+        if !woke_by_done {
+            return has_contract_for_relay(op_manager, instance_id, originator_loopback).await;
+        }
+
+        // The previous in-flight PUT generation finished. Check whether it
+        // stored the contract, and if not, whether a replacement PUT is now in
+        // flight within the remaining timeout budget.
+        let post_done_seq_before = op_manager.contract_store_seq();
+        match has_contract_for_relay(op_manager, instance_id, originator_loopback).await? {
+            LocalContractWait::Missing => {}
+            other @ (LocalContractWait::Found(_) | LocalContractWait::HandlerOverloaded) => {
+                return Ok(other);
+            }
+        }
+
+        if tokio::time::Instant::now() >= deadline {
+            return Ok(LocalContractWait::Missing);
+        }
+
+        match op_manager.subscribe_inflight_put_done(&instance_id) {
+            Some(next_rx) => {
+                done_rx = next_rx;
+            }
+            None => {
+                if op_manager.contract_store_seq() != post_done_seq_before {
+                    return has_contract_for_relay(op_manager, instance_id, originator_loopback)
+                        .await;
+                }
+                return Ok(LocalContractWait::Missing);
+            }
+        }
+    }
 }
 
 /// Outcome of [`prepare_initial_request`]: the decision about how to originate

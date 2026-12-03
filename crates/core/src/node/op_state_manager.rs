@@ -169,6 +169,21 @@ pub(crate) struct OpManager {
     /// Operations can register to be notified when a specific contract is stored.
     contract_waiters:
         Arc<Mutex<std::collections::HashMap<ContractInstanceId, Vec<oneshot::Sender<()>>>>>,
+    /// Tracks contracts with an active local or relayed PUT on this node (#6513).
+    ///
+    /// Relay SUBSCRIBE hops consult this map so they only wait up to
+    /// `CONTRACT_WAIT_TIMEOUT_MS` when a PUT for the requested contract is
+    /// actually in flight locally, and forward immediately otherwise.
+    ///
+    /// Bounded-exemption invariant: every guard is held across local storage
+    /// (dropped before downstream forwarding after `relay_put_store_or_skip`
+    /// and before `maybe_subscribe_child` on client PUTs) or by `put_contract`
+    /// bounded by handler timeouts, and removed unconditionally on drop.
+    inflight_puts: Arc<DashMap<ContractInstanceId, InflightPutEntry>>,
+    /// Monotonic counter incremented on every `notify_contract_stored` call
+    /// (#6513) so `wait_for_inflight_put_for_relay` detects a PUT that both
+    /// started and finished storing during poll 1 at two atomic loads cost.
+    contract_store_seq: Arc<std::sync::atomic::AtomicU64>,
     /// Neighbor hosting manager for tracking neighbor contract hosting
     pub neighbor_hosting: Arc<NeighborHostingManager>,
     /// Fan-out payload-mix accumulator (#3335): which arm of the broadcast
@@ -395,15 +410,17 @@ pub(crate) struct OpManager {
     /// the client driver owns cross-peer retry. Rejects duplicate
     /// inbound `SubscribeMsg::Request`.
     pub(crate) active_relay_subscribe_txs: Arc<DashSet<Transaction>>,
-    /// Same role as `active_relay_get_txs` but for CONNECT relay.
-    /// Rejects duplicate inbound `ConnectMsg::Request` — prevents
-    /// bloom-filter rekey re-entries and uphill-retry false-positive
-    /// retransmissions from spawning
-    /// redundant drivers. The driver covers the Request→Response
-    /// forward path; Rejected within-relay retries and ConnectFailed
-    /// downstream propagation stay on legacy `process_message`, gated
-    /// by the dedup set's absence on those branches.
-    pub(crate) active_relay_connect_txs: Arc<DashSet<Transaction>>,
+    /// In-flight CONNECT relay drivers keyed by transaction ID, storing the
+    /// `upstream_addr` each active driver is serving. Same-upstream duplicates
+    /// are dropped silently while distinct-upstream sibling branches receive an
+    /// immediate `Rejected` instead of stalling until `OPERATION_TTL` (#6512).
+    pub(crate) active_relay_connect_txs: Arc<DashMap<Transaction, SocketAddr>>,
+    /// CONNECT transactions this node has already relayed, remembered past the
+    /// driver's lifetime so DFS backtracking branches that reach an already
+    /// exhausted relay reject immediately instead of spawning a new relay
+    /// driver and re-exploring the neighbor table (#6512).
+    pub(crate) recent_relay_connect_requests:
+        Arc<crate::operations::update::recent_requests::RecentRelayedRequests>,
     /// Count of client-originated operation drivers currently running.
     /// Bumped by `ClientOpGuard::new` (held inside each `run_client_*`
     /// task) and decremented when the guard is dropped. Read by the
@@ -452,6 +469,8 @@ impl Clone for OpManager {
             peer_ready: self.peer_ready.clone(),
             is_gateway: self.is_gateway,
             contract_waiters: self.contract_waiters.clone(),
+            inflight_puts: self.inflight_puts.clone(),
+            contract_store_seq: self.contract_store_seq.clone(),
             neighbor_hosting: self.neighbor_hosting.clone(),
             payload_mix: self.payload_mix.clone(),
             outbound_mix: self.outbound_mix.clone(),
@@ -493,6 +512,7 @@ impl Clone for OpManager {
             related_fetches: self.related_fetches.clone(),
             active_relay_subscribe_txs: self.active_relay_subscribe_txs.clone(),
             active_relay_connect_txs: self.active_relay_connect_txs.clone(),
+            recent_relay_connect_requests: self.recent_relay_connect_requests.clone(),
             inflight_client_ops: self.inflight_client_ops.clone(),
             inflight_client_op_deadlines: self.inflight_client_op_deadlines.clone(),
             shutting_down: self.shutting_down.clone(),
@@ -517,6 +537,47 @@ pub(crate) struct ClientOpGuard {
     counter: Arc<AtomicUsize>,
     deadlines: Arc<ClientOpDeadlines>,
     id: u64,
+}
+
+struct InflightPutEntry {
+    count: usize,
+    /// Dropped when `count` reaches 0, waking any `watch::Receiver<()>`
+    /// waiting for in-flight PUTs on this contract to complete.
+    done_tx: tokio::sync::watch::Sender<()>,
+}
+
+/// RAII guard tracking an in-flight PUT for a specific contract on this node
+/// (#6513).
+///
+/// Construct via [`OpManager::track_inflight_put`] before spawning a PUT
+/// driver (or entering `put_contract`) and hold it for the driver's lifetime.
+/// Dropping the last guard for a contract removes the map entry and closes its
+/// completion watch channel so waiting SUBSCRIBE relays wake promptly.
+#[must_use = "dropping InflightPutGuard immediately clears the in-flight PUT entry"]
+pub(crate) struct InflightPutGuard {
+    inflight_puts: Arc<DashMap<ContractInstanceId, InflightPutEntry>>,
+    instance_id: ContractInstanceId,
+}
+
+impl Drop for InflightPutGuard {
+    fn drop(&mut self) {
+        let removed = match self.inflight_puts.entry(self.instance_id) {
+            dashmap::mapref::entry::Entry::Occupied(mut entry) => {
+                debug_assert!(entry.get().count > 0);
+                let next = entry.get().count.saturating_sub(1);
+                if next == 0 {
+                    Some(entry.remove())
+                } else {
+                    entry.get_mut().count = next;
+                    None
+                }
+            }
+            dashmap::mapref::entry::Entry::Vacant(_) => None,
+        };
+        // Drop `done_tx` outside the DashMap shard guard so waking waiters
+        // never runs while holding the tracker shard lock.
+        drop(removed);
+    }
 }
 
 /// How long the shutdown drain may still wait for each in-flight
@@ -799,7 +860,8 @@ impl OpManager {
         let active_relay_update_txs: Arc<DashSet<Transaction>> = Arc::new(DashSet::new());
         let active_relay_put_txs: Arc<DashSet<Transaction>> = Arc::new(DashSet::new());
         let active_relay_subscribe_txs: Arc<DashSet<Transaction>> = Arc::new(DashSet::new());
-        let active_relay_connect_txs: Arc<DashSet<Transaction>> = Arc::new(DashSet::new());
+        let active_relay_connect_txs: Arc<DashMap<Transaction, SocketAddr>> =
+            Arc::new(DashMap::new());
 
         // Verify-soon checks of this node's own originated UPDATEs (#6143).
         // Started here so every node builder gets it; the task reaches the
@@ -863,12 +925,20 @@ impl OpManager {
             .hosting_time_source_override
             .clone()
             .unwrap_or_else(|| Arc::new(InstantTimeSrc::new()));
-        let interest_manager = Arc::new(crate::ring::interest::InterestManager::new(
-            interest_time_source,
-        ));
+        let interest_manager = Arc::new(
+            crate::ring::interest::InterestManager::new_with_memory_limit(
+                interest_time_source,
+                config.effective_memory_limit_bytes(
+                    crate::ring::interest::INTEREST_DELTA_CACHE_FALLBACK_TOTAL_RAM_BYTES,
+                ),
+            ),
+        );
 
         // Start background sweep task for interest expiration
-        crate::ring::interest::InterestManager::start_sweep_task(interest_manager.clone());
+        task_monitor.register(
+            "interest_sweep",
+            crate::ring::interest::InterestManager::start_sweep_task(interest_manager.clone()),
+        );
 
         // Extract streaming config from NodeConfig
         let streaming_threshold = config.config.network_api.streaming_threshold;
@@ -880,7 +950,10 @@ impl OpManager {
 
         // Create orphan stream registry and start GC task
         let orphan_stream_registry = Arc::new(OrphanStreamRegistry::new());
-        OrphanStreamRegistry::start_gc_task(orphan_stream_registry.clone());
+        task_monitor.register(
+            "orphan_stream_gc",
+            OrphanStreamRegistry::start_gc_task(orphan_stream_registry.clone()),
+        );
 
         // Bounded periodic UPDATE-propagation summary emitter (#4281). The
         // background task drains the per-contract counters and logs a single
@@ -912,6 +985,8 @@ impl OpManager {
             peer_ready,
             is_gateway,
             contract_waiters,
+            inflight_puts: Arc::new(DashMap::new()),
+            contract_store_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             neighbor_hosting,
             outbound_mix: Arc::new(
                 crate::node::network_bridge::outbound_message_mix::OutboundMix::new(),
@@ -983,7 +1058,7 @@ impl OpManager {
             active_relay_get_txs,
             outbound_payload_budget:
                 super::outbound_budget::OutboundPayloadBudget::for_memory_limit(
-                    crate::wasm_runtime::read_total_ram_bytes().unwrap_or(
+                    config.effective_memory_limit_bytes(
                         super::outbound_budget::OUTBOUND_PAYLOAD_FALLBACK_TOTAL_RAM_BYTES,
                     ),
                 ),
@@ -1001,6 +1076,12 @@ impl OpManager {
             related_fetches: Arc::new(crate::contract::related_fetch::RelatedFetches::default()),
             active_relay_subscribe_txs,
             active_relay_connect_txs,
+            recent_relay_connect_requests: Arc::new(
+                crate::operations::update::recent_requests::RecentRelayedRequests::with_limits(
+                    crate::operations::connect::CONNECT_RECENT_TX_RETENTION,
+                    crate::operations::connect::CONNECT_RECENT_TX_GENERATION_CAP,
+                ),
+            ),
             inflight_client_ops: Arc::new(AtomicUsize::new(0)),
             inflight_client_op_deadlines: Arc::new(ClientOpDeadlines::default()),
             shutting_down: Arc::new(AtomicBool::new(false)),
@@ -2237,6 +2318,8 @@ impl OpManager {
     /// here when we remove all senders for the key. The send() will fail silently
     /// for dropped receivers, which is harmless.
     pub fn notify_contract_stored(&self, key: &ContractKey) {
+        self.contract_store_seq
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
         let mut waiters = self.contract_waiters.lock();
         if let Some(senders) = waiters.remove(key.id()) {
             let count = senders.len();
@@ -2266,6 +2349,63 @@ impl OpManager {
     /// Returns the number of entries in the contract_waiters map.
     pub fn contract_waiters_count(&self) -> u32 {
         self.contract_waiters.lock().len() as u32
+    }
+
+    pub(crate) fn contract_store_seq(&self) -> u64 {
+        self.contract_store_seq
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Mark a PUT for `instance_id` as in flight on this node until the
+    /// returned [`InflightPutGuard`] is dropped (#6513).
+    ///
+    /// Concurrent PUTs for the same contract share a refcounted entry; the
+    /// entry is removed and its completion watch channel closed only when the
+    /// last guard drops.
+    pub(crate) fn track_inflight_put(&self, instance_id: ContractInstanceId) -> InflightPutGuard {
+        match self.inflight_puts.entry(instance_id) {
+            dashmap::mapref::entry::Entry::Occupied(mut entry) => {
+                entry.get_mut().count = entry
+                    .get()
+                    .count
+                    .checked_add(1)
+                    .expect("inflight_puts refcount overflow");
+            }
+            dashmap::mapref::entry::Entry::Vacant(entry) => {
+                let (done_tx, _rx) = tokio::sync::watch::channel(());
+                entry.insert(InflightPutEntry { count: 1, done_tx });
+            }
+        }
+        InflightPutGuard {
+            inflight_puts: self.inflight_puts.clone(),
+            instance_id,
+        }
+    }
+
+    /// Returns `true` if at least one PUT for `instance_id` is currently in
+    /// flight on this node (#6513).
+    pub(crate) fn has_inflight_put(&self, instance_id: &ContractInstanceId) -> bool {
+        self.inflight_puts.contains_key(instance_id)
+    }
+
+    /// Subscribe to completion of the currently in-flight PUT(s) for
+    /// `instance_id`, if any (#6513).
+    ///
+    /// Returns `None` when no PUT for `instance_id` is in flight. When `Some`,
+    /// `rx.changed().await` resolves as soon as the last guard for that entry
+    /// drops (closing the sender).
+    pub(crate) fn subscribe_inflight_put_done(
+        &self,
+        instance_id: &ContractInstanceId,
+    ) -> Option<tokio::sync::watch::Receiver<()>> {
+        self.inflight_puts
+            .get(instance_id)
+            .map(|entry| entry.done_tx.subscribe())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn inflight_puts_len(&self) -> usize {
+        self.inflight_puts.len()
     }
 
     /// Returns a reference to the orphan stream registry.
@@ -3043,7 +3183,7 @@ async fn garbage_cleanup_task(
     active_relay_update_txs: Arc<DashSet<Transaction>>,
     active_relay_put_txs: Arc<DashSet<Transaction>>,
     active_relay_subscribe_txs: Arc<DashSet<Transaction>>,
-    active_relay_connect_txs: Arc<DashSet<Transaction>>,
+    active_relay_connect_txs: Arc<DashMap<Transaction, SocketAddr>>,
 ) {
     const CLEANUP_INTERVAL: Duration = Duration::from_secs(5);
     /// How often to clean up stale contract_waiters entries (every N ticks).
@@ -6485,6 +6625,76 @@ mod tests {
              the full drain_timeout for a driver that's no longer \
              alive."
         );
+    }
+
+    /// `InflightPutGuard` refcounts concurrent PUTs for the same contract,
+    /// isolates distinct contracts, removes the entry and closes its watch
+    /// channel only when the last guard drops, and cleans up on panic (#6513).
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn inflight_put_guard_refcounts_isolates_contracts_and_clears_on_panic() {
+        let (op_manager, _rx, _peers, _guards) =
+            crate::operations::route_attempt::driver_test_support::op_manager_with_peers(
+                "inflight-put-guard-raii",
+                1,
+            )
+            .await;
+
+        let id_a = ContractInstanceId::new([0xA1; 32]);
+        let id_b = ContractInstanceId::new([0xB2; 32]);
+
+        assert!(!op_manager.has_inflight_put(&id_a));
+        assert!(op_manager.subscribe_inflight_put_done(&id_a).is_none());
+        assert_eq!(op_manager.inflight_puts_len(), 0);
+
+        let g_a1 = op_manager.track_inflight_put(id_a);
+        let g_a2 = op_manager.track_inflight_put(id_a);
+        let g_b = op_manager.track_inflight_put(id_b);
+
+        assert!(op_manager.has_inflight_put(&id_a));
+        assert!(op_manager.has_inflight_put(&id_b));
+        assert_eq!(op_manager.inflight_puts_len(), 2);
+
+        let mut done_a = op_manager
+            .subscribe_inflight_put_done(&id_a)
+            .expect("id_a has in-flight PUT");
+
+        // Dropping one of two guards for id_a must keep id_a tracked and keep
+        // the completion watch open.
+        drop(g_a1);
+        assert!(op_manager.has_inflight_put(&id_a));
+        assert_eq!(op_manager.inflight_puts_len(), 2);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(10), done_a.changed())
+                .await
+                .is_err(),
+            "watch must remain pending while a second guard for id_a is still alive"
+        );
+
+        // Dropping the last guard for id_a removes the entry and closes the
+        // watch immediately without disturbing id_b.
+        drop(g_a2);
+        assert!(!op_manager.has_inflight_put(&id_a));
+        assert!(op_manager.has_inflight_put(&id_b));
+        assert_eq!(op_manager.inflight_puts_len(), 1);
+        assert!(
+            done_a.changed().await.is_err(),
+            "watch must close when the last guard for id_a drops"
+        );
+
+        drop(g_b);
+        assert!(!op_manager.has_inflight_put(&id_b));
+        assert_eq!(op_manager.inflight_puts_len(), 0);
+
+        // A panic while holding the guard must still drop and clean up.
+        let panic_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = op_manager.track_inflight_put(id_a);
+            assert!(op_manager.has_inflight_put(&id_a));
+            assert_eq!(op_manager.inflight_puts_len(), 1);
+            panic!("simulated PUT driver panic");
+        }));
+        assert!(panic_res.is_err());
+        assert!(!op_manager.has_inflight_put(&id_a));
+        assert_eq!(op_manager.inflight_puts_len(), 0);
     }
 
     /// Source-grep pin: the four handshake-participating atomic ops

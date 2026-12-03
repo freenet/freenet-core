@@ -193,6 +193,27 @@ impl BackgroundTaskMonitor {
         self.inner.lock().iter().map(|task| task.name).collect()
     }
 
+    /// Abort every background task registered with this monitor (including any
+    /// registered via a [`LateRegistrar`]). Used by paused-time unit tests so
+    /// advancing virtual time by days does not trigger burst ticks or background
+    /// maintenance prunes on detached tasks.
+    #[cfg(test)]
+    pub fn abort_all(&self) {
+        let tasks = std::mem::take(&mut *self.inner.lock());
+        for task in tasks {
+            task.handle.abort();
+        }
+        let aborts = {
+            let mut late = self.late.aborts.lock();
+            late.0 = true;
+            std::mem::take(&mut late.1)
+        };
+        for abort in aborts {
+            abort.abort();
+        }
+        self.late.pending.lock().clear();
+    }
+
     /// Whether `wait_for_any_exit` has drained this monitor, so a new
     /// registration would not be monitored.
     #[cfg_attr(not(test), allow(dead_code))]

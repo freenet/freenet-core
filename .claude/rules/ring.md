@@ -54,14 +54,16 @@ WHEN accepting a new connection (should_accept):
      DEFAULT_MIN_CONNECTIONS). Two-tier routing needs enough long links left
      after the 2-slot base-lattice reserve; below the network's own
      minimum-degree target a node can't sustain the structure. The gate reads
-     the built max (NetworkApiConfig::connection_limit().max: 64 by default
+     the built max (Config::connection_limit().max: 64 by default
      for regular peers, 200 for gateways, lowered to the QUIC connection cap
-     while the node may carry QUIC data, but never below
+     while the node may carry QUIC data, where non-gateway/non-hosted desktop
+     peers cap effective QUIC memory at 2 GiB / 80 connections, but never below
      min-number-of-connections), NOT the live connection count. On defaults
      that is at least 25, so production peers are active. The exception: an
      operator who set min-number-of-connections below 25 on a host under about
-     530 MiB (QUIC cap 24) runs below the floor with data on, and the lattice
-     turns itself off there. Otherwise the floor's job is to keep the sparse
+     530 MiB (QUIC cap 24; Desktop never raises a smaller host limit) runs below
+     the floor with data on, and the lattice turns itself off there. Otherwise
+     the floor's job is to keep the sparse
      simulation suite (configs top out at max=16) at its pre-lattice baseline;
      production-scale sim tests (max=64 or gateway max=200) exercise the
      lattice.

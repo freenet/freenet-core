@@ -4128,6 +4128,11 @@ impl SimNetwork {
                     // change of the node default does not move simulations.
                     transport_quic: Some(crate::transport::quic::QuicMode::PREFER.to_string()),
                     quic_data_percent: Some("100".to_string()),
+                    // Pin uncapped in simulations unless a test opts in via
+                    // `with_node_total_bandwidth_limit`, so UDP-only sims
+                    // (`with_transport_quic("off")`, where EgressCap uses RealTime)
+                    // and throughput sims are unaffected by the production peer default (#6045).
+                    total_bandwidth_limit: Some(0),
                     ..Default::default()
                 },
                 ..Default::default()
@@ -4252,6 +4257,11 @@ impl SimNetwork {
                     // change of the node default does not move simulations.
                     transport_quic: Some(crate::transport::quic::QuicMode::PREFER.to_string()),
                     quic_data_percent: Some("100".to_string()),
+                    // Pin uncapped in simulations unless a test opts in via
+                    // `with_node_total_bandwidth_limit`, so UDP-only sims
+                    // (`with_transport_quic("off")`, where EgressCap uses RealTime)
+                    // and throughput sims are unaffected by the production peer default (#6045).
+                    total_bandwidth_limit: Some(0),
                     ..Default::default()
                 },
                 ..Default::default()

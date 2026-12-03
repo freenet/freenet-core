@@ -32,7 +32,7 @@ use crate::scenarios::put_get;
 /// That is the safe default: a new check that fails, fails.
 fn soft_dimensions(scenario: &str) -> &'static [&'static str] {
     if scenario == put_get::SCENARIO {
-        &["24h", "48h", "7d"]
+        &["24h", "48h", "7d", "15d"]
     } else {
         &[]
     }
@@ -383,6 +383,29 @@ mod tests {
     fn only_soft_failures_are_degraded() {
         let ops = [op("get", "7d", false), op("get", "0h", true)];
         assert_eq!(verdict(put_get::SCENARIO, &ops, 0), Verdict::Degraded);
+        let ops_15d = [op("get", "15d", false), op("get", "0h", true)];
+        assert_eq!(verdict(put_get::SCENARIO, &ops_15d, 0), Verdict::Degraded);
+    }
+
+    /// Drift guard: every retention window in `manifest::WINDOWS` must be soft
+    /// for `put_get` and parseable by `dimension_secs`, so adding or renaming a
+    /// window in `manifest.rs` cannot silently turn it into a hard page.
+    #[test]
+    fn every_manifest_window_is_soft_and_parseable() {
+        let soft = soft_dimensions(put_get::SCENARIO);
+        for &(label, _, _) in crate::manifest::WINDOWS {
+            assert!(
+                soft.contains(&label),
+                "manifest window {label:?} is missing from soft_dimensions(put_get)"
+            );
+            assert!(
+                dimension_secs(label).is_some(),
+                "manifest window {label:?} is not parseable by dimension_secs"
+            );
+            let ops = [op("get", label, false), op("get", "0h", true)];
+            assert_eq!(verdict(put_get::SCENARIO, &ops, 0), Verdict::Degraded);
+            assert_eq!(verdict("update_propagation", &ops, 0), Verdict::Fail);
+        }
     }
 
     #[test]
@@ -404,6 +427,7 @@ mod tests {
         assert_eq!(dimension_secs("0h"), Some(0));
         assert_eq!(dimension_secs("24h"), Some(86_400));
         assert_eq!(dimension_secs("7d"), Some(604_800));
+        assert_eq!(dimension_secs("15d"), Some(1_296_000));
         assert_eq!(dimension_secs("hop-1"), None);
         assert_eq!(dimension_secs(""), None);
     }

@@ -269,7 +269,15 @@ impl P2pConnManager {
                         // disconnects — a known limitation documented in
                         // `LiveTransactionTracker::add_transaction`'s rustdoc.
                         let tx = *msg.id();
-                        if state.pending_op_results.contains_key(&tx) {
+                        // Do not register unrelated peers receiving a
+                        // fire-and-forget `ConnectMsg::Rejected` in
+                        // `live_tx_tracker`: we never await a reply from them,
+                        // and registering them would let their disconnect
+                        // orphan a live client CONNECT or active relay driver
+                        // sharing `tx` (#6512).
+                        if should_track_live_tx_for_outbound(&msg)
+                            && state.pending_op_results.contains_key(&tx)
+                        {
                             self.bridge
                                 .op_manager
                                 .ring
@@ -512,5 +520,48 @@ pub(super) fn install_pending_op_callback(
         crate::config::GlobalTestMetrics::record_pending_op_size(
             state.pending_op_results.len() as u64
         );
+    }
+}
+
+/// Whether an outbound message sent to `target_addr` should register
+/// `(target_addr, tx)` in `live_tx_tracker` when `pending_op_results` holds a
+/// live waiter for `tx`.
+///
+/// `ConnectMsg::Rejected` is a fire-and-forget upstream refusal that never
+/// awaits a reply from `target_addr`; registering it would let an unrelated
+/// sibling branch or reflecting peer's disconnect orphan a live client CONNECT
+/// or active relay driver (#6512).
+fn should_track_live_tx_for_outbound(msg: &NetMessage) -> bool {
+    !matches!(
+        msg,
+        NetMessage::V1(NetMessageV1::Connect(
+            crate::operations::connect::ConnectMsg::Rejected { .. }
+        ))
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dev_tool::Location;
+    use crate::operations::connect::ConnectMsg;
+
+    #[test]
+    fn connect_rejected_outbound_does_not_track_live_tx() {
+        let tx = Transaction::new::<ConnectMsg>();
+        let rejected = NetMessage::V1(NetMessageV1::Connect(ConnectMsg::Rejected {
+            id: tx,
+            desired_location: Location::new(0.5),
+        }));
+        assert!(
+            !should_track_live_tx_for_outbound(&rejected),
+            "ConnectMsg::Rejected must not register target in live_tx_tracker (#6512)"
+        );
+
+        let connect_failed = NetMessage::V1(NetMessageV1::Connect(ConnectMsg::ConnectFailed {
+            id: tx,
+            failed_acceptor_addr: "127.0.0.1:9000".parse().unwrap(),
+        }));
+        assert!(should_track_live_tx_for_outbound(&connect_failed));
     }
 }

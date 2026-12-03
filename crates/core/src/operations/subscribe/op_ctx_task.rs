@@ -694,6 +694,10 @@ async fn drive_client_subscribe_inner(
     is_renewal: bool,
     first_hop: Option<PeerKeyLocation>,
 ) -> Result<DriverOutcome, OpError> {
+    // Anchor monotonic local start time on `client_tx` at driver entry so
+    // `SubscribeSuccess`, `SubscribeNotFound`, and `SubscribeTimeout` measure
+    // the full client subscribe duration (#6514).
+    op_manager.ring.record_tx_start(client_tx);
     // Decide: local-completion, give up, or send to the network.
     // `prepare_initial_request` uses `client_tx` for its visited-peers
     // bloom filter seed and telemetry; this is fine because the bloom
@@ -1915,8 +1919,9 @@ async fn drive_relay_subscribe(
         "SUBSCRIBE relay: processing Request"
     );
 
-    // ── Step 1: Local-hit fast path (with brief wait-for-in-flight-PUT) ──
-    match super::wait_for_contract_with_timeout_for_relay(
+    // Step 1: Local-hit fast path (only waits up to CONTRACT_WAIT_TIMEOUT_MS
+    // when a PUT for `instance_id` is actually in flight on this node, #6513).
+    match super::wait_for_inflight_put_for_relay(
         op_manager,
         instance_id,
         super::CONTRACT_WAIT_TIMEOUT_MS,
@@ -7040,12 +7045,12 @@ mod relay_subscribe_admission_tests {
         assert!(guard < attr && attr < spawn);
     }
 
-    /// If the relay lane becomes overloaded mid-wait (after poll 1 returns
-    /// `Missing`), poll 3 of `wait_for_contract_with_timeout_for_relay` still
-    /// detects `HandlerOverloaded` so `drive_relay_subscribe` answers `NotFound`
-    /// instead of forwarding.
+    /// If the relay lane becomes overloaded mid-wait (while waiting on an
+    /// in-flight PUT after poll 1 returns `Missing`), poll 3 of
+    /// `wait_for_inflight_put_for_relay` still detects `HandlerOverloaded` so
+    /// `drive_relay_subscribe` answers `NotFound` instead of forwarding.
     #[tokio::test(flavor = "current_thread", start_paused = true)]
-    async fn wait_for_contract_with_timeout_for_relay_detects_overload_on_later_poll() {
+    async fn wait_for_inflight_put_for_relay_detects_overload_on_later_poll() {
         let label = "relay-sub-overload-poll3";
         let (op_manager, mut rx, _peers, _guards, _store) =
             op_manager_with_peers_and_store(label, 2).await;
@@ -7063,6 +7068,9 @@ mod relay_subscribe_admission_tests {
 
         let tx = Transaction::new::<SubscribeMsg>();
         let instance_id = ContractInstanceId::new([0x8e; 32]);
+        // Hold an in-flight PUT guard so `drive_relay_subscribe` enters the
+        // wait path rather than forwarding immediately (#6513).
+        let _put_guard = op_manager.track_inflight_put(instance_id);
         start_relay_subscribe(
             op_manager.clone(),
             tx,
@@ -7533,6 +7541,1266 @@ mod relay_subscribe_admission_tests {
         assert!(
             !op_manager.ring.is_subscribed(&key),
             "non-loopback finalize_host_subscribe matching own_addr must shed on overloaded relay lane"
+        );
+    }
+
+    /// Regression test for #6513: an intermediate relay hop with NO in-flight
+    /// PUT for `instance_id` must forward `SubscribeMsg::Request` downstream
+    /// immediately rather than sleeping `CONTRACT_WAIT_TIMEOUT_MS` (2 s).
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn drive_relay_subscribe_forwards_immediately_without_inflight_put() {
+        let (op_manager, mut rx, _peers, _guards, _store) =
+            op_manager_with_peers_and_store("relay-sub-no-inflight-put-fast", 3).await;
+        let forwarded = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let log = forwarded.clone();
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Some((reply_tx, msg, target)) = rx.recv().await {
+                if matches!(
+                    msg,
+                    NetMessage::V1(NetMessageV1::Subscribe(SubscribeMsg::Request { .. }))
+                ) {
+                    log.lock().push((msg, target));
+                }
+                held.push(reply_tx);
+            }
+        });
+
+        let tx = Transaction::new::<SubscribeMsg>();
+        let instance_id = ContractInstanceId::new([0x99; 32]);
+        // Hold an in-flight PUT for an UNRELATED contract to verify per-contract
+        // isolation: only a PUT for `instance_id` itself may trigger the wait.
+        let _unrelated_put = op_manager.track_inflight_put(ContractInstanceId::new([0x9a; 32]));
+        start_relay_subscribe(
+            op_manager.clone(),
+            tx,
+            instance_id,
+            5,
+            VisitedPeers::new(&tx),
+            false,
+            upstream(),
+            false,
+        )
+        .await
+        .expect("subscribe starts");
+
+        // Advance far less than CONTRACT_WAIT_TIMEOUT_MS (2000 ms).
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        assert!(
+            !forwarded.lock().is_empty(),
+            "relay subscribe with no in-flight PUT must forward immediately without sleeping \
+             CONTRACT_WAIT_TIMEOUT_MS (2 s)"
+        );
+        assert_eq!(
+            op_manager.contract_waiters_count(),
+            0,
+            "fast path without an in-flight PUT must not allocate a contract_waiters entry"
+        );
+    }
+
+    /// Regression test for #6513: when a PUT for `instance_id` IS in flight,
+    /// `drive_relay_subscribe` waits for `notify_contract_stored` (up to
+    /// `CONTRACT_WAIT_TIMEOUT_MS`) and fulfills locally without forwarding.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn drive_relay_subscribe_waits_for_inflight_put_and_fulfills_locally() {
+        let (op_manager, mut rx, _peers, _guards, store) =
+            op_manager_with_peers_and_store("relay-sub-waits-inflight-put", 3).await;
+        let sent = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let log = sent.clone();
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Some((reply_tx, msg, target)) = rx.recv().await {
+                if matches!(msg, NetMessage::V1(NetMessageV1::Subscribe(_))) {
+                    log.lock().push((msg, target));
+                }
+                held.push(reply_tx);
+            }
+        });
+
+        let key = ContractKey::from_id_and_code(
+            ContractInstanceId::new([0x9b; 32]),
+            CodeHash::new([0x9c; 32]),
+        );
+        let instance_id = *key.id();
+        let put_guard = op_manager.track_inflight_put(instance_id);
+
+        let tx = Transaction::new::<SubscribeMsg>();
+        start_relay_subscribe(
+            op_manager.clone(),
+            tx,
+            instance_id,
+            5,
+            VisitedPeers::new(&tx),
+            false,
+            upstream(),
+            false,
+        )
+        .await
+        .expect("subscribe starts");
+
+        // Subscribe must wait while the PUT for `instance_id` is in flight.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(
+            sent.lock().is_empty(),
+            "relay subscribe must wait for in-flight PUT instead of forwarding early: {:?}",
+            *sent.lock()
+        );
+
+        // Complete the PUT locally within CONTRACT_WAIT_TIMEOUT_MS while the
+        // outer PUT guard is STILL held: proves `notifier` wakes the waiter
+        // without relying on `done_rx` closing (#6513).
+        *store.lock() = Some((key, WrappedState::new(vec![0x77u8; 32])));
+        op_manager.notify_contract_stored(&key);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        {
+            let msgs = sent.lock();
+            assert!(
+                !msgs.iter().any(|(m, _)| matches!(
+                    m,
+                    NetMessage::V1(NetMessageV1::Subscribe(SubscribeMsg::Request { .. }))
+                )),
+                "relay subscribe fulfilled by in-flight PUT must not forward downstream: {:?}",
+                *msgs
+            );
+            assert!(
+                msgs.iter().any(|(m, target)| {
+                    *target == Some(upstream())
+                        && matches!(
+                            m,
+                            NetMessage::V1(NetMessageV1::Subscribe(SubscribeMsg::Response {
+                                id,
+                                result: SubscribeMsgResult::Subscribed { key: got_key },
+                                ..
+                            })) if *id == tx && *got_key == key
+                        )
+                }),
+                "relay subscribe must answer Subscribed via notifier even while outer PUT guard is still held: {:?}",
+                *msgs
+            );
+        }
+        drop(put_guard);
+    }
+
+    /// Boundary test for #6513: if an in-flight PUT fails or is cancelled and
+    /// drops its guard without storing the contract, a waiting relay subscribe
+    /// wakes immediately and forwards downstream instead of waiting out the
+    /// remaining `CONTRACT_WAIT_TIMEOUT_MS`.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn drive_relay_subscribe_wakes_and_forwards_when_inflight_put_drops_without_storing() {
+        let (op_manager, mut rx, _peers, _guards, _store) =
+            op_manager_with_peers_and_store("relay-sub-put-drop-wakes", 3).await;
+        let forwarded = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let log = forwarded.clone();
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Some((reply_tx, msg, target)) = rx.recv().await {
+                if matches!(
+                    msg,
+                    NetMessage::V1(NetMessageV1::Subscribe(SubscribeMsg::Request { .. }))
+                ) {
+                    log.lock().push((msg, target));
+                }
+                held.push(reply_tx);
+            }
+        });
+
+        let instance_id = ContractInstanceId::new([0x9d; 32]);
+        let put_guard = op_manager.track_inflight_put(instance_id);
+
+        let tx = Transaction::new::<SubscribeMsg>();
+        start_relay_subscribe(
+            op_manager.clone(),
+            tx,
+            instance_id,
+            5,
+            VisitedPeers::new(&tx),
+            false,
+            upstream(),
+            false,
+        )
+        .await
+        .expect("subscribe starts");
+
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(
+            forwarded.lock().is_empty(),
+            "should still be waiting while PUT guard is held"
+        );
+
+        // Simulate PUT error/cancel: drop guard without storing or notifying.
+        drop(put_guard);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        assert!(
+            !forwarded.lock().is_empty(),
+            "dropping the last in-flight PUT guard must wake waiting subscribe immediately \
+             (total elapsed 150 ms << CONTRACT_WAIT_TIMEOUT_MS)"
+        );
+    }
+
+    /// Boundary test for #6513: once an in-flight PUT guard has dropped, a
+    /// subsequent relay subscribe for the same contract does not wait.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn drive_relay_subscribe_does_not_wait_after_inflight_put_guard_dropped() {
+        let (op_manager, mut rx, _peers, _guards, _store) =
+            op_manager_with_peers_and_store("relay-sub-after-put-drop", 3).await;
+        let forwarded = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let log = forwarded.clone();
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Some((reply_tx, msg, target)) = rx.recv().await {
+                if matches!(
+                    msg,
+                    NetMessage::V1(NetMessageV1::Subscribe(SubscribeMsg::Request { .. }))
+                ) {
+                    log.lock().push((msg, target));
+                }
+                held.push(reply_tx);
+            }
+        });
+
+        let instance_id = ContractInstanceId::new([0x9e; 32]);
+        let put_guard = op_manager.track_inflight_put(instance_id);
+        drop(put_guard);
+
+        let tx = Transaction::new::<SubscribeMsg>();
+        start_relay_subscribe(
+            op_manager.clone(),
+            tx,
+            instance_id,
+            5,
+            VisitedPeers::new(&tx),
+            false,
+            upstream(),
+            false,
+        )
+        .await
+        .expect("subscribe starts");
+
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            !forwarded.lock().is_empty(),
+            "subsequent subscribe after dropped PUT guard must forward immediately"
+        );
+    }
+
+    /// Boundary test for #6513: with two concurrent in-flight PUTs for the same
+    /// contract, dropping the first guard does not wake or short-circuit a
+    /// waiting relay subscribe while the second PUT is still in flight.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn drive_relay_subscribe_concurrent_inflight_puts_keep_waiting_until_last_drops() {
+        let (op_manager, mut rx, _peers, _guards, store) =
+            op_manager_with_peers_and_store("relay-sub-concurrent-puts", 3).await;
+        let sent = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let log = sent.clone();
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Some((reply_tx, msg, target)) = rx.recv().await {
+                if matches!(msg, NetMessage::V1(NetMessageV1::Subscribe(_))) {
+                    log.lock().push((msg, target));
+                }
+                held.push(reply_tx);
+            }
+        });
+
+        let key = ContractKey::from_id_and_code(
+            ContractInstanceId::new([0x9f; 32]),
+            CodeHash::new([0xa0; 32]),
+        );
+        let instance_id = *key.id();
+        let g1 = op_manager.track_inflight_put(instance_id);
+        let g2 = op_manager.track_inflight_put(instance_id);
+
+        let tx = Transaction::new::<SubscribeMsg>();
+        start_relay_subscribe(
+            op_manager.clone(),
+            tx,
+            instance_id,
+            5,
+            VisitedPeers::new(&tx),
+            false,
+            upstream(),
+            false,
+        )
+        .await
+        .expect("subscribe starts");
+
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        // First PUT fails and drops its guard; second PUT is still running.
+        drop(g1);
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert!(
+            sent.lock().is_empty(),
+            "dropping one of two concurrent PUT guards must not end the wait: {:?}",
+            *sent.lock()
+        );
+
+        // Second PUT succeeds and stores the contract while `g2` is still held,
+        // proving `notifier` wakes the waiter even before `g2` drops.
+        *store.lock() = Some((key, WrappedState::new(vec![0x88u8; 32])));
+        op_manager.notify_contract_stored(&key);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        {
+            let msgs = sent.lock();
+            assert!(
+                !msgs.iter().any(|(m, _)| matches!(
+                    m,
+                    NetMessage::V1(NetMessageV1::Subscribe(SubscribeMsg::Request { .. }))
+                )),
+                "must not forward once second concurrent PUT stores: {:?}",
+                *msgs
+            );
+            assert!(
+                msgs.iter().any(|(m, target)| {
+                    *target == Some(upstream())
+                        && matches!(
+                            m,
+                            NetMessage::V1(NetMessageV1::Subscribe(SubscribeMsg::Response {
+                                id,
+                                result: SubscribeMsgResult::Subscribed { key: got_key },
+                                ..
+                            })) if *id == tx && *got_key == key
+                        )
+                }),
+                "must fulfill locally once second concurrent PUT stores: {:?}",
+                *msgs
+            );
+        }
+        drop(g2);
+    }
+
+    /// End-to-end wiring test for #6513: a real `put::put_contract` call
+    /// suspended in the contract handler holds the in-flight PUT tracker so a
+    /// concurrent `start_relay_subscribe` waits for it and fulfills locally
+    /// once `PutResponse` completes.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn drive_relay_subscribe_waits_for_real_put_contract_and_fulfills_locally() {
+        use crate::contract::{ContractHandlerEvent, StoreResponse};
+        use freenet_stdlib::prelude::{
+            ContractCode, ContractContainer, ContractWasmAPIVersion, Parameters, RelatedContracts,
+            WrappedContract,
+        };
+
+        let config_args = crate::config::ConfigArgs {
+            id: Some("relay-sub-real-put-contract".to_string()),
+            mode: Some(crate::contract::OperationMode::Local),
+            ..Default::default()
+        };
+        let node_config =
+            crate::node::NodeConfig::new(config_args.build().await.expect("build Config"))
+                .await
+                .expect("build NodeConfig");
+        let (notification_rx, notification_tx) = crate::node::event_loop_notification_channel();
+        let crate::node::EventLoopNotificationsReceiver {
+            notifications_receiver,
+            mut op_execution_receiver,
+        } = notification_rx;
+        let (ops_ch_channel, mut ch_channel, wait_for_event) =
+            crate::contract::contract_handler_channel();
+
+        let (put_started_tx, put_started_rx) = tokio::sync::oneshot::channel::<()>();
+        let (release_put_tx, release_put_rx) = tokio::sync::oneshot::channel::<()>();
+        let stored_slot: Arc<parking_lot::Mutex<Option<(ContractKey, WrappedState)>>> =
+            Arc::new(parking_lot::Mutex::new(None));
+        let stored_for_handler = stored_slot.clone();
+
+        tokio::spawn(async move {
+            let mut put_started_tx = Some(put_started_tx);
+            let mut release_put_rx = Some(release_put_rx);
+            let mut deferred_put: Option<(_, ContractKey, WrappedState)> = None;
+            loop {
+                tokio::select! {
+                    _ = async {
+                        if let Some(rx) = release_put_rx.as_mut() {
+                            if rx.await.is_err() {
+                                std::future::pending::<()>().await;
+                            }
+                        } else {
+                            std::future::pending::<()>().await;
+                        }
+                    }, if deferred_put.is_some() => {
+                        release_put_rx = None;
+                        if let Some((ev_id, key, state)) = deferred_put.take() {
+                            *stored_for_handler.lock() = Some((key, state.clone()));
+                            if ch_channel
+                                .send_to_sender(
+                                    ev_id,
+                                    ContractHandlerEvent::PutResponse {
+                                        new_value: Ok(state),
+                                        state_changed: true,
+                                    },
+                                )
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                    }
+                    res = ch_channel.recv_from_sender() => {
+                        let Ok((ev_id, event, _priority)) = res else {
+                            break;
+                        };
+                        #[allow(clippy::wildcard_enum_match_arm)]
+                        match event {
+                            ContractHandlerEvent::PutQuery { key, state, .. } => {
+                                deferred_put = Some((ev_id, key, state));
+                                if let Some(tx) = put_started_tx.take() {
+                                    tx.send(()).expect("put_started_rx alive");
+                                }
+                            }
+                            ContractHandlerEvent::GetQuery { instance_id, .. } => {
+                                let found = stored_for_handler
+                                    .lock()
+                                    .as_ref()
+                                    .filter(|(k, _)| *k.id() == instance_id)
+                                    .cloned();
+                                let resp = match found {
+                                    Some((key, state)) => ContractHandlerEvent::GetResponse {
+                                        key: Some(key),
+                                        response: Ok(StoreResponse {
+                                            state: Some(state),
+                                            contract: None,
+                                        }),
+                                    },
+                                    None => ContractHandlerEvent::GetResponse {
+                                        key: None,
+                                        response: Ok(StoreResponse {
+                                            state: None,
+                                            contract: None,
+                                        }),
+                                    },
+                                };
+                                if ch_channel.send_to_sender(ev_id, resp).await.is_err() {
+                                    break;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        });
+
+        let sent = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let log = sent.clone();
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Some((reply_tx, msg, target)) = op_execution_receiver.recv().await {
+                if matches!(msg, NetMessage::V1(NetMessageV1::Subscribe(_))) {
+                    log.lock().push((msg, target));
+                }
+                held.push(reply_tx);
+            }
+        });
+
+        let connection_manager = crate::ring::ConnectionManager::new(&node_config);
+        let (result_router_tx, result_router_rx) = tokio::sync::mpsc::channel(100);
+        let task_monitor = crate::node::background_task_monitor::BackgroundTaskMonitor::new();
+        let op_manager = Arc::new(
+            OpManager::new(
+                notification_tx,
+                ops_ch_channel,
+                &node_config,
+                crate::tracing::DynamicRegister::new(vec![]),
+                connection_manager,
+                result_router_tx,
+                &task_monitor,
+            )
+            .expect("build OpManager"),
+        );
+        op_manager.ring.attach_op_manager(&op_manager);
+        op_manager
+            .ring
+            .connection_manager
+            .set_own_addr_local_for_test("127.0.0.1:12100".parse().unwrap());
+        let kp = crate::transport::TransportKeypair::new();
+        assert!(op_manager.ring.connection_manager.add_connection(
+            crate::ring::Location::new(0.35),
+            "127.0.0.1:30200".parse().unwrap(),
+            kp.public().clone(),
+            false,
+        ));
+        let _guards: Box<dyn std::any::Any> = Box::new((
+            notifications_receiver,
+            result_router_rx,
+            wait_for_event,
+            task_monitor,
+        ));
+
+        let contract = ContractContainer::Wasm(ContractWasmAPIVersion::V1(WrappedContract::new(
+            Arc::new(ContractCode::from(vec![
+                0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+            ])),
+            Parameters::from(vec![1, 2, 3]),
+        )));
+        let key = contract.key();
+        let instance_id = *key.id();
+
+        let op_for_put = op_manager.clone();
+        let put_task = tokio::spawn(async move {
+            crate::operations::put::put_contract(
+                &op_for_put,
+                key,
+                WrappedState::new(vec![0x42u8; 16]),
+                RelatedContracts::default(),
+                &contract,
+                crate::contract::Priority::NetworkRelay,
+                crate::contract::PutOrigin::RelayedPutStore,
+            )
+            .await
+        });
+
+        put_started_rx.await.expect("put_contract reached handler");
+        assert!(
+            op_manager.has_inflight_put(&instance_id),
+            "suspended put_contract must mark instance_id as in-flight"
+        );
+
+        let tx = Transaction::new::<SubscribeMsg>();
+        start_relay_subscribe(
+            op_manager.clone(),
+            tx,
+            instance_id,
+            5,
+            VisitedPeers::new(&tx),
+            false,
+            upstream(),
+            false,
+        )
+        .await
+        .expect("subscribe starts");
+
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert!(
+            sent.lock().is_empty(),
+            "subscribe must wait while real put_contract is suspended: {:?}",
+            *sent.lock()
+        );
+
+        // Release put_contract; it stores, calls notify_contract_stored, and
+        // drops its guard.
+        release_put_tx
+            .send(())
+            .expect("handler still awaiting release gate");
+        put_task
+            .await
+            .expect("put task join")
+            .expect("put_contract succeeds");
+        assert!(
+            !op_manager.has_inflight_put(&instance_id),
+            "completed put_contract must clear in-flight tracker"
+        );
+
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let msgs = sent.lock();
+        assert!(
+            !msgs.iter().any(|(m, _)| matches!(
+                m,
+                NetMessage::V1(NetMessageV1::Subscribe(SubscribeMsg::Request { .. }))
+            )),
+            "subscribe must not forward once real put_contract completes: {:?}",
+            *msgs
+        );
+        assert!(
+            msgs.iter().any(|(m, target)| {
+                *target == Some(upstream())
+                    && matches!(
+                        m,
+                        NetMessage::V1(NetMessageV1::Subscribe(SubscribeMsg::Response {
+                            id,
+                            result: SubscribeMsgResult::Subscribed { key: got_key },
+                            ..
+                        })) if *id == tx && *got_key == key
+                    )
+            }),
+            "subscribe must fulfill locally once real put_contract completes: {:?}",
+            *msgs
+        );
+    }
+
+    /// Boundary test for #6513: a hung in-flight PUT held past
+    /// `CONTRACT_WAIT_TIMEOUT_MS` (2 s) must not stall relay SUBSCRIBE
+    /// indefinitely; once the timeout expires, SUBSCRIBE forwards downstream.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn drive_relay_subscribe_times_out_and_forwards_when_inflight_put_hangs() {
+        let (op_manager, mut rx, _peers, _guards, _store) =
+            op_manager_with_peers_and_store("relay-sub-hung-put-timeout", 3).await;
+        let forwarded = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let log = forwarded.clone();
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Some((reply_tx, msg, target)) = rx.recv().await {
+                if matches!(
+                    msg,
+                    NetMessage::V1(NetMessageV1::Subscribe(SubscribeMsg::Request { .. }))
+                ) {
+                    log.lock().push((msg, target));
+                }
+                held.push(reply_tx);
+            }
+        });
+
+        let instance_id = ContractInstanceId::new([0xa1; 32]);
+        let _hung_guard = op_manager.track_inflight_put(instance_id);
+
+        let tx = Transaction::new::<SubscribeMsg>();
+        start_relay_subscribe(
+            op_manager.clone(),
+            tx,
+            instance_id,
+            5,
+            VisitedPeers::new(&tx),
+            false,
+            upstream(),
+            false,
+        )
+        .await
+        .expect("subscribe starts");
+
+        // Still waiting just before CONTRACT_WAIT_TIMEOUT_MS.
+        tokio::time::sleep(Duration::from_millis(
+            crate::operations::subscribe::CONTRACT_WAIT_TIMEOUT_MS - 100,
+        ))
+        .await;
+        assert!(
+            forwarded.lock().is_empty(),
+            "must remain waiting before CONTRACT_WAIT_TIMEOUT_MS elapses"
+        );
+
+        // Once the deadline expires, SUBSCRIBE must forward downstream.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(
+            !forwarded.lock().is_empty(),
+            "must forward downstream after CONTRACT_WAIT_TIMEOUT_MS elapses"
+        );
+    }
+
+    /// Regression test for #6513: when PUT gen 1 drops without storing (e.g.
+    /// `RequestCodeHash -> NeedCode`) and PUT gen 2 immediately takes over,
+    /// `wait_for_inflight_put_for_relay` follows gen 2 under the same deadline
+    /// and fulfills locally instead of forwarding prematurely.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn drive_relay_subscribe_follows_sequential_replacement_put_under_single_deadline() {
+        let (op_manager, mut rx, _peers, _guards, store) =
+            op_manager_with_peers_and_store("relay-sub-replacement-put", 3).await;
+        let sent = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let log = sent.clone();
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Some((reply_tx, msg, target)) = rx.recv().await {
+                if matches!(msg, NetMessage::V1(NetMessageV1::Subscribe(_))) {
+                    log.lock().push((msg, target));
+                }
+                held.push(reply_tx);
+            }
+        });
+
+        let key = ContractKey::from_id_and_code(
+            ContractInstanceId::new([0xa2; 32]),
+            CodeHash::new([0xa3; 32]),
+        );
+        let instance_id = *key.id();
+        let gen1_guard = op_manager.track_inflight_put(instance_id);
+
+        let tx = Transaction::new::<SubscribeMsg>();
+        start_relay_subscribe(
+            op_manager.clone(),
+            tx,
+            instance_id,
+            5,
+            VisitedPeers::new(&tx),
+            false,
+            upstream(),
+            false,
+        )
+        .await
+        .expect("subscribe starts");
+
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(sent.lock().is_empty());
+
+        // Gen 1 drops without storing, and gen 2 starts immediately (sequential
+        // turnover, new watch sender).
+        drop(gen1_guard);
+        let gen2_guard = op_manager.track_inflight_put(instance_id);
+
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(
+            sent.lock().is_empty(),
+            "subscribe must continue waiting for replacement PUT gen 2: {:?}",
+            *sent.lock()
+        );
+
+        // Gen 2 stores the contract while its guard is still held.
+        *store.lock() = Some((key, WrappedState::new(vec![0x55u8; 32])));
+        op_manager.notify_contract_stored(&key);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        {
+            let msgs = sent.lock();
+            assert!(
+                !msgs.iter().any(|(m, _)| matches!(
+                    m,
+                    NetMessage::V1(NetMessageV1::Subscribe(SubscribeMsg::Request { .. }))
+                )),
+                "must not forward when replacement PUT gen 2 stores: {:?}",
+                *msgs
+            );
+            assert!(
+                msgs.iter().any(|(m, target)| {
+                    *target == Some(upstream())
+                        && matches!(
+                            m,
+                            NetMessage::V1(NetMessageV1::Subscribe(SubscribeMsg::Response {
+                                id,
+                                result: SubscribeMsgResult::Subscribed { key: got_key },
+                                ..
+                            })) if *id == tx && *got_key == key
+                        )
+                }),
+                "must fulfill locally once replacement PUT gen 2 stores: {:?}",
+                *msgs
+            );
+        }
+        drop(gen2_guard);
+    }
+
+    /// Regression test for #6513: sequential replacement PUTs must share a
+    /// SINGLE `CONTRACT_WAIT_TIMEOUT_MS` (2 s) deadline rather than resetting
+    /// the budget on each generation turnover. Gen 1 holds for 1500 ms and
+    /// drops; gen 2 immediately takes over and stays held; subscribe must time
+    /// out and forward by 2100 ms total (600 ms into gen 2), proving the
+    /// deadline did NOT reset to 1500 + 2000 = 3500 ms.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn drive_relay_subscribe_replacement_put_shares_single_deadline() {
+        let (op_manager, mut rx, _peers, _guards, _store) =
+            op_manager_with_peers_and_store("relay-sub-replacement-single-deadline", 3).await;
+        let forwarded = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let log = forwarded.clone();
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Some((reply_tx, msg, target)) = rx.recv().await {
+                if matches!(
+                    msg,
+                    NetMessage::V1(NetMessageV1::Subscribe(SubscribeMsg::Request { .. }))
+                ) {
+                    log.lock().push((msg, target));
+                }
+                held.push(reply_tx);
+            }
+        });
+
+        let instance_id = ContractInstanceId::new([0xa9; 32]);
+        let gen1_guard = op_manager.track_inflight_put(instance_id);
+
+        let tx = Transaction::new::<SubscribeMsg>();
+        start_relay_subscribe(
+            op_manager.clone(),
+            tx,
+            instance_id,
+            5,
+            VisitedPeers::new(&tx),
+            false,
+            upstream(),
+            false,
+        )
+        .await
+        .expect("subscribe starts");
+
+        // Burn 1500 ms of the 2000 ms budget on gen 1, then replace with gen 2.
+        tokio::time::sleep(Duration::from_millis(1_500)).await;
+        assert!(
+            forwarded.lock().is_empty(),
+            "must still be waiting on gen 1 at 1500 ms"
+        );
+        drop(gen1_guard);
+        let _gen2_guard = op_manager.track_inflight_put(instance_id);
+
+        // At 1800 ms total (300 ms into gen 2), remaining budget is ~200 ms.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(
+            forwarded.lock().is_empty(),
+            "must still be waiting on gen 2 at 1800 ms total (< 2000 ms)"
+        );
+
+        // At 2100 ms total (600 ms into gen 2), the shared 2000 ms deadline has
+        // elapsed even though gen 2 is still held.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(
+            !forwarded.lock().is_empty(),
+            "subscribe must time out and forward at 2100 ms total rather than resetting the 2 s \
+             deadline when gen 2 replaced gen 1"
+        );
+    }
+
+    /// Boundary test for #6513: with two concurrent PUT guards, dropping the
+    /// first keeps waiting, and dropping the second without storing wakes the
+    /// waiting subscribe promptly and forwards downstream.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn drive_relay_subscribe_concurrent_puts_both_drop_wakes_and_forwards() {
+        let (op_manager, mut rx, _peers, _guards, _store) =
+            op_manager_with_peers_and_store("relay-sub-concurrent-both-drop", 3).await;
+        let forwarded = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let log = forwarded.clone();
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Some((reply_tx, msg, target)) = rx.recv().await {
+                if matches!(
+                    msg,
+                    NetMessage::V1(NetMessageV1::Subscribe(SubscribeMsg::Request { .. }))
+                ) {
+                    log.lock().push((msg, target));
+                }
+                held.push(reply_tx);
+            }
+        });
+
+        let instance_id = ContractInstanceId::new([0xa4; 32]);
+        let g1 = op_manager.track_inflight_put(instance_id);
+        let g2 = op_manager.track_inflight_put(instance_id);
+
+        let tx = Transaction::new::<SubscribeMsg>();
+        start_relay_subscribe(
+            op_manager.clone(),
+            tx,
+            instance_id,
+            5,
+            VisitedPeers::new(&tx),
+            false,
+            upstream(),
+            false,
+        )
+        .await
+        .expect("subscribe starts");
+
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        drop(g1);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(
+            forwarded.lock().is_empty(),
+            "must keep waiting while second guard is held"
+        );
+
+        drop(g2);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            !forwarded.lock().is_empty(),
+            "dropping the last guard without storing must wake and forward promptly (200 ms << 2 s)"
+        );
+    }
+
+    /// Regression test for #6513: if a PUT starts and finishes storing while
+    /// poll 1's `GetQuery` is suspended in the contract handler (so poll 1
+    /// returns `Missing` and `inflight_puts` is already empty when poll 1
+    /// resumes), `contract_store_seq` triggers poll 2 with 0 ms sleep and
+    /// fulfills locally.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn drive_relay_subscribe_poll1_race_finds_contract_stored_during_poll1() {
+        use crate::contract::{ContractHandlerEvent, StoreResponse};
+
+        let config_args = crate::config::ConfigArgs {
+            id: Some("relay-sub-poll1-race".to_string()),
+            mode: Some(crate::contract::OperationMode::Local),
+            ..Default::default()
+        };
+        let node_config =
+            crate::node::NodeConfig::new(config_args.build().await.expect("build Config"))
+                .await
+                .expect("build NodeConfig");
+        let (notification_rx, notification_tx) = crate::node::event_loop_notification_channel();
+        let crate::node::EventLoopNotificationsReceiver {
+            notifications_receiver,
+            mut op_execution_receiver,
+        } = notification_rx;
+        let (ops_ch_channel, mut ch_channel, wait_for_event) =
+            crate::contract::contract_handler_channel();
+
+        let (poll1_arrived_tx, poll1_arrived_rx) = tokio::sync::oneshot::channel::<()>();
+        let (release_poll1_tx, release_poll1_rx) = tokio::sync::oneshot::channel::<()>();
+        let stored_slot: Arc<parking_lot::Mutex<Option<(ContractKey, WrappedState)>>> =
+            Arc::new(parking_lot::Mutex::new(None));
+        let stored_for_handler = stored_slot.clone();
+
+        tokio::spawn(async move {
+            let mut poll1_arrived_tx = Some(poll1_arrived_tx);
+            let mut release_poll1_rx = Some(release_poll1_rx);
+            let mut poll_count = 0usize;
+            while let Ok((ev_id, event, _priority)) = ch_channel.recv_from_sender().await {
+                if let ContractHandlerEvent::GetQuery { instance_id, .. } = event {
+                    poll_count += 1;
+                    if poll_count == 1 {
+                        if let Some(tx) = poll1_arrived_tx.take() {
+                            if tx.send(()).is_err() {
+                                break;
+                            }
+                        }
+                        if let Some(rx) = release_poll1_rx.take() {
+                            if rx.await.is_err() {
+                                break;
+                            }
+                        }
+                        // Poll 1 observed storage BEFORE the PUT committed.
+                        if ch_channel
+                            .send_to_sender(
+                                ev_id,
+                                ContractHandlerEvent::GetResponse {
+                                    key: None,
+                                    response: Ok(StoreResponse {
+                                        state: None,
+                                        contract: None,
+                                    }),
+                                },
+                            )
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    } else {
+                        let found = stored_for_handler
+                            .lock()
+                            .as_ref()
+                            .filter(|(k, _)| *k.id() == instance_id)
+                            .cloned();
+                        let resp = match found {
+                            Some((key, state)) => ContractHandlerEvent::GetResponse {
+                                key: Some(key),
+                                response: Ok(StoreResponse {
+                                    state: Some(state),
+                                    contract: None,
+                                }),
+                            },
+                            None => ContractHandlerEvent::GetResponse {
+                                key: None,
+                                response: Ok(StoreResponse {
+                                    state: None,
+                                    contract: None,
+                                }),
+                            },
+                        };
+                        if ch_channel.send_to_sender(ev_id, resp).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+
+        let connection_manager = crate::ring::ConnectionManager::new(&node_config);
+        let (result_router_tx, result_router_rx) = tokio::sync::mpsc::channel(32);
+        let task_monitor = crate::node::background_task_monitor::BackgroundTaskMonitor::new();
+        let op_manager = Arc::new(
+            OpManager::new(
+                notification_tx,
+                ops_ch_channel,
+                &node_config,
+                crate::tracing::DynamicRegister::new(vec![]),
+                connection_manager,
+                result_router_tx,
+                &task_monitor,
+            )
+            .expect("build OpManager"),
+        );
+        op_manager
+            .ring
+            .connection_manager
+            .set_own_addr_local_for_test("127.0.0.1:24960".parse().unwrap());
+        let kp = crate::transport::TransportKeypair::new();
+        assert!(op_manager.ring.connection_manager.add_connection(
+            crate::ring::Location::new(0.35),
+            "127.0.0.1:24961".parse().unwrap(),
+            kp.public().clone(),
+            false,
+        ));
+        let _keep_alive = (notifications_receiver, wait_for_event, result_router_rx);
+
+        let sent = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let log = sent.clone();
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Some((reply_tx, msg, target)) = op_execution_receiver.recv().await {
+                if matches!(msg, NetMessage::V1(NetMessageV1::Subscribe(_))) {
+                    log.lock().push((msg, target));
+                }
+                held.push(reply_tx);
+            }
+        });
+
+        let key = ContractKey::from_id_and_code(
+            ContractInstanceId::new([0xa5; 32]),
+            CodeHash::new([0xa6; 32]),
+        );
+        let instance_id = *key.id();
+        let tx = Transaction::new::<SubscribeMsg>();
+        start_relay_subscribe(
+            op_manager.clone(),
+            tx,
+            instance_id,
+            5,
+            VisitedPeers::new(&tx),
+            false,
+            upstream(),
+            false,
+        )
+        .await
+        .expect("subscribe starts");
+
+        // Wait until Poll 1 is suspended in the handler (started with no PUT).
+        poll1_arrived_rx.await.expect("poll 1 reached handler");
+
+        // A PUT starts, commits, notifies, and drops its guard ALL while Poll 1
+        // is still in flight.
+        {
+            let _g = op_manager.track_inflight_put(instance_id);
+            *stored_slot.lock() = Some((key, WrappedState::new(vec![0x99u8; 16])));
+            op_manager.notify_contract_stored(&key);
+        }
+        assert!(!op_manager.has_inflight_put(&instance_id));
+
+        // Release Poll 1 returning Missing; Poll 2 must catch the stored copy.
+        release_poll1_tx
+            .send(())
+            .expect("handler still awaiting release_poll1_rx");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let msgs = sent.lock();
+        assert!(
+            !msgs.iter().any(|(m, _)| matches!(
+                m,
+                NetMessage::V1(NetMessageV1::Subscribe(SubscribeMsg::Request { .. }))
+            )),
+            "poll 2 must find contract stored during poll 1 without forwarding: {:?}",
+            *msgs
+        );
+        assert!(
+            msgs.iter().any(|(m, target)| {
+                *target == Some(upstream())
+                    && matches!(
+                        m,
+                        NetMessage::V1(NetMessageV1::Subscribe(SubscribeMsg::Response {
+                            id,
+                            result: SubscribeMsgResult::Subscribed { key: got_key },
+                            ..
+                        })) if *id == tx && *got_key == key
+                    )
+            }),
+            "poll 2 must fulfill locally: {:?}",
+            *msgs
+        );
+        assert_eq!(
+            op_manager.contract_waiters_count(),
+            0,
+            "poll 1 race catch-up must not allocate a contract_waiters entry"
+        );
+    }
+
+    /// Failure-path wiring test for #6513: when a real `put::put_contract`
+    /// suspended in the contract handler fails (`PutResponse { new_value: Err }`),
+    /// its guard drops and wakes a waiting relay subscribe promptly instead of
+    /// sleeping `CONTRACT_WAIT_TIMEOUT_MS`.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn drive_relay_subscribe_wakes_and_forwards_when_real_put_contract_errors() {
+        use crate::contract::{ContractHandlerEvent, StoreResponse};
+        use freenet_stdlib::prelude::{
+            ContractCode, ContractContainer, ContractWasmAPIVersion, Parameters, RelatedContracts,
+            WrappedContract,
+        };
+
+        let config_args = crate::config::ConfigArgs {
+            id: Some("relay-sub-real-put-err".to_string()),
+            mode: Some(crate::contract::OperationMode::Local),
+            ..Default::default()
+        };
+        let node_config =
+            crate::node::NodeConfig::new(config_args.build().await.expect("build Config"))
+                .await
+                .expect("build NodeConfig");
+        let (notification_rx, notification_tx) = crate::node::event_loop_notification_channel();
+        let crate::node::EventLoopNotificationsReceiver {
+            notifications_receiver,
+            mut op_execution_receiver,
+        } = notification_rx;
+        let (ops_ch_channel, mut ch_channel, wait_for_event) =
+            crate::contract::contract_handler_channel();
+
+        let (put_started_tx, put_started_rx) = tokio::sync::oneshot::channel::<()>();
+        let (release_put_tx, release_put_rx) = tokio::sync::oneshot::channel::<()>();
+
+        tokio::spawn(async move {
+            let mut put_started_tx = Some(put_started_tx);
+            let mut release_put_rx = Some(release_put_rx);
+            let mut deferred_put: Option<_> = None;
+            loop {
+                tokio::select! {
+                    _ = async {
+                        if let Some(rx) = release_put_rx.as_mut() {
+                            if rx.await.is_err() {
+                                std::future::pending::<()>().await;
+                            }
+                        } else {
+                            std::future::pending::<()>().await;
+                        }
+                    }, if deferred_put.is_some() => {
+                        release_put_rx = None;
+                        if let Some(ev_id) = deferred_put.take() {
+                            if ch_channel
+                                .send_to_sender(
+                                    ev_id,
+                                    ContractHandlerEvent::PutResponse {
+                                        new_value: Err(
+                                            crate::contract::ExecutorError::other(
+                                                anyhow::anyhow!(
+                                                    "simulated put validation failure"
+                                                ),
+                                            ),
+                                        ),
+                                        state_changed: false,
+                                    },
+                                )
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                    }
+                    res = ch_channel.recv_from_sender() => {
+                        let Ok((ev_id, event, _priority)) = res else {
+                            break;
+                        };
+                        #[allow(clippy::wildcard_enum_match_arm)]
+                        match event {
+                            ContractHandlerEvent::PutQuery { .. } => {
+                                deferred_put = Some(ev_id);
+                                if let Some(tx) = put_started_tx.take() {
+                                    if tx.send(()).is_err() {
+                                        break;
+                                    }
+                                }
+                            }
+                            ContractHandlerEvent::GetQuery { .. } => {
+                                let send_res = ch_channel
+                                    .send_to_sender(
+                                        ev_id,
+                                        ContractHandlerEvent::GetResponse {
+                                            key: None,
+                                            response: Ok(StoreResponse {
+                                                state: None,
+                                                contract: None,
+                                            }),
+                                        },
+                                    )
+                                    .await;
+                                if send_res.is_err() {
+                                    break;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        });
+
+        let connection_manager = crate::ring::ConnectionManager::new(&node_config);
+        let (result_router_tx, result_router_rx) = tokio::sync::mpsc::channel(32);
+        let task_monitor = crate::node::background_task_monitor::BackgroundTaskMonitor::new();
+        let op_manager = Arc::new(
+            OpManager::new(
+                notification_tx,
+                ops_ch_channel,
+                &node_config,
+                crate::tracing::DynamicRegister::new(vec![]),
+                connection_manager,
+                result_router_tx,
+                &task_monitor,
+            )
+            .expect("build OpManager"),
+        );
+        op_manager
+            .ring
+            .connection_manager
+            .set_own_addr_local_for_test("127.0.0.1:24962".parse().unwrap());
+        let kp = crate::transport::TransportKeypair::new();
+        assert!(op_manager.ring.connection_manager.add_connection(
+            crate::ring::Location::new(0.35),
+            "127.0.0.1:24963".parse().unwrap(),
+            kp.public().clone(),
+            false,
+        ));
+        let _keep_alive = (notifications_receiver, wait_for_event, result_router_rx);
+
+        let forwarded = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let log = forwarded.clone();
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Some((reply_tx, msg, target)) = op_execution_receiver.recv().await {
+                if matches!(
+                    msg,
+                    NetMessage::V1(NetMessageV1::Subscribe(SubscribeMsg::Request { .. }))
+                ) {
+                    log.lock().push((msg, target));
+                }
+                held.push(reply_tx);
+            }
+        });
+
+        let contract = ContractContainer::Wasm(ContractWasmAPIVersion::V1(WrappedContract::new(
+            Arc::new(ContractCode::from(vec![
+                0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01,
+            ])),
+            Parameters::from(vec![4, 5, 6]),
+        )));
+        let key = contract.key();
+        let instance_id = *key.id();
+
+        let op_for_put = op_manager.clone();
+        let put_task = tokio::spawn(async move {
+            crate::operations::put::put_contract(
+                &op_for_put,
+                key,
+                WrappedState::new(vec![0x42u8; 16]),
+                RelatedContracts::default(),
+                &contract,
+                crate::contract::Priority::NetworkRelay,
+                crate::contract::PutOrigin::RelayedPutStore,
+            )
+            .await
+        });
+
+        put_started_rx.await.expect("put_contract reached handler");
+        let tx = Transaction::new::<SubscribeMsg>();
+        start_relay_subscribe(
+            op_manager.clone(),
+            tx,
+            instance_id,
+            5,
+            VisitedPeers::new(&tx),
+            false,
+            upstream(),
+            false,
+        )
+        .await
+        .expect("subscribe starts");
+
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(forwarded.lock().is_empty());
+
+        release_put_tx
+            .send(())
+            .expect("handler still awaiting release_put_rx");
+        let put_res = put_task.await.expect("put task join");
+        assert!(put_res.is_err(), "simulated put failure must return Err");
+        assert!(!op_manager.has_inflight_put(&instance_id));
+
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            !forwarded.lock().is_empty(),
+            "failing put_contract must wake subscribe promptly to forward (150 ms << 2 s)"
         );
     }
 }

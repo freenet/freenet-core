@@ -263,17 +263,17 @@ pub(crate) fn effective_bandwidth_limit(
     let floor = MIN_BANDWIDTH_LIMIT;
     match configured {
         None => None,
+        Some(0) => {
+            tracing::warn!(
+                "bandwidth-limit = 0 is ignored (unset); use total-bandwidth-limit = 0 to \
+                 disable the node-wide cap"
+            );
+            None
+        }
         Some(limit) if total_limit_set => {
             tracing::warn!(
                 bandwidth_limit = limit,
                 "bandwidth-limit is ignored because total-bandwidth-limit is set"
-            );
-            None
-        }
-        Some(0) => {
-            tracing::warn!(
-                "bandwidth-limit = 0 is ignored; set total-bandwidth-limit to limit \
-                 what the node sends"
             );
             None
         }
@@ -410,10 +410,11 @@ pub struct PeerConnection<S = super::UdpSocket, T: TimeSource = RealTime> {
     /// Last rate update time as nanoseconds since time_source epoch.
     /// Used to implement RTT-adaptive rate updates (update approximately once per RTT)
     last_rate_update_nanos: Option<u64>,
-    /// Last node-wide per-connection bandwidth share applied by
-    /// `maybe_update_pacing_rate`, used to skip redundant idle refreshes when
-    /// no cap is active or the share has not changed.
-    last_applied_global_limit: Option<usize>,
+    /// Last node-wide per-connection bandwidth share and per-connection-limit
+    /// cleared state applied by `maybe_update_pacing_rate`, used to skip
+    /// redundant idle refreshes when no cap is active and the policy has not
+    /// changed.
+    last_applied_bandwidth_state: (Option<usize>, bool),
     /// Timestamp (nanoseconds from time_source epoch) of the last received inbound packet.
     ///
     /// Persisted across `recv()` calls to survive cancellation. When the outer
@@ -1565,7 +1566,7 @@ impl<S: super::Socket, T: TimeSource> PeerConnection<S, T> {
             first_failure_time_nanos: None,
             last_packet_report_time_nanos: now_nanos,
             last_rate_update_nanos: None,
-            last_applied_global_limit: None,
+            last_applied_bandwidth_state: (None, false),
             last_received_nanos: now_nanos,
             keep_alive_handle: Some(keep_alive_handle),
             pending_pings,
@@ -2544,9 +2545,10 @@ impl<S: super::Socket, T: TimeSource> PeerConnection<S, T> {
                     self.received_tracker.cleanup();
 
                     // If a node-wide bandwidth cap changed (peer count or live
-                    // limit toggle), refresh this connection's share even while
-                    // idle without a 100 ms polling timer.
-                    if self.current_global_limit() != self.last_applied_global_limit {
+                    // limit toggle, including clearing a startup bandwidth_limit),
+                    // refresh this connection's share even while idle without a
+                    // 100 ms polling timer.
+                    if self.current_bandwidth_state() != self.last_applied_bandwidth_state {
                         self.maybe_update_pacing_rate();
                     }
                 },
@@ -2720,7 +2722,7 @@ impl<S: super::Socket, T: TimeSource> PeerConnection<S, T> {
                                 &self.remote_conn,
                                 &self.time_source,
                                 &mut self.last_rate_update_nanos,
-                                &mut self.last_applied_global_limit,
+                                &mut self.last_applied_bandwidth_state,
                                 &mut self.recv_timers.rate_update,
                             );
                         }
@@ -3737,12 +3739,20 @@ impl<S: super::Socket, T: TimeSource> PeerConnection<S, T> {
         Ok(())
     }
 
-    /// Current node-wide per-connection bandwidth share, if a cap is active.
-    fn current_global_limit(&self) -> Option<usize> {
-        self.remote_conn
+    /// Current node-wide per-connection bandwidth share and whether a live
+    /// dashboard update has cleared any startup per-connection `bandwidth_limit`.
+    fn current_bandwidth_state(&self) -> (Option<usize>, bool) {
+        let global = self
+            .remote_conn
             .global_bandwidth
             .as_ref()
-            .and_then(|global| global.effective_per_connection_rate())
+            .and_then(|global| global.effective_per_connection_rate());
+        let cleared = self
+            .remote_conn
+            .global_bandwidth
+            .as_ref()
+            .is_some_and(|global| global.is_per_connection_limit_cleared());
+        (global, cleared)
     }
 
     /// Sync the token bucket pacing rate with the congestion controller and
@@ -3757,7 +3767,7 @@ impl<S: super::Socket, T: TimeSource> PeerConnection<S, T> {
             &self.remote_conn,
             &self.time_source,
             &mut self.last_rate_update_nanos,
-            &mut self.last_applied_global_limit,
+            &mut self.last_applied_bandwidth_state,
             &mut self.recv_timers.rate_update,
         );
     }
@@ -3766,7 +3776,7 @@ impl<S: super::Socket, T: TimeSource> PeerConnection<S, T> {
         remote_conn: &RemoteConnection<S, T>,
         time_source: &T,
         last_rate_update_nanos: &mut Option<u64>,
-        last_applied_global_limit: &mut Option<usize>,
+        last_applied_bandwidth_state: &mut (Option<usize>, bool),
         rate_update: &mut DeadlineSleep<T>,
     ) {
         let now_nanos = time_source.now_nanos();
@@ -3800,7 +3810,20 @@ impl<S: super::Socket, T: TimeSource> PeerConnection<S, T> {
             .global_bandwidth
             .as_ref()
             .and_then(|global| global.effective_per_connection_rate());
-        let new_rate = paced_rate(cc_rate, global_limit, remote_conn.bandwidth_limit);
+        // Read `per_connection_limit_cleared` once (after `global_limit`) so
+        // `per_conn_limit` and `*last_applied_bandwidth_state` observe the
+        // exact same state; a split read could apply the stale legacy limit
+        // while recording `per_conn_cleared = true`.
+        let per_conn_cleared = remote_conn
+            .global_bandwidth
+            .as_ref()
+            .is_some_and(|global| global.is_per_connection_limit_cleared());
+        let per_conn_limit = if per_conn_cleared {
+            None
+        } else {
+            remote_conn.bandwidth_limit
+        };
+        let new_rate = paced_rate(cc_rate, global_limit, per_conn_limit);
 
         let since_last_update_ms = last_rate_update_nanos
             .map(|last| Duration::from_nanos(now_nanos.saturating_sub(last)).as_millis())
@@ -3811,7 +3834,7 @@ impl<S: super::Socket, T: TimeSource> PeerConnection<S, T> {
             (new_rate / 10).max(crate::transport::connection_handler::MIN_BUCKET_CAPACITY_BYTES),
         );
         *last_rate_update_nanos = Some(now_nanos);
-        *last_applied_global_limit = global_limit;
+        *last_applied_bandwidth_state = (global_limit, per_conn_cleared);
         rate_update.disarm();
 
         tracing::debug!(
@@ -3821,7 +3844,7 @@ impl<S: super::Socket, T: TimeSource> PeerConnection<S, T> {
             new_rate_mbps = (new_rate as f64) / 1_000_000.0,
             cc_rate_mbps = (cc_rate as f64) / 1_000_000.0,
             global_limit_mbps = global_limit.map(|r| (r as f64) / 1_000_000.0),
-            bandwidth_limit = ?remote_conn.bandwidth_limit,
+            bandwidth_limit = ?per_conn_limit,
             // Congestion controller state
             cwnd_bytes = cwnd,
             cwnd_packets = cwnd / MAX_DATA_SIZE,
@@ -4018,7 +4041,7 @@ impl<S: super::Socket, T: TimeSource> PeerConnection<S, T> {
         data: SerializedMessage,
         completion_tx: Option<tokio::sync::oneshot::Sender<super::StreamSendOutcome>>,
     ) -> super::ObservedSend {
-        if self.current_global_limit() != self.last_applied_global_limit {
+        if self.current_bandwidth_state() != self.last_applied_bandwidth_state {
             self.maybe_update_pacing_rate();
         }
         let stream_id = StreamId::next_transport_internal();
@@ -4093,7 +4116,7 @@ impl<S: super::Socket, T: TimeSource> PeerConnection<S, T> {
         progress: Option<std::sync::Arc<dyn super::StreamProgressObserver>>,
         on_delivered: Option<super::StreamDeliveryCallback>,
     ) {
-        if self.current_global_limit() != self.last_applied_global_limit {
+        if self.current_bandwidth_state() != self.last_applied_bandwidth_state {
             self.maybe_update_pacing_rate();
         }
         let udp = self.udp_stream_sender();
@@ -4161,7 +4184,7 @@ impl<S: super::Socket, T: TimeSource> PeerConnection<S, T> {
         progress: Option<std::sync::Arc<dyn super::StreamProgressObserver>>,
         on_delivered: Option<super::StreamDeliveryCallback>,
     ) {
-        if self.current_global_limit() != self.last_applied_global_limit {
+        if self.current_bandwidth_state() != self.last_applied_bandwidth_state {
             self.maybe_update_pacing_rate();
         }
         let udp = self.udp_stream_sender();
@@ -7367,6 +7390,7 @@ mod tests {
         let cases = [
             (None, false, None),
             (Some(0), false, None),
+            (Some(0), true, None),
             (Some(1), false, Some(floor)),
             (Some(floor - 1), false, Some(floor)),
             (Some(floor), false, Some(floor)),
@@ -7382,6 +7406,25 @@ mod tests {
                 "effective_bandwidth_limit({configured:?}, total set: {total_limit_set})"
             );
         }
+
+        // `Some(0)` with `total_limit_set = true` (default peer 1 MB/s cap)
+        // must hit the unset warning, not the overridden-by-total warning.
+        let (logs, guard) = crate::util::test_log_capture::install();
+        assert_eq!(effective_bandwidth_limit(Some(0), true), None);
+        drop(guard);
+        let captured = logs.lock().unwrap().clone();
+        assert!(
+            captured
+                .iter()
+                .any(|l| l.contains("bandwidth-limit = 0 is ignored")),
+            "expected unset warning for Some(0), got: {captured:?}"
+        );
+        assert!(
+            !captured
+                .iter()
+                .any(|l| l.contains("ignored because total-bandwidth-limit is set")),
+            "must not emit overridden-by-total warning for Some(0), got: {captured:?}"
+        );
     }
 
     /// `initial_paced_rate`: the global share is taken as is (main's behaviour),

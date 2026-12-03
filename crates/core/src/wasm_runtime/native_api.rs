@@ -202,7 +202,7 @@ impl ContextSlot {
 
 /// Fallback total-RAM estimate (1 GiB) when the OS query fails, as the park
 /// registry's budget uses.
-const DELEGATE_CONTEXT_FALLBACK_TOTAL_RAM_BYTES: usize = 1024 * 1024 * 1024;
+pub(crate) const DELEGATE_CONTEXT_FALLBACK_TOTAL_RAM_BYTES: usize = 1024 * 1024 * 1024;
 /// Fraction of host RAM the context cache may hold. Small on purpose: on a
 /// 1 GiB host the floor applies, and the floor is sized to fit what the
 /// node-wide cache ceiling (`cache_byte_budgets_are_aggregate_safe`) leaves
@@ -527,8 +527,17 @@ pub(crate) const DELEGATE_CONTEXT_TTL: std::time::Duration =
 pub(crate) fn new_delegate_context_cache() -> DelegateContextCache {
     let host_ram =
         super::read_total_ram_bytes().unwrap_or(DELEGATE_CONTEXT_FALLBACK_TOTAL_RAM_BYTES);
+    new_delegate_context_cache_with_memory_limit(host_ram)
+}
+
+/// A context cache whose budget is sized from an explicit `memory_limit` in
+/// bytes (used by `RuntimePool::new` so desktop peers apply their memory
+/// profile cap).
+pub(crate) fn new_delegate_context_cache_with_memory_limit(
+    memory_limit: usize,
+) -> DelegateContextCache {
     Arc::new(DelegateContextStore::with_budget(
-        delegate_context_budget_for(host_ram),
+        delegate_context_budget_for(memory_limit),
     ))
 }
 

@@ -171,7 +171,7 @@ impl<T: TimeSource> SendPacer for LimitPacer<T> {
     }
 
     fn reserve_within(&self, bytes: usize, limit: Duration) -> Result<Duration, Duration> {
-        // Fast path when uncapped: a single relaxed load skips the bucket mutex.
+        // Fast path when uncapped: a single atomic load skips the bucket mutex.
         let Some(rate) = self.limit.rate() else {
             return Ok(Duration::ZERO);
         };

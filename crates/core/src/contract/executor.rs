@@ -1032,6 +1032,13 @@ pub(crate) enum UpsertOutcome {
 }
 
 pub(crate) trait ContractExecutor: Send + 'static {
+    /// Resident memory profile of the node owning this executor. Production
+    /// `RuntimePool` returns `self.config.memory_profile()`; test/mock
+    /// executors default to `Server`.
+    fn memory_profile(&self) -> crate::config::MemoryProfile {
+        crate::config::MemoryProfile::Server
+    }
+
     /// Look up the full ContractKey from a ContractInstanceId.
     /// Returns None if the contract is not known to this node.
     fn lookup_key(&self, instance_id: &ContractInstanceId) -> Option<ContractKey>;
@@ -1715,39 +1722,16 @@ pub(crate) fn delta_budget_for(total_ram: usize, pool_size: usize) -> usize {
     compose_against_envelope(ram_scaled, DELTA_CACHE_ENVELOPE_SHARE, total_ram, pool_size)
 }
 
-/// Byte budget of the ONE summary cache a `RuntimePool` of `pool_size`
-/// executors shares: the per-executor budget times the pool, i.e. exactly the
-/// summary term of [`declared_cache_ceiling`]. The declared ceiling does not
-/// grow, but resident memory can now actually reach it (before, only one
-/// executor's slice ever filled).
-pub(crate) fn pool_summary_cache_budget_bytes(pool_size: usize) -> usize {
-    pool_summary_budget_for(live_total_ram_bytes(), pool_size)
-}
-
-/// ONE executor's summary budget for a pool of `pool_size`: the largest single
-/// entry the pool-shared summary cache admits (`with_max_entry_bytes`), so the
-/// bigger aggregate does not admit a value a per-executor cache would refuse.
-pub(crate) fn per_executor_summary_cache_budget_bytes(pool_size: usize) -> usize {
-    summary_budget_for(live_total_ram_bytes(), pool_size.max(1))
-}
-
-/// Delta twin of [`per_executor_summary_cache_budget_bytes`].
-pub(crate) fn per_executor_delta_cache_budget_bytes(pool_size: usize) -> usize {
-    delta_budget_for(live_total_ram_bytes(), pool_size.max(1))
-}
-
-/// Pure sizing math behind [`pool_summary_cache_budget_bytes`].
+/// Pure sizing math for the ONE summary cache a `RuntimePool` of `pool_size`
+/// executors shares: the per-executor budget times the pool, i.e. the summary
+/// term of `declared_cache_ceiling`.
 pub(crate) fn pool_summary_budget_for(total_ram: usize, pool_size: usize) -> usize {
     let pool_size = pool_size.max(1);
     summary_budget_for(total_ram, pool_size).saturating_mul(pool_size)
 }
 
-/// Delta twin of [`pool_summary_cache_budget_bytes`].
-pub(crate) fn pool_delta_cache_budget_bytes(pool_size: usize) -> usize {
-    pool_delta_budget_for(live_total_ram_bytes(), pool_size)
-}
-
-/// Pure sizing math behind [`pool_delta_cache_budget_bytes`].
+/// Pure sizing math for the ONE delta cache a `RuntimePool` of `pool_size`
+/// executors shares.
 pub(crate) fn pool_delta_budget_for(total_ram: usize, pool_size: usize) -> usize {
     let pool_size = pool_size.max(1);
     delta_budget_for(total_ram, pool_size).saturating_mul(pool_size)
@@ -1973,7 +1957,7 @@ pub(crate) fn declared_cache_ceiling_terms(
 
 /// Fallback total-RAM estimate (1 GiB) when the OS query fails — mirrors the
 /// module cache's `FALLBACK_TOTAL_RAM_BYTES`, yielding a mid-range budget.
-const SUMMARY_CACHE_FALLBACK_TOTAL_RAM_BYTES: usize = 1024 * 1024 * 1024;
+pub(crate) const SUMMARY_CACHE_FALLBACK_TOTAL_RAM_BYTES: usize = 1024 * 1024 * 1024;
 
 /// Fraction of the memory the node may use that ALL summary and delta caches
 /// together may declare. An eighth leaves the other seven eighths for the module
@@ -2036,6 +2020,9 @@ pub struct Executor<R = Runtime, S: StateStorage = Storage> {
     /// registrations, and is refused for a client with no user token. Set by the
     /// constructors that read the node config.
     hosted_mode: bool,
+    /// Resident memory profile of the node owning this executor (`Desktop` vs
+    /// `Server`), set by constructors that read `Config`.
+    memory_profile: crate::config::MemoryProfile,
     /// Tracks contracts that are being initialized and operations queued for them
     init_tracker: ContractInitTracker,
 
@@ -2139,6 +2126,7 @@ where
             subscriber_summaries: HashMap::default(),
             delegate_origin_ids: HashMap::default(),
             hosted_mode: false,
+            memory_profile: crate::config::MemoryProfile::Server,
             init_tracker: ContractInitTracker::new(),
             op_manager,
             shared_notifications: None,
@@ -2265,6 +2253,15 @@ where
     > {
         const MAX_MEM_CACHE: u32 = 10_000_000;
 
+        #[cfg(feature = "redb")]
+        let db = Storage::new_with_memory_limit(
+            &config.db_dir(),
+            config.effective_memory_limit_bytes(
+                crate::contract::storages::redb::PAGE_CACHE_FALLBACK_TOTAL_RAM_BYTES,
+            ),
+        )
+        .await?;
+        #[cfg(all(feature = "sqlite", not(feature = "redb")))]
         let db = Storage::new(&config.db_dir()).await?;
         let state_store = StateStore::new(db.clone(), MAX_MEM_CACHE).unwrap();
         // Standalone executor: no pool, so its ContractStore owns a fresh
@@ -3595,6 +3592,23 @@ mod tests {
                 "64 KiB transient body cap for one non-2xx GitHub API error response \
                  during freenet update (bin::commands::update), not a resident node cache",
             ),
+            (
+                "DESKTOP_MEMORY_LIMIT_BYTES",
+                "effective RAM cap applied by MemoryProfile::Desktop before feeding the \
+                 summed cache and hosting budget functions (config::MemoryProfile); not a \
+                 separate budget on top of them",
+            ),
+            (
+                "DESKTOP_QUIC_MEMORY_LIMIT_BYTES",
+                "effective RAM cap applied by MemoryProfile::Desktop before feeding \
+                 quic_buffer_budget_for and quic_connection_cap (config::MemoryProfile); \
+                 not a separate budget on top of the QUIC transport share",
+            ),
+            (
+                "new_delegate_context_cache_with_memory_limit",
+                "DelegateContextCache constructor wrapping delegate_context_budget_for, \
+                 which is already summed",
+            ),
         ];
 
         // WHAT THE SUM ACTUALLY CONSUMED, not what its source text mentions.
@@ -3773,6 +3787,57 @@ mod tests {
                  describing the code it is meant to constrain — remove it."
             );
         }
+    }
+
+    #[test]
+    fn desktop_memory_profile_declared_ceiling_stays_compact() {
+        const MIB: usize = 1024 * 1024;
+        let limit = crate::config::DESKTOP_MEMORY_LIMIT_BYTES;
+        let pool_size = crate::config::DESKTOP_MAX_RUNTIME_POOL_SIZE;
+        let caches = declared_cache_ceiling(limit, pool_size);
+        // At 512 MiB / 2 workers, declared caches (~260 MiB) stay compact
+        // compared to multi-GiB ceilings on an uncapped 64 GiB server.
+        assert!(
+            caches <= 270 * MIB,
+            "desktop declared cache ceiling ({caches}) must stay under 270 MiB"
+        );
+        assert!(
+            caches < declared_cache_ceiling(64 * 1024 * MIB, 16),
+            "desktop cache ceiling must be strictly smaller than an uncapped 64 GiB server"
+        );
+    }
+
+    #[cfg(feature = "redb")]
+    #[tokio::test]
+    async fn get_stores_wires_desktop_memory_profile_to_redb_page_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let args = crate::config::ConfigArgs {
+            mode: Some(OperationMode::Local),
+            config_paths: crate::config::ConfigPathsArgs {
+                config_dir: Some(dir.path().to_path_buf()),
+                data_dir: Some(dir.path().to_path_buf()),
+                log_dir: Some(dir.path().to_path_buf()),
+            },
+            ..Default::default()
+        };
+        let desktop_cfg = args.build().await.unwrap();
+        assert_eq!(
+            desktop_cfg.memory_profile(),
+            crate::config::MemoryProfile::Desktop
+        );
+        let (_, _, _, state_store) = Executor::<Runtime>::get_stores(&desktop_cfg)
+            .await
+            .expect("open desktop stores");
+        assert_eq!(
+            state_store.storage().page_cache_bytes(),
+            crate::contract::storages::redb::page_cache_size_for(
+                desktop_cfg.effective_memory_limit_bytes(
+                    crate::contract::storages::redb::PAGE_CACHE_FALLBACK_TOTAL_RAM_BYTES,
+                )
+            ),
+            "Executor::get_stores must wire the desktop memory profile into ReDb's page cache"
+        );
+        assert_eq!(state_store.storage().page_cache_bytes(), 16 * 1024 * 1024);
     }
 
     /// Below roughly a 1 GiB limit the aggregate is dominated by floors this PR

@@ -6,7 +6,7 @@ name: Netcheck (Nightly)
 #           WebSocket API, records the PUTs in the retention manifest that
 #           lives there, and hands the run over as an artifact.
 #   get     (GitHub-hosted) boots a fresh ephemeral peer that joins through
-#           gw2 and GETs this run's contracts plus the 24h/48h/7d retention
+#           gw2 and GETs this run's contracts plus the 24h/48h/7d/15d retention
 #           targets named in the handoff.
 #   publish (self-hosted) sends the report to the collector on the gateway
 #           host's loopback.

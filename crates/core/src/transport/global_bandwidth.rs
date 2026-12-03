@@ -10,7 +10,7 @@
 //! remains the primary congestion controller.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 /// Default minimum bandwidth per connection (1 MB/s)
 pub const DEFAULT_MIN_PER_CONNECTION: usize = 1_000_000;
@@ -59,6 +59,12 @@ pub struct GlobalBandwidthManager {
     /// Configured minimum rate per connection (prevents starvation).
     /// Clamped dynamically to `total_limit` when `total_limit > 0`.
     configured_min_per_connection: usize,
+
+    /// Set to `true` once the operator changes the upload cap live via the
+    /// local dashboard (`LiveBandwidthControl::set_limit`), superseding any
+    /// startup per-connection `bandwidth_limit` so selecting "Unlimited" never
+    /// silently falls back to an older per-connection limit (#6045).
+    per_connection_limit_cleared: AtomicBool,
 }
 
 impl GlobalBandwidthManager {
@@ -82,12 +88,33 @@ impl GlobalBandwidthManager {
             total_limit: AtomicUsize::new(total_limit),
             connection_count: AtomicUsize::new(0),
             configured_min_per_connection,
+            per_connection_limit_cleared: AtomicBool::new(false),
         }
     }
 
     /// Update the total bandwidth cap live (bytes/sec). Zero disables capping.
     pub fn set_total_limit(&self, total_limit: usize) {
         self.total_limit.store(total_limit, Ordering::Release);
+    }
+
+    /// Mark any startup per-connection `bandwidth_limit` as superseded by a
+    /// live dashboard bandwidth-cap update.
+    pub fn clear_per_connection_limit(&self) {
+        self.per_connection_limit_cleared
+            .store(true, Ordering::Release);
+    }
+
+    /// Whether a live dashboard update has superseded any startup
+    /// per-connection `bandwidth_limit`.
+    pub fn is_per_connection_limit_cleared(&self) -> bool {
+        self.per_connection_limit_cleared.load(Ordering::Acquire)
+    }
+
+    /// Mask a startup per-connection `bandwidth_limit` to `None` once a live
+    /// dashboard update has superseded it. Short-circuits when `bandwidth_limit`
+    /// is `None` so uncapped hot paths avoid an extra atomic load.
+    pub fn mask_bandwidth_limit(&self, bandwidth_limit: Option<usize>) -> Option<usize> {
+        bandwidth_limit.filter(|_| !self.is_per_connection_limit_cleared())
     }
 
     /// Register a new connection and return its initial per-connection rate.
@@ -148,9 +175,10 @@ impl GlobalBandwidthManager {
 
     /// Get the effective per-connection cap, or `None` when uncapped (`total_limit == 0`).
     ///
-    /// Costs a single relaxed atomic load on the uncapped fast path.
+    /// Costs a single `Acquire` atomic load on the uncapped fast path (pairing
+    /// with `Release` in `set_total_limit` / `clear_per_connection_limit`).
     pub fn effective_per_connection_rate(&self) -> Option<usize> {
-        let total = self.total_limit.load(Ordering::Relaxed);
+        let total = self.total_limit.load(Ordering::Acquire);
         if total == 0 {
             return None;
         }
