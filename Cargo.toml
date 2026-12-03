@@ -181,6 +181,7 @@ syn = { version = "3.0", features = ["full", "extra-traits", "parsing"] }
 
 # Platform-specific
 libc = "0.2"
+mimalloc = { version = "0.1.52", default-features = false, features = ["local_dynamic_tls", "no_thp"] }
 tikv-jemallocator = { version = "0.6", features = ["unprefixed_malloc_on_supported_platforms"] }
 tikv-jemalloc-ctl = { version = "0.6", features = ["stats"] }
 winapi = "0.3"

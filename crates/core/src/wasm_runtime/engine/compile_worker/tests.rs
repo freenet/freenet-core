@@ -1385,4 +1385,26 @@ mod process {
         assert_eq!(v, Verdict::Refused(CompileRefusal::OverMemory), "{r:?}");
         assert_parent_healthy();
     }
+
+    #[test]
+    fn production_launcher_sets_allocator_env_for_rlimit_and_harden() {
+        let launcher = Launcher::production_at(std::path::PathBuf::from("/bin/true"));
+        let cmd = launcher.command();
+        let envs: Vec<_> = cmd
+            .get_envs()
+            .filter_map(|(k, v)| Some((k.to_str()?, v?.to_str()?)))
+            .collect();
+        #[cfg(target_env = "musl")]
+        assert_eq!(
+            envs,
+            vec![("MIMALLOC_ARENA_EAGER_COMMIT", "0")],
+            "musl compile worker must disable mimalloc eager arena commit for RLIMIT_DATA"
+        );
+        #[cfg(target_env = "gnu")]
+        assert_eq!(
+            envs,
+            vec![("MALLOC_CONF", "background_thread:false")],
+            "gnu compile worker must disable jemalloc background_thread before sys::harden"
+        );
+    }
 }
