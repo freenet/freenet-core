@@ -32,13 +32,11 @@ pub(crate) mod compile_worker;
 mod wasmtime_engine;
 
 /// Retired-instance bytes ONE wasmtime Store may hold before it is refreshed, for
-/// a host with `total_ram` bytes and `pool_size` executors. Re-exported because
-/// there is one Store per executor, so it is a per-worker term in the node's
-/// aggregate memory commitment — consulted by
-/// `contract::executor::declared_cache_ceiling`, which is test-only since #5647
-/// (it feeds `cache_byte_budgets_are_aggregate_safe`).
-#[cfg(all(feature = "wasmtime-backend", test))]
-pub(crate) use wasmtime_engine::store_arena_budget_for;
+/// a host with `total_ram` bytes and `pool_size` executors. Re-exported so
+/// executors can size each Store against the node's memory profile and
+/// `contract::executor::declared_cache_ceiling` can sum the same function.
+#[cfg(feature = "wasmtime-backend")]
+pub(crate) use wasmtime_engine::{STORE_ARENA_FALLBACK_TOTAL_RAM_BYTES, store_arena_budget_for};
 
 /// Retired-instance bytes the node's ONE delegate executor's Store may hold
 /// before it is refreshed (`contract::executor::runtime::pool::

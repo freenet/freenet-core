@@ -506,7 +506,7 @@ pub(crate) const QUIC_MEMORY_DIVISOR: usize = 8;
 /// is not monotonic across 2 GiB: the floor window doubles at
 /// `budget::SMALL_HOST_MEMORY`, so just under 2 GiB it is about 96. The node's
 /// connection limit is lowered to it while this node may carry QUIC data
-/// (`NetworkApiConfig::connection_limit`), so at run time QUIC memory is
+/// (`Config::connection_limit`), so at run time QUIC memory is
 /// bounded by the cap; the summed form (`quic_memory_ceiling`) exists for the
 /// aggregate test only.
 pub(crate) fn quic_connection_cap(memory_limit: usize) -> usize {

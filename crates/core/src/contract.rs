@@ -3930,7 +3930,15 @@ where
     // the send is a non-blocking `unbounded_send`.
     let (delegate_resume_tx, mut delegate_resume_rx) =
         tokio::sync::mpsc::unbounded_channel::<delegate_park::DelegateResume>();
-    let mut park_ctx = delegate_park::DelegateParkCtx::new(delegate_resume_tx);
+    let park_memory_limit = contract_handler
+        .executor()
+        .memory_profile()
+        .effective_memory_limit(
+            crate::wasm_runtime::read_total_ram_bytes()
+                .unwrap_or(delegate_park::PARKED_FALLBACK_TOTAL_RAM_BYTES),
+        );
+    let mut park_ctx =
+        delegate_park::DelegateParkCtx::with_memory_limit(delegate_resume_tx, park_memory_limit);
     // Resumes taken off `delegate_resume_rx` but not yet run, because the
     // per-iteration budget ran out. Held here rather than left in the channel
     // so the TTL backstop below can SEE them: a park whose answer is already in

@@ -693,16 +693,42 @@ fn loopback_listener_with_remote_gateways(listener_ip: IpAddr, gateways: &[Socke
 }
 
 impl NodeConfig {
+    /// Effective resident memory profile for this node, honoring both
+    /// `NodeConfig.is_gateway` (set by simulations via [`Self::is_gateway()`])
+    /// and `Config.is_gateway` / `Config.ws_api.hosted_mode`.
+    pub(crate) fn memory_profile(&self) -> crate::config::MemoryProfile {
+        crate::config::MemoryProfile::from_roles(
+            self.is_gateway || self.config.is_gateway,
+            self.config.ws_api.hosted_mode,
+        )
+    }
+
+    /// Effective memory limit in bytes for resident caches and budgets,
+    /// honoring [`Self::memory_profile`].
+    pub(crate) fn effective_memory_limit_bytes(&self, fallback: usize) -> usize {
+        let host_ram = crate::wasm_runtime::read_total_ram_bytes().unwrap_or(fallback);
+        self.memory_profile().effective_memory_limit(host_ram)
+    }
+
+    /// Effective memory limit in bytes for QUIC endpoint buffer and
+    /// connection-cap sizing, honoring [`Self::memory_profile`].
+    pub(crate) fn effective_quic_memory_limit_bytes(&self) -> usize {
+        let host_ram = crate::wasm_runtime::read_total_ram_bytes()
+            .unwrap_or(crate::config::QUIC_FALLBACK_TOTAL_RAM);
+        self.memory_profile().effective_quic_memory_limit(host_ram)
+    }
+
     /// The QUIC endpoint settings the transport is opened with: those of
     /// `transport-quic` (`None` when it is off), with the simulation's idle
     /// timeout ([`Self::quic_idle_timeout_override`]) when one is set.
     pub(crate) fn quic_settings(&self) -> Option<crate::transport::quic::QuicSettings> {
-        self.config.network_api.quic_settings().map(|settings| {
-            crate::transport::quic::QuicSettings {
+        self.config
+            .network_api
+            .quic_settings_with_memory(self.effective_quic_memory_limit_bytes())
+            .map(|settings| crate::transport::quic::QuicSettings {
                 idle_timeout: self.quic_idle_timeout_override.or(settings.idle_timeout),
                 ..settings
-            }
-        })
+            })
     }
 
     /// This node's own peer id as a telemetry attribution handle
@@ -971,8 +997,8 @@ impl NodeConfig {
         if let Some(own_addr) = &config.peer_id {
             tracing::info!("Node external address: {}", own_addr.socket_addr());
         }
-        let connection_limit = config.network_api.connection_limit();
-        connection_limit.log(config.is_gateway);
+        let connection_limit = config.connection_limit();
+        connection_limit.log(config.is_gateway, config.memory_profile());
         let location = config
             .location
             .map(Location::try_from)
@@ -1107,7 +1133,28 @@ impl NodeConfig {
     }
 
     pub fn is_gateway(&mut self) -> &mut Self {
+        let was_server = self.config.memory_profile() == crate::config::MemoryProfile::Server;
+        let prev_limit = self.config.connection_limit().max;
         self.is_gateway = true;
+        // Keep the embedded Config in sync so downstream consumers (Ring,
+        // OpManager, RuntimePool, QUIC settings/policy) resolve
+        // MemoryProfile::Server for simulated gateways too.
+        let cfg = Arc::make_mut(&mut self.config);
+        cfg.is_gateway = true;
+        if !was_server
+            && cfg.module_cache_budget_bytes
+                == crate::wasm_runtime::default_module_cache_budget_bytes_for_profile(
+                    crate::config::MemoryProfile::Desktop,
+                )
+        {
+            cfg.module_cache_budget_bytes =
+                crate::wasm_runtime::default_module_cache_budget_bytes_for_profile(
+                    crate::config::MemoryProfile::Server,
+                );
+        }
+        if self.max_number_conn == Some(prev_limit) {
+            self.max_number_conn = Some(self.config.connection_limit().max);
+        }
         self
     }
 
@@ -1172,7 +1219,7 @@ impl NodeConfig {
 
     /// Builds a node and returns flush handle for event aggregation (for testing).
     pub async fn build_with_flush_handle<const CLIENTS: usize>(
-        self,
+        mut self,
         clients: [BoxedClient; CLIENTS],
     ) -> anyhow::Result<(Node, crate::tracing::EventFlushHandle)> {
         let (event_register, flush_handle) = {
@@ -1232,6 +1279,9 @@ impl NodeConfig {
 
             (DynamicRegister::new(registers), flush_handle)
         };
+        if self.is_gateway && !self.config.is_gateway {
+            self.is_gateway();
+        }
         let cfg = self.config.clone();
         let drain_timeout = std::time::Duration::from_secs(cfg.shutdown_drain_secs);
         let (node_inner, shutdown_tx) = NodeP2P::build::<NetworkContractHandler, CLIENTS, _>(

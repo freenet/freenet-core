@@ -1606,7 +1606,11 @@ impl P2pConnManager {
         // Once per node: the configured QUIC mode and where it came from,
         // `prefer` running as shadow, and a `quic-max-paths` that is ignored
         // or lowered (#5940).
-        crate::transport::quic::upgrade::policy::log_startup(&config.config.network_api);
+        let quic_memory_limit = config.effective_quic_memory_limit_bytes();
+        crate::transport::quic::upgrade::policy::log_startup_with_memory(
+            &config.config.network_api,
+            quic_memory_limit,
+        );
 
         // The crash-loop breaker may keep QUIC off after a run with QUIC
         // enabled ended abnormally (#5940); inert outside the binary. It
@@ -1628,10 +1632,12 @@ impl P2pConnManager {
         ) {
             crate::transport::metrics::TRANSPORT_METRICS.set_quic_endpoint_state(state);
         }
-        let quic_policy = crate::transport::quic::upgrade::policy::QuicPolicyConfig::new(
-            &config.config.network_api,
-            quic.breaker,
-        );
+        let quic_policy =
+            crate::transport::quic::upgrade::policy::QuicPolicyConfig::new_with_memory(
+                &config.config.network_api,
+                quic.breaker,
+                quic_memory_limit,
+            );
 
         config
             .config

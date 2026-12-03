@@ -925,9 +925,14 @@ impl OpManager {
             .hosting_time_source_override
             .clone()
             .unwrap_or_else(|| Arc::new(InstantTimeSrc::new()));
-        let interest_manager = Arc::new(crate::ring::interest::InterestManager::new(
-            interest_time_source,
-        ));
+        let interest_manager = Arc::new(
+            crate::ring::interest::InterestManager::new_with_memory_limit(
+                interest_time_source,
+                config.effective_memory_limit_bytes(
+                    crate::ring::interest::INTEREST_DELTA_CACHE_FALLBACK_TOTAL_RAM_BYTES,
+                ),
+            ),
+        );
 
         // Start background sweep task for interest expiration
         task_monitor.register(
@@ -1053,7 +1058,7 @@ impl OpManager {
             active_relay_get_txs,
             outbound_payload_budget:
                 super::outbound_budget::OutboundPayloadBudget::for_memory_limit(
-                    crate::wasm_runtime::read_total_ram_bytes().unwrap_or(
+                    config.effective_memory_limit_bytes(
                         super::outbound_budget::OUTBOUND_PAYLOAD_FALLBACK_TOTAL_RAM_BYTES,
                     ),
                 ),

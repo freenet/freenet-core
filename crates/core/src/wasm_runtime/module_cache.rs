@@ -1196,6 +1196,18 @@ pub fn default_module_cache_budget_bytes() -> usize {
     budget_for_ram(total_ram)
 }
 
+/// Profile-aware default compiled-WASM contract module cache byte budget.
+///
+/// Desktop peers cap the RAM input at [`crate::config::DESKTOP_MEMORY_LIMIT_BYTES`]
+/// (yielding 64 MiB contract + 16 MiB delegate on machines with >= 512 MiB RAM);
+/// gateways and hosted servers keep the full host/cgroup RAM scaling.
+pub(crate) fn default_module_cache_budget_bytes_for_profile(
+    profile: crate::config::MemoryProfile,
+) -> usize {
+    let host_ram = read_total_ram_bytes().unwrap_or(FALLBACK_TOTAL_RAM_BYTES);
+    budget_for_ram(profile.effective_memory_limit(host_ram))
+}
+
 /// Pure clamp math behind [`default_module_cache_budget_bytes`], split out so the
 /// small-box / large-box boundary behavior is unit-testable without depending on
 /// the test host's real RAM. Returns the contract-cache byte budget for a host
