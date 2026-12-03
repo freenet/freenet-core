@@ -511,16 +511,15 @@ pub struct NodeConfig {
     ///
     /// In production this is `None` → the real `(0, 2, 120)` floor (untouched).
     ///
-    /// **Simulations default this OFF**, like the two cascade gates and unlike
-    /// `hash_first_summaries_floor_override`. The gate is encoding-only where it
-    /// fires, but the version it teaches is the INPUT to every other
-    /// `version_supports_*` gate, so enabling it network-wide makes
-    /// node->gateway links newly eligible for those features — a cascade in
-    /// effect. Measured rather than assumed: defaulting it ON changes the
-    /// outcome of the summary-first PUT sims.
+    /// **Simulations default this to `None` too**, unlike the two cascade
+    /// gates: production nodes learn their gateway's version from the ack, and
+    /// without it no pair connects natively. The version it teaches is the
+    /// INPUT to every other `version_supports_*` gate, so node->gateway links
+    /// are eligible for those features in default sims, as in production.
     ///
-    /// A sim that wants it calls `SimNetwork::enable_gateway_ack_version`; see
-    /// that method for the full argument and for what the OFF default costs.
+    /// A sim testing the pre-#5161 behaviour calls
+    /// `SimNetwork::disable_gateway_ack_version`; `enable_gateway_ack_version`
+    /// pins it on independent of the floor.
     ///
     /// Not cfg-gated for the same reason as `subscribe_hint_floor_override`:
     /// `node::testing_impl` sets it and is compiled unconditionally.

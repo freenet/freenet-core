@@ -3418,11 +3418,11 @@ impl SimNetwork {
     /// Note the override is per-node (`builder.config`), so a genuinely MIXED
     /// simulation — one peer at the floor, one below — is constructible by
     /// setting the two builders differently rather than using this helper,
-    /// which sets every node uniformly. No such test exists yet; the mixed
-    /// case that IS covered today is incidental rather than constructed: when
-    /// a sim calls [`disable_gateway_ack_version`](Self::disable_gateway_ack_version),
-    /// a regular node never learns its gateway's version, so every gateway link
-    /// runs digests one way and full bytes the other.
+    /// which sets every node uniformly. No such test exists yet. A sim that
+    /// calls [`disable_gateway_ack_version`](Self::disable_gateway_ack_version)
+    /// gets a one-sided version of it: a regular node never learns its
+    /// gateway's version, so every gateway link runs digests one way and full
+    /// bytes the other. Default sims no longer do (the ack is on).
     #[allow(dead_code)]
     pub fn disable_hash_first_summaries(&mut self) -> &mut Self {
         let floor = Some(Self::SIM_MIGRATION_DISABLED_FLOOR);

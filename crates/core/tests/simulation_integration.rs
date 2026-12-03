@@ -20008,16 +20008,44 @@ fn test_joiner_records_gateway_version_through_sim_handshake() {
 /// is 0: the whole summary-first block is skipped, not merely fallen through.
 #[test_log::test]
 fn test_gateway_ack_version_unlocks_node_originated_summary_first_put() {
+    let (delta_sends, delta_bytes) =
+        run_node_originated_summary_first_put("ack-version-cascade", true);
+    assert_eq!(
+        delta_sends, 1,
+        "the NODE's PUT must reach the holder-found branch through its gateway \
+         link. This is 0 without the version-carrying ack — the emission gate \
+         fails closed on an unknown remote version and the summary-first block \
+         is skipped entirely"
+    );
+    assert!(
+        delta_bytes > 0,
+        "the probe must have shipped a real delta, not an empty one"
+    );
+
+    // Control: the same run with the ack off. Default simulations run with the
+    // ack on since #6552, so this is the only check that a node which never
+    // learned its gateway's version keeps the summary-first block shut.
+    let (delta_sends, _) = run_node_originated_summary_first_put("ack-version-cascade-off", false);
+    assert_eq!(
+        delta_sends, 0,
+        "with the ack off the node does not know its gateway's version, so the \
+         emission gate must fail closed and ship no delta"
+    );
+}
+
+/// One run of `test_gateway_ack_version_unlocks_node_originated_summary_first_put`:
+/// the gateway seeds a holder, the regular node PUTs through its gateway link.
+/// Returns the node-originated summary-first `(delta_sends, delta_bytes)`.
+fn run_node_originated_summary_first_put(network_name: &str, ack: bool) -> (u64, u64) {
     use freenet::dev_tool::{NodeLabel, ScheduledOperation, SimOperation, register_crdt_contract};
 
     const SEED: u64 = 0x5161_CA5C_ADE1;
-    const NETWORK_NAME: &str = "ack-version-cascade";
 
     setup_deterministic_state(SEED);
     let rt = create_runtime();
 
-    let gateway = NodeLabel::gateway(NETWORK_NAME, 0);
-    let node1 = NodeLabel::node(NETWORK_NAME, 1);
+    let gateway = NodeLabel::gateway(network_name, 0);
+    let node1 = NodeLabel::node(network_name, 1);
 
     let contract = SimOperation::create_test_contract(0x5F);
     let contract_id = *contract.key().id();
@@ -20027,11 +20055,15 @@ fn test_gateway_ack_version_unlocks_node_originated_summary_first_put() {
     let state_v2 = SimOperation::create_crdt_state(2, 0x22);
 
     let mut sim =
-        rt.block_on(async { SimNetwork::new(NETWORK_NAME, 1, 1, 7, 3, 10, 2, SEED).await });
+        rt.block_on(async { SimNetwork::new(network_name, 1, 1, 7, 3, 10, 2, SEED).await });
     sim.enable_summary_first_put();
-    // The point of the test: without this the node's PUT cannot pass the
-    // emission gate, and `delta_sends` below is 0.
-    sim.enable_gateway_ack_version();
+    // The point of the test: without the ack the node's PUT cannot pass the
+    // emission gate, and `delta_sends` is 0. Both arms set it explicitly.
+    if ack {
+        sim.enable_gateway_ack_version();
+    } else {
+        sim.disable_gateway_ack_version();
+    }
 
     let operations = vec![
         // The GATEWAY seeds the holder this time (Test A has the node do it).
@@ -20073,22 +20105,12 @@ fn test_gateway_ack_version_unlocks_node_originated_summary_first_put() {
     tracing::info!(
         delta_sends,
         delta_bytes,
+        ack,
         "ack-version cascade: node-originated summary-first PUT counters"
     );
 
-    assert_eq!(
-        delta_sends, 1,
-        "the NODE's PUT must reach the holder-found branch through its gateway \
-         link. This is 0 without the version-carrying ack — the emission gate \
-         fails closed on an unknown remote version and the summary-first block \
-         is skipped entirely"
-    );
-    assert!(
-        delta_bytes > 0,
-        "the probe must have shipped a real delta, not an empty one"
-    );
-
     freenet::dev_tool::clear_crdt_contracts();
+    (delta_sends, delta_bytes)
 }
 
 /// One arm of the #5147 suppression measurement: run an update workload over a
@@ -20215,10 +20237,12 @@ struct ArmTopology {
     /// 11.2 GB / 3.2h under 0.2.120.
     late_subscribers: usize,
     /// Whether joiners learn the gateway's version from the connection ack
-    /// (#5161, `SimNetwork::enable_gateway_ack_version`).
+    /// (#5161). `true` calls `SimNetwork::enable_gateway_ack_version`, `false`
+    /// calls `disable_gateway_ack_version`; neither inherits the simulation
+    /// default (on), so the `false` arms keep the regime they were measured in.
     ///
     /// The sender exclusion is gated on the SENDER's recorded version (see
-    /// `resolve_covered_peers`). With the ack gate off, the sim default, no
+    /// `resolve_covered_peers`). With the ack gate off, no
     /// peer ever learns the gateway's version, so on every gateway-delivered
     /// update the exclusion fails closed and the relayer echoes the update
     /// back to the gateway. In a single-writer arm the gateway delivers
@@ -20347,8 +20371,12 @@ fn run_5147_arm_with(
         // Applied to BOTH arms when set, so it is not a difference between
         // them: the control arm's sender exclusion stays off regardless,
         // because it is gated with the target list.
+        // Both values set explicitly: the ack is on by default, so `false`
+        // must turn it off or the arm silently runs the default instead.
         if gateway_ack_version {
             sim.enable_gateway_ack_version();
+        } else {
+            sim.disable_gateway_ack_version();
         }
         // Space the updates across the ~5-minute InterestSync heartbeat
         // (`INTEREST_HEARTBEAT_INTERVAL`, 300s). At the 3s default the whole
