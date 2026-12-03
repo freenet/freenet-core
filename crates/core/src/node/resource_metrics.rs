@@ -77,6 +77,9 @@ pub(crate) struct ResourceUtilization {
     pub secrets_kek_mismatch: bool,
     /// Cumulative delegate secret changes refused because of that mismatch.
     pub secret_writes_refused_kek_mismatch: u64,
+    /// Cumulative secret writes refused because the blob already at the key
+    /// does not authenticate (#6323); the data is kept, so it is not lost.
+    pub secret_overwrites_refused_unauthenticated: u64,
 }
 
 impl ResourceUtilization {
@@ -117,6 +120,8 @@ fn sample_from(
         secret_delegates_with_failures: secret_failures.delegates_affected(),
         secrets_kek_mismatch: crate::wasm_runtime::kek_mismatch_detected(),
         secret_writes_refused_kek_mismatch: crate::wasm_runtime::refused_under_kek_mismatch(),
+        secret_overwrites_refused_unauthenticated:
+            crate::wasm_runtime::refused_unauthenticated_overwrites(),
     }
 }
 
@@ -290,6 +295,7 @@ mod tests {
             "secret_delegates_with_failures",
             "secrets_kek_mismatch",
             "secret_writes_refused_kek_mismatch",
+            "secret_overwrites_refused_unauthenticated",
         ] {
             assert!(obj.contains_key(key), "telemetry value missing key `{key}`");
         }

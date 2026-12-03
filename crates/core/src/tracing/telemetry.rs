@@ -6742,6 +6742,7 @@ mod tests {
             "secret_delegates_with_failures",
             "secrets_kek_mismatch",
             "secret_writes_refused_kek_mismatch",
+            "secret_overwrites_refused_unauthenticated",
         ] {
             assert!(obj.contains_key(key), "event_data missing key `{key}`");
         }

@@ -123,7 +123,10 @@ read one at a time.
 | does not verify | unreadable entries, none fail | unverified |
 
 Unverified changes nothing (as before #6368). An I/O error on the check file
-never stops the node.
+never stops the node. Independently of all states, a write over a single secret
+blob that does not authenticate is always refused (#6323) and counted in
+`secret_overwrites_refused_unauthenticated`; once the KEK is confirmed right,
+`remove_secret` clears that one secret.
 
 On a mismatch the node still runs, but every change to Local-scope delegate
 secrets (write, remove, import, snapshot restore) is refused with a storage
@@ -247,9 +250,11 @@ A snapshot is taken only when a write actually **changes** the secret's
 plaintext. Re-writing a byte-identical value is a no-op for history: the
 snapshot would be a second copy of a value already on disk, and since
 every write draws a fresh AEAD nonce, that copy is a distinct ciphertext
-no deduplication can reclaim later. Any uncertainty about the current
-on-disk value (unreadable file, unexpected size, a blob that does not
-decrypt) falls back to taking the snapshot.
+no deduplication can reclaim later. An existing blob that cannot be read or
+does not authenticate never gets this far: the write is refused before any
+snapshot is taken (#6323), and the blob stays where it is. For a blob that
+does authenticate, any remaining uncertainty in the unchanged-check
+(unexpected size, for instance) falls back to taking the snapshot.
 
 Retained history per secret is bounded on three axes:
 

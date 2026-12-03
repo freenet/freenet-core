@@ -25,8 +25,8 @@ pub(crate) use secrets_store::kek_check::kek_mismatch_detected;
 #[cfg(test)]
 pub(crate) use secrets_store::read_failures::FailureKind;
 pub(crate) use secrets_store::read_failures::{SECRET_READ_FAILURES, SecretReadFailures};
-pub(crate) use secrets_store::refused_under_kek_mismatch;
 pub(crate) use secrets_store::sweep::create_owner_only;
+pub(crate) use secrets_store::{refused_unauthenticated_overwrites, refused_under_kek_mismatch};
 pub(crate) mod simulation_runtime;
 mod state_store;
 #[cfg(all(test, feature = "wasmtime-backend"))]
