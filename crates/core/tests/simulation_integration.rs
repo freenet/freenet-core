@@ -28284,8 +28284,8 @@ fn run_put_stop_sim(seed: u64, cost_window: Option<usize>) -> PutStopRun {
 /// it is at, while a strictly closer peer is connected, must continue to a
 /// closer peer until none is closer, so a copy lands at the nearest-to-key
 /// node. The old rule tested the cost-ranked pick, stopped at the first
-/// descended hop and left the copy far from the key (red on main: hosts only
-/// at 0.104 and 0.479, nearest node 0.021). The control run, with the router's
+/// descended hop and left the copy far from the key (red with the override
+/// disabled: hosts at 0.063, 0.271, 0.437 and 0.479, nearest node 0.021). The control run, with the router's
 /// pick left alone, reaches the nearest node, so the forced cost pick is what
 /// the assertion tests.
 ///
@@ -28294,7 +28294,13 @@ fn run_put_stop_sim(seed: u64, cost_window: Option<usize>) -> PutStopRun {
 /// caches along its path), so such an assertion does not discriminate.
 #[test_log::test]
 fn test_streamed_put_continues_while_a_closer_peer_exists() {
-    let seed = 0x6D57_0001_u64;
+    // Re-chosen when simulations began connecting natively by default. On
+    // that mesh 0x6D57_0001 no longer tests the rule: it passes with the
+    // strictly-closer override disabled, and fails with it because the hop
+    // the override picks (0.333) had refused its one closer neighbour at its
+    // connection cap. This seed fails with the override disabled and passes
+    // with it (see the rustdoc).
+    let seed = 0x6D57_0007_u64;
     let reaches_nearest = |run: &PutStopRun| {
         run.host_distances
             .first()

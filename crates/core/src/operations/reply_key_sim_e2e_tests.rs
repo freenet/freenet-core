@@ -885,9 +885,9 @@ fn relay_put_forwarding_to_a_mismatching_hop_is_answered_as_the_storer() {
 #[test_log::test]
 fn relay_streaming_put_forwarding_to_a_mismatching_hop_is_answered_as_the_storer() {
     // Re-chosen when simulations began connecting natively by default: the
-    // native mesh differs, and 0x0688_0000_2003 with node 6 put the requester
-    // next to the mismatching node.
-    let seed: u64 = 0x0688_0000_2004;
+    // native mesh differs, and the earlier seeds either put the requester
+    // next to the mismatching node or never routed the request through it.
+    let seed: u64 = 0x0688_0000_2008;
     let mismatch_node: usize = 3;
     let topo = Topo {
         streaming_threshold: Some(STREAMING_THRESHOLD),
