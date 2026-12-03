@@ -138,7 +138,7 @@
 //! * The approved set is capped at 50,000 names with no ageing.
 //! * A previously approved name can still cause serving lookups, bounded by
 //!   the serving pool (32) and the 15 s cache of a failed lookup.
-//! * //! * The notification service worker (`notify_sw.js`) finds an app's open
+//! * The notification service worker (`notify_sw.js`) finds an app's open
 //!   tab by its `/v1/contract/web/<id>/` prefix. A custom domain's address bar
 //!   shows clean paths, so clicking a notification there opens the app in a
 //!   new window instead of focusing the existing tab, and the room tag in the
@@ -191,8 +191,10 @@ pub(crate) const QUERY_TIMEOUT: Duration = Duration::from_secs(3);
 const QUERY_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(1);
 /// hickory's retries after a failed attempt. Set explicitly, because hickory
 /// otherwise takes it from the system configuration (`options attempts:`) and
-/// defaults to 2. One retry keeps every attempt inside [`QUERY_TIMEOUT`], so
-/// the retry is never cut off.
+/// defaults to 2. One retry makes the nominal attempt time fit inside
+/// [`QUERY_TIMEOUT`]. hickory checks its deadline only before starting a
+/// round, so with several nameservers an attempt can run past
+/// [`QUERY_ATTEMPT_TIMEOUT`]; [`QUERY_TIMEOUT`] is the real bound.
 const QUERY_RETRIES: usize = 1;
 const _: () = assert!(
     QUERY_ATTEMPT_TIMEOUT.as_millis() * (QUERY_RETRIES as u128 + 1) < QUERY_TIMEOUT.as_millis()
@@ -510,11 +512,19 @@ impl std::fmt::Display for TxtError {
     }
 }
 
+/// The longest base58 spelling of 32 bytes (all 0xff).
+pub(crate) const MAX_CONTRACT_ID_CHARS: usize = 44;
+
 /// Parse a base58 contract instance id that decodes to exactly 32 bytes.
 ///
 /// Stricter than `ContractInstanceId::from_base58`, which accepts a short
 /// string and zero-pads it: a DNS record must name one id, not a family.
 fn parse_contract_id(value: &str) -> Option<ContractInstanceId> {
+    // Length first: base58 decoding is quadratic in the input, and a TXT
+    // value can be ~64 KB, decoded synchronously where no timeout reaches.
+    if value.len() > MAX_CONTRACT_ID_CHARS {
+        return None;
+    }
     let bytes = bs58::decode(value)
         .with_alphabet(bs58::Alphabet::BITCOIN)
         .into_vec()

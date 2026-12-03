@@ -190,8 +190,9 @@ These are known and accepted:
 - One actor with DNS automation can use up the 30 new names of an hour and
   so delay other new domains by up to an hour. Renewals are not affected.
 - The approved-names file holds at most 50,000 names and never forgets one.
-  Past that, new names are still approved but are counted as new again after
-  a restart.
+  Past that, a new name is approved but not remembered at all: every later
+  ask for it counts as new again, against the hourly limit, and it gets none
+  of the renewal exemptions.
 - A name approved before can still make the node do serving lookups for it.
   Those are bounded by the 32 concurrent serving lookups and by the 15 s cache
   of a failed lookup.

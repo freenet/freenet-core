@@ -295,6 +295,24 @@ fn txt_bad_ids_are_invalid() {
         parse_txt_records(&[b"contract=\xff\xfe".to_vec()]),
         Err(TxtError::InvalidContract(_))
     ));
+    // The longest valid id is the bound.
+    assert_eq!(
+        bs58::encode([0xffu8; 32]).into_string().len(),
+        MAX_CONTRACT_ID_CHARS
+    );
+    // A huge all-base58 value is rejected, and by its length: the check sits
+    // before the (quadratic) decode.
+    let huge = format!("contract={}", "z".repeat(64 * 1024));
+    assert!(matches!(
+        parse_txt_records(&[txt(&huge)]),
+        Err(TxtError::InvalidContract(_))
+    ));
+    let src = include_str!("../custom_domains.rs");
+    let body = &src[src.find("fn parse_contract_id(").unwrap()..];
+    let check = body
+        .find("    if value.len() > MAX_CONTRACT_ID_CHARS {\n        return None;\n    }")
+        .expect("the length guard, unconditional, returning None");
+    assert!(check < body.find("bs58::decode(value)").unwrap());
 }
 
 // ---------------------------------------------------------------------------
