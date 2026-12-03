@@ -215,12 +215,14 @@ flowchart TD
     style Accept fill:#d4edda,stroke:#28a745
 ```
 
-A relay with a public address also applies an address-scope rule (#6378): it routes only to
-neighbours in the joiner's address scope (public, or non-global, as it sees them), and
-refuses outright a private joiner address that a relay across the internet filled in
-(`JoinerOutOfScope`). A hairpin-NAT joiner that has no in-scope hop therefore ends at that
-relay: it is accepted there if `should_accept` allows, otherwise rejected, and the joiner
-backs off that gateway.
+A relay with a public address also applies an address-scope rule (#6378). It routes a
+public joiner only to neighbours it sees on public addresses. It never forwards a joiner it
+sees on a private address: under hairpin NAT that address is the router's, with a port only
+this relay's own flow maps, so the relay accepts the joiner itself if `should_accept`
+allows, and otherwise rejects it (`JoinerOutOfScope`) and the joiner backs off that
+gateway. It also refuses outright a private joiner address that a relay across the
+internet filled in. A joiner left with no in-scope hop is the one case where a relay far
+from the target can be the terminus.
 
 This ensures the new connection lands near the target the joiner chose, rather than at the
 gateway or an early relay. It does not by itself produce a small-world distribution: the

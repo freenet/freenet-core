@@ -232,7 +232,7 @@ Joiner ← Gateway ← Relay ← ConnectResponse
 **Acceptance criteria:**
 1. Can forward to closer peer? → Forward (a relay within 0.05 of the target may also accept probabilistically)
 2. At terminus but `should_accept` declines → route uphill (bounded by `uphill_budget`)
-3. A relay with a public address forwards and routes uphill only to neighbours in the joiner's address scope (public or non-global, as it sees them), and refuses with `JoinerOutOfScope` a joiner whose private address was filled in by an upstream relay it sees on a public address (#6378). Under hairpin NAT a relay sees a peer behind its own router at a LAN address that only it can reach. A private joiner from an upstream on this relay's own LAN is routed by the ordinary scope rule.
+3. Address scope (#6378): a relay with a public address routes a public joiner only to neighbours it sees on public addresses, never forwards a joiner it sees on a private address (it accepts or rejects it itself), and refuses a private joiner address filled in by an upstream it sees on a public address. Scope rejects carry `JoinerOutOfScope`. Under hairpin NAT a relay sees a peer behind its own router at a LAN address that only it can reach.
 
 `should_accept`:
 1. At max_connections → Reject (except nearest-neighbor lattice edges)

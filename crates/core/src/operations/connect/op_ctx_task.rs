@@ -1961,10 +1961,11 @@ async fn drive_relay_connect(
         // Pass the SPECIFIC cause, never a constant: the rejection log lines
         // are `debug!` (#5335) and `release_max_level_info` compiles them out
         // of release builds, so this event's reason string is the only thing
-        // distinguishing the four causes in production: "no uphill peers
+        // distinguishing the causes in production: "no uphill peers
         // available" (connectivity), "uphill budget exhausted" (the uphill
-        // amplification bound), "TTL exhausted" (reach), and "relay retry limit
-        // reached" (the per-relay backtracking cap, #6512). See
+        // amplification bound), "TTL exhausted" (reach), "relay retry limit
+        // reached" (the per-relay backtracking cap, #6512), and "joiner
+        // address out of relay scope" (the address-scope rule, #6378). See
         // `RejectReason::as_event_reason`, which owns those strings.
         if let Some(event) = NetEventLog::connect_rejected(
             &incoming_tx,
