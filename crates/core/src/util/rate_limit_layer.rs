@@ -271,7 +271,9 @@ impl PerCallsiteRateLimiter {
         Self {
             inner: Arc::new(PerCallsiteInner {
                 max_events_per_second_per_callsite,
-                callsites: DashMap::new(),
+                callsites: crate::util::compact_dashmap_with_shards(
+                    crate::util::VERY_HOT_DASHMAP_SHARDS,
+                ),
                 last_summary_nanos: AtomicU64::new(0),
                 summary_interval,
                 start_instant: Instant::now(),

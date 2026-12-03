@@ -270,9 +270,9 @@ impl NeighborHostingManager {
     /// Create a new neighbor hosting manager.
     pub fn new() -> Self {
         Self {
-            my_contracts: Arc::new(DashMap::new()),
+            my_contracts: Arc::new(crate::util::compact_dashmap()),
             my_contracts_digest: Mutex::new((0, 0)),
-            neighbor_contracts: DashMap::new(),
+            neighbor_contracts: crate::util::compact_dashmap(),
             hosting_request_throttle: Mutex::new(LruCache::sparse(
                 // infallible: HOSTING_STATE_THROTTLE_CACHE_SIZE is 1024 (> 0).
                 NonZeroUsize::new(HOSTING_STATE_THROTTLE_CACHE_SIZE)

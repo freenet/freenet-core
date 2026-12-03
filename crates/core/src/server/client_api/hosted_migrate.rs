@@ -168,8 +168,14 @@ const PROD_STORE_LIMITS: StoreLimits = StoreLimits {
 /// injected as a router `Extension` in
 /// [`HttpClientApi::as_router_with_origin_contracts`](super::HttpClientApi).
 /// Each node owns its own store, so parallel in-process nodes never collide.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub(crate) struct MigratePullStore(Arc<DashMap<String, PullEntry>>);
+
+impl Default for MigratePullStore {
+    fn default() -> Self {
+        Self(Arc::new(crate::util::compact_dashmap()))
+    }
+}
 
 impl MigratePullStore {
     /// Store a freshly-minted ephemeral bundle under a new random single-use
@@ -590,11 +596,7 @@ async fn pull_import_handler(req: axum::extract::Request) -> Response {
         .map(|ci| ci.0.ip());
     let allowed_hosts = parts.extensions.get::<AllowedHosts>();
     let allowed_source_cidrs = parts.extensions.get::<AllowedSourceCidrs>();
-    let empty_origin_contracts: OriginContractMap = Arc::new(DashMap::new());
-    let origin_contracts = parts
-        .extensions
-        .get::<OriginContractMap>()
-        .unwrap_or(&empty_origin_contracts);
+    let origin_contracts = parts.extensions.get::<OriginContractMap>();
 
     // Reuse the live-import gate verbatim: loopback + trusted first-party origin
     // + no per-contract token. This is what makes the pull-import CSRF-safe (a

@@ -1,5 +1,4 @@
 use anyhow::anyhow;
-use dashmap::DashSet;
 use either::{Either, Left, Right};
 use futures::FutureExt;
 use futures::StreamExt;
@@ -226,7 +225,7 @@ impl std::fmt::Debug for P2pBridgeEvent {
 #[derive(Clone)]
 pub(crate) struct P2pBridge {
     #[allow(dead_code)]
-    accepted_peers: Arc<DashSet<SocketAddr>>,
+    accepted_peers: Arc<crate::util::CompactDashSet<SocketAddr>>,
     ev_listener_tx: Sender<P2pBridgeEvent>,
     op_manager: Arc<OpManager>,
     log_register: Arc<dyn NetEventRegister>,
@@ -245,7 +244,7 @@ impl P2pBridge {
         EL: NetEventRegister,
     {
         Self {
-            accepted_peers: Arc::new(DashSet::new()),
+            accepted_peers: Arc::new(crate::util::CompactDashSet::new()),
             ev_listener_tx: sender,
             op_manager,
             log_register: Arc::new(event_register),

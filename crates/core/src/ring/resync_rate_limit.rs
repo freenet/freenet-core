@@ -133,8 +133,13 @@ impl<K: Eq + Hash + Clone> TokenBucketLimiter<K> {
         refill_interval: Duration,
         max_tracked: usize,
     ) -> Self {
+        let shards = if max_tracked <= 1 {
+            crate::util::PER_CONN_DASHMAP_SHARDS
+        } else {
+            crate::util::COMPACT_DASHMAP_SHARDS
+        };
         Self {
-            buckets: DashMap::new(),
+            buckets: crate::util::compact_dashmap_with_shards(shards),
             size: AtomicUsize::new(0),
             max_tracked,
             capacity,
@@ -325,7 +330,7 @@ pub(crate) struct OutstandingResyncRequests {
 impl OutstandingResyncRequests {
     pub fn new(time_source: Arc<dyn TimeSource + Send + Sync>) -> Self {
         Self {
-            entries: DashMap::new(),
+            entries: crate::util::compact_dashmap(),
             size: AtomicUsize::new(0),
             max_tracked: MAX_TRACKED_KEYS,
             ttl: OUTSTANDING_RESYNC_TTL,

@@ -472,7 +472,7 @@ impl BroadcastOrigin {
 impl BroadcastCoverageStore {
     pub(crate) fn new() -> Self {
         Self {
-            entries: DashMap::new(),
+            entries: crate::util::compact_dashmap(),
         }
     }
 

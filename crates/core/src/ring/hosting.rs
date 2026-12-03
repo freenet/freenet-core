@@ -98,7 +98,7 @@ pub(crate) use cache::{
 // hosting-disk budget function this module uses, rather than duplicating its
 // math.
 pub(crate) use cache::disk_budget_for_clamped;
-use dashmap::{DashMap, DashSet};
+use dashmap::DashMap;
 use demand::ProximityPrior;
 use disk_usage::DiskUsageTracker;
 pub(crate) use disk_usage::{DiskBudgetExceeded, DiskUsageStats, HostingDiskPaths};
@@ -779,7 +779,7 @@ pub(crate) struct HostingManager {
     time_source: DynTimeSource,
 
     /// Contracts with subscription requests currently in-flight.
-    pending_subscription_requests: DashSet<ContractKey>,
+    pending_subscription_requests: crate::util::CompactDashSet<ContractKey>,
 
     /// Exponential backoff state for subscription retries.
     subscription_backoff: RwLock<TrackedBackoff<ContractKey>>,
@@ -966,8 +966,10 @@ impl HostingManager {
         let backoff_config =
             ExponentialBackoff::new(INITIAL_SUBSCRIPTION_BACKOFF, MAX_SUBSCRIPTION_BACKOFF);
         Self {
-            active_subscriptions: Default::default(),
-            client_subscriptions: DashMap::new(),
+            active_subscriptions: crate::util::decision_dashmap_with_shards(
+                crate::util::HOT_DASHMAP_SHARDS,
+            ),
+            client_subscriptions: crate::util::compact_dashmap(),
             disconnected_clients: Default::default(),
             hosting_cache: RwLock::new(HostingCache::new(budget_bytes, time_source.clone())),
             demand_estimator: RwLock::new(ProximityPrior::new()),
@@ -977,15 +979,19 @@ impl HostingManager {
             notifications_dropped_channel_full: AtomicU64::new(0),
             notifications_dropped_channel_closed: AtomicU64::new(0),
             notifications_no_local_subscriber: AtomicU64::new(0),
-            downstream_subscribers: Default::default(),
+            downstream_subscribers: crate::util::decision_dashmap_with_shards(
+                crate::util::HOT_DASHMAP_SHARDS,
+            ),
             time_source,
-            pending_subscription_requests: DashSet::new(),
+            pending_subscription_requests: crate::util::CompactDashSet::new(),
             subscription_backoff: RwLock::new(TrackedBackoff::new(
                 backoff_config,
                 MAX_SUBSCRIPTION_BACKOFF_ENTRIES,
             )),
             storage: RwLock::new(None),
-            state_generation: DashMap::new(),
+            state_generation: crate::util::compact_dashmap_with_shards(
+                crate::util::HOT_DASHMAP_SHARDS,
+            ),
             next_state_lifecycle_epoch: AtomicU64::new(1),
             zero_gen_invalidation_epoch: AtomicU64::new(0),
             state_blake3_cache: parking_lot::Mutex::new(lru::LruCache::sparse(
@@ -996,8 +1002,8 @@ impl HostingManager {
                     }
                 },
             )),
-            pending_reclamation: std::sync::Arc::new(Default::default()),
-            phantom_repair: DashMap::new(),
+            pending_reclamation: std::sync::Arc::new(crate::util::compact_decision_dashmap()),
+            phantom_repair: crate::util::compact_dashmap(),
             disk_tracker: RwLock::new(None),
             ram_budget_bytes: AtomicU64::new(budget_bytes),
             disk_pct_bits: AtomicU64::new(DEFAULT_HOSTING_DISK_PCT.to_bits()),

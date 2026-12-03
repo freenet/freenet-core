@@ -93,9 +93,9 @@ impl BroadcastSpacing {
 
     pub(crate) fn with_spacing(time_source: DynTimeSource, spacing: Duration) -> Self {
         Self {
-            last_sent: DashMap::new(),
+            last_sent: crate::util::compact_dashmap(),
             #[cfg(any(test, feature = "simulation_tests"))]
-            in_flight: DashMap::new(),
+            in_flight: crate::util::compact_dashmap(),
             time_source,
             spacing,
             prune_at: AtomicUsize::new(PRUNE_AT),

@@ -186,7 +186,7 @@ impl ContractBanList {
     /// [`Self::new`] (cap = [`MAX_BANNED_CONTRACTS`]).
     pub fn with_max(time_source: Arc<dyn TimeSource + Send + Sync>, max_banned: usize) -> Self {
         Self {
-            entries: Default::default(),
+            entries: crate::util::compact_decision_dashmap(),
             size: AtomicUsize::new(0),
             max_banned,
             capacity_rejected_total: AtomicU64::new(0),

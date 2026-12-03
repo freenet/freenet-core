@@ -709,9 +709,9 @@ impl RuntimePool {
 
         // Create shared notification storage BEFORE creating executors
         // so we can pass references to each executor
-        let shared_notifications: SharedNotifications = Arc::new(DashMap::new());
-        let shared_summaries: SharedSummaries = Arc::new(DashMap::new());
-        let shared_client_counts: SharedClientCounts = Arc::new(DashMap::new());
+        let shared_notifications: SharedNotifications = Arc::new(crate::util::compact_dashmap());
+        let shared_summaries: SharedSummaries = Arc::new(crate::util::compact_dashmap());
+        let shared_client_counts: SharedClientCounts = Arc::new(crate::util::compact_dashmap());
 
         // Create delegate notification channel for subscription delivery
         let (delegate_notification_tx, delegate_notification_rx) =

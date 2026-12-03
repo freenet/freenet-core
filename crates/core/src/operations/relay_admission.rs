@@ -149,9 +149,9 @@ pub(crate) mod sim_overload {
     use std::net::SocketAddr;
     use std::sync::OnceLock;
 
-    fn saturated() -> &'static dashmap::DashSet<SocketAddr> {
-        static SATURATED: OnceLock<dashmap::DashSet<SocketAddr>> = OnceLock::new();
-        SATURATED.get_or_init(dashmap::DashSet::new)
+    fn saturated() -> &'static crate::util::CompactDashSet<SocketAddr> {
+        static SATURATED: OnceLock<crate::util::CompactDashSet<SocketAddr>> = OnceLock::new();
+        SATURATED.get_or_init(crate::util::CompactDashSet::new)
     }
 
     pub(crate) fn saturate(addr: SocketAddr) {

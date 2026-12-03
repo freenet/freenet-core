@@ -1175,7 +1175,7 @@ impl StreamRegistry {
     /// Creates a new stream registry.
     pub fn new() -> Self {
         Self {
-            streams: DashMap::new(),
+            streams: crate::util::compact_dashmap_with_shards(crate::util::PER_CONN_DASHMAP_SHARDS),
         }
     }
 

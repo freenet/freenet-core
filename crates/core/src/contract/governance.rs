@@ -538,7 +538,7 @@ impl GovernanceManager {
         time_source: Arc<dyn TimeSource + Send + Sync>,
     ) -> Self {
         Self {
-            scores: DashMap::new(),
+            scores: crate::util::compact_dashmap(),
             config,
             time_source,
             latest_tick: parking_lot::RwLock::new(None),

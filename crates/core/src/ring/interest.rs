@@ -1653,22 +1653,24 @@ impl<T: TimeSource + Sync> InterestManager<T> {
     /// [`crate::config::MemoryProfile`] cap).
     pub(crate) fn new_with_memory_limit(time_source: T, memory_limit: usize) -> Self {
         Self {
-            interested_peers: DashMap::new(),
-            peer_contracts: DashMap::new(),
-            local_interests: DashMap::new(),
+            interested_peers: crate::util::compact_dashmap_with_shards(
+                crate::util::HOT_DASHMAP_SHARDS,
+            ),
+            peer_contracts: crate::util::compact_dashmap(),
+            local_interests: crate::util::compact_dashmap(),
             delta_cache: Mutex::new(ByteBoundedLruCache::new(
                 NonZeroUsize::new(DELTA_CACHE_SIZE).expect("DELTA_CACHE_SIZE must be > 0"),
                 interest_delta_budget_for(memory_limit),
                 delta_payload_len,
             )),
-            contract_hash_index: DashMap::new(),
+            contract_hash_index: crate::util::compact_dashmap(),
             time_source,
             delta_sends: AtomicU64::new(0),
             full_state_sends: AtomicU64::new(0),
             delta_bytes_saved: AtomicU64::new(0),
             resync_requests_received: AtomicU64::new(0),
-            summary_notify_timestamps: DashMap::new(),
-            pending_removals: Default::default(),
+            summary_notify_timestamps: crate::util::compact_dashmap(),
+            pending_removals: crate::util::compact_decision_dashmap(),
             resync_retry_slots: Arc::new(AtomicUsize::new(0)),
             resync_request_throttle: Mutex::new(LruCache::sparse(
                 NonZeroUsize::new(RESYNC_THROTTLE_CACHE_SIZE)
@@ -1679,14 +1681,14 @@ impl<T: TimeSource + Sync> InterestManager<T> {
                 NonZeroUsize::new(SUMMARY_WINDOW_CURSOR_CACHE_SIZE)
                     .expect("SUMMARY_WINDOW_CURSOR_CACHE_SIZE must be > 0"),
             )),
-            reconcile_candidates: DashMap::new(),
+            reconcile_candidates: crate::util::compact_dashmap(),
             reconcile_cursor: Mutex::new(None),
             reconcile_contracts_dropped_total: AtomicU64::new(0),
             missing_summary_history: Mutex::new(LruCache::sparse(
                 NonZeroUsize::new(MISSING_SUMMARY_HISTORY_SIZE)
                     .expect("MISSING_SUMMARY_HISTORY_SIZE must be > 0"),
             )),
-            missing_summary_active: DashMap::new(),
+            missing_summary_active: crate::util::compact_dashmap(),
             interest_lifecycle_metrics: InterestLifecycleMetrics::new(),
             neighbour_summary_bytes: std::sync::Arc::new(AtomicU64::new(0)),
             neighbour_summary_budget: AtomicU64::new(u64::MAX),

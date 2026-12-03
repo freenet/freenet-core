@@ -52,7 +52,8 @@ const MAX_PACKET_SIZE: usize = 65535;
 /// Uses DashMap instead of RwLock<HashMap> for lock-free concurrent access.
 /// This eliminates coarse-grained lock contention when multiple sockets
 /// are being registered/looked up simultaneously during test startup.
-static ADDRESS_NETWORKS: LazyLock<DashMap<SocketAddr, Vec<String>>> = LazyLock::new(DashMap::new);
+static ADDRESS_NETWORKS: LazyLock<DashMap<SocketAddr, Vec<String>>> =
+    LazyLock::new(crate::util::compact_dashmap);
 
 thread_local! {
     /// The network each address was last registered for by THIS thread.
@@ -79,7 +80,8 @@ thread_local! {
 ///
 /// Each SimNetwork registers its VirtualTime here on creation and
 /// unregisters it on drop, providing test isolation.
-static NETWORK_TIME_SOURCES: LazyLock<DashMap<String, VirtualTime>> = LazyLock::new(DashMap::new);
+static NETWORK_TIME_SOURCES: LazyLock<DashMap<String, VirtualTime>> =
+    LazyLock::new(crate::util::compact_dashmap);
 
 /// Registers a socket address with a network name.
 ///
@@ -227,7 +229,7 @@ pub(crate) static BIND_LOG: std::sync::Mutex<Vec<(std::thread::ThreadId, String,
 /// really runs on the network's `VirtualTime`.
 #[cfg(any(test, feature = "testing"))]
 static QUIC_ENDPOINT_CLOCKS: LazyLock<DashMap<(String, SocketAddr), &'static str>> =
-    LazyLock::new(DashMap::new);
+    LazyLock::new(crate::util::compact_dashmap);
 
 /// Records that the QUIC endpoint at `addr` runs on a clock of type `clock`,
 /// if `addr` belongs to a simulation network.
@@ -257,8 +259,8 @@ pub(crate) fn quic_endpoint_clock(network: &str, addr: SocketAddr) -> Option<&'s
 /// address)` so that simulations sharing an address cannot turn it on for
 /// each other.
 #[cfg(any(test, feature = "testing"))]
-static GATEWAY_NATIVE_ADMISSION: LazyLock<dashmap::DashSet<(String, SocketAddr)>> =
-    LazyLock::new(dashmap::DashSet::new);
+static GATEWAY_NATIVE_ADMISSION: LazyLock<crate::util::CompactDashSet<(String, SocketAddr)>> =
+    LazyLock::new(crate::util::CompactDashSet::new);
 
 /// Turns native-join admission on for the gateway at `addr` in `network`.
 #[cfg(any(test, feature = "testing"))]
@@ -280,8 +282,8 @@ pub(crate) fn gateway_native_admission_forced(addr: SocketAddr) -> bool {
 /// release before admission was switched on. Keyed like
 /// [`GATEWAY_NATIVE_ADMISSION`].
 #[cfg(any(test, feature = "testing"))]
-static GATEWAY_NATIVE_ADMISSION_OFF: LazyLock<dashmap::DashSet<(String, SocketAddr)>> =
-    LazyLock::new(dashmap::DashSet::new);
+static GATEWAY_NATIVE_ADMISSION_OFF: LazyLock<crate::util::CompactDashSet<(String, SocketAddr)>> =
+    LazyLock::new(crate::util::CompactDashSet::new);
 
 /// Turns native-join admission off for the gateway at `addr` in `network`.
 #[cfg(any(test, feature = "testing"))]
@@ -302,8 +304,8 @@ pub(crate) fn gateway_native_admission_forced_off(addr: SocketAddr) -> bool {
 /// (`SimNetwork::with_gateway_closing_native_joins`), keyed by `(network,
 /// address)`.
 #[cfg(any(test, feature = "testing"))]
-static GATEWAY_CLOSES_NATIVE_JOINS: LazyLock<dashmap::DashSet<(String, SocketAddr)>> =
-    LazyLock::new(dashmap::DashSet::new);
+static GATEWAY_CLOSES_NATIVE_JOINS: LazyLock<crate::util::CompactDashSet<(String, SocketAddr)>> =
+    LazyLock::new(crate::util::CompactDashSet::new);
 
 /// Makes the gateway at `addr` in `network` close its completed native joins.
 #[cfg(any(test, feature = "testing"))]
@@ -352,7 +354,7 @@ type EgressCapProbe = Box<dyn Fn(EgressCapAsk) -> Option<Option<EgressCapAnswer>
 /// `None` once the node's socket is gone; `Some(None)` for a node with no cap.
 #[cfg(test)]
 static EGRESS_CAP_PROBES: LazyLock<DashMap<(String, SocketAddr), EgressCapProbe>> =
-    LazyLock::new(DashMap::new);
+    LazyLock::new(crate::util::compact_dashmap);
 
 /// Records a reader of the egress cap of the socket bound at `addr`, if
 /// `addr` belongs to a simulation network (keyed as
@@ -422,8 +424,8 @@ pub(crate) fn egress_cap_take(
 /// it starts the loop; read by tests to check the node passes its task
 /// registrar to the transport.
 #[cfg(any(test, feature = "testing"))]
-static QUIC_ACCEPT_LOOPS: LazyLock<dashmap::DashSet<(String, SocketAddr)>> =
-    LazyLock::new(dashmap::DashSet::new);
+static QUIC_ACCEPT_LOOPS: LazyLock<crate::util::CompactDashSet<(String, SocketAddr)>> =
+    LazyLock::new(crate::util::CompactDashSet::new);
 
 /// Records that the transport at `addr` started its QUIC accept loop
 /// (resolved to its network as in [`record_quic_endpoint_clock`]).
@@ -446,7 +448,7 @@ pub(crate) fn quic_accept_loop_started(network: &str, addr: SocketAddr) -> bool 
 #[cfg(any(test, feature = "testing"))]
 static QUIC_UPGRADE_TRACES: LazyLock<
     dashmap::DashMap<String, super::quic::upgrade::sim_trace::QuicUpgradeTrace>,
-> = LazyLock::new(dashmap::DashMap::new);
+> = LazyLock::new(crate::util::compact_dashmap);
 
 /// The trace of `network`, created at the first call.
 #[cfg(any(test, feature = "testing"))]
@@ -581,10 +583,10 @@ pub type QueuePacketCallback =
 /// network to drop cleared it for every network still running, so their
 /// `CrashNode` crashes silently stopped dropping packets (#5673).
 static DELIVERY_CALLBACKS: LazyLock<DashMap<String, PacketDeliveryCallback>> =
-    LazyLock::new(DashMap::new);
+    LazyLock::new(crate::util::compact_dashmap);
 
 static QUEUE_PACKET_CALLBACKS: LazyLock<DashMap<String, QueuePacketCallback>> =
-    LazyLock::new(DashMap::new);
+    LazyLock::new(crate::util::compact_dashmap);
 
 /// Registers (or with `None`, removes) the packet delivery callback for one
 /// network. Other networks' callbacks are unaffected.
@@ -753,7 +755,7 @@ impl SocketRegistry {
 /// lock and reacquiring a write lock. DashMap's `entry()` API handles
 /// this atomically without the lock upgrade overhead.
 static SOCKET_REGISTRIES: LazyLock<DashMap<String, Arc<RwLock<SocketRegistry>>>> =
-    LazyLock::new(DashMap::new);
+    LazyLock::new(crate::util::compact_dashmap);
 
 /// Gets or creates the socket registry for a network.
 fn get_or_create_registry(network_name: &str) -> Arc<RwLock<SocketRegistry>> {
@@ -797,7 +799,7 @@ pub type NatFilteredCounts = Arc<std::sync::Mutex<HashMap<super::nat_model::NatF
 /// registries are, so concurrent simulations do not share them).
 #[cfg(any(test, feature = "testing"))]
 static NAT_NETWORKS: LazyLock<DashMap<String, Arc<std::sync::Mutex<NatNetwork>>>> =
-    LazyLock::new(DashMap::new);
+    LazyLock::new(crate::util::compact_dashmap);
 
 /// Puts each host IP in `nats` behind a NAT of its filtering class, on
 /// `time` (the network's clock), replacing any NATs the network had. Hosts

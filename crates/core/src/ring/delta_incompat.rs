@@ -210,9 +210,9 @@ pub(crate) struct DeltaIncompat {
 impl DeltaIncompat {
     pub fn new(time_source: Arc<dyn TimeSource + Send + Sync>) -> Self {
         Self {
-            contracts: DashMap::new(),
+            contracts: crate::util::compact_dashmap(),
             contracts_size: AtomicUsize::new(0),
-            recent_delta_sends: DashMap::new(),
+            recent_delta_sends: crate::util::compact_dashmap(),
             sends_size: AtomicUsize::new(0),
             time_source,
             armed_total: AtomicU64::new(0),

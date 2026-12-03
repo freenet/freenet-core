@@ -19,6 +19,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::Instant;
 
+#[cfg(test)]
 use dashmap::DashMap;
 
 use freenet_stdlib::{
@@ -652,7 +653,7 @@ async fn serve_client_api_in_impl(
     let mut server_aborts = crate::util::AbortOnDrop::new();
 
     // Create a shared origin_contracts map with token expiration support
-    let origin_contracts: OriginContractMap = Arc::new(DashMap::new());
+    let origin_contracts: OriginContractMap = Arc::new(crate::util::compact_dashmap());
 
     // Spawn background task to clean up expired tokens
     server_aborts.push(spawn_token_cleanup_task(

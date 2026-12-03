@@ -11,8 +11,11 @@
 //! so iteration order depends only on the keys and the insertion history.
 //! Every other build keeps `RandomState`, so production behaviour is unchanged.
 //!
-//! Construct these maps with `Default::default()` (`HashMap::default()`,
-//! `DashMap::default()`): `new()` exists only for `RandomState`.
+//! Construct `DecisionHashMap` / `DecisionHashSet` with `Default::default()`
+//! (`new()` exists only for `RandomState`). Construct `DecisionDashMap` with
+//! `compact_decision_dashmap()` or `decision_dashmap_with_shards(...)` from
+//! `crate::util` so shard counts stay both compact and independent of host
+//! `available_parallelism()`.
 //!
 //! A fixed order is still an arbitrary order. A capped loop over one of these
 //! maps that must reach every entry over time needs its own rotation, not a
@@ -54,6 +57,41 @@ mod tests {
         let first = build();
         for _ in 0..8 {
             assert_eq!(build(), first);
+        }
+    }
+
+    /// Fixed-shard `DecisionDashMap` constructors iterate deterministically across
+    /// instances under `simulation_tests` without depending on `available_parallelism()`.
+    #[test]
+    fn compact_decision_dashmaps_iterate_deterministically() {
+        let build_default_compact = || {
+            let map: super::DecisionDashMap<u64, ()> = crate::util::compact_decision_dashmap();
+            for key in 0..64u64 {
+                map.insert(key.wrapping_mul(0x9E37_79B9_7F4A_7C15), ());
+            }
+            map.iter().map(|entry| *entry.key()).collect::<Vec<_>>()
+        };
+        let first_compact = build_default_compact();
+        for _ in 0..8 {
+            assert_eq!(build_default_compact(), first_compact);
+        }
+
+        for shards in [
+            crate::util::COMPACT_DASHMAP_SHARDS,
+            crate::util::HOT_DASHMAP_SHARDS,
+        ] {
+            let build = || {
+                let map: super::DecisionDashMap<u64, ()> =
+                    crate::util::decision_dashmap_with_shards(shards);
+                for key in 0..64u64 {
+                    map.insert(key.wrapping_mul(0x9E37_79B9_7F4A_7C15), ());
+                }
+                map.iter().map(|entry| *entry.key()).collect::<Vec<_>>()
+            };
+            let first = build();
+            for _ in 0..8 {
+                assert_eq!(build(), first, "shards={shards}");
+            }
         }
     }
 }

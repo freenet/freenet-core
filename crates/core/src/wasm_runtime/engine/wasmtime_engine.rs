@@ -241,7 +241,7 @@ impl Drop for CoalesceEntryGuard<'_> {
 
 fn compile_coalesce_map() -> &'static DashMap<[u8; 32], Arc<Mutex<()>>> {
     static MAP: OnceLock<DashMap<[u8; 32], Arc<Mutex<()>>>> = OnceLock::new();
-    MAP.get_or_init(DashMap::new)
+    MAP.get_or_init(crate::util::compact_dashmap)
 }
 
 /// Compile WASM bytes into a `Module`, de-duplicating concurrent compiles of

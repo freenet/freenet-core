@@ -97,11 +97,7 @@ async fn set_bandwidth_limit_handler(req: axum::extract::Request) -> Response {
         .map(|ci| ci.0.ip());
     let allowed_hosts = parts.extensions.get::<AllowedHosts>();
     let allowed_source_cidrs = parts.extensions.get::<AllowedSourceCidrs>();
-    let empty_origin_contracts: OriginContractMap = std::sync::Arc::new(dashmap::DashMap::new());
-    let origin_contracts = parts
-        .extensions
-        .get::<OriginContractMap>()
-        .unwrap_or(&empty_origin_contracts);
+    let origin_contracts = parts.extensions.get::<OriginContractMap>();
 
     if let Err((status, reason)) = import_gate_or_reject(
         headers,

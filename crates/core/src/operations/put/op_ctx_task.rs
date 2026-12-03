@@ -188,7 +188,8 @@ pub(crate) mod client_results {
         failed: AtomicU64,
     }
 
-    static RESULTS: LazyLock<DashMap<ContractInstanceId, Results>> = LazyLock::new(DashMap::new);
+    static RESULTS: LazyLock<DashMap<ContractInstanceId, Results>> =
+        LazyLock::new(crate::util::compact_dashmap);
 
     pub(crate) fn record(id: ContractInstanceId, ok: bool) {
         let entry = RESULTS.entry(id).or_default();
@@ -4428,7 +4429,8 @@ pub(crate) mod related_counts {
         skipping_rings: parking_lot::Mutex<Vec<std::sync::Arc<crate::ring::Ring>>>,
     }
 
-    static COUNTS: LazyLock<DashMap<ContractInstanceId, Counts>> = LazyLock::new(DashMap::new);
+    static COUNTS: LazyLock<DashMap<ContractInstanceId, Counts>> =
+        LazyLock::new(crate::util::compact_dashmap);
 
     pub(crate) fn record_skipped(id: ContractInstanceId) {
         COUNTS

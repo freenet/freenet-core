@@ -179,7 +179,7 @@ pub(crate) const MAX_CONTRACT_SUBSCRIPTIONS_PER_DELEGATE: usize = 256;
 
 /// `contract -> delegates`. The fan-out direction, read on every state commit.
 static BY_CONTRACT: LazyLock<DashMap<ContractInstanceId, HashSet<DelegateKey>>> =
-    LazyLock::new(DashMap::default);
+    LazyLock::new(crate::util::compact_dashmap);
 
 /// `delegate -> its subscribed contracts, each stamped with the last time a
 /// notification was delivered for it`.
@@ -195,7 +195,7 @@ static BY_CONTRACT: LazyLock<DashMap<ContractInstanceId, HashSet<DelegateKey>>> 
 /// matching `DelegateContextEntry`.
 static BY_DELEGATE: LazyLock<
     DashMap<DelegateKey, HashMap<ContractInstanceId, tokio::time::Instant>>,
-> = LazyLock::new(DashMap::default);
+> = LazyLock::new(crate::util::compact_dashmap);
 
 /// Total cap evictions since process start.
 ///

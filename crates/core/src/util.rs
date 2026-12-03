@@ -4,8 +4,14 @@ pub(crate) mod alloc_count;
 pub(crate) mod backoff;
 pub(crate) mod blocking;
 pub(crate) mod byte_bounded_lru;
+pub(crate) mod compact_dashmap;
 pub(crate) mod decision_hasher;
 pub(crate) mod id_block;
+pub(crate) use compact_dashmap::{
+    COMPACT_DASHMAP_SHARDS, CompactDashSet, HOT_DASHMAP_SHARDS, PER_CONN_DASHMAP_SHARDS,
+    VERY_HOT_DASHMAP_SHARDS, compact_dashmap, compact_dashmap_with_shards,
+    compact_decision_dashmap, decision_dashmap_with_shards,
+};
 pub(crate) use decision_hasher::{DecisionDashMap, DecisionHashMap, DecisionHashSet};
 pub mod deterministic_select;
 /// Internal to the `freenet` binary: not a stable API (it exposes reqwest types).

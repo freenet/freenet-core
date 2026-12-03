@@ -412,9 +412,9 @@ impl MergeBackoff {
 
     pub fn with_max(time_source: Arc<dyn TimeSource + Send + Sync>, max_tracked: usize) -> Self {
         Self {
-            invalid_by_sender: DashMap::new(),
+            invalid_by_sender: crate::util::compact_dashmap(),
             invalid_size: AtomicUsize::new(0),
-            contract: DashMap::new(),
+            contract: crate::util::compact_dashmap(),
             contract_size: AtomicUsize::new(0),
             max_tracked,
             time_source,

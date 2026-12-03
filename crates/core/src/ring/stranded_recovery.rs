@@ -257,7 +257,7 @@ impl StrandedRecoveryLimiter {
                 1,
             ),
             in_flight: Arc::new(parking_lot::Mutex::new(Vec::new())),
-            failed: dashmap::DashMap::new(),
+            failed: crate::util::compact_dashmap(),
             time_source,
         }
     }

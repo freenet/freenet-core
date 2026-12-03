@@ -305,9 +305,9 @@ impl RequestRouter {
     pub fn new() -> Self {
         Self {
             state: RequestRoutingState {
-                resource_to_transaction: DashMap::new(),
-                transaction_to_resource: DashMap::new(),
-                transaction_waiters: DashMap::new(),
+                resource_to_transaction: crate::util::compact_dashmap(),
+                transaction_to_resource: crate::util::compact_dashmap(),
+                transaction_waiters: crate::util::compact_dashmap(),
             },
         }
     }

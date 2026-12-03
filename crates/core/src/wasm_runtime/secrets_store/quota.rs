@@ -123,7 +123,7 @@ pub(super) struct QuotaTracker {
 impl QuotaTracker {
     pub(super) fn new() -> Self {
         Self {
-            per_user_bytes: DashMap::new(),
+            per_user_bytes: crate::util::compact_dashmap(),
         }
     }
 

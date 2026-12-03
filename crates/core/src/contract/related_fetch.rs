@@ -110,7 +110,7 @@ impl Default for RelatedFetches {
     fn default() -> Self {
         Self {
             counts: parking_lot::Mutex::new(Counts::default()),
-            flights: DashMap::new(),
+            flights: crate::util::compact_dashmap(),
             refused: Default::default(),
         }
     }
@@ -420,8 +420,9 @@ pub(crate) fn outcome_state(
 /// peer can serve them. Keyed by related contract id, so simulations that use
 /// distinct ids do not interfere in one process.
 #[cfg(any(test, feature = "testing"))]
-pub(crate) static FAILING_FETCHES: std::sync::LazyLock<dashmap::DashSet<ContractInstanceId>> =
-    std::sync::LazyLock::new(dashmap::DashSet::new);
+pub(crate) static FAILING_FETCHES: std::sync::LazyLock<
+    crate::util::CompactDashSet<ContractInstanceId>,
+> = std::sync::LazyLock::new(crate::util::CompactDashSet::new);
 
 /// Test seam: stands in for the sub-operation GET of [`run_get`].
 #[cfg(test)]

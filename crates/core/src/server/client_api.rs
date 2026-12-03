@@ -323,7 +323,7 @@ impl HttpClientApi {
     /// `HostedMode`, because the permission routes refuse a request without
     /// one, and it leaves a flag set by an outer layer as it is.
     pub fn as_router(socket: &SocketAddr) -> (Self, Router) {
-        let origin_contracts = Arc::new(DashMap::new());
+        let origin_contracts = Arc::new(crate::util::compact_dashmap());
         let (api, router) = Self::as_router_with_origin_contracts(
             socket,
             origin_contracts,

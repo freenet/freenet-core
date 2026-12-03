@@ -987,7 +987,9 @@ impl UpdateRateLimiter {
             new_pair_budget_untracked_total: AtomicU64::new(0),
             last_new_pair_log: Mutex::new(None),
             last_rejected_log: [Mutex::new(None), Mutex::new(None), Mutex::new(None)],
-            last_accepted: Default::default(),
+            last_accepted: crate::util::decision_dashmap_with_shards(
+                crate::util::HOT_DASHMAP_SHARDS,
+            ),
             size: AtomicUsize::new(0),
             min_interval,
             broadcast_interval,

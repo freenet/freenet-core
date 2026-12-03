@@ -83,7 +83,7 @@ impl DelegateStore {
         Self::new_with_shared(
             delegates_dir,
             db,
-            SharedDelegateIndex::default(),
+            Arc::new(crate::util::compact_dashmap()),
             new_code_cache(max_size),
             true,
         )

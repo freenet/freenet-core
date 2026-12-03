@@ -704,7 +704,7 @@ pub(crate) struct UpdatePropagationStats {
 impl UpdatePropagationStats {
     pub(crate) fn new() -> Self {
         Self {
-            contracts: DashMap::new(),
+            contracts: crate::util::compact_dashmap(),
             rx_not_hosted: std::sync::atomic::AtomicU64::new(0),
         }
     }

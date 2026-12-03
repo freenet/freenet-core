@@ -127,7 +127,7 @@ pub(crate) type NodeIdentity = usize;
 /// discharged.
 static DELEGATE_INTEREST_HOLDS: std::sync::LazyLock<
     DashMap<(ContractInstanceId, DelegateKey), std::collections::HashMap<NodeIdentity, Hold>>,
-> = std::sync::LazyLock::new(DashMap::new);
+> = std::sync::LazyLock::new(crate::util::compact_dashmap);
 
 /// Record that one local-interest refcount was taken for
 /// `(contract, delegate)`, and how to give it back.
