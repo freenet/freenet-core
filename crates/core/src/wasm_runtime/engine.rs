@@ -15,8 +15,9 @@
 //!
 //! The engine provides two calling conventions, both synchronous at the trait level:
 //!
-//! - **Synchronous** (`call_3i64`): Used for delegate `process()` calls.
-//!   Wasmtime internally uses `call_async()` via a `block_on_async` helper.
+//! - **Delegate execution** (`call_3i64`): Used for delegate `process()` calls.
+//!   Offloads synchronous Wasmtime `TypedFunc::call` onto a blocking thread with
+//!   the epoch deadline, wall-clock backstop, and panic capture.
 //!
 //! - **Blocking with timeout** (`call_2i64_blocking`, `call_3i64_blocking`): Offloads
 //!   WASM to a blocking thread with timeout. Used for contract operations that may
@@ -219,7 +220,8 @@ pub(crate) trait WasmEngine: Send {
     // Used for delegate process() calls where thread-local state is needed.
 
     /// Call a WASM function `name() -> ()` synchronously (no args, no return).
-    #[allow(dead_code)] // Used in tests via concrete Engine type
+    /// Test-only: production guest entries must go through `execute_wasm_blocking`.
+    #[cfg(test)]
     fn call_void(&mut self, handle: &InstanceHandle, name: &str) -> Result<(), WasmError>;
 
     /// Call a WASM function `name(a, b, c) -> i64` synchronously.

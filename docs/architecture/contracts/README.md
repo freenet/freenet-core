@@ -334,30 +334,13 @@ state directly were removed in #5637: they bypassed the executor's state-store
 chokepoints, so their side effects had to be copied by hand, and two copies
 were missed in production (#4683, #5479).
 
-## Async Execution
+## Synchronous Execution
 
-### Wasmtime Async Support
+### Wasmtime Synchronous Configuration
 
-**Configuration:**
-```rust
-wasmtime_config.async_support(true);  // Required by `func_wrap_async` host functions
-```
+Wasmtime's `async` feature (`wasmtime-fiber`) is compiled out so Stores do not allocate 16 MiB fiber stacks or perform per-call fiber switches. All host functions use synchronous `Linker::func_wrap`, and guest entries use synchronous `Linker::instantiate` and `TypedFunc::call` directly inside `execute_wasm_blocking` / `execute_wasm_blocking_within`.
 
-**Implication:**
-With `async_support(true)`, **all** function calls must use `call_async()`:
-
-```rust
-// Correct (with async_support enabled):
-block_on_async(func.call_async(&mut store, args))
-
-// Incorrect (will panic):
-func.call(&mut store, args)
-```
-
-**Why:**
-- Wasmtime's async support changes the Store type internally
-- Even for synchronous operations, must use async calling convention
-- We wrap with `block_on_async()` to maintain synchronous interface
+`WASM_STACK_SIZE` is set to `512 KiB` (Wasmtime's default), preserving at least `1.5 MiB` of native OS stack headroom on `2 MiB` `spawn_blocking` / `wasm-exec` threads so recursive untrusted WASM hits Wasmtime's software stack check (`Trap::StackOverflow`) instead of the OS guard page.
 
 ### Blocking Execution
 
