@@ -64,10 +64,95 @@ use crate::router::{RouteEvent, RouteOutcome};
 use crate::tracing::{GetTerminalOutcome, StreamAbortCause};
 use crate::transport::StreamId;
 use crate::transport::peer_connection::streaming::StreamError;
+use crate::util::time_source::TimeSource;
 
 use super::{GetCodeHashStreamingPayload, GetMsg, GetMsgResult, GetStreamingPayload};
 use crate::operations::orphan_streams::{OrphanStreamError, STREAM_CLAIM_TIMEOUT};
 use crate::operations::put::reconstruct_and_verify_container;
+
+/// Wait budget for a relay GET forwarded with `htl == 0`: the downstream peer
+/// does not forward further, so this covers one link round trip, local store
+/// lookup, response serialization, and any single-hop code-hash resolution
+/// (#5829).
+const GET_RELAY_TERMINAL_BUDGET: std::time::Duration = std::time::Duration::from_secs(12);
+
+/// Extra wait granted per remaining hop of a relayed GET, and the margin by
+/// which each relay's downstream wait undercuts its upstream's wait (#5829).
+/// At default `max_hops_to_live = 10` (`forwarded_htl = 0..=9`), hop budgets
+/// span 12 s ..= 57 s (5 s margin per hop, 3 s below the originator's 60 s
+/// `OPERATION_TTL`), leaving 42-57 s on typical 2-4 hop cold transfers while
+/// ensuring any silent hop times out and bubbles `NotFound` upstream before
+/// its upstream's own timeout fires.
+const GET_RELAY_PER_HOP_BUDGET: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Minimum margin below `OPERATION_TTL` that every relay hop must preserve so
+/// even the top relay hop times out before the originator (#5829).
+const GET_RELAY_ORIGINATOR_MARGIN: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// Minimum margin a relay must preserve above its downstream hop's own
+/// `relay_get_round_trip_timeout` when forwarding `new_htl >= 1` (#5829).
+/// Strictly smaller than `GET_RELAY_PER_HOP_BUDGET` (5 s) so normal local
+/// lookup latency (< 3 s) never drops `new_htl` on ordinary forwards, while
+/// any local dwell or earlier retry that eats into the per-hop margin clamps
+/// `new_htl` so the downstream relay still finishes before our `relay_deadline`.
+const GET_RELAY_HOP_MARGIN: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Minimum remaining relay budget required to dispatch a downstream forward or
+/// terminal consult (#5829). Strictly below `GET_RELAY_TERMINAL_BUDGET` (12 s)
+/// so an `htl == 1` relay still forwards cleanly after nonzero wall-clock local
+/// `GetQuery` dwell (and can still consult on a fast `NotFound`), while a severe
+/// stall that leaves `< 5 s` skips forwarding instead of sending a doomed
+/// request or blaming a healthy neighbor.
+const GET_RELAY_MIN_FORWARD_BUDGET: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Single-hop timeout for `GetMsg::FetchCode` -> `CodeResponse` /
+/// `CodeResponseStreaming` header + first-fragment claim (#5829). `FetchCode`
+/// targets a single neighbor that just answered a GET with a code hash, so
+/// waiting a full 60 s `OPERATION_TTL` stalls the relay and triggers an
+/// upstream timeout cascade.
+const FETCH_CODE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// How long a GET relay that forwards `GetMsg::Request` carrying `forwarded_htl`
+/// waits for the downstream response and any relay-side resolution (#5829).
+///
+/// Mirrors `put::op_ctx_task::probe_round_trip_timeout` (#5839):
+/// - Strictly decreasing along the forward path up to the `OPERATION_TTL` cap:
+///   a relay receiving `htl` forwards `new_htl = htl - 1` and budgets
+///   `T(new_htl)`, which is [`GET_RELAY_PER_HOP_BUDGET`] (5 s) shorter than
+///   its upstream's `T(htl)`.
+/// - Clamped to `max_hops_to_live.saturating_sub(1)` and capped at
+///   `OPERATION_TTL.saturating_sub(GET_RELAY_ORIGINATOR_MARGIN)` (57 s) so a
+///   wire-supplied HTL or custom high `max_hops_to_live` can never stretch a
+///   relay wait past the originator's `OPERATION_TTL` (60 s).
+fn relay_get_round_trip_timeout(
+    forwarded_htl: usize,
+    max_hops_to_live: usize,
+) -> std::time::Duration {
+    let max_forwarded_htl = max_hops_to_live.saturating_sub(1);
+    let hops = u32::try_from(forwarded_htl.min(max_forwarded_htl)).unwrap_or(u32::MAX);
+    let max_relay_budget = OPERATION_TTL.saturating_sub(GET_RELAY_ORIGINATOR_MARGIN);
+    GET_RELAY_TERMINAL_BUDGET
+        .saturating_add(GET_RELAY_PER_HOP_BUDGET.saturating_mul(hops))
+        .min(max_relay_budget)
+}
+
+/// Largest `new_htl` a relay with `remaining` budget can safely forward so
+/// the downstream hop's `relay_get_round_trip_timeout(new_htl - 1, _)` stays
+/// at least [`GET_RELAY_HOP_MARGIN`] (2 s) below `remaining` (#5829).
+///
+/// - When `remaining < GET_RELAY_TERMINAL_BUDGET + GET_RELAY_HOP_MARGIN` (14 s),
+///   returns `0` so the downstream hop checks locally instead of starting a 12 s
+///   forward that could outlive our remaining deadline.
+/// - Otherwise returns `1 + (remaining - 14 s) / 5 s`, which preserves normal
+///   single-step HTL decrements whenever local dwell is `< 3 s`, and trims
+///   `new_htl` when local dwell or an earlier retry consumed the per-hop margin.
+fn max_affordable_forward_htl(remaining: std::time::Duration) -> usize {
+    let min_for_forwarding_child = GET_RELAY_TERMINAL_BUDGET.saturating_add(GET_RELAY_HOP_MARGIN);
+    match remaining.checked_sub(min_for_forwarding_child) {
+        None => 0,
+        Some(extra) => 1 + (extra.as_secs() / GET_RELAY_PER_HOP_BUDGET.as_secs()) as usize,
+    }
+}
 
 /// Test-only counter that increments every time `start_client_get` is
 /// called. Used by integration tests to verify that a GET actually
@@ -4372,19 +4457,45 @@ fn extract_code_and_params(
 }
 
 /// Pull verified raw WASM bytes for `code_hash` from a single hop via
-/// `GetMsg::FetchCode` -> `CodeResponse` / `CodeResponseStreaming` (#5707).
-async fn fetch_remote_code_once(
+/// `GetMsg::FetchCode` -> `CodeResponse` / `CodeResponseStreaming` (#5707),
+/// bounded by an optional outer `relay_deadline` (#5829). Shares a single
+/// `FETCH_CODE_TIMEOUT` budget (clamped by `relay_deadline`) across the
+/// `FetchCode` reply wait and any `CodeResponseStreaming` first-fragment claim.
+/// On the relay path (`relay_deadline.is_some()`), stream assembly is also
+/// bounded by `relay_deadline` so a slow-loris code stream cannot overrun the
+/// hop budget.
+async fn fetch_remote_code_once_with_deadline(
     op_manager: &OpManager,
     peer_addr: SocketAddr,
     code_hash: CodeHash,
+    relay_deadline: Option<tokio::time::Instant>,
 ) -> Result<Arc<ContractCode<'static>>, AssemblyFailure> {
+    let now = op_manager.ring.time_source.now();
+    let fetch_deadline = now + FETCH_CODE_TIMEOUT;
+    let header_and_claim_deadline =
+        relay_deadline.map_or(fetch_deadline, |d| fetch_deadline.min(d));
+    let capped_by_relay = relay_deadline.is_some_and(|d| d < fetch_deadline);
+
+    let reply_timeout = header_and_claim_deadline.saturating_duration_since(now);
+    if reply_timeout.is_zero() {
+        return Err(AssemblyFailure {
+            message: format!(
+                "FetchCode({code_hash}) to {peer_addr} skipped: relay budget exhausted"
+            ),
+            cause: StreamAbortCause::ClaimTimeout,
+            peer_caused: false,
+            fragments_received: None,
+            total_fragments: None,
+        });
+    }
+
     let code_tx = Transaction::new::<GetMsg>();
     let mut ctx = op_manager.op_ctx(code_tx);
     let req = NetMessage::from(GetMsg::FetchCode {
         id: code_tx,
         code_hash,
     });
-    let reply = tokio::time::timeout(OPERATION_TTL, ctx.send_to_and_await(peer_addr, req)).await;
+    let reply = tokio::time::timeout(reply_timeout, ctx.send_to_and_await(peer_addr, req)).await;
     op_manager.release_pending_op_slot(code_tx).await;
 
     let reply = match reply {
@@ -4407,7 +4518,7 @@ async fn fetch_remote_code_once(
             return Err(AssemblyFailure {
                 message: format!("FetchCode({code_hash}) to {peer_addr} timed out"),
                 cause: StreamAbortCause::ClaimTimeout,
-                peer_caused: true,
+                peer_caused: !capped_by_relay,
                 fragments_received: None,
                 total_fragments: None,
             });
@@ -4490,21 +4601,36 @@ async fn fetch_remote_code_once(
                     total_fragments: None,
                 });
             }
+            let claim_timeout = header_and_claim_deadline
+                .saturating_duration_since(op_manager.ring.time_source.now());
+            if claim_timeout.is_zero() {
+                return Err(AssemblyFailure {
+                    message: format!(
+                        "CodeResponseStreaming({code_hash}) claim from {peer_addr} skipped: timeout budget exhausted"
+                    ),
+                    cause: StreamAbortCause::ClaimTimeout,
+                    peer_caused: !capped_by_relay,
+                    fragments_received: None,
+                    total_fragments: None,
+                });
+            }
             let handle =
                 match claim_noting_progress(op_manager.orphan_stream_registry().claim_or_wait(
                     peer_addr,
                     stream_id,
-                    STREAM_CLAIM_TIMEOUT,
+                    claim_timeout,
                 ))
                 .await
                 {
                     Ok(h) => h,
                     Err(e) => {
-                        return Err(AssemblyFailure::from_failure(
-                            &StreamFailure::Claim(e),
-                            None,
-                            None,
-                        ));
+                        let is_timeout = matches!(e, OrphanStreamError::Timeout);
+                        let mut failure =
+                            AssemblyFailure::from_failure(&StreamFailure::Claim(e), None, None);
+                        if capped_by_relay && is_timeout {
+                            failure.peer_caused = false;
+                        }
+                        return Err(failure);
                     }
                 };
             // Verify transport-level stream length BEFORE awaiting assembly so a
@@ -4526,13 +4652,33 @@ async fn fetch_remote_code_once(
                     total_fragments: None,
                 });
             }
-            let assembled = match assemble_noting_progress(
+            let assemble_fut = assemble_noting_progress(
                 handle.assemble(),
                 || handle.received_fragments(),
                 handle.fragment_gap_limit(),
-            )
-            .await
-            {
+            );
+            let assembled_result = if let Some(deadline) = relay_deadline {
+                let remaining =
+                    deadline.saturating_duration_since(op_manager.ring.time_source.now());
+                match tokio::time::timeout(remaining, assemble_fut).await {
+                    Ok(res) => res,
+                    Err(_elapsed) => {
+                        handle.cancel();
+                        return Err(AssemblyFailure {
+                            message: format!(
+                                "CodeResponseStreaming({code_hash}) assembly from {peer_addr} exceeded relay deadline"
+                            ),
+                            cause: StreamAbortCause::Cancelled,
+                            peer_caused: false,
+                            fragments_received: Some(handle.received_fragments() as u32),
+                            total_fragments: Some(handle.total_fragments() as u32),
+                        });
+                    }
+                }
+            } else {
+                assemble_fut.await
+            };
+            let assembled = match assembled_result {
                 Ok(b) => b,
                 Err(e) => {
                     let fragments_received = Some(handle.received_fragments() as u32);
@@ -4597,6 +4743,20 @@ async fn resolve_code_hash_contract(
     params: Parameters<'static>,
     priority: crate::contract::Priority,
 ) -> Result<ContractContainer, AssemblyFailure> {
+    resolve_code_hash_contract_with_deadline(op_manager, peer_addr, key, params, priority, None)
+        .await
+}
+
+/// [`resolve_code_hash_contract`] bounded by an optional outer `relay_deadline`
+/// (#5829).
+async fn resolve_code_hash_contract_with_deadline(
+    op_manager: &OpManager,
+    peer_addr: SocketAddr,
+    key: ContractKey,
+    params: Parameters<'static>,
+    priority: crate::contract::Priority,
+    relay_deadline: Option<tokio::time::Instant>,
+) -> Result<ContractContainer, AssemblyFailure> {
     // Reject forged `(key, params)` immediately before any disk read or remote
     // `FetchCode` round-trip.
     if !crate::operations::put::verify_key_matches_params(&key, &params) {
@@ -4624,7 +4784,9 @@ async fn resolve_code_hash_contract(
         });
     }
 
-    let fetched = fetch_remote_code_once(op_manager, peer_addr, code_hash).await?;
+    let fetched =
+        fetch_remote_code_once_with_deadline(op_manager, peer_addr, code_hash, relay_deadline)
+            .await?;
     let container =
         reconstruct_and_verify_container(&key, params, fetched.clone()).map_err(|reason| {
             AssemblyFailure {
@@ -4647,6 +4809,28 @@ async fn assemble_code_hash_stream_payload(
     expected_key: ContractKey,
     requested: &ContractInstanceId,
 ) -> Result<(GetCodeHashStreamingPayload, StreamProgress), AssemblyFailure> {
+    assemble_code_hash_stream_payload_with_deadline(
+        op_manager,
+        peer_addr,
+        stream_id,
+        expected_key,
+        requested,
+        None,
+    )
+    .await
+}
+
+/// [`assemble_code_hash_stream_payload`] bounded by an optional outer
+/// `relay_deadline` (#5829) so a missing or trickling code-hash state stream
+/// on a relay cannot overrun the hop budget.
+async fn assemble_code_hash_stream_payload_with_deadline(
+    op_manager: &OpManager,
+    peer_addr: SocketAddr,
+    stream_id: StreamId,
+    expected_key: ContractKey,
+    requested: &ContractInstanceId,
+    relay_deadline: Option<tokio::time::Instant>,
+) -> Result<(GetCodeHashStreamingPayload, StreamProgress), AssemblyFailure> {
     if expected_key.id() != requested {
         note_reply_not_for_request();
         return Err(AssemblyFailure {
@@ -4659,32 +4843,72 @@ async fn assemble_code_hash_stream_payload(
             total_fragments: None,
         });
     }
+    let claim_timeout = match relay_deadline {
+        Some(deadline) => deadline
+            .saturating_duration_since(op_manager.ring.time_source.now())
+            .min(STREAM_CLAIM_TIMEOUT),
+        None => STREAM_CLAIM_TIMEOUT,
+    };
+    if claim_timeout.is_zero() {
+        return Err(AssemblyFailure {
+            message: format!(
+                "code-hash stream {stream_id} claim from {peer_addr} skipped: relay budget exhausted"
+            ),
+            cause: StreamAbortCause::ClaimTimeout,
+            peer_caused: false,
+            fragments_received: None,
+            total_fragments: None,
+        });
+    }
     let handle = match claim_noting_progress(op_manager.orphan_stream_registry().claim_or_wait(
         peer_addr,
         stream_id,
-        STREAM_CLAIM_TIMEOUT,
+        claim_timeout,
     ))
     .await
     {
         Ok(h) => h,
         Err(e) => {
-            if matches!(e, OrphanStreamError::Timeout) {
+            let is_timeout = matches!(e, OrphanStreamError::Timeout);
+            if is_timeout {
                 crate::node::network_status::record_stream_recv_abort_claim_timeout();
             }
-            return Err(AssemblyFailure::from_failure(
-                &StreamFailure::Claim(e),
-                None,
-                None,
-            ));
+            let mut failure = AssemblyFailure::from_failure(&StreamFailure::Claim(e), None, None);
+            if relay_deadline.is_some()
+                && claim_timeout < GET_RELAY_MIN_FORWARD_BUDGET
+                && is_timeout
+            {
+                failure.peer_caused = false;
+            }
+            return Err(failure);
         }
     };
-    let bytes = match assemble_noting_progress(
+    let assemble_fut = assemble_noting_progress(
         handle.assemble(),
         || handle.received_fragments(),
         handle.fragment_gap_limit(),
-    )
-    .await
-    {
+    );
+    let assembled_result = if let Some(deadline) = relay_deadline {
+        let remaining = deadline.saturating_duration_since(op_manager.ring.time_source.now());
+        match tokio::time::timeout(remaining, assemble_fut).await {
+            Ok(res) => res,
+            Err(_elapsed) => {
+                handle.cancel();
+                return Err(AssemblyFailure {
+                    message: format!(
+                        "code-hash stream {stream_id} assembly from {peer_addr} exceeded relay deadline"
+                    ),
+                    cause: StreamAbortCause::Cancelled,
+                    peer_caused: false,
+                    fragments_received: Some(handle.received_fragments() as u32),
+                    total_fragments: Some(handle.total_fragments() as u32),
+                });
+            }
+        }
+    } else {
+        assemble_fut.await
+    };
+    let bytes = match assembled_result {
         Ok(b) => b,
         Err(e) => {
             let fragments_received = Some(handle.received_fragments() as u32);
@@ -5367,6 +5591,7 @@ async fn resolve_relay_code_hash_outcome(
     instance_id: &ContractInstanceId,
     peer_addr: SocketAddr,
     outcome: AttemptOutcome<Terminal>,
+    relay_deadline: tokio::time::Instant,
 ) -> Result<AttemptOutcome<Terminal>, AssemblyFailure> {
     match outcome {
         AttemptOutcome::Terminal(Terminal::InlineCodeHash {
@@ -5375,12 +5600,13 @@ async fn resolve_relay_code_hash_outcome(
             params,
             hop_count,
         }) => {
-            let contract = resolve_code_hash_contract(
+            let contract = resolve_code_hash_contract_with_deadline(
                 op_manager,
                 peer_addr,
                 key,
                 params,
                 crate::contract::Priority::NetworkRelay,
+                Some(relay_deadline),
             )
             .await
             .inspect_err(|err| {
@@ -5406,12 +5632,13 @@ async fn resolve_relay_code_hash_outcome(
             hop_count,
             ..
         }) => {
-            let (payload, _) = assemble_code_hash_stream_payload(
+            let (payload, _) = assemble_code_hash_stream_payload_with_deadline(
                 op_manager,
                 peer_addr,
                 stream_id,
                 key,
                 instance_id,
+                Some(relay_deadline),
             )
             .await
             .inspect_err(|err| {
@@ -5424,12 +5651,13 @@ async fn resolve_relay_code_hash_outcome(
                     "GET relay: failed to assemble code-hash stream, trying next peer"
                 );
             })?;
-            let contract = resolve_code_hash_contract(
+            let contract = resolve_code_hash_contract_with_deadline(
                 op_manager,
                 peer_addr,
                 key,
                 payload.params,
                 crate::contract::Priority::NetworkRelay,
+                Some(relay_deadline),
             )
             .await
             .inspect_err(|err| {
@@ -5475,6 +5703,14 @@ where
 {
     let ring_max_htl = op_manager.ring.max_hops_to_live.max(1);
     let htl = htl.min(ring_max_htl);
+
+    // Anchor the per-relay deadline at entry (before local GetQuery dwell) so
+    // deeper hops always time out and bubble `NotFound` back before upstream's
+    // own timeout fires (#5829). Shared across local lookup, greedy forward,
+    // relay-side stream/code resolution, and any terminal consult.
+    let entered = op_manager.ring.time_source.now();
+    let relay_deadline =
+        entered + relay_get_round_trip_timeout(htl.saturating_sub(1), ring_max_htl);
 
     let own_addr = op_manager.ring.connection_manager.get_own_addr();
 
@@ -5989,7 +6225,12 @@ where
                 let consult_suppressed = crate::operations::findability_probe::scatter_disabled();
                 #[cfg(not(any(test, feature = "testing")))]
                 let consult_suppressed = false;
-                let consult_candidate = if last_forward_failed || !did_forward || consult_suppressed
+                let remaining_budget =
+                    relay_deadline.saturating_duration_since(op_manager.ring.time_source.now());
+                let consult_candidate = if last_forward_failed
+                    || !did_forward
+                    || consult_suppressed
+                    || remaining_budget < GET_RELAY_MIN_FORWARD_BUDGET
                 {
                     None
                 } else {
@@ -6107,11 +6348,29 @@ where
         // origination under ci-fault-loss, driving the 63GB RSS explosion
         // (workflow runs 24600168871 / 24600634908 / 24601267577).
         //
-        // Upstream's `send_to_and_await` still has its full OPERATION_TTL
-        // (60s) to receive the real Response, which is the same timeout
-        // legacy had minus the ack-driven extension. That extension is
-        // only observable under chains longer than 60s wall-clock, which
-        // `min_success_rate=0.80` tolerates at ci-fault-loss parameters.
+        // Originator's `send_to_and_await` keeps `OPERATION_TTL` (60s), while
+        // upstream relays use HTL-scaled `relay_get_round_trip_timeout` budgets
+        // (#5829) so deeper silent hops time out and answer `NotFound` before
+        // their upstream expires.
+
+        // Guard before emitting telemetry or dispatching on the wire: if local
+        // handler dwell or an earlier attempt left less than the minimum viable
+        // forward budget (`GET_RELAY_MIN_FORWARD_BUDGET`), skip forwarding so
+        // we neither send a doomed request nor falsely blame a healthy peer.
+        // Strictly smaller than `GET_RELAY_TERMINAL_BUDGET` (12 s) so `htl == 1`
+        // relays still forward normally after real wall-clock local `GetQuery`
+        // latency (#5829).
+        let pre_forward_budget = if originator_loopback {
+            None
+        } else {
+            let remaining =
+                relay_deadline.saturating_duration_since(op_manager.ring.time_source.now());
+            if remaining < GET_RELAY_MIN_FORWARD_BUDGET {
+                last_forward_failed = true;
+                continue;
+            }
+            Some(remaining)
+        };
 
         tracing::debug!(
             tx = %incoming_tx,
@@ -6124,6 +6383,16 @@ where
 
         // Emit get_request telemetry for the relay forward.
         let new_htl = htl.saturating_sub(1);
+        let new_htl = match pre_forward_budget {
+            // Clamp forwarded HTL (for both ordinary forwards and terminal
+            // consults) to what `remaining` budget can cover with at least
+            // `GET_RELAY_HOP_MARGIN` headroom so local dwell or an earlier
+            // attempt cannot grant a downstream relay a deadline later than
+            // ours (#5829). `pre_forward_budget` is `None` on
+            // `originator_loopback`.
+            Some(remaining) => new_htl.min(max_affordable_forward_htl(remaining)),
+            None => new_htl,
+        };
         if let Some(event) = crate::tracing::NetEventLog::get_request(
             &incoming_tx,
             &op_manager.ring,
@@ -6207,11 +6476,19 @@ where
             return Ok(());
         }
 
+        let attempt_timeout =
+            relay_deadline.saturating_duration_since(op_manager.ring.time_source.now());
+        if attempt_timeout.is_zero() {
+            // `register_events().await` consumed the entire remaining budget;
+            // exit to exhaustion without dispatching a 0 ms wait or blaming `peer`.
+            last_forward_failed = true;
+            continue;
+        }
         // Telemetry only (`downstream_wait_ms`): not read by any decision, so
         // not simulation-visible.
         let wait_started = tokio::time::Instant::now();
         let round_trip =
-            tokio::time::timeout(OPERATION_TTL, ctx.send_to_and_await(peer_addr, request)).await;
+            tokio::time::timeout(attempt_timeout, ctx.send_to_and_await(peer_addr, request)).await;
         downstream_wait_ms =
             downstream_wait_ms.saturating_add(wait_started.elapsed().as_millis() as u64);
 
@@ -6254,7 +6531,8 @@ where
                 tracing::warn!(
                     tx = %incoming_tx,
                     target = %peer,
-                    timeout_secs = OPERATION_TTL.as_secs(),
+                    htl = new_htl,
+                    timeout_ms = attempt_timeout.as_millis() as u64,
                     "GET relay: attempt timed out; advancing to next peer"
                 );
                 downstream_timeout_attempts = downstream_timeout_attempts.saturating_add(1);
@@ -6295,6 +6573,7 @@ where
             &instance_id,
             peer_addr,
             attempt_outcome,
+            relay_deadline,
         )
         .await
         {
@@ -6455,10 +6734,25 @@ where
                 );
 
                 // ── Step 1: Claim the inbound stream (atomic dedup). The
-                //    DOWNSTREAM peer (`peer_addr`) is the responder.
+                //    DOWNSTREAM peer (`peer_addr`) is the responder. Bound by
+                //    `relay_deadline` (#5829) so a missing stream does not
+                //    stall the relay for 60 s and cascade timeouts upstream.
+                let claim_timeout = relay_deadline
+                    .saturating_duration_since(op_manager.ring.time_source.now())
+                    .min(STREAM_CLAIM_TIMEOUT);
+                if claim_timeout.is_zero() {
+                    tracing::warn!(
+                        tx = %incoming_tx,
+                        %stream_id,
+                        target = %peer,
+                        "GET relay: relay budget exhausted before stream claim; advancing"
+                    );
+                    new_visited.mark_visited(peer_addr);
+                    continue;
+                }
                 let handle = match op_manager
                     .orphan_stream_registry()
-                    .claim_or_wait(peer_addr, stream_id, STREAM_CLAIM_TIMEOUT)
+                    .claim_or_wait(peer_addr, stream_id, claim_timeout)
                     .await
                 {
                     Ok(h) => h,
@@ -6489,8 +6783,13 @@ where
                         // stalls on stream delivery gets de-prioritised
                         // instead of being re-selected. (AlreadyClaimed above
                         // is deliberately NOT counted — that's dedup, not a
-                        // failure.)
-                        let blame = stream_failure_is_peer_caused(&StreamFailure::Claim(e));
+                        // failure.) If the claim window was already shorter
+                        // than `GET_RELAY_MIN_FORWARD_BUDGET` because the
+                        // forward itself consumed most of `relay_deadline`,
+                        // do not blame the peer for timeout.
+                        let is_timeout = matches!(e, OrphanStreamError::Timeout);
+                        let blame = stream_failure_is_peer_caused(&StreamFailure::Claim(e))
+                            && !(is_timeout && claim_timeout < GET_RELAY_MIN_FORWARD_BUDGET);
                         recorder.record_attempt(Some(&peer), AttemptFailure::SendFailure, blame);
                         // Treat as a failed attempt — try another peer.
                         new_visited.mark_visited(peer_addr);
@@ -9529,9 +9828,9 @@ mod tests {
     /// RSS in workflow runs 24600168871 / 24600634908 / 24601267577.
     ///
     /// Fix: drop the ack entirely from the driver relay driver.
-    /// Upstream's `send_to_and_await` still has OPERATION_TTL (60s) to
-    /// receive the real Response, which is what legacy effectively had
-    /// minus the ack-driven timer extension.
+    /// The originator's `send_to_and_await` keeps `OPERATION_TTL` (60s), while
+    /// intermediate relays use HTL-scaled `relay_get_round_trip_timeout`
+    /// budgets (#5829) so silent downstream hops time out before upstream.
     #[test]
     fn relay_driver_does_not_send_forwarding_ack() {
         let src = production_source();
@@ -13254,7 +13553,7 @@ mod route_attempt_driver_tests {
     /// candidates in about 1 draw in 12,000; that is a single measurement, not
     /// an established rate. With false positives excluded for these paths, the
     /// relay's selection in these tests is deterministic.
-    fn tx_without_bloom_false_positive(
+    pub(super) fn tx_without_bloom_false_positive(
         op_manager: &OpManager,
         upstream_addr: SocketAddr,
     ) -> Transaction {
@@ -16181,6 +16480,14 @@ mod code_hash_first_get_tests {
     use crate::operations::route_attempt::driver_test_support::op_manager_with_peers_and_store;
     use crate::operations::test_utils::MockNetworkBridge;
 
+    async fn fetch_remote_code_once(
+        op_manager: &OpManager,
+        peer_addr: SocketAddr,
+        code_hash: CodeHash,
+    ) -> Result<Arc<ContractCode<'static>>, AssemblyFailure> {
+        fetch_remote_code_once_with_deadline(op_manager, peer_addr, code_hash, None).await
+    }
+
     fn clean_contract(
         param_seed: u8,
     ) -> (ContractContainer, ContractKey, Arc<ContractCode<'static>>) {
@@ -16948,6 +17255,7 @@ mod code_hash_first_get_tests {
                 total_size: total,
                 hop_count: 4,
             }),
+            op_manager.ring.time_source.now() + GET_RELAY_TERMINAL_BUDGET,
         )
         .await
         .expect("relay StreamingCodeHash must normalize to InlineFound");
@@ -17195,5 +17503,1312 @@ mod code_hash_first_get_tests {
                 ..
             })) if id == tx_ov
         ));
+    }
+
+    /// Unit test for #5829: `relay_get_round_trip_timeout` is strictly
+    /// increasing with `forwarded_htl` up to `max_hops_to_live - 1`, clamps
+    /// oversized wire HTLs, and never reaches `OPERATION_TTL`.
+    #[test]
+    fn relay_get_round_trip_timeout_strictly_increases_with_htl_and_stays_below_operation_ttl() {
+        let max_htl = 10;
+        assert_eq!(
+            relay_get_round_trip_timeout(0, max_htl),
+            GET_RELAY_TERMINAL_BUDGET
+        );
+        assert_eq!(
+            relay_get_round_trip_timeout(1, max_htl),
+            GET_RELAY_TERMINAL_BUDGET + GET_RELAY_PER_HOP_BUDGET
+        );
+        for h in 0..(max_htl - 1) {
+            let shorter = relay_get_round_trip_timeout(h, max_htl);
+            let longer = relay_get_round_trip_timeout(h + 1, max_htl);
+            assert_eq!(
+                longer - shorter,
+                GET_RELAY_PER_HOP_BUDGET,
+                "each hop must grant GET_RELAY_PER_HOP_BUDGET margin over its downstream"
+            );
+        }
+        // Top relay hop stays strictly below originator's OPERATION_TTL.
+        let top = relay_get_round_trip_timeout(max_htl - 1, max_htl);
+        let cap = OPERATION_TTL.saturating_sub(GET_RELAY_ORIGINATOR_MARGIN);
+        assert_eq!(top, cap);
+        assert!(top < OPERATION_TTL);
+        // Oversized wire HTL is clamped to max_htl - 1.
+        assert_eq!(relay_get_round_trip_timeout(100, max_htl), top);
+        // Even an unusually large custom max_hops_to_live or usize::MAX is capped below OPERATION_TTL.
+        assert_eq!(relay_get_round_trip_timeout(100, 100), cap);
+        assert_eq!(relay_get_round_trip_timeout(usize::MAX, usize::MAX), cap);
+        assert!(cap < OPERATION_TTL);
+        // Edge cases: max_htl 0 or 1 always yield terminal budget.
+        assert_eq!(
+            relay_get_round_trip_timeout(0, 0),
+            GET_RELAY_TERMINAL_BUDGET
+        );
+        assert_eq!(
+            relay_get_round_trip_timeout(5, 1),
+            GET_RELAY_TERMINAL_BUDGET
+        );
+        // `max_affordable_forward_htl` preserves normal single-step decrements
+        // when local dwell is < 3 s, and trims HTL when dwell/retries consume
+        // the per-hop margin so downstream always finishes before our deadline.
+        assert_eq!(
+            max_affordable_forward_htl(std::time::Duration::from_millis(21_999)),
+            2
+        );
+        assert_eq!(
+            max_affordable_forward_htl(std::time::Duration::from_secs(16)),
+            1
+        );
+        assert_eq!(
+            max_affordable_forward_htl(std::time::Duration::from_secs(14)),
+            1
+        );
+        assert_eq!(
+            max_affordable_forward_htl(std::time::Duration::from_millis(13_999)),
+            0
+        );
+        assert_eq!(
+            max_affordable_forward_htl(std::time::Duration::from_millis(56_999)),
+            9
+        );
+    }
+
+    /// Regression test for #5829: a GET relay forwarding at `htl = 1`
+    /// (`new_htl = 0`) to a silent downstream peer must time out in
+    /// `GET_RELAY_TERMINAL_BUDGET` (12 s) and bubble `NotFound` upstream, while
+    /// an upstream relay at `htl = 2` (`new_htl = 1`) waits strictly longer
+    /// (`GET_RELAY_TERMINAL_BUDGET + GET_RELAY_PER_HOP_BUDGET` = 17 s),
+    /// well below `OPERATION_TTL` (60 s).
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn relay_get_times_out_before_upstream_by_htl_when_downstream_is_silent() {
+        use crate::message::MessageStats;
+
+        // Reuse one `op_manager` across both `htl` probes so the first
+        // `op_manager`'s background tasks are never left spinning on a dropped
+        // `rx` while the second probe runs on the same current-thread runtime.
+        let (op_manager, mut rx, peers, _guards, _store) =
+            op_manager_with_peers_and_store("relay-get-hop-timeout", 1).await;
+        let upstream_addr: SocketAddr = "127.0.0.1:25310".parse().unwrap();
+        let downstream_addr = peers[0].socket_addr().unwrap();
+        let mut held_open = Vec::new();
+
+        async fn run_silent_relay(
+            op_manager: &Arc<OpManager>,
+            rx: &mut tokio::sync::mpsc::Receiver<crate::node::OpExecutionPayload>,
+            held_open: &mut Vec<tokio::sync::mpsc::Sender<crate::node::WaiterReply>>,
+            upstream_addr: SocketAddr,
+            downstream_addr: SocketAddr,
+            incoming_htl: usize,
+        ) -> std::time::Duration {
+            let bridge = MockNetworkBridge::new();
+            let tx = super::route_attempt_driver_tests::tx_without_bloom_false_positive(
+                op_manager,
+                upstream_addr,
+            );
+            let instance_id = ContractInstanceId::new([0x7a; 32]);
+            let om_for_task = op_manager.clone();
+            let driver = tokio::spawn(async move {
+                drive_relay_get_inner(
+                    &om_for_task,
+                    &bridge,
+                    tx,
+                    instance_id,
+                    incoming_htl,
+                    upstream_addr,
+                    false,
+                    VisitedPeers::new(&tx),
+                    false,
+                    false,
+                )
+                .await
+            });
+
+            // Downstream receives the forwarded GetMsg::Request and stays silent
+            // (keep the callback alive so the driver waits on its timeout).
+            // Hold non-matching callbacks open (same as `serve_attempts`) so
+            // background ring CONNECT tasks stay parked and paused time advances.
+            let (downstream_cb, fwd_msg, fwd_target) =
+                tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                    loop {
+                        let item = rx.recv().await.expect("channel open");
+                        if item.1.id() == &tx {
+                            return item;
+                        }
+                        held_open.push(item.0);
+                    }
+                })
+                .await
+                .expect("forwarded GET arrives");
+            assert_eq!(fwd_target, Some(downstream_addr));
+            let expected_fwd_htl = incoming_htl - 1;
+            assert!(matches!(
+                fwd_msg,
+                NetMessage::V1(NetMessageV1::Get(GetMsg::Request { id, htl, .. }))
+                    if id == tx && htl == expected_fwd_htl
+            ));
+
+            let wait_start = tokio::time::Instant::now();
+            let (_nf_cb, nf_msg, nf_target) =
+                tokio::time::timeout(std::time::Duration::from_secs(25), async {
+                    loop {
+                        let item = rx.recv().await.expect("channel open");
+                        if item.1.id() == &tx {
+                            return item;
+                        }
+                        held_open.push(item.0);
+                    }
+                })
+                .await
+                .expect("relay GET must time out and answer NotFound well before 60 s (#5829)");
+            let elapsed = wait_start.elapsed();
+            assert_eq!(nf_target, Some(upstream_addr));
+            assert!(matches!(
+                nf_msg,
+                NetMessage::V1(NetMessageV1::Get(GetMsg::Response {
+                    id,
+                    result: GetMsgResult::NotFound,
+                    ..
+                })) if id == tx
+            ));
+            drop(downstream_cb);
+            driver.await.expect("driver join").expect("driver ok");
+            elapsed
+        }
+
+        let elapsed_htl1 = run_silent_relay(
+            &op_manager,
+            &mut rx,
+            &mut held_open,
+            upstream_addr,
+            downstream_addr,
+            1,
+        )
+        .await;
+        let elapsed_htl2 = run_silent_relay(
+            &op_manager,
+            &mut rx,
+            &mut held_open,
+            upstream_addr,
+            downstream_addr,
+            2,
+        )
+        .await;
+
+        assert!(
+            elapsed_htl1 >= GET_RELAY_TERMINAL_BUDGET
+                && elapsed_htl1 < GET_RELAY_TERMINAL_BUDGET + std::time::Duration::from_secs(1),
+            "htl=1 relay should time out at ~12 s, got {elapsed_htl1:?}"
+        );
+        let expected_htl2 = GET_RELAY_TERMINAL_BUDGET + GET_RELAY_PER_HOP_BUDGET;
+        assert!(
+            elapsed_htl2 >= expected_htl2
+                && elapsed_htl2 < expected_htl2 + std::time::Duration::from_secs(1),
+            "htl=2 relay should time out at ~17 s, got {elapsed_htl2:?}"
+        );
+        assert!(
+            elapsed_htl1 + GET_RELAY_PER_HOP_BUDGET
+                <= elapsed_htl2 + std::time::Duration::from_millis(250),
+            "deeper hop must time out before upstream by GET_RELAY_PER_HOP_BUDGET"
+        );
+    }
+
+    /// Regression test for #5829: terminal consult runs with a clamped HTL and
+    /// shares the relay's remaining deadline when at least
+    /// `GET_RELAY_MIN_FORWARD_BUDGET` remains (positive counterfactual), and is
+    /// skipped when less than `GET_RELAY_MIN_FORWARD_BUDGET` remains.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn relay_get_terminal_consult_respects_budget_and_shared_deadline() {
+        use crate::message::MessageStats;
+
+        let (op_manager, mut rx, peers, _guards, _store) =
+            op_manager_with_peers_and_store("relay-get-consult-budget", 2).await;
+        let upstream_addr: SocketAddr = "127.0.0.1:25311".parse().unwrap();
+        let instance_id = ContractInstanceId::new([0x7c; 32]);
+        let own = op_manager.ring.connection_manager.get_own_addr().unwrap();
+        let greedy = op_manager
+            .ring
+            .k_closest_potentially_hosting(
+                crate::router::dataset::DecisionLog::Unlogged,
+                &instance_id,
+                [own, upstream_addr].as_slice(),
+                1,
+            )
+            .into_iter()
+            .next()
+            .expect("greedy peer");
+        let greedy_addr = greedy.socket_addr().unwrap();
+        let consult_peer = peers
+            .iter()
+            .find(|p| p.socket_addr() != Some(greedy_addr))
+            .expect("second peer")
+            .clone();
+        let consult_addr = consult_peer.socket_addr().unwrap();
+        op_manager.neighbor_hosting.handle_message(
+            consult_peer.pub_key(),
+            crate::message::NeighborHostingMessage::HostingAnnounce {
+                added: vec![instance_id],
+                removed: vec![],
+                is_response: true,
+            },
+        );
+        let mut held_open = Vec::new();
+
+        // 1. Positive counterfactual + shared-deadline bound: on htl=2 (17 s
+        //    budget), greedy answers NotFound after 4 s (leaving 13 s >= 5 s
+        //    min forward budget, < 14 s needed for a forwarding child).
+        //    The relay must consult `consult_addr` with clamped htl=0 and time
+        //    out in the remaining ~13 s.
+        {
+            let bridge = MockNetworkBridge::new();
+            let tx = super::route_attempt_driver_tests::tx_without_bloom_false_positive(
+                &op_manager,
+                upstream_addr,
+            );
+            let om_for_task = op_manager.clone();
+            let driver = tokio::spawn(async move {
+                drive_relay_get_inner(
+                    &om_for_task,
+                    &bridge,
+                    tx,
+                    instance_id,
+                    2, // 17 s budget
+                    upstream_addr,
+                    false,
+                    VisitedPeers::new(&tx),
+                    false,
+                    false,
+                )
+                .await
+            });
+            let started = tokio::time::Instant::now();
+            let (cb, _fwd_msg, fwd_target) =
+                tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                    loop {
+                        let item = rx.recv().await.expect("channel open");
+                        if item.1.id() == &tx {
+                            return item;
+                        }
+                        held_open.push(item.0);
+                    }
+                })
+                .await
+                .expect("greedy forward arrives");
+            assert_eq!(fwd_target, Some(greedy_addr));
+
+            // Consume 4 s (leaving 13 s >= 5 s min forward budget, < 14 s needed
+            // for a forwarding child, so consult clamps HTL to 0).
+            tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+            cb.send(crate::node::WaiterReply::Reply(NetMessage::from(
+                GetMsg::Response {
+                    id: tx,
+                    instance_id,
+                    result: GetMsgResult::NotFound,
+                    hop_count: 1,
+                },
+            )))
+            .await
+            .expect("send NotFound reply");
+
+            let (consult_cb, consult_msg, consult_target) =
+                tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                    loop {
+                        let item = rx.recv().await.expect("channel open");
+                        if item.1.id() == &tx {
+                            return item;
+                        }
+                        held_open.push(item.0);
+                    }
+                })
+                .await
+                .expect("consult forward must fire when >= GET_RELAY_MIN_FORWARD_BUDGET remains");
+            assert_eq!(consult_target, Some(consult_addr));
+            assert!(matches!(
+                consult_msg,
+                NetMessage::V1(NetMessageV1::Get(GetMsg::Request { id, htl: 0, .. })) if id == tx
+            ));
+
+            // Keep consult silent; it must time out at the shared 17 s deadline
+            // (~14 s remaining), not a fresh 17 s.
+            let (_nf_cb, nf_msg, nf_target) =
+                tokio::time::timeout(std::time::Duration::from_secs(16), async {
+                    loop {
+                        let item = rx.recv().await.expect("channel open");
+                        if item.1.id() == &tx {
+                            return item;
+                        }
+                        held_open.push(item.0);
+                    }
+                })
+                .await
+                .expect("silent consult must share the relay's 17 s deadline");
+            let total_elapsed = started.elapsed();
+            let expected_total = GET_RELAY_TERMINAL_BUDGET + GET_RELAY_PER_HOP_BUDGET;
+            assert!(
+                total_elapsed >= expected_total
+                    && total_elapsed < expected_total + std::time::Duration::from_secs(1),
+                "shared consult deadline should finish at ~17 s total, got {total_elapsed:?}"
+            );
+            assert_eq!(nf_target, Some(upstream_addr));
+            assert!(matches!(
+                nf_msg,
+                NetMessage::V1(NetMessageV1::Get(GetMsg::Response {
+                    id,
+                    result: GetMsgResult::NotFound,
+                    ..
+                })) if id == tx
+            ));
+            drop(consult_cb);
+            driver.await.expect("driver join").expect("driver ok");
+        }
+
+        // 2. Negative case: on htl=1 (12 s budget), greedy answers NotFound
+        //    after 8 s (leaving 4 s < GET_RELAY_MIN_FORWARD_BUDGET = 5 s).
+        //    Consult must be skipped and NotFound sent straight upstream.
+        {
+            let bridge = MockNetworkBridge::new();
+            let tx = super::route_attempt_driver_tests::tx_without_bloom_false_positive(
+                &op_manager,
+                upstream_addr,
+            );
+            let om_for_task = op_manager.clone();
+            let driver = tokio::spawn(async move {
+                drive_relay_get_inner(
+                    &om_for_task,
+                    &bridge,
+                    tx,
+                    instance_id,
+                    1, // 12 s budget
+                    upstream_addr,
+                    false,
+                    VisitedPeers::new(&tx),
+                    false,
+                    false,
+                )
+                .await
+            });
+
+            let (cb, _fwd_msg, fwd_target) =
+                tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                    loop {
+                        let item = rx.recv().await.expect("channel open");
+                        if item.1.id() == &tx {
+                            return item;
+                        }
+                        held_open.push(item.0);
+                    }
+                })
+                .await
+                .expect("greedy forward arrives");
+            assert_eq!(fwd_target, Some(greedy_addr));
+
+            tokio::time::sleep(std::time::Duration::from_secs(8)).await;
+            cb.send(crate::node::WaiterReply::Reply(NetMessage::from(
+                GetMsg::Response {
+                    id: tx,
+                    instance_id,
+                    result: GetMsgResult::NotFound,
+                    hop_count: 1,
+                },
+            )))
+            .await
+            .expect("send NotFound reply");
+
+            let (_nf_cb, nf_msg, nf_target) =
+                tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                    loop {
+                        let item = rx.recv().await.expect("channel open");
+                        if item.1.id() == &tx {
+                            return item;
+                        }
+                        held_open.push(item.0);
+                    }
+                })
+                .await
+                .expect("relay answers NotFound immediately without consulting");
+            assert_ne!(
+                nf_target,
+                Some(consult_addr),
+                "must not forward terminal consult when remaining budget is below GET_RELAY_MIN_FORWARD_BUDGET"
+            );
+            assert_eq!(nf_target, Some(upstream_addr));
+            assert!(matches!(
+                nf_msg,
+                NetMessage::V1(NetMessageV1::Get(GetMsg::Response {
+                    id,
+                    result: GetMsgResult::NotFound,
+                    ..
+                })) if id == tx
+            ));
+            driver.await.expect("driver join").expect("driver ok");
+        }
+    }
+
+    /// Regression test for #5829: a single-hop `FetchCode` to a silent peer
+    /// must time out in `FETCH_CODE_TIMEOUT` (10 s) rather than stalling the
+    /// relay for the full `OPERATION_TTL` (60 s).
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn fetch_remote_code_once_times_out_promptly_instead_of_waiting_full_operation_ttl() {
+        let (op_manager, mut rx, peers, _guards, _store) =
+            op_manager_with_peers_and_store("fetch-code-timeout", 1).await;
+        let peer_addr = peers[0].socket_addr().unwrap();
+        let expected_hash = CodeHash::new([0x7b; 32]);
+
+        // Hold the callback open without replying (silent peer), and keep
+        // draining `rx` into `_held_open` so background ring tasks stay parked.
+        let _responder = tokio::spawn(async move {
+            let mut _held_open = Vec::new();
+            loop {
+                let (cb, msg, _target) = rx.recv().await.expect("FetchCode arrives");
+                _held_open.push(cb);
+                if matches!(
+                    msg,
+                    NetMessage::V1(NetMessageV1::Get(GetMsg::FetchCode { .. }))
+                ) {
+                    break;
+                }
+            }
+            while let Some((cb, _, _)) = rx.recv().await {
+                _held_open.push(cb);
+            }
+        });
+
+        let started = tokio::time::Instant::now();
+        let res = tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            fetch_remote_code_once(&op_manager, peer_addr, expected_hash),
+        )
+        .await
+        .expect("single-hop FetchCode must time out well before 60 s OPERATION_TTL (#5829)");
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= FETCH_CODE_TIMEOUT
+                && elapsed < FETCH_CODE_TIMEOUT + std::time::Duration::from_secs(1),
+            "FetchCode should time out at ~10 s, got {elapsed:?}"
+        );
+        let err = res.expect_err("silent FetchCode must return Err");
+        assert!(err.peer_caused);
+        assert!(matches!(err.cause, StreamAbortCause::ClaimTimeout));
+        assert!(err.message.contains("timed out"));
+    }
+
+    /// Regression test for #5829: when a peer answers `FetchCode` with
+    /// `CodeResponseStreaming` but never delivers the stream, `claim_or_wait`
+    /// shares the single `FETCH_CODE_TIMEOUT` (10 s) budget rather than waiting
+    /// the full `STREAM_CLAIM_TIMEOUT` (60 s).
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn fetch_remote_code_once_streaming_claim_times_out_in_fetch_code_timeout() {
+        let (op_manager, mut rx, peers, _guards, _store) =
+            op_manager_with_peers_and_store("fetch-code-stream-claim-timeout", 1).await;
+        let peer_addr = peers[0].socket_addr().unwrap();
+        let expected_hash = CodeHash::new([0x7d; 32]);
+
+        let _responder = tokio::spawn(async move {
+            let mut _held_open = Vec::new();
+            loop {
+                let (cb, msg, _target) = rx.recv().await.expect("FetchCode arrives");
+                if let NetMessage::V1(NetMessageV1::Get(GetMsg::FetchCode { id, code_hash })) = msg
+                {
+                    // Take 3 s to reply; the remaining 7 s of the shared 10 s
+                    // budget must govern `claim_or_wait`.
+                    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+                    cb.send(crate::node::WaiterReply::Reply(NetMessage::from(
+                        GetMsg::CodeResponseStreaming {
+                            id,
+                            code_hash,
+                            stream_id: StreamId::next(),
+                            total_size: 4096,
+                        },
+                    )))
+                    .await
+                    .expect("send CodeResponseStreaming reply");
+                    break;
+                }
+                _held_open.push(cb);
+            }
+            // Keep `rx` and `_held_open` alive while paused time advances so
+            // background ring maintenance tasks stay parked.
+            while let Some((cb, _, _)) = rx.recv().await {
+                _held_open.push(cb);
+            }
+        });
+
+        let started = tokio::time::Instant::now();
+        let res = tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            fetch_remote_code_once(&op_manager, peer_addr, expected_hash),
+        )
+        .await
+        .expect("CodeResponseStreaming claim must share FETCH_CODE_TIMEOUT (#5829)");
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= FETCH_CODE_TIMEOUT
+                && elapsed < FETCH_CODE_TIMEOUT + std::time::Duration::from_secs(1),
+            "shared FetchCode reply+claim budget should time out at ~10 s total, got {elapsed:?}"
+        );
+        let err = res.expect_err("missing code stream must return Err");
+        assert!(err.peer_caused);
+        assert!(matches!(err.cause, StreamAbortCause::ClaimTimeout));
+    }
+
+    /// Regression test for #5829: under real wall-clock time (non-paused
+    /// runtime), an `htl == 1` relay whose local `GetQuery` takes nonzero wall
+    /// time must still forward `htl = 0` downstream instead of skipping it due
+    /// to a strict `remaining < GET_RELAY_TERMINAL_BUDGET` check.
+    #[tokio::test(flavor = "current_thread")]
+    async fn relay_get_htl_one_forwards_under_real_wall_clock_after_local_lookup() {
+        use crate::message::MessageStats;
+
+        let (op_manager, mut rx, peers, _guards, _store) =
+            op_manager_with_peers_and_store("relay-get-real-clock-htl1", 1).await;
+        let upstream_addr: SocketAddr = "127.0.0.1:25313".parse().unwrap();
+        let downstream_addr = peers[0].socket_addr().unwrap();
+        let tx = super::route_attempt_driver_tests::tx_without_bloom_false_positive(
+            &op_manager,
+            upstream_addr,
+        );
+        let instance_id = ContractInstanceId::new([0x7e; 32]);
+        let bridge = MockNetworkBridge::new();
+        let om_for_task = op_manager.clone();
+        let driver = tokio::spawn(async move {
+            drive_relay_get_inner(
+                &om_for_task,
+                &bridge,
+                tx,
+                instance_id,
+                1,
+                upstream_addr,
+                false,
+                VisitedPeers::new(&tx),
+                false,
+                false,
+            )
+            .await
+        });
+
+        let mut held_open = Vec::new();
+        let (fwd_cb, fwd_msg, fwd_target) =
+            tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                loop {
+                    let item = rx.recv().await.expect("channel open");
+                    if item.1.id() == &tx {
+                        return item;
+                    }
+                    held_open.push(item.0);
+                }
+            })
+            .await
+            .expect("htl=1 relay must forward under real wall clock");
+        assert_eq!(
+            fwd_target,
+            Some(downstream_addr),
+            "htl=1 relay must forward downstream after nonzero local lookup time, not short-circuit to upstream"
+        );
+        assert!(matches!(
+            fwd_msg,
+            NetMessage::V1(NetMessageV1::Get(GetMsg::Request { id, htl: 0, .. })) if id == tx
+        ));
+
+        fwd_cb
+            .send(crate::node::WaiterReply::Reply(NetMessage::from(
+                GetMsg::Response {
+                    id: tx,
+                    instance_id,
+                    result: GetMsgResult::NotFound,
+                    hop_count: 1,
+                },
+            )))
+            .await
+            .expect("send NotFound reply");
+
+        let (_nf_cb, nf_msg, nf_target) =
+            tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                loop {
+                    let item = rx.recv().await.expect("channel open");
+                    if item.1.id() == &tx {
+                        return item;
+                    }
+                    held_open.push(item.0);
+                }
+            })
+            .await
+            .expect("upstream NotFound arrives");
+        assert_eq!(nf_target, Some(upstream_addr));
+        assert!(matches!(
+            nf_msg,
+            NetMessage::V1(NetMessageV1::Get(GetMsg::Response {
+                id,
+                result: GetMsgResult::NotFound,
+                ..
+            })) if id == tx
+        ));
+        driver.await.expect("driver join").expect("driver ok");
+    }
+
+    /// Regression test for #5829: on a relay hop, missing streams on
+    /// `ResponseStreaming`, `ResponseCodeHashStreaming`, mid-assembly slow-loris
+    /// stalls on `ResponseCodeHashStreaming`, and silent `FetchCode` after
+    /// `ResponseCodeHash` must all terminate at `relay_deadline` (12 s at
+    /// `htl = 1`) rather than stalling 60 s (`STREAM_CLAIM_TIMEOUT`) or
+    /// 300 s (`max_inbound_stream_age`).
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn relay_get_post_header_stream_and_fetch_code_respect_relay_deadline() {
+        use crate::message::MessageStats;
+
+        let (op_manager, mut rx, peers, _guards, _store) =
+            op_manager_with_peers_and_store("relay-get-post-header-deadline", 1).await;
+        let upstream_addr: SocketAddr = "127.0.0.1:25312".parse().unwrap();
+        let downstream_addr = peers[0].socket_addr().unwrap();
+        let mut held_open = Vec::new();
+        let code = ContractCode::from(b"relay-deadline-wasm".to_vec());
+        let params = Parameters::from(vec![1u8, 2, 3]);
+        let key = ContractKey::from_params_and_code(params.clone(), &code);
+        let instance_id = *key.id();
+
+        enum PostHeaderCase {
+            StreamingMissingStream,
+            CodeHashStreamingMissingStream,
+            CodeHashStreamingSlowLorisAssembly,
+            CodeHashSilentFetchCode,
+        }
+
+        for case in [
+            PostHeaderCase::StreamingMissingStream,
+            PostHeaderCase::CodeHashStreamingMissingStream,
+            PostHeaderCase::CodeHashStreamingSlowLorisAssembly,
+            PostHeaderCase::CodeHashSilentFetchCode,
+        ] {
+            let bridge = MockNetworkBridge::new();
+            let tx = super::route_attempt_driver_tests::tx_without_bloom_false_positive(
+                &op_manager,
+                upstream_addr,
+            );
+            let om_for_task = op_manager.clone();
+            let driver = tokio::spawn(async move {
+                drive_relay_get_inner(
+                    &om_for_task,
+                    &bridge,
+                    tx,
+                    instance_id,
+                    1, // 12 s budget
+                    upstream_addr,
+                    false,
+                    VisitedPeers::new(&tx),
+                    true,
+                    false,
+                )
+                .await
+            });
+            let started = tokio::time::Instant::now();
+
+            let (fwd_cb, _fwd_msg, fwd_target) =
+                tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                    loop {
+                        let item = rx.recv().await.expect("channel open");
+                        if item.1.id() == &tx {
+                            return item;
+                        }
+                        held_open.push(item.0);
+                    }
+                })
+                .await
+                .expect("forwarded GET arrives");
+            assert_eq!(fwd_target, Some(downstream_addr));
+
+            let expect_fetch_code = matches!(case, PostHeaderCase::CodeHashSilentFetchCode);
+            let (reply_delay_secs, reply_msg, partial_handle) = match case {
+                PostHeaderCase::StreamingMissingStream => (
+                    4,
+                    NetMessage::from(GetMsg::ResponseStreaming {
+                        id: tx,
+                        instance_id,
+                        key,
+                        stream_id: StreamId::next(),
+                        total_size: 4096,
+                        includes_contract: true,
+                    }),
+                    None,
+                ),
+                PostHeaderCase::CodeHashStreamingMissingStream => (
+                    4,
+                    NetMessage::from(GetMsg::ResponseCodeHashStreaming {
+                        id: tx,
+                        instance_id,
+                        key,
+                        stream_id: StreamId::next(),
+                        total_size: 4096,
+                        hop_count: 1,
+                    }),
+                    None,
+                ),
+                PostHeaderCase::CodeHashStreamingSlowLorisAssembly => {
+                    // Register a stream with 1 of 2 fragments delivered so
+                    // `claim_or_wait` succeeds immediately, then stall assembly
+                    // past `relay_deadline` (using a long fragment gap limit so
+                    // `relay_deadline`, not fragment inactivity, must cancel it).
+                    let sid = StreamId::next();
+                    let handle =
+                        crate::transport::peer_connection::streaming::StreamHandle::new_quic(
+                            sid, 4096,
+                        );
+                    handle.quic_source().expect("quic source").set_path(
+                        crate::transport::peer_connection::streaming::QuicSourcePath {
+                            rtt: Arc::new(
+                                crate::transport::peer_connection::streaming::PathRtt::new(
+                                    std::time::Duration::from_millis(800),
+                                ),
+                            ),
+                            idle: std::time::Duration::from_secs(30),
+                            throttle: None,
+                        },
+                    );
+                    handle
+                        .push_fragment(1, bytes::Bytes::from(vec![0u8; 2048]))
+                        .expect("push fragment 1");
+                    let handle_ref = handle.clone();
+                    op_manager.orphan_stream_registry().register_test_orphan(
+                        downstream_addr,
+                        sid,
+                        handle,
+                    );
+                    (
+                        4,
+                        NetMessage::from(GetMsg::ResponseCodeHashStreaming {
+                            id: tx,
+                            instance_id,
+                            key,
+                            stream_id: sid,
+                            total_size: 4096,
+                            hop_count: 1,
+                        }),
+                        Some(handle_ref),
+                    )
+                }
+                PostHeaderCase::CodeHashSilentFetchCode => (
+                    8,
+                    NetMessage::from(GetMsg::ResponseCodeHash {
+                        id: tx,
+                        instance_id,
+                        key,
+                        state: WrappedState::new(vec![9u8; 16]),
+                        params: params.clone(),
+                        hop_count: 1,
+                    }),
+                    None,
+                ),
+            };
+            tokio::time::sleep(std::time::Duration::from_secs(reply_delay_secs)).await;
+            fwd_cb
+                .send(crate::node::WaiterReply::Reply(reply_msg))
+                .await
+                .expect("send downstream reply");
+
+            // Must finish at the shared 12 s relay_deadline and answer NotFound
+            // upstream (holding any silent FetchCode callback open meanwhile).
+            let mut saw_fetch_code = false;
+            let (_nf_cb, nf_msg, nf_target) =
+                tokio::time::timeout(std::time::Duration::from_secs(15), async {
+                    loop {
+                        let item = rx.recv().await.expect("channel open");
+                        if item.1.id() == &tx {
+                            return item;
+                        }
+                        if matches!(
+                            item.1,
+                            NetMessage::V1(NetMessageV1::Get(GetMsg::FetchCode { .. }))
+                        ) {
+                            saw_fetch_code = true;
+                        }
+                        held_open.push(item.0);
+                    }
+                })
+                .await
+                .expect("post-header stall must finish within relay_deadline (#5829)");
+            if expect_fetch_code {
+                assert!(
+                    saw_fetch_code,
+                    "ResponseCodeHash case must have dispatched FetchCode before relay_deadline"
+                );
+            }
+            if let Some(handle_ref) = partial_handle {
+                assert!(
+                    handle_ref.is_cancelled(),
+                    "slow-loris stream assembly exceeding relay_deadline must cancel the handle"
+                );
+            }
+            let elapsed = started.elapsed();
+            assert!(
+                elapsed >= GET_RELAY_TERMINAL_BUDGET
+                    && elapsed < GET_RELAY_TERMINAL_BUDGET + std::time::Duration::from_secs(1),
+                "post-header resolution should end at ~12 s relay_deadline, got {elapsed:?}"
+            );
+            assert_eq!(nf_target, Some(upstream_addr));
+            assert!(matches!(
+                nf_msg,
+                NetMessage::V1(NetMessageV1::Get(GetMsg::Response {
+                    id,
+                    result: GetMsgResult::NotFound,
+                    ..
+                })) if id == tx
+            ));
+            driver.await.expect("driver join").expect("driver ok");
+        }
+    }
+
+    /// Edge-case and blame-suppression regression tests for #5829:
+    /// verifies zero-budget early skips, relay-capped `peer_caused == false`
+    /// blame suppression (with `peer_caused == true` counterfactuals when the
+    /// peer actually got its full budget), and the pre-forward
+    /// `GET_RELAY_MIN_FORWARD_BUDGET` guard on regular retries.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn relay_budget_edge_cases_suppress_peer_blame_and_skip_exhausted_forwards() {
+        use crate::message::MessageStats;
+
+        let (op_manager, mut rx, peers, _guards, _store) =
+            op_manager_with_peers_and_store("relay-get-budget-edges", 2).await;
+        let peer_addr = peers[0].socket_addr().unwrap();
+        let peer2_addr = peers[1].socket_addr().unwrap();
+        let (_container, key, code) = clean_contract(0x88);
+        let code_hash = *code.hash();
+        let instance_id = *key.id();
+        let mut held_open = Vec::new();
+
+        // 1. `fetch_remote_code_once_with_deadline`: expired relay_deadline skips dispatch
+        //    without blaming the peer (`reply_timeout.is_zero()`).
+        {
+            let now = op_manager.ring.time_source.now();
+            let err =
+                fetch_remote_code_once_with_deadline(&op_manager, peer_addr, code_hash, Some(now))
+                    .await
+                    .expect_err("zero remaining budget must return skipped error");
+            assert_eq!(err.cause, StreamAbortCause::ClaimTimeout);
+            assert!(
+                !err.peer_caused,
+                "zero remaining budget must not blame peer"
+            );
+            while let Ok(item) = rx.try_recv() {
+                assert!(
+                    !matches!(
+                        item.1,
+                        NetMessage::V1(NetMessageV1::Get(GetMsg::FetchCode { .. }))
+                    ),
+                    "expired relay_deadline must not dispatch FetchCode on the wire"
+                );
+                held_open.push(item.0);
+            }
+        }
+
+        // 2. `fetch_remote_code_once_with_deadline`: relay-capped reply timeout
+        //    suppresses peer blame (`capped_by_relay == true`), while uncapped
+        //    `FETCH_CODE_TIMEOUT` blames the silent peer (`peer_caused == true`).
+        {
+            let now = op_manager.ring.time_source.now();
+            let om = op_manager.clone();
+            let fetch_task = tokio::spawn(async move {
+                fetch_remote_code_once_with_deadline(
+                    &om,
+                    peer_addr,
+                    code_hash,
+                    Some(now + std::time::Duration::from_secs(3)),
+                )
+                .await
+            });
+            let (cb, _msg, target) =
+                tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                    loop {
+                        let item = rx.recv().await.expect("channel open");
+                        if matches!(
+                            item.1,
+                            NetMessage::V1(NetMessageV1::Get(GetMsg::FetchCode { .. }))
+                        ) {
+                            return item;
+                        }
+                        held_open.push(item.0);
+                    }
+                })
+                .await
+                .expect("FetchCode dispatched");
+            assert_eq!(target, Some(peer_addr));
+            held_open.push(cb);
+
+            let err = tokio::time::timeout(std::time::Duration::from_secs(5), fetch_task)
+                .await
+                .expect("capped FetchCode finishes at 3 s")
+                .expect("join")
+                .expect_err("must time out");
+            assert_eq!(err.cause, StreamAbortCause::ClaimTimeout);
+            assert!(
+                !err.peer_caused,
+                "relay-capped FetchCode timeout must suppress peer blame"
+            );
+
+            // Counterfactual: uncapped (`relay_deadline = None`) blames peer.
+            let om = op_manager.clone();
+            let uncapped_task = tokio::spawn(async move {
+                fetch_remote_code_once_with_deadline(&om, peer_addr, code_hash, None).await
+            });
+            let (cb, _msg, _) = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                loop {
+                    let item = rx.recv().await.expect("channel open");
+                    if matches!(
+                        item.1,
+                        NetMessage::V1(NetMessageV1::Get(GetMsg::FetchCode { .. }))
+                    ) {
+                        return item;
+                    }
+                    held_open.push(item.0);
+                }
+            })
+            .await
+            .expect("uncapped FetchCode dispatched");
+            held_open.push(cb);
+            let err = tokio::time::timeout(
+                FETCH_CODE_TIMEOUT + std::time::Duration::from_secs(2),
+                uncapped_task,
+            )
+            .await
+            .expect("uncapped FetchCode finishes at FETCH_CODE_TIMEOUT")
+            .expect("join")
+            .expect_err("must time out");
+            assert!(
+                err.peer_caused,
+                "uncapped silent FetchCode peer must still be blamed"
+            );
+        }
+
+        // 3. `fetch_remote_code_once_with_deadline`: streaming claim timeout when
+        //    capped by `relay_deadline` suppresses peer blame (`claim_or_wait`
+        //    runs and fails with `peer_caused == false`).
+        {
+            let now = op_manager.ring.time_source.now();
+            let om = op_manager.clone();
+            let fetch_task = tokio::spawn(async move {
+                fetch_remote_code_once_with_deadline(
+                    &om,
+                    peer_addr,
+                    code_hash,
+                    Some(now + std::time::Duration::from_secs(3)),
+                )
+                .await
+            });
+            let (cb, msg, _) = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                loop {
+                    let item = rx.recv().await.expect("channel open");
+                    if matches!(
+                        item.1,
+                        NetMessage::V1(NetMessageV1::Get(GetMsg::FetchCode { .. }))
+                    ) {
+                        return item;
+                    }
+                    held_open.push(item.0);
+                }
+            })
+            .await
+            .expect("FetchCode dispatched");
+            let code_tx = *msg.id();
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            cb.send(crate::node::WaiterReply::Reply(NetMessage::from(
+                GetMsg::CodeResponseStreaming {
+                    id: code_tx,
+                    code_hash,
+                    stream_id: StreamId::next(),
+                    total_size: 2048,
+                },
+            )))
+            .await
+            .expect("send CodeResponseStreaming before relay_deadline");
+            let err = tokio::time::timeout(std::time::Duration::from_secs(5), fetch_task)
+                .await
+                .expect("streaming claim finishes within 3 s deadline")
+                .expect("join")
+                .expect_err("must fail claim");
+            assert_eq!(err.cause, StreamAbortCause::ClaimTimeout);
+            assert!(
+                !err.message.contains("skipped:"),
+                "must reach claim_or_wait rather than early skip: {}",
+                err.message
+            );
+            assert!(
+                !err.peer_caused,
+                "relay-capped CodeResponseStreaming claim must not blame peer"
+            );
+        }
+
+        // 4. `assemble_code_hash_stream_payload_with_deadline`: zero claim budget
+        //    hits the early-skip guard without calling `claim_or_wait`, shortened
+        //    claim budget (< GET_RELAY_MIN_FORWARD_BUDGET) suppresses peer blame,
+        //    and a full claim window (>= GET_RELAY_MIN_FORWARD_BUDGET) still
+        //    blames the peer.
+        {
+            let now = op_manager.ring.time_source.now();
+            let err_zero = assemble_code_hash_stream_payload_with_deadline(
+                &op_manager,
+                peer_addr,
+                StreamId::next(),
+                key,
+                &instance_id,
+                Some(now),
+            )
+            .await
+            .expect_err("zero claim budget must fail immediately");
+            assert_eq!(err_zero.cause, StreamAbortCause::ClaimTimeout);
+            assert!(
+                err_zero.message.contains("skipped: relay budget exhausted"),
+                "zero claim budget must take early-skip path: {}",
+                err_zero.message
+            );
+            assert!(!err_zero.peer_caused);
+
+            let err_short = assemble_code_hash_stream_payload_with_deadline(
+                &op_manager,
+                peer_addr,
+                StreamId::next(),
+                key,
+                &instance_id,
+                Some(now + std::time::Duration::from_secs(2)),
+            )
+            .await
+            .expect_err("2 s claim timeout must fail");
+            assert_eq!(err_short.cause, StreamAbortCause::ClaimTimeout);
+            assert!(
+                !err_short.message.contains("skipped:"),
+                "2 s claim budget must execute claim_or_wait: {}",
+                err_short.message
+            );
+            assert!(
+                !err_short.peer_caused,
+                "claim_timeout < GET_RELAY_MIN_FORWARD_BUDGET must not blame peer"
+            );
+
+            let now2 = op_manager.ring.time_source.now();
+            let err_full = assemble_code_hash_stream_payload_with_deadline(
+                &op_manager,
+                peer_addr,
+                StreamId::next(),
+                key,
+                &instance_id,
+                Some(now2 + GET_RELAY_MIN_FORWARD_BUDGET),
+            )
+            .await
+            .expect_err("5 s claim timeout must fail");
+            assert_eq!(err_full.cause, StreamAbortCause::ClaimTimeout);
+            assert!(
+                err_full.peer_caused,
+                "claim_timeout >= GET_RELAY_MIN_FORWARD_BUDGET must still blame peer"
+            );
+        }
+
+        // 5. Pre-forward guard on iteration 1: on htl=1 (12 s budget), if local
+        //    `GetQuery` dwell consumes 8 s (leaving 4 s < 5 s), the relay must
+        //    skip forwarding entirely and answer NotFound upstream. Counterfactual:
+        //    with 6 s dwell (leaving 6 s >= 5 s), the forward fires normally.
+        {
+            let upstream_addr: SocketAddr = "127.0.0.1:25313".parse().unwrap();
+            crate::operations::route_attempt::driver_test_support::slow_gets(
+                "relay-get-budget-edges",
+                std::time::Duration::from_secs(8),
+            );
+            let bridge = MockNetworkBridge::new();
+            let tx = super::route_attempt_driver_tests::tx_without_bloom_false_positive(
+                &op_manager,
+                upstream_addr,
+            );
+            let om_for_task = op_manager.clone();
+            let driver = tokio::spawn(async move {
+                drive_relay_get_inner(
+                    &om_for_task,
+                    &bridge,
+                    tx,
+                    instance_id,
+                    1, // 12 s budget
+                    upstream_addr,
+                    false,
+                    VisitedPeers::new(&tx),
+                    false,
+                    false,
+                )
+                .await
+            });
+
+            let (_nf_cb, nf_msg, nf_target) =
+                tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                    loop {
+                        let item = rx.recv().await.expect("channel open");
+                        if item.1.id() == &tx {
+                            return item;
+                        }
+                        held_open.push(item.0);
+                    }
+                })
+                .await
+                .expect("pre-forward guard answers NotFound upstream without forwarding");
+            assert_eq!(
+                nf_target,
+                Some(upstream_addr),
+                "must not forward to any peer when local dwell leaves < GET_RELAY_MIN_FORWARD_BUDGET"
+            );
+            assert!(matches!(
+                nf_msg,
+                NetMessage::V1(NetMessageV1::Get(GetMsg::Response {
+                    id,
+                    result: GetMsgResult::NotFound,
+                    ..
+                })) if id == tx
+            ));
+            driver.await.expect("driver join").expect("driver ok");
+
+            // Counterfactual: 6 s dwell leaves 6 s (>= 5 s) -> forward DOES fire.
+            crate::operations::route_attempt::driver_test_support::slow_gets(
+                "relay-get-budget-edges",
+                std::time::Duration::from_secs(6),
+            );
+            let bridge2 = MockNetworkBridge::new();
+            let tx2 = super::route_attempt_driver_tests::tx_without_bloom_false_positive(
+                &op_manager,
+                upstream_addr,
+            );
+            let om_for_task = op_manager.clone();
+            let driver2 = tokio::spawn(async move {
+                drive_relay_get_inner(
+                    &om_for_task,
+                    &bridge2,
+                    tx2,
+                    instance_id,
+                    1, // 12 s budget
+                    upstream_addr,
+                    false,
+                    VisitedPeers::new(&tx2),
+                    false,
+                    false,
+                )
+                .await
+            });
+            let (cb, fwd_msg, fwd_target) =
+                tokio::time::timeout(std::time::Duration::from_secs(8), async {
+                    loop {
+                        let item = rx.recv().await.expect("channel open");
+                        if item.1.id() == &tx2 {
+                            return item;
+                        }
+                        held_open.push(item.0);
+                    }
+                })
+                .await
+                .expect("6 s dwell leaving 6 s >= 5 s must still forward");
+            assert!(fwd_target == Some(peer_addr) || fwd_target == Some(peer2_addr));
+            assert!(matches!(
+                fwd_msg,
+                NetMessage::V1(NetMessageV1::Get(GetMsg::Request { id, htl: 0, .. })) if id == tx2
+            ));
+            cb.send(crate::node::WaiterReply::Reply(NetMessage::from(
+                GetMsg::Response {
+                    id: tx2,
+                    instance_id,
+                    result: GetMsgResult::NotFound,
+                    hop_count: 1,
+                },
+            )))
+            .await
+            .expect("send NotFound reply");
+            let (_nf2_cb, _nf2_msg, nf2_target) =
+                tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                    loop {
+                        let item = rx.recv().await.expect("channel open");
+                        if item.1.id() == &tx2 {
+                            return item;
+                        }
+                        held_open.push(item.0);
+                    }
+                })
+                .await
+                .expect("upstream NotFound sent");
+            assert_eq!(nf2_target, Some(upstream_addr));
+            driver2.await.expect("driver2 join").expect("driver2 ok");
+        }
+
+        // 6. Ordinary forward HTL clamping after slow local lookup: on htl=3
+        //    (22 s budget), a 6 s local `GetQuery` leaves 16 s (< 17 s budget
+        //    a downstream htl=2 relay would grant itself), so iteration 1 must
+        //    clamp `new_htl` down to 1 (12 s downstream budget, 4 s margin).
+        //    Counterfactual: a 2 s local lookup leaves 20 s (>= 19 s), keeping
+        //    the normal single-step decrement `new_htl = 2`.
+        {
+            let upstream_addr: SocketAddr = "127.0.0.1:25314".parse().unwrap();
+            for (dwell_secs, expected_htl) in [(6u64, 1usize), (2u64, 2usize)] {
+                crate::operations::route_attempt::driver_test_support::slow_gets(
+                    "relay-get-budget-edges",
+                    std::time::Duration::from_secs(dwell_secs),
+                );
+                let bridge = MockNetworkBridge::new();
+                let tx = super::route_attempt_driver_tests::tx_without_bloom_false_positive(
+                    &op_manager,
+                    upstream_addr,
+                );
+                let om_for_task = op_manager.clone();
+                let driver = tokio::spawn(async move {
+                    drive_relay_get_inner(
+                        &om_for_task,
+                        &bridge,
+                        tx,
+                        instance_id,
+                        3, // 22 s budget
+                        upstream_addr,
+                        false,
+                        VisitedPeers::new(&tx),
+                        false,
+                        false,
+                    )
+                    .await
+                });
+
+                let (cb, fwd_msg, fwd_target) =
+                    tokio::time::timeout(std::time::Duration::from_secs(8), async {
+                        loop {
+                            let item = rx.recv().await.expect("channel open");
+                            if item.1.id() == &tx {
+                                return item;
+                            }
+                            held_open.push(item.0);
+                        }
+                    })
+                    .await
+                    .expect("ordinary forward arrives");
+                assert!(fwd_target == Some(peer_addr) || fwd_target == Some(peer2_addr));
+                assert!(
+                    matches!(
+                        fwd_msg,
+                        NetMessage::V1(NetMessageV1::Get(GetMsg::Request { id, htl, .. }))
+                            if id == tx && htl == expected_htl
+                    ),
+                    "dwell={dwell_secs}s on htl=3 must forward htl={expected_htl}, got {fwd_msg:?}"
+                );
+                cb.send(crate::node::WaiterReply::Reply(NetMessage::from(
+                    GetMsg::Response {
+                        id: tx,
+                        instance_id,
+                        result: GetMsgResult::NotFound,
+                        hop_count: 1,
+                    },
+                )))
+                .await
+                .expect("send NotFound reply");
+                let (_nf_cb, _nf_msg, nf_target) =
+                    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                        loop {
+                            let item = rx.recv().await.expect("channel open");
+                            if item.1.id() == &tx {
+                                return item;
+                            }
+                            held_open.push(item.0);
+                        }
+                    })
+                    .await
+                    .expect("upstream NotFound sent");
+                assert_eq!(nf_target, Some(upstream_addr));
+                driver.await.expect("driver join").expect("driver ok");
+            }
+            crate::operations::route_attempt::driver_test_support::clear_slow_gets(
+                "relay-get-budget-edges",
+            );
+        }
     }
 }

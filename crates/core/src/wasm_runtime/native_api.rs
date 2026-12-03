@@ -2643,6 +2643,18 @@ pub(super) mod delegate_secrets {
             .store_secret(&env.delegate_key, &secret_id, scope, value)
         {
             Ok(()) => error_codes::SUCCESS,
+            // Counted and logged (rate-limited) by the store; a delegate
+            // retrying in a loop must not flood the log from here (#6368).
+            Err(e)
+                if matches!(
+                    e.deref(),
+                    crate::wasm_runtime::RuntimeInnerError::SecretStoreError(
+                        SecretStoreError::KekMismatch
+                    )
+                ) =>
+            {
+                error_codes::ERR_STORAGE_FAILED
+            }
             Err(e) => {
                 // A refusal to replace a blob that does not authenticate
                 // (#6323) is already counted and logged, rate-limited, by the
@@ -2769,6 +2781,8 @@ pub(super) mod delegate_secrets {
             .remove_secret(&env.delegate_key, &secret_id, scope)
         {
             Ok(()) => error_codes::SUCCESS,
+            // Counted and logged (rate-limited) by the store (#6368).
+            Err(SecretStoreError::KekMismatch) => error_codes::ERR_STORAGE_FAILED,
             Err(e) => {
                 // `SecretsStore::remove_secret` is Ok for an absent blob, so
                 // any error here is a real storage failure, not absence.
