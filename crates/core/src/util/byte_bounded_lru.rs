@@ -169,7 +169,10 @@ impl<K: std::hash::Hash + Eq, V> ByteBoundedLruCache<K, V> {
     pub(crate) fn new(count_cap: NonZeroUsize, byte_budget: usize, weigh: fn(&V) -> usize) -> Self {
         let byte_budget = byte_budget.max(1);
         Self {
-            inner: LruCache::new(count_cap),
+            // Use `sparse` so caches with large nominal count caps (e.g.
+            // summary/delta caches bounded primarily by bytes) grow lazily
+            // instead of eagerly allocating full hash-table buckets up front.
+            inner: LruCache::sparse(count_cap),
             total_bytes: 0,
             byte_budget,
             max_entry_bytes: byte_budget,
@@ -772,6 +775,203 @@ mod tests {
         assert_eq!(
             (snap.entries, snap.bytes, snap.budget_bytes, snap.count_cap),
             (0, 0, 0, 0)
+        );
+    }
+
+    #[test]
+    fn sparse_backing_avoids_eager_allocation_while_enforcing_cap() {
+        // A huge nominal count cap must construct immediately without eager
+        // bucket allocation (LruCache::new would attempt a multi-GiB HashMap).
+        let huge_cap = NonZeroUsize::new(100_000_000).unwrap();
+        let mut cache: ByteBoundedLruCache<u64, Vec<u8>> =
+            ByteBoundedLruCache::new(huge_cap, 4096, vec_len);
+        cache.put(1, vec![1u8; 32]);
+        cache.put(2, vec![2u8; 32]);
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.get(&1).map(Vec::len), Some(32));
+        assert_eq!(cache.get(&2).map(Vec::len), Some(32));
+
+        // Sparse backing must still enforce exact count-cap LRU eviction.
+        let mut small = LruCache::sparse(NonZeroUsize::new(2).unwrap());
+        small.put(1u64, 10u64);
+        small.put(2u64, 20u64);
+        assert_eq!(small.get(&1), Some(&10)); // 1 is now MRU, 2 is LRU
+        let evicted = small.push(3u64, 30u64);
+        assert_eq!(evicted, Some((2, 20)));
+        assert_eq!(small.len(), 2);
+        assert_eq!(small.cap().get(), 2);
+    }
+
+    /// Strip `#[cfg(test)]`-gated items from comment- and literal-stripped Rust
+    /// source so production code both before and after mid-file test modules is
+    /// still inspected.
+    fn strip_cfg_test_items(code: &str) -> String {
+        let bytes = code.as_bytes();
+        let mut out = String::with_capacity(code.len());
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'#' {
+                // Match `#[cfg(test)]` allowing arbitrary internal whitespace.
+                let rest = &code[i..];
+                if let Some(bracket_end) = rest.find(']') {
+                    let attr: String = rest[..=bracket_end]
+                        .chars()
+                        .filter(|c| !c.is_whitespace())
+                        .collect();
+                    if attr == "#[cfg(test)]" {
+                        let mut j = i + bracket_end + 1;
+                        let mut depth = 0i32;
+                        let mut in_block = false;
+                        // Skip any stacked attributes (e.g. `#[allow(...)]`) and
+                        // the single annotated item (either `{ ... }` or `;`).
+                        while j < bytes.len() {
+                            match bytes[j] {
+                                b'{' => {
+                                    depth += 1;
+                                    in_block = true;
+                                }
+                                b'}' => {
+                                    depth -= 1;
+                                    if in_block && depth == 0 {
+                                        j += 1;
+                                        break;
+                                    }
+                                }
+                                b';' if !in_block => {
+                                    j += 1;
+                                    break;
+                                }
+                                _ => {}
+                            }
+                            j += 1;
+                        }
+                        i = j;
+                        continue;
+                    }
+                }
+            }
+            let ch = code[i..].chars().next().expect("valid char boundary");
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+        out
+    }
+
+    /// Find standalone `LruCache::new(` / `LruCache::with_hasher(` calls
+    /// (including turbofish forms) without matching `ByteBoundedLruCache::new(`.
+    fn find_eager_lru_constructors(prod_code: &str) -> Vec<&'static str> {
+        let squashed: String = prod_code.chars().filter(|c| !c.is_whitespace()).collect();
+        let bytes = squashed.as_bytes();
+        let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+        // Split needles so this helper cannot match itself if refactored.
+        let forbidden: [(&str, &'static str); 4] = [
+            (concat!("LruCache::", "new("), "LruCache::new("),
+            (concat!("LruCache::", "new::<"), "LruCache::new::<"),
+            (
+                concat!("LruCache::", "with_hasher("),
+                "LruCache::with_hasher(",
+            ),
+            (
+                concat!("LruCache::", "with_hasher::<"),
+                "LruCache::with_hasher::<",
+            ),
+        ];
+        let mut hits = Vec::new();
+        for (needle, label) in forbidden {
+            for (pos, _) in squashed.match_indices(needle) {
+                if pos == 0 || !is_ident(bytes[pos - 1]) {
+                    hits.push(label);
+                }
+            }
+        }
+        hits
+    }
+
+    /// Crate-wide source pin: production code in `crates/core/src/` must use
+    /// `LruCache::sparse(cap)` rather than eager `LruCache::new(cap)` or
+    /// `LruCache::with_hasher(cap, ...)` (which preallocate full `HashMap`
+    /// buckets up front even on idle peers).
+    #[test]
+    fn production_code_uses_sparse_lru_cache_not_eager_new() {
+        // Self-check the detector on synthetic bypasses so it cannot go vacuous.
+        let sample = crate::contract::source_pin_util::strip_comments_and_literals(
+            r#"
+            fn ok() { let _ = ByteBoundedLruCache::new(cap, 1, f); }
+            #[cfg(test)]
+            mod inner_tests {
+                fn allowed_in_tests() { let _ = LruCache::new(cap); }
+            }
+            fn after_test_mod() {
+                let _ = lru::LruCache::new(cap);
+                let _ = LruCache::with_hasher(cap, h);
+                let _ = LruCache::new::<u64, u64>(cap);
+            }
+            "#,
+        );
+        let prod_sample = strip_cfg_test_items(&sample);
+        assert_eq!(
+            find_eager_lru_constructors(&prod_sample),
+            vec![
+                "LruCache::new(",
+                "LruCache::new::<",
+                "LruCache::with_hasher(",
+            ],
+            "detector self-check failed to catch eager constructors after #[cfg(test)]"
+        );
+
+        fn collect_rs_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            for entry in std::fs::read_dir(dir).expect("read src dir") {
+                let path = entry.expect("dir entry").path();
+                if path.is_dir() {
+                    collect_rs_files(&path, out);
+                } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
+                    out.push(path);
+                }
+            }
+        }
+
+        let src_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = Vec::new();
+        collect_rs_files(&src_root, &mut files);
+        assert!(
+            files.len() >= 50,
+            "expected at least 50 Rust source files under {}, found {}",
+            src_root.display(),
+            files.len()
+        );
+
+        let mut sparse_calls = 0usize;
+        let mut offenders = Vec::new();
+        for path in files {
+            let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            // Skip dedicated test-only modules (whose entire file is #[cfg(test)]).
+            if file_name == "test.rs"
+                || file_name == "tests.rs"
+                || file_name == "testing_impl.rs"
+                || file_name.ends_with("_tests.rs")
+            {
+                continue;
+            }
+            let raw = std::fs::read_to_string(&path).expect("read source file");
+            let stripped = crate::contract::source_pin_util::strip_comments_and_literals(&raw);
+            let prod = strip_cfg_test_items(&stripped);
+            sparse_calls += prod.matches("LruCache::sparse(").count();
+            let hits = find_eager_lru_constructors(&prod);
+            if !hits.is_empty() {
+                offenders.push(format!("{}: {:?}", path.display(), hits));
+            }
+        }
+
+        assert!(
+            sparse_calls >= 20,
+            "expected >= 20 production LruCache::sparse( calls across crates/core/src, \
+             found {sparse_calls}: pin may have gone vacuous"
+        );
+        assert!(
+            offenders.is_empty(),
+            "production code must use LruCache::sparse(cap) instead of eager \
+             LruCache::new(cap) / LruCache::with_hasher(cap, ...):\n{}",
+            offenders.join("\n")
         );
     }
 }

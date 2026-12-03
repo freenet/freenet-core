@@ -168,8 +168,8 @@ impl NativePeerConnection {
             _controls: controls,
             dispatch: InboundDispatch {
                 inbound_stream_registry: None,
-                dispatched_msg_hashes: lru::LruCache::new(DEDUP_CACHE_CAPACITY),
-                completed_inbound_streams: lru::LruCache::new(COMPLETED_STREAM_MEMORY),
+                dispatched_msg_hashes: lru::LruCache::sparse(DEDUP_CACHE_CAPACITY),
+                completed_inbound_streams: lru::LruCache::sparse(COMPLETED_STREAM_MEMORY),
             },
             budget,
             receipt_nanos,

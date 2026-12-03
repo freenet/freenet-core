@@ -1129,7 +1129,7 @@ impl RoutingDataset {
             std::num::NonZeroUsize::new(order.live_capacity).unwrap_or(std::num::NonZeroUsize::MIN);
         let live = order
             .live
-            .get_or_insert_with(|| lru::LruCache::new(capacity));
+            .get_or_insert_with(|| lru::LruCache::sparse(capacity));
         // The table always holds at least one whole capture, so the evictions
         // below only ever take entries older than this capture's selections.
         if let Some(needed) = std::num::NonZeroUsize::new(selections.len()) {

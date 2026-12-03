@@ -1670,19 +1670,19 @@ impl<T: TimeSource + Sync> InterestManager<T> {
             summary_notify_timestamps: DashMap::new(),
             pending_removals: Default::default(),
             resync_retry_slots: Arc::new(AtomicUsize::new(0)),
-            resync_request_throttle: Mutex::new(LruCache::new(
+            resync_request_throttle: Mutex::new(LruCache::sparse(
                 NonZeroUsize::new(RESYNC_THROTTLE_CACHE_SIZE)
                     .expect("RESYNC_THROTTLE_CACHE_SIZE must be > 0"),
             )),
             summary_cursor_rejections: AtomicUsize::new(0),
-            summary_window_cursor: Mutex::new(LruCache::new(
+            summary_window_cursor: Mutex::new(LruCache::sparse(
                 NonZeroUsize::new(SUMMARY_WINDOW_CURSOR_CACHE_SIZE)
                     .expect("SUMMARY_WINDOW_CURSOR_CACHE_SIZE must be > 0"),
             )),
             reconcile_candidates: DashMap::new(),
             reconcile_cursor: Mutex::new(None),
             reconcile_contracts_dropped_total: AtomicU64::new(0),
-            missing_summary_history: Mutex::new(LruCache::new(
+            missing_summary_history: Mutex::new(LruCache::sparse(
                 NonZeroUsize::new(MISSING_SUMMARY_HISTORY_SIZE)
                     .expect("MISSING_SUMMARY_HISTORY_SIZE must be > 0"),
             )),
@@ -1701,12 +1701,12 @@ impl<T: TimeSource + Sync> InterestManager<T> {
                 PEER_INTEREST_HASH_CACHE_MAX_BYTES,
                 peer_interest_hash_view_bytes,
             )),
-            interests_request_throttle: Mutex::new(LruCache::new(
+            interests_request_throttle: Mutex::new(LruCache::sparse(
                 // infallible: RESYNC_THROTTLE_CACHE_SIZE is 4096 (> 0).
                 NonZeroUsize::new(RESYNC_THROTTLE_CACHE_SIZE)
                     .expect("RESYNC_THROTTLE_CACHE_SIZE must be > 0"),
             )),
-            interests_digest_throttle: Mutex::new(LruCache::new(
+            interests_digest_throttle: Mutex::new(LruCache::sparse(
                 // infallible: RESYNC_THROTTLE_CACHE_SIZE is 4096 (> 0).
                 NonZeroUsize::new(RESYNC_THROTTLE_CACHE_SIZE)
                     .expect("RESYNC_THROTTLE_CACHE_SIZE must be > 0"),

@@ -492,7 +492,7 @@ impl EdgeTable {
         assert!(global_capacity > 0, "futile-repair capacity must be > 0");
         let clamped_per_peer = per_peer_capacity.clamp(1, global_capacity);
         Self {
-            peers: LruCache::new(
+            peers: LruCache::sparse(
                 NonZeroUsize::new(global_capacity).expect("global_capacity asserted > 0"),
             ),
             total_edges: 0,
@@ -722,7 +722,7 @@ impl FutileRepairDetector {
                 table.total_edges += 1;
             }
         } else {
-            let mut peer_edges = LruCache::new(per_peer_cap);
+            let mut peer_edges = LruCache::sparse(per_peer_cap);
             peer_edges.put(*contract, state);
             let prev_peer = table.peers.put(peer.clone(), peer_edges);
             debug_assert!(

@@ -988,7 +988,7 @@ impl HostingManager {
             state_generation: DashMap::new(),
             next_state_lifecycle_epoch: AtomicU64::new(1),
             zero_gen_invalidation_epoch: AtomicU64::new(0),
-            state_blake3_cache: parking_lot::Mutex::new(lru::LruCache::new(
+            state_blake3_cache: parking_lot::Mutex::new(lru::LruCache::sparse(
                 const {
                     match std::num::NonZeroUsize::new(STATE_BLAKE3_CACHE_CAPACITY) {
                         Some(n) => n,

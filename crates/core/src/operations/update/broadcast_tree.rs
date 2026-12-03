@@ -250,30 +250,32 @@ impl BroadcastTreeState {
     fn new() -> Self {
         Self {
             next_write_gen: 1,
-            latest_write_gen: LruCache::new(
+            latest_write_gen: LruCache::sparse(
                 NonZeroUsize::new(MAX_TRACKED_CONTRACTS).expect("non-zero cap"),
             ),
-            lazy_peers: LruCache::new(
+            lazy_peers: LruCache::sparse(
                 NonZeroUsize::new(MAX_TRACKED_CONTRACTS).expect("non-zero cap"),
             ),
-            graft_immunity: LruCache::new(
+            graft_immunity: LruCache::sparse(
                 NonZeroUsize::new(GRAFT_IMMUNITY_CAP).expect("non-zero cap"),
             ),
             scheduled_lazy_offers: BTreeMap::new(),
             scheduled_per_peer: BTreeMap::new(),
             pending_lazy_offers: BTreeMap::new(),
             pending_per_peer: BTreeMap::new(),
-            outbound_offer_rates: LruCache::new(
+            outbound_offer_rates: LruCache::sparse(
                 NonZeroUsize::new(CONTROL_RATE_LIMIT_PEERS_CAP).expect("non-zero cap"),
             ),
-            outbound_pruned: LruCache::new(
+            outbound_pruned: LruCache::sparse(
                 NonZeroUsize::new(MAX_OUTBOUND_PRUNED_CONTRACTS).expect("non-zero cap"),
             ),
-            recent_first_senders: LruCache::new(
+            recent_first_senders: LruCache::sparse(
                 NonZeroUsize::new(RECENT_FIRST_SENDERS_CAP).expect("non-zero cap"),
             ),
-            dup_streaks: LruCache::new(NonZeroUsize::new(DUP_STREAKS_CAP).expect("non-zero cap")),
-            control_rate_limits: LruCache::new(
+            dup_streaks: LruCache::sparse(
+                NonZeroUsize::new(DUP_STREAKS_CAP).expect("non-zero cap"),
+            ),
+            control_rate_limits: LruCache::sparse(
                 NonZeroUsize::new(CONTROL_RATE_LIMIT_PEERS_CAP).expect("non-zero cap"),
             ),
             inflight_graft_heals_global: 0,
