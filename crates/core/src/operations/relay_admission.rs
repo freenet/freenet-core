@@ -99,9 +99,9 @@ pub(crate) fn put_finalized_local_after_forward_failure_total() -> u64 {
     PUT_FINALIZED_LOCAL_AFTER_FORWARD_FAILURE_TOTAL.load(Ordering::Relaxed)
 }
 
-/// PUT relays whose stop rule would have claimed terminus but which were
-/// under-connected (see `ConnectionManager::is_underconnected_for_put_terminus`)
-/// and forwarded instead. Counted where the decision is made
+/// PUT relays whose stop rule fired but which were under-connected (see
+/// `ConnectionManager::is_underconnected_for_put_terminus`) and decided to
+/// forward instead. Counted where the decision is made
 /// (`PutHopCtx::resolve`), by the two real PUT drivers only.
 static PUT_UNDERCONNECTED_FORWARD_TOTAL: AtomicU64 = AtomicU64::new(0);
 

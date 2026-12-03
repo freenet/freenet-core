@@ -43,7 +43,7 @@ pub(super) enum HopSource {
     /// Empty ring: a configured bootstrap gateway.
     BootstrapGateway,
     /// The router's pick, forwarded to because this relay is under-connected
-    /// and so never claims terminus (`ConnectionManager::is_underconnected_for_put_terminus`).
+    /// and so never claims terminus via the stop rule (`ConnectionManager::is_underconnected_for_put_terminus`).
     RouterUnderConnected,
 }
 
@@ -230,6 +230,26 @@ mod tests {
 
     fn addr(port: u16) -> SocketAddr {
         SocketAddr::from(([10, 0, 0, 1], port))
+    }
+
+    /// The hop-source labels are what the field greps; each is distinct, and
+    /// the under-connected forward has its own.
+    #[test]
+    fn hop_source_labels_are_distinct() {
+        let labels = [
+            HopSource::Router.label(),
+            HopSource::BootstrapGateway.label(),
+            HopSource::RouterUnderConnected.label(),
+        ];
+        assert_eq!(
+            HopSource::RouterUnderConnected.label(),
+            "router_under_connected"
+        );
+        for (i, a) in labels.iter().enumerate() {
+            for b in &labels[i + 1..] {
+                assert_ne!(a, b);
+            }
+        }
     }
 
     fn captured(f: impl FnOnce()) -> Vec<String> {

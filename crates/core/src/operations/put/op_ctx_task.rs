@@ -2982,7 +2982,7 @@ async fn run_relay_put<CB>(
 /// no location (pre-join / unknown addr) or an unresolvable upstream
 /// cannot reason about "closer", so it falls back to forward-always.
 ///
-/// # Under-connected relays never stop
+/// # Under-connected relays never claim terminus via the stop rule
 ///
 /// "No connected peer is strictly closer" is only evidence about the network
 /// when the relay has enough neighbours for it to be. A relay with a handful
@@ -2992,9 +2992,14 @@ async fn run_relay_put<CB>(
 /// time, against 98.2% at 25+. `PutHopCtx::resolve` therefore applies this
 /// predicate and then suppresses the stop for an under-connected relay
 /// (`ConnectionManager::is_underconnected_for_put_terminus`): it forwards to
-/// the router's pick, or, with no next hop, uses the bootstrap-gateway
-/// fallback. The skip list and HTL still bound the chain. This function stays
-/// the pure geometric rule.
+/// the router's pick. The skip list and HTL still bound the chain. This
+/// function stays the pure geometric rule.
+///
+/// Small networks: with fewer than about `ceil(min_connections / 3) + 1` peers
+/// every relay is under-connected, so the stop rule never fires there. Each
+/// hop still stores before forwarding, so the node closest to the key keeps
+/// its copy; the chain runs until HTL or the skip list ends it. That costs
+/// extra copies and latency, not findability.
 fn put_routing_should_terminate(
     upstream_loc: Option<Location>,
     own_loc: Option<Location>,
@@ -3043,7 +3048,8 @@ struct PutHopCtx {
     /// `Some(own location)` when the chain descended to this node.
     descended_own: Option<Location>,
     /// This relay has too few established connections (or is still joining)
-    /// for the stop rule to mean anything: it never claims terminus. See
+    /// for the stop rule to mean anything: it never claims terminus via the
+    /// stop rule. See
     /// `ConnectionManager::is_underconnected_for_put_terminus`.
     under_connected: bool,
 }
@@ -3128,6 +3134,16 @@ struct PutNextHop {
     next_hop_loc: Option<Location>,
 }
 
+impl PutNextHop {
+    /// The relay forwarded to a peer where the old stop rule would have
+    /// stopped with success (a strictly-closer override, or a suppressed
+    /// under-connected stop), so a non-overload error from that peer must not
+    /// fail a PUT the old rule would have answered with success.
+    fn finalizes_locally_on_other_error(&self) -> bool {
+        self.overridden || self.stop_suppressed
+    }
+}
+
 /// How a relay's forward to its next hop failed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PutForwardFailure {
@@ -3151,9 +3167,10 @@ enum PutForwardFailure {
 /// since the PUT already has a hosted copy here and failing it would cost the
 /// client a retry for no gain. A `PutMsg::Error` with another cause is a
 /// verdict from downstream, so it keeps bubbling to the caller, except from a
-/// peer the router ranked worse (`hop_overridden`, chosen by the stop rule):
-/// failing the PUT where the old rule stopped with success would turn a
-/// placement improvement into a regression.
+/// peer the router ranked worse or one forwarded to in place of a stop
+/// (`hop_overridden`: a strictly-closer override, or an under-connected relay
+/// whose stop was suppressed): failing the PUT where the old rule stopped with
+/// success would turn a placement improvement into a regression.
 ///
 /// `drive_relay_put` passes `may_store_here`: a hop that skipped its store for
 /// related state it does not hold counts as a possible storer, and every arm
@@ -3320,8 +3337,9 @@ where
     let mut hop_source = super::path_log::HopSource::Router;
     let (next_peer, next_addr, hop_overridden) = match next_hop {
         Some(peer) => {
-            // An under-connected relay never takes this branch
-            // (`hop.terminate` is false; see `put_routing_should_terminate`).
+            // An under-connected relay never enters the `if hop.terminate`
+            // block below (`hop.terminate` is false for it; see
+            // `put_routing_should_terminate`).
             // Greedy-routing terminus guard (#4363): finalize here only when
             // the chain has provably descended to this node (the
             // closest-seen point) AND no connected peer is strictly closer to
@@ -3333,7 +3351,11 @@ where
             // `put_routing_should_terminate`.
             let target = hop_ctx.target;
             let hop = hop_ctx.resolve(peer);
-            let hop_overridden = hop.overridden;
+            // A hop forwarded past a stop (the override, or an under-connected
+            // relay whose stop was suppressed) keeps the old rule's success
+            // when the forward fails with a non-overload error: see
+            // `put_forward_failure_finalizes_locally`.
+            let hop_overridden = hop.finalizes_locally_on_other_error();
             if hop.stop_suppressed {
                 crate::operations::relay_admission::record_put_underconnected_forward();
                 hop_source = super::path_log::HopSource::RouterUnderConnected;
@@ -8093,6 +8115,71 @@ mod tests {
             overridden: false,
         });
         assert!(!r.terminate && !r.stop_suppressed, "unknown upstream");
+    }
+
+    /// A relay that forwarded past a stop, by override or by an under-connected
+    /// suppression, keeps the old rule's success on a non-overload error from
+    /// that peer (#6439): `finalizes_locally_on_other_error` is what
+    /// `drive_relay_put` feeds to `put_forward_failure_finalizes_locally`.
+    #[test]
+    fn a_suppressed_stop_finalizes_locally_on_another_error() {
+        let target = Location::new(0.5);
+        let mut hop = ctx(Some(Location::new(0.9)), Some(Location::new(0.3)), target);
+        let plain = hop.resolve(HopSelection {
+            peer: peer_near(0.45),
+            overridden: false,
+        });
+        assert!(
+            !plain.finalizes_locally_on_other_error(),
+            "a closer router pick keeps bubbling"
+        );
+        let overridden = hop.resolve(HopSelection {
+            peer: peer_near(0.45),
+            overridden: true,
+        });
+        assert!(overridden.finalizes_locally_on_other_error());
+        hop.under_connected = true;
+        let suppressed = hop.resolve(HopSelection {
+            peer: peer_near(0.05),
+            overridden: false,
+        });
+        assert!(suppressed.stop_suppressed);
+        assert!(suppressed.finalizes_locally_on_other_error());
+        assert!(put_forward_failure_finalizes_locally(
+            true,
+            suppressed.finalizes_locally_on_other_error(),
+            PutForwardFailure::OtherError
+        ));
+    }
+
+    /// Production wiring: `PutHopCtx::new` reads `under_connected` from the live
+    /// `ConnectionManager` accessor (a hard-coded `false` would leave every
+    /// unit test green and the fix dead), and `drive_relay_put` derives
+    /// `hop_overridden` from the resolved hop.
+    #[test]
+    fn under_connected_is_wired_from_the_connection_manager() {
+        let src = include_str!("op_ctx_task.rs");
+        let body = crate::operations::route_attempt::driver_test_support::production_fn_body(
+            src,
+            "fn new(op_manager: &OpManager, key: &ContractKey, upstream_addr: SocketAddr) -> Self {",
+        );
+        let code: String = crate::contract::source_pin_util::strip_comments(body)
+            .split_whitespace()
+            .collect();
+        assert!(
+            code.contains(
+                "under_connected:op_manager.ring.connection_manager.is_underconnected_for_put_terminus()"
+            ),
+            "PutHopCtx::new must take under_connected from the ConnectionManager"
+        );
+        let relay = crate::operations::route_attempt::driver_test_support::production_fn_body(
+            src,
+            "async fn drive_relay_put<CB>(",
+        );
+        let relay: String = crate::contract::source_pin_util::strip_comments(relay)
+            .split_whitespace()
+            .collect();
+        assert!(relay.contains("lethop_overridden=hop.finalizes_locally_on_other_error();"));
     }
 
     /// The candidate filter keeps exactly the strictly-closer peers and keeps

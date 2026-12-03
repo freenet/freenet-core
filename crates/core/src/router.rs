@@ -1403,16 +1403,17 @@ pub(crate) struct RouterSnapshotInfo {
     pub relay_get_overload_not_found_total: Option<u64>,
     #[serde(default)]
     pub put_finalized_local_after_forward_failure_total: Option<u64>,
-    /// PUT relays that would have claimed terminus but were under-connected
-    /// and forwarded instead. Appended with `serde(default)` for wire compat.
-    #[serde(default)]
-    pub put_underconnected_forward_total: Option<u64>,
     /// Idle-contract TTL eviction counter: monotonic count of zero-subscriber
     /// idle contracts shed under closer co-host quorum independently of byte or
     /// resident pressure. Appended last with `serde(default)` for wire and
     /// snapshot compatibility. Populated by `Ring` on the snapshot cadence.
     #[serde(default)]
     pub hosting_idle_ttl_evictions_total: Option<u64>,
+    /// PUT relays whose stop rule fired but which are under-connected and
+    /// decided to forward instead. Appended last with `serde(default)`: the
+    /// event log is bincode, so field order is wire order.
+    #[serde(default)]
+    pub put_underconnected_forward_total: Option<u64>,
 }
 
 /// Plain-data lognormality check for one hierarchical log stage (#4485).

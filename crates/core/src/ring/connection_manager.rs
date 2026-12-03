@@ -832,12 +832,12 @@ pub(crate) fn put_terminus_floor(min_connections: usize) -> usize {
 /// `min_ready_connections == 0` disables the joining half, as for
 /// `is_self_ready`.
 pub(crate) fn put_is_underconnected(
-    open_connections: usize,
+    established_connections: usize,
     min_connections: usize,
     min_ready_connections: usize,
 ) -> bool {
-    open_connections < put_terminus_floor(min_connections)
-        || (min_ready_connections != 0 && open_connections < min_ready_connections)
+    established_connections < put_terminus_floor(min_connections)
+        || (min_ready_connections != 0 && established_connections < min_ready_connections)
 }
 
 impl ConnectionManager {
@@ -3997,18 +3997,23 @@ impl ConnectionManager {
 
     /// Divisor of `min_connections` below which a PUT relay is under-connected.
     ///
-    /// Measured, not guessed: weather-harness PUTs (n=124, 2026-12-01..02)
-    /// were found by later GETs 86.7% of the time when they ended at a peer
-    /// with <= 8 connections, 97.9% at 9-24 and 98.2% at 25+. `ceil(25 / 3)` =
-    /// 9 puts the floor at that boundary for the default `min_connections`
-    /// (25) while staying well below `min_connections` for other configs.
+    /// Measured at the default `min_connections` (25): weather-harness PUTs
+    /// (n=124, 2026-12-01..02) were found by later GETs 86.7% of the time when
+    /// they ended at a peer with <= 8 connections, 97.9% at 9-24 and 98.2% at
+    /// 25+. `ceil(25 / 3)` = 9 puts the floor at that boundary. Scaling it as a
+    /// third of `min_connections` for any other configuration is an ASSUMPTION,
+    /// not a measurement.
     pub(crate) const PUT_TERMINUS_MIN_CONNECTIONS_DIVISOR: usize = 3;
 
     /// True when this relay has too few ESTABLISHED ring connections (pending
     /// reservations and transient connections do not count) for "no connected
     /// peer is strictly closer" to say anything about the network, or has not
     /// yet reached its readiness threshold (still joining). Such a relay never
-    /// claims PUT terminus; it forwards to the router's pick.
+    /// claims PUT terminus via the stop rule; it forwards to the router's pick.
+    ///
+    /// At the production defaults the joining half is subsumed by the derived
+    /// floor (`relay_ready_connections` is 3, the floor is 9). It only adds
+    /// something when `min_ready_connections` exceeds the floor.
     pub(crate) fn is_underconnected_for_put_terminus(&self) -> bool {
         put_is_underconnected(
             self.connection_count(),

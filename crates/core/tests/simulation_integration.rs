@@ -27868,6 +27868,7 @@ fn test_every_origins_second_large_put_starts() {
     const PUTS: usize = 24;
     const PUT_EVERY_SLOTS: usize = 80;
     const GET_AFTER_SLOTS: usize = 200;
+    const STATE_LEN: usize = 1_200_000;
     setup_deterministic_state(SEED);
     let rt = create_runtime();
     let sim = rt.block_on(async {
@@ -28376,11 +28377,22 @@ fn test_streamed_put_continues_while_a_closer_peer_exists() {
 /// floor 5), so a hop the chain descended to usually has no connected peer
 /// strictly closer to the key and, before the fix, claimed terminus there:
 /// with the rule's suppression removed these runs leave copies only at the
-/// originator and relays short of the nearest node (seed 0x6D570002, no
-/// forced pick: nearest node 0.0208, nearest host 0.0625). With the fix the PUT carries on and
-/// reaches the nearest node. The control run, with a
-/// well-connected network, reaches it too, so the sparseness is what the
-/// assertion tests.
+/// originator and relays short of the nearest node. Pre-fix results (rule
+/// suppression removed), nearest node 0.0208 in both:
+///
+/// - seed 0x6D570002, no forced pick: hosts 0.0625, 0.1042, 0.1458, 0.1875 and
+///   the originator (0.4792); the nearest host is 0.0625.
+/// - seed 0x6D570004, no forced pick: hosts 0.1042 and the originator; the
+///   nearest host is 0.1042.
+///
+/// With the fix the PUT carries on and reaches the nearest node in both. The
+/// control run, with a well-connected network, reaches it too and fires the
+/// counter zero times, so the sparseness is what the assertion tests.
+///
+/// Streaming only: five seeds (0x6D570003..7) at a 32 KiB state, which takes
+/// the non-streaming relay path, all reached the nearest node even without the
+/// fix (the stopping relay's replication copy lands on the nearest node), so
+/// none discriminates and both seeds here stream.
 ///
 /// GET findability is not asserted here: as the sibling test notes, a GET
 /// caches copies along its path, which would hide where the PUT stopped. Host
@@ -28388,9 +28400,9 @@ fn test_streamed_put_continues_while_a_closer_peer_exists() {
 /// stopped at peers with few connections.
 #[test_log::test]
 fn test_streamed_put_does_not_stop_at_an_under_connected_relay() {
-    // Still above the 64 KiB streaming threshold, so the streaming relay path
-    // runs, but a quarter of the sibling test's state to keep the run short.
-    const SPARSE_STATE_LEN: usize = 300_000;
+    // Above the 64 KiB streaming threshold, so the streaming relay path runs,
+    // at a quarter of the sibling test's state to keep the run short.
+    const STREAMED_STATE_LEN: usize = 300_000;
     let reaches_nearest = |run: &PutStopRun| {
         run.host_distances
             .first()
@@ -28398,9 +28410,12 @@ fn test_streamed_put_does_not_stop_at_an_under_connected_relay() {
     };
     // Seeds and forced-pick windows that leave the PUT short of the nearest
     // node without the suppression (verified red on the pre-fix stop rule).
-    for (seed, window) in [(0x6D57_0002_u64, None), (0x6D57_0004, None)] {
+    for (seed, window, state_len) in [
+        (0x6D57_0002_u64, None, STREAMED_STATE_LEN),
+        (0x6D57_0004, None, STREAMED_STATE_LEN),
+    ] {
         let before = freenet::dev_tool::put_underconnected_forward_total();
-        let run = run_put_stop_sim_with(seed, window, true, SPARSE_STATE_LEN);
+        let run = run_put_stop_sim_with(seed, window, true, state_len);
         let fired = freenet::dev_tool::put_underconnected_forward_total() - before;
         eprintln!(
             "seed={seed:x} window={window:?}: hosts {:?}, nearest node {:.4}, under-connected forwards {fired}",
@@ -28418,7 +28433,17 @@ fn test_streamed_put_does_not_stop_at_an_under_connected_relay() {
         );
     }
 
-    let control = run_put_stop_sim_with(0x6D57_0002, None, false, SPARSE_STATE_LEN);
+    let before = freenet::dev_tool::put_underconnected_forward_total();
+    let control = run_put_stop_sim_with(0x6D57_0002, None, false, STREAMED_STATE_LEN);
+    let control_fired = freenet::dev_tool::put_underconnected_forward_total() - before;
+    eprintln!(
+        "control: hosts {:?}, nearest node {:.4}, under-connected forwards {control_fired}",
+        control.host_distances, control.nearest_node_distance
+    );
+    assert_eq!(
+        control_fired, 0,
+        "control: no relay is under-connected, so the rule must not fire"
+    );
     assert!(
         reaches_nearest(&control),
         "control: the well-connected network must reach the nearest node (hosts {:?}, nearest {:.4})",
