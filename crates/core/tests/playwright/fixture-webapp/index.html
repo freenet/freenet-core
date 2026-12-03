@@ -79,6 +79,15 @@
 <a id="same-origin-link" href="page2.html">In-contract page 2</a>
 
 <!--
+  Root-relative in-contract link. On a custom domain (clean-URL mode) the
+  app's pages are at the root, so `/page2.html` is this contract's page 2 and
+  the shell maps it into contract space (shell_bridge.js inAppPath). Only
+  custom-domain.spec.ts clicks it: on the public host `/page2.html` is not a
+  contract page.
+-->
+<a id="root-relative-link" href="/page2.html">Root-relative page 2</a>
+
+<!--
   Same-origin link to a page with NO <title> element at all
   (fixture-webapp/no-title.html). Locks in title_sync.js's documented choice
   to leave the tab on the PREVIOUS page's title rather than resetting it —

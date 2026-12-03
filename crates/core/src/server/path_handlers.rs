@@ -2383,10 +2383,7 @@ fn shell_page(
     )
 }
 
-/// The bridge's fourth argument on a custom domain: clean-URL mode and the
-/// public origin cross-contract links go to. `public_origin` is `https://`
-/// plus a validated LDH hostname; it is still JSON-encoded with `<` escaped so
-/// it can never close the surrounding `<script>`.
+/// Test access to [`custom_domain_bridge_options`].
 #[cfg(test)]
 pub(crate) fn custom_domain_bridge_options_for_test(
     custom: &super::custom_domains::CustomDomainRequest,
@@ -2394,6 +2391,10 @@ pub(crate) fn custom_domain_bridge_options_for_test(
     custom_domain_bridge_options(custom)
 }
 
+/// The bridge's fourth argument on a custom domain: clean-URL mode and the
+/// public origin cross-contract links go to. `public_origin` is `https://`
+/// plus a validated LDH hostname; it is still JSON-encoded with `<` escaped so
+/// it can never close the surrounding `<script>`.
 fn custom_domain_bridge_options(custom: &super::custom_domains::CustomDomainRequest) -> String {
     serde_json::json!({
         "cleanUrls": true,

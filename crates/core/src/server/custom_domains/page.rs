@@ -55,7 +55,8 @@ pub(super) fn endpoint_for(path: &str) -> Option<Endpoint> {
 }
 
 /// Answer `endpoint`. The caller has already established that the request is
-/// on one of the node's own static hosts.
+/// on one of the node's own hosts (a static allowed host or a custom-domain
+/// target).
 pub(super) async fn serve(
     domains: &Arc<CustomDomains>,
     endpoint: Endpoint,

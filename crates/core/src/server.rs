@@ -822,6 +822,7 @@ pub(crate) fn apply_outer_layers(
 /// namespace. Without hosted mode every origin shares the node's one
 /// identity, so a domain owner (or a DNS rebinding) could act as the node's
 /// user.
+///
 /// `secrets_dir` is where hosted-mode state lives; the approved certificate
 /// names are kept there. Empty (test composition) keeps them in memory only.
 fn build_custom_domains(

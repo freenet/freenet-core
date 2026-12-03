@@ -337,6 +337,35 @@ function freenetBridge(authToken, userToken, hostedMode, options) {
     var rel = path + search + hash;
     return cleanUrls && publicOrigin ? publicOrigin + rel : rel;
   }
+
+  // The path a same-origin link from the app navigates to. In clean-URL mode
+  // the app's own pages are at the root of the domain, so a root-relative
+  // link inside the app (`<a href="/about">`) names a page of this contract:
+  // it gets the contract prefix, exactly as the node rewrites the same
+  // request. Two kinds of path are returned unchanged, because the node does
+  // not rewrite them on a custom host either:
+  //   - contract-web space (`/v{1,2}/contract/web...`), which the caller
+  //     handles as a same- or cross-contract hop;
+  //   - the node's reserved API paths, which are endpoints, not pages, so the
+  //     caller's shape check then refuses them as navigations. KEEP IN SYNC
+  //     with `is_reserved_path` in custom_domains.rs (the unit test reads that
+  //     list from the Rust source).
+  // Outside clean-URL mode the path is returned unchanged.
+  function inAppPath(path, prefix, cleanUrls) {
+    if (!cleanUrls || !prefix) return path;
+    if (/^\/v[12]\/contract\/web(\/|$)/.test(path)) return path;
+    if (
+      /^\/v[12]\/(contract\/command|version|hosted\/export|hosted\/migrate\/(mint|pull))$/.test(
+        path,
+      ) ||
+      path === '/freenet-notify-sw.js' ||
+      path.indexOf('/permission/') === 0
+    ) {
+      return path;
+    }
+    // Collapse leading slashes and backslashes, as addressBarPath does.
+    return prefix + path.replace(/^[/\\]+/, '');
+  }
   // clean-urls:END
 
   function contractSnoozeKey() {
@@ -1369,7 +1398,14 @@ function freenetBridge(authToken, userToken, hostedMode, options) {
           var resolved = new URL(msg.href, iframe.src);
           // Same-origin only.
           if (resolved.origin !== location.origin) return;
-          var cleanPath = resolved.pathname;
+          // In clean-URL mode, a root-relative in-app link (`/about`) is a
+          // page of this contract; see inAppPath. Elsewhere a no-op.
+          var cleanPath = inAppPath(
+            resolved.pathname,
+            contractPrefix,
+            CLEAN_URLS,
+          );
+          if (cleanPath !== resolved.pathname) resolved.pathname = cleanPath;
           // Contract-webapp shape check. This is the security boundary
           // that prevents the handler from being used to navigate to
           // gateway internals (/v1/node/..., /v1/delegate/...) or to

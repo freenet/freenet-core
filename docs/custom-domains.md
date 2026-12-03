@@ -89,10 +89,9 @@ host or on any other domain.
 
 Custom domains are off unless configured, and they require hosted mode. With
 targets set and hosted mode off, the node logs an error and leaves the
-feature off.
+feature off. In `config.toml` the keys are top-level (there is no table):
 
 ```toml
-[ws-api]
 hosted-mode = true
 allowed-host = ["try.freenet.org"]
 custom-domain-targets = ["try.freenet.org"]
@@ -163,13 +162,17 @@ The node relies on three things here:
    URL answers 200 only for a verified domain. The node answers it only to a
    loopback client, with an IP or `localhost` Host, no forwarding headers and
    no `X-Freenet-Custom-Domain-Site`, which is what Caddy's own `ask` request
-   looks like. A name approved before is always approved again. Because
-   wildcard DNS can make unlimited names verify, the node approves at most 30
-   new names an hour, and at most 5 of those may be served by wildcard DNS
-   (it asks for `_freenet.<random label>.<parent>`, where the parent is the
-   name minus its first label, and a contract there means a wildcard). Names
-   with explicit records are further limited by Let's Encrypt's own limit of
-   50 certificates per registered domain per week.
+   looks like. A name approved before is approved again unless DNS definitely
+   says it is no longer set up; a busy or failing lookup does not block a
+   renewal. Because wildcard DNS can make unlimited names verify, the node
+   approves at most 30 new names an hour. That is the hard bound. Within it,
+   at most 5 new names may be served by an ordinary wildcard record: the node
+   asks for `_freenet.<random label>.<parent>`, where the parent is the name
+   minus its first label, and a contract there means a wildcard. A custom
+   authoritative DNS server can answer that probe differently and evade this
+   check, so it is a filter for the common case, not a bound. Names with
+   explicit records are also limited by Let's Encrypt's own limit of 50
+   certificates per registered domain per week.
 2. **The catch-all site sets `X-Freenet-Custom-Domain-Site: 1`**, and no
    other site passes it through. A request carrying it is never treated as
    addressed to the node's own hosts.
@@ -179,6 +182,19 @@ The node relies on three things here:
 The node also answers 421 to any request that carries a forwarding header
 (`X-Forwarded-*`, `Forwarded`, `X-Real-IP`) while its Host is `localhost` or an
 IP address.
+
+### Limits
+
+These are known and accepted:
+
+- One actor with DNS automation can use up the 30 new names of an hour and
+  so delay other new domains by up to an hour. Renewals are not affected.
+- The approved-names file holds at most 50,000 names and never forgets one.
+  Past that, new names are still approved but are counted as new again after
+  a restart.
+- A name approved before can still make the node do serving lookups for it.
+  Those are bounded by the 32 concurrent serving lookups and by the 15 s cache
+  of a failed lookup.
 
 Run several front ends only with shared certificate storage: an ACME
 challenge answered by a different server than the one that asked fails.

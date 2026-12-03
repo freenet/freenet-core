@@ -87,10 +87,7 @@ test("@custom-domain an in-app link shows the clean path; reload and back/forwar
 
   // Back across an in-place hop restores the previous page in the iframe,
   // and the address bar never shows the prefix.
-  await page
-    .frameLocator("iframe#app")
-    .locator("#same-origin-link")
-    .click();
+  await page.frameLocator("iframe#app").locator("#same-origin-link").click();
   await expect(
     page.frameLocator("iframe#app").locator("#page2-title"),
   ).toBeVisible();
@@ -101,6 +98,21 @@ test("@custom-domain an in-app link shows the clean path; reload and back/forwar
   // contract, so only the prefix is ruled out.
   await page.evaluate(() => window.history.back());
   await expect(page.frameLocator("iframe#app").locator("#title")).toBeVisible();
+  await expect(page).not.toHaveURL(/\/contract\/web\//);
+});
+
+test("@custom-domain a root-relative in-app link is a page of the app", async ({
+  page,
+}) => {
+  await page.goto(`${APP}/`);
+  const frame = await fixtureFrame(page);
+  await frame.locator("#root-relative-link").click();
+  // An in-place hop: the iframe shows page 2 and the address bar shows the
+  // clean path, with no full reload to the public origin.
+  await expect(
+    page.frameLocator("iframe#app").locator("#page2-title"),
+  ).toBeVisible();
+  await expect(page).toHaveURL(`${APP}/page2.html`);
   await expect(page).not.toHaveURL(/\/contract\/web\//);
 });
 

@@ -1539,10 +1539,14 @@ async fn check_endpoint_refuses_invalid_input_without_a_lookup() {
 
 /// Yields until `done` holds, panicking with `what` after 10 s.
 async fn spin_until(what: &str, mut done: impl FnMut() -> bool) {
+    // Bounded by steps as well as time: with tokio's clock paused, time does
+    // not advance while this keeps yielding.
     let start = tokio::time::Instant::now();
+    let mut steps = 0u32;
     while !done() {
+        steps += 1;
         assert!(
-            start.elapsed() < Duration::from_secs(10),
+            start.elapsed() < Duration::from_secs(10) && steps < 1_000_000,
             "timed out waiting until {what}"
         );
         tokio::task::yield_now().await;
@@ -1861,9 +1865,10 @@ async fn an_expired_mapping_is_served_stale_when_no_lookup_permit_is_free() {
         let d = d.clone();
         tokio::spawn(async move { d.resolve("hog.example.com").await })
     };
-    while d.serve.permits.available_permits() > 0 {
-        tokio::task::yield_now().await;
-    }
+    spin_until("the hog holds the only permit", || {
+        d.serve.permits.available_permits() == 0
+    })
+    .await;
     // Busy: no refresh possible, the old mapping is served.
     assert_eq!(d.resolve("app.example.com").await, Verdict::Verified(id(1)));
     assert!(d.is_verified("app.example.com"));
@@ -2830,5 +2835,168 @@ fn the_test_dns_override_exists_only_in_debug_testing_builds() {
             .map(str::trim)
             .any(|l| !l.starts_with('#') && l.replace(' ', "").starts_with("debug-assertions=true")),
         "a workspace profile enables debug-assertions"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Round 3
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_busy_ask_lane_does_not_block_a_renewal() {
+    let m = mock();
+    for i in 0..MAX_CONCURRENT_ASKS {
+        m.map(&format!("h{i}.example.com"), 1, Duration::from_secs(300));
+    }
+    m.map("old.example.com", 2, Duration::from_secs(300));
+    m.map("new.example.com", 3, Duration::from_secs(300));
+    let d = domains(&m);
+    d.target_addresses().await.unwrap();
+    // Approved before (for example by an earlier run of the node).
+    assert!(d.cert_budget.approve("old.example.com", false));
+    let router = wrap_router(echo_router(Arc::new(AtomicUsize::new(0))), d.clone());
+    let gate = m.hold();
+    let mut held = Vec::new();
+    for i in 0..MAX_CONCURRENT_ASKS {
+        let router = router.clone();
+        let name = format!("h{i}.example.com");
+        held.push(tokio::spawn(
+            async move { ask_status(&router, &name).await },
+        ));
+    }
+    spin_until("a flood holds every ask permit", || {
+        d.ask.permits.available_permits() == 0
+    })
+    .await;
+    assert_eq!(
+        ask_status(&router, "old.example.com").await,
+        StatusCode::OK,
+        "a renewal goes through while the lane is busy"
+    );
+    assert_eq!(
+        ask_status(&router, "new.example.com").await,
+        StatusCode::FORBIDDEN,
+        "a new name does not"
+    );
+    gate.add_permits(1000);
+    for h in held {
+        h.await.unwrap();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn only_a_definite_rejection_refuses_an_approved_name() {
+    let m = mock();
+    let d = domains(&m);
+    let router = wrap_router(echo_router(Arc::new(AtomicUsize::new(0))), d.clone());
+    assert!(d.cert_budget.approve("old.example.com", false));
+    // The names resolve; only their TXT lookups fail.
+    m.map("old.example.com", 2, Duration::from_secs(300));
+    m.map("new.example.com", 3, Duration::from_secs(300));
+    m.set_txt(
+        "_freenet.old.example.com",
+        Err(DnsError::Transient("SERVFAIL".into())),
+    );
+    assert_eq!(ask_status(&router, "old.example.com").await, StatusCode::OK);
+    // The removed record is a definite answer once the transient result
+    // cached by the ask lane has expired.
+    tokio::time::advance(TRANSIENT_NEGATIVE_TTL + Duration::from_secs(1)).await;
+    m.set_txt("_freenet.old.example.com", Err(DnsError::NotFound));
+    assert_eq!(
+        ask_status(&router, "old.example.com").await,
+        StatusCode::FORBIDDEN
+    );
+    // A name never approved is refused on a transient failure.
+    m.set_txt(
+        "_freenet.new.example.com",
+        Err(DnsError::Transient("SERVFAIL".into())),
+    );
+    assert_eq!(
+        ask_status(&router, "new.example.com").await,
+        StatusCode::FORBIDDEN
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_asks_for_one_new_name_count_it_once() {
+    let m = mock();
+    m.map("www.once.example.org", 1, Duration::from_secs(300));
+    let d = domains(&m);
+    let router = wrap_router(echo_router(Arc::new(AtomicUsize::new(0))), d.clone());
+    // Hold the lookups so both asks reach `approve` together.
+    let gate = m.hold();
+    let asks: Vec<_> = (0..2)
+        .map(|_| {
+            let router = router.clone();
+            tokio::spawn(async move { ask_status(&router, "www.once.example.org").await })
+        })
+        .collect();
+    gate.add_permits(1000);
+    for a in asks {
+        assert_eq!(a.await.unwrap(), StatusCode::OK);
+    }
+    assert_eq!(d.cert_budget.window.lock().new.len(), 1);
+    // And directly: approving an approved name never touches the window.
+    assert!(d.cert_budget.approve("www.once.example.org", false));
+    assert!(d.cert_budget.approve("www.once.example.org", true));
+    let w = d.cert_budget.window.lock();
+    assert_eq!(w.new.len(), 1);
+    assert!(w.wildcard.is_empty());
+}
+
+#[tokio::test]
+async fn approved_names_are_appended_one_whole_line_each() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join(APPROVED_NAMES_FILE);
+    let budget = Arc::new(CertBudget::new(Some(file.clone())));
+    let threads: Vec<_> = (0..NEW_CERTS_PER_WINDOW)
+        .map(|i| {
+            let budget = budget.clone();
+            std::thread::spawn(move || budget.approve(&format!("n{i}.example.com"), false))
+        })
+        .collect();
+    for t in threads {
+        assert!(t.join().unwrap());
+    }
+    let text = std::fs::read_to_string(&file).unwrap();
+    let mut lines: Vec<&str> = text.lines().collect();
+    lines.sort_unstable();
+    let mut want: Vec<String> = (0..NEW_CERTS_PER_WINDOW)
+        .map(|i| format!("n{i}.example.com"))
+        .collect();
+    want.sort_unstable();
+    assert_eq!(lines, want);
+    assert!(text.ends_with('\n'));
+}
+
+#[tokio::test(start_paused = true)]
+async fn moka_keeps_a_positive_entry_through_its_grace_and_others_for_their_ttl() {
+    use moka::Expiry;
+    let m = mock();
+    m.map("app.example.com", 1, Duration::from_secs(300));
+    let d = domains(&m);
+    let expiry = |e: &Arc<CachedEntry>| {
+        EntryExpiry.expire_after_create(&String::new(), e, tokio::time::Instant::now().into_std())
+    };
+    assert_eq!(d.resolve("app.example.com").await, Verdict::Verified(id(1)));
+    let pos = d.positive.get("app.example.com").unwrap();
+    assert_eq!(expiry(&pos), Some(Duration::from_secs(300) + STALE_GRACE));
+    assert!(matches!(
+        d.resolve("none.example.com").await,
+        Verdict::Rejected(_)
+    ));
+    let neg = d.negative.get("none.example.com").unwrap();
+    assert_eq!(expiry(&neg), Some(DEFINITE_NEGATIVE_TTL));
+    d.ask_verdict("app.example.com").await;
+    let ask = d.ask_cache.get("app.example.com").unwrap();
+    assert_eq!(expiry(&ask), Some(Duration::from_secs(300)));
+    assert_eq!(
+        EntryExpiry.expire_after_update(
+            &String::new(),
+            &pos,
+            tokio::time::Instant::now().into_std(),
+            None
+        ),
+        expiry(&pos)
     );
 }

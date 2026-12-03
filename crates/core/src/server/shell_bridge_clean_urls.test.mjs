@@ -31,9 +31,10 @@ if (b < 0 || e < 0 || e < b) {
   process.exit(1);
 }
 const region = src.slice(src.indexOf('function consentKeyFor(', b), e);
-const { consentKeyFor, addressBarPath, crossContractTarget } = new Function(
-  `${region}\nreturn { consentKeyFor, addressBarPath, crossContractTarget };`,
-)();
+const { consentKeyFor, addressBarPath, crossContractTarget, inAppPath } =
+  new Function(
+    `${region}\nreturn { consentKeyFor, addressBarPath, crossContractTarget, inAppPath };`,
+  )();
 
 let failures = 0;
 function check(name, cond) {
@@ -65,6 +66,12 @@ check(
   flat.includes(
     "varpath=CLEAN_URLS?(iframe&&iframe.getAttribute('data-src'))||'':location.pathname;returnconsentKeyFor(path);",
   ),
+);
+check(
+  'the navigate handler maps the target through inAppPath(...)',
+  flat.includes(
+    'varcleanPath=inAppPath(resolved.pathname,contractPrefix,CLEAN_URLS,);if(cleanPath!==resolved.pathname)resolved.pathname=cleanPath;',
+  ) && flat.includes('varnewPrefixMatch=cleanPath.match(CONTRACT_PREFIX_RE);'),
 );
 check(
   'CLEAN_URLS needs an explicit true',
@@ -141,6 +148,70 @@ check(
 check(
   'clean mode without a public origin stays relative',
   crossContractTarget(OTHER, '', '', true, null) === OTHER,
+);
+
+// --- inAppPath -----------------------------------------------------------
+check(
+  'clean mode: a root-relative page gets the prefix',
+  inAppPath('/about', PREFIX, true) === `${PREFIX}about`,
+);
+check(
+  'clean mode: the root maps to the contract root',
+  inAppPath('/', PREFIX, true) === PREFIX,
+);
+check(
+  'clean mode: a deep path keeps its encoding',
+  inAppPath('/docs/a%20b/c.html', PREFIX, true) ===
+    `${PREFIX}docs/a%20b/c.html`,
+);
+check(
+  'clean mode: leading slashes collapse (no protocol-relative result)',
+  inAppPath('//evil.example/x', PREFIX, true) === `${PREFIX}evil.example/x` &&
+    inAppPath('/\\evil.example/x', PREFIX, true) === `${PREFIX}evil.example/x`,
+);
+for (const p of [
+  `${PREFIX}about`,
+  '/v1/contract/web/OTHERKEY/page',
+  '/v2/contract/web/OTHERKEY/',
+  '/v1/contract/web',
+]) {
+  check(
+    `clean mode: contract-web path unchanged: ${p}`,
+    inAppPath(p, PREFIX, true) === p,
+  );
+}
+// The reserved paths are read from the Rust source, so the two lists
+// cannot drift apart.
+const rust = readFileSync(join(here, 'custom_domains.rs'), 'utf8');
+const fnStart = rust.indexOf('fn is_reserved_path(');
+const fnBody = rust.slice(fnStart, rust.indexOf('\n}\n', fnStart));
+const exact = [...fnBody.matchAll(/"(\/[^"]*)"/g)].map((m) => m[1]);
+check(
+  'reserved list read from is_reserved_path',
+  fnStart >= 0 && exact.length >= 10 && exact.includes('/permission/'),
+);
+for (const p of exact) {
+  const probe = p.endsWith('/') ? `${p}x` : p;
+  check(
+    `clean mode: reserved path unchanged: ${probe}`,
+    inAppPath(probe, PREFIX, true) === probe,
+  );
+}
+for (const p of [
+  '/v1/versions',
+  '/v1/hosted/import',
+  '/permission',
+  '/v3/version',
+]) {
+  check(
+    `clean mode: non-reserved look-alike is a page: ${p}`,
+    inAppPath(p, PREFIX, true) === PREFIX + p.slice(1),
+  );
+}
+check('off: unchanged', inAppPath('/about', PREFIX, false) === '/about');
+check(
+  'no prefix known: unchanged',
+  inAppPath('/about', null, true) === '/about',
 );
 
 // --- consentKeyFor -------------------------------------------------------

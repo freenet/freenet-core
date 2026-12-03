@@ -33,9 +33,6 @@ on:
       # reads live outside server/; websocket-origin.spec.ts exercises both.
       - 'crates/core/src/server.rs'
       - 'crates/core/src/client_events/websocket.rs'
-      # Custom-domain config and the test-only DNS hook the harness installs.
-      - 'crates/core/src/config.rs'
-      - 'crates/core/src/lib.rs'
       - 'crates/core/tests/playwright/**'
       - 'crates/core/tests/playwright_shell.rs'
       # fdev is the publish path the harness shells out to; a regression in
@@ -49,9 +46,6 @@ on:
       # reads live outside server/; websocket-origin.spec.ts exercises both.
       - 'crates/core/src/server.rs'
       - 'crates/core/src/client_events/websocket.rs'
-      # Custom-domain config and the test-only DNS hook the harness installs.
-      - 'crates/core/src/config.rs'
-      - 'crates/core/src/lib.rs'
       - 'crates/core/tests/playwright/**'
       - 'crates/core/tests/playwright_shell.rs'
       - 'crates/fdev/**'

@@ -91,10 +91,10 @@
 //!   Host and none of the headers the reverse proxy adds to requests it relays
 //!   for browsers (`X-Forwarded-*`, `Forwarded`, `X-Real-IP`,
 //!   [`CUSTOM_SITE_HEADER`]). On a custom host the path is rewritten into
-//!   contract space like any other. A name approved before is always approved
-//!   again, and approvals are persisted across restarts. New names are limited
-//!   to 30 an hour, of which at most 5 may be served by wildcard DNS (found
-//!   by asking for `_freenet.<random label>.<parent>`); see `CertBudget`.
+//!   contract space like any other. A name approved before is approved again
+//!   unless DNS definitely rejects it (a busy or failing lookup does not
+//!   block a renewal), and approvals are persisted across restarts. New names
+//!   are limited to 30 an hour, which is the hard bound; see `CertBudget`.
 //! * **The verification page** (`/v{1,2}/hosted/domains`, and its JSON
 //!   `/check`) is served only on the node's own hosts (static allowed hosts
 //!   and the targets), GET/HEAD only. It validates the name before any lookup,
@@ -131,13 +131,19 @@
 //! * Its on-demand TLS `ask` URL is this node's `AUTHORIZE_PATH` on a loopback
 //!   address.
 //!
-//! # Known limitation
+//! # Known limitations
 //!
-//! The notification service worker (`notify_sw.js`) finds an app's open tab by
-//! its `/v1/contract/web/<id>/` prefix. A custom domain's address bar shows
-//! clean paths, so clicking a notification there opens the app in a new window
-//! instead of focusing the existing tab, and the room tag in the notification
-//! is not used to select the room. Nothing leaks between tabs or origins.
+//! * One actor with DNS automation can use up the hourly budget of new names
+//!   and delay other new domains by up to an hour; renewals are unaffected.
+//! * The approved set is capped at 50,000 names with no ageing.
+//! * A previously approved name can still cause serving lookups, bounded by
+//!   the serving pool (32) and the 15 s cache of a failed lookup.
+//! * //! * The notification service worker (`notify_sw.js`) finds an app's open
+//!   tab by its `/v1/contract/web/<id>/` prefix. A custom domain's address bar
+//!   shows clean paths, so clicking a notification there opens the app in a
+//!   new window instead of focusing the existing tab, and the room tag in the
+//!   notification is not used to select the room. Nothing leaks between tabs
+//!   or origins.
 
 use std::collections::HashSet;
 use std::net::{IpAddr, SocketAddr};
@@ -181,9 +187,16 @@ pub(crate) const LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
 /// Upper bound on any single DNS query, so one slow nameserver holds a permit
 /// for at most this long.
 pub(crate) const QUERY_TIMEOUT: Duration = Duration::from_secs(3);
-/// hickory's per-attempt timeout. Its default of two attempts then fits
-/// inside [`QUERY_TIMEOUT`], so the retry is not cut off.
+/// hickory's per-attempt timeout.
 const QUERY_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(1);
+/// hickory's retries after a failed attempt. Set explicitly, because hickory
+/// otherwise takes it from the system configuration (`options attempts:`) and
+/// defaults to 2. One retry keeps every attempt inside [`QUERY_TIMEOUT`], so
+/// the retry is never cut off.
+const QUERY_RETRIES: usize = 1;
+const _: () = assert!(
+    QUERY_ATTEMPT_TIMEOUT.as_millis() * (QUERY_RETRIES as u128 + 1) < QUERY_TIMEOUT.as_millis()
+);
 /// How long past its expiry a verified entry is still trusted by the Host
 /// checks, so an entry that expires between routing a request and checking
 /// its Host does not fail the same request.
@@ -272,6 +285,7 @@ impl HickoryDns {
         // or the clamp would not bound how long a repointed domain lingers.
         options.positive_max_ttl = Some(MAX_POSITIVE_TTL);
         options.timeout = QUERY_ATTEMPT_TIMEOUT;
+        options.attempts = QUERY_RETRIES;
         let resolver = builder
             .build()
             .map_err(|e| format!("building DNS resolver: {e}"))?;
@@ -793,9 +807,11 @@ struct TargetAddrs {
 ///   count as new.
 /// * At most [`NEW_CERTS_PER_WINDOW`] new names per [`NEW_CERT_WINDOW`].
 /// * Of those, at most [`NEW_WILDCARD_CERTS_PER_WINDOW`] that are served by
-///   wildcard DNS: before approving a new name, the node asks for
-///   `_freenet.<random label>.<parent>` (parent = the name minus its first
-///   label), and a contract there means the parent answers any name.
+///   an ordinary wildcard record: before approving a new name, the node asks
+///   for `_freenet.<random label>.<parent>` (parent = the name minus its
+///   first label), and a contract there means the parent answers any name.
+///   A custom authoritative server can answer the probe differently, so this
+///   filters the common case; the overall limit is the hard bound.
 ///
 /// Names with explicit records are further bounded by Let's Encrypt's own
 /// limit of 50 certificates per registered domain per week.
@@ -806,6 +822,8 @@ struct CertBudget {
     /// [`DEFINITE_NEGATIVE_TTL`], so many names under one parent probe it
     /// about once a minute.
     wildcard_parents: moka::sync::Cache<String, bool>,
+    /// Appending to the approved-names file failed (logged once).
+    write_failed: std::sync::atomic::AtomicBool,
 }
 
 struct ApprovedNames {
@@ -815,8 +833,6 @@ struct ApprovedNames {
     file: Option<std::path::PathBuf>,
     /// [`MAX_APPROVED_NAMES`] was reached (logged once).
     full: bool,
-    /// Appending to `file` failed (logged once).
-    write_failed: bool,
 }
 
 #[derive(Default)]
@@ -873,17 +889,13 @@ impl CertBudget {
         }
         let full = names.len() >= MAX_APPROVED_NAMES;
         Self {
-            approved: parking_lot::Mutex::new(ApprovedNames {
-                names,
-                file,
-                full,
-                write_failed: false,
-            }),
+            approved: parking_lot::Mutex::new(ApprovedNames { names, file, full }),
             window: parking_lot::Mutex::new(CertWindow::default()),
             wildcard_parents: moka::sync::Cache::builder()
                 .max_capacity(1024)
                 .time_to_live(DEFINITE_NEGATIVE_TTL)
                 .build(),
+            write_failed: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -900,51 +912,65 @@ impl CertBudget {
     }
 
     /// Approve new name `name` if it still fits in the window, and record it.
+    /// A name already approved (a concurrent ask for it got there first) is
+    /// approved without counting against the window again.
     fn approve(&self, name: &str, wildcard: bool) -> bool {
-        {
-            let mut w = self.window.lock();
-            let now = Instant::now();
-            w.prune(now);
-            if !w.has_room(wildcard) {
-                return false;
+        let file = {
+            // `approved` is held across the window update so two concurrent
+            // asks for one new name count it once. Lock order: `approved`,
+            // then `window`.
+            let mut a = self.approved.lock();
+            if a.names.contains(name) {
+                return true;
             }
-            w.new.push_back(now);
-            if wildcard {
-                w.wildcard.push_back(now);
+            {
+                let mut w = self.window.lock();
+                let now = Instant::now();
+                w.prune(now);
+                if !w.has_room(wildcard) {
+                    return false;
+                }
+                w.new.push_back(now);
+                if wildcard {
+                    w.wildcard.push_back(now);
+                }
             }
-        }
-        let mut a = self.approved.lock();
-        if a.names.len() >= MAX_APPROVED_NAMES {
-            if !a.full {
-                a.full = true;
-                tracing::warn!(
-                    max = MAX_APPROVED_NAMES,
-                    "Custom domains: approved certificate names are full; new names \
-                     are approved but not remembered"
-                );
+            if a.names.len() >= MAX_APPROVED_NAMES {
+                if !a.full {
+                    a.full = true;
+                    tracing::warn!(
+                        max = MAX_APPROVED_NAMES,
+                        "Custom domains: approved certificate names are full; new names \
+                         are approved but not remembered"
+                    );
+                }
+                return true;
             }
-            return true;
-        }
-        if a.names.insert(name.to_string()) {
-            // A short synchronous append, at most `NEW_CERTS_PER_WINDOW` times
-            // an hour.
-            if let Some(path) = a.file.clone() {
-                use std::io::Write;
-                let written = std::fs::OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(&path)
-                    .and_then(|mut f| writeln!(f, "{name}"));
-                if let Err(e) = written {
-                    if !a.write_failed {
-                        a.write_failed = true;
-                        tracing::warn!(
-                            path = %path.display(),
-                            error = %e,
-                            "Custom domains: could not record an approved certificate \
-                             name; it will count as new after a restart"
-                        );
-                    }
+            a.names.insert(name.to_string());
+            a.file.clone()
+        };
+        // A short synchronous append, outside the lock, at most
+        // `NEW_CERTS_PER_WINDOW` times an hour. One `write_all` of the whole
+        // line on an `O_APPEND` file, so concurrent appends do not interleave.
+        if let Some(path) = file {
+            use std::io::Write;
+            let line = format!("{name}\n");
+            let written = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&path)
+                .and_then(|mut f| f.write_all(line.as_bytes()));
+            if let Err(e) = written {
+                if !self
+                    .write_failed
+                    .swap(true, std::sync::atomic::Ordering::Relaxed)
+                {
+                    tracing::warn!(
+                        path = %path.display(),
+                        error = %e,
+                        "Custom domains: could not record an approved certificate \
+                         name; it will count as new after a restart"
+                    );
                 }
             }
         }
@@ -1303,7 +1329,10 @@ impl CustomDomains {
     async fn lookup_shared(self: &Arc<Self>, name: String, kind: LaneKind) -> Arc<LookupReport> {
         let lane = self.lane(kind);
         // The entry API holds the shard lock from the check to the insert, so
-        // two callers can never both start a lookup for one name.
+        // two callers can never both start a lookup for one name. The task is
+        // spawned on the first poll of the shared future, below, after the
+        // lock is released; that poll happens before this function first
+        // yields, so the lookup still always runs.
         let fut = match lane.inflight.entry(name.clone()) {
             dashmap::Entry::Occupied(e) => e.get().clone(),
             dashmap::Entry::Vacant(slot) => {
@@ -1317,23 +1346,24 @@ impl CustomDomains {
                     host: name.clone(),
                     lane: kind,
                 };
-                // Run the lookup as its own task so it always completes (and
-                // releases its permit) even if every waiting request goes away.
-                let handle = crate::config::GlobalExecutor::spawn(async move {
-                    let _permit = permit;
-                    let this = Arc::clone(&guard.domains);
-                    let report = this.lookup_with_timeout(&guard.host).await;
-                    match kind {
-                        LaneKind::Serve => this.store(&guard.host, &report),
-                        LaneKind::Ask => this.store_ask(&guard.host, &report),
-                        LaneKind::Check => {}
-                    }
-                    drop(guard);
-                    Arc::new(report)
-                });
                 let targets = self.targets.clone();
                 let task_name = name.clone();
                 let shared = async move {
+                    // Run the lookup as its own task so it always completes
+                    // (and releases its permit) even if every waiting request
+                    // goes away.
+                    let handle = crate::config::GlobalExecutor::spawn(async move {
+                        let _permit = permit;
+                        let this = Arc::clone(&guard.domains);
+                        let report = this.lookup_with_timeout(&guard.host).await;
+                        match kind {
+                            LaneKind::Serve => this.store(&guard.host, &report),
+                            LaneKind::Ask => this.store_ask(&guard.host, &report),
+                            LaneKind::Check => {}
+                        }
+                        drop(guard);
+                        Arc::new(report)
+                    });
                     match handle.await {
                         Ok(report) => report,
                         Err(e) => {
@@ -2038,11 +2068,16 @@ async fn authorize(domains: &Arc<CustomDomains>, uri: &Uri) -> Response {
     }
     let ok = || (StatusCode::OK, "ok").into_response();
     let refuse = || StatusCode::FORBIDDEN.into_response();
+    let budget = &domains.cert_budget;
     match domains.ask_verdict(&name).await {
         Verdict::Verified(_) => {}
+        // A name approved before is renewed unless DNS definitely says no.
+        // The ACME validation that follows proves the name reaches this
+        // server, so a busy or failing ask lane (a handshake flood, a DNS
+        // outage) must not block renewals.
+        Verdict::Transient(_) if budget.is_approved(&name) => return ok(),
         Verdict::Rejected(_) | Verdict::Transient(_) => return refuse(),
     }
-    let budget = &domains.cert_budget;
     if budget.is_approved(&name) {
         return ok();
     }
@@ -2074,7 +2109,7 @@ async fn authorize(domains: &Arc<CustomDomains>, uri: &Uri) -> Response {
 mod page;
 // Test-only static DNS. Never in a release build (`debug_assertions` is off
 // there) and never in a build without the `testing` feature. Do not widen
-// this cfg: see the module docs.
+// this cfg: see `test_dns.rs`.
 #[cfg(all(debug_assertions, feature = "testing"))]
 pub(crate) mod test_dns;
 #[cfg(test)]
