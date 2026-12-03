@@ -4059,12 +4059,17 @@ pub fn kek_reset(
             .iter()
             .copied()
             .filter(|h| {
-                dir.join(
+                // Only a file that is definitely gone loses its row; any other
+                // error (permissions) keeps it.
+                let path = dir.join(
                     bs58::encode(h)
                         .with_alphabet(bs58::Alphabet::BITCOIN)
                         .into_string(),
+                );
+                !matches!(
+                    fs::symlink_metadata(&path),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound
                 )
-                .is_file()
             })
             .collect();
         if live.len() == hashes.len() {

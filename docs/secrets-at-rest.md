@@ -115,7 +115,8 @@ read one at a time.
 | verifies | (not examined) | normal |
 | absent | none, or some decrypt under the KEK and none fail or are unreadable | recorded now; normal |
 | absent | only legacy ones | unverified: nothing proves the KEK; not recorded |
-| absent | KEK-dependent ones fail and none decrypts | **mismatch** (an upgrade onto the wrong KEK) |
+| absent | some fail, none decrypts, none legacy | **mismatch** (an upgrade onto the wrong KEK) |
+| absent | failing ones beside legacy ones | unverified (the failing ones may predate the KEK) |
 | absent | a mix, or unreadable entries | unverified; not recorded |
 | does not verify | none fail and none are unreadable | the check file was damaged; rewritten, WARN |
 | does not verify | some fail (even alongside ones that decrypt) | **mismatch** |
@@ -132,6 +133,9 @@ carries `secrets_kek_mismatch: true` and `secret_writes_refused_kek_mismatch`.
 Secrets that do not decrypt read as absent, as before. User-scope (hosted)
 secrets are keyed by the user's token, not the node KEK, and are not affected.
 `freenet secrets kek-status` shows the check, the classification and the state.
+If the node is started with `--cipher` / `--nonce` (or `CIPHER` / `NONCE`), pass
+the same to `kek-status`, `kek-reset` and `snapshot-restore`, or blobs written
+under that cipher are counted as undecryptable.
 
 Recovery:
 

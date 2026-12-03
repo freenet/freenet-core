@@ -100,12 +100,35 @@ pub enum SecretsCommand {
     Import(ImportArgs),
 }
 
+/// The node's legacy cipher files, when it is started with `--cipher` /
+/// `--nonce` (or `CIPHER` / `NONCE`). Blobs written under them before the
+/// KEK-derived keys are readable without the KEK, and the KEK check must count
+/// them as such, exactly as the node does.
+#[derive(clap::Args, Clone, Debug, Default)]
+pub struct LegacyCipherArgs {
+    /// The node's `--cipher` file, if it is started with one.
+    #[clap(long, value_parser, env = "CIPHER")]
+    pub cipher: Option<PathBuf>,
+    /// The node's `--nonce` file, if it is started with one.
+    #[clap(long, value_parser, env = "NONCE")]
+    pub nonce: Option<PathBuf>,
+}
+
+impl LegacyCipherArgs {
+    fn load(&self, secrets_dir: &std::path::Path) -> Result<Secrets> {
+        Secrets::load_for_secrets_dir_with(secrets_dir, self.cipher.clone(), self.nonce.clone())
+            .with_context(|| format!("failed to load node secrets from {}", secrets_dir.display()))
+    }
+}
+
 #[derive(clap::Parser, Clone, Debug)]
 pub struct KekStatusArgs {
     /// Path to the node's secrets directory (where `node_kek` /
     /// `kek_backend` / `delegate_cipher` live).
     #[clap(long, value_parser)]
     pub secrets_dir: PathBuf,
+    #[clap(flatten)]
+    pub legacy: LegacyCipherArgs,
 }
 
 #[derive(clap::Parser, Clone, Debug)]
@@ -141,6 +164,8 @@ pub struct KekResetArgs {
     /// Path to the node's secrets directory.
     #[clap(long, value_parser)]
     pub secrets_dir: PathBuf,
+    #[clap(flatten)]
+    pub legacy: LegacyCipherArgs,
     /// Path to the node's database directory (the one holding `db`). Opening it
     /// also confirms the node is stopped: a running node holds its lock.
     #[clap(long, value_parser)]
@@ -184,6 +209,8 @@ pub struct SnapshotListArgs {
 pub struct SnapshotRestoreArgs {
     #[clap(long, value_parser)]
     pub secrets_dir: PathBuf,
+    #[clap(flatten)]
+    pub legacy: LegacyCipherArgs,
     /// bs58-encoded delegate key (copy it from `snapshot-list`).
     #[clap(long)]
     pub delegate: String,
@@ -472,12 +499,7 @@ async fn kek_status(args: KekStatusArgs) -> Result<()> {
     let fp_hex: String = fp[..8].iter().map(|b| format!("{b:02x}")).collect();
     println!("KEK fingerprint (SHA-256[..8]): {fp_hex}");
 
-    let secrets = Secrets::load_for_secrets_dir(&args.secrets_dir).with_context(|| {
-        format!(
-            "failed to load node secrets from {}",
-            args.secrets_dir.display()
-        )
-    })?;
+    let secrets = args.legacy.load(&args.secrets_dir)?;
     let check = inspect_kek_check(&args.secrets_dir, &kek, &secrets);
     let file = match check.check_verifies {
         Some(true) => "verifies",
@@ -530,12 +552,7 @@ async fn kek_reset_cmd(args: KekResetArgs) -> Result<()> {
         .ok_or_else(|| anyhow!("no KEK provisioned in {}", args.secrets_dir.display()))?;
     let kek = load_from_backend(kind, &args.secrets_dir)
         .with_context(|| format!("failed to load KEK from `{kind}` backend"))?;
-    let secrets = Secrets::load_for_secrets_dir(&args.secrets_dir).with_context(|| {
-        format!(
-            "failed to load node secrets from {}",
-            args.secrets_dir.display()
-        )
-    })?;
+    let secrets = args.legacy.load(&args.secrets_dir)?;
     let check = inspect_kek_check(&args.secrets_dir, &kek, &secrets);
     if check.state != KekCheckState::Mismatch {
         bail!(
@@ -557,6 +574,20 @@ async fn kek_reset_cmd(args: KekResetArgs) -> Result<()> {
         "This node's KEK does not match the one that wrote its delegate secrets in {}.",
         args.secrets_dir.display()
     );
+    if let Some(c) = check.census {
+        eprintln!(
+            "Local secrets: {} decrypt under this KEK, {} only under a legacy cipher, {} under \
+             nothing (these would be moved).",
+            c.kek, c.legacy, c.undecryptable
+        );
+        if c.kek > 0 {
+            eprintln!(
+                "WARNING: some secrets DO decrypt under this KEK. The ones that do not may be \
+                 the real data (an older node run with this KEK by mistake). Restoring the \
+                 other KEK may be the better fix."
+            );
+        }
+    }
     eprintln!(
         "kek-reset moves every local delegate secret that decrypts under nothing (with its \
          snapshots, and any key registry that does not decrypt) into a quarantine-<time> \
@@ -640,7 +671,10 @@ fn refuse_if_not_owner(secrets_dir: &std::path::Path) -> Result<()> {
 
 /// Refuse a CLI change to secrets on a node whose KEK is mismatched (#6368):
 /// a snapshot restore also thins snapshot history, which deletes.
-fn refuse_if_kek_mismatched(secrets_dir: &std::path::Path) -> Result<()> {
+fn refuse_if_kek_mismatched(
+    secrets_dir: &std::path::Path,
+    legacy: &LegacyCipherArgs,
+) -> Result<()> {
     let Some(kind) =
         read_backend_marker(secrets_dir).context("failed to read kek_backend marker")?
     else {
@@ -648,8 +682,7 @@ fn refuse_if_kek_mismatched(secrets_dir: &std::path::Path) -> Result<()> {
     };
     let kek = load_from_backend(kind, secrets_dir)
         .with_context(|| format!("failed to load KEK from `{kind}` backend"))?;
-    let secrets = Secrets::load_for_secrets_dir(secrets_dir)
-        .with_context(|| format!("failed to load node secrets from {}", secrets_dir.display()))?;
+    let secrets = legacy.load(secrets_dir)?;
     if inspect_kek_check(secrets_dir, &kek, &secrets).state == KekCheckState::Mismatch {
         bail!(
             "this node's KEK does not match the one that wrote its secrets (see `freenet \
@@ -922,7 +955,7 @@ async fn snapshot_list(args: SnapshotListArgs) -> Result<()> {
 async fn snapshot_restore(args: SnapshotRestoreArgs) -> Result<()> {
     validate_component("delegate", &args.delegate)?;
     validate_component("secret", &args.secret)?;
-    refuse_if_kek_mismatched(&args.secrets_dir)?;
+    refuse_if_kek_mismatched(&args.secrets_dir, &args.legacy)?;
     let delegate_dir = args.secrets_dir.join(&args.delegate);
     let snap_dir = snapshot_dir_for_encoded(&delegate_dir, &args.secret);
     if !snap_dir.is_dir() {
@@ -1494,6 +1527,7 @@ mod tests {
     fn status_args(dir: &std::path::Path) -> KekStatusArgs {
         KekStatusArgs {
             secrets_dir: dir.to_path_buf(),
+            legacy: Default::default(),
         }
     }
 
@@ -1624,6 +1658,7 @@ mod tests {
     ) -> SnapshotRestoreArgs {
         SnapshotRestoreArgs {
             secrets_dir: dir.to_path_buf(),
+            legacy: Default::default(),
             delegate: delegate.to_string(),
             secret: secret.to_string(),
             timestamp_ms,
@@ -2176,6 +2211,7 @@ mod tests {
     fn reset_args(secrets_dir: &std::path::Path, db_dir: &std::path::Path) -> KekResetArgs {
         KekResetArgs {
             secrets_dir: secrets_dir.to_path_buf(),
+            legacy: Default::default(),
             db_dir: db_dir.to_path_buf(),
             yes: true,
         }

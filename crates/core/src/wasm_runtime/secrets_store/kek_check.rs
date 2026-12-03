@@ -118,8 +118,14 @@ pub(crate) fn decide(file: CheckFile, c: &BlobCensus) -> (KekCheckState, CheckAc
         // there is no KEK-dependent data to protect: record it. With legacy
         // blobs only, nothing proves it, so wait for a blob written under it.
         CheckFile::Absent if clean && (c.kek > 0 || c.legacy == 0) => (Verified, Write),
-        // Every KEK-dependent blob fails and none proves the KEK.
-        CheckFile::Absent | CheckFile::Unreadable if c.kek == 0 && c.undecryptable > 0 => {
+        // Every blob fails, none proves the KEK and none predates it: the
+        // shape of an upgrade onto the wrong KEK. With legacy blobs present the
+        // failing ones may predate the KEK too (written under a client-supplied
+        // cipher before #4146, which no node reads), so that stays unverified
+        // rather than freezing writes on a node that has always looked like this.
+        CheckFile::Absent | CheckFile::Unreadable
+            if c.kek == 0 && c.legacy == 0 && c.undecryptable > 0 =>
+        {
             (Mismatch, Keep)
         }
         CheckFile::Absent | CheckFile::Unreadable => (Unverified, Keep),
@@ -375,7 +381,9 @@ mod tests {
             // legacy-only: nothing proves the KEK
             (CheckFile::Absent, c(0, 2, 0, 0), (Unverified, Keep)),
             // upgrade with the wrong KEK already in place
-            (CheckFile::Absent, c(0, 2, 3, 0), (Mismatch, Keep)),
+            (CheckFile::Absent, c(0, 0, 3, 0), (Mismatch, Keep)),
+            // legacy blobs beside failing ones: those may predate the KEK
+            (CheckFile::Absent, c(0, 2, 3, 0), (Unverified, Keep)),
             // mixed, no check to arbitrate
             (CheckFile::Absent, c(3, 0, 1, 0), (Unverified, Keep)),
             // unreadable entries never get a check recorded
@@ -391,6 +399,7 @@ mod tests {
             (CheckFile::Fails, c(3, 0, 0, 1), (Unverified, Keep)),
             (CheckFile::Unreadable, c(3, 0, 0, 0), (Unverified, Keep)),
             (CheckFile::Unreadable, c(0, 0, 3, 0), (Mismatch, Keep)),
+            (CheckFile::Unreadable, c(0, 1, 3, 0), (Unverified, Keep)),
         ];
         for (file, census, want) in cases {
             assert_eq!(decide(file, &census), want, "{file:?} {census:?}");
