@@ -930,7 +930,10 @@ impl OpManager {
         ));
 
         // Start background sweep task for interest expiration
-        crate::ring::interest::InterestManager::start_sweep_task(interest_manager.clone());
+        task_monitor.register(
+            "interest_sweep",
+            crate::ring::interest::InterestManager::start_sweep_task(interest_manager.clone()),
+        );
 
         // Extract streaming config from NodeConfig
         let streaming_threshold = config.config.network_api.streaming_threshold;
@@ -942,7 +945,10 @@ impl OpManager {
 
         // Create orphan stream registry and start GC task
         let orphan_stream_registry = Arc::new(OrphanStreamRegistry::new());
-        OrphanStreamRegistry::start_gc_task(orphan_stream_registry.clone());
+        task_monitor.register(
+            "orphan_stream_gc",
+            OrphanStreamRegistry::start_gc_task(orphan_stream_registry.clone()),
+        );
 
         // Bounded periodic UPDATE-propagation summary emitter (#4281). The
         // background task drains the per-contract counters and logs a single

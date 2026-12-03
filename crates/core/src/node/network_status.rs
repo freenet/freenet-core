@@ -2583,6 +2583,10 @@ pub struct HostingSnapshot {
     /// active at decision time (#5325); may overlap with
     /// `budget_evictions_total`.
     pub resident_overhead_evictions_total: u64,
+    /// Monotonic count of proactive idle-TTL evictions: zero-subscriber
+    /// contracts idle for at least 7 days with at least 2 stable (>= 6h
+    /// connected) strictly closer co-hosts confirmed across a heartbeat window.
+    pub idle_ttl_evictions_total: u64,
 }
 
 /// One hosted contract's demand-driven eviction row for the dashboard.

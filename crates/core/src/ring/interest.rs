@@ -3611,11 +3611,11 @@ impl<T: TimeSource + Sync> InterestManager<T> {
     /// Note: The sweep interval uses real time (tokio::time) for scheduling,
     /// but expiration checking uses the TimeSource. In tests, manually call
     /// `sweep_expired_interests()` after advancing mock time.
-    pub fn start_sweep_task(manager: std::sync::Arc<Self>)
+    pub fn start_sweep_task(manager: std::sync::Arc<Self>) -> tokio::task::JoinHandle<()>
     where
         T: Send + Sync + 'static,
     {
-        GlobalExecutor::spawn(Self::sweep_task(manager));
+        GlobalExecutor::spawn(Self::sweep_task(manager))
     }
 
     /// Background task to sweep expired peer interests.

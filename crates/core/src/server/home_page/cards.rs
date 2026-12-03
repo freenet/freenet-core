@@ -2284,7 +2284,7 @@ pub fn build_hosting_card(snap: &Option<network_status::NetworkStatusSnapshot>) 
     format!(
         r##"<div class="card">
             <div class="card-header"><h2>Demand-driven eviction</h2></div>
-            <p class="empty" style="margin: 0.2rem 0.9rem 0.4rem; font-size: 0.82rem; color: var(--text-muted, #888);">Retention is demand-driven. When over budget the node sheds contracts with the fewest subscribers first — a local client subscription outranks a downstream one, and among contracts with neither, the one with the lowest eviction-recency goes first. A sweep can be triggered by any of several independent pressures: contract state bytes, disk usage, the memory hosted contracts hold to stay up to date (#5325, #5647), or a single zero-demand contract taking a sustained share of the node's update work (#4861).</p>
+            <p class="empty" style="margin: 0.2rem 0.9rem 0.4rem; font-size: 0.82rem; color: var(--text-muted, #888);">Retention is demand-driven. When over budget the node sheds contracts with the fewest subscribers first — a local client subscription outranks a downstream one, and among contracts with neither, the one with the lowest eviction-recency goes first. A sweep can be triggered by any of several independent pressures: contract state bytes, disk usage, the memory hosted contracts hold to stay up to date (#5325, #5647), a single zero-demand contract taking a sustained share of the node's update work (#4861), or proactive idle-TTL shedding once a zero-subscriber contract has been idle for 7 days with confirmed stable closer co-hosts.</p>
             {binding}
             <div class="g-verdict-row">
                 <div class="g-norms">
@@ -2307,6 +2307,7 @@ pub fn build_hosting_card(snap: &Option<network_status::NetworkStatusSnapshot>) 
                     <div class="g-norm" title="{memory_tooltip}"><div class="g-norm-label">Contract memory</div><div class="g-norm-value">{memory_used} / {memory_budget}</div></div>
                     <div class="g-norm"><div class="g-norm-label">Memory headroom</div><div class="g-norm-value">{memory_headroom}</div></div>
                     <div class="g-norm" title="Evictions where contract memory was the active pressure (#5325). May overlap with budget evictions."><div class="g-norm-label">Memory-pressure evictions</div><div class="g-norm-value">{resident_overhead_evictions}</div></div>
+                    <div class="g-norm" title="Proactive idle-TTL evictions: zero-subscriber contracts idle (no GET/PUT, local access, or subscription activity) for at least 7 days that are confirmed hosted by at least 2 strictly closer neighbors continuously connected for at least 6 hours. Independent of budget/memory pressure; disjoint from budget evictions."><div class="g-norm-label">Idle-TTL evictions</div><div class="g-norm-value">{idle_ttl_evictions}</div></div>
                 </div>
             </div>
             <div class="table-wrap">
@@ -2338,6 +2339,7 @@ pub fn build_hosting_card(snap: &Option<network_status::NetworkStatusSnapshot>) 
                 .saturating_sub(h.resident_overhead_bytes)
         ),
         resident_overhead_evictions = h.resident_overhead_evictions_total,
+        idle_ttl_evictions = h.idle_ttl_evictions_total,
         rows = rows,
         footer = footer,
     )

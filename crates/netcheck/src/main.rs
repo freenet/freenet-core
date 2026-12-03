@@ -4,7 +4,7 @@
 //! WebSocket API, then boots a fresh ephemeral peer (empty data dir, so it
 //! cannot hold any replica) that joins through a *different* gateway and
 //! GETs everything back, including contracts published by previous runs
-//! (24h / 48h / 7d retention windows). Talks only to public node APIs;
+//! (24h / 48h / 7d / 15d retention windows). Talks only to public node APIs;
 //! never links freenet-core.
 
 mod client;

@@ -5784,6 +5784,7 @@ impl Ring {
             resident_overhead_budget_bytes: stats.resident_overhead_budget_bytes,
             resident_overhead_bytes: stats.resident_overhead_bytes,
             resident_overhead_evictions_total: stats.resident_overhead_evictions_total,
+            idle_ttl_evictions_total: stats.idle_ttl_evictions_total,
         }
     }
 
@@ -6348,7 +6349,11 @@ impl Ring {
                 let Some(op_manager) = self.upgrade_op_manager() else {
                     return std::collections::HashSet::new();
                 };
-                let connected_peers = self.connection_manager.connected_peer_locations_and_keys();
+                let connected_peers = self
+                    .connection_manager
+                    .connected_peer_locations_and_keys_min_age(
+                        hosting::MIN_CO_HOST_CONNECTION_AGE_FOR_IDLE_EVICTION,
+                    );
                 op_manager
                     .neighbor_hosting
                     .contracts_with_closer_co_host_quorum(
@@ -11804,6 +11809,16 @@ mod cost_pressure_seam_tests {
     /// A real `OpManager` whose ring has been attached the production way
     /// (`Ring::attach_op_manager`), for the #5647/#5781 wiring tests.
     async fn attached_op_manager(id: &str) -> std::sync::Arc<crate::node::OpManager> {
+        let (op_manager, _task_monitor) = attached_op_manager_with_monitor(id).await;
+        op_manager
+    }
+
+    async fn attached_op_manager_with_monitor(
+        id: &str,
+    ) -> (
+        std::sync::Arc<crate::node::OpManager>,
+        crate::node::background_task_monitor::BackgroundTaskMonitor,
+    ) {
         let config_args = crate::config::ConfigArgs {
             id: Some(id.to_string()),
             mode: Some(crate::contract::OperationMode::Local),
@@ -11832,6 +11847,17 @@ mod cost_pressure_seam_tests {
             .expect("build OpManager"),
         );
         op_manager.ring.attach_op_manager(&op_manager);
+        (op_manager, task_monitor)
+    }
+
+    /// Variant of [`attached_op_manager`] for `#[tokio::test(start_paused = true)]`
+    /// tests that advance virtual time by days: aborts all spawned background
+    /// tasks immediately (before any yield) so detached periodic loops cannot
+    /// burst-tick, mutate `GlobalRng`, or prune synthetic test connections.
+    async fn attached_op_manager_quiet(id: &str) -> std::sync::Arc<crate::node::OpManager> {
+        let (op_manager, task_monitor) = attached_op_manager_with_monitor(id).await;
+        op_manager.ring.trigger_shutdown();
+        task_monitor.abort_all();
         op_manager
     }
 
@@ -11997,7 +12023,7 @@ mod cost_pressure_seam_tests {
         use crate::ring::Location;
         use crate::transport::TransportPublicKey;
 
-        let op_manager = attached_op_manager("idle-ttl-sweep-e2e").await;
+        let op_manager = attached_op_manager_quiet("idle-ttl-sweep-e2e").await;
         let key_shed = wiring_key(101);
         let key_farther_only = wiring_key(102);
         let key_one_closer = wiring_key(103);
@@ -12089,13 +12115,25 @@ mod cost_pressure_seam_tests {
                     .add_connection(loc, addr, pk, false)
             );
         }
-        // Verify connected_peer_locations_and_keys excludes self and deduplicates.
+        // Verify connected_peer_locations_and_keys_min_age returns all 5 peers
+        // at min_age=0 and filters out newly connected peers until min_age
+        // elapses (self-exclusion and deduplication are tested directly in
+        // `connection_manager::tests`).
         let snap = op_manager
             .ring
             .connection_manager
-            .connected_peer_locations_and_keys();
+            .connected_peer_locations_and_keys_min_age(Duration::ZERO);
         assert_eq!(snap.len(), 5);
-        assert!(snap.iter().all(|(_, pk)| pk != own_pk.as_ref()));
+        assert!(
+            op_manager
+                .ring
+                .connection_manager
+                .connected_peer_locations_and_keys_min_age(
+                    crate::ring::hosting::MIN_CO_HOST_CONNECTION_AGE_FOR_IDLE_EVICTION,
+                )
+                .is_empty(),
+            "freshly connected peers must not satisfy MIN_CO_HOST_CONNECTION_AGE_FOR_IDLE_EVICTION"
+        );
 
         let _ = op_manager.neighbor_hosting.handle_message(
             &pk_c1,
@@ -12172,6 +12210,187 @@ mod cost_pressure_seam_tests {
         assert!(!op_manager.ring.is_hosting_contract(&key_shed));
         assert!(op_manager.ring.is_hosting_contract(&key_farther_only));
         assert!(op_manager.ring.is_hosting_contract(&key_one_closer));
+        assert_eq!(
+            op_manager
+                .ring
+                .hosting_manager
+                .hosting_cache_stats()
+                .idle_ttl_evictions_total,
+            1
+        );
+        assert_eq!(
+            op_manager
+                .ring
+                .dashboard_hosting_snapshot()
+                .idle_ttl_evictions_total,
+            1,
+            "local dashboard HostingSnapshot must surface idle_ttl_evictions_total"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn sweep_expired_hosting_ignores_transient_closer_co_hosts_below_min_connection_age() {
+        use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+        use std::time::Duration;
+
+        use crate::message::NeighborHostingMessage;
+        use crate::node::neighbor_hosting::is_strictly_closer_peer;
+        use crate::ring::Location;
+        use crate::ring::hosting::{
+            IDLE_CONTRACT_TTL, IDLE_QUORUM_CONFIRMATION_WINDOW,
+            MIN_CO_HOST_CONNECTION_AGE_FOR_IDLE_EVICTION,
+        };
+        use crate::transport::TransportPublicKey;
+
+        let op_manager = attached_op_manager_quiet("idle-ttl-transient-cohost-gate").await;
+        let key = wiring_key(104);
+        let contract_loc = Location::from(&key);
+
+        let own_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 40_100);
+        op_manager
+            .ring
+            .connection_manager
+            .set_own_addr_local_for_test(own_addr);
+        let my_loc = op_manager
+            .ring
+            .connection_manager
+            .own_location()
+            .location()
+            .expect("own_addr sets address-derived location");
+        let own_pk = op_manager.ring.connection_manager.pub_key.clone();
+
+        let stable_loc = Location::new((contract_loc.as_f64() + 0.001).rem_euclid(1.0));
+        let transient_loc = Location::new((contract_loc.as_f64() + 0.002).rem_euclid(1.0));
+        let pk_stable = TransportPublicKey::from_bytes([21u8; 32]);
+        let pk_transient = TransportPublicKey::from_bytes([22u8; 32]);
+        assert!(is_strictly_closer_peer(
+            contract_loc,
+            my_loc,
+            own_pk.as_ref(),
+            stable_loc,
+            &pk_stable
+        ));
+        assert!(is_strictly_closer_peer(
+            contract_loc,
+            my_loc,
+            own_pk.as_ref(),
+            transient_loc,
+            &pk_transient
+        ));
+
+        // Connect only the first (stable) closer co-host at t = 0.
+        let addr_stable = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 42_001);
+        assert!(op_manager.ring.connection_manager.add_connection(
+            stable_loc,
+            addr_stable,
+            pk_stable.clone(),
+            false,
+        ));
+        let _ = op_manager.neighbor_hosting.handle_message(
+            &pk_stable,
+            NeighborHostingMessage::HostingStateResponse {
+                contracts: vec![*key.id()],
+            },
+        );
+
+        op_manager.ring.hosting_manager.record_contract_access(
+            key,
+            1024,
+            crate::ring::hosting::AccessType::Put,
+            crate::ring::hosting::HostingCause::Other,
+        );
+
+        // Advance past IDLE_CONTRACT_TTL so `key` is idle-eligible and `pk_stable`
+        // is well past MIN_CO_HOST_CONNECTION_AGE_FOR_IDLE_EVICTION.
+        tokio::time::advance(IDLE_CONTRACT_TTL + Duration::from_secs(60)).await;
+
+        // Now connect a second closer co-host (`pk_transient`) and have it advertise `key`.
+        let addr_transient = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 42_002);
+        assert!(op_manager.ring.connection_manager.add_connection(
+            transient_loc,
+            addr_transient,
+            pk_transient.clone(),
+            false,
+        ));
+        let _ = op_manager.neighbor_hosting.handle_message(
+            &pk_transient,
+            NeighborHostingMessage::HostingStateResponse {
+                contracts: vec![*key.id()],
+            },
+        );
+
+        // While `pk_transient` is below MIN_CO_HOST_CONNECTION_AGE_FOR_IDLE_EVICTION,
+        // even holding the connection past IDLE_QUORUM_CONFIRMATION_WINDOW must NOT
+        // arm quorum or evict the contract.
+        assert!(op_manager.ring.sweep_expired_hosting().expired.is_empty());
+        tokio::time::advance(IDLE_QUORUM_CONFIRMATION_WINDOW + Duration::from_secs(60)).await;
+        assert!(op_manager.ring.sweep_expired_hosting().expired.is_empty());
+        assert!(op_manager.ring.is_hosting_contract(&key));
+
+        // Just 1 second short of MIN_CO_HOST_CONNECTION_AGE_FOR_IDLE_EVICTION:
+        // still ineligible.
+        let remaining_to_just_before = MIN_CO_HOST_CONNECTION_AGE_FOR_IDLE_EVICTION
+            - (IDLE_QUORUM_CONFIRMATION_WINDOW + Duration::from_secs(60))
+            - Duration::from_secs(1);
+        tokio::time::advance(remaining_to_just_before).await;
+        assert_eq!(
+            op_manager
+                .ring
+                .connection_manager
+                .connected_peer_locations_and_keys_min_age(
+                    MIN_CO_HOST_CONNECTION_AGE_FOR_IDLE_EVICTION,
+                )
+                .len(),
+            1,
+            "only pk_stable may qualify 1s before pk_transient reaches min connection age"
+        );
+        assert!(op_manager.ring.sweep_expired_hosting().expired.is_empty());
+        assert!(op_manager.ring.is_hosting_contract(&key));
+
+        // Reaching MIN_CO_HOST_CONNECTION_AGE_FOR_IDLE_EVICTION arms quorum without
+        // evicting until IDLE_QUORUM_CONFIRMATION_WINDOW elapses.
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert_eq!(
+            op_manager
+                .ring
+                .connection_manager
+                .connected_peer_locations_and_keys_min_age(
+                    MIN_CO_HOST_CONNECTION_AGE_FOR_IDLE_EVICTION,
+                )
+                .len(),
+            2,
+            "both pk_stable and pk_transient must qualify once min connection age elapses"
+        );
+        assert!(op_manager.ring.sweep_expired_hosting().expired.is_empty());
+        assert!(op_manager.ring.is_hosting_contract(&key));
+        assert_eq!(
+            op_manager
+                .ring
+                .hosting_manager
+                .hosting_cache_stats()
+                .idle_ttl_evictions_total,
+            0
+        );
+
+        // 1 second before IDLE_QUORUM_CONFIRMATION_WINDOW elapses: proves quorum
+        // was armed at t = 6h (not earlier) and still does not evict yet.
+        tokio::time::advance(IDLE_QUORUM_CONFIRMATION_WINDOW - Duration::from_secs(1)).await;
+        assert!(op_manager.ring.sweep_expired_hosting().expired.is_empty());
+        assert!(op_manager.ring.is_hosting_contract(&key));
+        assert_eq!(
+            op_manager
+                .ring
+                .hosting_manager
+                .hosting_cache_stats()
+                .idle_ttl_evictions_total,
+            0
+        );
+
+        tokio::time::advance(Duration::from_secs(1)).await;
+        let sweep = op_manager.ring.sweep_expired_hosting();
+        assert_eq!(sweep.expired.len(), 1);
+        assert_eq!(sweep.expired[0].0, key);
+        assert!(!op_manager.ring.is_hosting_contract(&key));
         assert_eq!(
             op_manager
                 .ring
