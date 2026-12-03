@@ -1589,10 +1589,11 @@ CRITICAL_STEPS=(
     "attach-to-release|Check out the canary script|none"
     "attach-to-release|Check the crates.io credential is present|none"
     "attach-to-release|Upload binaries to release|none"
-    # #6564 hybrid signing gates: each must run unconditionally.
+    # #6564 hybrid signing gates: each must run unconditionally (or, for the
+    # online signing step, exactly when not in recovery mode).
     "attach-to-release|Refuse placeholder release keys|none"
     "attach-to-release|Build the release signing tool|none"
-    "attach-to-release|Sign SHA256SUMS.txt (hybrid signature set)|none"
+    "attach-to-release|Sign SHA256SUMS.txt (hybrid signature set)|exact:env.RECOVERY_SIGNATURE != 'true'"
     "attach-to-release|Verify the draft's signature set with this release's binary|none"
     "attach-to-release|Verify the draft's signature set with the previous release's binary|none"
     "attach-to-release|Auto-update pre-flight canary (blocks publish)|none"

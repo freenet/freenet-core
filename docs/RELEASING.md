@@ -231,13 +231,49 @@ baked-in key set decodes) is also never a strike: it is a fault in that build.
 Rolling back to a release older than #6564 means classical (Ed25519-only)
 checks again, which is why `.sig` stays published and correct.
 
-#### Recovery signing (MANUAL until the automated path lands)
+#### Recovery signing
 
 Use only when the online release key material (the Ed25519 release key, the PQ
 seed, or both) is lost or must be retired. Nodes since #6564 accept a release
-verified by the recovery key set. This path is manual: no workflow input
-automates it yet, and none of the automated draft gates, Gate A, the crates.io
-publish or Gate B run for it.
+verified by the recovery key set. Every step below works with the lost
+secrets unset.
+
+1. Cut with the recovery input:
+   `gh workflow run release.yml -f version=X.Y.Z -f ship_sha=<sha> -f recovery_signature=true`.
+   `validate` then only warns about a missing `FREENET_RELEASE_SIGNING_KEY` or
+   `FREENET_RELEASE_PQ_SIGNING_SEED` (the baked-in key sets must still be the
+   real ones), and the tag is annotated `Freenet-Release-Signing: recovery`.
+   For a tag that already exists, dispatch
+   `gh workflow run cross-compile.yml --ref vX.Y.Z -f recovery_signature=true`
+   instead.
+   - **A recovery tag cannot be switched back to normal signing.** The
+     annotation is part of the tag, and every run for that tag takes the
+     recovery path. Cut the next version to sign normally.
+   - **The `release.yml` input does nothing on an existing tag**: re-running a
+     cut whose tag was already pushed does not re-tag it, so a normal tag stays
+     normal. Use the `cross-compile.yml` input for that tag instead.
+2. Pass 1: `cross-compile.yml` skips the online hybrid signing, signs `.sig`
+   only if `FREENET_RELEASE_SIGNING_KEY` is present (a warning otherwise),
+   uploads the assets and `SHA256SUMS.txt` to the draft, prints the sha256 of
+   that manifest, posts an "awaiting offline signature" notice with it to the
+   dev room, and stops (the job fails on purpose; the pre-flight failure notice
+   is not sent).
+3. On the offline machine, download `SHA256SUMS.txt` from the draft and check
+   its sha256 equals the value in the log and the notice. Sign only if it
+   does:
+   `freenet-release-sign sign --seed-file <recovery seed> --derive-ed25519 --manifest SHA256SUMS.txt --keyset recovery-keyset.bin --out SHA256SUMS.txt.sigset`.
+4. `gh release upload vX.Y.Z SHA256SUMS.txt.sigset`, then "Re-run failed jobs"
+   on the same run. Pass 2 rebuilds the manifest from the same build
+   artifacts (packaging is reproducible, `scripts/package-release-assets.sh`)
+   and refuses to continue unless the draft's `SHA256SUMS.txt` is
+   byte-for-byte identical (`cmp`). It then verifies the draft with
+   `--expect recovery` (this release, the previous release and the oldest
+   hybrid release), runs Gate A and publishes.
+
+##### Manual fallback
+
+If the automated path cannot run, the same steps by hand. None of the
+automated draft gates, Gate A, the crates.io publish or Gate B run for it.
 
 1. **Build from the tag with CI, as normal.** First make sure CI cannot sign
    with the old key material:

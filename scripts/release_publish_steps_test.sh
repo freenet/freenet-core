@@ -74,10 +74,11 @@ case "$1 $2" in
 esac
 exit 0
 EOF
-# zip <archive> <file>: the real one is not needed to test the step's control flow.
+# zip [options] <archive> <file>: the real one is not needed to test the step's
+# control flow (the reproducibility test in release-sigset-gate_test.sh uses it).
 cat > "$STUBS/zip" <<'EOF'
 #!/usr/bin/env bash
-[ -f "$2" ] && : > "$1"
+[ -f "${@: -1}" ] && : > "${@: -2:1}"
 EOF
 chmod +x "$STUBS/gh" "$STUBS/zip"
 
@@ -215,6 +216,13 @@ if load_step "$CROSS_YML" attach-to-release "Prepare release assets" "$ASSETS"; 
         echo bin > "$a/x86_64-windows-freenet/freenet.exe"
         echo bin > "$a/x86_64-windows-fdev/fdev.exe"
         echo dmg > "$a/macos-dmg/Freenet-9.9.9.dmg"
+        # The step packages with the release source's script, dated by the
+        # tagged commit (#6564 reproducible packaging).
+        mkdir -p "$ASSETS/work/_src/scripts"
+        cp "$REPO_ROOT/scripts/package-release-assets.sh" "$ASSETS/work/_src/scripts/"
+        git -C "$ASSETS/work/_src" init -q
+        git -C "$ASSETS/work/_src" -c user.name=t -c user.email=t@t -c commit.gpgsign=false \
+            commit -q --allow-empty -m fixture
     }
     make_artifacts
     check "Prepare release assets: a full artifact set packages" \
@@ -231,10 +239,10 @@ if load_step "$CROSS_YML" attach-to-release "Prepare release assets" "$ASSETS"; 
     rm -rf "$ASSETS/work/artifacts/x86_64-windows-fdev"
     rc=$(run_step "$ASSETS")
     check "Prepare release assets: a missing Windows artifact fails the step" "$([ "$rc" -ne 0 ] && echo failed || echo "passed rc=$rc")" "failed"
-    check "Prepare release assets: runs under set -euo pipefail" \
-        "$(grep -cxF 'set -euo pipefail' "$ASSETS/step.sh")" "1"
+    check "Prepare release assets: the packaging script runs under set -euo pipefail" \
+        "$(grep -cxF 'set -euo pipefail' "$REPO_ROOT/scripts/package-release-assets.sh")" "1"
     check "Prepare release assets: no 'cd artifacts/... && tar' form" \
-        "$(grep -cE 'cd artifacts/.*&&.*tar' "$ASSETS/step.sh")" "0"
+        "$(grep -cE 'cd artifacts/.*&&.*tar' "$ASSETS/step.sh" "$REPO_ROOT/scripts/package-release-assets.sh" | awk -F: '{n += $NF} END {print n}')" "0"
 fi
 
 # --- 3. cross-compile.yml: structure the steps above cannot see ----------------

@@ -2,6 +2,17 @@ name: Build and Cross-Compile
 
 on:
   workflow_dispatch:
+    inputs:
+      # #6564 recovery signing. Only for a release whose ONLINE release key
+      # material is lost or retired. Dispatch with `--ref vX.Y.Z`; see
+      # docs/RELEASING.md, "Recovery signing", before using it.
+      # A tag push selects the same mode through a
+      # `Freenet-Release-Signing: recovery` line in the tag annotation, which
+      # release.yml writes when dispatched with its own recovery_signature.
+      recovery_signature:
+        description: "RECOVERY ONLY: publish with an offline-made SHA256SUMS.txt.sigset from the recovery key set (see docs/RELEASING.md)"
+        type: boolean
+        default: false
   # Skip PRs - only build on main and releases to reduce CI costs
   push:
     branches: [main]
@@ -623,6 +634,14 @@ jobs:
       contents: write
 
     outputs:
+      # #6564 recovery signing: 'true' or 'false', set by "Resolve the signing
+      # mode". Gate B reads it.
+      recovery_signature: ${{ steps.signing_mode.outputs.recovery_signature }}
+      # 'true' only when the recovery upload stopped the run ON PURPOSE to wait
+      # for the offline signature set. The failure notice skips that case.
+      awaiting_offline_sigset: ${{ steps.upload.outputs.awaiting_offline_sigset }}
+      # sha256 of the manifest this run built, for the awaiting notice.
+      manifest_sha256: ${{ steps.upload.outputs.manifest_sha256 }}
       # 'true' when "Publish release" made this release GitHub's latest,
       # 'false' for a recovery un-draft of an older tag. Gate B skips on
       # 'false': it waits for this release to become latest, which it never
@@ -688,6 +707,32 @@ jobs:
       - name: Refuse placeholder release keys
         run: bash _src/scripts/check-release-keys.sh _src
 
+      # #6564. Recovery signing is chosen by the dispatch input or, for a tag
+      # push, by a `Freenet-Release-Signing: recovery` line in the tag's
+      # annotation (release.yml writes it). Exported as RECOVERY_SIGNATURE; an
+      # unset value means a normal release, which needs every online key.
+      - name: Resolve the signing mode
+        id: signing_mode
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }} # coalesce-exempt: read-only tag lookup; emits no downstream event
+          DISPATCH_RECOVERY: ${{ inputs.recovery_signature }}
+        run: |
+          set -euo pipefail
+          TAG_NAME="${GITHUB_REF#refs/tags/}"
+          OBJ="$(gh api "repos/${{ github.repository }}/git/ref/tags/$TAG_NAME" --jq '.object.type + " " + .object.sha')"
+          MSG=""
+          if [ "${OBJ%% *}" = tag ]; then
+            MSG="$(gh api "repos/${{ github.repository }}/git/tags/${OBJ#* }" --jq .message)"
+          fi
+          MODE="$(bash _src/scripts/release-sigset-gate.sh signing-mode "${DISPATCH_RECOVERY:-false}" <<<"$MSG")"
+          echo "RECOVERY_SIGNATURE=$MODE" >> "$GITHUB_ENV"
+          echo "recovery_signature=$MODE" >> "$GITHUB_OUTPUT"
+          echo "Recovery signing: $MODE"
+
+      - name: Announce recovery signing mode
+        if: env.RECOVERY_SIGNATURE == 'true'
+        run: |
+          echo "::warning title=RECOVERY SIGNING::This release is being published with an OFFLINE signature set from the RECOVERY key set. The online release key set is not used. If the Ed25519 release key is lost, SHA256SUMS.txt.sig is not published: nodes older than #6564, scripts/install.sh, scripts/install.ps1, gateway-auto-update.sh and the Docker builds CANNOT install this release. See docs/RELEASING.md, 'Recovery signing'."
 
       # Built here, before the artifacts and well before the Gate A window, for
       # the same reason the toolchain is materialised above.
@@ -768,44 +813,10 @@ jobs:
           path: artifacts/macos-dmg
 
       - name: Prepare release assets
-        run: |
-          # Each archive is ONE command (`tar -C`, or zip in a subshell) so
-          # that `set -e` sees its status. The old `cd X && tar ... && cd ../..`
-          # form hid a failed tar from errexit (only the last command of an &&
-          # list counts) and left the shell in the wrong directory.
-          set -euo pipefail
-          # Create tar.gz files for each binary with binstall-compatible naming
-          # Linux x86_64 (musl for maximum compatibility)
-          tar -czvf freenet-x86_64-unknown-linux-musl.tar.gz -C artifacts/x86_64-linux-freenet freenet
-          tar -czvf fdev-x86_64-unknown-linux-musl.tar.gz -C artifacts/x86_64-linux-fdev fdev
-
-          # Linux ARM64 (musl for maximum compatibility)
-          tar -czvf freenet-aarch64-unknown-linux-musl.tar.gz -C artifacts/arm64-linux-freenet freenet
-          tar -czvf fdev-aarch64-unknown-linux-musl.tar.gz -C artifacts/arm64-linux-fdev fdev
-
-          # macOS ARM64
-          tar -czvf freenet-aarch64-apple-darwin.tar.gz -C artifacts/arm64-macos-freenet freenet
-          tar -czvf fdev-aarch64-apple-darwin.tar.gz -C artifacts/arm64-macos-fdev fdev
-
-          # macOS x86_64
-          tar -czvf freenet-x86_64-apple-darwin.tar.gz -C artifacts/x86_64-macos-freenet freenet
-          tar -czvf fdev-x86_64-apple-darwin.tar.gz -C artifacts/x86_64-macos-fdev fdev
-
-          # Windows x86_64 (zip for backwards compat + bare exe for direct download)
-          (cd artifacts/x86_64-windows-freenet && zip ../../freenet-x86_64-pc-windows-msvc.zip freenet.exe)
-          (cd artifacts/x86_64-windows-fdev && zip ../../fdev-x86_64-pc-windows-msvc.zip fdev.exe)
-          cp artifacts/x86_64-windows-freenet/freenet.exe freenet.exe
-
-          # macOS universal installer (signed + notarized)
-          # Upload both the versioned name (Freenet-X.Y.Z.dmg) and a
-          # stable alias (Freenet.dmg) so the quickstart page can link
-          # to /releases/latest/download/Freenet.dmg without hardcoding
-          # a version.
-          cp artifacts/macos-dmg/Freenet-*.dmg .
-          cp artifacts/macos-dmg/Freenet-*.dmg Freenet.dmg
-
-          # Display the created files
-          ls -lh *.tar.gz *.zip *.exe *.dmg
+        # Reproducible packaging (#6564 recovery signing re-builds the manifest
+        # on the re-run and requires it to be identical). The epoch is the
+        # tagged commit's time.
+        run: bash _src/scripts/package-release-assets.sh "$(git -C _src log -1 --format=%ct)"
 
       - name: Generate SHA256 checksums
         run: |
@@ -843,6 +854,12 @@ jobs:
           if [ ! -s SHA256SUMS.txt ]; then
             echo "::error::SHA256SUMS.txt is missing or empty; refusing to sign."
             exit 1
+          fi
+          # #6564 recovery mode with the Ed25519 release key lost: no .sig.
+          KEY_PRESENT=false
+          [ -n "${FREENET_RELEASE_SIGNING_KEY:-}" ] && KEY_PRESENT=true
+          if [ "$(bash _src/scripts/release-sigset-gate.sh sig-policy "${RECOVERY_SIGNATURE:-false}" "$KEY_PRESENT" || true)" = skip ]; then
+            exit 0
           fi
           if [ -z "${FREENET_RELEASE_SIGNING_KEY:-}" ]; then
             # Refuse. Every release since #4587 is signed, and clients require
@@ -891,6 +908,9 @@ jobs:
       # gateway-auto-update.sh and the Docker builds verify only that, and
       # rolling back to a pre-#6564 release relies on it.
       - name: Sign SHA256SUMS.txt (hybrid signature set)
+        # In recovery mode the signature set is made OFFLINE (recovery key set)
+        # and uploaded to the draft by hand; see the upload step.
+        if: env.RECOVERY_SIGNATURE != 'true'
         env:
           FREENET_RELEASE_SIGNING_KEY: ${{ secrets.FREENET_RELEASE_SIGNING_KEY }}
           FREENET_RELEASE_PQ_SIGNING_SEED: ${{ secrets.FREENET_RELEASE_PQ_SIGNING_SEED }}
@@ -947,6 +967,7 @@ jobs:
           overwrite: true
 
       - name: Upload binaries to release
+        id: upload
         env:
           # Coalesce on RELEASE_PAT so the `gh release edit --draft=false`
           # below fires a `release.published` event that downstream workflows
@@ -967,6 +988,15 @@ jobs:
           done
           ASSETS="$ASSETS SHA256SUMS.txt"
 
+          if [ "${RECOVERY_SIGNATURE:-false}" = true ]; then
+            # #6564 recovery mode. Pass 1 uploads and stops the run on
+            # purpose, printing the manifest's sha256 for the offline signer.
+            # Pass 2 (after the .sigset is uploaded) uploads nothing and fails
+            # unless the draft's manifest is byte-for-byte this run's, which
+            # packaging is reproducible to allow.
+            bash _src/scripts/release-sigset-gate.sh recovery-upload "$TAG_NAME" "${{ github.repository }}" $ASSETS
+            exit 0
+          fi
 
           # Attach the detached signature. Clients, Docker builds, and installers
           # require a signed manifest, so refuse to upload if the signature is missing.
@@ -1006,7 +1036,11 @@ jobs:
           ls -l "$DRAFT_DIR"
           BIN_DIR="$(mktemp -d)"
           tar -xzf freenet-x86_64-unknown-linux-musl.tar.gz -C "$BIN_DIR" freenet
-          "$BIN_DIR/freenet" verify-release "$DRAFT_DIR" --expect release
+          # The release key set, except in recovery mode.
+          EXPECT=release
+          if [ "${RECOVERY_SIGNATURE:-false}" = true ]; then EXPECT=recovery; fi
+          echo "SIGSET_EXPECT=$EXPECT" >> "$GITHUB_ENV"
+          "$BIN_DIR/freenet" verify-release "$DRAFT_DIR" --expect "$EXPECT"
 
       # #6564. The fleet updates FROM the previous release, so ITS verifier
       # decides whether nodes can install this one. This is the gate against a
@@ -1061,7 +1095,7 @@ jobs:
               FIRST_ARGS=("$FIRST_VERSION" "$(fetch "$FIRST_VERSION")")
             fi
           fi
-          bash "$GATE" run "$THIS_VERSION" "$PREV_VERSION" "$DRAFT_DIR" release \
+          bash "$GATE" run "$THIS_VERSION" "$PREV_VERSION" "$DRAFT_DIR" "$SIGSET_EXPECT" \
             "$PREV_BIN" "${FIRST_ARGS[@]}"
 
       # The crates.io credential is checked HERE: AFTER the binaries are
@@ -1431,12 +1465,19 @@ jobs:
       # variable and matched with a glob (no pipe into `grep -q` under pipefail).
       - name: Published release lists the hybrid signature set
         env:
+          RECOVERY_SIGNATURE: ${{ needs.attach-to-release.outputs.recovery_signature }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }} # coalesce-exempt: read-only release view; emits no downstream event
         run: |
           set -euo pipefail
           TAG_NAME="${GITHUB_REF#refs/tags/}"
           NAMES="$(gh release view "$TAG_NAME" --repo ${{ github.repository }} --json assets --jq '.assets[].name')"
-          for want in SHA256SUMS.txt SHA256SUMS.txt.sigset SHA256SUMS.txt.sig; do
+          WANT="SHA256SUMS.txt SHA256SUMS.txt.sigset SHA256SUMS.txt.sig"
+          if [ "$RECOVERY_SIGNATURE" = true ]; then
+            # A recovery release may lack .sig (Ed25519 release key lost).
+            WANT="SHA256SUMS.txt SHA256SUMS.txt.sigset"
+            echo "::warning::RECOVERY release: SHA256SUMS.txt.sig is not required here."
+          fi
+          for want in $WANT; do
             if [[ $'\n'"$NAMES"$'\n' != *$'\n'"$want"$'\n'* ]]; then
               echo "::error::published release $TAG_NAME does not list $want; nodes since #6564 cannot install it."
               exit 1
@@ -1487,6 +1528,26 @@ jobs:
   # 'skipped' and no message went out — leaving a release stuck as an
   # unpublished draft with nobody told. That is precisely the
   # silent-fail-closed shape this whole change exists to remove.
+  # #6564 recovery signing: the first pass stops on purpose to wait for the
+  # offline signature set. Say so, with the manifest hash the signer must
+  # check, instead of staying silent (the failure notice below skips this).
+  notify-awaiting-offline-signature:
+    name: Notify dev room that a recovery release awaits its offline signature
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    needs: attach-to-release
+    if: always() && startsWith(github.ref, 'refs/tags/v') && needs.attach-to-release.outputs.awaiting_offline_sigset == 'true'
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v7
+      - name: Post the awaiting-signature notice
+        uses: ./.github/actions/river-dev-notify
+        with:
+          message: "RECOVERY RELEASE ${{ github.ref_name }} is a draft AWAITING its offline signature set (recovery key set). Before signing, the signer must check that the draft's SHA256SUMS.txt has sha256 ${{ needs.attach-to-release.outputs.manifest_sha256 }}. Then upload SHA256SUMS.txt.sigset and use 'Re-run failed jobs' on this run (docs/RELEASING.md, 'Recovery signing'). ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+          bot-config: ${{ secrets.RIVER_DEV_BOT_CONFIG }}
+          room-id: ${{ secrets.RIVER_DEV_ROOM_ID }}
+          gateway-url: ${{ secrets.RIVER_GATEWAY_URL }}
+
   notify-auto-update-canary-failure:
     name: Notify dev room if the release pre-flight failed
     runs-on: ubuntu-latest
@@ -1494,6 +1555,7 @@ jobs:
     needs: [attach-to-release, auto-update-selfupdate-canary]
     if: |
       always() && startsWith(github.ref, 'refs/tags/v') &&
+      needs.attach-to-release.outputs.awaiting_offline_sigset != 'true' &&
       (needs.attach-to-release.result == 'failure' ||
        needs.attach-to-release.result == 'cancelled' ||
        needs.auto-update-selfupdate-canary.result == 'failure' ||
