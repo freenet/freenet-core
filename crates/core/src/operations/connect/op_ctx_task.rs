@@ -6226,6 +6226,9 @@ mod driver_timing_tests {
         // The winner may also accept the joiner itself (a random decision),
         // which sends one `Response` upstream. Anything else is the duplicate
         // leaking through.
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
         let mut responses = 0;
         while let Ok((_, msg, target)) = op_execution.try_recv() {
             assert!(
