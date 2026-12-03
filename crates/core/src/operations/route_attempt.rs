@@ -853,6 +853,22 @@ pub(crate) mod driver_test_support {
         store_delays().insert(id.to_string(), delay);
     }
 
+    fn get_delays() -> &'static dashmap::DashMap<String, std::time::Duration> {
+        static DELAYS: std::sync::OnceLock<dashmap::DashMap<String, std::time::Duration>> =
+            std::sync::OnceLock::new();
+        DELAYS.get_or_init(dashmap::DashMap::new)
+    }
+
+    /// The stub of node `id` takes `delay` to answer a local `GetQuery`.
+    pub(crate) fn slow_gets(id: &str, delay: std::time::Duration) {
+        get_delays().insert(id.to_string(), delay);
+    }
+
+    /// Clear any configured `GetQuery` delay on node `id`.
+    pub(crate) fn clear_slow_gets(id: &str) {
+        get_delays().remove(id);
+    }
+
     /// The provenance of every store the stub of node `id` was asked for, in order.
     pub(crate) fn put_origins(id: &str) -> Vec<crate::contract::PutOrigin> {
         put_origin_log()
@@ -1119,6 +1135,10 @@ pub(crate) mod driver_test_support {
                             .await;
                     }
                     ContractHandlerEvent::GetQuery { instance_id, .. } => {
+                        let delay = get_delays().get(&node_id).map(|d| *d);
+                        if let Some(delay) = delay {
+                            tokio::time::sleep(delay).await;
+                        }
                         let stored = handler_store
                             .lock()
                             .clone()

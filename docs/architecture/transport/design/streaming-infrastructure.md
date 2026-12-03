@@ -240,7 +240,7 @@ registration could each miss the other and strand the stream until
 
 **Key Constants:**
 - `ORPHAN_STREAM_TIMEOUT`: 60 seconds - unclaimed streams are garbage collected
-- `STREAM_CLAIM_TIMEOUT`: 60 seconds - timeout when waiting for stream
+- `STREAM_CLAIM_TIMEOUT`: 60 seconds - ceiling when waiting for a stream (GET relays and `FetchCode` cap individual claim waits to their remaining HTL-scaled `relay_deadline` or `FETCH_CODE_TIMEOUT`, #5829)
 
 Both are 60s: on resource-constrained CI runners stream fragments can be delayed
 significantly (concurrent WASM compilation, transport-level rate limiting, Docker
