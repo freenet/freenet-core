@@ -16,7 +16,10 @@ members = [
 
 [workspace.dependencies]
 # Core utilities
-ahash = "0.8"
+# Exact pin: ahash output is on the wire (`operations::visited_peers`), and
+# newer 0.8.x releases hash differently, so peers would disagree. The pin also
+# covers installs that do not use our lockfile. See freenet-core#6524.
+ahash = "=0.8.12"
 boot-time = "0.1.3"
 anyhow = "1"
 arrayvec = { version = "0.7", features = ["serde"] }
