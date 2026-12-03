@@ -3747,13 +3747,6 @@ pub enum ExportScopeError {
 static REFUSED_UNAUTHENTICATED_OVERWRITES: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
-/// When a refusal was last logged, so a delegate retrying a refused write in a
-/// loop cannot flood the log. The counter above still counts every refusal.
-static LAST_REFUSAL_REPORT: std::sync::Mutex<Option<std::time::Instant>> =
-    std::sync::Mutex::new(None);
-
-const REFUSAL_REPORT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
-
 /// Number of `store_secret` calls refused since process start because the
 /// existing blob did not authenticate (#6323).
 #[allow(dead_code)] // read by tests; available to diagnostics
@@ -3761,8 +3754,10 @@ pub fn refused_unauthenticated_overwrites() -> u64 {
     REFUSED_UNAUTHENTICATED_OVERWRITES.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// Count a refused overwrite and log it at `warn!` (kept in release builds),
-/// at most once per [`REFUSAL_REPORT_INTERVAL`].
+/// Count a refused overwrite and log it at `warn!` (kept in release builds) on
+/// the 1st, 2nd, 4th, 8th, ... refusal, so a delegate retrying a refused write
+/// in a loop cannot flood the log. Rate-limited by count, not by a clock (the
+/// banned-pattern lint, and determinism); the counter counts every refusal.
 fn note_refused_unauthenticated_overwrite(
     delegate: &DelegateKey,
     key: &SecretsId,
@@ -3770,14 +3765,9 @@ fn note_refused_unauthenticated_overwrite(
 ) {
     let total =
         REFUSED_UNAUTHENTICATED_OVERWRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-    let now = std::time::Instant::now();
-    let mut last = LAST_REFUSAL_REPORT
-        .lock()
-        .unwrap_or_else(|p| p.into_inner());
-    if last.is_some_and(|at| now.duration_since(at) < REFUSAL_REPORT_INTERVAL) {
+    if !total.is_power_of_two() {
         return;
     }
-    *last = Some(now);
     tracing::warn!(
         delegate = %delegate.encode(),
         secret = %key.encode(),
