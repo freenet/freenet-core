@@ -789,7 +789,7 @@ test("browser Back restores the previous subpage via the popstate handler (#3839
   await expect(
     page.frameLocator("iframe#app").locator("#page2-title"),
   ).toBeVisible();
-  await expect(page).toHaveURL(/page2\.html$/);
+  await expect(page).toHaveURL(new URL("page2.html", startUrl).href);
 
   // And Back once more lands on index again, not on a stale extra entry.
   await page.goBack();
@@ -830,6 +830,86 @@ test("an in-place hop keeps the link's query in the address bar, without the she
     .evaluate(() => location.search);
   expect(frameSearch).toContain("room=abc");
   expect(frameSearch).toContain("n=2");
+
+  // Back and Forward across a hop whose entry carries a query: the popstate
+  // restore compares the frame URL with history.state.iframePath, query
+  // included, so this is the case that would reload the wrong page.
+  await page.goto(shellUrl!);
+  const frame2 = await fixtureFrame(page);
+  const indexUrl = page.url();
+  await frame2.locator("body").evaluate((body) => {
+    const a = document.createElement("a");
+    a.id = "query-link";
+    a.href = "page2.html?room=abc&n=2#sec";
+    a.textContent = "page 2 with a query";
+    body.appendChild(a);
+  });
+  await frame2.locator("#query-link").click();
+  await expect(
+    page.frameLocator("iframe#app").locator("#page2-title"),
+  ).toBeVisible();
+  const queryUrl = new URL("page2.html?room=abc&n=2#sec", indexUrl).href;
+  await expect(page).toHaveURL(queryUrl);
+  await page.goBack();
+  await expect(page.frameLocator("iframe#app").locator("#title")).toBeVisible();
+  await expect(page).toHaveURL(indexUrl);
+  await page.goForward();
+  await expect(
+    page.frameLocator("iframe#app").locator("#page2-title"),
+  ).toBeVisible();
+  await expect(page).toHaveURL(queryUrl);
+  expect(
+    await page
+      .frameLocator("iframe#app")
+      .locator("body")
+      .evaluate(() => location.search),
+  ).toContain("room=abc");
+});
+
+test("Back and Forward across two in-place hops keep the address bar on the page shown (#6550)", async ({
+  page,
+}) => {
+  await page.goto(shellUrl!);
+  const frame = await fixtureFrame(page);
+  const a = page.url();
+  const b = new URL("page2.html", a).href;
+  const c = new URL("no-title.html", a).href;
+
+  await frame.locator("#same-origin-link").click();
+  await expect(
+    page.frameLocator("iframe#app").locator("#page2-title"),
+  ).toBeVisible();
+  await expect(page).toHaveURL(b);
+  // page 2 has no link to page 3, so add one.
+  await page
+    .frameLocator("iframe#app")
+    .locator("body")
+    .evaluate((body) => {
+      const l = document.createElement("a");
+      l.id = "to-c";
+      l.href = "no-title.html";
+      l.textContent = "page 3";
+      body.appendChild(l);
+    });
+  await page.frameLocator("iframe#app").locator("#to-c").click();
+  await expect(
+    page.frameLocator("iframe#app").locator("#no-title-page"),
+  ).toBeVisible();
+  await expect(page).toHaveURL(c);
+
+  await page.goBack();
+  await expect(
+    page.frameLocator("iframe#app").locator("#page2-title"),
+  ).toBeVisible();
+  await expect(page).toHaveURL(b);
+  await page.goBack();
+  await expect(page.frameLocator("iframe#app").locator("#title")).toBeVisible();
+  await expect(page).toHaveURL(a);
+  await page.goForward();
+  await expect(
+    page.frameLocator("iframe#app").locator("#page2-title"),
+  ).toBeVisible();
+  await expect(page).toHaveURL(b);
 });
 
 test("browser tab title reflects the contract's own <title>, with no bespoke sender required", async ({

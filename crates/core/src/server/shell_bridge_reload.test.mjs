@@ -365,6 +365,17 @@ const freloadStripDecision = new Function(
     'a link whose only params are the node\'s gives an empty address-bar query',
     addressBarSearch('http://n.test/v1/contract/web/k/page?__sandbox=1') === '',
   );
+  const raw = addressBarSearch(
+    'http://n.test/p?q=a%20b&t=x~y&flag&__sandbox=1&z=1+2&_freload=1-0',
+  );
+  check(
+    `the app's pairs keep their exact bytes when a reserved one is dropped (${raw})`,
+    raw === '?q=a%20b&t=x~y&flag&z=1+2',
+  );
+  check(
+    'empty pairs are dropped',
+    addressBarSearch('http://n.test/p?&a=1&&b=2&') === '?a=1&b=2',
+  );
   check(
     'an app param merely containing a reserved name is kept',
     addressBarSearch('http://n.test/p?x__sandbox=1&myauthToken=2') === '?x__sandbox=1&myauthToken=2',

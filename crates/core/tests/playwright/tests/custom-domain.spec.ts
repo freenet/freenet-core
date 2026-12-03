@@ -125,11 +125,62 @@ test("@custom-domain an in-app link with a query keeps it in the clean URL", asy
     page.frameLocator("iframe#app").locator("#page2-title"),
   ).toBeVisible();
   await expect(page).toHaveURL(`${APP}/page2.html?room=abc#sec`);
+  // Back and Forward across the hop: the popstate restore compares the frame
+  // URL with history.state.iframePath, query included.
+  await page.goBack();
+  await expect(page.frameLocator("iframe#app").locator("#title")).toBeVisible();
+  await expect(page).toHaveURL(`${APP}/`);
+  await page.goForward();
+  await expect(
+    page.frameLocator("iframe#app").locator("#page2-title"),
+  ).toBeVisible();
+  await expect(page).toHaveURL(`${APP}/page2.html?room=abc#sec`);
   await page.reload();
   await expect(
     page.frameLocator("iframe#app").locator("#page2-title"),
   ).toBeVisible();
   await expect(page).toHaveURL(`${APP}/page2.html?room=abc#sec`);
+});
+
+test("@custom-domain Back and Forward across two in-place hops keep the clean URL on the page shown", async ({
+  page,
+}) => {
+  await page.goto(`${APP}/`);
+  const frame = await fixtureFrame(page);
+  await frame.locator("#same-origin-link").click();
+  await expect(
+    page.frameLocator("iframe#app").locator("#page2-title"),
+  ).toBeVisible();
+  await expect(page).toHaveURL(`${APP}/page2.html`);
+  await page
+    .frameLocator("iframe#app")
+    .locator("body")
+    .evaluate((body) => {
+      const l = document.createElement("a");
+      l.id = "to-c";
+      l.href = "no-title.html";
+      l.textContent = "page 3";
+      body.appendChild(l);
+    });
+  await page.frameLocator("iframe#app").locator("#to-c").click();
+  await expect(
+    page.frameLocator("iframe#app").locator("#no-title-page"),
+  ).toBeVisible();
+  await expect(page).toHaveURL(`${APP}/no-title.html`);
+
+  await page.goBack();
+  await expect(
+    page.frameLocator("iframe#app").locator("#page2-title"),
+  ).toBeVisible();
+  await expect(page).toHaveURL(`${APP}/page2.html`);
+  await page.goBack();
+  await expect(page.frameLocator("iframe#app").locator("#title")).toBeVisible();
+  await expect(page).toHaveURL(`${APP}/`);
+  await page.goForward();
+  await expect(
+    page.frameLocator("iframe#app").locator("#page2-title"),
+  ).toBeVisible();
+  await expect(page).toHaveURL(`${APP}/page2.html`);
 });
 
 test("@custom-domain a root-relative in-app link is a page of the app", async ({

@@ -295,6 +295,13 @@ function freenetBridge(authToken, userToken, hostedMode, options) {
     try {
       iframe.contentWindow.location.replace(abs);
     } catch (e) {
+      // Not expected in any engine we test. This fallback is a push, so it
+      // brings back the extra history entry #6550 removed: say so.
+      console.warn(
+        'freenet shell: location.replace on the app frame failed; ' +
+          'falling back to iframe.src, Back may step the frame only',
+        e,
+      );
       iframe.src = abs;
     }
   }
@@ -703,22 +710,25 @@ function freenetBridge(authToken, userToken, hostedMode, options) {
   // must not be reloaded from the address bar: `__sandbox*` and
   // `authToken*` (prefix match, as `is_sensitive_query_param` in
   // client_api.rs) and the shell's recovery stamp `_freload`. Names are
-  // compared percent-decoded (URLSearchParams decodes them). Returns `''`
-  // or a string starting with `?`.
+  // compared percent-decoded. Filtered pair by pair, as dropFreloadPairs
+  // does, so the app's own pairs keep their exact bytes (`%20`, `~`, a bare
+  // `flag`). Returns `''` or a string starting with `?`.
   function addressBarSearch(href) {
-    var u = new URL(href);
-    var drop = [];
-    u.searchParams.forEach(function (_v, name) {
-      if (
+    var s = new URL(href).search.slice(1);
+    if (!s) return '';
+    var kept = s.split('&').filter(function (p) {
+      if (!p) return false;
+      var name = '';
+      new URLSearchParams('?' + p).forEach(function (_v, k) {
+        name = k;
+      });
+      return !(
         name.indexOf('__sandbox') === 0 ||
         name.indexOf('authToken') === 0 ||
         name === '_freload'
-      ) {
-        drop.push(name);
-      }
+      );
     });
-    for (var i = 0; i < drop.length; i++) u.searchParams.delete(drop[i]);
-    return u.search;
+    return kept.length ? '?' + kept.join('&') : '';
   }
   // reload-url-cap:END
 
@@ -1242,6 +1252,14 @@ function freenetBridge(authToken, userToken, hostedMode, options) {
             typeof curState.iframePath === 'string'
           ) {
             var basePath = curState.iframePath.split('#')[0];
+            // Keep iframeUrl in step: the frame is already on this fragment,
+            // so a later popstate onto this entry must not reload it.
+            if (
+              iframeUrl &&
+              iframeUrl.split('#')[0] === new URL(basePath, location.href).href
+            ) {
+              iframeUrl = new URL(basePath + h, location.href).href;
+            }
             history.replaceState(
               { __freenet_nav__: true, iframePath: basePath + h },
               '',
