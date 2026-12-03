@@ -104,37 +104,56 @@ followed by a regenerated KEK. Every secret would then read as absent, and
 delegates that start fresh on "absent" would write over the real data.
 
 `secrets_dir/kek_check` holds a small value sealed under a key derived from the
-KEK (HKDF info `freenet-kek-check-v1`; no secret data). At startup:
+KEK (HKDF info `freenet-kek-check-v1`; no secret data). At startup, when it does
+not verify, the node classifies every Local-scope secret blob and key registry:
+decrypts under the KEK-derived key, decrypts only under a legacy cipher (those
+do not depend on the KEK), decrypts under nothing, or unreadable. Each entry is
+read one at a time.
 
-| `kek_check` | A sampled Local secret decrypts under the KEK | Result |
+| `kek_check` | Local entries | Result |
 |---|---|---|
-| verifies | (not checked) | normal |
-| absent | yes, or there are no Local secrets | written now; normal |
-| absent | no | unverified (secrets predate the KEK-derived keys); written on a later start |
-| does not verify | yes | the check file was damaged; rewritten, WARN |
-| does not verify | no | **mismatch** |
+| verifies | (not examined) | normal |
+| absent | none, or some decrypt under the KEK and none fail or are unreadable | recorded now; normal |
+| absent | only legacy ones | unverified: nothing proves the KEK; not recorded |
+| absent | KEK-dependent ones fail and none decrypts | **mismatch** (an upgrade onto the wrong KEK) |
+| absent | a mix, or unreadable entries | unverified; not recorded |
+| does not verify | none fail and none are unreadable | the check file was damaged; rewritten, WARN |
+| does not verify | some fail (even alongside ones that decrypt) | **mismatch** |
+| does not verify | unreadable entries, none fail | unverified |
+
+Unverified changes nothing (as before #6368). An I/O error on the check file
+never stops the node.
 
 On a mismatch the node still runs, but every change to Local-scope delegate
-secrets (write, remove, import) is refused with a storage error, an ERROR is
-logged with the recovery steps, and the `resource_utilization` telemetry event
-carries `secrets_kek_mismatch: true`. Reads report the secrets as absent, as
-before. User-scope (hosted) secrets are keyed by the user's token, not the node
-KEK, and are not affected. `kek-status` shows the state.
+secrets (write, remove, import, snapshot restore) is refused with a storage
+error, an ERROR is logged at startup with the recovery steps and again on the
+1st, 2nd, 4th, 8th, ... refusal, and the `resource_utilization` telemetry event
+carries `secrets_kek_mismatch: true` and `secret_writes_refused_kek_mismatch`.
+Secrets that do not decrypt read as absent, as before. User-scope (hosted)
+secrets are keyed by the user's token, not the node KEK, and are not affected.
+`freenet secrets kek-status` shows the check, the classification and the state.
 
 Recovery:
 
 - **Restore the right KEK** (the backend recorded in `kek_backend`, its
   `node_kek` file, keyring entry or systemd credential). The next start
   verifies and everything is readable again.
-- **If it is lost**, stop the node and run `freenet secrets kek-reset
-  --secrets-dir <path> --db-dir <path>`. It runs only on a mismatch and asks you
-  to type `reset` (or pass `--yes`). It deletes nothing: every delegate's Local
-  secrets, key registry and snapshots are moved into
-  `secrets_dir/quarantine-<utc time>/<delegate>/`, the node's Local index rows
-  for those delegates are removed, and the current KEK is recorded. `users/`
-  stays in place. If the old KEK turns up, move the files back, delete
-  `kek_check`, and restore the KEK. Nothing removes quarantine directories
-  automatically; `kek-status` lists them.
+- **If it is lost**, stop the node and run, as the user that owns the secrets
+  dir, `freenet secrets kek-reset --secrets-dir <path> --db-dir <path>`. It
+  runs only on a mismatch, refuses when run as another user (files it creates
+  would not be readable by the node), and asks you to type `reset` (or pass
+  `--yes`). It deletes nothing and leaves every entry that still decrypts in
+  place: each blob that decrypts under nothing, with its snapshot history, and
+  any key registry that does not decrypt, is moved into
+  `secrets_dir/quarantine-<utc time>/<delegate>/`. The node's Local index is
+  pruned to the blobs still present, and the current KEK is recorded. `users/`
+  stays. Nothing removes quarantine directories automatically; `kek-status`
+  lists them.
+- **If the old KEK turns up after a reset**, put it back FIRST, then delete
+  `kek_check` and move the files back. Deleting `kek_check` while the wrong KEK
+  is still in place lets delegates write under it. Blobs written since the
+  reset under the same secret ids will be overwritten by the moved-back ones,
+  so move aside anything you want to keep first.
 
 `kek-migrate` moves the same KEK, so `kek_check` stays valid. A future
 `kek-rotate` must rewrite it.

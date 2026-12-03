@@ -64,7 +64,7 @@ pub use store::{
 };
 
 #[allow(unused_imports)]
-pub use kek_check::{KekCheckState, kek_mismatch_detected};
+pub use kek_check::{BlobCensus, KekCheckState, kek_mismatch_detected};
 #[allow(unused_imports)]
 pub use store::{
     KekCheckInspection, KekResetError, KekResetReport, inspect_kek_check, kek_reset,

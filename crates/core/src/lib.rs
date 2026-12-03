@@ -429,9 +429,10 @@ pub mod dev_tool {
         snapshot_dir_for_encoded, thin_snapshots,
     };
     pub use wasm_runtime::{
-        ContractStore, DelegateStore, ExportSecretEntry, KekCheckInspection, KekCheckState,
-        KekResetError, KekResetReport, MockStateStorage, Runtime, SecretScope, SecretStoreError,
-        SecretsStore, StateStore, UserSecretContext, inspect_kek_check, kek_reset,
+        BlobCensus, ContractStore, DelegateStore, ExportSecretEntry, KekCheckInspection,
+        KekCheckState, KekResetError, KekResetReport, MockStateStorage, Runtime, SecretScope,
+        SecretStoreError, SecretsStore, StateStore, UserSecretContext, inspect_kek_check,
+        kek_reset,
     };
 
     /// Maximum size (in bytes) of a single contract-state blob a node will

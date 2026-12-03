@@ -25,6 +25,7 @@ pub(crate) use secrets_store::kek_check::kek_mismatch_detected;
 #[cfg(test)]
 pub(crate) use secrets_store::read_failures::FailureKind;
 pub(crate) use secrets_store::read_failures::{SECRET_READ_FAILURES, SecretReadFailures};
+pub(crate) use secrets_store::refused_under_kek_mismatch;
 pub(crate) use secrets_store::sweep::create_owner_only;
 pub(crate) mod simulation_runtime;
 mod state_store;
@@ -148,7 +149,7 @@ pub(crate) use runtime::{
     RuntimeConfig, SharedModuleCache, default_wasmtime_cache_size_bytes_for_dir,
 };
 pub use secrets_store::{
-    DEFAULT_LAST_SEEN_DEBOUNCE_SECS, DEFAULT_PER_USER_INACTIVE_TTL_SECS,
+    BlobCensus, DEFAULT_LAST_SEEN_DEBOUNCE_SECS, DEFAULT_PER_USER_INACTIVE_TTL_SECS,
     DEFAULT_PER_USER_SECRET_QUOTA_BYTES, ExportSecretEntry, KekCheckInspection, KekCheckState,
     KekResetError, KekResetReport, MigrationReport, SecretScope, SecretStoreError, SecretsStore,
     UserId, UserSecretContext, inspect_kek_check, kek_reset, should_spawn_inactive_user_sweep,

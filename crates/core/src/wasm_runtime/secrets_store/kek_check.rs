@@ -9,19 +9,17 @@
 //! under the wrong KEK.
 //!
 //! `secrets_dir/kek_check` holds a small value sealed under a key derived from
-//! the KEK. At startup the store verifies it:
-//!
-//! - it verifies: [`KekCheckState::Verified`];
-//! - it is absent: written now when the KEK is provably right (no Local blob
-//!   exists yet, or a sampled Local blob decrypts under the KEK-derived DEK),
-//!   otherwise [`KekCheckState::Unverified`] (a legacy install whose blobs
-//!   predate the KEK; the check is written on a later start, once a blob has
-//!   been rewritten under the DEK);
-//! - it fails: if a sampled Local blob still decrypts under the current DEK the
-//!   check file itself is damaged and is rewritten; otherwise
-//!   [`KekCheckState::Mismatch`], and the store refuses every Local-scope secret
-//!   write and remove until an operator restores the right KEK or runs
-//!   `freenet secrets kek-reset`.
+//! the KEK. At startup the store checks it, and when it does not verify, it
+//! takes a census of every Local-scope blob ([`BlobCensus`]): how many decrypt
+//! under the KEK-derived DEK, how many only under a legacy cipher (those do not
+//! depend on the KEK at all), how many under nothing, and how many could not be
+//! read. [`decide`] maps the two to a [`KekCheckState`] and whether to (re)write
+//! the check. In short: the check is recorded only when nothing contradicts the
+//! KEK; a mismatch is declared only when KEK-dependent blobs fail to decrypt;
+//! everything ambiguous is [`KekCheckState::Unverified`] and changes nothing.
+//! In [`KekCheckState::Mismatch`] the store refuses every Local-scope secret
+//! change until an operator restores the right KEK or runs
+//! `freenet secrets kek-reset`.
 //!
 //! The file contains no secret data: a version byte, a random nonce and an
 //! XChaCha20-Poly1305 seal of a fixed plaintext. Older binaries ignore it,
@@ -59,22 +57,21 @@ const CHECK_HKDF_INFO: &[u8] = b"freenet-kek-check-v1";
 const CHECK_VERSION: u8 = 1;
 const NONCE_LEN: usize = 24;
 const CHECK_PLAINTEXT: &[u8] = b"freenet node KEK check v1";
-/// Upper bound on the Local-scope blobs read at startup to decide whether the
-/// KEK is right when the check alone cannot say.
-pub(crate) const MAX_SAMPLED_BLOBS: usize = 64;
 
 /// Whether this node's KEK has been checked against its stored check value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KekCheckState {
-    /// The check value verifies (or was just written for a KEK proven right).
+    /// The check value verifies, or was just (re)written because nothing on
+    /// disk contradicts the KEK.
     Verified,
-    /// No check value and nothing to prove the KEK by (a legacy install whose
-    /// Local blobs all predate the KEK-derived DEK). Writes are allowed, as
-    /// before #6368.
+    /// Nothing settles it either way: no check value and no blob that proves
+    /// the KEK (a legacy install), a mix of blobs that do and do not decrypt
+    /// with no check to arbitrate, or unreadable entries. Writes are allowed,
+    /// as before #6368, and no check is written.
     Unverified,
-    /// The check value does not verify and no sampled Local blob decrypts under
-    /// the current KEK: the node is running with a different KEK from the one
-    /// that wrote its secrets. Local-scope writes and removes are refused.
+    /// Blobs that depend on the KEK do not decrypt under it and the check does
+    /// not vouch for it: the node is running with a different KEK from the one
+    /// that wrote its secrets. Local-scope changes are refused.
     Mismatch,
 }
 
@@ -85,6 +82,56 @@ pub(crate) enum CheckFile {
     Verifies,
     /// Present but does not verify (wrong KEK, or a damaged / malformed file).
     Fails,
+    /// Could not be read (an I/O error other than not-found).
+    Unreadable,
+}
+
+/// The Local-scope blobs under one KEK.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BlobCensus {
+    /// Decrypt under the KEK-derived DEK: proof the KEK is right.
+    pub kek: usize,
+    /// Decrypt only under a legacy cipher, which does not depend on the KEK.
+    pub legacy: usize,
+    /// Decrypt under nothing: written under another KEK, or corrupt.
+    pub undecryptable: usize,
+    /// Could not be listed or read.
+    pub io_errors: usize,
+}
+
+/// What to do with the check file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CheckAction {
+    Keep,
+    /// Record the check for the current KEK (absent, or failing but disproved).
+    Write,
+}
+
+/// The one decision table, shared by startup, `kek-status` and `kek-reset`.
+pub(crate) fn decide(file: CheckFile, c: &BlobCensus) -> (KekCheckState, CheckAction) {
+    use CheckAction::{Keep, Write};
+    use KekCheckState::{Mismatch, Unverified, Verified};
+    let clean = c.undecryptable == 0 && c.io_errors == 0;
+    match file {
+        CheckFile::Verifies => (Verified, Keep),
+        // Nothing on disk contradicts the KEK, and either a blob proves it or
+        // there is no KEK-dependent data to protect: record it. With legacy
+        // blobs only, nothing proves it, so wait for a blob written under it.
+        CheckFile::Absent if clean && (c.kek > 0 || c.legacy == 0) => (Verified, Write),
+        // Every KEK-dependent blob fails and none proves the KEK.
+        CheckFile::Absent | CheckFile::Unreadable if c.kek == 0 && c.undecryptable > 0 => {
+            (Mismatch, Keep)
+        }
+        CheckFile::Absent | CheckFile::Unreadable => (Unverified, Keep),
+        // A failing check, but nothing contradicts the KEK: the check file was
+        // damaged (or there is no KEK-dependent data at all). Rewrite it.
+        CheckFile::Fails if clean => (Verified, Write),
+        // A failing check and blobs that do not decrypt: protect them, even
+        // when some others do (an older binary run with the wrong KEK, or
+        // corruption; an operator decides which KEK is right).
+        CheckFile::Fails if c.undecryptable > 0 => (Mismatch, Keep),
+        CheckFile::Fails => (Unverified, Keep),
+    }
 }
 
 /// Set while any store in this process is in [`KekCheckState::Mismatch`], for
@@ -140,13 +187,17 @@ fn verifies(kek: &[u8; KEK_SIZE], bytes: &[u8]) -> bool {
 }
 
 /// Read and verify `secrets_dir/kek_check` against `kek`. An I/O error other
-/// than not-found is returned, never read as "absent".
-pub(crate) fn read_check(secrets_dir: &Path, kek: &[u8; KEK_SIZE]) -> std::io::Result<CheckFile> {
-    match fs::read(secrets_dir.join(KEK_CHECK_FILENAME)) {
-        Ok(bytes) if verifies(kek, &bytes) => Ok(CheckFile::Verifies),
-        Ok(_) => Ok(CheckFile::Fails),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(CheckFile::Absent),
-        Err(e) => Err(e),
+/// than not-found is [`CheckFile::Unreadable`] (logged), never "absent".
+pub(crate) fn read_check(secrets_dir: &Path, kek: &[u8; KEK_SIZE]) -> CheckFile {
+    let path = secrets_dir.join(KEK_CHECK_FILENAME);
+    match fs::read(&path) {
+        Ok(bytes) if verifies(kek, &bytes) => CheckFile::Verifies,
+        Ok(_) => CheckFile::Fails,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => CheckFile::Absent,
+        Err(e) => {
+            tracing::error!(path = %path.display(), error = %e, "cannot read the KEK check value");
+            CheckFile::Unreadable
+        }
     }
 }
 
@@ -172,7 +223,7 @@ pub(crate) fn write_check(secrets_dir: &Path, kek: &[u8; KEK_SIZE]) -> std::io::
         if let Err(rm) = fs::remove_file(&tmp) {
             tracing::debug!(path = %tmp.display(), error = %rm, "failed to remove kek_check tmp file");
         }
-        if read_check(secrets_dir, kek)? == CheckFile::Verifies {
+        if read_check(secrets_dir, kek) == CheckFile::Verifies {
             return Ok(());
         }
         return Err(e);
@@ -180,16 +231,24 @@ pub(crate) fn write_check(secrets_dir: &Path, kek: &[u8; KEK_SIZE]) -> std::io::
     Ok(())
 }
 
-/// Up to `limit` Local-scope secret blobs: `(delegate dir name, blob bytes)`.
-/// A Local blob is a regular file named by a bs58 32-byte secret hash directly
-/// inside a bs58 delegate directory. The key registry (`.keys`), tmp files,
-/// `.snapshots/` and `users/` are not. Unreadable entries are skipped.
-pub(crate) fn sample_local_blobs(secrets_dir: &Path, limit: usize) -> Vec<(String, Vec<u8>)> {
+/// Every Local-scope entry worth classifying, as `(delegate dir name, path)`:
+/// secret blobs (regular files named by a bs58 32-byte hash directly inside a
+/// bs58 delegate directory) and each delegate's key registry (`.keys`).
+/// `.snapshots/`, `users/`, tmp files and non-delegate root entries are not.
+/// Returns the number of directories that could not be listed as well.
+pub(crate) fn local_entries(secrets_dir: &Path) -> (Vec<(String, std::path::PathBuf)>, usize) {
     let mut out = Vec::new();
-    let Ok(delegates) = fs::read_dir(secrets_dir) else {
-        return out;
+    let mut io_errors = 0;
+    let delegates = match fs::read_dir(secrets_dir) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (out, 0),
+        Err(_) => return (out, 1),
     };
-    for delegate in delegates.flatten() {
+    for delegate in delegates {
+        let Ok(delegate) = delegate else {
+            io_errors += 1;
+            continue;
+        };
         let Some(delegate_name) = delegate.file_name().to_str().map(str::to_owned) else {
             continue;
         };
@@ -197,25 +256,29 @@ pub(crate) fn sample_local_blobs(secrets_dir: &Path, limit: usize) -> Vec<(Strin
             continue;
         }
         let Ok(files) = fs::read_dir(delegate.path()) else {
+            io_errors += 1;
             continue;
         };
-        for file in files.flatten() {
-            if out.len() >= limit {
-                return out;
-            }
+        for file in files {
+            let Ok(file) = file else {
+                io_errors += 1;
+                continue;
+            };
             let Some(name) = file.file_name().to_str().map(str::to_owned) else {
                 continue;
             };
-            if decode_bs58_32(&name).is_none() || !file.path().is_file() {
-                continue;
-            }
-            if let Ok(bytes) = fs::read(file.path()) {
-                out.push((delegate_name.clone(), bytes));
+            let is_blob = decode_bs58_32(&name).is_some();
+            if (is_blob || name == KEY_REGISTRY_FILE) && file.path().is_file() {
+                out.push((delegate_name.clone(), file.path()));
             }
         }
     }
-    out
+    (out, io_errors)
 }
+
+/// The key registry's file name inside a scope directory (mirrors
+/// `store::KEY_REGISTRY_FILE`).
+pub(crate) const KEY_REGISTRY_FILE: &str = ".keys";
 
 #[cfg(test)]
 mod tests {
@@ -241,13 +304,10 @@ mod tests {
     fn read_check_reports_absent_verifies_and_fails() {
         let dir = tempfile::tempdir().unwrap();
         let kek = [7u8; KEK_SIZE];
-        assert_eq!(read_check(dir.path(), &kek).unwrap(), CheckFile::Absent);
+        assert_eq!(read_check(dir.path(), &kek), CheckFile::Absent);
         write_check(dir.path(), &kek).unwrap();
-        assert_eq!(read_check(dir.path(), &kek).unwrap(), CheckFile::Verifies);
-        assert_eq!(
-            read_check(dir.path(), &[8u8; KEK_SIZE]).unwrap(),
-            CheckFile::Fails
-        );
+        assert_eq!(read_check(dir.path(), &kek), CheckFile::Verifies);
+        assert_eq!(read_check(dir.path(), &[8u8; KEK_SIZE]), CheckFile::Fails);
         let leftovers: Vec<_> = fs::read_dir(dir.path())
             .unwrap()
             .flatten()
@@ -266,22 +326,74 @@ mod tests {
     }
 
     #[test]
-    fn sampling_sees_only_local_secret_blobs() {
+    fn local_entries_are_blobs_and_registries_only() {
         let dir = tempfile::tempdir().unwrap();
         let delegate = bs58::encode([3u8; 32]).into_string();
         let secret = bs58::encode([4u8; 32]).into_string();
         let d = dir.path().join(&delegate);
         fs::create_dir_all(d.join(".snapshots").join(&secret)).unwrap();
         fs::create_dir_all(d.join("users").join(&secret)).unwrap();
-        fs::write(d.join(".keys"), b"registry").unwrap();
         fs::write(d.join(format!("{secret}.tmp")), b"tmp").unwrap();
         fs::write(dir.path().join("node_kek"), b"kek").unwrap();
         fs::create_dir_all(dir.path().join("quarantine-x").join(&secret)).unwrap();
-        assert!(sample_local_blobs(dir.path(), MAX_SAMPLED_BLOBS).is_empty());
+        assert!(local_entries(dir.path()).0.is_empty());
         fs::write(d.join(&secret), b"blob").unwrap();
+        fs::write(d.join(KEY_REGISTRY_FILE), b"registry").unwrap();
+        let mut names: Vec<_> = local_entries(dir.path())
+            .0
+            .into_iter()
+            .map(|(dg, p)| (dg, p.file_name().unwrap().to_string_lossy().into_owned()))
+            .collect();
+        names.sort();
         assert_eq!(
-            sample_local_blobs(dir.path(), MAX_SAMPLED_BLOBS),
-            vec![(delegate, b"blob".to_vec())]
+            names,
+            vec![
+                (delegate.clone(), KEY_REGISTRY_FILE.to_string()),
+                (delegate, secret)
+            ]
         );
+    }
+
+    /// Every branch of the decision table, so startup, `kek-status` and
+    /// `kek-reset` (which all call it) cannot drift apart.
+    #[test]
+    fn decide_covers_every_case() {
+        use CheckAction::{Keep, Write};
+        use KekCheckState::{Mismatch, Unverified, Verified};
+        let c = |kek, legacy, undecryptable, io_errors| BlobCensus {
+            kek,
+            legacy,
+            undecryptable,
+            io_errors,
+        };
+        let cases = [
+            (CheckFile::Verifies, c(0, 0, 9, 9), (Verified, Keep)),
+            // fresh install
+            (CheckFile::Absent, c(0, 0, 0, 0), (Verified, Write)),
+            // upgrade, KEK proven
+            (CheckFile::Absent, c(3, 2, 0, 0), (Verified, Write)),
+            // legacy-only: nothing proves the KEK
+            (CheckFile::Absent, c(0, 2, 0, 0), (Unverified, Keep)),
+            // upgrade with the wrong KEK already in place
+            (CheckFile::Absent, c(0, 2, 3, 0), (Mismatch, Keep)),
+            // mixed, no check to arbitrate
+            (CheckFile::Absent, c(3, 0, 1, 0), (Unverified, Keep)),
+            // unreadable entries never get a check recorded
+            (CheckFile::Absent, c(3, 0, 0, 1), (Unverified, Keep)),
+            // damaged check, KEK proven
+            (CheckFile::Fails, c(3, 0, 0, 0), (Verified, Write)),
+            // failing check, only legacy blobs: nothing to protect
+            (CheckFile::Fails, c(0, 2, 0, 0), (Verified, Write)),
+            // swapped KEK
+            (CheckFile::Fails, c(0, 0, 3, 0), (Mismatch, Keep)),
+            // failing check and a mix: protect the ones that fail
+            (CheckFile::Fails, c(3, 0, 1, 0), (Mismatch, Keep)),
+            (CheckFile::Fails, c(3, 0, 0, 1), (Unverified, Keep)),
+            (CheckFile::Unreadable, c(3, 0, 0, 0), (Unverified, Keep)),
+            (CheckFile::Unreadable, c(0, 0, 3, 0), (Mismatch, Keep)),
+        ];
+        for (file, census, want) in cases {
+            assert_eq!(decide(file, &census), want, "{file:?} {census:?}");
+        }
     }
 }

@@ -75,6 +75,8 @@ pub(crate) struct ResourceUtilization {
     /// (#6368): delegate secrets were written under another KEK, read as
     /// absent, and every change to them is refused.
     pub secrets_kek_mismatch: bool,
+    /// Cumulative delegate secret changes refused because of that mismatch.
+    pub secret_writes_refused_kek_mismatch: u64,
 }
 
 impl ResourceUtilization {
@@ -114,6 +116,7 @@ fn sample_from(
         secret_read_io_failures: secret_failures.io_total(),
         secret_delegates_with_failures: secret_failures.delegates_affected(),
         secrets_kek_mismatch: crate::wasm_runtime::kek_mismatch_detected(),
+        secret_writes_refused_kek_mismatch: crate::wasm_runtime::refused_under_kek_mismatch(),
     }
 }
 
@@ -286,6 +289,7 @@ mod tests {
             "secret_read_io_failures",
             "secret_delegates_with_failures",
             "secrets_kek_mismatch",
+            "secret_writes_refused_kek_mismatch",
         ] {
             assert!(obj.contains_key(key), "telemetry value missing key `{key}`");
         }
