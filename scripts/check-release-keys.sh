@@ -19,10 +19,12 @@ set -euo pipefail
 ROOT="${1:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
 KEYS="$ROOT/crates/core/src/bin/commands/update/release-keys"
 
-# sha256 of the placeholder key sets (seeds [0x52; 32] and [0x56; 32], all
-# both algorithms derived; `freenet-release-sign keyset --placeholder ...`).
-# Pinned against the committed files by release_keys.rs
-# `placeholder_digests_in_the_release_check_match_the_seeds`.
+# sha256 of the placeholder key sets: seeds [0x52; 32] (release) and
+# [0x56; 32] (recovery), Ed25519 and ML-DSA-87 both derived from the seed
+# (`freenet-release-sign keyset --placeholder <role> --derive-ed25519`).
+# release_keys.rs `placeholder_digests_in_the_release_check_match_the_seeds`
+# derives them from the SEEDS, not from the committed files, so they stay
+# checked after the real key sets replace the placeholders.
 PLACEHOLDER_RELEASE_SHA256=6e955042e1c0a12cd93aeea343d56aeab2726c1da5d583235e3a966d40616fd4
 PLACEHOLDER_RECOVERY_SHA256=36207c3d919877908a0fb190581cf01b497bb0e0cff50da99aaf6c4629758c9e
 

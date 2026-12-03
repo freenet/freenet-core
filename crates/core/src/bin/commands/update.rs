@@ -512,6 +512,12 @@ enum InstallOutcome {
 /// release binary against the committed fixtures, then on the published
 /// draft's files, then with the PREVIOUS release's binary on the draft. It
 /// exists so those gates exercise the shipped verifier rather than a copy.
+///
+/// **The command line is a stable interface.** Every future release calls
+/// `verify-release <dir> --expect <release|recovery>` on the binaries of
+/// OLDER releases, including this one, so the subcommand name, the positional
+/// directory, the `--expect` values and "exit 0 means verified" must never
+/// change. Additions are fine; renames and removals are not.
 #[derive(Args, Debug, Clone)]
 pub struct VerifyReleaseCommand {
     /// Directory holding `SHA256SUMS.txt` and `SHA256SUMS.txt.sigset`.
@@ -2080,8 +2086,10 @@ pub(super) fn verify_release_manifest_signature(
             quiet,
         );
     }
+    // A key set that does not decode is a fault in THIS build, not in the
+    // release, so it is a plain error: it must not count against the release.
     let keysets = release_keys::production_keysets()
-        .map_err(|e| ReleaseVerificationError(format!("{e:#}; refusing to install.")))?;
+        .map_err(|e| anyhow::anyhow!("{e:#}; refusing to install."))?;
     verify_manifest_signature_with(
         manifest_bytes,
         sigset,
@@ -2132,12 +2140,8 @@ fn verify_manifest_signature_with(
         return Ok(());
     };
 
-    let role = release_keys::verify_sigset(manifest_bytes, sigset, keysets).map_err(|e| {
-        ReleaseVerificationError(format!(
-            "Release signature verification failed: {e}. The checksum manifest may be \
-             corrupted or tampered with; refusing to install."
-        ))
-    })?;
+    let role = release_keys::verify_sigset(manifest_bytes, sigset, keysets)
+        .map_err(sigset_rejection_error)?;
 
     if role == release_keys::TrustedKeyset::Recovery {
         tracing::warn!("Release manifest verified by the offline RECOVERY key set");
@@ -2149,6 +2153,26 @@ fn verify_manifest_signature_with(
         );
     }
     Ok(())
+}
+
+/// Classify a refused signature set. A build that cannot verify a required
+/// algorithm is OUR fault, identical for every release, so it is a plain error
+/// and never a strike against the release. Everything else (malformed set,
+/// no key set verifies) is a property of the release and is a
+/// [`ReleaseVerificationError`].
+fn sigset_rejection_error(e: release_keys::SigsetRejection) -> anyhow::Error {
+    match e {
+        release_keys::SigsetRejection::UnsupportedBuild(_) => anyhow::anyhow!(
+            "Cannot verify release signatures: {e}. This is a fault in the installed \
+             build, not in the release; refusing to install."
+        ),
+        release_keys::SigsetRejection::Malformed(_)
+        | release_keys::SigsetRejection::NotVerified(_) => ReleaseVerificationError(format!(
+            "Release signature verification failed: {e}. The checksum manifest may be \
+             corrupted or tampered with; refusing to install."
+        ))
+        .into(),
+    }
 }
 
 /// Resolve the expected SHA-256 for a REQUIRED install artifact,
@@ -6730,6 +6754,25 @@ done
             true,
         )
         .expect("absent signature must be allowed while not required");
+    }
+
+    #[test]
+    fn a_build_fault_is_not_a_strike_against_the_release() {
+        use release_keys::SigsetRejection;
+        let build = sigset_rejection_error(SigsetRejection::UnsupportedBuild(
+            freenet_crypto::AlgId::ML_DSA_87,
+        ));
+        assert!(!is_release_verification_failure(&build), "{build:#}");
+        assert!(build.to_string().contains("fault in the installed build"));
+        let bad = sigset_rejection_error(SigsetRejection::Malformed(
+            freenet_crypto::Error::ReservedAlg,
+        ));
+        assert!(is_release_verification_failure(&bad), "{bad:#}");
+        let unverified = sigset_rejection_error(SigsetRejection::NotVerified(Vec::new()));
+        assert!(
+            is_release_verification_failure(&unverified),
+            "{unverified:#}"
+        );
     }
 
     #[test]

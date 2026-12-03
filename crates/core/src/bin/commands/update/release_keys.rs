@@ -33,8 +33,9 @@
 //! line carries the binary prefix, the rest are the same checksum lines). That
 //! is harmless only because both messages carry the SAME payload, the manifest
 //! of the release being signed. **The release key must never sign any other
-//! payload**, or a signature over that payload becomes a valid manifest for
-//! old nodes.
+//! payload**: only release manifests, or the non-installable fixture manifest
+//! (`release-keys/fixture/`, which names no shipped asset). A signature over
+//! anything else becomes a valid manifest for old nodes.
 //!
 //! # Permanent constraints on every future signature set
 //!
@@ -91,7 +92,7 @@ pub(crate) const MANIFEST_DOMAIN: &[u8] = b"freenet-core release SHA256SUMS v1";
 
 /// Algorithms a key set must verify, all of them, for a manifest to be
 /// trusted. Changing this list in a later release only affects nodes that run
-/// that later release; the installed fleet keeps requiring these three.
+/// that later release; the installed fleet keeps requiring these two.
 pub(crate) const REQUIRED: [AlgId; 2] = [AlgId::ED25519, AlgId::ML_DSA_87];
 
 // Compile-time tripwire: Ed25519 stays required, and an ML-DSA (lattice)
@@ -164,24 +165,36 @@ pub(crate) const PLACEHOLDER_MARKER_PATH: &str =
 
 /// The baked-in key sets, in the order they are tried.
 pub(crate) fn production_keysets() -> anyhow::Result<Vec<(TrustedKeyset, VerifyingKeySet)>> {
-    let decode = |role: TrustedKeyset, bytes: &[u8]| {
-        VerifyingKeySet::from_bytes(bytes).map_err(|e| {
-            anyhow::anyhow!(
-                "the baked-in {} release key set does not decode ({e:?}); this build cannot verify any release",
-                role.name()
-            )
-        })
-    };
-    Ok(vec![
-        (
-            TrustedKeyset::Release,
-            decode(TrustedKeyset::Release, RELEASE_KEYSET_BYTES)?,
-        ),
-        (
-            TrustedKeyset::Recovery,
-            decode(TrustedKeyset::Recovery, RECOVERY_KEYSET_BYTES)?,
-        ),
+    decode_keysets(&[
+        (TrustedKeyset::Release, RELEASE_KEYSET_BYTES),
+        (TrustedKeyset::Recovery, RECOVERY_KEYSET_BYTES),
     ])
+}
+
+/// Decode each baked-in key set on its own. One that fails to decode is
+/// logged and left out, so the other can still verify releases; the error is
+/// returned only when none decodes. A failure here is a fault in THIS build,
+/// not in any release, which is why callers must not count it against a
+/// release.
+fn decode_keysets(
+    entries: &[(TrustedKeyset, &[u8])],
+) -> anyhow::Result<Vec<(TrustedKeyset, VerifyingKeySet)>> {
+    let mut out = Vec::with_capacity(entries.len());
+    for (role, bytes) in entries {
+        match VerifyingKeySet::from_bytes(bytes) {
+            Ok(keys) => out.push((*role, keys)),
+            Err(e) => tracing::error!(
+                key_set = role.name(),
+                error = ?e,
+                "The baked-in release key set does not decode; this build cannot use it"
+            ),
+        }
+    }
+    anyhow::ensure!(
+        !out.is_empty(),
+        "none of the baked-in release key sets decodes; this build cannot verify any release"
+    );
+    Ok(out)
 }
 
 /// Why a signature set was refused.
@@ -650,6 +663,31 @@ mod tests {
     }
 
     #[test]
+    fn one_undecodable_keyset_leaves_the_other_usable() {
+        let good = TestSigner::new(20).keyset().to_bytes();
+        let decoded = decode_keysets(&[
+            (TrustedKeyset::Release, b"not a key set"),
+            (TrustedKeyset::Recovery, &good),
+        ])
+        .unwrap();
+        assert_eq!(decoded.len(), 1);
+        assert_eq!(decoded[0].0, TrustedKeyset::Recovery);
+        let decoded = decode_keysets(&[
+            (TrustedKeyset::Release, &good),
+            (TrustedKeyset::Recovery, &[]),
+        ])
+        .unwrap();
+        assert_eq!(decoded[0].0, TrustedKeyset::Release);
+        assert!(
+            decode_keysets(&[
+                (TrustedKeyset::Release, b"x"),
+                (TrustedKeyset::Recovery, b"y"),
+            ])
+            .is_err()
+        );
+    }
+
+    #[test]
     fn baked_keysets_decode_and_hold_exactly_the_required_algorithms() {
         for (role, keys) in production_keysets().unwrap() {
             let algs: Vec<AlgId> = keys.keys().iter().map(|k| k.alg()).collect();
@@ -699,7 +737,23 @@ mod tests {
             ("PLACEHOLDER_RELEASE_SHA256", PLACEHOLDER_RELEASE_SEED),
             ("PLACEHOLDER_RECOVERY_SHA256", PLACEHOLDER_RECOVERY_SEED),
         ] {
-            let digest = Sha256::digest(TestSigner::from_seed(&seed).keyset().to_bytes());
+            let placeholder = TestSigner::from_seed(&seed).keyset().to_bytes();
+            // The script's test uses these files, not the committed key sets,
+            // so it keeps working after the ceremony.
+            let role = if var.contains("RELEASE") {
+                "release"
+            } else {
+                "recovery"
+            };
+            assert_eq!(
+                std::fs::read(repo_file(&format!(
+                    "scripts/testdata/release-keys/placeholder-{role}-keyset.bin"
+                )))
+                .unwrap(),
+                placeholder,
+                "scripts/testdata placeholder-{role}-keyset.bin must be the seed-derived placeholder"
+            );
+            let digest = Sha256::digest(&placeholder);
             let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
             assert_eq!(
                 script.matches(&format!("\n{var}={hex}\n")).count(),

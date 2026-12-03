@@ -284,53 +284,61 @@ still pushes, opens and auto-merges a version-bump PR (#5936).
 once triggered. The `RELEASE_PAT` section above is the prerequisite for the
 cascade to fire automatically.
 
-## Release artifact signing (`FREENET_RELEASE_SIGNING_KEY`)
+## Release artifact signing (`FREENET_RELEASE_SIGNING_KEY`, `FREENET_RELEASE_PQ_SIGNING_SEED`)
 
-`cross-compile.yml` signs the release `SHA256SUMS.txt` with an ed25519 key
-(`FREENET_RELEASE_SIGNING_KEY` repo secret) and uploads `SHA256SUMS.txt.sig`.
-The auto-updater (`crates/core/src/bin/commands/update.rs`, with
-`REQUIRE_RELEASE_SIGNATURE = true`) verifies that signature against the public
-key baked into the binary (`FREENET_RELEASE_PUBKEY`) before trusting the
-checksum manifest. Rotating the key means updating the secret AND every copy of
-the public key: the baked-in `FREENET_RELEASE_PUBKEY`,
-`docker/freenet-node/release-signing-key.der`,
+`cross-compile.yml` publishes two signatures over the release `SHA256SUMS.txt`:
+
+- `SHA256SUMS.txt.sigset` (#6564): a signature set that must verify under ONE
+  key set baked into the binary for BOTH Ed25519 and ML-DSA-87
+  (`crates/core/src/bin/commands/update/release_keys.rs`, `REQUIRED`). The
+  auto-updater, the staging cache and the setup wizard read ONLY this
+  (`REQUIRE_RELEASE_SIGNATURE = true`). The **release** key set
+  (`release-keys/release-keyset.bin`) is the Ed25519 key of
+  `FREENET_RELEASE_SIGNING_KEY` plus an ML-DSA-87 key derived from
+  `FREENET_RELEASE_PQ_SIGNING_SEED`. The **recovery** key set
+  (`recovery-keyset.bin`) comes from a separate offline seed Ian holds and is
+  used only if the release key material is lost (`docs/RELEASING.md`,
+  "Recovery signing").
+- `SHA256SUMS.txt.sig`: the raw Ed25519 signature, for nodes older than #6564,
+  `scripts/install.sh`, `scripts/install.ps1`, `scripts/gateway-auto-update.sh`
+  and the Docker builds. Keep it published and correct: rolling back to a
+  pre-#6564 release means Ed25519-only checks.
+
+**Main refuses every release until the key ceremony is done.** While
+`release-keys/PLACEHOLDER-KEYS-DO-NOT-RELEASE` exists or a committed key set is
+a public placeholder, `scripts/check-release-keys.sh` fails `release.yml` and
+`attach-to-release`. The ceremony is in `docs/RELEASING.md`.
+
+Rules that are easy to break:
+
+- **The Ed25519 release key signs only release manifests, or the
+  non-installable fixture manifest.** Its framed `.sigset` message is also a
+  valid manifest to old nodes (`Checksums::parse` is lenient).
+- **Every future signature set must fit the 0.1.0 decoder** the fleet runs: no
+  reserved id `0x0000`, at most 16 entries, unknown entries at most 64 KiB.
+- **`freenet verify-release <dir> --expect <release|recovery>` is a stable
+  interface**: later releases run it on older binaries.
+
+Rotating the Ed25519 key means updating the secret AND every copy of the public
+key: the baked-in `FREENET_RELEASE_PUBKEY`, the Ed25519 entry of
+`release-keyset.bin` (re-derive it, then re-sign `release-keys/fixture/release`
+through the `verify-signing-key` job), `docker/freenet-node/release-signing-key.der`,
 `docker/freenet-gateway/release-signing-key.der`, `RELEASE_PUBKEY_HEX` in
 `scripts/gateway-auto-update.sh`, `RELEASE_PUBKEY_HEX` in `scripts/install.sh`,
 `$releasePubkeyHex` in `scripts/install.ps1`, and `EXPECTED_PUBKEY_HEX` in
 `.github/workflows/cross-compile.yml` (plus syncing the mirrored copies of
-`install.sh` and `install.ps1` in `freenet/web` under `hugo-site/static/`). A
-mismatch makes clients, image builds, installers, or gateway updates refuse the
-release; tests in `update.rs`, `scripts/test-install-sh.sh`, and
-`scripts/release-agent/gateway-auto-update_test.sh` fail if the in-repo copies
-drift. To verify the secret matches the baked-in key without cutting a release,
-run `cross-compile.yml` via `workflow_dispatch` and check the
-`verify-signing-key` job. The full prerequisites table is in `docs/RELEASING.md`.
-
-### Hybrid post-quantum manifest signature (`SHA256SUMS.txt.sigset`, #6564)
-
-Since #6564 the auto-updater, the setup wizard and the staging cache read only
-`SHA256SUMS.txt.sigset`: a signature set over `SHA256SUMS.txt` that must
-verify under ONE baked-in key set for BOTH Ed25519 and ML-DSA-87
-(`release_keys.rs`, `REQUIRED`). The **release** key set is the existing
-Ed25519 key plus an ML-DSA-87 key from `FREENET_RELEASE_PQ_SIGNING_SEED`; the
-**recovery** key set comes from a separate offline seed Ian holds and exists so
-that losing the release key material does not strand the fleet. `.sig` is still
-published for older nodes, the install scripts, gateway rollouts and Docker
-builds. Rules that are easy to break:
-
-- **The Ed25519 release key must never sign any payload other than a release
-  manifest.** Its framed `.sigset` message is also a valid manifest to old
-  nodes (`Checksums::parse` is lenient).
-- **Every future signature set must fit the 0.1.0 decoder** the fleet runs: no
-  reserved id `0x0000`, at most 16 entries, unknown entries at most 64 KiB.
-- **Never release with placeholder key sets.** `release-keys/` holds public
-  placeholders until the key ceremony; `scripts/check-release-keys.sh` fails
-  the release while they are there.
-- Signing: `crates/release-sign` (unpublished). Gates: every build job runs its
-  own binary's `freenet verify-release` on the committed fixtures, the draft's
-  files are re-downloaded and verified by this release's and the previous
-  release's binaries (`scripts/release-sigset-gate.sh`), and Gate B asserts the
-  published release lists `.sigset`. Details in `docs/RELEASING.md`.
+`install.sh` and `install.ps1` in `freenet/web` under `hugo-site/static/`).
+Rotating the PQ seed means a new `release-keyset.bin` and a re-signed release
+fixture. A key set baked into a binary cannot be changed for nodes already
+running it: a release signed only with new key material is refused by every
+node that does not trust it, so rotate in a release still signed with the old
+keys. A mismatch makes clients, image builds, installers, or gateway updates
+refuse the release; tests in `update.rs`, `release_keys.rs`,
+`scripts/test-install-sh.sh`, and `scripts/release-agent/gateway-auto-update_test.sh`
+fail if the in-repo copies drift. To verify the secrets match the baked-in keys
+without cutting a release, run `cross-compile.yml` via `workflow_dispatch` and
+check the `verify-signing-key` job. The full prerequisites table is in
+`docs/RELEASING.md`.
 
 ### Reserved offline revocation key (`FREENET_REVOCATION_PUBKEY`)
 

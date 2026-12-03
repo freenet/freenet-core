@@ -2,6 +2,14 @@ name: Build and Cross-Compile
 
 on:
   workflow_dispatch:
+    inputs:
+      # #6564 recovery signing. Only for a release whose ONLINE release key
+      # material is lost or retired. Dispatch with `--ref vX.Y.Z`; see
+      # docs/RELEASING.md, "Recovery signing", before using it.
+      recovery_signature:
+        description: "RECOVERY ONLY: publish with an offline-made SHA256SUMS.txt.sigset from the recovery key set (see docs/RELEASING.md)"
+        type: boolean
+        default: false
   # Skip PRs - only build on main and releases to reduce CI costs
   push:
     branches: [main]
@@ -438,6 +446,9 @@ jobs:
     runs-on: macos-15-intel
     timeout-minutes: 15
     needs: build-x86_64-macos
+    # Paid Intel runner: release runs only (attach-to-release, which needs it,
+    # runs only for tags too).
+    if: startsWith(github.ref, 'refs/tags/v')
     steps:
       - uses: actions/checkout@v7
       - name: Download x86_64 macOS freenet binary
@@ -619,6 +630,11 @@ jobs:
     permissions:
       contents: write
 
+    env:
+      # 'true' only on a workflow_dispatch with the recovery_signature input
+      # (#6564). A tag push has no inputs, so it is always 'false'.
+      RECOVERY_SIGNATURE: ${{ inputs.recovery_signature == true }}
+
     outputs:
       # 'true' when "Publish release" made this release GitHub's latest,
       # 'false' for a recovery un-draft of an older tag. Gate B skips on
@@ -684,6 +700,11 @@ jobs:
       # recovery, where release.yml never ran.
       - name: Refuse placeholder release keys
         run: bash _src/scripts/check-release-keys.sh _src
+
+      - name: Announce recovery signing mode
+        if: env.RECOVERY_SIGNATURE == 'true'
+        run: |
+          echo "::warning title=RECOVERY SIGNING::This release is being published with an OFFLINE signature set from the RECOVERY key set. The online release key set is not used. If the Ed25519 release key is lost, SHA256SUMS.txt.sig is not published: nodes older than #6564, scripts/install.sh, scripts/install.ps1, gateway-auto-update.sh and the Docker builds CANNOT install this release. See docs/RELEASING.md, 'Recovery signing'."
 
       # Built here, before the artifacts and well before the Gate A window, for
       # the same reason the toolchain is materialised above.
@@ -836,6 +857,11 @@ jobs:
             echo "::error::SHA256SUMS.txt is missing or empty; refusing to sign."
             exit 1
           fi
+          if [ -z "${FREENET_RELEASE_SIGNING_KEY:-}" ] && [ "${RECOVERY_SIGNATURE:-false}" = true ]; then
+            # #6564 recovery mode with the Ed25519 release key lost: no .sig.
+            echo "::warning title=NO SHA256SUMS.txt.sig::FREENET_RELEASE_SIGNING_KEY is not set and this is a RECOVERY release, so SHA256SUMS.txt.sig will NOT be published. Nodes older than #6564, the install scripts, gateway-auto-update.sh and the Docker builds cannot install this release."
+            exit 0
+          fi
           if [ -z "${FREENET_RELEASE_SIGNING_KEY:-}" ]; then
             # Refuse. Every release since #4587 is signed, and clients require
             # signatures (REQUIRE_RELEASE_SIGNATURE=true) alongside Docker image
@@ -883,6 +909,9 @@ jobs:
       # gateway-auto-update.sh and the Docker builds verify only that, and
       # rolling back to a pre-#6564 release relies on it.
       - name: Sign SHA256SUMS.txt (hybrid signature set)
+        # In recovery mode the signature set is made OFFLINE (recovery key set)
+        # and uploaded to the draft by hand; see the upload step.
+        if: env.RECOVERY_SIGNATURE != 'true'
         env:
           FREENET_RELEASE_SIGNING_KEY: ${{ secrets.FREENET_RELEASE_SIGNING_KEY }}
           FREENET_RELEASE_PQ_SIGNING_SEED: ${{ secrets.FREENET_RELEASE_PQ_SIGNING_SEED }}
@@ -936,6 +965,27 @@ jobs:
             [ -f "$f" ] && ASSETS="$ASSETS $f"
           done
           ASSETS="$ASSETS SHA256SUMS.txt"
+
+          if [ "${RECOVERY_SIGNATURE:-false}" = true ]; then
+            # #6564 recovery mode. The draft's SHA256SUMS.txt is what the
+            # offline signature covers, so once the draft holds a .sigset it is
+            # authoritative and nothing is uploaded again (a re-packaged
+            # archive would change the manifest under the signature).
+            NAMES="$(gh release view "$TAG_NAME" --repo ${{ github.repository }} --json assets --jq '.assets[].name')"
+            if [[ $'\n'"$NAMES"$'\n' == *$'\n'"SHA256SUMS.txt.sigset"$'\n'* ]]; then
+              echo "::warning::RECOVERY: the draft already holds SHA256SUMS.txt.sigset; uploading nothing. The steps below verify it with the recovery key set."
+              exit 0
+            fi
+            if [ -s SHA256SUMS.txt.sig ]; then
+              ASSETS="$ASSETS SHA256SUMS.txt.sig"
+            else
+              echo "::warning::RECOVERY: uploading WITHOUT SHA256SUMS.txt.sig."
+            fi
+            gh release upload "$TAG_NAME" $ASSETS --repo ${{ github.repository }} --clobber
+            echo "::error title=RECOVERY: sign offline, then re-run::Assets are on draft $TAG_NAME without a signature set. On the offline machine: download SHA256SUMS.txt from the draft, run 'freenet-release-sign sign --seed-file <recovery seed> --derive-ed25519 --manifest SHA256SUMS.txt --keyset recovery-keyset.bin --out SHA256SUMS.txt.sigset', upload it with 'gh release upload $TAG_NAME SHA256SUMS.txt.sigset', then use 'Re-run failed jobs' on THIS run. See docs/RELEASING.md, 'Recovery signing'."
+            exit 1
+          fi
+
           # Attach the detached signature. Clients, Docker builds, and installers
           # require a signed manifest, so refuse to upload if the signature is missing.
           if [ ! -s SHA256SUMS.txt.sig ]; then
@@ -974,7 +1024,11 @@ jobs:
           ls -l "$DRAFT_DIR"
           BIN_DIR="$(mktemp -d)"
           tar -xzf freenet-x86_64-unknown-linux-musl.tar.gz -C "$BIN_DIR" freenet
-          "$BIN_DIR/freenet" verify-release "$DRAFT_DIR" --expect release
+          # The release key set, except in recovery mode.
+          EXPECT=release
+          if [ "${RECOVERY_SIGNATURE:-false}" = true ]; then EXPECT=recovery; fi
+          echo "SIGSET_EXPECT=$EXPECT" >> "$GITHUB_ENV"
+          "$BIN_DIR/freenet" verify-release "$DRAFT_DIR" --expect "$EXPECT"
 
       # #6564. The fleet updates FROM the previous release, so ITS verifier
       # decides whether nodes can install this one. This is the gate against a
@@ -989,25 +1043,33 @@ jobs:
           set -euo pipefail
           TAG_NAME="${GITHUB_REF#refs/tags/}"
           THIS_VERSION="${TAG_NAME#v}"
-          # Same "previous release" as Gate B uses.
-          PREV_TAG=$(gh api "repos/${{ github.repository }}/releases?per_page=30" \
-            --jq "[.[] | select(.draft==false and .prerelease==false) | .tag_name]
-                  | map(select(. != \"$TAG_NAME\")) | .[0] // empty")
-          if [ -z "$PREV_TAG" ]; then
-            echo "::error::could not resolve the previous published release."
-            exit 1
+          GATE=_src/scripts/release-sigset-gate.sh
+          # The release nodes update FROM: the highest published version BELOW
+          # this one. Not "the newest other release", which is wrong for a
+          # recovery re-run of an older tag once a newer release is out.
+          PREV_VERSION="$(gh api --paginate "repos/${{ github.repository }}/releases?per_page=100" \
+            --jq '.[] | select(.draft==false and .prerelease==false) | .tag_name' \
+            | bash "$GATE" predecessor "$THIS_VERSION")"
+          echo "Previous release: v$PREV_VERSION"
+          fetch() { # <version> -> path of its x86_64 Linux freenet binary
+            local d
+            d="$(mktemp -d)"
+            gh release download "v$1" --repo ${{ github.repository }} \
+              --pattern freenet-x86_64-unknown-linux-musl.tar.gz --dir "$d" >&2
+            tar -xzf "$d/freenet-x86_64-unknown-linux-musl.tar.gz" -C "$d" freenet
+            echo "$d/freenet"
+          }
+          PREV_BIN=/nonexistent
+          FIRST_BIN=
+          if [ "$(bash "$GATE" decide "$THIS_VERSION" "$PREV_VERSION")" = verify ]; then
+            PREV_BIN="$(fetch "$PREV_VERSION")"
+            # Also the OLDEST hybrid release once the previous one is newer.
+            if [ "$(bash "$GATE" needs-first "$PREV_VERSION")" = yes ]; then
+              FIRST_BIN="$(fetch "$(bash "$GATE" first)")"
+            fi
           fi
-          PREV_VERSION="${PREV_TAG#v}"
-          PREV_BIN=""
-          if [ "$(bash _src/scripts/release-sigset-gate.sh decide "$THIS_VERSION" "$PREV_VERSION")" = verify ]; then
-            PREV_DIR="$(mktemp -d)"
-            gh release download "$PREV_TAG" --repo ${{ github.repository }} \
-              --pattern freenet-x86_64-unknown-linux-musl.tar.gz --dir "$PREV_DIR"
-            tar -xzf "$PREV_DIR/freenet-x86_64-unknown-linux-musl.tar.gz" -C "$PREV_DIR" freenet
-            PREV_BIN="$PREV_DIR/freenet"
-          fi
-          bash _src/scripts/release-sigset-gate.sh run \
-            "$THIS_VERSION" "$PREV_VERSION" "$DRAFT_DIR" "${PREV_BIN:-/nonexistent}"
+          bash "$GATE" run "$THIS_VERSION" "$PREV_VERSION" "$DRAFT_DIR" "$SIGSET_EXPECT" \
+            "$PREV_BIN" $FIRST_BIN
 
       # The crates.io credential is checked HERE: AFTER the binaries are
       # uploaded, and immediately before the canary.
@@ -1376,12 +1438,19 @@ jobs:
       # variable and matched with a glob (no pipe into `grep -q` under pipefail).
       - name: Published release lists the hybrid signature set
         env:
+          RECOVERY_SIGNATURE: ${{ inputs.recovery_signature == true }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }} # coalesce-exempt: read-only release view; emits no downstream event
         run: |
           set -euo pipefail
           TAG_NAME="${GITHUB_REF#refs/tags/}"
           NAMES="$(gh release view "$TAG_NAME" --repo ${{ github.repository }} --json assets --jq '.assets[].name')"
-          for want in SHA256SUMS.txt SHA256SUMS.txt.sigset SHA256SUMS.txt.sig; do
+          WANT="SHA256SUMS.txt SHA256SUMS.txt.sigset SHA256SUMS.txt.sig"
+          if [ "$RECOVERY_SIGNATURE" = true ]; then
+            # A recovery release may lack .sig (Ed25519 release key lost).
+            WANT="SHA256SUMS.txt SHA256SUMS.txt.sigset"
+            echo "::warning::RECOVERY release: SHA256SUMS.txt.sig is not required here."
+          fi
+          for want in $WANT; do
             if [[ $'\n'"$NAMES"$'\n' != *$'\n'"$want"$'\n'* ]]; then
               echo "::error::published release $TAG_NAME does not list $want; nodes since #6564 cannot install it."
               exit 1
@@ -1577,9 +1646,15 @@ jobs:
           trap - EXIT
           echo "✅ Signing key matches the baked-in public key; sign/verify round-trip OK."
 
-      # #6564. The same dry run for the hybrid signature set: sign a sample
-      # manifest exactly as attach-to-release does, and require it to verify
-      # against the COMMITTED release key set (the tool refuses otherwise).
+      # #6564. The same dry run for the hybrid signature set, and the one place
+      # the release-signed FIXTURE can be made: the Ed25519 release key exists
+      # only in this secret. Signs the committed fixture manifest and a sample
+      # manifest exactly as attach-to-release signs a release; the tool refuses
+      # to write a set that does not verify against the COMMITTED
+      # release-keyset.bin, so commit the real key set on the branch first and
+      # dispatch on that branch (docs/RELEASING.md, "Key ceremony"). Download
+      # the `release-signing-dry-run` artifact and commit its
+      # fixture/release/SHA256SUMS.txt.sigset.
       - uses: actions/checkout@v7
       - name: Hybrid signature set round-trip against the committed release key set
         env:
@@ -1591,18 +1666,32 @@ jobs:
             echo "::error::FREENET_RELEASE_PQ_SIGNING_SEED not set; cannot dry-run hybrid signing."
             exit 1
           fi
-          bash scripts/check-release-keys.sh || echo "::warning::the baked-in key sets are still placeholders; a real release would be refused."
+          bash scripts/check-release-keys.sh || echo "::warning::the baked-in key sets are not release-ready yet (see above); a real release would be refused."
           cargo build --release --locked -p freenet-release-sign
           SIGN=target/release/freenet-release-sign
+          KEYS=crates/core/src/bin/commands/update/release-keys
+          OUT=release-signing-dry-run
+          mkdir -p "$OUT/fixture/release" "$OUT/sample"
           WORK="$(mktemp -d)"
           KEY_FILE="$WORK/key.pem"
           trap 'rm -rf "$WORK"' EXIT
           (umask 077; printf '%s\n' "$FREENET_RELEASE_SIGNING_KEY" > "$KEY_FILE")
-          printf '%s  release-signature-fixture-not-installable\n' "$(printf '0%.0s' $(seq 64))" > "$WORK/SHA256SUMS.txt"
-          "$SIGN" ed25519-message --manifest "$WORK/SHA256SUMS.txt" --out "$WORK/ed25519.msg"
-          openssl pkeyutl -sign -inkey "$KEY_FILE" -rawin -in "$WORK/ed25519.msg" -out "$WORK/ed25519.sig"
-          "$SIGN" sign --seed-env FREENET_RELEASE_PQ_SIGNING_SEED --ed25519-sig "$WORK/ed25519.sig" \
-            --manifest "$WORK/SHA256SUMS.txt" \
-            --keyset crates/core/src/bin/commands/update/release-keys/release-keyset.bin \
-            --out "$WORK/SHA256SUMS.txt.sigset"
+          sign() { # <manifest> <out sigset>
+            "$SIGN" ed25519-message --manifest "$1" --out "$WORK/ed25519.msg"
+            openssl pkeyutl -sign -inkey "$KEY_FILE" -rawin -in "$WORK/ed25519.msg" -out "$WORK/ed25519.sig"
+            "$SIGN" sign --seed-env FREENET_RELEASE_PQ_SIGNING_SEED --ed25519-sig "$WORK/ed25519.sig" \
+              --manifest "$1" --keyset "$KEYS/release-keyset.bin" --out "$2"
+          }
+          cp "$KEYS/fixture/release/SHA256SUMS.txt" "$OUT/fixture/release/SHA256SUMS.txt"
+          sign "$OUT/fixture/release/SHA256SUMS.txt" "$OUT/fixture/release/SHA256SUMS.txt.sigset"
+          printf '%s  release-signature-fixture-not-installable\n' "$(printf '1%.0s' $(seq 64))" > "$OUT/sample/SHA256SUMS.txt"
+          sign "$OUT/sample/SHA256SUMS.txt" "$OUT/sample/SHA256SUMS.txt.sigset"
+          "$SIGN" show --keyset "$KEYS/release-keyset.bin" > "$OUT/release-keyset.txt"
           echo "✅ Hybrid signing secrets match the committed release key set."
+
+      - name: Upload the release-signed fixture and dry-run artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-signing-dry-run
+          path: release-signing-dry-run
+          if-no-files-found: error
