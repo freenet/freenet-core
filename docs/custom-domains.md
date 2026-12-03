@@ -13,9 +13,13 @@ The implementation is `crates/core/src/server/custom_domains.rs`.
 A domain owner publishes two things:
 
 ```text
-www.example.com.            CNAME  try.freenet.org.
+www.example.com.            CNAME  web.freenet.org.
 _freenet.www.example.com.   TXT    "contract=<contract instance id>"
 ```
+
+`web.freenet.org` is the documented target for the public Freenet server.
+`try.freenet.org` is also accepted: a domain may point at any of a server's
+targets (see "Pointing at the server").
 
 ### The TXT record
 
@@ -93,16 +97,21 @@ feature off. In `config.toml` the keys are top-level (there is no table):
 
 ```toml
 hosted-mode = true
-allowed-host = ["try.freenet.org"]
-custom-domain-targets = ["try.freenet.org"]
+allowed-host = ["try.freenet.org", "web.freenet.org"]
+custom-domain-targets = ["try.freenet.org", "web.freenet.org"]
 ```
 
 (CLI: `--custom-domain-target`, repeatable; env
 `FREENET_CUSTOM_DOMAIN_TARGET`, which takes one value.) A domain must point at
-one of the targets.
-The first target is the public origin, used for links to other apps and in
-the verification page. It should also be an `allowed-host`, or the node logs
-an error, because the public host's own pages would be refused.
+one of the targets. No hostname is built into the node: every name comes from
+this list.
+The first target is the public origin, used for links to other apps and as
+the CNAME target the verification page tells domain owners to use. Put the
+name you document first (with the example above the page says
+`try.freenet.org`; listing `web.freenet.org` first makes it say that, and
+moves cross-app links there too). Each target should also be an
+`allowed-host`; for the first one the node logs an error if it is not,
+because the public host's own pages would be refused.
 
 The verification page is at `https://<public host>/v1/hosted/domains`. It
 checks a domain with a fresh lookup and explains any record that is missing
@@ -121,7 +130,8 @@ the node's address must stop doing so and pass the browser's Host through.
 ### Reverse proxy
 
 The node expects a TLS front end on the same machine. For Caddy, with
-`PORT` the node's ws-api port (7530 on try.freenet.org):
+`PORT` the node's ws-api port (7530 on the node behind try.freenet.org and
+web.freenet.org):
 
 ```caddyfile
 {
@@ -130,10 +140,10 @@ The node expects a TLS front end on the same machine. For Caddy, with
     }
 }
 
-# The public host keeps its own site block and path allowlist. Add
+# The node's own hosts keep their own site block and path allowlist. Add
 # /v1/hosted/domains* to that allowlist, and make sure a client cannot pass
 # the custom-site header through it:
-try.freenet.org {
+try.freenet.org, web.freenet.org {
     reverse_proxy 127.0.0.1:PORT {
         header_up -X-Freenet-Custom-Domain-Site
     }
