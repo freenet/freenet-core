@@ -1,0 +1,284 @@
+/* Freenet design language v0.1 tokens (semantic --fn-* subset) and the
+   fn-app / fn-button / fn-field / fn-mono component classes, vendored from
+   styles/tokens.css and styles/components.css. Inter and IBM Plex Mono are
+   not bundled with the node yet, so the system fallbacks render. */
+:root {
+  --fn-font-sans: 'Inter', system-ui, -apple-system, 'Segoe UI', sans-serif;
+  --fn-font-mono:
+    'IBM Plex Mono', ui-monospace, SFMono-Regular, Consolas, monospace;
+  --fn-size-sm: 0.875rem;
+  --fn-size-base: 1rem;
+  --fn-size-lg: 1.125rem;
+  --fn-size-xl: 1.375rem;
+  --fn-size-3xl: 2.25rem;
+  --fn-leading: 1.55;
+  --fn-leading-heading: 1.15;
+  --fn-radius-sm: 0.375rem;
+  --fn-radius-md: 0.625rem;
+  --fn-duration-fast: 120ms;
+}
+:root,
+[data-theme='light'] {
+  color-scheme: light;
+  --fn-canvas: #f7f8f6;
+  --fn-surface: #ffffff;
+  --fn-subtle: #eef3f1;
+  --fn-text: #173442;
+  --fn-muted: #49616c;
+  --fn-border: #d0dcdb;
+  --fn-control-border: #778f96;
+  --fn-accent: #245f73;
+  --fn-accent-hover: #194b5d;
+  --fn-on-accent: #ffffff;
+  --fn-selected: #dceae9;
+  --fn-focus: #246d94;
+  --fn-success: #356347;
+  --fn-warning: #805719;
+  --fn-danger: #a03242;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme]) {
+    color-scheme: dark;
+    --fn-canvas: #101e27;
+    --fn-surface: #172a34;
+    --fn-subtle: #1c333d;
+    --fn-text: #e7efee;
+    --fn-muted: #aabfc5;
+    --fn-border: #344e58;
+    --fn-control-border: #72929a;
+    --fn-accent: #90c7d2;
+    --fn-accent-hover: #b7dfe4;
+    --fn-on-accent: #102b37;
+    --fn-selected: #294955;
+    --fn-focus: #92d1e6;
+    --fn-success: #a5c99c;
+    --fn-warning: #e5c184;
+    --fn-danger: #f3a8ab;
+  }
+}
+
+.fn-app {
+  margin: 0;
+  background: var(--fn-canvas);
+  color: var(--fn-text);
+  font-family: var(--fn-font-sans);
+  font-size: var(--fn-size-base);
+  line-height: var(--fn-leading);
+}
+.fn-app *,
+.fn-app *::before,
+.fn-app *::after {
+  box-sizing: border-box;
+}
+.fn-app h1,
+.fn-app h2 {
+  line-height: var(--fn-leading-heading);
+  letter-spacing: -0.025em;
+  font-weight: 600;
+}
+.fn-app a {
+  color: var(--fn-accent);
+  text-underline-offset: 0.2em;
+}
+.fn-app :focus-visible {
+  outline: 2px solid var(--fn-focus);
+  outline-offset: 3px;
+}
+.fn-muted {
+  color: var(--fn-muted);
+}
+.fn-mono {
+  font-family: var(--fn-font-mono);
+  overflow-wrap: anywhere;
+}
+.fn-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 44px;
+  padding: 0.625rem 1rem;
+  border: 1px solid transparent;
+  border-radius: var(--fn-radius-md);
+  background: var(--fn-accent);
+  color: var(--fn-on-accent);
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background-color var(--fn-duration-fast);
+}
+.fn-button:hover {
+  background: var(--fn-accent-hover);
+}
+.fn-button:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+.fn-field {
+  display: block;
+  width: 100%;
+  background: var(--fn-surface);
+  color: var(--fn-text);
+  border: 1px solid var(--fn-control-border);
+  border-radius: var(--fn-radius-md);
+  padding: 0.625rem 0.75rem;
+  min-height: 44px;
+  font: inherit;
+}
+.fn-field::placeholder {
+  color: var(--fn-muted);
+}
+
+/* Page layout. */
+.wrap {
+  max-width: 42rem;
+  margin: 0 auto;
+  padding: 3rem 1.25rem 4rem;
+}
+h1 {
+  font-size: var(--fn-size-3xl);
+  margin: 0 0 0.75rem;
+}
+h2 {
+  font-size: var(--fn-size-xl);
+  margin: 0 0 0.5rem;
+}
+.lead {
+  font-size: var(--fn-size-lg);
+  margin: 0 0 1.5rem;
+}
+.small {
+  font-size: var(--fn-size-sm);
+}
+.steps {
+  margin: 0 0 0.75rem;
+  padding-left: 1.25rem;
+}
+.steps li {
+  margin-bottom: 0.25rem;
+}
+.check {
+  margin: 2rem 0 1rem;
+}
+.check label {
+  display: block;
+  font-weight: 600;
+  margin-bottom: 0.5rem;
+}
+.row {
+  display: flex;
+  gap: 0.75rem;
+}
+.row .fn-field {
+  flex: 1;
+  min-width: 0;
+}
+.status {
+  min-height: 1.5rem;
+  margin: 0.5rem 0;
+  color: var(--fn-muted);
+}
+.status.error {
+  color: var(--fn-danger);
+}
+.status.ok {
+  color: var(--fn-success);
+}
+
+/* One line per check. State is carried by the label text as well as color. */
+.results {
+  list-style: none;
+  margin: 1rem 0 0;
+  padding: 0;
+  border-top: 1px solid var(--fn-border);
+}
+.results:empty {
+  border-top: 0;
+}
+.result {
+  padding: 1rem 0;
+  border-bottom: 1px solid var(--fn-border);
+}
+.result-head {
+  display: flex;
+  gap: 0.75rem;
+  align-items: baseline;
+}
+.badge {
+  flex: none;
+  min-width: 4.5rem;
+  font-size: var(--fn-size-sm);
+  font-weight: 600;
+}
+.result.pass .badge {
+  color: var(--fn-success);
+}
+.result.fail .badge {
+  color: var(--fn-danger);
+}
+.result.warn .badge {
+  color: var(--fn-warning);
+}
+.result.skip .badge {
+  color: var(--fn-muted);
+}
+.result-title {
+  font-weight: 600;
+}
+.result-detail,
+.result-fix {
+  margin: 0.375rem 0 0 5.25rem;
+}
+.result-detail {
+  color: var(--fn-muted);
+  font-size: var(--fn-size-sm);
+}
+.records {
+  margin: 0.5rem 0 0 5.25rem;
+  border: 1px solid var(--fn-border);
+  border-radius: var(--fn-radius-sm);
+  background: var(--fn-subtle);
+  border-collapse: collapse;
+  width: calc(100% - 5.25rem);
+  font-size: var(--fn-size-sm);
+}
+.records th,
+.records td {
+  text-align: left;
+  padding: 0.375rem 0.625rem;
+  vertical-align: top;
+}
+.records th {
+  color: var(--fn-muted);
+  font-weight: 500;
+}
+.records td:first-child {
+  white-space: nowrap;
+}
+.activate {
+  margin-top: 2.5rem;
+}
+.open {
+  margin: 0.5rem 0 0;
+  font-weight: 600;
+}
+
+@media (max-width: 34rem) {
+  .row {
+    flex-direction: column;
+  }
+  .result-detail,
+  .result-fix {
+    margin-left: 0;
+  }
+  .records {
+    margin-left: 0;
+    width: 100%;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .fn-app *,
+  .fn-app *::before,
+  .fn-app *::after {
+    transition-duration: 0.01ms !important;
+  }
+}

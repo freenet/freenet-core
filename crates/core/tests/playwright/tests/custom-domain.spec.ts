@@ -1,0 +1,145 @@
+import { test, expect, type Page } from "@playwright/test";
+
+// Clean-URL mode on a custom domain, in a real browser
+// (crates/core/src/server/custom_domains.rs; `CLEAN_URLS` and the
+// `clean-urls:BEGIN/END` helpers in path_handlers/assets/shell_bridge.js).
+//
+// Run only by `custom_domain_clean_urls_via_playwright` in
+// crates/core/tests/playwright_shell.rs, which starts a hosted node with
+// custom-domain-targets = ["try.example.test"], installs a test-only static
+// DNS mapping app.example.test to the fixture contract, and puts
+// hosted-tls-proxy.mjs in front of it. The browser reaches both names through
+// that proxy's CONNECT tunnel (FREENET_HTTP_PROXY), so the URLs carry no
+// port, exactly as behind a front end on 443.
+//
+// Tagged @custom-domain: the other passes exclude it.
+
+const proxy = process.env.FREENET_HTTP_PROXY;
+const APP = "https://app.example.test";
+const PUBLIC = "https://try.example.test";
+// Any well-formed contract id other than the fixture's.
+const OTHER = "11111111111111111111111111111112";
+
+test.use({
+  proxy: proxy ? { server: proxy } : undefined,
+  ignoreHTTPSErrors: true,
+});
+
+// The `@custom-domain` pass is only ever selected by that harness, which
+// always sets FREENET_HTTP_PROXY. Fail rather than skip without it, so the
+// pass can never go green having run nothing. (Not at module level: every
+// pass loads this file, and the others exclude these tests by tag.)
+test.beforeEach(() => {
+  if (!proxy) {
+    throw new Error(
+      "custom-domain.spec.ts needs FREENET_HTTP_PROXY from " +
+        "custom_domain_clean_urls_via_playwright (playwright_shell.rs)",
+    );
+  }
+});
+
+async function fixtureFrame(page: Page) {
+  await expect(page.locator("iframe#app")).toBeAttached();
+  const frame = page.frameLocator("iframe#app");
+  await expect(frame.locator("#title")).toBeVisible();
+  return frame;
+}
+
+test("@custom-domain the root of a custom domain is the app, at a clean URL", async ({
+  page,
+}) => {
+  await page.goto(`${APP}/`);
+  await fixtureFrame(page);
+  await expect(page).toHaveURL(`${APP}/`);
+});
+
+test("@custom-domain an in-app link shows the clean path; reload and back/forward keep working", async ({
+  page,
+}) => {
+  await page.goto(`${APP}/`);
+  const frame = await fixtureFrame(page);
+
+  await frame.locator("#same-origin-link").click();
+  await expect(
+    page.frameLocator("iframe#app").locator("#page2-title"),
+  ).toBeVisible();
+  // The address bar shows the clean path, never the contract prefix.
+  await expect(page).toHaveURL(`${APP}/page2.html`);
+
+  // A reload of the deep link serves the same page.
+  await page.reload();
+  await expect(
+    page.frameLocator("iframe#app").locator("#page2-title"),
+  ).toBeVisible();
+  await expect(page).toHaveURL(`${APP}/page2.html`);
+
+  // Back from a fresh document load is an ordinary history step.
+  await page.goto(`${APP}/`);
+  await fixtureFrame(page);
+  await page.goBack();
+  await expect(
+    page.frameLocator("iframe#app").locator("#page2-title"),
+  ).toBeVisible();
+  await expect(page).toHaveURL(`${APP}/page2.html`);
+  await page.goForward();
+  await expect(page.frameLocator("iframe#app").locator("#title")).toBeVisible();
+  await expect(page).toHaveURL(`${APP}/`);
+
+  // Back across an in-place hop restores the previous page in the iframe,
+  // and the address bar never shows the prefix.
+  await page.frameLocator("iframe#app").locator("#same-origin-link").click();
+  await expect(
+    page.frameLocator("iframe#app").locator("#page2-title"),
+  ).toBeVisible();
+  await expect(page).toHaveURL(`${APP}/page2.html`);
+  // As on the public host (shell.spec.ts, "browser Back restores the
+  // previous subpage"), Back across an in-place hop is a popstate that swaps
+  // the iframe; where the address bar lands is not part of the bridge's
+  // contract, so only the prefix is ruled out.
+  await page.evaluate(() => window.history.back());
+  await expect(page.frameLocator("iframe#app").locator("#title")).toBeVisible();
+  await expect(page).not.toHaveURL(/\/contract\/web\//);
+});
+
+test("@custom-domain a root-relative in-app link is a page of the app", async ({
+  page,
+}) => {
+  await page.goto(`${APP}/`);
+  const frame = await fixtureFrame(page);
+  await frame.locator("#root-relative-link").click();
+  // An in-place hop: the iframe shows page 2 and the address bar shows the
+  // clean path, with no full reload to the public origin.
+  await expect(
+    page.frameLocator("iframe#app").locator("#page2-title"),
+  ).toBeVisible();
+  await expect(page).toHaveURL(`${APP}/page2.html`);
+  await expect(page).not.toHaveURL(/\/contract\/web\//);
+});
+
+test("@custom-domain a link to another contract goes to the public origin", async ({
+  page,
+}) => {
+  await page.goto(`${APP}/`);
+  const frame = await fixtureFrame(page);
+  // A same-origin link into another contract's space, as an app would have.
+  await frame.locator("body").evaluate((body, other) => {
+    const a = document.createElement("a");
+    a.id = "cross-contract-link";
+    a.href = `/v1/contract/web/${other}/page?x=1`;
+    a.textContent = "other app";
+    body.appendChild(a);
+  }, OTHER);
+  await frame.locator("#cross-contract-link").click();
+  await page.waitForURL(`${PUBLIC}/v1/contract/web/${OTHER}/page?x=1`, {
+    waitUntil: "commit",
+  });
+});
+
+test("@custom-domain opening another contract's URL on a custom domain redirects to the public origin", async ({
+  page,
+}) => {
+  await page.goto(`${APP}/v1/contract/web/${OTHER}/`, { waitUntil: "commit" });
+  await page.waitForURL(`${PUBLIC}/v1/contract/web/${OTHER}/`, {
+    waitUntil: "commit",
+  });
+});

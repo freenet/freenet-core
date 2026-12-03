@@ -9,8 +9,23 @@
 // loopback with `X-Forwarded-Proto: https`. The browser's Host and Origin are
 // passed through unchanged, as a real proxy such as Caddy does.
 //
-// Usage: node hosted-tls-proxy.mjs <node-port>
+// Usage: node hosted-tls-proxy.mjs <node-port> [--connect-proxy]
+//          [--custom-site-except <host>]
 // Prints `LISTENING <port>` on stdout once it accepts connections.
+//
+// For the custom-domain pass (playwright_shell.rs,
+// custom_domain_clean_urls_via_playwright):
+//   --connect-proxy  also run a plain HTTP proxy that accepts only
+//                    `CONNECT <any host>:443` and tunnels it to this TLS
+//                    server, printing `PROXY <port>` before `LISTENING`. A
+//                    browser pointed at it opens https://app.example.test/
+//                    with no DNS and no port in the URL, so Host and Origin
+//                    are what a real front end on port 443 receives, in
+//                    every engine.
+//   --custom-site-except <host>
+//                    act like Caddy's custom-domain catch-all site: add
+//                    `X-Freenet-Custom-Domain-Site: 1` to every request
+//                    whose Host is not <host> (the public site).
 
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
@@ -21,8 +36,20 @@ import net from 'node:net';
 
 const target = Number(process.argv[2]);
 if (!Number.isInteger(target) || target <= 0) {
-  console.error('usage: node hosted-tls-proxy.mjs <node-port>');
+  console.error('usage: node hosted-tls-proxy.mjs <node-port> [options]');
   process.exit(2);
+}
+const flags = process.argv.slice(3);
+const connectProxy = flags.includes('--connect-proxy');
+const exceptAt = flags.indexOf('--custom-site-except');
+const publicHost = exceptAt >= 0 ? flags[exceptAt + 1] : null;
+
+const CUSTOM_SITE = 'x-freenet-custom-domain-site';
+
+// Whether a request with this Host header came in on the custom-domain site.
+function fromCustomSite(host) {
+  if (publicHost === null) return false;
+  return String(host || '').replace(/:\d+$/, '').toLowerCase() !== publicHost;
 }
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -50,9 +77,10 @@ const HOP = new Set([
 function forwardedHeaders(headers) {
   const out = {};
   for (const [k, v] of Object.entries(headers)) {
-    if (!HOP.has(k.toLowerCase())) out[k] = v;
+    if (!HOP.has(k.toLowerCase()) && k.toLowerCase() !== CUSTOM_SITE) out[k] = v;
   }
   out['x-forwarded-proto'] = 'https';
+  if (fromCustomSite(headers.host)) out[CUSTOM_SITE] = '1';
   return out;
 }
 
@@ -84,10 +112,12 @@ server.on('upgrade', (req, socket, head) => {
     const lines = [`${req.method} ${req.url} HTTP/1.1`];
     for (let i = 0; i < req.rawHeaders.length; i += 2) {
       const name = req.rawHeaders[i];
-      if (name.toLowerCase() === 'x-forwarded-proto') continue;
+      const lower = name.toLowerCase();
+      if (lower === 'x-forwarded-proto' || lower === CUSTOM_SITE) continue;
       lines.push(`${name}: ${req.rawHeaders[i + 1]}`);
     }
     lines.push('X-Forwarded-Proto: https');
+    if (fromCustomSite(req.headers.host)) lines.push('X-Freenet-Custom-Domain-Site: 1');
     upstream.write(lines.join('\r\n') + '\r\n\r\n');
     if (head && head.length) upstream.write(head);
     upstream.pipe(socket);
@@ -102,5 +132,37 @@ server.on('upgrade', (req, socket, head) => {
 });
 
 server.listen(0, '127.0.0.1', () => {
-  console.log(`LISTENING ${server.address().port}`);
+  const tlsPort = server.address().port;
+  if (!connectProxy) {
+    console.log(`LISTENING ${tlsPort}`);
+    return;
+  }
+  // Only CONNECT to port 443 is tunnelled, and always to this TLS server:
+  // the browser can reach nothing else through it.
+  const proxy = http.createServer((_req, res) => {
+    res.writeHead(405);
+    res.end();
+  });
+  proxy.on('connect', (req, client, head) => {
+    if (!/:443$/.test(req.url || '')) {
+      client.end('HTTP/1.1 403 Forbidden\r\n\r\n');
+      return;
+    }
+    const upstream = net.connect(tlsPort, '127.0.0.1', () => {
+      client.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+      if (head && head.length) upstream.write(head);
+      upstream.pipe(client);
+      client.pipe(upstream);
+    });
+    const close = () => {
+      upstream.destroy();
+      client.destroy();
+    };
+    upstream.on('error', close);
+    client.on('error', close);
+  });
+  proxy.listen(0, '127.0.0.1', () => {
+    console.log(`PROXY ${proxy.address().port}`);
+    console.log(`LISTENING ${tlsPort}`);
+  });
 });

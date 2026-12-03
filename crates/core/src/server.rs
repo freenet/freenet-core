@@ -8,6 +8,7 @@
 
 pub(crate) mod app_packaging;
 pub(crate) mod client_api;
+pub(crate) mod custom_domains;
 pub(crate) mod errors;
 mod home_page;
 pub(crate) mod path_handlers;
@@ -345,8 +346,66 @@ pub(crate) async fn serve_client_api_in_with_listener(
     serve_client_api_in_impl(config, Some(listener)).await
 }
 
-/// Hostnames and IPs accepted in the HTTP `Host` header for WebSocket connections.
-pub(crate) type AllowedHosts = Arc<HashSet<String>>;
+/// Hostnames and IPs accepted in the HTTP `Host` header.
+///
+/// The static allowlist (localhost, the bound IP, `allowed-host` entries) plus,
+/// when the operator configured `custom-domain-targets`, the custom-domain
+/// resolver: a custom domain with a verified, unexpired DNS mapping is accepted
+/// exactly like an `allowed-host` entry. Every Host-trust decision goes through
+/// [`crate::client_events::websocket::is_allowed_host`], which consults both.
+///
+/// Deliberately not `Deref<Target = HashSet<String>>`: a caller that tested the
+/// set directly would silently skip the custom-domain half (and anything added
+/// here later), so the only ways in are [`Self::contains`] and
+/// [`Self::contains_static`].
+#[derive(Clone, Default, Debug)]
+pub(crate) struct AllowedHosts {
+    static_hosts: Arc<HashSet<String>>,
+    custom: Option<Arc<custom_domains::CustomDomains>>,
+}
+
+impl AllowedHosts {
+    pub(crate) fn new(static_hosts: HashSet<String>) -> Self {
+        Self {
+            static_hosts: Arc::new(static_hosts),
+            custom: None,
+        }
+    }
+
+    pub(crate) fn with_custom_domains(
+        mut self,
+        custom: Arc<custom_domains::CustomDomains>,
+    ) -> Self {
+        self.custom = Some(custom);
+        self
+    }
+
+    /// The static allowlist, for building the custom-domain resolver's
+    /// exclusion set.
+    pub(crate) fn static_hosts(&self) -> &Arc<HashSet<String>> {
+        &self.static_hosts
+    }
+
+    /// Exact match (lowercase) against the static allowlist only.
+    pub(crate) fn contains_static(&self, host_lower: &str) -> bool {
+        self.static_hosts.contains(host_lower)
+    }
+
+    /// Static allowlist, or a verified custom domain.
+    pub(crate) fn contains(&self, host_lower: &str) -> bool {
+        self.contains_static(host_lower)
+            || self
+                .custom
+                .as_ref()
+                .is_some_and(|c| c.is_verified(host_lower))
+    }
+}
+
+impl From<HashSet<String>> for AllowedHosts {
+    fn from(set: HashSet<String>) -> Self {
+        Self::new(set)
+    }
+}
 
 /// Whether this node runs in hosted mode (P2 of #4381). Injected as an axum
 /// `Extension` so the `connection_info` middleware can decide whether to honor
@@ -612,12 +671,21 @@ async fn serve_client_api_in_impl(
     let (ws_proxy, ws_router) =
         WebSocketProxy::create_router_with_origin_contracts(gw_router, origin_contracts);
 
-    let allowed_hosts: AllowedHosts = Arc::new(build_allowed_hosts(
+    let mut allowed_hosts = AllowedHosts::new(build_allowed_hosts(
         config.address,
         config.port,
         &config.allowed_hosts,
     ));
     tracing::info!(?allowed_hosts, "WebSocket Host header allowlist built");
+    let custom_domains = build_custom_domains(
+        &config.custom_domain_targets,
+        config.hosted_mode,
+        &allowed_hosts,
+        &config.secrets_dir,
+    );
+    if let Some(custom) = &custom_domains {
+        allowed_hosts = allowed_hosts.with_custom_domains(custom.clone());
+    }
 
     let allowed_source_cidrs = AllowedSourceCidrs(Arc::new(config.allowed_source_cidrs.clone()));
     // Log each range on its own line so ops journald/grep output stays
@@ -689,46 +757,20 @@ async fn serve_client_api_in_impl(
     // covers the WebSocket routes merged on top of it.
     let ws_router = ws_router.layer(Extension(gw.app_grants()));
 
-    let needs_lan_filter = !config.address.is_loopback();
-    let router = if needs_lan_filter {
-        // Layer ordering matters: axum executes layers bottom-to-top per
-        // `Router::layer` docs, so the LAST `.layer(..)` call is the
-        // OUTERMOST and runs first in request flow. `private_network_filter`
-        // uses an `Extension<AllowedSourceCidrs>` extractor, so that
-        // Extension layer must be applied AFTER the `from_fn` layer here —
-        // otherwise the extension is injected after the filter runs and
-        // every request 500s because the extractor finds nothing. Docker
-        // NAT tests caught this (see regression in this module's `tests`
-        // submodule, `middleware_has_extension_injected`).
-        //
-        // `connection_info` (inside the WebSocket router) also extracts
-        // `Extension<AllowedSourceCidrs>` for the Host-header CIDR check.
-        ws_router
-            .layer(Extension(hosted_mode))
-            .layer(Extension(op_rate_limiter))
-            .layer(Extension(activity_secrets_dir))
-            .layer(Extension(allowed_hosts))
-            .layer(axum::middleware::from_fn(private_network_filter))
-            .layer(Extension(allowed_source_cidrs))
-            .layer(
-                TraceLayer::new_for_http()
-                    .make_span_with(client_api::app_grants::make_request_span),
-            )
-    } else {
-        // Loopback binds still inject an (empty) `AllowedSourceCidrs` so
-        // `connection_info` always finds the extractor; missing it would
-        // 500 every WS upgrade.
-        ws_router
-            .layer(Extension(hosted_mode))
-            .layer(Extension(op_rate_limiter))
-            .layer(Extension(activity_secrets_dir))
-            .layer(Extension(allowed_hosts))
-            .layer(Extension(allowed_source_cidrs))
-            .layer(
-                TraceLayer::new_for_http()
-                    .make_span_with(client_api::app_grants::make_request_span),
-            )
+    let router = ws_router
+        .layer(Extension(hosted_mode))
+        .layer(Extension(op_rate_limiter))
+        .layer(Extension(activity_secrets_dir))
+        .layer(Extension(allowed_hosts));
+    // Custom domains wrap the router so their host-based rewrite runs before
+    // route matching, which an ordinary `.layer` cannot do. The source filter
+    // and the trace layer go on OUTSIDE that wrapper, so they still see every
+    // request first, custom host or not.
+    let router = match custom_domains {
+        Some(custom) => custom_domains::wrap_router(router, custom),
+        None => router,
     };
+    let router = apply_outer_layers(router, !config.address.is_loopback(), allowed_source_cidrs);
 
     serve_dual_stack(ws_socket, router, pre_bound, &mut server_aborts).await?;
 
@@ -736,6 +778,129 @@ async fn serve_client_api_in_impl(
     // torn down when the proxy is dropped on node shutdown (issue #4401).
     let ws_proxy = ws_proxy.with_server_aborts(server_aborts);
     Ok((gw, ws_proxy))
+}
+
+/// The layers that must see every request before anything else: the source
+/// filter (non-loopback binds only), the source-CIDR extension it and
+/// `connection_info` read, and request tracing.
+///
+/// Layer ordering matters: axum executes layers bottom-to-top per
+/// `Router::layer` docs, so the LAST `.layer(..)` call is the OUTERMOST and
+/// runs first in request flow. `private_network_filter` uses an
+/// `Extension<AllowedSourceCidrs>` extractor, so that Extension layer must be
+/// applied AFTER the `from_fn` layer here — otherwise the extension is
+/// injected after the filter runs and every request 500s because the
+/// extractor finds nothing. Docker NAT tests caught this (see regression in
+/// this module's `tests` submodule, `middleware_has_extension_injected`).
+///
+/// `connection_info` (inside the WebSocket router) also extracts
+/// `Extension<AllowedSourceCidrs>` for the Host-header CIDR check, so loopback
+/// binds still inject an (empty) one; missing it would 500 every WS upgrade.
+pub(crate) fn apply_outer_layers(
+    router: axum::Router,
+    needs_lan_filter: bool,
+    allowed_source_cidrs: AllowedSourceCidrs,
+) -> axum::Router {
+    let router = if needs_lan_filter {
+        router.layer(axum::middleware::from_fn(private_network_filter))
+    } else {
+        router
+    };
+    router
+        .layer(Extension(allowed_source_cidrs))
+        .layer(TraceLayer::new_for_http().make_span_with(client_api::app_grants::make_request_span))
+}
+
+/// Build the custom-domain resolver when `custom-domain-targets` is set.
+/// `None` (feature off) when it is empty, and also when hosted mode is off,
+/// the targets are invalid or the system DNS configuration cannot be read:
+/// refusing every custom domain is the safe failure, and it is logged at
+/// `error!`.
+///
+/// Hosted mode is required because the security model assumes it: each
+/// custom domain is its own browser origin with its own per-user secret
+/// namespace. Without hosted mode every origin shares the node's one
+/// identity, so a domain owner (or a DNS rebinding) could act as the node's
+/// user.
+///
+/// `secrets_dir` is where hosted-mode state lives; the approved certificate
+/// names are kept there. Empty (test composition) keeps them in memory only.
+fn build_custom_domains(
+    targets: &[String],
+    hosted_mode: bool,
+    allowed_hosts: &AllowedHosts,
+    secrets_dir: &std::path::Path,
+) -> Option<Arc<custom_domains::CustomDomains>> {
+    if targets.is_empty() {
+        return None;
+    }
+    if !hosted_mode {
+        tracing::error!(
+            targets = ?targets,
+            "Custom domains DISABLED: custom-domain-targets requires hosted mode"
+        );
+        return None;
+    }
+    let dns: Arc<dyn custom_domains::DnsResolver> = match custom_domains_test_dns() {
+        Some(dns) => dns,
+        None => match custom_domains::HickoryDns::from_system_config() {
+            Ok(dns) => Arc::new(dns),
+            Err(e) => {
+                tracing::error!(error = %e, "Custom domains DISABLED: no DNS resolver");
+                return None;
+            }
+        },
+    };
+    match custom_domains::CustomDomains::new(targets, allowed_hosts.static_hosts().clone(), dns) {
+        Ok(custom) => {
+            let custom = if secrets_dir.as_os_str().is_empty() {
+                custom
+            } else {
+                custom
+                    .with_approved_names_file(secrets_dir.join(custom_domains::APPROVED_NAMES_FILE))
+            };
+            if !custom
+                .targets()
+                .first()
+                .is_some_and(|t| allowed_hosts.static_hosts().contains(t))
+            {
+                // Not fatal: the verification page and cross-contract links are
+                // served for the targets anyway (see `is_own_host`), but the
+                // public host's own requests are refused by the Host checks.
+                tracing::error!(
+                    target_host = ?custom.targets().first(),
+                    "Custom domains: the first custom-domain-target is not an allowed \
+                     host, so the node's own pages refuse requests for it; add it \
+                     with --allowed-host"
+                );
+            }
+            tracing::warn!(
+                targets = ?custom.targets(),
+                "Custom domains ENABLED: any hostname whose `_freenet` TXT record \
+                 names a contract and that resolves to a target address is served \
+                 that contract"
+            );
+            Some(Arc::new(custom))
+        }
+        Err(e) => {
+            tracing::error!(error = %e, "Custom domains DISABLED: invalid configuration");
+            None
+        }
+    }
+}
+
+/// The browser tests' static DNS, when one is installed. Only debug builds
+/// with the `testing` feature can have one.
+#[cfg(all(debug_assertions, feature = "testing"))]
+fn custom_domains_test_dns() -> Option<Arc<dyn custom_domains::DnsResolver>> {
+    let dns = custom_domains::test_dns::installed()?;
+    tracing::warn!("Custom domains: using the TEST DNS installed by the test harness");
+    Some(dns)
+}
+
+#[cfg(not(all(debug_assertions, feature = "testing")))]
+fn custom_domains_test_dns() -> Option<Arc<dyn custom_domains::DnsResolver>> {
+    None
 }
 
 /// Serve `router` on `primary`, and — when `primary` is a wildcard/loopback
@@ -895,6 +1060,29 @@ fn spawn_token_cleanup_task(
 mod tests {
     use super::*;
     use std::net::{Ipv4Addr, Ipv6Addr};
+
+    /// Custom domains assume hosted mode's per-origin user namespaces, so
+    /// targets without hosted mode leave the feature off (fail closed).
+    #[tokio::test]
+    async fn custom_domains_require_hosted_mode() {
+        let allowed = AllowedHosts::new(build_allowed_hosts(
+            Ipv4Addr::LOCALHOST.into(),
+            7530,
+            &["try.freenet.org".to_string()],
+        ));
+        let targets = ["try.freenet.org".to_string()];
+        assert!(
+            build_custom_domains(&targets, false, &allowed, std::path::Path::new("")).is_none()
+        );
+        assert!(build_custom_domains(&[], true, &allowed, std::path::Path::new("")).is_none());
+        // The same configuration with hosted mode on starts the feature,
+        // where the machine has a usable DNS configuration.
+        if custom_domains::HickoryDns::from_system_config().is_ok() {
+            assert!(
+                build_custom_domains(&targets, true, &allowed, std::path::Path::new("")).is_some()
+            );
+        }
+    }
 
     #[test]
     fn test_is_private_ip_v4() {
@@ -1111,10 +1299,10 @@ mod tests {
             axum::http::header::HOST,
             "foo-macbook.local:7509".parse().unwrap(),
         );
+        let hosts: AllowedHosts = crate::server::AllowedHosts::from(hosts);
         assert!(!crate::client_events::websocket::is_host_acceptable(
             &headers, &hosts, &cidrs
         ));
-        let hosts: AllowedHosts = Arc::new(hosts);
         assert!(!crate::server::client_api::is_origin_trusted(
             &headers,
             "http://foo-macbook.local:7509",
@@ -1130,7 +1318,7 @@ mod tests {
             IpAddr::V4(Ipv4Addr::UNSPECIFIED),
             |_, _| vec![],
         );
-        let hosts = builder.build();
+        let hosts = AllowedHosts::from(builder.build());
         assert!(crate::client_events::websocket::is_host_acceptable(
             &headers, &hosts, &cidrs
         ));

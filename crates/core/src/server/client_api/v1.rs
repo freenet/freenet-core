@@ -86,6 +86,7 @@ async fn web_home_v1(
             .map(|ci| ci.0),
         host_trusted,
         origin_contracts,
+        extensions.get::<crate::server::custom_domains::CustomDomainRequest>(),
     )
     .await
 }
@@ -117,6 +118,7 @@ async fn web_subpages_v1(
             .map(|ci| ci.0),
         host_trusted,
         origin_contracts,
+        extensions.get::<crate::server::custom_domains::CustomDomainRequest>(),
     )
     .await
 }

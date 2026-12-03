@@ -133,6 +133,16 @@ pub mod local_node {
 /// Exports for the dev tool.
 pub mod dev_tool {
     use super::*;
+
+    /// Static DNS for custom-domain browser tests: every name resolves to
+    /// 127.0.0.1 and `_freenet.<host>` names the given contract id. Used by
+    /// every node in the process started after this call with
+    /// `custom-domain-targets` set. Exists only in debug builds with the
+    /// `testing` feature.
+    #[cfg(all(debug_assertions, feature = "testing"))]
+    pub fn install_custom_domain_test_dns(mappings: Vec<(String, String)>) {
+        crate::server::custom_domains::test_dns::install(mappings);
+    }
     /// Simulation hook for contracts that need another contract's state to
     /// validate. Process-global, keyed by instance id: use ids no other
     /// simulation in the process uses.

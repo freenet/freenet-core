@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="referrer" content="no-referrer" />
+    <title>Use your own domain · Freenet</title>
+    <style>{style}</style>
+  </head>
+  <body class="fn-app">
+    <main class="wrap" data-target="{target}">
+      <h1>Use your own domain</h1>
+      <p class="lead">
+        Serve a Freenet web app at an address you own, such as
+        <span class="fn-mono">www.example.com</span>. Add two DNS records with
+        your domain provider, then check them here.
+      </p>
+
+      <ol class="steps">
+        <li>
+          A <strong>CNAME</strong> record pointing your domain at
+          <span class="fn-mono">{target}</span>.
+        </li>
+        <li>
+          A <strong>TXT</strong> record at
+          <span class="fn-mono">_freenet.</span><em>your-domain</em> containing
+          <span class="fn-mono">contract=</span><em>your contract id</em>.
+        </li>
+      </ol>
+      <p class="fn-muted small">
+        Full instructions:
+        <a href="{docs}" rel="noopener noreferrer">Custom domains</a> in the
+        Freenet manual.
+      </p>
+
+      <form id="check-form" class="check" novalidate>
+        <label for="domain">Domain</label>
+        <div class="row">
+          <input
+            id="domain"
+            name="domain"
+            class="fn-field fn-mono"
+            type="text"
+            inputmode="url"
+            autocomplete="off"
+            autocapitalize="off"
+            spellcheck="false"
+            maxlength="253"
+            placeholder="www.example.com"
+            required
+          />
+          <button id="check-btn" class="fn-button" type="submit">Check</button>
+        </div>
+      </form>
+
+      <div id="status" class="status" role="status" aria-live="polite"></div>
+      <ul id="results" class="results" aria-label="Check results"></ul>
+
+      <section id="activate" class="activate" hidden>
+        <h2>Activate HTTPS</h2>
+        <p>
+          The first HTTPS visit makes this server obtain a certificate for your
+          domain, which can take up to a minute. Do it now so your first visitor
+          does not wait.
+        </p>
+        <button id="activate-btn" class="fn-button" type="button">
+          Activate HTTPS
+        </button>
+        <p id="activate-status" class="status" role="status" aria-live="polite"></p>
+        <p id="open-site" class="open" hidden>
+          <a id="open-link" href="#" rel="noopener noreferrer"></a>
+        </p>
+      </section>
+    </main>
+    <script>{script}</script>
+  </body>
+</html>

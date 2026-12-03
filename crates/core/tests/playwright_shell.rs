@@ -295,12 +295,23 @@ fn playwright_enabled() -> bool {
 enum SpecSet {
     NotHosted,
     Hosted,
+    /// `@custom-domain` specs, run by [`custom_domain_clean_urls_via_playwright`].
+    #[cfg_attr(not(all(debug_assertions, feature = "testing")), allow(dead_code))]
+    CustomDomain,
 }
 
 /// Run `npx playwright test` against the shell URL. Assumes deps + browsers are
 /// already installed (the CI workflow / local README handle that). Returns an
 /// error if the suite fails so the Rust test fails too.
 fn run_playwright(shell_url: &str, specs: SpecSet) -> anyhow::Result<()> {
+    run_playwright_with(shell_url, specs, &[])
+}
+
+fn run_playwright_with(
+    shell_url: &str,
+    specs: SpecSet,
+    env: &[(&str, String)],
+) -> anyhow::Result<()> {
     let dir = playwright_dir();
     anyhow::ensure!(
         dir.join("node_modules").exists(),
@@ -310,10 +321,12 @@ fn run_playwright(shell_url: &str, specs: SpecSet) -> anyhow::Result<()> {
     let status = Command::new("npx")
         .current_dir(&dir)
         .env("FREENET_SHELL_URL", shell_url)
+        .envs(env.iter().map(|(k, v)| (*k, v.as_str())))
         .args(["playwright", "test"])
         .args(match specs {
-            SpecSet::NotHosted => ["--grep-invert", "@hosted"],
+            SpecSet::NotHosted => ["--grep-invert", "@hosted|@custom-domain"],
             SpecSet::Hosted => ["--grep", "@hosted"],
+            SpecSet::CustomDomain => ["--grep", "@custom-domain"],
         })
         .status()
         .map_err(|e| anyhow::anyhow!("failed to spawn `npx playwright test` in {dir:?}: {e}"))?;
@@ -416,13 +429,17 @@ fn standalone_node_config(
     network_port: u16,
     keypair_path: &Path,
     hosted_mode: bool,
+    custom_domain_target: Option<&str>,
 ) -> freenet::config::ConfigArgs {
     use std::net::Ipv4Addr;
+    let custom = custom_domain_target.map(|t| vec![t.to_string()]);
     freenet::config::ConfigArgs {
         ws_api: freenet::config::WebsocketApiArgs {
             address: Some(Ipv4Addr::LOCALHOST.into()),
             ws_api_port: Some(ws_port),
             hosted_mode: Some(hosted_mode),
+            allowed_host: custom.clone(),
+            custom_domain_targets: custom,
             ..Default::default()
         },
         network_api: freenet::config::NetworkArgs {
@@ -458,12 +475,24 @@ struct StandaloneNode {
 }
 
 impl StandaloneNode {
-    async fn start(dir: &Path, keypair_path: &Path, hosted_mode: bool) -> anyhow::Result<Self> {
+    async fn start(
+        dir: &Path,
+        keypair_path: &Path,
+        hosted_mode: bool,
+        custom_domain_target: Option<&str>,
+    ) -> anyhow::Result<Self> {
         let ws_port = reserve_port()?;
         let net_port = reserve_port()?;
-        let cfg = standalone_node_config(dir, ws_port, net_port, keypair_path, hosted_mode)
-            .build()
-            .await?;
+        let cfg = standalone_node_config(
+            dir,
+            ws_port,
+            net_port,
+            keypair_path,
+            hosted_mode,
+            custom_domain_target,
+        )
+        .build()
+        .await?;
         let node = freenet::local_node::NodeConfig::new(cfg.clone())
             .await?
             .build(freenet::server::serve_client_api(cfg.ws_api.clone()).await?)
@@ -495,14 +524,22 @@ const TLS_PROXY_START_TIMEOUT: Duration = Duration::from_secs(30);
 struct TlsProxy {
     child: std::process::Child,
     port: u16,
+    /// The CONNECT proxy's port, when started with `--connect-proxy`.
+    #[cfg_attr(not(all(debug_assertions, feature = "testing")), allow(dead_code))]
+    connect_port: Option<u16>,
 }
 
 impl TlsProxy {
     fn start(node_port: u16) -> anyhow::Result<Self> {
+        Self::start_with(node_port, &[])
+    }
+
+    fn start_with(node_port: u16, flags: &[&str]) -> anyhow::Result<Self> {
         use std::io::BufRead;
         let mut child = Command::new("node")
             .arg(playwright_dir().join("hosted-tls-proxy.mjs"))
             .arg(node_port.to_string())
+            .args(flags)
             .stdout(std::process::Stdio::piped())
             .spawn()
             .map_err(|e| {
@@ -515,11 +552,24 @@ impl TlsProxy {
         // Read the port line on a separate thread so a proxy that never
         // writes it cannot hang the test. Killing the child ends that read.
         let (tx, rx) = std::sync::mpsc::channel();
+        // Reads up to the `LISTENING` line, keeping a `PROXY` line before it.
         std::thread::spawn(move || {
-            let mut line = String::new();
-            let read = std::io::BufReader::new(stdout)
-                .read_line(&mut line)
-                .map(|_| line);
+            let mut reader = std::io::BufReader::new(stdout);
+            let mut seen = String::new();
+            let read = loop {
+                let mut line = String::new();
+                match reader.read_line(&mut line) {
+                    Ok(0) => break Ok(seen),
+                    Ok(_) => {
+                        let done = line.starts_with("LISTENING ");
+                        seen.push_str(&line);
+                        if done {
+                            break Ok(seen);
+                        }
+                    }
+                    Err(e) => break Err(e),
+                }
+            };
             drop(tx.send(read));
         });
         let line = match rx.recv_timeout(TLS_PROXY_START_TIMEOUT) {
@@ -537,12 +587,19 @@ impl TlsProxy {
                 )
             }
         };
-        let port = line
-            .trim()
-            .strip_prefix("LISTENING ")
-            .and_then(|p| p.parse::<u16>().ok());
+        let field = |prefix: &str| {
+            line.lines()
+                .find_map(|l| l.trim().strip_prefix(prefix))
+                .and_then(|p| p.parse::<u16>().ok())
+        };
+        let port = field("LISTENING ");
+        let connect_port = field("PROXY ");
         match port {
-            Some(port) => Ok(Self { child, port }),
+            Some(port) => Ok(Self {
+                child,
+                port,
+                connect_port,
+            }),
             None => {
                 drop(child.kill());
                 drop(child.wait());
@@ -557,6 +614,76 @@ impl Drop for TlsProxy {
         drop(self.child.kill());
         drop(self.child.wait());
     }
+}
+
+/// Steps 1 and 2 of the hosted passes: publish the fixture on a node that is
+/// not hosted, then restart the same data directory in hosted mode (with
+/// `custom_domain_target` as its custom-domain target and allowed host, if
+/// given). `before_restart` runs with the contract key between the two.
+/// Returns the data directory (keep it alive), the hosted node and the key.
+async fn publish_then_restart_hosted(
+    custom_domain_target: Option<&str>,
+    before_restart: impl FnOnce(&str),
+) -> anyhow::Result<(tempfile::TempDir, StandaloneNode, String)> {
+    let data_dir = tempfile::tempdir()?;
+    let key = freenet::dev_tool::TransportKeypair::new();
+    let keypair_path = data_dir.path().join("private.pem");
+    key.save(&keypair_path)?;
+    key.public().save(data_dir.path().join("public.pem"))?;
+
+    // 1. Publish on a node that is not hosted.
+    let config_home = tempfile::tempdir()?;
+    let contract_key = website_init(config_home.path())?;
+    let node = StandaloneNode::start(data_dir.path(), &keypair_path, false, None).await?;
+    let ws_url = format!(
+        "ws://127.0.0.1:{}/v1/contract/command?encodingProtocol=native",
+        node.ws_port
+    );
+    // The node's API may still be coming up; retry the publish until the
+    // shell serves.
+    let first_shell = format!(
+        "http://127.0.0.1:{}/v1/contract/web/{contract_key}/",
+        node.ws_port
+    );
+    let published = async {
+        let deadline = std::time::Instant::now() + Duration::from_secs(120);
+        loop {
+            website_publish_observed(config_home.path(), &ws_url);
+            if wait_for_shell(&first_shell, Duration::from_secs(20)).await? {
+                return Ok(());
+            }
+            anyhow::ensure!(
+                std::time::Instant::now() < deadline,
+                "the fixture never published on the node that is not hosted"
+            );
+        }
+    }
+    .await;
+    node.stop().await;
+    published?;
+
+    before_restart(&contract_key);
+
+    // 2. Same data directory, hosted mode. The first node's store is released
+    // a little after its run loop exits, so the reopen is retried while the
+    // database is still locked, for a bounded time.
+    let reopen_deadline = std::time::Instant::now() + Duration::from_secs(60);
+    let node = loop {
+        match StandaloneNode::start(data_dir.path(), &keypair_path, true, custom_domain_target)
+            .await
+        {
+            Ok(node) => break node,
+            Err(e)
+                if e.to_string().contains("already open")
+                    && std::time::Instant::now() < reopen_deadline =>
+            {
+                tracing::info!("data directory still locked by the first node, retrying: {e}");
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+            Err(e) => return Err(e),
+        }
+    };
+    Ok((data_dir, node, contract_key))
 }
 
 /// The shell's permission routes on a HOSTED node, in a real browser.
@@ -586,60 +713,7 @@ async fn hosted_shell_permission_token_via_playwright() -> anyhow::Result<()> {
         );
         return Ok(());
     }
-    let data_dir = tempfile::tempdir()?;
-    let key = freenet::dev_tool::TransportKeypair::new();
-    let keypair_path = data_dir.path().join("private.pem");
-    key.save(&keypair_path)?;
-    key.public().save(data_dir.path().join("public.pem"))?;
-
-    // 1. Publish on a node that is not hosted.
-    let config_home = tempfile::tempdir()?;
-    let contract_key = website_init(config_home.path())?;
-    let node = StandaloneNode::start(data_dir.path(), &keypair_path, false).await?;
-    let ws_url = format!(
-        "ws://127.0.0.1:{}/v1/contract/command?encodingProtocol=native",
-        node.ws_port
-    );
-    // The node's API may still be coming up; retry the publish until the
-    // shell serves.
-    let first_shell = format!(
-        "http://127.0.0.1:{}/v1/contract/web/{contract_key}/",
-        node.ws_port
-    );
-    let published = async {
-        let deadline = std::time::Instant::now() + Duration::from_secs(120);
-        loop {
-            website_publish_observed(config_home.path(), &ws_url);
-            if wait_for_shell(&first_shell, Duration::from_secs(20)).await? {
-                return Ok(());
-            }
-            anyhow::ensure!(
-                std::time::Instant::now() < deadline,
-                "the fixture never published on the node that is not hosted"
-            );
-        }
-    }
-    .await;
-    node.stop().await;
-    published?;
-
-    // 2. Same data directory, hosted mode. The first node's store is released
-    // a little after its run loop exits, so the reopen is retried while the
-    // database is still locked, for a bounded time.
-    let reopen_deadline = std::time::Instant::now() + Duration::from_secs(60);
-    let node = loop {
-        match StandaloneNode::start(data_dir.path(), &keypair_path, true).await {
-            Ok(node) => break node,
-            Err(e)
-                if e.to_string().contains("already open")
-                    && std::time::Instant::now() < reopen_deadline =>
-            {
-                tracing::info!("data directory still locked by the first node, retrying: {e}");
-                tokio::time::sleep(Duration::from_millis(500)).await;
-            }
-            Err(e) => return Err(e),
-        }
-    };
+    let (_data_dir, node, contract_key) = publish_then_restart_hosted(None, |_| {}).await?;
     let hosted_shell = format!(
         "http://127.0.0.1:{}/v1/contract/web/{contract_key}/",
         node.ws_port
@@ -671,6 +745,103 @@ async fn hosted_shell_permission_token_via_playwright() -> anyhow::Result<()> {
         // 4. The hosted specs.
         let url = shell_url.clone();
         tokio::task::spawn_blocking(move || run_playwright(&url, SpecSet::Hosted)).await??;
+        drop(proxy);
+        Ok(())
+    }
+    .await;
+    node.stop().await;
+    result
+}
+
+// ---------------------------------------------------------------------------
+// Custom-domain pass
+// ---------------------------------------------------------------------------
+
+/// The node's public host in the custom-domain pass.
+#[cfg(all(debug_assertions, feature = "testing"))]
+const CUSTOM_DOMAIN_TARGET: &str = "try.example.test";
+/// The custom domain mapped to the fixture.
+#[cfg(all(debug_assertions, feature = "testing"))]
+const CUSTOM_DOMAIN: &str = "app.example.test";
+
+/// Clean-URL mode on a custom domain, in all three engines.
+///
+/// Like the hosted pass, plus: the hosted node gets
+/// `custom-domain-targets = [CUSTOM_DOMAIN_TARGET]`, and a test-only static DNS
+/// (`freenet::dev_tool::install_custom_domain_test_dns`, which exists only in
+/// debug builds with the `testing` feature) maps `CUSTOM_DOMAIN` to the
+/// fixture. The TLS proxy runs as the front end does in production: a CONNECT
+/// proxy lets the browser open `https://app.example.test/` with no port, and
+/// requests for any host but the public one carry the custom-site header.
+/// Runs the `@custom-domain` specs. Exists only where the test DNS does (a
+/// debug build with the `testing` feature, as the Playwright workflow builds).
+#[cfg(all(debug_assertions, feature = "testing"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn custom_domain_clean_urls_via_playwright() -> anyhow::Result<()> {
+    if !playwright_enabled() {
+        tracing::warn!(
+            "{PLAYWRIGHT_ENV} not set: skipping the custom-domain pass without \
+             booting a node."
+        );
+        return Ok(());
+    }
+    let (_data_dir, node, contract_key) =
+        publish_then_restart_hosted(Some(CUSTOM_DOMAIN_TARGET), |key| {
+            freenet::dev_tool::install_custom_domain_test_dns(vec![(
+                CUSTOM_DOMAIN.to_string(),
+                key.to_string(),
+            )]);
+        })
+        .await?;
+    let result = async {
+        let local_shell = format!(
+            "http://127.0.0.1:{}/v1/contract/web/{contract_key}/",
+            node.ws_port
+        );
+        let served = wait_for_shell(&local_shell, Duration::from_secs(120)).await;
+        anyhow::ensure!(
+            matches!(served, Ok(true)),
+            "the hosted node never served the published shell: {served:?}"
+        );
+        let proxy = TlsProxy::start_with(
+            node.ws_port,
+            &[
+                "--connect-proxy",
+                "--custom-site-except",
+                CUSTOM_DOMAIN_TARGET,
+            ],
+        )?;
+        let connect = proxy
+            .connect_port
+            .ok_or_else(|| anyhow::anyhow!("the TLS proxy reported no CONNECT port"))?;
+        let proxy_url = format!("http://127.0.0.1:{connect}");
+
+        // The custom domain serves the fixture's shell in clean-URL mode.
+        let client = reqwest::Client::builder()
+            .danger_accept_invalid_certs(true)
+            .proxy(reqwest::Proxy::https(&proxy_url)?)
+            .timeout(Duration::from_secs(20))
+            .build()?;
+        let body = client
+            .get(format!("https://{CUSTOM_DOMAIN}/"))
+            .send()
+            .await?
+            .text()
+            .await?;
+        anyhow::ensure!(
+            body.contains("\"cleanUrls\":true"),
+            "the custom domain did not serve the clean-URL shell: {body}"
+        );
+
+        let url = format!("https://{CUSTOM_DOMAIN}/");
+        tokio::task::spawn_blocking(move || {
+            run_playwright_with(
+                &url,
+                SpecSet::CustomDomain,
+                &[("FREENET_HTTP_PROXY", proxy_url)],
+            )
+        })
+        .await??;
         drop(proxy);
         Ok(())
     }
