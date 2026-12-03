@@ -415,8 +415,9 @@ fn try_acquire_cache_lock(
 // Webapp cache size bound (LRU)
 // =============================================================================
 
-/// Total on-disk size the extracted webapp cache may occupy before the
-/// least-recently-used entries are evicted.
+/// Total charged size (file bytes plus a per-entry allowance, see `dir_size`)
+/// the extracted webapp cache may occupy before the least-recently-used entries
+/// are evicted.
 ///
 /// The cache is a pure, recomputable artifact — an unpacked web archive that
 /// `unpack_if_stale` re-extracts whenever the contract state hash changes — so
@@ -427,9 +428,11 @@ fn try_acquire_cache_lock(
 /// (measured: 325 MB / 61 entries on one peer, 1.2 GB / 82 entries on another,
 /// with entries up to six months untouched).
 ///
-/// The budget must hold one maximal archive (`MAX_UNPACKED_TOTAL_BYTES`, 256
-/// MiB, sized to admit a measured 53 MB media-heavy site with headroom), so it
-/// is 512 MiB. A typical unpacked webapp is a few hundred KB to a few MB, so
+/// Sizes are charged, not raw: each file's bytes plus a per-entry allowance
+/// for every file and folder (see `dir_size`). The budget must hold one maximal
+/// archive (`MAX_UNPACKED_TOTAL_BYTES`, 256 MiB, sized to admit a measured 53
+/// MB media-heavy site with headroom, plus 4 KiB for each of up to 16384
+/// entries: 320 MiB), so it is 512 MiB. A typical unpacked webapp is a few hundred KB to a few MB, so
 /// the budget still keeps the last dozens of distinct webapps the user browsed
 /// while cutting about 60% of the worst observed footprint (1.2 GB).
 /// This LRU cap is the only thing that bounds these bytes. Since #5007
@@ -441,15 +444,20 @@ const WEBAPP_CACHE_MAX_BYTES: u64 = 512 * 1024 * 1024;
 
 // One archive must fit the budget on its own: the sweep never evicts the entry
 // that triggered it (`in_use`), so an entry larger than the budget would stay
-// over it. The unpack limits guarantee that cannot happen.
-const _: () = assert!(super::app_packaging::MAX_UNPACKED_TOTAL_BYTES < WEBAPP_CACHE_MAX_BYTES);
+// over it. The unpack limits guarantee that cannot happen. `dir_size` charges
+// every file and folder `TAR_ENTRY_OVERHEAD_BYTES` on top of its bytes, and
+// unpack counts every folder it creates as an entry, so the most one archive
+// can be charged is its byte limit plus that allowance per entry:
+// `MAX_DECOMPRESSED_STREAM_BYTES`, 320 MiB.
+const _: () = assert!(super::app_packaging::MAX_DECOMPRESSED_STREAM_BYTES < WEBAPP_CACHE_MAX_BYTES);
 
 /// Most archives this node unpacks to disk at once.
 ///
 /// `unpack_if_stale` holds only a per-contract lock, so without this bound N
 /// different contracts could each write up to `MAX_UNPACKED_TOTAL_BYTES` before
 /// the cache sweep runs. Worst-case transient disk is
-/// `MAX_CONCURRENT_UNPACKS * MAX_UNPACKED_TOTAL_BYTES` = 4 x 256 MiB = 1 GiB,
+/// `MAX_CONCURRENT_UNPACKS * MAX_DECOMPRESSED_STREAM_BYTES` = 4 x 320 MiB
+/// (bytes plus a block per entry) = 1.25 GiB,
 /// which exceeds [`WEBAPP_CACHE_MAX_BYTES`] until the sweep catches up. Further
 /// unpacks queue for a permit rather than being refused.
 const MAX_CONCURRENT_UNPACKS: usize = 4;
@@ -816,11 +824,15 @@ async fn note_cache_access(cache: &WebappCache, instance_id: ContractInstanceId)
     }
 }
 
-/// Recursively sum the size of every regular file under `dir`. Unreadable
-/// entries contribute 0 rather than erroring: an under-count only means the
-/// sweep evicts less than it could, which is the safe direction for a cache
-/// whose deletion is the destructive operation.
+/// Recursively sum the size of every regular file under `dir`, plus
+/// [`TAR_ENTRY_OVERHEAD_BYTES`](super::app_packaging::TAR_ENTRY_OVERHEAD_BYTES)
+/// for every file and folder: a file occupies an inode and at least one block
+/// whatever its length, so every entry is charged a fixed allowance.
+/// Unreadable entries contribute 0 rather than erroring: an under-count only
+/// means the sweep evicts less than it could, which is the safe direction for a
+/// cache whose deletion is the destructive operation.
 fn dir_size(dir: &Path) -> u64 {
+    use super::app_packaging::TAR_ENTRY_OVERHEAD_BYTES as ENTRY_CHARGE;
     let mut total: u64 = 0;
     let mut stack = vec![dir.to_path_buf()];
     while let Some(path) = stack.pop() {
@@ -832,10 +844,11 @@ fn dir_size(dir: &Path) -> u64 {
                 continue;
             };
             if file_type.is_dir() {
+                total = total.saturating_add(ENTRY_CHARGE);
                 stack.push(entry.path());
             } else if file_type.is_file() {
                 if let Ok(meta) = entry.metadata() {
-                    total = total.saturating_add(meta.len());
+                    total = total.saturating_add(meta.len().saturating_add(ENTRY_CHARGE));
                 }
             }
         }
@@ -3115,7 +3128,7 @@ mod tests {
     // =========================================================================
 
     /// Size of the `{key}.hash` sentinel `seed_cache_entry` writes; entry sizes
-    /// the sweep sees are payload + this.
+    /// the sweep sees are payload + per-entry charge + this.
     const SENTINEL_BYTES: u64 = 8;
 
     /// A cache over `root` with an explicit budget and its own sweep state.
@@ -3165,7 +3178,24 @@ mod tests {
         let hash_path = root.join(format!("{encoded}.hash"));
         std::fs::write(&hash_path, 0u64.to_be_bytes()).expect("write sentinel");
         set_marker_age(&hash_path, age);
-        payload as u64 + SENTINEL_BYTES
+        // `dir_size` charges the one file its entry allowance on top of its bytes.
+        payload as u64 + super::super::app_packaging::TAR_ENTRY_OVERHEAD_BYTES + SENTINEL_BYTES
+    }
+
+    /// `dir_size` charges every file and folder a fixed allowance on top of
+    /// its bytes, matching how the unpack limits are derived (#6551).
+    #[test]
+    fn dir_size_charges_a_fixed_allowance_per_entry() {
+        use super::super::app_packaging::TAR_ENTRY_OVERHEAD_BYTES as CHARGE;
+        let root = tempfile::tempdir().unwrap();
+        assert_eq!(dir_size(root.path()), 0, "the measured dir itself is free");
+
+        std::fs::create_dir(root.path().join("sub")).unwrap();
+        for i in 0..10 {
+            std::fs::write(root.path().join(format!("sub/e{i}")), b"").unwrap();
+        }
+        std::fs::write(root.path().join("page.html"), vec![b'x'; 100]).unwrap();
+        assert_eq!(dir_size(root.path()), 12 * CHARGE + 100);
     }
 
     fn set_marker_age(path: &Path, age: Duration) {

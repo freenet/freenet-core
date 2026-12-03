@@ -304,6 +304,8 @@ mod contract {
         };
 
         let mut archive: Builder<Cursor<Vec<u8>>> = Builder::new(Cursor::new(Vec::new()));
+        // Nodes refuse GNU sparse entries; store every file whole.
+        archive.sparse(false);
         println!("Bundling webapp contract state");
         match &web_config.lang {
             Some(SupportedWebLangs::Typescript) => {
@@ -431,6 +433,9 @@ mod contract {
             if !found_entry {
                 anyhow::bail!("didn't find entry point `index.html` in package");
             } else {
+                // Refuse a bundle every node would refuse to unpack (#6551).
+                archive.finish()?;
+                crate::website::ensure_within_unpack_limits(archive.get_ref().get_ref(), cwd)?;
                 let state = WebApp::from_data(metadata, archive)?;
                 let packed = state.pack()?;
                 output_artifact(&config.contract.output_dir, &packed, cwd)?;

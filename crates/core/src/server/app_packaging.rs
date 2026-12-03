@@ -1,5 +1,6 @@
 //! Helper functions and types for dealing with HTTP client API compatible contracts.
 use std::{
+    collections::HashSet,
     io::{Cursor, Read},
     path::{Path, PathBuf},
 };
@@ -116,27 +117,78 @@ const MAX_WEB_SIZE: u64 = 1024 * 1024 * 100;
 /// compressed state a node stores (`MAX_STATE_SIZE`, 50 MiB), so a legitimate
 /// site has headroom while a decompression bomb is still cut off at a fixed,
 /// small multiple of what the network will carry.
-pub(crate) const MAX_UNPACKED_TOTAL_BYTES: u64 = 256 * 1024 * 1024;
+pub const MAX_UNPACKED_TOTAL_BYTES: u64 = 256 * 1024 * 1024;
 
 // Headroom over the measured site (53,046,895 bytes unpacked): at least 4x.
 const _: () = assert!(MAX_UNPACKED_TOTAL_BYTES >= 4 * 53_046_895);
 
 /// Largest single file in a web archive: about 7x the largest file measured
 /// (18.3 MB, a 2026-11 mp3), and half the total bound.
-pub(crate) const MAX_UNPACKED_FILE_BYTES: u64 = 128 * 1024 * 1024;
+pub const MAX_UNPACKED_FILE_BYTES: u64 = 128 * 1024 * 1024;
 
-/// Most entries (files plus directories) in a web archive. Real apps have tens
-/// to a few hundred.
-pub(crate) const MAX_ARCHIVE_ENTRIES: usize = 4096;
+/// Most entries (files plus directories, the archive's root included) in a web
+/// archive. Folders unpack creates for an entry's path count as entries too,
+/// so this bounds everything unpack creates. (An archive listing a folder
+/// after a file inside it has that folder counted twice; archives list
+/// parents first, as `tar` and `fdev` write them.)
+///
+/// Sizing: bundled apps have tens to a few hundred entries, but static sites
+/// with one file per page have thousands. The site at contract
+/// `GEt5QiY4GqeZXQeFjsH18R9vSnoU5efpqwHBf3HT2jZ5`, measured on 2026-12-03, has
+/// 4148 entries (4147 HTML pages plus the root), 23.6 MB unpacked, largest file
+/// 84 KB; the previous 4096 refused it (#6551). 16384 is about 4x that site.
+///
+/// What it bounds: files created (inodes) and per-file work in one unpack, and
+/// the per-entry share of [`MAX_DECOMPRESSED_STREAM_BYTES`]. The webapp cache
+/// charges every cached entry [`TAR_ENTRY_OVERHEAD_BYTES`] on top of its bytes,
+/// so a const assert in `path_handlers` keeps one maximal archive within the
+/// cache budget counting entries as well as bytes.
+pub const MAX_ARCHIVE_ENTRIES: usize = 16384;
+
+// Headroom over the measured site (4148 entries): at least 3x.
+const _: () = assert!(MAX_ARCHIVE_ENTRIES >= 3 * 4148);
+
+/// Most components an entry's path may have (its file name included), so at
+/// most this many minus one folders above it. Real sites nest a handful of
+/// levels; this bounds the folders one entry can require and the per-entry
+/// path walk.
+pub const MAX_ARCHIVE_PATH_DEPTH: usize = 64;
+
+/// Longest entry path, in bytes, a web archive may contain. Checked before
+/// unpack copies or splits the path, so the per-entry path work stays small.
+/// Matches the common `PATH_MAX`; real site paths are far shorter.
+pub const MAX_ARCHIVE_PATH_BYTES: usize = 4096;
+
+/// Raised inside [`extract_entry_safely`] when creating the folders on an
+/// entry's path would take the archive past [`MAX_ARCHIVE_ENTRIES`].
+#[derive(Debug)]
+struct EntryBudgetSpent;
+
+impl std::fmt::Display for EntryBudgetSpent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("web archive entry limit reached while creating folders")
+    }
+}
+
+impl std::error::Error for EntryBudgetSpent {}
+
+fn too_many_entries() -> WebContractError {
+    WebContractError::Refused(format!(
+        "the website has more than {MAX_ARCHIVE_ENTRIES} files and folders, over this \
+         node's limit for one website."
+    ))
+}
 
 /// Per-entry allowance for tar headers, extension records and padding when
-/// bounding the raw decompressed stream.
-const TAR_ENTRY_OVERHEAD_BYTES: u64 = 4096;
+/// bounding the raw decompressed stream. The webapp cache charges each cached
+/// file and folder the same fixed amount.
+pub(crate) const TAR_ENTRY_OVERHEAD_BYTES: u64 = 4096;
 
 /// Most decompressed bytes read from the xz stream, headers and padding
 /// included. Backstops the per-entry checks: whatever the tar headers claim,
-/// the decoder is never asked for more than this.
-const MAX_DECOMPRESSED_STREAM_BYTES: u64 =
+/// the decoder is never asked for more than this. 256 MiB + 16384 x 4 KiB =
+/// 320 MiB.
+pub(crate) const MAX_DECOMPRESSED_STREAM_BYTES: u64 =
     MAX_UNPACKED_TOTAL_BYTES + MAX_ARCHIVE_ENTRIES as u64 * TAR_ENTRY_OVERHEAD_BYTES;
 
 /// Upper bound on liblzma decoder memory (including the LZMA2 dictionary)
@@ -296,6 +348,10 @@ impl WebApp {
             std::fs::symlink_metadata(dst),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound
         );
+        // Mirrors `created` for O(1) membership: a flat site of
+        // `MAX_ARCHIVE_ENTRIES` files would otherwise scan the list once per
+        // entry.
+        let mut created_set: HashSet<PathBuf> = created.iter().cloned().collect();
         let mut canon_dst: Option<PathBuf> = None;
         let mut total: u64 = 0;
         let mut count: usize = 0;
@@ -305,9 +361,13 @@ impl WebApp {
 
             count += 1;
             if count > MAX_ARCHIVE_ENTRIES {
+                return Err(too_many_entries());
+            }
+            let path_len = entry.path_bytes().len();
+            if path_len > MAX_ARCHIVE_PATH_BYTES {
                 return Err(reject(format!(
-                    "the website has more than {MAX_ARCHIVE_ENTRIES} files and folders, over \
-                     this node's limit for one website."
+                    "the website contains a path of {path_len} bytes, over this node's \
+                     {MAX_ARCHIVE_PATH_BYTES} byte limit for one path."
                 )));
             }
 
@@ -373,6 +433,13 @@ impl WebApp {
 
             let normal_parts =
                 collect_normal_components(&path).map_err(WebContractError::StoringError)?;
+            if normal_parts.len() > MAX_ARCHIVE_PATH_DEPTH {
+                return Err(reject(format!(
+                    "the website contains {}, more than {MAX_ARCHIVE_PATH_DEPTH} levels deep, \
+                     over this node's limit for one website.",
+                    shown_path(&path),
+                )));
+            }
             if normal_parts.is_empty() {
                 if entry_type == EntryType::Directory {
                     continue;
@@ -389,6 +456,7 @@ impl WebApp {
                     if !dst_existed_before {
                         std::fs::create_dir_all(dst).map_err(WebContractError::StoringError)?;
                         created.push(dst.to_path_buf());
+                        created_set.insert(dst.to_path_buf());
                     }
                     let c = dst.canonicalize().map_err(WebContractError::StoringError)?;
                     canon_dst.insert(c).as_path()
@@ -404,7 +472,7 @@ impl WebApp {
                     std::fs::symlink_metadata(&first),
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound
                 );
-                if is_absent && !created.contains(&first) {
+                if is_absent && created_set.insert(first.clone()) {
                     created.push(first);
                 }
             }
@@ -412,8 +480,27 @@ impl WebApp {
             // Extract without applying untrusted tar header permission bits
             // (`tar::Entry::unpack_in` unconditionally chmods entries to
             // `mode & 0o777` even when `preserve_permissions` is false).
-            extract_entry_safely(&mut entry, entry_type, size, &normal_parts, resolved_dst)
-                .map_err(WebContractError::StoringError)?;
+            // Folders created on the way to an entry count as entries too, so
+            // the limit bounds everything written, not just what the archive
+            // lists. `count` is at most `MAX_ARCHIVE_ENTRIES` here.
+            let folder_budget = MAX_ARCHIVE_ENTRIES - count;
+            match extract_entry_safely(
+                &mut entry,
+                entry_type,
+                size,
+                &normal_parts,
+                resolved_dst,
+                folder_budget,
+            ) {
+                Ok(folders_created) => count += folders_created,
+                Err(e)
+                    if e.get_ref()
+                        .is_some_and(|inner| inner.is::<EntryBudgetSpent>()) =>
+                {
+                    return Err(too_many_entries());
+                }
+                Err(e) => return Err(WebContractError::StoringError(e)),
+            }
         }
 
         Ok(())
@@ -497,12 +584,14 @@ fn extract_entry_safely<R: Read>(
     size: u64,
     normal_parts: &[&std::ffi::OsStr],
     canon_dst: &Path,
-) -> std::io::Result<()> {
+    folder_budget: usize,
+) -> std::io::Result<usize> {
     use std::io::ErrorKind;
 
     let Some((leaf, parents)) = normal_parts.split_last() else {
-        return Ok(());
+        return Ok(0);
     };
+    let mut folders_created = 0usize;
 
     // Create/verify every intermediate parent directory starting from
     // `canon_dst` without traversing symlinks.
@@ -525,7 +614,11 @@ fn extract_entry_safely<R: Read>(
                 }
             }
             Err(e) if e.kind() == ErrorKind::NotFound => {
+                if folders_created == folder_budget {
+                    return Err(std::io::Error::other(EntryBudgetSpent));
+                }
                 create_dir_safe(&cur)?;
+                folders_created += 1;
             }
             Err(e) => return Err(e),
         }
@@ -559,11 +652,11 @@ fn extract_entry_safely<R: Read>(
 
     if is_dir {
         match create_dir_safe(&file_dst) {
-            Ok(()) => Ok(()),
+            Ok(()) => Ok(folders_created),
             Err(e) if e.kind() == ErrorKind::AlreadyExists => {
                 let meta = std::fs::symlink_metadata(&file_dst)?;
                 if !meta.file_type().is_symlink() && meta.is_dir() {
-                    Ok(())
+                    Ok(folders_created)
                 } else {
                     Err(e)
                 }
@@ -586,7 +679,7 @@ fn extract_entry_safely<R: Read>(
                 "failed to write entire file",
             ));
         }
-        Ok(())
+        Ok(folders_created)
     }
 }
 
@@ -1039,6 +1132,158 @@ mod tests {
         );
     }
 
+    /// A flat site of one file per page, the shape refused in #6551 (4148
+    /// entries against the old 4096), unpacks at exactly the limit, into a
+    /// directory that already exists as production's cache directory does.
+    #[test]
+    fn unpack_accepts_a_flat_site_at_the_entry_limit() {
+        let dst = tempfile::tempdir().unwrap();
+        let mut builder = Builder::new(Cursor::new(Vec::new()));
+        for i in 0..MAX_ARCHIVE_ENTRIES {
+            append_zero_file(&mut builder, &format!("{i:016x}.html"), 16);
+        }
+        let mut web = finish(builder);
+
+        web.unpack(dst.path())
+            .expect("a site at the entry limit must unpack");
+        assert_eq!(
+            std::fs::read_dir(dst.path()).unwrap().count(),
+            MAX_ARCHIVE_ENTRIES
+        );
+    }
+
+    /// An entry whose path is `e{i}/d/.../d/f.html`, `MAX_ARCHIVE_PATH_DEPTH`
+    /// components deep, with no folder entries: unpack must create every
+    /// folder on the way, `MAX_ARCHIVE_PATH_DEPTH - 1` of them.
+    fn deep_path(i: usize) -> String {
+        let mut path = format!("e{i}/");
+        for _ in 0..MAX_ARCHIVE_PATH_DEPTH - 2 {
+            path.push_str("d/");
+        }
+        path.push_str("f.html");
+        path
+    }
+
+    /// Folders created for entries' paths count toward the entry limit, so
+    /// the limit bounds everything unpack creates, not just what the archive
+    /// lists.
+    #[test]
+    fn unpack_counts_created_folders_toward_the_entry_limit() {
+        // Each deep entry is one file plus `MAX_ARCHIVE_PATH_DEPTH - 1` folders.
+        let per_entry = MAX_ARCHIVE_PATH_DEPTH;
+        const _: () = assert!(MAX_ARCHIVE_ENTRIES % MAX_ARCHIVE_PATH_DEPTH == 0);
+        let fits = MAX_ARCHIVE_ENTRIES / per_entry;
+
+        let dst = tempfile::tempdir().unwrap();
+        let mut builder = Builder::new(Cursor::new(Vec::new()));
+        for i in 0..fits {
+            append_zero_file(&mut builder, &deep_path(i), 1);
+        }
+        let mut web = finish(builder);
+        web.unpack(dst.path())
+            .expect("files plus created folders exactly at the limit must unpack");
+
+        // One more entry, of any kind, is one over.
+        let mut builder = Builder::new(Cursor::new(Vec::new()));
+        for i in 0..fits {
+            append_zero_file(&mut builder, &deep_path(i), 1);
+        }
+        append_zero_file(&mut builder, "one-more.html", 1);
+        let msg = refusal(builder);
+        assert!(msg.contains("files and folders"), "{msg}");
+
+        let dst = tempfile::tempdir().unwrap();
+        // Over the limit partway through an entry's folder chain: one flat file
+        // uses a slot, so the last deep entry has one folder too few left. It
+        // is refused (as a refusal, not a storage error) and nothing is kept.
+        let mut builder = Builder::new(Cursor::new(Vec::new()));
+        for i in 0..fits - 1 {
+            append_zero_file(&mut builder, &deep_path(i), 1);
+        }
+        append_zero_file(&mut builder, "flat.html", 1);
+        append_zero_file(&mut builder, &deep_path(fits - 1), 1);
+        let mut web = finish(builder);
+        let err = web.unpack(dst.path()).expect_err("must be refused");
+        assert!(matches!(err, WebContractError::Refused(_)), "{err:?}");
+        assert!(
+            dir_is_empty(dst.path()),
+            "partial output was not cleaned up"
+        );
+    }
+
+    #[test]
+    fn unpack_refuses_paths_nested_past_the_depth_limit() {
+        let mut builder = Builder::new(Cursor::new(Vec::new()));
+        append_zero_file(&mut builder, &deep_path(0), 1);
+        let dst = tempfile::tempdir().unwrap();
+        finish(builder)
+            .unpack(dst.path())
+            .expect("a path at the depth limit must unpack");
+
+        let mut builder = Builder::new(Cursor::new(Vec::new()));
+        append_zero_file(&mut builder, &format!("extra/{}", deep_path(0)), 1);
+        let msg = refusal(builder);
+        assert!(
+            msg.contains(&format!("more than {MAX_ARCHIVE_PATH_DEPTH} levels deep")),
+            "{msg}"
+        );
+    }
+
+    #[test]
+    fn unpack_refuses_paths_longer_than_the_byte_limit() {
+        let name = |len: usize| "p".repeat(len - 5) + ".html";
+        // At the limit the path is accepted and the entry reaches the next
+        // check (here the entry-type one); a single component this long would
+        // be refused by the filesystem, so no file is written.
+        let mut builder = Builder::new(Cursor::new(Vec::new()));
+        append_header_only(
+            &mut builder,
+            &name(MAX_ARCHIVE_PATH_BYTES),
+            0,
+            EntryType::Symlink,
+        );
+        let msg = refusal(builder);
+        assert!(msg.contains("only regular files and folders"), "{msg}");
+
+        let mut builder = Builder::new(Cursor::new(Vec::new()));
+        append_header_only(
+            &mut builder,
+            &name(MAX_ARCHIVE_PATH_BYTES + 1),
+            1,
+            EntryType::Regular,
+        );
+        let msg = refusal(builder);
+        assert!(
+            msg.contains(&format!("{} bytes", MAX_ARCHIVE_PATH_BYTES + 1))
+                && msg.contains(&format!("{MAX_ARCHIVE_PATH_BYTES} byte limit")),
+            "{msg}"
+        );
+    }
+
+    /// Folders shared between entries are created, and counted, once; a
+    /// folder entry whose parent is not listed counts that parent too.
+    #[test]
+    fn unpack_counts_shared_and_listed_folders_once() {
+        // `MAX - 3` files in `a/` (+1 for `a`), then `b/c/` (+1 for the entry,
+        // +1 for `b`): exactly the limit.
+        let build = |files: usize| {
+            let mut builder = Builder::new(Cursor::new(Vec::new()));
+            for i in 0..files {
+                append_zero_file(&mut builder, &format!("a/{i:x}.html"), 1);
+            }
+            append_dir(&mut builder, "b/c/");
+            builder
+        };
+        let dst = tempfile::tempdir().unwrap();
+        finish(build(MAX_ARCHIVE_ENTRIES - 3))
+            .unpack(dst.path())
+            .expect("exactly at the limit must unpack");
+        assert!(dst.path().join("b/c").is_dir());
+
+        let msg = refusal(build(MAX_ARCHIVE_ENTRIES - 2));
+        assert!(msg.contains("files and folders"), "{msg}");
+    }
+
     #[test]
     fn unpack_rejects_too_many_entries() {
         let dst = tempfile::tempdir().unwrap();
@@ -1209,6 +1454,11 @@ mod tests {
         builder.append_data(&mut h, name, std::io::empty()).unwrap();
     }
 
+    /// A directory entry, with no entries listed for its parents.
+    fn append_dir(builder: &mut Builder<Cursor<Vec<u8>>>, name: &str) {
+        append_header_only(builder, name, 0, EntryType::Directory);
+    }
+
     /// Every unpack-limit refusal is a [`WebContractError::Refused`], the
     /// variant whose text reaches the person who requested the site, and says
     /// what was wrong.
@@ -1273,10 +1523,10 @@ mod tests {
     }
 
     /// The traversal arm also quotes the path, and a long-name record makes
-    /// it as long as the attacker likes; it must be cut like the others.
+    /// it as long as the path limit allows; it must be cut like the others.
     #[test]
     fn a_long_traversal_path_is_quoted_bounded() {
-        let raw = format!("../{}", "a".repeat(100_000));
+        let raw = format!("../{}", "a".repeat(MAX_ARCHIVE_PATH_BYTES - 3));
         let mut builder = Builder::new(Cursor::new(Vec::new()));
         append_gnu_long_name(&mut builder, raw.as_bytes());
         append_header_only(&mut builder, "x", 0, EntryType::Regular);
@@ -1292,7 +1542,8 @@ mod tests {
     /// rest of the sentence.
     #[test]
     fn an_escape_heavy_path_is_cut_after_escaping() {
-        let rlo = "\u{202e}".repeat(100_000);
+        // Three UTF-8 bytes each: as many as fit the path limit.
+        let rlo = "\u{202e}".repeat(MAX_ARCHIVE_PATH_BYTES / 3);
         let mut builder = Builder::new(Cursor::new(Vec::new()));
         append_header_only(&mut builder, &rlo, 0, EntryType::Symlink);
         let msg = refusal(builder);
@@ -1395,16 +1646,14 @@ mod tests {
         );
     }
 
-    /// An entry path is archive-controlled, and a GNU long-name record can
-    /// make it arbitrarily long from a few KB of xz. The refusal message is
-    /// served on every request and kept in the node's negative cache, so the
-    /// quoted path must be cut short on every arm that quotes one. The
-    /// entry-type arm is the cheap one for an attacker (a zero-length entry),
-    /// and the non-ASCII name catches a cut by bytes, which would split a
-    /// character.
+    /// An entry path is archive-controlled and may be up to
+    /// `MAX_ARCHIVE_PATH_BYTES` long. The refusal message is served on every
+    /// request and kept in the node's negative cache, so the quoted path must
+    /// be cut short on every arm that quotes one. The non-ASCII name catches a
+    /// cut by bytes, which would split a character.
     #[test]
     fn a_refusal_quotes_at_most_a_bounded_prefix_of_a_long_path() {
-        let ascii = "a".repeat(100_000);
+        let ascii = "a".repeat(MAX_ARCHIVE_PATH_BYTES);
         let mut builder = Builder::new(Cursor::new(Vec::new()));
         append_header_only(
             &mut builder,
@@ -1421,7 +1670,7 @@ mod tests {
         // The backstop in path_handlers (512 chars) must not cut the hint.
         assert!(msg.ends_with("linked to."), "{msg}");
 
-        let cjk = "\u{5b57}".repeat(100_000);
+        let cjk = "\u{5b57}".repeat(MAX_ARCHIVE_PATH_BYTES / 3);
         let mut builder = Builder::new(Cursor::new(Vec::new()));
         append_header_only(&mut builder, &cjk, 0, EntryType::Symlink);
         let msg = refusal(builder);
