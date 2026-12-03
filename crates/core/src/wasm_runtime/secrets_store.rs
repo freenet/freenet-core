@@ -17,11 +17,13 @@
 //!   (`stamp_user_last_seen`, `reclaim_inactive_users`,
 //!   `should_spawn_inactive_user_sweep`, `spawn_inactive_user_sweep`,
 //!   `SweepOutcome`)
+//! - `kek_check`: the node KEK check value (`secrets_dir/kek_check`, #6368)
 //! - `store`: [`SecretStoreError`], [`SecretsStore`] struct + impl,
 //!   [`ExportSecretEntry`], [`ExportScopeError`],
 //!   `decrypt_secret_blob`, `log_legacy_decrypt`, and the
 //!   `#[cfg(test)]` test module
 
+pub(crate) mod kek_check;
 mod quota;
 pub(crate) mod read_failures;
 mod store;
@@ -59,6 +61,14 @@ pub use sweep::{
 
 pub use store::{
     ExportScopeError, ExportSecretEntry, MigrationReport, SecretStoreError, SecretsStore,
+};
+
+#[allow(unused_imports)]
+pub use kek_check::{KekCheckState, kek_mismatch_detected};
+#[allow(unused_imports)]
+pub use store::{
+    KekCheckInspection, KekResetError, KekResetReport, inspect_kek_check, kek_reset,
+    refused_under_kek_mismatch,
 };
 
 // ── pub(super) re-exports ─────────────────────────────────────────────────────

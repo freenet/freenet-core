@@ -6740,6 +6740,7 @@ mod tests {
             "secret_read_auth_failures",
             "secret_read_io_failures",
             "secret_delegates_with_failures",
+            "secrets_kek_mismatch",
         ] {
             assert!(obj.contains_key(key), "event_data missing key `{key}`");
         }

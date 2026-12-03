@@ -96,12 +96,56 @@ and re-upload via the post-#4146 client API. The HKDF derivation will
 produce a new DEK and the secrets will be re-encrypted under it on
 first write.
 
+## Detecting a mismatched KEK (#6368)
+
+A lost KEK fails at startup, but a mismatched one would not: another node's
+`node_kek`, a different keyring entry, or a deleted `kek_backend` marker
+followed by a regenerated KEK. Every secret would then read as absent, and
+delegates that start fresh on "absent" would write over the real data.
+
+`secrets_dir/kek_check` holds a small value sealed under a key derived from the
+KEK (HKDF info `freenet-kek-check-v1`; no secret data). At startup:
+
+| `kek_check` | A sampled Local secret decrypts under the KEK | Result |
+|---|---|---|
+| verifies | (not checked) | normal |
+| absent | yes, or there are no Local secrets | written now; normal |
+| absent | no | unverified (secrets predate the KEK-derived keys); written on a later start |
+| does not verify | yes | the check file was damaged; rewritten, WARN |
+| does not verify | no | **mismatch** |
+
+On a mismatch the node still runs, but every change to Local-scope delegate
+secrets (write, remove, import) is refused with a storage error, an ERROR is
+logged with the recovery steps, and the `resource_utilization` telemetry event
+carries `secrets_kek_mismatch: true`. Reads report the secrets as absent, as
+before. User-scope (hosted) secrets are keyed by the user's token, not the node
+KEK, and are not affected. `kek-status` shows the state.
+
+Recovery:
+
+- **Restore the right KEK** (the backend recorded in `kek_backend`, its
+  `node_kek` file, keyring entry or systemd credential). The next start
+  verifies and everything is readable again.
+- **If it is lost**, stop the node and run `freenet secrets kek-reset
+  --secrets-dir <path> --db-dir <path>`. It runs only on a mismatch and asks you
+  to type `reset` (or pass `--yes`). It deletes nothing: every delegate's Local
+  secrets, key registry and snapshots are moved into
+  `secrets_dir/quarantine-<utc time>/<delegate>/`, the node's Local index rows
+  for those delegates are removed, and the current KEK is recorded. `users/`
+  stays in place. If the old KEK turns up, move the files back, delete
+  `kek_check`, and restore the KEK. Nothing removes quarantine directories
+  automatically; `kek-status` lists them.
+
+`kek-migrate` moves the same KEK, so `kek_check` stays valid. A future
+`kek-rotate` must rewrite it.
+
 ## `freenet secrets` CLI
 
 ```
 freenet secrets kek-status       --secrets-dir <path>
 freenet secrets kek-init          --secrets-dir <path> --backend {keyring|systemd|file} --yes
 freenet secrets kek-migrate       --secrets-dir <path> --to     {keyring|systemd|file} --yes
+freenet secrets kek-reset         --secrets-dir <path> --db-dir <path> [--yes]
 freenet secrets kek-rotate        --secrets-dir <path> --yes   # NOT YET IMPLEMENTED (#4137)
 freenet secrets snapshot-list     --secrets-dir <path> [--delegate <key>] [--secret <id>]
 freenet secrets snapshot-restore  --secrets-dir <path> --delegate <key> --secret <id> \

@@ -27,11 +27,12 @@ use anyhow::{Context, Result, anyhow, bail};
 use chacha20poly1305::aead::{OsRng, rand_core::RngCore};
 use chrono::{DateTime, Utc};
 use freenet::dev_tool::{
-    BundleKeyMaterial, ExportError, KEK_SIZE, KekBackendKind, RestoreError, RetentionPolicy,
-    SecretScope, Secrets, SecretsStore, Storage, TargetScope, UserSecretContext, build_backend_for,
-    export_bundle, import_bundle, list_snapshots, load_from_backend, read_backend_marker,
-    replace_backend_marker, restore_snapshot_file, snapshot_dir_for_encoded, thin_snapshots,
-    write_backend_marker, write_bundle_file,
+    BundleKeyMaterial, ExportError, KEK_SIZE, KekBackendKind, KekCheckState, KekResetError,
+    RestoreError, RetentionPolicy, SecretScope, Secrets, SecretsStore, Storage, TargetScope,
+    UserSecretContext, build_backend_for, export_bundle, import_bundle, inspect_kek_check,
+    kek_reset, list_snapshots, load_from_backend, read_backend_marker, replace_backend_marker,
+    restore_snapshot_file, snapshot_dir_for_encoded, thin_snapshots, write_backend_marker,
+    write_bundle_file,
 };
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
@@ -57,6 +58,13 @@ pub enum SecretsCommand {
     /// atomically, and delete the previous value. The node has to be stopped
     /// first.
     KekRotate(KekRotateArgs),
+    /// Recover a node whose KEK does not match the one that wrote its delegate
+    /// secrets, when the right KEK is lost. Runs only when `kek-status` reports
+    /// a mismatch. Deletes nothing: the unreadable single-user (local) secrets
+    /// are moved into `<secrets-dir>/quarantine-<time>/`, from where they can be
+    /// moved back if the old KEK turns up, and the current KEK is recorded.
+    /// Hosted users' secrets are not touched. The node has to be stopped first.
+    KekReset(KekResetArgs),
     /// Move the KEK from its current backend to a target backend.
     /// Useful when migrating from `file` to `keyring` after installing
     /// a secret-storage daemon, or in reverse during disaster recovery.
@@ -119,6 +127,21 @@ pub struct KekRotateArgs {
     #[clap(long, value_parser)]
     pub secrets_dir: PathBuf,
     /// Skip the interactive confirmation prompt (for scripted use).
+    #[clap(long)]
+    pub yes: bool,
+}
+
+#[derive(clap::Parser, Clone, Debug)]
+pub struct KekResetArgs {
+    /// Path to the node's secrets directory.
+    #[clap(long, value_parser)]
+    pub secrets_dir: PathBuf,
+    /// Path to the node's database directory (the one holding `db`). Opening it
+    /// also confirms the node is stopped: a running node holds its lock.
+    #[clap(long, value_parser)]
+    pub db_dir: PathBuf,
+    /// Skip the typed confirmation (for scripts). Without it the command asks
+    /// you to type `reset` on a terminal, and refuses without one.
     #[clap(long)]
     pub yes: bool,
 }
@@ -280,6 +303,7 @@ pub async fn run(config: SecretsCliConfig) -> Result<()> {
         SecretsCommand::KekInit(args) => kek_init(args).await,
         SecretsCommand::KekRotate(args) => kek_rotate(args).await,
         SecretsCommand::KekMigrate(args) => kek_migrate(args).await,
+        SecretsCommand::KekReset(args) => kek_reset_cmd(args).await,
         SecretsCommand::SnapshotList(args) => snapshot_list(args).await,
         SecretsCommand::SnapshotRestore(args) => snapshot_restore(args).await,
         SecretsCommand::Export(args) => secrets_export(args).await,
@@ -443,6 +467,123 @@ async fn kek_status(args: KekStatusArgs) -> Result<()> {
     let fp_hex: String = fp[..8].iter().map(|b| format!("{b:02x}")).collect();
     println!("KEK fingerprint (SHA-256[..8]): {fp_hex}");
 
+    let check =
+        inspect_kek_check(&args.secrets_dir, &kek).context("failed to read the KEK check value")?;
+    let file = match check.check_verifies {
+        Some(true) => "verifies",
+        Some(false) => "does NOT verify",
+        None => "not recorded yet",
+    };
+    println!(
+        "KEK check (kek_check): {file}; {} stored secret(s) sampled, {}",
+        check.sampled,
+        if check.sample_decrypts {
+            "at least one decrypts under this KEK"
+        } else {
+            "none decrypts under this KEK"
+        }
+    );
+    match check.state {
+        KekCheckState::Verified => println!("KEK state: matches"),
+        KekCheckState::Unverified => println!(
+            "KEK state: unverified (secrets predate the KEK-derived keys; recorded after they \
+             are next written)"
+        ),
+        KekCheckState::Mismatch => println!(
+            "KEK state: MISMATCH. This KEK is not the one that wrote the delegate secrets, so \
+             the node refuses every change to them. Restore the right KEK (the backend recorded \
+             in kek_backend, its node_kek file, keyring entry or systemd credential), or, if it \
+             is lost, stop the node and run `freenet secrets kek-reset`."
+        ),
+    }
+    let quarantines: Vec<String> = fs::read_dir(&args.secrets_dir)
+        .map(|rd| {
+            rd.flatten()
+                .filter_map(|e| e.file_name().to_str().map(str::to_owned))
+                .filter(|n| n.starts_with("quarantine-"))
+                .collect()
+        })
+        .unwrap_or_default();
+    for q in quarantines {
+        println!(
+            "Secrets moved aside by an earlier kek-reset: {}",
+            args.secrets_dir.join(q).display()
+        );
+    }
+
+    Ok(())
+}
+
+async fn kek_reset_cmd(args: KekResetArgs) -> Result<()> {
+    let kind = read_backend_marker(&args.secrets_dir)
+        .context("failed to read kek_backend marker")?
+        .ok_or_else(|| anyhow!("no KEK provisioned in {}", args.secrets_dir.display()))?;
+    let kek = load_from_backend(kind, &args.secrets_dir)
+        .with_context(|| format!("failed to load KEK from `{kind}` backend"))?;
+    let check =
+        inspect_kek_check(&args.secrets_dir, &kek).context("failed to read the KEK check value")?;
+    if check.state != KekCheckState::Mismatch {
+        bail!(
+            "kek-reset runs only on a KEK mismatch, and `kek-status` would report {:?}; nothing \
+             was changed",
+            check.state
+        );
+    }
+    let db_file = args.db_dir.join("db");
+    if !db_file.exists() {
+        bail!(
+            "no node database found at {}; is --db-dir correct?",
+            db_file.display()
+        );
+    }
+
+    eprintln!(
+        "This node's KEK does not match the one that wrote its delegate secrets in {}.",
+        args.secrets_dir.display()
+    );
+    eprintln!(
+        "kek-reset moves every delegate's local secrets (and their snapshots) into a \
+         quarantine-<time> directory there, forgets them in the node's index, and records the \
+         current KEK. Nothing is deleted. Delegates then start without those secrets. If the \
+         old KEK is ever found, the files can be moved back."
+    );
+    if !args.yes {
+        use std::io::IsTerminal as _;
+        if !std::io::stdin().is_terminal() {
+            bail!("refusing without confirmation: re-run on a terminal, or pass --yes");
+        }
+        use std::io::Write as _;
+        eprint!("Type `reset` to continue: ");
+        std::io::stderr().flush().ok();
+        let mut line = String::new();
+        std::io::stdin()
+            .read_line(&mut line)
+            .context("failed to read the confirmation")?;
+        if line.trim() != "reset" {
+            bail!("aborted; nothing was changed");
+        }
+    }
+
+    let db = Storage::new(&args.db_dir).await.with_context(|| {
+        format!(
+            "failed to open the node database under {} (stop the node first)",
+            args.db_dir.display()
+        )
+    })?;
+    let label = Utc::now().format("%Y%m%dT%H%M%SZ").to_string();
+    let report = match kek_reset(&args.secrets_dir, &db, &kek, &label) {
+        Ok(r) => r,
+        Err(KekResetError::QuarantineExists(p)) => {
+            bail!("{} already exists; wait a second and retry", p.display())
+        }
+        Err(e) => return Err(anyhow!(e)),
+    };
+    println!(
+        "Moved {} entries of {} delegate(s) into {}. The current KEK is now recorded.",
+        report.entries,
+        report.delegates,
+        report.quarantine_dir.display()
+    );
     Ok(())
 }
 
@@ -461,6 +602,8 @@ async fn kek_rotate(_args: KekRotateArgs) -> Result<()> {
     // Two-phase crash-safe variant (write `.rot` shadow files, swap
     // KEK only after all shadows exist, then atomically rename shadows
     // → active on next start) is tracked in a follow-up under #4137.
+    // Whoever implements it must also rewrite `secrets_dir/kek_check` for the
+    // new KEK (#6368), or the node starts in KEK-mismatch mode.
     bail!(
         "kek-rotate on-disk walk not yet implemented in this build. \
          Operators wanting to rotate today should: stop the node, run \
@@ -1953,5 +2096,61 @@ mod tests {
             msg.contains("no passphrase provided") && msg.contains(env_name),
             "error should name the secret and the env var, got: {msg}"
         );
+    }
+
+    fn reset_args(secrets_dir: &std::path::Path, db_dir: &std::path::Path) -> KekResetArgs {
+        KekResetArgs {
+            secrets_dir: secrets_dir.to_path_buf(),
+            db_dir: db_dir.to_path_buf(),
+            yes: true,
+        }
+    }
+
+    /// #6368: `kek-reset` refuses when the KEK matches, even with `--yes`, and
+    /// changes nothing.
+    #[tokio::test]
+    async fn kek_reset_refuses_when_the_kek_matches() {
+        let root = tempfile::tempdir().unwrap();
+        let (secrets_dir, db_dir) = seed_local_secret(root.path(), 61, b"k", b"v").await;
+        let before: Vec<_> = std::fs::read_dir(&secrets_dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name())
+            .collect();
+        let err = kek_reset_cmd(reset_args(&secrets_dir, &db_dir))
+            .await
+            .expect_err("a matching KEK must be refused");
+        assert!(err.to_string().contains("only on a KEK mismatch"), "{err}");
+        let after: Vec<_> = std::fs::read_dir(&secrets_dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name())
+            .collect();
+        assert_eq!(before, after);
+    }
+
+    /// #6368: with a swapped KEK, `kek-reset --yes` moves the local secrets
+    /// aside, and the node opens again with the check verifying.
+    #[tokio::test]
+    async fn kek_reset_after_a_kek_swap_quarantines_and_recovers() {
+        let root = tempfile::tempdir().unwrap();
+        let (secrets_dir, db_dir) = seed_local_secret(root.path(), 62, b"k", b"v").await;
+        std::fs::write(secrets_dir.join("node_kek"), [0x5Au8; KEK_SIZE]).unwrap();
+        kek_reset_cmd(reset_args(&secrets_dir, &db_dir))
+            .await
+            .expect("reset after a KEK swap");
+        let quarantine = std::fs::read_dir(&secrets_dir)
+            .unwrap()
+            .flatten()
+            .find(|e| e.file_name().to_string_lossy().starts_with("quarantine-"))
+            .expect("a quarantine dir");
+        assert!(
+            std::fs::read_dir(quarantine.path()).unwrap().count() == 1,
+            "one delegate moved"
+        );
+        let db = Storage::new(&db_dir).await.unwrap();
+        let secrets = Secrets::load_for_secrets_dir(&secrets_dir).unwrap();
+        let store = TestStore::new(secrets_dir.clone(), secrets, db).unwrap();
+        assert_eq!(store.kek_check_state(), KekCheckState::Verified);
     }
 }

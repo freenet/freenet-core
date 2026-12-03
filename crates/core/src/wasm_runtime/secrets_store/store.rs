@@ -38,9 +38,9 @@ use super::super::secret_snapshots::{
     restore_snapshot_file, snapshot_active_value, snapshot_dir_for, thin_snapshots,
 };
 
+use super::kek_check::{self, CheckFile, KekCheckState};
 use super::quota::{QuotaCommit, USER_QUOTA_TRACKER, apply_signed_delta};
 use super::read_failures;
-#[cfg(test)]
 use super::sweep::USERS_DIR;
 use super::sweep::{
     create_owner_only, decode_bs58_32, ensure_owner_only_dir, ensure_owner_only_tree,
@@ -112,6 +112,16 @@ pub enum SecretStoreError {
     MissingCipher,
     #[error("missing secret: {0}")]
     MissingSecret(SecretsId),
+    /// A Local-scope write or remove was REFUSED because the node KEK does not
+    /// match `secrets_dir/kek_check` (#6368): the secrets on disk were written
+    /// under a different KEK. Restore the right KEK, or run
+    /// `freenet secrets kek-reset` with the node stopped.
+    #[error(
+        "refusing to change Local-scope secrets: the node KEK does not match the one that wrote \
+         them (kek_check). Restore the right KEK, or run `freenet secrets kek-reset` with the \
+         node stopped"
+    )]
+    KekMismatch,
     /// No snapshot file matched the requested `timestamp_ms` in the
     /// secret's `.snapshots/{secret_id}/` directory. Distinct from
     /// `IO`/`MissingSecret` so the CLI (issue #4036) can surface a
@@ -193,6 +203,12 @@ pub struct SecretsStore {
     /// `secrets_dir/kek_backend` so transient outages of a stronger
     /// backend cannot silently demote the node to a weaker one.
     kek_backend: KekBackendKind,
+    /// Result of checking [`Self::kek`] against `secrets_dir/kek_check` at
+    /// startup (#6368). In [`KekCheckState::Mismatch`] every Local-scope
+    /// write and remove is refused: the blobs on disk were written under a
+    /// different KEK, and writing or deleting under this one would destroy
+    /// data that becomes readable again once the right KEK is restored.
+    kek_check: KekCheckState,
     /// Per-delegate encryption keys. Every entry is the DEK derived
     /// from the node KEK via HKDF-SHA256 ([`Self::derive_delegate_dek`]);
     /// there is no second source. Since #4140 / #4146 a client-supplied
@@ -309,6 +325,12 @@ impl SecretsStore {
             std::io::Error::other(format!("KEK load failed: {e}"))
         })?;
 
+        let kek_check = establish_kek_check(&secrets_dir, &kek).map_err(|e| {
+            tracing::error!("failed to check the node KEK against kek_check: {e}");
+            e
+        })?;
+        kek_check::note_state(kek_check);
+
         // Load index from ReDb
         let key_to_secret_part = Arc::new(DashMap::new());
         match db.load_all_secrets_index() {
@@ -366,6 +388,7 @@ impl SecretsStore {
             base_path: secrets_dir,
             kek,
             kek_backend,
+            kek_check,
             ciphers: std::collections::HashMap::new(),
             key_to_secret_part,
             user_key_to_secret_part,
@@ -408,6 +431,26 @@ impl SecretsStore {
         self.kek_backend
     }
 
+    /// Whether the node KEK matched `secrets_dir/kek_check` at startup (#6368).
+    pub fn kek_check_state(&self) -> KekCheckState {
+        self.kek_check
+    }
+
+    /// Refuse a Local-scope mutation while the KEK is known to be mismatched
+    /// (#6368). User-scope secrets are keyed by the user's token, not the
+    /// node KEK, so they are never refused here.
+    fn refuse_if_kek_mismatched(
+        &self,
+        delegate: &DelegateKey,
+        scope: &SecretScope<'_>,
+    ) -> Result<(), SecretStoreError> {
+        if self.kek_check == KekCheckState::Mismatch && matches!(scope, SecretScope::Local) {
+            note_refused_under_kek_mismatch(delegate);
+            return Err(SecretStoreError::KekMismatch);
+        }
+        Ok(())
+    }
+
     /// Derive the per-delegate DEK from the node KEK via HKDF-SHA256.
     ///
     /// HKDF inputs:
@@ -430,22 +473,7 @@ impl SecretsStore {
     /// secrets stay readable across restart without a separate
     /// per-delegate cipher store.
     fn derive_delegate_dek(&self, delegate: &DelegateKey) -> Encryption {
-        let salt = delegate.encode();
-        let hk = Hkdf::<Sha256>::new(Some(salt.as_bytes()), self.kek.as_slice());
-        let mut okm = Zeroizing::new([0u8; KEK_SIZE]);
-        hk.expand(DEK_HKDF_INFO, okm.as_mut_slice())
-            .expect("HKDF expand with 32-byte OKM never fails for SHA-256");
-        Encryption {
-            cipher: XChaCha20Poly1305::new(okm.as_slice().into()),
-            // Per-write random nonces are the production path; the
-            // `legacy_nonce` field is only consulted by the legacy
-            // decrypt fallback in `decrypt_secret_blob`. For derived
-            // DEKs we have no legacy on-disk files written under a
-            // shared nonce, so the value here is irrelevant — pin to
-            // zeros for determinism (so two stores constructed against
-            // the same KEK produce byte-identical `Encryption` values).
-            legacy_nonce: chacha20poly1305::XNonce::from_slice(&[0u8; 24]).to_owned(),
-        }
+        dek_from_kek(&self.kek, &delegate.encode())
     }
 
     /// Derive the per-user DEK for a `(delegate, dek_secret)` pair via
@@ -631,6 +659,10 @@ impl SecretsStore {
         scope: SecretScope<'_>,
         plaintext: Zeroizing<Vec<u8>>,
     ) -> RuntimeResult<()> {
+        // #6368: refuse every Local write while the KEK is mismatched, before
+        // anything else is read, written or counted.
+        self.refuse_if_kek_mismatched(delegate, &scope)?;
+
         // #4117 P2a: the `\0freenet-migrate/` namespace is RESERVED for protocol
         // coordination markers. Reject any reserved-namespace key that is not a
         // legal marker shape (`pred-done:`/`pred-wip:` + a 32-byte key), so a
@@ -1091,6 +1123,11 @@ impl SecretsStore {
         key: &SecretsId,
         scope: SecretScope<'_>,
     ) -> Result<(), SecretStoreError> {
+        // #6368: under a KEK mismatch a remove would destroy data that becomes
+        // readable again once the right KEK is restored. (#6323's per-blob
+        // refusal deliberately allows remove; that is for one damaged blob,
+        // not for every blob written under another KEK.)
+        self.refuse_if_kek_mismatched(delegate, &scope)?;
         let scope_path = self.scope_dir(delegate, &scope);
         let secret_path = scope_path.join(key.encode());
         let snap_dir = snapshot_dir_for(&scope_path, key);
@@ -2489,6 +2526,7 @@ impl SecretsStore {
         plaintext: Zeroizing<Vec<u8>>,
         overwrite: bool,
     ) -> RuntimeResult<bool> {
+        self.refuse_if_kek_mismatched(delegate, &scope)?;
         let encoded = bs58::encode(secret_hash)
             .with_alphabet(bs58::Alphabet::BITCOIN)
             .into_string();
@@ -3707,6 +3745,309 @@ pub enum ExportScopeError {
     CountTooLarge { actual: usize, limit: usize },
 }
 
+/// The Local-scope DEK for the delegate whose `encode()` is `salt`; see
+/// [`SecretsStore::derive_delegate_dek`]. A free function so the startup KEK
+/// check can derive it from an on-disk delegate directory name before the
+/// store exists.
+fn dek_from_kek(kek: &[u8; KEK_SIZE], salt: &str) -> Encryption {
+    let hk = Hkdf::<Sha256>::new(Some(salt.as_bytes()), kek.as_slice());
+    let mut okm = Zeroizing::new([0u8; KEK_SIZE]);
+    hk.expand(DEK_HKDF_INFO, okm.as_mut_slice())
+        .expect("HKDF expand with 32-byte OKM never fails for SHA-256");
+    Encryption {
+        cipher: XChaCha20Poly1305::new(okm.as_slice().into()),
+        // Per-write random nonces are the production path; the
+        // `legacy_nonce` field is only consulted by the legacy
+        // decrypt fallback in `decrypt_secret_blob`. For derived
+        // DEKs we have no legacy on-disk files written under a
+        // shared nonce, so the value here is irrelevant — pin to
+        // zeros for determinism (so two stores constructed against
+        // the same KEK produce byte-identical `Encryption` values).
+        legacy_nonce: chacha20poly1305::XNonce::from_slice(&[0u8; 24]).to_owned(),
+    }
+}
+
+/// Whether any of `samples` (Local blobs, by delegate dir name) decrypts under
+/// the DEK `kek` derives for its delegate. Only the delegate's own DEK is tried,
+/// never a legacy cipher: a legacy decrypt proves nothing about the KEK.
+fn kek_decrypts_a_sample(kek: &[u8; KEK_SIZE], samples: &[(String, Vec<u8>)]) -> bool {
+    samples.iter().any(|(delegate, blob)| {
+        decrypt_secret_blob(
+            &dek_from_kek(kek, delegate),
+            &[],
+            None,
+            blob,
+            "kek-check-sample",
+        )
+        .is_ok()
+    })
+}
+
+/// Check the node KEK against `secrets_dir/kek_check` at startup (#6368),
+/// writing the check value when the KEK is provably right and none exists, or
+/// replacing a damaged one. See [`kek_check`] for the states. Fails only on an
+/// I/O error reading or writing the check file.
+pub(crate) fn establish_kek_check(
+    secrets_dir: &std::path::Path,
+    kek: &[u8; KEK_SIZE],
+) -> std::io::Result<KekCheckState> {
+    let file = kek_check::read_check(secrets_dir, kek)?;
+    if file == CheckFile::Verifies {
+        return Ok(KekCheckState::Verified);
+    }
+    let samples = kek_check::sample_local_blobs(secrets_dir, kek_check::MAX_SAMPLED_BLOBS);
+    let proven = kek_decrypts_a_sample(kek, &samples);
+    match file {
+        CheckFile::Verifies => Ok(KekCheckState::Verified),
+        CheckFile::Absent if samples.is_empty() || proven => {
+            kek_check::write_check(secrets_dir, kek)?;
+            tracing::info!(
+                path = %secrets_dir.join(kek_check::KEK_CHECK_FILENAME).display(),
+                "Recorded the node KEK check value"
+            );
+            Ok(KekCheckState::Verified)
+        }
+        CheckFile::Absent => {
+            tracing::info!(
+                sampled = samples.len(),
+                "No KEK check value yet and no sampled secret decrypts under the node KEK \
+                 (secrets written before the KEK-derived keys); it is recorded on a later start"
+            );
+            Ok(KekCheckState::Unverified)
+        }
+        CheckFile::Fails if proven => {
+            kek_check::write_check(secrets_dir, kek)?;
+            tracing::warn!(
+                "The KEK check value did not verify, but stored secrets decrypt under the node \
+                 KEK, so the check file was damaged; it has been rewritten"
+            );
+            Ok(KekCheckState::Verified)
+        }
+        CheckFile::Fails => {
+            tracing::error!(
+                secrets_dir = %secrets_dir.display(),
+                sampled = samples.len(),
+                "The node KEK does not match the one that wrote this node's delegate secrets \
+                 (kek_check does not verify and no sampled secret decrypts). Delegate secrets \
+                 read as absent, and every change to them is refused so they are not \
+                 overwritten. Restore the right KEK (the kek_backend marker, node_kek file, \
+                 keyring entry or systemd credential it was created with), or, if it is lost, \
+                 stop the node and run `freenet secrets kek-reset`, which moves the unreadable \
+                 secrets aside without deleting them"
+            );
+            Ok(KekCheckState::Mismatch)
+        }
+    }
+}
+
+/// Read-only view of what the KEK check would conclude, for
+/// `freenet secrets kek-status`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KekCheckInspection {
+    /// `Some(true)`: kek_check verifies; `Some(false)`: present, does not
+    /// verify; `None`: absent.
+    pub check_verifies: Option<bool>,
+    /// Local-scope secret blobs sampled.
+    pub sampled: usize,
+    /// Whether a sampled blob decrypts under the KEK-derived DEK.
+    pub sample_decrypts: bool,
+    /// The state the node reaches on its next start.
+    pub state: KekCheckState,
+}
+
+/// Inspect the KEK check without writing anything. Mirrors
+/// [`establish_kek_check`], which a test pins.
+pub fn inspect_kek_check(
+    secrets_dir: &std::path::Path,
+    kek: &[u8; KEK_SIZE],
+) -> std::io::Result<KekCheckInspection> {
+    let file = kek_check::read_check(secrets_dir, kek)?;
+    let samples = kek_check::sample_local_blobs(secrets_dir, kek_check::MAX_SAMPLED_BLOBS);
+    let proven = kek_decrypts_a_sample(kek, &samples);
+    let state = match file {
+        CheckFile::Verifies => KekCheckState::Verified,
+        CheckFile::Absent if samples.is_empty() || proven => KekCheckState::Verified,
+        CheckFile::Absent => KekCheckState::Unverified,
+        CheckFile::Fails if proven => KekCheckState::Verified,
+        CheckFile::Fails => KekCheckState::Mismatch,
+    };
+    Ok(KekCheckInspection {
+        check_verifies: match file {
+            CheckFile::Verifies => Some(true),
+            CheckFile::Fails => Some(false),
+            CheckFile::Absent => None,
+        },
+        sampled: samples.len(),
+        sample_decrypts: proven,
+        state,
+    })
+}
+
+/// What [`kek_reset`] moved aside.
+#[derive(Debug)]
+pub struct KekResetReport {
+    /// The directory the Local-scope data was moved into.
+    pub quarantine_dir: std::path::PathBuf,
+    /// Delegates whose Local-scope data was moved.
+    pub delegates: usize,
+    /// Directory entries moved (secret blobs, key registries, snapshot dirs,
+    /// leftover tmp files).
+    pub entries: usize,
+}
+
+/// Why [`kek_reset`] refused or failed.
+#[derive(Debug, thiserror::Error)]
+pub enum KekResetError {
+    #[error("the node KEK matches kek_check; there is nothing to reset")]
+    KekMatches,
+    #[error(
+        "stored secrets decrypt under the current node KEK, so it is the right KEK and a reset \
+         would only hide readable data; start the node and it repairs kek_check itself"
+    )]
+    KekProvenRight,
+    #[error(
+        "there is no kek_check yet, so a mismatch cannot be established; a reset is refused \
+         (secrets written before the KEK-derived keys may still be readable)"
+    )]
+    NoCheckValue,
+    #[error("{0} already exists; wait a second and run the reset again")]
+    QuarantineExists(std::path::PathBuf),
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("secrets index error: {0}")]
+    Index(String),
+}
+
+/// Recover a node whose KEK does not match the one that wrote its Local-scope
+/// secrets (#6368), when the right KEK is lost. The node MUST be stopped: the
+/// caller holds `db` open, which a running node's lock prevents.
+///
+/// Refuses unless the mismatch is established (kek_check present, not
+/// verifying, and no sampled secret decrypting under `kek`). Deletes nothing:
+/// every Local-scope entry of every delegate directory (secret blobs, `.keys`,
+/// `.snapshots`, tmp files; never `users/`, which is keyed by the users' tokens)
+/// is MOVED into `secrets_dir/quarantine-<label>/<delegate>/`, the Local index
+/// rows of those delegates are removed, and a new check value is written for
+/// `kek`. With the old KEK restored, moving the files back (and removing the new
+/// kek_check) recovers the data.
+pub fn kek_reset(
+    secrets_dir: &std::path::Path,
+    db: &Storage,
+    kek: &[u8; KEK_SIZE],
+    label: &str,
+) -> Result<KekResetReport, KekResetError> {
+    match kek_check::read_check(secrets_dir, kek)? {
+        CheckFile::Verifies => return Err(KekResetError::KekMatches),
+        CheckFile::Absent => return Err(KekResetError::NoCheckValue),
+        CheckFile::Fails => {}
+    }
+    let samples = kek_check::sample_local_blobs(secrets_dir, kek_check::MAX_SAMPLED_BLOBS);
+    if kek_decrypts_a_sample(kek, &samples) {
+        return Err(KekResetError::KekProvenRight);
+    }
+    let quarantine = secrets_dir.join(format!("{}{label}", kek_check::QUARANTINE_PREFIX));
+    if quarantine.exists() {
+        return Err(KekResetError::QuarantineExists(quarantine));
+    }
+    fs::create_dir(&quarantine)?;
+    ensure_owner_only_dir(&quarantine)?;
+
+    let mut moved_delegates: HashSet<[u8; 32]> = HashSet::new();
+    let mut entries = 0usize;
+    for delegate in fs::read_dir(secrets_dir)?.flatten() {
+        let Some(name) = delegate.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        let Some(key_bytes) = decode_bs58_32(&name) else {
+            continue;
+        };
+        if !delegate.path().is_dir() {
+            continue;
+        }
+        let target = quarantine.join(&name);
+        let mut created = false;
+        for entry in fs::read_dir(delegate.path())?.flatten() {
+            if entry.file_name() == USERS_DIR {
+                continue;
+            }
+            if !created {
+                fs::create_dir(&target)?;
+                created = true;
+            }
+            fs::rename(entry.path(), target.join(entry.file_name()))?;
+            entries += 1;
+        }
+        if created {
+            moved_delegates.insert(key_bytes);
+        }
+    }
+
+    // Local index rows for the moved delegates. Keyed by (key, code_hash); the
+    // code hash is not in the directory name, so match on the key half.
+    let rows = db
+        .load_all_secrets_index()
+        .map_err(|e| KekResetError::Index(e.to_string()))?;
+    for (delegate, _) in rows {
+        let key: &[u8] = delegate.as_ref();
+        if key.len() == 32 && moved_delegates.contains(<&[u8; 32]>::try_from(key).expect("32")) {
+            db.remove_secrets_index(&delegate)
+                .map_err(|e| KekResetError::Index(e.to_string()))?;
+        }
+    }
+
+    kek_check::write_check(secrets_dir, kek)?;
+    tracing::warn!(
+        quarantine = %quarantine.display(),
+        delegates = moved_delegates.len(),
+        entries,
+        "KEK reset: moved Local-scope delegate secrets written under another KEK aside and \
+         recorded the current KEK"
+    );
+    Ok(KekResetReport {
+        quarantine_dir: quarantine,
+        delegates: moved_delegates.len(),
+        entries,
+    })
+}
+
+/// Changes refused under a KEK mismatch since process start (#6368).
+static REFUSED_UNDER_KEK_MISMATCH: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// When a refusal under a KEK mismatch was last logged, so a delegate retrying
+/// in a loop cannot flood the log. The counter still counts every refusal.
+static LAST_KEK_MISMATCH_REPORT: std::sync::Mutex<Option<std::time::Instant>> =
+    std::sync::Mutex::new(None);
+
+const KEK_MISMATCH_REPORT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// Number of Local-scope secret changes refused under a KEK mismatch since
+/// process start (#6368).
+#[allow(dead_code)] // read by tests; available to diagnostics
+pub fn refused_under_kek_mismatch() -> u64 {
+    REFUSED_UNDER_KEK_MISMATCH.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+fn note_refused_under_kek_mismatch(delegate: &DelegateKey) {
+    let total = REFUSED_UNDER_KEK_MISMATCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    // Wall clock only rate-limits a log line; it decides nothing.
+    let now = std::time::Instant::now();
+    let mut last = LAST_KEK_MISMATCH_REPORT
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    if last.is_some_and(|at| now.duration_since(at) < KEK_MISMATCH_REPORT_INTERVAL) {
+        return;
+    }
+    *last = Some(now);
+    tracing::error!(
+        delegate = %delegate.encode(),
+        refused_total = total,
+        "refused a delegate secret change: the node KEK does not match the one that wrote this \
+         node's secrets. Restore the right KEK, or stop the node and run `freenet secrets \
+         kek-reset`"
+    );
+}
+
 /// Decrypt an on-disk secret blob, transparently supporting every
 /// historical on-disk format freenet-core has written for delegate
 /// secrets. Tries paths in order; later paths log progressively louder
@@ -3834,6 +4175,8 @@ fn note_read_failure(
         | SecretStoreError::MissingCipher
         | SecretStoreError::MissingSecret(_)
         | SecretStoreError::SnapshotNotFound { .. }
+        // A refused write (#6368), never produced by a read.
+        | SecretStoreError::KekMismatch
         | SecretStoreError::QuotaExceeded { .. } => return,
     };
     // Only now that a failure is being recorded is the hash worth computing.
@@ -5506,6 +5849,7 @@ mod test {
             | SecretStoreError::IO(_)
             | SecretStoreError::MissingCipher
             | SecretStoreError::MissingSecret(_)
+            | SecretStoreError::KekMismatch
             | SecretStoreError::QuotaExceeded { .. } => {
                 panic!("expected SnapshotNotFound, got {err:?}");
             }
@@ -11521,5 +11865,385 @@ mod test {
 
         assert_eq!(pred_done_marker_value(true), b"1");
         assert_eq!(pred_done_marker_value(false), b"0");
+    }
+}
+
+/// #6368: the node KEK check value, the refusal under a mismatch, and
+/// `kek_reset`.
+#[cfg(test)]
+mod kek_check_tests {
+    use super::*;
+    use crate::wasm_runtime::RuntimeInnerError;
+
+    const KEK_A: [u8; KEK_SIZE] = [0xA1; KEK_SIZE];
+    const KEK_B: [u8; KEK_SIZE] = [0xB2; KEK_SIZE];
+
+    struct Node {
+        _tmp: tempfile::TempDir,
+        secrets_dir: PathBuf,
+        db_dir: PathBuf,
+    }
+
+    impl Node {
+        fn new() -> Self {
+            let tmp = tempfile::tempdir().unwrap();
+            let secrets_dir = tmp.path().join("secrets");
+            let db_dir = tmp.path().join("db");
+            fs::create_dir_all(&secrets_dir).unwrap();
+            fs::create_dir_all(&db_dir).unwrap();
+            Self {
+                _tmp: tmp,
+                secrets_dir,
+                db_dir,
+            }
+        }
+
+        /// Put `kek` in the file backend, as an operator swapping `node_kek`
+        /// (or a regenerated KEK) would.
+        fn set_kek(&self, kek: &[u8; KEK_SIZE]) {
+            fs::write(self.secrets_dir.join("node_kek"), kek).unwrap();
+            fs::write(self.secrets_dir.join("kek_backend"), "file").unwrap();
+        }
+
+        async fn db(&self) -> Storage {
+            Storage::new(&self.db_dir).await.unwrap()
+        }
+
+        async fn open(&self) -> SecretsStore {
+            SecretsStore::new(
+                self.secrets_dir.clone(),
+                Default::default(),
+                self.db().await,
+            )
+            .unwrap()
+        }
+    }
+
+    fn delegate(n: u8) -> DelegateKey {
+        Delegate::from((&vec![n].into(), &vec![].into()))
+            .key()
+            .clone()
+    }
+
+    fn put(store: &mut SecretsStore, d: &DelegateKey, id: &[u8], v: &[u8]) -> RuntimeResult<()> {
+        store.store_secret(
+            d,
+            &SecretsId::new(id.to_vec()),
+            SecretScope::Local,
+            Zeroizing::new(v.to_vec()),
+        )
+    }
+
+    fn is_kek_mismatch(e: &crate::wasm_runtime::ContractError) -> bool {
+        matches!(
+            e.deref(),
+            RuntimeInnerError::SecretStoreError(SecretStoreError::KekMismatch)
+        )
+    }
+
+    /// A node with Local secrets written under KEK A, now started under KEK B.
+    async fn mismatched_node() -> (Node, DelegateKey, PathBuf, Vec<u8>) {
+        let node = Node::new();
+        node.set_kek(&KEK_A);
+        let d = delegate(1);
+        let blob_path;
+        {
+            let mut store = node.open().await;
+            assert_eq!(store.kek_check_state(), KekCheckState::Verified);
+            put(&mut store, &d, b"vault-index", b"real data").unwrap();
+            blob_path = store
+                .scope_dir(&d, &SecretScope::Local)
+                .join(SecretsId::new(b"vault-index".to_vec()).encode());
+        }
+        let bytes = fs::read(&blob_path).unwrap();
+        node.set_kek(&KEK_B);
+        (node, d, blob_path, bytes)
+    }
+
+    #[tokio::test]
+    async fn a_fresh_store_records_the_check_and_verifies_on_restart() {
+        let node = Node::new();
+        node.set_kek(&KEK_A);
+        assert_eq!(node.open().await.kek_check_state(), KekCheckState::Verified);
+        assert!(
+            node.secrets_dir
+                .join(kek_check::KEK_CHECK_FILENAME)
+                .exists()
+        );
+        assert_eq!(node.open().await.kek_check_state(), KekCheckState::Verified);
+    }
+
+    #[tokio::test]
+    async fn a_swapped_kek_is_a_mismatch_that_refuses_writes_and_removes() {
+        let (node, d, blob_path, bytes) = mismatched_node().await;
+        let mut store = node.open().await;
+        assert_eq!(store.kek_check_state(), KekCheckState::Mismatch);
+        assert!(kek_check::kek_mismatch_detected());
+
+        let before = refused_under_kek_mismatch();
+        // An overwrite of the existing key, a brand-new key, and a remove are
+        // all refused, before anything touches the disk.
+        let e = put(&mut store, &d, b"vault-index", b"fresh empty index").unwrap_err();
+        assert!(is_kek_mismatch(&e), "{e:?}");
+        let e = put(&mut store, &d, b"new-key", b"x").unwrap_err();
+        assert!(is_kek_mismatch(&e), "{e:?}");
+        let e = store
+            .remove_secret(
+                &d,
+                &SecretsId::new(b"vault-index".to_vec()),
+                SecretScope::Local,
+            )
+            .unwrap_err();
+        assert!(matches!(e, SecretStoreError::KekMismatch), "{e:?}");
+        let e = store
+            .import_secret_by_hash(
+                &d,
+                SecretsId::new(b"vault-index".to_vec()).hash(),
+                SecretScope::Local,
+                Zeroizing::new(b"y".to_vec()),
+                true,
+            )
+            .unwrap_err();
+        assert!(is_kek_mismatch(&e), "{e:?}");
+        assert!(refused_under_kek_mismatch() >= before + 4);
+
+        assert_eq!(fs::read(&blob_path).unwrap(), bytes, "blob untouched");
+        let new_key = store
+            .scope_dir(&d, &SecretScope::Local)
+            .join(SecretsId::new(b"new-key".to_vec()).encode());
+        assert!(!new_key.exists(), "no new blob under the wrong KEK");
+    }
+
+    #[tokio::test]
+    async fn user_scope_writes_are_not_refused_under_a_mismatch() {
+        use super::super::user::{user_dek_secret, user_id};
+        let (node, d, _, _) = mismatched_node().await;
+        let mut store = node.open().await;
+        assert_eq!(store.kek_check_state(), KekCheckState::Mismatch);
+        let id = user_id(b"token");
+        let dek = user_dek_secret(b"token");
+        store
+            .store_secret(
+                &d,
+                &SecretsId::new(b"k".to_vec()),
+                SecretScope::User {
+                    id: &id,
+                    dek_secret: &dek,
+                },
+                Zeroizing::new(b"v".to_vec()),
+            )
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn restoring_the_right_kek_ends_the_mismatch_and_the_data_reads() {
+        let (node, d, _, _) = mismatched_node().await;
+        assert_eq!(node.open().await.kek_check_state(), KekCheckState::Mismatch);
+        node.set_kek(&KEK_A);
+        let store = node.open().await;
+        assert_eq!(store.kek_check_state(), KekCheckState::Verified);
+        assert_eq!(
+            store
+                .get_secret(
+                    &d,
+                    &SecretsId::new(b"vault-index".to_vec()),
+                    SecretScope::Local
+                )
+                .unwrap()
+                .to_vec(),
+            b"real data".to_vec()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_damaged_check_file_is_rewritten_when_secrets_prove_the_kek() {
+        let node = Node::new();
+        node.set_kek(&KEK_A);
+        {
+            let mut store = node.open().await;
+            put(&mut store, &delegate(1), b"k", b"v").unwrap();
+        }
+        let check = node.secrets_dir.join(kek_check::KEK_CHECK_FILENAME);
+        let mut bytes = fs::read(&check).unwrap();
+        *bytes.last_mut().unwrap() ^= 1;
+        fs::write(&check, &bytes).unwrap();
+        assert_eq!(node.open().await.kek_check_state(), KekCheckState::Verified);
+        assert_ne!(fs::read(&check).unwrap(), bytes, "rewritten");
+        assert_eq!(
+            kek_check::read_check(&node.secrets_dir, &KEK_A).unwrap(),
+            CheckFile::Verifies
+        );
+    }
+
+    /// A node from before #6368: secrets on disk and no check file. Recorded on
+    /// the first start when a secret proves the KEK; not when none does (blobs
+    /// from before the KEK-derived keys), so a mismatch there is never baked in.
+    #[tokio::test]
+    async fn a_legacy_node_records_the_check_only_when_a_secret_proves_the_kek() {
+        let node = Node::new();
+        node.set_kek(&KEK_A);
+        {
+            let mut store = node.open().await;
+            put(&mut store, &delegate(1), b"k", b"v").unwrap();
+        }
+        let check = node.secrets_dir.join(kek_check::KEK_CHECK_FILENAME);
+        fs::remove_file(&check).unwrap();
+
+        // Under another KEK nothing proves it: unverified, no check written.
+        node.set_kek(&KEK_B);
+        assert_eq!(
+            node.open().await.kek_check_state(),
+            KekCheckState::Unverified
+        );
+        assert!(!check.exists());
+
+        node.set_kek(&KEK_A);
+        assert_eq!(node.open().await.kek_check_state(), KekCheckState::Verified);
+        assert!(check.exists());
+    }
+
+    #[tokio::test]
+    async fn inspect_agrees_with_startup() {
+        let (node, _, _, _) = mismatched_node().await;
+        let i = inspect_kek_check(&node.secrets_dir, &KEK_B).unwrap();
+        assert_eq!(i.state, KekCheckState::Mismatch);
+        assert_eq!(i.check_verifies, Some(false));
+        assert!(i.sampled >= 1 && !i.sample_decrypts);
+        assert_eq!(node.open().await.kek_check_state(), i.state);
+        let i = inspect_kek_check(&node.secrets_dir, &KEK_A).unwrap();
+        assert_eq!(i.state, KekCheckState::Verified);
+        assert_eq!(i.check_verifies, Some(true));
+    }
+
+    #[tokio::test]
+    async fn kek_reset_moves_local_data_aside_and_keeps_users() {
+        use super::super::user::{user_dek_secret, user_id};
+        let node = Node::new();
+        node.set_kek(&KEK_A);
+        let d = delegate(1);
+        let id = user_id(b"token");
+        let dek = user_dek_secret(b"token");
+        {
+            let mut store = node.open().await;
+            put(&mut store, &d, b"k", b"v1").unwrap();
+            put(&mut store, &d, b"k", b"v2").unwrap(); // makes a snapshot
+            store
+                .store_secret(
+                    &d,
+                    &SecretsId::new(b"u".to_vec()),
+                    SecretScope::User {
+                        id: &id,
+                        dek_secret: &dek,
+                    },
+                    Zeroizing::new(b"user".to_vec()),
+                )
+                .unwrap();
+        }
+        let delegate_dir = node.secrets_dir.join(d.encode());
+        let local_entries: Vec<_> = fs::read_dir(&delegate_dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name())
+            .filter(|n| n != USERS_DIR)
+            .collect();
+        assert!(local_entries.len() >= 2, "{local_entries:?}");
+        node.set_kek(&KEK_B);
+
+        let db = node.db().await;
+        let report = kek_reset(&node.secrets_dir, &db, &KEK_B, "test").unwrap();
+        assert_eq!(report.delegates, 1);
+        assert_eq!(report.entries, local_entries.len());
+        let moved = report.quarantine_dir.join(d.encode());
+        for name in &local_entries {
+            assert!(moved.join(name).exists(), "{name:?} moved");
+            assert!(
+                !delegate_dir.join(name).exists(),
+                "{name:?} gone from live dir"
+            );
+        }
+        assert!(
+            delegate_dir.join(USERS_DIR).exists(),
+            "users/ left in place"
+        );
+        assert!(
+            db.get_secrets_index(&d).unwrap().is_none(),
+            "local index row removed"
+        );
+        drop(db);
+
+        // The node now runs normally under KEK B, Local writes work, and the
+        // user's secret is still readable.
+        let mut store = node.open().await;
+        assert_eq!(store.kek_check_state(), KekCheckState::Verified);
+        put(&mut store, &d, b"k", b"fresh").unwrap();
+        assert_eq!(
+            store
+                .get_secret(
+                    &d,
+                    &SecretsId::new(b"u".to_vec()),
+                    SecretScope::User {
+                        id: &id,
+                        dek_secret: &dek,
+                    },
+                )
+                .unwrap()
+                .to_vec(),
+            b"user".to_vec()
+        );
+        drop(store);
+
+        // Recoverable: with KEK A and the files moved back, the old value reads.
+        let blob = SecretsId::new(b"k".to_vec()).encode();
+        fs::rename(moved.join(&blob), delegate_dir.join(&blob)).unwrap();
+        fs::remove_file(node.secrets_dir.join(kek_check::KEK_CHECK_FILENAME)).unwrap();
+        node.set_kek(&KEK_A);
+        let store = node.open().await;
+        assert_eq!(store.kek_check_state(), KekCheckState::Verified);
+        assert_eq!(
+            store
+                .get_secret(&d, &SecretsId::new(b"k".to_vec()), SecretScope::Local)
+                .unwrap()
+                .to_vec(),
+            b"v2".to_vec()
+        );
+    }
+
+    #[tokio::test]
+    async fn kek_reset_refuses_unless_the_mismatch_is_established() {
+        let node = Node::new();
+        node.set_kek(&KEK_A);
+        {
+            let mut store = node.open().await;
+            put(&mut store, &delegate(1), b"k", b"v").unwrap();
+        }
+        let db = node.db().await;
+        // The right KEK.
+        assert!(matches!(
+            kek_reset(&node.secrets_dir, &db, &KEK_A, "a"),
+            Err(KekResetError::KekMatches)
+        ));
+        // A damaged check, but a secret proves the KEK.
+        let check = node.secrets_dir.join(kek_check::KEK_CHECK_FILENAME);
+        fs::write(&check, b"\x01damaged").unwrap();
+        assert!(matches!(
+            kek_reset(&node.secrets_dir, &db, &KEK_A, "b"),
+            Err(KekResetError::KekProvenRight)
+        ));
+        // No check value at all.
+        fs::remove_file(&check).unwrap();
+        assert!(matches!(
+            kek_reset(&node.secrets_dir, &db, &KEK_B, "c"),
+            Err(KekResetError::NoCheckValue)
+        ));
+        let quarantines = fs::read_dir(&node.secrets_dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with(kek_check::QUARANTINE_PREFIX)
+            })
+            .count();
+        assert_eq!(quarantines, 0, "a refused reset moves nothing");
     }
 }
