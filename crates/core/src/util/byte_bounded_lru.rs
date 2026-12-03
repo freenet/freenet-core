@@ -780,11 +780,14 @@ mod tests {
 
     #[test]
     fn sparse_backing_avoids_eager_allocation_while_enforcing_cap() {
-        // A huge nominal count cap must construct immediately without eager
-        // bucket allocation (LruCache::new would attempt a multi-GiB HashMap).
-        let huge_cap = NonZeroUsize::new(100_000_000).unwrap();
+        // A huge bounded count cap (`usize::MAX / 2`, distinct from `usize::MAX`)
+        // must construct immediately without eager bucket allocation. Under
+        // `LruCache::new`, `hashbrown::HashMap::with_capacity` deterministically
+        // panics with capacity overflow on every platform.
+        let huge_cap = NonZeroUsize::new(usize::MAX / 2).unwrap();
         let mut cache: ByteBoundedLruCache<u64, Vec<u8>> =
             ByteBoundedLruCache::new(huge_cap, 4096, vec_len);
+        assert_eq!(cache.inner.cap(), huge_cap);
         cache.put(1, vec![1u8; 32]);
         cache.put(2, vec![2u8; 32]);
         assert_eq!(cache.len(), 2);
@@ -802,51 +805,274 @@ mod tests {
         assert_eq!(small.cap().get(), 2);
     }
 
-    /// Strip `#[cfg(test)]`-gated items from comment- and literal-stripped Rust
-    /// source so production code both before and after mid-file test modules is
-    /// still inspected.
+    /// Return `Some(true)` for an inner test-only cfg attribute (`#![cfg(test)]`
+    /// or `#![cfg(all(..., test, ...))]`), `Some(false)` for the corresponding
+    /// outer attribute, and `None` for any other attribute (including
+    /// `#[cfg(any(test, ...))]` and `#[cfg(not(test))]`, which compile in
+    /// non-test builds).
+    fn classify_cfg_test_attr(attr_no_ws: &str) -> Option<bool> {
+        let (is_inner, body) = if let Some(rest) = attr_no_ws.strip_prefix("#![") {
+            (true, rest.strip_suffix(']')?)
+        } else if let Some(rest) = attr_no_ws.strip_prefix("#[") {
+            (false, rest.strip_suffix(']')?)
+        } else {
+            return None;
+        };
+        let cfg_arg = body.strip_prefix("cfg(")?.strip_suffix(')')?;
+        if cfg_arg == "test" {
+            return Some(is_inner);
+        }
+        if let Some(all_args) = cfg_arg
+            .strip_prefix("all(")
+            .and_then(|s| s.strip_suffix(')'))
+        {
+            let mut depth = 0usize;
+            let mut start = 0usize;
+            for (idx, b) in all_args.bytes().enumerate() {
+                match b {
+                    b'(' => depth += 1,
+                    b')' => depth = depth.saturating_sub(1),
+                    b',' if depth == 0 => {
+                        if &all_args[start..idx] == "test" {
+                            return Some(is_inner);
+                        }
+                        start = idx + 1;
+                    }
+                    _ => {}
+                }
+            }
+            if &all_args[start..] == "test" {
+                return Some(is_inner);
+            }
+        }
+        None
+    }
+
+    /// Find the matching `]` for an attribute starting at `open_bracket` (`[`).
+    fn find_attr_end(bytes: &[u8], open_bracket: usize) -> Option<usize> {
+        let mut depth = 0usize;
+        let mut k = open_bracket;
+        while k < bytes.len() {
+            match bytes[k] {
+                b'[' => depth += 1,
+                b']' => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        return Some(k);
+                    }
+                }
+                _ => {}
+            }
+            k += 1;
+        }
+        None
+    }
+
+    fn skip_ws(bytes: &[u8], mut i: usize) -> usize {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        i
+    }
+
+    fn read_ident(bytes: &[u8], start: usize) -> (&str, usize) {
+        let mut end = start;
+        while end < bytes.len() && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_') {
+            end += 1;
+        }
+        let s = std::str::from_utf8(&bytes[start..end]).unwrap_or("");
+        (s, end)
+    }
+
+    fn skip_balanced(bytes: &[u8], open: usize, open_ch: u8, close_ch: u8) -> usize {
+        let mut depth = 0usize;
+        let mut k = open;
+        while k < bytes.len() {
+            if bytes[k] == open_ch {
+                depth += 1;
+            } else if bytes[k] == close_ch {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return k + 1;
+                }
+            }
+            k += 1;
+        }
+        bytes.len()
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum CfgTestTargetKind {
+        /// Always terminated by `;` at delimiter depth 0 (`use`, `let`, `static`, `type`, `const X`).
+        SemiOnly,
+        /// Item terminated by a body `{ ... }` or `;` at delimiter depth 0 (`fn`, `mod`, `struct`, `enum`, `union`, `trait`, `impl`).
+        BlockOrSemi,
+        /// Struct/literal field, enum variant, match arm, or expression/statement.
+        MemberOrStmt,
+    }
+
+    fn classify_annotated_target(bytes: &[u8], mut k: usize) -> CfgTestTargetKind {
+        // Skip stacked outer attributes (e.g. `#[allow(...)]`, `#[derive(...)]`).
+        loop {
+            k = skip_ws(bytes, k);
+            if k + 1 < bytes.len() && bytes[k] == b'#' && bytes[k + 1] == b'[' {
+                if let Some(end) = find_attr_end(bytes, k + 1) {
+                    k = end + 1;
+                    continue;
+                }
+            }
+            break;
+        }
+
+        // Skip optional visibility (`pub`, `pub(crate)`, ...) and item modifiers.
+        loop {
+            k = skip_ws(bytes, k);
+            let (ident, next) = read_ident(bytes, k);
+            match ident {
+                "pub" => {
+                    k = skip_ws(bytes, next);
+                    if bytes.get(k) == Some(&b'(') {
+                        k = skip_balanced(bytes, k, b'(', b')');
+                    }
+                }
+                "default" | "async" | "unsafe" | "extern" => {
+                    k = next;
+                }
+                "const" => {
+                    // Distinguish `const fn` / `const unsafe fn` / `const extern fn`
+                    // from a `const ITEM: T = ...;` declaration.
+                    let after_const = skip_ws(bytes, next);
+                    let (kw2, _) = read_ident(bytes, after_const);
+                    if matches!(kw2, "fn" | "unsafe" | "extern") {
+                        k = next;
+                    } else {
+                        return CfgTestTargetKind::SemiOnly;
+                    }
+                }
+                "use" | "static" | "type" | "let" => return CfgTestTargetKind::SemiOnly,
+                "fn" | "mod" | "struct" | "enum" | "union" | "trait" | "impl" => {
+                    return CfgTestTargetKind::BlockOrSemi;
+                }
+                _ => return CfgTestTargetKind::MemberOrStmt,
+            }
+        }
+    }
+
+    /// Strip `#[cfg(test)]` / `#[cfg(all(test, ...))]` items (and `#![cfg(test)]`
+    /// inner-attributed blocks/files) from comment- and literal-stripped Rust
+    /// source so production code both before and after test items, including
+    /// struct/literal fields after `#[cfg(test)]` fields, is still inspected.
     fn strip_cfg_test_items(code: &str) -> String {
         let bytes = code.as_bytes();
         let mut out = String::with_capacity(code.len());
         let mut i = 0;
         while i < bytes.len() {
             if bytes[i] == b'#' {
-                // Match `#[cfg(test)]` allowing arbitrary internal whitespace.
-                let rest = &code[i..];
-                if let Some(bracket_end) = rest.find(']') {
-                    let attr: String = rest[..=bracket_end]
-                        .chars()
-                        .filter(|c| !c.is_whitespace())
-                        .collect();
-                    if attr == "#[cfg(test)]" {
-                        let mut j = i + bracket_end + 1;
-                        let mut depth = 0i32;
-                        let mut in_block = false;
-                        // Skip any stacked attributes (e.g. `#[allow(...)]`) and
-                        // the single annotated item (either `{ ... }` or `;`).
-                        while j < bytes.len() {
-                            match bytes[j] {
-                                b'{' => {
-                                    depth += 1;
-                                    in_block = true;
+                let open_bracket = if bytes.get(i + 1) == Some(&b'[') {
+                    Some(i + 1)
+                } else if bytes.get(i + 1) == Some(&b'!') && bytes.get(i + 2) == Some(&b'[') {
+                    Some(i + 2)
+                } else {
+                    None
+                };
+                if let Some(open) = open_bracket {
+                    if let Some(close) = find_attr_end(bytes, open) {
+                        let attr: String = code[i..=close]
+                            .chars()
+                            .filter(|c| !c.is_whitespace())
+                            .collect();
+                        if let Some(is_inner) = classify_cfg_test_attr(&attr) {
+                            if is_inner {
+                                // Skip the remainder of the enclosing `{ ... }` block
+                                // (without consuming its closing `}`), or EOF at top level.
+                                let mut j = close + 1;
+                                let mut brace = 0usize;
+                                while j < bytes.len() {
+                                    match bytes[j] {
+                                        b'{' => brace += 1,
+                                        b'}' => {
+                                            if brace == 0 {
+                                                break;
+                                            }
+                                            brace -= 1;
+                                        }
+                                        _ => {}
+                                    }
+                                    j += 1;
                                 }
-                                b'}' => {
-                                    depth -= 1;
-                                    if in_block && depth == 0 {
+                                i = j;
+                                continue;
+                            }
+
+                            let kind = classify_annotated_target(bytes, close + 1);
+                            let mut j = close + 1;
+                            let mut brace = 0usize;
+                            let mut paren = 0usize;
+                            let mut bracket = 0usize;
+                            while j < bytes.len() {
+                                let at_top = brace == 0 && paren == 0 && bracket == 0;
+                                match bytes[j] {
+                                    b'{' => brace += 1,
+                                    b'(' => paren += 1,
+                                    b'[' => bracket += 1,
+                                    b')' => {
+                                        if paren == 0 {
+                                            break;
+                                        }
+                                        paren -= 1;
+                                    }
+                                    b']' => {
+                                        if bracket == 0 {
+                                            break;
+                                        }
+                                        bracket -= 1;
+                                    }
+                                    b'}' => {
+                                        if brace == 0 {
+                                            break;
+                                        }
+                                        brace -= 1;
+                                        if brace == 0 && paren == 0 && bracket == 0 {
+                                            j += 1;
+                                            match kind {
+                                                CfgTestTargetKind::BlockOrSemi => break,
+                                                CfgTestTargetKind::SemiOnly => continue,
+                                                CfgTestTargetKind::MemberOrStmt => {
+                                                    let next = skip_ws(bytes, j);
+                                                    match bytes.get(next).copied() {
+                                                        Some(b',') | Some(b';') => {
+                                                            j = next + 1;
+                                                            break;
+                                                        }
+                                                        Some(b'.') | Some(b'?') => continue,
+                                                        _ => {
+                                                            let (kw, _) = read_ident(bytes, next);
+                                                            if kw == "else" {
+                                                                continue;
+                                                            }
+                                                            break;
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    b';' if at_top => {
                                         j += 1;
                                         break;
                                     }
+                                    b',' if at_top && kind == CfgTestTargetKind::MemberOrStmt => {
+                                        j += 1;
+                                        break;
+                                    }
+                                    _ => {}
                                 }
-                                b';' if !in_block => {
-                                    j += 1;
-                                    break;
-                                }
-                                _ => {}
+                                j += 1;
                             }
-                            j += 1;
+                            out.push(' ');
+                            i = j;
+                            continue;
                         }
-                        i = j;
-                        continue;
                     }
                 }
             }
@@ -857,34 +1083,68 @@ mod tests {
         out
     }
 
-    /// Find standalone `LruCache::new(` / `LruCache::with_hasher(` calls
-    /// (including turbofish forms) without matching `ByteBoundedLruCache::new(`.
-    fn find_eager_lru_constructors(prod_code: &str) -> Vec<&'static str> {
+    /// Scan `LruCache::[::<...>::]<method>` references in comment- and
+    /// literal-stripped source, ignoring larger identifiers such as
+    /// `ByteBoundedLruCache::...`.
+    fn find_lru_method_refs(prod_code: &str) -> Vec<&'static str> {
         let squashed: String = prod_code.chars().filter(|c| !c.is_whitespace()).collect();
         let bytes = squashed.as_bytes();
         let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
         // Split needles so this helper cannot match itself if refactored.
-        let forbidden: [(&str, &'static str); 4] = [
-            (concat!("LruCache::", "new("), "LruCache::new("),
-            (concat!("LruCache::", "new::<"), "LruCache::new::<"),
-            (
-                concat!("LruCache::", "with_hasher("),
-                "LruCache::with_hasher(",
-            ),
-            (
-                concat!("LruCache::", "with_hasher::<"),
-                "LruCache::with_hasher::<",
-            ),
-        ];
+        let prefix = concat!("Lru", "Cache::");
         let mut hits = Vec::new();
-        for (needle, label) in forbidden {
-            for (pos, _) in squashed.match_indices(needle) {
-                if pos == 0 || !is_ident(bytes[pos - 1]) {
-                    hits.push(label);
+        for (pos, _) in squashed.match_indices(prefix) {
+            if pos > 0 && is_ident(bytes[pos - 1]) {
+                continue;
+            }
+            let mut k = pos + prefix.len();
+            // Skip optional struct-level turbofish: `LruCache::<K, V, S>::`.
+            if bytes.get(k) == Some(&b'<') {
+                let mut angle = 0usize;
+                while k < bytes.len() {
+                    match bytes[k] {
+                        b'<' => angle += 1,
+                        b'>' if k > 0 && bytes[k - 1] == b'-' => {}
+                        b'>' => {
+                            angle = angle.saturating_sub(1);
+                            if angle == 0 {
+                                k += 1;
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                    k += 1;
+                }
+                if squashed[k..].starts_with("::") {
+                    k += 2;
+                } else {
+                    continue;
+                }
+            }
+            let rest = &squashed[k..];
+            let targets: [(&str, &'static str); 3] = [
+                (concat!("n", "ew"), "LruCache::new"),
+                (concat!("with_", "hasher"), "LruCache::with_hasher"),
+                (concat!("spa", "rse"), "LruCache::sparse"),
+            ];
+            for (method, label) in targets {
+                if let Some(after) = rest.strip_prefix(method) {
+                    if after.as_bytes().first().is_none_or(|b| !is_ident(*b)) {
+                        hits.push(label);
+                        break;
+                    }
                 }
             }
         }
         hits
+    }
+
+    fn find_eager_lru_constructors(prod_code: &str) -> Vec<&'static str> {
+        find_lru_method_refs(prod_code)
+            .into_iter()
+            .filter(|label| *label != "LruCache::sparse")
+            .collect()
     }
 
     /// Crate-wide source pin: production code in `crates/core/src/` must use
@@ -901,20 +1161,47 @@ mod tests {
             mod inner_tests {
                 fn allowed_in_tests() { let _ = LruCache::new(cap); }
             }
-            fn after_test_mod() {
-                let _ = lru::LruCache::new(cap);
+            #[cfg(all(test, feature = "simulation_tests"))]
+            fn allowed_in_sim_tests() { let _ = LruCache::new(cap); }
+            mod inner_attr_tests {
+                #![cfg(test)]
+                fn allowed_inner() { let _ = LruCache::new(cap); }
+            }
+            fn after_cfg_test_field() {
+                let _s = Wrapper {
+                    #[cfg(test)]
+                    telemetry_test_counts: TelemetryTestCounts::default(),
+                    dispatch: InboundDispatch {
+                        c1: LruCache::sparse(cap),
+                        c2: lru::LruCache::new(cap),
+                    },
+                };
+            }
+            fn turbofish_and_fn_items() {
                 let _ = LruCache::with_hasher(cap, h);
-                let _ = LruCache::new::<u64, u64>(cap);
+                let _ = LruCache::<u64, u64>::new(cap);
+                let _ = LruCache::<u64, u64, H>::with_hasher(cap, h);
+                let _ = caps.into_iter().map(LruCache::new);
             }
             "#,
         );
         let prod_sample = strip_cfg_test_items(&sample);
         assert_eq!(
+            find_lru_method_refs(&prod_sample)
+                .iter()
+                .filter(|&&l| l == "LruCache::sparse")
+                .count(),
+            1,
+            "strip_cfg_test_items must not swallow production fields after #[cfg(test)] fields"
+        );
+        assert_eq!(
             find_eager_lru_constructors(&prod_sample),
             vec![
-                "LruCache::new(",
-                "LruCache::new::<",
-                "LruCache::with_hasher(",
+                "LruCache::new",
+                "LruCache::with_hasher",
+                "LruCache::new",
+                "LruCache::with_hasher",
+                "LruCache::new",
             ],
             "detector self-check failed to catch eager constructors after #[cfg(test)]"
         );
@@ -941,31 +1228,51 @@ mod tests {
         );
 
         let mut sparse_calls = 0usize;
+        let mut peer_connection_sparse_calls = 0usize;
         let mut offenders = Vec::new();
         for path in files {
-            let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-            // Skip dedicated test-only modules (whose entire file is #[cfg(test)]).
-            if file_name == "test.rs"
-                || file_name == "tests.rs"
-                || file_name == "testing_impl.rs"
-                || file_name.ends_with("_tests.rs")
-            {
+            let rel = path.strip_prefix(&src_root).expect("path under src_root");
+            let file_name = rel.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            // Skip dedicated test-only modules/directories (whose parent
+            // `#[cfg(test)] mod ...;` gates the whole file or directory).
+            // Intentionally keep `client_events/test.rs` and `node/testing_impl.rs`
+            // scanned because they are compiled into production builds.
+            let in_test_dir = rel.parent().is_some_and(|parent| {
+                parent.components().any(|c| {
+                    let s = c.as_os_str().to_str().unwrap_or("");
+                    s == "tests" || s.ends_with("_tests")
+                })
+            });
+            if in_test_dir || file_name == "tests.rs" || file_name.ends_with("_tests.rs") {
                 continue;
             }
             let raw = std::fs::read_to_string(&path).expect("read source file");
             let stripped = crate::contract::source_pin_util::strip_comments_and_literals(&raw);
             let prod = strip_cfg_test_items(&stripped);
-            sparse_calls += prod.matches("LruCache::sparse(").count();
-            let hits = find_eager_lru_constructors(&prod);
+            let refs = find_lru_method_refs(&prod);
+            let file_sparse = refs.iter().filter(|&&l| l == "LruCache::sparse").count();
+            sparse_calls += file_sparse;
+            if rel == std::path::Path::new("transport/peer_connection.rs") {
+                peer_connection_sparse_calls = file_sparse;
+            }
+            let hits: Vec<_> = refs
+                .into_iter()
+                .filter(|label| *label != "LruCache::sparse")
+                .collect();
             if !hits.is_empty() {
-                offenders.push(format!("{}: {:?}", path.display(), hits));
+                offenders.push(format!("{}: {:?}", rel.display(), hits));
             }
         }
 
+        assert_eq!(
+            peer_connection_sparse_calls, 2,
+            "expected both production LruCache::sparse calls in transport/peer_connection.rs \
+             (after the #[cfg(test)] telemetry_test_counts field) to remain visible"
+        );
         assert!(
-            sparse_calls >= 20,
-            "expected >= 20 production LruCache::sparse( calls across crates/core/src, \
-             found {sparse_calls}: pin may have gone vacuous"
+            sparse_calls >= 31,
+            "expected >= 31 production LruCache::sparse calls across crates/core/src, \
+             found {sparse_calls}: pin may have missed production code"
         );
         assert!(
             offenders.is_empty(),
