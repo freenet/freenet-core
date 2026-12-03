@@ -658,6 +658,14 @@ impl SecretsStore {
     /// `secrets_index` table, blob layout). `SecretScope::User` writes under
     /// `…/users/<user_id>/`, encrypts with a DEK derived solely from the
     /// caller's `dek_secret`, and tracks the index in a SEPARATE ReDb table.
+    ///
+    /// # Errors
+    ///
+    /// Besides I/O, quota and index errors: [`SecretStoreError::KekMismatch`]
+    /// for any Local write while the node KEK is mismatched (#6368), and
+    /// [`SecretStoreError::ExistingBlobUnauthenticated`] when a blob already at
+    /// the key cannot be read or does not authenticate (#6323). Neither touches
+    /// the disk.
     pub fn store_secret(
         &mut self,
         delegate: &DelegateKey,
@@ -860,7 +868,9 @@ impl SecretsStore {
         // (`active_plaintext_matches`): the snapshot would be a second,
         // differently-nonced ciphertext for a value we already hold, so it
         // buys no recovery and cannot be deduped away later. The check is
-        // fail-safe — any doubt about what is on disk means we snapshot.
+        // fail-safe — any doubt about what is on disk means we snapshot. (A
+        // blob that does not authenticate or cannot be read never reaches here:
+        // the guard at the top refuses the write, #6323.)
         let needs_snapshot = take_snapshots
             && secret_file_path.exists()
             && !self.active_plaintext_matches(&encryption, &secret_file_path, plaintext.as_slice());
