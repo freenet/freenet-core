@@ -8507,6 +8507,7 @@ fn the_gap_runs_from_the_last_step_and_total_still_binds() {
             open: Duration::from_secs(2),
             gap: Some(Duration::from_secs(5)),
             source_gap: None,
+            first_chunk_gap: None,
             total: Duration::from_secs(60),
             ack_wait: None,
             ack_wait_covers_backlog: false,
@@ -8574,6 +8575,7 @@ async fn stuck_send(
         open: Duration::from_secs(2),
         gap: Some(Duration::from_secs(5)),
         source_gap: None,
+        first_chunk_gap: None,
         total,
         ack_wait: None,
         ack_wait_covers_backlog: false,
@@ -8699,6 +8701,7 @@ fn a_live_send_held_in_the_cap_queue_past_its_gap_is_sent() {
                 open: Duration::from_secs(2),
                 gap: Some(Duration::from_secs(5)),
                 source_gap: None,
+                first_chunk_gap: None,
                 total: Duration::from_secs(120),
                 ack_wait: None,
                 ack_wait_covers_backlog: false,
@@ -8767,6 +8770,7 @@ fn an_acknowledgement_the_record_has_not_seen_credits_the_next_send() {
                 open: Duration::from_secs(2),
                 gap: Some(Duration::from_secs(5)),
                 source_gap: None,
+                first_chunk_gap: None,
                 total: Duration::from_secs(120),
                 ack_wait: None,
                 ack_wait_covers_backlog: false,
@@ -8878,6 +8882,7 @@ fn a_send_waiting_for_its_source_ends_at_its_own_gap() {
                 open: Duration::from_secs(2),
                 gap: Some(Duration::from_secs(5)),
                 source_gap: None,
+                first_chunk_gap: None,
                 total: Duration::from_secs(120),
                 ack_wait: None,
                 ack_wait_covers_backlog: false,
@@ -8939,6 +8944,7 @@ fn progress_from_before_the_send_does_not_extend_its_gap() {
                 open: Duration::from_secs(2),
                 gap: Some(Duration::from_secs(5)),
                 source_gap: None,
+                first_chunk_gap: None,
                 total: Duration::from_secs(120),
                 ack_wait: None,
                 ack_wait_covers_backlog: false,
@@ -8975,6 +8981,7 @@ fn a_quiet_proof_says_whether_its_send_saw_a_live_hold() {
                 open: Duration::from_secs(2),
                 gap: Some(Duration::from_secs(5)),
                 source_gap: None,
+                first_chunk_gap: None,
                 total: Duration::from_secs(120),
                 ack_wait: None,
                 ack_wait_covers_backlog: false,
@@ -9042,6 +9049,7 @@ fn a_hold_read_live_by_a_wake_voids_the_proof() {
                 open: Duration::from_secs(2),
                 gap: Some(Duration::from_secs(5)),
                 source_gap: None,
+                first_chunk_gap: None,
                 total: Duration::from_secs(120),
                 ack_wait: None,
                 ack_wait_covers_backlog: false,
@@ -9097,6 +9105,7 @@ fn the_source_gap_applies_only_to_source_waits() {
                 open: Duration::from_secs(2),
                 gap: Some(Duration::from_secs(5)),
                 source_gap: None,
+                first_chunk_gap: None,
                 total: Duration::from_secs(120),
                 ack_wait: None,
                 ack_wait_covers_backlog: false,
@@ -9147,6 +9156,7 @@ fn the_end_of_a_source_wait_rearms_the_timer_at_the_own_gap() {
                 open: Duration::from_secs(2),
                 gap: Some(Duration::from_secs(5)),
                 source_gap: None,
+                first_chunk_gap: None,
                 total: Duration::from_secs(120),
                 ack_wait: None,
                 ack_wait_covers_backlog: false,
@@ -9204,6 +9214,7 @@ fn source_waits_do_not_rearm_the_timer_without_an_extension() {
                 open: Duration::from_secs(2),
                 gap: Some(Duration::from_secs(5)),
                 source_gap: None,
+                first_chunk_gap: None,
                 total: Duration::from_secs(120),
                 ack_wait: None,
                 ack_wait_covers_backlog: false,
@@ -9252,6 +9263,7 @@ fn source_waits_rearm_the_timer_once_while_it_is_extended() {
                 open: Duration::from_secs(2),
                 gap: Some(Duration::from_secs(5)),
                 source_gap: None,
+                first_chunk_gap: None,
                 total: Duration::from_secs(120),
                 ack_wait: None,
                 ack_wait_covers_backlog: false,
@@ -9320,6 +9332,7 @@ fn a_later_proof_of_the_same_counts_keeps_the_earlier_since() {
                 open: Duration::from_secs(2),
                 gap: Some(Duration::from_secs(5)),
                 source_gap: None,
+                first_chunk_gap: None,
                 total: Duration::from_secs(120),
                 ack_wait: None,
                 ack_wait_covers_backlog: false,
@@ -9379,6 +9392,7 @@ fn the_gap_ends_at_the_end_of_the_stream_and_open_binds_first() {
             open: Duration::from_secs(2),
             gap: Some(Duration::from_secs(5)),
             source_gap: None,
+            first_chunk_gap: None,
             total: Duration::from_secs(60),
             ack_wait: None,
             ack_wait_covers_backlog: false,
@@ -9595,6 +9609,103 @@ fn a_slow_source_that_keeps_writing_outlives_the_gap() {
             .await;
         assert!(matches!(outcome, BoundedSend::Sent), "{outcome:?}");
         assert!(took >= Duration::from_secs(12), "{took:?}");
+    })
+}
+
+/// When `source_gap` exceeds the path's own `gap`, a chunk arriving past `gap`
+/// (and a slow clean EOF after all bytes were written) must refresh `last_step`
+/// before leaving the source wait so `bounded_send` does not immediately kill
+/// the stream against the stale pre-wait timestamp (#5643).
+#[test]
+fn a_chunk_arriving_past_gap_within_source_gap_completes_instead_of_timing_out() {
+    bounded(|| async move {
+        let _seed = GlobalRng::seed_guard(SEED);
+        let p = paths("quic-path-source-gap-step", QuicPathLimits::DEFAULT).await;
+        let (a, time) = (p.a.clone(), p.time());
+        let outcome = p
+            .drive(async move {
+                let sleeps = time.clone();
+                let chunks = Box::pin(futures::stream::unfold(0u8, move |stage| {
+                    let sleeps = sleeps.clone();
+                    async move {
+                        match stage {
+                            0 => Some((Ok(Bytes::from_static(b"first")), 1)),
+                            1 => {
+                                sleeps.sleep(Duration::from_secs(12)).await;
+                                Some((Ok(Bytes::from_static(b"second")), 2))
+                            }
+                            _ => {
+                                sleeps.sleep(Duration::from_secs(12)).await;
+                                None
+                            }
+                        }
+                    }
+                }));
+                let deadlines = SendDeadlines::stream(11).with_source_gap(Duration::from_secs(16));
+                a.send_stream_chunks_bounded(
+                    &time,
+                    deadlines,
+                    StreamId::next(),
+                    11,
+                    None,
+                    chunks,
+                    None,
+                )
+                .await
+            })
+            .await;
+        assert!(
+            matches!(outcome, BoundedSend::Sent),
+            "chunk and clean EOF within source_gap must complete: {outcome:?}"
+        );
+    })
+}
+
+/// Adversarial empty chunks from a source must not refresh the inactivity gap
+/// and keep a stalled transfer alive indefinitely (#5643).
+#[test]
+fn empty_source_chunks_do_not_refresh_the_inactivity_gap() {
+    bounded(|| async move {
+        let _seed = GlobalRng::seed_guard(SEED);
+        let p = paths("quic-path-empty-chunks-no-step", QuicPathLimits::DEFAULT).await;
+        let (a, time) = (p.a.clone(), p.time());
+        let (outcome, took) = p
+            .drive(async move {
+                let start = time.now();
+                let sleeps = time.clone();
+                let chunks = Box::pin(futures::stream::unfold(0u8, move |stage| {
+                    let sleeps = sleeps.clone();
+                    async move {
+                        if stage == 0 {
+                            Some((Ok(Bytes::from_static(b"first")), 1))
+                        } else {
+                            sleeps.sleep(Duration::from_secs(3)).await;
+                            Some((Ok(Bytes::new()), stage.saturating_add(1)))
+                        }
+                    }
+                }));
+                let outcome = a
+                    .send_stream_chunks_bounded(
+                        &time,
+                        SendDeadlines::stream(100),
+                        StreamId::next(),
+                        100,
+                        None,
+                        chunks,
+                        None,
+                    )
+                    .await;
+                (outcome, time.now() - start)
+            })
+            .await;
+        assert!(
+            matches!(outcome, BoundedSend::Failed(SendFailure::TimedOut)),
+            "empty chunks must still time out: {outcome:?}"
+        );
+        assert!(
+            took < Duration::from_secs(8),
+            "empty chunks must not extend the 5 s gap: {took:?}"
+        );
     })
 }
 
@@ -10022,6 +10133,7 @@ fn a_real_path_carries_its_last_acknowledgement_to_the_next_send() {
                     open: Duration::from_secs(2),
                     gap: Some(Duration::from_secs(5)),
                     source_gap: None,
+                    first_chunk_gap: None,
                     total: Duration::from_secs(120),
                     ack_wait: None,
                     ack_wait_covers_backlog: false,

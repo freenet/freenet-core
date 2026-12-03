@@ -2032,7 +2032,7 @@ impl QuicPath {
         let started = time.now_nanos();
         let connection = self.connection.inner();
         let wait = deadlines
-            .gap_for(true)
+            .first_chunk_gap()
             .map_or(deadlines.total, |gap| gap.min(deadlines.total));
         // Biased: an unbiased select takes its first arm from tokio's runtime RNG, which a
         // simulation does not seed (see `every_quic_select_is_biased`). A single turn, so nothing
@@ -2107,6 +2107,19 @@ impl QuicPath {
                 None => {
                     source_wait.waiting_on_source(true);
                     let item = send.race(chunks.next()).await;
+                    // Refresh `last_step` before clearing `on_source` when real
+                    // source progress arrived (a non-empty chunk, or clean EOF
+                    // once all declared bytes were delivered). Doing so before
+                    // `waiting_on_source(false)` ensures `bounded_send` never
+                    // wakes against a stale pre-wait timestamp when `source_gap`
+                    // exceeds `gap`, and gives `SendProgress::time_left` a fresh
+                    // gap for pacing the write (#5643). Empty chunks are
+                    // excluded so an adversarial source cannot reset inactivity.
+                    if matches!(&item, Ok(Some(Ok(chunk))) if !chunk.is_empty())
+                        || (matches!(&item, Ok(None)) && delivered == total_len)
+                    {
+                        source_wait.step();
+                    }
                     source_wait.waiting_on_source(false);
                     item?
                 }
