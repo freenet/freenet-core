@@ -40,7 +40,7 @@ jobs:
     # under this caller's secrets. Acceptable today because we control
     # crates.io publishing for that crate; if that changes, override
     # `freenet_git_version` here with a pinned semver.
-    uses: freenet/freenet-git/.github/workflows/mirror-repo.yml@7a85b99204395bbd9ac9c5bf029a6cd14d3b0721
+    uses: freenet/freenet-git/.github/workflows/mirror-repo.yml@815c175bfa95e2008542f5136a93c6a8945e2c12
     with:
       freenet_repo: "3GEERif5ihbf/freenet-core"
       mode: snapshot
