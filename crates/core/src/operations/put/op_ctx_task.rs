@@ -2995,8 +2995,8 @@ async fn run_relay_put<CB>(
 /// the router's pick. The skip list and HTL still bound the chain. This
 /// function stays the pure geometric rule.
 ///
-/// Small networks: with fewer than about `ceil(min_connections / 3) + 1` peers
-/// every relay is under-connected, so the stop rule never fires there. Each
+/// Small networks: with fewer than about `ceil(min(min_connections,
+/// max_connections) / 3) + 1` peers every relay is under-connected, so the stop rule never fires there. Each
 /// hop still stores before forwarding, so the node closest to the key keeps
 /// its copy; the chain runs until HTL or the skip list ends it. That costs
 /// extra copies and latency, not findability.

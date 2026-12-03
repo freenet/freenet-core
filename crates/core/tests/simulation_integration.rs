@@ -28391,30 +28391,30 @@ fn test_streamed_put_continues_while_a_closer_peer_exists() {
 
 /// A PUT whose chain reaches under-connected peers must not stop at one. In
 /// the sparse run every node but the originator and the node nearest the key
-/// keeps at most 4 connections while its `min_connections` is 13 (derived
-/// floor 5), so a hop the chain descended to usually has no connected peer
-/// strictly closer to the key and, before the fix, claimed terminus there:
-/// with the rule's suppression removed these runs leave copies only at the
-/// originator and relays short of the nearest node. Pre-fix results (rule
-/// suppression removed), nearest node 0.0208 in both:
+/// keeps at most 4 connections while its readiness threshold is 5, so it is
+/// still joining for the whole run and the rule treats it as under-connected
+/// (the readiness half of `put_is_underconnected`; the floor half is covered by
+/// unit tests, and cannot fire here because max 4 gives a floor of 2, which
+/// these nodes reach). A hop the chain descended to usually has no connected
+/// peer strictly closer to the key and, before the fix, claimed terminus there.
+/// Pre-fix results (rule suppression removed), nearest node 0.0208 in both:
 ///
 /// - seed 0x6D570002, no forced pick: hosts 0.0625, 0.1042, 0.1458, 0.1875 and
-///   the originator (0.4792); the nearest host is 0.0625.
-/// - seed 0x6D570004, no forced pick: hosts 0.1042 and the originator; the
-///   nearest host is 0.1042.
+///   two near the originator (0.4791, 0.4792); the nearest host is 0.0625.
+/// - seed 0x6D570004, no forced pick: hosts 0.1042 and the originator
+///   (0.4792); the nearest host is 0.1042.
 ///
 /// With the fix the PUT carries on and reaches the nearest node in both. The
-/// control run, with a well-connected network, reaches it too, so the
-/// sparseness is what the assertion tests. The control's counter is printed
-/// but not asserted to be zero: one forward (1) occurs in the control against
-/// 2 and 3 in the sparse runs. The cause was not investigated; the likely one
-/// is the readiness gate (`relay_ready_connections` is probably not zeroed for
-/// these networks), which makes a hop still joining count as under-connected.
+/// control run (same network, no sparse nodes) reaches it too and the rule
+/// fires zero times in it, so the sparseness is what the assertion tests;
+/// `run_put_stop_sim_with` also asserts that zero for every non-sparse run, so
+/// the P3' PUT-stop sims keep exercising the stop rule itself.
 ///
 /// Streaming only: five seeds (0x6D570003..7) at a 32 KiB state, which takes
 /// the non-streaming relay path, all reached the nearest node even without the
 /// fix (the stopping relay's replication copy lands on the nearest node), so
-/// none discriminates and both seeds here stream.
+/// none discriminates and both seeds here stream. (Measured on the earlier
+/// floor-driven topology, before the readiness-driven one used here.)
 ///
 /// GET findability is not asserted here: as the sibling test notes, a GET
 /// caches copies along its path, which would hide where the PUT stopped. Host
