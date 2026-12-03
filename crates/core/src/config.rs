@@ -2456,7 +2456,10 @@ impl MemoryProfile {
             Self::Server => cores,
         };
         let max_blocking_threads = explicit_max_blocking_threads
-            .map(|n| n.max(1))
+            // Clamp to `1..=(usize::MAX - worker_threads)` so Tokio's
+            // `max_blocking_threads > 0` check and `max_blocking_threads +
+            // worker_threads` blocking-pool sizing can neither panic nor wrap.
+            .map(|n| n.clamp(1, usize::MAX - worker_threads))
             .unwrap_or_else(|| default_max_blocking_threads_for_cores(available_cores));
         TokioRuntimeSizing {
             worker_threads,
@@ -2481,6 +2484,14 @@ struct PersistedRuntimeHints {
 /// `tests/main_thread_stack.rs`). Never creates, modifies, or deletes any file
 /// or directory.
 fn peek_persisted_runtime_hints(dir: &Path) -> PersistedRuntimeHints {
+    fn spellings_for(key: &str) -> &'static [&'static str] {
+        CONFIG_KEY_SPELLINGS
+            .iter()
+            .copied()
+            .find(|group| group.contains(&key))
+            .expect("runtime hint key must be listed in CONFIG_KEY_SPELLINGS")
+    }
+
     let Ok(Some((path, ext))) = ConfigArgs::locate_config_file(dir, false) else {
         return PersistedRuntimeHints::default();
     };
@@ -2493,15 +2504,15 @@ fn peek_persisted_runtime_hints(dir: &Path) -> PersistedRuntimeHints {
             let Ok(table) = toml::from_str::<toml::Table>(&text) else {
                 return PersistedRuntimeHints::default();
             };
-            // Match `CONFIG_KEY_SPELLINGS` winner order: snake_case before kebab-case.
-            let is_gateway = table
-                .get("is_gateway")
-                .or_else(|| table.get("is-gateway"))
+            // Follow `CONFIG_KEY_SPELLINGS` winner order so peek matches `read_config_with_meta`.
+            let is_gateway = spellings_for("is_gateway")
+                .iter()
+                .find_map(|k| table.get(*k))
                 .and_then(|v| v.as_bool());
             let hosted_mode = table.get("hosted-mode").and_then(|v| v.as_bool());
-            let max_blocking_threads = table
-                .get("max_blocking_threads")
-                .or_else(|| table.get("max-blocking-threads"))
+            let max_blocking_threads = spellings_for("max_blocking_threads")
+                .iter()
+                .find_map(|k| table.get(*k))
                 .and_then(|v| v.as_integer())
                 .and_then(|n| usize::try_from(n).ok());
             PersistedRuntimeHints {
@@ -2516,18 +2527,20 @@ fn peek_persisted_runtime_hints(dir: &Path) -> PersistedRuntimeHints {
             else {
                 return PersistedRuntimeHints::default();
             };
-            // Match `read_config_with_meta` JSON null stripping (#5124): a
-            // `null` primary spelling must not shadow a non-null alias.
-            let is_gateway = map
-                .get("is_gateway")
-                .filter(|v| !v.is_null())
-                .or_else(|| map.get("is-gateway"))
+            // Follow `CONFIG_KEY_SPELLINGS` winner order and match `read_config_with_meta`
+            // JSON null stripping (#5124): a `null` primary spelling must not shadow
+            // a non-null alias.
+            let is_gateway = spellings_for("is_gateway")
+                .iter()
+                .find_map(|k| map.get(*k).filter(|v| !v.is_null()))
                 .and_then(|v| v.as_bool());
-            let hosted_mode = map.get("hosted-mode").and_then(|v| v.as_bool());
-            let max_blocking_threads = map
-                .get("max_blocking_threads")
+            let hosted_mode = map
+                .get("hosted-mode")
                 .filter(|v| !v.is_null())
-                .or_else(|| map.get("max-blocking-threads"))
+                .and_then(|v| v.as_bool());
+            let max_blocking_threads = spellings_for("max_blocking_threads")
+                .iter()
+                .find_map(|k| map.get(*k).filter(|v| !v.is_null()))
                 .and_then(|v| v.as_u64())
                 .and_then(|n| usize::try_from(n).ok());
             PersistedRuntimeHints {
@@ -16248,6 +16261,8 @@ shutdown-drain-secs = 42
             (Some(4), 4, 8),
             (Some(5), 4, 10),
             (Some(8), 4, 16),
+            (Some(16), 4, 32),
+            (Some(17), 4, 32),
             (Some(20), 4, 32),
             (Some(32), 4, 32),
             (Some(usize::MAX), 4, 32),
@@ -16270,6 +16285,8 @@ shutdown-drain-secs = 42
             (Some(4), 4, 8),
             (Some(5), 5, 10),
             (Some(8), 8, 16),
+            (Some(16), 16, 32),
+            (Some(17), 17, 32),
             (Some(20), 20, 32),
             (Some(usize::MAX), usize::MAX, 32),
         ] {
@@ -16284,8 +16301,9 @@ shutdown-drain-secs = 42
         }
 
         // Explicit --max-blocking-threads overrides the default for both profiles
-        // (both above and below the default floor), while clamping 0 safely to 1
-        // so tokio::runtime::Builder never panics.
+        // (both above and below the default floor), while clamping to
+        // `1..=(usize::MAX - worker_threads)` so tokio::runtime::Builder never
+        // panics or overflows `max_blocking_threads + worker_threads`.
         for profile in [MemoryProfile::Desktop, MemoryProfile::Server] {
             assert_eq!(
                 profile
@@ -16305,6 +16323,11 @@ shutdown-drain-secs = 42
                     .max_blocking_threads,
                 1
             );
+            let maxed = profile.tokio_runtime_sizing(Some(20), Some(usize::MAX));
+            assert_eq!(
+                maxed.max_blocking_threads,
+                usize::MAX - maxed.worker_threads
+            );
         }
     }
 
@@ -16315,6 +16338,23 @@ shutdown-drain-secs = 42
             args.config_paths.config_dir = Some(dir.to_path_buf());
             args
         };
+
+        // Default `ConfigArgs` (`config_dir = None` under test/debug) and a
+        // nonexistent `config_dir` stay read-only and default to Desktop profile.
+        let default_sizing = ConfigArgs::default().tokio_runtime_sizing_for_cores(Some(20));
+        assert!(default_sizing.is_desktop_profile);
+        assert_eq!(default_sizing.worker_threads, 4);
+        assert_eq!(default_sizing.max_blocking_threads, 32);
+
+        let missing_parent = tempfile::tempdir().unwrap();
+        let missing_dir = missing_parent.path().join("does-not-exist");
+        let missing_sizing = make_args(&missing_dir).tokio_runtime_sizing_for_cores(Some(20));
+        assert!(missing_sizing.is_desktop_profile);
+        assert_eq!(missing_sizing.worker_threads, 4);
+        assert!(
+            !missing_dir.exists(),
+            "pre-runtime config peek must be strictly read-only"
+        );
 
         // Empty config dir defaults to Desktop profile (4 workers, 32 blocking on 20-core host).
         let empty = tempfile::tempdir().unwrap();
@@ -16337,6 +16377,36 @@ shutdown-drain-secs = 42
         assert!(!sizing.is_desktop_profile);
         assert_eq!(sizing.worker_threads, 20);
         assert_eq!(sizing.max_blocking_threads, 64);
+
+        // Desktop peer (`!is_gateway && !hosted_mode`) inherits persisted
+        // `max_blocking_threads` while keeping Desktop worker capping.
+        let desktop_blocking = tempfile::tempdir().unwrap();
+        std::fs::write(
+            desktop_blocking.path().join("config.toml"),
+            "max_blocking_threads = 48\n",
+        )
+        .unwrap();
+        let sizing = make_args(desktop_blocking.path()).tokio_runtime_sizing_for_cores(Some(20));
+        assert!(sizing.is_desktop_profile);
+        assert_eq!(sizing.worker_threads, 4);
+        assert_eq!(sizing.max_blocking_threads, 48);
+
+        // CLI-specified Server role (`--is-gateway` or `--hosted-mode`) with
+        // unset `max_blocking_threads` still peeks persisted `max_blocking_threads`
+        // (exercises the `needs_blocking_peek` branch when `needs_role_peek` is false).
+        let mut cli_gw_peek = make_args(desktop_blocking.path());
+        cli_gw_peek.network_api.is_gateway = true;
+        let sizing = cli_gw_peek.tokio_runtime_sizing_for_cores(Some(20));
+        assert!(!sizing.is_desktop_profile);
+        assert_eq!(sizing.worker_threads, 20);
+        assert_eq!(sizing.max_blocking_threads, 48);
+
+        let mut cli_hosted_peek = make_args(desktop_blocking.path());
+        cli_hosted_peek.ws_api.hosted_mode = Some(true);
+        let sizing = cli_hosted_peek.tokio_runtime_sizing_for_cores(Some(20));
+        assert!(!sizing.is_desktop_profile);
+        assert_eq!(sizing.worker_threads, 20);
+        assert_eq!(sizing.max_blocking_threads, 48);
 
         // Persisted `is_gateway = true` and `max_blocking_threads` are honored.
         let gw_toml = tempfile::tempdir().unwrap();
@@ -16372,19 +16442,51 @@ shutdown-drain-secs = 42
         assert_eq!(sizing.worker_threads, 20);
         assert_eq!(sizing.max_blocking_threads, 48);
 
-        // Duplicate spellings follow CONFIG_KEY_SPELLINGS winner order (`is_gateway` wins).
+        // Duplicate spellings follow CONFIG_KEY_SPELLINGS winner order (`is_gateway`
+        // and `max_blocking_threads` win over kebab-case aliases in TOML and JSON).
         let gw_dup = tempfile::tempdir().unwrap();
         std::fs::write(
             gw_dup.path().join("config.toml"),
-            "is_gateway = false\nis-gateway = true\n",
+            "is_gateway = false\nis-gateway = true\nmax_blocking_threads = 24\nmax-blocking-threads = 64\n",
         )
         .unwrap();
         let sizing = make_args(gw_dup.path()).tokio_runtime_sizing_for_cores(Some(20));
         assert!(sizing.is_desktop_profile);
         assert_eq!(sizing.worker_threads, 4);
+        assert_eq!(sizing.max_blocking_threads, 24);
 
-        // Persisted `hosted-mode = true` switches to Server profile, unless CLI
-        // explicitly overrides `--hosted-mode false`.
+        let json_dup = tempfile::tempdir().unwrap();
+        std::fs::write(
+            json_dup.path().join("config.json"),
+            r#"{"is_gateway":false,"is-gateway":true,"max_blocking_threads":24,"max-blocking-threads":64}"#,
+        )
+        .unwrap();
+        let sizing = make_args(json_dup.path()).tokio_runtime_sizing_for_cores(Some(20));
+        assert!(sizing.is_desktop_profile);
+        assert_eq!(sizing.worker_threads, 4);
+        assert_eq!(sizing.max_blocking_threads, 24);
+
+        // Persisted boundary values: 0 clamps safely to 1; negative falls back to default.
+        let zero_blocking = tempfile::tempdir().unwrap();
+        std::fs::write(
+            zero_blocking.path().join("config.toml"),
+            "max_blocking_threads = 0\n",
+        )
+        .unwrap();
+        let sizing = make_args(zero_blocking.path()).tokio_runtime_sizing_for_cores(Some(20));
+        assert_eq!(sizing.max_blocking_threads, 1);
+
+        let neg_blocking = tempfile::tempdir().unwrap();
+        std::fs::write(
+            neg_blocking.path().join("config.toml"),
+            "max_blocking_threads = -5\n",
+        )
+        .unwrap();
+        let sizing = make_args(neg_blocking.path()).tokio_runtime_sizing_for_cores(Some(20));
+        assert_eq!(sizing.max_blocking_threads, 32);
+
+        // Persisted `hosted-mode = true` switches to Server profile (in both TOML
+        // and JSON), unless CLI explicitly overrides `--hosted-mode false`.
         let hosted = tempfile::tempdir().unwrap();
         std::fs::write(hosted.path().join("config.toml"), "hosted-mode = true\n").unwrap();
         let sizing = make_args(hosted.path()).tokio_runtime_sizing_for_cores(Some(20));
@@ -16396,6 +16498,16 @@ shutdown-drain-secs = 42
         let sizing = cli_off.tokio_runtime_sizing_for_cores(Some(20));
         assert!(sizing.is_desktop_profile);
         assert_eq!(sizing.worker_threads, 4);
+
+        let hosted_json = tempfile::tempdir().unwrap();
+        std::fs::write(
+            hosted_json.path().join("config.json"),
+            r#"{"hosted-mode":true}"#,
+        )
+        .unwrap();
+        let sizing = make_args(hosted_json.path()).tokio_runtime_sizing_for_cores(Some(20));
+        assert!(!sizing.is_desktop_profile);
+        assert_eq!(sizing.worker_threads, 20);
 
         // `config.json` fallback works, null primary spellings fall back to aliases
         // (#5124), and `config.toml` wins when both exist.

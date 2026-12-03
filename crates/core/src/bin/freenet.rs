@@ -4974,46 +4974,16 @@ mod tests {
 
     #[test]
     fn run_node_wires_tokio_runtime_sizing_and_keep_alive() {
-        /// Strip `//` line comments and `/* ... */` block comments (respecting
-        /// string literals and nested Rust block comments) so commented-out
-        /// builder calls cannot satisfy the pin.
+        /// Strip `//` line comments and nested `/* ... */` block comments from
+        /// Rust source while preserving newlines and leaving string literals
+        /// (normal, byte, c-string, raw `r#"..."#` / `br#"..."#` / `cr#"..."#`)
+        /// and character/byte literals (`'"'`, `'\''`, `b'"'`) intact.
         fn strip_rust_comments(src: &str) -> String {
             let bytes = src.as_bytes();
             let mut out = String::with_capacity(src.len());
             let mut i = 0;
-            let mut block_depth = 0usize;
-            let mut in_string = false;
             while i < bytes.len() {
-                if in_string {
-                    let ch = src[i..].chars().next().unwrap();
-                    out.push(ch);
-                    if ch == '\\' && i + 1 < bytes.len() {
-                        let next = src[i + 1..].chars().next().unwrap();
-                        out.push(next);
-                        i += 1 + next.len_utf8();
-                        continue;
-                    }
-                    if ch == '"' {
-                        in_string = false;
-                    }
-                    i += ch.len_utf8();
-                    continue;
-                }
-                if block_depth > 0 {
-                    if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
-                        block_depth += 1;
-                        i += 2;
-                    } else if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
-                        block_depth -= 1;
-                        i += 2;
-                    } else {
-                        if bytes[i] == b'\n' {
-                            out.push('\n');
-                        }
-                        i += 1;
-                    }
-                    continue;
-                }
+                // Line comment: preserve trailing newline.
                 if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
                     i += 2;
                     while i < bytes.len() && bytes[i] != b'\n' {
@@ -5021,23 +4991,139 @@ mod tests {
                     }
                     continue;
                 }
+                // Nested block comment: preserve newlines so column-0 anchors stay intact.
                 if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
-                    block_depth = 1;
+                    let mut depth = 1usize;
                     i += 2;
+                    while i < bytes.len() && depth > 0 {
+                        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                            depth += 1;
+                            i += 2;
+                        } else if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                            depth -= 1;
+                            i += 2;
+                        } else {
+                            if bytes[i] == b'\n' {
+                                out.push('\n');
+                            }
+                            i += 1;
+                        }
+                    }
                     continue;
                 }
-                let ch = src[i..].chars().next().unwrap();
-                if ch == '"' {
-                    in_string = true;
+                // Raw string literal: `r`, `br`, or `cr` (not preceded by ident char),
+                // followed by zero or more `#` and `"`.
+                let prev_is_ident =
+                    i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+                let raw_prefix_len = if !prev_is_ident && bytes[i] == b'r' {
+                    Some(1)
+                } else if !prev_is_ident
+                    && i + 1 < bytes.len()
+                    && (bytes[i] == b'b' || bytes[i] == b'c')
+                    && bytes[i + 1] == b'r'
+                {
+                    Some(2)
+                } else {
+                    None
+                };
+                if let Some(plen) = raw_prefix_len {
+                    let mut j = i + plen;
+                    let mut hashes = 0usize;
+                    while j < bytes.len() && bytes[j] == b'#' {
+                        hashes += 1;
+                        j += 1;
+                    }
+                    if j < bytes.len() && bytes[j] == b'"' {
+                        j += 1; // consume opening quote
+                        while j < bytes.len() {
+                            if bytes[j] == b'"'
+                                && j + 1 + hashes <= bytes.len()
+                                && bytes[j + 1..j + 1 + hashes].iter().all(|&b| b == b'#')
+                            {
+                                j += 1 + hashes;
+                                break;
+                            }
+                            j += 1;
+                        }
+                        out.push_str(&src[i..j]);
+                        i = j;
+                        continue;
+                    }
                 }
+                // Normal/byte/c string literal.
+                if bytes[i] == b'"' {
+                    let start = i;
+                    i += 1;
+                    while i < bytes.len() {
+                        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                            let next = src[i + 1..].chars().next().unwrap();
+                            i += 1 + next.len_utf8();
+                            continue;
+                        }
+                        if bytes[i] == b'"' {
+                            i += 1;
+                            break;
+                        }
+                        i += src[i..].chars().next().unwrap().len_utf8();
+                    }
+                    out.push_str(&src[start..i]);
+                    continue;
+                }
+                // Char or byte literal (avoid consuming lifetime tokens like `'a` or `'static`):
+                // a char literal is `'x'`, `'\n'`, `'\x7f'`, `'\u{...}'`, etc.
+                if bytes[i] == b'\'' {
+                    let mut j = i + 1;
+                    let is_char_lit = if j < bytes.len() && bytes[j] == b'\\' {
+                        j += 1;
+                        if j < bytes.len() {
+                            j += src[j..].chars().next().unwrap().len_utf8();
+                            while j < bytes.len() && bytes[j] != b'\'' && bytes[j] != b'\n' {
+                                j += src[j..].chars().next().unwrap().len_utf8();
+                            }
+                        }
+                        j < bytes.len() && bytes[j] == b'\''
+                    } else if j < bytes.len() && bytes[j] != b'\'' && bytes[j] != b'\n' {
+                        j += src[j..].chars().next().unwrap().len_utf8();
+                        j < bytes.len() && bytes[j] == b'\''
+                    } else {
+                        false
+                    };
+                    if is_char_lit {
+                        out.push_str(&src[i..=j]);
+                        i = j + 1;
+                        continue;
+                    }
+                }
+
+                let ch = src[i..].chars().next().unwrap();
                 out.push(ch);
                 i += ch.len_utf8();
             }
             out
         }
 
-        let body = fn_body(include_str!("freenet.rs"), "fn run_node(");
-        let flat = squeeze(&strip_rust_comments(body));
+        // Self-checks pinning the comment stripper against char literals, raw strings,
+        // and nested block comments.
+        assert_eq!(
+            strip_rust_comments("let c = '\"'; // comment\n"),
+            "let c = '\"'; \n"
+        );
+        assert_eq!(
+            strip_rust_comments(
+                "let s = r#\"a \"b\" // not comment\"#; /* /* nested */ */ let x = 1;"
+            ),
+            "let s = r#\"a \"b\" // not comment\"#;  let x = 1;"
+        );
+        assert_eq!(
+            strip_rust_comments("let s = r\"foo\\\"; // comment\n"),
+            "let s = r\"foo\\\"; \n"
+        );
+
+        // Strip comments BEFORE slicing `fn_body` so commented-out signatures or
+        // column-0 closing braces cannot redirect or truncate the scanned region.
+        let cleaned = strip_rust_comments(include_str!("freenet.rs"));
+        let body = fn_body(&cleaned, "fn run_node(");
+        let flat = squeeze(body);
 
         assert_eq!(
             flat.matches("letruntime_sizing=config_args.tokio_runtime_sizing();")
@@ -5046,19 +5132,48 @@ mod tests {
             "run_node must resolve runtime_sizing from config_args.tokio_runtime_sizing() once"
         );
         assert_eq!(
-            flat.matches("tokio::runtime::Builder::new_multi_thread()")
+            flat.matches("letruntime_sizing").count(),
+            1,
+            "run_node must not shadow runtime_sizing"
+        );
+        assert_eq!(
+            flat.matches("runtime_sizing=").count(),
+            1,
+            "run_node must not reassign runtime_sizing"
+        );
+        assert_eq!(
+            flat.matches("letrt=tokio::runtime::Builder::new_multi_thread()")
                 .count(),
             1,
-            "run_node must construct a single multi-thread Tokio runtime"
+            "run_node must bind rt from tokio::runtime::Builder::new_multi_thread() once"
+        );
+        assert_eq!(
+            flat.matches("new_multi_thread(").count(),
+            1,
+            "run_node must not construct a second multi-thread Tokio runtime"
+        );
+        assert_eq!(
+            flat.matches("new_current_thread(").count(),
+            0,
+            "run_node must not construct a current-thread Tokio runtime"
+        );
+        assert_eq!(
+            flat.matches("Runtime::new(").count(),
+            0,
+            "run_node must not construct an unconfigured Tokio Runtime::new()"
         );
         let builder_call = flat
-            .split_once("tokio::runtime::Builder::new_multi_thread()")
+            .split_once("letrt=tokio::runtime::Builder::new_multi_thread()")
             .expect("run_node must construct a multi-thread Tokio runtime")
             .1;
         let builder_stmt = builder_call
             .split_once(".build()")
             .expect("runtime builder must end with .build()")
             .0;
+        assert!(
+            !builder_stmt.contains(';') && !builder_stmt.contains('{'),
+            "runtime builder must be a single unconditional fluent statement"
+        );
 
         for (method, expected) in [
             (

@@ -142,6 +142,8 @@ impl Node {
             .env_remove("FREENET_DISABLE_LOGS")
             .env_remove("FREENET_LOG_FORMAT")
             .env_remove("FREENET_TRANSPORT_QUIC")
+            .env_remove("MAX_BLOCKING_THREADS")
+            .env_remove("FREENET_HOSTED_MODE")
             .args(["--ws-api-address", "127.0.0.1"])
             .args(["--ws-api-port", &ws_port])
             .args(["--network-address", "127.0.0.1"])
@@ -271,11 +273,12 @@ fn the_node_starts_with_workers_at_three_quarters_of_their_production_stack() ->
     )
 }
 
-/// Persisted `config.toml` (`is_gateway = true`, `max_blocking_threads = 12`)
+/// Persisted `config.toml` (`is_gateway = true`, `max_blocking_threads = 37`)
 /// without `--is-gateway` or `--max-blocking-threads` on the CLI: exercises the
 /// pre-runtime config peek (`ConfigArgs::tokio_runtime_sizing`) on the 640 KiB
 /// main-thread stack and confirms the peeked settings reach the Tokio runtime
-/// builder across a real restart.
+/// builder across a real restart. Uses 37 because the default formula clamps to
+/// `[4, 32]` (fallback 8), so 37 can never pass vacuously on any host core count.
 #[test]
 fn the_node_starts_with_a_small_main_thread_stack_and_persisted_config_peek() -> anyhow::Result<()>
 {
@@ -283,7 +286,7 @@ fn the_node_starts_with_a_small_main_thread_stack_and_persisted_config_peek() ->
     // Boot once with CLI flags so the node persists a real `config.toml`.
     starts_and_runs_with_a_small_main_stack_in(
         dir.path(),
-        &["--max-blocking-threads", "12"],
+        &["--max-blocking-threads", "37"],
         PRODUCTION_WORKER_STACK,
         true,
     )?;
@@ -301,11 +304,26 @@ fn the_node_starts_with_a_small_main_thread_stack_and_persisted_config_peek() ->
         PRODUCTION_WORKER_STACK,
         false,
     )?;
+    let expected_workers = std::thread::available_parallelism()
+        .map(usize::from)
+        .unwrap_or(1)
+        .max(1);
+    let expected_workers_tok = format!("worker_threads={expected_workers}");
+    let sizing_line = logs
+        .lines()
+        .find(|l| l.contains("Tokio runtime configured with bounded thread pools"))
+        .ok_or_else(|| {
+            anyhow::anyhow!("missing Tokio runtime sizing log line on reboot; logs:\n{logs}")
+        })?;
+    let tokens: Vec<&str> = sizing_line.split_whitespace().collect();
     assert!(
-        logs.contains("max_blocking_threads=12")
-            && logs.contains("thread_keep_alive_secs=60")
-            && logs.contains("desktop_profile=false"),
-        "expected reboot log to confirm peeked gateway + max_blocking_threads sizing; logs:\n{logs}"
+        tokens.contains(&expected_workers_tok.as_str())
+            && tokens.contains(&"max_blocking_threads=37")
+            && tokens.contains(&"thread_keep_alive_secs=60")
+            && tokens.contains(&"desktop_profile=false"),
+        "expected reboot sizing log line to confirm peeked gateway + max_blocking_threads sizing \
+         (wanted {expected_workers_tok}, max_blocking_threads=37, thread_keep_alive_secs=60, \
+         desktop_profile=false); line:\n{sizing_line}"
     );
     Ok(())
 }
