@@ -99,16 +99,6 @@ pub struct FaultInjectorState {
     pub stats: NetworkStats,
     /// Network name for delivering pending messages
     pub network_name: Option<String>,
-    /// Opt-in: when true, the network's packet-delivery callback DROPS every
-    /// packet to/from a crashed node (`config.crashed_nodes`, counted in
-    /// `stats.messages_dropped_crash`) OR blocked by an active partition
-    /// (`config.partitions`, counted in `stats.messages_dropped_partition`).
-    /// Off by default so merely installing the callback does not silently
-    /// change fault behavior for networks that never opted in. Both
-    /// `SimNetwork::run_controlled_simulation` (scripted `CrashNode`, #4642 piece F)
-    /// and `SimNetwork::run_simulation_direct` (churn driver crashes, #4694) set it
-    /// so their injected faults are real packet drops rather than silent no-ops.
-    pub enforce_fault_drops: bool,
     /// QUIC datagram cuts (`SimNetwork::drop_quic_datagrams_between_after`),
     /// each with the bytes it has let through so far. Kept here rather than in
     /// [`FaultConfig`], whose rules are values.
@@ -131,7 +121,6 @@ impl FaultInjectorState {
             pending_messages: Vec::new(),
             stats: NetworkStats::default(),
             network_name: None,
-            enforce_fault_drops: false,
             quic_datagram_cuts: Vec::new(),
             quic_datagram_delay: None,
             udp_intro_delay: None,

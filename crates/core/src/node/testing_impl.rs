@@ -487,24 +487,24 @@ pub(crate) fn run_turmoil_on_virtual_time(
     }
 }
 
-/// Packet-delivery decision consulted by every `SimulationSocket` (via the
-/// per-network delivery callback installed by `run_controlled_simulation` and
-/// `run_simulation_direct`) so an injected node crash or partition actually
-/// drops packets instead of being a silent no-op.
+/// Packet-delivery decision consulted by every `SimulationSocket` of a
+/// `SimNetwork`. `SimNetwork::new` installs it for the network
+/// (`init_default_fault_injection`), so every runner and every manual start
+/// path applies the network's faults (#6496).
 ///
-/// Per-network: it looks up the fault injector for the socket's own network and,
-/// only if that network opted in (`enforce_fault_drops`), DROPS any packet whose
-/// source or destination is a crashed node (counted in
-/// `stats.messages_dropped_crash`) or that is blocked by an active partition
-/// (counted in `stats.messages_dropped_partition`). Every other packet (and
-/// every network that did not opt in) is delivered unchanged, so installing this
-/// callback cannot alter fault behavior for any path that did not opt in.
-/// See #4642 piece F (scripted crashes) and #4694 (direct-runner churn).
+/// It looks up the network's CURRENT fault injector on every datagram, so a
+/// config set with `with_fault_injection` after `SimNetwork::new` applies. It
+/// DROPS a packet whose source or destination is a crashed node (counted in
+/// `stats.messages_dropped_crash`), one blocked by an active partition
+/// (`stats.messages_dropped_partition`), or one lost to `message_loss_rate`
+/// (`stats.messages_dropped_loss`). The loss draw uses the injector's own
+/// seeded RNG and is made only when the rate is above zero, so a network with
+/// no loss configured keeps its exact trajectory. Every packet it sees is
+/// counted in `stats.messages_sent`. See #4642 piece F and #4694.
 ///
-/// Independently of `enforce_fault_drops`, it drops a QUIC-class datagram a
-/// `QuicDatagramDrop` rule matches (counted in
-/// `stats.messages_dropped_quic_datagram`): a rule is only there because a
-/// test added one (`SimNetwork::drop_quic_datagrams_between`).
+/// It also drops a QUIC-class datagram a `QuicDatagramDrop` rule matches
+/// (counted in `stats.messages_dropped_quic_datagram`): a rule is only there
+/// because a test added one (`SimNetwork::drop_quic_datagrams_between`).
 #[cfg(any(test, feature = "testing"))]
 fn fault_injection_delivery_decision(
     network_name: &str,
@@ -515,14 +515,15 @@ fn fault_injection_delivery_decision(
     use crate::transport::in_memory_socket::PacketDeliveryDecision;
     if let Some(injector) = crate::node::network_bridge::get_fault_injector(network_name) {
         let mut inj = injector.lock().unwrap();
-        if inj.enforce_fault_drops {
-            if inj.config.is_crashed(&from) || inj.config.is_crashed(&to) {
-                inj.stats.messages_dropped_crash += 1;
-                return PacketDeliveryDecision::Drop;
-            }
-            // Partitions are time-scoped (start/heal), so use this network's
-            // VirtualTime as the current time; without VirtualTime a partition
-            // cannot be evaluated deterministically, so treat it as inactive.
+        inj.stats.messages_sent += 1;
+        if inj.config.is_crashed(&from) || inj.config.is_crashed(&to) {
+            inj.stats.messages_dropped_crash += 1;
+            return PacketDeliveryDecision::Drop;
+        }
+        // Partitions are time-scoped (start/heal), so use this network's
+        // VirtualTime as the current time; without VirtualTime a partition
+        // cannot be evaluated deterministically, so treat it as inactive.
+        {
             use crate::simulation::TimeSource;
             if let Some(now) = inj.virtual_time.as_ref().map(|vt| vt.now_nanos()) {
                 if inj.config.is_partitioned(&from, &to, now) {
@@ -530,6 +531,11 @@ fn fault_injection_delivery_decision(
                     return PacketDeliveryDecision::Drop;
                 }
             }
+        }
+        // `should_drop_message` draws only when the rate is above zero.
+        if inj.config.should_drop_message(&inj.rng) {
+            inj.stats.messages_dropped_loss += 1;
+            return PacketDeliveryDecision::Drop;
         }
         if !inj.config.quic_datagram_drops.is_empty() || !inj.quic_datagram_cuts.is_empty() {
             use crate::simulation::TimeSource;
@@ -2133,10 +2139,18 @@ impl SimNetwork {
         crate::transport::in_memory_socket::nat_filtered(&self.name)
     }
 
-    /// Initializes the default fault injection with VirtualTime but no faults.
+    /// Initializes the default fault injection with VirtualTime but no faults,
+    /// and installs the delivery callback that applies this network's faults.
     /// Users can call with_fault_injection() to add message loss, latency, etc.
+    ///
+    /// The callback is installed here, when the network is built, so that no
+    /// runner can leave it out: before #6496 only some runners installed it,
+    /// and crashes, partitions and message loss on the others were recorded
+    /// but never dropped a datagram.
     fn init_default_fault_injection(&mut self) {
         use crate::node::network_bridge::{FaultInjectorState, set_fault_injector};
+        #[cfg(any(test, feature = "testing"))]
+        self.install_fault_delivery_callback();
         let fault_seed = self.seed.wrapping_add(0xFA01_7777);
         let state = FaultInjectorState::new(
             self.with_quic_datagram_drops(FaultConfig::default()),
@@ -2197,25 +2211,11 @@ impl SimNetwork {
         derive_peer_seed(self.seed, peer_index)
     }
 
-    /// Makes this network's injected crashes and partitions REAL packet
-    /// drops: installs the fault-injection delivery callback for this network
-    /// only, and opts its fault injector in via `enforce_fault_drops`.
-    ///
-    /// The callback is keyed by this network's name and removed by
-    /// `SimNetwork::Drop`, so another simulation in the same process can
-    /// neither replace it nor clear it (#5673).
-    #[cfg(any(test, feature = "testing"))]
-    fn enable_fault_drop_enforcement(&self) {
-        self.install_fault_delivery_callback();
-        if let Some(injector) = crate::node::network_bridge::get_fault_injector(&self.name) {
-            injector.lock().unwrap().enforce_fault_drops = true;
-        }
-    }
-
     /// Installs [`fault_injection_delivery_decision`] as this network's
-    /// packet-delivery callback, without opting in to crash and partition
-    /// drops. Idempotent; it replaces any other callback set for this
-    /// network with `set_packet_delivery_callback`.
+    /// packet-delivery callback. `SimNetwork::new` calls it, so every network
+    /// applies its faults whichever runner starts it (#6496). Idempotent; it
+    /// replaces any other callback set for this network with
+    /// `set_packet_delivery_callback`.
     #[cfg(any(test, feature = "testing"))]
     fn install_fault_delivery_callback(&self) {
         crate::transport::in_memory_socket::set_packet_delivery_callback(
@@ -6131,12 +6131,6 @@ impl SimNetwork {
         // Save network name for topology retrieval after simulation
         let network_name = self.name.clone();
 
-        // Make `SimOperation::CrashNode` a REAL crash: DROP every packet
-        // to/from a crashed node of this network. Without this, a "crashed"
-        // node kept exchanging packets and piece-F crash tests were
-        // false-green (#4642 piece F).
-        self.enable_fault_drop_enforcement();
-
         // Build Turmoil simulation with seeded RNG for deterministic execution
         let mut sim = turmoil::Builder::new()
             .simulation_duration(simulation_duration)
@@ -7163,24 +7157,6 @@ impl SimNetwork {
 
         set_current_network_name(&self.name);
 
-        // Make direct-runner ChurnConfig crashes REAL packet drops (#4694).
-        //
-        // The chaos driver below marks nodes crashed in this network's fault
-        // injector, but a crash only drops packets if this network's
-        // packet-delivery callback is installed AND it opted in via
-        // `enforce_fault_drops`. Neither happened on the direct runner, so churn
-        // faults were inert: a "crashed" node kept exchanging packets and every
-        // near-K churn / partition validation on this runner was false-green
-        // (#4694; blocker for the demand-driven-hosting release-2 gate, #4642).
-        //
-        // Gated on `churn_config.is_some()` so non-churn direct-runner tests are
-        // byte-for-byte unchanged (the callback is inert unless a node is
-        // actually crashed/partitioned, but gating keeps the change surgical and
-        // makes the wiring impossible to miss when churn IS configured).
-        if self.churn_config.is_some() {
-            self.enable_fault_drop_enforcement();
-        }
-
         // Single-threaded runtime with paused time for deterministic execution
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -7966,6 +7942,21 @@ impl Drop for SimNetwork {
             set_packet_delivery_callback, set_queue_packet_callback,
         };
 
+        // Report what the network's faults actually did, so a simulation's log
+        // shows whether its injected crashes, partitions and loss applied.
+        if let Some(injector) = crate::node::network_bridge::get_fault_injector(&self.name) {
+            let stats = injector.lock().unwrap().stats.clone();
+            tracing::info!(
+                network = %self.name,
+                datagrams_seen = stats.messages_sent,
+                dropped_crash = stats.messages_dropped_crash,
+                dropped_partition = stats.messages_dropped_partition,
+                dropped_loss = stats.messages_dropped_loss,
+                dropped_quic_datagram = stats.messages_dropped_quic_datagram,
+                "Simulation fault injection totals"
+            );
+        }
+
         // Per-network cleanup (safe for parallel tests)
         set_fault_injector(&self.name, None);
         unregister_network_time_source(&self.name);
@@ -8602,6 +8593,269 @@ mod tests {
         assert_every_node_registered("run_simulation_direct", &finals, &addrs);
     }
 
+    /// Which runner a crash-enforcement guard drives.
+    #[derive(Clone, Copy, Debug)]
+    enum GuardRunner {
+        Turmoil,
+        Controlled,
+        Fdev,
+        Direct,
+        DirectChurn,
+    }
+
+    /// Runs a 1-gateway, 2-node network on `runner` with node 2 crashed from
+    /// the start, and returns the fault injector's stats after the run.
+    ///
+    /// The crash is set through `SimNetwork::crash_node` before the run, so
+    /// it is in the fault injector the network holds at that point. With
+    /// `replace_injector`, `with_fault_injection` replaces the injector
+    /// `SimNetwork::new` installed before the crash is set, which checks that
+    /// the delivery callback reads the network's current injector rather than
+    /// the one present when it was installed.
+    ///
+    /// The returned stats come from an `Arc` of the injector taken before the
+    /// run: `SimNetwork::drop` removes the injector from the registry, but the
+    /// `Arc` keeps it.
+    fn run_with_crashed_node(
+        runner: GuardRunner,
+        name: &str,
+        seed: u64,
+        legacy_udp: bool,
+        replace_injector: bool,
+    ) -> crate::node::network_bridge::NetworkStats {
+        let mut sim = small_sim(name, seed);
+        if legacy_udp {
+            sim.with_transport_quic("off");
+        }
+        if replace_injector {
+            sim.with_fault_injection(FaultConfig::default());
+        }
+        if let GuardRunner::DirectChurn = runner {
+            // Never fires during the run: the guard is about the pre-set
+            // crash, and the churn config only selects the churn code path.
+            sim.with_churn(ChurnConfig {
+                crash_probability: 0.0,
+                warmup_delay: Duration::from_secs(3600),
+                ..ChurnConfig::default()
+            });
+        }
+        sim.crash_node(&NodeLabel::node(name, 2));
+        let injector = crate::node::network_bridge::get_fault_injector(name)
+            .expect("SimNetwork::new registers a fault injector");
+        assert!(
+            sim.is_node_crashed(&NodeLabel::node(name, 2)),
+            "precondition: the crash is set in the network's current injector"
+        );
+        match runner {
+            GuardRunner::Turmoil => {
+                let result = sim.run_simulation::<rand::rngs::SmallRng, _, _>(
+                    seed,
+                    1,
+                    3,
+                    Duration::from_secs(60),
+                    Duration::from_secs(1),
+                    || async {
+                        tokio::time::sleep(Duration::from_secs(20)).await;
+                        Ok(())
+                    },
+                );
+                assert!(result.is_ok(), "{runner:?} failed: {result:?}");
+            }
+            GuardRunner::Controlled => {
+                let result = sim.run_controlled_simulation(
+                    seed,
+                    Vec::new(),
+                    Duration::from_secs(60),
+                    Duration::from_secs(20),
+                );
+                assert!(
+                    result.turmoil_result.is_ok(),
+                    "{runner:?} failed: {:?}",
+                    result.turmoil_result.err()
+                );
+            }
+            GuardRunner::Fdev => {
+                let result = sim.run_fdev_test::<rand::rngs::SmallRng>(
+                    seed,
+                    1,
+                    3,
+                    Duration::from_secs(60),
+                    Duration::from_secs(1),
+                );
+                assert!(result.is_ok(), "{runner:?} failed: {result:?}");
+            }
+            GuardRunner::Direct | GuardRunner::DirectChurn => {
+                let result = sim.run_simulation_direct::<rand::rngs::SmallRng>(
+                    seed,
+                    1,
+                    1,
+                    Duration::from_secs(1),
+                );
+                assert!(result.is_ok(), "{runner:?} failed: {result:?}");
+            }
+        }
+        let state = injector.lock().unwrap();
+        state.stats.clone()
+    }
+
+    /// The crash guard's assertions: datagrams to and from the crashed node
+    /// were dropped and counted, and the healthy nodes still exchanged
+    /// datagrams, so the drop is targeted rather than total.
+    fn assert_crash_enforced(label: &str, stats: &crate::node::network_bridge::NetworkStats) {
+        assert!(
+            stats.messages_dropped_crash > 0,
+            "{label}: no datagram to or from the crashed node was dropped ({stats:?}); \
+             the runner does not apply the network's faults (#6496)"
+        );
+        assert!(
+            stats.messages_sent > stats.total_dropped(),
+            "{label}: every datagram was dropped ({stats:?}); the healthy nodes must \
+             still reach each other"
+        );
+    }
+
+    /// #6496: before the fix only `run_controlled_simulation` and the churn
+    /// path of `run_simulation_direct` applied crashes and partitions; every
+    /// other runner recorded them and delivered every datagram. One guard per
+    /// runner, so a runner that stops applying faults fails here.
+    #[test]
+    fn crash_is_enforced_on_run_simulation() {
+        let stats = run_with_crashed_node(
+            GuardRunner::Turmoil,
+            "crash-guard-turmoil",
+            0x6496_0001,
+            false,
+            false,
+        );
+        assert_crash_enforced("run_simulation (QUIC)", &stats);
+    }
+
+    #[test]
+    fn crash_is_enforced_on_run_simulation_legacy_udp() {
+        let stats = run_with_crashed_node(
+            GuardRunner::Turmoil,
+            "crash-guard-turmoil-udp",
+            0x6496_0002,
+            true,
+            false,
+        );
+        assert_crash_enforced("run_simulation (legacy UDP)", &stats);
+    }
+
+    #[test]
+    fn crash_is_enforced_on_run_simulation_after_injector_replaced() {
+        let stats = run_with_crashed_node(
+            GuardRunner::Turmoil,
+            "crash-guard-turmoil-replaced",
+            0x6496_0003,
+            false,
+            true,
+        );
+        assert_crash_enforced("run_simulation, injector replaced", &stats);
+    }
+
+    #[test]
+    fn crash_is_enforced_on_run_controlled_simulation() {
+        let stats = run_with_crashed_node(
+            GuardRunner::Controlled,
+            "crash-guard-controlled",
+            0x6496_0004,
+            false,
+            false,
+        );
+        assert_crash_enforced("run_controlled_simulation", &stats);
+    }
+
+    #[test]
+    fn crash_is_enforced_on_run_fdev_test() {
+        let stats = run_with_crashed_node(
+            GuardRunner::Fdev,
+            "crash-guard-fdev",
+            0x6496_0005,
+            false,
+            false,
+        );
+        assert_crash_enforced("run_fdev_test", &stats);
+    }
+
+    #[test]
+    fn crash_is_enforced_on_run_simulation_direct() {
+        let stats = run_with_crashed_node(
+            GuardRunner::Direct,
+            "crash-guard-direct",
+            0x6496_0006,
+            false,
+            false,
+        );
+        assert_crash_enforced("run_simulation_direct (QUIC)", &stats);
+    }
+
+    #[test]
+    fn crash_is_enforced_on_run_simulation_direct_legacy_udp() {
+        let stats = run_with_crashed_node(
+            GuardRunner::Direct,
+            "crash-guard-direct-udp",
+            0x6496_0007,
+            true,
+            false,
+        );
+        assert_crash_enforced("run_simulation_direct (legacy UDP)", &stats);
+    }
+
+    #[test]
+    fn crash_is_enforced_on_run_simulation_direct_after_injector_replaced() {
+        let stats = run_with_crashed_node(
+            GuardRunner::Direct,
+            "crash-guard-direct-replaced",
+            0x6496_0008,
+            false,
+            true,
+        );
+        assert_crash_enforced("run_simulation_direct, injector replaced", &stats);
+    }
+
+    #[test]
+    fn crash_is_enforced_on_run_simulation_direct_with_churn() {
+        let stats = run_with_crashed_node(
+            GuardRunner::DirectChurn,
+            "crash-guard-direct-churn",
+            0x6496_0009,
+            false,
+            false,
+        );
+        assert_crash_enforced("run_simulation_direct with churn", &stats);
+    }
+
+    /// #6496: `message_loss_rate` set with `with_fault_injection` drops
+    /// datagrams on a real run, at about the configured rate.
+    #[test]
+    fn message_loss_is_applied_on_run_simulation_direct() {
+        const NAME: &str = "loss-guard-direct";
+        const SEED: u64 = 0x6496_0010;
+        let mut sim = small_sim(NAME, SEED);
+        sim.with_fault_injection(FaultConfig::builder().message_loss_rate(0.2).build());
+        let injector = crate::node::network_bridge::get_fault_injector(NAME)
+            .expect("with_fault_injection registers a fault injector");
+        let result =
+            sim.run_simulation_direct::<rand::rngs::SmallRng>(SEED, 1, 1, Duration::from_secs(1));
+        assert!(result.is_ok(), "run_simulation_direct failed: {result:?}");
+        let stats = injector.lock().unwrap().stats.clone();
+        assert!(
+            stats.messages_sent >= 200,
+            "test setup: too few datagrams to judge a loss rate ({stats:?})"
+        );
+        assert_eq!(
+            stats.total_dropped(),
+            stats.messages_dropped_loss,
+            "{stats:?}"
+        );
+        let ratio = stats.loss_ratio();
+        assert!(
+            (0.1..=0.3).contains(&ratio),
+            "expected about 20% of datagrams lost, got {ratio:.3} ({stats:?})"
+        );
+    }
+
     /// A registered store with no copy of a contract is EXCLUDED from the
     /// comparison. Its last logged hash may be a `StateConfirmed` summary hex,
     /// not a `state_hash_full`, so keeping it would report a divergence next to
@@ -8880,7 +9134,6 @@ mod tests {
         let is_drop = |d: PacketDeliveryDecision| matches!(d, PacketDeliveryDecision::Drop);
 
         let b = build(NET_B, 0x5673_000B);
-        b.enable_fault_drop_enforcement();
         let mut addrs: Vec<SocketAddr> = b.all_node_addresses().values().copied().collect();
         addrs.sort();
         let (crashed, live_x, live_y) = (addrs[0], addrs[1], addrs[2]);
@@ -8897,7 +9150,6 @@ mod tests {
 
         std::thread::spawn(move || {
             let a = build(NET_A, 0x5673_000A);
-            a.enable_fault_drop_enforcement();
             assert!(has_packet_delivery_callback(NET_A));
             drop(a);
         })
@@ -9024,18 +9276,17 @@ mod tests {
         );
     }
 
-    /// Unit test for the fault-injection delivery decision (#4694 / #4642 piece F).
+    /// Unit test for the fault-injection delivery decision (#4694 / #4642
+    /// piece F / #6496).
     ///
-    /// Directly exercises `fault_injection_delivery_decision` — the callback the
-    /// direct/controlled runners install so injected crashes and partitions
-    /// become real packet drops. Verifies:
-    ///   1. Without `enforce_fault_drops`, every packet is delivered (the inert
-    ///      state that made fault injection false-green before #4694).
-    ///   2. With `enforce_fault_drops`, packets to/from a crashed node are
-    ///      dropped (either direction) and counted in `messages_dropped_crash`.
-    ///   3. With `enforce_fault_drops`, partitioned pairs are dropped and counted
-    ///      in `messages_dropped_partition`.
-    ///   4. Unaffected pairs are still delivered.
+    /// Directly exercises `fault_injection_delivery_decision`, the callback
+    /// every `SimNetwork` installs. Verifies:
+    ///   1. packets to/from a crashed node are dropped (either direction) and
+    ///      counted in `messages_dropped_crash`, with no opt-in step;
+    ///   2. partitioned pairs are dropped and counted in
+    ///      `messages_dropped_partition`;
+    ///   3. unaffected pairs are still delivered;
+    ///   4. every packet seen is counted in `messages_sent`.
     #[test]
     fn test_fault_injection_delivery_decision_drops_crash_and_partition() {
         use crate::node::network_bridge::{FaultInjectorState, set_fault_injector};
@@ -9062,28 +9313,6 @@ mod tests {
         set_fault_injector(NETWORK, Some(injector.clone()));
 
         let is_drop = |d: PacketDeliveryDecision| matches!(d, PacketDeliveryDecision::Drop);
-
-        // (1) Not opted in: faults are inert, everything is delivered.
-        assert!(
-            !is_drop(fault_injection_delivery_decision(
-                NETWORK,
-                crashed,
-                live_a,
-                &[]
-            )),
-            "crash must be inert without enforce_fault_drops (pre-#4694 behavior)"
-        );
-        assert!(
-            !is_drop(fault_injection_delivery_decision(
-                NETWORK,
-                part_x,
-                part_y,
-                &[]
-            )),
-            "partition must be inert without enforce_fault_drops"
-        );
-
-        injector.lock().unwrap().enforce_fault_drops = true;
 
         // (2) Crashed node: dropped in both directions.
         assert!(
@@ -9142,8 +9371,97 @@ mod tests {
             stats.messages_dropped_partition, 2,
             "two partition drops expected"
         );
+        assert_eq!(stats.messages_sent, 5, "every packet seen is counted");
+        assert_eq!(stats.messages_dropped_loss, 0, "no loss configured");
 
         set_fault_injector(NETWORK, None);
+    }
+
+    /// `message_loss_rate` drops datagrams at the configured rate, counted in
+    /// `messages_dropped_loss`, and the run is reproducible per seed (#6496).
+    /// Before #6496 the decision never read the rate, so every "X% loss"
+    /// simulation ran with no loss.
+    #[test]
+    fn fault_injection_delivery_decision_applies_message_loss() {
+        use crate::node::network_bridge::{FaultInjectorState, set_fault_injector};
+        use crate::simulation::{FaultConfig, VirtualTime};
+        use crate::transport::in_memory_socket::PacketDeliveryDecision;
+        use std::sync::{Arc, Mutex};
+
+        const NETWORK: &str = "fault-decision-loss-6496";
+        const SENT: u64 = 10_000;
+        let a: SocketAddr = "127.0.0.1:20011".parse().unwrap();
+        let b: SocketAddr = "127.0.0.1:20012".parse().unwrap();
+
+        let run = |seed: u64| {
+            let config = FaultConfig::builder().message_loss_rate(0.2).build();
+            let state = FaultInjectorState::new(config, seed).with_virtual_time(VirtualTime::new());
+            let injector = Arc::new(Mutex::new(state));
+            set_fault_injector(NETWORK, Some(injector.clone()));
+            let pattern: Vec<bool> = (0..SENT)
+                .map(|_| {
+                    matches!(
+                        fault_injection_delivery_decision(NETWORK, a, b, &[0x02]),
+                        PacketDeliveryDecision::Drop
+                    )
+                })
+                .collect();
+            set_fault_injector(NETWORK, None);
+            let stats = injector.lock().unwrap().stats.clone();
+            (pattern, stats)
+        };
+
+        let (pattern, stats) = run(7);
+        let dropped = pattern.iter().filter(|d| **d).count() as u64;
+        assert_eq!(stats.messages_sent, SENT);
+        assert_eq!(stats.messages_dropped_loss, dropped);
+        assert_eq!(stats.total_dropped(), dropped, "loss is the only cause");
+        // 20% of 10_000 is 2000; the binomial standard deviation is 40, so
+        // [1700, 2300] is more than 7 deviations wide on each side.
+        assert!(
+            (1700..=2300).contains(&dropped),
+            "expected about 2000 of {SENT} dropped at 20% loss, got {dropped}"
+        );
+        assert!((stats.loss_ratio() - 0.2).abs() < 0.03);
+        assert_eq!(run(7).0, pattern, "the same seed gives the same drops");
+    }
+
+    /// At `message_loss_rate` 0 the decision drops nothing and does not draw
+    /// from the injector's RNG, so installing the callback on every network
+    /// leaves the trajectory of a simulation without loss unchanged (#6496).
+    #[test]
+    fn fault_injection_delivery_decision_draws_no_rng_without_loss() {
+        use crate::node::network_bridge::{FaultInjectorState, set_fault_injector};
+        use crate::simulation::{FaultConfig, SimulationRng, VirtualTime};
+        use crate::transport::in_memory_socket::PacketDeliveryDecision;
+        use rand::RngCore;
+        use std::sync::{Arc, Mutex};
+
+        const NETWORK: &str = "fault-decision-no-loss-6496";
+        let a: SocketAddr = "127.0.0.1:20021".parse().unwrap();
+        let b: SocketAddr = "127.0.0.1:20022".parse().unwrap();
+
+        let state = FaultInjectorState::new(FaultConfig::default(), 99)
+            .with_virtual_time(VirtualTime::new());
+        let injector = Arc::new(Mutex::new(state));
+        set_fault_injector(NETWORK, Some(injector.clone()));
+        for _ in 0..1000 {
+            assert!(matches!(
+                fault_injection_delivery_decision(NETWORK, a, b, &[0x02]),
+                PacketDeliveryDecision::Deliver
+            ));
+        }
+        set_fault_injector(NETWORK, None);
+
+        let inj = injector.lock().unwrap();
+        assert_eq!(inj.stats.messages_sent, 1000);
+        assert_eq!(inj.stats.total_dropped(), 0);
+        let untouched = SimulationRng::new(99);
+        assert_eq!(
+            inj.rng.lock().next_u64(),
+            untouched.lock().next_u64(),
+            "the injector RNG must not advance when the loss rate is 0"
+        );
     }
 
     /// Test that peer locations are deterministic with the same seed.
