@@ -28376,8 +28376,8 @@ fn test_streamed_put_continues_while_a_closer_peer_exists() {
 /// floor 5), so a hop the chain descended to usually has no connected peer
 /// strictly closer to the key and, before the fix, claimed terminus there:
 /// with the rule's suppression removed these runs leave copies only at the
-/// originator and a far relay (e.g. seed 0x6D570002, no forced pick: hosts at
-/// 0.479 and 0.1875, nearest node 0.0208). With the fix the PUT carries on and
+/// originator and relays short of the nearest node (seed 0x6D570002, no
+/// forced pick: nearest node 0.0208, nearest host 0.0625). With the fix the PUT carries on and
 /// reaches the nearest node. The control run, with a
 /// well-connected network, reaches it too, so the sparseness is what the
 /// assertion tests.
