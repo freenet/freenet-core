@@ -1807,29 +1807,36 @@ impl ConnectionManager {
     /// peers behind NAT to learn their location from the observed address.
     pub fn update_location(&self, loc: Option<Location>) {
         let unset_bits = u64::from_le_bytes((-1f64).to_le_bytes());
-        if let Some(loc) = loc {
-            // Only update if current location is unset (-1.0); use CAS so a
-            // concurrent `apply_observed_address` cannot interleave and leave
-            // `location_from_observation` out of sync with `own_location`.
-            let new_bits = u64::from_le_bytes(loc.as_f64().to_le_bytes());
-            if let Err(current_bits) = self.own_location.compare_exchange(
-                unset_bits,
-                new_bits,
-                std::sync::atomic::Ordering::AcqRel,
-                std::sync::atomic::Ordering::Acquire,
-            ) {
-                let current_val = f64::from_le_bytes(current_bits.to_le_bytes());
-                tracing::debug!(
-                    current_location = current_val,
-                    new_location = loc.as_f64(),
-                    "update_location: preserving existing location"
-                );
+        let preserved = {
+            // Serialize with `apply_observed_address` under `own_addr` (lock #4)
+            // so `own_location` and `location_from_observation` stay atomic.
+            let _own_addr = self.own_addr.lock();
+            if let Some(loc) = loc {
+                // Only update if current location is unset (-1.0).
+                let new_bits = u64::from_le_bytes(loc.as_f64().to_le_bytes());
+                self.own_location
+                    .compare_exchange(
+                        unset_bits,
+                        new_bits,
+                        std::sync::atomic::Ordering::AcqRel,
+                        std::sync::atomic::Ordering::Acquire,
+                    )
+                    .err()
+                    .map(|bits| (f64::from_le_bytes(bits.to_le_bytes()), loc.as_f64()))
+            } else {
+                self.own_location
+                    .store(unset_bits, std::sync::atomic::Ordering::Release);
+                self.location_from_observation
+                    .store(false, std::sync::atomic::Ordering::Release);
+                None
             }
-        } else {
-            self.own_location
-                .store(unset_bits, std::sync::atomic::Ordering::Release);
-            self.location_from_observation
-                .store(false, std::sync::atomic::Ordering::Release);
+        };
+        if let Some((current_location, new_location)) = preserved {
+            tracing::debug!(
+                current_location,
+                new_location,
+                "update_location: preserving existing location"
+            );
         }
     }
 
@@ -2744,7 +2751,12 @@ impl ConnectionManager {
         for conns in connections.values() {
             if !conns.is_empty() {
                 has_active_ring_conns = true;
-                if conns.iter().any(|c| c.location.socket_addr() == Some(addr)) {
+                if conns.iter().any(|c| {
+                    c.location
+                        .socket_addr()
+                        .map(crate::transport::normalize_mapped_addr)
+                        == Some(addr)
+                }) {
                     matches_connected_peer = true;
                     break;
                 }
@@ -4472,9 +4484,11 @@ mod tests {
             assert_eq!(cm.own_location().location(), cm.get_stored_location());
         }
 
-        // Sustained add/prune churn racing observed-address updates (including
-        // the peer's own address) must never deadlock, adopt the peer's addr,
-        // or split-brain `own_location()` vs `get_stored_location()`.
+        // Sustained add/prune churn racing observed-address updates must never
+        // deadlock or split-brain `own_location()` vs `get_stored_location()`.
+        // Candidates stay disjoint from `peer_addr` so a 0-connection roam
+        // between prune and re-add cannot legitimately adopt `peer_addr` and
+        // make the subsequent `add_connection` self-reject.
         let cm = ConnectionManager::test_default();
         // GLOBAL-ADDR-WRITE-OK: main thread holds TEST_GLOBAL_STATE_LOCK (#4918).
         assert_eq!(cm.apply_observed_address(initial_public), APPLIED_MOVED);
@@ -4493,12 +4507,10 @@ mod tests {
             });
             let h_obs = s.spawn(|| {
                 for i in 0..200u8 {
-                    let candidate = if i % 3 == 0 {
-                        peer_addr
-                    } else if i % 2 == 0 {
-                        other_public
-                    } else {
-                        initial_public
+                    let candidate = match i % 3 {
+                        0 => third_public,
+                        1 => other_public,
+                        _ => initial_public,
                     };
                     // GLOBAL-ADDR-WRITE-OK: main thread holds TEST_GLOBAL_STATE_LOCK (#4918).
                     let _ = cm.apply_observed_address(candidate);
@@ -4507,7 +4519,10 @@ mod tests {
             h_churn.join().expect("churn thread panicked");
             h_obs.join().expect("obs thread panicked");
         });
-        assert_ne!(cm.get_own_addr(), Some(peer_addr));
+        assert!(matches!(
+            cm.get_own_addr(),
+            Some(a) if a == initial_public || a == other_public || a == third_public
+        ));
         assert_eq!(cm.own_location().location(), cm.get_stored_location());
     }
 
