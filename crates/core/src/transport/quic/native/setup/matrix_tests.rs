@@ -717,7 +717,11 @@ fn native_setup_gate_15_handshake_loss_meets_the_criterion() {
         }
     }
     let results = run_gate_cells("15", cells);
-    assert_gate("15", &results, 0.95, 1);
+    // Ian, 2026-12-03: lowered from 0.95 to 0.90. The hybrid X25519MLKEM768
+    // key share makes each first flight two datagrams, and losing either one
+    // costs a probe timeout. Inherent cost measured in #6566: gate 15 edge
+    // cells 90-91/100 (96-98/100 classical), 100/100 with handshake loss off.
+    assert_gate("15", &results, 0.90, 1);
     let failures: usize = results.iter().map(|r| r.failures.len()).sum();
     assert!(failures > 0, "premise: the handshake loss is applied");
 }
@@ -757,7 +761,13 @@ fn native_setup_gate_17_jitter_baseline() {
     let edge = run_gate_cells("17-jitter-edge", edge);
     // Measured 7 to 13 of 20 one-sided per edge cell pair; the bound leaves
     // margin. Above 1% makes option (b) a gate (10.2 item 20).
-    assert_gate("17-jitter-edge", &edge, 0.25, 60);
+    // Ian, 2026-12-03: floor lowered from 0.25 to 0.15. The hybrid
+    // X25519MLKEM768 key share makes each first flight two datagrams, so a
+    // flight completes only when the later of the two arrives. Inherent
+    // cost measured in #6566: late client 8 s 3/20 (7/20 classical), 18.5%
+    // at 200 seeds (40% classical). PR-4's reordering work is expected to
+    // recover it: delivery kept in order measured 47%.
+    assert_gate("17-jitter-edge", &edge, 0.15, 60);
     let failures: usize = edge.iter().map(|r| r.failures.len()).sum();
     assert!(failures > 0, "premise: the jitter is applied");
 }

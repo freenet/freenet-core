@@ -61,7 +61,9 @@ pub(crate) const MIN_WINDOW_LEFT: Duration = Duration::from_secs(4);
 /// early. Chosen by the gate-15 rows (800 ms, 10% loss on punches, Initials
 /// and Handshakes; 400 seeds per cell): every cell 96% or more, against
 /// 72-91% for one attempt and 83% at the edges for a second attempt at a
-/// fixed 2.5 s.
+/// fixed 2.5 s. Those figures are for the classical ClientHello; with the
+/// hybrid X25519MLKEM768 group each first flight is two datagrams and the
+/// edge cells measure 90-91% (#6566).
 pub(crate) const OVERLAP_BEFORE_END: Duration = Duration::from_secs(5);
 
 /// The least time between a client's first attempt and its overlapping

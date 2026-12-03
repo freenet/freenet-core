@@ -2487,7 +2487,10 @@ Simulation: every node shares [::1], so the per-destination punch budget
   that error and starts no second (a hard error is a refusal; loss shows as a
   timeout, which the overlap covers).
   The server takes up to MAX_IN_FLIGHT (2) attempts per waiter and runs
-  their handshakes at once. Gate 15 then 96-100% per cell (100 seeds). Cost:
+  their handshakes at once. Gate 15 then 96-100% per cell (100 seeds), and
+  90-100% once the hybrid X25519MLKEM768 ClientHello made each first flight
+  two datagrams (#6566; floor lowered to 0.90 and the jitter-edge floor to
+  0.15 by Ian's decision, 2026-12-03). Cost:
   a client setup can spend two charges, so about two overlapped setups per
   destination per minute fit PUNCH_BUDGET_BYTES instead of four (1.9 and 3.8
   since the hybrid ClientHello raised INITIALS_PER_DIAL from 12 to 14). Jitter at
