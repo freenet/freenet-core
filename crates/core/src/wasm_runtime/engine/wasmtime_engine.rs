@@ -5924,7 +5924,10 @@ mod tests {
         drop(g1);
         assert_eq!(gate.active_since_ms(), 1);
 
-        // Simulate a failed initial spawn followed by a successful retry at t=5000.
+        // Simulate a failed initial spawn followed by a successful retry at t=0
+        // (must clamp to 1) and later at t=5000.
+        gate.on_ticker_spawned(|| 0);
+        assert_eq!(gate.active_since_ms(), 1);
         assert!(epoch_ticker_is_dead(
             0,
             gate.active_since_ms(),
@@ -6080,37 +6083,30 @@ mod tests {
 
         drop(e2);
         drop(e3);
+        assert!(
+            reg.iter().all(|w| w.upgrade().is_none()),
+            "registry must not retain strong references to dropped engines"
+        );
     }
 
-    /// Extract a comment-stripped top-level function body from `src` before
-    /// `mod tests`, bounded by matching braces (skipping string/char literals)
-    /// and failing closed if truncated.
+    /// Extract a comment- and literal-stripped top-level function body from
+    /// `src` before `mod tests`, bounded by matching braces and failing closed
+    /// if the test-module anchor or braces are missing/unbalanced.
     fn scrape_top_level_fn_code(src: &str, fn_sig: &str) -> String {
-        let tests_start = src.find("\nmod tests {").unwrap_or(src.len());
-        let prod = crate::contract::source_pin_util::strip_comments(&src[..tests_start]);
+        let tests_start = src
+            .find("\nmod tests {")
+            .expect("`mod tests {` anchor not found in wasmtime_engine.rs");
+        let prod =
+            crate::contract::source_pin_util::strip_comments_and_literals(&src[..tests_start]);
         let start = prod
             .find(fn_sig)
             .unwrap_or_else(|| panic!("top-level `{fn_sig}` not found before `mod tests`"));
         let rest = &prod[start..];
         let mut depth = 0i32;
         let mut seen_open = false;
-        let mut in_string = false;
-        let mut escaped = false;
         let mut end = rest.len();
         for (idx, ch) in rest.char_indices() {
-            if in_string {
-                if escaped {
-                    escaped = false;
-                } else if ch == '\\' {
-                    escaped = true;
-                } else if ch == '"' {
-                    in_string = false;
-                }
-                continue;
-            }
-            if ch == '"' {
-                in_string = true;
-            } else if ch == '{' {
+            if ch == '{' {
                 depth += 1;
                 seen_open = true;
             } else if ch == '}' {
@@ -6152,26 +6148,43 @@ mod tests {
              epoch_ticker_gate()"
         );
         assert!(
+            squashed.contains("epoch_ticker_gate().on_ticker_spawned("),
+            "start_epoch_ticker must refresh active_since_ms via on_ticker_spawned on \
+             successful spawn recovery"
+        );
+        assert!(
             !code.contains("OnceLock"),
             "start_epoch_ticker must NOT gate on a OnceLock: that latches a failed \
              spawn forever and permanently disables epoch preemption"
         );
     }
 
-    /// Source pin: store creation/refresh sites (`new`, `new_with_shared_backend`,
-    /// `replace_store`) must initialize the store deadline via
-    /// `init_store_epoch_deadline(` without waking `wasm-epoch-ticker` via
-    /// `arm_epoch_deadline(`.
+    /// Source pin: every production `Store::new(` site (`new`,
+    /// `new_with_shared_backend`, `replace_store`) must initialize the store
+    /// deadline via `init_store_epoch_deadline(` without waking
+    /// `wasm-epoch-ticker` via `arm_epoch_deadline(`.
     #[test]
     fn store_init_sites_do_not_wake_epoch_ticker() {
         let src = include_str!("wasmtime_engine.rs");
+        let tests_start = src
+            .find("\nmod tests {")
+            .expect("`mod tests {` anchor not found in wasmtime_engine.rs");
+        let prod =
+            crate::contract::source_pin_util::strip_comments_and_literals(&src[..tests_start]);
+        let store_new_count = prod.matches("Store::new(").count();
+        assert_eq!(
+            store_new_count, 3,
+            "expected exactly 3 production Store::new( sites (new, new_with_shared_backend, \
+             replace_store), found {store_new_count}: update this pin if adding a new store \
+             init site so it is verified not to wake wasm-epoch-ticker"
+        );
         for fn_name in [
             "fn new(config: &RuntimeConfig, host_mem: bool)",
             "pub(crate) fn new_with_shared_backend(",
             "fn replace_store(",
         ] {
             let body = scrape_body(src, fn_name);
-            let code = crate::contract::source_pin_util::strip_comments(body);
+            let code = crate::contract::source_pin_util::strip_comments_and_literals(body);
             assert!(
                 code.contains("init_store_epoch_deadline("),
                 "`{fn_name}` must initialize the store deadline with init_store_epoch_deadline"
@@ -6301,11 +6314,12 @@ mod tests {
     }
 
     /// Validate that an `arm_epoch_deadline(` call at `arm_pos` in
-    /// comment-stripped `code` binds its returned `EpochActivityGuard` to a
-    /// named local identifier (rejecting `_`, `_: T`, `(_)`, struct patterns,
-    /// and bare calls) AND keeps that binding alive through `entry_pos`
-    /// (rejecting narrower `{ ... }` blocks and explicit `drop(<ident>)` before
-    /// the guest entry).
+    /// comment- and literal-stripped `code` binds its returned
+    /// `EpochActivityGuard` to a named local identifier (rejecting `_`, `_: T`,
+    /// `(_)`, struct patterns, and bare calls) AND keeps that binding alive and
+    /// untouched through `entry_pos` (rejecting narrower `{ ... }` blocks and
+    /// any early drop, move, or `mem::forget` referencing `<ident>` before the
+    /// guest entry).
     fn validate_guard_binding_and_scope(
         code: &str,
         arm_pos: usize,
@@ -6373,29 +6387,40 @@ mod tests {
             }
         }
 
-        let squashed: String = between.chars().filter(|c| !c.is_whitespace()).collect();
-        let drop_call = format!("drop({ident})");
-        if squashed.contains(&drop_call) {
-            return Err(format!(
-                "guard `{ident}` armed at {arm_pos} is explicitly dropped before guest \
-                 entry at {entry_pos}"
-            ));
+        // Reject any standalone reference to `ident` in `between` (outside
+        // literals and not a field/method access after `.`), catching all
+        // early-drop / move / forget forms (`drop(g)`, `drop((g))`,
+        // `drop::<_>(g)`, `mem::forget(g)`, `let _ = g;`, `g;`).
+        let is_ident_byte = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+        let between_bytes = between.as_bytes();
+        for (pos, _) in between.match_indices(ident) {
+            let prev_ok = pos == 0
+                || (!is_ident_byte(between_bytes[pos - 1]) && between_bytes[pos - 1] != b'.');
+            let end = pos + ident.len();
+            let next_ok = end == between_bytes.len() || !is_ident_byte(between_bytes[end]);
+            if prev_ok && next_ok {
+                return Err(format!(
+                    "guard `{ident}` armed at {arm_pos} is referenced (dropped, moved, or \
+                     forgotten) before guest entry at {entry_pos}"
+                ));
+            }
         }
         Ok(())
     }
 
     /// Mutation test proving `validate_guard_binding_and_scope` rejects every
-    /// wildcard/scope bypass shape that would drop `EpochActivityGuard` before
-    /// guest entry.
+    /// wildcard, scope, literal-brace, move-drop, and `mem::forget` bypass
+    /// shape that would drop or leak `EpochActivityGuard` before guest entry.
     #[test]
     fn guard_binding_pin_rejects_early_drop_and_wildcard_bypasses() {
-        let valid = "let _epoch_guard = arm_epoch_deadline(store, ticks, Some(id)); \
-                     block_on_async(func.call_async(store, ()));";
+        let valid_raw = "let _epoch_guard = arm_epoch_deadline(store, ticks, Some(id)); \
+                         let _ = \"}\"; block_on_async(func.call_async(store, ()));";
+        let valid = crate::contract::source_pin_util::strip_comments_and_literals(valid_raw);
         let arm = valid.find("arm_epoch_deadline(").unwrap();
         let entry = valid.find(".call_async(").unwrap();
-        assert!(validate_guard_binding_and_scope(valid, arm, entry).is_ok());
+        assert!(validate_guard_binding_and_scope(&valid, arm, entry).is_ok());
 
-        for (name, sample) in [
+        for (name, sample_raw) in [
             (
                 "wildcard let _ =",
                 "let _ = arm_epoch_deadline(store, ticks, Some(id)); func.call_async();",
@@ -6420,19 +6445,55 @@ mod tests {
                  drop(_epoch_guard); func.call_async();",
             ),
             (
+                "parenthesized early drop",
+                "let _epoch_guard = arm_epoch_deadline(store, ticks, Some(id)); \
+                 drop((_epoch_guard)); func.call_async();",
+            ),
+            (
+                "turbofish early drop",
+                "let _epoch_guard = arm_epoch_deadline(store, ticks, Some(id)); \
+                 drop::<EpochActivityGuard<'_>>(_epoch_guard); func.call_async();",
+            ),
+            (
+                "let _ = move-drop",
+                "let _epoch_guard = arm_epoch_deadline(store, ticks, Some(id)); \
+                 let _ = _epoch_guard; func.call_async();",
+            ),
+            (
+                "bare expression move-drop",
+                "let _epoch_guard = arm_epoch_deadline(store, ticks, Some(id)); \
+                 _epoch_guard; func.call_async();",
+            ),
+            (
+                "std::mem::forget leak",
+                "let _epoch_guard = arm_epoch_deadline(store, ticks, Some(id)); \
+                 std::mem::forget(_epoch_guard); func.call_async();",
+            ),
+            (
+                "block-comment token-pasted mut",
+                "let mut/*c*/_epoch_guard = arm_epoch_deadline(store, ticks, Some(id)); \
+                 drop(_epoch_guard); func.call_async();",
+            ),
+            (
                 "narrower lexical block",
                 "{ let _epoch_guard = arm_epoch_deadline(store, ticks, Some(id)); } \
                  func.call_async();",
+            ),
+            (
+                "narrower lexical block masked by string brace",
+                "{ let _epoch_guard = arm_epoch_deadline(store, ticks, Some(id)); \
+                 let _ = \"{\"; } func.call_async();",
             ),
             (
                 "bare statement",
                 "arm_epoch_deadline(store, ticks, Some(id)); func.call_async();",
             ),
         ] {
+            let sample = crate::contract::source_pin_util::strip_comments_and_literals(sample_raw);
             let a = sample.find("arm_epoch_deadline(").unwrap();
             let e = sample.find(".call_async(").unwrap();
             assert!(
-                validate_guard_binding_and_scope(sample, a, e).is_err(),
+                validate_guard_binding_and_scope(&sample, a, e).is_err(),
                 "guard-binding pin must reject bypass `{name}`"
             );
         }
@@ -6487,9 +6548,10 @@ mod tests {
 
         for fn_name in GUEST_ENTRY_FNS {
             let body = scrape_body(src, fn_name);
-            // Strip comments first so comment text cannot spoof a guest entry,
-            // an arm call, or a guard binding.
-            let code = crate::contract::source_pin_util::strip_comments(body);
+            // Strip comments and literal interiors first so comments or strings
+            // cannot spoof a guest entry, an arm call, a guard binding, or
+            // unbalanced braces.
+            let code = crate::contract::source_pin_util::strip_comments_and_literals(body);
             let entries = guest_entries(&code);
             // NOT `continue`: an empty list here means the scrape has drifted
             // off the real guest entry and the pin is measuring nothing.
@@ -6532,7 +6594,7 @@ mod tests {
 
         for fn_name in DELEGATING_ENTRY_FNS {
             let body = scrape_body(src, fn_name);
-            let code = crate::contract::source_pin_util::strip_comments(body);
+            let code = crate::contract::source_pin_util::strip_comments_and_literals(body);
             let entries = guest_entries(&code);
             assert!(
                 entries.is_empty(),
@@ -7797,7 +7859,7 @@ mod tests {
         // body rather than the per-entry-point copies it replaced.
         let fn_name = "fn call_typed_blocking<";
         let body = scrape_body(src, fn_name);
-        let code = crate::contract::source_pin_util::strip_comments(body);
+        let code = crate::contract::source_pin_util::strip_comments_and_literals(body);
 
         let ewb = code
             .find("execute_wasm_blocking(")
