@@ -2782,7 +2782,16 @@ impl ConnectionManager {
             OwnAddrState::Configured(_) => {
                 return ObservedAddrOutcome::Ignored;
             }
-            OwnAddrState::Unset | OwnAddrState::Fallback(_) => {}
+            OwnAddrState::Unset => {}
+            OwnAddrState::Fallback(prev) => {
+                // Preserve #6378: if startup's fallback already holds a public
+                // address (e.g. `--public-network-address` without a fixed port
+                // or binding directly to a public NIC), never downgrade it to a
+                // private or CGNAT observation.
+                if is_public(&prev) && !new_public {
+                    return ObservedAddrOutcome::Ignored;
+                }
+            }
             OwnAddrState::Observed(prev) => {
                 let prev_public = is_public(&prev);
                 if prev_public && !new_public {
@@ -4231,6 +4240,25 @@ mod tests {
         );
         assert_eq!(cm.get_own_addr(), Some(lan_obs));
         assert_eq!(cm.get_stored_location(), Some(configured_loc));
+
+        // Public startup fallback (e.g. `--public-network-address` without a
+        // fixed port or binding directly to a public NIC) must not be
+        // downgraded to a private or CGNAT observation (#6378).
+        let cm = ConnectionManager::test_default();
+        {
+            let _global = crate::node::network_status::TEST_GLOBAL_STATE_LOCK
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            cm.try_set_own_addr(public);
+        }
+        assert_eq!(observe(&cm, lan_obs), ObservedAddrOutcome::Ignored);
+        assert_eq!(
+            observe(&cm, v4(100, 64, 1, 2)),
+            ObservedAddrOutcome::Ignored
+        );
+        assert_eq!(cm.get_own_addr(), Some(public));
+        assert_eq!(observe(&cm, public_rebind), APPLIED_MOVED);
+        assert_eq!(cm.get_own_addr(), Some(public_rebind));
     }
 
     /// #6515: RFC 6598 CGNAT (`100.64.0.0/10`) boundary addresses (including
