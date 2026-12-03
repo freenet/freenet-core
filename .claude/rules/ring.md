@@ -683,11 +683,26 @@ desired_location, so the joiner's targeting takes effect:
     peers precisely to force this)
   - a relay that has already forwarded MUST NOT also accept at terminus
     (the double-accept bug)
+  - address scope (#6378, ScopeFilter), at a relay with a PUBLIC own address
+    (is_non_global_observed_ip classifies): a public joiner is routed only
+    to neighbours seen on public addresses; a joiner seen on a private
+    address is NEVER forwarded (under hairpin NAT its address is the
+    router's, with a port only this relay's flow maps); a private joiner
+    address that an upstream seen on a PUBLIC address filled in is refused
+    before routing. A rejected PRIVATE joiner carries
+    RejectReason::JoinerOutOfScope; a public joiner keeps the topology reason.
+    Exception to "terminus near the target": a PRIVATE joiner makes THIS
+    relay its terminus (accept if should_accept allows, else reject with
+    JoinerOutOfScope); a PUBLIC joiner whose only closer neighbours are
+    private makes it the terminus too: accept if should_accept allows, else
+    route uphill over in-scope neighbours (topology reasons on reject).
+    A relay without a public own address (LAN, loopback, every simulation)
+    applies no scope rule.
 
 WRONG: gateway/early relays accepting regardless of distance to the target.
 WHY:   the connection lands wherever the request passed through, so the
        joiner's gap-targeted desired_location is ignored.
-See: RelayState::step in operations/connect.rs
+See: RelayState::handle_request in operations/connect.rs
 ```
 
 ## Common Patterns

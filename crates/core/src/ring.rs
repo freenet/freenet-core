@@ -94,6 +94,8 @@ pub(crate) mod futile_repair;
 pub(crate) use connection_manager::{
     ConnectionManager, ObservedAddrOutcome, TransientRefusal, TransientTtlOutcome,
 };
+// Address-scope classifier, shared with the CONNECT relay's scope rule (#6378).
+pub(crate) use connection_manager::is_non_global_observed_ip;
 // Nearest-neighbor ring lattice (successor+predecessor base edges).
 // `nn_lattice_active_for` is the full activation gate — the flag AND the
 // minimum-degree floor (`NN_LATTICE_MIN_MAX_CONNECTIONS`) — used by the
