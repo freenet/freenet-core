@@ -425,6 +425,8 @@ impl Default for ConfigArgs {
                 per_user_op_burst: None,
                 per_user_export_min_interval_secs: None,
                 custom_domain_targets: None,
+                identity_handoff_source: None,
+                identity_handoff_origins: None,
             },
             secrets: Default::default(),
             log_level: Some(tracing::log::LevelFilter::Info),
@@ -1054,6 +1056,14 @@ impl ConfigArgs {
                 self.ws_api
                     .custom_domain_targets
                     .get_or_insert(cfg.ws_api.custom_domain_targets);
+            }
+            if let Some(source) = cfg.ws_api.identity_handoff_source {
+                self.ws_api.identity_handoff_source.get_or_insert(source);
+            }
+            if !cfg.ws_api.identity_handoff_origins.is_empty() {
+                self.ws_api
+                    .identity_handoff_origins
+                    .get_or_insert(cfg.ws_api.identity_handoff_origins);
             }
             // #5798: `freenet local` used to persist its loopback default as
             // `network-address`, and local and network mode share this file, so
@@ -1836,6 +1846,12 @@ impl ConfigArgs {
                 custom_domain_targets: self
                     .ws_api
                     .custom_domain_targets
+                    .clone()
+                    .unwrap_or_default(),
+                identity_handoff_source: self.ws_api.identity_handoff_source.clone(),
+                identity_handoff_origins: self
+                    .ws_api
+                    .identity_handoff_origins
                     .clone()
                     .unwrap_or_default(),
                 // Runtime-only: resolve the secrets dir for this mode so the WS
@@ -4392,6 +4408,38 @@ pub struct WebsocketApiArgs {
         skip_serializing_if = "Option::is_none"
     )]
     pub custom_domain_targets: Option<Vec<String>>,
+
+    /// Hosted mode only: the origin (`https://host[:port]`) whose browser
+    /// storage holds the access keys of existing users, such as
+    /// `https://try.freenet.org`. It serves `/v1/hosted/handoff`, which hands
+    /// a user's key to a page on one of `identity-handoff-origins` so the
+    /// user keeps their data when the service moves to another hostname of
+    /// this node. Must be set together with `identity-handoff-origins`; unset
+    /// (the default) turns the handoff off.
+    #[arg(
+        long = "identity-handoff-source",
+        env = "FREENET_IDENTITY_HANDOFF_SOURCE"
+    )]
+    #[serde(
+        rename = "identity-handoff-source",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub identity_handoff_source: Option<String>,
+
+    /// Hosted mode only: origins (`https://host[:port]`) allowed to receive a
+    /// user's access key from `identity-handoff-source`. Each must be a
+    /// hostname this node serves under the operator's control. Never list a
+    /// custom domain someone else owns: the key unlocks every app's data for
+    /// that user. Repeatable. Empty (the default) turns the handoff off.
+    #[arg(
+        long = "identity-handoff-origin",
+        env = "FREENET_IDENTITY_HANDOFF_ORIGIN"
+    )]
+    #[serde(
+        rename = "identity-handoff-origins",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub identity_handoff_origins: Option<Vec<String>>,
 }
 
 /// Default telemetry endpoint (telemetry.freenet.org OTLP collector).
@@ -4779,6 +4827,21 @@ pub struct WebsocketApiConfig {
     #[serde(default, rename = "custom-domain-targets")]
     pub custom_domain_targets: Vec<String>,
 
+    /// The origin whose stored access keys may be handed to
+    /// `identity_handoff_origins` (see `server::identity_handoff`). `None`
+    /// means the handoff is off.
+    #[serde(
+        default,
+        rename = "identity-handoff-source",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub identity_handoff_source: Option<String>,
+
+    /// Origins allowed to receive an access key from
+    /// `identity_handoff_source`. Empty means the handoff is off.
+    #[serde(default, rename = "identity-handoff-origins")]
+    pub identity_handoff_origins: Vec<String>,
+
     /// Resolved secrets directory for this node. RUNTIME-ONLY, NOT persisted
     /// (`#[serde(skip)]`, like `TelemetryConfig::is_test_environment`): it is
     /// derived from the full `Config` in `build()` (`config.secrets_dir()`), so
@@ -4953,6 +5016,8 @@ impl From<SocketAddr> for WebsocketApiConfig {
             per_user_op_burst: default_per_user_op_burst(),
             per_user_export_min_interval_secs: default_per_user_export_min_interval_secs(),
             custom_domain_targets: Vec::new(),
+            identity_handoff_source: None,
+            identity_handoff_origins: Vec::new(),
             secrets_dir: std::path::PathBuf::new(),
             webapp_cache_dir: default_webapp_cache_dir(),
             exposure: WsApiExposure::default(),
@@ -4979,6 +5044,8 @@ impl Default for WebsocketApiConfig {
             per_user_op_burst: default_per_user_op_burst(),
             per_user_export_min_interval_secs: default_per_user_export_min_interval_secs(),
             custom_domain_targets: Vec::new(),
+            identity_handoff_source: None,
+            identity_handoff_origins: Vec::new(),
             secrets_dir: std::path::PathBuf::new(),
             webapp_cache_dir: default_webapp_cache_dir(),
             exposure: WsApiExposure::default(),
@@ -12118,6 +12185,8 @@ shutdown-drain-secs = 42
                 per_user_op_burst: 77,
                 per_user_export_min_interval_secs: 17,
                 custom_domain_targets: vec!["try.example.org".to_string()],
+                identity_handoff_source: Some("https://try.example.org".to_string()),
+                identity_handoff_origins: vec!["https://web.example.org".to_string()],
                 // serde-skip runtime field; repopulated by build() and not
                 // asserted in the round-trip (bound to `_` in the destructure).
                 secrets_dir: std::path::PathBuf::new(),
@@ -12412,6 +12481,8 @@ shutdown-drain-secs = 42
             per_user_op_burst,
             per_user_export_min_interval_secs,
             custom_domain_targets,
+            identity_handoff_source,
+            identity_handoff_origins,
             secrets_dir: _, // serde-skip runtime field, repopulated by build()
             // serde-skip runtime field, repopulated by build() from
             // `default_webapp_cache_dir()` (env-overridable).
@@ -12453,6 +12524,14 @@ shutdown-drain-secs = 42
         assert_eq!(
             custom_domain_targets, seed.ws_api.custom_domain_targets,
             "ws_api.custom_domain_targets"
+        );
+        assert_eq!(
+            identity_handoff_source, seed.ws_api.identity_handoff_source,
+            "ws_api.identity_handoff_source"
+        );
+        assert_eq!(
+            identity_handoff_origins, seed.ws_api.identity_handoff_origins,
+            "ws_api.identity_handoff_origins"
         );
 
         let TelemetryConfig {

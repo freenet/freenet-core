@@ -25,7 +25,8 @@
 //   --custom-site-except <host>
 //                    act like Caddy's custom-domain catch-all site: add
 //                    `X-Freenet-Custom-Domain-Site: 1` to every request
-//                    whose Host is not <host> (the public site).
+//                    whose Host is not <host> (a site of the node's own).
+//                    Repeatable, for a node with several own hosts.
 
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
@@ -41,15 +42,17 @@ if (!Number.isInteger(target) || target <= 0) {
 }
 const flags = process.argv.slice(3);
 const connectProxy = flags.includes('--connect-proxy');
-const exceptAt = flags.indexOf('--custom-site-except');
-const publicHost = exceptAt >= 0 ? flags[exceptAt + 1] : null;
+const ownHosts = flags
+  .map((f, i) => (f === '--custom-site-except' ? flags[i + 1] : null))
+  .filter((h) => h)
+  .map((h) => h.toLowerCase());
 
 const CUSTOM_SITE = 'x-freenet-custom-domain-site';
 
 // Whether a request with this Host header came in on the custom-domain site.
 function fromCustomSite(host) {
-  if (publicHost === null) return false;
-  return String(host || '').replace(/:\d+$/, '').toLowerCase() !== publicHost;
+  if (ownHosts.length === 0) return false;
+  return !ownHosts.includes(String(host || '').replace(/:\d+$/, '').toLowerCase());
 }
 
 const here = dirname(fileURLToPath(import.meta.url));

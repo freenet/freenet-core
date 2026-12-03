@@ -75,6 +75,10 @@
       return;
     }
     try {
+      // Record that the identity handoff has run on this origin, so the
+      // reload mints a fresh key rather than fetching the old one back from
+      // the handoff source (identity_handoff_receiver.js).
+      localStorage.setItem('__freenet_identity_handoff__', '1');
       localStorage.removeItem('__freenet_user_token__');
       location.reload();
     } catch (e) {

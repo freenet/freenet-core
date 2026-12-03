@@ -298,6 +298,9 @@ enum SpecSet {
     /// `@custom-domain` specs, run by [`custom_domain_clean_urls_via_playwright`].
     #[cfg_attr(not(all(debug_assertions, feature = "testing")), allow(dead_code))]
     CustomDomain,
+    /// `@identity-handoff` specs, run by [`identity_handoff_via_playwright`].
+    #[cfg_attr(not(all(debug_assertions, feature = "testing")), allow(dead_code))]
+    IdentityHandoff,
 }
 
 /// Run `npx playwright test` against the shell URL. Assumes deps + browsers are
@@ -324,9 +327,10 @@ fn run_playwright_with(
         .envs(env.iter().map(|(k, v)| (*k, v.as_str())))
         .args(["playwright", "test"])
         .args(match specs {
-            SpecSet::NotHosted => ["--grep-invert", "@hosted|@custom-domain"],
+            SpecSet::NotHosted => ["--grep-invert", "@hosted|@custom-domain|@identity-handoff"],
             SpecSet::Hosted => ["--grep", "@hosted"],
             SpecSet::CustomDomain => ["--grep", "@custom-domain"],
+            SpecSet::IdentityHandoff => ["--grep", "@identity-handoff"],
         })
         .status()
         .map_err(|e| anyhow::anyhow!("failed to spawn `npx playwright test` in {dir:?}: {e}"))?;
@@ -430,10 +434,11 @@ fn standalone_node_config(
     keypair_path: &Path,
     hosted_mode: bool,
     custom_domain_target: Option<&str>,
+    configure: fn(&mut freenet::config::WebsocketApiArgs),
 ) -> freenet::config::ConfigArgs {
     use std::net::Ipv4Addr;
     let custom = custom_domain_target.map(|t| vec![t.to_string()]);
-    freenet::config::ConfigArgs {
+    let mut args = freenet::config::ConfigArgs {
         ws_api: freenet::config::WebsocketApiArgs {
             address: Some(Ipv4Addr::LOCALHOST.into()),
             ws_api_port: Some(ws_port),
@@ -464,7 +469,9 @@ fn standalone_node_config(
             ..Default::default()
         },
         ..Default::default()
-    }
+    };
+    configure(&mut args.ws_api);
+    args
 }
 
 /// A running standalone node.
@@ -480,6 +487,7 @@ impl StandaloneNode {
         keypair_path: &Path,
         hosted_mode: bool,
         custom_domain_target: Option<&str>,
+        configure: fn(&mut freenet::config::WebsocketApiArgs),
     ) -> anyhow::Result<Self> {
         let ws_port = reserve_port()?;
         let net_port = reserve_port()?;
@@ -490,6 +498,7 @@ impl StandaloneNode {
             keypair_path,
             hosted_mode,
             custom_domain_target,
+            configure,
         )
         .build()
         .await?;
@@ -623,6 +632,7 @@ impl Drop for TlsProxy {
 /// Returns the data directory (keep it alive), the hosted node and the key.
 async fn publish_then_restart_hosted(
     custom_domain_target: Option<&str>,
+    configure: fn(&mut freenet::config::WebsocketApiArgs),
     before_restart: impl FnOnce(&str),
 ) -> anyhow::Result<(tempfile::TempDir, StandaloneNode, String)> {
     let data_dir = tempfile::tempdir()?;
@@ -634,7 +644,7 @@ async fn publish_then_restart_hosted(
     // 1. Publish on a node that is not hosted.
     let config_home = tempfile::tempdir()?;
     let contract_key = website_init(config_home.path())?;
-    let node = StandaloneNode::start(data_dir.path(), &keypair_path, false, None).await?;
+    let node = StandaloneNode::start(data_dir.path(), &keypair_path, false, None, |_| {}).await?;
     let ws_url = format!(
         "ws://127.0.0.1:{}/v1/contract/command?encodingProtocol=native",
         node.ws_port
@@ -669,8 +679,14 @@ async fn publish_then_restart_hosted(
     // database is still locked, for a bounded time.
     let reopen_deadline = std::time::Instant::now() + Duration::from_secs(60);
     let node = loop {
-        match StandaloneNode::start(data_dir.path(), &keypair_path, true, custom_domain_target)
-            .await
+        match StandaloneNode::start(
+            data_dir.path(),
+            &keypair_path,
+            true,
+            custom_domain_target,
+            configure,
+        )
+        .await
         {
             Ok(node) => break node,
             Err(e)
@@ -713,7 +729,7 @@ async fn hosted_shell_permission_token_via_playwright() -> anyhow::Result<()> {
         );
         return Ok(());
     }
-    let (_data_dir, node, contract_key) = publish_then_restart_hosted(None, |_| {}).await?;
+    let (_data_dir, node, contract_key) = publish_then_restart_hosted(None, |_| {}, |_| {}).await?;
     let hosted_shell = format!(
         "http://127.0.0.1:{}/v1/contract/web/{contract_key}/",
         node.ws_port
@@ -785,14 +801,17 @@ async fn custom_domain_clean_urls_via_playwright() -> anyhow::Result<()> {
         );
         return Ok(());
     }
-    let (_data_dir, node, contract_key) =
-        publish_then_restart_hosted(Some(CUSTOM_DOMAIN_TARGET), |key| {
+    let (_data_dir, node, contract_key) = publish_then_restart_hosted(
+        Some(CUSTOM_DOMAIN_TARGET),
+        |_| {},
+        |key| {
             freenet::dev_tool::install_custom_domain_test_dns(vec![(
                 CUSTOM_DOMAIN.to_string(),
                 key.to_string(),
             )]);
-        })
-        .await?;
+        },
+    )
+    .await?;
     let result = async {
         let local_shell = format!(
             "http://127.0.0.1:{}/v1/contract/web/{contract_key}/",
@@ -839,6 +858,135 @@ async fn custom_domain_clean_urls_via_playwright() -> anyhow::Result<()> {
                 &url,
                 SpecSet::CustomDomain,
                 &[("FREENET_HTTP_PROXY", proxy_url)],
+            )
+        })
+        .await??;
+        drop(proxy);
+        Ok(())
+    }
+    .await;
+    node.stop().await;
+    result
+}
+
+// ---------------------------------------------------------------------------
+// Identity-handoff pass
+// ---------------------------------------------------------------------------
+
+/// The handoff source, one of the node's own hosts.
+#[cfg(all(debug_assertions, feature = "testing"))]
+const HANDOFF_SOURCE_HOST: &str = "try.example.test";
+/// A receiving origin that is one of the node's own hosts.
+#[cfg(all(debug_assertions, feature = "testing"))]
+const HANDOFF_WEB_HOST: &str = "web.example.test";
+
+#[cfg(all(debug_assertions, feature = "testing"))]
+fn identity_handoff_config(ws: &mut freenet::config::WebsocketApiArgs) {
+    ws.allowed_host = Some(vec![
+        HANDOFF_SOURCE_HOST.to_string(),
+        HANDOFF_WEB_HOST.to_string(),
+    ]);
+    ws.identity_handoff_source = Some(format!("https://{HANDOFF_SOURCE_HOST}"));
+    ws.identity_handoff_origins = Some(vec![
+        format!("https://{HANDOFF_WEB_HOST}"),
+        // A custom domain the operator owns (river.freenet.org in production).
+        "https://river.example.test".to_string(),
+    ]);
+}
+
+/// The hosted identity handoff in all three engines, including whether each
+/// engine gives a same-site iframe the source origin's own storage.
+///
+/// Like the custom-domain pass: a hosted node behind the TLS proxy's CONNECT
+/// tunnel, with `try.example.test` and `web.example.test` as its own hosts,
+/// `try.example.test` as the handoff source, and `web.example.test` and
+/// `river.example.test` as receivers. The test DNS maps three custom domains
+/// to the fixture: `river.example.test` (allowlisted), `app.example.test`
+/// (same site, not allowlisted) and `app.other.test` (another site). Runs the
+/// `@identity-handoff` specs.
+#[cfg(all(debug_assertions, feature = "testing"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn identity_handoff_via_playwright() -> anyhow::Result<()> {
+    if !playwright_enabled() {
+        tracing::warn!(
+            "{PLAYWRIGHT_ENV} not set: skipping the identity-handoff pass without \
+             booting a node."
+        );
+        return Ok(());
+    }
+    let (_data_dir, node, contract_key) =
+        publish_then_restart_hosted(Some(HANDOFF_SOURCE_HOST), identity_handoff_config, |key| {
+            freenet::dev_tool::install_custom_domain_test_dns(
+                ["river.example.test", "app.example.test", "app.other.test"]
+                    .iter()
+                    .map(|h| (h.to_string(), key.to_string()))
+                    .collect(),
+            );
+        })
+        .await?;
+    let result = async {
+        let local_shell = format!(
+            "http://127.0.0.1:{}/v1/contract/web/{contract_key}/",
+            node.ws_port
+        );
+        let served = wait_for_shell(&local_shell, Duration::from_secs(120)).await;
+        anyhow::ensure!(
+            matches!(served, Ok(true)),
+            "the hosted node never served the published shell: {served:?}"
+        );
+        let proxy = TlsProxy::start_with(
+            node.ws_port,
+            &[
+                "--connect-proxy",
+                "--custom-site-except",
+                HANDOFF_SOURCE_HOST,
+                "--custom-site-except",
+                HANDOFF_WEB_HOST,
+            ],
+        )?;
+        let connect = proxy
+            .connect_port
+            .ok_or_else(|| anyhow::anyhow!("the TLS proxy reported no CONNECT port"))?;
+        let proxy_url = format!("http://127.0.0.1:{connect}");
+
+        // The receiving shell carries the handoff; the source page is served.
+        let client = reqwest::Client::builder()
+            .danger_accept_invalid_certs(true)
+            .proxy(reqwest::Proxy::https(&proxy_url)?)
+            .timeout(Duration::from_secs(20))
+            .build()?;
+        let web_shell = client
+            .get(format!(
+                "https://{HANDOFF_WEB_HOST}/v1/contract/web/{contract_key}/"
+            ))
+            .send()
+            .await?
+            .text()
+            .await?;
+        anyhow::ensure!(
+            web_shell.contains("freenetIdentityHandoff(\"https://try.example.test\""),
+            "the receiving origin's shell does not run the handoff: {web_shell}"
+        );
+        let source_page = client
+            .get(format!("https://{HANDOFF_SOURCE_HOST}/v1/hosted/handoff"))
+            .send()
+            .await?;
+        anyhow::ensure!(
+            source_page.status().is_success(),
+            "the handoff source page is not served: {}",
+            source_page.status()
+        );
+
+        let url = format!("https://{HANDOFF_SOURCE_HOST}/");
+        let key = contract_key.clone();
+        tokio::task::spawn_blocking(move || {
+            run_playwright_with(
+                &url,
+                SpecSet::IdentityHandoff,
+                &[
+                    ("FREENET_HTTP_PROXY", proxy_url),
+                    ("FREENET_CONTRACT_KEY", key),
+                ],
             )
         })
         .await??;

@@ -1,0 +1,201 @@
+import { test, expect, type Page } from "@playwright/test";
+
+// Hosted identity handoff, in a real browser (crates/core/src/server/
+// identity_handoff.rs and path_handlers/assets/identity_handoff_*.js).
+//
+// Run only by `identity_handoff_via_playwright` in
+// crates/core/tests/playwright_shell.rs, which starts a hosted node with
+//   identity-handoff-source  = https://try.example.test
+//   identity-handoff-origins = https://web.example.test, https://river.example.test
+// where try. and web. are the node's own hosts and river., app. (same site,
+// not allowlisted) and app.other.test (another site) are custom domains mapped
+// to the fixture by the test DNS. The browser reaches every name through the
+// TLS proxy's CONNECT tunnel (FREENET_HTTP_PROXY), so origins carry no port,
+// as behind a front end on 443.
+//
+// The first test is also the storage-partitioning check: the handoff only
+// works if an iframe of try.example.test inside web.example.test sees
+// try.example.test's own localStorage, which holds only while the two are the
+// same site and the engine does not partition same-site frames.
+//
+// Tagged @identity-handoff: the other passes exclude it.
+
+const proxy = process.env.FREENET_HTTP_PROXY;
+const key = process.env.FREENET_CONTRACT_KEY;
+const SOURCE = "https://try.example.test";
+const WEB = "https://web.example.test";
+const RIVER = "https://river.example.test";
+// A custom domain on the same site that is NOT allowlisted.
+const SAME_SITE_CUSTOM = "https://app.example.test";
+// A third-party custom domain on another site.
+const THIRD_PARTY = "https://app.other.test";
+const TOKEN_KEY = "__freenet_user_token__";
+const HANDOFF_PATH = "/v1/hosted/handoff";
+
+test.use({
+  proxy: proxy ? { server: proxy } : undefined,
+  ignoreHTTPSErrors: true,
+});
+
+test.beforeEach(() => {
+  if (!proxy || !key) {
+    throw new Error(
+      "identity-handoff.spec.ts needs FREENET_HTTP_PROXY and " +
+        "FREENET_CONTRACT_KEY from identity_handoff_via_playwright " +
+        "(playwright_shell.rs)",
+    );
+  }
+});
+
+function shellUrl(origin: string): string {
+  return `${origin}/v1/contract/web/${key}/`;
+}
+
+/** Open the shell, wait for the app, return this origin's stored key. */
+async function shellToken(page: Page, url: string): Promise<string | null> {
+  await page.goto(url);
+  await expect(page.locator("iframe#app")).toBeAttached();
+  await expect(page.frameLocator("iframe#app").locator("#title")).toBeVisible();
+  return page.evaluate((k) => localStorage.getItem(k), TOKEN_KEY);
+}
+
+/** The key stored on the source origin, read without minting one. */
+async function sourceToken(page: Page): Promise<string | null> {
+  await page.goto(`${SOURCE}${HANDOFF_PATH}`);
+  return page.evaluate((k) => localStorage.getItem(k), TOKEN_KEY);
+}
+
+/**
+ * A page at `origin` (served by Playwright, not by the node) that frames the
+ * handoff page exactly as the receiving shell does and records every message
+ * it gets back. Returns those messages after `waitMs`.
+ */
+async function probeFrom(
+  page: Page,
+  origin: string,
+  waitMs = 3000,
+): Promise<unknown[]> {
+  const url = `${origin}/handoff-probe`;
+  await page.route(url, (route) =>
+    route.fulfill({
+      status: 200,
+      contentType: "text/html",
+      body: `<!DOCTYPE html><html><body><script>
+        window.__got = [];
+        window.addEventListener('message', function (ev) {
+          window.__got.push({ origin: ev.origin, data: ev.data });
+        });
+        var f = document.createElement('iframe');
+        f.addEventListener('load', function () {
+          try {
+            f.contentWindow.postMessage(
+              { type: 'freenet-identity-handoff-request' }, '*');
+          } catch (e) {}
+        });
+        f.src = ${JSON.stringify(SOURCE + HANDOFF_PATH)};
+        document.body.appendChild(f);
+      </script></body></html>`,
+    }),
+  );
+  await page.goto(url);
+  await page.waitForTimeout(waitMs);
+  return page.evaluate(() => (window as unknown as { __got: unknown[] }).__got);
+}
+
+test("@identity-handoff a key on the source origin is adopted on web. and river.", async ({
+  page,
+}) => {
+  const t = await shellToken(page, shellUrl(SOURCE));
+  expect(t, "the source shell mints a key").toBeTruthy();
+
+  expect(await shellToken(page, shellUrl(WEB))).toBe(t);
+  // river. is a custom domain: the app is at its root.
+  expect(await shellToken(page, `${RIVER}/`)).toBe(t);
+});
+
+test("@identity-handoff a shell that already has a key does not load the handoff page", async ({
+  page,
+}) => {
+  await shellToken(page, shellUrl(SOURCE));
+  await shellToken(page, shellUrl(WEB));
+  const handoffLoads: string[] = [];
+  page.on("request", (r) => {
+    if (r.url().includes(HANDOFF_PATH)) handoffLoads.push(r.url());
+  });
+  await shellToken(page, shellUrl(WEB));
+  expect(handoffLoads).toEqual([]);
+});
+
+test("@identity-handoff no key on the source: the receiver mints its own, and later keeps it", async ({
+  page,
+}) => {
+  const w = await shellToken(page, shellUrl(WEB));
+  expect(w, "web. mints a key when the source has none").toBeTruthy();
+  expect(
+    await sourceToken(page),
+    "the handoff page never mints on the source",
+  ).toBeNull();
+
+  const t = await shellToken(page, shellUrl(SOURCE));
+  expect(t).toBeTruthy();
+  expect(t).not.toBe(w);
+  // web. already had a key: it is never overwritten.
+  expect(await shellToken(page, shellUrl(WEB))).toBe(w);
+});
+
+test("@identity-handoff New ID on a receiving origin does not fetch the old key back", async ({
+  page,
+}) => {
+  const t = await shellToken(page, shellUrl(SOURCE));
+  expect(await shellToken(page, shellUrl(WEB))).toBe(t);
+
+  page.once("dialog", (d) => d.accept());
+  await page.locator("#fnacctbtn").click();
+  await page.locator("#fnnewid").click();
+  await page.waitForLoadState("load");
+  await expect(page.frameLocator("iframe#app").locator("#title")).toBeVisible();
+  const fresh = await page.evaluate((k) => localStorage.getItem(k), TOKEN_KEY);
+  expect(fresh).toBeTruthy();
+  expect(fresh).not.toBe(t);
+});
+
+test("@identity-handoff only an allowlisted parent gets the key", async ({
+  page,
+}) => {
+  const t = await shellToken(page, shellUrl(SOURCE));
+  expect(t).toBeTruthy();
+
+  // Positive control: the probe works from an allowlisted origin, so the
+  // negative cases below fail for the origin and not for the harness.
+  const allowed = await probeFrom(page, WEB);
+  expect(allowed).toEqual([
+    { origin: SOURCE, data: { type: "freenet-identity-handoff", token: t } },
+  ]);
+
+  // Same site (storage would be shared) but not allowlisted.
+  expect(await probeFrom(page, "https://evil.example.test")).toEqual([]);
+  // Another site.
+  expect(await probeFrom(page, "https://evil.other.test")).toEqual([]);
+});
+
+test("@identity-handoff custom domains not on the allowlist never receive the key", async ({
+  page,
+}) => {
+  const t = await shellToken(page, shellUrl(SOURCE));
+  expect(t).toBeTruthy();
+
+  for (const origin of [THIRD_PARTY, SAME_SITE_CUSTOM]) {
+    const handoffLoads: string[] = [];
+    const onRequest = (r: { url(): string }) => {
+      if (r.url().includes(HANDOFF_PATH)) handoffLoads.push(r.url());
+    };
+    page.on("request", onRequest);
+    const resp = await page.request.get(`${origin}/`);
+    expect(await resp.text()).not.toContain("freenetIdentityHandoff(");
+    const got = await shellToken(page, `${origin}/`);
+    page.off("request", onRequest);
+    expect(got, `${origin} mints its own key`).toBeTruthy();
+    expect(got, `${origin} must not get the source key`).not.toBe(t);
+    expect(handoffLoads, `${origin} never loads the handoff page`).toEqual([]);
+  }
+});

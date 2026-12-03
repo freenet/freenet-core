@@ -1547,6 +1547,7 @@ pub(super) async fn contract_home(
     hosted_mode: bool,
     cache: &WebappCache,
     custom_domain: Option<&super::custom_domains::CustomDomainRequest>,
+    handoff_source: Option<&str>,
 ) -> Result<impl IntoResponse + use<>, WebSocketApiError> {
     let instance_id = ContractInstanceId::from_base58(&key).map_err(|err| {
         debug!("contract_home: Failed to parse contract key: {}", err);
@@ -1595,6 +1596,7 @@ pub(super) async fn contract_home(
         sub_path,
         hosted_mode,
         custom_domain,
+        handoff_source,
     ) {
         Ok(b) => Ok(b.into_response()),
         Err(err) => {
@@ -2361,6 +2363,32 @@ pub(super) fn sanitize_shell_sub_path(sub_path: &str) -> Result<String, WebSocke
     Ok(sub_path.to_string())
 }
 
+/// Test access to the shell HTML for the identity-handoff tests
+/// (`server::identity_handoff::tests`).
+#[cfg(test)]
+pub(crate) async fn shell_html_for_handoff_test(
+    hosted_mode: bool,
+    handoff_source: Option<&str>,
+) -> String {
+    let token = AuthToken::generate();
+    let resp = shell_page_for(
+        &token,
+        "EqJ5YpEEV3XLqEvKWLQHFhGAac2qXzSUoE6k2zbdnXBr",
+        ApiVersion::V1,
+        None,
+        None,
+        hosted_mode,
+        None,
+        handoff_source,
+    )
+    .expect("shell page renders")
+    .into_response();
+    let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .expect("shell body");
+    String::from_utf8(body.to_vec()).expect("shell body is UTF-8")
+}
+
 /// Test-only shorthand for [`shell_page_for`] on a request that did not come
 /// in on a custom domain.
 #[cfg(test)]
@@ -2379,6 +2407,7 @@ fn shell_page(
         query_string,
         sub_path,
         hosted_mode,
+        None,
         None,
     )
 }
@@ -2418,6 +2447,9 @@ fn shell_page_for(
     sub_path: Option<&str>,
     hosted_mode: bool,
     custom_domain: Option<&super::custom_domains::CustomDomainRequest>,
+    // The identity-handoff source origin, when this shell is on a receiving
+    // origin (see `server::identity_handoff`). Only honoured in hosted mode.
+    handoff_source: Option<&str>,
 ) -> Result<impl IntoResponse, WebSocketApiError> {
     let version_prefix = api_version.prefix();
     // For a deep-link reload (#3841) the iframe must load the requested
@@ -2536,6 +2568,35 @@ fn shell_page_for(
                 custom_domain_bridge_options(custom)
             ),
         ),
+    };
+
+    // Identity handoff (`server::identity_handoff`): on a receiving origin the
+    // key is loaded or minted only after the handoff script has asked the
+    // source origin for an existing one, so the token snippet and the bridge
+    // call run inside its completion callback. The snippet declares its `var`
+    // inside that callback, so the global the hosted bar reads is set
+    // explicitly. Hosted mode only: without it there is no token at all.
+    let (user_token_script, bridge_call) = match handoff_source.filter(|_| hosted_mode) {
+        None => (user_token_script, bridge_call),
+        Some(source) => {
+            // A validated origin, JSON-encoded with `<` escaped so it can never
+            // close the `<script>`.
+            let source = serde_json::to_string(source)
+                .unwrap_or_else(|_| "\"\"".to_string())
+                .replace('<', "\\u003c");
+            (
+                format!(
+                    "<script>\n{}\n</script>\n",
+                    super::identity_handoff::RECEIVER_JS
+                ),
+                format!(
+                    "freenetIdentityHandoff({source}, function () {{\n\
+                     {SHELL_USER_TOKEN_JS}\n\
+                     window.__freenet_user_token = __freenet_user_token;\n\
+                     {bridge_call}\n}});"
+                ),
+            )
+        }
     };
 
     // Hosted-mode "shell chrome": a thin, host-controlled bar rendered OUTSIDE
@@ -4034,6 +4095,7 @@ mod tests {
                     None,
                     false,
                     &webapp_cache,
+                    None,
                     None,
                 )
                 .await
@@ -8358,6 +8420,7 @@ mod tests {
                     Some("news/"),
                     false,
                     &test_webapp_cache(),
+                    None,
                     None,
                 )
                 .await
