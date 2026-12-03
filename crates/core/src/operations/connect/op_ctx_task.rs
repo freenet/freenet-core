@@ -6223,10 +6223,21 @@ mod driver_timing_tests {
             fwd_msg,
             NetMessage::V1(NetMessageV1::Connect(ConnectMsg::Request { .. }))
         ));
-        assert!(
-            op_execution.try_recv().is_err(),
-            "concurrent same-upstream retransmit must drop silently, not emit Rejected"
-        );
+        // The winner may also accept the joiner itself (a random decision),
+        // which sends one `Response` upstream. Anything else is the duplicate
+        // leaking through.
+        let mut responses = 0;
+        while let Ok((_, msg, target)) = op_execution.try_recv() {
+            assert!(
+                matches!(
+                    msg,
+                    NetMessage::V1(NetMessageV1::Connect(ConnectMsg::Response { .. }))
+                ) && target == Some(upstream),
+                "concurrent same-upstream retransmit must drop silently, got {msg:?}"
+            );
+            responses += 1;
+        }
+        assert!(responses <= 1, "the joiner was accepted twice");
 
         drop(reply_tx);
         for _ in 0..50 {
