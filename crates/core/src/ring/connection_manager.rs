@@ -822,9 +822,16 @@ pub(crate) struct VersionGateRefusalStats {
     pub summary_first_put_declined_pre_floor: u64,
 }
 
-/// `ceil(min_connections / PUT_TERMINUS_MIN_CONNECTIONS_DIVISOR)`.
-pub(crate) fn put_terminus_floor(min_connections: usize) -> usize {
-    min_connections.div_ceil(ConnectionManager::PUT_TERMINUS_MIN_CONNECTIONS_DIVISOR)
+/// `ceil(min(min_connections, max_connections) / PUT_TERMINUS_MIN_CONNECTIONS_DIVISOR)`.
+///
+/// Measured against "well below the connectivity this node is configured to
+/// reach": a node configured with a `max_connections` below its
+/// `min_connections` cannot reach the latter, so the smaller of the two is the
+/// target. Production is unchanged (min 25 is below max 64 or 200, floor 9).
+pub(crate) fn put_terminus_floor(min_connections: usize, max_connections: usize) -> usize {
+    min_connections
+        .min(max_connections)
+        .div_ceil(ConnectionManager::PUT_TERMINUS_MIN_CONNECTIONS_DIVISOR)
 }
 
 /// The PUT under-connected decision on plain numbers (see
@@ -834,9 +841,10 @@ pub(crate) fn put_terminus_floor(min_connections: usize) -> usize {
 pub(crate) fn put_is_underconnected(
     established_connections: usize,
     min_connections: usize,
+    max_connections: usize,
     min_ready_connections: usize,
 ) -> bool {
-    established_connections < put_terminus_floor(min_connections)
+    established_connections < put_terminus_floor(min_connections, max_connections)
         || (min_ready_connections != 0 && established_connections < min_ready_connections)
 }
 
@@ -3995,13 +4003,14 @@ impl ConnectionManager {
         false
     }
 
-    /// Divisor of `min_connections` below which a PUT relay is under-connected.
+    /// Divisor of the connectivity target (`min(min_connections,
+    /// max_connections)`) below which a PUT relay is under-connected.
     ///
     /// Measured at the default `min_connections` (25): weather-harness PUTs
     /// (n=124, 2026-12-01..02) were found by later GETs 86.7% of the time when
     /// they ended at a peer with <= 8 connections, 97.9% at 9-24 and 98.2% at
     /// 25+. `ceil(25 / 3)` = 9 puts the floor at that boundary. Scaling it as a
-    /// third of `min_connections` for any other configuration is an ASSUMPTION,
+    /// third of the target for any other configuration is an ASSUMPTION,
     /// not a measurement.
     pub(crate) const PUT_TERMINUS_MIN_CONNECTIONS_DIVISOR: usize = 3;
 
@@ -4018,6 +4027,7 @@ impl ConnectionManager {
         put_is_underconnected(
             self.connection_count(),
             self.min_connections,
+            self.max_connections,
             self.min_ready_connections,
         )
     }
@@ -8937,44 +8947,64 @@ mod tests {
         assert!(cm.is_self_ready());
     }
 
-    /// `ceil(min / 3)`: 25 -> 9 (the measured boundary: <= 8 connections is
-    /// under-connected), 24 -> 8, and tiny sim configs round up to at least 1.
+    /// `ceil(min(min, max) / 3)`: 25 -> 9 (the measured boundary: <= 8
+    /// connections is under-connected), 24 -> 8, and tiny configs round up.
+    /// A `max_connections` below `min_connections` lowers the target; a max of
+    /// 0 makes the floor 0, so nothing is under-connected by the floor.
     #[test]
-    fn put_terminus_floor_derives_from_min_connections() {
-        assert_eq!(put_terminus_floor(25), 9);
-        assert_eq!(put_terminus_floor(24), 8);
-        assert_eq!(put_terminus_floor(10), 4);
-        assert_eq!(put_terminus_floor(3), 1);
-        assert_eq!(put_terminus_floor(2), 1);
-        assert_eq!(put_terminus_floor(1), 1);
-        assert_eq!(put_terminus_floor(0), 0);
+    fn put_terminus_floor_derives_from_the_connectivity_target() {
+        // min < max (production: 25 below 64 and 200).
+        assert_eq!(put_terminus_floor(25, 64), 9);
+        assert_eq!(put_terminus_floor(25, 200), 9);
+        assert_eq!(put_terminus_floor(24, 64), 8);
+        assert_eq!(put_terminus_floor(10, 64), 4);
+        assert_eq!(put_terminus_floor(3, 64), 1);
+        assert_eq!(put_terminus_floor(1, 64), 1);
+        assert_eq!(put_terminus_floor(0, 64), 0);
+        // min > max: the node cannot reach min, so max is the target (a sim
+        // regular node: default min 25, max 7).
+        assert_eq!(put_terminus_floor(25, 7), 3);
+        assert_eq!(put_terminus_floor(25, 6), 2);
+        assert_eq!(put_terminus_floor(13, 4), 2);
+        // min == max.
+        assert_eq!(put_terminus_floor(9, 9), 3);
+        // max 0.
+        assert_eq!(put_terminus_floor(25, 0), 0);
     }
 
     #[test]
     fn put_underconnected_boundaries_at_the_derived_floor() {
-        // min_connections 25, readiness gate disabled: floor is 9.
-        assert!(put_is_underconnected(0, 25, 0), "zero connections");
-        assert!(put_is_underconnected(8, 25, 0), "one below the floor");
-        assert!(!put_is_underconnected(9, 25, 0), "at the floor");
-        assert!(!put_is_underconnected(10, 25, 0), "one above the floor");
-        assert!(!put_is_underconnected(64, 25, 0));
-        // min_connections 1: only a node with no connection at all.
-        assert!(put_is_underconnected(0, 1, 0));
-        assert!(!put_is_underconnected(1, 1, 0));
-        // min_connections 2 and 3 (sim configs): floor 1.
-        assert!(put_is_underconnected(0, 2, 0));
-        assert!(!put_is_underconnected(1, 2, 0));
-        assert!(!put_is_underconnected(1, 3, 0));
+        // min 25, max 64, readiness gate disabled: floor is 9.
+        assert!(put_is_underconnected(0, 25, 64, 0), "zero connections");
+        assert!(put_is_underconnected(8, 25, 64, 0), "one below the floor");
+        assert!(!put_is_underconnected(9, 25, 64, 0), "at the floor");
+        assert!(!put_is_underconnected(10, 25, 64, 0), "one above the floor");
+        assert!(!put_is_underconnected(64, 25, 64, 0));
+        // min 1: only a node with no connection at all.
+        assert!(put_is_underconnected(0, 1, 64, 0));
+        assert!(!put_is_underconnected(1, 1, 64, 0));
+        // A sim regular node (min 25, max 7): floor 3, so a converged node with
+        // 3 or more connections is NOT under-connected.
+        assert!(put_is_underconnected(2, 25, 7, 0));
+        assert!(!put_is_underconnected(3, 25, 7, 0));
+        assert!(!put_is_underconnected(7, 25, 7, 0));
+        // max 0: the floor half never fires.
+        assert!(!put_is_underconnected(0, 25, 0, 0));
     }
 
     /// Still joining: below the readiness threshold counts even when the
     /// derived floor is satisfied; a disabled gate (0) adds nothing.
     #[test]
     fn put_underconnected_includes_still_joining() {
-        // floor(6) = 2; readiness gate 5.
-        assert!(put_is_underconnected(4, 6, 5), "joining, above the floor");
-        assert!(!put_is_underconnected(5, 6, 5), "ready");
-        assert!(!put_is_underconnected(4, 6, 0), "gate disabled");
+        // floor(6, 64) = 2; readiness gate 5.
+        assert!(
+            put_is_underconnected(4, 6, 64, 5),
+            "joining, above the floor"
+        );
+        assert!(!put_is_underconnected(5, 6, 64, 5), "ready");
+        assert!(!put_is_underconnected(4, 6, 64, 0), "gate disabled");
+        // Readiness above what max lets the node reach: always joining.
+        assert!(put_is_underconnected(4, 13, 4, 5));
     }
 
     /// The live predicate counts established connections (`connection_count`),
@@ -8982,7 +9012,7 @@ mod tests {
     /// node out of the state.
     #[test]
     fn is_underconnected_counts_established_connections_only() {
-        // min_connections 6 -> floor 2.
+        // min 6, max 10 -> floor 2.
         let cm = make_connection_manager_with_readiness(Some(make_addr(8000)), 6, 10, false, 0);
         assert!(cm.is_underconnected_for_put_terminus(), "no connections");
         let peer = |port: u16| {

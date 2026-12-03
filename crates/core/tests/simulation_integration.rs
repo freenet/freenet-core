@@ -28226,9 +28226,13 @@ fn run_put_stop_sim(seed: u64, cost_window: Option<usize>) -> PutStopRun {
 }
 
 /// [`run_put_stop_sim`], optionally with a sparse middle of the ring: every
-/// node except the originator, the node nearest the key and the gateway keeps
-/// at most 4 connections while its `min_connections` (13, floor 5) says it
-/// should have more, so it is genuinely under-connected for the whole run.
+/// node except the originator and the node nearest the key keeps at most 4
+/// connections while its readiness threshold (`relay_ready_connections`) is 5,
+/// so it is still joining for the whole run and under-connected through the
+/// production decision (`put_is_underconnected`). The floor half does not
+/// apply to it: with max 4 its floor is `ceil(4 / 3)` = 2, which it reaches.
+/// The unsparse run asserts the rule never fires, so every PUT stop in it is
+/// the P3' stop rule's own.
 fn run_put_stop_sim_with(
     seed: u64,
     cost_window: Option<usize>,
@@ -28251,6 +28255,7 @@ fn run_put_stop_sim_with(
         .collect();
 
     let _hook = cost_window.map(freenet::dev_tool::PutCostPickGuard::farthest_of_closest);
+    let forwards_before = freenet::dev_tool::put_underconnected_forward_total_this_thread();
 
     let rt = create_runtime();
     let mut sim = rt.block_on(async {
@@ -28282,7 +28287,9 @@ fn run_put_stop_sim_with(
         );
         for n in 1..=NUM_NODES {
             if n != ranked_pre[0] && n != ranked_pre[NUM_NODES - 1] {
-                sim.with_node_connection_limits(&NodeLabel::node(&network, n), 13, 4);
+                let label = NodeLabel::node(&network, n);
+                sim.with_node_connection_limits(&label, 13, 4);
+                sim.with_node_relay_ready_connections(&label, 5);
             }
         }
     }
@@ -28321,6 +28328,17 @@ fn run_put_stop_sim_with(
         .map(|n| ring_dist(locs[n]))
         .collect();
     host_distances.sort_by(f64::total_cmp);
+    if !sparse {
+        // Sim regular nodes have min_connections 25 (the harness does not pass
+        // the network's min to them) but max 6, so their floor is
+        // `ceil(min(25, 6) / 3)` = 2 and converged nodes are not
+        // under-connected: the P3' stop rule is what ends these PUTs.
+        assert_eq!(
+            freenet::dev_tool::put_underconnected_forward_total_this_thread(),
+            forwards_before,
+            "seed={seed:x}: the under-connected rule fired in a well-connected network"
+        );
+    }
     PutStopRun {
         host_distances,
         nearest_node_distance: ring_dist(locs[ranked[0]]),
@@ -28443,6 +28461,10 @@ fn test_streamed_put_does_not_stop_at_an_under_connected_relay() {
     eprintln!(
         "control: hosts {:?}, nearest node {:.4}, under-connected forwards {control_fired}",
         control.host_distances, control.nearest_node_distance
+    );
+    assert_eq!(
+        control_fired, 0,
+        "control: no relay is under-connected, so the rule must not fire"
     );
     assert!(
         reaches_nearest(&control),
