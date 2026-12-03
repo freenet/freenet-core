@@ -4973,33 +4973,116 @@ mod tests {
     }
 
     #[test]
-    fn freenet_main_wires_tokio_runtime_sizing_and_keep_alive() {
-        let prod: String = production_region(include_str!("freenet.rs"))
-            .lines()
-            .map(|l| l.split("//").next().unwrap_or(""))
-            .collect::<String>()
-            .chars()
-            .filter(|c| !c.is_whitespace())
-            .collect();
-        let builder_call = prod
+    fn run_node_wires_tokio_runtime_sizing_and_keep_alive() {
+        /// Strip `//` line comments and `/* ... */` block comments (respecting
+        /// string literals and nested Rust block comments) so commented-out
+        /// builder calls cannot satisfy the pin.
+        fn strip_rust_comments(src: &str) -> String {
+            let bytes = src.as_bytes();
+            let mut out = String::with_capacity(src.len());
+            let mut i = 0;
+            let mut block_depth = 0usize;
+            let mut in_string = false;
+            while i < bytes.len() {
+                if in_string {
+                    let ch = src[i..].chars().next().unwrap();
+                    out.push(ch);
+                    if ch == '\\' && i + 1 < bytes.len() {
+                        let next = src[i + 1..].chars().next().unwrap();
+                        out.push(next);
+                        i += 1 + next.len_utf8();
+                        continue;
+                    }
+                    if ch == '"' {
+                        in_string = false;
+                    }
+                    i += ch.len_utf8();
+                    continue;
+                }
+                if block_depth > 0 {
+                    if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                        block_depth += 1;
+                        i += 2;
+                    } else if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                        block_depth -= 1;
+                        i += 2;
+                    } else {
+                        if bytes[i] == b'\n' {
+                            out.push('\n');
+                        }
+                        i += 1;
+                    }
+                    continue;
+                }
+                if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+                    i += 2;
+                    while i < bytes.len() && bytes[i] != b'\n' {
+                        i += 1;
+                    }
+                    continue;
+                }
+                if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                    block_depth = 1;
+                    i += 2;
+                    continue;
+                }
+                let ch = src[i..].chars().next().unwrap();
+                if ch == '"' {
+                    in_string = true;
+                }
+                out.push(ch);
+                i += ch.len_utf8();
+            }
+            out
+        }
+
+        let body = fn_body(include_str!("freenet.rs"), "fn run_node(");
+        let flat = squeeze(&strip_rust_comments(body));
+
+        assert_eq!(
+            flat.matches("letruntime_sizing=config_args.tokio_runtime_sizing();")
+                .count(),
+            1,
+            "run_node must resolve runtime_sizing from config_args.tokio_runtime_sizing() once"
+        );
+        assert_eq!(
+            flat.matches("tokio::runtime::Builder::new_multi_thread()")
+                .count(),
+            1,
+            "run_node must construct a single multi-thread Tokio runtime"
+        );
+        let builder_call = flat
             .split_once("tokio::runtime::Builder::new_multi_thread()")
-            .expect("freenet_main must construct a multi-thread Tokio runtime")
+            .expect("run_node must construct a multi-thread Tokio runtime")
             .1;
         let builder_stmt = builder_call
             .split_once(".build()")
             .expect("runtime builder must end with .build()")
             .0;
-        assert!(
-            builder_stmt.contains(".worker_threads(runtime_sizing.worker_threads)"),
-            "runtime builder must wire runtime_sizing.worker_threads"
-        );
-        assert!(
-            builder_stmt.contains(".max_blocking_threads(runtime_sizing.max_blocking_threads)"),
-            "runtime builder must wire runtime_sizing.max_blocking_threads"
-        );
-        assert!(
-            builder_stmt.contains(".thread_keep_alive(runtime_sizing.thread_keep_alive)"),
-            "runtime builder must wire runtime_sizing.thread_keep_alive"
-        );
+
+        for (method, expected) in [
+            (
+                ".worker_threads(",
+                ".worker_threads(runtime_sizing.worker_threads)",
+            ),
+            (
+                ".max_blocking_threads(",
+                ".max_blocking_threads(runtime_sizing.max_blocking_threads)",
+            ),
+            (
+                ".thread_keep_alive(",
+                ".thread_keep_alive(runtime_sizing.thread_keep_alive)",
+            ),
+        ] {
+            assert_eq!(
+                builder_stmt.matches(method).count(),
+                1,
+                "runtime builder must call {method} exactly once (no duplicate override)"
+            );
+            assert!(
+                builder_stmt.contains(expected),
+                "runtime builder must wire {expected}"
+            );
+        }
     }
 }
