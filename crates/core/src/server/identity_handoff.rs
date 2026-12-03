@@ -204,7 +204,7 @@ impl IdentityHandoff {
         self.receivers
             .iter()
             .any(|r| r.authority == authority)
-            .then(|| self.source.origin.as_str())
+            .then_some(self.source.origin.as_str())
     }
 
     /// Whether `headers` name the source host.

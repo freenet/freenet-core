@@ -2439,6 +2439,7 @@ fn custom_domain_bridge_options(custom: &super::custom_domains::CustomDomainRequ
 /// postMessage, providing origin isolation between contracts. When the request
 /// arrived on a custom domain (`custom_domain`), the bridge runs in clean-URL
 /// mode; with `None` the page is what it was before custom domains existed.
+#[allow(clippy::too_many_arguments)]
 fn shell_page_for(
     auth_token: &AuthToken,
     contract_key: &str,
