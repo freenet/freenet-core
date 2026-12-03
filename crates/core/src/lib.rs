@@ -459,6 +459,16 @@ pub mod dev_tool {
     /// before sending a PUT (#4653).
     pub use wasm_runtime::MAX_STATE_SIZE as MAX_CONTRACT_STATE_SIZE;
 
+    /// A node's limits on unpacking a website's archive, re-exported so
+    /// `fdev website publish` refuses a site every node would refuse (#6551).
+    pub use crate::server::app_packaging::{
+        MAX_ARCHIVE_ENTRIES as MAX_WEBSITE_ENTRIES,
+        MAX_ARCHIVE_PATH_BYTES as MAX_WEBSITE_PATH_BYTES,
+        MAX_ARCHIVE_PATH_DEPTH as MAX_WEBSITE_PATH_DEPTH,
+        MAX_UNPACKED_FILE_BYTES as MAX_WEBSITE_FILE_BYTES,
+        MAX_UNPACKED_TOTAL_BYTES as MAX_WEBSITE_UNPACKED_BYTES,
+    };
+
     // Re-export simulation types for test infrastructure
     pub use crate::simulation::{
         FaultConfig, FaultConfigBuilder, Partition, QuicDatagramCut, QuicDatagramDrop,

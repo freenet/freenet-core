@@ -3224,7 +3224,12 @@ mod tests {
             ),
             (
                 "TAR_ENTRY_OVERHEAD_BYTES",
-                "per-entry allowance used to derive the web-app decompressed-stream cap",
+                "per-entry allowance used to derive the web-app decompressed-stream cap and \
+                 charged per entry by the on-disk webapp cache; not resident memory",
+            ),
+            (
+                "MAX_ARCHIVE_PATH_BYTES",
+                "per-entry path-length limit in a web-app archive, not a memory budget",
             ),
             (
                 "MAX_DECOMPRESSED_STREAM_BYTES",
