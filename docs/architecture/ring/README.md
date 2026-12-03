@@ -219,10 +219,12 @@ A relay with a public address also applies an address-scope rule (#6378). It rou
 public joiner only to neighbours it sees on public addresses. It never forwards a joiner it
 sees on a private address: under hairpin NAT that address is the router's, with a port only
 this relay's own flow maps, so the relay accepts the joiner itself if `should_accept`
-allows, and otherwise rejects it (`JoinerOutOfScope`) and the joiner backs off that
-gateway. It also refuses outright a private joiner address that a relay across the
-internet filled in. A joiner left with no in-scope hop is the one case where a relay far
-from the target can be the terminus.
+allows, and otherwise rejects it (`JoinerOutOfScope`). A joiner treats that like any
+relay `Rejected`: its gateway driver backs off the gateway, and at or above
+`min_connections` it also backs off that location. It also refuses outright a private
+joiner address that a relay across the internet filled in. A private joiner, and a public
+one whose only closer neighbours are private, are the cases where a relay far from the
+target can be the terminus.
 
 This ensures the new connection lands near the target the joiner chose, rather than at the
 gateway or an early relay. It does not by itself produce a small-world distribution: the

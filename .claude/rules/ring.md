@@ -691,10 +691,11 @@ desired_location, so the joiner's targeting takes effect:
     address that an upstream seen on a PUBLIC address filled in is refused
     before routing. A rejected PRIVATE joiner carries
     RejectReason::JoinerOutOfScope; a public joiner keeps the topology reason.
-    Exception to "terminus near the target": a joiner left with no in-scope
-    hop (any private joiner, or a public one with only private neighbours
-    closer) makes THIS relay its terminus: accept if should_accept allows,
-    else reject.
+    Exception to "terminus near the target": a PRIVATE joiner makes THIS
+    relay its terminus (accept if should_accept allows, else reject with
+    JoinerOutOfScope); a PUBLIC joiner whose only closer neighbours are
+    private makes it the terminus too, then routes uphill over in-scope
+    neighbours as usual (topology reasons on reject).
     A relay without a public own address (LAN, loopback, every simulation)
     applies no scope rule.
 

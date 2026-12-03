@@ -690,8 +690,8 @@ pub(crate) enum RejectReason {
     /// The joiner's address is private as this relay sees it, and this relay
     /// has a public address (`ScopeFilter`, #6378): either the address was
     /// filled in by a relay across the internet (refused before any routing),
-    /// or this relay observed it itself, may not forward it and could not
-    /// accept it. A policy refusal, not a topology condition. A PUBLIC joiner
+    /// or it came from this relay's packet source or a non-global upstream,
+    /// may not be forwarded and could not be accepted. A policy refusal, not a topology condition. A PUBLIC joiner
     /// whose only hops were removed by the rule gets the ordinary topology
     /// reason, so this one marks private joiners only.
     JoinerOutOfScope,
@@ -956,8 +956,11 @@ impl RelayState {
     }
 
     /// One line per relay decision in which the address-scope rule (#6378)
-    /// turned a neighbour away or refused the joiner. info!, not debug!:
-    /// release builds compile debug out, and this is the only trace of it.
+    /// turned a neighbour away or decided a private joiner. INFO only for a
+    /// rejected private joiner that did not come from a public upstream (the
+    /// #6378 case, the one release builds keep); everything else is debug,
+    /// which release builds compile out. Every scope reject also reaches
+    /// `connect_rejected` telemetry as `JoinerOutOfScope`.
     fn log_scope_exclusions(&self, scope: &ScopeFilter, outcome: &RelayActions) {
         if !scope.excluded_any.get() && !scope.joiner_private {
             return;
@@ -971,9 +974,10 @@ impl RelayState {
         } else {
             "no action"
         };
-        // INFO only for the #6378 case: a private joiner this relay observed
-        // itself and had to reject. Rare, and only a peer that really reaches
-        // this relay on a private address can cause it. A private joiner
+        // INFO only for the #6378 case: a private joiner seen at this relay's
+        // packet source, or filled in by an upstream on a non-global address,
+        // that this relay had to reject. Rare, and only a peer that really
+        // reaches this relay on a private address can cause it. A private joiner
         // accepted here, a public joiner passing over a LAN neighbour (routine
         // on any public relay with one), and the foreign-joiner refusal (which
         // anyone sending a request with a private joiner address can trigger)
@@ -4471,6 +4475,8 @@ mod tests {
             scope: &ScopeFilter,
             _recency: &HashMap<PeerKeyLocation, Instant>,
         ) -> Option<PeerKeyLocation> {
+            let inert = ScopeFilter::new(None, None, SocketAddr::from(([0, 0, 0, 0], 0)));
+            let scope = if self.ignore_scope { &inert } else { scope };
             Self::select(&self.uphill_candidates, &self.uphill_hop, visited, scope)
         }
 
@@ -4712,6 +4718,8 @@ mod tests {
             "[fd00::1]:31337",
             "100.64.0.10:31337",
             "169.254.0.10:31337",
+            "0.0.0.0:31337",
+            "[::]:31337",
         ] {
             let mut state = relay_state_from(HAIRPIN_JOINER);
             let ctx =
@@ -4823,6 +4831,7 @@ mod tests {
         for (ttl, budget) in [
             (5, DEFAULT_UPHILL_BUDGET),
             (1, DEFAULT_UPHILL_BUDGET),
+            (0, DEFAULT_UPHILL_BUDGET),
             (5, 0),
         ] {
             let mut state = relay_state_from(HAIRPIN_JOINER);
@@ -4891,6 +4900,48 @@ mod tests {
             actions.forward.map(|(peer, _)| peer.socket_addr())
         );
         assert!(actions.accept.is_some());
+
+        // Nor uphill, when it cannot accept.
+        let mut state = relay_state_from(HAIRPIN_JOINER);
+        let ctx = TestRelayContext::new(peer_at(PUBLIC_GATEWAY))
+            .accept(false)
+            .ignore_scope()
+            .uphill_candidates(vec![peer_at(PUBLIC_PEER)]);
+        let actions = run_relay(&mut state, &ctx);
+        assert!(
+            actions.forward.is_none(),
+            "routed uphill to {:?}",
+            actions.forward.map(|(peer, _)| peer.socket_addr())
+        );
+        assert_eq!(actions.rejected, Some(RejectReason::JoinerOutOfScope));
+    }
+
+    /// INFO, the line release builds keep, only for a rejected private
+    /// joiner that did not come from a public upstream: the foreign-joiner
+    /// refusal can be triggered by anyone and a public joiner skipping a LAN
+    /// neighbour is routine, so both must stay at debug (#5335).
+    #[test]
+    fn scope_logging_is_info_only_for_a_rejected_local_private_joiner() {
+        const SOURCE: &str = include_str!("connect.rs");
+        let body = fn_body(SOURCE, "fn log_scope_exclusions(");
+        assert_eq!(
+            body.matches("tracing::info!(").count(),
+            1,
+            "exactly one INFO line"
+        );
+        let info_at = body.find("tracing::info!(").expect("checked above");
+        let condition_at = body[..info_at]
+            .rfind("if ")
+            .expect("the INFO line is conditional");
+        let condition: String = body[condition_at..info_at]
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        assert_eq!(
+            condition,
+            "ifscope.joiner_private&&!scope.joiner_unreachable&&outcome.rejected.is_some(){",
+            "the INFO condition changed"
+        );
     }
 
     /// At the second hop a public joiner is handled as at the first: the
@@ -5007,7 +5058,7 @@ mod tests {
     /// The production selectors (`RelayEnv`) apply the filter to the real
     /// candidate pool: with a LAN neighbour closest to the target and a
     /// public one next, a public joiner gets the public one and a hairpin
-    /// joiner the LAN one, on both the next-hop and the uphill paths.
+    /// joiner no hop at all, on both the next-hop and the uphill paths.
     #[test]
     fn relay_env_selects_only_in_scope_neighbours() {
         with_network_status_lock(async {
