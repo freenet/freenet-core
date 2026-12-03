@@ -279,6 +279,19 @@ fn classify_hickory_error(e: &hickory_resolver::net::NetError) -> DnsError {
     }
 }
 
+/// The smallest TTL among an answer's records, including any CNAMEs in the
+/// chain. hickory's cache rewrites each record's TTL to the time remaining
+/// when it serves a cached answer (`DnsLru::get` -> `updated_ttl`), so this
+/// is the remaining lifetime without reading a wall clock. An answer with no
+/// records has a zero TTL.
+fn answer_ttl(records: &[hickory_resolver::proto::rr::Record]) -> Duration {
+    records
+        .iter()
+        .map(|r| Duration::from_secs(u64::from(r.ttl)))
+        .min()
+        .unwrap_or(Duration::ZERO)
+}
+
 impl DnsResolver for HickoryDns {
     fn lookup_txt(
         &self,
@@ -288,9 +301,7 @@ impl DnsResolver for HickoryDns {
         async move {
             match resolver.txt_lookup(fqdn(&name)).await {
                 Ok(lookup) => {
-                    let ttl = lookup
-                        .valid_until()
-                        .saturating_duration_since(std::time::Instant::now());
+                    let ttl = answer_ttl(lookup.answers());
                     let data = lookup
                         .answers()
                         .iter()
@@ -323,9 +334,7 @@ impl DnsResolver for HickoryDns {
         async move {
             match resolver.lookup_ip(fqdn(&name)).await {
                 Ok(lookup) => {
-                    let ttl = lookup
-                        .valid_until()
-                        .saturating_duration_since(std::time::Instant::now());
+                    let ttl = answer_ttl(lookup.as_lookup().answers());
                     let data = lookup.iter().collect::<Vec<_>>();
                     if data.is_empty() {
                         Err(DnsError::NotFound)

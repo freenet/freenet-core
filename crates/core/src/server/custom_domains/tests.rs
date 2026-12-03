@@ -1500,9 +1500,9 @@ async fn check_endpoint_refuses_invalid_input_without_a_lookup() {
     );
 }
 
-/// Yields until `done` holds, panicking with `what` after 10 s of real time.
+/// Yields until `done` holds, panicking with `what` after 10 s.
 async fn spin_until(what: &str, mut done: impl FnMut() -> bool) {
-    let start = std::time::Instant::now();
+    let start = tokio::time::Instant::now();
     while !done() {
         assert!(
             start.elapsed() < Duration::from_secs(10),
@@ -2277,6 +2277,25 @@ fn hickory_errors_are_classified_definite_or_transient() {
             "{e}"
         );
     }
+}
+
+/// A lookup's TTL is the smallest of its records' TTLs, so a CNAME in the
+/// chain with a short TTL bounds the cached mapping. hickory serves cached
+/// answers with record TTLs already reduced to the time remaining.
+#[test]
+fn an_answer_ttl_is_the_smallest_record_ttl() {
+    use hickory_resolver::proto::rr::rdata::{A, CNAME};
+    use hickory_resolver::proto::rr::{Name, RData, Record};
+    let name = Name::from_ascii("app.example.com.").unwrap();
+    let target = Name::from_ascii("try.freenet.org.").unwrap();
+    let records = [
+        Record::from_rdata(name.clone(), 600, RData::CNAME(CNAME(target.clone()))),
+        Record::from_rdata(target.clone(), 45, RData::A(A::new(192, 0, 2, 1))),
+        Record::from_rdata(target, 3000, RData::A(A::new(192, 0, 2, 2))),
+    ];
+    assert_eq!(answer_ttl(&records), Duration::from_secs(45));
+    assert_eq!(answer_ttl(&records[..1]), Duration::from_secs(600));
+    assert_eq!(answer_ttl(&[]), Duration::ZERO);
 }
 
 #[test]
