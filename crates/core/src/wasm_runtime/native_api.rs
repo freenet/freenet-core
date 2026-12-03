@@ -1092,11 +1092,11 @@ pub(super) struct DelegateCallEnv {
     /// "zeroized"; the plaintext is.
     ///
     /// The wipe-on-drop guarantee assumes panics UNWIND. `DelegateEnvGuard`
-    /// (and this field's own drop) run on the unwind path; with
-    /// `panic = "abort"` — commented out in the workspace `Cargo.toml`, but one
-    /// uncomment away — a panic would leave the plaintext unwiped in a dying
-    /// process. Noted because it is true today and would become silently false
-    /// after an unrelated release-profile change.
+    /// (and this field's own drop) run on the unwind path; if someone ever set
+    /// `panic = "abort"` in `[profile.release]` (currently forbidden and
+    /// guarded by `release_manifest_and_profile_guards`), a panic would leave
+    /// the plaintext unwiped in a dying process. Noted because it is true today
+    /// and would become silently false after an unrelated release-profile change.
     ///
     secret_read_memo: std::cell::RefCell<SecretReadMemo>,
     /// Set the first time a secret READ fails with an I/O error rather than the

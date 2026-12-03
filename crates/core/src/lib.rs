@@ -318,16 +318,19 @@ pub mod dev_tool {
     pub use flatbuffers;
     pub use message::Transaction;
     pub use node::testing_impl::SimNat;
+    #[cfg(any(test, feature = "testing", feature = "simulation_tests"))]
+    pub use node::testing_impl::{
+        ControlledSimulationResult, TurmoilConfig, TurmoilResult, run_turmoil_simulation,
+    };
     pub use node::{
         InitPeerNode, NetworkStats, NodeConfig, PeerId,
         testing_impl::{
-            ChurnConfig, ContractDistribution, ControlledEventChain, ControlledSimulationResult,
-            ConvergedContract, ConvergenceResult, DivergedContract, EventChain, EventSummary,
-            FinalStateHandle, NetworkPeer, NodeLabel, OperationStats, OperationSummary,
-            PeerMessage, PeerStatus, PutOperationStats, RunningNode, ScheduledOperation,
-            SimNetwork, SimOperation, TurmoilConfig, TurmoilResult, UpdateOperationStats,
-            check_convergence_from_logs, check_convergence_from_logs_and_state,
-            run_turmoil_simulation,
+            ChurnConfig, ContractDistribution, ControlledEventChain, ConvergedContract,
+            ConvergenceResult, DivergedContract, EventChain, EventSummary, FinalStateHandle,
+            NetworkPeer, NodeLabel, OperationStats, OperationSummary, PeerMessage, PeerStatus,
+            PutOperationStats, RunningNode, ScheduledOperation, SimNetwork, SimOperation,
+            UpdateOperationStats, check_convergence_from_logs,
+            check_convergence_from_logs_and_state,
         },
     };
     pub use ring::Location;

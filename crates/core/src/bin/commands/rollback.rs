@@ -826,8 +826,8 @@ pub fn commit_probation(current_version: &str) {
 /// error (EPIPE once the supervisor's reader is gone; a Windows child that
 /// inherited invalid standard handles), and [`commit_probation`] runs on a
 /// tokio worker. An observability line must never be able to take the process
-/// down: `panic = "abort"` sits commented out in `crates/core/Cargo.toml`, and
-/// under it an EPIPE at t=60s would abort the node, which exits non-zero, which
+/// down: if someone ever enabled `panic = "abort"` in `[profile.release]`,
+/// an EPIPE at t=60s would abort the node, which exits non-zero, which
 /// the post-stop handler scores as a probation CRASH. Three of those roll the
 /// node back, so the announcement of a successful commit would itself have
 /// caused the rollback it reports disarming.
@@ -2215,9 +2215,9 @@ pub(crate) mod tests {
     /// `commit_probation` runs on a tokio worker from `bin/freenet.rs`'s commit
     /// timer, and the panicking form this replaced (`eprintln!`) would unwind it
     /// on EPIPE — which happens once a supervisor's reader is gone, and on a
-    /// Windows child that inherited invalid standard handles. With
-    /// `panic = "abort"` (commented out one line away in `crates/core/
-    /// Cargo.toml`) that unwind becomes a process abort at t=60s: a non-zero
+    /// Windows child that inherited invalid standard handles. If someone ever
+    /// enabled `panic = "abort"` in `[profile.release]`, that unwind would
+    /// become a process abort at t=60s: a non-zero
     /// exit, scored by `handle_post_stop_at` as a probation crash, three of
     /// which roll the node back. The line announcing a successful commit would
     /// have caused the rollback it reports disarming.

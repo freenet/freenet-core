@@ -24,10 +24,36 @@ __attribute__((noinline)) unsigned sentinel_fn(unsigned *a, unsigned n, unsigned
 int main(int argc, char **argv) { return (int)sentinel_fn((unsigned *)argv, 0, (unsigned)argc); }
 EOF
 
-gcc -O3 -march=x86-64 -o "$work/baseline" "$work/fixture.c"
-gcc -O3 -march=x86-64-v2 -o "$work/v2" "$work/fixture.c"
-gcc -O3 -march=x86-64-v3 -o "$work/v3" "$work/fixture.c"
-cp "$work/baseline" "$work/stripped" && strip "$work/stripped"
+gcc -O3 -g -march=x86-64 -o "$work/baseline" "$work/fixture.c" || exit 1
+gcc -O3 -g -march=x86-64-v2 -o "$work/v2" "$work/fixture.c" || exit 1
+gcc -O3 -g -march=x86-64-v3 -o "$work/v3" "$work/fixture.c" || exit 1
+cp "$work/baseline" "$work/stripped" && strip "$work/stripped" || exit 1
+cp "$work/baseline" "$work/baseline_debug_stripped" && strip --strip-debug "$work/baseline_debug_stripped" || exit 1
+cp "$work/v2" "$work/v2_debug_stripped" && strip --strip-debug "$work/v2_debug_stripped" || exit 1
+cp "$work/v3" "$work/v3_debug_stripped" && strip --strip-debug "$work/v3_debug_stripped" || exit 1
+
+# Positive and negative controls for `strip --strip-debug`: verify `-g` actually
+# emitted DWARF in the unstripped fixture, and `strip --strip-debug` removed all
+# `.debug_*` sections while preserving `.symtab`. Capture `readelf` output into a
+# variable instead of piping directly to `grep -q` so `pipefail` cannot trip on
+# SIGPIPE (exit 141) when `grep -q` exits early on a large section table.
+sections="$(readelf -S --wide "$work/baseline")" || exit 1
+if ! grep -q '\.debug_' <<<"$sections"; then
+    echo "not ok - unstripped -g fixture has no .debug_ sections"
+    exit 1
+fi
+for bin in "$work/baseline_debug_stripped" "$work/v2_debug_stripped" "$work/v3_debug_stripped"; do
+    sections="$(readelf -S --wide "$bin")" || exit 1
+    if grep -q '\.debug_' <<<"$sections"; then
+        echo "not ok - $bin still contains .debug_ sections after strip --strip-debug"
+        exit 1
+    fi
+    if ! grep -q '\.symtab' <<<"$sections"; then
+        echo "not ok - $bin lost .symtab after strip --strip-debug"
+        exit 1
+    fi
+done
+echo "ok - strip --strip-debug removes .debug_ sections while keeping .symtab"
 
 # expect EXIT_CODE OUTPUT_SUBSTRING DESCRIPTION -- BINARY
 expect() {
@@ -45,8 +71,11 @@ expect() {
 }
 
 expect 0 'ok   ' 'a baseline build passes' "$work/baseline"
+expect 0 'ok   ' 'a debuginfo-stripped baseline build passes' "$work/baseline_debug_stripped"
 expect 1 'popcnt' 'an x86-64-v2 build fails' "$work/v2"
+expect 1 'popcnt' 'a debuginfo-stripped x86-64-v2 build fails' "$work/v2_debug_stripped"
 expect 1 'above baseline' 'an x86-64-v3 build fails' "$work/v3"
+expect 1 'above baseline' 'a debuginfo-stripped x86-64-v3 build fails' "$work/v3_debug_stripped"
 expect 1 'no symbol matches' 'a stripped binary fails rather than passing' "$work/stripped"
 expect 1 'above baseline' 'one bad binary among several fails' "$work/baseline" "$work/v3"
 
@@ -54,7 +83,7 @@ expect 1 'above baseline' 'one bad binary among several fails' "$work/baseline" 
 # is never called, so it does not matter whether this host can run it.
 build_with_instruction() {
     printf '__attribute__((used, noinline)) void sentinel_fn(void) { __asm__("%s"); }\nint main(void) { return 0; }\n' "$1" >"$work/one.c"
-    gcc -O1 -o "$work/one" "$work/one.c"
+    gcc -O1 -o "$work/one" "$work/one.c" || exit 1
 }
 
 # One instruction from each group in FORBIDDEN, so removing a group fails here.
