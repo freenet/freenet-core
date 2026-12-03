@@ -67,6 +67,16 @@ updates:
     directory: "/"
     schedule:
       interval: "monthly"
+    # Held back on purpose; see freenet-core#6524. Remove an entry when its
+    # reason is gone. These also suppress security update PRs for the same
+    # versions, so check the alerts for these two crates by hand.
+    ignore:
+      # Exact-pinned in Cargo.toml: newer releases change wire-visible hashes.
+      - dependency-name: "ahash"
+        versions: [">0.8.12"]
+      # 1.54.1 hangs a transport test. A later minor is proposed again.
+      - dependency-name: "tokio"
+        versions: ["1.54.x"]
     cooldown:
       default-days: 7
     # Set explicitly: omitting this caps at 5 and silently withholds the rest.
