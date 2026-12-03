@@ -28438,30 +28438,32 @@ fn test_streamed_put_does_not_stop_at_an_under_connected_relay() {
             .first()
             .is_some_and(|d| (d - run.nearest_node_distance).abs() < 1e-3)
     };
-    // Seeds and forced-pick windows that leave the PUT short of the nearest
-    // node without the suppression (verified red on the pre-fix stop rule).
-    for (seed, window, state_len) in [
-        (0x6D57_0002_u64, None, STREAMED_STATE_LEN),
-        (0x6D57_0004, None, STREAMED_STATE_LEN),
-    ] {
+    // An aggregate over seeds: whether a given seed's chain meets an
+    // under-connected relay depends on routing internals that change with main,
+    // so no single seed is asserted to exercise the rule.
+    let mut exercised = 0;
+    for seed in [0x6D57_0002_u64, 0x6D57_0003, 0x6D57_0004] {
         let before = freenet::dev_tool::put_underconnected_forward_total_this_thread();
-        let run = run_put_stop_sim_with(seed, window, true, state_len);
+        let run = run_put_stop_sim_with(seed, None, true, STREAMED_STATE_LEN);
         let fired = freenet::dev_tool::put_underconnected_forward_total_this_thread() - before;
         eprintln!(
-            "seed={seed:x} window={window:?}: hosts {:?}, nearest node {:.4}, under-connected forwards {fired}",
+            "seed={seed:x}: hosts {:?}, nearest node {:.4}, under-connected forwards {fired}",
             run.host_distances, run.nearest_node_distance
         );
-        assert!(
-            fired > 0,
-            "seed={seed:x} window={window:?}: the scenario never exercised an under-connected relay"
-        );
-        assert!(
-            reaches_nearest(&run),
-            "seed={seed:x} window={window:?}: the PUT stopped at an under-connected relay: hosts {:?}, nearest node {:.4}",
-            run.host_distances,
-            run.nearest_node_distance
-        );
+        if fired > 0 {
+            exercised += 1;
+            assert!(
+                reaches_nearest(&run),
+                "seed={seed:x}: the PUT stopped at an under-connected relay: hosts {:?}, nearest node {:.4}",
+                run.host_distances,
+                run.nearest_node_distance
+            );
+        }
     }
+    assert!(
+        exercised > 0,
+        "no seed exercised an under-connected relay: the scenario no longer tests the rule"
+    );
 
     let before = freenet::dev_tool::put_underconnected_forward_total_this_thread();
     let control = run_put_stop_sim_with(0x6D57_0002, None, false, STREAMED_STATE_LEN);
