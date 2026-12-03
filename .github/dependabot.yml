@@ -75,10 +75,12 @@ updates:
       - dependency-name: "ahash"
         versions: [">0.8.12"]
       # 1.53.3 fails a PUT simulation test; 1.54.1 also hangs a transport test.
+      # 1.53.2 passes both, but our RustSec PR check rejects it: RUSTSEC-2026-0386
+      # is fixed only from 1.53.3.
       # A later minor is proposed again. A grouped update can still move the
       # lock file past this while resolving, so check tokio in its Cargo.lock.
       - dependency-name: "tokio"
-        versions: [">= 1.53.3, < 1.55.0"]
+        versions: ["> 1.53.1, < 1.55.0"]
     cooldown:
       default-days: 7
     # Set explicitly: omitting this caps at 5 and silently withholds the rest.
