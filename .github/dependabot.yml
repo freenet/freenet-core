@@ -74,11 +74,13 @@ updates:
       # Exact-pinned in Cargo.toml: newer releases change wire-visible hashes.
       - dependency-name: "ahash"
         versions: [">0.8.12"]
-      # 1.53.3 fails a PUT simulation test; 1.54.1 also hangs a transport test.
-      # 1.53.2 passes both, but our RustSec PR check rejects it: RUSTSEC-2026-0386
-      # is fixed only from 1.53.3.
-      # A later minor is proposed again. A grouped update can still move the
-      # lock file past this while resolving, so check tokio in its Cargo.lock.
+      # Held at 1.53.1. 1.53.3 fails a PUT simulation test and 1.54.1 also hangs
+      # a transport test. 1.53.2 passes both, but the RustSec PR check rejects
+      # it: RUSTSEC-2026-0386 applies to 1.53.1 and 1.53.2 alike, and we accept
+      # it until 1.53.3 or later passes. This also suppresses security update
+      # PRs for these versions. 1.55.0 and later are proposed again. A grouped
+      # update can still move the lock file past this while resolving, so check
+      # tokio in its Cargo.lock.
       - dependency-name: "tokio"
         versions: ["> 1.53.1, < 1.55.0"]
     cooldown:
