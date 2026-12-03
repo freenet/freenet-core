@@ -4349,6 +4349,9 @@ mod tests {
         next_hop_candidates: Vec<PeerKeyLocation>,
         /// As `next_hop_candidates`, for the uphill selection.
         uphill_candidates: Vec<PeerKeyLocation>,
+        /// Selection ignores the scope filter, as a `RelayContext` that
+        /// forgot it would: for the guard `handle_request` keeps itself.
+        ignore_scope: bool,
     }
 
     impl TestRelayContext {
@@ -4363,7 +4366,13 @@ mod tests {
                 admission: Ok(()),
                 next_hop_candidates: Vec::new(),
                 uphill_candidates: Vec::new(),
+                ignore_scope: false,
             }
+        }
+
+        fn ignore_scope(mut self) -> Self {
+            self.ignore_scope = true;
+            self
         }
 
         fn next_hop_candidates(mut self, candidates: Vec<PeerKeyLocation>) -> Self {
@@ -4450,6 +4459,8 @@ mod tests {
             _recency: &HashMap<PeerKeyLocation, Instant>,
             _estimator: &ConnectForwardEstimator,
         ) -> Option<PeerKeyLocation> {
+            let inert = ScopeFilter::new(None, None, SocketAddr::from(([0, 0, 0, 0], 0)));
+            let scope = if self.ignore_scope { &inert } else { scope };
             Self::select(&self.next_hop_candidates, &self.next_hop, visited, scope)
         }
 
@@ -4862,6 +4873,24 @@ mod tests {
         let actions = run_relay(&mut state, &ctx);
         assert!(actions.forward.is_none());
         assert_eq!(actions.rejected, Some(RejectReason::JoinerOutOfScope));
+    }
+
+    /// `handle_request` never forwards a private joiner itself, even through
+    /// a `RelayContext` whose selection ignores the scope filter.
+    #[test]
+    fn a_private_joiner_is_not_forwarded_even_if_selection_ignores_scope() {
+        let mut state = relay_state_from(HAIRPIN_JOINER);
+        let ctx = TestRelayContext::new(peer_at(PUBLIC_GATEWAY))
+            .accept(true)
+            .ignore_scope()
+            .next_hop_candidates(vec![peer_at(PUBLIC_PEER)]);
+        let actions = run_relay(&mut state, &ctx);
+        assert!(
+            actions.forward.is_none(),
+            "forwarded to {:?}",
+            actions.forward.map(|(peer, _)| peer.socket_addr())
+        );
+        assert!(actions.accept.is_some());
     }
 
     /// At the second hop a public joiner is handled as at the first: the
