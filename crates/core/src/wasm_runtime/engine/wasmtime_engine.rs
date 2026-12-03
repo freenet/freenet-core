@@ -961,22 +961,43 @@ impl EpochTickerGate {
         (EpochActivityGuard { gate: self }, now, active_since_ms)
     }
 
-    /// Park on the `Condvar` while `active_guests == 0`, returning `true` once
-    /// at least one guest is active (or `false` when shut down in tests).
-    fn wait_until_active(&self) -> bool {
+    /// Refresh `active_since_ms` when a previously-failed ticker spawn succeeds
+    /// on retry, granting the newly spawned ticker thread a fresh startup grace
+    /// window without clearing an idle `0` state.
+    fn on_ticker_spawned(&self, now_ms: impl FnOnce() -> u64) {
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if state.active_since_ms != 0 {
+            state.active_since_ms = now_ms().max(1);
+        }
+    }
+
+    /// Snapshot `(now_ms, active_since_ms)` under the gate lock so
+    /// [`detect_stale_epoch_ticker`] can be invoked outside `arm_epoch_deadline`
+    /// (for example on a `GuestOverran` backstop timeout).
+    fn snapshot_active_since(&self, now_ms: impl FnOnce() -> u64) -> (u64, u64) {
+        let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        (now_ms(), state.active_since_ms)
+    }
+
+    /// Park on the `Condvar` while `active_guests == 0`, returning
+    /// `Some(parked)` once at least one guest is active (`parked == true` iff
+    /// this call blocked on the `Condvar`), or `None` when shut down in tests.
+    fn wait_until_active(&self) -> Option<bool> {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let mut parked = false;
         loop {
             #[cfg(test)]
             if state.shutdown {
                 state.active_since_ms = 0;
-                return false;
+                return None;
             }
             if state.active_guests > 0 {
-                return true;
+                return Some(parked);
             }
             // Clear active_since_ms only here, inside the ticker thread itself,
             // proving the ticker is alive and observed the transition to idle.
             state.active_since_ms = 0;
+            parked = true;
             state = self.cvar.wait(state).unwrap_or_else(|p| p.into_inner());
         }
     }
@@ -996,6 +1017,14 @@ impl EpochTickerGate {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .active_since_ms
+    }
+
+    #[cfg(test)]
+    fn active_guests(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .active_guests
     }
 }
 
@@ -1039,19 +1068,35 @@ fn epoch_engine_registry() -> &'static Mutex<Vec<EngineWeak>> {
     REG.get_or_init(|| Mutex::new(Vec::new()))
 }
 
+/// Prune dead weak refs from `reg` and append `engine.weak()`, returning the
+/// temporarily upgraded live [`Engine`] handles so the caller drops them
+/// outside the registry mutex (avoiding full engine teardown under the lock).
+fn register_engine_in(reg: &mut Vec<EngineWeak>, engine: &Engine) -> Vec<Engine> {
+    let mut live = Vec::with_capacity(reg.len());
+    reg.retain(|weak| match weak.upgrade() {
+        Some(live_engine) => {
+            live.push(live_engine);
+            true
+        }
+        None => false,
+    });
+    reg.push(engine.weak());
+    live
+}
+
 /// Register `engine` with the global epoch ticker, starting the ticker thread
 /// on first use. Called once per freshly-created backend engine (in
 /// [`WasmtimeEngine::create_engine`]); clones sharing the same backend
 /// (`new_with_shared_backend`) share the one registered weak ref, since
 /// `increment_epoch` on a shared `Engine` covers all its stores.
 fn register_engine_for_epoch(engine: &Engine) {
-    {
+    let live_engines = {
         let mut reg = epoch_engine_registry()
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        reg.retain(|weak| weak.upgrade().is_some());
-        reg.push(engine.weak());
-    }
+        register_engine_in(&mut reg, engine)
+    };
+    drop(live_engines);
     start_epoch_ticker();
 }
 
@@ -1080,13 +1125,32 @@ fn epoch_ticker_reset_after_failed_spawn(started: &AtomicBool) {
 /// Core ticker loop shared between production (`wasm-epoch-ticker`) and
 /// deterministic isolated unit tests.
 ///
-/// Parks on `gate` while zero guests are active; while at least one guest is
-/// active, sleeps `tick_period` before each `on_tick` call so a burst of short
-/// guest calls never triggers extra wakeups or early epoch ticks.
+/// Parks on `gate` with zero wakeups while zero guests are active. Once awake,
+/// anchors ticks to a monotonic `next_tick` schedule so consecutive active
+/// ticks do not accumulate O(N) `thread::sleep` overshoot against
+/// [`WALL_BACKSTOP_MARGIN`], while snapping forward after an OS pause so a
+/// stall never emits a 0ms catch-up burst. If a very fast guest enters and
+/// exits before the woken ticker re-acquires the gate mutex, the ticker
+/// observes `active_guests == 0` and immediately re-parks without ticking.
 fn run_epoch_ticker_loop(gate: &EpochTickerGate, tick_period: Duration, mut on_tick: impl FnMut()) {
-    while gate.wait_until_active() {
-        std::thread::sleep(tick_period);
+    let mut next_tick: Option<Instant> = None;
+    while let Some(parked) = gate.wait_until_active() {
+        let target = match next_tick {
+            Some(t) if !parked => t,
+            _ => Instant::now() + tick_period,
+        };
+        let sleep_for = target.saturating_duration_since(Instant::now());
+        if !sleep_for.is_zero() {
+            std::thread::sleep(sleep_for);
+        }
         on_tick();
+        let candidate = target + tick_period;
+        let now = Instant::now();
+        next_tick = Some(if candidate <= now {
+            now + tick_period
+        } else {
+            candidate
+        });
     }
 }
 
@@ -1109,17 +1173,27 @@ fn start_epoch_ticker() {
                     // disable epoch preemption for the whole process lifetime.
                     // Log and keep ticking instead.
                     let ticked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        let mut reg = epoch_engine_registry()
-                            .lock()
-                            .unwrap_or_else(|p| p.into_inner());
-                        // Increment every live engine's epoch; drop dead weak refs.
-                        reg.retain(|weak| match weak.upgrade() {
-                            Some(engine) => {
-                                engine.increment_epoch();
-                                true
-                            }
-                            None => false,
-                        });
+                        // Collect upgraded Engine handles under the mutex and run
+                        // increment_epoch() + final Engine drops outside the lock
+                        // so heavy Engine teardown never stalls the registry.
+                        let live_engines: Vec<Engine> = {
+                            let mut reg = epoch_engine_registry()
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner());
+                            let mut live = Vec::with_capacity(reg.len());
+                            reg.retain(|weak| match weak.upgrade() {
+                                Some(engine) => {
+                                    live.push(engine);
+                                    true
+                                }
+                                None => false,
+                            });
+                            live
+                        };
+                        for engine in &live_engines {
+                            engine.increment_epoch();
+                        }
+                        drop(live_engines);
                     }));
                     if ticked.is_err() {
                         tracing::error!(
@@ -1135,18 +1209,28 @@ fn start_epoch_ticker() {
                         .store(epoch_ticker_now_ms().max(1), Ordering::Relaxed);
                 });
             });
-        if let Err(e) = spawn {
-            // Thread-spawn failure (e.g. transient thread exhaustion). RESET the
-            // started flag so the next engine registration or guest entry retries
-            // (#4864 round-8): a latched failure would permanently disable
-            // preemption. Meanwhile timeouts fall back to the wall-clock backstop
-            // in `execute_wasm_blocking` (degraded, not broken). The liveness
-            // check in `detect_stale_epoch_ticker` makes a persistent failure loud.
-            epoch_ticker_reset_after_failed_spawn(&EPOCH_TICKER_STARTED);
-            tracing::error!(
-                "failed to spawn wasm-epoch-ticker thread: {e}; will retry on next \
-                 engine registration or guest entry"
-            );
+        match spawn {
+            Ok(_) => {
+                // If an earlier spawn attempt failed and guests pinned an old
+                // active_since_ms, grant this freshly-spawned thread a new
+                // startup grace window so the recovery call does not log a
+                // false dead-ticker error.
+                epoch_ticker_gate().on_ticker_spawned(epoch_ticker_now_ms);
+            }
+            Err(e) => {
+                // Thread-spawn failure (e.g. transient thread exhaustion). RESET
+                // the started flag so the next engine registration or guest entry
+                // retries (#4864 round-8): a latched failure would permanently
+                // disable preemption. Meanwhile timeouts fall back to the
+                // wall-clock backstop in `execute_wasm_blocking` (degraded, not
+                // broken). The liveness check in `detect_stale_epoch_ticker`
+                // makes a persistent failure loud.
+                epoch_ticker_reset_after_failed_spawn(&EPOCH_TICKER_STARTED);
+                tracing::error!(
+                    "failed to spawn wasm-epoch-ticker thread: {e}; will retry on next \
+                     engine registration or guest entry"
+                );
+            }
         }
     }
 }
@@ -1220,6 +1304,15 @@ fn detect_stale_epoch_ticker(now_ms: u64, active_since_ms: u64) {
              guest timeouts now fall back to the wall-clock backstop only"
         );
     }
+}
+
+/// Check epoch-ticker liveness using the current global gate state.
+/// Called from the wall-clock backstop (`GuestWait::GuestOverran`) so a dead
+/// ticker that failed to preempt a lone post-idle runaway guest is logged
+/// immediately rather than waiting for a subsequent guest entry.
+fn check_stale_epoch_ticker_from_gate() {
+    let (now_ms, active_since_ms) = epoch_ticker_gate().snapshot_active_since(epoch_ticker_now_ms);
+    detect_stale_epoch_ticker(now_ms, active_since_ms);
 }
 
 /// Number of epoch ticks that make up one execution deadline: the store traps
@@ -2822,16 +2915,17 @@ impl WasmtimeEngine {
         // Instantiate the module using the pre-configured linker.
         // Arm the epoch deadline before instantiation runs any guest start
         // function (#4861); the store is reused across calls so a stale deadline
-        // would otherwise trap here. Keep the guard scoped to this guest entry.
+        // would otherwise trap here. Keep `_inst_epoch_guard` alive across the
+        // optional `__frnt_set_id` call below so `active_guests` does not bounce
+        // 1 -> 0 -> 1 between the two setup guest entries on an idle node.
         // CRITICAL: Must use instantiate_async() because async_support(true) is enabled.
         // An epoch interrupt here (a runaway module start function) is classified
         // as a timeout, not Instantiation (#4864 review); other errors keep it.
-        let instance = {
-            let _epoch_guard = arm_epoch_deadline(store, epoch_deadline_ticks, Some(id));
+        let _inst_epoch_guard = arm_epoch_deadline(store, epoch_deadline_ticks, Some(id));
+        let instance =
             block_on_async(linker.instantiate_async(&mut *store, module)).map_err(|e| {
                 classify_guest_entry_error(e, |e| WasmError::Instantiation(e.to_string()))
-            })?
-        };
+            })?;
 
         // Call __frnt_set_id to set the instance ID (used for MEM_ADDR lookup).
         // CRITICAL: Must use call_async() because async_support(true) is enabled.
@@ -2851,11 +2945,12 @@ impl WasmtimeEngine {
             // `INSTANCE_SETUP_GUEST_ENTRIES` (2) x max_execution_seconds, and the
             // wall-clock bound `create_instance` passes is sized to match. Adding
             // a third guest entry here means raising that constant too.
-            let _epoch_guard = arm_epoch_deadline(store, epoch_deadline_ticks, Some(id));
+            let _set_id_epoch_guard = arm_epoch_deadline(store, epoch_deadline_ticks, Some(id));
             block_on_async(typed_func.call_async(&mut *store, id)).map_err(|e| {
                 classify_guest_entry_error(e, |e| WasmError::Runtime(e.to_string()))
             })?;
         }
+        drop(_inst_epoch_guard);
 
         // Ensure sufficient memory for the request.
         Self::ensure_memory(store, &instance, req_bytes)?;
@@ -4037,6 +4132,7 @@ where
                     },
                     GuestWait::GuestOverran => {
                         task_handle.abort();
+                        check_stale_epoch_ticker_from_gate();
                         log_backstop_timeout(
                             TimeoutCause::GuestBudget,
                             max_execution_seconds,
@@ -4097,6 +4193,7 @@ where
                     )),
                 },
                 GuestWait::GuestOverran => {
+                    check_stale_epoch_ticker_from_gate();
                     log_backstop_timeout(
                         TimeoutCause::GuestBudget,
                         max_execution_seconds,
@@ -5557,10 +5654,10 @@ mod tests {
         assert_eq!(epoch_deadline_ticks(5.0) - 1, 50);
     }
 
-    /// #4864 round-8: the epoch-ticker start is RETRYABLE — a claim whose spawn
+    /// #4864 round-8: the epoch-ticker start is RETRYABLE: a claim whose spawn
     /// succeeds latches "started"; a claim whose spawn FAILS is reset so a later
-    /// registration retries. Tests the pure state machine over a LOCAL flag (a
-    /// real thread-spawn failure is not forceable in a unit test).
+    /// registration or guest entry retries. Tests the pure state machine over a
+    /// LOCAL flag (a real thread-spawn failure is not forceable in a unit test).
     #[test]
     fn epoch_ticker_claim_retries_after_failed_spawn() {
         use super::{epoch_ticker_reset_after_failed_spawn, epoch_ticker_try_claim};
@@ -5596,7 +5693,8 @@ mod tests {
     /// - never-started (`heartbeat_ms == 0` past the startup window),
     /// - wake after long idle (no false positive on wake, DEAD if still no tick
     ///   after `stale_after_ms`),
-    /// - went-silent mid-burst (`heartbeat_ms >= active_since_ms` aged out).
+    /// - went-silent mid-burst (`heartbeat_ms >= active_since_ms` aged out),
+    /// - concurrent `Relaxed` heartbeat read slightly ahead of `now_ms`.
     #[test]
     fn epoch_ticker_is_dead_covers_silent_and_never_started() {
         use super::epoch_ticker_is_dead;
@@ -5618,6 +5716,10 @@ mod tests {
         // Ticked during burst, then went silent past the window -> DEAD.
         assert!(epoch_ticker_is_dead(5000, 100, 5000 + stale + 1, stale));
 
+        // Heartbeat updated concurrently after `now_ms` was sampled (Relaxed read)
+        // must saturate cleanly and report alive.
+        assert!(!epoch_ticker_is_dead(5100, 100, 5000, stale));
+
         // Waking up after 10 hours parked idle: stale prior heartbeat must NOT
         // trigger a false positive while inside the wake grace window.
         assert!(!epoch_ticker_is_dead(5000, 36_000_000, 36_000_000, stale));
@@ -5637,6 +5739,40 @@ mod tests {
         ));
     }
 
+    /// RAII cleanup guard for isolated ticker threads in unit tests so a
+    /// panicking assertion never strands a background thread.
+    struct IsolatedTickerHandle {
+        gate: Arc<super::EpochTickerGate>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl Drop for IsolatedTickerHandle {
+        fn drop(&mut self) {
+            self.gate.shutdown();
+            if let Some(handle) = self.handle.take() {
+                if let Err(err) = handle.join() {
+                    if !std::thread::panicking() {
+                        std::panic::resume_unwind(err);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Wait up to 5 s for `pred` to become true, performing a final check
+    /// before failing so a slow CI host crossing the deadline right as `pred`
+    /// flips does not flake.
+    fn wait_for_condition(pred: impl Fn() -> bool, desc: &str) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !pred() {
+            if Instant::now() >= deadline {
+                assert!(pred(), "timed out waiting for: {desc}");
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     /// Verify that the ticker parks with zero ticks while idle, wakes promptly
     /// on guest entry, stays awake across overlapping guards until the last
     /// guard drops, clears `active_since_ms` when parking, and wakes again on a
@@ -5648,27 +5784,28 @@ mod tests {
 
         let gate = Arc::new(EpochTickerGate::new());
         let ticks = Arc::new(AtomicU64::new(0));
+        let thread_started = Arc::new(AtomicBool::new(false));
         let tick_period = Duration::from_millis(20);
 
         let gate_bg = Arc::clone(&gate);
         let ticks_bg = Arc::clone(&ticks);
-        let handle = std::thread::spawn(move || {
-            run_epoch_ticker_loop(&gate_bg, tick_period, || {
-                ticks_bg.fetch_add(1, Ordering::SeqCst);
-            });
-        });
-
-        // Helper to wait for a condition with a generous bound so slow CI hosts
-        // never flake while fast hosts complete immediately.
-        let wait_until = |pred: &dyn Fn() -> bool, desc: &str| {
-            let deadline = Instant::now() + Duration::from_secs(2);
-            while !pred() {
-                assert!(Instant::now() < deadline, "timed out waiting for: {desc}");
-                std::thread::sleep(Duration::from_millis(5));
-            }
+        let started_bg = Arc::clone(&thread_started);
+        let ticker = IsolatedTickerHandle {
+            gate: Arc::clone(&gate),
+            handle: Some(std::thread::spawn(move || {
+                started_bg.store(true, Ordering::Release);
+                run_epoch_ticker_loop(&gate_bg, tick_period, || {
+                    ticks_bg.fetch_add(1, Ordering::SeqCst);
+                });
+            })),
         };
 
-        // Phase A: parked at startup -> zero ticks over 5 tick periods.
+        // Phase A: confirm thread actually started and parked at startup ->
+        // zero ticks over 5 tick periods.
+        wait_for_condition(
+            || thread_started.load(Ordering::Acquire),
+            "isolated ticker thread to start",
+        );
         std::thread::sleep(tick_period * 5);
         assert_eq!(
             ticks.load(Ordering::SeqCst),
@@ -5680,8 +5817,8 @@ mod tests {
         // Phase B: entering a guest guard wakes the ticker and advances ticks.
         let (guard1, _now1, active_since1) = gate.enter_with_now(|| 1_000);
         assert_eq!(active_since1, 1_000);
-        wait_until(
-            &|| ticks.load(Ordering::SeqCst) >= 2,
+        wait_for_condition(
+            || ticks.load(Ordering::SeqCst) >= 2,
             "ticker to wake and deliver >= 2 ticks while guard1 is held",
         );
 
@@ -5694,16 +5831,16 @@ mod tests {
         );
         drop(guard1);
         let after_drop1 = ticks.load(Ordering::SeqCst);
-        wait_until(
-            &|| ticks.load(Ordering::SeqCst) >= after_drop1 + 2,
+        wait_for_condition(
+            || ticks.load(Ordering::SeqCst) >= after_drop1 + 2,
             "ticker to keep ticking while guard2 is still active",
         );
 
         // Phase D: dropping the last guard lets the ticker clear active_since_ms
         // and park with zero subsequent ticks.
         drop(guard2);
-        wait_until(
-            &|| gate.active_since_ms() == 0,
+        wait_for_condition(
+            || gate.active_since_ms() == 0,
             "ticker thread to observe idle and clear active_since_ms before parking",
         );
         let ticks_at_park = ticks.load(Ordering::SeqCst);
@@ -5718,16 +5855,12 @@ mod tests {
         // a fresh active_since_ms (no false stale-ticker warning).
         let (guard3, _now3, active_since3) = gate.enter_with_now(|| 36_000_000);
         assert_eq!(active_since3, 36_000_000);
-        wait_until(
-            &|| ticks.load(Ordering::SeqCst) > ticks_at_park,
+        wait_for_condition(
+            || ticks.load(Ordering::SeqCst) > ticks_at_park,
             "ticker to wake for a second active burst after parking",
         );
         drop(guard3);
-
-        gate.shutdown();
-        handle
-            .join()
-            .expect("isolated ticker thread must exit cleanly");
+        drop(ticker);
     }
 
     /// Verify that if the ticker thread is dead or never spawned, `active_since_ms`
@@ -5766,6 +5899,235 @@ mod tests {
         drop(g3);
     }
 
+    /// Boundary tests for `EpochTickerGate`:
+    /// - `now_ms == 0` clamps `active_since_ms` to `1` so first-millisecond
+    ///   guest activity is never mistaken for the `0` parked-idle sentinel.
+    /// - `on_ticker_spawned` leaves an idle `0` gate untouched, while
+    ///   refreshing a stale nonzero `active_since_ms` on successful spawn retry
+    ///   so the recovery call does not log a false dead-ticker error.
+    /// - `snapshot_active_since` returns `(now_ms, active_since_ms)` for
+    ///   out-of-band liveness checks (such as `GuestWait::GuestOverran`).
+    #[test]
+    fn epoch_ticker_gate_clamps_zero_timestamp_and_refreshes_on_spawn_retry() {
+        use super::{EpochTickerGate, epoch_ticker_is_dead};
+
+        let gate = EpochTickerGate::new();
+
+        // Spawning while idle must not falsely mark the gate active.
+        gate.on_ticker_spawned(|| 50);
+        assert_eq!(gate.active_since_ms(), 0);
+
+        // Guest entry at t=0 must clamp active_since_ms to 1 (non-sentinel).
+        let (g1, now1, since1) = gate.enter_with_now(|| 0);
+        assert_eq!(now1, 0);
+        assert_eq!(since1, 1);
+        drop(g1);
+        assert_eq!(gate.active_since_ms(), 1);
+
+        // Simulate a failed initial spawn followed by a successful retry at t=5000.
+        assert!(epoch_ticker_is_dead(
+            0,
+            gate.active_since_ms(),
+            5_000,
+            1_000
+        ));
+        gate.on_ticker_spawned(|| 5_000);
+        let (snap_now, snap_since) = gate.snapshot_active_since(|| 5_000);
+        assert_eq!(snap_now, 5_000);
+        assert_eq!(snap_since, 5_000);
+        assert!(
+            !epoch_ticker_is_dead(0, snap_since, snap_now, 1_000),
+            "successful retry spawn must grant a fresh startup grace window"
+        );
+    }
+
+    /// Verify that a panic unwind while holding `EpochActivityGuard` cleanly
+    /// decrements `active_guests` and lets the ticker re-park.
+    #[test]
+    fn epoch_activity_guard_drops_on_panic_unwind_and_allows_repark() {
+        use super::{EpochTickerGate, run_epoch_ticker_loop};
+
+        let gate = Arc::new(EpochTickerGate::new());
+        let ticks = Arc::new(AtomicU64::new(0));
+        let gate_bg = Arc::clone(&gate);
+        let ticks_bg = Arc::clone(&ticks);
+        let ticker = IsolatedTickerHandle {
+            gate: Arc::clone(&gate),
+            handle: Some(std::thread::spawn(move || {
+                run_epoch_ticker_loop(&gate_bg, Duration::from_millis(15), || {
+                    ticks_bg.fetch_add(1, Ordering::SeqCst);
+                });
+            })),
+        };
+
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let (_guard, _, _) = gate.enter_with_now(|| 100);
+            assert_eq!(gate.active_guests(), 1);
+            wait_for_condition(
+                || ticks.load(Ordering::SeqCst) >= 1,
+                "ticker to tick before simulated panic",
+            );
+            panic!("simulated host panic during guest execution");
+        }));
+        assert!(unwound.is_err());
+        assert_eq!(
+            gate.active_guests(),
+            0,
+            "EpochActivityGuard must decrement active_guests on panic unwind"
+        );
+        wait_for_condition(
+            || gate.active_since_ms() == 0,
+            "ticker to observe idle and re-park after panic unwind",
+        );
+        drop(ticker);
+    }
+
+    /// Stress test concurrent multi-threaded guest entry/exit racing against
+    /// the live ticker loop: verifies no lost wakeups, no unbalanced
+    /// `active_guests`, and clean parking once all worker threads finish.
+    #[test]
+    fn epoch_ticker_gate_handles_concurrent_multithreaded_guests_without_lost_wakeups() {
+        use super::{EpochTickerGate, run_epoch_ticker_loop};
+
+        let gate = Arc::new(EpochTickerGate::new());
+        let ticks = Arc::new(AtomicU64::new(0));
+        let gate_bg = Arc::clone(&gate);
+        let ticks_bg = Arc::clone(&ticks);
+        let ticker = IsolatedTickerHandle {
+            gate: Arc::clone(&gate),
+            handle: Some(std::thread::spawn(move || {
+                run_epoch_ticker_loop(&gate_bg, Duration::from_millis(10), || {
+                    ticks_bg.fetch_add(1, Ordering::SeqCst);
+                });
+            })),
+        };
+
+        let mut workers = Vec::new();
+        for worker_id in 0..8u64 {
+            let gate_w = Arc::clone(&gate);
+            workers.push(std::thread::spawn(move || {
+                for iter in 0..40u64 {
+                    let (_guard, _, _) = gate_w.enter_with_now(|| 1_000 + worker_id * 100 + iter);
+                    if iter % 8 == 0 {
+                        std::thread::sleep(Duration::from_millis(2));
+                    } else {
+                        std::thread::yield_now();
+                    }
+                }
+            }));
+        }
+        for w in workers {
+            w.join().expect("worker thread must not panic");
+        }
+
+        assert_eq!(gate.active_guests(), 0);
+        wait_for_condition(
+            || gate.active_since_ms() == 0,
+            "ticker to park cleanly after concurrent multi-threaded burst",
+        );
+
+        // Confirm the ticker still wakes cleanly after the concurrent churn.
+        let before = ticks.load(Ordering::SeqCst);
+        let (_final_guard, _, _) = gate.enter_with_now(|| 50_000);
+        wait_for_condition(
+            || ticks.load(Ordering::SeqCst) > before,
+            "ticker to wake cleanly after concurrent churn (no lost wakeup)",
+        );
+        drop(_final_guard);
+        drop(ticker);
+    }
+
+    /// Verify `register_engine_in` prunes dropped engines on registration so
+    /// idle engine churn cannot grow the global weak registry unboundedly,
+    /// while keeping live engines registered.
+    #[test]
+    fn register_engine_in_prunes_dead_weak_refs_without_retaining_dropped_engines() {
+        use super::register_engine_in;
+
+        let mut reg: Vec<EngineWeak> = Vec::new();
+        let make_engine = || {
+            let mut cfg = Config::new();
+            cfg.epoch_interruption(true);
+            Engine::new(&cfg).expect("test engine creation")
+        };
+
+        let e1 = make_engine();
+        let e2 = make_engine();
+        let live = register_engine_in(&mut reg, &e1);
+        assert!(live.is_empty());
+        drop(live);
+        let live = register_engine_in(&mut reg, &e2);
+        assert_eq!(live.len(), 1);
+        drop(live);
+        assert_eq!(reg.len(), 2);
+
+        // Drop e1; registering e3 must prune e1's dead weak ref and keep e2 + e3.
+        drop(e1);
+        let e3 = make_engine();
+        let live = register_engine_in(&mut reg, &e3);
+        assert_eq!(
+            live.len(),
+            1,
+            "only e2 should remain alive before adding e3"
+        );
+        drop(live);
+        assert_eq!(
+            reg.len(),
+            2,
+            "dead EngineWeak for dropped e1 must be pruned on registration"
+        );
+        assert!(reg.iter().all(|w| w.upgrade().is_some()));
+
+        drop(e2);
+        drop(e3);
+    }
+
+    /// Extract a comment-stripped top-level function body from `src` before
+    /// `mod tests`, bounded by matching braces (skipping string/char literals)
+    /// and failing closed if truncated.
+    fn scrape_top_level_fn_code(src: &str, fn_sig: &str) -> String {
+        let tests_start = src.find("\nmod tests {").unwrap_or(src.len());
+        let prod = crate::contract::source_pin_util::strip_comments(&src[..tests_start]);
+        let start = prod
+            .find(fn_sig)
+            .unwrap_or_else(|| panic!("top-level `{fn_sig}` not found before `mod tests`"));
+        let rest = &prod[start..];
+        let mut depth = 0i32;
+        let mut seen_open = false;
+        let mut in_string = false;
+        let mut escaped = false;
+        let mut end = rest.len();
+        for (idx, ch) in rest.char_indices() {
+            if in_string {
+                if escaped {
+                    escaped = false;
+                } else if ch == '\\' {
+                    escaped = true;
+                } else if ch == '"' {
+                    in_string = false;
+                }
+                continue;
+            }
+            if ch == '"' {
+                in_string = true;
+            } else if ch == '{' {
+                depth += 1;
+                seen_open = true;
+            } else if ch == '}' {
+                depth -= 1;
+                if seen_open && depth == 0 {
+                    end = idx + 1;
+                    break;
+                }
+            }
+        }
+        assert!(
+            seen_open && depth == 0,
+            "top-level `{fn_sig}` body has unbalanced braces (depth={depth})"
+        );
+        rest[..end].to_string()
+    }
+
     /// #4864 round-8 pin: `start_epoch_ticker` must use the RETRYABLE claim/reset
     /// form (compare_exchange on `EPOCH_TICKER_STARTED` + reset on spawn failure),
     /// NOT a `OnceLock` that latches a failed spawn forever, and must run the
@@ -5773,34 +6135,52 @@ mod tests {
     #[test]
     fn start_epoch_ticker_uses_retryable_claim_not_oncelock() {
         let src = include_str!("wasmtime_engine.rs");
-        let start = src
-            .find("fn start_epoch_ticker(")
-            .expect("start_epoch_ticker not found");
-        let after = &src[start..];
-        let end = after[1..]
-            .find("\nfn ")
-            .map(|i| i + 1)
-            .unwrap_or(after.len());
-        let body = &after[..end];
+        let code = scrape_top_level_fn_code(src, "\nfn start_epoch_ticker(");
+        let squashed: String = code.chars().filter(|c| !c.is_whitespace()).collect();
         assert!(
-            body.contains("epoch_ticker_try_claim(&EPOCH_TICKER_STARTED)"),
+            squashed.contains("epoch_ticker_try_claim(&EPOCH_TICKER_STARTED)"),
             "start_epoch_ticker must claim the spawn via epoch_ticker_try_claim (#4864 round-8)"
         );
         assert!(
-            body.contains("epoch_ticker_reset_after_failed_spawn(&EPOCH_TICKER_STARTED)"),
+            squashed.contains("epoch_ticker_reset_after_failed_spawn(&EPOCH_TICKER_STARTED)"),
             "start_epoch_ticker must RESET the flag on spawn failure so a later \
-             registration retries (#4864 round-8)"
+             registration or guest entry retries (#4864 round-8)"
         );
         assert!(
-            body.contains("run_epoch_ticker_loop(epoch_ticker_gate()"),
+            squashed.contains("run_epoch_ticker_loop(epoch_ticker_gate(),"),
             "start_epoch_ticker must run the idle-parking run_epoch_ticker_loop over \
              epoch_ticker_gate()"
         );
         assert!(
-            !body.contains("OnceLock"),
+            !code.contains("OnceLock"),
             "start_epoch_ticker must NOT gate on a OnceLock: that latches a failed \
              spawn forever and permanently disables epoch preemption"
         );
+    }
+
+    /// Source pin: store creation/refresh sites (`new`, `new_with_shared_backend`,
+    /// `replace_store`) must initialize the store deadline via
+    /// `init_store_epoch_deadline(` without waking `wasm-epoch-ticker` via
+    /// `arm_epoch_deadline(`.
+    #[test]
+    fn store_init_sites_do_not_wake_epoch_ticker() {
+        let src = include_str!("wasmtime_engine.rs");
+        for fn_name in [
+            "fn new(config: &RuntimeConfig, host_mem: bool)",
+            "pub(crate) fn new_with_shared_backend(",
+            "fn replace_store(",
+        ] {
+            let body = scrape_body(src, fn_name);
+            let code = crate::contract::source_pin_util::strip_comments(body);
+            assert!(
+                code.contains("init_store_epoch_deadline("),
+                "`{fn_name}` must initialize the store deadline with init_store_epoch_deadline"
+            );
+            assert!(
+                !code.contains("arm_epoch_deadline("),
+                "`{fn_name}` must NOT call arm_epoch_deadline during idle store init/refresh"
+            );
+        }
     }
 
     /// WAT whose module START function loops forever — exercises an epoch
@@ -5920,6 +6300,144 @@ mod tests {
         entries
     }
 
+    /// Validate that an `arm_epoch_deadline(` call at `arm_pos` in
+    /// comment-stripped `code` binds its returned `EpochActivityGuard` to a
+    /// named local identifier (rejecting `_`, `_: T`, `(_)`, struct patterns,
+    /// and bare calls) AND keeps that binding alive through `entry_pos`
+    /// (rejecting narrower `{ ... }` blocks and explicit `drop(<ident>)` before
+    /// the guest entry).
+    fn validate_guard_binding_and_scope(
+        code: &str,
+        arm_pos: usize,
+        entry_pos: usize,
+    ) -> Result<(), String> {
+        let prefix = &code[..arm_pos];
+        let stmt_start = prefix.rfind([';', '{', '}']).map(|i| i + 1).unwrap_or(0);
+        let stmt = prefix[stmt_start..].trim();
+        let after_let = stmt
+            .strip_prefix("let")
+            .filter(|rest| rest.starts_with(char::is_whitespace))
+            .ok_or_else(|| {
+                format!(
+                    "arm_epoch_deadline at {arm_pos} must be bound by a `let` statement, \
+                     found `{stmt}`"
+                )
+            })?
+            .trim_start();
+        let pat_and_ty = after_let
+            .strip_suffix('=')
+            .ok_or_else(|| {
+                format!(
+                    "arm_epoch_deadline at {arm_pos} must directly initialize a local \
+                     variable (`let <ident> = arm_epoch_deadline(...)`), found `{stmt}`"
+                )
+            })?
+            .trim();
+        let pat_lhs = pat_and_ty
+            .split_once(':')
+            .map(|(lhs, _)| lhs)
+            .unwrap_or(pat_and_ty)
+            .trim();
+        let ident = pat_lhs
+            .strip_prefix("mut")
+            .filter(|rest| rest.starts_with(char::is_whitespace))
+            .map(str::trim_start)
+            .unwrap_or(pat_lhs);
+        let is_valid_ident = !ident.is_empty()
+            && ident != "_"
+            && ident
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+            && ident.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+        if !is_valid_ident {
+            return Err(format!(
+                "arm_epoch_deadline at {arm_pos} must bind to a single named identifier \
+                 (not wildcard `_`, tuple, or struct pattern), found `{pat_and_ty}`"
+            ));
+        }
+
+        let between = &code[arm_pos..entry_pos];
+        let mut depth = 0i32;
+        for ch in between.chars() {
+            if ch == '{' {
+                depth += 1;
+            } else if ch == '}' {
+                depth -= 1;
+                if depth < 0 {
+                    return Err(format!(
+                        "guard `{ident}` armed at {arm_pos} leaves lexical scope before \
+                         guest entry at {entry_pos}"
+                    ));
+                }
+            }
+        }
+
+        let squashed: String = between.chars().filter(|c| !c.is_whitespace()).collect();
+        let drop_call = format!("drop({ident})");
+        if squashed.contains(&drop_call) {
+            return Err(format!(
+                "guard `{ident}` armed at {arm_pos} is explicitly dropped before guest \
+                 entry at {entry_pos}"
+            ));
+        }
+        Ok(())
+    }
+
+    /// Mutation test proving `validate_guard_binding_and_scope` rejects every
+    /// wildcard/scope bypass shape that would drop `EpochActivityGuard` before
+    /// guest entry.
+    #[test]
+    fn guard_binding_pin_rejects_early_drop_and_wildcard_bypasses() {
+        let valid = "let _epoch_guard = arm_epoch_deadline(store, ticks, Some(id)); \
+                     block_on_async(func.call_async(store, ()));";
+        let arm = valid.find("arm_epoch_deadline(").unwrap();
+        let entry = valid.find(".call_async(").unwrap();
+        assert!(validate_guard_binding_and_scope(valid, arm, entry).is_ok());
+
+        for (name, sample) in [
+            (
+                "wildcard let _ =",
+                "let _ = arm_epoch_deadline(store, ticks, Some(id)); func.call_async();",
+            ),
+            (
+                "typed wildcard let _: Guard =",
+                "let _: EpochActivityGuard<'_> = arm_epoch_deadline(store, ticks, Some(id)); \
+                 func.call_async();",
+            ),
+            (
+                "parenthesized wildcard let (_) =",
+                "let (_) = arm_epoch_deadline(store, ticks, Some(id)); func.call_async();",
+            ),
+            (
+                "struct wildcard let EpochActivityGuard { .. } =",
+                "let EpochActivityGuard { .. } = arm_epoch_deadline(store, ticks, Some(id)); \
+                 func.call_async();",
+            ),
+            (
+                "explicit early drop",
+                "let _epoch_guard = arm_epoch_deadline(store, ticks, Some(id)); \
+                 drop(_epoch_guard); func.call_async();",
+            ),
+            (
+                "narrower lexical block",
+                "{ let _epoch_guard = arm_epoch_deadline(store, ticks, Some(id)); } \
+                 func.call_async();",
+            ),
+            (
+                "bare statement",
+                "arm_epoch_deadline(store, ticks, Some(id)); func.call_async();",
+            ),
+        ] {
+            let a = sample.find("arm_epoch_deadline(").unwrap();
+            let e = sample.find(".call_async(").unwrap();
+            assert!(
+                validate_guard_binding_and_scope(sample, a, e).is_err(),
+                "guard-binding pin must reject bypass `{name}`"
+            );
+        }
+    }
+
     /// Source-scrape pin (#4864 review, fix 8 + round-4 P2; extended by #5480):
     /// EVERY guest-entry call site (`instantiate_async` / `call_async`) — not
     /// just the first — MUST be preceded by an `arm_epoch_deadline(` since the
@@ -5937,7 +6455,7 @@ mod tests {
     /// now split, and NEITHER half can pass by being empty:
     ///
     /// - `GUEST_ENTRY_FNS` really do enter the guest: each must contain at least
-    ///   one entry, and every entry must be armed.
+    ///   one entry, and every entry must be armed with a live named guard.
     /// - `DELEGATING_ENTRY_FNS` must contain NO guest entry of their own and
     ///   must hand off to `call_typed_blocking`, which is what keeps the
     ///   safeguards on one mechanism instead of a fifth hand-rolled near-copy.
@@ -5992,50 +6510,40 @@ mod tests {
                 !arms.is_empty(),
                 "`{fn_name}` runs guest code but never calls arm_epoch_deadline (#4864)"
             );
-            // Every arm must bind the returned `EpochActivityGuard` to a named
-            // variable (never `let _ = arm_epoch_deadline(`, which drops the
-            // guard immediately before the guest runs and re-parks the ticker).
-            for &arm_pos in &arms {
-                let prefix_tokens: Vec<&str> = code[..arm_pos].split_whitespace().collect();
-                assert!(
-                    prefix_tokens.last() == Some(&"="),
-                    "`{fn_name}`: arm_epoch_deadline at {arm_pos} must bind its \
-                     EpochActivityGuard to a local variable for the guest scope"
-                );
-                let binding_name = prefix_tokens.get(prefix_tokens.len().saturating_sub(2));
-                assert!(
-                    binding_name != Some(&"_"),
-                    "`{fn_name}`: arm_epoch_deadline at {arm_pos} uses `let _ =`, which \
-                     drops EpochActivityGuard immediately before the guest runs"
-                );
-            }
             // Each guest entry must have an arm SINCE the previous entry (before
-            // the first entry, `prev == 0`).
+            // the first entry, `prev == 0`), bound to a named local whose scope
+            // stays live through the guest entry.
             let mut prev = 0usize;
             for entry_pos in entries {
-                assert!(
-                    arms.iter().any(|&a| a > prev && a < entry_pos),
-                    "`{fn_name}`: guest entry at {entry_pos} has no arm_epoch_deadline \
-                     since the previous guest entry ({prev}): a store reused across \
-                     calls must be re-armed before EACH guest call (#4864 round-4)"
-                );
+                let matching_arm = arms.iter().copied().rfind(|&a| a > prev && a < entry_pos);
+                let arm_pos = matching_arm.unwrap_or_else(|| {
+                    panic!(
+                        "`{fn_name}`: guest entry at {entry_pos} has no arm_epoch_deadline \
+                         since the previous guest entry ({prev}): a store reused across \
+                         calls must be re-armed before EACH guest call (#4864 round-4)"
+                    )
+                });
+                if let Err(reason) = validate_guard_binding_and_scope(&code, arm_pos, entry_pos) {
+                    panic!("`{fn_name}`: {reason}");
+                }
                 prev = entry_pos;
             }
         }
 
         for fn_name in DELEGATING_ENTRY_FNS {
             let body = scrape_body(src, fn_name);
-            let entries = guest_entries(body);
+            let code = crate::contract::source_pin_util::strip_comments(body);
+            let entries = guest_entries(&code);
             assert!(
                 entries.is_empty(),
                 "`{fn_name}` enters the guest directly (`.call_async(` / \
                  `.instantiate_async(` at {entries:?}). Every entry point must go \
                  through `call_typed_blocking` so it gets spawn_blocking, the \
-                 wall-clock backstop and panic capture — a hand-rolled copy is how \
+                 wall-clock backstop and panic capture: a hand-rolled copy is how \
                  delegates drifted without them (#5480)"
             );
             assert!(
-                body.contains("self.call_typed_blocking("),
+                code.contains("self.call_typed_blocking("),
                 "`{fn_name}` must delegate to `call_typed_blocking` (#5480)"
             );
         }
@@ -7289,17 +7797,18 @@ mod tests {
         // body rather than the per-entry-point copies it replaced.
         let fn_name = "fn call_typed_blocking<";
         let body = scrape_body(src, fn_name);
+        let code = crate::contract::source_pin_util::strip_comments(body);
 
-        let ewb = body
+        let ewb = code
             .find("execute_wasm_blocking(")
             .unwrap_or_else(|| panic!("`{fn_name}` must call execute_wasm_blocking"));
-        let arm = body
+        let arm = code
             .find("arm_epoch_deadline(")
             .unwrap_or_else(|| panic!("`{fn_name}` must arm the epoch deadline"));
         assert!(
             arm > ewb,
             "`{fn_name}`: arm_epoch_deadline must be INSIDE the execute_wasm_blocking \
-             closure (after the call), not before it — else queue wait consumes the \
+             closure (after the call), not before it: else queue wait consumes the \
              epoch budget and a healthy contract is quarantined (#4864 round-7)"
         );
 
@@ -7307,13 +7816,13 @@ mod tests {
         // actually runs the guest, i.e. INSIDE the same closure. Installed
         // outside it, it lands on the caller's thread and every delegate host
         // function reads the default -1.
-        let install = body
+        let install = code
             .find("GuestDelegateInstance::install")
             .unwrap_or_else(|| panic!("`{fn_name}` must install the delegate instance id (#5480)"));
         assert!(
             install > ewb,
             "`{fn_name}`: GuestDelegateInstance::install must be INSIDE the \
-             execute_wasm_blocking closure — on the blocking-pool thread that runs \
+             execute_wasm_blocking closure: on the blocking-pool thread that runs \
              the guest, not the caller's thread (#5480)"
         );
         assert!(
