@@ -60,7 +60,7 @@ const TOKEN = '5Hb8vGJ1rQ2kz7mN9pXwYtLcA3dFeR6sUjKhVgB4nCo';
 
 const recv = new Function(
   `${region(receiverSrc, 'identity-handoff:BEGIN', 'identity-handoff:END', 'function isPlausibleToken(')}
-return { isPlausibleToken, tokenFromReply };`,
+return { isPlausibleToken, classifyReply };`,
 )();
 const srcHelpers = new Function(
   `${region(sourceSrc, 'identity-handoff-source:BEGIN', 'identity-handoff-source:END', 'function isPlausibleToken(')}
@@ -87,25 +87,25 @@ for (const [name, fn] of [
 const reply = { type: 'freenet-identity-handoff', token: TOKEN };
 check(
   'reply from the frame on the source origin is accepted',
-  recv.tokenFromReply(reply, SOURCE, true, SOURCE) === TOKEN,
+  recv.classifyReply(reply, SOURCE, true, SOURCE) === TOKEN,
 );
 check(
-  'reply from another origin is refused',
-  recv.tokenFromReply(reply, 'https://evil.example.test', true, SOURCE) ===
-    null,
+  'reply from another origin is ignored',
+  recv.classifyReply(reply, 'https://evil.example.test', true, SOURCE) ===
+    undefined,
 );
 check(
-  'reply from another window is refused',
-  recv.tokenFromReply(reply, SOURCE, false, SOURCE) === null,
+  'reply from another window is ignored',
+  recv.classifyReply(reply, SOURCE, false, SOURCE) === undefined,
 );
 check(
-  'reply of another type is refused',
-  recv.tokenFromReply({ type: 'x', token: TOKEN }, SOURCE, true, SOURCE) ===
-    null,
+  'a message of another type is ignored',
+  recv.classifyReply({ type: 'x', token: TOKEN }, SOURCE, true, SOURCE) ===
+    undefined,
 );
 check(
-  'null token reply yields null',
-  recv.tokenFromReply(
+  'a reply without a key yields null (stop waiting)',
+  recv.classifyReply(
     { type: 'freenet-identity-handoff', token: null },
     SOURCE,
     true,
@@ -113,9 +113,9 @@ check(
   ) === null,
 );
 check(
-  'string data is refused',
-  recv.tokenFromReply('freenet-identity-handoff', SOURCE, true, SOURCE) ===
-    null,
+  'string data is ignored',
+  recv.classifyReply('freenet-identity-handoff', SOURCE, true, SOURCE) ===
+    undefined,
 );
 
 const req = { type: 'freenet-identity-handoff-request' };

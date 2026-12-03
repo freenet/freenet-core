@@ -32,14 +32,18 @@ function freenetIdentityHandoff(sourceOrigin, done) {
     return typeof t === 'string' && /^[\x21-\x7e]{1,1024}$/.test(t);
   }
 
-  // The key carried by a reply from the source page, or null. A reply is
-  // accepted only from the source origin AND from the window of the frame
-  // this shell created, so neither another origin nor another frame of the
-  // source origin can plant a key.
-  function tokenFromReply(data, origin, fromHandoffFrame, source) {
-    if (!fromHandoffFrame || origin !== source) return null;
-    if (!data || typeof data !== 'object') return null;
-    if (data.type !== 'freenet-identity-handoff') return null;
+  // What a message means to the waiting shell:
+  //   undefined - not the reply (another window, another origin, another
+  //               message): ignore it and keep waiting;
+  //   null      - the reply, carrying no usable key: stop waiting;
+  //   a string  - the reply's key.
+  // The reply is accepted only from the source origin AND from the window of
+  // the frame this shell created, so neither another origin nor another frame
+  // of the source origin can plant a key or end the wait.
+  function classifyReply(data, origin, fromHandoffFrame, source) {
+    if (!fromHandoffFrame || origin !== source) return undefined;
+    if (!data || typeof data !== 'object') return undefined;
+    if (data.type !== 'freenet-identity-handoff') return undefined;
     return isPlausibleToken(data.token) ? data.token : null;
   }
   // identity-handoff:END
@@ -71,10 +75,8 @@ function freenetIdentityHandoff(sourceOrigin, done) {
   function onMessage(ev) {
     if (called) return;
     var fromFrame = !!frame.contentWindow && ev.source === frame.contentWindow;
-    if (!fromFrame || ev.origin !== sourceOrigin) return;
-    // Only the reply ends the wait; any other message is ignored.
-    if (!ev.data || ev.data.type !== 'freenet-identity-handoff') return;
-    var token = tokenFromReply(ev.data, ev.origin, fromFrame, sourceOrigin);
+    var token = classifyReply(ev.data, ev.origin, fromFrame, sourceOrigin);
+    if (token === undefined) return;
     try {
       // Another tab of this origin may have stored a key meanwhile; keep it.
       if (token && !localStorage.getItem(TOKEN_KEY)) {
