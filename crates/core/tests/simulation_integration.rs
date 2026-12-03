@@ -28394,8 +28394,8 @@ fn test_streamed_put_does_not_stop_at_an_under_connected_relay() {
     // node without the suppression (verified red on the pre-fix stop rule).
     for (seed, window) in [
         (0x6D57_0002_u64, None),
-        (0x6D57_0002, Some(3)),
         (0x6D57_0003, Some(3)),
+        (0x6D57_0004, None),
     ] {
         let before = freenet::dev_tool::put_underconnected_forward_total();
         let run = run_put_stop_sim_with(seed, window, true);
@@ -28416,7 +28416,7 @@ fn test_streamed_put_does_not_stop_at_an_under_connected_relay() {
         );
     }
 
-    let control = run_put_stop_sim_with(0x6D57_0002, Some(3), false);
+    let control = run_put_stop_sim_with(0x6D57_0003, Some(3), false);
     assert!(
         reaches_nearest(&control),
         "control: the well-connected network must reach the nearest node (hosts {:?}, nearest {:.4})",
