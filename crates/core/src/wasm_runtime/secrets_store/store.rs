@@ -3962,6 +3962,11 @@ pub enum KekResetError {
     NotMismatched(KekCheckState),
     #[error("{0} already exists; wait a second and run the reset again")]
     QuarantineExists(std::path::PathBuf),
+    #[error(
+        "{0} Local secret entries cannot be read, so it cannot be told which ones still \
+         decrypt; fix their permissions or the disk first. Nothing was changed"
+    )]
+    UnreadableEntries(usize),
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
     #[error("secrets index error: {0}")]
@@ -3992,6 +3997,13 @@ pub fn kek_reset(
     if inspection.state != KekCheckState::Mismatch {
         return Err(KekResetError::NotMismatched(inspection.state));
     }
+    // Every entry must be classified, or one left live could be under the old
+    // KEK when the check is recorded for the new one.
+    if let Some(c) = inspection.census
+        && c.io_errors > 0
+    {
+        return Err(KekResetError::UnreadableEntries(c.io_errors));
+    }
     let quarantine = secrets_dir.join(format!("{}{label}", kek_check::QUARANTINE_PREFIX));
     if quarantine.exists() {
         return Err(KekResetError::QuarantineExists(quarantine));
@@ -4014,10 +4026,12 @@ pub fn kek_reset(
         let Some(name) = path.file_name() else {
             continue;
         };
-        fs::rename(path, target.join(name))?;
-        moved += 1;
         // The snapshot history of an undecryptable secret is under the same
-        // key; it goes with it.
+        // key; it goes with it, and BEFORE the blob. If a reset stops in
+        // between, the blob is still live and undecryptable, so the node is
+        // still in a mismatch and a re-run moves it; the other order could
+        // leave the history live after the blob had gone, where later writes
+        // would thin it.
         let snaps = secrets_dir
             .join(delegate)
             .join(crate::wasm_runtime::secret_snapshots::SNAPSHOTS_DIR)
@@ -4027,6 +4041,8 @@ pub fn kek_reset(
             fs::create_dir_all(&snap_target)?;
             fs::rename(&snaps, snap_target.join(name))?;
         }
+        fs::rename(path, target.join(name))?;
+        moved += 1;
         moved_delegates.insert(delegate.clone());
     }
 
@@ -12397,5 +12413,38 @@ mod kek_check_tests {
         let state = establish_kek_check(&dir, &KEK_A, &Secrets::default());
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
         assert_eq!(state, KekCheckState::Unverified);
+    }
+
+    /// A reset with entries it cannot read refuses and moves nothing: one of
+    /// them could be under the old KEK, and recording the new KEK would stop
+    /// the next startup from looking.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn kek_reset_refuses_when_entries_cannot_be_read() {
+        use std::os::unix::fs::PermissionsExt;
+        let (node, d, blob_path, _) = mismatched_node().await;
+        fs::set_permissions(&blob_path, fs::Permissions::from_mode(0o000)).unwrap();
+        if fs::read(&blob_path).is_ok() {
+            // Running as root: permissions do not stop the read.
+            return;
+        }
+        let db = node.db().await;
+        let res = kek_reset(&node.secrets_dir, &db, &KEK_B, &Secrets::default(), "u");
+        fs::set_permissions(&blob_path, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(
+            matches!(res, Err(KekResetError::UnreadableEntries(1))),
+            "{res:?}"
+        );
+        assert!(blob_path.exists());
+        assert!(
+            node.secrets_dir
+                .join(d.encode())
+                .join(KEY_REGISTRY_FILE)
+                .exists()
+        );
+        assert!(
+            kek_check::read_check(&node.secrets_dir, &KEK_B) != CheckFile::Verifies,
+            "the new KEK is not recorded"
+        );
     }
 }
