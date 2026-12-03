@@ -14,10 +14,11 @@
 # baseline is wrong. This samples those functions: it does not see a crate that
 # sets its own -march, or a Rust-level target-cpu change.
 #
-# The binary must keep its symbols, so enabling `strip` in the release profile
-# fails this check. If a dependency update renames or removes a function, the
-# check also fails: replace it in DEFAULT_SENTINELS with another plain C function
-# found with `nm`.
+# The binary must keep its symbol table (`.symtab`), so enabling
+# `strip = "symbols"` or `strip = true` in the release profile fails this check
+# (`strip = "debuginfo"` drops DWARF while keeping `.symtab` intact). If a
+# dependency update renames or removes a function, the check also fails: replace
+# it in DEFAULT_SENTINELS with another plain C function found with `nm`.
 #
 # Usage: check-x86-64-baseline.sh BINARY...
 # BASELINE_SENTINELS overrides the function list (space-separated ERE patterns,

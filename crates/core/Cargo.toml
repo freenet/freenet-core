@@ -48,7 +48,7 @@ aes-gcm = { workspace = true }
 # (P3 of #4381). `zeroize` wipes the derived output buffer; we use the low-level
 # `Argon2::hash_password_into` API (not the PHC-string `password_hash` path) so
 # the feature set is minimal.
-argon2 = { version = "0.6", features = ["zeroize"] }
+argon2 = { version = "0.6", default-features = false, features = ["alloc", "zeroize"] }
 axum = { default-features = false, features = ["http1", "matched-path", "query", "tower-log", "ws", "json"], workspace = true }
 bincode = { workspace = true }
 blake3 = { workspace = true }
@@ -102,7 +102,7 @@ moka = { workspace = true }
 tar = { workspace = true }
 tempfile = { workspace = true }
 thiserror = { workspace = true }
-tokio = { workspace = true, features = ["fs", "macros", "rt-multi-thread", "signal", "sync", "process", "tracing", "time", "test-util"] }
+tokio = { workspace = true, features = ["fs", "macros", "rt-multi-thread", "signal", "sync", "process", "time"] }
 tokio-tungstenite = { workspace = true }
 tokio-util = { workspace = true, features = ["rt"] }
 tower-http = { workspace = true }
@@ -234,7 +234,7 @@ freenet-stdlib = { features = ["net"], workspace = true }
 console-subscriber = { workspace = true, optional = true }
 tokio-stream = { workspace = true, features = ["sync"] }
 freenet-test-network = { workspace = true, optional = true }
-turmoil = { workspace = true }  # Deterministic simulation scheduling (always enabled for SimNetwork)
+turmoil = { workspace = true, optional = true }  # Deterministic simulation scheduling (tests/testing/simulation_tests only)
 lru = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
@@ -307,7 +307,9 @@ statrs = { workspace = true }
 tempfile = { workspace = true }
 test-log = { workspace = true }
 testresult = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }
 tokio-tungstenite = { workspace = true }
+turmoil = { workspace = true }
 # console-subscriber = { version = "0.4" }
 which = { workspace = true }
 wat = { workspace = true }
@@ -363,15 +365,15 @@ winres = "0.1"
 default = ["redb", "trace", "websocket", "wasmtime-backend"]
 sqlite = ["sqlx"]
 trace = ["tracing-subscriber", "tracing-appender"]
-trace-ot = ["opentelemetry-jaeger", "trace", "tracing-opentelemetry"]
+trace-ot = ["opentelemetry-jaeger", "opentelemetry/trace", "opentelemetry_sdk/trace", "trace", "tracing-opentelemetry"]
 websocket = ["axum/ws"]
-testing = ["freenet-stdlib/testing", "parking_lot/deadlock_detection"]
-console-subscriber = ["dep:console-subscriber"]
+testing = ["freenet-stdlib/testing", "parking_lot/deadlock_detection", "dep:turmoil", "tokio/test-util"]
+console-subscriber = ["dep:console-subscriber", "tokio/tracing"]
 test-network = ["dep:freenet-test-network"]
 bench = []  # Exposes internal test infrastructure for benchmarking
 bench_full = []  # Enables full benchmark suite (slow, ~78 min)
 # Feature to enable simulation integration tests (run separately with --test-threads=1)
-simulation_tests = []
+simulation_tests = ["dep:turmoil", "tokio/test-util"]
 # Feature to enable nightly-only tests (long-running, resource-intensive)
 nightly_tests = []
 # jemalloc heap profiling (unix only). Adds profiling support on top of the always-enabled jemalloc allocator.

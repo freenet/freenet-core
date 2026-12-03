@@ -94,9 +94,11 @@ use crate::{
 
 mod in_memory;
 mod network;
+#[cfg(any(test, feature = "testing", feature = "simulation_tests"))]
 pub mod turmoil_runner;
 
 pub use self::network::{NetworkPeer, PeerMessage, PeerStatus};
+#[cfg(any(test, feature = "testing", feature = "simulation_tests"))]
 pub use self::turmoil_runner::{TurmoilConfig, TurmoilResult, run_turmoil_simulation};
 
 pub(crate) type EventId = u32;
@@ -474,6 +476,7 @@ impl ScheduledOperation {
 /// fault injector's time-based rules. Without this the clock stayed at zero for
 /// the whole run, so none of those timers ever fired and a rule starting after
 /// zero never applied.
+#[cfg(any(test, feature = "testing", feature = "simulation_tests"))]
 pub(crate) fn run_turmoil_on_virtual_time(
     sim: &mut turmoil::Sim<'_>,
     time: &VirtualTime,
@@ -584,6 +587,7 @@ fn fault_injection_delivery_decision(
 /// This struct captures the simulation result along with topology snapshots
 /// taken at the end of the simulation (before cleanup). This allows tests
 /// to validate subscription topology after the simulation completes.
+#[cfg(any(test, feature = "testing", feature = "simulation_tests"))]
 pub struct ControlledSimulationResult {
     /// The Turmoil simulation result
     pub turmoil_result: turmoil::Result,
@@ -644,6 +648,7 @@ pub struct ControlledSimulationResult {
 }
 
 /// How a controlled simulation's join-convergence barrier ended.
+#[cfg(any(test, feature = "testing", feature = "simulation_tests"))]
 #[derive(Debug, Clone, Copy)]
 pub struct JoinConvergence {
     /// Whether the target fraction of peers had joined before the cap.
@@ -1639,7 +1644,7 @@ pub struct SimNetwork {
     running_nodes: HashMap<NodeLabel, RunningNode>,
     /// Map from label to socket address for quick lookup
     node_addresses: HashMap<NodeLabel, SocketAddr>,
-    /// Each node's state store, registered by [`Self::run_simulation`] so a
+    /// Each node's state store, registered by `Self::run_simulation` so a
     /// convergence check can read what every node ACTUALLY holds at the end
     /// of the run. See [`FinalStateHandle`].
     final_states: FinalStateHandle,
@@ -1674,7 +1679,7 @@ pub struct SimNetwork {
     /// Optional churn (crash/restart) configuration for the chaos driver.
     churn_config: Option<ChurnConfig>,
     /// Optional pre-operation join-convergence barrier for
-    /// [`run_controlled_simulation`](Self::run_controlled_simulation). When
+    /// `Self::run_controlled_simulation`. When
     /// `Some((min_fraction, max_wait))`, the controlled-event client waits —
     /// before firing any scheduled operation — until at least `min_fraction`
     /// of the network's peers have completed their network join, or `max_wait`
@@ -3181,7 +3186,7 @@ impl SimNetwork {
     /// other sim is left untouched and cannot be perturbed by migration load.
     /// Like `with_governance_config`, this patches the already-built node/gateway
     /// configs (config_* ran during construction with the disabled default).
-    /// Make [`run_controlled_simulation`](Self::run_controlled_simulation) wait
+    /// Make `Self::run_controlled_simulation` wait
     /// for the ring to form before firing any scheduled operation: the
     /// controlled-event client blocks until at least `min_fraction` of this
     /// network's peers (gateways + nodes) have joined — registered a topology
@@ -5177,8 +5182,8 @@ impl SimNetwork {
     }
 
     /// Handle to every node's state store, populated by
-    /// [`Self::run_simulation`], [`Self::run_controlled_simulation`] and
-    /// [`Self::run_simulation_direct`]. Take it before the run (the run
+    /// `Self::run_simulation`, `Self::run_controlled_simulation`, and
+    /// `Self::run_simulation_direct`. Take it before the run (the run
     /// consumes the network) and pass it to
     /// [`check_convergence_from_logs_and_state`].
     pub fn final_state_handle(&self) -> FinalStateHandle {
@@ -5872,6 +5877,7 @@ impl SimNetwork {
     /// - Reproducing bugs
     /// - Property-based testing
     /// - CI reliability
+    #[cfg(any(test, feature = "testing", feature = "simulation_tests"))]
     pub fn run_simulation<R, F, Fut>(
         mut self,
         seed: u64,
@@ -8247,7 +8253,7 @@ pub async fn check_convergence_from_logs(
     }
 }
 
-/// Every node's state store from a [`SimNetwork::run_simulation`] run, keyed
+/// Every node's state store from a `SimNetwork::run_simulation` run, keyed
 /// by the node's address (the same address its event-log entries carry).
 ///
 /// Exists because the log alone cannot say what a node holds at the end. A
@@ -8278,6 +8284,7 @@ impl FinalStateHandle {
     /// Register a node's store under the address its event-log entries carry.
     /// Callers index `node_addresses` directly, so a node with no address
     /// panics instead of being silently left out of the state-based check.
+    #[cfg(any(test, feature = "testing", feature = "simulation_tests"))]
     fn register(&self, addr: &SocketAddr, storage: &crate::wasm_runtime::MockStateStorage) {
         self.0
             .lock()

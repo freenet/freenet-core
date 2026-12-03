@@ -50,7 +50,7 @@
 //! - Simpler compiler = smaller attack surface
 //! - Optimization passes add complexity (even though Cranelift's are security-hardened)
 //! - For untrusted code, we prioritize safety over performance
-//! - Memory benefits come from pooling and compact code generation, not optimizations
+//! - Memory benefits come from bounded on-demand reservations and explicit cleanup, not optimizations
 //! - Fast, minimal optimization for maximum safety
 //!
 //! **Alternatives considered:**
@@ -2734,12 +2734,24 @@ impl WasmtimeEngine {
         // Accept exactly the WebAssembly proposals the scan accepts (see
         // `compile_limits::accepted_features`); every other proposal is refused
         // as invalid, both by the scan and by this engine.
+        // Note: `gc`, `threads`, and `component-model` are compiled out in
+        // workspace `Cargo.toml`. Disable their `WasmFeatures` bits explicitly
+        // via `Config::wasm_features` anyway so downstream Cargo feature
+        // unification (when `freenet` is depended on as a library) cannot
+        // silently re-enable them, and because wasmtime 48 still defaults
+        // `FUNCTION_REFERENCES` to on even with `gc` compiled out.
         wasmtime_config
-            .wasm_exceptions(false)
             .wasm_gc(false)
-            .wasm_function_references(false)
+            .wasm_features(
+                wasmtime::WasmFeatures::FUNCTION_REFERENCES
+                    | wasmtime::WasmFeatures::GC_TYPES
+                    | wasmtime::WasmFeatures::EXCEPTIONS
+                    | wasmtime::WasmFeatures::THREADS
+                    | wasmtime::WasmFeatures::COMPONENT_MODEL
+                    | wasmtime::WasmFeatures::CM_ASYNC,
+                false,
+            )
             .wasm_tail_call(false)
-            .wasm_threads(false)
             .wasm_shared_everything_threads(false)
             .wasm_memory64(false)
             .wasm_multi_memory(false)
@@ -2747,8 +2759,7 @@ impl WasmtimeEngine {
             .wasm_extended_const(false)
             .wasm_wide_arithmetic(false)
             .wasm_stack_switching(false)
-            .wasm_custom_page_sizes(false)
-            .wasm_component_model(false);
+            .wasm_custom_page_sizes(false);
 
         // Set memory limits via config
         // async_stack_size must exceed max_wasm_stack
@@ -2808,7 +2819,7 @@ impl WasmtimeEngine {
 
         // Use OptLevel::None for maximum security with untrusted code
         // Simpler compiler = smaller attack surface
-        // Memory benefits come from pooling and proper cleanup, not optimizations
+        // Memory benefits come from bounded on-demand reservations and proper cleanup, not optimizations
         wasmtime_config.cranelift_opt_level(OptLevel::None);
 
         // Disable native (DWARF) unwind-info registration (#4549).
@@ -4824,6 +4835,11 @@ mod tests {
     fn the_engine_refuses_the_proposals_the_scan_refuses() {
         let config = RuntimeConfig::default();
         let (engine, _, _) = WasmtimeEngine::create_engine(&config).unwrap();
+        assert_eq!(
+            engine.get_wasm_features(),
+            crate::wasm_runtime::engine::compile_limits::accepted_features(),
+            "engine WasmFeatures must match compile_limits::accepted_features() bit-for-bit"
+        );
         for (name, text) in [
             (
                 "tail calls",
@@ -8162,12 +8178,12 @@ mod tests {
     }
 
     #[test]
-    fn test_pooling_allocation_enabled() {
-        // Verify that our pooling configuration is actually applied
+    fn test_on_demand_allocation_reusable() {
+        // Verify repeated module instantiation succeeds under OnDemand allocation
+        // (pooling-allocator is intentionally compiled out in Cargo.toml).
         let config = RuntimeConfig::default();
         let (engine, _, _) = WasmtimeEngine::create_engine(&config).unwrap();
 
-        // Compile and instantiate multiple times - pooling should reuse memory
         // Must use instantiate_async + block_on_async because async_support is enabled
         for _ in 0..5 {
             let module = Module::new(&engine, SIMPLE_WASM).unwrap();
@@ -8177,8 +8193,226 @@ mod tests {
             let instance = block_on_async(linker.instantiate_async(&mut store, &module));
             assert!(
                 instance.is_ok(),
-                "Instance creation should succeed with pooling"
+                "Instance creation should succeed with OnDemand allocation"
             );
+        }
+    }
+
+    /// Guard release profile and shipped feature invariants in workspace and
+    /// core manifests so PR CI catches regressions that `cross-compile.yml`
+    /// only exercises on `main`.
+    #[test]
+    fn release_manifest_and_profile_guards() {
+        let core_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let workspace_toml_str = std::fs::read_to_string(core_dir.join("../../Cargo.toml"))
+            .expect("read workspace Cargo.toml");
+        let core_toml_str =
+            std::fs::read_to_string(core_dir.join("Cargo.toml")).expect("read core Cargo.toml");
+        let workspace_toml: toml::Value =
+            toml::from_str(&workspace_toml_str).expect("parse workspace Cargo.toml");
+        let core_toml: toml::Value = toml::from_str(&core_toml_str).expect("parse core Cargo.toml");
+
+        let feature_list = |table: &toml::Value, field: &str| -> Vec<String> {
+            table
+                .get(field)
+                .and_then(toml::Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(toml::Value::as_str)
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+
+        // 1. `[profile.release]` must keep `strip = "debuginfo"` (dropping DWARF
+        //    while keeping `.symtab` for check-x86-64-baseline.sh) and keep
+        //    `panic = "unwind"` for catch_unwind / worker panic capture.
+        let release = workspace_toml
+            .get("profile")
+            .and_then(|p| p.get("release"))
+            .expect("workspace [profile.release] must exist");
+        assert_eq!(
+            release.get("strip").and_then(toml::Value::as_str),
+            Some("debuginfo"),
+            "[profile.release] strip must stay \"debuginfo\" (not \"symbols\"/true which breaks check-x86-64-baseline.sh, and not removed)"
+        );
+        assert_ne!(
+            release.get("panic").and_then(toml::Value::as_str),
+            Some("abort"),
+            "[profile.release] panic = \"abort\" breaks catch_unwind in the WASM runtime"
+        );
+
+        // 2. Workspace and core `wasmtime` must keep default-features disabled
+        //    and omit pruned features that bloat shipped binaries or widen
+        //    attack surface.
+        let workspace_deps = workspace_toml
+            .get("workspace")
+            .and_then(|w| w.get("dependencies"))
+            .expect("workspace.dependencies must exist");
+        let core_deps = core_toml
+            .get("dependencies")
+            .expect("core [dependencies] must exist");
+
+        let forbidden_wasmtime: &[&str] = &[
+            "addr2line",
+            "compile-time-builtins",
+            "component-model",
+            "component-model-async",
+            "coredump",
+            "debug",
+            "debug-builtins",
+            "default",
+            "demangle",
+            "gc",
+            "gc-copying",
+            "gc-drc",
+            "gc-null",
+            "pooling-allocator",
+            "profiling",
+            "stack-switching",
+            "threads",
+            "wat",
+            "wit-parser",
+        ];
+
+        let ws_wasmtime = workspace_deps
+            .get("wasmtime")
+            .expect("workspace.dependencies.wasmtime must exist");
+        assert_eq!(
+            ws_wasmtime
+                .get("default-features")
+                .and_then(toml::Value::as_bool),
+            Some(false),
+            "workspace wasmtime must set default-features = false"
+        );
+        let ws_wasmtime_features = feature_list(ws_wasmtime, "features");
+        for forbidden in forbidden_wasmtime {
+            assert!(
+                !ws_wasmtime_features.iter().any(|f| f == forbidden),
+                "workspace wasmtime must not re-enable pruned feature `{forbidden}`"
+            );
+        }
+
+        let core_wasmtime = core_deps
+            .get("wasmtime")
+            .expect("core dependencies.wasmtime must exist");
+        let core_wasmtime_inherits_ws = core_wasmtime
+            .get("workspace")
+            .and_then(toml::Value::as_bool)
+            == Some(true);
+        let core_wasmtime_default_features = [
+            core_wasmtime
+                .get("default-features")
+                .and_then(toml::Value::as_bool),
+            core_wasmtime
+                .get("default_features")
+                .and_then(toml::Value::as_bool),
+        ];
+        assert!(
+            !core_wasmtime_default_features.contains(&Some(true))
+                && (core_wasmtime_inherits_ws
+                    || core_wasmtime_default_features.contains(&Some(false))),
+            "core wasmtime must inherit workspace default-features = false or explicitly set default-features = false"
+        );
+        let core_wasmtime_features = feature_list(core_wasmtime, "features");
+        for forbidden in forbidden_wasmtime {
+            assert!(
+                !core_wasmtime_features.iter().any(|f| f == forbidden),
+                "core dependencies.wasmtime must not re-enable pruned feature `{forbidden}`"
+            );
+        }
+
+        // 3. `turmoil` and `console-subscriber` must remain optional and
+        //    excluded from the transitive closure of core `[features].default`.
+        for opt_dep in ["turmoil", "console-subscriber"] {
+            assert_eq!(
+                core_deps
+                    .get(opt_dep)
+                    .and_then(|t| t.get("optional"))
+                    .and_then(toml::Value::as_bool),
+                Some(true),
+                "crates/core/Cargo.toml {opt_dep} dependency must stay optional = true"
+            );
+        }
+
+        let features_table = core_toml
+            .get("features")
+            .and_then(toml::Value::as_table)
+            .expect("core [features] must be a table");
+        let mut reachable = std::collections::HashSet::new();
+        let mut queue = std::collections::VecDeque::from([String::from("default")]);
+        while let Some(feat) = queue.pop_front() {
+            if !reachable.insert(feat.clone()) {
+                continue;
+            }
+            if let Some(entries) = features_table.get(&feat).and_then(toml::Value::as_array) {
+                for entry in entries.iter().filter_map(toml::Value::as_str) {
+                    if !reachable.contains(entry) {
+                        queue.push_back(entry.to_string());
+                    }
+                }
+            }
+        }
+        // Reject non-weak `opt_dep/<feat>` activations on optional test/console deps.
+        for entry in &reachable {
+            assert!(
+                !entry.starts_with("turmoil/") && !entry.starts_with("console-subscriber/"),
+                "core default feature closure must not activate optional dep via `{entry}`"
+            );
+        }
+        // Normalize weak dependency feature syntax (`dep?/feat` -> `dep/feat`)
+        // so both direct and weak activations are caught uniformly.
+        let normalized_reachable: std::collections::HashSet<String> = reachable
+            .iter()
+            .map(|entry| entry.replacen("?/", "/", 1))
+            .collect();
+        for forbidden_default in [
+            "turmoil",
+            "dep:turmoil",
+            "testing",
+            "simulation_tests",
+            "console-subscriber",
+            "dep:console-subscriber",
+            "tokio/test-util",
+            "tokio/tracing",
+        ] {
+            assert!(
+                !normalized_reachable.contains(forbidden_default),
+                "core default feature closure must not activate `{forbidden_default}`"
+            );
+        }
+        for forbidden in forbidden_wasmtime {
+            let qualified = format!("wasmtime/{forbidden}");
+            assert!(
+                !normalized_reachable.contains(&qualified),
+                "core default feature closure must not activate `{qualified}`"
+            );
+        }
+
+        // 4. Both workspace and core default `tokio` dependencies must omit
+        //    `test-util` and `tracing`.
+        for (label, dep) in [
+            (
+                "workspace [workspace.dependencies].tokio",
+                workspace_deps
+                    .get("tokio")
+                    .expect("workspace.dependencies.tokio must exist"),
+            ),
+            (
+                "core [dependencies].tokio",
+                core_deps
+                    .get("tokio")
+                    .expect("core dependencies.tokio must exist"),
+            ),
+        ] {
+            let tokio_features = feature_list(dep, "features");
+            for forbidden in ["test-util", "tracing"] {
+                assert!(
+                    !tokio_features.iter().any(|f| f == forbidden),
+                    "{label} must not enable `{forbidden}` by default"
+                );
+            }
         }
     }
 

@@ -12,8 +12,8 @@
 //!
 //! # Usage
 //!
-//! Turmoil is always enabled for SimNetwork. Use `SimNetwork::run_simulation()`
-//! to execute a deterministic simulation:
+//! Turmoil is enabled under `test`, `testing`, and `simulation_tests`. Use
+//! `SimNetwork::run_simulation()` to execute a deterministic simulation:
 //!
 //! ```ignore
 //! use freenet::dev_tool::SimNetwork;

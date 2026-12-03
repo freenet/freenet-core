@@ -103,13 +103,13 @@ rand_core10 = { package = "rand_core", version = "0.10" }
 
 # Observability
 async-trait = "0.1"
-opentelemetry = "0.32"
+opentelemetry = { version = "0.32", default-features = false, features = ["metrics"] }
 # Trait/types only (HttpClient for the per-request auth wrapper); its reqwest
 # integration targets reqwest 0.13 and the workspace is on 0.12, so no features.
 opentelemetry-http = "0.32"
 opentelemetry-jaeger = "0.22"
 opentelemetry-otlp = { version = "0.32.0", default-features = false }
-opentelemetry_sdk = { version = "0.32", features = ["rt-tokio"] }
+opentelemetry_sdk = { version = "0.32", default-features = false, features = ["metrics", "rt-tokio"] }
 tracing = "0.1"
 # Bumping this? Re-read `rolling.rs`'s `impl io::Write for
 # RollingFileAppender` first. The log pruner's GC-exemption argument
@@ -124,16 +124,16 @@ tracing-subscriber = "0.3"
 console-subscriber = "0.5.0"
 
 # WASM
-# v43.0.1 has a linker error on macOS x86_64 cross-compilation due to the
-# stack-switching feature (undefined symbol wasmtime_continuation_start).
-# Disable default features and re-enable all defaults except stack-switching.
-# TODO: Re-enable default features once upstream fixes the linker regression.
+# Minimal wasmtime feature set: excludes component-model, gc (and all GC
+# collectors), threads, pooling-allocator, profiling,
+# debug/coredump/addr2line/demangle, and stack-switching (which also avoids
+# the macOS x86_64 cross-compile linker regression). Compiling these out drops
+# unused transitive crates and runtime code; `wasmtime_engine` also disables
+# `WasmFeatures::FUNCTION_REFERENCES` via `Config::wasm_features` (which is not
+# `gc`-gated) to match `compile_limits::accepted_features` bit-for-bit.
 wasmtime = { version = "48", default-features = false, features = [
     "anyhow", "async", "backtrace", "cache", "cranelift",
-    "compile-time-builtins", "component-model", "component-model-async",
-    "coredump", "debug", "debug-builtins", "demangle", "addr2line",
-    "gc", "gc-drc", "gc-null", "parallel-compilation", "pooling-allocator",
-    "profiling", "runtime", "std", "threads",
+    "parallel-compilation", "runtime", "std",
 ] }
 # Lightweight WASM section parser used to reject debug-compiled contracts at
 # PUT time (crates/core/src/client_events.rs::contains_debug_sections) and to
@@ -149,8 +149,8 @@ wasmtime = { version = "48", default-features = false, features = [
 # carries two different versions for the two consumers.
 wasmparser = "0.254"
 # Test-only WAT assembler, so a fixture module can state its imports in text
-# rather than as hand-encoded LEB128. Already in the lock file: wasmtime's
-# "wat" feature above pulls the same crate, so this adds no new build.
+# rather than as hand-encoded LEB128. Kept in `[dev-dependencies]` so it stays
+# out of shipped release binaries.
 wat = "1"
 # Bounded compile thread pool (crates/core/src/wasm_runtime/engine/wasmtime_engine.rs).
 rayon = "1"
@@ -281,9 +281,17 @@ hkdf = "0.13"
 [profile.dev.package."*"]
 opt-level = 3
 
-# [profile.release]
-# strip = true
-# opt-level = "z"
-# lto = true
-# codegen-units = 1
-# panic = "abort"
+# `strip = "debuginfo"` drops DWARF sections from libstd and C dependencies
+# (saving ~5 MiB on Linux ELF binaries) while preserving ELF `.symtab` and
+# Mach-O `LC_SYMTAB`, so `scripts/check-x86-64-baseline.sh`, `RUST_BACKTRACE=1`
+# on Linux/macOS, and profilers (`perf`, `jeprof`) keep function symbol names.
+# On Windows MSVC this suppresses external `.pdb` emission (shipped release
+# assets do not distribute `.pdb` files; pass `CARGO_PROFILE_RELEASE_STRIP=none`
+# when local Windows release symbols are needed). Do NOT use `strip = "symbols"`
+# / `strip = true` (breaks `check-x86-64-baseline.sh`) or `panic = "abort"`
+# (breaks `catch_unwind` in the WASM runtime and worker panic capture).
+# `lto = "thin"` at default `opt-level = 3` / 16 CGUs is intentionally omitted:
+# A/B measurement showed it grew `.text` by +3.2 MiB (+5.7%) due to cross-crate
+# inlining.
+[profile.release]
+strip = "debuginfo"
