@@ -75,7 +75,7 @@ notify = "8"
 tar = "0.4"
 tempfile = "3"
 xz2 = "0.1"
-zstd = "0.13"
+zstd = "0.14"
 
 # Serialization
 flatbuffers = "25.9"
