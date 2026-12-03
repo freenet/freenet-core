@@ -69,6 +69,11 @@
 //! 3. If we CAN'T forward (terminus): accept if `should_accept()` allows, otherwise route
 //!    uphill. A relay that has already forwarded never also accepts at terminus.
 //!
+//! A relay with a public address forwards (and routes uphill) only to neighbours in the
+//! joiner's address scope, public or non-global, as it sees them (`crosses_address_scope`,
+//! #6378). A peer it sees on a private address is behind its own NAT, reached through
+//! hairpin NAT, and no peer elsewhere could use that address to reach it.
+//!
 //! `should_accept()` (`ConnectionManager::should_accept`) applies capacity limits and the
 //! Kleinberg gap score (see the `topology` module docs):
 //! - At max_connections → **reject** (except nearest-neighbor lattice edges)
