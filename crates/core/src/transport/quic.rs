@@ -45,6 +45,7 @@ pub(crate) mod control;
 pub(crate) mod error;
 pub(crate) mod fatal_exit;
 pub(crate) mod framing;
+pub(crate) mod hybrid_kx;
 pub(crate) mod identity;
 pub(crate) mod liveness;
 pub(crate) mod native;

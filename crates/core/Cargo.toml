@@ -171,6 +171,12 @@ subtle = "2.6"
 # secrets don't have to be passed on argv (where they leak via `ps`/history).
 rpassword = "7"
 x25519-dalek = { workspace = true }
+# The ML-KEM-768 half of the hybrid X25519MLKEM768 key exchange offered by
+# the QUIC transport (transport/quic/hybrid_kx.rs). Pure Rust, so the ring-only
+# rule above holds: rustls ships this group only in its aws-lc-rs provider,
+# which deny.toml bans. No default features (no alloc, no getrandom: the
+# randomness comes from ring's SystemRandom); zeroize clears key material.
+ml-kem = { version = "0.3.4", default-features = false, features = ["zeroize"] }
 # Verifies the ed25519 signature over the release SHA256SUMS.txt manifest in
 # the auto-update path (commands/update.rs). Default features (native std) are
 # sufficient — only verification (and test-only signing) is needed here.
