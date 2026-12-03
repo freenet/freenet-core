@@ -75,8 +75,16 @@ WHEN adding or changing a site where a GET/PUT/SUBSCRIBE attempt resolves
     used by the client (claim and assembly), the relay's claim arm and the
     test hook: every assembly failure (a cancellation does not record which
     side ended it) and a claim timeout blame the hop; a claim waiter dropped
-    on this node does not. The relay's failures after a successful claim
-    label nothing, as before #5657.
+    on this node does not. Exception on GET relays (#5829): GET relays bound
+    their forward and post-header resolution by an HTL-scaled `relay_deadline`
+    (`relay_get_round_trip_timeout`, 12 s..=57 s, 5 s per hop, 3 s below
+    `OPERATION_TTL`, with `GET_RELAY_MIN_FORWARD_BUDGET = 5 s` and
+    `FETCH_CODE_TIMEOUT = 10 s`). When a relay claim or `FetchCode` wait was
+    shortened below `GET_RELAY_MIN_FORWARD_BUDGET` or capped by
+    `relay_deadline`, skipped because the relay budget expired, or cancelled
+    by `relay_deadline` during relay-side assembly, the peer is not blamed.
+    The relay's failures after a successful claim label nothing, as before
+    #5657.
   → Never treat local evidence or later evidence as proof. This node's own
     (possibly stale) copy, a local completion, or a terminal with no recorded
     hop proves nothing about a remote peer. "The contract exists now" is not

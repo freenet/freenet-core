@@ -150,7 +150,7 @@ every take and after every sleep, and on every poll of the cwnd wait: at
 PACED_WAIT_DEADLINE (5 s) the stream fails, stream-scoped, with its flight
 released, and the fragment is not sent. The deadline also applies to the
 first fragment, which the receiver does not time (its 5 s timer starts when
-fragment #1 arrives; before that it waits up to STREAM_CLAIM_TIMEOUT, 60 s).
+fragment #1 arrives; before that it waits up to STREAM_CLAIM_TIMEOUT, 60 s, or less on GET relays/FetchCode capped by relay_deadline, #5829).
 That is deliberate admission control: a stream that cannot get one slot in
 5 s fails fast and the operation retries elsewhere. The overload drop-off
 has the same shape as 0.2.147 (the receiver's timeout) but fails fast.
