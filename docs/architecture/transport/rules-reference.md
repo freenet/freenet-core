@@ -1082,7 +1082,7 @@ it must not wait unless it is a pacing point.
 `QuicMode::default_mode`, prefer on every platform: the breaker needs no boot
 identity, because peers and a gateway without one count short runs) decides whether `bind_udp_listener` builds a quinn endpoint over the DemuxSocket.
 `prefer` negotiates data with the share of pairs the ramp gives at the time ("Data
-slice" below; `upgrade::policy::log_startup` reports the share at INFO once per
+slice" below; `upgrade::policy::log_startup_with_memory` reports the share at INFO once per
 node, and each band the ramp enters is logged at INFO), and a pair with both bits
 sends its data on the path ("QUIC send route" below). The tree sets the ramp
 start for 0.2.158 (#6224), so `prefer` nodes, every node on any platform
@@ -1091,7 +1091,7 @@ notes say so. With no ramp start (the emergency-stop build) and no
 `quic-data-percent` the share is 0, and `prefer` differs from `shadow` only by the
 bit, which stays 0. Off: no endpoint, no QUIC ingress, nothing
 changes, except that `off` set in the config is deprecated and logs a WARN at
-startup (`upgrade::policy::log_startup`); the endpoint state telemetry reports it
+startup (`upgrade::policy::log_startup_with_memory`); the endpoint state telemetry reports it
 as `off_config`. Windows had the default first, once its crash-loop breaker was
 confirmed on a real Windows machine (#6031); every other platform (in practice
 Android and FreeBSD, self-built) has it since a gateway there with no boot
@@ -1602,7 +1602,7 @@ runs the machine, so nothing of a negotiation runs inside `recv`, which only
   the driver panics. e5a-6 reads the machine's Outcome where Action::Record lands.
 
 Upgrade policy (`quic/upgrade/policy.rs`):
-`QuicPolicy::from_config(QuicPolicyConfig::new(network_api, breaker), availability)`
+`QuicPolicy::from_config(QuicPolicyConfig::new_with_memory(network_api, breaker, quic_memory_limit), availability)`
 takes the config, the breaker's decision (`breaker::gate` returns it beside the settings, as
 `Gated`) and the endpoint's availability. `QuicPolicyConfig::allows_native()` is true only when
 `transport-quic` is `prefer`, `quic-max-paths > 0`, and the breaker is not suppressing QUIC; it
@@ -1630,12 +1630,14 @@ refuses the command line, as for every numeric option.
 The default is the node's connection limit (`Config::connection_limit().max`:
 `max-number-of-connections`, lowered to the QUIC connection cap while the
 node may carry data, with desktop peers capping effective QUIC memory at
-2 GiB / 80 connections), and a larger value is lowered to it. Without data the
-limit rarely binds at the default (a permit is held from the offer, so a path
-still closing can briefly hold a slot). With data on a desktop peer with
-`max-number-of-connections` above 80, or on a gateway/hosted node under about
-5 GiB, the connection limit is itself the QUIC cap, so the ring and
-`quic-max-paths` are bounded by the same number. A rollback to a release before
+2 GiB / 80 connections without raising smaller hosts), and a larger value is
+lowered to it. Without data the limit rarely binds at the default (a permit is
+held from the offer, so a path still closing can briefly hold a slot). With data
+on a desktop peer whose host is under ~1.33 GiB (or with
+`max-number-of-connections` above 80), on a gateway under about 5 GiB, or on a
+hosted-mode server whose configured limit exceeds its host's QUIC cap, the
+connection limit is itself the QUIC cap, so the ring and `quic-max-paths` are
+bounded by the same number. A rollback to a release before
 the key drops it: the older binary rewrites `config.toml` without it. It is
 kebab-case from the start, so it has no `CONFIG_KEY_SPELLINGS` entry.
 
@@ -1751,15 +1753,19 @@ leave (`path::ACK_WAITS_WITHOUT_PERMIT` 64 + STREAMED_SEND_LIMIT 48, each
 QUIC_ACK_WAIT_BYTES 384 B: task, boxed stopped() future and map entry,
 measured 296 B), 952,320 B in all.
 Data paths are bounded by the connection limit, which is lowered to the QUIC
-connection cap (`quic::config::quic_connection_cap`: an eighth of memory, less
-the budget, over fixed charge + floor grant, every connection counted as a data
-path) while the node may carry data (`upgrade::policy::may_carry_data`: prefer
-with a data share above 0, and quic-max-paths not 0; `NetworkApiConfig::connection_limit`,
-applied in `NodeConfig::new`, never below min-number-of-connections; the
-configured value is kept, so config.toml is unchanged). Cap 48 / 80 / 161 / 323 / 300 at
-1 / 2 / 4 / 8 GiB / the 7600 MiB gateway (not monotonic across 2 GiB, where
-the floor window doubles: about 96 just under it), so the default 200 is lowered below
-about 5 GiB; QUIC then holds at most an eighth of memory (128 MiB at 1 GiB).
+connection cap (`quic::config::quic_connection_cap`: an eighth of effective QUIC
+memory, less the budget, over fixed charge + floor grant, every connection
+counted as a data path) while the node may carry data
+(`upgrade::policy::may_carry_data`: prefer with a data share above 0, and
+quic-max-paths not 0; `Config::connection_limit`, applied in `NodeConfig::new`,
+never below min-number-of-connections; the configured value is kept, so
+config.toml is unchanged). Desktop peers cap effective QUIC memory at 2 GiB
+(`DESKTOP_QUIC_MEMORY_LIMIT_BYTES`, cap 80 >= the 64 peer default, never raising
+a smaller host). Cap 48 / 80 / 161 / 323 / 300 at 1 / 2 / 4 / 8 GiB / the 7600
+MiB gateway (not monotonic across 2 GiB, where the floor window doubles: about
+96 just under it), so the gateway default 200 is lowered below about 5 GiB and
+the regular peer default 64 is lowered below about 1.33 GiB; QUIC then holds at
+most an eighth of effective QUIC memory (128 MiB at 1 GiB).
 A lowered default logs INFO, a lowered explicit setting WARN, and a limit
 min-number-of-connections holds above the cap WARN, lowered or not.
 With data off nothing is lowered, and the bound is per shadow path:

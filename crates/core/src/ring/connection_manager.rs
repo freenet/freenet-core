@@ -214,7 +214,7 @@ pub(crate) fn nn_lattice_enabled() -> bool {
 /// default for regular peers via `DEFAULT_MAX_CONNECTIONS`, 200 for gateways
 /// via `DEFAULT_GATEWAY_MAX_CONNECTIONS`), NOT the live
 /// connection count. While a node may carry QUIC data, that limit is lowered
-/// to the QUIC connection cap (`NetworkApiConfig::connection_limit`), but never
+/// to the QUIC connection cap (`Config::connection_limit`), but never
 /// below min-number-of-connections (default 25, this floor), so on defaults
 /// every production node stays at or above the floor and the feature is
 /// active. The exception: an operator who set min-number-of-connections below

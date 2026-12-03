@@ -51,7 +51,7 @@ pub(in crate::transport) const QUIC_DATA_PERCENT: u8 = 0;
 /// [`QUIC_DATA_PERCENT`] above 0. While it is not, its QUIC paths are shadow
 /// paths, which take no data and cost only the fixed charge, so the
 /// connection limit is not lowered for QUIC memory
-/// (`NetworkApiConfig::connection_limit`). The emergency-stop release (no
+/// (`Config::connection_limit`). The emergency-stop release (no
 /// ramp, a share of 0) makes it false, so that release also gives the node
 /// its configured limit back.
 pub(crate) fn may_carry_data(config: &NetworkApiConfig) -> bool {
@@ -409,7 +409,7 @@ impl QuicPolicy {
 
     /// The most QUIC-native setups the node runs at once:
     /// `setup::NATIVE_SETUPS_MAX`, lowered to the node's connection limit
-    /// (`NetworkApiConfig::connection_limit`).
+    /// (`Config::connection_limit`).
     pub(crate) fn native_setups_max(&self) -> usize {
         self.native_setups_max
     }
