@@ -1178,7 +1178,10 @@ mod tests {
         while before_lt > 0 && bytes[before_lt - 1].is_ascii_whitespace() {
             before_lt -= 1;
         }
-        before_lt == 0 || bytes[before_lt - 1] != b':'
+        // Reject `Wrapper::<LruCache>::new()` (double-colon turbofish), while
+        // still accepting single-colon field initializers like
+        // `Self { cache: <LruCache<u64, u64>>::new(cap) }`.
+        !(before_lt >= 2 && bytes[before_lt - 2] == b':' && bytes[before_lt - 1] == b':')
     }
 
     /// Scan `LruCache::[::<...>::]<method>` and `<[path::]LruCache[...]>::<method>`
@@ -1200,7 +1203,10 @@ mod tests {
                 continue;
             }
             let mut k = skip_ws(bytes, after_name);
-            if is_qualified_lru_path_start(bytes, pos) {
+            // Only parse `<[path::]LruCache[...]>::` when `LruCache` is NOT
+            // already followed by `::` (so `0 < LruCache::new(cap).len()` is
+            // handled directly as a normal path).
+            if !prod_code[k..].starts_with("::") && is_qualified_lru_path_start(bytes, pos) {
                 if bytes.get(k) == Some(&b'<') {
                     let Some(next) = skip_angle_generics(bytes, k) else {
                         continue;
@@ -1305,7 +1311,11 @@ mod tests {
                 let _ = LruCache::<u64, [u8; { 2 > 1 }]>::new(cap);
                 let _ = LruCache::<u64, u64, H>::with_hasher(cap, h);
                 let _ = <LruCache<u64, u64>>::new(cap);
+                let _ = Self {
+                    cache: <LruCache<u64, u64>>::new(cap),
+                };
                 let _ = <lru::LruCache<u64, u64, H>>::with_hasher(cap, h);
+                let _ = 0 < LruCache::new(cap).len();
                 let _ = caps.into_iter().map(LruCache::new);
                 let _ = LruCache::new as fn(NonZeroUsize) -> LruCache<u64, u64>;
                 if cond {
@@ -1339,7 +1349,9 @@ mod tests {
                 "LruCache::new",         // LruCache::<u64, [u8; { 2 > 1 }]>::new
                 "LruCache::with_hasher", // LruCache::<u64, u64, H>::with_hasher
                 "LruCache::new",         // <LruCache<u64, u64>>::new
+                "LruCache::new",         // Self { cache: <LruCache<u64, u64>>::new(cap) }
                 "LruCache::with_hasher", // <lru::LruCache<u64, u64, H>>::with_hasher
+                "LruCache::new",         // 0 < LruCache::new(cap).len()
                 "LruCache::new",         // .map(LruCache::new)
                 "LruCache::new",         // LruCache::new as fn(...)
                 "LruCache::new",         // return LruCache::new(cap)
