@@ -22,6 +22,8 @@ struct ChanSocket {
     tx: mpsc::Sender<(SocketAddr, Arc<[u8]>)>,
     /// While set, every send fails (as on a network switch).
     fail: Arc<std::sync::atomic::AtomicBool>,
+    /// Optional node-wide egress cap attached to this socket.
+    cap: Option<Arc<crate::transport::egress_cap::EgressCap>>,
 }
 
 impl crate::transport::Socket for ChanSocket {
@@ -49,6 +51,14 @@ impl crate::transport::Socket for ChanSocket {
             .blocking_send((target, buf.into()))
             .map_err(|_| std::io::ErrorKind::ConnectionAborted)?;
         Ok(buf.len())
+    }
+
+    fn egress_cap(&self) -> Option<&crate::transport::egress_cap::EgressCap> {
+        self.cap.as_deref()
+    }
+
+    fn egress_cap_handle(&self) -> Option<Arc<crate::transport::egress_cap::EgressCap>> {
+        self.cap.clone()
     }
 }
 
@@ -93,18 +103,44 @@ fn end_with_wire_capacity(
     remote_version: Option<(u8, u8, u16)>,
     wire_capacity: usize,
 ) -> End {
+    end_with_options(
+        addr,
+        remote_addr,
+        outbound,
+        inbound,
+        remote_version,
+        wire_capacity,
+        None,
+        crate::transport::congestion_control::CongestionControlConfig::default(),
+        |_| {},
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn end_with_options(
+    addr: SocketAddr,
+    remote_addr: SocketAddr,
+    outbound: ([u8; 16], Aes128Gcm),
+    inbound: ([u8; 16], Aes128Gcm),
+    remote_version: Option<(u8, u8, u16)>,
+    wire_capacity: usize,
+    cap_builder: Option<Box<dyn FnOnce(RealTime) -> Arc<crate::transport::egress_cap::EgressCap>>>,
+    cc_config: crate::transport::congestion_control::CongestionControlConfig,
+    pre_construct: impl FnOnce(&mut SentPacketTracker<RealTime>),
+) -> End {
     let _ = addr;
     let time_source = RealTime::new();
     let clock = time_source.clone();
     let (inbound_tx, inbound_rx) = mpsc::channel(4096);
     let (wire_tx, wire_rx) = mpsc::channel(wire_capacity);
     let fail_sends = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut tracker = SentPacketTracker::new_with_time_source(time_source.clone());
+    pre_construct(&mut tracker);
+    let cap = cap_builder.map(|f| f(time_source.clone()));
     let remote_conn = RemoteConnection {
         outbound_symmetric_key: outbound.1.clone(),
         remote_addr,
-        sent_tracker: Arc::new(parking_lot::Mutex::new(
-            SentPacketTracker::new_with_time_source(time_source.clone()),
-        )),
+        sent_tracker: Arc::new(parking_lot::Mutex::new(tracker)),
         last_packet_id: crate::transport::connection_handler::data_packet_ids(),
         inbound_packet_recv: inbound_rx,
         inbound_symmetric_key: inbound.1.clone(),
@@ -112,9 +148,7 @@ fn end_with_wire_capacity(
         my_address: None,
         remote_protoc_version: remote_version,
         transport_secret_key: TransportKeypair::new().secret,
-        congestion_controller:
-            crate::transport::congestion_control::CongestionControlConfig::default()
-                .build_arc_with_time_source(time_source.clone()),
+        congestion_controller: cc_config.build_arc_with_time_source(time_source.clone()),
         token_bucket: Arc::new(TokenBucket::new_with_time_source(
             1_000_000,
             10_000_000,
@@ -123,6 +157,7 @@ fn end_with_wire_capacity(
         socket: Arc::new(ChanSocket {
             tx: wire_tx,
             fail: fail_sends.clone(),
+            cap,
         }),
         global_bandwidth: None,
         bandwidth_limit: None,
@@ -4067,4 +4102,1431 @@ async fn peer_connection_delivery_callback_fires_on_udp_stream_and_pipe_success_
         0,
         "cancelled UDP pipe must not invoke delivery callback"
     );
+}
+
+/// Drive `conn.recv()` for `duration`, returning `(polls, timeout_checks_delta)`.
+async fn count_idle_recv_polls(
+    conn: &mut PeerConnection<ChanSocket, RealTime>,
+    duration: Duration,
+) -> (usize, u64) {
+    let checks_before = conn.timeout_checks_run;
+    let mut polls = 0usize;
+    {
+        let recv = conn.recv();
+        tokio::pin!(recv);
+        let outcome = tokio::time::timeout(
+            duration,
+            std::future::poll_fn(|cx| {
+                polls += 1;
+                recv.as_mut().poll(cx)
+            }),
+        )
+        .await;
+        assert!(
+            outcome.is_err(),
+            "idle recv() must not return early during the idle window"
+        );
+    }
+    (polls, conn.timeout_checks_run - checks_before)
+}
+
+/// Regression test: an idle `PeerConnection::recv()` with no pending receipts
+/// and no packets in flight must not wake every 100 ms (`ack_check` /
+/// `rate_update_check`) or every RTO (`resend`). After the single initial rate
+/// sync, only the 5 s `timeout_check` should wake the connection while idle.
+#[tokio::test(start_paused = true)]
+async fn idle_recv_wakes_only_on_timeout_check() {
+    let mut e = single(CAPABLE);
+
+    // Let the one-shot initial rate sync at ACK_CHECK_INTERVAL (100 ms) complete.
+    assert!(
+        e.pump(Duration::from_millis(500)).await.is_none(),
+        "idle connection must not yield an inbound message during warmup"
+    );
+
+    // Hold the connection completely idle for 10 seconds (2 timeout_check ticks).
+    let (total_polls, timeout_checks) =
+        count_idle_recv_polls(&mut e.conn, Duration::from_secs(10)).await;
+
+    assert_eq!(
+        timeout_checks, 2,
+        "5 s timeout_check must fire twice during 10 s idle window"
+    );
+    assert!(
+        total_polls <= 4,
+        "idle recv() polled {total_polls} times over 10s; expected <= 4 \
+         (initial poll + two 5s timeout_check ticks)"
+    );
+}
+
+/// Event-driven ACK deadline: inbound packets and duplicate retransmissions
+/// are still acknowledged within `ACK_CHECK_INTERVAL`, piggybacking on an
+/// outbound short message disarms the pending ACK deadline, and once drained
+/// the connection returns to idle (`timeout_check`-only wakeups).
+#[tokio::test(start_paused = true)]
+async fn event_driven_ack_flushes_within_interval_and_returns_to_idle() {
+    let mut e = single(CAPABLE);
+    // Let initial one-shot rate sync complete.
+    let _ = e.pump(Duration::from_millis(500)).await;
+    let _ = e.drain_sent();
+
+    // 1. Fresh inbound ShortMessage -> delivered, then ACKed within ACK_CHECK_INTERVAL.
+    e.deliver(10, short(b"hello"), vec![]).await;
+    let msg = e.pump(Duration::from_millis(10)).await;
+    assert_eq!(msg.as_deref(), Some(&b"hello"[..]));
+    assert!(
+        e.conn.recv_timers.ack_deadline.is_armed(),
+        "receiving a packet must arm ack_deadline even when recv() returns Ok(msg)"
+    );
+
+    let _ = e.pump(ACK_CHECK_INTERVAL + Duration::from_millis(20)).await;
+    let sent = e.drain_sent();
+    assert_eq!(
+        receipts_for(&sent, 10),
+        1,
+        "packet 10 must be acknowledged within ACK_CHECK_INTERVAL"
+    );
+    assert!(
+        !e.conn.recv_timers.ack_deadline.is_armed(),
+        "ack_deadline must disarm once pending receipts are flushed"
+    );
+
+    // 2. Duplicate retransmission -> re-acked within ACK_CHECK_INTERVAL, not re-delivered.
+    e.deliver(10, short(b"hello"), vec![]).await;
+    let dup = e.pump(ACK_CHECK_INTERVAL + Duration::from_millis(20)).await;
+    assert!(
+        dup.is_none(),
+        "duplicate packet must not be delivered twice"
+    );
+    let sent = e.drain_sent();
+    assert_eq!(
+        receipts_for(&sent, 10),
+        1,
+        "duplicate packet 10 must be re-acknowledged within ACK_CHECK_INTERVAL"
+    );
+
+    // 3. Outbound short message piggybacks pending receipts and disarms ack_deadline.
+    e.deliver(11, short(b"piggy"), vec![]).await;
+    let msg = e.pump(Duration::from_millis(10)).await;
+    assert_eq!(msg.as_deref(), Some(&b"piggy"[..]));
+    assert!(e.conn.recv_timers.ack_deadline.is_armed());
+
+    e.conn
+        .outbound_short_message(b"reply".to_vec())
+        .await
+        .expect("outbound short");
+    assert!(
+        !e.conn.recv_timers.ack_deadline.is_armed(),
+        "piggybacking receipts on outbound_short_message must disarm ack_deadline"
+    );
+    let sent = e.drain_sent();
+    assert_eq!(receipts_for(&sent, 11), 1);
+
+    // Acknowledge our own outbound short so flight is also empty, then verify idle polls.
+    let out_id = sent
+        .iter()
+        .find(|m| matches!(m.payload, SymmetricMessagePayload::ShortMessage { .. }))
+        .expect("outbound short on wire")
+        .packet_id;
+    e.deliver(12, SymmetricMessagePayload::NoOp, vec![out_id])
+        .await;
+    let _ = e.pump(Duration::from_millis(50)).await;
+
+    let (total_polls, timeout_checks) =
+        count_idle_recv_polls(&mut e.conn, Duration::from_secs(10)).await;
+    assert_eq!(timeout_checks, 2);
+    assert!(
+        total_polls <= 4,
+        "connection did not return to idle after ACK/piggyback: {total_polls} polls in 10s"
+    );
+}
+
+/// Event-driven resend timer: disarmed while idle, woken immediately via
+/// `NewFlightSignal` when a packet is sent, retransmits at RTO, and disarms
+/// immediately once the final ACK clears flight.
+#[tokio::test(start_paused = true)]
+async fn event_driven_resend_wakes_on_new_flight_and_disarms_on_ack() {
+    let mut e = single(CAPABLE);
+    let _ = e.pump(Duration::from_millis(500)).await;
+    let _ = e.drain_sent();
+    assert!(
+        !e.conn.recv_timers.resend.is_armed(),
+        "resend timer must be disarmed while flight is empty"
+    );
+
+    // Send a tracked packet while resend is disarmed.
+    e.conn
+        .outbound_short_message(b"ping-payload".to_vec())
+        .await
+        .expect("send");
+    let first_sent = e.drain_sent();
+    let pkt_id = first_sent
+        .iter()
+        .find(|m| matches!(m.payload, SymmetricMessagePayload::ShortMessage { .. }))
+        .expect("initial packet on wire")
+        .packet_id;
+
+    // Pump past the 1 s initial RTO: NewFlightSignal must wake recv() and retransmit.
+    let _ = e.pump(Duration::from_millis(1200)).await;
+    let resent = e.drain_sent();
+    assert!(
+        resent.iter().any(|m| m.packet_id == pkt_id),
+        "disarmed resend loop must wake via NewFlightSignal and retransmit packet {pkt_id}"
+    );
+    assert!(
+        e.conn.recv_timers.resend.is_armed(),
+        "resend timer must remain armed while packet is still unacked"
+    );
+
+    // ACK the packet: resend timer must disarm immediately.
+    e.deliver(20, SymmetricMessagePayload::NoOp, vec![pkt_id])
+        .await;
+    let _ = e.pump(Duration::from_millis(50)).await;
+    assert!(
+        !e.conn.recv_timers.resend.is_armed(),
+        "resend timer must disarm immediately when final ACK empties flight"
+    );
+
+    let (total_polls, timeout_checks) =
+        count_idle_recv_polls(&mut e.conn, Duration::from_secs(10)).await;
+    assert_eq!(timeout_checks, 2);
+    assert!(
+        total_polls <= 4,
+        "connection did not return to idle after final ACK: {total_polls} polls in 10s"
+    );
+}
+
+/// Event-driven rate updates: initial sync runs once and disarms, and a
+/// `GlobalBandwidthManager` peer-count change still refreshes an idle
+/// connection's pacing rate on the 5 s `timeout_check` without 100 ms polling.
+#[tokio::test(start_paused = true)]
+async fn event_driven_rate_update_tracks_global_bandwidth_while_idle() {
+    let mut e = single(CAPABLE);
+    let global = Arc::new(GlobalBandwidthManager::new(400_000, Some(1000)));
+    let _conn1 = global.register_connection();
+    e.conn.remote_conn.global_bandwidth = Some(Arc::clone(&global));
+
+    // Initial one-shot rate sync at ACK_CHECK_INTERVAL (100 ms).
+    let _ = e.pump(Duration::from_millis(200)).await;
+    assert_eq!(e.conn.remote_conn.token_bucket.rate(), 400_000);
+    assert!(
+        !e.conn.recv_timers.rate_update.is_armed(),
+        "rate_update must disarm after initial sync"
+    );
+
+    // A second connection joins, halving the per-connection share while idle.
+    let _conn2 = global.register_connection();
+    let _ = e
+        .pump(TIMEOUT_CHECK_INTERVAL + Duration::from_millis(100))
+        .await;
+    assert_eq!(
+        e.conn.remote_conn.token_bucket.rate(),
+        200_000,
+        "5s timeout_check must refresh pacing rate when global_bandwidth changes"
+    );
+    assert!(
+        !e.conn.recv_timers.rate_update.is_armed(),
+        "rate_update must stay disarmed while idle"
+    );
+
+    let (total_polls, timeout_checks) =
+        count_idle_recv_polls(&mut e.conn, Duration::from_secs(10)).await;
+    assert_eq!(timeout_checks, 2);
+    assert!(
+        total_polls <= 4,
+        "idle connection with global_bandwidth polled {total_polls} times in 10s"
+    );
+}
+
+/// Cancellation safety: when `recv()` is genuinely suspended inside
+/// `socket.send_to().await` during a resend (1-slot wire channel full) and
+/// cancelled, `resend_needs_rearm` is set by production code and the next
+/// `recv()` entry re-arms `resend` rather than stranding the packet.
+#[tokio::test(start_paused = true)]
+async fn cancelled_resend_rearms_on_reentry() {
+    let mut e = end_with_wire_capacity(addr(1), addr(2), random_key(), random_key(), CAPABLE, 1);
+    // Stop keepalive pings so only our controlled packets occupy the 1-slot wire.
+    if let Some(handle) = e.conn.keep_alive_handle.take() {
+        handle.abort();
+    }
+    let _ = e.pump(Duration::from_millis(500)).await;
+    let _ = e.drain_sent();
+
+    e.conn
+        .outbound_short_message(b"cancel-safe".to_vec())
+        .await
+        .expect("send");
+    let pkt_id = e
+        .drain_sent()
+        .iter()
+        .find(|m| matches!(m.payload, SymmetricMessagePayload::ShortMessage { .. }))
+        .expect("initial packet")
+        .packet_id;
+
+    // Fill the 1-slot wire so the RTO retransmit blocks inside `send_to().await`.
+    e.conn.noop(vec![999]).await.expect("fill 1-slot wire");
+
+    // Pump past the 1 s RTO: `recv()` enters the resend arm, sets
+    // `resend_needs_rearm = true`, suspends in `send_to().await`, and is
+    // cancelled when `pump` times out.
+    let _ = e.pump(Duration::from_millis(1200)).await;
+    assert!(
+        e.conn.resend_needs_rearm,
+        "cancelling recv() mid-resend send_to().await must leave resend_needs_rearm set"
+    );
+    assert!(
+        !e.conn.recv_timers.resend.is_armed(),
+        "resend timer was disarmed when the resend arm fired"
+    );
+
+    // Unblock the wire: re-entering `recv()` must re-arm via `resend_needs_rearm`
+    // (clearing the flag and re-arming `resend` for the backed-off 2 s RTO rather
+    // than leaving `resend` disarmed forever).
+    let _ = e.drain_sent();
+    let _ = e.pump(Duration::from_millis(50)).await;
+    assert!(
+        !e.conn.resend_needs_rearm,
+        "re-entering recv() must consume resend_needs_rearm"
+    );
+    assert!(
+        e.conn.recv_timers.resend.is_armed(),
+        "resend_needs_rearm must re-arm resend for the backed-off RTO instead of stranding packet {pkt_id}"
+    );
+
+    // Pump past the backed-off 2 s RTO and confirm packet delivery resumes.
+    let _ = e.pump(Duration::from_millis(2200)).await;
+    let resent = e.drain_sent();
+    assert!(
+        resent.iter().any(|m| m.packet_id == pkt_id),
+        "resend_needs_rearm must recover a cancelled resend without stranding packet {pkt_id}"
+    );
+}
+
+/// Regression test: when an inbound ACK empties flight while an `EgressCap`
+/// retransmit deferral is active, `recv()` must end the deferral run
+/// immediately (refunding the booked slot and clearing `refused_since`), not
+/// leave the slot leaked or allow a future packet to bypass the cap uncapped.
+#[tokio::test(start_paused = true)]
+async fn ack_emptying_flight_ends_egress_cap_deferral_run() {
+    use crate::transport::egress_cap::{EgressCap, RetxDeferral};
+    use crate::transport::sent_packet_tracker::ResendKind;
+
+    let cap_holder: Arc<parking_lot::Mutex<Option<Arc<EgressCap>>>> =
+        Arc::new(parking_lot::Mutex::new(None));
+    let cap_holder_init = Arc::clone(&cap_holder);
+    let mut e = end_with_options(
+        addr(1),
+        addr(2),
+        random_key(),
+        random_key(),
+        CAPABLE,
+        4096,
+        Some(Box::new(move |clock| {
+            // 100 KB/s cap => 50 KB/s retx share: taking 1200 B every 15 ms
+            // (80 KB/s) stays below the 100 KB/s bucket while exhausting the
+            // 50 KB/s retransmit share cleanly (triggering RetxRefused::Share).
+            let cap = Arc::new(EgressCap::new(100_000, clock));
+            *cap_holder_init.lock() = Some(Arc::clone(&cap));
+            cap
+        })),
+        crate::transport::congestion_control::CongestionControlConfig::default(),
+        |_| {},
+    );
+    if let Some(handle) = e.conn.keep_alive_handle.take() {
+        handle.abort();
+    }
+    let cap = cap_holder.lock().clone().expect("cap created");
+
+    let _ = e.pump(Duration::from_millis(200)).await;
+    let _ = e.drain_sent();
+
+    // Pre-exhaust the share (keeping the bucket clear of debt).
+    while let Ok(take) = cap.try_take_retransmit(1_200) {
+        take.sent(1_200);
+        tokio::time::advance(Duration::from_millis(15)).await;
+    }
+
+    // Send one tracked packet and keep the share exhausted right up to RTO.
+    e.conn
+        .outbound_short_message(vec![0x5Au8; 600])
+        .await
+        .expect("send pkt 1");
+    let (_, pkt1_raw) = e.wire.try_recv().expect("pkt 1 on wire");
+    let pkt1_wire_len = pkt1_raw.len();
+    let pkt1_dec = PacketData::<UnknownEncryption>::from_buf(&*pkt1_raw)
+        .try_decrypt_sym(&e.outbound_key)
+        .expect("decrypt pkt 1");
+    let pkt1 = SymmetricMessage::deser(pkt1_dec.data())
+        .expect("deser pkt 1")
+        .packet_id;
+
+    for _ in 0..49 {
+        if let Ok(take) = cap.try_take_retransmit(1_200) {
+            take.sent(1_200);
+        }
+        let _ = e.pump(Duration::from_millis(20)).await;
+    }
+    // Another peer books 10 KB (200 ms of share) ahead of us so our connection's
+    // booked slot stays live across the pump window.
+    let mut peer_ahead = RetxDeferral::default();
+    let _ = peer_ahead.admit(
+        &cap,
+        ResendKind::Rto,
+        10_000,
+        Duration::from_secs(1),
+        e.clock.now_nanos(),
+    );
+
+    // Pump 40 ms past RTO (well before our booked slot ~200 ms out): resend is
+    // refused by the share and books a slot in `retx_deferral`.
+    let _ = e.pump(Duration::from_millis(40)).await;
+    let booked_slot = e
+        .conn
+        .retx_deferral
+        .booked_slot()
+        .expect("deferred resend must book a slot");
+    let deferred_after_first = e.conn.telemetry_test_counts.retransmits_deferred;
+    assert!(
+        deferred_after_first >= 1,
+        "expected at least one deferred retransmit"
+    );
+
+    // ACK the packet so flight becomes empty: `recv()` must call `end_run(cap)`
+    // immediately, refunding the booked slot and clearing `refused_since`.
+    e.deliver(50, SymmetricMessagePayload::NoOp, vec![pkt1])
+        .await;
+    let _ = e.pump(Duration::from_millis(10)).await;
+    assert!(
+        !e.conn.recv_timers.resend.is_armed(),
+        "resend timer must disarm when flight empties"
+    );
+    assert_eq!(
+        e.conn.retx_deferral.booked_slot(),
+        None,
+        "flight-emptying ACK must clear and refund the booked deferral slot"
+    );
+
+    // Prove the refunded share slot is available to another connection at the
+    // exact same slot position.
+    let mut other = RetxDeferral::default();
+    let _ = other.admit(
+        &cap,
+        ResendKind::Rto,
+        pkt1_wire_len,
+        Duration::from_secs(1),
+        e.clock.now_nanos(),
+    );
+    assert_eq!(
+        other.booked_slot(),
+        Some(booked_slot),
+        "refunded slot must be handed back to the cap's retransmit share"
+    );
+    other.end_run(Some(&cap));
+    peer_ahead.end_run(Some(&cap));
+
+    // Also prove `refused_since` was cleared: advance past 1x RTO, send a second
+    // packet, exhaust the share right before its RTO (which grew after pkt1's
+    // ~1 s RTT sample), and verify its first RTO refusal is deferred rather than
+    // bypassing the cap as `Uncapped`.
+    let rto2 = e.conn.remote_conn.sent_tracker.lock().effective_rto();
+    tokio::time::advance(rto2 + Duration::from_secs(1)).await;
+    while let Ok(take) = cap.try_take_retransmit(1_200) {
+        take.sent(1_200);
+        tokio::time::advance(Duration::from_millis(15)).await;
+    }
+    e.conn
+        .outbound_short_message(vec![0xA5u8; 600])
+        .await
+        .expect("send pkt 2");
+    let _ = e.drain_sent();
+    // Step in 5 ms increments (at 50 KB/s share, 5 ms refills only 250 B, so
+    // remaining share stays < 450 B < 653 B and neither TlpProbe nor RTO can
+    // slip through).
+    let steps = (rto2.as_millis() as usize / 5) + 4;
+    for _ in 0..steps {
+        while let Ok(take) = cap.try_take_retransmit(200) {
+            take.sent(200);
+        }
+        let _ = e.pump(Duration::from_millis(5)).await;
+        if e.conn.telemetry_test_counts.retransmits_deferred > deferred_after_first
+            || e.conn.telemetry_test_counts.retransmits_uncapped > 0
+        {
+            break;
+        }
+    }
+    assert_eq!(
+        e.conn.telemetry_test_counts.retransmits_uncapped, 0,
+        "stale refused_since must not let a later packet bypass the cap uncapped"
+    );
+    assert!(
+        e.conn.telemetry_test_counts.retransmits_deferred > deferred_after_first,
+        "second packet must be deferred cleanly under a fresh deferral run"
+    );
+}
+
+/// Regression test: a partial ACK that records the first SRTT sample (enabling
+/// TLP) or resets `rto_backoff` must pull `recv_timers.resend` earlier so the
+/// remaining in-flight packet does not wait at a stale distant deadline.
+#[tokio::test(start_paused = true)]
+async fn partial_ack_tightens_resend_deadline_on_first_rtt_and_backoff_reset() {
+    // Case A: First SRTT sample enables TLP (~100 ms) while `resend` was armed
+    // for the 1 s initial RTO.
+    let mut e = single(CAPABLE);
+    if let Some(handle) = e.conn.keep_alive_handle.take() {
+        handle.abort();
+    }
+    let _ = e.pump(Duration::from_millis(200)).await;
+    let _ = e.drain_sent();
+
+    e.conn
+        .outbound_short_message(b"pkt-1".to_vec())
+        .await
+        .expect("send pkt 1");
+    let pkt1 = e
+        .drain_sent()
+        .iter()
+        .find(|m| matches!(m.payload, SymmetricMessagePayload::ShortMessage { .. }))
+        .expect("pkt 1")
+        .packet_id;
+
+    let _ = e.pump(Duration::from_millis(10)).await;
+    e.conn
+        .outbound_short_message(b"pkt-2".to_vec())
+        .await
+        .expect("send pkt 2");
+    let pkt2 = e
+        .drain_sent()
+        .iter()
+        .find(|m| matches!(m.payload, SymmetricMessagePayload::ShortMessage { .. }))
+        .expect("pkt 2")
+        .packet_id;
+
+    // ACK pkt1 at 50 ms RTT: establishes SRTT = 50 ms, so pkt2's TLP (2 * 50 ms
+    // = 100 ms from send) is due well before the 1 s initial RTO.
+    let _ = e.pump(Duration::from_millis(40)).await;
+    e.deliver(60, SymmetricMessagePayload::NoOp, vec![pkt1])
+        .await;
+    let _ = e.pump(Duration::from_millis(200)).await;
+    let sent = e.drain_sent();
+    assert!(
+        sent.iter().any(|m| m.packet_id == pkt2),
+        "partial ACK setting first SRTT must pull resend earlier to fire TLP for pkt {pkt2} well before 1 s"
+    );
+
+    // Case B: Backoff reset. Let a fresh connection back off to 4 s RTO (two
+    // expiries), send pkt_b while pkt_a is still pending, then ACK pkt_a.
+    // `rto_backoff` resets to 1, so pkt_b must retransmit near 1 s rather than 4 s.
+    let mut e2 = single(CAPABLE);
+    if let Some(handle) = e2.conn.keep_alive_handle.take() {
+        handle.abort();
+    }
+    let _ = e2.pump(Duration::from_millis(200)).await;
+    let _ = e2.drain_sent();
+
+    e2.conn
+        .outbound_short_message(b"pkt-a".to_vec())
+        .await
+        .expect("send pkt_a");
+    let pkt_a = e2
+        .drain_sent()
+        .iter()
+        .find(|m| matches!(m.payload, SymmetricMessagePayload::ShortMessage { .. }))
+        .expect("pkt_a")
+        .packet_id;
+
+    // Two RTO timeouts (1 s + 2 s) push effective RTO to 4 s.
+    let _ = e2.pump(Duration::from_millis(3200)).await;
+    let _ = e2.drain_sent();
+
+    // Send pkt_b while pkt_a is still pending (so `resend` is parked ~4 s out).
+    e2.conn
+        .outbound_short_message(b"pkt-b".to_vec())
+        .await
+        .expect("send pkt_b");
+    let pkt_b = e2
+        .drain_sent()
+        .iter()
+        .find(|m| matches!(m.payload, SymmetricMessagePayload::ShortMessage { .. }))
+        .expect("pkt_b")
+        .packet_id;
+
+    // ACK pkt_a (resets rto_backoff from 4 -> 1, pulling pkt_b's RTO back to 1 s).
+    e2.deliver(70, SymmetricMessagePayload::NoOp, vec![pkt_a])
+        .await;
+    let _ = e2.pump(Duration::from_millis(1200)).await;
+    let sent2 = e2.drain_sent();
+    assert!(
+        sent2.iter().any(|m| m.packet_id == pkt_b),
+        "partial ACK resetting rto_backoff must pull resend earlier so pkt {pkt_b} retransmits near 1 s instead of 4 s"
+    );
+}
+
+/// Event-driven rate update throttle: when an ACK triggers
+/// `maybe_update_pacing_rate` inside the `[50 ms, 500 ms]` RTT-adaptive
+/// throttle window, `rate_update` arms for the end of the window and applies
+/// the pending rate change once the window elapses without further ACKs.
+#[tokio::test(start_paused = true)]
+async fn deferred_rate_update_fires_after_rtt_throttle_window() {
+    let mut e = single(CAPABLE);
+    let global = Arc::new(GlobalBandwidthManager::new(600_000, Some(1000)));
+    let _c1 = global.register_connection();
+    e.conn.remote_conn.global_bandwidth = Some(Arc::clone(&global));
+
+    // Initial sync sets rate to 600_000 at t = 100 ms.
+    let _ = e.pump(Duration::from_millis(110)).await;
+    assert_eq!(e.conn.remote_conn.token_bucket.rate(), 600_000);
+    assert!(!e.conn.recv_timers.rate_update.is_armed());
+
+    // Send a packet and ACK it 10 ms later (well inside the 50 ms minimum
+    // throttle window) after a second peer halves the global share to 300_000.
+    e.conn
+        .outbound_short_message(b"throttle-check".to_vec())
+        .await
+        .expect("send");
+    let pkt_id = e
+        .drain_sent()
+        .iter()
+        .find(|m| matches!(m.payload, SymmetricMessagePayload::ShortMessage { .. }))
+        .expect("packet")
+        .packet_id;
+    let _c2 = global.register_connection();
+    e.deliver(80, SymmetricMessagePayload::NoOp, vec![pkt_id])
+        .await;
+    let _ = e.pump(Duration::from_millis(10)).await;
+
+    assert_eq!(
+        e.conn.remote_conn.token_bucket.rate(),
+        600_000,
+        "rate update must be throttled inside the 50 ms window"
+    );
+    assert!(
+        e.conn.recv_timers.rate_update.is_armed(),
+        "throttled update must arm one-shot rate_update deadline"
+    );
+
+    // Advance past the throttle window (500 ms max) with no further ACKs.
+    let _ = e.pump(Duration::from_millis(600)).await;
+    assert_eq!(
+        e.conn.remote_conn.token_bucket.rate(),
+        300_000,
+        "deferred rate_update must fire and apply the new rate once the throttle window ends"
+    );
+    assert!(
+        !e.conn.recv_timers.rate_update.is_armed(),
+        "rate_update must disarm after applying the deferred update"
+    );
+}
+
+/// Resuming outbound traffic after idle must sync:
+/// 1. BBR cold-start pacing recovery triggered inside `on_send` (via `NewFlightSignal`), and
+/// 2. Any `GlobalBandwidthManager` share change before starting an outbound stream.
+#[tokio::test(start_paused = true)]
+async fn bbr_cold_start_and_global_limit_sync_on_outbound_resume() {
+    use crate::transport::congestion_control::{
+        CongestionControlAlgorithm, CongestionControlConfig,
+    };
+
+    let mut e = end_with_options(
+        addr(1),
+        addr(2),
+        random_key(),
+        random_key(),
+        CAPABLE,
+        4096,
+        None,
+        CongestionControlConfig::new(CongestionControlAlgorithm::Bbr),
+        |_| {},
+    );
+    let _ = e.pump(Duration::from_millis(200)).await;
+    let _ = e.drain_sent();
+
+    // Drive 6 slow ACK rounds (~500 B in 200 ms -> ~2.5 KB/s) so BBR exits
+    // Startup (which floors pacing at 25 MB/s for 3 plateau rounds) and Drain,
+    // entering ProbeBW with a pacing rate well below 1 MB/s.
+    for round in 0..6u32 {
+        e.conn
+            .outbound_short_message(vec![0x11u8; 500])
+            .await
+            .expect("send slow pkt");
+        let pkt = e
+            .drain_sent()
+            .iter()
+            .find(|m| matches!(m.payload, SymmetricMessagePayload::ShortMessage { .. }))
+            .expect("slow pkt")
+            .packet_id;
+        let _ = e.pump(Duration::from_millis(200)).await;
+        e.deliver(90 + round, SymmetricMessagePayload::NoOp, vec![pkt])
+            .await;
+        let _ = e.pump(Duration::from_millis(50)).await;
+    }
+    let _ = e.pump(Duration::from_millis(600)).await;
+    assert!(
+        e.conn.remote_conn.token_bucket.rate() < 500_000,
+        "BBR should pace well below 1 MB/s after exiting Startup on slow delivery, got {}",
+        e.conn.remote_conn.token_bucket.rate()
+    );
+
+    // Stay idle for 12 s (past BBR's 10 s MIN_RTT_FILTER_WINDOW, well under 120 s
+    // idle timeout) so BBR's bandwidth samples expire.
+    let _ = e.pump(Duration::from_secs(12)).await;
+
+    // Send a new packet into empty flight: `on_send` restores BBR's 1 MB/s
+    // cold-start pacing rate and raises `NewFlightSignal`; `recv()` must sync
+    // `token_bucket` immediately without waiting for an ACK or 5 s timeout_check.
+    e.conn
+        .outbound_short_message(b"wake-bbr".to_vec())
+        .await
+        .expect("send resume pkt");
+    let _ = e.drain_sent();
+    let _ = e.pump(Duration::from_millis(20)).await;
+    assert!(
+        e.conn.remote_conn.token_bucket.rate() >= 1_000_000,
+        "NewFlightSignal wake must sync BBR cold-start recovery (>= 1 MB/s), got {}",
+        e.conn.remote_conn.token_bucket.rate()
+    );
+
+    // Part 2: Global bandwidth share change before spawning an outbound stream.
+    let mut e2 = single(CAPABLE);
+    let global = Arc::new(GlobalBandwidthManager::new(400_000, Some(1000)));
+    let _c1 = global.register_connection();
+    e2.conn.remote_conn.global_bandwidth = Some(Arc::clone(&global));
+    let _ = e2.pump(Duration::from_millis(200)).await;
+    assert_eq!(e2.conn.remote_conn.token_bucket.rate(), 400_000);
+
+    // Second peer joins while idle; wait past the 500 ms throttle window (well
+    // under the 5 s timeout_check) and start an outbound stream.
+    let _c2 = global.register_connection();
+    tokio::time::advance(Duration::from_millis(600)).await;
+    e2.conn
+        .send_serialized(vec![0xCDu8; MAX_DATA_SIZE * 2])
+        .await
+        .expect("start outbound stream");
+    assert_eq!(
+        e2.conn.remote_conn.token_bucket.rate(),
+        200_000,
+        "outbound stream startup must sync changed global_bandwidth before waiting for timeout_check"
+    );
+}
+
+/// Even while completely idle (no `get_receipts()` or inbound traffic), the
+/// 5 s `timeout_check` cleans up expired `received_tracker` dedup entries past
+/// `RETAIN_TIME` (60 s).
+#[tokio::test(start_paused = true)]
+async fn idle_timeout_check_cleans_up_received_dedup_window() {
+    let mut e = single(CAPABLE);
+    let _ = e.pump(Duration::from_millis(200)).await;
+
+    e.deliver(42, short(b"first"), vec![]).await;
+    let msg = e.pump(Duration::from_millis(10)).await;
+    assert_eq!(msg.as_deref(), Some(&b"first"[..]));
+    let _ = e.pump(ACK_CHECK_INTERVAL + Duration::from_millis(20)).await;
+    assert_eq!(
+        e.conn.received_tracker.dedup_len(),
+        1,
+        "packet 42 must remain in dedup window immediately after ACK flush"
+    );
+
+    // Stay completely idle past RETAIN_TIME (60 s) + TIMEOUT_CHECK_INTERVAL (5 s),
+    // still well under the 120 s connection idle timeout.
+    let _ = e.pump(Duration::from_secs(66)).await;
+    assert_eq!(
+        e.conn.received_tracker.dedup_len(),
+        0,
+        "5 s timeout_check must expire received_tracker dedup entries past RETAIN_TIME while idle"
+    );
+}
+
+/// If a `RemoteConnection` already has pending packets in `sent_tracker` at
+/// `PeerConnection::new`, `recv_timers.resend` is armed immediately and
+/// retransmits them without requiring a new `NewFlightSignal` transition.
+#[tokio::test(start_paused = true)]
+async fn prepopulated_sent_tracker_arms_resend_at_construction() {
+    let outbound = random_key();
+    let prepop_packet = SymmetricMessage::serialize_msg_to_packet_data(
+        77,
+        short(b"prepopulated"),
+        &outbound.1,
+        vec![],
+    )
+    .expect("encrypt prepop packet");
+    let prepop_bytes: Box<[u8]> = prepop_packet.data().into();
+
+    let mut e = end_with_options(
+        addr(1),
+        addr(2),
+        outbound,
+        random_key(),
+        CAPABLE,
+        4096,
+        None,
+        crate::transport::congestion_control::CongestionControlConfig::default(),
+        move |tracker| {
+            tracker.report_sent_packet(77, prepop_bytes);
+            // Drain the empty->non-empty `NewFlightSignal` so retransmission
+            // genuinely requires `PeerConnection::new` to arm `resend` rather
+            // than waking via `new_flight`.
+            let waker = std::task::Waker::noop();
+            let mut cx = std::task::Context::from_waker(waker);
+            assert!(tracker.new_flight_signal().poll_take(&mut cx).is_ready());
+        },
+    );
+    assert!(
+        e.conn.recv_timers.resend.is_armed(),
+        "pre-populated sent_tracker must arm resend at PeerConnection::new"
+    );
+
+    let _ = e.pump(Duration::from_millis(1200)).await;
+    let sent = e.drain_sent();
+    assert!(
+        sent.iter().any(|m| m.packet_id == 77),
+        "pre-populated packet 77 must be retransmitted at RTO"
+    );
+}
+
+/// Regression test for partial ACKs under an active `EgressCap` deferral run:
+/// 1. A duplicate ACK or partial ACK for a non-head packet while the deferred
+///    head packet is overdue must NOT clobber the booked slot or inflate
+///    `retransmits_deferred`.
+/// 2. A partial ACK acknowledging the deferred head packet while only non-due
+///    packets remain must end the deferral run immediately (refunding the
+///    booked slot and clearing `refused_since` so the next packet's first RTO
+///    is deferred rather than bypassing the cap uncapped).
+#[tokio::test(start_paused = true)]
+async fn partial_ack_preserves_egress_cap_deferral_and_ends_run_when_head_acked() {
+    use crate::transport::egress_cap::{EgressCap, RetxDeferral};
+    use crate::transport::sent_packet_tracker::ResendKind;
+
+    let cap_holder: Arc<parking_lot::Mutex<Option<Arc<EgressCap>>>> =
+        Arc::new(parking_lot::Mutex::new(None));
+    let cap_holder_init = Arc::clone(&cap_holder);
+    let mut e = end_with_options(
+        addr(1),
+        addr(2),
+        random_key(),
+        random_key(),
+        CAPABLE,
+        4096,
+        Some(Box::new(move |clock| {
+            let cap = Arc::new(EgressCap::new(100_000, clock));
+            *cap_holder_init.lock() = Some(Arc::clone(&cap));
+            cap
+        })),
+        crate::transport::congestion_control::CongestionControlConfig::default(),
+        |_| {},
+    );
+    if let Some(handle) = e.conn.keep_alive_handle.take() {
+        handle.abort();
+    }
+    let cap = cap_holder.lock().clone().expect("cap created");
+
+    let _ = e.pump(Duration::from_millis(200)).await;
+    let _ = e.drain_sent();
+
+    while let Ok(take) = cap.try_take_retransmit(1_200) {
+        take.sent(1_200);
+        tokio::time::advance(Duration::from_millis(15)).await;
+    }
+
+    // Send pkt1 (head) and pkt2 (non-head, sent at the same time).
+    e.conn
+        .outbound_short_message(vec![0x11u8; 600])
+        .await
+        .expect("send pkt 1");
+    let (_, pkt1_raw) = e.wire.try_recv().expect("pkt 1 on wire");
+    let pkt1_wire_len = pkt1_raw.len();
+    let pkt1_dec = PacketData::<UnknownEncryption>::from_buf(&*pkt1_raw)
+        .try_decrypt_sym(&e.outbound_key)
+        .expect("decrypt pkt 1");
+    let pkt1 = SymmetricMessage::deser(pkt1_dec.data())
+        .expect("deser pkt 1")
+        .packet_id;
+
+    e.conn
+        .outbound_short_message(vec![0x22u8; 600])
+        .await
+        .expect("send pkt 2");
+    let pkt2 = e
+        .drain_sent()
+        .iter()
+        .find(|m| matches!(m.payload, SymmetricMessagePayload::ShortMessage { .. }))
+        .expect("pkt 2 on wire")
+        .packet_id;
+
+    // Advance close to pkt1's 1 s RTO while keeping the share spent.
+    for _ in 0..49 {
+        if let Ok(take) = cap.try_take_retransmit(1_200) {
+            take.sent(1_200);
+        }
+        let _ = e.pump(Duration::from_millis(20)).await;
+    }
+    // Book 10 KB (200 ms) ahead so pkt1's booked slot is ~200 ms out.
+    let mut peer_ahead = RetxDeferral::default();
+    let _ = peer_ahead.admit(
+        &cap,
+        ResendKind::Rto,
+        10_000,
+        Duration::from_secs(1),
+        e.clock.now_nanos(),
+    );
+
+    // Hit pkt1's RTO: deferred and books a slot.
+    let _ = e.pump(Duration::from_millis(40)).await;
+    let booked_slot = e
+        .conn
+        .retx_deferral
+        .booked_slot()
+        .expect("pkt 1 must book a deferral slot");
+    let deferred_before = e.conn.telemetry_test_counts.retransmits_deferred;
+    assert_eq!(deferred_before, 1);
+
+    // Send pkt3 now (fresh, non-due for > 1 s) while pkt1 is deferred.
+    e.conn
+        .outbound_short_message(vec![0x33u8; 600])
+        .await
+        .expect("send pkt 3");
+    let _ = e.drain_sent();
+
+    // 1. Partial ACK for non-head pkt2 + duplicate receipt while pkt1 is still
+    //    overdue and deferred: must NOT clobber the booked slot or trigger a
+    //    premature resend check.
+    e.deliver(60, SymmetricMessagePayload::NoOp, vec![pkt2, 9999])
+        .await;
+    let _ = e.pump(Duration::from_millis(10)).await;
+    assert_eq!(
+        e.conn.telemetry_test_counts.retransmits_deferred, deferred_before,
+        "partial/duplicate ACK while deferred head is overdue must not clobber booked-slot timer"
+    );
+    assert_eq!(
+        e.conn.retx_deferral.booked_slot(),
+        Some(booked_slot),
+        "booked slot must remain intact while deferred head pkt1 is still pending"
+    );
+
+    // 2. Partial ACK for deferred head pkt1 while fresh pkt3 remains in flight:
+    //    nothing is due now, so `recv()` must end the deferral run immediately
+    //    (refunding pkt1's booked slot and clearing `refused_since`).
+    e.deliver(61, SymmetricMessagePayload::NoOp, vec![pkt1])
+        .await;
+    let _ = e.pump(Duration::from_millis(10)).await;
+    assert_eq!(
+        e.conn.retx_deferral.booked_slot(),
+        None,
+        "partial ACK clearing deferred head while only future packets remain must end deferral run"
+    );
+    let mut other = RetxDeferral::default();
+    let _ = other.admit(
+        &cap,
+        ResendKind::Rto,
+        pkt1_wire_len,
+        Duration::from_secs(1),
+        e.clock.now_nanos(),
+    );
+    assert_eq!(
+        other.booked_slot(),
+        Some(booked_slot),
+        "refunded slot must be handed back to the share immediately"
+    );
+    other.end_run(Some(&cap));
+    peer_ahead.end_run(Some(&cap));
+
+    // Step to pkt3's RTO while keeping share below pkt3's size: pkt3's first
+    // RTO must be deferred cleanly under a fresh run, NOT sent uncapped due to
+    // pkt1's stale `refused_since`.
+    let rto3 = e.conn.remote_conn.sent_tracker.lock().effective_rto();
+    let steps = (rto3.as_millis() as usize / 5) + 4;
+    for _ in 0..steps {
+        while let Ok(take) = cap.try_take_retransmit(200) {
+            take.sent(200);
+        }
+        let _ = e.pump(Duration::from_millis(5)).await;
+        if e.conn.telemetry_test_counts.retransmits_deferred > deferred_before
+            || e.conn.telemetry_test_counts.retransmits_uncapped > 0
+        {
+            break;
+        }
+    }
+    assert_eq!(
+        e.conn.telemetry_test_counts.retransmits_uncapped, 0,
+        "cleared refused_since must not allow pkt3's first RTO to bypass the cap uncapped"
+    );
+    assert!(
+        e.conn.telemetry_test_counts.retransmits_deferred > deferred_before,
+        "pkt3's first RTO must be deferred cleanly under a fresh deferral run"
+    );
+}
+
+/// `DeadlineSleep` allocates its underlying `sleep_until_cancelable` lazily
+/// inside `poll_fire`, reuses it while the deadline is unchanged, cancels
+/// superseded or disarmed wakeups cleanly in `VirtualTime`, and avoids
+/// touching the clock when armed/re-armed/disarmed outside a poll.
+#[test]
+fn deadline_sleep_allocates_sleep_lazily_and_reuses_unchanged_deadline() {
+    use crate::simulation::VirtualTime;
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::task::{Context, Poll, Waker};
+
+    #[derive(Clone)]
+    struct CountingTime {
+        inner: VirtualTime,
+        cancelable_sleeps: Arc<AtomicUsize>,
+        other_sleeps: Arc<AtomicUsize>,
+    }
+
+    impl TimeSource for CountingTime {
+        fn now_nanos(&self) -> u64 {
+            self.inner.now_nanos()
+        }
+
+        fn sleep(&self, duration: Duration) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+            self.other_sleeps.fetch_add(1, Ordering::Relaxed);
+            self.inner.sleep(duration)
+        }
+
+        fn sleep_until(&self, deadline_nanos: u64) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+            self.other_sleeps.fetch_add(1, Ordering::Relaxed);
+            self.inner.sleep_until(deadline_nanos)
+        }
+
+        fn sleep_cancelable(&self, duration: Duration) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+            self.other_sleeps.fetch_add(1, Ordering::Relaxed);
+            self.inner.sleep_cancelable(duration)
+        }
+
+        fn sleep_until_cancelable(
+            &self,
+            deadline_nanos: u64,
+        ) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+            self.cancelable_sleeps.fetch_add(1, Ordering::Relaxed);
+            self.inner.sleep_until_cancelable(deadline_nanos)
+        }
+
+        fn timeout<F, T>(
+            &self,
+            duration: Duration,
+            future: F,
+        ) -> Pin<Box<dyn Future<Output = Option<T>> + Send>>
+        where
+            F: Future<Output = T> + Send + 'static,
+            T: Send + 'static,
+        {
+            self.inner.timeout(duration, future)
+        }
+    }
+
+    let cancelable_sleeps = Arc::new(AtomicUsize::new(0));
+    let other_sleeps = Arc::new(AtomicUsize::new(0));
+    let vt = VirtualTime::new();
+    let time = CountingTime {
+        inner: vt.clone(),
+        cancelable_sleeps: Arc::clone(&cancelable_sleeps),
+        other_sleeps: Arc::clone(&other_sleeps),
+    };
+    let mut timer = DeadlineSleep::new(time);
+    let waker = Waker::noop();
+    let mut cx = Context::from_waker(waker);
+
+    // Arm, tighten, and disarm without polling: zero sleep allocations.
+    timer.arm_at(500_000_000);
+    timer.arm_no_later_than(200_000_000);
+    timer.disarm();
+    assert_eq!(cancelable_sleeps.load(Ordering::Relaxed), 0);
+    assert_eq!(other_sleeps.load(Ordering::Relaxed), 0);
+    assert_eq!(timer.poll_fire(&mut cx), Poll::Pending);
+    assert_eq!(vt.pending_wakeup_count(), 0);
+
+    // Arm and poll twice with unchanged deadline: one cancelable sleep reused.
+    timer.arm_at(500_000_000);
+    assert_eq!(timer.poll_fire(&mut cx), Poll::Pending);
+    assert_eq!(timer.poll_fire(&mut cx), Poll::Pending);
+    assert_eq!(cancelable_sleeps.load(Ordering::Relaxed), 1);
+    assert_eq!(other_sleeps.load(Ordering::Relaxed), 0);
+    assert_eq!(vt.next_wakeup_deadline(), Some(500_000_000));
+
+    // Pulling deadline earlier cancels the 500 ms wakeup and registers 200 ms.
+    timer.arm_no_later_than(200_000_000);
+    assert_eq!(timer.poll_fire(&mut cx), Poll::Pending);
+    assert_eq!(cancelable_sleeps.load(Ordering::Relaxed), 2);
+    assert_eq!(vt.pending_wakeup_count(), 1);
+    assert_eq!(vt.next_wakeup_deadline(), Some(200_000_000));
+
+    // Advancing past the deadline fires and leaves zero pending wakeups.
+    vt.advance(Duration::from_millis(250));
+    assert_eq!(timer.poll_fire(&mut cx), Poll::Ready(()));
+    assert!(!timer.is_armed());
+    assert_eq!(vt.pending_wakeup_count(), 0);
+    assert_eq!(vt.next_wakeup_deadline(), None);
+    assert_eq!(timer.poll_fire(&mut cx), Poll::Pending);
+    assert_eq!(cancelable_sleeps.load(Ordering::Relaxed), 2);
+
+    // Arming, polling, then disarming removes the VirtualTime wakeup cleanly.
+    timer.arm_at(900_000_000);
+    assert_eq!(timer.poll_fire(&mut cx), Poll::Pending);
+    assert_eq!(vt.pending_wakeup_count(), 1);
+    timer.disarm();
+    assert_eq!(vt.pending_wakeup_count(), 0);
+    assert_eq!(vt.next_wakeup_deadline(), None);
+    assert_eq!(other_sleeps.load(Ordering::Relaxed), 0);
+}
+
+/// When an ACK clears the deferred head packet while the next pending packet's
+/// TLP probe is already due (`tlp_deadline <= now < rto_deadline`), `recv()`
+/// must still end the `RetxDeferral` run (because `RetxDeferral` only defers
+/// RTOs, never TLP probes), refund the booked slot immediately, and clear
+/// `refused_since` so the new head's first RTO cannot bypass the cap uncapped.
+#[tokio::test(start_paused = true)]
+async fn ack_of_deferred_head_with_tlp_due_new_head_ends_deferral_run() {
+    use crate::transport::egress_cap::{EgressCap, RetxDeferral};
+    use crate::transport::sent_packet_tracker::ResendKind;
+
+    let cap_holder: Arc<parking_lot::Mutex<Option<Arc<EgressCap>>>> =
+        Arc::new(parking_lot::Mutex::new(None));
+    let cap_holder_init = Arc::clone(&cap_holder);
+    let mut e = end_with_options(
+        addr(1),
+        addr(2),
+        random_key(),
+        random_key(),
+        CAPABLE,
+        4096,
+        Some(Box::new(move |clock| {
+            let cap = Arc::new(EgressCap::new(100_000, clock));
+            *cap_holder_init.lock() = Some(Arc::clone(&cap));
+            cap
+        })),
+        crate::transport::congestion_control::CongestionControlConfig::default(),
+        |_| {},
+    );
+    if let Some(handle) = e.conn.keep_alive_handle.take() {
+        handle.abort();
+    }
+    let cap = cap_holder.lock().clone().expect("cap created");
+
+    let _ = e.pump(Duration::from_millis(200)).await;
+    let _ = e.drain_sent();
+
+    // Establish a 20 ms RTT sample so PTO = 40 ms and RTO = 500 ms (MIN_RTO).
+    e.conn
+        .outbound_short_message(vec![0x10u8; 20])
+        .await
+        .expect("send pkt0");
+    let pkt0 = e
+        .drain_sent()
+        .iter()
+        .find(|m| matches!(m.payload, SymmetricMessagePayload::ShortMessage { .. }))
+        .expect("pkt0 on wire")
+        .packet_id;
+    let _ = e.pump(Duration::from_millis(20)).await;
+    e.deliver(50, SymmetricMessagePayload::NoOp, vec![pkt0])
+        .await;
+    let _ = e.pump(Duration::from_millis(5)).await;
+    assert!(
+        e.conn
+            .remote_conn
+            .sent_tracker
+            .lock()
+            .smoothed_rtt()
+            .is_some()
+    );
+
+    // Send pkt1 (600 B) and let its TLP probe fire at +40 ms so its RTO lands
+    // ~500 ms later. Drain the initial cap burst window beforehand so pkt1's
+    // RTO hits `RetxRefused::Share` cleanly.
+    while let Ok(take) = cap.try_take_retransmit(1_200) {
+        take.sent(1_200);
+        tokio::time::advance(Duration::from_millis(15)).await;
+    }
+    e.conn
+        .outbound_short_message(vec![0x11u8; 600])
+        .await
+        .expect("send pkt1");
+    let (_, pkt1_raw) = e.wire.try_recv().expect("pkt1 on wire");
+    let pkt1_wire_len = pkt1_raw.len();
+    let pkt1_dec = PacketData::<UnknownEncryption>::from_buf(&*pkt1_raw)
+        .try_decrypt_sym(&e.outbound_key)
+        .expect("decrypt pkt1");
+    let pkt1 = SymmetricMessage::deser(pkt1_dec.data())
+        .expect("deser pkt1")
+        .packet_id;
+    let _ = e.pump(Duration::from_millis(60)).await;
+    let _ = e.drain_sent();
+
+    // Advance ~380 ms after pkt1's TLP refresh and send pkt2 (600 B): by the
+    // time pkt1 hits its RTO (~100 ms later), pkt2's TLP (40 ms) will ALREADY
+    // be overdue while pkt2's RTO (500 ms) is still ~400 ms in the future.
+    // Drain the cap bucket along the way so pkt1 hits `RetxRefused::Share`.
+    for _ in 0..19 {
+        while let Ok(take) = cap.try_take_retransmit(200) {
+            take.sent(200);
+        }
+        let _ = e.pump(Duration::from_millis(20)).await;
+    }
+    let pkt2_sent_nanos = e.clock.now_nanos();
+    e.conn
+        .outbound_short_message(vec![0x22u8; 600])
+        .await
+        .expect("send pkt2");
+    let _ = e.drain_sent();
+
+    // Drain any remaining share budget and book a peer ahead so pkt1 hits
+    // `RetxRefused::Share` on its RTO.
+    let mut peer_ahead = RetxDeferral::default();
+    let mut booked_slot = None;
+    for _ in 0..40 {
+        while let Ok(take) = cap.try_take_retransmit(200) {
+            take.sent(200);
+        }
+        if peer_ahead.booked_slot().is_none() {
+            let _ = peer_ahead.admit(
+                &cap,
+                ResendKind::Rto,
+                10_000,
+                Duration::from_secs(1),
+                e.clock.now_nanos(),
+            );
+        }
+        let _ = e.pump(Duration::from_millis(5)).await;
+        if let Some(slot) = e.conn.retx_deferral.booked_slot() {
+            booked_slot = Some(slot);
+            break;
+        }
+    }
+    let booked_slot = booked_slot.expect("pkt1 RTO must be deferred with a booked share slot");
+    let deferred_before = e.conn.telemetry_test_counts.retransmits_deferred;
+    assert_eq!(deferred_before, 1);
+
+    // Confirm pkt2 currently has `tlp_deadline <= now < rto_deadline` right
+    // before pkt1 is ACKed (so `earliest_deadline <= now < rto_deadline` when
+    // the ACK promotes pkt2 to head).
+    let now_before_ack = e.clock.now_nanos();
+    let (pto_nanos, rto_nanos) = {
+        let tracker = e.conn.remote_conn.sent_tracker.lock();
+        (
+            tracker
+                .probe_timeout()
+                .expect("SRTT established")
+                .as_nanos() as u64,
+            tracker.effective_rto().as_nanos() as u64,
+        )
+    };
+    let pkt2_tlp = pkt2_sent_nanos + pto_nanos;
+    let pkt2_rto = pkt2_sent_nanos + rto_nanos;
+    assert!(
+        pkt2_tlp <= now_before_ack && now_before_ack < pkt2_rto,
+        "precondition: pkt2 must have tlp_deadline <= now < rto_deadline \
+         (tlp={pkt2_tlp}, now={now_before_ack}, rto={pkt2_rto})"
+    );
+
+    // Keep share drained across the ACK so pkt2's immediate TLP probe cannot
+    // take budget, then ACK pkt1.
+    while let Ok(take) = cap.try_take_retransmit(200) {
+        take.sent(200);
+    }
+    e.deliver(51, SymmetricMessagePayload::NoOp, vec![pkt1])
+        .await;
+    let _ = e.pump(Duration::from_millis(1)).await;
+
+    // Deferral run must already be ended, `refused_since` cleared, and its
+    // booked slot refunded immediately!
+    let rto2 = e.conn.remote_conn.sent_tracker.lock().effective_rto();
+    assert!(
+        !e.conn.retx_deferral.is_active(),
+        "ACK clearing deferred head when new head has tlp<=now<rto must clear refused_since"
+    );
+    assert_eq!(
+        e.conn.retx_deferral.uncapped_deadline_nanos(rto2),
+        None,
+        "cleared refused_since must remove the stale uncapped deadline"
+    );
+    assert_eq!(
+        e.conn.retx_deferral.booked_slot(),
+        None,
+        "ACK clearing deferred head when new head has tlp<=now<rto must end deferral run"
+    );
+    let mut other = RetxDeferral::default();
+    let _ = other.admit(
+        &cap,
+        ResendKind::Rto,
+        pkt1_wire_len,
+        Duration::from_secs(1),
+        e.clock.now_nanos(),
+    );
+    assert_eq!(
+        other.booked_slot(),
+        Some(booked_slot),
+        "refunded slot must be handed back to the share immediately"
+    );
+    other.end_run(Some(&cap));
+    peer_ahead.end_run(Some(&cap));
+
+    // Advance to pkt2's RTO while keeping share below pkt2's size: pkt2's first
+    // RTO must be deferred cleanly under a fresh run, NOT sent uncapped.
+    let steps = (rto2.as_millis() as usize / 5) + 4;
+    for _ in 0..steps {
+        while let Ok(take) = cap.try_take_retransmit(200) {
+            take.sent(200);
+        }
+        let _ = e.pump(Duration::from_millis(5)).await;
+        if e.conn.telemetry_test_counts.retransmits_deferred > deferred_before
+            || e.conn.telemetry_test_counts.retransmits_uncapped > 0
+        {
+            break;
+        }
+    }
+    assert_eq!(
+        e.conn.telemetry_test_counts.retransmits_uncapped, 0,
+        "cleared refused_since must not allow pkt2's first RTO to bypass the cap uncapped"
+    );
+    assert!(
+        e.conn.telemetry_test_counts.retransmits_deferred > deferred_before,
+        "pkt2's first RTO must be deferred cleanly under a fresh deferral run"
+    );
+}
+
+/// When `resend` is inside an active `RESEND_YIELD_DELAY` cooldown (e.g. after
+/// a send error on a retransmit), a partial ACK that resets `rto_backoff` with
+/// an already-overdue follower packet must NOT clobber `resend_yield_until` by
+/// pulling `resend` earlier than `yield_floor`; the follower must wait for the
+/// yield window to elapse and then retransmit cleanly.
+#[tokio::test(start_paused = true)]
+async fn partial_ack_during_resend_yield_window_preserves_yield_floor() {
+    use std::sync::atomic::Ordering;
+
+    let mut e = single(CAPABLE);
+    if let Some(handle) = e.conn.keep_alive_handle.take() {
+        handle.abort();
+    }
+
+    // Send pkt1 and pkt2 at t = 0 so both have an initial 1 s RTO.
+    e.conn
+        .outbound_short_message(vec![0x31u8; 60])
+        .await
+        .expect("send pkt1");
+    let pkt1 = e
+        .drain_sent()
+        .iter()
+        .find(|m| matches!(m.payload, SymmetricMessagePayload::ShortMessage { .. }))
+        .expect("pkt1 on wire")
+        .packet_id;
+    e.conn
+        .outbound_short_message(vec![0x32u8; 60])
+        .await
+        .expect("send pkt2");
+    let pkt2 = e
+        .drain_sent()
+        .iter()
+        .find(|m| matches!(m.payload, SymmetricMessagePayload::ShortMessage { .. }))
+        .expect("pkt2 on wire")
+        .packet_id;
+
+    // Make the socket fail sends so pkt1's RTO at t = 1 s hits the send-error
+    // yield path, bumping `rto_backoff` to 2 and setting `resend_yield_until`
+    // to `now + RESEND_YIELD_DELAY` (2 ms).
+    e.fail_sends.store(true, Ordering::Relaxed);
+    let _ = e.pump(Duration::from_millis(1_001)).await;
+    let yield_until = e
+        .conn
+        .resend_yield_until
+        .expect("send error during resend must record resend_yield_until");
+    assert!(
+        yield_until > e.clock.now_nanos(),
+        "precondition: clock must still be inside the resend yield window"
+    );
+    assert_eq!(
+        e.conn.remote_conn.sent_tracker.lock().rto_backoff(),
+        2,
+        "precondition: pkt1 RTO must have doubled rto_backoff"
+    );
+
+    // Re-enable sends and deliver a partial ACK for pkt1 on a short message
+    // while inside the yield window. This resets `rto_backoff` from 2 -> 1
+    // while pkt2's 1 s RTO is already overdue (`earliest_deadline <= now < yield_until`).
+    // Using a short message lets `recv()` return at the exact same timestamp
+    // without advancing Tokio's 1 ms timer wheel past `yield_until`.
+    e.fail_sends.store(false, Ordering::Relaxed);
+    e.deliver(80, short(b"ack-in-yield"), vec![pkt1]).await;
+    let delivered = e
+        .conn
+        .recv()
+        .await
+        .expect("short message carrying partial ACK must arrive");
+    assert_eq!(delivered, b"ack-in-yield");
+
+    // Still strictly before `yield_until`: `resend` must stay armed at or after
+    // `yield_until`, and polling `recv()` now must NOT fire `resend` early
+    // (without `.max(yield_floor)`, `earliest_deadline <= now` would fire
+    // immediately and retransmit pkt2 on this poll).
+    assert!(
+        e.clock.now_nanos() < yield_until,
+        "test must still be before yield_until when checking yield preservation"
+    );
+    assert!(
+        e.conn
+            .recv_timers
+            .resend
+            .deadline_nanos
+            .is_some_and(|d| d >= yield_until),
+        "partial ACK during yield window must keep resend armed at or after yield_until"
+    );
+    {
+        use futures::FutureExt;
+        assert!(
+            e.conn.recv().now_or_never().is_none(),
+            "recv must stay pending while still inside the resend yield window"
+        );
+    }
+    let early_sends = e.drain_sent();
+    assert!(
+        early_sends.iter().all(|m| m.packet_id != pkt2),
+        "pkt2 must not retransmit before resend_yield_until elapses"
+    );
+
+    // Once the yield window expires, pkt2 must retransmit cleanly.
+    let _ = e.pump(Duration::from_millis(5)).await;
+    let post_yield_sends = e.drain_sent();
+    assert!(
+        post_yield_sends.iter().any(|m| m.packet_id == pkt2),
+        "pkt2 must retransmit once the resend yield window elapses"
+    );
+}
+
+/// Clicking "Unlimited" in the local dashboard calls
+/// `GlobalBandwidthManager::clear_per_connection_limit()`. An existing UDP
+/// `PeerConnection` that started with a legacy per-connection `bandwidth_limit`
+/// detects the policy change via `current_bandwidth_state()` even when the
+/// global pool stays at 0 (uncapped) and lifts its `TokenBucket` rate back to
+/// the congestion controller's rate (#6045).
+#[tokio::test(start_paused = true)]
+async fn clearing_per_connection_limit_raises_udp_token_bucket_rate_live() {
+    use crate::transport::global_bandwidth::GlobalBandwidthManager;
+
+    let mut e = single(CAPABLE);
+    let gbm = Arc::new(GlobalBandwidthManager::new(0, None));
+    e.conn.remote_conn.global_bandwidth = Some(Arc::clone(&gbm));
+    e.conn.remote_conn.bandwidth_limit = Some(500_000);
+
+    // Initial sync applies the startup per-connection bandwidth_limit.
+    e.conn.maybe_update_pacing_rate();
+    assert_eq!(e.conn.remote_conn.token_bucket.rate(), 500_000);
+    assert_eq!(e.conn.current_bandwidth_state(), (None, false));
+    assert_eq!(e.conn.last_applied_bandwidth_state, (None, false));
+
+    // Advance past the RTT-adaptive rate-update throttle and clear the
+    // startup per-connection limit as `LiveBandwidthControl::set_limit` does.
+    tokio::time::advance(Duration::from_millis(600)).await;
+    gbm.clear_per_connection_limit();
+    assert_ne!(
+        e.conn.current_bandwidth_state(),
+        e.conn.last_applied_bandwidth_state,
+        "clearing per-connection limit must trigger rate refresh even while global limit stays None"
+    );
+
+    e.conn.maybe_update_pacing_rate();
+    assert!(
+        e.conn.remote_conn.token_bucket.rate() > 500_000,
+        "token bucket rate must rise above cleared 500 KB/s limit, got {}",
+        e.conn.remote_conn.token_bucket.rate()
+    );
+    assert_eq!(e.conn.last_applied_bandwidth_state, (None, true));
 }

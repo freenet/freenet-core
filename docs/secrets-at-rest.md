@@ -96,12 +96,79 @@ and re-upload via the post-#4146 client API. The HKDF derivation will
 produce a new DEK and the secrets will be re-encrypted under it on
 first write.
 
+## Detecting a mismatched KEK (#6368)
+
+A lost KEK fails at startup, but a mismatched one would not: another node's
+`node_kek`, a different keyring entry, or a deleted `kek_backend` marker
+followed by a regenerated KEK. Every secret would then read as absent, and
+delegates that start fresh on "absent" would write over the real data.
+
+`secrets_dir/kek_check` holds a small value sealed under a key derived from the
+KEK (HKDF info `freenet-kek-check-v1`; no secret data). At startup, when it does
+not verify, the node classifies every Local-scope secret blob and key registry:
+decrypts under the KEK-derived key, decrypts only under a legacy cipher (those
+do not depend on the KEK), decrypts under nothing, or unreadable. Each entry is
+read one at a time.
+
+| `kek_check` | Local entries | Result |
+|---|---|---|
+| verifies | (not examined) | normal |
+| absent | none, or some decrypt under the KEK and none fail or are unreadable | recorded now; normal |
+| absent | only legacy ones | unverified: nothing proves the KEK; not recorded |
+| absent | some fail, none decrypts, none legacy | **mismatch** (an upgrade onto the wrong KEK) |
+| absent | failing ones beside legacy ones | unverified (the failing ones may predate the KEK) |
+| absent | a mix, or unreadable entries | unverified; not recorded |
+| does not verify | none fail and none are unreadable | the check file was damaged; rewritten, WARN |
+| does not verify | some fail (even alongside ones that decrypt) | **mismatch** |
+| does not verify | unreadable entries, none fail | unverified |
+
+Unverified changes nothing (as before #6368). An I/O error on the check file
+never stops the node.
+
+On a mismatch the node still runs, but every change to Local-scope delegate
+secrets (write, remove, import, snapshot restore) is refused with a storage
+error, an ERROR is logged at startup with the recovery steps and again on the
+1st, 2nd, 4th, 8th, ... refusal, and the `resource_utilization` telemetry event
+carries `secrets_kek_mismatch: true` and `secret_writes_refused_kek_mismatch`.
+Secrets that do not decrypt read as absent, as before. User-scope (hosted)
+secrets are keyed by the user's token, not the node KEK, and are not affected.
+`freenet secrets kek-status` shows the check, the classification and the state.
+If the node is started with `--cipher` / `--nonce` (or `CIPHER` / `NONCE`), pass
+the same to `kek-status`, `kek-reset` and `snapshot-restore`, or blobs written
+under that cipher are counted as undecryptable.
+
+Recovery:
+
+- **Restore the right KEK** (the backend recorded in `kek_backend`, its
+  `node_kek` file, keyring entry or systemd credential). The next start
+  verifies and everything is readable again.
+- **If it is lost**, stop the node and run, as the user that owns the secrets
+  dir, `freenet secrets kek-reset --secrets-dir <path> --db-dir <path>`. It
+  runs only on a mismatch, refuses when run as another user (files it creates
+  would not be readable by the node), and asks you to type `reset` (or pass
+  `--yes`). It deletes nothing and leaves every entry that still decrypts in
+  place: each blob that decrypts under nothing, with its snapshot history, and
+  any key registry that does not decrypt, is moved into
+  `secrets_dir/quarantine-<utc time>/<delegate>/`. The node's Local index is
+  pruned to the blobs still present, and the current KEK is recorded. `users/`
+  stays. Nothing removes quarantine directories automatically; `kek-status`
+  lists them.
+- **If the old KEK turns up after a reset**, put it back FIRST, then delete
+  `kek_check` and move the files back. Deleting `kek_check` while the wrong KEK
+  is still in place lets delegates write under it. Blobs written since the
+  reset under the same secret ids will be overwritten by the moved-back ones,
+  so move aside anything you want to keep first.
+
+`kek-migrate` moves the same KEK, so `kek_check` stays valid. A future
+`kek-rotate` must rewrite it.
+
 ## `freenet secrets` CLI
 
 ```
 freenet secrets kek-status       --secrets-dir <path>
 freenet secrets kek-init          --secrets-dir <path> --backend {keyring|systemd|file} --yes
 freenet secrets kek-migrate       --secrets-dir <path> --to     {keyring|systemd|file} --yes
+freenet secrets kek-reset         --secrets-dir <path> --db-dir <path> [--yes]
 freenet secrets kek-rotate        --secrets-dir <path> --yes   # NOT YET IMPLEMENTED (#4137)
 freenet secrets snapshot-list     --secrets-dir <path> [--delegate <key>] [--secret <id>]
 freenet secrets snapshot-restore  --secrets-dir <path> --delegate <key> --secret <id> \

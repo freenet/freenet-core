@@ -54,11 +54,14 @@ impl Topo {
     }
 
     /// Everyone is connected to everyone; nodes 2..=4 answer with another key.
+    /// `min_connections: NODES` matches the full-mesh degree (1 gateway +
+    /// `NODES` peers -> at most `NODES` neighbors per node) so topology swaps
+    /// do not drop an existing peer without a replacement in this 5-node mesh.
     fn direct() -> Self {
         Self {
             nodes: NODES,
             max_connections: 10,
-            min_connections: 2,
+            min_connections: NODES,
             mismatch_nodes: (2..=NODES).collect(),
             streaming_threshold: None,
             gateway_rule: false,

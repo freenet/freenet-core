@@ -4,29 +4,35 @@
 
 The Freenet transport layer supports two bandwidth configuration modes:
 
-1. **Per-connection mode** (default): Each connection is paced independently at the congestion
-   controller's rate (1.25 MB/s under the default `fixedrate`), with no node-wide cap
-2. **Global pool mode**: Total bandwidth is shared fairly across all connections, and
-   `total-bandwidth-limit` is a node-wide cap on everything the node sends
+1. **Global pool mode** (default on regular peers, #6045): Total bandwidth is shared across all
+   connections under a node-wide `total-bandwidth-limit` cap on everything the node sends (1 MB/s
+   by default for regular peers; uncapped by default for gateways and `--hosted-mode` servers).
+2. **Per-connection mode** (gateways and `--hosted-mode` servers by default, or with
+   `--total-bandwidth-limit 0` / explicit `--bandwidth-limit`): Each connection is paced
+   independently at the congestion controller's rate (1.25 MB/s under the default `fixedrate`)
+   or `--bandwidth-limit`, with no node-wide cap.
 
 ## Quick Start
 
-### Per-Connection Mode (Default)
+### Global Pool Mode (Default for Regular Peers)
 
 ```bash
-# Each connection can use up to 1.25 MB/s (default, fixedrate controller)
+# Regular peers default to a 1 MB/s (8 Mbit/s) node-wide upload cap
 freenet
 
-# Custom per-connection limit: caps each connection's streaming rate (it never raises it
-# above the congestion controller's rate)
-freenet --bandwidth-limit 500000  # 500 KB/s per connection
+# Raise the node-wide cap (e.g. 50 MB/s on a fast server)
+freenet --total-bandwidth-limit 50000000 --min-bandwidth-per-connection 1000000
+
+# Disable the node-wide cap completely (unlimited)
+freenet --total-bandwidth-limit 0
 ```
 
-### Global Pool Mode (Recommended for bandwidth-constrained environments)
+### Per-Connection Mode (Opt-In, Gateways, or Hosted Nodes)
 
 ```bash
-# Share 50 MB/s total across all connections
-freenet --total-bandwidth-limit 50000000 --min-bandwidth-per-connection 1000000
+# Custom per-connection limit: caps each connection's streaming rate (it never raises it
+# above the congestion controller's rate); respected without needing --total-bandwidth-limit 0
+freenet --bandwidth-limit 500000  # 500 KB/s per connection
 ```
 
 ## Configuration Options
@@ -35,8 +41,8 @@ freenet --total-bandwidth-limit 50000000 --min-bandwidth-per-connection 1000000
 
 | Argument | Description | Default |
 |----------|-------------|---------|
-| `--bandwidth-limit <bytes/sec>` | Per-connection cap on the congestion controller's rate for streamed transfers (0 = unset; values below 64 KiB/s are raised to it; ignored when `--total-bandwidth-limit` is set and not 0) | None (the congestion controller's rate: 1,250,000 (1.25 MB/s) for `fixedrate`) |
-| `--total-bandwidth-limit <bytes/sec>` | Cap on everything the node sends over UDP, across ALL connections | None (disabled) |
+| `--bandwidth-limit <bytes/sec>` | Per-connection cap on the congestion controller's rate for streamed transfers (0 = unset; values below 64 KiB/s are raised to it; ignored when `--total-bandwidth-limit` is explicitly set and non-zero) | None (regular peers default to the 1 MB/s `--total-bandwidth-limit`; on gateways, hosted nodes, or `--total-bandwidth-limit 0`, each connection paces at 1.25 MB/s for `fixedrate`) |
+| `--total-bandwidth-limit <bytes/sec>` | Cap on everything the node sends over UDP, across ALL connections (`0` disables the cap) | 1,000,000 (1 MB/s) for regular peers (unless `--bandwidth-limit` is set); None (uncapped) for gateways and `--hosted-mode` servers |
 | `--min-bandwidth-per-connection <bytes/sec>` | Minimum per-connection pacing rate inside the total (clamped to the total) | 1,000,000 (1 MB/s) |
 | `--congestion-control <algorithm>` | Congestion control algorithm (`fixedrate`, `ledbat`, `bbr`) | `fixedrate` |
 | `--ledbat-min-ssthresh <bytes>` | Minimum LEDBAT ssthresh floor (for high-latency paths) | None (~5.7KB algorithm default) |
@@ -57,7 +63,7 @@ total-bandwidth-limit = 50000000           # 50 MB/s total
 min-bandwidth-per-connection = 1000000     # 1 MB/s minimum
 ```
 
-**Note**: If `total-bandwidth-limit` is set, it overrides `bandwidth-limit`.
+**Note**: If `total-bandwidth-limit` is explicitly set to a non-zero value, it overrides `bandwidth-limit`.
 
 ## LEDBAT Tuning Parameters
 
@@ -165,7 +171,7 @@ bbr-startup-rate = 10000000  # 10 MB/s for moderate startup
 
 ## Global Pool Mode Details
 
-When `total-bandwidth-limit` is configured, two things happen.
+When `total-bandwidth-limit` is active (the 1 MB/s default on regular peers, or any explicit non-zero value), two things happen.
 
 Each connection is paced at:
 
@@ -221,10 +227,12 @@ What this guarantees:
 - Known limitation: there is no isolation between connections inside the cap. A peer
   that drives many streams through this node gets a proportional share of it.
 
-Without `total-bandwidth-limit` no bucket exists and nothing changes. A
-`total-bandwidth-limit` of 0 is ignored with a warning: no cap and no per-connection
-share for UDP or QUIC (UDP no longer paces at the 1 MB/s per-connection minimum), and
-`bandwidth-limit` applies to both transports if set.
+When the cap is disabled (gateways and `--hosted-mode` servers by default, explicit
+`total-bandwidth-limit = 0`, or explicit `--bandwidth-limit` without `--total-bandwidth-limit`),
+the egress bucket stays dormant (zero wait) and `bandwidth-limit` applies to both transports
+if set. Selecting "Unlimited" in the local dashboard writes `total_bandwidth_limit = 0` (and
+removes any legacy `bandwidth_limit`) in `config.toml` so the node remains uncapped across
+restarts.
 
 At startup the node logs the cap, warns if `min-bandwidth-per-connection` was above
 the total (it is clamped), and warns if the total is below 4,800 bytes/s (four
@@ -362,12 +370,14 @@ Rates are recalculated on an RTT-adaptive schedule:
 
 ## Backward Compatibility
 
-The default behavior (no `total-bandwidth-limit`) is unchanged:
-- Each connection is paced independently, at 1.25 MB/s under the default `fixedrate`
-  controller
-- N connections can use up to N × 1.25 MB/s total, which on a home connection can be
-  several times the upload capacity; set `total-bandwidth-limit` to stay below it
-- No egress cap exists
+Regular peers without an explicit `total-bandwidth-limit` or `bandwidth-limit` now start
+with a 1 MB/s (8 Mbit/s) node-wide upload cap (#6045):
+- Gateways (`--is-gateway`) and `--hosted-mode` servers remain uncapped unless `total-bandwidth-limit` is explicitly set
+- Peers with an explicit `bandwidth-limit` (and no `total-bandwidth-limit`) keep their
+  per-connection limit without being overridden by the 1 MB/s default
+- Any node can disable the node-wide cap by setting `total-bandwidth-limit = 0` or choosing
+  "Unlimited" in the local dashboard (which persists `total_bandwidth_limit = 0` and clears
+  any legacy `bandwidth_limit` in `config.toml`)
 
 Before #6047 was fixed, `bandwidth-limit` only set a connection's initial rate: the
 first rate update replaced it with the congestion controller's rate. It now caps every
@@ -408,10 +418,9 @@ min-bandwidth-per-connection = 500000      # 500 KB/s minimum
 
 ```toml
 [network-api]
-# Higher throughput for local testing. A connection's rate is the congestion
-# controller's rate capped by the configured limit, so neither a large
-# bandwidth-limit nor a large total-bandwidth-limit raises it above
-# fixedrate's 1.25 MB/s. Use a controller that adapts its rate instead:
+# Higher throughput for local testing: disable the 1 MB/s default peer cap and
+# use a controller that adapts its rate instead of fixedrate's 1.25 MB/s ceiling:
+total-bandwidth-limit = 0
 congestion-control = "bbr"
 ```
 

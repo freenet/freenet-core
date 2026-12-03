@@ -75,8 +75,16 @@ WHEN adding or changing a site where a GET/PUT/SUBSCRIBE attempt resolves
     used by the client (claim and assembly), the relay's claim arm and the
     test hook: every assembly failure (a cancellation does not record which
     side ended it) and a claim timeout blame the hop; a claim waiter dropped
-    on this node does not. The relay's failures after a successful claim
-    label nothing, as before #5657.
+    on this node does not. Exception on GET relays (#5829): GET relays bound
+    their forward and post-header resolution by an HTL-scaled `relay_deadline`
+    (`relay_get_round_trip_timeout`, 12 s..=57 s, 5 s per hop, 3 s below
+    `OPERATION_TTL`, with `GET_RELAY_MIN_FORWARD_BUDGET = 5 s` and
+    `FETCH_CODE_TIMEOUT = 10 s`). When a relay claim or `FetchCode` wait was
+    shortened below `GET_RELAY_MIN_FORWARD_BUDGET` or capped by
+    `relay_deadline`, skipped because the relay budget expired, or cancelled
+    by `relay_deadline` during relay-side assembly, the peer is not blamed.
+    The relay's failures after a successful claim label nothing, as before
+    #5657.
   → Never treat local evidence or later evidence as proof. This node's own
     (possibly stale) copy, a local completion, or a terminal with no recorded
     hop proves nothing about a remote peer. "The contract exists now" is not
@@ -289,9 +297,11 @@ the handler through `OpManager::notify_contract_handler_relay`
 `update_contract` when called at `Priority::NetworkRelay`). A relay GET or
 SUBSCRIBE whose local query is refused for overload (or times out on the relay
 lane) answers `NotFound` and does NOT forward
-(`check_local_with_interest_gate` / `wait_for_contract_with_timeout_for_relay`
-returns `HandlerOverloaded`); the node's own GET and SUBSCRIBE query on the
-client lane instead. A relay PUT whose permit or local store is refused for
+(`check_local_with_interest_gate` / `wait_for_inflight_put_for_relay` /
+`wait_for_contract_with_timeout_for_relay` returns `HandlerOverloaded`;
+relay SUBSCRIBE uses `wait_for_inflight_put_for_relay` so hops without an
+in-flight local PUT forward immediately without sleeping 2 s, #6513); the
+node's own GET and SUBSCRIBE query on the client lane instead. A relay PUT whose permit or local store is refused for
 overload is NOT forwarded: the relay answers `PUT_RELAY_OVERLOADED_CAUSE`. A
 first hop's answer reaches the originator's client driver directly (the
 loopback relay forwards without waiting), which classifies it `Overloaded` and

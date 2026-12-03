@@ -21,9 +21,11 @@ mod secrets_store;
 // chmod-ed afterwards), and the conformance focus salt needs it too. Widening the
 // whole module for one helper would expose the secrets store's internals crate-wide
 // for convenience.
+pub(crate) use secrets_store::kek_check::kek_mismatch_detected;
 #[cfg(test)]
 pub(crate) use secrets_store::read_failures::FailureKind;
 pub(crate) use secrets_store::read_failures::{SECRET_READ_FAILURES, SecretReadFailures};
+pub(crate) use secrets_store::refused_under_kek_mismatch;
 pub(crate) use secrets_store::sweep::create_owner_only;
 pub(crate) mod simulation_runtime;
 mod state_store;
@@ -92,7 +94,10 @@ impl SharedStores {
     }
 }
 pub(crate) use engine::compile_limits::MAX_MODULE_BYTES;
-pub(crate) use engine::{BackendEngine, DELEGATE_STORE_ARENA_BYTES};
+pub(crate) use engine::{
+    BackendEngine, DELEGATE_STORE_ARENA_BYTES, STORE_ARENA_FALLBACK_TOTAL_RAM_BYTES,
+    store_arena_budget_for,
+};
 pub(crate) use error::{
     ContractError, DELEGATE_HOSTED_RUN_WITHOUT_USER, DELEGATE_PARAMS_MISMATCH,
     DELEGATE_UNREGISTER_HOSTED, DELEGATE_UNREGISTER_NOT_LOCAL, RuntimeInnerError, RuntimeResult,
@@ -103,7 +108,8 @@ pub(crate) use module_cache::combine_ram_limits;
 pub use module_cache::default_module_cache_budget_bytes;
 pub(crate) use module_cache::{
     DELEGATE_MODULE_CACHE_BUDGET_DIVISOR, InterestPredicate, ModuleCache, ModuleCacheMetrics,
-    contract_cache_interested_occupancy_pct, contract_cache_occupancy_pct, interest_tiered_enabled,
+    contract_cache_interested_occupancy_pct, contract_cache_occupancy_pct,
+    default_module_cache_budget_bytes_for_profile, interest_tiered_enabled,
     migration_admission_recovered_now, read_own_rss_bytes, read_total_ram_bytes,
 };
 // Only `contract::executor::declared_cache_ceiling` reads this through the
@@ -118,10 +124,12 @@ pub(crate) use module_cache::budget_for_ram;
 pub(crate) use module_cache::{
     MAX_DEFAULT_MODULE_CACHE_BUDGET_BYTES, MIN_DEFAULT_MODULE_CACHE_BUDGET_BYTES,
 };
+#[cfg(test)]
+pub(crate) use native_api::new_delegate_context_cache;
 pub(crate) use native_api::{
-    DelegateContextCache, SharedDelegateCounter, SharedInheritedOrigins,
-    new_delegate_context_cache, new_delegate_counter, new_inherited_origins,
-    release_created_delegate_slot,
+    DELEGATE_CONTEXT_FALLBACK_TOTAL_RAM_BYTES, DelegateContextCache, SharedDelegateCounter,
+    SharedInheritedOrigins, new_delegate_context_cache_with_memory_limit, new_delegate_counter,
+    new_inherited_origins, release_created_delegate_slot,
 };
 // Narrow re-export rather than making `native_api` crate-visible: only the
 // conformance test driver (outside the `wasm_runtime` subtree) needs the
@@ -147,9 +155,10 @@ pub(crate) use runtime::{
     RuntimeConfig, SharedModuleCache, default_wasmtime_cache_size_bytes_for_dir,
 };
 pub use secrets_store::{
-    DEFAULT_LAST_SEEN_DEBOUNCE_SECS, DEFAULT_PER_USER_INACTIVE_TTL_SECS,
-    DEFAULT_PER_USER_SECRET_QUOTA_BYTES, ExportSecretEntry, MigrationReport, SecretScope,
-    SecretStoreError, SecretsStore, UserId, UserSecretContext, should_spawn_inactive_user_sweep,
+    BlobCensus, DEFAULT_LAST_SEEN_DEBOUNCE_SECS, DEFAULT_PER_USER_INACTIVE_TTL_SECS,
+    DEFAULT_PER_USER_SECRET_QUOTA_BYTES, ExportSecretEntry, KekCheckInspection, KekCheckState,
+    KekResetError, KekResetReport, MigrationReport, SecretScope, SecretStoreError, SecretsStore,
+    UserId, UserSecretContext, inspect_kek_check, kek_reset, should_spawn_inactive_user_sweep,
     spawn_inactive_user_sweep, stamp_user_last_seen, wall_clock_unix_secs,
 };
 // NOTE: InMemoryContractStore and SimulationStores are available but currently unused

@@ -402,10 +402,21 @@ impl Secrets {
     /// the export/import tools that only ever run against an already-initialized
     /// node, the files always exist, so no new key is generated in practice.
     pub fn load_for_secrets_dir(secrets_dir: &Path) -> std::io::Result<Self> {
+        Self::load_for_secrets_dir_with(secrets_dir, None, None)
+    }
+
+    /// [`Self::load_for_secrets_dir`] with the node's `--cipher` / `--nonce`
+    /// files, for CLI commands that must see the same legacy cipher as a node
+    /// started with them.
+    pub fn load_for_secrets_dir_with(
+        secrets_dir: &Path,
+        cipher: Option<PathBuf>,
+        nonce: Option<PathBuf>,
+    ) -> std::io::Result<Self> {
         SecretArgs {
             transport_keypair: None,
-            nonce: None,
-            cipher: None,
+            nonce,
+            cipher,
         }
         .build(Some(secrets_dir))
     }

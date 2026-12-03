@@ -449,6 +449,15 @@ pub struct RuntimeConfig {
     /// insert until the cache's tracked compiled-byte total is within budget.
     /// See [`default_module_cache_budget_bytes`](super::default_module_cache_budget_bytes).
     pub module_cache_budget_bytes: usize,
+    /// Optional per-Store retired-instance byte budget override. When `Some`,
+    /// the Wasmtime engine uses this value instead of deriving from raw host
+    /// RAM and the server pool size, allowing desktop peers to cap their
+    /// per-executor Store arena from their [`crate::config::MemoryProfile`].
+    pub(crate) store_arena_budget_bytes: Option<usize>,
+    /// Optional effective memory limit in bytes for sizing the standalone
+    /// delegate-context cache in [`Runtime::build_with_config`]. When `None`,
+    /// raw host/cgroup RAM is used.
+    pub(crate) delegate_context_memory_limit_bytes: Option<usize>,
     /// Production opt-in to offload a cache-miss compile to a blocking thread.
     ///
     /// When `true`, `engine.compile` *may* run the Cranelift compile on a
@@ -983,6 +992,8 @@ impl Default for RuntimeConfig {
             safety_margin: 0.2,
             enable_metering: false,
             module_cache_budget_bytes: super::default_module_cache_budget_bytes(),
+            store_arena_budget_bytes: None,
+            delegate_context_memory_limit_bytes: None,
             // Default off so that any code path building a `RuntimeConfig`
             // without explicitly opting in (tests, sim) keeps the deterministic
             // inline compile. Production opts in explicitly — see
@@ -1279,7 +1290,12 @@ impl Runtime {
 
             contract_store,
             delegate_modules: Arc::new(Mutex::new(ModuleCache::new(budget))),
-            delegate_contexts: super::native_api::new_delegate_context_cache(),
+            delegate_contexts: match config.delegate_context_memory_limit_bytes {
+                Some(limit) => {
+                    super::native_api::new_delegate_context_cache_with_memory_limit(limit)
+                }
+                None => super::native_api::new_delegate_context_cache(),
+            },
             created_delegates_count: super::native_api::new_delegate_counter(),
             inherited_origins: super::native_api::new_inherited_origins(),
             state_store_db: None,

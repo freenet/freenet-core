@@ -111,7 +111,7 @@ pub(crate) use op_state_manager::OpManager;
 #[cfg(test)]
 pub(crate) use op_state_manager::test_support as op_state_manager_test_support;
 pub(crate) use op_state_manager::{
-    note_client_op_phase_end, note_client_op_progress, with_client_op_drain,
+    InflightPutGuard, note_client_op_phase_end, note_client_op_progress, with_client_op_drain,
 };
 
 mod network_bridge;
@@ -693,16 +693,42 @@ fn loopback_listener_with_remote_gateways(listener_ip: IpAddr, gateways: &[Socke
 }
 
 impl NodeConfig {
+    /// Effective resident memory profile for this node, honoring both
+    /// `NodeConfig.is_gateway` (set by simulations via [`Self::is_gateway()`])
+    /// and `Config.is_gateway` / `Config.ws_api.hosted_mode`.
+    pub(crate) fn memory_profile(&self) -> crate::config::MemoryProfile {
+        crate::config::MemoryProfile::from_roles(
+            self.is_gateway || self.config.is_gateway,
+            self.config.ws_api.hosted_mode,
+        )
+    }
+
+    /// Effective memory limit in bytes for resident caches and budgets,
+    /// honoring [`Self::memory_profile`].
+    pub(crate) fn effective_memory_limit_bytes(&self, fallback: usize) -> usize {
+        let host_ram = crate::wasm_runtime::read_total_ram_bytes().unwrap_or(fallback);
+        self.memory_profile().effective_memory_limit(host_ram)
+    }
+
+    /// Effective memory limit in bytes for QUIC endpoint buffer and
+    /// connection-cap sizing, honoring [`Self::memory_profile`].
+    pub(crate) fn effective_quic_memory_limit_bytes(&self) -> usize {
+        let host_ram = crate::wasm_runtime::read_total_ram_bytes()
+            .unwrap_or(crate::config::QUIC_FALLBACK_TOTAL_RAM);
+        self.memory_profile().effective_quic_memory_limit(host_ram)
+    }
+
     /// The QUIC endpoint settings the transport is opened with: those of
     /// `transport-quic` (`None` when it is off), with the simulation's idle
     /// timeout ([`Self::quic_idle_timeout_override`]) when one is set.
     pub(crate) fn quic_settings(&self) -> Option<crate::transport::quic::QuicSettings> {
-        self.config.network_api.quic_settings().map(|settings| {
-            crate::transport::quic::QuicSettings {
+        self.config
+            .network_api
+            .quic_settings_with_memory(self.effective_quic_memory_limit_bytes())
+            .map(|settings| crate::transport::quic::QuicSettings {
                 idle_timeout: self.quic_idle_timeout_override.or(settings.idle_timeout),
                 ..settings
-            }
-        })
+            })
     }
 
     /// This node's own peer id as a telemetry attribution handle
@@ -971,8 +997,8 @@ impl NodeConfig {
         if let Some(own_addr) = &config.peer_id {
             tracing::info!("Node external address: {}", own_addr.socket_addr());
         }
-        let connection_limit = config.network_api.connection_limit();
-        connection_limit.log(config.is_gateway);
+        let connection_limit = config.connection_limit();
+        connection_limit.log(config.is_gateway, config.memory_profile());
         let location = config
             .location
             .map(Location::try_from)
@@ -1107,7 +1133,28 @@ impl NodeConfig {
     }
 
     pub fn is_gateway(&mut self) -> &mut Self {
+        let was_server = self.config.memory_profile() == crate::config::MemoryProfile::Server;
+        let prev_limit = self.config.connection_limit().max;
         self.is_gateway = true;
+        // Keep the embedded Config in sync so downstream consumers (Ring,
+        // OpManager, RuntimePool, QUIC settings/policy) resolve
+        // MemoryProfile::Server for simulated gateways too.
+        let cfg = Arc::make_mut(&mut self.config);
+        cfg.is_gateway = true;
+        if !was_server
+            && cfg.module_cache_budget_bytes
+                == crate::wasm_runtime::default_module_cache_budget_bytes_for_profile(
+                    crate::config::MemoryProfile::Desktop,
+                )
+        {
+            cfg.module_cache_budget_bytes =
+                crate::wasm_runtime::default_module_cache_budget_bytes_for_profile(
+                    crate::config::MemoryProfile::Server,
+                );
+        }
+        if self.max_number_conn == Some(prev_limit) {
+            self.max_number_conn = Some(self.config.connection_limit().max);
+        }
         self
     }
 
@@ -1172,7 +1219,7 @@ impl NodeConfig {
 
     /// Builds a node and returns flush handle for event aggregation (for testing).
     pub async fn build_with_flush_handle<const CLIENTS: usize>(
-        self,
+        mut self,
         clients: [BoxedClient; CLIENTS],
     ) -> anyhow::Result<(Node, crate::tracing::EventFlushHandle)> {
         let (event_register, flush_handle) = {
@@ -1232,6 +1279,9 @@ impl NodeConfig {
 
             (DynamicRegister::new(registers), flush_handle)
         };
+        if self.is_gateway && !self.config.is_gateway {
+            self.is_gateway();
+        }
         let cfg = self.config.clone();
         let drain_timeout = std::time::Duration::from_secs(cfg.shutdown_drain_secs);
         let (node_inner, shutdown_tx) = NodeP2P::build::<NetworkContractHandler, CLIENTS, _>(
@@ -1656,28 +1706,62 @@ where
             // joiner-side legacy state machine.
             if let connect::ConnectMsg::Request { id, payload } = op {
                 if let Some(upstream_addr) = source_addr {
-                    if !op_manager.active_relay_connect_txs.contains(id) {
-                        if let Err(err) = connect::op_ctx_task::start_relay_connect(
-                            op_manager.clone(),
-                            *id,
-                            payload.clone(),
-                            upstream_addr,
-                        )
-                        .await
-                        {
-                            tracing::error!(
+                    match op_manager.active_relay_connect_txs.get(id).map(|v| *v) {
+                        None => {
+                            if let Err(err) = connect::op_ctx_task::start_relay_connect(
+                                op_manager.clone(),
+                                *id,
+                                payload.clone(),
+                                upstream_addr,
+                            )
+                            .await
+                            {
+                                tracing::error!(
+                                    tx = %id,
+                                    %upstream_addr,
+                                    error = %err,
+                                    "CONNECT relay dispatch: start_relay_connect failed"
+                                );
+                            }
+                        }
+                        Some(active_upstream) if active_upstream == upstream_addr => {
+                            tracing::debug!(
                                 tx = %id,
                                 %upstream_addr,
-                                error = %err,
-                                "CONNECT relay dispatch: start_relay_connect failed"
+                                "CONNECT: duplicate Request from same upstream, relay driver already running"
                             );
                         }
-                    } else {
-                        tracing::debug!(
-                            tx = %id,
-                            %upstream_addr,
-                            "CONNECT: duplicate Request, relay driver already running"
-                        );
+                        Some(_active_upstream) => {
+                            // Distinct upstream (DFS sibling branch or active cycle):
+                            // the running driver serves `active_upstream` and will
+                            // never reply to `upstream_addr`, so reject immediately
+                            // instead of stalling the sibling until OPERATION_TTL (#6512).
+                            tracing::debug!(
+                                tx = %id,
+                                %upstream_addr,
+                                "CONNECT: Request from distinct upstream while relay driver active, rejecting"
+                            );
+                            let mut ctx = op_manager.op_ctx(*id);
+                            if let Err(err) = ctx
+                                .send_fire_and_forget(
+                                    upstream_addr,
+                                    NetMessage::V1(NetMessageV1::Connect(
+                                        connect::ConnectMsg::Rejected {
+                                            id: *id,
+                                            desired_location: payload.desired_location,
+                                        },
+                                    )),
+                                )
+                                .await
+                            {
+                                tracing::debug!(
+                                    tx = %id,
+                                    %upstream_addr,
+                                    error = %err,
+                                    "CONNECT: failed to send Rejected to distinct upstream"
+                                );
+                            }
+                        }
                     }
                 } else {
                     tracing::debug!(
@@ -12238,24 +12322,38 @@ mod tests {
             );
         }
 
-        /// Relay dispatch must also check `!active_relay_connect_txs.contains(id)`
-        /// to avoid re-spawning a driver while a previous one is still running
-        /// (e.g. duplicate Request retransmission while the driver is mid-
-        /// handle_request).
+        /// Relay dispatch must check `active_relay_connect_txs` before
+        /// spawning a driver: same-upstream retransmits drop silently while
+        /// distinct-upstream sibling branches receive an immediate `Rejected`
+        /// instead of stalling until `OPERATION_TTL` (#6512).
         #[test]
         fn connect_relay_dispatch_guarded_by_active_relay_set() {
             let window = connect_branch_window();
             let dispatch_pos = window
                 .find("start_relay_connect(")
                 .expect("start_relay_connect not found in Connect branch");
+            let strip_comments = |s: &str| -> String {
+                s.lines()
+                    .map(|line| line.split("//").next().unwrap_or(""))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            };
             let gate_start = dispatch_pos.saturating_sub(500);
-            let gate_window = &window[gate_start..dispatch_pos];
+            let gate_window = strip_comments(&window[gate_start..dispatch_pos]);
             assert!(
                 gate_window.contains("active_relay_connect_txs"),
                 "CONNECT relay dispatch is not guarded by \
-                 active_relay_connect_txs.contains(id). Without it, a \
+                 active_relay_connect_txs.get(id). Without it, a \
                  duplicate Request retransmission could spawn a second \
-                 driver before the first inserts into the dedup set."
+                 driver before the first inserts into the dedup map."
+            );
+            // Slice AFTER `start_relay_connect(` so the reply bypass above
+            // cannot vacuously satisfy this assertion (#6512).
+            let dispatch_tail = strip_comments(&window[dispatch_pos..]);
+            assert!(
+                dispatch_tail.contains("ConnectMsg::Rejected"),
+                "CONNECT relay dispatch must send ConnectMsg::Rejected to \
+                 distinct-upstream siblings when a driver is already active (#6512)"
             );
         }
     }

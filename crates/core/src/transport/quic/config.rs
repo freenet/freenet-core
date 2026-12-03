@@ -506,7 +506,7 @@ pub(crate) const QUIC_MEMORY_DIVISOR: usize = 8;
 /// is not monotonic across 2 GiB: the floor window doubles at
 /// `budget::SMALL_HOST_MEMORY`, so just under 2 GiB it is about 96. The node's
 /// connection limit is lowered to it while this node may carry QUIC data
-/// (`NetworkApiConfig::connection_limit`), so at run time QUIC memory is
+/// (`Config::connection_limit`), so at run time QUIC memory is
 /// bounded by the cap; the summed form (`quic_memory_ceiling`) exists for the
 /// aggregate test only.
 pub(crate) fn quic_connection_cap(memory_limit: usize) -> usize {
@@ -630,11 +630,10 @@ impl QuicRateLimit {
             .global
             .as_ref()
             .and_then(|global| global.effective_per_connection_rate());
-        match crate::transport::peer_connection::paced_rate(
-            usize::MAX,
-            global,
-            self.bandwidth_limit,
-        ) {
+        let per_conn_limit = self.global.as_ref().map_or(self.bandwidth_limit, |global| {
+            global.mask_bandwidth_limit(self.bandwidth_limit)
+        });
+        match crate::transport::peer_connection::paced_rate(usize::MAX, global, per_conn_limit) {
             usize::MAX => None,
             rate => Some(rate as u64),
         }

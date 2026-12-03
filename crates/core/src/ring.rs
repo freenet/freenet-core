@@ -470,6 +470,9 @@ pub(crate) struct Ring {
     /// Whether this peer is a gateway or not. This will affect behavior of the node when acquiring
     /// and dropping connections.
     pub(crate) is_gateway: bool,
+    /// Resident memory profile for this node (`Desktop` vs `Server`), used when
+    /// recomputing the hosting resident-overhead budget on each sweep tick.
+    memory_profile: crate::config::MemoryProfile,
     /// Shared connection backoff tracker for all connection failure types.
     connection_backoff: Arc<parking_lot::Mutex<ConnectionBackoff>>,
     /// Per-contract backoff for contract-directed CONNECT attempts.
@@ -877,24 +880,36 @@ impl Ring {
                 .with_max_connections(max_connections),
         ));
         crate::node::network_status::set_router(router.clone());
+        let memory_profile = if is_gateway {
+            crate::config::MemoryProfile::Server
+        } else {
+            config.memory_profile()
+        };
+        let hosting_manager = hosting::HostingManager::with_time_source(
+            config.config.max_hosting_storage,
+            config
+                .hosting_time_source_override
+                .clone()
+                .unwrap_or_else(|| time_source.clone()),
+        );
+        // Apply the node's configured hosting memory share and profile-capped
+        // resident-overhead budget immediately at startup so admission,
+        // telemetry, and `attach_op_manager`'s neighbour-summary budget see the
+        // effective desktop/server ceiling from boot rather than waiting 70-90s
+        // for the first sweep tick.
+        hosting_manager.configure_resident_overhead_mem_share(config.config.hosting_mem_share);
+        let initial_ram =
+            memory_profile.effective_memory_limit_u64(crate::ring::hosting::total_ram_or_fallback(
+                crate::wasm_runtime::read_total_ram_bytes(),
+            ));
+        hosting_manager.recompute_resident_overhead_budget(initial_ram);
         let ring = Ring {
             max_hops_to_live,
             router,
             route_failure_causes: RouteFailureCauseCounts::default(),
             timeout_label_window: parking_lot::Mutex::new(TimeoutLabelWindow::default()),
             connection_manager,
-            // Production passes the Ring's default `Arc<InstantTimeSrc>`
-            // (wall clock). Simulation tests can inject a controllable clock via
-            // `NodeConfig::hosting_time_source_override` so hosting-cache TTL /
-            // eviction is deterministic (#4642 piece A). Same `Arc` clone as the
-            // rest of the Ring when no override is set.
-            hosting_manager: hosting::HostingManager::with_time_source(
-                config.config.max_hosting_storage,
-                config
-                    .hosting_time_source_override
-                    .clone()
-                    .unwrap_or_else(|| time_source.clone()),
-            ),
+            hosting_manager,
             broken_invariants: BrokenInvariantsTracker::new(time_source.clone()),
             broken_invariant_detections: std::sync::atomic::AtomicU64::new(0),
             governance,
@@ -948,6 +963,7 @@ impl Ring {
             event_register: Box::new(event_register),
             op_manager: RwLock::new(None),
             is_gateway,
+            memory_profile,
             connection_backoff: Arc::new(Mutex::new(ConnectionBackoff::new())),
             contract_connect_backoff: Mutex::new(HashMap::new()),
             time_source,
@@ -1419,6 +1435,23 @@ impl Ring {
                 Some((pkl, dist))
             });
         most_keyward_among(my_distance, candidates)
+    }
+
+    /// Record the first local monotonic sighting of `tx` so telemetry
+    /// `elapsed_ms` reflects local elapsed duration rather than cross-peer ULID
+    /// wall-clock subtraction (#6514).
+    pub(crate) fn record_tx_start(&self, tx: Transaction) {
+        self.live_tx_tracker
+            .record_tx_start(tx, self.time_source.now());
+    }
+
+    /// Local monotonic milliseconds elapsed since `tx` was first seen on this
+    /// node, or `0` if `tx` was never recorded (for example a local-cache hit
+    /// or an unsolicited response).
+    pub(crate) fn tx_elapsed_ms(&self, tx: Transaction) -> u64 {
+        self.live_tx_tracker
+            .tx_elapsed(tx, self.time_source.now())
+            .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
     }
 
     /// Check if a contract-directed CONNECT is currently in backoff.
@@ -3769,13 +3802,16 @@ impl Ring {
             }
 
             // Resident-overhead budget (#5325, #5647): the share of the node's
-            // memory limit hosted contracts may hold in RAM. Recomputed every
+            // effective memory limit (capped by `MemoryProfile` on desktop
+            // peers) that hosted contracts may hold in RAM. Recomputed every
             // tick so a cgroup limit changed at runtime is picked up, and
             // BEFORE the sweep below, so the neighbour-summary budget it
             // installs and the eviction it runs both use the current value.
             // Falls back to 1 GiB in the rare case the RAM read itself fails.
-            let total_ram = crate::ring::hosting::total_ram_or_fallback(
-                crate::wasm_runtime::read_total_ram_bytes(),
+            let total_ram = ring.memory_profile.effective_memory_limit_u64(
+                crate::ring::hosting::total_ram_or_fallback(
+                    crate::wasm_runtime::read_total_ram_bytes(),
+                ),
             );
             ring.hosting_manager
                 .recompute_resident_overhead_budget(total_ram);
@@ -4229,10 +4265,26 @@ impl Ring {
 
     /// Install the operator-configurable share of the node's memory limit
     /// that hosted contracts may hold in RAM (`--hosting-mem-share`, #5333,
-    /// #5647). Called once at startup; the 60s sweep's recompute reads it.
+    /// #5647). Immediately recomputes the resident-overhead budget under this
+    /// ring's memory profile and refreshes the attached interest manager's
+    /// neighbour-summary budget; the 60s sweep also recomputes on every tick.
+    #[cfg(test)]
     pub fn configure_resident_overhead_mem_share(&self, mem_share: f64) {
         self.hosting_manager
             .configure_resident_overhead_mem_share(mem_share);
+        let total_ram =
+            self.memory_profile.effective_memory_limit_u64(
+                crate::ring::hosting::total_ram_or_fallback(
+                    crate::wasm_runtime::read_total_ram_bytes(),
+                ),
+            );
+        self.hosting_manager
+            .recompute_resident_overhead_budget(total_ram);
+        if let Some(op_manager) = self.upgrade_op_manager() {
+            op_manager
+                .interest_manager
+                .set_neighbour_summary_budget(self.neighbour_summary_budget());
+        }
     }
 
     /// Drop the ring's clones of the redb `Storage` handle (hosting metadata +
@@ -5767,6 +5819,7 @@ impl Ring {
             resident_overhead_budget_bytes: stats.resident_overhead_budget_bytes,
             resident_overhead_bytes: stats.resident_overhead_bytes,
             resident_overhead_evictions_total: stats.resident_overhead_evictions_total,
+            idle_ttl_evictions_total: stats.idle_ttl_evictions_total,
         }
     }
 
@@ -6331,7 +6384,11 @@ impl Ring {
                 let Some(op_manager) = self.upgrade_op_manager() else {
                     return std::collections::HashSet::new();
                 };
-                let connected_peers = self.connection_manager.connected_peer_locations_and_keys();
+                let connected_peers = self
+                    .connection_manager
+                    .connected_peer_locations_and_keys_min_age(
+                        hosting::MIN_CO_HOST_CONNECTION_AGE_FOR_IDLE_EVICTION,
+                    );
                 op_manager
                     .neighbor_hosting
                     .contracts_with_closer_co_host_quorum(
@@ -8829,15 +8886,18 @@ mod k_closest_source_tests {
         let (_, loop_body) = body
             .split_once("loop {")
             .expect("sweep_get_subscription_cache must have its tick loop");
-        let code: String = loop_body
-            .lines()
-            .filter(|line| !line.trim_start().starts_with("//"))
-            .flat_map(|line| line.chars())
+        // Strip all comments, whitespace, and rustfmt trailing commas before `)`
+        // so commented-out code cannot satisfy the pin and line-wrap reflows do
+        // not break it.
+        let code = crate::contract::source_pin_util::strip_comments(loop_body)
+            .chars()
             .filter(|c| !c.is_whitespace())
-            .collect();
+            .collect::<String>()
+            .replace(",)", ")");
         let needle = concat!(
-            "lettotal_ram=crate::ring::hosting::total_ram_or_fallback(",
-            "crate::wasm_runtime::read_total_ram_bytes(),);",
+            "lettotal_ram=ring.memory_profile.effective_memory_limit_u64(",
+            "crate::ring::hosting::total_ram_or_fallback(",
+            "crate::wasm_runtime::read_total_ram_bytes()));",
             "ring.hosting_manager.recompute_resident_overhead_budget(total_ram);"
         );
         let recompute_at = code.find(needle).unwrap_or_else(|| {
@@ -8853,6 +8913,68 @@ mod k_closest_source_tests {
             recompute_at < sweep_at,
             "the budget must be recomputed before the sweep uses it"
         );
+    }
+
+    #[tokio::test]
+    async fn ring_new_initializes_desktop_resident_overhead_budget_immediately() {
+        // Desktop profile caps effective RAM at 512 MiB; at a non-default 0.5
+        // hosting_mem_share that yields 256 MiB (strictly above the 64 MiB
+        // floor, proving `configure_resident_overhead_mem_share` ran in
+        // `Ring::new`) and a 64 MiB neighbour-summary budget immediately at
+        // startup (before the first 60s sweep tick).
+        let dir = tempfile::tempdir().unwrap();
+        let args = crate::config::ConfigArgs {
+            mode: Some(crate::contract::OperationMode::Local),
+            hosting_mem_share: Some(0.5),
+            config_paths: crate::config::ConfigPathsArgs {
+                config_dir: Some(dir.path().to_path_buf()),
+                data_dir: Some(dir.path().to_path_buf()),
+                log_dir: Some(dir.path().to_path_buf()),
+            },
+            ..Default::default()
+        };
+        let cfg = args.build().await.unwrap();
+        let node_cfg = crate::node::NodeConfig::new(cfg).await.unwrap();
+        let (_event_loop_rx, event_loop_tx) = crate::node::event_loop_notification_channel();
+        let conn_mgr = crate::ring::ConnectionManager::new(&node_cfg);
+        let task_monitor = crate::node::background_task_monitor::BackgroundTaskMonitor::new();
+        let ring = crate::ring::Ring::new(
+            &node_cfg,
+            event_loop_tx,
+            crate::tracing::DynamicRegister::new(vec![]),
+            false,
+            conn_mgr,
+            &task_monitor,
+        )
+        .expect("build Ring");
+        const MIB: u64 = 1024 * 1024;
+        let effective_ram =
+            node_cfg.memory_profile().effective_memory_limit_u64(
+                crate::ring::hosting::total_ram_or_fallback(
+                    crate::wasm_runtime::read_total_ram_bytes(),
+                ),
+            );
+        assert!(effective_ram <= crate::config::DESKTOP_MEMORY_LIMIT_BYTES as u64);
+        let expected_half = (effective_ram / 2).max(64 * MIB);
+        let expected_quarter = (effective_ram / 4).max(64 * MIB);
+        assert_eq!(
+            ring.hosting_manager.resident_overhead_budget_bytes(),
+            expected_half,
+            "Ring::new must apply both hosting_mem_share and the 512 MiB desktop cap immediately"
+        );
+        assert_eq!(
+            ring.neighbour_summary_budget(),
+            expected_half / 4,
+            "Ring::new must derive neighbour_summary_budget from the desktop startup budget"
+        );
+        // Reconfiguring the share immediately recomputes under the desktop cap.
+        ring.configure_resident_overhead_mem_share(0.25);
+        assert_eq!(
+            ring.hosting_manager.resident_overhead_budget_bytes(),
+            expected_quarter
+        );
+        assert_eq!(ring.neighbour_summary_budget(), expected_quarter / 4);
+        ring.trigger_shutdown();
     }
 
     /// PR #4734 Fix 1: the periodic hosting sweep must retract the local hosting
@@ -11787,6 +11909,16 @@ mod cost_pressure_seam_tests {
     /// A real `OpManager` whose ring has been attached the production way
     /// (`Ring::attach_op_manager`), for the #5647/#5781 wiring tests.
     async fn attached_op_manager(id: &str) -> std::sync::Arc<crate::node::OpManager> {
+        let (op_manager, _task_monitor) = attached_op_manager_with_monitor(id).await;
+        op_manager
+    }
+
+    async fn attached_op_manager_with_monitor(
+        id: &str,
+    ) -> (
+        std::sync::Arc<crate::node::OpManager>,
+        crate::node::background_task_monitor::BackgroundTaskMonitor,
+    ) {
         let config_args = crate::config::ConfigArgs {
             id: Some(id.to_string()),
             mode: Some(crate::contract::OperationMode::Local),
@@ -11815,6 +11947,17 @@ mod cost_pressure_seam_tests {
             .expect("build OpManager"),
         );
         op_manager.ring.attach_op_manager(&op_manager);
+        (op_manager, task_monitor)
+    }
+
+    /// Variant of [`attached_op_manager`] for `#[tokio::test(start_paused = true)]`
+    /// tests that advance virtual time by days: aborts all spawned background
+    /// tasks immediately (before any yield) so detached periodic loops cannot
+    /// burst-tick, mutate `GlobalRng`, or prune synthetic test connections.
+    async fn attached_op_manager_quiet(id: &str) -> std::sync::Arc<crate::node::OpManager> {
+        let (op_manager, task_monitor) = attached_op_manager_with_monitor(id).await;
+        op_manager.ring.trigger_shutdown();
+        task_monitor.abort_all();
         op_manager
     }
 
@@ -11980,7 +12123,7 @@ mod cost_pressure_seam_tests {
         use crate::ring::Location;
         use crate::transport::TransportPublicKey;
 
-        let op_manager = attached_op_manager("idle-ttl-sweep-e2e").await;
+        let op_manager = attached_op_manager_quiet("idle-ttl-sweep-e2e").await;
         let key_shed = wiring_key(101);
         let key_farther_only = wiring_key(102);
         let key_one_closer = wiring_key(103);
@@ -12072,13 +12215,25 @@ mod cost_pressure_seam_tests {
                     .add_connection(loc, addr, pk, false)
             );
         }
-        // Verify connected_peer_locations_and_keys excludes self and deduplicates.
+        // Verify connected_peer_locations_and_keys_min_age returns all 5 peers
+        // at min_age=0 and filters out newly connected peers until min_age
+        // elapses (self-exclusion and deduplication are tested directly in
+        // `connection_manager::tests`).
         let snap = op_manager
             .ring
             .connection_manager
-            .connected_peer_locations_and_keys();
+            .connected_peer_locations_and_keys_min_age(Duration::ZERO);
         assert_eq!(snap.len(), 5);
-        assert!(snap.iter().all(|(_, pk)| pk != own_pk.as_ref()));
+        assert!(
+            op_manager
+                .ring
+                .connection_manager
+                .connected_peer_locations_and_keys_min_age(
+                    crate::ring::hosting::MIN_CO_HOST_CONNECTION_AGE_FOR_IDLE_EVICTION,
+                )
+                .is_empty(),
+            "freshly connected peers must not satisfy MIN_CO_HOST_CONNECTION_AGE_FOR_IDLE_EVICTION"
+        );
 
         let _ = op_manager.neighbor_hosting.handle_message(
             &pk_c1,
@@ -12155,6 +12310,187 @@ mod cost_pressure_seam_tests {
         assert!(!op_manager.ring.is_hosting_contract(&key_shed));
         assert!(op_manager.ring.is_hosting_contract(&key_farther_only));
         assert!(op_manager.ring.is_hosting_contract(&key_one_closer));
+        assert_eq!(
+            op_manager
+                .ring
+                .hosting_manager
+                .hosting_cache_stats()
+                .idle_ttl_evictions_total,
+            1
+        );
+        assert_eq!(
+            op_manager
+                .ring
+                .dashboard_hosting_snapshot()
+                .idle_ttl_evictions_total,
+            1,
+            "local dashboard HostingSnapshot must surface idle_ttl_evictions_total"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn sweep_expired_hosting_ignores_transient_closer_co_hosts_below_min_connection_age() {
+        use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+        use std::time::Duration;
+
+        use crate::message::NeighborHostingMessage;
+        use crate::node::neighbor_hosting::is_strictly_closer_peer;
+        use crate::ring::Location;
+        use crate::ring::hosting::{
+            IDLE_CONTRACT_TTL, IDLE_QUORUM_CONFIRMATION_WINDOW,
+            MIN_CO_HOST_CONNECTION_AGE_FOR_IDLE_EVICTION,
+        };
+        use crate::transport::TransportPublicKey;
+
+        let op_manager = attached_op_manager_quiet("idle-ttl-transient-cohost-gate").await;
+        let key = wiring_key(104);
+        let contract_loc = Location::from(&key);
+
+        let own_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 40_100);
+        op_manager
+            .ring
+            .connection_manager
+            .set_own_addr_local_for_test(own_addr);
+        let my_loc = op_manager
+            .ring
+            .connection_manager
+            .own_location()
+            .location()
+            .expect("own_addr sets address-derived location");
+        let own_pk = op_manager.ring.connection_manager.pub_key.clone();
+
+        let stable_loc = Location::new((contract_loc.as_f64() + 0.001).rem_euclid(1.0));
+        let transient_loc = Location::new((contract_loc.as_f64() + 0.002).rem_euclid(1.0));
+        let pk_stable = TransportPublicKey::from_bytes([21u8; 32]);
+        let pk_transient = TransportPublicKey::from_bytes([22u8; 32]);
+        assert!(is_strictly_closer_peer(
+            contract_loc,
+            my_loc,
+            own_pk.as_ref(),
+            stable_loc,
+            &pk_stable
+        ));
+        assert!(is_strictly_closer_peer(
+            contract_loc,
+            my_loc,
+            own_pk.as_ref(),
+            transient_loc,
+            &pk_transient
+        ));
+
+        // Connect only the first (stable) closer co-host at t = 0.
+        let addr_stable = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 42_001);
+        assert!(op_manager.ring.connection_manager.add_connection(
+            stable_loc,
+            addr_stable,
+            pk_stable.clone(),
+            false,
+        ));
+        let _ = op_manager.neighbor_hosting.handle_message(
+            &pk_stable,
+            NeighborHostingMessage::HostingStateResponse {
+                contracts: vec![*key.id()],
+            },
+        );
+
+        op_manager.ring.hosting_manager.record_contract_access(
+            key,
+            1024,
+            crate::ring::hosting::AccessType::Put,
+            crate::ring::hosting::HostingCause::Other,
+        );
+
+        // Advance past IDLE_CONTRACT_TTL so `key` is idle-eligible and `pk_stable`
+        // is well past MIN_CO_HOST_CONNECTION_AGE_FOR_IDLE_EVICTION.
+        tokio::time::advance(IDLE_CONTRACT_TTL + Duration::from_secs(60)).await;
+
+        // Now connect a second closer co-host (`pk_transient`) and have it advertise `key`.
+        let addr_transient = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 42_002);
+        assert!(op_manager.ring.connection_manager.add_connection(
+            transient_loc,
+            addr_transient,
+            pk_transient.clone(),
+            false,
+        ));
+        let _ = op_manager.neighbor_hosting.handle_message(
+            &pk_transient,
+            NeighborHostingMessage::HostingStateResponse {
+                contracts: vec![*key.id()],
+            },
+        );
+
+        // While `pk_transient` is below MIN_CO_HOST_CONNECTION_AGE_FOR_IDLE_EVICTION,
+        // even holding the connection past IDLE_QUORUM_CONFIRMATION_WINDOW must NOT
+        // arm quorum or evict the contract.
+        assert!(op_manager.ring.sweep_expired_hosting().expired.is_empty());
+        tokio::time::advance(IDLE_QUORUM_CONFIRMATION_WINDOW + Duration::from_secs(60)).await;
+        assert!(op_manager.ring.sweep_expired_hosting().expired.is_empty());
+        assert!(op_manager.ring.is_hosting_contract(&key));
+
+        // Just 1 second short of MIN_CO_HOST_CONNECTION_AGE_FOR_IDLE_EVICTION:
+        // still ineligible.
+        let remaining_to_just_before = MIN_CO_HOST_CONNECTION_AGE_FOR_IDLE_EVICTION
+            - (IDLE_QUORUM_CONFIRMATION_WINDOW + Duration::from_secs(60))
+            - Duration::from_secs(1);
+        tokio::time::advance(remaining_to_just_before).await;
+        assert_eq!(
+            op_manager
+                .ring
+                .connection_manager
+                .connected_peer_locations_and_keys_min_age(
+                    MIN_CO_HOST_CONNECTION_AGE_FOR_IDLE_EVICTION,
+                )
+                .len(),
+            1,
+            "only pk_stable may qualify 1s before pk_transient reaches min connection age"
+        );
+        assert!(op_manager.ring.sweep_expired_hosting().expired.is_empty());
+        assert!(op_manager.ring.is_hosting_contract(&key));
+
+        // Reaching MIN_CO_HOST_CONNECTION_AGE_FOR_IDLE_EVICTION arms quorum without
+        // evicting until IDLE_QUORUM_CONFIRMATION_WINDOW elapses.
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert_eq!(
+            op_manager
+                .ring
+                .connection_manager
+                .connected_peer_locations_and_keys_min_age(
+                    MIN_CO_HOST_CONNECTION_AGE_FOR_IDLE_EVICTION,
+                )
+                .len(),
+            2,
+            "both pk_stable and pk_transient must qualify once min connection age elapses"
+        );
+        assert!(op_manager.ring.sweep_expired_hosting().expired.is_empty());
+        assert!(op_manager.ring.is_hosting_contract(&key));
+        assert_eq!(
+            op_manager
+                .ring
+                .hosting_manager
+                .hosting_cache_stats()
+                .idle_ttl_evictions_total,
+            0
+        );
+
+        // 1 second before IDLE_QUORUM_CONFIRMATION_WINDOW elapses: proves quorum
+        // was armed at t = 6h (not earlier) and still does not evict yet.
+        tokio::time::advance(IDLE_QUORUM_CONFIRMATION_WINDOW - Duration::from_secs(1)).await;
+        assert!(op_manager.ring.sweep_expired_hosting().expired.is_empty());
+        assert!(op_manager.ring.is_hosting_contract(&key));
+        assert_eq!(
+            op_manager
+                .ring
+                .hosting_manager
+                .hosting_cache_stats()
+                .idle_ttl_evictions_total,
+            0
+        );
+
+        tokio::time::advance(Duration::from_secs(1)).await;
+        let sweep = op_manager.ring.sweep_expired_hosting();
+        assert_eq!(sweep.expired.len(), 1);
+        assert_eq!(sweep.expired[0].0, key);
+        assert!(!op_manager.ring.is_hosting_contract(&key));
         assert_eq!(
             op_manager
                 .ring

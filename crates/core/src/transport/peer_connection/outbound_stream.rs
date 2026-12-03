@@ -1612,7 +1612,8 @@ mod telemetry_tests {
                 match action {
                     ResendActionForTest::Resend(..) => break,
                     ResendActionForTest::TlpProbe(..) => continue,
-                    other @ (ResendActionForTest::WaitUntil(_)
+                    other @ (ResendActionForTest::Idle
+                    | ResendActionForTest::WaitUntil(_)
                     | ResendActionForTest::Abandon { .. }) => {
                         panic!("expected a resend, got {other:?}")
                     }

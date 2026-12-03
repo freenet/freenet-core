@@ -3930,7 +3930,15 @@ where
     // the send is a non-blocking `unbounded_send`.
     let (delegate_resume_tx, mut delegate_resume_rx) =
         tokio::sync::mpsc::unbounded_channel::<delegate_park::DelegateResume>();
-    let mut park_ctx = delegate_park::DelegateParkCtx::new(delegate_resume_tx);
+    let park_memory_limit = contract_handler
+        .executor()
+        .memory_profile()
+        .effective_memory_limit(
+            crate::wasm_runtime::read_total_ram_bytes()
+                .unwrap_or(delegate_park::PARKED_FALLBACK_TOTAL_RAM_BYTES),
+        );
+    let mut park_ctx =
+        delegate_park::DelegateParkCtx::with_memory_limit(delegate_resume_tx, park_memory_limit);
     // Resumes taken off `delegate_resume_rx` but not yet run, because the
     // per-iteration budget ran out. Held here rather than left in the channel
     // so the TTL backstop below can SEE them: a park whose answer is already in
@@ -8325,24 +8333,24 @@ mod tests {
     /// Remove `//` line comments and `/* */` block comments, preserving
     /// newlines so line-oriented reasoning still works.
     ///
-    /// Block comments as well as line comments: `/* */` around a call is the
-    /// same defeat one syntax over, and a guard that catches only the variant
-    /// you thought of is a search with a blind spot.
-    ///
-    /// Known limits. It is not a Rust lexer, so a `//` inside a string literal
-    /// starts a "comment" and the rest of that line is dropped; and Rust block
-    /// comments nest, which this does not model. Either only REMOVES text. For
-    /// a pin that requires text to be PRESENT that fails loud (red). For a pin
-    /// that requires text to be ABSENT, such as the spawned-body check in
-    /// `every_loop_delegate_run_goes_through_the_round_trip_chokepoint`, removed text can
-    /// hide a needle or a brace and fail quiet (green). Neither shape occurs in
-    /// the scanned code today.
-    pub(crate) fn strip_comments(src: &str) -> String {
+    /// Internal shared Rust comment/literal scanner. When `blank_literals` is
+    /// `true`, replaces the interiors of string, raw-string, and char literals
+    /// with spaces (preserving quotes and newlines) so brace/token scanners
+    /// cannot be confused by `{`, `}`, or identifier text inside literals.
+    fn strip_comments_impl(src: &str, blank_literals: bool) -> String {
         enum S {
             Code,
             Line,
-            Block,
+            Block(usize),
         }
+        let is_ident_continue = |ch: char| ch.is_ascii_alphanumeric() || ch == '_';
+        let push_lit_char = |out: &mut String, ch: char| {
+            if blank_literals && ch != '\n' {
+                out.push(' ');
+            } else {
+                out.push(ch);
+            }
+        };
         let chars: Vec<char> = src.chars().collect();
         let mut out = String::with_capacity(src.len());
         let mut state = S::Code;
@@ -8352,13 +8360,114 @@ mod tests {
             let next = chars.get(i + 1).copied();
             match state {
                 S::Code => {
+                    // Raw string literal: r"...", r#"..."#, br#"..."#, cr#"..."#.
+                    // Reject `r` inside a longer identifier such as `str` or `for`.
+                    let raw_start = if c == 'r' {
+                        let prev_ok = match i.checked_sub(1).map(|p| chars[p]) {
+                            None => true,
+                            Some('b' | 'c') => i < 2 || !is_ident_continue(chars[i - 2]),
+                            Some(prev) => !is_ident_continue(prev),
+                        };
+                        if prev_ok {
+                            let mut j = i + 1;
+                            while j < chars.len() && chars[j] == '#' {
+                                j += 1;
+                            }
+                            if j < chars.len() && chars[j] == '"' {
+                                Some((j - (i + 1), j))
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some((hashes, quote_idx)) = raw_start {
+                        for &ch in &chars[i..=quote_idx] {
+                            out.push(ch);
+                        }
+                        i = quote_idx + 1;
+                        while i < chars.len() {
+                            let ch = chars[i];
+                            i += 1;
+                            if ch == '"'
+                                && i + hashes <= chars.len()
+                                && chars[i..i + hashes].iter().all(|&h| h == '#')
+                            {
+                                out.push('"');
+                                for &h in &chars[i..i + hashes] {
+                                    out.push(h);
+                                }
+                                i += hashes;
+                                break;
+                            }
+                            push_lit_char(&mut out, ch);
+                        }
+                        continue;
+                    }
+                    // Normal string literal (with backslash escapes).
+                    if c == '"' {
+                        out.push(c);
+                        i += 1;
+                        while i < chars.len() {
+                            let ch = chars[i];
+                            i += 1;
+                            if ch == '\\' {
+                                push_lit_char(&mut out, ch);
+                                if i < chars.len() {
+                                    push_lit_char(&mut out, chars[i]);
+                                    i += 1;
+                                }
+                            } else if ch == '"' {
+                                out.push('"');
+                                break;
+                            } else {
+                                push_lit_char(&mut out, ch);
+                            }
+                        }
+                        continue;
+                    }
+                    // Char literal (`'a'`, `'/'`, `'"'`, `'\''`, `'\u{1234}'`)
+                    // without mistaking a lifetime (`'static`, `'a`) for a char.
+                    if c == '\'' {
+                        if next == Some('\\') {
+                            out.push('\'');
+                            push_lit_char(&mut out, '\\');
+                            i += 2;
+                            if i < chars.len() {
+                                push_lit_char(&mut out, chars[i]);
+                                i += 1;
+                            }
+                            while i < chars.len() && chars[i] != '\n' {
+                                let ch = chars[i];
+                                i += 1;
+                                if ch == '\'' {
+                                    out.push('\'');
+                                    break;
+                                }
+                                push_lit_char(&mut out, ch);
+                            }
+                            continue;
+                        }
+                        if next.is_some_and(|n| n != '\'' && n != '\n')
+                            && chars.get(i + 2) == Some(&'\'')
+                        {
+                            out.push('\'');
+                            push_lit_char(&mut out, chars[i + 1]);
+                            out.push('\'');
+                            i += 3;
+                            continue;
+                        }
+                    }
                     if c == '/' && next == Some('/') {
                         state = S::Line;
                         i += 2;
                         continue;
                     }
                     if c == '/' && next == Some('*') {
-                        state = S::Block;
+                        state = S::Block(1);
                         i += 2;
                         continue;
                     }
@@ -8370,9 +8479,21 @@ mod tests {
                         out.push('\n');
                     }
                 }
-                S::Block => {
+                S::Block(depth) => {
+                    if c == '/' && next == Some('*') {
+                        state = S::Block(depth + 1);
+                        i += 2;
+                        continue;
+                    }
                     if c == '*' && next == Some('/') {
-                        state = S::Code;
+                        if depth == 1 {
+                            state = S::Code;
+                            // Emit a separating space so `let mut/*c*/x` never
+                            // pastes adjacent tokens into `let mutx`.
+                            out.push(' ');
+                        } else {
+                            state = S::Block(depth - 1);
+                        }
                         i += 2;
                         continue;
                     }
@@ -8384,6 +8505,98 @@ mod tests {
             i += 1;
         }
         out
+    }
+
+    /// Block comments as well as line comments: `/* */` around a call is the
+    /// same defeat one syntax over, and a guard that catches only the variant
+    /// you thought of is a search with a blind spot.
+    ///
+    /// Models nested Rust block comments (`/* /* inner */ outer */`) and skips
+    /// string, raw-string (`r#*"..."#*`, `br#*"..."#*`, `cr#*"..."#*`), and
+    /// char literals (without misclassifying lifetimes like `'static`) so `//`
+    /// and `/*` inside literals never start a false comment and inner `*/`
+    /// never leaks commented-out code back into the output.
+    pub(crate) fn strip_comments(src: &str) -> String {
+        strip_comments_impl(src, false)
+    }
+
+    /// Like [`strip_comments`], and also blanks the contents of string,
+    /// raw-string, and char literals to spaces so brace counters and token
+    /// searches cannot be spoofed or desynchronized by literal contents.
+    pub(crate) fn strip_comments_and_literals(src: &str) -> String {
+        strip_comments_impl(src, true)
+    }
+
+    #[test]
+    fn strip_comments_handles_nested_blocks_and_string_literals() {
+        // Nested block comments must not leak commented-out code after the inner `*/`.
+        let nested = "/* /* inner */ hidden_call(); */ live_call();";
+        let stripped = strip_comments(nested);
+        assert!(
+            !stripped.contains("hidden_call"),
+            "nested block comment leaked code: {stripped:?}"
+        );
+        assert!(stripped.contains("live_call()"));
+
+        // Single-line block comments must separate tokens rather than pasting them.
+        let pasted = strip_comments("let mut/*c*/_epoch_guard = 1; /* \" */ let ok = 2;");
+        assert!(
+            pasted.contains("let mut _epoch_guard = 1;"),
+            "block comment pasted tokens: {pasted:?}"
+        );
+        assert!(pasted.contains("let ok = 2;"));
+
+        // `//` and `/*` inside normal, escaped, raw, and char literals must not start comments.
+        let with_strings = r###"
+            let a = "https://example.com /* not a comment";
+            let b = "escaped \" /* still string";
+            let b2 = "\\";
+            let b3 = "\\\"";
+            let c = r#"/* raw comment-like "#;
+            let c2 = r"";
+            let c3 = cr#"/* c-raw "#;
+            let d = br##"/* "# still raw"##;
+            let e = '/';
+            let f = '"';
+            let g = '\'';
+            let h = '\\';
+            let i = b'"';
+            let j = b'\\';
+            fn keep<'a>(s: &'a str) -> &'static str { "ok" }
+            // trailing line comment
+        "###;
+        let stripped = strip_comments(with_strings);
+        assert!(
+            stripped.contains("let b ="),
+            "string truncated code: {stripped}"
+        );
+        assert!(
+            stripped.contains("let b2 ="),
+            "escaped quote broke string: {stripped}"
+        );
+        assert!(
+            stripped.contains("let c ="),
+            "escaped backslash broke string: {stripped}"
+        );
+        assert!(
+            stripped.contains("let d ="),
+            "raw string broke parsing: {stripped}"
+        );
+        assert!(
+            stripped.contains("fn keep<'a>"),
+            "char/raw string ate code: {stripped}"
+        );
+        assert!(
+            !stripped.contains("trailing line comment"),
+            "line comment was not stripped"
+        );
+
+        // `strip_comments_and_literals` must blank literal interiors including braces.
+        let blanked = strip_comments_and_literals(
+            r##"let _ = "{"; let _ = r#"}"#; let _ = '}'; let ok = 1;"##,
+        );
+        assert!(!blanked.contains('{') && !blanked.contains('}'));
+        assert!(blanked.contains("let ok = 1;"));
     }
 
     /// Byte index just past the `}` matching the `{` at `open`.
@@ -10926,6 +11139,11 @@ pub(crate) mod source_pin_util {
     /// the copies are what drift.
     pub(crate) fn strip_comments(src: &str) -> String {
         super::tests::strip_comments(src)
+    }
+
+    /// See [`super::tests::strip_comments_and_literals`].
+    pub(crate) fn strip_comments_and_literals(src: &str) -> String {
+        super::tests::strip_comments_and_literals(src)
     }
 }
 

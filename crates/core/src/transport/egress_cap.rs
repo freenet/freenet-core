@@ -2,9 +2,11 @@
 //! transport sends is charged against (#5940, decision 3).
 //!
 //! Whenever `global_bandwidth` is present, [`DemuxSocket`](super::DemuxSocket)
-//! holds one shared [`EgressCap`] starting disabled (`rate == 0`) when
-//! `total-bandwidth-limit` is unset so the local dashboard can toggle a cap
-//! live (#6375). When disabled, there is no cap and no cost beyond one
+//! holds one shared [`EgressCap`], starting at the default 1 MB/s cap on
+//! regular peers (#6045) or disabled (`rate == 0`) on gateways, hosted nodes,
+//! explicit `bandwidth-limit`, or explicit `total-bandwidth-limit = 0` so the
+//! local dashboard can toggle a cap live (#6375). When disabled, there is no
+//! cap and no cost beyond one
 //! `Option` check and one relaxed atomic load per send. When enabled
 //! (`rate > 0`), it charges every datagram it sends: handshakes, ACKs,
 //! keepalives, retransmissions, short messages and stream fragments. It counts
@@ -332,6 +334,22 @@ impl RetxDeferral {
             RetxAdmit::Uncapped | RetxAdmit::SkipProbe => {}
         }
         decision
+    }
+
+    /// Whether this connection is currently in an active deferral run (has a
+    /// live refusal start timestamp or a booked retransmit share slot).
+    pub(in crate::transport) fn is_active(&self) -> bool {
+        self.refused_since.is_some() || self.booking.is_some()
+    }
+
+    /// Deadline (ns on the connection's clock) at which an active refusal run
+    /// reaches its uncapped fallback limit under `rto`, or `None` if no
+    /// refusal run is active.
+    pub(in crate::transport) fn uncapped_deadline_nanos(&self, rto: Duration) -> Option<u64> {
+        let limit_nanos =
+            u64::try_from(rto.saturating_mul(RETX_DEFER_LIMIT_RTOS).as_nanos()).unwrap_or(u64::MAX);
+        self.refused_since
+            .map(|since| since.saturating_add(limit_nanos))
     }
 
     /// Tests only: the slot this connection has booked in the share.

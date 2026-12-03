@@ -1258,6 +1258,22 @@ mod tests {
             "hosted dashboard must not expose local upload limit controls"
         );
 
+        // Default peer cap (1 MB/s) activates Home preset with no low-cap warning.
+        let home_html = cards::build_transfer_card_for(
+            &Some(make_snap(Some(
+                crate::config::DEFAULT_PEER_TOTAL_BANDWIDTH_LIMIT as u64,
+            ))),
+            false,
+        );
+        assert!(
+            home_html.contains(r#"class="bw-preset bw-preset-active" data-bw-cap="1000000""#),
+            "default 1 MB/s cap must activate Home preset"
+        );
+        assert!(
+            !home_html.contains("bw-cap-warn"),
+            "default 1 MB/s cap must not trigger low-cap warning"
+        );
+
         // Custom cap activates Custom button with formatted speed.
         let custom_html = cards::build_transfer_card_for(&Some(make_snap(Some(750_000))), false);
         assert!(custom_html.contains("bw-custom-open-btn bw-preset-active"));
@@ -3398,6 +3414,7 @@ mod tests {
             resident_overhead_budget_bytes: 100 * 1024 * 1024,
             resident_overhead_bytes: 30 * 1024 * 1024,
             resident_overhead_evictions_total: 7,
+            idle_ttl_evictions_total: 13,
             ..Default::default()
         };
         let html = build_hosting_card(&Some(snap));
@@ -3410,8 +3427,22 @@ mod tests {
             "memory headroom = budget(100 MB) - used(30 MB) — got:\n{html}"
         );
         assert!(
-            html.contains(">7<"),
-            "memory-pressure eviction counter renders the snapshot value — got:\n{html}"
+            html.contains(
+                r#"<div class="g-norm-label">Memory-pressure evictions</div><div class="g-norm-value">7</div>"#
+            ),
+            "memory-pressure eviction counter must bind to its tile value; got:\n{html}"
+        );
+        assert!(
+            html.contains(
+                r#"<div class="g-norm-label">Idle-TTL evictions</div><div class="g-norm-value">13</div>"#
+            ),
+            "idle-TTL eviction counter must bind to its tile value; got:\n{html}"
+        );
+        assert!(
+            html.contains(
+                r#"for at least 7 days that are confirmed hosted by at least 2 strictly closer neighbors continuously connected for at least 6 hours. Independent of budget/memory pressure; disjoint from budget evictions."><div class="g-norm-label">Idle-TTL evictions</div>"#
+            ),
+            "idle-TTL tile tooltip must document the 7-day TTL and 6-hour co-host stability floor; got:\n{html}"
         );
         assert!(
             !html.contains("Contract slots used") && !html.contains("Slots free"),

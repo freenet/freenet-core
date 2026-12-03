@@ -10252,19 +10252,15 @@ fn test_router_receives_failures_for_dead_end_gets() {
             )
             .await
         });
-        // 15 s between operations. With 5 s the last node's second-round GET
-        // fails to store the state, which is NOT this change and not GET
-        // overlap: that node never joins the ring (every CONNECT is rejected),
-        // the gateway's zombie sweep silently drops its only connection after
-        // 90 s with no close message, and the node keeps sending GETs into the
-        // dead link until its 120 s idle timeout (#5654). The spacing only
-        // decides which of its GETs lands in that dead window; at 15 s it is a
-        // first-round GET, which this test does not require to resolve. Its
-        // first-round timeouts are genuine routing failures caused by that bug,
-        // so the timeout assertion below excludes the node. The #5654 fix
-        // (PR #5656) may remove that failure mode; revisit this exclusion
-        // and the spacing when it lands.
-        sim.with_controlled_op_interval(Duration::from_secs(15));
+        // 5 s between operations so the post-crash GET rounds (`second_id` and
+        // `sparse_id`) execute while the crashed nodes (`1..=3`) are still in
+        // surviving neighbors' routing tables (< 120 s keepalive timeout).
+        // Previously 15 s was used as a workaround for node 12 failing to join
+        // under #5654, which stretched the 8 post-crash `second_id` GETs to
+        // 120 s (right at keepalive pruning). With #6512 eliminating CONNECT
+        // backtracking loops, all 12 nodes join cleanly and 5 s exercises
+        // post-crash routing across all surviving nodes including node 12.
+        sim.with_controlled_op_interval(Duration::from_secs(5));
         let mut ops = Vec::new();
         operations(&mut ops);
         let result = sim.run_controlled_simulation(
@@ -10462,13 +10458,13 @@ fn test_router_receives_failures_for_dead_end_gets() {
         "some GET must label a NotFound hop a failure once this node stored a \
          later reply's state; per node={per_node:?}"
     );
-    // Per node: of the nodes that were neither crashed nor #5654's node (see
-    // the spacing comment), at least MIN_NODES_WITH_TIMEOUT_LABELS must have
-    // fed their OWN router a timeout or send-failure label.
+    // Per node: of the surviving (non-crashed) nodes, at least
+    // MIN_NODES_WITH_TIMEOUT_LABELS must have fed their OWN router a timeout
+    // or send-failure label.
     const MIN_NODES_WITH_TIMEOUT_LABELS: usize = 2;
     let eligible: Vec<_> = per_node
         .iter()
-        .filter(|(i, _, _)| !crashed.contains(i) && *i != num_nodes)
+        .filter(|(i, _, _)| !crashed.contains(i))
         .collect();
     let labelled: Vec<usize> = eligible
         .iter()

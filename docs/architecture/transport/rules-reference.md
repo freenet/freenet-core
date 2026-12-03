@@ -13,16 +13,22 @@ fix whichever is wrong in the same change.
 
 ```
 DemuxSocket holds one shared EgressCap (token bucket, allowed to go into debt)
-whenever global_bandwidth is present, starting disabled (rate == 0) when
-total-bandwidth-limit is unset so the local dashboard can toggle a cap live
-(#6375). When disabled, egress_cap() returns None after one relaxed atomic load
+whenever global_bandwidth is present, starting at the default 1 MB/s cap on
+regular peers (#6045) or disabled (rate == 0) on gateways, hosted nodes,
+explicit `bandwidth-limit`, or explicit `total-bandwidth-limit = 0` so the local
+dashboard can toggle a cap live (#6375). When disabled, egress_cap() returns None
+after one relaxed atomic load
 and QUIC's SendPacer::is_active() short-circuits before taking a clock reading.
 When enabled (rate > 0), DemuxSocket charges EVERY datagram it sends. Live rate
-updates serialize under LiveBandwidthControl::persist_lock and
-EgressCap::rate_change_lock, rescale empty_at_ns before publishing the new rate,
-bracket rate_bytes_per_sec publication and retransmit-state resets with an
-even/odd rate_epoch seqlock (read by load_rate_and_epoch() on retransmit
-admission), and wake queued waiters when raising or disabling the cap.
+updates serialize under LiveBandwidthControl::persist_lock (persisting
+total_bandwidth_limit = 0 for Unlimited while stripping legacy bandwidth_limit
+keys, and calling GlobalBandwidthManager::clear_per_connection_limit() paired
+with Acquire masking via mask_bandwidth_limit / single-load per_conn_cleared on
+UDP init, UDP rate updates, and QuicRateLimit) and EgressCap::rate_change_lock,
+rescale empty_at_ns before publishing the new rate, bracket rate_bytes_per_sec
+publication and retransmit-state resets with an even/odd rate_epoch seqlock
+(read by load_rate_and_epoch() on retransmit admission), and wake queued waiters
+when raising or disabling the cap.
 
 Only stream fragment tasks WAIT for the bucket (send_stream, pipe_stream;
 outbound_stream.rs::capped_attempt). With a cap, a fragment pays its
@@ -144,7 +150,7 @@ every take and after every sleep, and on every poll of the cwnd wait: at
 PACED_WAIT_DEADLINE (5 s) the stream fails, stream-scoped, with its flight
 released, and the fragment is not sent. The deadline also applies to the
 first fragment, which the receiver does not time (its 5 s timer starts when
-fragment #1 arrives; before that it waits up to STREAM_CLAIM_TIMEOUT, 60 s).
+fragment #1 arrives; before that it waits up to STREAM_CLAIM_TIMEOUT, 60 s, or less on GET relays/FetchCode capped by relay_deadline, #5829).
 That is deliberate admission control: a stream that cannot get one slot in
 5 s fails fast and the operation retries elsewhere. The overload drop-off
 has the same shape as 0.2.147 (the receiver's timeout) but fails fast.
@@ -580,9 +586,10 @@ by the 1Hz aggregator tasks:
 - **Global-bandwidth handle** (`register_global_bandwidth`): a `Weak`
   to the node's `GlobalBandwidthManager`, registered at construction
   in `p2p_protoc.rs`, so the demand aggregator can read the effective
-  aggregate rate `R` — present only in global-pool mode
-  (`total_bandwidth_limit` set); null under the default per-connection
-  FixedRate mode.
+  aggregate rate `R`: present whenever a node-wide cap is active
+  (including the 1 MB/s peer default, #6045); null when uncapped
+  (gateways, hosted nodes, explicit `bandwidth-limit`, or
+  `total_bandwidth_limit = 0`).
 
 Two always-on 1Hz tasks (spawned from `p2p_impl.rs`, registered with
 `BackgroundTaskMonitor` as `shadow_demand_aggregator` /
@@ -793,7 +800,10 @@ Rate calculation on every rate update (peer_connection::paced_rate; #6047):
   A configured limit only lowers the rate, never raises it above cc_rate.
   bandwidth_limit is the config after NetworkApiConfig::transport_bandwidth_limit
   (effective_bandwidth_limit, called once in p2p_protoc and pinned there by a
-  config.rs test): 0 = unset, ignored under any non-zero total-bandwidth-limit (a total of 0 is unset), and
+  config.rs test): 0 = unset, ignored when an explicit non-zero
+  total-bandwidth-limit is set (0 explicitly disables the node-wide cap; omitted
+  total-bandwidth-limit defaults to 1 MB/s on regular peers unless
+  bandwidth-limit is set, and stays uncapped on gateways and hosted nodes), and
   raised to MIN_BANDWIDTH_LIMIT (2 x MIN_INBOUND_STREAM_RATE_BYTES_PER_SEC,
   64 KiB/s) if lower: near the receiver's age-limit rate, long streams fail.
   The bucket's INITIAL rate comes from peer_connection::initial_paced_rate at
@@ -826,8 +836,10 @@ Rate calculation on every rate update (peer_connection::paced_rate; #6047):
   any round trip under about 37 ms; pinned by
   the_floor_keeps_two_datagrams_in_flight_both_ways). On loopback a path ran
   at 3.4 to 34 MB/s with 500 kB/s set.
-  Path pacer (quic/path/pacer.rs): with bandwidth-limit or
-  total-bandwidth-limit set (PeerConnection::path_rate_limit), the session
+  Path pacer (quic/path/pacer.rs): whenever an effective cap applies
+  (including the 1 MB/s default on regular peers via
+  `effective_total_bandwidth_limit`, or explicit `bandwidth-limit` /
+  `total-bandwidth-limit`; `PeerConnection::path_rate_limit`), the session
   builds a LimitPacer on the path's clock (the one the send deadlines run
   on), and every path of the connection draws its data writes from it: a
   token bucket of the connection's QUIC side at QuicRateLimit::rate (the
@@ -853,10 +865,13 @@ Rate calculation on every rate update (peer_connection::paced_rate; #6047):
   UDP send succeeds), up to FALLBACK_DEBT (half a second at the rate): an
   unbounded debt refused the next fragment of every stream already open, and
   a refused open stream is dropped. Each refusal counts
-  quic_data_event_pacer_refused. A total-bandwidth-limit of 0 is unset for
-  both transports (NetworkApiConfig::effective_total_bandwidth_limit: no
-  global pool, so no UDP share, no QUIC pacer, no window cap, and a
-  bandwidth-limit beside it applies to both). Bytes taken for a write not
+  quic_data_event_pacer_refused. A total-bandwidth-limit of 0 explicitly disables
+  the cap for both transports (NetworkApiConfig::effective_total_bandwidth_limit:
+  no global pool, so no UDP share, no QUIC pacer, no window cap, and a
+  bandwidth-limit beside it applies to both); omitted total-bandwidth-limit
+  defaults to 1 MB/s (DEFAULT_PEER_TOTAL_BANDWIDTH_LIMIT) on regular peers
+  unless bandwidth-limit is set, and stays uncapped on gateways and hosted
+  nodes (#6045). Bytes taken for a write not
   made go back. A refusal is never a timeout for the stall count (route.rs
   timed_out); a pacer wait is NOT progress, so a dark paced path still goes
   suspect and closes. Residual, accepted (lead, 2026-11-06; the design-B
@@ -905,7 +920,9 @@ Rate calculation on every rate update (peer_connection::paced_rate; #6047):
   and a 300 kB transfer took 0.74 s (0.21 s); no losses or congestion events.
   No ACK priority: quinn does not mark ACK-only transmits and the poller does
   not know a transmit's size when it polls, so a size rule would be a guess.
-  Only nodes with total-bandwidth-limit are affected.
+  Applies to every node running an active node-wide cap (including regular peers
+  under the 1 MB/s default, #6045); gateways, hosted nodes, and nodes with
+  `total-bandwidth-limit = 0` or explicit `bandwidth-limit` are exempt.
   CappedCubic::metrics reports the capped window as congestion_window.
   The transport sets the rate when it binds (bind_udp_listener, pinned by
   the_transport_gives_the_endpoint_its_bandwidth_settings); QuicSettings
@@ -1082,7 +1099,7 @@ it must not wait unless it is a pacing point.
 `QuicMode::default_mode`, prefer on every platform: the breaker needs no boot
 identity, because peers and a gateway without one count short runs) decides whether `bind_udp_listener` builds a quinn endpoint over the DemuxSocket.
 `prefer` negotiates data with the share of pairs the ramp gives at the time ("Data
-slice" below; `upgrade::policy::log_startup` reports the share at INFO once per
+slice" below; `upgrade::policy::log_startup_with_memory` reports the share at INFO once per
 node, and each band the ramp enters is logged at INFO), and a pair with both bits
 sends its data on the path ("QUIC send route" below). The tree sets the ramp
 start for 0.2.158 (#6224), so `prefer` nodes, every node on any platform
@@ -1091,7 +1108,7 @@ notes say so. With no ramp start (the emergency-stop build) and no
 `quic-data-percent` the share is 0, and `prefer` differs from `shadow` only by the
 bit, which stays 0. Off: no endpoint, no QUIC ingress, nothing
 changes, except that `off` set in the config is deprecated and logs a WARN at
-startup (`upgrade::policy::log_startup`); the endpoint state telemetry reports it
+startup (`upgrade::policy::log_startup_with_memory`); the endpoint state telemetry reports it
 as `off_config`. Windows had the default first, once its crash-loop breaker was
 confirmed on a real Windows machine (#6031); every other platform (in practice
 Android and FreeBSD, self-built) has it since a gateway there with no boot
@@ -1602,7 +1619,7 @@ runs the machine, so nothing of a negotiation runs inside `recv`, which only
   the driver panics. e5a-6 reads the machine's Outcome where Action::Record lands.
 
 Upgrade policy (`quic/upgrade/policy.rs`):
-`QuicPolicy::from_config(QuicPolicyConfig::new(network_api, breaker), availability)`
+`QuicPolicy::from_config(QuicPolicyConfig::new_with_memory(network_api, breaker, quic_memory_limit), availability)`
 takes the config, the breaker's decision (`breaker::gate` returns it beside the settings, as
 `Gated`) and the endpoint's availability. `QuicPolicyConfig::allows_native()` is true only when
 `transport-quic` is `prefer`, `quic-max-paths > 0`, and the breaker is not suppressing QUIC; it
@@ -1627,13 +1644,17 @@ not a whole number is ignored with a WARN at startup (only when
 release's value cannot stop the node. On the command line a negative value
 needs `=` (`--quic-max-paths=-1`): with a space clap reads `-1` as a flag and
 refuses the command line, as for every numeric option.
-The default is the node's connection limit (`connection_limit().max`:
+The default is the node's connection limit (`Config::connection_limit().max`:
 `max-number-of-connections`, lowered to the QUIC connection cap while the
-node may carry data), and a larger value is lowered to it. Without data the
-limit rarely binds at the default (a permit is held from the offer, so a path
-still closing can briefly hold a slot). With data on a host under about 5 GiB
-the connection limit is itself the QUIC cap, so the ring and quic-max-paths
-are bounded by the same number. A rollback to a release before
+node may carry data, with desktop peers capping effective QUIC memory at
+2 GiB / 80 connections without raising smaller hosts), and a larger value is
+lowered to it. Without data the limit rarely binds at the default (a permit is
+held from the offer, so a path still closing can briefly hold a slot). With data
+on a desktop peer whose host is under ~1.33 GiB (or with
+`max-number-of-connections` above 80), on a gateway under about 5 GiB, or on a
+hosted-mode server whose configured limit exceeds its host's QUIC cap, the
+connection limit is itself the QUIC cap, so the ring and `quic-max-paths` are
+bounded by the same number. A rollback to a release before
 the key drops it: the older binary rewrites `config.toml` without it. It is
 kebab-case from the start, so it has no `CONFIG_KEY_SPELLINGS` entry.
 
@@ -1749,15 +1770,19 @@ leave (`path::ACK_WAITS_WITHOUT_PERMIT` 64 + STREAMED_SEND_LIMIT 48, each
 QUIC_ACK_WAIT_BYTES 384 B: task, boxed stopped() future and map entry,
 measured 296 B), 952,320 B in all.
 Data paths are bounded by the connection limit, which is lowered to the QUIC
-connection cap (`quic::config::quic_connection_cap`: an eighth of memory, less
-the budget, over fixed charge + floor grant, every connection counted as a data
-path) while the node may carry data (`upgrade::policy::may_carry_data`: prefer
-with a data share above 0, and quic-max-paths not 0; `NetworkApiConfig::connection_limit`,
-applied in `NodeConfig::new`, never below min-number-of-connections; the
-configured value is kept, so config.toml is unchanged). Cap 48 / 80 / 161 / 323 / 300 at
-1 / 2 / 4 / 8 GiB / the 7600 MiB gateway (not monotonic across 2 GiB, where
-the floor window doubles: about 96 just under it), so the default 200 is lowered below
-about 5 GiB; QUIC then holds at most an eighth of memory (128 MiB at 1 GiB).
+connection cap (`quic::config::quic_connection_cap`: an eighth of effective QUIC
+memory, less the budget, over fixed charge + floor grant, every connection
+counted as a data path) while the node may carry data
+(`upgrade::policy::may_carry_data`: prefer with a data share above 0, and
+quic-max-paths not 0; `Config::connection_limit`, applied in `NodeConfig::new`,
+never below min-number-of-connections; the configured value is kept, so
+config.toml is unchanged). Desktop peers cap effective QUIC memory at 2 GiB
+(`DESKTOP_QUIC_MEMORY_LIMIT_BYTES`, cap 80 >= the 64 peer default, never raising
+a smaller host). Cap 48 / 80 / 161 / 323 / 300 at 1 / 2 / 4 / 8 GiB / the 7600
+MiB gateway (not monotonic across 2 GiB, where the floor window doubles: about
+96 just under it), so the gateway default 200 is lowered below about 5 GiB and
+the regular peer default 64 is lowered below about 1.33 GiB; QUIC then holds at
+most an eighth of effective QUIC memory (128 MiB at 1 GiB).
 A lowered default logs INFO, a lowered explicit setting WARN, and a limit
 min-number-of-connections holds above the cap WARN, lowered or not.
 With data off nothing is lowered, and the bound is per shadow path:

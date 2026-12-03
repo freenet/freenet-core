@@ -531,10 +531,10 @@ impl OrphanStreamRegistry {
     /// that were never claimed. Should be called once after the registry is created.
     ///
     /// The task runs every 5 seconds and removes streams older than `ORPHAN_STREAM_TIMEOUT`.
-    pub fn start_gc_task(registry: std::sync::Arc<Self>) {
+    pub fn start_gc_task(registry: std::sync::Arc<Self>) -> tokio::task::JoinHandle<()> {
         use crate::config::GlobalExecutor;
 
-        GlobalExecutor::spawn(Self::gc_task(registry));
+        GlobalExecutor::spawn(Self::gc_task(registry))
     }
 
     /// Background task to periodically garbage collect expired orphan streams.

@@ -21,8 +21,8 @@
 //! [`QuicPolicy::own_caps`] is this node's half of the data negotiation: the
 //! data bit for a peer in the slice, in `prefer` mode only.
 //!
-//! [`super::driver`] reads the policy for each decision. [`log_startup`] runs
-//! at node startup.
+//! [`super::driver`] reads the policy for each decision.
+//! [`log_startup_with_memory`] runs at node startup.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -51,7 +51,7 @@ pub(in crate::transport) const QUIC_DATA_PERCENT: u8 = 0;
 /// [`QUIC_DATA_PERCENT`] above 0. While it is not, its QUIC paths are shadow
 /// paths, which take no data and cost only the fixed charge, so the
 /// connection limit is not lowered for QUIC memory
-/// (`NetworkApiConfig::connection_limit`). The emergency-stop release (no
+/// (`Config::connection_limit`). The emergency-stop release (no
 /// ramp, a share of 0) makes it false, so that release also gives the node
 /// its configured limit back.
 pub(crate) fn may_carry_data(config: &NetworkApiConfig) -> bool {
@@ -198,6 +198,7 @@ impl QuicPolicyConfig {
     /// breaker decided `breaker` ([`breaker::gate`]).
     ///
     /// [`breaker::gate`]: crate::transport::quic::breaker::gate
+    #[cfg(test)]
     pub(crate) fn new(config: &NetworkApiConfig, breaker: BreakerOutcome) -> Self {
         Self {
             mode: configured_mode(config),
@@ -208,6 +209,26 @@ impl QuicPolicyConfig {
             breaker,
             native_setups_max: crate::transport::quic::native::setup::NATIVE_SETUPS_MAX
                 .min(config.connection_limit().max),
+        }
+    }
+
+    /// Build policy inputs for a node configured by `config`, sized against an
+    /// explicit QUIC `memory_limit` in bytes so desktop peers apply their
+    /// `MemoryProfile` cap.
+    pub(crate) fn new_with_memory(
+        config: &NetworkApiConfig,
+        breaker: BreakerOutcome,
+        memory_limit: usize,
+    ) -> Self {
+        Self {
+            mode: configured_mode(config),
+            share: DataShare::of(config.quic_data_percent(), QUIC_DATA_RAMP_START),
+            #[cfg(any(test, feature = "testing"))]
+            percent_set: config.quic_data_percent().is_some(),
+            max_paths: config.quic_max_paths_with_memory(memory_limit),
+            breaker,
+            native_setups_max: crate::transport::quic::native::setup::NATIVE_SETUPS_MAX
+                .min(config.connection_limit_with_memory(memory_limit).max),
         }
     }
 }
@@ -347,8 +368,8 @@ impl QuicJoinerPermit {
 impl QuicPolicy {
     /// The policy for a node configured by `config`, whose crash-loop
     /// breaker decided `breaker` ([`breaker::gate`]) and whose endpoint
-    /// reports `availability`. Logs nothing: [`log_startup`] reports the
-    /// configuration once.
+    /// reports `availability`. Logs nothing: [`log_startup_with_memory`]
+    /// reports the configuration once.
     ///
     /// [`breaker::gate`]: crate::transport::quic::breaker::gate
     #[cfg(test)]
@@ -388,7 +409,7 @@ impl QuicPolicy {
 
     /// The most QUIC-native setups the node runs at once:
     /// `setup::NATIVE_SETUPS_MAX`, lowered to the node's connection limit
-    /// (`NetworkApiConfig::connection_limit`).
+    /// (`Config::connection_limit`).
     pub(crate) fn native_setups_max(&self) -> usize {
         self.native_setups_max
     }
@@ -697,7 +718,21 @@ fn set_to_off(config: &NetworkApiConfig) -> bool {
 /// that aborts on panic QUIC stays off whatever the
 /// configuration (`QuicEndpoint::bind` refuses), and after the mode line only
 /// that is reported (WARN).
+#[cfg(test)]
 pub(crate) fn log_startup(config: &NetworkApiConfig) {
+    let max_connections = config.connection_limit().max;
+    log_startup_with_max_connections(config, max_connections);
+}
+
+/// Log the configured QUIC mode and path limits once at startup, using an
+/// explicit QUIC `memory_limit` in bytes so desktop peers report the
+/// connection limit derived from their memory profile.
+pub(crate) fn log_startup_with_memory(config: &NetworkApiConfig, memory_limit: usize) {
+    let max_connections = config.connection_limit_with_memory(memory_limit).max;
+    log_startup_with_max_connections(config, max_connections);
+}
+
+fn log_startup_with_max_connections(config: &NetworkApiConfig, max_connections: usize) {
     tracing::info!(
         mode = ?configured_mode(config),
         source = if config.transport_quic.is_some() { "configured" } else { "default" },
@@ -749,7 +784,6 @@ pub(crate) fn log_startup(config: &NetworkApiConfig) {
              this release's share of pairs"
         );
     }
-    let max_connections = config.connection_limit().max;
     match config.quic_max_paths_setting() {
         QuicMaxPathsSetting::Unset => {}
         QuicMaxPathsSetting::Invalid(raw) => tracing::warn!(
@@ -1707,5 +1741,31 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn new_with_memory_caps_desktop_paths_at_two_gib_limit() {
+        let mut cfg = config("prefer", None);
+        cfg.max_connections = 200;
+        cfg.quic_data_percent = Some("100".to_string());
+        let desktop_cap = crate::transport::quic::config::quic_connection_cap(
+            crate::config::DESKTOP_QUIC_MEMORY_LIMIT_BYTES,
+        );
+        assert_eq!(desktop_cap, 80);
+
+        let desktop_policy = QuicPolicyConfig::new_with_memory(
+            &cfg,
+            BreakerOutcome::NotConsulted,
+            crate::config::DESKTOP_QUIC_MEMORY_LIMIT_BYTES,
+        );
+        assert_eq!(desktop_policy.max_paths, desktop_cap);
+        assert!(desktop_policy.native_setups_max <= desktop_cap);
+
+        let server_policy = QuicPolicyConfig::new_with_memory(
+            &cfg,
+            BreakerOutcome::NotConsulted,
+            16 * 1024 * 1024 * 1024,
+        );
+        assert_eq!(server_policy.max_paths, 200);
     }
 }
