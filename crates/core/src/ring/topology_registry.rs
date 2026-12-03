@@ -27,7 +27,7 @@ use std::{
 /// Key: (network_name, peer_address)
 /// Value: TopologySnapshot for that peer
 static TOPOLOGY_REGISTRY: LazyLock<DashMap<(String, SocketAddr), TopologySnapshot>> =
-    LazyLock::new(DashMap::new);
+    LazyLock::new(crate::util::compact_dashmap);
 
 // Thread-local current network name: allows parallel simulation tests.
 thread_local! {
@@ -268,7 +268,7 @@ pub struct RenewalMetrics {
 }
 
 static RENEWAL_METRICS_REGISTRY: LazyLock<DashMap<(String, SocketAddr), RenewalMetrics>> =
-    LazyLock::new(DashMap::new);
+    LazyLock::new(crate::util::compact_dashmap);
 
 /// Record that a renewal cycle sent (or attempted) a wire subscribe request.
 /// No-op outside a simulation context (no current network name).
@@ -414,7 +414,7 @@ pub fn clear_renewal_metrics(network_name: &str) {
 /// contracts (or the number of neighbors), the cache is not covering every-hop
 /// load and the storm has re-armed.
 static SUMMARIZE_METRICS_REGISTRY: LazyLock<DashMap<(String, SocketAddr), u64>> =
-    LazyLock::new(DashMap::new);
+    LazyLock::new(crate::util::compact_dashmap);
 
 /// Record one WASM `summarize_state` invocation (a summary-cache SLOW-path
 /// miss) for `peer_addr`. No-op outside a simulation context (no current
@@ -465,7 +465,7 @@ pub struct ZombieSweepObservation {
 /// Key: (network_name, sweeping node address, remote transport address).
 static ZOMBIE_SWEEP_REGISTRY: LazyLock<
     DashMap<(String, SocketAddr, SocketAddr), ZombieSweepObservation>,
-> = LazyLock::new(DashMap::new);
+> = LazyLock::new(crate::util::compact_dashmap);
 
 /// Record one sweep's verdicts for transports that were zombies by age, as
 /// `(remote, kept_for_link_use)` pairs. The network name is read once, and on a

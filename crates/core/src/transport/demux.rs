@@ -164,9 +164,9 @@ struct IngressShared {
 impl Default for IngressShared {
     fn default() -> Self {
         Self {
-            allowed: crate::util::compact_dashmap(),
+            allowed: crate::util::compact_dashmap_with_shards(crate::util::HOT_DASHMAP_SHARDS),
             allowed_count: AtomicUsize::new(0),
-            queued: crate::util::compact_dashmap(),
+            queued: crate::util::compact_dashmap_with_shards(crate::util::HOT_DASHMAP_SHARDS),
             disabled: AtomicBool::new(false),
             unknown_lane: AtomicBool::new(false),
             joiners: crate::util::compact_dashmap(),

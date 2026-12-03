@@ -1431,7 +1431,7 @@ struct LossCounters {
 /// Period counters splitting failed outbound NAT traversals by cause, plus
 /// the endpoint-dependent-mapping signal derived from the external address
 /// other nodes report back to us.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct NatDetailCounters {
     no_response: AtomicU32,
     undecryptable: AtomicU32,
@@ -1516,6 +1516,53 @@ struct NatDetailCounters {
     /// Test-only log of observed-address reporters (bounded).
     #[cfg(test)]
     observed_reporters: parking_lot::Mutex<std::collections::VecDeque<SocketAddr>>,
+}
+
+impl Default for NatDetailCounters {
+    fn default() -> Self {
+        Self {
+            no_response: AtomicU32::new(0),
+            undecryptable: AtomicU32::new(0),
+            version_incompatible: AtomicU32::new(0),
+            incomplete: AtomicU32::new(0),
+            send_error: AtomicU32::new(0),
+            other: AtomicU32::new(0),
+            observed_addr_reports: AtomicU32::new(0),
+            observed_addr_port_changes: AtomicU32::new(0),
+            observed_addr_ip_changes: AtomicU32::new(0),
+            last_observed_addr: parking_lot::Mutex::new([None, None]),
+            samples: parking_lot::Mutex::new(Vec::new()),
+            samples_dropped: AtomicU32::new(0),
+            #[cfg(test)]
+            failures_by_remote: Default::default(),
+            #[cfg(test)]
+            attempts_by_remote: Default::default(),
+            #[cfg(test)]
+            established_by_remote: Default::default(),
+            #[cfg(test)]
+            dial_queue_waits_by_remote: Default::default(),
+            #[cfg(test)]
+            demux_watched: crate::util::compact_dashmap(),
+            #[cfg(any(test, feature = "testing"))]
+            quic_ingress_watched: crate::util::compact_dashmap(),
+            #[cfg(test)]
+            stray_intros_by_remote: Default::default(),
+            #[cfg(test)]
+            handshake_unauthenticated_by_remote: Default::default(),
+            #[cfg(test)]
+            conn_identity_watched: crate::util::compact_dashmap(),
+            #[cfg(test)]
+            quic_endpoint_down_at: Default::default(),
+            #[cfg(test)]
+            quic_adapter_panicked_at: Default::default(),
+            #[cfg(test)]
+            quic_close_sent_to: Default::default(),
+            #[cfg(test)]
+            quic_events: Default::default(),
+            #[cfg(test)]
+            observed_reporters: Default::default(),
+        }
+    }
 }
 
 /// Why an outbound NAT traversal attempt failed. Exactly one is recorded per

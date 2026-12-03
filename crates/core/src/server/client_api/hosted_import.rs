@@ -186,7 +186,7 @@ pub(crate) fn import_gate_or_reject(
     allowed_hosts: Option<&AllowedHosts>,
     allowed_source_cidrs: Option<&AllowedSourceCidrs>,
     query: Option<&str>,
-    origin_contracts: &OriginContractMap,
+    origin_contracts: Option<&OriginContractMap>,
 ) -> Result<(), (StatusCode, &'static str)> {
     // (1) Loopback source. A missing ConnectInfo cannot prove loopback ⇒ reject
     // (fail closed), mirroring the export handler.
@@ -224,7 +224,9 @@ pub(crate) fn import_gate_or_reject(
     // dashboard carries no per-contract token; a per-contract web shell does.
     // Reject if ANY presented credential (bearer header / authToken query /
     // Authorization cookie) is a registered origin-contract token.
-    if presented_tokens(headers, query).any(|tok| origin_contracts.contains_key(&tok)) {
+    if let Some(origin_contracts) = origin_contracts
+        && presented_tokens(headers, query).any(|tok| origin_contracts.contains_key(&tok))
+    {
         return Err((
             StatusCode::FORBIDDEN,
             "import is not available to contract web apps",
@@ -368,10 +370,7 @@ async fn import_handler(req: axum::extract::Request) -> Response {
     // Origin-contract map is always present (layered in
     // `as_router_with_origin_contracts`); absent only in a standalone test
     // composition, in which case there are no per-contract tokens to exclude.
-    let origin_contracts = parts
-        .extensions
-        .get::<OriginContractMap>()
-        .unwrap_or_else(|| super::empty_origin_contracts());
+    let origin_contracts = parts.extensions.get::<OriginContractMap>();
 
     if let Err((status, reason)) = import_gate_or_reject(
         headers,
@@ -609,16 +608,12 @@ mod tests {
         h
     }
 
-    fn empty_map() -> OriginContractMap {
-        std::sync::Arc::new(dashmap::DashMap::new())
-    }
-
     /// Headline: loopback source + a localhost dashboard origin + no
     /// per-contract token ⇒ the gate admits.
     #[test]
     fn gate_admits_loopback_dashboard_origin() {
         let headers = headers_with(Some(LOCAL_ORIGIN));
-        import_gate_or_reject(&headers, LOOPBACK, None, None, None, &empty_map())
+        import_gate_or_reject(&headers, LOOPBACK, None, None, None, None)
             .expect("loopback dashboard request must be admitted");
     }
 
@@ -626,8 +621,7 @@ mod tests {
     #[test]
     fn gate_rejects_missing_source_ip() {
         let headers = headers_with(Some(LOCAL_ORIGIN));
-        let err =
-            import_gate_or_reject(&headers, None, None, None, None, &empty_map()).unwrap_err();
+        let err = import_gate_or_reject(&headers, None, None, None, None, None).unwrap_err();
         assert_eq!(err.0, StatusCode::FORBIDDEN);
     }
 
@@ -636,8 +630,7 @@ mod tests {
     fn gate_rejects_non_loopback_source() {
         let headers = headers_with(Some(LOCAL_ORIGIN));
         let public = Some(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7)));
-        let err =
-            import_gate_or_reject(&headers, public, None, None, None, &empty_map()).unwrap_err();
+        let err = import_gate_or_reject(&headers, public, None, None, None, None).unwrap_err();
         assert_eq!(err.0, StatusCode::FORBIDDEN);
     }
 
@@ -647,7 +640,7 @@ mod tests {
     fn gate_admits_ipv4_mapped_loopback() {
         let headers = headers_with(Some(LOCAL_ORIGIN));
         let mapped = Some(IpAddr::V6(Ipv4Addr::LOCALHOST.to_ipv6_mapped()));
-        import_gate_or_reject(&headers, mapped, None, None, None, &empty_map())
+        import_gate_or_reject(&headers, mapped, None, None, None, None)
             .expect("ipv4-mapped loopback must be admitted");
     }
 
@@ -656,8 +649,7 @@ mod tests {
     #[test]
     fn gate_rejects_missing_origin() {
         let headers = headers_with(None);
-        let err =
-            import_gate_or_reject(&headers, LOOPBACK, None, None, None, &empty_map()).unwrap_err();
+        let err = import_gate_or_reject(&headers, LOOPBACK, None, None, None, None).unwrap_err();
         assert_eq!(err.0, StatusCode::FORBIDDEN);
     }
 
@@ -666,8 +658,7 @@ mod tests {
     #[test]
     fn gate_rejects_null_origin_sandbox_iframe() {
         let headers = headers_with(Some("null"));
-        let err =
-            import_gate_or_reject(&headers, LOOPBACK, None, None, None, &empty_map()).unwrap_err();
+        let err = import_gate_or_reject(&headers, LOOPBACK, None, None, None, None).unwrap_err();
         assert_eq!(err.0, StatusCode::FORBIDDEN);
     }
 
@@ -675,8 +666,7 @@ mod tests {
     #[test]
     fn gate_rejects_cross_site_origin() {
         let headers = headers_with(Some("https://evil.example.com"));
-        let err =
-            import_gate_or_reject(&headers, LOOPBACK, None, None, None, &empty_map()).unwrap_err();
+        let err = import_gate_or_reject(&headers, LOOPBACK, None, None, None, None).unwrap_err();
         assert_eq!(err.0, StatusCode::FORBIDDEN);
     }
 
@@ -685,7 +675,7 @@ mod tests {
     /// exclusion.
     #[test]
     fn gate_rejects_registered_origin_contract_bearer() {
-        let map: OriginContractMap = std::sync::Arc::new(dashmap::DashMap::new());
+        let map: OriginContractMap = std::sync::Arc::new(crate::util::compact_dashmap());
         let tok = AuthToken::from("contract-token-xyz".to_owned());
         map.insert(tok.clone(), dummy_origin_contract());
 
@@ -694,7 +684,8 @@ mod tests {
             axum::http::header::AUTHORIZATION,
             HeaderValue::from_str("Bearer contract-token-xyz").unwrap(),
         );
-        let err = import_gate_or_reject(&headers, LOOPBACK, None, None, None, &map).unwrap_err();
+        let err =
+            import_gate_or_reject(&headers, LOOPBACK, None, None, None, Some(&map)).unwrap_err();
         assert_eq!(err.0, StatusCode::FORBIDDEN);
     }
 
@@ -702,7 +693,7 @@ mod tests {
     /// `Authorization` cookie is likewise rejected.
     #[test]
     fn gate_rejects_registered_origin_contract_cookie() {
-        let map: OriginContractMap = std::sync::Arc::new(dashmap::DashMap::new());
+        let map: OriginContractMap = std::sync::Arc::new(crate::util::compact_dashmap());
         let tok = AuthToken::from("cookie-token-abc".to_owned());
         map.insert(tok.clone(), dummy_origin_contract());
 
@@ -711,7 +702,8 @@ mod tests {
             axum::http::header::COOKIE,
             HeaderValue::from_str("authorization=Bearer cookie-token-abc").unwrap(),
         );
-        let err = import_gate_or_reject(&headers, LOOPBACK, None, None, None, &map).unwrap_err();
+        let err =
+            import_gate_or_reject(&headers, LOOPBACK, None, None, None, Some(&map)).unwrap_err();
         assert_eq!(err.0, StatusCode::FORBIDDEN);
     }
 
@@ -724,7 +716,8 @@ mod tests {
             axum::http::header::AUTHORIZATION,
             HeaderValue::from_str("Bearer some-unrelated-token").unwrap(),
         );
-        import_gate_or_reject(&headers, LOOPBACK, None, None, None, &empty_map())
+        let empty: OriginContractMap = std::sync::Arc::new(crate::util::compact_dashmap());
+        import_gate_or_reject(&headers, LOOPBACK, None, None, None, Some(&empty))
             .expect("an unregistered bearer is not a contract origin");
     }
 
@@ -773,8 +766,7 @@ mod tests {
     fn gate_rejects_ipv6_non_loopback() {
         let headers = headers_with(Some(LOCAL_ORIGIN));
         let public6 = Some(IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1)));
-        let err =
-            import_gate_or_reject(&headers, public6, None, None, None, &empty_map()).unwrap_err();
+        let err = import_gate_or_reject(&headers, public6, None, None, None, None).unwrap_err();
         assert_eq!(err.0, StatusCode::FORBIDDEN);
     }
 

@@ -6148,7 +6148,11 @@ pub mod mock_transport {
                 },
                 1,
             );
-            (VirtualTime::new(), Arc::new(link), Arc::new(DashMap::new()))
+            (
+                VirtualTime::new(),
+                Arc::new(link),
+                Arc::new(crate::util::compact_dashmap()),
+            )
         }
 
         /// The listener polls `recv_from` inside a `select!`, so it is
@@ -6178,7 +6182,7 @@ pub mod mock_transport {
         #[tokio::test]
         async fn uniform_delay_keeps_each_sources_order() {
             let vt = VirtualTime::new();
-            let channels: Channels = Arc::new(DashMap::new());
+            let channels: Channels = Arc::new(crate::util::compact_dashmap());
             let mut sockets = Vec::new();
             for _ in 0..2 {
                 let port = MOCK_PEER_PORT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -6321,7 +6325,7 @@ pub mod mock_transport {
         assert_eq!(generators.len(), config.peers);
         let mut peer_keys_and_addr = vec![];
         let mut peer_conns = vec![];
-        let channels = Arc::new(DashMap::new());
+        let channels = Arc::new(crate::util::compact_dashmap());
         for _ in 0..config.peers {
             let (peer_pub, peer, peer_addr) =
                 create_mock_peer(config.packet_drop_policy.clone(), channels.clone()).await?;
@@ -6426,7 +6430,7 @@ pub mod mock_transport {
 
     #[tokio::test]
     async fn simulate_nat_traversal() -> anyhow::Result<()> {
-        let channels = Arc::new(DashMap::new());
+        let channels = Arc::new(crate::util::compact_dashmap());
         let (peer_a_pub, mut peer_a, peer_a_addr) =
             create_mock_peer(Default::default(), channels.clone()).await?;
         let (peer_b_pub, mut peer_b, peer_b_addr) =
@@ -6474,7 +6478,7 @@ pub mod mock_transport {
     #[ignore = "should be fixed"]
     #[tokio::test]
     async fn simulate_nat_traversal_drop_first_packets_for_all() -> anyhow::Result<()> {
-        let channels = Arc::new(DashMap::new());
+        let channels = Arc::new(crate::util::compact_dashmap());
         let (peer_a_pub, mut peer_a, peer_a_addr) =
             create_mock_peer(PacketDropPolicy::Ranges(vec![0..1]), channels.clone()).await?;
         let (peer_b_pub, mut peer_b, peer_b_addr) =
@@ -6500,7 +6504,7 @@ pub mod mock_transport {
 
     #[tokio::test]
     async fn simulate_nat_traversal_drop_first_packets_of_peerb() -> anyhow::Result<()> {
-        let channels = Arc::new(DashMap::new());
+        let channels = Arc::new(crate::util::compact_dashmap());
         let (peer_a_pub, mut peer_a, peer_a_addr) =
             create_mock_peer(Default::default(), channels.clone()).await?;
         let (peer_b_pub, mut peer_b, peer_b_addr) =
@@ -6528,7 +6532,7 @@ pub mod mock_transport {
 
     #[tokio::test]
     async fn simulate_nat_traversal_drop_packet_ranges_of_peerb_killed() -> anyhow::Result<()> {
-        let channels = Arc::new(DashMap::new());
+        let channels = Arc::new(crate::util::compact_dashmap());
         let (peer_a_pub, mut peer_a, peer_a_addr) =
             create_mock_peer(Default::default(), channels.clone()).await?;
         let (peer_b_pub, mut peer_b, peer_b_addr) = create_mock_peer(
@@ -6576,7 +6580,7 @@ pub mod mock_transport {
 
     #[tokio::test]
     async fn simulate_nat_traversal_drop_packet_ranges_of_peerb() -> anyhow::Result<()> {
-        let channels = Arc::new(DashMap::new());
+        let channels = Arc::new(crate::util::compact_dashmap());
         let (peer_a_pub, mut peer_a, peer_a_addr) =
             create_mock_peer(Default::default(), channels.clone()).await?;
         // Drop pattern: packet 0 dropped (retry succeeds at count 1), packets 1-2 succeed
@@ -6639,7 +6643,7 @@ pub mod mock_transport {
 
     #[tokio::test]
     async fn simulate_gateway_connection() -> anyhow::Result<()> {
-        let channels = Arc::new(DashMap::new());
+        let channels = Arc::new(crate::util::compact_dashmap());
         let (_peer_a_pub, mut peer_a, _peer_a_addr) =
             create_mock_peer(Default::default(), channels.clone()).await?;
         let (gw_pub, (_oc, mut gw_conn), gw_addr) =
@@ -6700,7 +6704,7 @@ pub mod mock_transport {
     #[tokio::test]
     async fn a_completed_gateway_join_is_counted() -> anyhow::Result<()> {
         use crate::transport::join_versions::{JoinTransport, test_registry};
-        let channels = Arc::new(DashMap::new());
+        let channels = Arc::new(crate::util::compact_dashmap());
         let (_peer_pub, mut peer, _peer_addr) =
             create_mock_peer(Default::default(), channels.clone()).await?;
         let (gw_pub, (_oc, mut gw_conn), gw_addr) =
@@ -6734,7 +6738,7 @@ pub mod mock_transport {
     #[tokio::test]
     async fn an_intro_without_a_completed_handshake_is_not_counted() -> anyhow::Result<()> {
         use crate::transport::join_versions::test_registry;
-        let channels = Arc::new(DashMap::new());
+        let channels = Arc::new(crate::util::compact_dashmap());
         let (_peer_pub, mut peer, _peer_addr) = create_mock_peer(
             PacketDropPolicy::Ranges(vec![1..usize::MAX]),
             channels.clone(),
@@ -6772,7 +6776,7 @@ pub mod mock_transport {
     async fn a_non_gateway_accepting_a_restarted_peer_does_not_count_a_join() -> anyhow::Result<()>
     {
         use crate::transport::join_versions::test_registry;
-        let channels = Arc::new(DashMap::new());
+        let channels = Arc::new(crate::util::compact_dashmap());
         let (listener_pub, (mut listener, mut listener_inbound), listener_addr) =
             create_mock_peer_internal(
                 Default::default(),
@@ -6836,7 +6840,7 @@ pub mod mock_transport {
     async fn a_non_gateway_accepts_a_restart_after_the_ended_session_was_swept()
     -> anyhow::Result<()> {
         let (logs, log_guard) = crate::util::test_log_capture::install();
-        let channels = Arc::new(DashMap::new());
+        let channels = Arc::new(crate::util::compact_dashmap());
         let (listener_pub, (mut listener, mut listener_inbound), listener_addr) =
             create_mock_peer_internal(
                 Default::default(),
@@ -6924,7 +6928,7 @@ pub mod mock_transport {
     async fn the_transport_keeps_the_dialled_or_promoted_key() -> anyhow::Result<()> {
         use crate::transport::PeerConnectionApi;
         use crate::transport::metrics::{ConnIdentity, TRANSPORT_METRICS};
-        let channels = Arc::new(DashMap::new());
+        let channels = Arc::new(crate::util::compact_dashmap());
         let (peer_pub, mut peer, peer_addr) =
             create_mock_peer(Default::default(), channels.clone()).await?;
         let (gw_pub, (_oc, mut gw_conn), gw_addr) =
@@ -6978,7 +6982,7 @@ pub mod mock_transport {
     async fn bandwidth_limit_reaches_gateway_and_joiner_connections() -> anyhow::Result<()> {
         const JOINER_LIMIT: usize = 400_000;
         const GATEWAY_LIMIT: usize = 600_000;
-        let channels = Arc::new(DashMap::new());
+        let channels = Arc::new(crate::util::compact_dashmap());
         let (_, (mut joiner, _joiner_inbound), _) = create_mock_peer_internal(
             Default::default(),
             Default::default(),
@@ -7038,7 +7042,7 @@ pub mod mock_transport {
         assert!(LIMIT > fixed_rate, "test premise: the limit must not bind");
         let expected_capacity = (fixed_rate / 10).max(MIN_BUCKET_CAPACITY_BYTES);
 
-        let channels = Arc::new(DashMap::new());
+        let channels = Arc::new(crate::util::compact_dashmap());
         let (_, (mut joiner, _joiner_inbound), _) = create_mock_peer_internal(
             Default::default(),
             Default::default(),
@@ -7082,7 +7086,7 @@ pub mod mock_transport {
         a_limit: usize,
         b_limit: usize,
     ) -> anyhow::Result<((Option<usize>, usize), (Option<usize>, usize))> {
-        let channels = Arc::new(DashMap::new());
+        let channels = Arc::new(crate::util::compact_dashmap());
         let (a_pub, mut peer_a, a_addr) = create_mock_peer_with_bandwidth(
             PacketDropPolicy::ReceiveAll,
             Default::default(),
@@ -7199,7 +7203,7 @@ pub mod mock_transport {
 
         // 0. Control: before clearing, a dormant GlobalBandwidthManager (total == 0)
         // must keep the startup legacy `bandwidth_limit` intact.
-        let ctrl_channels = Arc::new(DashMap::new());
+        let ctrl_channels = Arc::new(crate::util::compact_dashmap());
         let ctrl_joiner_gbm = Arc::new(GlobalBandwidthManager::new(0, None));
         let ctrl_gw_gbm = Arc::new(GlobalBandwidthManager::new(0, None));
         let (_, mut ctrl_joiner, _ctrl_joiner_inbound, _) = make_peer(
@@ -7233,7 +7237,7 @@ pub mod mock_transport {
         assert_eq!(ctrl_gw_conn.pacing_capacity(), LEGACY_LIMIT / 10);
 
         // 1. Gateway inbound accept + joiner outbound ack path.
-        let channels = Arc::new(DashMap::new());
+        let channels = Arc::new(crate::util::compact_dashmap());
         let joiner_gbm = Arc::new(GlobalBandwidthManager::new(0, None));
         let gw_gbm = Arc::new(GlobalBandwidthManager::new(0, None));
         let (_, mut joiner, _joiner_inbound, _) = make_peer(
@@ -7276,7 +7280,7 @@ pub mod mock_transport {
         // 2. Hole-punched peers (drop B's first intro so A completes on the ack
         // arm and B completes in the RemoteInbound arm, matching
         // `hole_punch_with_limits`).
-        let hp_channels = Arc::new(DashMap::new());
+        let hp_channels = Arc::new(crate::util::compact_dashmap());
         let a_gbm = Arc::new(GlobalBandwidthManager::new(0, None));
         let b_gbm = Arc::new(GlobalBandwidthManager::new(0, None));
         let (a_pub, mut a, _a_inbound, a_addr) = make_peer(
@@ -7331,7 +7335,7 @@ pub mod mock_transport {
     /// this test's gateway address, so concurrent tests cannot satisfy it.
     #[tokio::test]
     async fn gateway_ack_reports_observed_external_addr() -> anyhow::Result<()> {
-        let channels = Arc::new(DashMap::new());
+        let channels = Arc::new(crate::util::compact_dashmap());
         let (_peer_pub, mut peer, _peer_addr) =
             create_mock_peer(Default::default(), channels.clone()).await?;
         let (gw_pub, (_oc, mut gw_conn), gw_addr) =
@@ -7364,7 +7368,7 @@ pub mod mock_transport {
     /// `classification_table`.
     #[tokio::test]
     async fn unanswered_nat_traversal_is_classified_no_response() -> anyhow::Result<()> {
-        let channels = Arc::new(DashMap::new());
+        let channels = Arc::new(crate::util::compact_dashmap());
         let (_peer_pub, mut peer, _peer_addr) =
             create_mock_peer(Default::default(), channels).await?;
         let silent_addr: SocketAddr = "10.255.0.9:9".parse().unwrap();
@@ -7398,7 +7402,7 @@ pub mod mock_transport {
     #[tokio::test]
     async fn nat_attempt_is_recorded_under_its_origin() -> anyhow::Result<()> {
         use crate::transport::metrics::NatAttemptOrigin;
-        let channels = Arc::new(DashMap::new());
+        let channels = Arc::new(crate::util::compact_dashmap());
         let (_peer_pub, mut peer, _peer_addr) =
             create_mock_peer(Default::default(), channels).await?;
         let silent_addr: SocketAddr = "10.255.0.10:9".parse().unwrap();
@@ -7425,7 +7429,7 @@ pub mod mock_transport {
     #[tokio::test]
     async fn established_traversal_is_recorded_under_its_origin() -> anyhow::Result<()> {
         use crate::transport::metrics::NatAttemptOrigin;
-        let channels = Arc::new(DashMap::new());
+        let channels = Arc::new(crate::util::compact_dashmap());
         let (a_pub, mut a, a_addr) = create_mock_peer(Default::default(), channels.clone()).await?;
         let (b_pub, mut b, b_addr) = create_mock_peer(Default::default(), channels).await?;
         let to_a = GlobalExecutor::spawn(async move {
@@ -7476,7 +7480,7 @@ pub mod mock_transport {
     async fn stray_intros_at_a_non_gateway_are_classified() -> anyhow::Result<()> {
         use crate::transport::crypto::PACKET_TYPE_INTRO;
         use crate::transport::metrics::{NatAttemptOrigin, StrayIntro};
-        let channels: Channels = Arc::new(DashMap::new());
+        let channels: Channels = Arc::new(crate::util::compact_dashmap());
         let (_peer_pub, mut peer, peer_addr) =
             create_mock_peer(Default::default(), channels.clone()).await?;
         let inject = |from: SocketAddr, first_byte: u8| {
@@ -7570,7 +7574,7 @@ pub mod mock_transport {
         // version.
         const REACHABLE_FLOOR: (u8, u8, u16) = (0, 0, 0);
 
-        let channels = Arc::new(DashMap::new());
+        let channels = Arc::new(crate::util::compact_dashmap());
         let (peer_a_pub, mut peer_a, peer_a_addr) = create_mock_peer_with_ack_floor(
             PacketDropPolicy::ReceiveAll,
             channels.clone(),
@@ -7631,7 +7635,7 @@ pub mod mock_transport {
         // crate version.
         const REACHABLE_FLOOR: (u8, u8, u16) = (0, 0, 0);
 
-        let channels = Arc::new(DashMap::new());
+        let channels = Arc::new(crate::util::compact_dashmap());
         let (_peer_a_pub, mut peer_a, _peer_a_addr) =
             create_mock_peer(Default::default(), channels.clone()).await?;
         let (gw_pub, (_oc, mut gw_conn), gw_addr) =
@@ -7685,7 +7689,7 @@ pub mod mock_transport {
         // Unreachable by any real build, so the same-build joiner is "pre-floor".
         const UNREACHABLE_FLOOR: (u8, u8, u16) = (255, 255, 65535);
 
-        let channels = Arc::new(DashMap::new());
+        let channels = Arc::new(crate::util::compact_dashmap());
         let (_peer_a_pub, mut peer_a, _peer_a_addr) =
             create_mock_peer(Default::default(), channels.clone()).await?;
         let (gw_pub, (_oc, mut gw_conn), gw_addr) =
@@ -7727,7 +7731,7 @@ pub mod mock_transport {
     #[ignore = "should be fixed"]
     #[tokio::test]
     async fn simulate_gateway_connection_drop_first_packets_of_gateway() -> anyhow::Result<()> {
-        let channels = Arc::new(DashMap::new());
+        let channels = Arc::new(crate::util::compact_dashmap());
         let (_peer_a_pub, mut peer_a, _peer_a_addr) =
             create_mock_peer(Default::default(), channels.clone()).await?;
         let (gw_pub, (_oc, mut gw_conn), gw_addr) =
@@ -7756,7 +7760,7 @@ pub mod mock_transport {
     #[ignore = "should be fixed"]
     #[tokio::test]
     async fn simulate_gateway_connection_drop_first_packets_for_all() -> anyhow::Result<()> {
-        let channels = Arc::new(DashMap::new());
+        let channels = Arc::new(crate::util::compact_dashmap());
         let (_peer_a_pub, mut peer_a, _peer_a_addr) =
             create_mock_peer(PacketDropPolicy::Ranges(vec![0..1]), channels.clone()).await?;
         let (gw_pub, (_oc, mut gw_conn), gw_addr) =
@@ -7784,7 +7788,7 @@ pub mod mock_transport {
 
     #[tokio::test]
     async fn simulate_gateway_connection_drop_first_packets_of_peer() -> anyhow::Result<()> {
-        let channels = Arc::new(DashMap::new());
+        let channels = Arc::new(crate::util::compact_dashmap());
         let (_peer_a_pub, mut peer_a, _peer_a_addr) =
             create_mock_peer(PacketDropPolicy::Ranges(vec![0..1]), channels.clone()).await?;
         let (gw_pub, (_oc, mut gw_conn), gw_addr) =
@@ -7851,7 +7855,7 @@ pub mod mock_transport {
     /// SymmetricMessage overhead.
     #[tokio::test]
     async fn simulate_send_max_short_message() -> anyhow::Result<()> {
-        let channels = Arc::new(DashMap::new());
+        let channels = Arc::new(crate::util::compact_dashmap());
         let (peer_a_pub, mut peer_a, peer_a_addr) =
             create_mock_peer(Default::default(), channels.clone()).await?;
         let (peer_b_pub, mut peer_b, peer_b_addr) =
@@ -7892,7 +7896,7 @@ pub mod mock_transport {
     /// Tests that sending a message larger than MAX_DATA_SIZE fails as expected.
     #[tokio::test]
     async fn simulate_send_max_short_message_plus_1() -> anyhow::Result<()> {
-        let channels = Arc::new(DashMap::new());
+        let channels = Arc::new(crate::util::compact_dashmap());
         let (peer_a_pub, mut peer_a, peer_a_addr) =
             create_mock_peer(Default::default(), channels.clone()).await?;
         let (peer_b_pub, mut peer_b, peer_b_addr) =
@@ -8050,7 +8054,7 @@ pub mod mock_transport {
     /// decryption failures on the new connection.
     #[tokio::test]
     async fn gateway_handles_peer_reconnection_from_different_port() -> anyhow::Result<()> {
-        let channels = Arc::new(DashMap::new());
+        let channels = Arc::new(crate::util::compact_dashmap());
 
         // Create the gateway
         let (gw_pub, (gw_outbound, mut gw_conn), gw_addr) =
@@ -8169,7 +8173,7 @@ pub mod mock_transport {
     /// legitimate multi-peer scenarios where multiple devices share the same public IP.
     #[tokio::test]
     async fn multiple_peers_behind_same_nat() -> anyhow::Result<()> {
-        let channels = Arc::new(DashMap::new());
+        let channels = Arc::new(crate::util::compact_dashmap());
 
         // Create the gateway
         let (gw_pub, (_gw_outbound, mut gw_conn), gw_addr) =
@@ -8351,7 +8355,7 @@ pub mod mock_transport {
     /// ensuring a fresh handshake occurs.
     #[tokio::test]
     async fn peer_handles_gateway_restart_same_addr_new_identity() -> anyhow::Result<()> {
-        let channels = Arc::new(DashMap::new());
+        let channels = Arc::new(crate::util::compact_dashmap());
 
         // Use a fixed port for the gateway to simulate restart at same address
         let gw_addr: SocketAddr = (Ipv4Addr::LOCALHOST, 55555).into();
@@ -8475,7 +8479,7 @@ pub mod mock_transport {
     /// causing peer B's handshake packets to fail decryption and be silently dropped.
     #[tokio::test]
     async fn gateway_handles_peer_reconnection_same_addr_new_identity() -> anyhow::Result<()> {
-        let channels = Arc::new(DashMap::new());
+        let channels = Arc::new(crate::util::compact_dashmap());
 
         // Create the gateway
         let (gw_pub, (gw_outbound, mut gw_conn), gw_addr) =
@@ -8673,7 +8677,7 @@ pub mod mock_transport {
     /// handshake through it.
     #[tokio::test]
     async fn listener_survives_nonfatal_recv_errors_and_keeps_receiving() -> anyhow::Result<()> {
-        let channels: Channels = Arc::new(DashMap::new());
+        let channels: Channels = Arc::new(crate::util::compact_dashmap());
         let errors = vec![
             std::io::Error::from_raw_os_error(10040), // WSAEMSGSIZE
             std::io::Error::from_raw_os_error(10052), // WSAENETRESET
@@ -8724,7 +8728,7 @@ pub mod mock_transport {
         fatal.push((std::io::Error::from_raw_os_error(libc::EBADF), "EBADF"));
 
         for (i, (err, name)) in fatal.into_iter().enumerate() {
-            let channels: Channels = Arc::new(DashMap::new());
+            let channels: Channels = Arc::new(crate::util::compact_dashmap());
             let (_pub, _handler, listen, _addr) =
                 spawn_listener_with_recv_errors(47_200 + i as u16, channels, vec![err]).await;
             let exited = tokio::time::timeout(Duration::from_secs(5), listen).await;
@@ -9093,7 +9097,7 @@ pub mod mock_transport {
     #[tokio::test]
     async fn nat_traversal_send_failure_reports_os_error_not_channel_closed() {
         let (logs, guard) = crate::util::test_log_capture::install();
-        let channels: Channels = Arc::new(DashMap::new());
+        let channels: Channels = Arc::new(crate::util::compact_dashmap());
         let (_pub, mut peer, _addr, failures) =
             spawn_listener_with_send_errors(47_400, false, channels, |_, _| true).await;
         let remote_addr: SocketAddr = (Ipv4Addr::LOCALHOST, 47_401).into();
@@ -9149,7 +9153,7 @@ pub mod mock_transport {
     /// two sends fail; the handshake must still complete.
     #[tokio::test]
     async fn nat_traversal_survives_send_failures_that_clear() -> anyhow::Result<()> {
-        let channels: Channels = Arc::new(DashMap::new());
+        let channels: Channels = Arc::new(crate::util::compact_dashmap());
         let (a_pub, mut peer_a, a_addr, failures) =
             spawn_listener_with_send_errors(47_410, false, channels.clone(), |i, _| i < 2).await;
         let (b_pub, mut peer_b, b_addr) = create_mock_peer(Default::default(), channels).await?;
@@ -9181,7 +9185,7 @@ pub mod mock_transport {
         fail: fn(usize, &[u8]) -> bool,
     ) -> (TransportError, usize, Vec<String>) {
         let (logs, guard) = crate::util::test_log_capture::install();
-        let channels: Channels = Arc::new(DashMap::new());
+        let channels: Channels = Arc::new(crate::util::compact_dashmap());
         let (_pub, mut peer, _addr, failures) =
             spawn_listener_with_send_errors(port, false, channels.clone(), fail).await;
         let remote_addr: SocketAddr = (Ipv4Addr::LOCALHOST, port + 1).into();
@@ -9268,7 +9272,7 @@ pub mod mock_transport {
     #[tokio::test]
     async fn joiner_ack_send_failure_reports_send_error() -> anyhow::Result<()> {
         let (logs, guard) = crate::util::test_log_capture::install();
-        let channels: Channels = Arc::new(DashMap::new());
+        let channels: Channels = Arc::new(crate::util::compact_dashmap());
         let (gw_pub, (_gw_handler, _gw_conns), gw_addr) =
             create_mock_gateway(Default::default(), channels.clone()).await?;
         let (_pub, mut joiner, _addr, failures) =
@@ -9316,7 +9320,7 @@ pub mod mock_transport {
     #[tokio::test]
     async fn gateway_ack_send_failure_logs_send_error() -> anyhow::Result<()> {
         let (logs, guard) = crate::util::test_log_capture::install();
-        let channels: Channels = Arc::new(DashMap::new());
+        let channels: Channels = Arc::new(crate::util::compact_dashmap());
         let (gw_pub, _gw, gw_addr, failures) =
             spawn_listener_with_send_errors(47_430, true, channels.clone(), |_, _| true).await;
         let (_pub, mut joiner, joiner_addr) =
@@ -9373,7 +9377,7 @@ pub mod mock_transport {
     #[tokio::test]
     async fn gateway_version_mismatch_ack_send_failure_still_reports_mismatch() {
         let (logs, guard) = crate::util::test_log_capture::install();
-        let channels: Channels = Arc::new(DashMap::new());
+        let channels: Channels = Arc::new(crate::util::compact_dashmap());
         let (gw_pub, _gw, gw_addr, failures) =
             spawn_listener_with_send_errors(47_440, true, channels.clone(), |_, _| true).await;
 
@@ -9612,7 +9616,7 @@ pub mod mock_transport {
         /// completes the handshake and nothing is dropped.
         #[tokio::test]
         async fn handshake_completes_on_an_authenticated_ack() -> anyhow::Result<()> {
-            let channels: Channels = Arc::new(DashMap::new());
+            let channels: Channels = Arc::new(crate::util::compact_dashmap());
             let mut remote = ScriptedRemote::new(&channels);
             let (conn, peer_addr, _peer, peer_key, remote_key) =
                 peer_waiting_for_completion(&mut remote, &channels).await?;
@@ -9637,7 +9641,7 @@ pub mod mock_transport {
         /// and a later ack under the right key still completes it.
         #[tokio::test]
         async fn unauthenticated_packet_does_not_complete_the_handshake() -> anyhow::Result<()> {
-            let channels: Channels = Arc::new(DashMap::new());
+            let channels: Channels = Arc::new(crate::util::compact_dashmap());
             let mut remote = ScriptedRemote::new(&channels);
             let (conn, peer_addr, _peer, peer_key, remote_key) =
                 peer_waiting_for_completion(&mut remote, &channels).await?;
@@ -9685,7 +9689,7 @@ pub mod mock_transport {
         #[tokio::test]
         async fn dropped_packets_do_not_cause_extra_sends() -> anyhow::Result<()> {
             const JUNK: usize = 20;
-            let channels: Channels = Arc::new(DashMap::new());
+            let channels: Channels = Arc::new(crate::util::compact_dashmap());
             let mut remote = ScriptedRemote::new(&channels);
             let (conn, peer_addr, _peer, peer_key, remote_key) =
                 peer_waiting_for_completion(&mut remote, &channels).await?;
@@ -9728,7 +9732,7 @@ pub mod mock_transport {
             const STEP: Duration = Duration::from_millis(50);
             const STEPS: usize = 12; // 600 ms of virtual time
             let vt = VirtualTime::new();
-            let channels: Channels = Arc::new(DashMap::new());
+            let channels: Channels = Arc::new(crate::util::compact_dashmap());
             let mut remote = ScriptedRemote::new(&channels);
             let (conn, peer_addr, _peer, peer_key, remote_key) =
                 peer_waiting_for_completion_at(&mut remote, &channels, vt.clone()).await?;
@@ -9794,7 +9798,7 @@ pub mod mock_transport {
         /// out, and it shows `LegacyCompletion` really selects that rule.
         #[tokio::test]
         async fn legacy_rule_completes_on_an_unauthenticated_packet() -> anyhow::Result<()> {
-            let channels: Channels = Arc::new(DashMap::new());
+            let channels: Channels = Arc::new(crate::util::compact_dashmap());
             let mut remote = ScriptedRemote::new(&channels);
             let (conn, peer_addr, _peer, peer_key, remote_key) =
                 peer_waiting_for_completion(&mut remote, &channels).await?;
@@ -9828,7 +9832,7 @@ pub mod mock_transport {
             legacy_policy: PacketDropPolicy,
             expect: InRemoteInbound,
         ) -> anyhow::Result<()> {
-            let channels = Arc::new(DashMap::new());
+            let channels = Arc::new(crate::util::compact_dashmap());
             let (checked_pub, mut checked, checked_addr) =
                 create_mock_peer(checked_policy, channels.clone()).await?;
             let (legacy_pub, mut legacy, legacy_addr) =
@@ -10152,7 +10156,7 @@ pub mod mock_transport {
             #[tokio::test]
             async fn gateway_inbound_key_is_fresh_for_each_handshake() -> anyhow::Result<()> {
                 let vt = VirtualTime::new();
-                let channels: Channels = Arc::new(DashMap::new());
+                let channels: Channels = Arc::new(crate::util::compact_dashmap());
                 let mut remote = ScriptedRemote::new(&channels);
                 let (gw_pub, (_gw, mut gw_conns), gw_addr) = create_mock_peer_internal_vt(
                     PacketDropPolicy::ReceiveAll,
@@ -10209,7 +10213,7 @@ pub mod mock_transport {
             #[tokio::test]
             async fn restart_accepted_by_a_peer_gets_a_fresh_inbound_key() -> anyhow::Result<()> {
                 let vt = VirtualTime::new();
-                let channels: Channels = Arc::new(DashMap::new());
+                let channels: Channels = Arc::new(crate::util::compact_dashmap());
                 let mut remote = ScriptedRemote::new(&channels);
                 // The inbound receiver is kept and drained: the listener stops
                 // when it cannot deliver an accepted restart.
@@ -10309,7 +10313,7 @@ pub mod mock_transport {
             /// (`RemoteInbound` arm): the WAN bench case.
             #[tokio::test]
             async fn hole_punch_remote_inbound() -> anyhow::Result<()> {
-                let channels: Channels = Arc::new(DashMap::new());
+                let channels: Channels = Arc::new(crate::util::compact_dashmap());
                 let mut remote = ScriptedRemote::new(&channels);
                 let (conn, peer_addr, _peer, peer_key, remote_key) =
                     peer_waiting_for_completion(&mut remote, &channels).await?;
@@ -10335,7 +10339,7 @@ pub mod mock_transport {
             /// ack path), which then sends its own one-shot ack at id 0.
             #[tokio::test]
             async fn hole_punch_ack_path() -> anyhow::Result<()> {
-                let channels: Channels = Arc::new(DashMap::new());
+                let channels: Channels = Arc::new(crate::util::compact_dashmap());
                 let mut remote = ScriptedRemote::new(&channels);
                 let (_peer_pub, mut peer, peer_addr) = create_mock_peer_with_virtual_time(
                     PacketDropPolicy::ReceiveAll,
@@ -10381,7 +10385,7 @@ pub mod mock_transport {
             /// comes.
             #[tokio::test]
             async fn gateway() -> anyhow::Result<()> {
-                let channels: Channels = Arc::new(DashMap::new());
+                let channels: Channels = Arc::new(crate::util::compact_dashmap());
                 let mut remote = ScriptedRemote::new(&channels);
                 let vt = VirtualTime::new();
                 let (mut conn, gw_addr, _gw, gw_key, joiner_key) =
@@ -10422,7 +10426,7 @@ pub mod mock_transport {
             /// connection or resend it.
             #[tokio::test]
             async fn gateway_does_not_resend_its_handshake_ack() -> anyhow::Result<()> {
-                let channels: Channels = Arc::new(DashMap::new());
+                let channels: Channels = Arc::new(crate::util::compact_dashmap());
                 let mut remote = ScriptedRemote::new(&channels);
                 let vt = VirtualTime::new();
                 let (mut conn, _gw_addr, _gw, _gw_key, joiner_key) =

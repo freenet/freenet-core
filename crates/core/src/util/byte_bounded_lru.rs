@@ -388,7 +388,7 @@ impl<K: std::hash::Hash + Eq, V> Drop for ByteBoundedLruCache<K, V> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     // `&Vec<u8>` (not `&[u8]`) is required here: this is passed as a
@@ -867,14 +867,14 @@ mod tests {
         None
     }
 
-    fn skip_ws(bytes: &[u8], mut i: usize) -> usize {
+    pub(crate) fn skip_ws(bytes: &[u8], mut i: usize) -> usize {
         while i < bytes.len() && bytes[i].is_ascii_whitespace() {
             i += 1;
         }
         i
     }
 
-    fn read_ident(bytes: &[u8], start: usize) -> (&str, usize) {
+    pub(crate) fn read_ident(bytes: &[u8], start: usize) -> (&str, usize) {
         let mut end = start;
         while end < bytes.len() && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_') {
             end += 1;
@@ -990,7 +990,7 @@ mod tests {
     /// inner-attributed blocks/files) from comment- and literal-stripped Rust
     /// source so production code both before and after test items, including
     /// struct/literal fields after `#[cfg(test)]` fields, is still inspected.
-    fn strip_cfg_test_items(code: &str) -> String {
+    pub(crate) fn strip_cfg_test_items(code: &str) -> String {
         let bytes = code.as_bytes();
         let mut out = String::with_capacity(code.len());
         let mut i = 0;
@@ -1117,7 +1117,7 @@ mod tests {
 
     /// Skip a balanced `<...>` generic argument list starting at `open`,
     /// ignoring `->` return arrows and `<`/`>` inside `{ ... }`, `(...)`, or `[...]`.
-    fn skip_angle_generics(bytes: &[u8], open: usize) -> Option<usize> {
+    pub(crate) fn skip_angle_generics(bytes: &[u8], open: usize) -> Option<usize> {
         let mut angle = 0usize;
         let mut brace = 0usize;
         let mut paren = 0usize;

@@ -868,8 +868,9 @@ impl OpManager {
         let active_relay_get_txs: Arc<crate::util::CompactDashSet<Transaction>> = Arc::new(
             crate::util::CompactDashSet::with_shard_amount(crate::util::HOT_DASHMAP_SHARDS),
         );
-        let active_relay_update_txs: Arc<crate::util::CompactDashSet<Transaction>> =
-            Arc::new(crate::util::CompactDashSet::new());
+        let active_relay_update_txs: Arc<crate::util::CompactDashSet<Transaction>> = Arc::new(
+            crate::util::CompactDashSet::with_shard_amount(crate::util::HOT_DASHMAP_SHARDS),
+        );
         let active_relay_put_txs: Arc<crate::util::CompactDashSet<Transaction>> =
             Arc::new(crate::util::CompactDashSet::new());
         let active_relay_subscribe_txs: Arc<crate::util::CompactDashSet<Transaction>> =

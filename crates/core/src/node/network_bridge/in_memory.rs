@@ -232,7 +232,7 @@ impl FaultInjectorState {
 /// This eliminates lock contention when multiple networks are being
 /// configured or queried simultaneously during test setup.
 static FAULT_INJECTORS: LazyLock<DashMap<String, Arc<std::sync::Mutex<FaultInjectorState>>>> =
-    LazyLock::new(DashMap::new);
+    LazyLock::new(crate::util::compact_dashmap);
 
 /// Sets the fault injector for a specific network.
 ///

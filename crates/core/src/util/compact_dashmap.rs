@@ -15,7 +15,7 @@
 //! - [`PER_CONN_DASHMAP_SHARDS`] (4): per-connection or single-key maps (512 B empty)
 //! - [`COMPACT_DASHMAP_SHARDS`] (8): default for per-node and cold/bounded maps (1 KiB empty)
 //! - [`HOT_DASHMAP_SHARDS`] (16): hot multi-task gateway maps (2 KiB empty)
-//! - [`VERY_HOT_DASHMAP_SHARDS`] (32): process-global per-packet / per-log-event tables (4 KiB empty)
+//! - [`VERY_HOT_DASHMAP_SHARDS`] (32): process-global per-packet / per-log-event / WASM-host tables (4 KiB empty)
 
 use std::borrow::Borrow;
 use std::collections::hash_map::RandomState;
@@ -38,7 +38,8 @@ pub(crate) const COMPACT_DASHMAP_SHARDS: usize = 8;
 /// Shard count for hot multi-task gateway tables (2 KiB empty).
 pub(crate) const HOT_DASHMAP_SHARDS: usize = 16;
 
-/// Shard count for process-global per-packet and per-log-event tables (4 KiB empty).
+/// Shard count for process-global per-packet, per-log-event, and WASM-host
+/// tables (4 KiB empty).
 pub(crate) const VERY_HOT_DASHMAP_SHARDS: usize = 32;
 
 /// Construct a `DashMap` with [`COMPACT_DASHMAP_SHARDS`] (8) shards.
@@ -91,12 +92,17 @@ impl<K: Eq + Hash, S: BuildHasher + Clone + Default> Default for CompactDashSet<
     }
 }
 
-impl<K: Eq + Hash + Clone, S: BuildHasher + Clone> Clone for CompactDashSet<K, S> {
+impl<K: Eq + Hash + Clone, S: Clone> Clone for CompactDashSet<K, S> {
     #[inline]
     fn clone(&self) -> Self {
         Self {
             inner: self.inner.clone(),
         }
+    }
+
+    #[inline]
+    fn clone_from(&mut self, source: &Self) {
+        self.inner.clone_from(&source.inner);
     }
 }
 
@@ -250,7 +256,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn compact_constructors_allocate_proportional_fixed_shard_arrays() {
+    fn compact_constructors_allocate_exact_fixed_shard_arrays() {
         use crate::util::alloc_count::live_delta;
         use std::hint::black_box;
 
@@ -267,7 +273,11 @@ mod tests {
             );
         }
 
-        // Measure actual heap bytes allocated for each shard tier on this thread.
+        // Anchor against an explicit 2-shard DashMap so every tier's exact shard
+        // count (4, 8, 16, 32) is pinned regardless of host cache-line width
+        // (32 B / 64 B / 128 B / 256 B) or core count.
+        let (m_two, two_bytes) =
+            live_delta(|| black_box(DashMap::<u64, u64>::with_shard_amount(2)));
         let (m_conn, conn_bytes) = live_delta(|| {
             black_box(compact_dashmap_with_shards::<u64, u64>(
                 PER_CONN_DASHMAP_SHARDS,
@@ -289,31 +299,32 @@ mod tests {
             live_delta(|| black_box(CompactDashSet::<u64>::default()));
         let (set_hot, set_hot_bytes) =
             live_delta(|| black_box(CompactDashSet::<u64>::with_shard_amount(HOT_DASHMAP_SHARDS)));
+        let (set_cloned, set_cloned_bytes) = live_delta(|| black_box(set.clone()));
         let (stream_reg, stream_reg_bytes) = live_delta(|| {
             black_box(crate::transport::peer_connection::streaming::StreamRegistry::new())
         });
 
-        assert!(conn_bytes.requested > 0);
-        // Exact proportionality proves each constructor passed the intended shard count
-        // (4 -> 8 -> 16 -> 32 shards).
-        assert_eq!(default_bytes.requested, conn_bytes.requested * 2);
-        assert_eq!(hot_bytes.requested, default_bytes.requested * 2);
-        assert_eq!(vhot_bytes.requested, default_bytes.requested * 4);
+        assert!(two_bytes.requested > 0);
+        // Exact ratios against the 2-shard anchor prove the exact shard counts.
+        assert_eq!(conn_bytes.requested, two_bytes.requested * 2); // 4 shards
+        assert_eq!(default_bytes.requested, two_bytes.requested * 4); // 8 shards
+        assert_eq!(hot_bytes.requested, two_bytes.requested * 8); // 16 shards
+        assert_eq!(vhot_bytes.requested, two_bytes.requested * 16); // 32 shards
         assert_eq!(dm_bytes.requested, default_bytes.requested);
         assert_eq!(dm_hot_bytes.requested, hot_bytes.requested);
         assert_eq!(set_bytes.requested, default_bytes.requested);
         assert_eq!(set_default_bytes.requested, default_bytes.requested);
         assert_eq!(set_hot_bytes.requested, hot_bytes.requested);
-        // Per-connection StreamRegistry must stay at PER_CONN_DASHMAP_SHARDS (<= 1 KiB).
-        assert_eq!(stream_reg_bytes.requested, conn_bytes.requested);
-        assert!(
-            default_bytes.requested <= 2048,
-            "8-shard compact DashMap should stay <= 2 KiB, got {} B",
-            default_bytes.requested
+        assert_eq!(
+            set_cloned_bytes.requested, set_bytes.requested,
+            "CompactDashSet::clone must preserve compact shard count"
         );
+        // Per-connection StreamRegistry must stay at PER_CONN_DASHMAP_SHARDS (4 shards).
+        assert_eq!(stream_reg_bytes.requested, conn_bytes.requested);
 
         // Keep values live across all measurements before dropping.
         drop((
+            m_two,
             m_conn,
             m_default,
             m_hot,
@@ -323,6 +334,7 @@ mod tests {
             set,
             set_default,
             set_hot,
+            set_cloned,
             stream_reg,
         ));
     }
@@ -341,6 +353,16 @@ mod tests {
         assert!(set.contains(&10));
         assert!(!set.contains(&99));
 
+        // Verify Clone and clone_from preserve contents independently.
+        let cloned = set.clone();
+        assert_eq!(cloned.len(), 3);
+        assert!(cloned.contains(&10) && cloned.contains(&20) && cloned.contains(&30));
+        let mut target: CompactDashSet<u64> = CompactDashSet::new();
+        target.insert(999);
+        target.clone_from(&set);
+        assert!(!target.contains(&999));
+        assert_eq!(target.len(), 3);
+
         assert_eq!(set.remove(&20), Some(20));
         assert_eq!(set.remove(&20), None);
         assert_eq!(set.remove_if(&30, |v| *v == 999), None);
@@ -357,388 +379,365 @@ mod tests {
 
         set.clear();
         assert!(set.is_empty());
+        // Cloned copy must remain unaffected by mutations on original.
+        assert_eq!(cloned.len(), 3);
     }
 
-    #[test]
-    fn empty_origin_contracts_reuses_single_compact_allocation() {
-        let a = crate::server::client_api::empty_origin_contracts();
-        let (b, alloc_bytes) = crate::util::alloc_count::allocated_by(|| {
-            crate::server::client_api::empty_origin_contracts()
-        });
-        assert!(
-            std::sync::Arc::ptr_eq(a, b),
-            "empty_origin_contracts must reuse a single shared Arc instead of allocating per request"
-        );
-        assert_eq!(
-            alloc_bytes, 0,
-            "subsequent empty_origin_contracts() calls must allocate 0 bytes"
-        );
-        assert!(a.is_empty());
-    }
+    const FORBIDDEN_DASHMAP_TYPES: &[(&str, &[&str])] = &[
+        (
+            "DashMap",
+            &[
+                "new",
+                "default",
+                "with_capacity",
+                "with_hasher",
+                "with_capacity_and_hasher",
+            ],
+        ),
+        (
+            "DashSet",
+            &[
+                "new",
+                "default",
+                "with_capacity",
+                "with_hasher",
+                "with_capacity_and_hasher",
+            ],
+        ),
+        (
+            "DecisionDashMap",
+            &["default", "with_hasher", "with_capacity_and_hasher"],
+        ),
+        ("SharedContractIndex", &["default"]),
+        ("SharedDelegateIndex", &["default"]),
+        ("OriginContractMap", &["default"]),
+        ("PendingPrompts", &["default"]),
+        ("RttRegistry", &["default"]),
+        ("SharedInheritedOrigins", &["default"]),
+        ("AttributionMeters", &["default"]),
+        ("SharedNotifications", &["default"]),
+        ("SharedSummaries", &["default"]),
+        ("SharedClientCounts", &["default"]),
+    ];
 
-    /// Strip comments, string/char literals (replacing literal bodies with spaces),
-    /// and `#[cfg(...test...)]`-gated items from Rust source so the production
-    /// shard-count guard scans only production code tokens.
-    fn strip_comments_literals_and_test_cfgs(src: &str) -> String {
-        // Step 1: replace comments and string/char literal bodies with spaces
-        // while preserving newlines so line numbers and column anchors remain intact.
-        let bytes = src.as_bytes();
-        let mut clean = String::with_capacity(src.len());
-        let mut i = 0;
-        while i < bytes.len() {
-            if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
-                i += 2;
-                while i < bytes.len() && bytes[i] != b'\n' {
-                    i += 1;
-                }
-                continue;
-            }
-            if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
-                let mut depth = 1usize;
-                i += 2;
-                while i < bytes.len() && depth > 0 {
-                    if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
-                        depth += 1;
-                        i += 2;
-                    } else if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
-                        depth -= 1;
-                        i += 2;
-                    } else {
-                        if bytes[i] == b'\n' {
-                            clean.push('\n');
-                        }
-                        i += 1;
-                    }
-                }
-                clean.push(' ');
-                continue;
-            }
-            // Raw string literal: `r`, `br`, `cr` (not preceded by ident char) + `#*` + `"`
-            let prev_ident =
-                i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
-            let raw_plen = if !prev_ident && bytes[i] == b'r' {
-                Some(1)
-            } else if !prev_ident
-                && i + 1 < bytes.len()
-                && (bytes[i] == b'b' || bytes[i] == b'c')
-                && bytes[i + 1] == b'r'
-            {
-                Some(2)
-            } else {
-                None
-            };
-            if let Some(plen) = raw_plen {
-                let mut j = i + plen;
-                let mut hashes = 0usize;
-                while j < bytes.len() && bytes[j] == b'#' {
-                    hashes += 1;
-                    j += 1;
-                }
-                if j < bytes.len() && bytes[j] == b'"' {
-                    j += 1;
-                    while j < bytes.len() {
-                        if bytes[j] == b'\n' {
-                            clean.push('\n');
-                        }
-                        if bytes[j] == b'"'
-                            && j + 1 + hashes <= bytes.len()
-                            && bytes[j + 1..j + 1 + hashes].iter().all(|&b| b == b'#')
-                        {
-                            j += 1 + hashes;
-                            break;
-                        }
-                        j += 1;
-                    }
-                    clean.push_str("\"\"");
-                    i = j;
-                    continue;
-                }
-            }
-            if bytes[i] == b'"' {
-                i += 1;
-                while i < bytes.len() {
-                    if bytes[i] == b'\n' {
-                        clean.push('\n');
-                    }
-                    if bytes[i] == b'\\' && i + 1 < bytes.len() {
-                        let next = src[i + 1..].chars().next().unwrap();
-                        i += 1 + next.len_utf8();
-                        continue;
-                    }
-                    if bytes[i] == b'"' {
-                        i += 1;
-                        break;
-                    }
-                    i += src[i..].chars().next().unwrap().len_utf8();
-                }
-                clean.push_str("\"\"");
-                continue;
-            }
-            if bytes[i] == b'\'' {
-                let mut j = i + 1;
-                let is_char_lit = if j < bytes.len() && bytes[j] == b'\\' {
-                    j += 1;
-                    if j < bytes.len() {
-                        j += src[j..].chars().next().unwrap().len_utf8();
-                        while j < bytes.len() && bytes[j] != b'\'' && bytes[j] != b'\n' {
-                            j += src[j..].chars().next().unwrap().len_utf8();
-                        }
-                    }
-                    j < bytes.len() && bytes[j] == b'\''
-                } else if j < bytes.len() && bytes[j] != b'\'' && bytes[j] != b'\n' {
-                    j += src[j..].chars().next().unwrap().len_utf8();
-                    j < bytes.len() && bytes[j] == b'\''
-                } else {
-                    false
-                };
-                if is_char_lit {
-                    clean.push_str("''");
-                    i = j + 1;
-                    continue;
-                }
-            }
-            let ch = src[i..].chars().next().unwrap();
-            clean.push(ch);
-            i += ch.len_utf8();
-        }
+    /// Return forbidden default-shard DashMap/DashSet constructor labels found in
+    /// comment-, literal-, and `#[cfg(test)]`-stripped production code `prod_code`.
+    fn find_default_shard_dashmaps(prod_code: &str) -> Vec<String> {
+        use super::super::byte_bounded_lru::tests::{read_ident, skip_angle_generics, skip_ws};
 
-        // Step 2: drop items annotated with `#[cfg(...test...)]` (excluding `not(test)`).
-        let cb = clean.as_bytes();
-        let mut out = String::with_capacity(clean.len());
-        let mut idx = 0;
-        while idx < cb.len() {
-            if cb[idx] == b'#' && idx + 1 < cb.len() && cb[idx + 1] == b'[' {
-                // Find balanced `]` for this attribute.
-                let mut attr_end = idx + 2;
-                let mut bdepth = 1usize;
-                while attr_end < cb.len() && bdepth > 0 {
-                    if cb[attr_end] == b'[' {
-                        bdepth += 1;
-                    } else if cb[attr_end] == b']' {
-                        bdepth -= 1;
-                    }
-                    attr_end += 1;
-                }
-                let attr_text = &clean[idx..attr_end];
-                let compact_attr: String =
-                    attr_text.chars().filter(|c| !c.is_whitespace()).collect();
-                let is_test_cfg = compact_attr.starts_with("#[cfg(")
-                    && !compact_attr.contains("not(test)")
-                    && (compact_attr == "#[cfg(test)]"
-                        || compact_attr.contains("any(test,")
-                        || compact_attr.contains(",test)")
-                        || compact_attr.contains("all(test,"));
-                if is_test_cfg {
-                    // Skip any stacked attributes immediately following this #[cfg(...)].
-                    let mut skip = attr_end;
-                    loop {
-                        while skip < cb.len() && cb[skip].is_ascii_whitespace() {
-                            if cb[skip] == b'\n' {
-                                out.push('\n');
-                            }
-                            skip += 1;
-                        }
-                        if skip + 1 < cb.len() && cb[skip] == b'#' && cb[skip + 1] == b'[' {
-                            skip += 2;
-                            let mut d = 1usize;
-                            while skip < cb.len() && d > 0 {
-                                if cb[skip] == b'[' {
-                                    d += 1;
-                                } else if cb[skip] == b']' {
-                                    d -= 1;
-                                } else if cb[skip] == b'\n' {
-                                    out.push('\n');
-                                }
-                                skip += 1;
-                            }
-                        } else {
-                            break;
-                        }
-                    }
-                    // Skip the gated item: either up to `;`, `,` (struct field), or balanced `{ ... }`.
-                    let mut pdepth = 0usize;
-                    let mut adepth = 0usize;
-                    while skip < cb.len() {
-                        let b = cb[skip];
-                        if b == b'\n' {
-                            out.push('\n');
-                        }
-                        match b {
-                            b'(' | b'[' => pdepth += 1,
-                            b')' | b']' => pdepth = pdepth.saturating_sub(1),
-                            b'<' => adepth += 1,
-                            b'>' if skip > 0 && cb[skip - 1] != b'-' && cb[skip - 1] != b'=' => {
-                                adepth = adepth.saturating_sub(1);
-                            }
-                            b';' | b',' if pdepth == 0 && adepth == 0 => {
-                                skip += 1;
-                                break;
-                            }
-                            b'{' if pdepth == 0 => {
-                                let mut brace = 1usize;
-                                skip += 1;
-                                while skip < cb.len() && brace > 0 {
-                                    if cb[skip] == b'\n' {
-                                        out.push('\n');
-                                    }
-                                    if cb[skip] == b'{' {
-                                        brace += 1;
-                                    } else if cb[skip] == b'}' {
-                                        brace -= 1;
-                                    }
-                                    skip += 1;
-                                }
-                                break;
-                            }
-                            _ => {}
-                        }
-                        skip += 1;
-                    }
-                    idx = skip;
-                    continue;
-                }
-            }
-            let ch = clean[idx..].chars().next().unwrap();
-            out.push(ch);
-            idx += ch.len_utf8();
-        }
-        out
-    }
-
-    /// Return `(line_number, snippet)` for every forbidden default-shard DashMap/DashSet
-    /// constructor in production code `src`.
-    fn find_default_shard_dashmaps(src: &str) -> Vec<(usize, String)> {
-        let stripped = strip_comments_literals_and_test_cfgs(src);
-        let forbidden: &[(&str, &str)] = &[
-            ("DashMap", "new"),
-            ("DashMap", "default"),
-            ("DashMap", "with_capacity"),
-            ("DashMap", "with_hasher"),
-            ("DashMap", "with_capacity_and_hasher"),
-            ("DashSet", "new"),
-            ("DashSet", "default"),
-            ("DashSet", "with_capacity"),
-            ("DashSet", "with_hasher"),
-            ("DashSet", "with_capacity_and_hasher"),
-            ("SharedContractIndex", "default"),
-            ("SharedDelegateIndex", "default"),
-            ("OriginContractMap", "default"),
-        ];
-
-        // Normalize whitespace around `::` and generic turbofish `<...>::` while
-        // tracking line numbers via byte offsets in `stripped`.
-        let bytes = stripped.as_bytes();
+        let bytes = prod_code.as_bytes();
+        let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
         let mut hits = Vec::new();
-        for &(ty, method) in forbidden {
-            let mut search_from = 0;
-            while let Some(rel) = stripped[search_from..].find(ty) {
-                let pos = search_from + rel;
-                search_from = pos + ty.len();
-                // Require word boundary before `ty` so `CompactDashSet` does not match `DashSet`.
-                if pos > 0 && (bytes[pos - 1].is_ascii_alphanumeric() || bytes[pos - 1] == b'_') {
-                    continue;
-                }
-                let mut j = pos + ty.len();
-                // Allow optional generic args `<...>` (and closing `>` from `<DashMap<K, V>>`).
-                let skip_ws = |idx: &mut usize| {
-                    while *idx < bytes.len() && bytes[*idx].is_ascii_whitespace() {
-                        *idx += 1;
-                    }
-                };
-                skip_ws(&mut j);
-                if j < bytes.len() && bytes[j] == b'<' {
-                    let mut depth = 1usize;
-                    j += 1;
-                    while j < bytes.len() && depth > 0 {
-                        if bytes[j] == b'<' {
-                            depth += 1;
-                        } else if bytes[j] == b'>' {
-                            depth -= 1;
-                        }
-                        j += 1;
-                    }
-                    skip_ws(&mut j);
-                }
-                if j < bytes.len() && bytes[j] == b'>' {
-                    j += 1;
-                    skip_ws(&mut j);
-                }
-                if j + 1 >= bytes.len() || bytes[j] != b':' || bytes[j + 1] != b':' {
-                    continue;
-                }
-                j += 2;
-                skip_ws(&mut j);
-                // Also handle `DashMap::<K, V>::new`
-                if j < bytes.len() && bytes[j] == b'<' {
-                    let mut depth = 1usize;
-                    j += 1;
-                    while j < bytes.len() && depth > 0 {
-                        if bytes[j] == b'<' {
-                            depth += 1;
-                        } else if bytes[j] == b'>' {
-                            depth -= 1;
-                        }
-                        j += 1;
-                    }
-                    skip_ws(&mut j);
-                    if j + 1 >= bytes.len() || bytes[j] != b':' || bytes[j + 1] != b':' {
-                        continue;
-                    }
-                    j += 2;
-                    skip_ws(&mut j);
-                }
-                if !stripped[j..].starts_with(method) {
-                    continue;
-                }
-                let after = j + method.len();
-                if after < bytes.len()
-                    && (bytes[after].is_ascii_alphanumeric() || bytes[after] == b'_')
+
+        for &(ty, methods) in FORBIDDEN_DASHMAP_TYPES {
+            for (pos, _) in prod_code.match_indices(ty) {
+                let after_ty = pos + ty.len();
+                // Require word boundaries so `CompactDashSet` does not match `DashSet`
+                // and `DecisionDashMap` does not double-match `DashMap`.
+                if (pos > 0 && is_ident(bytes[pos - 1]))
+                    || (after_ty < bytes.len() && is_ident(bytes[after_ty]))
                 {
                     continue;
                 }
-                let line = stripped[..pos].bytes().filter(|&b| b == b'\n').count() + 1;
-                hits.push((line, format!("{ty}::{method}")));
+                let mut k = skip_ws(bytes, after_ty);
+
+                // Handle optional generic args `<...>` (ignoring `->` arrows and nested delimiters).
+                if bytes.get(k) == Some(&b'<') {
+                    let Some(next) = skip_angle_generics(bytes, k) else {
+                        continue;
+                    };
+                    k = skip_ws(bytes, next);
+                }
+
+                // Handle closing `>` of qualified paths like `<DashMap<K, V>>::default()`,
+                // `<Arc<DashMap<K, V>>>::default()`, or `<DashMap<K, V> as Default>::default()`,
+                // while rejecting turbofish type arguments like `Wrapper::<DashMap<K, V>>::new()`.
+                let mut saw_as_default = false;
+                if !prod_code[k..].starts_with("::") {
+                    let mut p = pos;
+                    let mut inside_turbofish_arg = false;
+                    // Walk left across enclosing `<` to distinguish `Wrapper::<DashMap>`
+                    // from `<DashMap>` / `<Arc<DashMap>>`.
+                    let mut scan = pos;
+                    let mut angle_depth = 0usize;
+                    while scan > 0 {
+                        scan -= 1;
+                        match bytes[scan] {
+                            b'>' => angle_depth += 1,
+                            b'<' => {
+                                if angle_depth == 0 {
+                                    let mut before = scan;
+                                    while before > 0 && bytes[before - 1].is_ascii_whitespace() {
+                                        before -= 1;
+                                    }
+                                    if before >= 2
+                                        && bytes[before - 2] == b':'
+                                        && bytes[before - 1] == b':'
+                                    {
+                                        inside_turbofish_arg = true;
+                                        break;
+                                    }
+                                    p = scan;
+                                } else {
+                                    angle_depth -= 1;
+                                }
+                            }
+                            b';' | b'{' | b'}' | b'(' | b')' => break,
+                            _ => {}
+                        }
+                    }
+                    let _ = p;
+                    if inside_turbofish_arg {
+                        continue;
+                    }
+
+                    // Check optional `as [path::]Default` inside `<... as Default>`.
+                    let (kw, after_kw) = read_ident(bytes, k);
+                    if kw == "as" {
+                        let mut t = skip_ws(bytes, after_kw);
+                        let mut last_seg = "";
+                        while t < bytes.len() {
+                            if prod_code[t..].starts_with("::") {
+                                t = skip_ws(bytes, t + 2);
+                                continue;
+                            }
+                            let (seg, next_t) = read_ident(bytes, t);
+                            if seg.is_empty() {
+                                break;
+                            }
+                            last_seg = seg;
+                            t = skip_ws(bytes, next_t);
+                        }
+                        if last_seg == "Default" && bytes.get(t) == Some(&b'>') {
+                            saw_as_default = true;
+                            k = skip_ws(bytes, t + 1);
+                        }
+                    } else {
+                        while bytes.get(k) == Some(&b'>') {
+                            k = skip_ws(bytes, k + 1);
+                        }
+                    }
+                }
+
+                if !prod_code[k..].starts_with("::") {
+                    continue;
+                }
+                k = skip_ws(bytes, k + 2);
+
+                // Handle struct-level turbofish `DashMap::<K, V>::new()`.
+                if bytes.get(k) == Some(&b'<') {
+                    let Some(next) = skip_angle_generics(bytes, k) else {
+                        continue;
+                    };
+                    k = skip_ws(bytes, next);
+                    if !prod_code[k..].starts_with("::") {
+                        continue;
+                    }
+                    k = skip_ws(bytes, k + 2);
+                }
+
+                let (method, _) = read_ident(bytes, k);
+                if saw_as_default && method == "default" {
+                    hits.push(format!("<{ty} as Default>::default"));
+                } else if methods.contains(&method) {
+                    hits.push(format!("{ty}::{method}"));
+                }
             }
+        }
+        hits
+    }
+
+    /// Flag production `#[derive(...Default...)]` structs whose body contains a
+    /// `DashMap`, `DashSet`, `DecisionDashMap`, or default-shard alias field
+    /// (since derived `Default` silently allocates host-core-scaled shards).
+    fn find_derive_default_dashmap_structs(prod_code: &str) -> Vec<String> {
+        use super::super::byte_bounded_lru::tests::{read_ident, skip_ws};
+
+        let bytes = prod_code.as_bytes();
+        let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+        let mut hits = Vec::new();
+        let mut i = 0;
+
+        while i < bytes.len() {
+            if bytes[i] == b'#' {
+                let after_hash = skip_ws(bytes, i + 1);
+                if bytes.get(after_hash) == Some(&b'[') {
+                    // Collect all stacked outer attributes preceding an item.
+                    let mut k = i;
+                    let mut derives_default = false;
+                    while k < bytes.len() && bytes[k] == b'#' {
+                        let ah = skip_ws(bytes, k + 1);
+                        if bytes.get(ah) != Some(&b'[') {
+                            break;
+                        }
+                        let mut depth = 0usize;
+                        let mut end = ah;
+                        while end < bytes.len() {
+                            if bytes[end] == b'[' {
+                                depth += 1;
+                            } else if bytes[end] == b']' {
+                                depth = depth.saturating_sub(1);
+                                if depth == 0 {
+                                    break;
+                                }
+                            }
+                            end += 1;
+                        }
+                        let attr_compact: String = prod_code[k..=end.min(bytes.len() - 1)]
+                            .chars()
+                            .filter(|c| !c.is_whitespace())
+                            .collect();
+                        if let Some(inner) = attr_compact
+                            .strip_prefix("#[derive(")
+                            .and_then(|s| s.strip_suffix(")]"))
+                        {
+                            if inner
+                                .split(',')
+                                .any(|d| d == "Default" || d.ends_with("::Default"))
+                            {
+                                derives_default = true;
+                            }
+                        }
+                        k = skip_ws(bytes, end + 1);
+                    }
+
+                    if derives_default {
+                        // Skip visibility (`pub`, `pub(crate)`, etc.) to check if this is a `struct`.
+                        let mut s = k;
+                        let (kw, next) = read_ident(bytes, s);
+                        if kw == "pub" {
+                            s = skip_ws(bytes, next);
+                            if bytes.get(s) == Some(&b'(') {
+                                let mut d = 0usize;
+                                while s < bytes.len() {
+                                    if bytes[s] == b'(' {
+                                        d += 1;
+                                    } else if bytes[s] == b')' {
+                                        d = d.saturating_sub(1);
+                                        if d == 0 {
+                                            s += 1;
+                                            break;
+                                        }
+                                    }
+                                    s += 1;
+                                }
+                            }
+                            s = skip_ws(bytes, s);
+                        }
+                        let (item_kw, after_item) = read_ident(bytes, s);
+                        if item_kw == "struct" {
+                            let name_start = skip_ws(bytes, after_item);
+                            let (struct_name, mut body_scan) = read_ident(bytes, name_start);
+                            // Advance to struct body (`{ ... }` or `(...);`).
+                            while body_scan < bytes.len()
+                                && !matches!(bytes[body_scan], b'{' | b'(' | b';')
+                            {
+                                body_scan += 1;
+                            }
+                            if let Some(&open) = bytes.get(body_scan)
+                                && (open == b'{' || open == b'(')
+                            {
+                                let close = if open == b'{' { b'}' } else { b')' };
+                                let body_start = body_scan;
+                                let mut d = 0usize;
+                                while body_scan < bytes.len() {
+                                    if bytes[body_scan] == open {
+                                        d += 1;
+                                    } else if bytes[body_scan] == close {
+                                        d = d.saturating_sub(1);
+                                        if d == 0 {
+                                            body_scan += 1;
+                                            break;
+                                        }
+                                    }
+                                    body_scan += 1;
+                                }
+                                let body = &prod_code[body_start..body_scan];
+                                let body_bytes = body.as_bytes();
+                                for &(ty, _) in FORBIDDEN_DASHMAP_TYPES {
+                                    for (pos, _) in body.match_indices(ty) {
+                                        let after = pos + ty.len();
+                                        if (pos == 0 || !is_ident(body_bytes[pos - 1]))
+                                            && (after == body_bytes.len()
+                                                || !is_ident(body_bytes[after]))
+                                        {
+                                            hits.push(format!(
+                                                "#[derive(Default)] struct {struct_name} contains {ty}"
+                                            ));
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    i = k.max(i + 1);
+                    continue;
+                }
+            }
+            i += 1;
         }
         hits
     }
 
     #[test]
     fn no_production_default_shard_dashmap_or_dashset_constructors() {
-        // Self-checks: verify the scanner catches every forbidden form and ignores allowed forms.
-        assert_eq!(
-            find_default_shard_dashmaps("let m = DashMap::new();").len(),
-            1
-        );
-        assert_eq!(
-            find_default_shard_dashmaps("let m = <dashmap::DashMap<u8, u8>>::default();").len(),
-            1
-        );
-        assert_eq!(
-            find_default_shard_dashmaps("let m = DashMap::<u8, u8>::with_capacity(8);").len(),
-            1
-        );
-        assert_eq!(
-            find_default_shard_dashmaps(
-                "static S: LazyLock<DashSet<u8>> = LazyLock::new(DashSet::new);"
+        use super::super::byte_bounded_lru::tests::strip_cfg_test_items;
+
+        let strip_prod = |src: &str| {
+            strip_cfg_test_items(
+                &crate::contract::source_pin_util::strip_comments_and_literals(src),
             )
-            .len(),
-            1
+        };
+
+        // Self-checks: verify every forbidden form is caught and allowed forms pass.
+        for bad in [
+            "fn f() { let _ = DashMap::new(); }",
+            "fn f() { let _ = <dashmap::DashMap<u8, u8>>::default(); }",
+            "fn f() { let _ = <DashMap<u8, u8> as Default>::default(); }",
+            "fn f() { let _ = <Arc<DashMap<u8, u8>>>::default(); }",
+            "fn f() { let _ = DashMap::<u8, fn() -> ()>::new(); }",
+            "fn f() { let _ = DashMap::<u8, u8>::with_capacity(8); }",
+            "static S: LazyLock<DashSet<u8>> = LazyLock::new(DashSet::new);",
+            "fn f() { let _ = DecisionDashMap::default(); }",
+            "fn f() { let _ = DecisionDashMap::<u8, u8>::default(); }",
+            "fn f() { let _ = SharedContractIndex::default(); }",
+            "fn f() { let _ = RttRegistry::default(); }",
+            "#[cfg(not(any(test, feature = \"foo\")))]\nfn prod_only() { let _ = DashMap::new(); }",
+            "#[cfg(any(test, target_os = \"linux\"))]\nfn linux_prod() { let _ = DashMap::new(); }",
+            "struct S { #[cfg(test)] f: u8 } fn after() { let _ = DashMap::new(); }",
+        ] {
+            let cleaned = strip_prod(bad);
+            assert!(
+                !find_default_shard_dashmaps(&cleaned).is_empty(),
+                "guard missed forbidden constructor in: {bad}"
+            );
+        }
+
+        let bad_derive = strip_prod(
+            "#[derive(Debug, Default)]\nstruct Leaky { m: DashMap<u8, u8> }\n\
+             #[derive(Default)]\nstruct LeakyTuple(Arc<DecisionDashMap<u8, u8>>);",
         );
         assert_eq!(
-            find_default_shard_dashmaps("let i = SharedContractIndex::default();").len(),
-            1
+            find_derive_default_dashmap_structs(&bad_derive).len(),
+            2,
+            "guard must catch #[derive(Default)] structs with DashMap/DecisionDashMap fields"
         );
-        assert!(
-            find_default_shard_dashmaps(
-                "let ok = CompactDashSet::new();\n\
-                 let ok2 = DashMap::with_shard_amount(8);\n\
-                 #[cfg(test)]\nmod t { fn f() { let _ = DashMap::new(); } }\n\
-                 // DashMap::new() in comment\n\
-                 let s = \"DashMap::new()\";"
-            )
-            .is_empty()
+
+        let allowed = strip_prod(
+            "#[derive(Default)]\nstruct Good { s: CompactDashSet<u8> }\n\
+             fn ok() {\n\
+                 let _ = CompactDashSet::new();\n\
+                 let _ = Wrapper::<DashMap<u8, u8>>::new();\n\
+                 let _ = DashMap::with_shard_amount(8);\n\
+                 let _ = DashMap::with_hasher_and_shard_amount(h, 8);\n\
+             }\n\
+             #[cfg(test)]\nmod t { #[derive(Default)] struct T(DashMap<u8, u8>); fn f() { let _ = DashMap::new(); } }\n\
+             // DashMap::new() in comment\n\
+             let s = \"DashMap::new()\";",
         );
+        assert!(find_default_shard_dashmaps(&allowed).is_empty());
+        assert!(find_derive_default_dashmap_structs(&allowed).is_empty());
 
         let src_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         let mut stack = vec![src_root.clone()];
@@ -766,20 +765,18 @@ mod tests {
                     .unwrap()
                     .to_string_lossy()
                     .replace('\\', "/");
-                if rel.ends_with("/tests.rs")
-                    || rel.ends_with("_tests.rs")
-                    || rel == "test_utils.rs"
-                    || rel == "contract/executor/mock_runtime.rs"
-                    || rel == "transport/in_memory_socket.rs"
-                    || rel == "node/network_bridge/in_memory.rs"
-                    || rel == "ring/topology_registry.rs"
-                {
+                // Skip only files declared exclusively under `#[cfg(test)]`.
+                if rel.ends_with("/tests.rs") || rel.ends_with("_tests.rs") {
                     continue;
                 }
                 files_scanned += 1;
                 let text = std::fs::read_to_string(&path).expect("read rs file");
-                for (line, kind) in find_default_shard_dashmaps(&text) {
-                    violations.push(format!("{rel}:{line} ({kind})"));
+                let prod_code = strip_prod(&text);
+                for kind in find_default_shard_dashmaps(&prod_code) {
+                    violations.push(format!("{rel}: {kind}"));
+                }
+                for kind in find_derive_default_dashmap_structs(&prod_code) {
+                    violations.push(format!("{rel}: {kind}"));
                 }
             }
         }

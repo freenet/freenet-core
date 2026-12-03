@@ -596,10 +596,7 @@ async fn pull_import_handler(req: axum::extract::Request) -> Response {
         .map(|ci| ci.0.ip());
     let allowed_hosts = parts.extensions.get::<AllowedHosts>();
     let allowed_source_cidrs = parts.extensions.get::<AllowedSourceCidrs>();
-    let origin_contracts = parts
-        .extensions
-        .get::<OriginContractMap>()
-        .unwrap_or_else(|| super::empty_origin_contracts());
+    let origin_contracts = parts.extensions.get::<OriginContractMap>();
 
     // Reuse the live-import gate verbatim: loopback + trusted first-party origin
     // + no per-contract token. This is what makes the pull-import CSRF-safe (a

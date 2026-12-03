@@ -490,7 +490,7 @@ pub mod sim_trace {
     }
 
     static TRACES: LazyLock<dashmap::DashMap<String, NativeWireTrace>> =
-        LazyLock::new(dashmap::DashMap::new);
+        LazyLock::new(crate::util::compact_dashmap);
 
     /// The trace of `network`, created at the first call.
     pub(crate) fn trace(network: &str) -> NativeWireTrace {
@@ -691,12 +691,12 @@ pub mod sim_trace {
     /// ([`force_udp_beside_native`]): `true` as joiner only, `false` as
     /// joiner and acceptor.
     static UDP_BESIDE_FORCED: LazyLock<dashmap::DashMap<String, bool>> =
-        LazyLock::new(dashmap::DashMap::new);
+        LazyLock::new(crate::util::compact_dashmap);
 
     /// Networks whose native connections send no first-frame probe
     /// ([`suppress_native_probe`]).
-    static NATIVE_PROBE_SUPPRESSED: LazyLock<dashmap::DashSet<String>> =
-        LazyLock::new(dashmap::DashSet::new);
+    static NATIVE_PROBE_SUPPRESSED: LazyLock<crate::util::CompactDashSet<String>> =
+        LazyLock::new(crate::util::CompactDashSet::new);
 
     /// Makes the nodes of `network` send no first-frame probe on their native
     /// connections, so a native connection kept beside a UDP entry carries

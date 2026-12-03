@@ -216,15 +216,6 @@ impl OriginContract {
 /// Maps authentication tokens to origin contract metadata.
 pub type OriginContractMap = Arc<DashMap<AuthToken, OriginContract>>;
 
-/// Shared empty fallback [`OriginContractMap`] used when an endpoint runs
-/// without the `OriginContractMap` router extension (standalone test
-/// compositions). Avoids allocating a fresh `DashMap` on every HTTP request.
-pub(crate) fn empty_origin_contracts() -> &'static OriginContractMap {
-    static EMPTY: std::sync::LazyLock<OriginContractMap> =
-        std::sync::LazyLock::new(|| Arc::new(crate::util::compact_dashmap()));
-    &EMPTY
-}
-
 /// Hard ceiling on entries retained in [`OriginContractMap`]. Prevents
 /// unbounded memory growth over the 24-hour token TTL if a client repeatedly
 /// requests contract shell pages.

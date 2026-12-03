@@ -59,4 +59,27 @@ mod tests {
             assert_eq!(build(), first);
         }
     }
+
+    /// Fixed-shard `DecisionDashMap` constructors iterate deterministically across
+    /// instances under `simulation_tests` without depending on `available_parallelism()`.
+    #[test]
+    fn compact_decision_dashmaps_iterate_deterministically() {
+        for shards in [
+            crate::util::COMPACT_DASHMAP_SHARDS,
+            crate::util::HOT_DASHMAP_SHARDS,
+        ] {
+            let build = || {
+                let map: super::DecisionDashMap<u64, ()> =
+                    crate::util::decision_dashmap_with_shards(shards);
+                for key in 0..64u64 {
+                    map.insert(key.wrapping_mul(0x9E37_79B9_7F4A_7C15), ());
+                }
+                map.iter().map(|entry| *entry.key()).collect::<Vec<_>>()
+            };
+            let first = build();
+            for _ in 0..8 {
+                assert_eq!(build(), first, "shards={shards}");
+            }
+        }
+    }
 }

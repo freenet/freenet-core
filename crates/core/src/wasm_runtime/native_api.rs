@@ -21,8 +21,9 @@ use crate::contract::storages::Storage;
 ///
 /// A hackish way of having the information necessary to compute the address
 /// at which bytes must be written when calling host functions from the WASM modules.
-pub(super) static MEM_ADDR: LazyLock<DashMap<InstanceId, InstanceInfo>> =
-    LazyLock::new(|| crate::util::compact_dashmap_with_shards(crate::util::HOT_DASHMAP_SHARDS));
+pub(super) static MEM_ADDR: LazyLock<DashMap<InstanceId, InstanceInfo>> = LazyLock::new(|| {
+    crate::util::compact_dashmap_with_shards(crate::util::VERY_HOT_DASHMAP_SHARDS)
+});
 
 /// One memoised secret read: the secret's 32-byte hash (the value that names
 /// its on-disk file) paired with the plaintext that hash decrypted to. See
@@ -36,7 +37,7 @@ type SecretReadMemo = Option<([u8; 32], zeroize::Zeroizing<Vec<u8>>)>;
 /// After `process` returns, the runtime reads back the (possibly mutated) context
 /// and removes the entry.
 pub(super) static DELEGATE_ENV: LazyLock<DashMap<InstanceId, DelegateEnvSlot>> =
-    LazyLock::new(crate::util::compact_dashmap);
+    LazyLock::new(|| crate::util::compact_dashmap_with_shards(crate::util::HOT_DASHMAP_SHARDS));
 
 /// Instance ids whose delegate guest MAY STILL BE EXECUTING.
 ///
@@ -821,7 +822,9 @@ pub(super) struct PendingContractData {
 /// Per-instance, per-buffer pending data.
 /// Key: (instance_id, buffer_builder_ptr_offset_in_wasm).
 pub(super) static CONTRACT_IO: LazyLock<DashMap<(InstanceId, i64), PendingContractData>> =
-    LazyLock::new(|| crate::util::compact_dashmap_with_shards(crate::util::HOT_DASHMAP_SHARDS));
+    LazyLock::new(|| {
+        crate::util::compact_dashmap_with_shards(crate::util::VERY_HOT_DASHMAP_SHARDS)
+    });
 
 /// Host-side fill callback. Resets buffer to position 0, copies next chunk.
 ///
