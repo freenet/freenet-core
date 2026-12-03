@@ -8864,12 +8864,11 @@ mod k_closest_source_tests {
         let (_, loop_body) = body
             .split_once("loop {")
             .expect("sweep_get_subscription_cache must have its tick loop");
-        // Strip whitespace and rustfmt trailing commas before `)` so line-wrap
-        // reflows do not break this structural pin.
-        let code = loop_body
-            .lines()
-            .filter(|line| !line.trim_start().starts_with("//"))
-            .flat_map(|line| line.chars())
+        // Strip all comments, whitespace, and rustfmt trailing commas before `)`
+        // so commented-out code cannot satisfy the pin and line-wrap reflows do
+        // not break it.
+        let code = crate::contract::source_pin_util::strip_comments(loop_body)
+            .chars()
             .filter(|c| !c.is_whitespace())
             .collect::<String>()
             .replace(",)", ")");

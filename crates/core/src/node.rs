@@ -694,7 +694,7 @@ fn loopback_listener_with_remote_gateways(listener_ip: IpAddr, gateways: &[Socke
 
 impl NodeConfig {
     /// Effective resident memory profile for this node, honoring both
-    /// `NodeConfig.is_gateway` (set by simulations via [`Self::is_gateway`])
+    /// `NodeConfig.is_gateway` (set by simulations via [`Self::is_gateway()`])
     /// and `Config.is_gateway` / `Config.ws_api.hosted_mode`.
     pub(crate) fn memory_profile(&self) -> crate::config::MemoryProfile {
         crate::config::MemoryProfile::from_roles(
@@ -1133,7 +1133,7 @@ impl NodeConfig {
     }
 
     pub fn is_gateway(&mut self) -> &mut Self {
-        let was_server = self.memory_profile() == crate::config::MemoryProfile::Server;
+        let was_server = self.config.memory_profile() == crate::config::MemoryProfile::Server;
         let prev_limit = self.config.connection_limit().max;
         self.is_gateway = true;
         // Keep the embedded Config in sync so downstream consumers (Ring,
@@ -1219,7 +1219,7 @@ impl NodeConfig {
 
     /// Builds a node and returns flush handle for event aggregation (for testing).
     pub async fn build_with_flush_handle<const CLIENTS: usize>(
-        self,
+        mut self,
         clients: [BoxedClient; CLIENTS],
     ) -> anyhow::Result<(Node, crate::tracing::EventFlushHandle)> {
         let (event_register, flush_handle) = {
@@ -1279,10 +1279,10 @@ impl NodeConfig {
 
             (DynamicRegister::new(registers), flush_handle)
         };
-        let mut cfg = self.config.clone();
-        if self.is_gateway && !cfg.is_gateway {
-            Arc::make_mut(&mut cfg).is_gateway = true;
+        if self.is_gateway && !self.config.is_gateway {
+            self.is_gateway();
         }
+        let cfg = self.config.clone();
         let drain_timeout = std::time::Duration::from_secs(cfg.shutdown_drain_secs);
         let (node_inner, shutdown_tx) = NodeP2P::build::<NetworkContractHandler, CLIENTS, _>(
             self,

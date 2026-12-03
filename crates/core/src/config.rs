@@ -3358,7 +3358,7 @@ pub struct NetworkApiConfig {
 
     /// QUIC transport (#5940): `off`, `shadow` or `prefer`; unset reads as
     /// `QuicMode::default_mode` (prefer on every platform). Kept as written, so a value from a later release
-    /// round-trips; see `Config::quic_settings` for how it is read.
+    /// round-trips; see `NodeConfig::quic_settings` for how it is read.
     #[serde(
         default,
         rename = "transport-quic",
@@ -3495,8 +3495,8 @@ impl NetworkApiConfig {
     }
 
     /// QUIC endpoint settings sized against an explicit `memory_limit` in
-    /// bytes (used by [`Config::quic_settings`] so desktop peers cap their QUIC
-    /// memory envelope without changing server behavior).
+    /// bytes (used by [`crate::node::NodeConfig::quic_settings`] so desktop
+    /// peers cap their QUIC memory envelope without changing server behavior).
     pub(crate) fn quic_settings_with_memory(
         &self,
         memory_limit: usize,
@@ -12330,13 +12330,32 @@ shutdown-drain-secs = 42
             node.effective_quic_memory_limit_bytes()
         );
 
-        node.is_gateway = false;
+        // Calling `node.is_gateway()` even after `node.is_gateway = true`
+        // still upgrades the embedded Config and module cache budget to Server.
         node.is_gateway();
         assert_eq!(node.memory_profile(), MemoryProfile::Server);
         assert_eq!(node.config().memory_profile(), MemoryProfile::Server);
         assert_eq!(
             node.config().module_cache_budget_bytes,
             crate::wasm_runtime::default_module_cache_budget_bytes()
+        );
+
+        // Verify `NodeConfig::is_gateway()` also refreshes `max_number_conn`
+        // when the initial Desktop build clamped an explicit >80 connection
+        // count down to the 2 GiB desktop QUIC cap.
+        let dir2 = tempfile::tempdir().unwrap();
+        let mut high_conn_args = clap_bare_args(dir2.path());
+        high_conn_args.network_api.transport_quic = Some("prefer".to_string());
+        high_conn_args.network_api.quic_data_percent = Some("100".to_string());
+        high_conn_args.network_api.max_connections = Some(200);
+        let high_conn_cfg = high_conn_args.build().await.unwrap();
+        let desktop_conn_limit = high_conn_cfg.connection_limit().max;
+        let mut high_node = NodeConfig::new(high_conn_cfg).await.unwrap();
+        assert_eq!(high_node.max_number_conn, Some(desktop_conn_limit));
+        high_node.is_gateway();
+        assert_eq!(
+            high_node.max_number_conn,
+            Some(high_node.config().connection_limit().max)
         );
     }
 

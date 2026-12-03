@@ -1607,10 +1607,8 @@ mod executor_pin_tests {
             body.contains("module_cache_budget_bytes: config.module_cache_budget_bytes"),
             "must thread the operator-configured byte budget into the runtime config"
         );
-        let live_code = body
-            .lines()
-            .filter(|line| !line.trim_start().starts_with("//"))
-            .flat_map(|line| line.chars())
+        let live_code = crate::contract::source_pin_util::strip_comments(body)
+            .chars()
             .filter(|c| !c.is_whitespace())
             .collect::<String>()
             .replace(",)", ")");
