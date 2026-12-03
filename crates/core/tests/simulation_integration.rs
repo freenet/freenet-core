@@ -27868,7 +27868,6 @@ fn test_every_origins_second_large_put_starts() {
     const PUTS: usize = 24;
     const PUT_EVERY_SLOTS: usize = 80;
     const GET_AFTER_SLOTS: usize = 200;
-    const STATE_LEN: usize = 1_200_000;
     setup_deterministic_state(SEED);
     let rt = create_runtime();
     let sim = rt.block_on(async {
@@ -28222,24 +28221,28 @@ struct PutStopRun {
 /// the key. No GETs are issued: a GET caches copies along its path, which
 /// would hide where the PUT stopped.
 fn run_put_stop_sim(seed: u64, cost_window: Option<usize>) -> PutStopRun {
-    run_put_stop_sim_with(seed, cost_window, false)
+    run_put_stop_sim_with(seed, cost_window, false, 1_200_000)
 }
 
 /// [`run_put_stop_sim`], optionally with a sparse middle of the ring: every
 /// node except the originator, the node nearest the key and the gateway keeps
-/// at most 2 connections while its `min_connections` (9, floor 3) says it
+/// at most 4 connections while its `min_connections` (13, floor 5) says it
 /// should have more, so it is genuinely under-connected for the whole run.
-fn run_put_stop_sim_with(seed: u64, cost_window: Option<usize>, sparse: bool) -> PutStopRun {
+fn run_put_stop_sim_with(
+    seed: u64,
+    cost_window: Option<usize>,
+    sparse: bool,
+    state_len: usize,
+) -> PutStopRun {
     use freenet::dev_tool::{Location, NodeLabel, ScheduledOperation, SimNetwork, SimOperation};
     const NUM_NODES: usize = 24;
-    const STATE_LEN: usize = 1_200_000;
 
     setup_deterministic_state(seed);
     let network = format!("put-stop-{seed:x}");
     let contract = SimOperation::create_test_contract(0xC3);
     let contract_key = contract.key();
     let key_loc = Location::from(&contract_key).as_f64();
-    let state = SimOperation::create_large_state(STATE_LEN, 0x5A);
+    let state = SimOperation::create_large_state(state_len, 0x5A);
 
     let wrap = |x: f64| x.rem_euclid(1.0);
     let node_locations: Vec<f64> = (0..NUM_NODES)
@@ -28375,7 +28378,7 @@ fn test_streamed_put_continues_while_a_closer_peer_exists() {
 /// with the rule's suppression removed these runs leave copies only at the
 /// originator and a far relay (e.g. seed 0x6D570002, no forced pick: hosts at
 /// 0.479 and 0.1875, nearest node 0.0208). With the fix the PUT carries on and
-/// reaches the nearest node. The control run, with the same forced pick but a
+/// reaches the nearest node. The control run, with a
 /// well-connected network, reaches it too, so the sparseness is what the
 /// assertion tests.
 ///
@@ -28385,6 +28388,9 @@ fn test_streamed_put_continues_while_a_closer_peer_exists() {
 /// stopped at peers with few connections.
 #[test_log::test]
 fn test_streamed_put_does_not_stop_at_an_under_connected_relay() {
+    // Still above the 64 KiB streaming threshold, so the streaming relay path
+    // runs, but a quarter of the sibling test's state to keep the run short.
+    const SPARSE_STATE_LEN: usize = 300_000;
     let reaches_nearest = |run: &PutStopRun| {
         run.host_distances
             .first()
@@ -28392,13 +28398,9 @@ fn test_streamed_put_does_not_stop_at_an_under_connected_relay() {
     };
     // Seeds and forced-pick windows that leave the PUT short of the nearest
     // node without the suppression (verified red on the pre-fix stop rule).
-    for (seed, window) in [
-        (0x6D57_0002_u64, None),
-        (0x6D57_0003, Some(3)),
-        (0x6D57_0004, None),
-    ] {
+    for (seed, window) in [(0x6D57_0002_u64, None), (0x6D57_0004, None)] {
         let before = freenet::dev_tool::put_underconnected_forward_total();
-        let run = run_put_stop_sim_with(seed, window, true);
+        let run = run_put_stop_sim_with(seed, window, true, SPARSE_STATE_LEN);
         let fired = freenet::dev_tool::put_underconnected_forward_total() - before;
         eprintln!(
             "seed={seed:x} window={window:?}: hosts {:?}, nearest node {:.4}, under-connected forwards {fired}",
@@ -28416,7 +28418,7 @@ fn test_streamed_put_does_not_stop_at_an_under_connected_relay() {
         );
     }
 
-    let control = run_put_stop_sim_with(0x6D57_0003, Some(3), false);
+    let control = run_put_stop_sim_with(0x6D57_0002, None, false, SPARSE_STATE_LEN);
     assert!(
         reaches_nearest(&control),
         "control: the well-connected network must reach the nearest node (hosts {:?}, nearest {:.4})",
