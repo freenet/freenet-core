@@ -2996,10 +2996,10 @@ async fn run_relay_put<CB>(
 /// function stays the pure geometric rule.
 ///
 /// Small networks: with fewer than about `ceil(min(min_connections,
-/// max_connections) / 3) + 1` peers every relay is under-connected, so the stop rule never fires there. Each
-/// hop still stores before forwarding, so the node closest to the key keeps
-/// its copy; the chain runs until HTL or the skip list ends it. That costs
-/// extra copies and latency, not findability.
+/// max_connections) / 3) + 1` peers every relay is under-connected, so the
+/// stop rule never fires there. Each hop still stores before forwarding, so
+/// the node closest to the key keeps its copy; the chain runs until HTL or the
+/// skip list ends it. That costs extra copies and latency, not findability.
 fn put_routing_should_terminate(
     upstream_loc: Option<Location>,
     own_loc: Option<Location>,
