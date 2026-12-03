@@ -519,7 +519,7 @@ async fn kek_status(args: KekStatusArgs) -> Result<()> {
         KekCheckState::Unverified => println!(
             "KEK state: unverified (nothing settles it: no check value with only legacy \
              secrets, a mix of secrets that do and do not decrypt, or unreadable entries). \
-             Nothing is refused."
+             Nothing is refused, and mismatch protection is OFF until it settles."
         ),
         KekCheckState::Mismatch => println!(
             "KEK state: MISMATCH. This KEK is not the one that wrote the delegate secrets, so \
@@ -580,6 +580,12 @@ async fn kek_reset_cmd(args: KekResetArgs) -> Result<()> {
              nothing (these would be moved).",
             c.kek, c.legacy, c.undecryptable
         );
+        if args.legacy.cipher.is_none() {
+            eprintln!(
+                "If the node is started with --cipher / --nonce (or CIPHER / NONCE), stop and \
+                 pass the same here, or secrets under that cipher are counted as undecryptable."
+            );
+        }
         if c.kek > 0 {
             eprintln!(
                 "WARNING: some secrets DO decrypt under this KEK. The ones that do not may be \

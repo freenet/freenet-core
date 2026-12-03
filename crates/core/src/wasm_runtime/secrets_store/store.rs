@@ -3879,7 +3879,8 @@ pub(crate) fn establish_kek_check(
             ?census,
             "The node KEK could not be confirmed against its delegate secrets (no check \
              value, or some entries unreadable or undecryptable alongside ones that decrypt); \
-             no check is recorded and nothing is refused"
+             no check is recorded, nothing is refused, and mismatch protection is off until it \
+             settles. `freenet secrets kek-status` shows the census"
         ),
         KekCheckState::Mismatch => tracing::error!(
             secrets_dir = %secrets_dir.display(),
