@@ -6,8 +6,9 @@ name: Trial - free runners
 # runner, to find out whether the real job could move off Ubicloud (#6244). It
 # is not a required check and nothing waits on it. The real job is unchanged.
 #
-# `Unit & Integration` has no copy: on its one trial run the free runner shut
-# down during the tests (2026-12-02, job 143774630017; cause not established).
+# `Unit & Integration` has no copy: on its one trial run, test compilation hit
+# a mold duplicate-symbol link error and the free runner then shut down before
+# any test ran (2026-12-02, job 143774630017; causes not established).
 #
 # A TRIAL JOB STAYS GREEN WHEN ITS BUILD OR TESTS FAIL, so it does not read as
 # red CI on a PR. The failure shows as a warning annotation and as a
