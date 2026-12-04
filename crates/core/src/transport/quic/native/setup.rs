@@ -487,7 +487,9 @@ mod tests {
     use crate::config::GlobalRng;
     use crate::transport::demux::{PUNCH_FIRST_BYTE, PUNCH_LEN};
     use crate::transport::quic::native::punch::PUNCH_BUDGET_BYTES;
-    use crate::transport::quic::tests::{Pair, bounded, drive, pair};
+    use crate::transport::quic::tests::{
+        Pair, bounded, drive, other_hello_version, pair, pair_with, settings_with_hello,
+    };
 
     const SEED: u64 = 0x0059_40A4_B002;
     const LIMIT: Duration = Duration::from_secs(120);
@@ -578,6 +580,70 @@ mod tests {
             assert!(server.connection.closer().is_open());
             assert!(punches(&pair, a_addr, b_addr) >= 1);
             assert!(punches(&pair, b_addr, a_addr) >= 1);
+        });
+    }
+
+    /// A peer-to-peer native setup sends each endpoint's `hello_version`,
+    /// not `native_version::OWN`: the server decodes the client's
+    /// (`connect_native`) and the client decodes the server's
+    /// (`accept_native`).
+    #[test]
+    fn a_native_connection_carries_each_endpoints_hello_version() {
+        bounded(|| async {
+            let _seed = GlobalRng::seed_guard(SEED);
+            let (bytes, version) = other_hello_version();
+            let net = crate::transport::test_net::subnet();
+            let pair = pair_with(
+                "native-setup-version",
+                net.addr(1),
+                net.addr(2),
+                None,
+                settings_with_hello(bytes),
+            )
+            .await;
+            let waiters = Arc::new(NativeWaiters::default());
+            let (a, b, clock) = (pair.a.clone(), pair.b.clone(), pair.time.clone());
+            let (a_addr, b_addr) = (pair.a_addr, pair.b_addr);
+            let (a_key, b_key) = (pair.a_keys.public().clone(), pair.b_keys.public().clone());
+            let w = waiters.clone();
+            let (client, server) = drive(&pair.time, LIMIT, async move {
+                let router = route(&b, &w);
+                let deadline = clock.now() + Duration::from_secs(60);
+                let budgets = (PunchBudget::default(), PunchBudget::default());
+                let both = tokio::join!(
+                    connect_native(
+                        &a,
+                        &budgets.0,
+                        test_peer(b_addr, &b_key),
+                        0,
+                        &clock,
+                        deadline
+                    ),
+                    accept_native(
+                        &b,
+                        &w,
+                        &budgets.1,
+                        test_peer(a_addr, &a_key),
+                        0,
+                        &clock,
+                        deadline
+                    ),
+                );
+                router.abort();
+                both
+            })
+            .await;
+            let (client, server) = (client.expect("client"), server.expect("server"));
+            assert_eq!(
+                client.peer.hello.protoc_version, bytes,
+                "accept_native's Hello carries the server's hello_version"
+            );
+            assert_eq!(client.peer.version, version);
+            assert_eq!(
+                server.peer.hello.protoc_version, bytes,
+                "connect_native's Hello carries the client's hello_version"
+            );
+            assert_eq!(server.peer.version, version);
         });
     }
 
