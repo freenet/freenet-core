@@ -919,6 +919,11 @@ impl ContractRuntimeInterface for MockWasmRuntime {
                             UpdateData::State(s) => s.as_ref(),
                             UpdateData::Delta(d) => d.as_ref(),
                             UpdateData::StateAndDelta { state, .. } => state.as_ref(),
+                            UpdateData::RelatedState { .. }
+                            | UpdateData::RelatedDelta { .. }
+                            | UpdateData::RelatedStateAndDelta { .. } => continue,
+                            // `UpdateData` is `#[non_exhaustive]`; ignore
+                            // future variants, as the default merge does.
                             _ => continue,
                         };
                         out = sim_hooks::merge_by_version(&out, incoming);
