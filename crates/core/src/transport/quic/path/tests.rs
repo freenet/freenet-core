@@ -11507,6 +11507,11 @@ fn a_throttle_does_not_pause_idle_for_a_stream_that_stopped() {
         let meter = p.b.meter().expect("b reads data under a budget").clone();
         let idle = streaming_handle_idle_timeout();
         let limit = idle * super::inbound::THROTTLED_IDLE_PERIODS;
+        assert_eq!(
+            limit,
+            Duration::from_secs(120),
+            "the documented bound: 2 minutes at the production idle timeout"
+        );
         let total = 10_000u64;
         let age = max_inbound_stream_age(total);
         assert!(
