@@ -518,6 +518,9 @@ mod tests {
     fn latency_range_empty_is_fixed_latency() {
         let ms50 = Duration::from_millis(50);
         let config = FaultConfig::builder().latency_range(ms50..ms50).build();
+        // The builder stores a drawable range, not the empty one.
+        let stored = config.latency_range.clone().unwrap();
+        assert!(stored.start < stored.end, "stored {stored:?}");
         let rng = SimulationRng::new(42);
         for _ in 0..100 {
             assert_eq!(config.generate_latency(&rng), Some(ms50));
@@ -535,6 +538,8 @@ mod tests {
         let config = FaultConfig::builder()
             .latency_range(Duration::from_millis(80)..Duration::from_millis(20))
             .build();
+        let stored = config.latency_range.clone().unwrap();
+        assert!(stored.start < stored.end, "stored {stored:?}");
         let rng = SimulationRng::new(42);
         for _ in 0..100 {
             assert_eq!(
