@@ -35,7 +35,8 @@ use crate::contract::storages::Storage;
 use super::super::RuntimeResult;
 use super::super::secret_snapshots::{
     RestoreError, RetentionPolicy, SNAPSHOTS_DIR, SnapshotMetadata, list_snapshots,
-    restore_snapshot_file, snapshot_active_value, snapshot_dir_for, thin_snapshots,
+    restore_snapshot_file, snapshot_active_value, snapshot_dir_for, snapshot_dir_for_encoded,
+    thin_snapshots,
 };
 
 use super::kek_check::{self, BlobCensus, CheckAction, CheckFile, KekCheckState};
@@ -2632,10 +2633,11 @@ impl SecretsStore {
             tracing::warn!(path = %scope_path.display(), error = %e, "chmod scope dir tree failed");
         }
 
-        // Snapshot the prior value before an overwrite, mirroring
-        // `store_secret`'s durability discipline so an import that clobbers an
-        // existing secret stays reversible.
-        if self.snapshots_enabled
+        // Snapshot the prior value before an overwrite for Local scope only,
+        // mirroring `store_secret` (hosted per-user scope does not keep
+        // snapshots so user writes stay within the per-user quota).
+        let take_snapshots = self.snapshots_enabled && matches!(scope, SecretScope::Local);
+        if take_snapshots
             && secret_file_path.exists()
             && let Err(e) = snapshot_active_value(&scope_path, &encoded, &secret_file_path)
         {
@@ -2661,6 +2663,13 @@ impl SecretsStore {
         }
 
         self.add_to_index(delegate, &scope, *secret_hash)?;
+
+        if take_snapshots {
+            let snap_dir = snapshot_dir_for_encoded(&scope_path, &encoded);
+            if snap_dir.exists() {
+                thin_snapshots(&snap_dir, &self.retention, SystemTime::now());
+            }
+        }
         Ok(true)
     }
 
@@ -10534,6 +10543,152 @@ mod test {
         let out2 =
             reclaim_inactive_users(&secrets_dir, &db, normal_now, ttl, Some(prev), max_gap, 256);
         assert!(!out2.skipped_gap, "a normal interval gap does not skip");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn unmarked_hosted_user_gets_grace_period_and_legacy_snapshots_cleaned()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp_dir = tempfile::tempdir()?;
+        let secrets_dir = temp_dir.path().join("s");
+        std::fs::create_dir_all(&secrets_dir)?;
+        let db = create_test_db(temp_dir.path()).await;
+        let mut store = SecretsStore::new(secrets_dir.clone(), Default::default(), db.clone())?;
+
+        let delegate = Delegate::from((&vec![81].into(), &vec![].into()));
+        let (unmarked_id, unmarked_dek) = fresh_user(&secrets_dir, 0x81);
+        let (corrupt_id, corrupt_dek) = fresh_user(&secrets_dir, 0x82);
+        let secret_id = SecretsId::new(vec![83]);
+
+        store_one_user_secret(
+            &mut store,
+            delegate.key(),
+            &unmarked_id,
+            &unmarked_dek,
+            &secret_id,
+            b"legacy-user-val",
+        );
+        store_one_user_secret(
+            &mut store,
+            delegate.key(),
+            &corrupt_id,
+            &corrupt_dek,
+            &secret_id,
+            b"corrupt-marker-val",
+        );
+
+        // Plant a legacy `<delegate>/users/<uid>/.snapshots/` dir under the unmarked user.
+        let legacy_snaps = scope_user_dir(&secrets_dir, delegate.key(), &unmarked_id)
+            .join(crate::wasm_runtime::secret_snapshots::SNAPSHOTS_DIR)
+            .join(secret_id.encode());
+        std::fs::create_dir_all(&legacy_snaps)?;
+        std::fs::write(legacy_snaps.join("00000000000000001000"), b"old-user-snap")?;
+
+        // Plant a corrupt `.last_seen` for `corrupt_id`.
+        let corrupt_marker_dir = user_activity_dir(&secrets_dir, &corrupt_id);
+        std::fs::create_dir_all(&corrupt_marker_dir)?;
+        std::fs::write(corrupt_marker_dir.join(LAST_SEEN_FILE), b"not-a-timestamp")?;
+
+        let t0 = 7_000_000_000u64;
+        let ttl = 30 * 86_400;
+
+        // Pass 1: unmarked user gets `.last_seen = t0` (spared with full TTL grace),
+        // legacy user `.snapshots/` is removed while active secret survives, and
+        // corrupt marker is NOT overwritten.
+        let reclaimed_1 = reclaim_all(&secrets_dir, &db, t0, ttl);
+        assert_eq!(reclaimed_1, 0);
+        assert_eq!(read_user_last_seen(&secrets_dir, &unmarked_id), Some(t0));
+        assert!(
+            !legacy_snaps.parent().unwrap().exists(),
+            "legacy per-user .snapshots/ must be removed"
+        );
+        assert!(
+            scope_user_dir(&secrets_dir, delegate.key(), &unmarked_id)
+                .join(secret_id.encode())
+                .exists(),
+            "active secret of unmarked user must survive grace period"
+        );
+        assert_eq!(
+            std::fs::read_to_string(corrupt_marker_dir.join(LAST_SEEN_FILE))?,
+            "not-a-timestamp",
+            "corrupt marker must never be overwritten"
+        );
+
+        // Pass 2 after TTL expires: unmarked user (still inactive) is reclaimed,
+        // while corrupt-marker user stays conservatively spared.
+        let reclaimed_2 = reclaim_all(&secrets_dir, &db, t0 + ttl + 1, ttl);
+        assert_eq!(reclaimed_2, 1);
+        assert!(!scope_user_dir(&secrets_dir, delegate.key(), &unmarked_id).exists());
+        assert!(scope_user_dir(&secrets_dir, delegate.key(), &corrupt_id).exists());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn import_secret_by_hash_skips_user_snapshots_and_thins_local_snapshots()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp_dir = tempfile::tempdir()?;
+        let secrets_dir = temp_dir.path().join("s");
+        std::fs::create_dir_all(&secrets_dir)?;
+        let db = create_test_db(temp_dir.path()).await;
+        let mut store = SecretsStore::new(secrets_dir.clone(), Default::default(), db)?;
+        store.retention = RetentionPolicy {
+            keep_last: 2,
+            buckets: vec![],
+            max_age: None,
+            max_total_bytes: None,
+        };
+
+        let delegate = Delegate::from((&vec![84].into(), &vec![].into()));
+        let (cipher, nonce) = fresh_cipher();
+        store.register_delegate(delegate.key().clone(), cipher, nonce)?;
+
+        // User scope: overwrite via import_secret_by_hash must NOT create `.snapshots/`.
+        let ctx = UserSecretContext::from_token(b"import-user-no-snaps");
+        let secret_id = SecretsId::new(vec![85]);
+        let secret_hash = *secret_id.hash();
+        store.import_secret_by_hash(
+            delegate.key(),
+            &secret_hash,
+            ctx.scope(),
+            Zeroizing::new(b"v1".to_vec()),
+            true,
+        )?;
+        store.import_secret_by_hash(
+            delegate.key(),
+            &secret_hash,
+            ctx.scope(),
+            Zeroizing::new(b"v2".to_vec()),
+            true,
+        )?;
+        let user_snaps = scope_user_dir(&secrets_dir, delegate.key(), ctx.user_id())
+            .join(crate::wasm_runtime::secret_snapshots::SNAPSHOTS_DIR);
+        assert!(
+            !user_snaps.exists(),
+            "import_secret_by_hash must not create snapshots under SecretScope::User"
+        );
+
+        // Local scope: repeated overwrites snapshot and thin down to keep_last = 2.
+        for v in [b"a", b"b", b"c", b"d", b"e"] {
+            store.import_secret_by_hash(
+                delegate.key(),
+                &secret_hash,
+                SecretScope::Local,
+                Zeroizing::new(v.to_vec()),
+                true,
+            )?;
+        }
+        let local_snap_dir = snapshot_dir_for_encoded(
+            &secrets_dir.join(delegate.key().encode()),
+            &bs58::encode(secret_hash)
+                .with_alphabet(bs58::Alphabet::BITCOIN)
+                .into_string(),
+        );
+        let kept = crate::wasm_runtime::secret_snapshots::list_snapshots(&local_snap_dir)?;
+        assert_eq!(
+            kept.len(),
+            2,
+            "Local import_secret_by_hash must thin snapshots according to retention policy"
+        );
         Ok(())
     }
 

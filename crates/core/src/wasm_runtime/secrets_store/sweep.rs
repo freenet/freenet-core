@@ -45,7 +45,7 @@ use super::user::UserId;
 /// A `bs58(32-byte)` name is always 43–44 chars, so the literal `"users"` can
 /// never collide with a delegate dir, a `SecretsId` blob, or a `UserId` dir —
 /// every walk that filters on [`decode_bs58_32`] skips it automatically.
-pub(super) const USERS_DIR: &str = "users";
+pub(crate) const USERS_DIR: &str = "users";
 
 /// Per-user last-activity marker (#4561, P5 of #4381, inactive-user TTL).
 /// Lives at `<base>/users/<user_id>/.last_seen` (delegate-INDEPENDENT — one
@@ -160,7 +160,7 @@ pub(super) fn ensure_owner_only_tree(base: &Path, full: &Path) -> std::io::Resul
 /// to recognize delegate-dir names and secret-blob filenames (both are
 /// `bs58(<32-byte hash>)`) while rejecting every non-secret entry (`.keys`,
 /// `*.tmp`, `node_kek`, `kek_backend`, ...), none of which decode to 32 bytes.
-pub(super) fn decode_bs58_32(name: &str) -> Option<[u8; 32]> {
+pub(crate) fn decode_bs58_32(name: &str) -> Option<[u8; 32]> {
     let mut out = [0u8; 32];
     match bs58::decode(name)
         .with_alphabet(bs58::Alphabet::BITCOIN)
@@ -540,6 +540,68 @@ pub struct SweepOutcome {
 /// previous pass's `now`, `sweep_interval * SWEEP_MAX_GAP_INTERVAL_MULTIPLE`,
 /// and [`MAX_RECLAIMS_PER_SWEEP`]. `ttl == 0` is a no-op (callers also gate on
 /// `ttl > 0`).
+/// Discover hosted users that exist on disk under `<base>/<delegate>/users/<uid>/`
+/// without a `<base>/users/<uid>/.last_seen` marker (pre-#4577 users) and
+/// remove legacy per-user `.snapshots/` directories that predate #4561.
+///
+/// Safety:
+/// - Never deletes active user secrets or `.keys` registries.
+/// - Only removes `<delegate>/users/<uid>/.snapshots/` (real directory, never symlink).
+/// - Only seeds `.last_seen = now` when the marker file does NOT exist at all
+///   (`NotFound` via `symlink_metadata`), giving unmarked pre-#4577 users a
+///   full `ttl` grace period from discovery. A corrupt or unreadable existing
+///   marker file is never overwritten and continues to be skipped conservatively.
+fn discover_unmarked_users_and_clean_legacy_snapshots(base_path: &Path, now: u64) {
+    for key_bytes in enumerate_delegate_keys(base_path) {
+        let delegate_users_dir = base_path
+            .join(DelegateKey::new(key_bytes, CodeHash::from(&[0u8; 32])).encode())
+            .join(USERS_DIR);
+        let Ok(rd) = fs::read_dir(&delegate_users_dir) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            let is_dir = entry.file_type().map(|ft| ft.is_dir()).unwrap_or(false);
+            if !is_dir {
+                continue;
+            }
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            let Some(uid_bytes) = decode_bs58_32(&name) else {
+                continue;
+            };
+            let user_id = UserId::new(uid_bytes);
+
+            // Clean up legacy per-user `.snapshots/` directories (never created
+            // for `SecretScope::User` since #4561; bypassed the 4 MiB quota and
+            // never thinned).
+            let legacy_snaps = entry
+                .path()
+                .join(crate::wasm_runtime::secret_snapshots::SNAPSHOTS_DIR);
+            if let Ok(md) = fs::symlink_metadata(&legacy_snaps)
+                && md.file_type().is_dir()
+                && let Err(e) = fs::remove_dir_all(&legacy_snaps)
+            {
+                tracing::warn!(
+                    user_id = %user_id.encode(),
+                    dir = %legacy_snaps.display(),
+                    error = %e,
+                    "inactive-user sweep: failed to remove legacy user snapshots dir"
+                );
+            }
+
+            // Backfill `.last_seen = now` only when the marker file is absent.
+            let marker_path = user_activity_dir(base_path, &user_id).join(LAST_SEEN_FILE);
+            if matches!(
+                fs::symlink_metadata(&marker_path),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound
+            ) {
+                stamp_user_last_seen(base_path, &user_id, now, 0);
+            }
+        }
+    }
+}
+
 pub fn reclaim_inactive_users(
     base_path: &Path,
     db: &Storage,
@@ -580,6 +642,10 @@ pub fn reclaim_inactive_users(
             };
         }
     }
+
+    // Clean legacy per-user `.snapshots/` trees and seed `.last_seen = now`
+    // (full `ttl` grace period) for any unmarked pre-#4577 hosted users.
+    discover_unmarked_users_and_clean_legacy_snapshots(base_path, now);
 
     let mut reclaimed = 0usize;
     let mut capped = false;

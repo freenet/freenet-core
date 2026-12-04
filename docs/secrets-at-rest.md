@@ -307,6 +307,28 @@ This is the knob for "I want more history". The separate
 `FREENET_DISABLE_SECRET_SNAPSHOTS` variable turns snapshotting off
 entirely, which is the opposite.
 
+##### Global aggregate cap and background maintenance sweep
+
+A background maintenance sweep runs once 60 seconds after startup and every
+24 hours thereafter (skipped while a KEK mismatch guard is active or when
+`FREENET_DISABLE_SECRET_SNAPSHOTS` is set). Phase 1 applies the per-secret
+retention policy across all delegate `.snapshots/` directories, including
+dormant or superseded delegates that no longer receive writes. Phase 2
+enforces a node-wide aggregate snapshot cap controlled by
+`FREENET_SECRET_SNAPSHOT_TOTAL_BYTES`:
+
+| Value | Effect |
+|-------|--------|
+| unset, empty, or unparseable | 64 MiB default (unparseable values warn and keep the default) |
+| `0` | global aggregate cap **disabled** (per-secret thinning still runs) |
+| any other number | that many bytes across all delegate snapshots |
+
+When total snapshots exceed the global cap, the sweep evicts oldest-first
+from unregistered (superseded) delegates before registered delegates, while
+preserving at least 1 newest snapshot for every secret whose active blob
+still exists on disk. Active secret files, `.keys` registries, and
+`quarantine-*` directories are never touched.
+
 ##### Recovery is exempt
 
 `snapshot-restore` — both the CLI and the node runtime's restore path —
