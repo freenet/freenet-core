@@ -2,7 +2,7 @@
 //! endpoint (`/v{1,2}/hosted/domains/check?domain=`).
 //!
 //! Served only while custom domains are enabled, and only on the node's own
-//! hosts: a static allowed host (try.freenet.org, localhost, its bind address)
+//! hosts: a static allowed host (web.freenet.org, localhost, its bind address)
 //! or a custom-domain target. On a custom domain these paths are contract
 //! space like any other path; the middleware never calls in here for one.
 //!

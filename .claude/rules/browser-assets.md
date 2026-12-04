@@ -118,7 +118,7 @@ must be registered inside it. Nothing will fail if it is not, because
 routes it lists.
 
 Assets are deliberately NOT `no-store`: the reverse proxy in front of
-try.freenet.org (its `@assets` matcher) adds
+web.freenet.org, formerly try.freenet.org (its `@assets` matcher) adds
 `Cache-Control: public, max-age=31536000, immutable` to files directly under
 `assets/` and passes the node's header through alongside, so a `no-store` from
 the node would cancel that in the browser. Unhashed assets therefore stay

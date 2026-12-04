@@ -4,7 +4,7 @@
 //! names the web-container contract it should show:
 //!
 //! ```text
-//! www.example.com.            CNAME  try.freenet.org.
+//! www.example.com.            CNAME  web.freenet.org.
 //! _freenet.www.example.com.   TXT    "contract=<base58 contract instance id>"
 //! ```
 //!
@@ -1776,7 +1776,7 @@ enum HostClass {
 }
 
 /// Paths a custom host forwards unchanged. KEEP IN SYNC with the path
-/// allowlist of the public host's reverse proxy (try.freenet.org's Caddy
+/// allowlist of the public host's reverse proxy (the web.freenet.org / try.freenet.org Caddy
 /// site): these are the paths it exposes outside contract space, plus one
 /// addition, `/freenet-notify-sw.js`. A service worker must be served from the
 /// origin that registers it, and a custom domain is its own origin, so the

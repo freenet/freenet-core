@@ -528,7 +528,7 @@ impl Config {
 /// are content-hashed.
 ///
 /// Assets are deliberately not touched. Hashed assets are safe to cache, and
-/// the reverse proxy in front of try.freenet.org (its `@assets` matcher) adds
+/// the reverse proxy in front of web.freenet.org (its `@assets` matcher) adds
 /// `Cache-Control: public, max-age=31536000, immutable` to files directly under
 /// `assets/`. It passes the node's own `Cache-Control` through
 /// alongside, so a `no-store` from here would cancel that in the browser.
@@ -3884,7 +3884,7 @@ mod tests {
     /// (shell page, sandboxed HTML, raw HTML through `ServeFile`), and a header
     /// wired into only some of them would pass a handler-level test while the
     /// rest stayed cacheable. The asset cases pin the other half: a `no-store`
-    /// there would cancel try.freenet.org's immutable caching of hashed assets.
+    /// there would cancel web.freenet.org's immutable caching of hashed assets.
     /// Each case asserts a 200 and a body only its pipeline produces, so an
     /// early error response (which carries `no-store` of its own) cannot stand
     /// in for the success path it was meant to exercise.
