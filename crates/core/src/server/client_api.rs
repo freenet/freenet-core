@@ -412,8 +412,17 @@ impl HttpClientApi {
                 "/contract/{key}",
                 axum::routing::get(home_page::contract_detail),
             )
-            // Applies to the four dashboard routes above only.
+            // Applies to the dashboard routes above only.
             .route_layer(axum::middleware::from_fn(require_trusted_host))
+            // The dashboard's fonts and logo: public static files with no node
+            // data in them, so they sit outside the Host check. The connecting
+            // page (errors/assets/connecting.html) uses the logo and is served
+            // on contract requests, which can arrive on a hosted custom domain
+            // that the check would refuse.
+            .route(
+                "/dashboard-assets/{file}",
+                axum::routing::get(home_page::dashboard_asset),
+            )
             // Notification service worker, served at the origin root so its
             // default scope (`/`) covers every contract shell page. The shell
             // registers it to show notifications via showNotification() — the
@@ -3603,6 +3612,81 @@ mod tests {
             }
         }
         node.abort();
+    }
+
+    /// The dashboard's static assets are served through the real router, with
+    /// the right type and caching, and nothing outside the allowlist is.
+    /// Exercises the route registration itself, which the allowlist unit test
+    /// in `home_page.rs` cannot see.
+    #[tokio::test]
+    async fn dashboard_assets_are_served_by_the_router() {
+        use tower::ServiceExt;
+        let allowed_hosts: crate::server::AllowedHosts = crate::server::AllowedHosts::from(
+            crate::server::build_allowed_hosts(std::net::Ipv4Addr::LOCALHOST.into(), 7509, &[]),
+        );
+        for ((file, expected), host) in [
+            ("inter-latin.woff2", Some("font/woff2")),
+            ("ibm-plex-mono-400-latin.woff2", Some("font/woff2")),
+            ("ibm-plex-mono-600-latin.woff2", Some("font/woff2")),
+            ("freenet-logo.svg", Some("image/svg+xml")),
+            ("style.css", None),
+            ("OFL-Inter.txt", None),
+            ("..%2Fhome_page.rs", None),
+        ]
+        .into_iter()
+        // An untrusted Host too: the connecting page loads the logo on
+        // contract requests, which can come in on a hosted custom domain.
+        .flat_map(|case| [(case, "127.0.0.1:7509"), (case, "other.example:7509")])
+        {
+            let (_api, router) = HttpClientApi::as_router(&"127.0.0.1:0".parse().unwrap());
+            let router = router
+                .layer(Extension(allowed_hosts.clone()))
+                .layer(Extension(crate::server::AllowedSourceCidrs::default()));
+            let req = axum::http::Request::builder()
+                .uri(format!("/dashboard-assets/{file}"))
+                .header(axum::http::header::HOST, host)
+                .body(axum::body::Body::empty())
+                .unwrap();
+            let resp =
+                tokio::time::timeout(std::time::Duration::from_secs(10), router.oneshot(req))
+                    .await
+                    .unwrap_or_else(|_| panic!("{file} hung"))
+                    .unwrap();
+            match expected {
+                Some(content_type) => {
+                    assert_eq!(
+                        resp.status(),
+                        axum::http::StatusCode::OK,
+                        "{file} via {host}"
+                    );
+                    let header = |name| {
+                        resp.headers()
+                            .get(name)
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or_default()
+                            .to_string()
+                    };
+                    assert_eq!(
+                        header(axum::http::header::CONTENT_TYPE),
+                        content_type,
+                        "{file}"
+                    );
+                    assert!(
+                        header(axum::http::header::CACHE_CONTROL).contains("max-age"),
+                        "{file} should be cacheable"
+                    );
+                    assert_eq!(
+                        header(axum::http::header::X_CONTENT_TYPE_OPTIONS),
+                        "nosniff"
+                    );
+                }
+                None => assert_eq!(
+                    resp.status(),
+                    axum::http::StatusCode::NOT_FOUND,
+                    "{file} must not be served"
+                ),
+            }
+        }
     }
 
     /// The node dashboard pages (`/`, `/peer/..`, `/routing`, `/contract/..`) show the

@@ -1,72 +1,146 @@
-/* ── CSS Variables (dark mode default) ── */
-:root {
-  --bg-primary: #0c0d0f;
-  --bg-secondary: #141518;
-  --bg-tertiary: #1a1c20;
-  --bg-panel: rgba(20, 21, 24, 0.85);
-  --border-color: rgba(64, 66, 72, 0.35);
-  --text-primary: #edeeef;
-  --text-secondary: #94969a;
-  --text-muted: #585a5e;
-  --accent-primary: #0abab5;
-  --accent-light: #5eead4;
-  --accent-dark: #0d9488;
-  --font-mono:
-    'Iosevka', 'JetBrains Mono', 'Cascadia Code', 'Fira Code', 'SF Mono',
-    monospace;
-  --font-sans: 'Space Grotesk', 'DM Sans', system-ui, -apple-system, sans-serif;
-
-  /* Semantic status colours. These were referenced throughout as
-   * `var(--danger, #c0392b)` / `var(--warn, #b8860b)` but never DEFINED, so
-   * every call site silently rendered its hardcoded fallback — the same value
-   * in both themes, and #c0392b is poor contrast on the near-black ground.
-   * Defining them makes the fallbacks dead and lets each theme pick a value
-   * that actually reads against its own background. */
-  --danger: #ff6b6b;
-  --warn: #f0b653;
-  --ok: #34d399;
+/* ── Fonts ──
+ * Inter (UI) and IBM Plex Mono (technical values), latin subsets of the
+ * official releases, served from the node binary by /dashboard-assets/ (see
+ * home_page.rs dashboard_asset). Never fetched from a third party. `swap`
+ * rather than `optional`: the dashboard swaps <main> in place every few
+ * seconds instead of reloading, so a face that missed first paint would
+ * otherwise never be used for the life of the tab. Licences: assets/static/. */
+@font-face {
+  font-family: 'Inter';
+  src: url('/dashboard-assets/inter-latin.woff2') format('woff2');
+  font-weight: 100 900;
+  font-style: normal;
+  font-display: swap;
 }
-/* Light mode overrides.
+@font-face {
+  font-family: 'IBM Plex Mono';
+  src: url('/dashboard-assets/ibm-plex-mono-400-latin.woff2') format('woff2');
+  font-weight: 400;
+  font-style: normal;
+  font-display: swap;
+}
+/* Semibold, so bold technical values (metric numbers) use a real face rather
+ * than one the browser synthesises from the regular. A 500 request falls back
+ * to the regular, which is not synthesised either. */
+@font-face {
+  font-family: 'IBM Plex Mono';
+  src: url('/dashboard-assets/ibm-plex-mono-600-latin.woff2') format('woff2');
+  font-weight: 600 700;
+  font-style: normal;
+  font-display: swap;
+}
+/* ── Design tokens ──
+ * The Freenet design language v0.1 (freenet/design-language, tokens.css at
+ * 3c79f3f), the same --fn-* set freenet.org uses. Values are copied rather
+ * than imported because this CSS is inlined into the page and the dashboard
+ * must not fetch anything from outside the node.
  *
- * Three states, not two. `data-theme` is absent until the operator picks a
- * theme; only then is it stamped, and it then wins over the OS in BOTH
- * directions. Previously there was no way to record "I want dark" — the
- * toggle just removed the attribute — so an explicit dark choice on a
- * light-mode desktop was indistinguishable from having chosen nothing, and
- * would have been overridden by the media query below. `[data-theme='dark']`
- * exists to hold that choice. */
-[data-theme='light'] {
-  --bg-primary: #f7f5f2;
-  --bg-secondary: #eeebe6;
-  --bg-tertiary: #e5e0d9;
-  --bg-panel: rgba(255, 255, 255, 0.88);
-  --border-color: rgba(180, 175, 168, 0.4);
-  --text-primary: #1a1816;
-  --text-secondary: #5c5955;
-  --text-muted: #8c8985;
-  /* Darker on a light ground: the dark-theme values wash out on #f7f5f2. */
-  --danger: #b3261e;
-  --warn: #8a5a00;
-  --ok: #1f6b3f;
-}
+ * Three states, not two: follow the OS, explicit light, explicit dark.
+ * dashboard.js stamps the RESOLVED theme on <html> (so `data-theme` is set on
+ * every page once it runs) and keeps the operator's choice, if any, in
+ * localStorage; an explicit choice wins over the OS in BOTH directions (see
+ * theme_preference.test.mjs). The media-query block below covers the moment
+ * before the script runs. Dark is the default when the OS expresses no
+ * preference. */
+:root {
+  color-scheme: dark;
+  --fn-canvas: #101e27;
+  --fn-surface: #172a34;
+  --fn-subtle: #1c333d;
+  --fn-raised: #203842;
+  --fn-text: #e7efee;
+  --fn-muted: #aabfc5;
+  --fn-border: #344e58;
+  --fn-control-border: #72929a;
+  --fn-accent: #90c7d2;
+  --fn-accent-hover: #b7dfe4;
+  --fn-on-accent: #102b37;
+  --fn-selected: #294955;
+  --fn-focus: #92d1e6;
+  --fn-success: #a5c99c;
+  --fn-warning: #e5c184;
+  --fn-danger: #f3a8ab;
+  --fn-route: #82b0af;
+  --fn-node: #a9c6d0;
+  /* Dashboard-only extensions, in the same muted register: governance has
+   * five states, and the shared palette has three status hues. */
+  --dash-caution: #eda77e;
+  --dash-banned: #e2a6cb;
+  --fn-shadow: 0 4px 16px #0000001f;
 
-/* Follow the OS when the operator has expressed no preference. Without this
- * the dashboard was dark for everyone until they found the sun icon, no
- * matter what their system was set to. Guarded on `:not([data-theme='dark'])`
- * so an explicit dark choice survives a light-mode OS. */
+  --font-sans: 'Inter', system-ui, -apple-system, 'Segoe UI', sans-serif;
+  --font-mono:
+    'IBM Plex Mono', ui-monospace, SFMono-Regular, Consolas, monospace;
+  --radius-sm: 0.375rem;
+  --radius-md: 0.625rem;
+  --radius-lg: 0.875rem;
+
+  /* The dashboard's own role names, mapped onto the tokens. */
+  --bg-primary: var(--fn-canvas);
+  --bg-secondary: var(--fn-surface);
+  --bg-tertiary: var(--fn-subtle);
+  --bg-panel: var(--fn-surface);
+  --border-color: var(--fn-border);
+  --text-primary: var(--fn-text);
+  --text-secondary: var(--fn-muted);
+  /* Was a third, dimmer step (#585a5e, 2.9:1 on the dark ground, under AA).
+   * The design language has two text steps; muted is the lower one. */
+  --text-muted: var(--fn-muted);
+  --accent-primary: var(--fn-accent);
+  --accent-light: var(--fn-accent);
+  --accent-dark: var(--fn-accent-hover);
+  --danger: var(--fn-danger);
+  --warn: var(--fn-warning);
+  --ok: var(--fn-success);
+}
+[data-theme='light'] {
+  color-scheme: light;
+  --fn-canvas: #f7f8f6;
+  --fn-surface: #ffffff;
+  --fn-subtle: #eef3f1;
+  --fn-raised: #ffffff;
+  --fn-text: #173442;
+  --fn-muted: #49616c;
+  --fn-border: #d0dcdb;
+  --fn-control-border: #778f96;
+  --fn-accent: #245f73;
+  --fn-accent-hover: #194b5d;
+  --fn-on-accent: #ffffff;
+  --fn-selected: #dceae9;
+  --fn-focus: #246d94;
+  --fn-success: #356347;
+  --fn-warning: #805719;
+  --fn-danger: #a03242;
+  --fn-route: #357e8a;
+  --fn-node: #30586b;
+  --dash-caution: #934a1e;
+  --dash-banned: #883466;
+  --fn-shadow: 0 4px 16px #1734420b;
+}
 @media (prefers-color-scheme: light) {
   :root:not([data-theme='dark']) {
-    --bg-primary: #f7f5f2;
-    --bg-secondary: #eeebe6;
-    --bg-tertiary: #e5e0d9;
-    --bg-panel: rgba(255, 255, 255, 0.88);
-    --border-color: rgba(180, 175, 168, 0.4);
-    --text-primary: #1a1816;
-    --text-secondary: #5c5955;
-    --text-muted: #8c8985;
-    --danger: #b3261e;
-    --warn: #8a5a00;
-    --ok: #1f6b3f;
+    color-scheme: light;
+    --fn-canvas: #f7f8f6;
+    --fn-surface: #ffffff;
+    --fn-subtle: #eef3f1;
+    --fn-raised: #ffffff;
+    --fn-text: #173442;
+    --fn-muted: #49616c;
+    --fn-border: #d0dcdb;
+    --fn-control-border: #778f96;
+    --fn-accent: #245f73;
+    --fn-accent-hover: #194b5d;
+    --fn-on-accent: #ffffff;
+    --fn-selected: #dceae9;
+    --fn-focus: #246d94;
+    --fn-success: #356347;
+    --fn-warning: #805719;
+    --fn-danger: #a03242;
+    --fn-route: #357e8a;
+    --fn-node: #30586b;
+    --dash-caution: #934a1e;
+    --dash-banned: #883466;
+    --fn-shadow: 0 4px 16px #1734420b;
   }
 }
 * {
@@ -80,61 +154,6 @@ body {
   color: var(--text-primary);
   line-height: 1.5;
 }
-/* Subtle warm background with dot-grid texture */
-body::before {
-  content: '';
-  position: fixed;
-  top: 0;
-  left: 0;
-  right: 0;
-  bottom: 0;
-  background:
-    radial-gradient(
-      ellipse at 30% 20%,
-      rgba(224, 220, 210, 0.03) 0%,
-      transparent 55%
-    ),
-    radial-gradient(
-      ellipse at 70% 60%,
-      rgba(10, 186, 181, 0.04) 0%,
-      transparent 50%
-    );
-  pointer-events: none;
-  z-index: 0;
-}
-body::after {
-  content: '';
-  position: fixed;
-  top: 0;
-  left: 0;
-  right: 0;
-  bottom: 0;
-  background-image: radial-gradient(
-    rgba(255, 255, 255, 0.015) 1px,
-    transparent 1px
-  );
-  background-size: 24px 24px;
-  pointer-events: none;
-  z-index: 0;
-  opacity: 0.6;
-}
-[data-theme='light'] body::before {
-  background:
-    radial-gradient(
-      ellipse at 30% 20%,
-      rgba(180, 175, 165, 0.06) 0%,
-      transparent 55%
-    ),
-    radial-gradient(
-      ellipse at 70% 60%,
-      rgba(10, 186, 181, 0.04) 0%,
-      transparent 50%
-    );
-}
-[data-theme='light'] body::after {
-  background-image: radial-gradient(rgba(0, 0, 0, 0.025) 1px, transparent 1px);
-  opacity: 0.5;
-}
 header {
   display: flex;
   justify-content: space-between;
@@ -142,7 +161,6 @@ header {
   padding: 0.75rem 1.5rem;
   background: var(--bg-panel);
   border-bottom: 1px solid var(--border-color);
-  backdrop-filter: blur(10px);
   position: relative;
   z-index: 1;
 }
@@ -163,29 +181,23 @@ header {
   height: 28px;
 }
 .header-title {
-  font-family: var(--font-mono);
+  /* Solid Inter 600, -0.025em, normal case: the design language's proposed
+   * wordmark, as on freenet.org. Was gradient-filled uppercase monospace. */
+  color: var(--fn-text);
+  font-family: var(--font-sans);
   font-weight: 600;
   font-size: 1.1rem;
-  letter-spacing: -0.02em;
-  background: linear-gradient(
-    135deg,
-    var(--accent-light) 0%,
-    var(--accent-primary) 50%,
-    var(--accent-dark) 100%
-  );
-  -webkit-background-clip: text;
-  -webkit-text-fill-color: transparent;
-  background-clip: text;
+  letter-spacing: -0.025em;
 }
 .header-scope {
-  font-family: var(--font-mono);
+  font-family: var(--font-sans);
   font-size: 0.75rem;
   font-weight: 500;
   color: var(--accent-light);
-  background: rgba(94, 234, 212, 0.1);
+  background: color-mix(in srgb, var(--fn-accent) 10%, transparent);
   padding: 0.15rem 0.5rem;
   border-radius: 4px;
-  border: 1px solid rgba(94, 234, 212, 0.2);
+  border: 1px solid color-mix(in srgb, var(--fn-accent) 20%, transparent);
   text-transform: uppercase;
   letter-spacing: 0.05em;
 }
@@ -193,14 +205,14 @@ header {
   font-size: 0.65rem;
   color: var(--text-muted);
   text-transform: uppercase;
-  font-family: var(--font-mono);
+  font-family: var(--font-sans);
   margin-right: 0.3rem;
 }
 .pub-key {
   font-family: var(--font-mono);
   font-size: 0.7rem;
   color: var(--text-secondary);
-  background: rgba(139, 148, 158, 0.08);
+  background: color-mix(in srgb, var(--fn-muted) 8%, transparent);
   padding: 0.15rem 0.5rem;
   border-radius: 4px 0 0 4px;
   border: 1px solid var(--border-color);
@@ -214,10 +226,10 @@ header {
   color: var(--accent-light);
 }
 .copy-btn {
-  font-family: var(--font-mono);
+  font-family: var(--font-sans);
   font-size: 0.7rem;
   color: var(--text-secondary);
-  background: rgba(139, 148, 158, 0.08);
+  background: color-mix(in srgb, var(--fn-muted) 8%, transparent);
   border: 1px solid var(--border-color);
   border-left: none;
   border-radius: 0 4px 4px 0;
@@ -227,10 +239,10 @@ header {
 }
 .copy-btn:hover {
   color: var(--accent-light);
-  background: rgba(94, 234, 212, 0.1);
+  background: color-mix(in srgb, var(--fn-accent) 10%, transparent);
 }
 .badge {
-  background: rgba(10, 186, 181, 0.15);
+  background: color-mix(in srgb, var(--fn-accent) 15%, transparent);
   color: var(--accent-light);
   padding: 0.15rem 0.5rem;
   border-radius: 12px;
@@ -239,7 +251,7 @@ header {
   font-family: var(--font-mono);
 }
 .uptime {
-  font-family: var(--font-mono);
+  font-family: var(--font-sans);
   font-size: 0.85rem;
 }
 main {
@@ -255,22 +267,21 @@ main {
 .card {
   background: var(--bg-panel);
   border: 1px solid var(--border-color);
-  border-radius: 12px;
+  border-radius: var(--radius-lg);
   padding: 1rem 1.25rem;
-  backdrop-filter: blur(10px);
-  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.12);
 }
 .card-muted {
   background: var(--bg-secondary);
 }
 .card h2 {
-  font-size: 0.85rem;
-  color: var(--text-secondary);
-  text-transform: uppercase;
-  letter-spacing: 0.05em;
+  /* Sentence-case Inter 600, the design language's small heading. Was
+   * uppercase tracked monospace. */
+  font-size: 1rem;
+  color: var(--text-primary);
+  letter-spacing: -0.01em;
   margin-bottom: 0.75rem;
-  font-family: var(--font-mono);
-  font-weight: 500;
+  font-family: var(--font-sans);
+  font-weight: 600;
 }
 .card-header {
   display: flex;
@@ -311,12 +322,10 @@ main {
   flex-shrink: 0;
 }
 .dot-green {
-  background: #34d399;
-  box-shadow: 0 0 8px rgba(52, 211, 153, 0.5);
+  background: var(--fn-success);
 }
 .dot-yellow {
-  background: #fbbf24;
-  box-shadow: 0 0 8px rgba(251, 191, 36, 0.5);
+  background: var(--fn-warning);
 }
 .spinner {
   width: 20px;
@@ -342,28 +351,14 @@ main {
     transform: translateY(0);
   }
 }
-@keyframes you-pulse {
-  0%,
-  100% {
-    r: 6;
-  }
-  50% {
-    r: 8.5;
-  }
-}
 .warning {
-  background: rgba(251, 191, 36, 0.1);
-  border: 1px solid rgba(251, 191, 36, 0.3);
+  background: color-mix(in srgb, var(--fn-warning) 10%, transparent);
+  border: 1px solid color-mix(in srgb, var(--fn-warning) 30%, transparent);
   border-radius: 6px;
   padding: 0.75rem 1rem;
   margin: 0.75rem 0;
   font-size: 0.9rem;
-  color: #fbbf24;
-}
-[data-theme='light'] .warning {
-  color: #92400e;
-  background: rgba(251, 191, 36, 0.12);
-  border-color: rgba(251, 191, 36, 0.4);
+  color: var(--fn-warning);
 }
 .warning ul {
   margin: 0.5rem 0 0 1.25rem;
@@ -387,24 +382,17 @@ main {
   margin-top: 0.5rem;
 }
 .nat-fail {
-  color: #f87171;
+  color: var(--fn-danger);
   font-weight: 500;
 }
-[data-theme='light'] .nat-fail {
-  color: #dc2626;
-}
 .nat-advice {
-  background: rgba(248, 113, 113, 0.1);
-  border: 1px solid rgba(248, 113, 113, 0.3);
+  background: color-mix(in srgb, var(--fn-danger) 10%, transparent);
+  border: 1px solid color-mix(in srgb, var(--fn-danger) 30%, transparent);
   border-radius: 6px;
   padding: 0.5rem 0.75rem;
   margin-top: 0.5rem;
   font-size: 0.85rem;
-  color: #f87171;
-}
-[data-theme='light'] .nat-advice {
-  color: #b91c1c;
-  background: rgba(248, 113, 113, 0.08);
+  color: var(--fn-danger);
 }
 .nat-recent {
   color: var(--text-muted);
@@ -420,47 +408,28 @@ main {
   vertical-align: middle;
 }
 .nat-verdict-good {
-  background: rgba(52, 211, 153, 0.15);
-  color: #34d399;
+  background: color-mix(in srgb, var(--fn-success) 15%, transparent);
+  color: var(--fn-success);
 }
 .nat-verdict-bad {
-  background: rgba(248, 113, 113, 0.15);
-  color: #f87171;
+  background: color-mix(in srgb, var(--fn-danger) 15%, transparent);
+  color: var(--fn-danger);
 }
 .nat-verdict-warn {
-  background: rgba(251, 191, 36, 0.15);
-  color: #fbbf24;
-}
-[data-theme='light'] .nat-verdict-good {
-  color: #059669;
-  background: rgba(5, 150, 105, 0.1);
-}
-[data-theme='light'] .nat-verdict-bad {
-  color: #dc2626;
-  background: rgba(220, 38, 38, 0.1);
-}
-[data-theme='light'] .nat-verdict-warn {
-  color: #d97706;
-  background: rgba(217, 119, 6, 0.1);
+  background: color-mix(in srgb, var(--fn-warning) 15%, transparent);
+  color: var(--fn-warning);
 }
 .diagnostics {
-  background: rgba(251, 191, 36, 0.1);
-  border: 1px solid rgba(251, 191, 36, 0.3);
+  background: color-mix(in srgb, var(--fn-warning) 10%, transparent);
+  border: 1px solid color-mix(in srgb, var(--fn-warning) 30%, transparent);
   border-radius: 6px;
   padding: 0.75rem 1rem;
   margin-top: 0.75rem;
 }
 .diagnostics h3 {
-  color: #fbbf24;
+  color: var(--fn-warning);
   font-size: 0.9rem;
   margin-bottom: 0.4rem;
-}
-[data-theme='light'] .diagnostics h3 {
-  color: #92400e;
-}
-[data-theme='light'] .diagnostics {
-  color: #78350f;
-  background: rgba(251, 191, 36, 0.12);
 }
 .diagnostics ul {
   padding-left: 1.2rem;
@@ -475,18 +444,13 @@ main {
 /* Stale-assets warning bar (#4289): shown by the JS only when the served
    page's compile-time version differs from the live runtime version. */
 .version-banner {
-  background: rgba(248, 113, 113, 0.15);
-  border-bottom: 2px solid rgba(248, 113, 113, 0.5);
-  color: #f87171;
+  background: color-mix(in srgb, var(--fn-danger) 15%, transparent);
+  border-bottom: 2px solid color-mix(in srgb, var(--fn-danger) 50%, transparent);
+  color: var(--fn-danger);
   padding: 0.6rem 1.5rem;
   font-size: 0.9rem;
   font-weight: 500;
   text-align: center;
-}
-[data-theme='light'] .version-banner {
-  color: #b91c1c;
-  background: rgba(220, 38, 38, 0.1);
-  border-bottom-color: rgba(220, 38, 38, 0.4);
 }
 .attempts {
   color: var(--text-muted);
@@ -506,7 +470,7 @@ main {
 .tf-input {
   flex: 1 1 12rem;
   min-width: 0;
-  font-family: var(--font-mono);
+  font-family: var(--font-sans);
   font-size: 0.8rem;
   color: var(--text-primary);
   background: var(--bg-tertiary);
@@ -519,7 +483,7 @@ main {
   outline-offset: 1px;
 }
 .tf-status {
-  font-family: var(--font-mono);
+  font-family: var(--font-sans);
   font-size: 0.72rem;
   color: var(--text-muted);
   /* Deliberately NOT `nowrap`. This string embeds three row counts, and the
@@ -531,17 +495,17 @@ main {
      scrolling this change set out to fix. Let it wrap instead. */
 }
 .tf-toggle {
-  font-family: var(--font-mono);
+  font-family: var(--font-sans);
   font-size: 0.72rem;
   color: var(--accent-light);
-  background: rgba(94, 234, 212, 0.1);
-  border: 1px solid rgba(94, 234, 212, 0.25);
+  background: color-mix(in srgb, var(--fn-accent) 10%, transparent);
+  border: 1px solid color-mix(in srgb, var(--fn-accent) 25%, transparent);
   border-radius: 5px;
   padding: 0.3rem 0.6rem;
   cursor: pointer;
 }
 .tf-toggle:hover {
-  background: rgba(94, 234, 212, 0.18);
+  background: color-mix(in srgb, var(--fn-accent) 18%, transparent);
 }
 
 .table-wrap {
@@ -608,7 +572,7 @@ code {
   font-family: var(--font-mono);
 }
 .op-ok {
-  color: #34d399;
+  color: var(--fn-success);
   font-weight: 600;
 }
 .op-ok::before {
@@ -627,9 +591,6 @@ code {
 }
 .op-fail::before {
   content: '\2717 ';
-}
-[data-theme='light'] .op-ok {
-  color: #059669;
 }
 .op-count {
   color: var(--text-primary);
@@ -659,10 +620,6 @@ code {
 .link-list a:hover {
   text-decoration: underline;
 }
-[data-theme='light'] .app-list a,
-[data-theme='light'] .link-list a {
-  color: var(--accent-primary);
-}
 .note {
   color: var(--text-secondary);
   font-size: 0.8rem;
@@ -684,37 +641,24 @@ code {
   flex-shrink: 0;
 }
 .health-good {
-  background: rgba(52, 211, 153, 0.12);
-  border: 1px solid rgba(52, 211, 153, 0.3);
-  color: #34d399;
-}
-[data-theme='light'] .health-good {
-  color: #059669;
-  background: rgba(52, 211, 153, 0.1);
+  background: color-mix(in srgb, var(--fn-success) 12%, transparent);
+  border: 1px solid color-mix(in srgb, var(--fn-success) 30%, transparent);
+  color: var(--fn-success);
 }
 .health-degraded {
-  background: rgba(251, 191, 36, 0.1);
-  border: 1px solid rgba(251, 191, 36, 0.3);
-  color: #fbbf24;
-}
-[data-theme='light'] .health-degraded {
-  color: #92400e;
+  background: color-mix(in srgb, var(--fn-warning) 10%, transparent);
+  border: 1px solid color-mix(in srgb, var(--fn-warning) 30%, transparent);
+  color: var(--fn-warning);
 }
 .health-connecting {
-  background: rgba(10, 186, 181, 0.08);
-  border: 1px solid rgba(10, 186, 181, 0.2);
+  background: color-mix(in srgb, var(--fn-accent) 8%, transparent);
+  border: 1px solid color-mix(in srgb, var(--fn-accent) 20%, transparent);
   color: var(--accent-light);
 }
-[data-theme='light'] .health-connecting {
-  color: var(--accent-dark);
-}
 .health-trouble {
-  background: rgba(248, 113, 113, 0.1);
-  border: 1px solid rgba(248, 113, 113, 0.3);
-  color: #f87171;
-}
-[data-theme='light'] .health-trouble {
-  color: #b91c1c;
+  background: color-mix(in srgb, var(--fn-danger) 10%, transparent);
+  border: 1px solid color-mix(in srgb, var(--fn-danger) 30%, transparent);
+  color: var(--fn-danger);
 }
 /* ── Demoted diagnostics (when connected) ── */
 .diagnostics-muted {
@@ -724,7 +668,7 @@ code {
 }
 .diagnostics-muted summary {
   cursor: pointer;
-  font-family: var(--font-mono);
+  font-family: var(--font-sans);
 }
 .diagnostics-muted summary:hover {
   color: var(--text-secondary);
@@ -764,15 +708,12 @@ code {
   font-family: var(--font-mono);
   color: var(--accent-light);
 }
-[data-theme='light'] .metric-value {
-  color: var(--accent-primary);
-}
 .metric-label {
   display: block;
-  font-size: 0.65rem;
+  font-size: 0.75rem;
   color: var(--text-secondary);
   text-transform: uppercase;
-  font-family: var(--font-mono);
+  font-family: var(--font-sans);
   margin-top: 0.2rem;
 }
 /* ── Server-rendered SVG charts (home_page/charts.rs), shared by every page ── */
@@ -820,7 +761,7 @@ svg.mchart text {
   color: var(--text-secondary);
   font-weight: 500;
   text-transform: uppercase;
-  font-family: var(--font-mono);
+  font-family: var(--font-sans);
 }
 .bw-now {
   display: flex;
@@ -989,7 +930,7 @@ svg.mchart .bw-hit:hover {
   color: var(--text-secondary);
   font-weight: 500;
   text-transform: uppercase;
-  font-family: var(--font-mono);
+  font-family: var(--font-sans);
 }
 .transfer-value {
   font-size: 1.1rem;
@@ -1006,14 +947,8 @@ svg.mchart .bw-hit:hover {
 .note a {
   color: var(--accent-light);
 }
-[data-theme='light'] .note a {
-  color: var(--accent-primary);
-}
 .ext-link {
   color: var(--accent-light);
-}
-[data-theme='light'] .ext-link {
-  color: var(--accent-primary);
 }
 p {
   margin-bottom: 0.5rem;
@@ -1030,8 +965,115 @@ p:last-child {
 .ring-svg {
   display: block;
 }
-.ring-svg circle:first-child {
-  stroke: var(--text-muted) !important;
+/* Ring drawing (cards.rs build_ring_svg). Drawn, not glowing: fine lines,
+ * restrained token colours, hierarchy from weight and opacity. Every peer,
+ * gateways included, sits on the one outer ring. */
+.ring-track {
+  fill: none;
+  stroke: var(--fn-control-border);
+  stroke-width: 1;
+}
+.ring-label {
+  fill: var(--fn-muted);
+  font-family: var(--font-mono);
+  font-size: 9px;
+  letter-spacing: 0.18em;
+}
+.ring-arc {
+  fill: none;
+  stroke: var(--fn-route);
+  stroke-opacity: 0.5;
+  stroke-linecap: round;
+}
+.ring-arc-gw {
+  /* Gateways are told apart by line style and a hollow marker, not by the
+   * warning hue, which elsewhere on the page means a status. */
+  stroke-dasharray: 3 3;
+}
+.ring-peer {
+  fill: var(--fn-node);
+}
+.ring-peer-gw {
+  fill: var(--fn-surface);
+  stroke: var(--fn-node);
+  stroke-width: 1.5;
+}
+.ring-hosted {
+  fill: var(--fn-success);
+  /* Translucent so flagged contracts stand out, but kept above the 3:1 a
+   * meaningful graphic needs against the card surface. */
+  fill-opacity: 0.75;
+}
+.ring-gov-arc {
+  fill: none;
+  stroke-width: 1.2;
+  stroke-opacity: 0.7;
+}
+.ring-gov-label {
+  font-family: var(--font-mono);
+  font-size: 9px;
+  font-weight: 500;
+}
+.ring-gov-dot.ring-gov-normal,
+.ring-gov-label.ring-gov-normal {
+  fill: var(--fn-success);
+}
+.ring-gov-label.ring-gov-borderline {
+  fill: var(--fn-warning);
+}
+/* Borderline is drawn hollow and the evicting states filled: a non-colour
+ * cue that replaces the glow which used to separate them. */
+.ring-gov-dot.ring-gov-borderline {
+  fill: var(--fn-surface);
+  stroke: var(--fn-warning);
+  stroke-width: 1.5;
+}
+.ring-gov-dot.ring-gov-wouldevict,
+.ring-gov-label.ring-gov-wouldevict {
+  fill: var(--dash-caution);
+}
+.ring-gov-dot.ring-gov-evicted,
+.ring-gov-label.ring-gov-evicted {
+  fill: var(--fn-danger);
+}
+.ring-gov-dot.ring-gov-banned,
+.ring-gov-label.ring-gov-banned {
+  fill: var(--dash-banned);
+}
+/* Banned also gets an ink outline, so it does not rely on its hue alone to
+ * stand apart from Evicted. */
+.ring-gov-dot.ring-gov-banned {
+  stroke: var(--fn-text);
+  stroke-width: 1.5;
+}
+.ring-gov-arc.ring-gov-normal {
+  stroke: var(--fn-success);
+}
+.ring-gov-arc.ring-gov-borderline {
+  stroke: var(--fn-warning);
+}
+.ring-gov-arc.ring-gov-wouldevict {
+  stroke: var(--dash-caution);
+}
+.ring-gov-arc.ring-gov-evicted {
+  stroke: var(--fn-danger);
+}
+.ring-gov-arc.ring-gov-banned {
+  stroke: var(--dash-banned);
+}
+.you-dot {
+  /* Green, as before the restyle: accent is too close to the peer colour
+   * (--fn-node) to tell "you" from a peer by colour. */
+  fill: var(--fn-success);
+  stroke: var(--fn-canvas);
+  stroke-width: 1.5;
+}
+.you-label {
+  fill: var(--fn-success);
+  font-family: var(--font-mono);
+  font-size: 9px;
+  font-weight: 500;
+  letter-spacing: 0.05em;
 }
 .ring-legend {
   display: flex;
@@ -1052,20 +1094,21 @@ p:last-child {
   display: inline-block;
 }
 .ring-dot-self {
-  background: #43c178;
+  background: var(--fn-success);
 }
 .ring-dot-peer {
-  background: #66d9ff;
+  background: var(--fn-node);
 }
 .ring-dot-gw {
-  background: #ffb610;
+  background: var(--fn-surface);
+  box-shadow: inset 0 0 0 1.5px var(--fn-node);
 }
 .ring-dot-contract-normal {
-  background: #43c178;
+  background: var(--fn-success);
   opacity: 0.55;
 }
 .ring-dot-contract-flagged {
-  background: #ff667a;
+  background: var(--fn-danger);
 }
 .theme-btn {
   background: none;
@@ -1233,11 +1276,8 @@ p:last-child {
   outline: none;
 }
 
-/* "You" marker: subtle pulse */
-.ring-svg .you-dot {
-  animation: you-pulse 3s ease-in-out infinite;
-  transform-origin: center;
-}
+/* The "You" marker used to pulse forever. The design language rules out
+ * perpetual decorative motion; it is set apart by colour and size instead. */
 
 /* Peer table: fade-in rows */
 .peer-table tbody tr {
@@ -1327,30 +1367,24 @@ table.sortable thead th.sort-desc::after {
   outline-offset: 2px;
 }
 .copy-key.copied {
-  color: #34d399;
-}
-[data-theme='light'] .copy-key.copied {
-  color: #059669;
+  color: var(--fn-success);
 }
 /* ── Update-available badge in header ── */
 .update-badge {
-  background: rgba(52, 211, 153, 0.15);
-  color: #34d399;
-  border: 1px solid rgba(52, 211, 153, 0.35);
+  background: color-mix(in srgb, var(--fn-success) 15%, transparent);
+  color: var(--fn-success);
+  border: 1px solid color-mix(in srgb, var(--fn-success) 35%, transparent);
   padding: 0.15rem 0.5rem;
   border-radius: 12px;
   font-size: 0.75rem;
   font-weight: 500;
-  font-family: var(--font-mono);
+  font-family: var(--font-sans);
   text-decoration: none;
   margin-left: 0.25rem;
 }
 .update-badge:hover {
-  background: rgba(52, 211, 153, 0.25);
+  background: color-mix(in srgb, var(--fn-success) 25%, transparent);
   text-decoration: none;
-}
-[data-theme='light'] .update-badge {
-  color: #059669;
 }
 .update-badge[hidden] {
   display: none;
@@ -1374,14 +1408,13 @@ table.sortable thead th.sort-desc::after {
   padding: 0.5rem 0.9rem;
   border-radius: 6px;
   font-size: 0.85rem;
-  font-family: var(--font-mono);
-  backdrop-filter: blur(10px);
+  font-family: var(--font-sans);
   box-shadow: 0 4px 12px rgba(0, 0, 0, 0.25);
   animation: toast-in 0.18s ease-out;
 }
 .toast.toast-error {
-  color: #f87171;
-  border-color: rgba(248, 113, 113, 0.4);
+  color: var(--fn-danger);
+  border-color: color-mix(in srgb, var(--fn-danger) 40%, transparent);
 }
 @keyframes toast-in {
   from {
@@ -1396,7 +1429,7 @@ table.sortable thead th.sort-desc::after {
 
 /* ── Governance card (Phase 4.5) ───────────────────────────────────── */
 .g-mode {
-  font-family: var(--font-mono);
+  font-family: var(--font-sans);
   font-size: 0.7rem;
   padding: 0.15rem 0.5rem;
   border-radius: 3px;
@@ -1405,19 +1438,19 @@ table.sortable thead th.sort-desc::after {
   margin-left: auto;
 }
 .g-mode-dry-run {
-  background: rgba(255, 182, 16, 0.15);
-  color: #ffb610;
-  border: 1px solid rgba(255, 182, 16, 0.35);
+  background: color-mix(in srgb, var(--fn-warning) 15%, transparent);
+  color: var(--fn-warning);
+  border: 1px solid color-mix(in srgb, var(--fn-warning) 35%, transparent);
 }
 .g-mode-enforce {
-  background: rgba(255, 102, 122, 0.15);
-  color: #ff667a;
-  border: 1px solid rgba(255, 102, 122, 0.35);
+  background: color-mix(in srgb, var(--fn-danger) 15%, transparent);
+  color: var(--fn-danger);
+  border: 1px solid color-mix(in srgb, var(--fn-danger) 35%, transparent);
 }
 .g-mode-off {
-  background: rgba(148, 163, 184, 0.15);
+  background: color-mix(in srgb, var(--fn-muted) 15%, transparent);
   color: var(--text-secondary);
-  border: 1px solid rgba(148, 163, 184, 0.35);
+  border: 1px solid color-mix(in srgb, var(--fn-muted) 35%, transparent);
 }
 
 .g-verdict-row {
@@ -1444,7 +1477,7 @@ table.sortable thead th.sort-desc::after {
 .g-verdict {
   background: var(--bg-tertiary);
   border: 1px solid var(--border-color);
-  border-left: 3px solid #ff8a3d;
+  border-left: 3px solid var(--dash-caution);
   border-radius: 6px;
   padding: 0.85rem 1rem 0.85rem 1.1rem;
   display: grid;
@@ -1454,10 +1487,10 @@ table.sortable thead th.sort-desc::after {
   align-items: center;
 }
 .verdict-ok {
-  border-left-color: #43c178;
+  border-left-color: var(--fn-success);
 }
 .verdict-alert {
-  border-left-color: #ff8a3d;
+  border-left-color: var(--dash-caution);
 }
 .g-verdict .verdict-num {
   grid-row: 1 / 3;
@@ -1465,11 +1498,11 @@ table.sortable thead th.sort-desc::after {
   font-size: 3.2rem;
   font-weight: 500;
   line-height: 0.95;
-  color: #ff8a3d;
+  color: var(--dash-caution);
   letter-spacing: -0.04em;
 }
 .verdict-ok .verdict-num {
-  color: #43c178;
+  color: var(--fn-success);
 }
 .g-verdict .verdict-headline {
   font-size: 0.95rem;
@@ -1477,7 +1510,7 @@ table.sortable thead th.sort-desc::after {
   color: var(--text-primary);
 }
 .g-verdict .verdict-detail {
-  font-family: var(--font-mono);
+  font-family: var(--font-sans);
   font-size: 0.78rem;
   color: var(--text-secondary);
   margin-top: 0.15rem;
@@ -1491,16 +1524,16 @@ table.sortable thead th.sort-desc::after {
   vertical-align: 0.07rem;
 }
 .sw-borderline {
-  background: #ffb610;
+  background: var(--fn-warning);
 }
 .sw-wouldevict {
-  background: #ff8a3d;
+  background: var(--dash-caution);
 }
 .sw-evicted {
-  background: #ff667a;
+  background: var(--fn-danger);
 }
 .sw-banned {
-  background: #d33682;
+  background: var(--dash-banned);
 }
 
 /* Stat-tile grid. Was a hard `repeat(5, 1fr)`, which had two consequences:
@@ -1558,7 +1591,7 @@ table.sortable thead th.sort-desc::after {
   padding: 0.55rem 0.75rem;
 }
 .g-norm-label {
-  font-family: var(--font-mono);
+  font-family: var(--font-sans);
   font-size: 0.66rem;
   text-transform: uppercase;
   letter-spacing: 0.04em;
@@ -1583,24 +1616,24 @@ table.sortable thead th.sort-desc::after {
   font-weight: 500;
 }
 .g-normal {
-  background: rgba(67, 193, 120, 0.16);
-  color: #43c178;
+  background: color-mix(in srgb, var(--fn-success) 16%, transparent);
+  color: var(--fn-success);
 }
 .g-borderline {
-  background: rgba(255, 182, 16, 0.16);
-  color: #ffb610;
+  background: color-mix(in srgb, var(--fn-warning) 16%, transparent);
+  color: var(--fn-warning);
 }
 .g-wouldevict {
-  background: rgba(255, 138, 61, 0.18);
-  color: #ff8a3d;
+  background: color-mix(in srgb, var(--dash-caution) 18%, transparent);
+  color: var(--dash-caution);
 }
 .g-evicted {
-  background: rgba(255, 102, 122, 0.18);
-  color: #ff667a;
+  background: color-mix(in srgb, var(--fn-danger) 18%, transparent);
+  color: var(--fn-danger);
 }
 .g-banned {
-  background: rgba(211, 54, 130, 0.18);
-  color: #d33682;
+  background: color-mix(in srgb, var(--dash-banned) 18%, transparent);
+  color: var(--dash-banned);
 }
 
 /* Compact governance-state pill rendered inline in the Subscribed
@@ -1619,24 +1652,24 @@ table.sortable thead th.sort-desc::after {
   line-height: 1.2;
 }
 .gov-ok {
-  background: rgba(67, 193, 120, 0.12);
-  color: #6b8a76;
+  background: color-mix(in srgb, var(--fn-success) 12%, transparent);
+  color: var(--fn-muted);
 }
 .gov-borderline {
-  background: rgba(255, 182, 16, 0.18);
-  color: #ffb610;
+  background: color-mix(in srgb, var(--fn-warning) 18%, transparent);
+  color: var(--fn-warning);
 }
 .gov-wouldevict {
-  background: rgba(255, 138, 61, 0.2);
-  color: #ff8a3d;
+  background: color-mix(in srgb, var(--dash-caution) 20%, transparent);
+  color: var(--dash-caution);
 }
 .gov-evicted {
-  background: rgba(255, 102, 122, 0.22);
-  color: #ff667a;
+  background: color-mix(in srgb, var(--fn-danger) 22%, transparent);
+  color: var(--fn-danger);
 }
 .gov-banned {
-  background: rgba(211, 54, 130, 0.22);
-  color: #d33682;
+  background: color-mix(in srgb, var(--dash-banned) 22%, transparent);
+  color: var(--dash-banned);
 }
 
 /* Freshness / demand pills in the Subscribed Contracts table (replaces the
@@ -1717,20 +1750,20 @@ table.sortable thead th.sort-desc::after {
   line-height: 1.2;
 }
 .fresh-ok {
-  background: rgba(67, 193, 120, 0.16);
-  color: #43c178;
+  background: color-mix(in srgb, var(--fn-success) 16%, transparent);
+  color: var(--fn-success);
 }
 .fresh-stale {
-  background: rgba(255, 138, 61, 0.2);
-  color: #ff8a3d;
+  background: color-mix(in srgb, var(--dash-caution) 20%, transparent);
+  color: var(--dash-caution);
 }
 .use-active {
-  background: rgba(88, 166, 255, 0.16);
-  color: #58a6ff;
+  background: color-mix(in srgb, var(--fn-accent) 16%, transparent);
+  color: var(--fn-accent);
 }
 .use-idle {
-  background: rgba(139, 148, 158, 0.16);
-  color: var(--text-muted, #8b949e);
+  background: color-mix(in srgb, var(--fn-muted) 16%, transparent);
+  color: var(--text-muted);
 }
 
 /* "Closest limit" strip on the Demand-driven eviction card: the card shows
@@ -1745,25 +1778,25 @@ table.sortable thead th.sort-desc::after {
 }
 .hz-binding-head {
   font-size: 0.82rem;
-  color: var(--text-secondary, #8b949e);
+  color: var(--text-secondary);
   margin-bottom: 0.3rem;
 }
 .hz-binding-head strong {
-  color: var(--text-primary, #e6edf3);
+  color: var(--text-primary);
   font-weight: 600;
 }
 /* `--text-secondary`, not `--text-muted`: this sentence carries the meaning
  * the bar's colour used to, so it has to be comfortably readable. */
 .hz-binding-note {
   font-size: 0.78rem;
-  color: var(--text-secondary, #8b949e);
+  color: var(--text-secondary);
   margin-top: 0.3rem;
 }
 .hz-bar {
   display: block;
   height: 6px;
   border-radius: 3px;
-  background: rgba(139, 148, 158, 0.18);
+  background: color-mix(in srgb, var(--fn-muted) 18%, transparent);
   overflow: hidden;
 }
 .hz-bar-fill {
@@ -1792,8 +1825,8 @@ table.sortable thead th.sort-desc::after {
  * where nothing is being evicted; in warning orange it read as "about to be
  * lost". */
 .hz-next {
-  background: rgba(139, 148, 158, 0.16);
-  color: var(--text-secondary, #8b949e);
+  background: color-mix(in srgb, var(--fn-muted) 16%, transparent);
+  color: var(--text-secondary);
 }
 
 /* Denominator in the empty-state verdict ("3/30"). Smaller than the
@@ -1801,14 +1834,14 @@ table.sortable thead th.sort-desc::after {
  * second. */
 .verdict-num-denom {
   font-size: 0.55em;
-  color: var(--text-muted, #888);
+  color: var(--text-muted);
   margin-left: 0.1em;
   vertical-align: middle;
 }
 
 /* ── Import-data card + modal (#4592) ──────────────────────────────── */
 .import-btn {
-  font-family: var(--font-mono);
+  font-family: var(--font-sans);
   font-size: 0.8rem;
   color: var(--text-primary);
   background: var(--bg-tertiary);
@@ -1827,16 +1860,13 @@ table.sortable thead th.sort-desc::after {
   margin-top: 0.6rem;
 }
 .import-btn-primary {
-  background: rgba(10, 186, 181, 0.15);
-  border-color: rgba(10, 186, 181, 0.4);
+  background: color-mix(in srgb, var(--fn-accent) 15%, transparent);
+  border-color: color-mix(in srgb, var(--fn-accent) 40%, transparent);
   color: var(--accent-light);
 }
 .import-btn-primary:hover {
   border-color: var(--accent-primary);
-  background: rgba(10, 186, 181, 0.25);
-}
-[data-theme='light'] .import-btn-primary {
-  color: var(--accent-dark);
+  background: color-mix(in srgb, var(--fn-accent) 25%, transparent);
 }
 .import-btn:disabled {
   opacity: 0.55;
@@ -1871,7 +1901,7 @@ table.sortable thead th.sort-desc::after {
   text-transform: uppercase;
   letter-spacing: 0.05em;
   margin-bottom: 0.75rem;
-  font-family: var(--font-mono);
+  font-family: var(--font-sans);
   font-weight: 500;
 }
 .modal-field {
@@ -1920,11 +1950,23 @@ table.sortable thead th.sort-desc::after {
 }
 .modal-status.import-status-error,
 .modal-status.error {
-  color: var(--danger);
+  color: var(--fn-danger);
 }
 .modal-actions {
   display: flex;
   justify-content: flex-end;
   gap: 0.6rem;
   margin-top: 1.1rem;
+}
+
+/* Honour reduced motion: the spinner, row fade-ins and toast slide are
+ * decoration, and the data they accompany is all still there without them. */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
 }

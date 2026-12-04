@@ -150,6 +150,51 @@ pub(super) async fn contract_detail(Path(key): Path<String>) -> impl IntoRespons
     dashboard_html_response(contract_detail_html(&key))
 }
 
+/// Static files the dashboard pages reference: the self-hosted fonts and the
+/// official rabbit logo. Served from the binary so the dashboard makes no
+/// third-party request for its own chrome (the logo used to be hotlinked from
+/// freenet.org, so an offline or firewalled node showed a broken image).
+///
+/// A fixed allowlist, matched exactly: the path segment is never used to touch
+/// the filesystem. Cached for a day; the files only change with the binary.
+pub(super) async fn dashboard_asset(Path(file): Path<String>) -> axum::response::Response {
+    use axum::http::{StatusCode, header};
+    let Some((content_type, body)) = dashboard_asset_bytes(&file) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    (
+        [
+            (header::CONTENT_TYPE, content_type),
+            (header::CACHE_CONTROL, "public, max-age=86400"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        ],
+        body,
+    )
+        .into_response()
+}
+
+fn dashboard_asset_bytes(file: &str) -> Option<(&'static str, &'static [u8])> {
+    Some(match file {
+        "inter-latin.woff2" => (
+            "font/woff2",
+            include_bytes!("home_page/assets/static/inter-latin.woff2").as_slice(),
+        ),
+        "ibm-plex-mono-400-latin.woff2" => (
+            "font/woff2",
+            include_bytes!("home_page/assets/static/ibm-plex-mono-400-latin.woff2").as_slice(),
+        ),
+        "ibm-plex-mono-600-latin.woff2" => (
+            "font/woff2",
+            include_bytes!("home_page/assets/static/ibm-plex-mono-600-latin.woff2").as_slice(),
+        ),
+        "freenet-logo.svg" => (
+            "image/svg+xml",
+            include_bytes!("home_page/assets/static/freenet-logo.svg").as_slice(),
+        ),
+        _ => return None,
+    })
+}
+
 #[cfg(test)]
 fn homepage_html() -> String {
     homepage_html_for(network_status::get_snapshot(), false)
@@ -2159,8 +2204,8 @@ mod tests {
         assert!(build_ring_svg(None, &[], None, &[]).is_empty());
     }
 
-    /// Pin: build_ring_svg renders hosted contracts as faint dim
-    /// teal dots on the inner ring (non-flagged ones). Without this
+    /// Pin: build_ring_svg renders hosted contracts as faint dots
+    /// (`ring-hosted`) on the inner ring (non-flagged ones). Without this
     /// the inner ring was visually empty in healthy state and made
     /// the renderer look unfinished.
     ///
@@ -2231,13 +2276,10 @@ mod tests {
 
         let svg = build_ring_svg(Some(0.5), &[], Some(&governance), &hosted);
 
-        // The faint hosted-contract dot uses the brand teal at 0.45
-        // opacity. Pin both attributes so a future refactor that
-        // changes the style triggers the test, AND count the dots so
-        // we know flagged-skipping worked.
-        let hosted_dot_count = svg
-            .matches("fill=\"#43c178\" fill-opacity=\"0.45\"")
-            .count();
+        // The faint hosted-contract dot is styled by the `ring-hosted`
+        // class (colour and opacity live in style.css so they follow the
+        // theme). Count the dots so we know flagged-skipping worked.
+        let hosted_dot_count = svg.matches("class=\"ring-hosted\"").count();
         assert_eq!(
             hosted_dot_count, 2,
             "expected exactly 2 hosted-contract dim dots (HOST1, HOST2). \
@@ -2245,10 +2287,10 @@ mod tests {
              Got {hosted_dot_count} hosted dots in SVG:\n{svg}"
         );
 
-        // FLAG1 must still appear, just via the brighter flagged-
-        // dot rendering (the WouldEvict color, with glow).
+        // FLAG1 must still appear, just via the flagged-dot rendering
+        // (the WouldEvict state class).
         assert!(
-            svg.contains("#ff8a3d"),
+            svg.contains("ring-gov-dot ring-gov-wouldevict"),
             "FLAG1 should render with its WouldEvict color regardless of being in hosted set"
         );
     }
@@ -2260,8 +2302,8 @@ mod tests {
     fn ring_svg_no_hosted_contracts_means_no_dim_dots() {
         let svg = build_ring_svg(Some(0.5), &[], None, &[]);
         assert!(
-            !svg.contains("fill-opacity=\"0.45\""),
-            "empty hosted slice must produce no dim-dot fill-opacity attribute, got:\n{svg}"
+            !svg.contains("ring-hosted"),
+            "empty hosted slice must produce no hosted-contract dots, got:\n{svg}"
         );
     }
 
@@ -4052,8 +4094,17 @@ mod tests {
     }
 
     /// Colours the dashboard uses to mean "something is wrong".
-    const ALARM_COLOURS: [&str; 7] = [
-        "#f87171", "#dc2626", "#ff6b6b", "#b3261e", "#ff8a3d", "--danger", "--warn",
+    const ALARM_COLOURS: [&str; 10] = [
+        "#f87171",
+        "#dc2626",
+        "#ff6b6b",
+        "#b3261e",
+        "#ff8a3d",
+        "--danger",
+        "--warn",
+        "--fn-danger",
+        "--fn-warning",
+        "--dash-caution",
     ];
 
     /// The operations card's failure count is mostly requests the network
@@ -4084,6 +4135,67 @@ mod tests {
             assert!(
                 !rule.contains(colour),
                 "`.hz-next` must not use alarm colour {colour} — rule:\n{rule}"
+            );
+        }
+    }
+
+    /// Every asset a dashboard page references must be one the asset route
+    /// actually serves, or the page silently falls back (system font, broken
+    /// logo) with nothing failing. Also pins that nothing else is served.
+    #[test]
+    fn dashboard_asset_route_serves_exactly_what_pages_reference() {
+        let sources = [
+            include_str!("home_page/assets/style.css"),
+            include_str!("home_page/assets/home.html"),
+            include_str!("home_page/assets/peer.html"),
+            include_str!("home_page/assets/routing.html"),
+            include_str!("home_page/assets/contract.html"),
+            include_str!("home_page/assets/peer_not_found.html"),
+            include_str!("home_page/assets/contract_not_found.html"),
+            include_str!("errors/assets/connecting.html"),
+        ];
+        let mut referenced = std::collections::BTreeSet::new();
+        for src in sources {
+            for part in src.split("/dashboard-assets/").skip(1) {
+                let name: String = part
+                    .chars()
+                    .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+                    .collect();
+                // A bare mention in prose ("served by /dashboard-assets/")
+                // names no file; only an actual filename is a reference.
+                if !name.is_empty() {
+                    referenced.insert(name);
+                }
+            }
+        }
+        assert!(
+            referenced.contains("inter-latin.woff2")
+                && referenced.contains("ibm-plex-mono-400-latin.woff2")
+                && referenced.contains("freenet-logo.svg"),
+            "pages should reference the self-hosted font and logo, got {referenced:?}"
+        );
+        for name in &referenced {
+            assert!(
+                dashboard_asset_bytes(name).is_some(),
+                "a page references /dashboard-assets/{name}, which the route does not serve"
+            );
+        }
+        for bad in [
+            "",
+            "../Cargo.toml",
+            "style.css",
+            "OFL-Inter.txt",
+            "freenet-logo.svg/",
+        ] {
+            assert!(
+                dashboard_asset_bytes(bad).is_none(),
+                "{bad:?} must not be served"
+            );
+        }
+        for src in sources {
+            assert!(
+                !src.contains("https://freenet.org/freenet_logo.svg"),
+                "the dashboard must not hotlink the logo"
             );
         }
     }
