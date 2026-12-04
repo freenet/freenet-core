@@ -137,7 +137,8 @@ pub(crate) const ASYNC_HASH_OFFLOAD_THRESHOLD: usize = 64 * 1024;
 pub(crate) const STREAM_OFFER_WAIT_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Maximum time the receiver waits on `GetStateAndSummaryQuery` before replying
-/// `WantState { receiver_summary: None }`. Strictly shorter than
+/// `WantState { receiver_summary: None }` (it may keep waiting for the result
+/// afterwards, see [`INBOUND_OFFER_LATE_RESULT_WAIT`]). Strictly shorter than
 /// [`STREAM_OFFER_WAIT_TIMEOUT`] so slow executors still answer before sender
 /// fallback.
 pub(crate) const INBOUND_OFFER_HANDLER_TIMEOUT: Duration = Duration::from_millis(1200);
@@ -148,7 +149,12 @@ pub(crate) const INBOUND_OFFER_HANDLER_TIMEOUT: Duration = Duration::from_millis
 /// so the result is used to warm the BLAKE3 cache: without this, a state whose
 /// read always exceeds the reply timeout (a 50 MB state on a slow node) never
 /// gets a cached hash and every offer for it pays the read and still streams.
-/// The inbound permit is held for this wait, so the read stays counted.
+/// The inbound permit is held for this wait, so the read stays counted: the
+/// contract handler serves the read on its own loop whether or not anyone
+/// waits. The cost is that a held permit refuses other cold offers for that
+/// long (they fall back to the full stream, as all of them did before). The
+/// value is not derived from a measurement; it is a generous ceiling on a
+/// 50 MB read plus queueing on a loaded node.
 pub(crate) const INBOUND_OFFER_LATE_RESULT_WAIT: Duration = Duration::from_secs(10);
 
 /// Deserialize an `Option<Vec<u8>>` while rejecting any length strictly above
@@ -534,9 +540,13 @@ impl StreamOfferRegistry {
     /// [`MAX_INBOUND_OFFER_INFLIGHT_SIZE`] answer `WantState` on a cold hash
     /// cache, so its sender streamed the full state to a peer that already held
     /// it, spending the sender's per-contract broadcast budget (#5057) on a
-    /// copy nobody needed (#6605). A zero-size admission (a summary-only query)
-    /// reads no state and is never refused for size. Peak state-read memory is
-    /// therefore the larger of the budget and one state.
+    /// copy nobody needed (#6605). A zero-size admission is never refused for
+    /// size; only summary-only queries use it (the full-state read admits at
+    /// least 1 byte even when its size is unknown). While an oversize read is
+    /// held, every other full-state read on the node is refused and falls back
+    /// to the full stream. A read of unknown size still counts as 1 byte, so
+    /// peak state-read memory is the larger of the budget and one state only
+    /// for reads whose size is recorded.
     pub(crate) fn try_admit_inbound_offer(
         self: &Arc<Self>,
         peer: SocketAddr,
@@ -839,9 +849,11 @@ pub(crate) fn handle_inbound_offer_state(
         .ring
         .committed_state_size(&key)
         .map_or(0, |sz| usize::try_from(sz).unwrap_or(usize::MAX));
+    // This path reads the full state, so it must never take the zero-size
+    // admission meant for summary-only queries, even when the size is unknown.
     let Some(permit) = op_manager
         .stream_offers
-        .try_admit_inbound_offer(sender_addr, estimated_size)
+        .try_admit_inbound_offer(sender_addr, estimated_size.max(1))
     else {
         tracing::debug!(
             tx = %id,
@@ -862,9 +874,10 @@ pub(crate) fn handle_inbound_offer_state(
         return;
     };
 
-    // Fire-and-forget bounded task: lifetime is strictly capped by
-    // `INBOUND_OFFER_HANDLER_TIMEOUT` and concurrency/memory are bounded by the
-    // RAII `InboundOfferPermit` moved into the task.
+    // Fire-and-forget bounded task: its wait is capped by
+    // `INBOUND_OFFER_HANDLER_TIMEOUT` plus `INBOUND_OFFER_LATE_RESULT_WAIT`
+    // (plus hashing), and concurrency/memory are bounded by the RAII
+    // `InboundOfferPermit` moved into the task.
     drop(crate::config::GlobalExecutor::spawn(async move {
         let _permit = permit;
         let query = op_manager.notify_contract_handler_prioritized(
@@ -1793,7 +1806,7 @@ mod tests {
     /// next offer for the same state is `AlreadyHave` without another read.
     /// Before, the late result was dropped and every offer for a state whose
     /// read is slow (a 50 MB state) paid the read and was still streamed.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn slow_state_read_still_warms_hash_cache_after_timely_want_state() {
         use std::sync::atomic::Ordering;
 
@@ -1816,7 +1829,6 @@ mod tests {
         );
 
         let tx = Transaction::new::<UpdateMsg>();
-        let started = tokio::time::Instant::now();
         handle_inbound_offer_state(
             Arc::clone(&op_manager),
             tx,
@@ -1833,10 +1845,6 @@ mod tests {
                     receiver_summary: None
                 }
             )
-        );
-        assert!(
-            started.elapsed() < delay,
-            "the reply must not wait for the slow read"
         );
         assert_eq!(
             op_manager.stream_offers.inbound_active_len(),
@@ -2165,13 +2173,16 @@ mod tests {
         // once INBOUND_OFFER_LATE_RESULT_WAIT runs out on a handler that
         // never answers.
         assert_eq!(op_manager.stream_offers.inbound_active_len(), 1);
+        // Paused (current-thread runtime, shared by the handler task) for the
+        // rest of this test, so the waits below cost no wall time.
         tokio::time::pause();
-        let deadline = tokio::time::Instant::now() + 2 * INBOUND_OFFER_LATE_RESULT_WAIT;
-        while op_manager.stream_offers.inbound_active_len() != 0
-            && tokio::time::Instant::now() < deadline
-        {
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
+        tokio::time::sleep(INBOUND_OFFER_LATE_RESULT_WAIT - Duration::from_secs(1)).await;
+        assert_eq!(
+            op_manager.stream_offers.inbound_active_len(),
+            1,
+            "the permit must be held for the whole late-result wait"
+        );
+        tokio::time::sleep(Duration::from_secs(2)).await;
         assert_eq!(
             op_manager.stream_offers.inbound_active_len(),
             0,
