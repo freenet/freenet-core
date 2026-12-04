@@ -292,10 +292,48 @@ pub(crate) fn new_response_global_limiter(
 }
 
 /// TTL for an outstanding `ResyncRequest` correlation entry (#4864 round-8). One
-/// [`EMIT_REFILL_INTERVAL`] (60s): a legitimate `ResyncResponse` arrives well
-/// within this, so a later one is treated as unsolicited and healed by the ~5-min
-/// anti-entropy heartbeat instead of executing a full-state WASM merge.
+/// [`EMIT_REFILL_INTERVAL`] (60s). This is the allowance for everything except
+/// moving the response's bytes: the request's trip, the responder's state read
+/// and summary call, and queueing. [`OutstandingResyncRequests::is_outstanding`]
+/// uses it as is; a received response is held to [`resync_response_deadline`],
+/// which adds the transfer time for the response's size (#6582).
 pub(crate) const OUTSTANDING_RESYNC_TTL: Duration = Duration::from_secs(60);
+
+/// Latest a `ResyncResponse` of `response_bytes` (state plus summary) may
+/// arrive after we emitted its `ResyncRequest` and still be accepted:
+/// [`OUTSTANDING_RESYNC_TTL`] plus the response's transfer time at
+/// `MIN_INBOUND_STREAM_RATE_BYTES_PER_SEC` (32 KiB/s), the slowest rate the
+/// transport keeps an inbound stream alive for.
+///
+/// A flat 60 s was shorter than the transport's own patience. The response is
+/// one message, checked only once fully reassembled, and the responder's
+/// uplink is shared by everything it sends (the default 1 MB/s node-wide cap
+/// on regular peers). A 5.8 MB web container at the full cap takes about 6 s
+/// and passed; a 42 MB state (seen in production telemetry) needs 42 s at the
+/// full cap with nothing else to send, so any contention pushed it past 60 s.
+/// The receiver then dropped it as unsolicited after the responder had spent
+/// the upload, and the next attempt could fail the same way.
+///
+/// Sizing from the received length does not widen what an unsolicited sender
+/// can do: a response is still accepted only against an entry WE recorded, and
+/// consuming the entry on first match keeps replays dead. The number of
+/// full-state merges stays bounded by our own rate-limited requests.
+pub(crate) fn resync_response_deadline(response_bytes: u64) -> Duration {
+    use crate::transport::peer_connection::streaming::MIN_INBOUND_STREAM_RATE_BYTES_PER_SEC;
+    OUTSTANDING_RESYNC_TTL
+        + Duration::from_secs(response_bytes / MIN_INBOUND_STREAM_RATE_BYTES_PER_SEC)
+}
+
+/// How long an outstanding entry is kept before
+/// [`OutstandingResyncRequests::cleanup`] reaps it: the deadline for the
+/// largest message the transport accepts, so the sweep never removes an entry
+/// whose response could still be accepted. About 85 minutes. Entries exist only
+/// for requests this node emitted, which the emit limiter holds to about one a
+/// minute per contract, and a re-emit to the same peer refreshes its entry
+/// rather than adding one; the strict [`MAX_TRACKED_KEYS`] cap still applies.
+fn outstanding_reap_age() -> Duration {
+    resync_response_deadline(crate::transport::peer_connection::streaming::MAX_STREAM_TOTAL_BYTES)
+}
 
 /// Correlation map for outstanding `ResyncRequest`s (#4864 round-8, Codex P1).
 ///
@@ -315,7 +353,7 @@ pub(crate) const OUTSTANDING_RESYNC_TTL: Duration = Duration::from_secs(60);
 ///
 /// Mixed-version safe: an old peer only ever sends a `ResyncResponse` in reply to
 /// OUR `ResyncRequest`, so a legitimate response always has a matching entry
-/// unless it raced the [`OUTSTANDING_RESYNC_TTL`] — that corner heals via
+/// unless it arrived past [`resync_response_deadline`] — that corner heals via
 /// anti-entropy. Bounded exactly like the limiters (strict [`MAX_TRACKED_KEYS`]
 /// cap + reaper TTL sweep) so a request storm can't grow the map without bound.
 pub(crate) struct OutstandingResyncRequests {
@@ -371,16 +409,22 @@ impl OutstandingResyncRequests {
     }
 
     /// Require-and-consume a matching outstanding entry for a received
-    /// `ResyncResponse` from `source`. Returns `true` iff a NON-EXPIRED matching
-    /// entry existed — the caller may then apply the state. The entry is REMOVED
-    /// on any match (expired or not), so a replay/duplicate of the same response
-    /// finds nothing and is rejected.
-    pub fn consume(&self, contract: ContractInstanceId, source: SocketAddr) -> bool {
+    /// `ResyncResponse` of `response_bytes` (state plus summary) from `source`.
+    /// Returns `true` iff a matching entry existed and was emitted no more than
+    /// [`resync_response_deadline`]`(response_bytes)` ago — the caller may then
+    /// apply the state. The entry is REMOVED on any match (expired or not), so a
+    /// replay/duplicate of the same response finds nothing and is rejected.
+    pub fn consume(
+        &self,
+        contract: ContractInstanceId,
+        source: SocketAddr,
+        response_bytes: u64,
+    ) -> bool {
         let now = self.time_source.now();
         match self.entries.remove(&(contract, source)) {
             Some((_, emitted)) => {
                 self.size.fetch_sub(1, Ordering::Relaxed);
-                now.saturating_duration_since(emitted) <= self.ttl
+                now.saturating_duration_since(emitted) <= resync_response_deadline(response_bytes)
             }
             None => false,
         }
@@ -430,11 +474,12 @@ impl OutstandingResyncRequests {
             .is_some_and(|emitted| now.saturating_duration_since(*emitted) <= self.ttl)
     }
 
-    /// Drop entries older than the TTL. Call from the Ring reaper so a burst of
-    /// requests whose responses never arrive cannot pin memory past the TTL.
+    /// Drop entries older than [`outstanding_reap_age`]. Call from the Ring
+    /// reaper so a burst of requests whose responses never arrive cannot pin
+    /// memory indefinitely.
     pub fn cleanup(&self) {
         let now = self.time_source.now();
-        let ttl = self.ttl;
+        let ttl = outstanding_reap_age();
         let mut removed = 0usize;
         self.entries.retain(|_, emitted| {
             if now.saturating_duration_since(*emitted) > ttl {
@@ -476,6 +521,10 @@ mod tests {
         SocketAddr::from(([10, 0, 0, byte], 30000 + byte as u16))
     }
 
+    /// A response small enough that its deadline is the bare
+    /// [`OUTSTANDING_RESYNC_TTL`] (under one second at 32 KiB/s).
+    const SMALL_RESPONSE: u64 = 16 * 1024;
+
     #[test]
     fn outstanding_resync_solicited_response_consumes_and_replay_is_rejected() {
         let ts = SharedMockTimeSource::new();
@@ -485,7 +534,7 @@ mod tests {
 
         // No entry → an unsolicited response is rejected and applies nothing.
         assert!(
-            !m.consume(c, peer),
+            !m.consume(c, peer, SMALL_RESPONSE),
             "a response with no outstanding request must be rejected"
         );
 
@@ -493,14 +542,14 @@ mod tests {
         assert!(m.record(c, peer), "record must correlate under the cap");
         assert_eq!(m.len(), 1);
         assert!(
-            m.consume(c, peer),
+            m.consume(c, peer, SMALL_RESPONSE),
             "the solicited response must be accepted"
         );
         assert_eq!(m.len(), 0, "consume must remove the entry");
 
         // Replay of the same response finds no entry → rejected (replay is dead).
         assert!(
-            !m.consume(c, peer),
+            !m.consume(c, peer, SMALL_RESPONSE),
             "a replayed/duplicate response must be rejected after the first consume"
         );
     }
@@ -532,7 +581,7 @@ mod tests {
         assert!(m.is_outstanding(c, peer));
         assert_eq!(m.len(), 1, "is_outstanding must not remove the entry");
         assert!(
-            m.consume(c, peer),
+            m.consume(c, peer, SMALL_RESPONSE),
             "the receive arm's one-shot authorization must survive is_outstanding"
         );
 
@@ -565,11 +614,11 @@ mod tests {
             "record must correlate under the cap"
         );
         // A response for the SAME contract from a DIFFERENT peer is unsolicited.
-        assert!(!m.consume(c, mk_peer(2)));
+        assert!(!m.consume(c, mk_peer(2), SMALL_RESPONSE));
         // A response for a DIFFERENT contract from the recorded peer is unsolicited.
-        assert!(!m.consume(mk_contract(2), mk_peer(1)));
+        assert!(!m.consume(mk_contract(2), mk_peer(1), SMALL_RESPONSE));
         // The real match still stands and consumes.
-        assert!(m.consume(c, mk_peer(1)));
+        assert!(m.consume(c, mk_peer(1), SMALL_RESPONSE));
     }
 
     #[test]
@@ -583,7 +632,7 @@ mod tests {
         assert!(m.record(c, peer), "record must correlate under the cap");
         ts.advance_time(OUTSTANDING_RESYNC_TTL - Duration::from_millis(1));
         assert!(
-            m.consume(c, peer),
+            m.consume(c, peer, SMALL_RESPONSE),
             "a response within the TTL must be accepted"
         );
 
@@ -591,7 +640,7 @@ mod tests {
         assert!(m.record(c, peer), "record must correlate under the cap");
         ts.advance_time(OUTSTANDING_RESYNC_TTL + Duration::from_millis(1));
         assert!(
-            !m.consume(c, peer),
+            !m.consume(c, peer, SMALL_RESPONSE),
             "a response arriving past the TTL must be rejected as unsolicited"
         );
         assert_eq!(m.len(), 0, "a consumed (even if stale) entry is removed");
@@ -602,9 +651,99 @@ mod tests {
             "record must correlate under the cap"
         );
         assert_eq!(m.len(), 1);
-        ts.advance_time(OUTSTANDING_RESYNC_TTL + Duration::from_secs(1));
+        ts.advance_time(outstanding_reap_age() + Duration::from_secs(1));
         m.cleanup();
-        assert_eq!(m.len(), 0, "cleanup must reap entries older than the TTL");
+        assert_eq!(
+            m.len(),
+            0,
+            "cleanup must reap entries older than the reap age"
+        );
+    }
+
+    /// Production sizes for #6582, from the `interest_sync_resync_max_bytes`
+    /// field of nodes' outbound-message telemetry (2026-12-03): the River UI web
+    /// container, the most common large resync response, and the largest one
+    /// seen in about two hours of fleet telemetry.
+    const WEB_CONTAINER_RESPONSE: u64 = 5_813_104;
+    const LARGEST_OBSERVED_RESPONSE: u64 = 42_351_709;
+    /// Default node-wide upload cap on regular peers
+    /// (`config::DEFAULT_PEER_TOTAL_BANDWIDTH_LIMIT`).
+    const DEFAULT_CAP: u64 = crate::config::DEFAULT_PEER_TOTAL_BANDWIDTH_LIMIT as u64;
+
+    /// Time to move `bytes` at `rate` bytes/s, rounded up to whole seconds.
+    fn transfer(bytes: u64, rate: u64) -> Duration {
+        Duration::from_secs(bytes.div_ceil(rate))
+    }
+
+    /// #6582: a solicited response is accepted for as long as the transport
+    /// itself would keep its stream alive, not a flat 60 s from emission.
+    #[test]
+    fn outstanding_resync_deadline_scales_with_response_size() {
+        let ts = SharedMockTimeSource::new();
+        let m = new_outstanding_resync_requests(Arc::new(ts.clone()));
+        let c = mk_contract(1);
+        let peer = mk_peer(1);
+
+        // The 42 MB state when the responder gets half its default 1 MB/s cap
+        // (the rest going to its other connections): 85 s of transfer. A flat
+        // 60 s rejected it after the upload was spent.
+        assert!(m.record(c, peer));
+        ts.advance_time(transfer(LARGEST_OBSERVED_RESPONSE, DEFAULT_CAP / 2));
+        assert!(
+            m.consume(c, peer, LARGEST_OBSERVED_RESPONSE),
+            "a 42 MB response at half the default cap must be accepted"
+        );
+
+        // The 5.8 MB web container at the transport's slowest supported stream
+        // rate (WORST CASE, 32 KiB/s; 70-160 KB/s is the slowest residential
+        // uplink seen): 178 s.
+        assert!(m.record(c, peer));
+        ts.advance_time(transfer(
+            WEB_CONTAINER_RESPONSE,
+            crate::transport::peer_connection::streaming::MIN_INBOUND_STREAM_RATE_BYTES_PER_SEC,
+        ));
+        assert!(
+            m.consume(c, peer, WEB_CONTAINER_RESPONSE),
+            "a web container at the transport's slowest stream rate must be accepted"
+        );
+
+        // The deadline is still a deadline: one past it is rejected and the
+        // entry is gone, so a replay cannot use it either.
+        assert!(m.record(c, peer));
+        ts.advance_time(resync_response_deadline(WEB_CONTAINER_RESPONSE) + Duration::from_secs(1));
+        assert!(
+            !m.consume(c, peer, WEB_CONTAINER_RESPONSE),
+            "a response past its size-based deadline must be rejected"
+        );
+        assert!(!m.consume(c, peer, WEB_CONTAINER_RESPONSE));
+
+        // A small response keeps the original 60 s.
+        assert_eq!(
+            resync_response_deadline(SMALL_RESPONSE),
+            OUTSTANDING_RESYNC_TTL
+        );
+    }
+
+    /// #6582: the reaper must not remove an entry whose response could still be
+    /// accepted, or a large response arriving after a sweep would be dropped
+    /// as unsolicited exactly as before the fix.
+    #[test]
+    fn outstanding_resync_cleanup_keeps_entries_a_large_response_can_still_use() {
+        let ts = SharedMockTimeSource::new();
+        let m = new_outstanding_resync_requests(Arc::new(ts.clone()));
+        let c = mk_contract(1);
+        let peer = mk_peer(1);
+        let largest = crate::transport::peer_connection::streaming::MAX_STREAM_TOTAL_BYTES;
+
+        assert!(m.record(c, peer));
+        ts.advance_time(resync_response_deadline(largest));
+        m.cleanup();
+        assert_eq!(
+            m.len(),
+            1,
+            "an entry inside the largest deadline must survive the sweep"
+        );
+        assert!(m.consume(c, peer, largest));
     }
 
     #[test]
@@ -635,7 +774,7 @@ mod tests {
         // BEFORE the mutating `consume` below so the read is unambiguous.
         assert!(!m.is_outstanding(overflow_c, overflow_peer));
         // Its response is therefore treated as unsolicited.
-        assert!(!m.consume(overflow_c, overflow_peer));
+        assert!(!m.consume(overflow_c, overflow_peer, SMALL_RESPONSE));
     }
 
     #[test]
