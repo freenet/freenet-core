@@ -530,6 +530,19 @@ async fn test_fault_injection_bridge() {
         lossy_report.anomalies.len()
     );
 
+    // Read the injector's counters BEFORE clearing: `clear_fault_injection`
+    // replaces the injector and its stats. The loss must have been applied,
+    // not merely configured (#6496).
+    let lossy_stats = freenet::dev_tool::get_fault_injector("fault-bridge-lossy")
+        .expect("the lossy network has a fault injector")
+        .lock()
+        .unwrap()
+        .stats
+        .clone();
+    assert!(
+        lossy_stats.messages_dropped_loss > 0,
+        "50% loss must drop datagrams on the manual start path: {lossy_stats:?}"
+    );
     sim_lossy.clear_fault_injection();
 
     tracing::info!("Lossy run (50% loss) completed: {} events", lossy_total);
@@ -587,9 +600,31 @@ async fn test_partition_injection_bridge() {
     let fault_config = FaultConfig::builder().partition(partition).build();
     sim.with_fault_injection(fault_config);
 
-    // Let tokio tasks run during partition
-    let_network_run(&mut sim, Duration::from_secs(2)).await;
-
+    // Let tokio tasks run during partition. Once formed, this network is
+    // silent for long stretches (measured: no datagram between 2 s and 14 s
+    // of virtual time), so run until the partition has dropped a datagram,
+    // up to a 60 s cap. The partition was installed after start, by
+    // replacing the injector; it must drop datagrams across the cut, not
+    // merely be recorded (#6496). Read before clearing, which resets the
+    // counters.
+    let read_stats = || {
+        freenet::dev_tool::get_fault_injector("partition-test")
+            .expect("the network has a fault injector")
+            .lock()
+            .unwrap()
+            .stats
+            .clone()
+    };
+    let mut ran = Duration::ZERO;
+    while read_stats().messages_dropped_partition == 0 && ran < Duration::from_secs(60) {
+        let_network_run(&mut sim, Duration::from_secs(2)).await;
+        ran += Duration::from_secs(2);
+    }
+    let stats = read_stats();
+    assert!(
+        stats.messages_dropped_partition > 0,
+        "the partition must drop datagrams between its sides within {ran:?}: {stats:?}"
+    );
     sim.clear_fault_injection();
 
     tracing::info!("Partition injection bridge test passed");
@@ -638,6 +673,23 @@ async fn test_latency_injection() {
 
     let slow_events = sim_slow.get_event_counts().await;
     let slow_total: usize = slow_events.values().sum();
+    // The latency must have been applied to datagrams, not merely configured
+    // (#6496). Read before clearing, which resets the counters.
+    let slow_stats = freenet::dev_tool::get_fault_injector("latency-injected")
+        .expect("the network has a fault injector")
+        .lock()
+        .unwrap()
+        .stats
+        .clone();
+    assert!(
+        slow_stats.messages_queued > 0,
+        "100-200 ms latency must delay datagrams: {slow_stats:?}"
+    );
+    let mean = slow_stats.average_latency();
+    assert!(
+        mean >= Duration::from_millis(100) && mean < Duration::from_millis(200),
+        "mean applied latency {mean:?} is outside the configured 100-200 ms"
+    );
     sim_slow.clear_fault_injection();
 
     tracing::info!(

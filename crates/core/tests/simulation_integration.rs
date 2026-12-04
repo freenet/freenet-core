@@ -8684,9 +8684,10 @@ fn test_direct_runner_churn() {
 /// Regression test for #4694: direct-runner `ChurnConfig` crashes must actually
 /// DROP packets, not merely set fault config.
 ///
-/// Before the fix, `run_simulation_direct` never installed the
-/// packet-delivery callback and never set `enforce_fault_drops`, so the chaos
-/// driver's `crash_node()` calls were inert: a "crashed" node kept exchanging
+/// Before #4694, `run_simulation_direct` never installed the packet-delivery
+/// callback that applies crashes (it was then opt-in per runner; since #6496
+/// `SimNetwork::new` installs it for every runner), so the chaos driver's
+/// `crash_node()` calls were inert: a "crashed" node kept exchanging
 /// packets. Any near-K churn / partition validation on the direct runner was
 /// therefore false-green — it asserted recovery from a fault that never
 /// happened. This blocked trusting the demand-driven-hosting release-2 gate

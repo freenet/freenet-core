@@ -152,13 +152,19 @@ impl QuicDatagramCut {
 pub struct FaultConfig {
     /// Probability of dropping a message (0.0 to 1.0)
     pub message_loss_rate: f64,
-    /// Range of latency to add to message delivery
+    /// Range of latency to add to message delivery. An empty or inverted
+    /// range (`end <= start`) means a fixed latency of `start`.
     pub latency_range: Option<Range<Duration>>,
     /// Active network partitions
     pub partitions: Vec<Partition>,
     /// Set of crashed nodes (no messages sent or received)
     pub crashed_nodes: HashSet<SocketAddr>,
-    /// Probability of a node crashing per time step
+    /// Probability of a node crashing per time step.
+    ///
+    /// No simulation runner applies this rate: nothing calls
+    /// [`FaultConfig::maybe_crash_node`] on a schedule. Crash nodes explicitly
+    /// (`crash_node`, `SimOperation::CrashNode`) or use the direct runner's
+    /// `ChurnConfig` instead.
     pub node_crash_rate: f64,
     /// Rules that drop QUIC-class datagrams between a pair of peers.
     pub quic_datagram_drops: Vec<QuicDatagramDrop>,
@@ -204,11 +210,17 @@ impl FaultConfig {
 
     /// Generates a latency duration for a message.
     ///
-    /// Returns None if no latency range is configured.
+    /// Returns None if no latency range is configured. An empty or inverted
+    /// range returns its `start` without drawing, so a range set directly on
+    /// the field cannot panic on the datagram path.
     pub fn generate_latency(&self, rng: &SimulationRng) -> Option<Duration> {
-        self.latency_range
-            .as_ref()
-            .map(|range| rng.gen_duration(range.clone()))
+        self.latency_range.as_ref().map(|range| {
+            if range.end <= range.start {
+                range.start
+            } else {
+                rng.gen_duration(range.clone())
+            }
+        })
     }
 
     /// Returns the base latency (minimum of range) or zero.
@@ -326,15 +338,22 @@ impl FaultConfigBuilder {
     }
 
     /// Sets the latency range for message delivery.
-    pub fn latency_range(mut self, range: Range<Duration>) -> Self {
-        self.config.latency_range = Some(range);
-        self
+    ///
+    /// An empty or inverted range (`end <= start`) is treated as a fixed
+    /// latency of `start` (see [`Self::fixed_latency`]).
+    pub fn latency_range(self, range: Range<Duration>) -> Self {
+        if range.end <= range.start {
+            return self.fixed_latency(range.start);
+        }
+        let mut builder = self;
+        builder.config.latency_range = Some(range);
+        builder
     }
 
     /// Sets fixed latency for message delivery.
     pub fn fixed_latency(mut self, latency: Duration) -> Self {
         let epsilon = Duration::from_nanos(1);
-        self.config.latency_range = Some(latency..latency + epsilon);
+        self.config.latency_range = Some(latency..latency.saturating_add(epsilon));
         self
     }
 
@@ -490,6 +509,58 @@ mod tests {
             assert!(latency >= Duration::from_millis(10));
             assert!(latency < Duration::from_millis(100));
         }
+    }
+
+    /// An empty range (`min == max`, as `fdev --latency-min 50 --latency-max 50`
+    /// builds) used to reach `random_range(start..start)` and panic on the
+    /// first datagram. It is a fixed latency of `start`.
+    #[test]
+    fn latency_range_empty_is_fixed_latency() {
+        let ms50 = Duration::from_millis(50);
+        let config = FaultConfig::builder().latency_range(ms50..ms50).build();
+        let rng = SimulationRng::new(42);
+        for _ in 0..100 {
+            assert_eq!(config.generate_latency(&rng), Some(ms50));
+        }
+
+        let zero = FaultConfig::builder()
+            .latency_range(Duration::ZERO..Duration::ZERO)
+            .build();
+        assert_eq!(zero.generate_latency(&rng), Some(Duration::ZERO));
+    }
+
+    /// An inverted range (`min > max`) is a fixed latency of `start`, not a panic.
+    #[test]
+    fn latency_range_inverted_is_fixed_latency() {
+        let config = FaultConfig::builder()
+            .latency_range(Duration::from_millis(80)..Duration::from_millis(20))
+            .build();
+        let rng = SimulationRng::new(42);
+        for _ in 0..100 {
+            assert_eq!(
+                config.generate_latency(&rng),
+                Some(Duration::from_millis(80))
+            );
+        }
+    }
+
+    /// A range written straight into the public field, bypassing the builder,
+    /// must not panic either: `generate_latency` runs inside the delivery
+    /// callback with the injector lock held, so a panic would poison it.
+    #[test]
+    fn generate_latency_on_a_directly_set_empty_range_does_not_panic() {
+        let ms30 = Duration::from_millis(30);
+        let config = FaultConfig {
+            latency_range: Some(ms30..Duration::from_millis(10)),
+            ..FaultConfig::default()
+        };
+        let rng = SimulationRng::new(7);
+        assert_eq!(config.generate_latency(&rng), Some(ms30));
+        let config = FaultConfig {
+            latency_range: Some(ms30..ms30),
+            ..FaultConfig::default()
+        };
+        assert_eq!(config.generate_latency(&rng), Some(ms30));
     }
 
     #[test]

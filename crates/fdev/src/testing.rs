@@ -168,9 +168,14 @@ impl TestConfig {
     }
 
     /// Builds a FaultConfig from the CLI options.
-    fn build_fault_config(&self) -> Option<FaultConfig> {
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when `--latency-min` is greater than `--latency-max`.
+    /// `min == max` is a fixed latency.
+    fn build_fault_config(&self) -> anyhow::Result<Option<FaultConfig>> {
         if !self.has_fault_injection() {
-            return None;
+            return Ok(None);
         }
 
         let mut builder = FaultConfig::builder();
@@ -181,6 +186,14 @@ impl TestConfig {
 
         // Handle latency range
         match (self.latency_min, self.latency_max) {
+            (Some(min), Some(max)) if min > max => {
+                anyhow::bail!(
+                    "--latency-min ({min} ms) must not be greater than --latency-max ({max} ms)"
+                );
+            }
+            (Some(min), Some(max)) if min == max => {
+                builder = builder.fixed_latency(Duration::from_millis(min));
+            }
             (Some(min), Some(max)) => {
                 builder =
                     builder.latency_range(Duration::from_millis(min)..Duration::from_millis(max));
@@ -190,13 +203,13 @@ impl TestConfig {
                 builder = builder.fixed_latency(Duration::from_millis(min));
             }
             (None, Some(max)) => {
-                // Range from 0 to max
+                // Range from 0 to max (`--latency-max 0` is a fixed zero latency)
                 builder = builder.latency_range(Duration::ZERO..Duration::from_millis(max));
             }
             (None, None) => {}
         }
 
-        Some(builder.build())
+        Ok(Some(builder.build()))
     }
 }
 
@@ -298,7 +311,7 @@ async fn config_sim_network(base_config: &TestConfig) -> anyhow::Result<SimNetwo
     }
 
     // Apply fault injection if configured
-    if let Some(fault_config) = base_config.build_fault_config() {
+    if let Some(fault_config) = base_config.build_fault_config()? {
         tracing::info!(
             "Enabling fault injection: loss={:?}, latency={:?}",
             base_config.message_loss,
@@ -390,7 +403,7 @@ mod tests {
             churn_tick_ms: 5000,
             command: TestMode::SingleProcess,
         };
-        assert!(config.build_fault_config().is_none());
+        assert!(config.build_fault_config().unwrap().is_none());
         assert!(!config.has_fault_injection());
 
         // With message loss
@@ -399,7 +412,7 @@ mod tests {
             ..config.clone()
         };
         assert!(config_with_loss.has_fault_injection());
-        let fault_config = config_with_loss.build_fault_config().unwrap();
+        let fault_config = config_with_loss.build_fault_config().unwrap().unwrap();
         assert!(fault_config.message_loss_rate > 0.0);
 
         // With latency range
@@ -409,6 +422,41 @@ mod tests {
             ..config
         };
         assert!(config_with_latency.has_fault_injection());
-        assert!(config_with_latency.build_fault_config().is_some());
+        assert!(config_with_latency.build_fault_config().unwrap().is_some());
+
+        // min == max is a fixed latency, not an empty range that panics on
+        // the first datagram.
+        let config_fixed = TestConfig {
+            latency_min: Some(50),
+            latency_max: Some(50),
+            ..config_with_latency.clone()
+        };
+        let fixed = config_fixed.build_fault_config().unwrap().unwrap();
+        let rng = freenet::simulation::SimulationRng::new(1);
+        assert_eq!(
+            fixed.generate_latency(&rng),
+            Some(Duration::from_millis(50))
+        );
+
+        // --latency-max 0 alone is a fixed zero latency.
+        let config_zero = TestConfig {
+            latency_min: None,
+            latency_max: Some(0),
+            ..config_with_latency.clone()
+        };
+        let zero = config_zero.build_fault_config().unwrap().unwrap();
+        assert_eq!(zero.generate_latency(&rng), Some(Duration::ZERO));
+
+        // min > max is rejected with a clear error.
+        let config_inverted = TestConfig {
+            latency_min: Some(80),
+            latency_max: Some(20),
+            ..config_with_latency
+        };
+        let err = config_inverted.build_fault_config().unwrap_err();
+        assert!(
+            err.to_string().contains("--latency-min (80 ms)"),
+            "unexpected error: {err}"
+        );
     }
 }
