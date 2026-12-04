@@ -544,11 +544,16 @@ jobs:
 
       # crates.io refuses uploads over 10 MiB and `cargo publish --dry-run`
       # does not check it, so growth would otherwise first show up when a
-      # release is attempted (freenet 0.2.172). --no-verify: only the size is
-      # of interest here; the release dry run does the verification build.
+      # release is attempted (freenet 0.2.172). Run the release's packaging
+      # command (`cargo publish -p freenet --dry-run`; release.yml adds no
+      # flags, the two here only skip the build and the clean-tree check),
+      # pinned by check_crate_size_test.sh, so the check also fails if cargo moves where it writes
+      # the crate (`cargo package` and `cargo publish` use different
+      # directories; the 0.2.172 re-cut stopped on that). --no-verify: only the
+      # size is of interest here; the release dry run does the verification build.
       - name: Verify freenet crate stays under the crates.io size limit
         run: |
-          cargo package -p freenet --no-verify --allow-dirty
+          cargo publish -p freenet --dry-run --no-verify --allow-dirty
           bash scripts/check_crate_size.sh
 
   # Grep-based lint for banned patterns in crates/core/ (DST-breaking APIs).
