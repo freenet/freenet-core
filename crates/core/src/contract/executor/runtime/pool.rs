@@ -225,6 +225,11 @@ pub struct RuntimePool {
     /// `None` on a Local single-user node, so that node spawns nothing and the
     /// reclaim machinery is entirely inert.
     _inactive_user_sweep: Option<crate::util::AbortOnDrop>,
+    /// Periodic Local-scope secret snapshot maintenance sweep (per-secret
+    /// retention across dormant/superseded delegates + global 64 MiB cap).
+    /// Owned by the pool so node shutdown aborts it and drops its `Storage`
+    /// clone cleanly.
+    _secret_snapshot_sweep: Option<crate::util::AbortOnDrop>,
     /// The ONE executor every delegate `process()` runs on, lane or loop, and
     /// the factory that builds a replacement for any executor. See
     /// [`PooledDelegateRunner`].
@@ -962,6 +967,30 @@ impl RuntimePool {
             None
         };
 
+        // Background Local-scope secret snapshot maintenance sweep: enforces
+        // per-secret retention on dormant/superseded delegates and caps total
+        // snapshot bytes across the node. Skipped under `simulation_tests` so
+        // deterministic sims do not run blocking filesystem walks on temp dirs.
+        let secret_snapshot_sweep = if !cfg!(feature = "simulation_tests") {
+            crate::wasm_runtime::secret_snapshots::spawn_secret_snapshot_sweep(
+                config.secrets_dir(),
+                shared_state_store.storage(),
+                std::time::Duration::from_secs(
+                    crate::wasm_runtime::secret_snapshots::DEFAULT_SNAPSHOT_SWEEP_INITIAL_DELAY_SECS,
+                ),
+                std::time::Duration::from_secs(
+                    crate::wasm_runtime::secret_snapshots::DEFAULT_SNAPSHOT_SWEEP_INTERVAL_SECS,
+                ),
+            )
+            .map(|handle| {
+                let mut guard = crate::util::AbortOnDrop::new();
+                guard.push(handle.abort_handle());
+                guard
+            })
+        } else {
+            None
+        };
+
         #[cfg(feature = "redb")]
         let capability_storage: Arc<
             dyn crate::contract::delegate_capabilities::CapabilityStorage,
@@ -1029,6 +1058,7 @@ impl RuntimePool {
             in_flight_contracts: HashMap::new(),
             export_semaphore: Arc::new(Semaphore::new(effective_export_permits(pool_size_usize))),
             _inactive_user_sweep: inactive_user_sweep,
+            _secret_snapshot_sweep: secret_snapshot_sweep,
         })
     }
 

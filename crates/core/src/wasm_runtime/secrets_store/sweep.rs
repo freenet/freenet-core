@@ -45,7 +45,7 @@ use super::user::UserId;
 /// A `bs58(32-byte)` name is always 43–44 chars, so the literal `"users"` can
 /// never collide with a delegate dir, a `SecretsId` blob, or a `UserId` dir —
 /// every walk that filters on [`decode_bs58_32`] skips it automatically.
-pub(super) const USERS_DIR: &str = "users";
+pub(crate) const USERS_DIR: &str = "users";
 
 /// Per-user last-activity marker (#4561, P5 of #4381, inactive-user TTL).
 /// Lives at `<base>/users/<user_id>/.last_seen` (delegate-INDEPENDENT — one
@@ -160,7 +160,7 @@ pub(super) fn ensure_owner_only_tree(base: &Path, full: &Path) -> std::io::Resul
 /// to recognize delegate-dir names and secret-blob filenames (both are
 /// `bs58(<32-byte hash>)`) while rejecting every non-secret entry (`.keys`,
 /// `*.tmp`, `node_kek`, `kek_backend`, ...), none of which decode to 32 bytes.
-pub(super) fn decode_bs58_32(name: &str) -> Option<[u8; 32]> {
+pub(crate) fn decode_bs58_32(name: &str) -> Option<[u8; 32]> {
     let mut out = [0u8; 32];
     match bs58::decode(name)
         .with_alphabet(bs58::Alphabet::BITCOIN)
@@ -209,17 +209,40 @@ pub fn wall_clock_unix_secs() -> u64 {
         .unwrap_or(0)
 }
 
+/// Return `true` iff `path` exists as a real directory (never following symlinks).
+fn is_real_dir(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|md| md.file_type().is_dir())
+}
+
+/// Return `true` iff `path` is either absent (`NotFound`) or a real directory
+/// (never a symlink or non-directory file).
+fn is_absent_or_real_dir(path: &Path) -> bool {
+    match fs::symlink_metadata(path) {
+        Ok(md) => md.file_type().is_dir(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+        Err(_) => false,
+    }
+}
+
 /// Read a user's persisted last-activity timestamp (unix epoch seconds), or
 /// `None` if the marker is absent or unreadable/corrupt.
 ///
 /// A missing OR unparseable marker returns `None`. The caller
-/// ([`reclaim_inactive_users`]) treats `None` CONSERVATIVELY — it does NOT
+/// ([`reclaim_inactive_users`]) treats `None` CONSERVATIVELY: it does NOT
 /// reclaim a user whose marker it cannot read, because "no readable activity
-/// record" must never be interpreted as "definitely inactive". (A user that has
-/// secrets but somehow no marker is left alone rather than risking deletion of
-/// live data; the marker is (re)written on their next request anyway.)
+/// record" must never be interpreted as "definitely inactive". (Unmarked users
+/// discovered on disk are seeded with a full `ttl` grace period before
+/// eligibility; corrupt/unreadable markers remain untouched and skipped.)
 pub(super) fn read_user_last_seen(base_path: &Path, user_id: &UserId) -> Option<u64> {
-    let path = user_activity_dir(base_path, user_id).join(LAST_SEEN_FILE);
+    let users_root = base_path.join(USERS_DIR);
+    let dir = user_activity_dir(base_path, user_id);
+    if !is_real_dir(&users_root) || !is_real_dir(&dir) {
+        return None;
+    }
+    let path = dir.join(LAST_SEEN_FILE);
+    if !fs::symlink_metadata(&path).is_ok_and(|md| md.file_type().is_file()) {
+        return None;
+    }
     let raw = fs::read_to_string(&path).ok()?;
     raw.trim().parse::<u64>().ok()
 }
@@ -244,13 +267,17 @@ pub fn stamp_user_last_seen(
     now: u64,
     debounce_secs: u64,
 ) -> bool {
+    let users_root = base_path.join(USERS_DIR);
+    let dir = user_activity_dir(base_path, user_id);
+    if !is_absent_or_real_dir(&users_root) || !is_absent_or_real_dir(&dir) {
+        return false;
+    }
     // Debounce: skip the write if the existing marker is recent enough.
     if let Some(prev) = read_user_last_seen(base_path, user_id) {
         if now.saturating_sub(prev) < debounce_secs {
             return false;
         }
     }
-    let dir = user_activity_dir(base_path, user_id);
     if let Err(e) = fs::create_dir_all(&dir) {
         tracing::debug!(user_id = %user_id.encode(), error = %e, "last_seen: mkdir failed");
         return false;
@@ -260,13 +287,16 @@ pub fn stamp_user_last_seen(
     // but keeping the whole per-user tree 0o700 avoids leaking which user_ids
     // exist to other local users.
     ensure_owner_only_tree(base_path, &dir).ok();
-    // Write via a temp file + rename so a concurrent reader never sees a
-    // half-written value. The marker is tiny and the write is rare (debounced),
-    // so the extra rename is negligible.
+    // Write via an owner-only temp file + rename so a concurrent reader never
+    // sees a half-written value and a pre-existing symlink at `.last_seen.tmp`
+    // is unlinked rather than written through.
     let tmp = dir.join(format!("{LAST_SEEN_FILE}.tmp"));
     let final_path = dir.join(LAST_SEEN_FILE);
     let write_then_rename = || -> std::io::Result<()> {
-        fs::write(&tmp, now.to_string())?;
+        use std::io::Write;
+        let mut f = create_owner_only(&tmp)?;
+        f.write_all(now.to_string().as_bytes())?;
+        drop(f);
         fs::rename(&tmp, &final_path)
     };
     match write_then_rename() {
@@ -292,6 +322,15 @@ pub fn stamp_user_last_seen(
 /// interval) rather than aborting the node.
 pub(super) fn enumerate_marked_users(base_path: &Path) -> Vec<UserId> {
     let users_root = base_path.join(USERS_DIR);
+    match fs::symlink_metadata(&users_root) {
+        Ok(md) if md.file_type().is_dir() => {}
+        Ok(_) => return Vec::new(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
+        Err(e) => {
+            tracing::warn!(error = %e, dir = %users_root.display(), "inactive-user sweep: cannot stat users dir");
+            return Vec::new();
+        }
+    }
     let rd = match fs::read_dir(&users_root) {
         Ok(rd) => rd,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
@@ -302,7 +341,8 @@ pub(super) fn enumerate_marked_users(base_path: &Path) -> Vec<UserId> {
     };
     let mut out = Vec::new();
     for entry in rd.flatten() {
-        if !entry.path().is_dir() {
+        let is_dir = entry.file_type().map(|ft| ft.is_dir()).unwrap_or(false);
+        if !is_dir {
             continue;
         }
         let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
@@ -330,7 +370,8 @@ fn enumerate_delegate_keys(base_path: &Path) -> Vec<[u8; 32]> {
     };
     let mut out = Vec::new();
     for entry in rd.flatten() {
-        if !entry.path().is_dir() {
+        let is_dir = entry.file_type().map(|ft| ft.is_dir()).unwrap_or(false);
+        if !is_dir {
             continue;
         }
         let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
@@ -396,11 +437,20 @@ fn reclaim_user_with_index_rows(
     // (1) disk: remove the per-(delegate,user) secret subtree under EVERY
     // delegate. The dir name is key-only (`DelegateKey::encode()` renders the
     // 32-byte key), so a zero code_hash placeholder produces the correct path.
+    // Guard both `<delegate>/users` and `<delegate>/users/<uid>` with
+    // `is_real_dir` so `remove_dir_all` never traverses a symlink outside
+    // `secrets_dir`.
     for key_bytes in enumerate_delegate_keys(base_path) {
-        let user_dir = base_path
+        let delegate_users_dir = base_path
             .join(DelegateKey::new(key_bytes, CodeHash::from(&[0u8; 32])).encode())
-            .join(USERS_DIR)
-            .join(user_id.encode());
+            .join(USERS_DIR);
+        if !is_real_dir(&delegate_users_dir) {
+            continue;
+        }
+        let user_dir = delegate_users_dir.join(user_id.encode());
+        if !is_real_dir(&user_dir) {
+            continue;
+        }
         match fs::remove_dir_all(&user_dir) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -423,17 +473,20 @@ fn reclaim_user_with_index_rows(
     // tree LAST, so that if we crash before this point the user still has a
     // marker and the next sweep re-evaluates them (and re-runs the idempotent
     // delete) rather than the marker vanishing while secrets linger.
+    let users_root = base_path.join(USERS_DIR);
     let marker_dir = user_activity_dir(base_path, user_id);
-    match fs::remove_dir_all(&marker_dir) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => {
-            tracing::warn!(
-                user_id = %user_id.encode(),
-                dir = %marker_dir.display(),
-                error = %e,
-                "inactive-user reclaim: failed to remove activity-marker dir (will retry next sweep)"
-            );
+    if is_real_dir(&users_root) && is_real_dir(&marker_dir) {
+        match fs::remove_dir_all(&marker_dir) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                tracing::warn!(
+                    user_id = %user_id.encode(),
+                    dir = %marker_dir.display(),
+                    error = %e,
+                    "inactive-user reclaim: failed to remove activity-marker dir (will retry next sweep)"
+                );
+            }
         }
     }
 
@@ -509,6 +562,77 @@ pub struct SweepOutcome {
     pub skipped_gap: bool,
 }
 
+/// Discover hosted users that exist on disk under `<base>/<delegate>/users/<uid>/`
+/// without a `<base>/users/<uid>/.last_seen` marker (pre-#4577 users) and
+/// remove legacy per-user `.snapshots/` directories that predate #4561.
+///
+/// Safety:
+/// - Never deletes active user secrets or `.keys` registries.
+/// - Never follows symlinks at `<base>/<delegate>`, `<delegate>/users`,
+///   `<uid>`, or `<uid>/.snapshots`.
+/// - Only seeds `.last_seen = now` when the marker file does NOT exist at all
+///   (`NotFound` via `symlink_metadata`), giving unmarked pre-#4577 users a
+///   full `ttl` grace period from discovery. A corrupt or unreadable existing
+///   marker file is never overwritten and continues to be skipped conservatively.
+fn discover_unmarked_users_and_clean_legacy_snapshots(base_path: &Path, now: u64) {
+    for key_bytes in enumerate_delegate_keys(base_path) {
+        let delegate_users_dir = base_path
+            .join(DelegateKey::new(key_bytes, CodeHash::from(&[0u8; 32])).encode())
+            .join(USERS_DIR);
+        if !is_real_dir(&delegate_users_dir) {
+            continue;
+        }
+        let Ok(rd) = fs::read_dir(&delegate_users_dir) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            let is_dir = entry.file_type().map(|ft| ft.is_dir()).unwrap_or(false);
+            if !is_dir {
+                continue;
+            }
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            let Some(uid_bytes) = decode_bs58_32(&name) else {
+                continue;
+            };
+            let user_id = UserId::new(uid_bytes);
+
+            // Clean up legacy per-user `.snapshots/` directories (never created
+            // for `SecretScope::User` since #4561; bypassed the 4 MiB quota and
+            // never thinned).
+            let legacy_snaps = entry
+                .path()
+                .join(crate::wasm_runtime::secret_snapshots::SNAPSHOTS_DIR);
+            if let Ok(md) = fs::symlink_metadata(&legacy_snaps)
+                && md.file_type().is_dir()
+                && let Err(e) = fs::remove_dir_all(&legacy_snaps)
+            {
+                tracing::warn!(
+                    user_id = %user_id.encode(),
+                    dir = %legacy_snaps.display(),
+                    error = %e,
+                    "inactive-user sweep: failed to remove legacy user snapshots dir"
+                );
+            }
+
+            // Backfill `.last_seen = now` only when the marker file is absent
+            // and neither `<base>/users` nor `<base>/users/<uid>` is a symlink.
+            let users_root = base_path.join(USERS_DIR);
+            let marker_dir = user_activity_dir(base_path, &user_id);
+            if is_absent_or_real_dir(&users_root) && is_absent_or_real_dir(&marker_dir) {
+                let marker_path = marker_dir.join(LAST_SEEN_FILE);
+                if matches!(
+                    fs::symlink_metadata(&marker_path),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound
+                ) {
+                    stamp_user_last_seen(base_path, &user_id, now, 0);
+                }
+            }
+        }
+    }
+}
+
 /// One sweep pass: reclaim every user whose last activity is older than `ttl`,
 /// with two clock-fault guards layered on the pure-age threshold.
 ///
@@ -517,7 +641,9 @@ pub struct SweepOutcome {
 ///
 /// SAFETY (never reclaim an active user, never silently mass-delete on a clock
 /// fault):
-///   * A user with NO readable marker is SKIPPED (conservative — see
+///   * A user with an ABSENT marker is seeded with `.last_seen = now` (a full
+///     `ttl` grace period before eligibility); a user with a CORRUPT or
+///     unreadable marker is left untouched and SKIPPED (conservative, see
 ///     [`read_user_last_seen`]).
 ///   * The marker is RE-READ immediately before deleting, so a user who
 ///     reconnected (and restamped) between `enumerate_marked_users` and the
@@ -580,6 +706,10 @@ pub fn reclaim_inactive_users(
             };
         }
     }
+
+    // Clean legacy per-user `.snapshots/` trees and seed `.last_seen = now`
+    // (full `ttl` grace period) for any unmarked pre-#4577 hosted users.
+    discover_unmarked_users_and_clean_legacy_snapshots(base_path, now);
 
     let mut reclaimed = 0usize;
     let mut capped = false;

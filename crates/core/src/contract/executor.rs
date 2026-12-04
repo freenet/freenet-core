@@ -3210,6 +3210,10 @@ mod tests {
                 "DISK cap for hosted contracts, not resident memory",
             ),
             (
+                "DEFAULT_MAX_TOTAL_SNAPSHOT_BYTES",
+                "on-disk aggregate cap for delegate secret snapshots across all delegates/secrets, not resident memory",
+            ),
+            (
                 "WEBAPP_CACHE_MAX_BYTES",
                 "unpacked-webapp cache under the XDG CACHE dir; on disk, and by its own \
                  doc outside the node's disk accounting too, so it is not resident memory",

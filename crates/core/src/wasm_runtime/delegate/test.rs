@@ -898,6 +898,62 @@ async fn test_context_persists_between_calls() -> Result<(), Box<dyn std::error:
     Ok(())
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn test_unregister_delegate_clears_secret_store_cipher_and_recovers()
+-> Result<(), Box<dyn std::error::Error>> {
+    use crate::wasm_runtime::SecretScope;
+    use chacha20poly1305::{KeyInit, XChaCha20Poly1305, XNonce};
+    use zeroize::Zeroizing;
+
+    let (delegate, mut runtime, temp_dir) = setup_runtime(TEST_DELEGATE_2).await?;
+    let key = delegate.key().clone();
+    assert!(
+        runtime.secret_store.has_delegate_cipher(&key),
+        "register_delegate must populate the in-memory cipher cache"
+    );
+
+    let secret_id = SecretsId::new(b"unregister-cipher-test".to_vec());
+    runtime.secret_store.store_secret(
+        &key,
+        &secret_id,
+        SecretScope::Local,
+        Zeroizing::new(b"secret-payload".to_vec()),
+    )?;
+
+    // Indexed branch: unregistering removes the cached in-memory cipher while
+    // preserving the encrypted secret on disk.
+    runtime.unregister_delegate(&key)?;
+    assert!(
+        !runtime.secret_store.has_delegate_cipher(&key),
+        "unregister_delegate (indexed branch) must evict the cached cipher"
+    );
+
+    // Deterministic HKDF re-derivation still decrypts the on-disk secret after
+    // cipher eviction (and re-registration works cleanly).
+    let recovered = runtime
+        .secret_store
+        .get_secret(&key, &secret_id, SecretScope::Local)?;
+    assert_eq!(recovered.as_slice(), b"secret-payload");
+
+    // Unindexed branch: a key present in `secret_store.ciphers` without a
+    // delegate_store index entry must also be evicted on unregister.
+    let unindexed_key = DelegateKey::new([0x99; 32], CodeHash::from_code(b"unindexed-delegate"));
+    let dummy_cipher = XChaCha20Poly1305::new(&[0x55; 32].into());
+    let dummy_nonce = XNonce::from([0x66; 24]);
+    runtime
+        .secret_store
+        .register_delegate(unindexed_key.clone(), dummy_cipher, dummy_nonce)?;
+    assert!(runtime.secret_store.has_delegate_cipher(&unindexed_key));
+    runtime.unregister_delegate(&unindexed_key)?;
+    assert!(
+        !runtime.secret_store.has_delegate_cipher(&unindexed_key),
+        "unregister_delegate (unindexed branch) must evict the cached cipher"
+    );
+
+    std::mem::drop(temp_dir);
+    Ok(())
+}
+
 /// A delegate's context is kept per delegate and hosted user: each user, and
 /// a run with no user (any request on a node that is not hosted), has its own.
 /// `IncrementCounter` keeps a counter in the context, so each (delegate, user)

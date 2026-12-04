@@ -361,14 +361,15 @@ impl DelegateRuntimeInterface for Runtime {
         // exact key it indexed.
         let Some(code_hash) = self.delegate_store.code_hash_from_key(key) else {
             self.delegate_contexts.remove_delegate(key);
+            self.secret_store.remove_delegate_cipher(key);
             return Ok(());
         };
         self.delegate_store.remove_delegate(key)?;
-        // Drop persisted ctx.write() bytes so an unregistered delegate can't
-        // hold onto stale state if it's later re-registered. After the store
-        // removal, so a failed removal leaves the still-registered delegate
-        // its context.
+        // Drop persisted ctx.write() bytes and cached in-memory DEK entry so
+        // an unregistered delegate does not retain stale state or heap entries.
+        // On-disk secrets remain untouched.
         self.delegate_contexts.remove_delegate(key);
+        self.secret_store.remove_delegate_cipher(key);
         // Drop the compiled module only once NO remaining delegate runs that
         // code. The cache is keyed by code hash now (#5268), so one delegate's
         // removal must not evict the module its still-registered siblings —

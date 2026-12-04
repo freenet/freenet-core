@@ -307,6 +307,28 @@ This is the knob for "I want more history". The separate
 `FREENET_DISABLE_SECRET_SNAPSHOTS` variable turns snapshotting off
 entirely, which is the opposite.
 
+##### Global aggregate cap and background maintenance sweep
+
+A background maintenance sweep runs once 60 seconds after startup and every
+24 hours thereafter (skipped while a KEK mismatch guard is active or when
+`FREENET_DISABLE_SECRET_SNAPSHOTS` is set). Phase 1 applies the per-secret
+retention policy across all delegate `.snapshots/` directories, including
+dormant or superseded delegates that no longer receive writes. Phase 2
+enforces a node-wide aggregate snapshot cap controlled by
+`FREENET_SECRET_SNAPSHOT_TOTAL_BYTES`:
+
+| Value | Effect |
+|-------|--------|
+| unset, empty, or unparseable | 64 MiB default (unparseable values warn and keep the default) |
+| `0` | global aggregate cap **disabled** (per-secret thinning still runs) |
+| any other positive integer | that many bytes across all delegate snapshots |
+
+When total snapshots exceed the global cap, the sweep evicts oldest-first
+from unregistered (superseded) delegates before registered delegates, while
+preserving at least 1 newest snapshot for every secret whose active blob
+still exists on disk. Active secret files, `.keys` registries, and
+`quarantine-*` directories are never touched.
+
 ##### Recovery is exempt
 
 `snapshot-restore` — both the CLI and the node runtime's restore path —
@@ -323,10 +345,11 @@ difference matters:
   so no delegate write can intervene — you can list, restore, inspect and
   restore again across the whole retained history.
 - **The in-process `SecretsStore::restore_snapshot` API:** it lasts only
-  until the next write to that secret. An ordinary write thins with the
-  full policy, so on a *running* node a delegate touching that secret
-  collapses the restored history to the three-snapshot floor. This is one
-  more reason the supported recovery procedure stops the node first.
+  until the next write to that secret or the next periodic background
+  snapshot maintenance sweep. Both apply the full retention policy, so on a
+  *running* node a delegate touching that secret or a scheduled sweep
+  collapses the restored history. This is one more reason the supported
+  recovery procedure stops the node first.
 
 ### Export / import a portable secrets bundle (#4035, P3 of #4381)
 
@@ -389,11 +412,12 @@ bundle FILE, by contrast, is never written in plaintext.
 
 **Collision handling.** On import, a secret that already exists at the
 same delegate+id is left untouched and reported as skipped, unless
-`--overwrite` is passed (in which case the prior value is snapshotted
-first). That snapshot is unconditional — unlike an ordinary delegate
-write, an import does not skip it when the content happens to match,
-because an import is where foreign data lands on top of local data.
-`--out` on export refuses to overwrite an existing file.
+`--overwrite` is passed. For `--local` imports, `--overwrite` snapshots the
+prior value first (unconditionally, even if content matches, because foreign
+data is landing on top of local data) and then thins snapshot history per
+the retention policy. For `--into-user` imports, snapshots are disabled
+just like normal hosted-user writes. `--out` on export refuses to overwrite
+an existing file.
 
 ## File permissions (PR #4195 / issue #4141)
 

@@ -35,7 +35,8 @@ use crate::contract::storages::Storage;
 use super::super::RuntimeResult;
 use super::super::secret_snapshots::{
     RestoreError, RetentionPolicy, SNAPSHOTS_DIR, SnapshotMetadata, list_snapshots,
-    restore_snapshot_file, snapshot_active_value, snapshot_dir_for, thin_snapshots,
+    restore_snapshot_file, snapshot_active_value, snapshot_dir_for, snapshot_dir_for_encoded,
+    thin_snapshots,
 };
 
 use super::kek_check::{self, BlobCensus, CheckAction, CheckFile, KekCheckState};
@@ -645,10 +646,17 @@ impl SecretsStore {
         Ok(())
     }
 
-    /// Remove a delegate's cipher entry. Used to rollback `register_delegate`
-    /// when a subsequent operation (e.g., storing the delegate) fails.
+    /// Remove a delegate's cached in-memory DEK entry. Used on
+    /// `unregister_delegate` and to roll back `register_delegate` when a
+    /// subsequent operation (e.g., storing the delegate) fails. On-disk
+    /// secrets remain untouched and re-derive the same DEK from the node KEK.
     pub fn remove_delegate_cipher(&mut self, delegate: &DelegateKey) {
         self.ciphers.remove(delegate);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_delegate_cipher(&self, delegate: &DelegateKey) -> bool {
+        self.ciphers.contains_key(delegate)
     }
 
     /// Store a secret under the given `scope`.
@@ -1775,6 +1783,7 @@ impl SecretsStore {
         // on the encoded secret id rather than the typed `key`. Thinning
         // is deliberately NOT part of the core — we thin below, after the
         // index repair, to preserve the pre-extraction order.
+        let take_snapshot = self.snapshots_enabled && matches!(scope, SecretScope::Local);
         match restore_snapshot_file(
             &scope_path,
             &key.encode(),
@@ -1782,7 +1791,7 @@ impl SecretsStore {
             // The runtime API selects by timestamp only (unsuffixed-wins);
             // explicit collision-suffix selection is a CLI affordance.
             None,
-            self.snapshots_enabled,
+            take_snapshot,
         ) {
             Ok(()) => {}
             Err(RestoreError::NotFound(timestamp_ms)) => {
@@ -1871,7 +1880,7 @@ impl SecretsStore {
         // apply, so nothing is exempt indefinitely, and the next ordinary
         // `store_secret` enforces the budget in full. See
         // `RetentionPolicy::without_byte_budget`.
-        if self.snapshots_enabled {
+        if take_snapshot {
             let snap_dir = snapshot_dir_for(&scope_path, key);
             if snap_dir.exists() {
                 thin_snapshots(
@@ -2632,10 +2641,11 @@ impl SecretsStore {
             tracing::warn!(path = %scope_path.display(), error = %e, "chmod scope dir tree failed");
         }
 
-        // Snapshot the prior value before an overwrite, mirroring
-        // `store_secret`'s durability discipline so an import that clobbers an
-        // existing secret stays reversible.
-        if self.snapshots_enabled
+        // Snapshot the prior value before an overwrite for Local scope only,
+        // mirroring `store_secret` (hosted per-user scope does not keep
+        // snapshots so user writes stay within the per-user quota).
+        let take_snapshots = self.snapshots_enabled && matches!(scope, SecretScope::Local);
+        if take_snapshots
             && secret_file_path.exists()
             && let Err(e) = snapshot_active_value(&scope_path, &encoded, &secret_file_path)
         {
@@ -2661,6 +2671,13 @@ impl SecretsStore {
         }
 
         self.add_to_index(delegate, &scope, *secret_hash)?;
+
+        if take_snapshots {
+            let snap_dir = snapshot_dir_for_encoded(&scope_path, &encoded);
+            if snap_dir.exists() {
+                thin_snapshots(&snap_dir, &self.retention, SystemTime::now());
+            }
+        }
         Ok(true)
     }
 
@@ -10022,8 +10039,8 @@ mod test {
         Ok(())
     }
 
-    /// A user with NO readable marker is left alone (conservative): "no activity
-    /// record" must never be read as "definitely inactive".
+    /// A user with NO marker yet is seeded with `.last_seen = now` on discovery
+    /// and granted a full TTL grace period instead of immediate reclaim.
     #[tokio::test]
     async fn user_without_marker_is_not_reclaimed() -> Result<(), Box<dyn std::error::Error>> {
         let temp_dir = tempfile::tempdir()?;
@@ -10042,12 +10059,14 @@ mod test {
             &SecretsId::new(vec![1]),
             b"x",
         );
-        // No stamp at all. enumerate_marked_users only finds users with a
-        // `<base>/users/<id>/` dir, so this user (secrets but no marker) is not
-        // even a candidate.
+        // No marker yet: discovery seeds `.last_seen = now`, granting a full
+        // `ttl` grace period so this user is not reclaimed on discovery.
         let now = 3_000_000_000u64;
         let reclaimed = reclaim_all(&secrets_dir, &db, now, 30 * 86_400);
-        assert_eq!(reclaimed, 0, "a user without a marker is never reclaimed");
+        assert_eq!(
+            reclaimed, 0,
+            "an unmarked user is granted a full TTL grace period instead of immediate reclaim"
+        );
         assert!(
             scope_user_dir(&secrets_dir, delegate.key(), &id).exists(),
             "their data must survive"
@@ -10534,6 +10553,383 @@ mod test {
         let out2 =
             reclaim_inactive_users(&secrets_dir, &db, normal_now, ttl, Some(prev), max_gap, 256);
         assert!(!out2.skipped_gap, "a normal interval gap does not skip");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn unmarked_hosted_user_gets_grace_period_and_legacy_snapshots_cleaned()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp_dir = tempfile::tempdir()?;
+        let secrets_dir = temp_dir.path().join("s");
+        std::fs::create_dir_all(&secrets_dir)?;
+        let db = create_test_db(temp_dir.path()).await;
+        let mut store = SecretsStore::new(secrets_dir.clone(), Default::default(), db.clone())?;
+
+        let delegate = Delegate::from((&vec![81].into(), &vec![].into()));
+        let (unmarked_id, unmarked_dek) = fresh_user(&secrets_dir, 0x81);
+        let (corrupt_id, corrupt_dek) = fresh_user(&secrets_dir, 0x82);
+        let secret_id = SecretsId::new(vec![83]);
+
+        store_one_user_secret(
+            &mut store,
+            delegate.key(),
+            &unmarked_id,
+            &unmarked_dek,
+            &secret_id,
+            b"legacy-user-val",
+        );
+        store_one_user_secret(
+            &mut store,
+            delegate.key(),
+            &corrupt_id,
+            &corrupt_dek,
+            &secret_id,
+            b"corrupt-marker-val",
+        );
+
+        // Plant a legacy `<delegate>/users/<uid>/.snapshots/` dir under the unmarked user.
+        let legacy_snaps = scope_user_dir(&secrets_dir, delegate.key(), &unmarked_id)
+            .join(crate::wasm_runtime::secret_snapshots::SNAPSHOTS_DIR)
+            .join(secret_id.encode());
+        std::fs::create_dir_all(&legacy_snaps)?;
+        std::fs::write(legacy_snaps.join("00000000000000001000"), b"old-user-snap")?;
+
+        // Plant a corrupt `.last_seen` for `corrupt_id`.
+        let corrupt_marker_dir = user_activity_dir(&secrets_dir, &corrupt_id);
+        std::fs::create_dir_all(&corrupt_marker_dir)?;
+        std::fs::write(corrupt_marker_dir.join(LAST_SEEN_FILE), b"not-a-timestamp")?;
+
+        let t0 = 7_000_000_000u64;
+        let ttl = 30 * 86_400;
+
+        // Pass 1: unmarked user gets `.last_seen = t0` (spared with full TTL grace),
+        // legacy user `.snapshots/` is removed while active secret survives, and
+        // corrupt marker is NOT overwritten.
+        let reclaimed_1 = reclaim_all(&secrets_dir, &db, t0, ttl);
+        assert_eq!(reclaimed_1, 0);
+        assert_eq!(read_user_last_seen(&secrets_dir, &unmarked_id), Some(t0));
+        assert!(
+            !legacy_snaps.parent().unwrap().exists(),
+            "legacy per-user .snapshots/ must be removed"
+        );
+        assert!(
+            scope_user_dir(&secrets_dir, delegate.key(), &unmarked_id)
+                .join(secret_id.encode())
+                .exists(),
+            "active secret of unmarked user must survive grace period"
+        );
+        assert_eq!(
+            std::fs::read_to_string(corrupt_marker_dir.join(LAST_SEEN_FILE))?,
+            "not-a-timestamp",
+            "corrupt marker must never be overwritten"
+        );
+
+        // Pass 2 after TTL expires: unmarked user (still inactive) is reclaimed,
+        // while corrupt-marker user stays conservatively spared.
+        let reclaimed_2 = reclaim_all(&secrets_dir, &db, t0 + ttl + 1, ttl);
+        assert_eq!(reclaimed_2, 1);
+        assert!(!scope_user_dir(&secrets_dir, delegate.key(), &unmarked_id).exists());
+        assert!(scope_user_dir(&secrets_dir, delegate.key(), &corrupt_id).exists());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn import_secret_by_hash_skips_user_snapshots_and_thins_local_snapshots()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp_dir = tempfile::tempdir()?;
+        let secrets_dir = temp_dir.path().join("s");
+        std::fs::create_dir_all(&secrets_dir)?;
+        let db = create_test_db(temp_dir.path()).await;
+        let mut store = SecretsStore::new(secrets_dir.clone(), Default::default(), db)?;
+        store.retention = RetentionPolicy {
+            keep_last: 2,
+            buckets: vec![],
+            max_age: None,
+            max_total_bytes: None,
+        };
+
+        let delegate = Delegate::from((&vec![84].into(), &vec![].into()));
+        let (cipher, nonce) = fresh_cipher();
+        store.register_delegate(delegate.key().clone(), cipher, nonce)?;
+
+        // User scope: overwrite via import_secret_by_hash must NOT create `.snapshots/`.
+        let ctx = UserSecretContext::from_token(b"import-user-no-snaps");
+        let secret_id = SecretsId::new(vec![85]);
+        let secret_hash = *secret_id.hash();
+        store.import_secret_by_hash(
+            delegate.key(),
+            &secret_hash,
+            ctx.scope(),
+            Zeroizing::new(b"v1".to_vec()),
+            true,
+        )?;
+        store.import_secret_by_hash(
+            delegate.key(),
+            &secret_hash,
+            ctx.scope(),
+            Zeroizing::new(b"v2".to_vec()),
+            true,
+        )?;
+        let user_snaps = scope_user_dir(&secrets_dir, delegate.key(), ctx.user_id())
+            .join(crate::wasm_runtime::secret_snapshots::SNAPSHOTS_DIR);
+        assert!(
+            !user_snaps.exists(),
+            "import_secret_by_hash must not create snapshots under SecretScope::User"
+        );
+
+        // Local scope: repeated overwrites snapshot and thin down to keep_last = 2.
+        for v in [b"a", b"b", b"c", b"d", b"e"] {
+            store.import_secret_by_hash(
+                delegate.key(),
+                &secret_hash,
+                SecretScope::Local,
+                Zeroizing::new(v.to_vec()),
+                true,
+            )?;
+        }
+        let local_snap_dir = snapshot_dir_for_encoded(
+            &secrets_dir.join(delegate.key().encode()),
+            &bs58::encode(secret_hash)
+                .with_alphabet(bs58::Alphabet::BITCOIN)
+                .into_string(),
+        );
+        let kept = crate::wasm_runtime::secret_snapshots::list_snapshots(&local_snap_dir)?;
+        assert_eq!(
+            kept.len(),
+            2,
+            "Local import_secret_by_hash must thin snapshots according to retention policy"
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn discover_and_clean_legacy_snapshots_skips_symlinks()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::symlink;
+
+        let temp_dir = tempfile::tempdir()?;
+        let secrets_dir = temp_dir.path().join("s");
+        let outside_dir = temp_dir.path().join("outside");
+        std::fs::create_dir_all(&secrets_dir)?;
+        std::fs::create_dir_all(&outside_dir)?;
+        let db = create_test_db(temp_dir.path()).await;
+        let mut store = SecretsStore::new(secrets_dir.clone(), Default::default(), db.clone())?;
+
+        // 1. Symlink at `<delegate>/users/<uid>/.snapshots`
+        let d1 = Delegate::from((&vec![91].into(), &vec![].into()));
+        let (u1, u1_dek) = fresh_user(&secrets_dir, 0x91);
+        store_one_user_secret(
+            &mut store,
+            d1.key(),
+            &u1,
+            &u1_dek,
+            &SecretsId::new(vec![1]),
+            b"v",
+        );
+        let outside_leaf = outside_dir.join("leaf-target");
+        std::fs::create_dir_all(&outside_leaf)?;
+        let leaf_sentinel = outside_leaf.join("keep-leaf");
+        std::fs::write(&leaf_sentinel, b"do-not-delete")?;
+        let leaf_link = scope_user_dir(&secrets_dir, d1.key(), &u1)
+            .join(crate::wasm_runtime::secret_snapshots::SNAPSHOTS_DIR);
+        symlink(&outside_leaf, &leaf_link)?;
+
+        // 2. Symlink at `<delegate>/users`
+        let d2 = Delegate::from((&vec![92].into(), &vec![].into()));
+        let (u2, _) = fresh_user(&secrets_dir, 0x92);
+        let outside_users = outside_dir.join("users-target");
+        let outside_u2_snaps = outside_users
+            .join(u2.encode())
+            .join(crate::wasm_runtime::secret_snapshots::SNAPSHOTS_DIR);
+        std::fs::create_dir_all(&outside_u2_snaps)?;
+        let users_sentinel = outside_u2_snaps.join("keep-users");
+        std::fs::write(&users_sentinel, b"do-not-delete")?;
+        let d2_dir = secrets_dir.join(d2.key().encode());
+        std::fs::create_dir_all(&d2_dir)?;
+        symlink(&outside_users, d2_dir.join(USERS_DIR))?;
+
+        // 3. Symlink at `<base>/<delegate>`
+        let d3 = Delegate::from((&vec![93].into(), &vec![].into()));
+        let (u3, _) = fresh_user(&secrets_dir, 0x93);
+        let outside_delegate = outside_dir.join("delegate-target");
+        let outside_u3_snaps = outside_delegate
+            .join(USERS_DIR)
+            .join(u3.encode())
+            .join(crate::wasm_runtime::secret_snapshots::SNAPSHOTS_DIR);
+        std::fs::create_dir_all(&outside_u3_snaps)?;
+        let delegate_sentinel = outside_u3_snaps.join("keep-delegate");
+        std::fs::write(&delegate_sentinel, b"do-not-delete")?;
+        symlink(&outside_delegate, secrets_dir.join(d3.key().encode()))?;
+
+        let reclaimed = reclaim_all(&secrets_dir, &db, 8_000_000_000, 30 * 86_400);
+        assert_eq!(reclaimed, 0);
+        assert!(leaf_link.symlink_metadata().is_ok());
+        assert!(
+            leaf_sentinel.exists(),
+            "symlinked .snapshots target must not be deleted"
+        );
+        assert!(
+            users_sentinel.exists(),
+            "symlinked <delegate>/users target must not be traversed"
+        );
+        assert!(
+            delegate_sentinel.exists(),
+            "symlinked <base>/<delegate> target must not be traversed"
+        );
+        assert_eq!(
+            read_user_last_seen(&secrets_dir, &u2),
+            None,
+            "users behind symlinked <delegate>/users must not be discovered"
+        );
+        assert_eq!(
+            read_user_last_seen(&secrets_dir, &u3),
+            None,
+            "users behind symlinked <base>/<delegate> must not be discovered"
+        );
+
+        // 4. Expired marked user reclaim must NOT traverse symlinked `<delegate>/users`.
+        let (u4, u4_dek) = fresh_user(&secrets_dir, 0x94);
+        store_one_user_secret(
+            &mut store,
+            d1.key(),
+            &u4,
+            &u4_dek,
+            &SecretsId::new(vec![4]),
+            b"real-secret",
+        );
+        // Also plant a target dir matching `u4` inside `outside_users` (pointed to by `d2/users`).
+        let outside_u4 = outside_users.join(u4.encode());
+        std::fs::create_dir_all(&outside_u4)?;
+        let outside_u4_sentinel = outside_u4.join("keep-u4");
+        std::fs::write(&outside_u4_sentinel, b"do-not-delete")?;
+        let t_old = 1_000_000u64;
+        stamp_user_last_seen(&secrets_dir, &u4, t_old, 0);
+        let reclaimed_u4 = reclaim_all(&secrets_dir, &db, t_old + 30 * 86_400 + 1, 30 * 86_400);
+        assert_eq!(reclaimed_u4, 1);
+        assert!(
+            !scope_user_dir(&secrets_dir, d1.key(), &u4).exists(),
+            "real user dir under d1 must be reclaimed"
+        );
+        assert!(
+            outside_u4_sentinel.exists(),
+            "reclaim must never follow symlinked <delegate>/users outside secrets_dir"
+        );
+
+        // 5. Symlinked `<base>/users` must not be traversed for enumeration, stamping, or reclaim.
+        let secrets_dir_sym = temp_dir.path().join("s_sym_users");
+        std::fs::create_dir_all(&secrets_dir_sym)?;
+        let outside_markers = outside_dir.join("markers-target");
+        let outside_m_user = outside_markers.join(u4.encode());
+        std::fs::create_dir_all(&outside_m_user)?;
+        let outside_m_file = outside_m_user.join(LAST_SEEN_FILE);
+        std::fs::write(&outside_m_file, b"1000")?;
+        symlink(&outside_markers, secrets_dir_sym.join(USERS_DIR))?;
+        // Plant an unmarked user under a real delegate dir in `secrets_dir_sym` too.
+        let real_d_user = secrets_dir_sym
+            .join(d1.key().encode())
+            .join(USERS_DIR)
+            .join(u1.encode());
+        std::fs::create_dir_all(&real_d_user)?;
+        let reclaimed_sym = reclaim_all(&secrets_dir_sym, &db, 9_000_000_000, 30 * 86_400);
+        assert_eq!(reclaimed_sym, 0);
+        assert!(
+            outside_m_file.exists(),
+            "symlinked <base>/users marker target must not be deleted"
+        );
+        assert!(
+            !outside_markers.join(u1.encode()).exists(),
+            "discovery must not stamp markers through a symlinked <base>/users"
+        );
+
+        // 6. Symlinked `.last_seen` must not be read (no false reclaim), and
+        // symlinked `.last_seen.tmp` must not be written through on stamp.
+        let (u5, u5_dek) = fresh_user(&secrets_dir, 0x95);
+        store_one_user_secret(
+            &mut store,
+            d1.key(),
+            &u5,
+            &u5_dek,
+            &SecretsId::new(vec![5]),
+            b"u5-secret",
+        );
+        let outside_old_ts = outside_dir.join("old-timestamp");
+        std::fs::write(&outside_old_ts, b"1000")?;
+        let u5_marker_dir = user_activity_dir(&secrets_dir, &u5);
+        std::fs::create_dir_all(&u5_marker_dir)?;
+        symlink(&outside_old_ts, u5_marker_dir.join(LAST_SEEN_FILE))?;
+        assert_eq!(
+            read_user_last_seen(&secrets_dir, &u5),
+            None,
+            "symlinked .last_seen must be ignored conservatively"
+        );
+        let reclaimed_u5 = reclaim_all(&secrets_dir, &db, 8_000_000_000, 30 * 86_400);
+        assert_eq!(reclaimed_u5, 0);
+        assert!(scope_user_dir(&secrets_dir, d1.key(), &u5).exists());
+
+        let (u6, _) = fresh_user(&secrets_dir, 0x96);
+        let outside_tmp_target = outside_dir.join("tmp-target");
+        std::fs::write(&outside_tmp_target, b"untouched")?;
+        let u6_marker_dir = user_activity_dir(&secrets_dir, &u6);
+        std::fs::create_dir_all(&u6_marker_dir)?;
+        symlink(
+            &outside_tmp_target,
+            u6_marker_dir.join(format!("{LAST_SEEN_FILE}.tmp")),
+        )?;
+        assert!(stamp_user_last_seen(&secrets_dir, &u6, 9_000_000_000, 0));
+        assert_eq!(
+            std::fs::read(&outside_tmp_target)?,
+            b"untouched",
+            "stamp_user_last_seen must never write through a symlinked .last_seen.tmp"
+        );
+        assert_eq!(
+            read_user_last_seen(&secrets_dir, &u6),
+            Some(9_000_000_000),
+            "stamped .last_seen must be a real file holding the new timestamp"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn ttl_zero_and_gap_skip_do_not_clean_legacy_snapshots_or_seed_markers()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp_dir = tempfile::tempdir()?;
+        let secrets_dir = temp_dir.path().join("s");
+        std::fs::create_dir_all(&secrets_dir)?;
+        let db = create_test_db(temp_dir.path()).await;
+        let mut store = SecretsStore::new(secrets_dir.clone(), Default::default(), db.clone())?;
+
+        let delegate = Delegate::from((&vec![94].into(), &vec![].into()));
+        let (uid, dek) = fresh_user(&secrets_dir, 0x94);
+        let secret_id = SecretsId::new(vec![95]);
+        store_one_user_secret(&mut store, delegate.key(), &uid, &dek, &secret_id, b"val");
+        let legacy_snaps = scope_user_dir(&secrets_dir, delegate.key(), &uid)
+            .join(crate::wasm_runtime::secret_snapshots::SNAPSHOTS_DIR)
+            .join(secret_id.encode());
+        std::fs::create_dir_all(&legacy_snaps)?;
+        std::fs::write(legacy_snaps.join("00000000000000001000"), b"legacy")?;
+
+        let now = 8_500_000_000u64;
+        // 1. ttl == 0 must be a complete no-op: no marker seeded, no legacy snaps removed.
+        let out_zero = reclaim_inactive_users(&secrets_dir, &db, now, 0, None, 0, usize::MAX);
+        assert_eq!(out_zero.reclaimed, 0);
+        assert_eq!(read_user_last_seen(&secrets_dir, &uid), None);
+        assert!(legacy_snaps.exists());
+
+        // 2. Forward clock jump (skipped_gap == true) must also skip discovery/cleanup.
+        let out_gap = reclaim_inactive_users(
+            &secrets_dir,
+            &db,
+            now + 10_000,
+            30 * 86_400,
+            Some(now),
+            100,
+            usize::MAX,
+        );
+        assert!(out_gap.skipped_gap);
+        assert_eq!(out_gap.reclaimed, 0);
+        assert_eq!(read_user_last_seen(&secrets_dir, &uid), None);
+        assert!(legacy_snaps.exists());
         Ok(())
     }
 
