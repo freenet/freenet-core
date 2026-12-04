@@ -8,8 +8,24 @@ description = "Freenet core software"
 license-file = "LICENSE.md"
 repository = "https://github.com/freenet/freenet-core"
 readme = "README.md"
-# Test data for the compile-limit tests; not needed to build the crate.
-exclude = ["src/wasm_runtime/engine/reference_shapes.json"]
+# Keep the packaged crate under crates.io's 10 MiB upload limit (10,485,760
+# bytes; 0.2.172 was refused at 10.8 MB). Everything excluded is compiled only
+# under `#[cfg(test)]` (out-of-line `mod tests;` files and their children) or is
+# a test/bench target; the library, the binaries and the `testing` feature that
+# fdev enables do not need it. Do not exclude files that `test_utils`,
+# `client_events::test`, `transport::test_net` and similar `testing`-feature
+# modules pull in. release.yml's verify_publishable fails if a .crate is over
+# the limit.
+exclude = [
+    # Test data for the compile-limit tests; not needed to build the crate.
+    "src/wasm_runtime/engine/reference_shapes.json",
+    "tests/**",
+    "benches/**",
+    "src/**/tests.rs",
+    "src/**/tests/**",
+    "src/**/*_tests.rs",
+    "src/**/*_tests/**",
+]
 
 [package.metadata.freenet]
 # Minimum compatible protocol version. Peers older than this are rejected at

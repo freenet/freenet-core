@@ -525,6 +525,10 @@ jobs:
           cargo publish -p freenet --dry-run
           echo "✅ freenet dry-run successful"
 
+      # The dry run does not check the registry's 10 MiB upload limit.
+      - name: Check the packaged crate is under the crates.io size limit
+        run: bash scripts/check_crate_size.sh
+
       # Read-only. GitHub's generate-notes endpoint needs write access, so the
       # preview lists the commits it would summarise instead. It is an
       # approximation: the live notes pick their own previous tag.
@@ -684,6 +688,11 @@ jobs:
           echo "📦 [DRY RUN] Verifying freenet ${{ needs.validate.outputs.version }} can be published to crates.io..."
           cargo publish -p freenet --dry-run
           echo "✅ freenet dry-run successful (the real publish runs after Gate A, in cross-compile.yml)"
+
+      # The dry run does not check the registry's 10 MiB upload limit
+      # (freenet 0.2.172 passed it and was then refused with a 413).
+      - name: Check the packaged crate is under the crates.io size limit
+        run: bash scripts/check_crate_size.sh
 
   create_release:
     name: Create GitHub release

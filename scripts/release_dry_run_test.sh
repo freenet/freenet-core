@@ -275,13 +275,13 @@ check "live: update_versions step order" "$(step_seq "$LIVE_RUN" update_versions
 check "live: wait_for_ci step order" "$(step_seq "$LIVE_RUN" wait_for_ci)" \
     "Checkout code|Wait for the full CI suite on the release commit"
 check "live: verify_publishable step order" "$(step_seq "$LIVE_RUN" verify_publishable)" \
-    "Check out the release tooling|Keep the release tooling|Checkout the validated release commit|Verify the checkout is the validated release commit|Install Rust|Verify freenet packages cleanly (dry run)"
+    "Check out the release tooling|Keep the release tooling|Checkout the validated release commit|Verify the checkout is the validated release commit|Install Rust|Verify freenet packages cleanly (dry run)|Check the packaged crate is under the crates.io size limit"
 check "live: create_release step order" "$(step_seq "$LIVE_RUN" create_release)" \
     "Check out the release tooling|Keep the release tooling|Checkout the validated release commit|Verify the checkout is the validated release commit|Generate release notes|Create and push tag|Create GitHub release"
 check "dry: update_versions step order" "$(step_seq "$DRY_RUN" update_versions)" \
     "Checkout code|Check out the ship commit|Configure git|Apply the version bump|Install Rust|Update Cargo.lock|Commit the version bump locally|Dry run: report what a live run would push|Dry run: hand the bump commit to the rehearsal job"
 check "dry: dry_run_rehearsal step order" "$(step_seq "$DRY_RUN" dry_run_rehearsal)" \
-    "Checkout the launch commit|Fetch the bump bundle|Check out the unpushed version-bump commit|Verify the checkout is the bump commit|Install Rust|Verify freenet packages cleanly (dry run)|Changelog since the previous release"
+    "Checkout the launch commit|Fetch the bump bundle|Check out the unpushed version-bump commit|Verify the checkout is the bump commit|Install Rust|Verify freenet packages cleanly (dry run)|Check the packaged crate is under the crates.io size limit|Changelog since the previous release"
 # Jobs that run in a dry run but need no write access hold none.
 PERMS=$(python3 - "$LINTER" "$RELEASE_YML" <<'PY'
 import importlib.util, sys
