@@ -313,10 +313,13 @@ struct EdgeState {
     /// pending attempt is settled.
     delivered: bool,
     /// Start of the current run of repair attempts on this edge with no
-    /// delivery between them. Set when an attempt begins and none is running;
-    /// cleared by a delivery or a converged verdict, and deliberately NOT by a
-    /// futile settlement, so once [`UNDELIVERED_GRACE`] has passed every
-    /// further stale comparison counts and the edge can reach quarantine.
+    /// delivery to the peer since. Set when an attempt begins (new or
+    /// superseding) and it is unset and the edge has no delivery pending
+    /// judgement; cleared by ANY delivery to this edge (with or without an
+    /// attempt pending) and by a converged verdict. Deliberately NOT cleared
+    /// by a futile settlement, so once [`UNDELIVERED_GRACE`] has passed every
+    /// further stale comparison counts and the edge can reach quarantine,
+    /// until a delivery shows the peer can receive our state again.
     undelivered_since: Option<Instant>,
     /// Futile outcomes back-to-back; reset to zero by one converged verdict.
     consecutive_futile: u32,
@@ -743,17 +746,23 @@ impl FutileRepairDetector {
     ///
     /// Marks the edge's outstanding attempt as delivered, which is what lets
     /// the next stale comparison count it as futile. A no-op when the edge is
-    /// untracked or has no attempt outstanding: a leg sent with no repair
-    /// pending has nothing to settle, and must not create an edge (this runs
-    /// on every broadcast leg). Does not promote the edge in LRU recency.
+    /// untracked, and marks nothing delivered when it has no attempt
+    /// outstanding (a leg sent with no repair pending has nothing to settle);
+    /// it still ends the edge's undelivered run. Never creates an edge (this
+    /// runs on every broadcast leg). Does not promote the edge in LRU recency.
     pub(crate) fn record_state_delivered(&self, contract: &ContractKey, peer: &PeerKey) {
         let mut table = self.lock();
         if let Some(peer_edges) = table.peers.peek_mut(peer)
             && let Some(state) = peer_edges.peek_mut(contract)
-            && state.pending_since.is_some()
         {
-            state.delivered = true;
+            // Any delivery proves the peer can receive our state, so it ends
+            // an undelivered run even with no attempt pending: a leg that
+            // completes after `UNDELIVERED_GRACE` expired (and its attempt was
+            // judged) must give the next attempt a fresh grace period.
             state.undelivered_since = None;
+            if state.pending_since.is_some() {
+                state.delivered = true;
+            }
         }
     }
 
@@ -957,13 +966,15 @@ impl FutileRepairDetector {
             self.note_undelivered(contract, peer);
             return;
         }
-        if undelivered && !converged {
+        let expired_total = (undelivered && !converged).then(|| {
             // Past `UNDELIVERED_GRACE` with nothing delivered: judge it, so an
-            // edge that can never receive our state is still bounded.
+            // edge that can never receive our state is still bounded. Logged
+            // below, after the lock is released.
             self.metrics
                 .futile_undelivered_expired
-                .fetch_add(1, Ordering::Relaxed);
-        }
+                .fetch_add(1, Ordering::Relaxed)
+                + 1
+        });
         if converged {
             state.undelivered_since = None;
         }
@@ -1012,6 +1023,20 @@ impl FutileRepairDetector {
                 self.edges_at_threshold.fetch_add(1, Ordering::Relaxed);
             }
             state.quarantined_until = Some(now + jittered_quarantine_cooldown(streak));
+        }
+        drop(table);
+        // Release builds have no row for this counter, so surface it here: it
+        // is what tells a quarantine caused by an undeliverable edge apart from
+        // one caused by a delivered heal that did not land.
+        if let Some(count) = expired_total
+            && count.is_power_of_two()
+        {
+            tracing::info!(
+                %contract,
+                peer = %peer.0,
+                expired_total = count,
+                "Futile-repair judged an undelivered repair after the grace period expired"
+            );
         }
     }
 
@@ -1301,6 +1326,58 @@ mod tests {
         detector.record_repair_outcome(&key, &p, false, OutcomeEvidence::Verdict, later);
         let snap = detector.snapshot();
         assert_eq!(snap.futile, 1, "only the delivered attempt was judged");
+        assert_eq!(snap.futile_undelivered_expired, 0);
+        assert_eq!(snap.outcomes_undelivered, 1);
+    }
+
+    /// A leg that completes AFTER the grace expired (its attempt already
+    /// judged futile) proves the peer can receive our state, so the next
+    /// attempt gets a fresh grace period instead of being judged at once.
+    #[test]
+    fn a_late_delivery_after_the_grace_expired_restores_the_grace() {
+        let detector = FutileRepairDetector::with_capacity(16);
+        let start = t0();
+        let key = contract(1);
+        let p = peer(1);
+        assert!(detector.try_begin_repair_attempt(&key, &p, start, false));
+        let expired = start + UNDELIVERED_GRACE + Duration::from_secs(1);
+        detector.record_repair_outcome(&key, &p, false, OutcomeEvidence::Verdict, expired);
+        assert_eq!(detector.snapshot().futile_undelivered_expired, 1);
+        // The stream finishes after the attempt was judged.
+        detector.record_state_delivered(&key, &p);
+        let next = expired + Duration::from_secs(300);
+        assert!(detector.try_begin_repair_attempt(&key, &p, next, false));
+        detector.record_repair_outcome(
+            &key,
+            &p,
+            false,
+            OutcomeEvidence::Verdict,
+            next + Duration::from_secs(300),
+        );
+        let snap = detector.snapshot();
+        assert_eq!(snap.futile, 1, "the new attempt is inside a fresh grace");
+        assert_eq!(snap.futile_undelivered_expired, 1);
+        assert_eq!(snap.outcomes_undelivered, 1);
+    }
+
+    /// A converged verdict ends the undelivered run too: an edge that
+    /// converged without our heal (live fan-out, another co-host) and later
+    /// diverges again starts a fresh grace period.
+    #[test]
+    fn convergence_restores_the_undelivered_grace() {
+        let detector = FutileRepairDetector::with_capacity(16);
+        let start = t0();
+        let key = contract(1);
+        let p = peer(1);
+        assert!(detector.try_begin_repair_attempt(&key, &p, start, false));
+        let mid = start + UNDELIVERED_GRACE - Duration::from_secs(60);
+        detector.record_repair_outcome(&key, &p, true, OutcomeEvidence::Verdict, mid);
+        assert!(detector.try_begin_repair_attempt(&key, &p, mid, false));
+        let later = start + UNDELIVERED_GRACE + Duration::from_secs(60);
+        detector.record_repair_outcome(&key, &p, false, OutcomeEvidence::Verdict, later);
+        let snap = detector.snapshot();
+        assert_eq!(snap.productive, 1);
+        assert_eq!(snap.futile, 0, "the run restarted at convergence");
         assert_eq!(snap.futile_undelivered_expired, 0);
         assert_eq!(snap.outcomes_undelivered, 1);
     }

@@ -82,7 +82,9 @@ pub(crate) const MIN_CONTRACT_BUDGET_BYTES_PER_SEC: f64 = 512.0;
 const BURST_SECONDS: f64 = DEFAULT_CONTRACT_BURST_BYTES / DEFAULT_CONTRACT_BUDGET_BYTES_PER_SEC;
 
 /// On a node with an upload cap, one contract's burst may use at most this
-/// many seconds of the node's WHOLE uplink. Without it the 64 MiB burst would
+/// many seconds of the node's WHOLE uplink, or the pre-#6574 burst
+/// (`LEGACY_BURST_SECONDS` of the per-contract rate) if that is larger: at a
+/// 20 KiB/s cap that floor is 2 MiB, about 102 s. Without it the 64 MiB burst would
 /// occupy a 20 KiB/s uplink for about 55 minutes, because the per-contract
 /// rate saturates at its 4 KiB/s default for any cap above 20 KiB/s.
 const BURST_UPLINK_SECONDS: f64 = 100.0;
@@ -828,8 +830,8 @@ mod tests {
         assert_eq!(rate, DEFAULT_CONTRACT_BUDGET_BYTES_PER_SEC);
         assert_eq!(burst, rate * LEGACY_BURST_SECONDS);
         assert!(
-            burst <= 20.0 * 1024.0 * 200.0,
-            "burst must not outlast ~100s of uplink"
+            burst <= 20.0 * 1024.0 * 120.0,
+            "burst must not outlast ~100s of uplink (the legacy floor is ~102s)"
         );
 
         // 200 KiB/s: 100 s of uplink, between the legacy floor and the default.

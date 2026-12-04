@@ -8070,21 +8070,6 @@ mod tests {
         }
     }
 
-    /// Source-scrape pin: the streaming branch of `broadcast_to_single_peer`
-    /// must record the broadcast-stream gauge on ALL THREE of its exits (#4440),
-    /// not just the success arm. The two early-failure exits — initial metadata
-    /// `bridge.send(...)` returning Err, and `send_stream_with_completion(...)`
-    /// returning Err — are exactly the congestion failure mode the v0.2.73
-    /// incident exhibited. If a future edit drops one of those
-    /// `record_attempt(false)` calls, the gauge would silently undercount and
-    /// bias the incident signal LOW precisely when it matters most, with no
-    /// test failure otherwise. (The post-dispatch `record_attempt(delivered)` is
-    /// the third site.)
-    ///
-    /// Asserting against the process-global `BROADCAST_STREAM_METRICS` after
-    /// running the broadcast would be racy (concurrent tests share the global),
-    /// so this pins the call sites in source instead — mirroring
-    /// `migration_counter_sites_present` in `ring/placement_migration_metrics.rs`.
     /// #6574: the futile-repair detector judges an anti-entropy repair only
     /// once a leg carrying our state was delivered, so the production delivery
     /// hooks are its only input. If one is dropped, every edge on that path
@@ -8098,7 +8083,8 @@ mod tests {
     /// * inline leg: right after the budget commit in the `if res.is_ok() {`
     ///   arm, never in the error arm;
     /// * simulation fan-out (`p2p_protoc/broadcast.rs`): first statement after
-    ///   `send_success += 1;` in the success arm.
+    ///   `send_success += 1;` in the success arm. The simulation's stream send
+    ///   has no completion signal, so there "delivered" means "send accepted".
     ///
     /// Comments and literals are stripped first, so a commented-out call does
     /// not satisfy the pin. FALSIFY: delete or comment out any one of the
@@ -8148,6 +8134,21 @@ mod tests {
         );
     }
 
+    /// Source-scrape pin: the streaming branch of `broadcast_to_single_peer`
+    /// must record the broadcast-stream gauge on ALL THREE of its exits (#4440),
+    /// not just the success arm. The two early-failure exits — initial metadata
+    /// `bridge.send(...)` returning Err, and `send_stream_with_completion(...)`
+    /// returning Err — are exactly the congestion failure mode the v0.2.73
+    /// incident exhibited. If a future edit drops one of those
+    /// `record_attempt(false)` calls, the gauge would silently undercount and
+    /// bias the incident signal LOW precisely when it matters most, with no
+    /// test failure otherwise. (The post-dispatch `record_attempt(delivered)` is
+    /// the third site.)
+    ///
+    /// Asserting against the process-global `BROADCAST_STREAM_METRICS` after
+    /// running the broadcast would be racy (concurrent tests share the global),
+    /// so this pins the call sites in source instead — mirroring
+    /// `migration_counter_sites_present` in `ring/placement_migration_metrics.rs`.
     #[test]
     fn broadcast_to_single_peer_records_attempt_on_every_streaming_exit_pin() {
         let src = include_str!("broadcast_queue.rs");
