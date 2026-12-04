@@ -161,11 +161,27 @@ pub mod dev_tool {
                 .insert(contract, related);
         }
 
-        /// Forget `contract`'s requirement, and only that one: another
-        /// simulation in the process keeps its own.
+        /// Make `contract`'s `update_state` merge by version, as a real
+        /// contract merges order-independently: each state is an 8-byte
+        /// little-endian version followed by its data, and the higher version
+        /// wins. Without it the mock adopts the last state to arrive, so a
+        /// stale copy delivered after a newer one reverts a node.
+        pub fn merge_by_version(contract: ContractInstanceId) {
+            sim_hooks::VERSIONED_MERGES
+                .lock()
+                .unwrap()
+                .get_or_insert_with(Default::default)
+                .insert(contract);
+        }
+
+        /// Forget `contract`'s requirement and versioned merge, and only
+        /// those: another simulation in the process keeps its own.
         pub fn forget(contract: ContractInstanceId) {
             if let Some(map) = sim_hooks::RELATED_REQUIREMENTS.lock().unwrap().as_mut() {
                 map.remove(&contract);
+            }
+            if let Some(set) = sim_hooks::VERSIONED_MERGES.lock().unwrap().as_mut() {
+                set.remove(&contract);
             }
         }
 

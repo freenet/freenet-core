@@ -27501,6 +27501,12 @@ fn rsm_d1_run_with(
     if mode != 2 {
         sim_related_state::require(*gated_key.id(), *related_key.id());
     }
+    // Merge like a real contract, order-independently: a stale v1 delivered
+    // after v2 (a co-host broadcast overtaking the UPDATE, which native
+    // gateway joins make likely by giving the putter several direct links)
+    // must not revert a node, as the mock's default last-writer-wins merge
+    // does (#6492).
+    sim_related_state::merge_by_version(*gated_key.id());
     let skipped0 = sim_related_state::stores_skipped(*gated_key.id());
     let fetch0 = sim_related_state::related_fetches(*gated_key.id());
     let client0 = sim_related_state::client_put_results(*gated_key.id());
@@ -27508,8 +27514,14 @@ fn rsm_d1_run_with(
     let pg0 = sim_related_state::post_success_gets(*gated_key.id());
     let windows0 = sim_related_state::post_success_get_windows(*gated_key.id()).len();
 
-    let v1 = SimOperation::create_test_state(gated_b);
-    let v2 = SimOperation::create_test_state(gated_b ^ 0x55);
+    // Versioned for `merge_by_version`: an 8-byte LE version, then the data.
+    let versioned = |version: u64, data: Vec<u8>| {
+        let mut state = version.to_le_bytes().to_vec();
+        state.extend(data);
+        state
+    };
+    let v1 = versioned(1, SimOperation::create_test_state(gated_b));
+    let v2 = versioned(2, SimOperation::create_test_state(gated_b ^ 0x55));
     let mut ops = Vec::new();
     let seed_related = |ops: &mut Vec<ScheduledOperation>, l: NodeLabel| {
         ops.push(ScheduledOperation::new(

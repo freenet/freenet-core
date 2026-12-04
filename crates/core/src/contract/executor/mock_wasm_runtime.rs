@@ -174,6 +174,11 @@ pub(crate) enum UpdateOverride {
     /// folded over every `State` entry in the batch. Lets a test run the
     /// executor's probes against a merge with known algebraic properties.
     MergeWith(fn(&[u8], &[u8]) -> Vec<u8>),
+    /// [`sim_hooks::merge_by_version`] folded over every `State`, `Delta`
+    /// and `StateAndDelta` entry (a delta is a full state in this mock, as in
+    /// the default merge), so a broadcast delta merges like a full state.
+    #[cfg(any(test, feature = "testing"))]
+    MergeByVersion,
     /// [`Self::MergeWith`] for a merge that can refuse: `None` is returned as a
     /// contract error (`InvalidUpdateWithInfo`).
     TryMergeWith(fn(&[u8], &[u8]) -> Option<Vec<u8>>),
@@ -221,6 +226,32 @@ pub(crate) mod sim_hooks {
         Option<HashMap<ContractInstanceId, ContractInstanceId>>,
     > = std::sync::Mutex::new(None);
 
+    /// Contracts whose `update_state` merges by version, as a real contract
+    /// merges order-independently: a state is an 8-byte little-endian version
+    /// followed by its data, and a merge keeps the higher version (the stored
+    /// state on a tie). Without it the mock adopts whatever state arrives
+    /// last, so a stale copy delivered after a newer one reverts the node.
+    /// Keyed by instance id like [`RELATED_REQUIREMENTS`].
+    pub(crate) static VERSIONED_MERGES: std::sync::Mutex<
+        Option<std::collections::HashSet<ContractInstanceId>>,
+    > = std::sync::Mutex::new(None);
+
+    /// Merge two versioned states (see [`VERSIONED_MERGES`]): the higher
+    /// version wins, the stored one on a tie. A state shorter than its
+    /// version prefix counts as version 0.
+    pub(crate) fn merge_by_version(stored: &[u8], incoming: &[u8]) -> Vec<u8> {
+        let version = |s: &[u8]| {
+            s.get(..8)
+                .map(|b| u64::from_le_bytes(b.try_into().expect("8 bytes")))
+                .unwrap_or(0)
+        };
+        if version(incoming) > version(stored) {
+            incoming.to_vec()
+        } else {
+            stored.to_vec()
+        }
+    }
+
     /// The `validate_state` override for `key` if a test armed one.
     pub(crate) fn related_requirement(key: &ContractInstanceId) -> Option<ValidateOverride> {
         let related = RELATED_REQUIREMENTS
@@ -238,6 +269,14 @@ pub(crate) mod sim_hooks {
     /// Count the call and return the non-settling override for `key` if the
     /// hook selects it. A no-op (one atomic load) while disarmed.
     pub(crate) fn on_update_state(key: &ContractInstanceId) -> Option<UpdateOverride> {
+        if VERSIONED_MERGES
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|set| set.contains(key))
+        {
+            return Some(UpdateOverride::MergeByVersion);
+        }
         let modulus = BAD_CONTRACT_MODULUS.load(Ordering::Relaxed);
         if modulus == 0 {
             return None;
@@ -869,6 +908,20 @@ impl ContractRuntimeInterface for MockWasmRuntime {
                         if let UpdateData::State(incoming) = update {
                             out = merge(&out, incoming.as_ref());
                         }
+                    }
+                    return Ok(UpdateModification::valid(out.into()));
+                }
+                #[cfg(any(test, feature = "testing"))]
+                UpdateOverride::MergeByVersion => {
+                    let mut out = _state.as_ref().to_vec();
+                    for update in update_data {
+                        let incoming = match update {
+                            UpdateData::State(s) => s.as_ref(),
+                            UpdateData::Delta(d) => d.as_ref(),
+                            UpdateData::StateAndDelta { state, .. } => state.as_ref(),
+                            _ => continue,
+                        };
+                        out = sim_hooks::merge_by_version(&out, incoming);
                     }
                     return Ok(UpdateModification::valid(out.into()));
                 }
