@@ -11426,9 +11426,12 @@ fn leaked_counters() -> &'static crate::transport::metrics::QuicDataCounters {
 
 /// While the buffer budget throttles a connection, a stream that was making
 /// progress when the throttle began does not go idle: its idle timer is
-/// paused, since the slowdown is this node's decision. It still has its age
-/// limit, and reaching it while paused counts `ThrottledPastAge`, not an
-/// idle or age eviction.
+/// paused, since the slowdown is this node's decision. The stream here is
+/// slowed, not stopped: a byte every 3.5 idle periods, just under the
+/// `THROTTLED_IDLE_PERIODS` (4) bound, so a smaller bound fails it
+/// (`a_throttle_does_not_pause_idle_for_a_stream_that_stopped`). It still has
+/// its age limit, and reaching it while paused counts `ThrottledPastAge`, not
+/// an idle or age eviction.
 #[test]
 fn a_throttle_pauses_idle_and_the_age_limit_counts_apart() {
     bounded(|| async move {
@@ -11459,7 +11462,17 @@ fn a_throttle_pauses_idle_and_the_age_limit_counts_apart() {
             // and lasts past its age limit.
             let now = time.now_nanos();
             meter.throttle_for_test(now, now + 2 * age.as_nanos() as u64);
-            send.stopped().await.unwrap().map(|code| code.into_inner())
+            loop {
+                tokio::select! {
+                    biased;
+                    code = send.stopped() => {
+                        break code.unwrap().map(|code| code.into_inner());
+                    }
+                    () = time.sleep(idle * 7 / 2) => {
+                        send.write_all(&payload(1)).await.unwrap();
+                    }
+                }
+            }
         })
         .await;
         assert_eq!(code, Some(u64::from(stop_code::EVICTED)));
@@ -11472,6 +11485,124 @@ fn a_throttle_pauses_idle_and_the_age_limit_counts_apart() {
         assert_eq!(stats.count(QuicInboundOutcome::ThrottledPastAge), 1);
         assert_eq!(stats.shared_count(InboundStreamOutcome::EvictedIdle), 0);
         assert_eq!(stats.shared_count(InboundStreamOutcome::EvictedAge), 0);
+    })
+}
+
+/// A throttle pauses the idle timer of a stream that is slowed, not of one
+/// that has stopped: a stream that receives no byte at all for
+/// `THROTTLED_IDLE_PERIODS` idle periods ends while the throttle lasts,
+/// long before its age limit, counted `ThrottledIdle`. Before #6607 the pause
+/// renewed itself every idle period, so a stream whose sender had gone quiet
+/// held its reassembly state until the throttle lapsed or the age limit
+/// came (an 18-minute stall of a 50 MB stream in the 2026-12-04 soak).
+#[test]
+fn a_throttle_does_not_pause_idle_for_a_stream_that_stopped() {
+    bounded(|| async move {
+        let _seed = GlobalRng::seed_guard(SEED);
+        let windows = Windows {
+            a: Some(test_budget(64 << 20, leaked_counters())),
+            b: Some(test_budget(64 << 20, leaked_counters())),
+        };
+        let mut p = paths_metered("quic-budget-throttle-stopped", windows).await;
+        let meter = p.b.meter().expect("b reads data under a budget").clone();
+        let idle = streaming_handle_idle_timeout();
+        let limit = idle * super::inbound::THROTTLED_IDLE_PERIODS;
+        assert_eq!(
+            limit,
+            Duration::from_secs(120),
+            "the documented bound: 2 minutes at the production idle timeout"
+        );
+        let total = 10_000u64;
+        let age = max_inbound_stream_age(total);
+        assert!(
+            age > limit + idle * 2,
+            "premise: the age limit is well past the throttled idle limit"
+        );
+        let (raw, time) = (p.a_raw(), p.time());
+        let started = time.now_nanos();
+        let code = drive(&p.pair.time, age + LIMIT, async move {
+            let id = StreamId::next().0;
+            let mut bytes = header(1, 1, id, total, 0);
+            bytes.extend_from_slice(&payload(1000));
+            let mut send = raw.open_uni().await.unwrap();
+            send.write_all(&bytes).await.unwrap();
+            time.sleep(Duration::from_millis(100)).await;
+            // The throttle begins just after the stream's last byte and
+            // lasts past its age limit; the sender sends nothing more.
+            let now = time.now_nanos();
+            meter.throttle_for_test(now, now + 2 * age.as_nanos() as u64);
+            send.stopped().await.unwrap().map(|code| code.into_inner())
+        })
+        .await;
+        assert_eq!(code, Some(u64::from(stop_code::EVICTED)));
+        let waited = Duration::from_nanos(p.time().now_nanos() - started);
+        assert!(
+            waited >= limit && waited < limit + Duration::from_secs(1),
+            "stopped at the throttled idle limit ({limit:?}), not the age limit ({age:?}): {waited:?}"
+        );
+        let stats = p.b.stats();
+        assert_eq!(stats.count(QuicInboundOutcome::ThrottledIdle), 1);
+        assert_eq!(stats.count(QuicInboundOutcome::ThrottledPastAge), 0);
+        assert_eq!(stats.shared_count(InboundStreamOutcome::EvictedIdle), 0);
+        assert_eq!(stats.shared_count(InboundStreamOutcome::EvictedAge), 0);
+        // The consumer, which waits out the throttle too, is told the
+        // stream went idle rather than left waiting.
+        let arrival = p.b_in.streams.try_recv().expect("announced");
+        assert_eq!(
+            arrival.handle.assemble().await,
+            Err(StreamError::InactivityTimeout)
+        );
+    })
+}
+
+/// A throttle is a run of short holds, and the time it began resets when one
+/// lapses before the next is renewed. A stream paused in one hold stays
+/// paused into the next, even though its last byte was more than an idle
+/// period before that hold began: the pause counts as activity for that
+/// check, so a slowed stream does not end idle at a hold boundary. The
+/// stream here gets a byte at 0 s and 100 s and nothing after, under a hold
+/// from 0.1 s to 50 s and another from 55 s, so it ends at 220 s as
+/// `ThrottledIdle`. Judged by its last byte, it would end idle at 60 s.
+#[test]
+fn a_pause_carries_across_throttle_holds() {
+    bounded(|| async move {
+        let _seed = GlobalRng::seed_guard(SEED);
+        let windows = Windows {
+            a: Some(test_budget(64 << 20, leaked_counters())),
+            b: Some(test_budget(64 << 20, leaked_counters())),
+        };
+        let p = paths_metered("quic-budget-throttle-holds", windows).await;
+        let meter = p.b.meter().expect("b reads data under a budget").clone();
+        let idle = streaming_handle_idle_timeout();
+        assert_eq!(idle, Duration::from_secs(30), "premise: production idle");
+        let total = 10_000u64;
+        let age = max_inbound_stream_age(total);
+        let secs = |s: u64| Duration::from_secs(s).as_nanos() as u64;
+        let (raw, time) = (p.a_raw(), p.time());
+        let started = time.now_nanos();
+        let code = drive(&p.pair.time, age + LIMIT, async move {
+            let mut bytes = header(1, 1, StreamId::next().0, total, 0);
+            bytes.extend_from_slice(&payload(1000));
+            let mut send = raw.open_uni().await.unwrap();
+            send.write_all(&bytes).await.unwrap();
+            time.sleep(Duration::from_millis(100)).await;
+            meter.throttle_for_test(time.now_nanos(), started + secs(50));
+            time.sleep_until(started + secs(55)).await;
+            meter.throttle_for_test(time.now_nanos(), started + 2 * age.as_nanos() as u64);
+            time.sleep_until(started + secs(100)).await;
+            send.write_all(&payload(1)).await.unwrap();
+            send.stopped().await.unwrap().map(|code| code.into_inner())
+        })
+        .await;
+        assert_eq!(code, Some(u64::from(stop_code::EVICTED)));
+        let waited = Duration::from_nanos(p.time().now_nanos() - started);
+        assert!(
+            waited >= Duration::from_secs(220) && waited < Duration::from_secs(221),
+            "paused across the hold boundary, ended 4 idle periods after the last byte: {waited:?}"
+        );
+        let stats = p.b.stats();
+        assert_eq!(stats.count(QuicInboundOutcome::ThrottledIdle), 1);
+        assert_eq!(stats.shared_count(InboundStreamOutcome::EvictedIdle), 0);
     })
 }
 
@@ -11567,6 +11698,7 @@ fn a_stream_with_no_byte_is_not_paused_by_a_throttle() {
         .await;
         let stats = p.b.stats();
         assert_eq!(stats.count(QuicInboundOutcome::ThrottledPastAge), 0);
+        assert_eq!(stats.count(QuicInboundOutcome::ThrottledIdle), 0);
         assert!(
             stats.count(QuicInboundOutcome::IdleUncharged) >= 1,
             "the empty stream ended idle"
@@ -11576,7 +11708,12 @@ fn a_stream_with_no_byte_is_not_paused_by_a_throttle() {
 
 /// A pause lasts only while the throttle does: a stream whose idle timer a
 /// throttle paused, and which reaches its age limit after the throttle
-/// lapsed, is counted `EvictedAge`, not `ThrottledPastAge`.
+/// lapsed, is counted `EvictedAge`, not `ThrottledPastAge`. While throttled
+/// the stream gets a byte every two idle periods (under
+/// `THROTTLED_IDLE_PERIODS`), the last one 1.5 idle periods before its age
+/// limit. It is paused once more after that byte, the throttle lapses, and
+/// the age limit comes before the next idle period: only the lapse clears
+/// the pause, so a reader that kept it would count `ThrottledPastAge`.
 #[test]
 fn an_age_limit_after_the_throttle_lapsed_counts_as_age() {
     bounded(|| async move {
@@ -11590,16 +11727,15 @@ fn an_age_limit_after_the_throttle_lapsed_counts_as_age() {
         let idle = streaming_handle_idle_timeout();
         let total = 10_000u64;
         let age = max_inbound_stream_age(total);
-        // The stream's last byte at 7 s; paused at each idle period after it.
-        let progress = Duration::from_secs(7);
-        let periods = (age - progress).as_nanos() / idle.as_nanos();
-        let last_pause = progress + idle * periods as u32;
+        // Last byte at `age - 1.5 idle`, paused at `age - 0.5 idle`, the
+        // throttle lapses at `age - idle / 3`, and the age limit comes
+        // before the next idle period at `age + 0.5 idle`.
+        let last = age - idle * 3 / 2;
+        let lapse = age - idle / 3;
         assert!(
-            age > last_pause + Duration::from_secs(2),
-            "premise: the age limit comes before the next idle period"
+            last > idle * 3,
+            "premise: earlier bytes keep the stream paused before the last one"
         );
-        // The throttle lapses after the last pause, before the age limit.
-        let lapse = last_pause + (age - last_pause) / 2;
         let (raw, time) = (p.a_raw(), p.time());
         let code = drive(&p.pair.time, age + LIMIT, async move {
             let start = time.now_nanos();
@@ -11607,16 +11743,21 @@ fn an_age_limit_after_the_throttle_lapsed_counts_as_age() {
             bytes.extend_from_slice(&payload(1000));
             let mut send = raw.open_uni().await.unwrap();
             send.write_all(&bytes).await.unwrap();
-            time.sleep(progress).await;
-            send.write_all(&payload(1)).await.unwrap();
             time.sleep(Duration::from_millis(100)).await;
+            let last_at = start + last.as_nanos() as u64;
             meter.throttle_for_test(time.now_nanos(), start + lapse.as_nanos() as u64);
+            while time.now_nanos() < last_at {
+                let step = (idle * 2).min(Duration::from_nanos(last_at - time.now_nanos()));
+                time.sleep(step).await;
+                send.write_all(&payload(1)).await.unwrap();
+            }
             send.stopped().await.unwrap().map(|code| code.into_inner())
         })
         .await;
         assert_eq!(code, Some(u64::from(stop_code::EVICTED)));
         let stats = p.b.stats();
         assert_eq!(stats.count(QuicInboundOutcome::ThrottledPastAge), 0);
+        assert_eq!(stats.count(QuicInboundOutcome::ThrottledIdle), 0);
         assert_eq!(stats.shared_count(InboundStreamOutcome::EvictedAge), 1);
         assert_eq!(stats.shared_count(InboundStreamOutcome::EvictedIdle), 0);
     })

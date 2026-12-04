@@ -803,6 +803,9 @@ enum ReadFailure {
     /// The age limit came while the idle timer was paused for our own
     /// throttle ([`BodyReader::read_piece`]).
     ThrottledPastAge,
+    /// No byte for [`THROTTLED_IDLE_PERIODS`] idle periods, while the idle
+    /// timer was paused for our own throttle.
+    ThrottledIdle,
     Other,
 }
 
@@ -847,6 +850,10 @@ struct BodyReader<T: TimeSource> {
     /// Start time plus the age limit (the uncharged one until admitted).
     age_deadline: u64,
     last_progress: u64,
+    /// When a byte last arrived. Unlike
+    /// `last_progress`, a throttle pause does not move it, so a paused
+    /// stream that receives nothing still ends ([`THROTTLED_IDLE_PERIODS`]).
+    last_byte: u64,
     timer: Pin<Box<dyn Future<Output = ()> + Send>>,
     /// The deadline `timer` is armed for.
     timer_at: u64,
@@ -917,6 +924,7 @@ impl<T: TimeSource> BodyReader<T> {
             idle_nanos,
             age_deadline,
             last_progress: now,
+            last_byte: now,
             timer,
             timer_at,
             end: None,
@@ -1026,6 +1034,7 @@ impl<T: TimeSource> BodyReader<T> {
             Ok(Some(chunk)) => {
                 let now = self.time.now_nanos();
                 self.last_progress = now;
+                self.last_byte = now;
                 self.paused = false;
                 self.progressed = true;
                 let start = chunk.offset;
@@ -1107,10 +1116,18 @@ impl<T: TimeSource> BodyReader<T> {
                         self.paused = false;
                     }
                     // Idle first, as the UDP sweep does.
-                    if now >= self.last_progress.saturating_add(self.idle_nanos)
-                        && !self.pause_for_throttle(now, throttle)
-                    {
-                        return Err(ReadFailure::Idle);
+                    if now >= self.last_progress.saturating_add(self.idle_nanos) {
+                        if !self.pause_for_throttle(now, throttle) {
+                            return Err(ReadFailure::Idle);
+                        }
+                        // Paused: the throttle slows the stream, but a
+                        // stream that got nothing for this long has stopped.
+                        let limit = self
+                            .idle_nanos
+                            .saturating_mul(u64::from(THROTTLED_IDLE_PERIODS));
+                        if now >= self.last_byte.saturating_add(limit) {
+                            return Err(ReadFailure::ThrottledIdle);
+                        }
                     }
                     if now >= self.age_deadline && !self.extend_age(now) {
                         return Err(if self.paused {
@@ -1128,8 +1145,9 @@ impl<T: TimeSource> BodyReader<T> {
 
     /// The idle timeout passed at `now`. If the budget is throttling the
     /// connection (since `began`) and this stream was not already idle when
-    /// the throttle began (a byte arrived on it in the idle period before),
-    /// the slowdown is ours, not the peer's: the idle timer is paused
+    /// the throttle began (a byte arrived on it, or an earlier throttle
+    /// paused it, in the idle period before), the slowdown is ours, not the
+    /// peer's: the idle timer is paused
     /// (restarted from now) and true is returned. A stream already silent
     /// then, or one that never received a byte, keeps its idle timer
     /// (buffer-budget design M6). The age limit still applies.
@@ -1137,10 +1155,18 @@ impl<T: TimeSource> BodyReader<T> {
     /// The throttle cannot tell why the connection was held back, so a peer
     /// that sends flat out and fills the window it was given counts as
     /// throttled too (`budget::Evaluation::throttled`), pausing the idle
-    /// timers of its own other streams that were active when it began. That
-    /// gives a peer nothing it could not have by trickling a byte per idle
-    /// period: each stream still ends at its age limit.
+    /// timers of its own other streams that were active when it began. A
+    /// paused stream still needs a byte every [`THROTTLED_IDLE_PERIODS`]
+    /// idle periods, so such a peer can keep a stream open on a quarter of
+    /// the bytes an unthrottled one needs, and each stream still ends at its
+    /// age limit.
     fn pause_for_throttle(&mut self, now: u64, began: Option<u64>) -> bool {
+        // Against `last_progress`, which a pause moves, and not `last_byte`:
+        // a throttle is a run of short holds (`throttle_began` resets when
+        // one lapses before the next), so a slowed stream that was paused in
+        // one hold would otherwise end idle when the next begins. A stream
+        // silent since before the first hold is not paused here; one paused
+        // and then silent is ended by `THROTTLED_IDLE_PERIODS`.
         if !self.progressed || !idle_is_ours(self.last_progress, self.idle_nanos, began) {
             return false;
         }
@@ -2041,6 +2067,18 @@ fn uncharged_age_limit() -> Duration {
 /// by the stream limit; there is no node-wide allowance.
 pub(in crate::transport::quic) const STREAM_AGE_LIMIT: Duration = Duration::from_secs(2 * 60 * 60);
 
+/// How many idle periods a stream may receive no byte at all while the
+/// buffer budget throttles its connection, before it ends anyway
+/// (`ReadFailure::ThrottledIdle`). A throttle holds a connection's windows
+/// below what it needs, which slows each stream (quinn shares the connection
+/// with `send_fairness`, and the receive window has a floor) but should not
+/// stop one, so a stream that gets nothing for this long is treated as one
+/// its sender stopped sending. That is an inference, not something the
+/// receiver can observe. The 4 is a judgment, not a measurement: generous
+/// against round-robin delays, and 2 minutes at the 30 s production idle
+/// timeout instead of up to the 2 h age ceiling (#6607).
+pub(in crate::transport::quic) const THROTTLED_IDLE_PERIODS: u32 = 4;
+
 /// [`STREAM_AGE_LIMIT`], or the (longer) simulation idle threshold when it
 /// is on, as `inbound_stream_age_limit` does.
 pub(in crate::transport::quic) fn stream_age_limit() -> Duration {
@@ -2296,7 +2334,7 @@ impl<T: TimeSource> Receiver<T> {
     fn fail(&self, reader: &mut BodyReader<T>, failure: ReadFailure, charged: Charged) {
         if let Some(source) = &reader.source {
             source.end(match failure {
-                ReadFailure::Idle => QuicSourceEnd::Idle,
+                ReadFailure::Idle | ReadFailure::ThrottledIdle => QuicSourceEnd::Idle,
                 // The age limit, reached while a throttle paused the idle timer.
                 ReadFailure::Age | ReadFailure::ThrottledPastAge => QuicSourceEnd::Age,
                 ReadFailure::Truncated(_)
@@ -2341,6 +2379,15 @@ impl<T: TimeSource> Receiver<T> {
                 // Not the peer's fault: counted apart from `EvictedIdle` and
                 // `EvictedAge`, so a budget that throttles too hard shows.
                 stats.record(QuicInboundOutcome::ThrottledPastAge);
+                reader.stop(stop_code::EVICTED);
+            }
+            ReadFailure::ThrottledIdle => {
+                // Counted apart from `EvictedIdle` too: it ended under our
+                // throttle, so whether the peer stopped or the throttle
+                // starved it cannot be told apart here. Not split by
+                // `charged`, like `ThrottledPastAge`: the count exists to show
+                // the bound firing at all.
+                stats.record(QuicInboundOutcome::ThrottledIdle);
                 reader.stop(stop_code::EVICTED);
             }
             ReadFailure::TooManyRanges => {

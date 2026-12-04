@@ -569,6 +569,11 @@ quic_outcomes! {
         /// (`budget::ConnMeter::throttled_since`); stopped
         /// (`stop_code::EVICTED`), and not counted as an idle or age eviction.
         ThrottledPastAge => "throttled_past_age",
+        /// A stream received no byte for `inbound::THROTTLED_IDLE_PERIODS`
+        /// idle periods while the buffer budget was throttling the
+        /// connection; stopped (`stop_code::EVICTED`). A throttle slows a
+        /// stream; it does not explain one that has stopped (#6607).
+        ThrottledIdle => "throttled_idle",
         /// The peer's stream limit doubled with load (`inbound::StreamLimit`).
         StreamLimitRaised => "stream_limit_raised",
     }
