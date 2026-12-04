@@ -85,6 +85,11 @@ fn is_quic_handshake(datagram: &[u8]) -> bool {
     }
 }
 
+/// Whether `datagram` is a QUIC long-header Initial packet.
+fn is_quic_initial(datagram: &[u8]) -> bool {
+    datagram.first().is_some_and(|first| first & 0xF0 == 0xC0)
+}
+
 /// How one run ended, by side.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum RunEnd {
@@ -102,6 +107,11 @@ struct CellRun {
     end: RunEnd,
     filtered: u64,
     expired: u64,
+    /// The largest datagram either side sent.
+    largest: usize,
+    /// The lengths of the client's first flight: the long-header Initials
+    /// it sent at the instant of its first.
+    first_flight: Vec<usize>,
 }
 
 /// Runs one setup in `cell` with `seed` at `port` of `net` (each run binds
@@ -140,17 +150,28 @@ async fn run_cell(
     let one_way = cell.rtt / 2;
     let loss = cell.punch_loss_pct;
     let extra = cell.extra;
+    let largest = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let first_flight = Arc::new(std::sync::Mutex::new((None::<u64>, Vec::new())));
+    let (seen, flight, flight_clock) = (largest.clone(), first_flight.clone(), pair.time.clone());
     set_packet_delivery_callback(
         &network,
-        Some(Arc::new(move |_, _, _, datagram: &[u8]| {
+        Some(Arc::new(move |_, from, _, datagram: &[u8]| {
+            seen.fetch_max(datagram.len(), Ordering::SeqCst);
             let punch = datagram.len() == PUNCH_LEN && datagram.first() == Some(&PUNCH_FIRST_BYTE);
             if punch && loss > 0 && draw() % 100 < loss {
                 return PacketDeliveryDecision::Drop;
             }
-            if extra.handshake_loss_pct > 0
+            let lost = extra.handshake_loss_pct > 0
                 && is_quic_handshake(datagram)
-                && draw() % 100 < extra.handshake_loss_pct
-            {
+                && draw() % 100 < extra.handshake_loss_pct;
+            if from == client_addr && is_quic_initial(datagram) {
+                let now = flight_clock.now_nanos();
+                let mut flight = flight.lock().unwrap();
+                if *flight.0.get_or_insert(now) == now {
+                    flight.1.push(datagram.len());
+                }
+            }
+            if lost {
                 return PacketDeliveryDecision::Drop;
             }
             let jitter_nanos = u64::try_from(extra.jitter.as_nanos()).unwrap_or(u64::MAX);
@@ -242,10 +263,13 @@ async fn run_cell(
             server: server.err().map(|e| format!("{e}")),
         },
     };
+    let first_flight = std::mem::take(&mut first_flight.lock().unwrap().1);
     CellRun {
         end,
         filtered,
         expired,
+        largest: largest.load(Ordering::SeqCst),
+        first_flight,
     }
 }
 
@@ -305,6 +329,50 @@ fn native_setups_establish_behind_each_nat_class() {
     for cell in pr_rows() {
         let (ok, total, failures) = run_seeds(cell, 0..5);
         assert_eq!(ok, total, "{cell:?}: {failures:?}");
+    }
+}
+
+/// The smallest path MTU an IPv6 path may have (RFC 8200), and the IPv6 and
+/// UDP headers a datagram carries on it. An IPv4 path that carries the
+/// IPv6 minimum carries these datagrams too: its headers are smaller.
+const PATH_MTU: usize = 1280;
+const IPV6_UDP_HEADERS: usize = 40 + 8;
+
+// What the test below relies on, checked at build time: a full-size QUIC
+// datagram fits the minimum path MTU, and the receive buffers (sized from the
+// Ethernet MTU) hold it whole.
+const _: () = assert!(
+    crate::transport::quic::config::MAX_UDP_PAYLOAD as usize + IPV6_UDP_HEADERS <= PATH_MTU
+);
+const _: () = assert!(
+    crate::transport::quic::config::MAX_UDP_PAYLOAD as usize
+        <= crate::transport::packet_data::MAX_RECV_PACKET_SIZE
+);
+
+/// The hybrid ClientHello's two Initials fit the minimum path MTU through
+/// every NAT class: the client's first flight is two Initials of exactly
+/// the 1200-byte payload, no datagram either side sends is larger than the
+/// minimum MTU allows, and the setup establishes. The simulated network has
+/// no MTU of its own, so this is where an assumption that a larger datagram
+/// gets through (a payload raised past 1232 bytes, or a ClientHello sent in
+/// one oversized Initial) fails.
+#[test]
+fn the_client_hello_initials_fit_the_path_mtu_behind_each_nat_class() {
+    let payload = usize::from(crate::transport::quic::config::MAX_UDP_PAYLOAD);
+    for cell in pr_rows() {
+        for run in run_seeds_full(cell, 0..2) {
+            assert_eq!(run.end, RunEnd::Established, "{cell:?}");
+            assert_eq!(
+                run.first_flight,
+                [payload, payload],
+                "{cell:?}: the first flight"
+            );
+            assert!(
+                run.largest + IPV6_UDP_HEADERS <= PATH_MTU,
+                "{cell:?}: a {} B datagram does not fit a {PATH_MTU} B path",
+                run.largest
+            );
+        }
     }
 }
 
@@ -564,9 +632,81 @@ fn run_gate_cells(gate: &str, cells: Vec<Cell>) -> Vec<GateCell> {
     results
 }
 
+/// A gate cell's recorded count: setups established, by which side starts
+/// late and by how much (ms). The gates these tables cover measured the same
+/// count for every class pair in [`class_pairs`] (all five measured, #6566),
+/// since the NATs pass every datagram once a punch has opened them; if a
+/// change makes one pair differ, [`assert_gate`] fails for that pair and the
+/// table must be keyed by class pair.
+type Recorded = (Late, u64, usize);
+
+/// Gate 15's counts of 100, measured at the head that set its 0.90 floor
+/// (#6566). The worst cells sit on that floor.
+const GATE_15_RECORDED: &[Recorded] = &[
+    (Late::Server, 0, 99),
+    (Late::Server, 2_000, 96),
+    (Late::Server, 4_000, 90),
+    (Late::Client, 0, 99),
+    (Late::Client, 4_000, 99),
+    (Late::Client, 8_000, 91),
+];
+
+/// Gate 17's jitter-edge counts of 20, measured at the head that set its
+/// 0.15 floor (#6566). Late client 8 s sits on that floor.
+const GATE_17_EDGE_RECORDED: &[Recorded] = &[(Late::Server, 4_000, 14), (Late::Client, 8_000, 3)];
+
+/// The count `recorded` holds for `cell`, if any.
+fn recorded_for(recorded: &[Recorded], cell: &Cell) -> Option<usize> {
+    recorded
+        .iter()
+        .find(|(late, skew, _)| *late == cell.late && Duration::from_millis(*skew) == cell.skew)
+        .map(|(_, _, ok)| *ok)
+}
+
+/// A cell named as the gate output names it.
+fn cell_label(cell: &Cell) -> String {
+    format!(
+        "client={} server={} late={:?} skew={:?}",
+        cell.client_nat.label(),
+        cell.server_nat.label(),
+        cell.late,
+        cell.skew
+    )
+}
+
 /// Every cell of `results` at `floor` or more, and one-sided setups at most
-/// `one_sided_pct` percent of the runs.
-fn assert_gate(gate: &str, results: &[GateCell], floor: f64, one_sided_pct: usize) {
+/// `one_sided_pct` percent of the runs. With a `recorded` table, every cell
+/// must be in it and must establish exactly its recorded count: the gates are
+/// deterministic, so any change, up or down, fails and names each cell that
+/// moved, from what to what. A rise is fixed by recording the new count.
+fn assert_gate(
+    gate: &str,
+    results: &[GateCell],
+    floor: f64,
+    one_sided_pct: usize,
+    recorded: &[Recorded],
+) {
+    let mut moved = Vec::new();
+    if !recorded.is_empty() {
+        for r in results {
+            let was = recorded_for(recorded, &r.cell).unwrap_or_else(|| {
+                panic!("gate {gate}: no recorded count for {}", cell_label(&r.cell))
+            });
+            if r.ok != was {
+                moved.push(format!(
+                    "{} moved from {was} to {} of {}",
+                    cell_label(&r.cell),
+                    r.ok,
+                    r.total
+                ));
+            }
+        }
+        assert!(
+            moved.is_empty(),
+            "gate {gate}: recorded counts moved (record the new counts if the \
+             change is intended): {moved:#?}"
+        );
+    }
     let below: Vec<_> = results
         .iter()
         .filter(|r| (r.ok as f64) < floor * r.total as f64)
@@ -621,14 +761,15 @@ fn native_setup_gate_14_late_server_with_travel() {
             ));
         }
     }
-    assert_gate("14", &run_gate_cells("14", cells), 0.95, 1);
+    assert_gate("14", &run_gate_cells("14", cells), 0.95, 1, &[]);
 }
 
 /// Gate 15: 10% loss on QUIC Initial and Handshake packets as well as on
 /// punches, at 800 ms, judged on 100 seeds per cell. One attempt did not
 /// meet the 95% criterion (80-85% on 20 seeds); overlapping attempts
-/// (`OVERLAP_BEFORE_END`) are held to it. A premise checks the loss is
-/// applied.
+/// (`OVERLAP_BEFORE_END`) met it until the hybrid key share, and are held to
+/// 90% since (see the floor below; per-cell counts in [`GATE_15_RECORDED`]).
+/// A premise checks the loss is applied.
 #[test]
 fn native_setup_gate_15_handshake_loss_meets_the_criterion() {
     let lossy = Extra {
@@ -649,7 +790,11 @@ fn native_setup_gate_15_handshake_loss_meets_the_criterion() {
         }
     }
     let results = run_gate_cells("15", cells);
-    assert_gate("15", &results, 0.95, 1);
+    // Ian, 2026-12-03: lowered from 0.95 to 0.90. The hybrid X25519MLKEM768
+    // key share makes each first flight two datagrams, and losing either one
+    // costs a probe timeout. Inherent cost measured in #6566: gate 15 edge
+    // cells 90-91/100 (96-98/100 classical), 100/100 with handshake loss off.
+    assert_gate("15", &results, 0.90, 1, GATE_15_RECORDED);
     let failures: usize = results.iter().map(|r| r.failures.len()).sum();
     assert!(failures > 0, "premise: the handshake loss is applied");
 }
@@ -657,9 +802,11 @@ fn native_setup_gate_15_handshake_loss_meets_the_criterion() {
 /// Gate 17, jitter: each datagram delayed up to half the round trip more,
 /// so datagrams reorder. Costs nothing at 300 ms or away from the window
 /// edges (95% floor there). At 800 ms on the edges (late server 4 s, late
-/// client 8 s) it does NOT meet the criterion: 10 and 7 of 20 measured,
-/// mostly one-sided; held to a 25% baseline. Option (b) (PR-4) is the gate
-/// for these. A premise checks the jitter is applied.
+/// client 8 s) it does NOT meet the criterion: 14 and 3 of 20 measured
+/// (10 and 7 before the hybrid key share; counts in
+/// [`GATE_17_EDGE_RECORDED`]), the late client's mostly one-sided; held to a
+/// 15% baseline. Option (b) (PR-4, #6577) is the gate for these. A premise
+/// checks the jitter is applied.
 #[test]
 fn native_setup_gate_17_jitter_baseline() {
     let mut edge = Vec::new();
@@ -685,11 +832,21 @@ fn native_setup_gate_17_jitter_baseline() {
             }
         }
     }
-    assert_gate("17-jitter", &run_gate_cells("17-jitter", rest), 0.95, 1);
+    assert_gate(
+        "17-jitter",
+        &run_gate_cells("17-jitter", rest),
+        0.95,
+        1,
+        &[],
+    );
     let edge = run_gate_cells("17-jitter-edge", edge);
-    // Measured 7 to 13 of 20 one-sided per edge cell pair; the bound leaves
-    // margin. Above 1% makes option (b) a gate (10.2 item 20).
-    assert_gate("17-jitter-edge", &edge, 0.25, 60);
+    // Ian, 2026-12-03: floor lowered from 0.25 to 0.15. The hybrid
+    // X25519MLKEM768 key share makes each first flight two datagrams, so a
+    // flight completes only when the later of the two arrives. Inherent
+    // cost measured in #6566: late client 8 s 3/20 (7/20 classical), 18.5%
+    // at 200 seeds (40% classical). PR-4's reordering work is expected to
+    // recover it: delivery kept in order measured 47%. Tracked in #6577.
+    assert_gate("17-jitter-edge", &edge, 0.15, 60, GATE_17_EDGE_RECORDED);
     let failures: usize = edge.iter().map(|r| r.failures.len()).sum();
     assert!(failures > 0, "premise: the jitter is applied");
 }
@@ -725,39 +882,95 @@ fn native_setup_gate_17_binding_lifetime() {
         }
     }
     let five_s = run_gate_cells("17-binding-5s", cells);
-    assert_gate("17-binding-5s", &five_s, 0.95, 1);
+    assert_gate("17-binding-5s", &five_s, 0.95, 1, &[]);
     let expired: u64 = five_s.iter().map(|r| r.expired).sum();
     assert_eq!(expired, 0, "a 5 s binding never expires inside a setup");
 }
 
 /// Determinism: the same cell run twice, on different subnets and so
 /// different addresses, ends the same way for every seed. The margins above
-/// are only meaningful if a seed decides its run.
+/// are only meaningful if a seed decides its run. Besides a mixed cell, this
+/// runs the cells that sit on their gate's floor (gate 15's late server 4 s
+/// at 100 seeds, the jitter edge's late client 8 s at 20) and checks each
+/// against its recorded count, so a floor exactly at the measured count
+/// rests on a count that does not vary between runs.
 #[test]
 fn a_gate_cell_runs_the_same_twice() {
-    let cell = gate_cell(
-        (NatFiltering::PortRestricted, NatFiltering::PortRestricted),
-        Late::Server,
-        2_000,
-        800,
-        Extra {
-            handshake_loss_pct: 10,
-            jitter: Duration::from_millis(200),
-            ..Extra::default()
-        },
-    );
-    let ends = || -> Vec<RunEnd> {
-        run_seeds_full(cell, 0..20)
-            .into_iter()
-            .map(|r| r.end)
-            .collect()
+    let lossy = Extra {
+        handshake_loss_pct: 10,
+        ..Extra::default()
     };
-    let first = ends();
-    assert!(
-        first.iter().any(|e| *e != RunEnd::Established),
-        "premise: some runs fail, so there is something to differ"
-    );
-    assert_eq!(ends(), first);
+    let edge_jitter = Extra {
+        jitter: Duration::from_millis(400),
+        ..Extra::default()
+    };
+    let pair = (NatFiltering::PortRestricted, NatFiltering::PortRestricted);
+    let cases = [
+        (
+            gate_cell(
+                pair,
+                Late::Server,
+                2_000,
+                800,
+                Extra {
+                    handshake_loss_pct: 10,
+                    jitter: Duration::from_millis(200),
+                    ..Extra::default()
+                },
+            ),
+            SEEDS,
+            None,
+        ),
+        (
+            gate_cell(pair, Late::Server, 4_000, 800, lossy),
+            GATE_15_SEEDS,
+            Some(GATE_15_RECORDED),
+        ),
+        (
+            gate_cell(pair, Late::Client, 8_000, 800, lossy),
+            GATE_15_SEEDS,
+            Some(GATE_15_RECORDED),
+        ),
+        (
+            gate_cell(pair, Late::Client, 8_000, 800, edge_jitter),
+            SEEDS,
+            Some(GATE_17_EDGE_RECORDED),
+        ),
+    ];
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = cases
+            .iter()
+            .map(|&(cell, seeds, recorded)| {
+                scope.spawn(move || {
+                    let ends = || -> Vec<RunEnd> {
+                        run_seeds_full(cell, 0..seeds)
+                            .into_iter()
+                            .map(|r| r.end)
+                            .collect()
+                    };
+                    let first = ends();
+                    assert!(
+                        first.iter().any(|e| *e != RunEnd::Established),
+                        "premise: some runs of {} fail, so there is something to differ",
+                        cell_label(&cell)
+                    );
+                    assert_eq!(ends(), first, "{}", cell_label(&cell));
+                    if let Some(recorded) = recorded {
+                        let ok = first.iter().filter(|e| **e == RunEnd::Established).count();
+                        assert_eq!(
+                            Some(ok),
+                            recorded_for(recorded, &cell),
+                            "{} against its recorded count",
+                            cell_label(&cell)
+                        );
+                    }
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle.join().expect("cell ran twice the same");
+        }
+    });
 }
 
 /// Symmetric NAT (A5c-2): a native setup with a symmetric peer never

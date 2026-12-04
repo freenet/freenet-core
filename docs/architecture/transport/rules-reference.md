@@ -1696,7 +1696,10 @@ exposes (its module doc lists the few it does not):
   streams to 16, then toward 64 with load, and its meter the windows), send window the floor (128 KiB,
   64 KiB under 2 GiB), stream receive window 8 MiB, no unreliable datagrams, no
   spin bit, migration off, max_incoming 64, incoming buffers 64 KiB / 1 MiB,
-  no NEW_TOKEN tokens (Retry only), rustls ring, TLS 1.3, one ALPN per attempt
+  no NEW_TOKEN tokens (Retry only), rustls ring, TLS 1.3, key exchange groups
+  X25519MLKEM768 (0x11EC, quic/hybrid_kx.rs: RustCrypto ml-kem + x25519-dalek,
+  since rustls ships it only with the banned aws-lc-rs) first, then ring's
+  X25519, P-256 and P-384, one ALPN per attempt
   (freenet-quic/1 for an upgrade, freenet-quic/2 for a native connection; see
   "QUIC-native setup"), no SNI, no
   resumption, no early data. Keys and seeds (reset key, token key, CID key,
@@ -2160,12 +2163,15 @@ Hello (native/hello.rs, frozen layout) is exchanged on one uni stream each
   are the UDP handshake's (connection_handler::native_version).
 Punches (native/punch.rs): byte 0x03 + 8 GlobalRng bytes, sent on the
   endpoint's socket with try_send (charged unpaced), at once and every
-  250 ms, at most 32 per setup (288 B). A client also sends at most 12
-  padded Initials (quinn sends two probes per timeout: 9 in 8 s and a
-  close; a Retry does not reset the probe count, so one more after a Retry,
-  11 of 12), so a client setup is charged 14688 B per attempt (twice, 29376 B,
-  when it starts its overlapping second attempt) and a server setup 288 B,
-  each charge before anything is sent. PunchBudget: 64 KiB per destination
+  250 ms, at most 32 per setup (288 B). A client also sends at most 14
+  padded Initials (INITIALS_PER_DIAL): the hybrid ClientHello takes two
+  Initials, and quinn sends two probes per timeout, so 10 in 8 s and a
+  close; a Retry does not reset the probe count and the ClientHello is sent
+  again in two Initials, so 13 of 14 after a Retry. A client setup is
+  charged 17088 B per attempt (twice, 34176 B, when it starts its
+  overlapping second attempt) and a server setup 288 B,
+  each charge before anything is sent. PunchBudget: four client dials
+  (4 * CLIENT_BYTES_PER_DIAL, 68352 B) per destination
   per minute (an IPv4 address, or an IPv6 /64), and 1 MiB per minute for the
   node (provisional); 4096 destinations remembered, and a new one replaces
   the least recently charged only once that one has refilled (else
@@ -2197,12 +2203,13 @@ Setup (native/setup.rs): one window, 8 s cut to the caller's deadline, not
   caller's decision.
 Not decided here (A5): fairness between the requesters that steer setups,
   for both budgets. A client setup that overlaps (a silent or lossy
-  destination) is charged CLIENT_BYTES_PER_DIAL twice, 29376 B, so a
-  requester steering about 2 such setups a minute at one destination empties
-  that destination's budget (PUNCH_BUDGET_BYTES, 64 KiB; about 4 a minute
-  when each setup takes one attempt), blocking native setups to every peer
-  behind it; steering about 35 a minute (about 71 with one attempt each)
-  empties the node budget (NODE_PUNCH_BUDGET_BYTES, 1 MiB), blocking native
+  destination) is charged CLIENT_BYTES_PER_DIAL (17088 B: punches plus
+  INITIALS_PER_DIAL 14, sized for the two-Initial hybrid ClientHello) twice,
+  34176 B, so a requester steering two such setups a minute at one
+  destination empties that destination's budget (PUNCH_BUDGET_BYTES, four
+  dials, 68352 B; four a minute when each setup takes one attempt), blocking native
+  setups to every peer behind it; steering about 31 a minute (about 61 with
+  one attempt each) empties the node budget (NODE_PUNCH_BUDGET_BYTES, 1 MiB), blocking native
   setups to every destination. Both must be fair before UDP is removed.
   The proven-peer allowance changes who is starved, not whether: setups to
   proven peers no longer draw on the shared budgets while their allowance
@@ -2481,10 +2488,17 @@ Simulation: every node shares [::1], so the per-destination punch budget
   that error and starts no second (a hard error is a refusal; loss shows as a
   timeout, which the overlap covers).
   The server takes up to MAX_IN_FLIGHT (2) attempts per waiter and runs
-  their handshakes at once. Gate 15 then 96-100% per cell (100 seeds). Cost:
+  their handshakes at once. Gate 15 then 96-100% per cell (100 seeds), and
+  90-100% once the hybrid X25519MLKEM768 ClientHello made each first flight
+  two datagrams (#6566; floor lowered to 0.90 and the jitter-edge floor to
+  0.15 by Ian's decision, 2026-12-03). Cost:
   a client setup can spend two charges, so about two overlapped setups per
-  destination per minute fit PUNCH_BUDGET_BYTES instead of four. Jitter at
-  the window edges (gate 17) still fails mostly one-sided (PR-4, option b).
+  destination per minute fit PUNCH_BUDGET_BYTES instead of four
+  (PUNCH_BUDGET_BYTES is derived as four dials, so this holds when
+  INITIALS_PER_DIAL changes, as it did from 12 to 14 for the hybrid
+  ClientHello). Jitter at
+  the window edges (gate 17) still fails mostly one-sided (PR-4, option b;
+  the hybrid cost there is tracked in #6577).
   Gate 17's binding-expiry half is NOT demonstrated: at a 5 s lifetime no
   binding expires inside a setup (measured), and a lifetime short enough to
   expire one (200 ms) is under the round trip, so it fails every setup

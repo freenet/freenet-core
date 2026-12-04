@@ -2170,6 +2170,7 @@ dependencies = [
  "libc",
  "lru",
  "mimalloc",
+ "ml-kem",
  "moka",
  "muda",
  "opentelemetry 0.32.0",

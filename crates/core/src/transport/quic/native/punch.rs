@@ -56,8 +56,11 @@ pub(crate) const PUNCH_INTERVAL: Duration = Duration::from_millis(250);
 pub(crate) const PUNCHES_PER_DIAL: u32 = 32;
 
 /// Bytes one destination may be sent per [`PUNCH_BUDGET_WINDOW`] by native
-/// setups, punches and Initials together.
-pub(crate) const PUNCH_BUDGET_BYTES: u64 = 64 * 1024;
+/// setups, punches and Initials together: four client dials, 68352 B, so two
+/// full setups a minute (a dial and its overlapping second each) or four
+/// single-dial setups. Derived from [`CLIENT_BYTES_PER_DIAL`] so a change in
+/// what a dial sends keeps that rate rather than silently lowering it.
+pub(crate) const PUNCH_BUDGET_BYTES: u64 = 4 * CLIENT_BYTES_PER_DIAL;
 
 /// Bytes the node may send per [`PUNCH_BUDGET_WINDOW`] by native setups to
 /// all destinations together. Provisional, until A5 measures setup rates.
@@ -77,15 +80,16 @@ pub(crate) const PROVEN_TTL: Duration = Duration::from_secs(6 * 60 * 60);
 pub(crate) const PROVEN_ENTRIES: usize = 1024;
 
 /// Bytes one proven peer's allowance holds per [`PUNCH_BUDGET_WINDOW`]: one
-/// client setup of two dials (a dial and its overlapping second). A rate
+/// client setup of two dials (a dial and its overlapping second), 34176 B,
+/// so two dials a minute per proven peer. A rate
 /// limit on bytes sent, not a memory budget. Provisional, until the refusal
 /// counters split by proven and unproven peers have field data.
 pub(crate) const ALLOWANCE_BYTES: u64 = 2 * CLIENT_BYTES_PER_DIAL;
 
 /// Bytes all proven peers at one address (an IPv4 address or an IPv6 /64)
-/// may draw together per [`PUNCH_BUDGET_WINDOW`]: four client dials, the
-/// shared per-destination figure. A rate limit on bytes sent, not a memory
-/// budget. Provisional.
+/// may draw together per [`PUNCH_BUDGET_WINDOW`]: four client dials, 68352 B,
+/// the same as the shared per-destination budget ([`PUNCH_BUDGET_BYTES`]).
+/// A rate limit on bytes sent, not a memory budget. Provisional.
 pub(crate) const IP_ALLOWANCE_BYTES: u64 = 4 * CLIENT_BYTES_PER_DIAL;
 
 /// Peers admitted as gateway joiners that the proven set remembers, apart
@@ -93,26 +97,39 @@ pub(crate) const IP_ALLOWANCE_BYTES: u64 = 4 * CLIENT_BYTES_PER_DIAL;
 pub(crate) const JOIN_PROVEN_ENTRIES: usize = 256;
 
 /// Bytes the node's allowance holds per [`PUNCH_BUDGET_WINDOW`], all proven
-/// peers together: 71 client dials a minute, so 36 proven peers each using
+/// peers together: 61 client dials a minute, so 31 proven peers each using
 /// their whole allowance are needed to spend it. A rate limit on bytes sent,
 /// not a memory budget. Provisional.
 pub(crate) const NODE_ALLOWANCE_BYTES: u64 = 1024 * 1024;
 
-/// Padded datagrams a native client sends at most in its window. From a
-/// 100 ms initial RTT the probe timeout is about 300 ms and doubles, and
-/// quinn (0.11.19) sends two probes per timeout, so an unanswered client
-/// sends 1 + 2 + 2 + 2 + 2 = 9 Initials in 8 s, then one padded close when
-/// the dial is dropped: 10. A Retry does not reset quinn's probe count, so a
-/// client answered with a Retry and then nothing sends one Initial more:
-/// 10 and the close, 11. 12 leaves one datagram of margin. Both are checked
-/// against what a dial really sends (`setup::tests`).
-pub(crate) const INITIALS_PER_DIAL: u64 = 12;
+/// Padded datagrams a native client sends at most in its window. The
+/// ClientHello offers the hybrid X25519MLKEM768 group first, whose key share
+/// alone is 1216 bytes, so the ClientHello (about 1440 bytes) takes two
+/// Initials at the 1200-byte payload. From a 100 ms initial RTT the probe
+/// timeout is about 300 ms and doubles (300, 900, 2100 and 4500 ms into the
+/// dial), and quinn (0.11.19) sends two probe datagrams per timeout. So an
+/// unanswered client sends 2 + 2 + 2 + 2 + 2 = 10 Initials in 8 s, then one
+/// padded close when the dial is dropped: 11. A Retry does not reset quinn's
+/// probe count, and the client answers it by sending its ClientHello again,
+/// in two Initials, so a client answered with a Retry and then nothing sends
+/// 2 + 2 + 2 + 2 + 2 + 2 = 12 Initials and the close: 13. 14 leaves one
+/// datagram of margin. Both counts are checked against what a dial really
+/// sends (`setup::tests`), dial by dial.
+///
+/// The bound covers those two cases only: a dial nobody answers, and one
+/// answered with a Retry and then nothing. A dial whose server answers and
+/// whose handshake then stalls under loss keeps retransmitting on quinn's
+/// timers past this count. That traffic goes to a server that has answered
+/// this node, so the charge does not bound it and is not meant to.
+pub(crate) const INITIALS_PER_DIAL: u64 = 14;
 
 /// The most one dial's punches can send.
 pub(crate) const PUNCH_BYTES_PER_DIAL: u64 = PUNCHES_PER_DIAL as u64 * PUNCH_LEN as u64;
 
-/// The most a native client's setup can send toward its server: its punches
-/// and its Initials (each padded to the 1200-byte minimum).
+/// The most a native client's dial can send toward its server: its punches
+/// and its Initials (each padded to the 1200-byte minimum), 288 + 14 * 1200 =
+/// 17088 B. The shared per-destination budget holds 4 of these a minute and
+/// the node budget 61.
 pub(crate) const CLIENT_BYTES_PER_DIAL: u64 = PUNCH_BYTES_PER_DIAL
     + INITIALS_PER_DIAL * crate::transport::quic::config::MAX_UDP_PAYLOAD as u64;
 
@@ -650,9 +667,9 @@ mod tests {
         assert_eq!(PUNCH_INTERVAL, Duration::from_millis(250));
         assert_eq!(PUNCHES_PER_DIAL, 32);
         assert_eq!(PUNCH_BYTES_PER_DIAL, 288);
-        assert_eq!(INITIALS_PER_DIAL, 12);
-        assert_eq!(CLIENT_BYTES_PER_DIAL, 288 + 12 * 1200);
-        assert_eq!(PUNCH_BUDGET_BYTES, 65_536);
+        assert_eq!(INITIALS_PER_DIAL, 14);
+        assert_eq!(CLIENT_BYTES_PER_DIAL, 288 + 14 * 1200);
+        assert_eq!(PUNCH_BUDGET_BYTES, 68_352);
         assert_eq!(NODE_PUNCH_BUDGET_BYTES, 1_048_576);
         assert_eq!(PUNCH_BUDGET_WINDOW, Duration::from_secs(60));
         assert_eq!(PUNCH_BUDGET_ENTRIES, 4096);
@@ -664,7 +681,7 @@ mod tests {
         assert_eq!(JOIN_PROVEN_ENTRIES, 256);
     }
 
-    /// A destination takes PUNCH_BUDGET_BYTES a minute: four client setups
+    /// A destination takes PUNCH_BUDGET_BYTES a minute: four client dials
     /// at once, the fifth refused, another destination unaffected, half of it
     /// back after half a minute and all of it after a minute.
     #[test]
@@ -979,7 +996,7 @@ mod tests {
         );
     }
 
-    /// The node allowance holds out for enough proven peers: it takes 36 of
+    /// The node allowance holds out for enough proven peers: it takes 31 of
     /// them each spending their whole allowance to empty it, and what the
     /// node serves stays within the shared node budget plus the allowance.
     #[test]
@@ -987,7 +1004,7 @@ mod tests {
         let budget = PunchBudget::default();
         let t0 = Duration::from_secs(100);
         let per_peer = ALLOWANCE_BYTES / CLIENT_BYTES_PER_DIAL;
-        assert_eq!(NODE_ALLOWANCE_BYTES / CLIENT_BYTES_PER_DIAL, 71);
+        assert_eq!(NODE_ALLOWANCE_BYTES / CLIENT_BYTES_PER_DIAL, 61);
         let keys: Vec<_> = (0..40).map(|_| key()).collect();
         let mut from_allowance = 0u64;
         let mut peers_to_drain = 0;
@@ -1012,8 +1029,8 @@ mod tests {
         }
         assert!(from_allowance <= NODE_ALLOWANCE_BYTES);
         assert!(from_allowance + CLIENT_BYTES_PER_DIAL > NODE_ALLOWANCE_BYTES);
-        // 71 dials of allowance, two per peer: the 36th peer finds it spent.
-        assert_eq!(peers_to_drain, 36);
+        // 61 dials of allowance, two per peer: the 31st peer finds it spent.
+        assert_eq!(peers_to_drain, 31);
         let probe = key();
         budget.mark_proven(to("198.51.100.250"), &probe, t0);
         let (_, counts) = dial(&budget, "198.51.100.250", &probe, t0);
@@ -1205,15 +1222,15 @@ mod tests {
         assert_eq!(budget.charge(to("2001:db8:1:3::1"), 1, now), Ok(()));
     }
 
-    /// The node's budget bounds all destinations together: 71 client setups
-    /// to 71 destinations, and the 72nd refused for the node, whatever its
+    /// The node's budget bounds all destinations together: 61 client dials
+    /// to 61 destinations, and the 62nd refused for the node, whatever its
     /// destination; it refills over the window.
     #[test]
     fn the_node_budget_bounds_all_destinations_together() {
         let budget = PunchBudget::default();
         let now = Duration::ZERO;
         let dials = NODE_PUNCH_BUDGET_BYTES / CLIENT_BYTES_PER_DIAL;
-        assert_eq!(dials, 71);
+        assert_eq!(dials, 61);
         for i in 0..dials {
             let dest = SocketAddr::from(([198, 51, (i / 250) as u8, (i % 250) as u8 + 1], 1));
             assert_eq!(
@@ -1272,13 +1289,16 @@ mod tests {
             );
         }
         // The node has NODE - one destination left: fill it exactly from
-        // fifteen other destinations, then one byte more is the node's refusal.
+        // fourteen whole destinations and the remainder at a fifteenth, then
+        // one byte more is the node's refusal.
         let left = NODE_PUNCH_BUDGET_BYTES - PUNCH_BUDGET_BYTES;
-        assert_eq!(left / PUNCH_BUDGET_BYTES, 15);
-        for i in 0..15u8 {
+        let (whole, rest) = (left / PUNCH_BUDGET_BYTES, left % PUNCH_BUDGET_BYTES);
+        assert_eq!((whole, rest), (14, 23_296));
+        for i in 0..whole as u8 {
             let dest = SocketAddr::from(([203, 0, 113, i + 1], 1));
             assert_eq!(budget.charge(dest, PUNCH_BUDGET_BYTES, now), Ok(()), "{i}");
         }
+        assert_eq!(budget.charge(to("203.0.113.200"), rest, now), Ok(()));
         assert_eq!(
             budget.charge(to("192.0.2.1"), 1, now),
             Err(PunchRefusal::Node)

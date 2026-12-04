@@ -1875,6 +1875,19 @@ fn tls_configs_pin_every_value() {
         format!("{:?}", client.crypto_provider().cipher_suites),
         ring
     );
+    // Key exchange groups, in preference order: the hybrid post-quantum
+    // X25519MLKEM768 (0x11EC) first, then ring's classical groups, so a peer
+    // on an older release (ring's list only) still negotiates X25519.
+    let offered = [
+        rustls::NamedGroup::X25519MLKEM768,
+        rustls::NamedGroup::X25519,
+        rustls::NamedGroup::secp256r1,
+        rustls::NamedGroup::secp384r1,
+    ];
+    for provider in [server.crypto_provider(), client.crypto_provider()] {
+        let groups: Vec<_> = provider.kx_groups.iter().map(|g| g.name()).collect();
+        assert_eq!(groups, offered);
+    }
     assert_eq!(server.alpn_protocols, vec![ALPN.to_vec()]);
     assert_eq!(server.max_early_data_size, 0);
     assert_eq!(server.send_tls13_tickets, 0);
@@ -1894,6 +1907,468 @@ fn tls_configs_pin_every_value() {
     assert!(identity.server_tls(&peer).is_ok());
     assert!(identity.client_tls(&peer).is_ok());
     assert!(identity.refusing_server_tls().is_ok());
+}
+
+/// A rustls client configuration like [`config::rustls_client_config`] but
+/// over `provider` (an older release's, or one restricted to some groups).
+fn rustls_client_config_over(
+    provider: rustls::crypto::CryptoProvider,
+    key: Arc<rustls::sign::CertifiedKey>,
+    server: &PeerKey,
+) -> rustls::ClientConfig {
+    let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(PinnedServerKey::new(server)))
+        .with_client_cert_resolver(Arc::new(
+            rustls::client::AlwaysResolvesClientRawPublicKeys::new(key),
+        ));
+    config.alpn_protocols = vec![ALPN.to_vec()];
+    config.enable_sni = false;
+    config.resumption = rustls::client::Resumption::disabled();
+    config
+}
+
+/// A rustls server configuration like [`config::rustls_server_config`] but
+/// over `provider`.
+fn rustls_server_config_over(
+    provider: rustls::crypto::CryptoProvider,
+    key: Arc<rustls::sign::CertifiedKey>,
+    client: &PeerKey,
+) -> rustls::ServerConfig {
+    let mut config = rustls::ServerConfig::builder_with_provider(Arc::new(provider))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_client_cert_verifier(Arc::new(PinnedClientKey::new(client)))
+        .with_cert_resolver(Arc::new(
+            rustls::server::AlwaysResolvesServerRawPublicKeys::new(key),
+        ));
+    config.alpn_protocols = vec![ALPN.to_vec()];
+    config.send_tls13_tickets = 0;
+    config
+}
+
+/// The provider of a release before the hybrid group: ring's groups only.
+fn classical_provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::ring::default_provider()
+}
+
+/// A provider offering only X25519MLKEM768, so a completed handshake proves
+/// the hybrid group was negotiated.
+fn hybrid_only_provider() -> rustls::crypto::CryptoProvider {
+    let mut provider = rustls::crypto::ring::default_provider();
+    provider.kx_groups = vec![super::hybrid_kx::X25519MLKEM768];
+    provider
+}
+
+/// Run a TLS 1.3 handshake between `client` and `server` in memory and
+/// return the group each side negotiated and the client's handshake kind
+/// (a HelloRetryRequest shows as `FullWithHelloRetryRequest`).
+fn tls_handshake(
+    client: rustls::ClientConfig,
+    server: rustls::ServerConfig,
+) -> (
+    rustls::NamedGroup,
+    rustls::NamedGroup,
+    rustls::HandshakeKind,
+) {
+    tls_handshake_result(client, server).expect("the handshake completes")
+}
+
+/// [`tls_handshake`], returning the first error either side reports.
+fn tls_handshake_result(
+    client: rustls::ClientConfig,
+    server: rustls::ServerConfig,
+) -> Result<
+    (
+        rustls::NamedGroup,
+        rustls::NamedGroup,
+        rustls::HandshakeKind,
+    ),
+    rustls::Error,
+> {
+    let mut client = rustls::ClientConnection::new(
+        Arc::new(client),
+        rustls::pki_types::ServerName::try_from("peer").unwrap(),
+    )
+    .unwrap();
+    let mut server = rustls::ServerConnection::new(Arc::new(server)).unwrap();
+    for _ in 0..10 {
+        let mut flight = Vec::new();
+        while client.wants_write() {
+            client.write_tls(&mut flight).unwrap();
+        }
+        server.read_tls(&mut &flight[..]).unwrap();
+        server.process_new_packets()?;
+        let mut flight = Vec::new();
+        while server.wants_write() {
+            server.write_tls(&mut flight).unwrap();
+        }
+        client.read_tls(&mut &flight[..]).unwrap();
+        client.process_new_packets()?;
+        if !client.is_handshaking() && !server.is_handshaking() {
+            return Ok((
+                client.negotiated_key_exchange_group().unwrap().name(),
+                server.negotiated_key_exchange_group().unwrap().name(),
+                client.handshake_kind().unwrap(),
+            ));
+        }
+    }
+    panic!("the handshake did not complete");
+}
+
+/// X25519MLKEM768 with one byte of the key share it sends flipped, at
+/// `client` in a client's share or at `server` in a server's (`None`: sent
+/// as made, the control).
+#[derive(Debug)]
+struct CorruptShare {
+    client: Option<usize>,
+    server: Option<usize>,
+}
+
+impl rustls::crypto::SupportedKxGroup for CorruptShare {
+    fn start(&self) -> Result<Box<dyn rustls::crypto::ActiveKeyExchange>, rustls::Error> {
+        let inner = super::hybrid_kx::X25519MLKEM768.start()?;
+        let mut share = inner.pub_key().to_vec();
+        if let Some(at) = self.client {
+            share[at] ^= 1;
+        }
+        Ok(Box::new(CorruptClientShare { inner, share }))
+    }
+
+    fn start_and_complete(
+        &self,
+        client_share: &[u8],
+    ) -> Result<rustls::crypto::CompletedKeyExchange, rustls::Error> {
+        let mut completed = super::hybrid_kx::X25519MLKEM768.start_and_complete(client_share)?;
+        if let Some(at) = self.server {
+            completed.pub_key[at] ^= 1;
+        }
+        Ok(completed)
+    }
+
+    fn ffdhe_group(&self) -> Option<rustls::ffdhe_groups::FfdheGroup<'static>> {
+        None
+    }
+
+    fn name(&self) -> rustls::NamedGroup {
+        super::hybrid_kx::X25519MLKEM768.name()
+    }
+
+    fn usable_for_version(&self, version: rustls::ProtocolVersion) -> bool {
+        super::hybrid_kx::X25519MLKEM768.usable_for_version(version)
+    }
+}
+
+/// Our client key exchange, sending `share` instead of its own.
+struct CorruptClientShare {
+    inner: Box<dyn rustls::crypto::ActiveKeyExchange>,
+    share: Vec<u8>,
+}
+
+impl rustls::crypto::ActiveKeyExchange for CorruptClientShare {
+    fn complete(
+        self: Box<Self>,
+        peer: &[u8],
+    ) -> Result<rustls::crypto::SharedSecret, rustls::Error> {
+        self.inner.complete(peer)
+    }
+
+    fn pub_key(&self) -> &[u8] {
+        &self.share
+    }
+
+    fn ffdhe_group(&self) -> Option<rustls::ffdhe_groups::FfdheGroup<'static>> {
+        None
+    }
+
+    fn group(&self) -> rustls::NamedGroup {
+        self.inner.group()
+    }
+}
+
+/// A key share corrupted in transit, in either half and from either side,
+/// fails the handshake: the two sides derive different secrets (ML-KEM's
+/// implicit rejection gives the decapsulator a pseudorandom one, X25519 a
+/// different point's), so neither can read the other's encrypted flight. The
+/// same wrapper sending its share unchanged completes, so the failure is the
+/// corruption's.
+#[test]
+fn a_corrupted_hybrid_key_share_fails_the_handshake() {
+    use super::hybrid_kx::{CLIENT_SHARE_LEN, SERVER_SHARE_LEN};
+    static CONTROL: CorruptShare = CorruptShare {
+        client: None,
+        server: None,
+    };
+    static CLIENT_MLKEM: CorruptShare = CorruptShare {
+        client: Some(0),
+        server: None,
+    };
+    static CLIENT_X25519: CorruptShare = CorruptShare {
+        client: Some(CLIENT_SHARE_LEN - 1),
+        server: None,
+    };
+    static SERVER_MLKEM: CorruptShare = CorruptShare {
+        client: None,
+        server: Some(0),
+    };
+    static SERVER_X25519: CorruptShare = CorruptShare {
+        client: None,
+        server: Some(SERVER_SHARE_LEN - 1),
+    };
+    let _seed = GlobalRng::seed_guard(SEED);
+    let (a, b) = (TransportKeypair::new(), TransportKeypair::new());
+    let (a_id, b_id) = (
+        QuicIdentity::new(&a).unwrap(),
+        QuicIdentity::new(&b).unwrap(),
+    );
+    let (a_key, b_key) = (
+        PeerKey::of(a.public()).unwrap(),
+        PeerKey::of(b.public()).unwrap(),
+    );
+    let over = |group: &'static CorruptShare| {
+        let mut provider = rustls::crypto::ring::default_provider();
+        provider.kx_groups = vec![group];
+        provider
+    };
+    let handshake = |group: &'static CorruptShare| {
+        tls_handshake_result(
+            rustls_client_config_over(over(group), a_id.certified_key(), &b_key),
+            rustls_server_config_over(over(group), b_id.certified_key(), &a_key),
+        )
+    };
+    assert_eq!(
+        handshake(&CONTROL).expect("the control completes"),
+        (
+            rustls::NamedGroup::X25519MLKEM768,
+            rustls::NamedGroup::X25519MLKEM768,
+            rustls::HandshakeKind::Full
+        )
+    );
+    for (name, group) in [
+        ("client ML-KEM", &CLIENT_MLKEM),
+        ("client X25519", &CLIENT_X25519),
+        ("server ML-KEM", &SERVER_MLKEM),
+        ("server X25519", &SERVER_X25519),
+    ] {
+        let result = handshake(group);
+        assert!(result.is_err(), "{name}: {result:?}");
+    }
+}
+
+/// Two current nodes negotiate the hybrid post-quantum group, in one round
+/// trip, with the configurations the node builds.
+#[test]
+fn two_current_nodes_negotiate_x25519mlkem768() {
+    let _seed = GlobalRng::seed_guard(SEED);
+    let (a, b) = (TransportKeypair::new(), TransportKeypair::new());
+    let (a_id, b_id) = (
+        QuicIdentity::new(&a).unwrap(),
+        QuicIdentity::new(&b).unwrap(),
+    );
+    let (a_key, b_key) = (
+        PeerKey::of(a.public()).unwrap(),
+        PeerKey::of(b.public()).unwrap(),
+    );
+    let client =
+        config::rustls_client_config(a_id.certified_key(), Arc::new(PinnedServerKey::new(&b_key)))
+            .unwrap();
+    let server =
+        config::rustls_server_config(b_id.certified_key(), Arc::new(PinnedClientKey::new(&a_key)))
+            .unwrap();
+    assert_eq!(
+        tls_handshake(client, server),
+        (
+            rustls::NamedGroup::X25519MLKEM768,
+            rustls::NamedGroup::X25519MLKEM768,
+            rustls::HandshakeKind::Full
+        )
+    );
+}
+
+/// A peer on a release before the hybrid group (ring's groups only) still
+/// negotiates X25519 with a current node, either way round and with no
+/// HelloRetryRequest: as a client it sends an X25519 share, and as a server
+/// it picks the X25519 share a current client sends beside the hybrid one.
+#[test]
+fn a_peer_offering_only_classical_groups_negotiates_x25519() {
+    let _seed = GlobalRng::seed_guard(SEED);
+    let (a, b) = (TransportKeypair::new(), TransportKeypair::new());
+    let (a_id, b_id) = (
+        QuicIdentity::new(&a).unwrap(),
+        QuicIdentity::new(&b).unwrap(),
+    );
+    let (a_key, b_key) = (
+        PeerKey::of(a.public()).unwrap(),
+        PeerKey::of(b.public()).unwrap(),
+    );
+    let expected = (
+        rustls::NamedGroup::X25519,
+        rustls::NamedGroup::X25519,
+        rustls::HandshakeKind::Full,
+    );
+    // An older client, a current server.
+    let client = rustls_client_config_over(classical_provider(), a_id.certified_key(), &b_key);
+    let server =
+        config::rustls_server_config(b_id.certified_key(), Arc::new(PinnedClientKey::new(&a_key)))
+            .unwrap();
+    assert_eq!(tls_handshake(client, server), expected, "older client");
+    // A current client, an older server.
+    let client =
+        config::rustls_client_config(a_id.certified_key(), Arc::new(PinnedServerKey::new(&b_key)))
+            .unwrap();
+    let server = rustls_server_config_over(classical_provider(), b_id.certified_key(), &a_key);
+    assert_eq!(tls_handshake(client, server), expected, "older server");
+}
+
+/// Over QUIC on the simulated network: a node's client connects to a server
+/// that offers ONLY X25519MLKEM768, so the handshake completing proves the
+/// hybrid group was used end to end. Its ClientHello (about 1.5 KB with the
+/// 1216-byte hybrid share and the 32-byte X25519 share) no longer fits one
+/// 1200-byte Initial datagram, so this also shows a ClientHello spanning
+/// several Initials completes over the node's own socket path.
+#[test]
+fn a_quic_handshake_with_only_the_hybrid_group_completes() {
+    bounded(|| async move {
+        let _seed = GlobalRng::seed_guard(SEED);
+        let net = crate::transport::test_net::subnet();
+        let pair = pair("quic-hybrid-kx", net.addr(1), net.addr(2), None).await;
+        let _permit = pair
+            .b
+            .allow_peer(pair.a_addr, pair.a_keys.public())
+            .unwrap();
+        let server_tls = rustls_server_config_over(
+            hybrid_only_provider(),
+            pair.b.identity.certified_key(),
+            &PeerKey::of(pair.a_keys.public()).unwrap(),
+        );
+        let (client_conn, server_conn) = attempt(
+            &pair.time,
+            &pair.a,
+            &pair.b,
+            pair.b_addr,
+            pinned_client_config(&pair.a, pair.b_keys.public()),
+            ServerTls::Custom(Box::new(server_tls)),
+        )
+        .await;
+        client_conn.unwrap();
+        server_conn.unwrap();
+        // The client's datagrams before the server's first reply carry its
+        // ClientHello: two Initial packets, each padded to exactly 1200 bytes.
+        let first_flight = client_first_flight(&pair.log.lock().unwrap(), pair.a_addr, pair.b_addr);
+        assert_eq!(
+            first_flight,
+            [1200, 1200],
+            "the hybrid ClientHello's Initials"
+        );
+    })
+}
+
+/// The size of each datagram `client` sent before `server` first replied,
+/// asserting each starts with a long-header QUIC v1 Initial packet (first
+/// byte 0b1100_xxxx: long header, fixed bit, type Initial). The first byte
+/// cannot show whether another packet is coalesced after that Initial; a
+/// count of two means two Initials here only because, before the server's
+/// first reply, the client holds Initial keys and nothing else, so it has no
+/// other packet to coalesce.
+fn client_first_flight(log: &[Sent], client: SocketAddr, server: SocketAddr) -> Vec<usize> {
+    let first_reply = log
+        .iter()
+        .position(|sent| sent.from == server)
+        .expect("the server replied");
+    log[..first_reply]
+        .iter()
+        .filter(|sent| sent.from == client)
+        .map(|sent| {
+            assert_eq!(
+                sent.bytes[0] & 0xF0,
+                0xC0,
+                "an Initial: {:#04x}",
+                sent.bytes[0]
+            );
+            assert_eq!(&sent.bytes[1..5], &[0, 0, 0, 1], "QUIC version 1");
+            sent.bytes.len()
+        })
+        .collect()
+}
+
+/// Over QUIC on the simulated network: a client offering only ring's
+/// classical groups (a release before the hybrid group) still connects to a
+/// node's own server.
+#[test]
+fn a_quic_peer_offering_only_classical_groups_still_connects() {
+    bounded(|| async move {
+        let _seed = GlobalRng::seed_guard(SEED);
+        let net = crate::transport::test_net::subnet();
+        let pair = pair("quic-classical-kx", net.addr(1), net.addr(2), None).await;
+        let _permit = pair
+            .b
+            .allow_peer(pair.a_addr, pair.a_keys.public())
+            .unwrap();
+        let server_key = PeerKey::of(pair.b_keys.public()).unwrap();
+        let tls = rustls_client_config_over(
+            classical_provider(),
+            pair.a.identity.certified_key(),
+            &server_key,
+        );
+        let tls = quinn::crypto::rustls::QuicClientConfig::try_from(Arc::new(tls)).unwrap();
+        let client_config = pair.a.client_config(Arc::new(tls));
+        let (client_conn, server_conn) = attempt(
+            &pair.time,
+            &pair.a,
+            &pair.b,
+            pair.b_addr,
+            (client_config, server_key),
+            ServerTls::Pinned,
+        )
+        .await;
+        client_conn.unwrap();
+        server_conn.unwrap();
+        // Without the hybrid share the ClientHello fits one Initial: the
+        // control for the two the hybrid one takes.
+        let first_flight = client_first_flight(&pair.log.lock().unwrap(), pair.a_addr, pair.b_addr);
+        assert_eq!(first_flight, [1200], "the classical ClientHello's Initial");
+    })
+}
+
+/// Over QUIC on the simulated network: a node's own client connects to a
+/// server offering only ring's classical groups (a release before the hybrid
+/// group). The client still sends its two-Initial hybrid ClientHello, and the
+/// server picks the X25519 share beside the hybrid one.
+#[test]
+fn a_quic_client_connects_to_a_server_offering_only_classical_groups() {
+    bounded(|| async move {
+        let _seed = GlobalRng::seed_guard(SEED);
+        let net = crate::transport::test_net::subnet();
+        let pair = pair("quic-classical-server", net.addr(1), net.addr(2), None).await;
+        let _permit = pair
+            .b
+            .allow_peer(pair.a_addr, pair.a_keys.public())
+            .unwrap();
+        let server_tls = rustls_server_config_over(
+            classical_provider(),
+            pair.b.identity.certified_key(),
+            &PeerKey::of(pair.a_keys.public()).unwrap(),
+        );
+        let (client_conn, server_conn) = attempt(
+            &pair.time,
+            &pair.a,
+            &pair.b,
+            pair.b_addr,
+            pinned_client_config(&pair.a, pair.b_keys.public()),
+            ServerTls::Custom(Box::new(server_tls)),
+        )
+        .await;
+        client_conn.unwrap();
+        server_conn.unwrap();
+        let first_flight = client_first_flight(&pair.log.lock().unwrap(), pair.a_addr, pair.b_addr);
+        assert_eq!(
+            first_flight,
+            [1200, 1200],
+            "the hybrid ClientHello's Initials"
+        );
+    })
 }
 
 /// A connection starts at the floor window for the node's memory (128 KiB, or

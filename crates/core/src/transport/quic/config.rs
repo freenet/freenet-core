@@ -882,9 +882,16 @@ pub(crate) fn client_config(
     config
 }
 
-/// The rustls settings both sides share: the ring provider, TLS 1.3 only.
+/// The rustls settings both sides share: the ring provider, TLS 1.3 only,
+/// with the hybrid post-quantum group X25519MLKEM768 offered first and ring's
+/// classical groups (X25519, P-256, P-384) after it, so a peer that does not
+/// know the hybrid group still negotiates X25519 without a HelloRetryRequest.
 fn provider() -> Arc<rustls::crypto::CryptoProvider> {
-    Arc::new(rustls::crypto::ring::default_provider())
+    let mut provider = rustls::crypto::ring::default_provider();
+    provider
+        .kx_groups
+        .insert(0, super::hybrid_kx::X25519MLKEM768);
+    Arc::new(provider)
 }
 
 /// The TLS server configuration: TLS 1.3 only with the ring provider, the
