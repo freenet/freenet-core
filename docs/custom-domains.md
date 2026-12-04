@@ -8,6 +8,9 @@ convention, so a domain can be pointed at any server that supports it.
 
 The implementation is `crates/core/src/server/custom_domains.rs`.
 
+The DNS convention is also published as a standalone specification for
+implementers: <https://freenet.org/build/manual/architecture/custom-domain-dns/>.
+
 ## The DNS convention
 
 A domain owner publishes two things:

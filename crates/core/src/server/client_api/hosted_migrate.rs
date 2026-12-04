@@ -4,7 +4,7 @@
 //! own peer. Three cooperating HTTP surfaces, on the SAME binary (a node can be
 //! either side), plus a small confirmation page:
 //!
-//! 1. **Hosted MINT** — `POST /v{1,2}/hosted/migrate/mint` (on try.freenet.org).
+//! 1. **Hosted MINT** — `POST /v{1,2}/hosted/migrate/mint` (on web.freenet.org or try.freenet.org).
 //!    Gated exactly like the live EXPORT (hosted ON + loopback + `XFP:https` +
 //!    the durable `X-Freenet-User-Token`). Exports the user's secrets under a
 //!    FRESH EPHEMERAL key, stores the ephemeral-keyed bundle + key server-side
@@ -28,7 +28,7 @@
 //!    own peer). Gated by the SAME loopback + trusted-origin gate as the live
 //!    import (`hosted_import`), so only the node's own dashboard/confirmation
 //!    page can drive it. Fetches the bundle over HTTPS from an ALLOWLISTED
-//!    source (`try.freenet.org` only, https, default port) — a strict SSRF
+//!    source (`web.freenet.org` or `try.freenet.org`, https, default port) — a strict SSRF
 //!    guard — then imports it into `Local` with `overwrite=false`
 //!    (NON-DESTRUCTIVE: a secret already present locally is kept and reported
 //!    in `skipped`, never clobbered).
@@ -126,8 +126,10 @@ const MIGRATION_PULL_TIMEOUT_SECS: u64 = 30;
 /// The ONLY hosts a local peer will pull a migration bundle FROM. A strict SSRF
 /// allowlist: a caller-supplied `source` must be `https`, on the default port,
 /// with a host in this list. Kept a small constant list so it is trivial to
-/// extend, but shipped locked to the one production hosting origin.
-const ALLOWED_MIGRATION_HOSTS: &[&str] = &["try.freenet.org"];
+/// extend. It names the production hosting node's two hostnames: the hosted
+/// page sends its own origin as `source`, and the node is served as
+/// web.freenet.org and, under its older name, try.freenet.org.
+const ALLOWED_MIGRATION_HOSTS: &[&str] = &["web.freenet.org", "try.freenet.org"];
 
 // ---------------------------------------------------------------------------
 // Pull-token store
@@ -1078,6 +1080,29 @@ mod tests {
             allowed_migration_host("https://TRY.freenet.org"),
             Some("try.freenet.org")
         );
+    }
+
+    /// The hosted page sends its own origin as `source`, so a user on the
+    /// node's current name, web.freenet.org, must be accepted too. Before this
+    /// the allowlist named only try.freenet.org and the local peer refused the
+    /// migration with "migration source is not an allowed origin".
+    #[test]
+    fn ssrf_allowlist_accepts_the_hosting_node_under_web_freenet_org() {
+        assert_eq!(
+            allowed_migration_host("https://web.freenet.org"),
+            Some("web.freenet.org")
+        );
+        assert_eq!(
+            allowed_migration_host("https://Web.Freenet.Org/"),
+            Some("web.freenet.org")
+        );
+        // The same strictness applies to the new name.
+        assert!(allowed_migration_host("http://web.freenet.org").is_none());
+        assert!(allowed_migration_host("https://web.freenet.org:8443").is_none());
+        assert!(allowed_migration_host("https://web.freenet.org.evil.com").is_none());
+        assert!(allowed_migration_host("https://web.freenet.org@evil.com").is_none());
+        // Custom domains served by the same node are not migration sources.
+        assert!(allowed_migration_host("https://river.freenet.org").is_none());
     }
 
     #[test]
