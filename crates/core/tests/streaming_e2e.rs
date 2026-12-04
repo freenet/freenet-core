@@ -725,6 +725,105 @@ fn test_streaming_get_through_relay() {
     );
 }
 
+/// Incompressible bytes: zstd on the send path shrinks
+/// `create_large_state`'s repeating pattern to almost nothing.
+fn incompressible_state(size: usize, seed: u64) -> Vec<u8> {
+    let mut x = seed | 1;
+    let mut out = Vec::with_capacity(size + 8);
+    while out.len() < size {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        out.extend_from_slice(&x.to_le_bytes());
+    }
+    out.truncate(size);
+    out
+}
+
+/// #6606 probe: a large incompressible state GET across relays with link
+/// latency, alone and while other large GETs share the links.
+fn large_get_through_relays(state_mib: usize, competing: usize, latency_ms: u64) {
+    use freenet::simulation::FaultConfig;
+    const SEED: u64 = 0xDE1A_0008_FACE_B00C;
+    const NETWORK_NAME: &str = "streaming-get-large-relay";
+    freenet::config::set_logger(None, None, None);
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    GlobalRng::set_seed(SEED);
+    const BASE_EPOCH_MS: u64 = 1577836800000;
+    const RANGE_MS: u64 = 5 * 365 * 24 * 60 * 60 * 1000;
+    GlobalSimulationTime::set_time_ms(BASE_EPOCH_MS + (SEED % RANGE_MS));
+    let mut sim = rt.block_on(async {
+        let mut sim = SimNetwork::new(NETWORK_NAME, 1, 6, 7, 3, 3, 2, SEED).await;
+        sim.with_streaming_threshold(1024);
+        sim
+    });
+    sim.disable_placement_migration();
+    sim.with_fault_injection(
+        FaultConfig::builder()
+            .fixed_latency(Duration::from_millis(latency_ms))
+            .build(),
+    );
+    let mut operations = Vec::new();
+    let mut ids = Vec::new();
+    for i in 0..=competing {
+        let contract = SimOperation::create_test_contract(0xA0 + i as u8);
+        let state = incompressible_state(state_mib << 20, 0x5EED + i as u64);
+        ids.push((contract.key(), state.clone()));
+        operations.push(ScheduledOperation::new(
+            NodeLabel::gateway(NETWORK_NAME, 0),
+            SimOperation::Put {
+                contract,
+                state,
+                subscribe: false,
+            },
+        ));
+    }
+    for (i, (key, _)) in ids.iter().enumerate() {
+        operations.push(ScheduledOperation::new(
+            NodeLabel::node(NETWORK_NAME, 5 - (i % 3)),
+            SimOperation::Get {
+                contract_id: *key.id(),
+                return_contract_code: false,
+                subscribe: false,
+            },
+        ));
+    }
+    let started = std::time::Instant::now();
+    let result = sim.run_controlled_simulation(
+        SEED,
+        operations,
+        Duration::from_secs(900),
+        Duration::from_secs(600),
+    );
+    eprintln!(
+        "PROBE state={state_mib}MiB competing={competing} latency={latency_ms}ms wall={:?} ok={}",
+        started.elapsed(),
+        result.turmoil_result.is_ok()
+    );
+    for (i, (key, state)) in ids.iter().enumerate() {
+        let label = NodeLabel::node(NETWORK_NAME, 5 - (i % 3));
+        let got = result
+            .node_storages
+            .get(&label)
+            .and_then(|s| s.get_stored_state(key))
+            .map(|s| s.as_ref() == state.as_slice());
+        eprintln!("PROBE get {i} at {label:?}: {got:?}");
+    }
+}
+
+#[test]
+fn probe_6606_large_get_alone() {
+    large_get_through_relays(16, 0, 40);
+}
+
+#[test]
+fn probe_6606_large_get_competing() {
+    large_get_through_relays(16, 2, 40);
+}
+
 /// Regression test: 1MB streaming GET with packet loss.
 ///
 /// This is the test that was missing and would have caught the loss_pause margin

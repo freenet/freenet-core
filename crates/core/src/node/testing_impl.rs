@@ -10956,4 +10956,116 @@ mod tests {
         );
         assert!(delivered(&[0x02, 1]), "the legacy datagram is delivered");
     }
+
+    /// #6606 probe (exploratory): large incompressible GETs across relays on
+    /// capped uplinks with link latency.
+    fn probe_6606(
+        state_mib: usize,
+        competing: usize,
+        cap: usize,
+        latency_ms: u64,
+        blackhole_from: Option<Duration>,
+    ) {
+        use crate::simulation::FaultConfig;
+        const SEED: u64 = 0xDE1A_0008_FACE_B00C;
+        let network = format!("probe-6606-{competing}-{cap}");
+        crate::config::set_logger(None, None, None);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        crate::config::GlobalRng::set_seed(SEED);
+        let mut sim = rt.block_on(async {
+            let mut sim = SimNetwork::new(&network, 1, 6, 7, 3, 3, 2, SEED).await;
+            sim.with_streaming_threshold(1024);
+            sim
+        });
+        sim.disable_placement_migration();
+        sim.with_fault_injection(
+            FaultConfig::builder()
+                .fixed_latency(Duration::from_millis(latency_ms))
+                .build(),
+        );
+        if cap > 0 {
+            for label in labels_in_order(&sim) {
+                sim.with_node_total_bandwidth_limit(&label, cap);
+            }
+        }
+        if let Some(from) = blackhole_from {
+            let labels = labels_in_order(&sim);
+            for (i, a) in labels.iter().enumerate() {
+                for b in &labels[i + 1..] {
+                    sim.drop_quic_datagrams_between(a, b, from);
+                }
+            }
+        }
+        let incompressible = |size: usize, seed: u64| {
+            let mut x = seed | 1;
+            let mut out = Vec::with_capacity(size + 8);
+            while out.len() < size {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                out.extend_from_slice(&x.to_le_bytes());
+            }
+            out.truncate(size);
+            out
+        };
+        let mut operations = Vec::new();
+        let mut ids = Vec::new();
+        for i in 0..=competing {
+            let contract = SimOperation::create_test_contract(0xA0 + i as u8);
+            let state = incompressible(state_mib << 20, 0x5EED + i as u64);
+            ids.push((contract.key(), state.clone()));
+            operations.push(ScheduledOperation::new(
+                NodeLabel::gateway(&network, 0),
+                SimOperation::Put {
+                    contract,
+                    state,
+                    subscribe: false,
+                },
+            ));
+        }
+        for (i, (key, _)) in ids.iter().enumerate() {
+            operations.push(ScheduledOperation::new(
+                NodeLabel::node(&network, 5 - (i % 3)),
+                SimOperation::Get {
+                    contract_id: *key.id(),
+                    return_contract_code: false,
+                    subscribe: false,
+                },
+            ));
+        }
+        let started = std::time::Instant::now();
+        let result = sim.run_controlled_simulation(
+            SEED,
+            operations,
+            Duration::from_secs(1200),
+            Duration::from_secs(900),
+        );
+        eprintln!(
+            "PROBE state={state_mib}MiB competing={competing} cap={cap} latency={latency_ms}ms wall={:?} ok={}",
+            started.elapsed(),
+            result.turmoil_result.is_ok()
+        );
+        for (i, (key, state)) in ids.iter().enumerate() {
+            let label = NodeLabel::node(&network, 5 - (i % 3));
+            let got = result
+                .node_storages
+                .get(&label)
+                .and_then(|s| s.get_stored_state(key))
+                .map(|s| s.as_ref() == state.as_slice());
+            eprintln!("PROBE get {i} at {label:?}: {got:?}");
+        }
+    }
+
+    #[test]
+    fn probe_6606_capped() {
+        probe_6606(8, 2, 512 * 1024, 40, None);
+    }
+
+    #[test]
+    fn probe_6606_quic_blackhole() {
+        probe_6606(8, 0, 0, 40, Some(Duration::from_secs(30)));
+    }
 }
