@@ -148,6 +148,9 @@ web.freenet.org):
 try.freenet.org, web.freenet.org {
     reverse_proxy 127.0.0.1:PORT {
         header_up -X-Freenet-Custom-Domain-Site
+        # The client's address, for the active-user cap's per-address limit
+        # (see client-api-exposure.md). Overwrites any client-supplied value.
+        header_up X-Freenet-Client-IP {client_ip}
     }
 }
 
@@ -160,6 +163,7 @@ https:// {
     respond @wrong_host 421
     reverse_proxy 127.0.0.1:PORT {
         header_up X-Freenet-Custom-Domain-Site 1
+        header_up X-Freenet-Client-IP {client_ip}
     }
 }
 ```

@@ -18,6 +18,9 @@ on:
       # happened to table_filter.test.mjs. The bug is the allowlist shape, not
       # the missing entry, so fix the shape.
       - 'crates/core/src/server/*.test.mjs'
+      # hosted_busy_page.test.mjs runs the busy page's inline script, which
+      # lives in this Rust file.
+      - 'crates/core/src/server/client_api/hosted_admission.rs'
       - 'crates/core/src/server/package.json'
       - 'crates/core/src/server/package-lock.json'
       - 'crates/core/src/server/.prettierrc.json'
@@ -34,6 +37,9 @@ on:
       # happened to table_filter.test.mjs. The bug is the allowlist shape, not
       # the missing entry, so fix the shape.
       - 'crates/core/src/server/*.test.mjs'
+      # hosted_busy_page.test.mjs runs the busy page's inline script, which
+      # lives in this Rust file.
+      - 'crates/core/src/server/client_api/hosted_admission.rs'
       - 'crates/core/src/server/package.json'
       - 'crates/core/src/server/package-lock.json'
       - 'crates/core/src/server/.prettierrc.json'

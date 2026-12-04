@@ -764,6 +764,30 @@ async fn serve_client_api_in_impl(
         .layer(Extension(op_rate_limiter))
         .layer(Extension(activity_secrets_dir))
         .layer(Extension(allowed_hosts));
+    // Active-user cap (#5773): installed only on a hosted node with the cap
+    // on. Absent, the shell is always served and every connection admitted,
+    // which is the single-user node's behaviour.
+    let router =
+        match client_api::hosted_admission::for_node(hosted_mode.0, config.hosted_max_active_users)
+        {
+            Some(admission) => {
+                tracing::info!(
+                    max_active_users = config.hosted_max_active_users,
+                    "Hosted active-user cap enabled: new visitors past it get the busy page"
+                );
+                router.layer(Extension(admission))
+            }
+            None => {
+                if config.hosted_max_active_users > 0 {
+                    tracing::warn!(
+                        max_active_users = config.hosted_max_active_users,
+                        "hosted-max-active-users is set but this node is not in hosted mode, \
+                         so it has no effect"
+                    );
+                }
+                router
+            }
+        };
     // Present only when the identity handoff is configured and valid; the
     // handoff page and the shell read it tolerantly (absent = off).
     let identity_handoff = identity_handoff::build(

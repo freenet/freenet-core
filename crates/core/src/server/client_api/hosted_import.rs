@@ -252,7 +252,7 @@ pub(crate) fn import_gate_or_reject(
 /// bearer header, the `authToken` query param, and the `Authorization` cookie
 /// (value `Bearer <token>`). Pure (no map lookup) so it is unit-testable on its
 /// own; the gate checks each against the origin-contract map.
-fn presented_tokens<'a>(
+pub(super) fn presented_tokens<'a>(
     headers: &'a HeaderMap,
     query: Option<&'a str>,
 ) -> impl Iterator<Item = AuthToken> + 'a {

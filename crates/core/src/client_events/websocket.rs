@@ -31,6 +31,10 @@ pub const AUTH_TOKEN_INVALID_ERROR: &str = "AUTH_TOKEN_INVALID";
 /// code on a server-initiated close to trigger an autonomous recovery reload
 /// (see `shell_bridge.js`). 4401 is in the WebSocket private-use application
 /// range (4000-4999) and deliberately mirrors HTTP 401 Unauthorized.
+///
+/// A hosted node at its active-user cap also closes a refused connection with
+/// this code (#5773): the shell's reload then lands on the page gate, which
+/// shows the busy page. See `server::client_api::hosted_admission`.
 pub const AUTH_TOKEN_INVALID_CLOSE_CODE: u16 = 4401;
 
 /// Error prefix sent before a [`AUTH_TOKEN_UNAVAILABLE_CLOSE_CODE`] close.
@@ -1409,6 +1413,18 @@ async fn connection_info(
     // Fail closed: a missing `ConnectInfo` yields `Remote`, so a connection we
     // cannot prove local never receives an attested application identity.
     let connection_scope = ConnectionScope::from_source_ip(source_ip);
+    // The client's address for the hosted admission's per-source limit (#5773),
+    // read only where a cap is installed, so a node without one never parses
+    // or warns about the header.
+    if req
+        .extensions()
+        .get::<crate::server::client_api::hosted_admission::HostedAdmission>()
+        .is_some()
+    {
+        let client_source =
+            crate::server::client_api::hosted_admission::client_source(source_ip, req.headers());
+        req.extensions_mut().insert(client_source);
+    }
     req.extensions_mut().insert(encoding_protoc);
     req.extensions_mut().insert(auth_token);
     req.extensions_mut()
@@ -1456,6 +1472,14 @@ async fn websocket_commands(
     // WebSocket routes, so standalone test routers honour no grants.
     app_grants: Option<Extension<AppGrantState>>,
     token_from_header: Option<Extension<AuthTokenFromHeader>>,
+    // Hosted active-user cap (#5773). OPTIONAL: installed only on a hosted
+    // node with the cap on, so absence admits every connection.
+    hosted_admission: Option<
+        Extension<crate::server::client_api::hosted_admission::HostedAdmission>,
+    >,
+    // The client's address for the admission's per-source limit, resolved in
+    // `connection_info`. OPTIONAL like the admission itself.
+    client_source: Option<Extension<crate::server::client_api::hosted_admission::ClientSource>>,
     headers: axum::http::HeaderMap,
 ) -> Response {
     // A hosted node serves its client API only to a connection that presented
@@ -1477,6 +1501,23 @@ async fn websocket_commands(
         )
             .into_response();
     }
+    // Admission (#5773): held for the connection's life by the upgrade task
+    // below, so the user stops counting as active when their last connection
+    // ends. A refused connection is upgraded and closed at once with the
+    // shell's trusted recovery code: a browser cannot read the status of a
+    // refused upgrade, while the close makes the shell reload onto the page
+    // gate and its busy page. Nothing of the refused connection reaches the
+    // node.
+    let admission_guard = match (hosted_admission, user_context.as_ref()) {
+        (Some(Extension(admission)), Some(ctx)) if hosted_mode.0 => {
+            let source = client_source.and_then(|Extension(s)| s.0);
+            match admission.admit_connection(*ctx.user_id(), source) {
+                Some(guard) => Some(guard),
+                None => return ws.on_upgrade(close_refused_at_capacity),
+            }
+        }
+        _ => None,
+    };
     let op_rate_limiter = op_rate_limiter.map(|Extension(l)| l);
     let activity_secrets_dir = activity_secrets_dir.map(|Extension(d)| d);
     // A grant is consulted only where it could be honoured: not on a hosted
@@ -1502,6 +1543,8 @@ async fn websocket_commands(
         (GrantGateKind::Applies | GrantGateKind::NotHere, _) => GrantGate::NotHere,
     };
     let on_upgrade = move |ws: WebSocket| async move {
+        // Releases this connection's admission slot when the connection ends.
+        let _admission_guard = admission_guard;
         // Held for the connection's life when it was opened with a native app
         // grant; revoking the grant cancels it and closes the connection.
         let mut live_grant: Option<LiveGrantGuard> = None;
@@ -2036,6 +2079,22 @@ async fn websocket_interface(
                 }
             }
         }
+    }
+}
+
+/// Close a connection refused by the hosted active-user cap (#5773) with the
+/// shell's recovery code; see the admission block in [`websocket_commands`].
+async fn close_refused_at_capacity(mut ws: WebSocket) {
+    if let Err(e) = send_ws_close(
+        &mut ws,
+        Some(CloseFrame {
+            code: AUTH_TOKEN_INVALID_CLOSE_CODE,
+            reason: "hosted node at capacity".into(),
+        }),
+    )
+    .await
+    {
+        tracing::debug!(error = %e, "Failed to close a connection refused at capacity");
     }
 }
 
@@ -3588,6 +3647,231 @@ mod tests {
         // A node that is not hosted serves a tokenless connection as before.
         let local = serve(false).await;
         assert_eq!(upgrade(local, "", false).await, Ok(101));
+    }
+
+    /// The hosted active-user cap (#5773) at the WebSocket boundary, through
+    /// the client-API router: at the cap a NEW user's connection is upgraded
+    /// and closed with the shell's recovery code (so the shell reloads onto
+    /// the busy page), a user who is already active is still admitted, an open
+    /// connection holds its user's slot, closing it frees the slot, and one
+    /// client address cannot hold more than its share of users.
+    ///
+    /// FALSIFY: remove the admission block in `websocket_commands` (B is
+    /// admitted, no 4401); drop `_admission_guard` at the top of the upgrade
+    /// task (the count falls when A's direct guard goes); never drop it, e.g.
+    /// `std::mem::forget` (C's slot is never freed); pass `None` as the source
+    /// (the sixth user from one address is admitted).
+    #[tokio::test]
+    async fn a_hosted_node_at_capacity_refuses_new_users_and_admits_active_ones() {
+        use crate::server::client_api::hosted_admission::HostedAdmission;
+        use axum::{Extension, Router};
+        use std::time::Duration;
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+
+        type Upgraded = tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >;
+
+        /// Serve the client-API router with `admission` installed, as a hosted
+        /// node does. The proxy is driven like the node's client loop, so an
+        /// admitted connection reaches its main loop and notices a close.
+        async fn serve(admission: &HostedAdmission) -> std::net::SocketAddr {
+            let (mut proxy, router) = WebSocketProxy::create_router_with_origin_contracts(
+                Router::new(),
+                crate::server::client_api::OriginContractMap::default(),
+            );
+            tokio::spawn(async move { while proxy.recv().await.is_ok() {} });
+            let app = router
+                .layer(Extension(admission.clone()))
+                .layer(Extension(crate::server::HostedMode(true)))
+                .layer(Extension(crate::server::AllowedHosts::default()))
+                .layer(Extension(crate::server::AllowedSourceCidrs::default()));
+            let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+                .await
+                .unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                // Serving ends when the test runtime shuts down.
+                drop(
+                    axum::serve(
+                        listener,
+                        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+                    )
+                    .await,
+                );
+            });
+            addr
+        }
+        /// Upgrade as the reverse proxy would forward a browser from
+        /// `client_ip`. Every upgrade succeeds; a refusal is a close frame.
+        async fn upgrade(addr: std::net::SocketAddr, token: &str, client_ip: &str) -> Upgraded {
+            let mut request = format!("ws://{addr}/v1/contract/command?userToken={token}")
+                .into_client_request()
+                .unwrap();
+            request
+                .headers_mut()
+                .insert("x-forwarded-proto", "https".parse().unwrap());
+            request
+                .headers_mut()
+                .insert("x-freenet-client-ip", client_ip.parse().unwrap());
+            tokio_tungstenite::connect_async(request)
+                .await
+                .expect("upgraded")
+                .0
+        }
+        async fn refused(mut socket: Upgraded) {
+            let frame = tokio::time::timeout(Duration::from_secs(10), socket.next())
+                .await
+                .expect("a refused connection is closed at once");
+            match frame {
+                Some(Ok(tokio_tungstenite::tungstenite::Message::Close(Some(cf)))) => {
+                    assert_eq!(u16::from(cf.code), AUTH_TOKEN_INVALID_CLOSE_CODE);
+                    assert_eq!(cf.reason.as_str(), "hosted node at capacity");
+                }
+                other => panic!("expected the recovery close, got {other:?}"),
+            }
+        }
+        async fn wait_for(admission: &HostedAdmission, active: usize) {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while admission.active_users() != active {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| {
+                panic!(
+                    "active users stayed {} instead of {active}",
+                    admission.active_users()
+                )
+            });
+        }
+        let user_of = |token: &str| {
+            *crate::wasm_runtime::UserSecretContext::from_token(token.as_bytes()).user_id()
+        };
+
+        // The cap.
+        let admission = HostedAdmission::new(1).expect("cap 1"); // connection cap 2
+        let addr = serve(&admission).await;
+        let a_direct = admission.admit_connection(user_of("user-a"), None).unwrap();
+        let mut c_socket = upgrade(addr, "user-c", "198.51.100.3").await;
+        // The slot is taken before the 101 is sent, so the count is exact here.
+        assert_eq!(admission.active_users(), 2);
+
+        refused(upgrade(addr, "user-b", "198.51.100.2").await).await;
+        assert_eq!(admission.active_users(), 2, "a refusal takes no slot");
+
+        let _a_socket = upgrade(addr, "user-a", "198.51.100.1").await;
+        assert_eq!(admission.active_users(), 2, "an active user is admitted");
+        // A's open connection keeps A active after the direct guard goes.
+        drop(a_direct);
+        assert_eq!(admission.active_users(), 2);
+        refused(upgrade(addr, "user-b", "198.51.100.2").await).await;
+
+        // Closing C's connection frees C's slot, and B gets in.
+        c_socket.close(None).await.unwrap();
+        wait_for(&admission, 1).await;
+        let b_socket = upgrade(addr, "user-b", "198.51.100.2").await;
+        assert_eq!(admission.active_users(), 2, "B was admitted");
+        // A connection dropped without a close frame (a killed tab, a lost
+        // network) frees its slot as well.
+        drop(b_socket);
+        wait_for(&admission, 1).await;
+
+        // The per-source share: cap 100 allows 5 users per address.
+        let admission = HostedAdmission::new(100).unwrap();
+        let addr = serve(&admission).await;
+        let mut held = Vec::new();
+        for n in 0..5 {
+            held.push(upgrade(addr, &format!("same-{n}"), "203.0.113.9").await);
+        }
+        assert_eq!(admission.active_users(), 5);
+        refused(upgrade(addr, "same-5", "203.0.113.9").await).await;
+        held.push(upgrade(addr, "other", "203.0.113.10").await);
+        assert_eq!(admission.active_users(), 6, "another address is unaffected");
+    }
+
+    /// The production serve path installs the cap from the operator's config
+    /// on a hosted node: with `hosted-max-active-users = 1` (connection cap 2)
+    /// the third distinct user is refused with the recovery close, and a new
+    /// visitor's shell load on either API version gets the busy page, so the
+    /// shell routes really hand the installed admission to the page gate.
+    ///
+    /// FALSIFY: delete the `.layer(Extension(admission))` in
+    /// `serve_client_api_in_impl`, or build the admission from a constant
+    /// instead of `config.hosted_max_active_users`: the third user is admitted
+    /// and the test times out waiting for the close. Pass `None` for the
+    /// admission in `web_home_v1` (or the v2 wrapper): that version's shell
+    /// load is not a 503.
+    #[tokio::test]
+    async fn the_served_hosted_node_applies_the_configured_cap() {
+        use std::time::Duration;
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let config = crate::config::WebsocketApiConfig {
+            address: std::net::Ipv4Addr::LOCALHOST.into(),
+            port,
+            hosted_mode: true,
+            hosted_max_active_users: 1,
+            ..Default::default()
+        };
+        let (_gw, _proxy) =
+            crate::server::serve_client_api_with_listener_for_unit_test(config, listener)
+                .await
+                .unwrap();
+        let connect = |n: u8| async move {
+            let mut request =
+                format!("ws://127.0.0.1:{port}/v1/contract/command?userToken=served-{n}")
+                    .into_client_request()
+                    .unwrap();
+            request
+                .headers_mut()
+                .insert("x-forwarded-proto", "https".parse().unwrap());
+            request.headers_mut().insert(
+                "x-freenet-client-ip",
+                format!("192.0.2.{n}").parse().unwrap(),
+            );
+            tokio_tungstenite::connect_async(request)
+                .await
+                .expect("upgraded")
+                .0
+        };
+        let _first = connect(1).await;
+        let _second = connect(2).await;
+        let mut third = connect(3).await;
+        let frame = tokio::time::timeout(Duration::from_secs(10), third.next())
+            .await
+            .expect("the third user is closed at once");
+        match frame {
+            Some(Ok(tokio_tungstenite::tungstenite::Message::Close(Some(cf)))) => {
+                assert_eq!(u16::from(cf.code), AUTH_TOKEN_INVALID_CLOSE_CODE);
+            }
+            other => panic!("expected the recovery close, got {other:?}"),
+        }
+
+        let key = freenet_stdlib::prelude::ContractInstanceId::new([3u8; 32]).to_string();
+        let client = reqwest::Client::new();
+        for path in [
+            format!("/v1/contract/web/{key}/"),
+            format!("/v2/contract/web/{key}/"),
+            format!("/v1/contract/web/{key}/page"),
+            format!("/v2/contract/web/{key}/page"),
+        ] {
+            let response = client
+                .get(format!("http://127.0.0.1:{port}{path}"))
+                .header("sec-fetch-dest", "document")
+                .header("x-forwarded-proto", "https")
+                .header("x-freenet-client-ip", "192.0.2.9")
+                .send()
+                .await
+                .expect("the shell route answers");
+            assert_eq!(response.status().as_u16(), 503, "{path}");
+            assert!(
+                response.text().await.unwrap().contains("Get Freenet"),
+                "{path}: the busy page"
+            );
+        }
     }
 
     /// Integration-level check that the `connection_info` middleware actually
