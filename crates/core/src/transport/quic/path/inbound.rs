@@ -850,7 +850,7 @@ struct BodyReader<T: TimeSource> {
     /// Start time plus the age limit (the uncharged one until admitted).
     age_deadline: u64,
     last_progress: u64,
-    /// When a byte last arrived (or a consumer wait ended). Unlike
+    /// When a byte last arrived. Unlike
     /// `last_progress`, a throttle pause does not move it, so a paused
     /// stream that receives nothing still ends ([`THROTTLED_IDLE_PERIODS`]).
     last_byte: u64,
@@ -1145,8 +1145,9 @@ impl<T: TimeSource> BodyReader<T> {
 
     /// The idle timeout passed at `now`. If the budget is throttling the
     /// connection (since `began`) and this stream was not already idle when
-    /// the throttle began (a byte arrived on it in the idle period before),
-    /// the slowdown is ours, not the peer's: the idle timer is paused
+    /// the throttle began (a byte arrived on it, or an earlier throttle
+    /// paused it, in the idle period before), the slowdown is ours, not the
+    /// peer's: the idle timer is paused
     /// (restarted from now) and true is returned. A stream already silent
     /// then, or one that never received a byte, keeps its idle timer
     /// (buffer-budget design M6). The age limit still applies.
@@ -1164,8 +1165,8 @@ impl<T: TimeSource> BodyReader<T> {
         // a throttle is a run of short holds (`throttle_began` resets when
         // one lapses before the next), so a slowed stream that was paused in
         // one hold would otherwise end idle when the next begins. A stream
-        // silent since before a throttle is still caught, by
-        // `THROTTLED_IDLE_PERIODS`.
+        // silent since before the first hold is not paused here; one paused
+        // and then silent is ended by `THROTTLED_IDLE_PERIODS`.
         if !self.progressed || !idle_is_ours(self.last_progress, self.idle_nanos, began) {
             return false;
         }

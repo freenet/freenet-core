@@ -11555,6 +11555,57 @@ fn a_throttle_does_not_pause_idle_for_a_stream_that_stopped() {
     })
 }
 
+/// A throttle is a run of short holds, and the time it began resets when one
+/// lapses before the next is renewed. A stream paused in one hold stays
+/// paused into the next, even though its last byte was more than an idle
+/// period before that hold began: the pause counts as activity for that
+/// check, so a slowed stream does not end idle at a hold boundary. The
+/// stream here gets a byte at 0 s and 100 s and nothing after, under a hold
+/// from 0.1 s to 50 s and another from 55 s, so it ends at 220 s as
+/// `ThrottledIdle`. Judged by its last byte, it would end idle at 60 s.
+#[test]
+fn a_pause_carries_across_throttle_holds() {
+    bounded(|| async move {
+        let _seed = GlobalRng::seed_guard(SEED);
+        let windows = Windows {
+            a: Some(test_budget(64 << 20, leaked_counters())),
+            b: Some(test_budget(64 << 20, leaked_counters())),
+        };
+        let p = paths_metered("quic-budget-throttle-holds", windows).await;
+        let meter = p.b.meter().expect("b reads data under a budget").clone();
+        let idle = streaming_handle_idle_timeout();
+        assert_eq!(idle, Duration::from_secs(30), "premise: production idle");
+        let total = 10_000u64;
+        let age = max_inbound_stream_age(total);
+        let secs = |s: u64| Duration::from_secs(s).as_nanos() as u64;
+        let (raw, time) = (p.a_raw(), p.time());
+        let started = time.now_nanos();
+        let code = drive(&p.pair.time, age + LIMIT, async move {
+            let mut bytes = header(1, 1, StreamId::next().0, total, 0);
+            bytes.extend_from_slice(&payload(1000));
+            let mut send = raw.open_uni().await.unwrap();
+            send.write_all(&bytes).await.unwrap();
+            time.sleep(Duration::from_millis(100)).await;
+            meter.throttle_for_test(time.now_nanos(), started + secs(50));
+            time.sleep_until(started + secs(55)).await;
+            meter.throttle_for_test(time.now_nanos(), started + 2 * age.as_nanos() as u64);
+            time.sleep_until(started + secs(100)).await;
+            send.write_all(&payload(1)).await.unwrap();
+            send.stopped().await.unwrap().map(|code| code.into_inner())
+        })
+        .await;
+        assert_eq!(code, Some(u64::from(stop_code::EVICTED)));
+        let waited = Duration::from_nanos(p.time().now_nanos() - started);
+        assert!(
+            waited >= Duration::from_secs(220) && waited < Duration::from_secs(221),
+            "paused across the hold boundary, ended 4 idle periods after the last byte: {waited:?}"
+        );
+        let stats = p.b.stats();
+        assert_eq!(stats.count(QuicInboundOutcome::ThrottledIdle), 1);
+        assert_eq!(stats.shared_count(InboundStreamOutcome::EvictedIdle), 0);
+    })
+}
+
 /// A stream's handle outlives its connection (the orphan registry, an op, a
 /// pipe fork) without keeping the connection in the buffer budget: the
 /// handle asks whether the path is throttled through a weak hold on the
