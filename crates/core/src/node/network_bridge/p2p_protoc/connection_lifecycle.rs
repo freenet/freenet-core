@@ -2442,6 +2442,25 @@ impl P2pConnManager {
         );
     }
 
+    /// Records, in the simulation's native wire trace, that a UDP entry for
+    /// `peer_addr` was replaced in place by a native connection.
+    #[cfg(any(test, feature = "testing"))]
+    fn trace_udp_replaced_by_native(&self, peer_addr: SocketAddr) {
+        let own = self
+            .bridge
+            .op_manager
+            .ring
+            .connection_manager
+            .get_own_addr()
+            .unwrap_or_else(|| SocketAddr::new(self.listening_ip, self.listening_port));
+        crate::operations::connect::native_wire_trace::record_at(
+            peer_addr,
+            crate::operations::connect::native_wire_trace::NativeWireEvent::UdpReplacedByNative {
+                own,
+            },
+        );
+    }
+
     /// Records, in the simulation's native wire trace, which transport this
     /// node now holds for `peer_addr` (`None`: none), so a test can compare
     /// the two ends of each pair.
@@ -2578,7 +2597,10 @@ impl P2pConnManager {
         // A live native entry replaced by a UDP connection is what the
         // survivor rule forbids; the simulation's trace checks it. Recorded
         // here, before the insert below, since the removal has already
-        // cleared the trace's entry.
+        // cleared the trace's entry. The reverse, a native connection taking
+        // a UDP entry's place, is recorded too: it makes the native
+        // connection the first one at this end, which tests that require UDP
+        // first check as a premise.
         #[cfg(any(test, feature = "testing"))]
         if let Some(old) = &removed {
             if old.native
@@ -2586,6 +2608,9 @@ impl P2pConnManager {
                 && identity::heard_from_recently(old)
             {
                 self.trace_native_replaced_by_udp(peer_addr);
+            }
+            if !old.native && matches!(source, IdentitySource::Proven) {
+                self.trace_udp_replaced_by_native(peer_addr);
             }
         }
         if let Some(old) = removed {

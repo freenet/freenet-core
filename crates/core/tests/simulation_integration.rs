@@ -25385,6 +25385,13 @@ fn test_quic_native_both_ends_keep_the_same_transport_native_first_inbound() {
 /// a native entry carries the peer's ordinary traffic, which proves it
 /// without any probe; the unit tests cover that order, and the one-sided case
 /// where the peer sends nothing over it.
+///
+/// The delay makes UDP first at both ends for most pairs, but it cannot
+/// guarantee it: a native setup that completes while the end's UDP entry is
+/// still transient replaces that entry in place, so at that end the native
+/// connection comes first. The test checks that premise and fails closed
+/// with its own message when any end took that order, so `swapped == 0` is
+/// only asserted for runs the premise covers. The seed is one where it holds.
 #[test_log::test]
 fn test_quic_native_without_frames_keeps_udp() {
     use freenet::dev_tool::{NatFiltering, SimNat};
@@ -25432,6 +25439,14 @@ fn test_quic_native_without_frames_keeps_udp() {
         assert!(
             t.native_held() > 0,
             "{name}: premise: native connections were held beside UDP"
+        );
+        let native_first = t.udp_replaced_by_native();
+        assert!(
+            native_first.is_empty(),
+            "{name}: premise: UDP connected first at both ends of every pair, but at these \
+             (node, peer) ends a native connection replaced the UDP entry in place, so it \
+             came first and carried ordinary traffic (the order this test cannot run); \
+             re-choose the seed: {native_first:?}"
         );
         assert!(
             t.native_hold_expired() > 0,

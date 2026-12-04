@@ -336,6 +336,10 @@ pub mod sim_trace {
         /// one, which the survivor rule never does
         /// ([`NativeWireEvent::NativeReplacedByUdp`]).
         native_replaced_by_udp: parking_lot::Mutex<Vec<(SocketAddr, SocketAddr)>>,
+        /// (node, peer) entries where a native connection replaced a UDP one
+        /// in place, so the native connection came first at that end
+        /// ([`NativeWireEvent::UdpReplacedByNative`]).
+        udp_replaced_by_native: parking_lot::Mutex<Vec<(SocketAddr, SocketAddr)>>,
         survivor_swapped: AtomicU64,
         survivor_udp_dropped: AtomicU64,
         survivor_inbound_dropped: AtomicU64,
@@ -446,6 +450,11 @@ pub mod sim_trace {
         /// The node `own` replaced its live native entry for the peer at the
         /// recorded address with a UDP connection.
         NativeReplacedByUdp { own: SocketAddr },
+        /// The node `own` replaced its UDP entry for the peer at the recorded
+        /// address with a native connection in place, rather than holding the
+        /// native connection beside it: at that end the native connection is
+        /// the first one, and it carries the node's ordinary traffic.
+        UdpReplacedByNative { own: SocketAddr },
         /// The survivor rule kept a native connection over a UDP one: swapped
         /// it in for a UDP entry, or dropped the UDP connection, which
         /// arrived `inbound` or was this node's dial.
@@ -565,6 +574,12 @@ pub mod sim_trace {
             NativeWireEvent::NativeReplacedByUdp { own } => {
                 if !c.transports_frozen.load(Ordering::Relaxed) {
                     c.native_replaced_by_udp.lock().push((own, addr));
+                }
+                return;
+            }
+            NativeWireEvent::UdpReplacedByNative { own } => {
+                if !c.transports_frozen.load(Ordering::Relaxed) {
+                    c.udp_replaced_by_native.lock().push((own, addr));
                 }
                 return;
             }
@@ -955,6 +970,11 @@ pub mod sim_trace {
         /// in place.
         pub fn native_replaced_by_udp(&self) -> Vec<(SocketAddr, SocketAddr)> {
             self.0.native_replaced_by_udp.lock().clone()
+        }
+        /// (node, peer) entries where a native connection replaced a UDP one
+        /// in place: the native connection came first at that end.
+        pub fn udp_replaced_by_native(&self) -> Vec<(SocketAddr, SocketAddr)> {
+            self.0.udp_replaced_by_native.lock().clone()
         }
         /// The transport each node held for each peer when the run ended
         /// (before its teardown), as (node, peer) -> native.
