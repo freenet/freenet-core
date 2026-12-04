@@ -1183,9 +1183,16 @@ impl<T: TimeSource> InMemorySocket<T> {
         match check_packet_delivery(&self.network_name, self.addr, fault_target, buf) {
             PacketDeliveryDecision::Drop => Ok(buf.len()),
             PacketDeliveryDecision::DelayedDelivery(delay) => {
-                // For blocking context, just sleep and deliver
-                // Note: For VirtualTime, this uses wall-clock sleep; consider using
-                // blocking simulation methods if deterministic tests require it.
+                // A wall-clock sleep, even on VirtualTime. No simulated node
+                // reaches it: `Socket::send_to_blocking` has no caller outside
+                // test code (every other hit forwards it, e.g. `DemuxSocket`),
+                // and the QUIC endpoint sends through `try_send_to`
+                // (`quic/socket.rs`, `quic.rs`), which takes `send_now`'s
+                // scheduled delivery. `latency_is_applied_on_run_simulation_direct`
+                // runs a simulation with a fixed 4 h latency in seconds, which a
+                // datagram sleeping here would hang. A new production caller of
+                // `send_to_blocking` must schedule delivery as `send_now` does
+                // (#6496).
                 std::thread::sleep(delay);
                 deliver_packet_to_network(&self.network_name, target, data, from);
                 Ok(buf.len())
