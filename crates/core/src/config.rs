@@ -348,7 +348,7 @@ pub struct ConfigArgs {
     /// security and protocol updates Freenet ships frequently.
     ///
     /// This is for deployments built from source that deliberately run ahead of
-    /// the latest release, such as try.freenet.org. Without it, such a build
+    /// the latest release, such as web.freenet.org. Without it, such a build
     /// spots the newer published release, exits with code 42 to request an
     /// update, and is then either replaced by the stock release or left
     /// restart-looping. Builds from a dirty working tree already skip the check.
@@ -2316,7 +2316,7 @@ pub struct Config {
     /// `--disable-auto-update` CLI flag in `build()`. Default `false`, so a
     /// release node auto-updates exactly as before. See the flag's rustdoc on
     /// `ConfigArgs::disable_auto_update` for why a from-source deployment
-    /// (try.freenet.org) needs it (#4690).
+    /// (web.freenet.org) needs it (#4690).
     #[serde(skip)]
     pub disable_auto_update: bool,
 }
@@ -3712,7 +3712,7 @@ impl NetworkApiConfig {
     /// - `Some(total)` (`total > 0`) -> `Some(total)`.
     /// - `None` (omitted in CLI and `config.toml`):
     ///   - `None` for gateways (`is_gateway == true`) and hosted-mode servers
-    ///     (`hosted_mode == true`, e.g. `try.freenet.org`), which serve many
+    ///     (`hosted_mode == true`, e.g. `web.freenet.org`), which serve many
     ///     users and remain uncapped unless configured.
     ///   - `None` when a non-zero per-connection `bandwidth-limit` is
     ///     explicitly configured, so the default total cap does not silently

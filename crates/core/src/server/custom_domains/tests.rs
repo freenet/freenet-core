@@ -2471,7 +2471,7 @@ fn clean_location_never_produces_a_protocol_relative_url() {
 
 #[test]
 fn reserved_paths_are_exactly_the_proxy_allowlist_plus_the_service_worker() {
-    // KEEP IN SYNC with try.freenet.org's Caddy path allowlist; the service
+    // KEEP IN SYNC with the web.freenet.org Caddy path allowlist; the service
     // worker is the one deliberate addition (see `is_reserved_path`).
     let reserved = [
         "/v1/contract/command",

@@ -242,7 +242,7 @@ async fn run_local(config: Config) -> anyhow::Result<()> {
 ///   the binary with a prebuilt release and discard local changes (#3245);
 /// - an explicit operator opt-out (`--disable-auto-update`, #4690): for a
 ///   bespoke from-source deployment that intentionally runs ahead of releases
-///   (e.g. try.freenet.org) and must not try to "update" itself to a published
+///   (e.g. web.freenet.org) and must not try to "update" itself to a published
 ///   release.
 ///
 /// A clean release build with the flag unset returns `false`, so auto-update
@@ -605,7 +605,7 @@ async fn run_network_node_with_signals(
                     "Auto-update is DISABLED by configuration (--disable-auto-update): this node \
                      will NOT detect or apply updates and will stay on version {} until you update \
                      it out-of-band. Intended only for a from-source deployment that manages its \
-                     own builds (e.g. try.freenet.org); a normal release node should NOT set this.",
+                     own builds (e.g. web.freenet.org); a normal release node should NOT set this.",
                     build_info::VERSION,
                 );
             } else {
