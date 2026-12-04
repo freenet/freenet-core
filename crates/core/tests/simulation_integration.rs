@@ -25377,6 +25377,59 @@ fn test_quic_native_both_ends_keep_the_same_transport_native_first_inbound() {
     );
 }
 
+/// The network of `test_quic_native_without_frames_keeps_udp`: every node
+/// behind a port-restricted NAT, native on at 100%, no first-frame probes, and
+/// a UDP dial beside every native dial.
+fn run_native_no_frames_sim(
+    name: &str,
+    seed: u64,
+    quic_delay: Option<u64>,
+    intro_delay: Option<u64>,
+) -> NativeConnectRun {
+    use freenet::dev_tool::{NatFiltering, SimNat};
+    let nat = SimNat::all(NatFiltering::PortRestricted);
+    let run = run_native_connect_sim_with(name, seed, 200, Some(nat), |sim| {
+        sim.with_native_connect(100);
+        sim.without_native_probes();
+        if let Some(ms) = quic_delay {
+            sim.delay_quic_datagrams(Duration::from_millis(ms));
+        }
+        if let Some(ms) = intro_delay {
+            sim.delay_udp_intros(Duration::from_millis(ms));
+        }
+        sim.with_udp_dial_beside_every_native_dial(false);
+    });
+    log_native_connect(name, &run);
+    run
+}
+
+/// Pins the premise check of `test_quic_native_without_frames_keeps_udp`: on
+/// this seed, under the hybrid key exchange, a native setup at one end replaces
+/// that end's still-transient UDP entry in place (the native-first order), so
+/// the trace must record it. The network name feeds the trajectory, so the
+/// sibling's failing seed 0x0059_40A5_00F1 does not take this order under this
+/// test's name; 0x0059_40A5_00F9 and 0x0059_40A5_010D are the 2 of 80 seeds
+/// (0x..F1 to 0x..140) that do. A deleted or broken recording would let the
+/// premise check pass on every seed; this fails instead. The native
+/// connection then carries traffic, so the other end swaps it in.
+#[test_log::test]
+fn test_quic_native_without_frames_premise_check_sees_native_first() {
+    let name = "native-no-frames-premise";
+    let run = run_native_no_frames_sim(name, 0x0059_40A5_00F9, Some(600), None);
+    let t = &run.wire.trace;
+    let native_first = t.udp_replaced_by_native();
+    assert!(
+        !native_first.is_empty(),
+        "{name}: this seed takes the native-first order at one end, but the trace \
+         recorded no native connection replacing a UDP entry; the premise check of \
+         test_quic_native_without_frames_keeps_udp would be blind"
+    );
+    assert!(
+        t.survivor_swapped() > 0,
+        "{name}: the native-first end's traffic should make the other end swap"
+    );
+}
+
 /// Option (b), the timeout path (10.4 answer 2): a native connection that
 /// never carries a frame from the peer does not displace the UDP connection.
 /// Native connections here send no first-frame probe, which is what a
@@ -25397,28 +25450,17 @@ fn test_quic_native_both_ends_keep_the_same_transport_native_first_inbound() {
 /// connection comes first. The test checks that premise and fails closed
 /// with its own message when any end took that order, so `swapped == 0` is
 /// only asserted for runs the premise covers. The seed is one where it holds.
+/// `test_quic_native_without_frames_premise_check_sees_native_first` pins the
+/// check itself on a seed where the premise fails.
 #[test_log::test]
 fn test_quic_native_without_frames_keeps_udp() {
-    use freenet::dev_tool::{NatFiltering, SimNat};
     // Re-seeded in #6576 from 0x0059_40A5_00F1: under the hybrid key exchange
     // that seed (and 0x..F7, 2 of 64 seeds measured) takes the native-first
     // order the premise check rejects. This seed holds the premise and passes
     // with the hybrid group and without it.
     for (run_id, seed, quic_delay, intro_delay) in [(0u8, 0x0059_40A5_00F2u64, Some(600), None)] {
         let name = format!("native-no-frames-{run_id}");
-        let nat = SimNat::all(NatFiltering::PortRestricted);
-        let run = run_native_connect_sim_with(&name, seed, 200, Some(nat), |sim| {
-            sim.with_native_connect(100);
-            sim.without_native_probes();
-            if let Some(ms) = quic_delay {
-                sim.delay_quic_datagrams(Duration::from_millis(ms));
-            }
-            if let Some(ms) = intro_delay {
-                sim.delay_udp_intros(Duration::from_millis(ms));
-            }
-            sim.with_udp_dial_beside_every_native_dial(false);
-        });
-        log_native_connect(&name, &run);
+        let run = run_native_no_frames_sim(&name, seed, quic_delay, intro_delay);
         let t = &run.wire.trace;
         let transports = t.transports();
         let mut mismatched = Vec::new();
@@ -28517,7 +28559,7 @@ fn run_put_stop_sim_with(
 /// closer peer until none is closer, so a copy lands at the nearest-to-key
 /// node. The old rule tested the cost-ranked pick, stopped at the first
 /// descended hop and left the copy far from the key (red with the override
-/// disabled: hosts at 0.063, 0.271, 0.437 and 0.479, nearest node 0.021).
+/// disabled: hosts at 0.104 and 0.479, nearest node 0.021).
 /// The control run, with the router's pick left alone, reaches the nearest
 /// node, so the forced cost pick is what the assertion tests.
 ///
@@ -28526,13 +28568,12 @@ fn run_put_stop_sim_with(
 /// caches along its path), so such an assertion does not discriminate.
 #[test_log::test]
 fn test_streamed_put_continues_while_a_closer_peer_exists() {
-    // Re-seeded in #6576: hybrid handshake changes the seeded trajectory; seed-fragility and real failures on main tracked in #6603.
-    // Chosen from seeds that pass on both builds (with the hybrid group and
-    // without it): its control reaches the nearest node, and it fails with the
-    // strictly-closer override disabled (hosts 0.104 and 0.479) and passes
-    // with it. 0x6D57_0007 fails its control under the hybrid group. Before
-    // that it was re-chosen from 0x6D57_0001 when simulations began
-    // connecting natively by default.
+    // Re-seeded in #6576: the hybrid handshake changes the seeded trajectory,
+    // and 0x6D57_0007 fails its control under it. Seed-fragility and real
+    // failures on main are tracked in #6603. This seed passes with the hybrid
+    // group and without it, and fails with the strictly-closer override
+    // disabled (see the rustdoc). Before that it was re-chosen from
+    // 0x6D57_0001 when simulations began connecting natively by default.
     let seed = 0x6D57_0016_u64;
     let reaches_nearest = |run: &PutStopRun| {
         run.host_distances
@@ -28623,7 +28664,8 @@ fn test_streamed_put_does_not_stop_at_an_under_connected_relay() {
     // under-connected relay depends on routing internals that change with main,
     // so no single seed is asserted to exercise the rule.
     let mut exercised = 0;
-    // Re-seeded in #6576: hybrid handshake changes the seeded trajectory; seed-fragility and real failures on main tracked in #6603.
+    // Re-seeded in #6576 (the hybrid handshake changes the seeded trajectory);
+    // seed-fragility and real failures on main are tracked in #6603.
     for seed in [0x6D57_000C_u64, 0x6D57_0003, 0x6D57_0005] {
         let before = freenet::dev_tool::put_underconnected_forward_total_this_thread();
         let run = run_put_stop_sim_with(seed, None, true, STREAMED_STATE_LEN);
