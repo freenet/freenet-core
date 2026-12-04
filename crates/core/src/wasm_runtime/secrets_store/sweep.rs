@@ -209,6 +209,21 @@ pub fn wall_clock_unix_secs() -> u64 {
         .unwrap_or(0)
 }
 
+/// Return `true` iff `path` exists as a real directory (never following symlinks).
+fn is_real_dir(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|md| md.file_type().is_dir())
+}
+
+/// Return `true` iff `path` is either absent (`NotFound`) or a real directory
+/// (never a symlink or non-directory file).
+fn is_absent_or_real_dir(path: &Path) -> bool {
+    match fs::symlink_metadata(path) {
+        Ok(md) => md.file_type().is_dir(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+        Err(_) => false,
+    }
+}
+
 /// Read a user's persisted last-activity timestamp (unix epoch seconds), or
 /// `None` if the marker is absent or unreadable/corrupt.
 ///
@@ -219,7 +234,15 @@ pub fn wall_clock_unix_secs() -> u64 {
 /// discovered on disk are seeded with a full `ttl` grace period before
 /// eligibility; corrupt/unreadable markers remain untouched and skipped.)
 pub(super) fn read_user_last_seen(base_path: &Path, user_id: &UserId) -> Option<u64> {
-    let path = user_activity_dir(base_path, user_id).join(LAST_SEEN_FILE);
+    let users_root = base_path.join(USERS_DIR);
+    let dir = user_activity_dir(base_path, user_id);
+    if !is_real_dir(&users_root) || !is_real_dir(&dir) {
+        return None;
+    }
+    let path = dir.join(LAST_SEEN_FILE);
+    if !fs::symlink_metadata(&path).is_ok_and(|md| md.file_type().is_file()) {
+        return None;
+    }
     let raw = fs::read_to_string(&path).ok()?;
     raw.trim().parse::<u64>().ok()
 }
@@ -244,13 +267,17 @@ pub fn stamp_user_last_seen(
     now: u64,
     debounce_secs: u64,
 ) -> bool {
+    let users_root = base_path.join(USERS_DIR);
+    let dir = user_activity_dir(base_path, user_id);
+    if !is_absent_or_real_dir(&users_root) || !is_absent_or_real_dir(&dir) {
+        return false;
+    }
     // Debounce: skip the write if the existing marker is recent enough.
     if let Some(prev) = read_user_last_seen(base_path, user_id) {
         if now.saturating_sub(prev) < debounce_secs {
             return false;
         }
     }
-    let dir = user_activity_dir(base_path, user_id);
     if let Err(e) = fs::create_dir_all(&dir) {
         tracing::debug!(user_id = %user_id.encode(), error = %e, "last_seen: mkdir failed");
         return false;
@@ -260,13 +287,16 @@ pub fn stamp_user_last_seen(
     // but keeping the whole per-user tree 0o700 avoids leaking which user_ids
     // exist to other local users.
     ensure_owner_only_tree(base_path, &dir).ok();
-    // Write via a temp file + rename so a concurrent reader never sees a
-    // half-written value. The marker is tiny and the write is rare (debounced),
-    // so the extra rename is negligible.
+    // Write via an owner-only temp file + rename so a concurrent reader never
+    // sees a half-written value and a pre-existing symlink at `.last_seen.tmp`
+    // is unlinked rather than written through.
     let tmp = dir.join(format!("{LAST_SEEN_FILE}.tmp"));
     let final_path = dir.join(LAST_SEEN_FILE);
     let write_then_rename = || -> std::io::Result<()> {
-        fs::write(&tmp, now.to_string())?;
+        use std::io::Write;
+        let mut f = create_owner_only(&tmp)?;
+        f.write_all(now.to_string().as_bytes())?;
+        drop(f);
         fs::rename(&tmp, &final_path)
     };
     match write_then_rename() {
@@ -290,21 +320,6 @@ pub fn stamp_user_last_seen(
 /// A missing `<base>/users/` dir ⇒ no hosted users ⇒ empty. Any other read
 /// error is logged and treated as empty for THIS pass (the sweep retries next
 /// interval) rather than aborting the node.
-/// Return `true` iff `path` exists as a real directory (never following symlinks).
-fn is_real_dir(path: &Path) -> bool {
-    fs::symlink_metadata(path).is_ok_and(|md| md.file_type().is_dir())
-}
-
-/// Return `true` iff `path` is either absent (`NotFound`) or a real directory
-/// (never a symlink or non-directory file).
-fn is_absent_or_real_dir(path: &Path) -> bool {
-    match fs::symlink_metadata(path) {
-        Ok(md) => md.file_type().is_dir(),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
-        Err(_) => false,
-    }
-}
-
 pub(super) fn enumerate_marked_users(base_path: &Path) -> Vec<UserId> {
     let users_root = base_path.join(USERS_DIR);
     match fs::symlink_metadata(&users_root) {
@@ -564,7 +579,7 @@ fn discover_unmarked_users_and_clean_legacy_snapshots(base_path: &Path, now: u64
         let delegate_users_dir = base_path
             .join(DelegateKey::new(key_bytes, CodeHash::from(&[0u8; 32])).encode())
             .join(USERS_DIR);
-        if !fs::symlink_metadata(&delegate_users_dir).is_ok_and(|md| md.file_type().is_dir()) {
+        if !is_real_dir(&delegate_users_dir) {
             continue;
         }
         let Ok(rd) = fs::read_dir(&delegate_users_dir) else {

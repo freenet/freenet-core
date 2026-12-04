@@ -10841,6 +10841,52 @@ mod test {
             !outside_markers.join(u1.encode()).exists(),
             "discovery must not stamp markers through a symlinked <base>/users"
         );
+
+        // 6. Symlinked `.last_seen` must not be read (no false reclaim), and
+        // symlinked `.last_seen.tmp` must not be written through on stamp.
+        let (u5, u5_dek) = fresh_user(&secrets_dir, 0x95);
+        store_one_user_secret(
+            &mut store,
+            d1.key(),
+            &u5,
+            &u5_dek,
+            &SecretsId::new(vec![5]),
+            b"u5-secret",
+        );
+        let outside_old_ts = outside_dir.join("old-timestamp");
+        std::fs::write(&outside_old_ts, b"1000")?;
+        let u5_marker_dir = user_activity_dir(&secrets_dir, &u5);
+        std::fs::create_dir_all(&u5_marker_dir)?;
+        symlink(&outside_old_ts, u5_marker_dir.join(LAST_SEEN_FILE))?;
+        assert_eq!(
+            read_user_last_seen(&secrets_dir, &u5),
+            None,
+            "symlinked .last_seen must be ignored conservatively"
+        );
+        let reclaimed_u5 = reclaim_all(&secrets_dir, &db, 8_000_000_000, 30 * 86_400);
+        assert_eq!(reclaimed_u5, 0);
+        assert!(scope_user_dir(&secrets_dir, d1.key(), &u5).exists());
+
+        let (u6, _) = fresh_user(&secrets_dir, 0x96);
+        let outside_tmp_target = outside_dir.join("tmp-target");
+        std::fs::write(&outside_tmp_target, b"untouched")?;
+        let u6_marker_dir = user_activity_dir(&secrets_dir, &u6);
+        std::fs::create_dir_all(&u6_marker_dir)?;
+        symlink(
+            &outside_tmp_target,
+            u6_marker_dir.join(format!("{LAST_SEEN_FILE}.tmp")),
+        )?;
+        assert!(stamp_user_last_seen(&secrets_dir, &u6, 9_000_000_000, 0));
+        assert_eq!(
+            std::fs::read(&outside_tmp_target)?,
+            b"untouched",
+            "stamp_user_last_seen must never write through a symlinked .last_seen.tmp"
+        );
+        assert_eq!(
+            read_user_last_seen(&secrets_dir, &u6),
+            Some(9_000_000_000),
+            "stamped .last_seen must be a real file holding the new timestamp"
+        );
         Ok(())
     }
 
