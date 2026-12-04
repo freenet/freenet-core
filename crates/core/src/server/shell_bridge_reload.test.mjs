@@ -346,6 +346,42 @@ const freloadStripDecision = new Function(
   );
 }
 
+// 9. The address bar after a same-contract navigation keeps the link's own
+//    query, but none of the params the node treats as its own: `__sandbox*`
+//    and `authToken*` (prefix, percent-decoded names) and `_freload` (#6550).
+{
+  const addressBarSearch = new Function(
+    `${extractFrom('reload-url-cap:BEGIN', 'reload-url-cap:END', 'function reloadUrlCapDecision(')}\nreturn addressBarSearch;`,
+  )();
+  const q = addressBarSearch(
+    'http://n.test/v1/contract/web/k/page?room=abc&__sandbox=1&__sandbox_x=2&authToken=t&auth%54oken=u&_freload=1-0&_fre%6Coad=2-1&n=2#h',
+  );
+  check(`the address-bar query keeps only the app's params (${q})`, q === '?room=abc&n=2');
+  check(
+    'a link with no query gives an empty address-bar query',
+    addressBarSearch('http://n.test/v1/contract/web/k/page#h') === '',
+  );
+  check(
+    'a link whose only params are the node\'s gives an empty address-bar query',
+    addressBarSearch('http://n.test/v1/contract/web/k/page?__sandbox=1') === '',
+  );
+  const raw = addressBarSearch(
+    'http://n.test/p?q=a%20b&t=x~y&flag&__sandbox=1&z=1+2&_freload=1-0',
+  );
+  check(
+    `the app's pairs keep their exact bytes when a reserved one is dropped (${raw})`,
+    raw === '?q=a%20b&t=x~y&flag&z=1+2',
+  );
+  check(
+    'empty pairs are dropped',
+    addressBarSearch('http://n.test/p?&a=1&&b=2&') === '?a=1&b=2',
+  );
+  check(
+    'an app param merely containing a reserved name is kept',
+    addressBarSearch('http://n.test/p?x__sandbox=1&myauthToken=2') === '?x__sandbox=1&myauthToken=2',
+  );
+}
+
 if (failures > 0) {
   console.error(`\nshell-bridge-reload: ${failures} check(s) FAILED`);
   process.exit(1);

@@ -8859,7 +8859,7 @@ mod tests {
     fn bridge_js_calls_the_freload_hygiene_helpers() {
         assert!(
             SHELL_BRIDGE_JS.contains("var newIframePath = sameContractFramePath(")
-                && SHELL_BRIDGE_JS.contains("iframe.src = newIframePath;")
+                && SHELL_BRIDGE_JS.contains("navigateFrame(newIframePath);")
                 && SHELL_BRIDGE_JS.contains("iframePath: newIframePath"),
             "same-contract navigation must build the frame src and \
              history.state.iframePath from sameContractFramePath (drops _freload)"
@@ -11198,8 +11198,11 @@ mod tests {
         // by shell_bridge_clean_urls.test.mjs.
         let flat: String = SHELL_BRIDGE_JS.split_whitespace().collect();
         assert!(
-            flat.contains("addressBarPath(cleanPath,contractPrefix,CLEAN_URLS)+cappedHash"),
-            "pushState URL must be the clean (non-sandbox) path"
+            flat.contains(
+                "addressBarPath(cleanPath,contractPrefix,CLEAN_URLS)+addressBarSearch(resolved.href)+cappedHash"
+            ),
+            "pushState URL must be the clean (non-sandbox) path plus the link's \
+             filtered query (#6550)"
         );
     }
 
@@ -11220,8 +11223,18 @@ mod tests {
             "popstate handler must validate the restored iframe path stays under the contract prefix"
         );
         assert!(
-            SHELL_BRIDGE_JS.contains("iframe.src = state.iframePath"),
-            "popstate handler must restore iframe.src from state"
+            SHELL_BRIDGE_JS.contains("navigateFrame(state.iframePath)"),
+            "popstate handler must restore the frame from state"
+        );
+        // Both the hop and the restore navigate the frame with
+        // `location.replace`: a push navigation of the frame adds a history
+        // entry of its own, so Back stepped only the frame and left the address
+        // bar on the later URL (#6550). Scope: a spelling pin; the behaviour is
+        // asserted in all three engines by shell.spec.ts ("browser Back
+        // restores the previous subpage") and custom-domain.spec.ts.
+        assert!(
+            SHELL_BRIDGE_JS.contains("iframe.contentWindow.location.replace(abs)"),
+            "navigateFrame must replace the frame's location, not push"
         );
     }
 
@@ -11276,9 +11289,12 @@ mod tests {
     fn bridge_js_popstate_skips_reload_when_iframe_on_target() {
         // bfcache restore can fire popstate while the iframe is already on
         // the target path. Re-assigning iframe.src would tear down live
-        // WebSockets for no reason.
+        // WebSockets for no reason. The frame's current URL is `iframeUrl`
+        // (hops navigate with `location.replace`, which leaves `iframe.src`
+        // at the first load, #6550).
+        let flat: String = SHELL_BRIDGE_JS.split_whitespace().collect();
         assert!(
-            SHELL_BRIDGE_JS.contains("iframe.src.indexOf(state.iframePath) === -1"),
+            flat.contains("(iframeUrl||iframe.src)!==newURL(state.iframePath,location.href).href"),
             "popstate handler must skip reload when iframe is already on the target"
         );
     }

@@ -52,7 +52,7 @@ const flat = src.replace(/\s+/g, '');
 check(
   'same-contract pushState writes addressBarPath(...)',
   flat.includes(
-    "history.pushState({__freenet_nav__:true,iframePath:newIframePath},'',addressBarPath(cleanPath,contractPrefix,CLEAN_URLS)+cappedHash,);",
+    "history.pushState({__freenet_nav__:true,iframePath:newIframePath},'',addressBarPath(cleanPath,contractPrefix,CLEAN_URLS)+addressBarSearch(resolved.href)+cappedHash,);",
   ),
 );
 check(
