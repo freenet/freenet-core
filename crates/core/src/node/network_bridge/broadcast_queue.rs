@@ -6922,6 +6922,14 @@ pub(super) async fn broadcast_to_single_peer(
                             PropagationEvent::VerifyForcedDelivered,
                         );
                     }
+                    // #6574: a pending anti-entropy repair on this edge is
+                    // judged only once our state actually reached the peer. A
+                    // stream that failed or timed out gave the peer nothing to
+                    // converge on, so it must not make the next stale
+                    // comparison count as a futile repair.
+                    op_manager
+                        .interest_manager
+                        .record_state_delivered(&key, &peer_key);
                     if let Some(guard) = missing_attempt_guard.as_mut() {
                         guard.mark_delivered(payload_size);
                     }
@@ -6949,6 +6957,13 @@ pub(super) async fn broadcast_to_single_peer(
                         "Broadcast stream completed successfully"
                     );
                 } else {
+                    // #6574: the leg spent the contract's byte budget and did
+                    // not arrive. Enough of these on one edge let a pending
+                    // repair be judged without a delivery, so a peer whose
+                    // streams never complete is still quarantined.
+                    op_manager
+                        .interest_manager
+                        .record_state_delivery_failed(&key, &peer_key);
                     tracing::debug!(
                         tx = %update_tx,
                         peer = %peer_addr,
@@ -7027,6 +7042,11 @@ pub(super) async fn broadcast_to_single_peer(
             if let Some(claim) = budget_claim.take() {
                 claim.commit_wire_bytes(inline_wire_bytes);
             }
+            // #6574: the inline path has no separate transfer phase, so a
+            // successful send is the delivery signal (see the stream branch).
+            op_manager
+                .interest_manager
+                .record_state_delivered(&key, &peer_key);
             record_propagation_event(
                 op_manager,
                 key.id(),
@@ -8055,6 +8075,91 @@ mod tests {
                 "{method} must sit directly inside an unclosed `if sent_delta {{` guard"
             );
         }
+    }
+
+    /// #6574: the futile-repair detector judges an anti-entropy repair only
+    /// once a leg carrying our state was delivered, so the production delivery
+    /// hooks are its only input. If the delivery hook is dropped, every edge
+    /// on that path stays "undelivered" and quarantine silently stops working
+    /// until `UNDELIVERED_GRACE`; if the failure hook is dropped, a peer whose
+    /// streams never complete escapes quarantine just as long (either failure
+    /// looks exactly like the guard working),
+    /// and the detector's unit tests stay green because they call the hook
+    /// directly. So pin each call, in its branch, at statement position:
+    ///
+    /// * streamed leg: inside the `if delivered {` arm, right after the forced
+    ///   leg's report (which `verify_soon`'s own pin keeps first), so a failed
+    ///   or timed-out stream never counts;
+    /// * inline leg: right after the budget commit in the `if res.is_ok() {`
+    ///   arm, never in the error arm;
+    /// * failed streamed leg: first statement of the `else` arm of
+    ///   `if delivered {`;
+    /// * simulation fan-out (`p2p_protoc/broadcast.rs`): first statement after
+    ///   `send_success += 1;` in the success arm. The simulation's stream send
+    ///   has no completion signal, so there "delivered" means "send accepted".
+    ///
+    /// Comments and literals are stripped first, so a commented-out call does
+    /// not satisfy the pin. FALSIFY: delete or comment out any one of the
+    /// three calls, or move the stream call above `if delivered {`.
+    #[test]
+    fn futile_repair_delivery_hooks_sit_in_the_delivered_branches_pin() {
+        fn compact_production(src: &str) -> String {
+            let production = src
+                .split("\n#[cfg(test)]\nmod ")
+                .next()
+                .expect("split yields a part");
+            crate::contract::source_pin_util::strip_comments_and_literals(production)
+                .chars()
+                .filter(|c| !c.is_whitespace())
+                .collect()
+        }
+        const HOOK: &str = "op_manager.interest_manager.record_state_delivered(&key,&peer_key);";
+
+        let queue = compact_production(include_str!("broadcast_queue.rs"));
+        assert_eq!(
+            queue.matches(HOOK).count(),
+            2,
+            "broadcast_to_single_peer must call the delivery hook exactly twice \
+             (stream delivered arm, inline success arm)"
+        );
+        assert!(
+            queue.contains(&format!(
+                "ifdelivered{{ifforced_leg.take().is_some_and(|leg|leg.delivered()){{\
+                 record_propagation_event(op_manager,key.id(),\
+                 PropagationEvent::VerifyForcedDelivered,);}}{HOOK}"
+            )),
+            "the stream hook must follow the forced-leg report in `if delivered {{`"
+        );
+        assert!(
+            queue.contains(&format!(
+                "ifres.is_ok(){{ifletSome(claim)=budget_claim.take(){{\
+                 claim.commit_wire_bytes(inline_wire_bytes);}}{HOOK}"
+            )),
+            "the inline hook must follow the budget commit in `if res.is_ok() {{`"
+        );
+
+        const FAIL_HOOK: &str =
+            "op_manager.interest_manager.record_state_delivery_failed(&key,&peer_key);";
+        assert_eq!(
+            queue.matches(FAIL_HOOK).count(),
+            1,
+            "broadcast_to_single_peer must call the failure hook exactly once"
+        );
+        assert!(
+            queue.contains(&format!("}}else{{{FAIL_HOOK}tracing::debug!(tx=%update_tx,peer=%peer_addr,timeout_secs=completion_timeout")),
+            "the failure hook must be the first statement of the failed-stream arm"
+        );
+
+        let sim = compact_production(include_str!("p2p_protoc/broadcast.rs"));
+        assert_eq!(
+            sim.matches(HOOK).count(),
+            1,
+            "the simulation fan-out must call the delivery hook exactly once"
+        );
+        assert!(
+            sim.contains(&format!("}}else{{send_success+=1;{HOOK}")),
+            "the simulation hook must be the first statement of the success arm"
+        );
     }
 
     /// Source-scrape pin: the streaming branch of `broadcast_to_single_peer`

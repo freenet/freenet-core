@@ -13840,7 +13840,26 @@ mod tests {
             /// Every `SyncStateToPeer` heal emitted so far, as
             /// (contract, target). This is the observable the "PRESERVE THE
             /// HEAL" property is asserted on.
+            /// Drain the heals emitted so far, and deliver each one: this
+            /// harness has no broadcast queue, so it stands in for the queue
+            /// handing the leg to the peer, which is what lets the next
+            /// comparison judge the repair (#6574). Use
+            /// [`Self::drain_heals_undelivered`] for a heal still queued.
             fn drain_heals(&mut self) -> Vec<(ContractKey, SocketAddr)> {
+                let out = self.drain_heals_undelivered();
+                for (key, target) in &out {
+                    if let Some(pk) = get_peer_key_from_addr(&self.op_manager, *target) {
+                        self.op_manager
+                            .interest_manager
+                            .record_state_delivered(key, &pk);
+                    }
+                }
+                out
+            }
+
+            /// Drain the heals emitted so far WITHOUT delivering them, as when
+            /// the broadcast queue is still holding the legs (budget pacing).
+            fn drain_heals_undelivered(&mut self) -> Vec<(ContractKey, SocketAddr)> {
                 let mut out = Vec::new();
                 while let Ok(ev) = self.notifications.notifications_receiver.try_recv() {
                     if let Either::Right(NodeEvent::SyncStateToPeer { key, target, .. }) = ev {
@@ -18362,6 +18381,52 @@ mod tests {
                 )
                 .await;
                 h.drain_heals()
+            }
+
+            /// #6574, through the real `Summaries` handler: a peer stays stale
+            /// because our heals never left the broadcast queue (the per-contract
+            /// byte budget was pacing a multi-MB contract). Every heartbeat must
+            /// keep emitting the heal, and none may count as futile. Before the
+            /// fix the edge was quarantined at `QUARANTINE_THRESHOLD` rounds,
+            /// as the issue's node logged 25 minutes in.
+            #[tokio::test]
+            async fn heals_still_queued_never_quarantine_the_edge() {
+                let ours = vec![5u8; 128];
+                let theirs = vec![6u8; 128];
+                let mut h = build_harness("futile-undelivered", 17140, ours).await;
+                let (peer, key) = (h.new_peer, h.key);
+                let hash = contract_hash(&key);
+
+                for round in 0..QUARANTINE_THRESHOLD * 3 {
+                    handle_interest_sync_message(
+                        &h.op_manager,
+                        peer,
+                        InterestMessage::Summaries {
+                            emitter: crate::message::SummariesEmitter::Other,
+                            entries: vec![SummaryEntry {
+                                hash,
+                                summary_bytes: Some(theirs.clone()),
+                            }],
+                        },
+                    )
+                    .await;
+                    let heals = h.drain_heals_undelivered();
+                    assert_eq!(
+                        heals,
+                        vec![(key, peer)],
+                        "round {round}: a stale edge whose heals were never \
+                         delivered must keep getting heals"
+                    );
+                }
+
+                let snap = h.op_manager.interest_manager.futile_repair_snapshot();
+                assert_eq!(snap.futile, 0, "no heal reached the peer: {snap:?}");
+                assert_eq!(snap.would_quarantine, 0, "{snap:?}");
+                assert_eq!(snap.quarantine_suppressed, 0, "{snap:?}");
+                assert!(
+                    snap.outcomes_undelivered > 0,
+                    "the deferred judgements must be counted: {snap:?}"
+                );
             }
 
             /// THE test for this feature. Two peers, the SAME number of

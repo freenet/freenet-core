@@ -2106,6 +2106,25 @@ impl<T: TimeSource + Sync> InterestManager<T> {
             .try_begin_repair_attempt(contract, peer, self.now(), bypass_quarantine)
     }
 
+    /// Record that a broadcast leg carrying our state for `contract` was
+    /// delivered to `peer` (a streamed leg that completed, or an inline leg the
+    /// bridge accepted), so an outstanding repair attempt on that edge can now
+    /// be judged (#6574). See `FutileRepairDetector::record_state_delivered`.
+    /// The call sites are pinned by
+    /// `futile_repair_delivery_hooks_sit_in_the_delivered_branches_pin`.
+    pub(crate) fn record_state_delivered(&self, contract: &ContractKey, peer: &PeerKey) {
+        self.futile_repair.record_state_delivered(contract, peer);
+    }
+
+    /// Record that a streamed leg carrying our state for `contract` was sent
+    /// to `peer` and did not complete (#6574). See
+    /// `FutileRepairDetector::record_state_delivery_failed`; the call site is
+    /// pinned by `futile_repair_delivery_hooks_sit_in_the_delivered_branches_pin`.
+    pub(crate) fn record_state_delivery_failed(&self, contract: &ContractKey, peer: &PeerKey) {
+        self.futile_repair
+            .record_state_delivery_failed(contract, peer);
+    }
+
     /// Return `true` when anti-entropy `SyncStateToPeer` heals on this
     /// `(contract, peer)` edge are currently suppressed by futile-repair
     /// quarantine.
