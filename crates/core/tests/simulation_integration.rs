@@ -24784,18 +24784,34 @@ fn test_quic_native_at_the_shipped_percent_decides_most_pairs_native() {
     assert!(native_dials > 0, "some pairs decided native");
     // Every acceptor decision has a cause, produced where the arm is chosen
     // (`native::acceptor_verdict`). At 100 percent the slice is the whole
-    // bucket range, and nothing in this sim refuses a setup
-    // or holds an endpoint down, so each decision is native or a pair that
-    // already held a transport: nothing else is counted.
+    // bucket range and nothing holds an endpoint down, so each decision is
+    // native, a pair that already held a transport, or a setup the acceptor
+    // refused because its pending setups were at the cap (`Full`).
+    //
+    // `Full` is the designed back-pressure: with native gateway joins the
+    // joiners finish joining within milliseconds of each other and their
+    // CONNECTs converge on the few early acceptors inside one dial window
+    // (#6492). It is counted separately and must be the only refusal kind.
+    // Today a `Full` refusal decides UDP and the joiner dials UDP at once;
+    // once UDP is removed it has no UDP arm to fall to, so the joiner must
+    // retry natively instead (D-8/D-9).
     let causes = t.decision_causes();
-    println!("SHIPPED decision causes: {causes:?}");
+    let refusals = t.setup_refusal_kinds();
+    println!("SHIPPED decision causes: {causes:?} setup refusals: {refusals:?}");
     let all = t.decisions();
     let held = causes.get("held").copied().unwrap_or(0);
     let native_count = causes.get("native").copied().unwrap_or(0);
+    let refused = causes.get("setup_refused").copied().unwrap_or(0);
     assert_eq!(
-        native_count + held,
+        native_count + held + refused,
         all.len() as u64,
-        "every decision is native or held; any other cause is a regression: {causes:?}"
+        "every decision is native, held or a refused setup; any other cause is a \
+         regression: {causes:?}"
+    );
+    assert_eq!(
+        refusals.get("full").copied().unwrap_or(0),
+        refused,
+        "every refused setup is a `Full` refusal; any other kind is a regression: {refusals:?}"
     );
     assert_eq!(
         all.iter().filter(|(_, _, _, in_slice)| !in_slice).count() as u64,
@@ -25082,13 +25098,19 @@ fn test_quic_native_gateway_join_dead_before_a_frame_goes_legacy_next() {
 #[test_log::test]
 fn test_quic_native_broken_acceptor_keeps_deciding_native() {
     use freenet::dev_tool::NodeLabel;
-    const SEED: u64 = 0x0059_40A5_00F1;
+    const SEED: u64 = 0x0059_40A5_00F8;
     const THRESHOLD: usize = 3;
     let name = "native-broken-acceptor";
-    // The third node by label (the first regular node after the two
-    // gateways): on this seed it is the busiest acceptor of a healthy run,
-    // so with its path broken it meets several joiners.
-    let broken_index = 2;
+    // The fourth node by label (a regular node): on this seed, with native
+    // gateway joins, it is the most loaded broken acceptor (3 rescues, 5
+    // native decisions), so with its path broken it meets several joiners.
+    // Native gateway joins spread the first CONNECTs over more acceptors than
+    // UDP joins did, so a broken node reaches three rescues only on some
+    // seeds; the earlier seed (0x0059_40A5_00F1, index 2) was chosen under
+    // UDP gateway joins and gave the node 1 rescue (#6492). Swept: seeds
+    // 0x...F1 to 0x...F8, every regular index; only F1 index 8 (3 rescues,
+    // 3 decisions) and this one reach the threshold.
+    let broken_index = 3;
     let mut broken = None;
     let run = run_native_connect_sim(name, SEED, 200, |sim| {
         sim.with_native_connect(100);

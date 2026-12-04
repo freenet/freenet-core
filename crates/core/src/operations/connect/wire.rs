@@ -291,6 +291,8 @@ pub mod sim_trace {
         /// decided, native, in the slice).
         decisions: parking_lot::Mutex<Vec<(SocketAddr, u64, bool, bool)>>,
         decision_causes: parking_lot::Mutex<std::collections::BTreeMap<&'static str, u64>>,
+        /// `setup_refused` decisions by refusal kind.
+        setup_refusals: parking_lot::Mutex<std::collections::BTreeMap<&'static str, u64>>,
         /// Rescues (a UDP dial that connected after a native path failure) as
         /// (node, `seq`), on the same order as `decisions`.
         rescues: parking_lot::Mutex<Vec<(SocketAddr, u64)>>,
@@ -411,6 +413,9 @@ pub mod sim_trace {
             /// UDP decision: `held`, `not_ready`, `setup_refused`,
             /// `offered_zero`, `outside_slice`), as `native::ArmCause` labels them.
             cause: &'static str,
+            /// For a `setup_refused` decision, the refusal's kind
+            /// (`native::SetupAdmissionRefusal::label`).
+            refusal: Option<&'static str>,
         },
         /// The node `own` failed a native setup with `peer` in `tx`; the
         /// connect op must dial UDP to that peer next.
@@ -565,8 +570,12 @@ pub mod sim_trace {
                 native,
                 in_slice,
                 cause,
+                refusal,
             } => {
                 *c.decision_causes.lock().entry(cause).or_insert(0) += 1;
+                if let Some(kind) = refusal {
+                    *c.setup_refusals.lock().entry(kind).or_insert(0) += 1;
+                }
                 let seq = c.seq.fetch_add(1, Ordering::Relaxed);
                 c.decisions.lock().push((own, seq, native, in_slice));
                 return;
@@ -832,6 +841,11 @@ pub mod sim_trace {
         /// was UDP (see [`NativeWireEvent::Decided`]). The labels come from `native::acceptor_verdict`.
         pub fn decision_causes(&self) -> std::collections::BTreeMap<&'static str, u64> {
             self.0.decision_causes.lock().clone()
+        }
+        /// The `setup_refused` decisions counted by the acceptor's refusal
+        /// kind (`full`, `source_full`, `no_address`).
+        pub fn setup_refusal_kinds(&self) -> std::collections::BTreeMap<&'static str, u64> {
+            self.0.setup_refusals.lock().clone()
         }
         /// Native failures followed by a UDP dial from the same node to the
         /// same peer in the same transaction.

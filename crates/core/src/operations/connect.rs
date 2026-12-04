@@ -866,14 +866,14 @@ impl RelayState {
         // leaves the control arm the same way.
         let mut admission = None;
         #[cfg(any(test, feature = "testing"))]
-        let mut setup_refused = false;
+        let mut setup_refused: Option<&'static str> = None;
         if decision == native::NativeDecision::Native {
             match ctx.admit_native_setup(&self.request.joiner) {
                 Ok(ticket) => admission = Some(ticket),
-                Err(_) => {
+                Err(_refusal) => {
                     #[cfg(any(test, feature = "testing"))]
                     {
-                        setup_refused = true;
+                        setup_refused = Some(_refusal.label());
                     }
                     decision = native::NativeDecision::Udp;
                     arm = None;
@@ -894,11 +894,12 @@ impl RelayState {
                     own,
                     native: decision == native::NativeDecision::Native,
                     in_slice: !holds && bucket < offer.effective_percent(),
-                    cause: if setup_refused {
+                    cause: if setup_refused.is_some() {
                         "setup_refused"
                     } else {
                         arm_cause
                     },
+                    refusal: setup_refused,
                 },
             );
         }
