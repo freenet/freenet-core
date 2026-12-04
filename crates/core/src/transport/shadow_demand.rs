@@ -10,7 +10,7 @@
 //!
 //! This module owns three process-wide observation hooks, all written
 //! from the hot send path with a single relaxed atomic add and read only
-//! by the 1 Hz aggregator tasks below:
+//! by the coalesced 1 Hz `telemetry_and_bandwidth_sampler` task in `p2p_impl.rs`:
 //!
 //! - **Outbound class counters** (`record_outbound`): cumulative bytes
 //!   split into `MustFlow` / `Short` / `Bulk`. Fed from `packet_sending`,
@@ -23,11 +23,12 @@
 //!   read the effective aggregate rate `R` when the node runs in
 //!   global-pool mode.
 //!
-//! Two 1 Hz tasks emit the telemetry:
+//! Two aggregator drivers emit the telemetry (when telemetry is enabled outside
+//! test environments):
 //!
-//! - `shadow_rate_demand` — achieved outbound throughput vs `R`, plus
+//! - `shadow_rate_demand`: achieved outbound throughput vs `R`, plus
 //!   active-connection count and broadcast-queue depth.
-//! - `shadow_outbound_class` — the must-flow / short / bulk byte split.
+//! - `shadow_outbound_class`: the must-flow / short / bulk byte split.
 //!
 //! The OS-interface-tx signal (`shadow_iface_tx`) lives in the sibling
 //! `shadow_iface_tx.rs` module because it is Linux-specific, gated, and
@@ -35,10 +36,10 @@
 //!
 //! **Observation only.** Exactly like the Phase 1/1.5 shadow registry,
 //! nothing in the production data path reads these counters or the
-//! registered bandwidth handle back — the rule in
-//! `.claude/rules/transport.md` ("NEVER read … from the production data
+//! registered bandwidth handle back: the rule in
+//! `.claude/rules/transport.md` ("NEVER read ... from the production data
 //! path") applies here too. The hot path only *writes* the cheap
-//! counters; all reads happen in the aggregator tasks.
+//! counters; all reads happen in the coalesced 1 Hz sampler task.
 //!
 //! ## What the class split covers — and what it does not
 //!
@@ -66,8 +67,8 @@
 //!
 //! ## Telemetry budget
 //!
-//! These two always-on emitters plus the Phase 1 RTT aggregator sample at
-//! 1 Hz but emit only one rolled-up event each per
+//! These two emitters plus the Phase 1 RTT aggregator sample at
+//! 1 Hz (when telemetry is enabled outside test environments) and emit only one rolled-up event each per
 //! [`super::shadow_stats::SHADOW_ROLLUP_WINDOW_SECS`] (see `shadow_stats.rs`);
 //! the per-window `min`/`max`/`mean` preserve the offline floor-analysis
 //! distribution while cutting the central-collector record count by that

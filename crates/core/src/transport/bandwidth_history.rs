@@ -251,10 +251,8 @@ pub(crate) fn sample_once_into(
     }
 }
 
-/// Sample the transfer counters into `history` (and optional per-node
-/// `transfer_totals`, held weakly so node teardown drops it cleanly) once per
-/// [`SAMPLE_INTERVAL`], forever. Cancellation-safe: dropping it between ticks
-/// loses nothing.
+/// Test-only standalone loop driving [`sample_once_into`] once per
+/// [`SAMPLE_INTERVAL`]. Production nodes run `p2p_impl::run_telemetry_and_bandwidth_sampler`.
 #[cfg(test)]
 async fn run_sampler(
     history: &SharedBandwidthHistory,
@@ -264,10 +262,7 @@ async fn run_sampler(
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         ticker.tick().await;
-        history.sample();
-        if let Some(totals) = transfer_totals.as_ref().and_then(std::sync::Weak::upgrade) {
-            totals.record_sample_from_metrics();
-        }
+        sample_once_into(history, transfer_totals.as_ref());
     }
 }
 

@@ -563,7 +563,7 @@ counts are in the per-type `tel_t` row like any other event.
 `transport/shadow_demand.rs` adds the *demand* side of the floor
 analysis. Three process-wide observation hooks are written from the
 hot send path with a single relaxed atomic add each, and read only
-by the 1Hz aggregator tasks:
+by the coalesced 1Hz `telemetry_and_bandwidth_sampler` task:
 
 - **Outbound class counters** (`record_outbound`): cumulative bytes
   split into must-flow / short / bulk. `classify()` keys off the
@@ -610,8 +610,8 @@ is unavailable the tick is silently omitted, never blocking.
 
 The class tagging is the only Phase 1.6 hook that touches the hot send
 path; it is a single relaxed atomic add per packet (no allocation, no
-lock, no blocking). Everything else is read from the separate
-aggregator tasks.
+lock, no blocking). Everything else is read from the coalesced 1Hz
+sampler task (and the opt-in `shadow_iface_tx` task when enabled).
 
 ```
 NEVER read SHADOW_RTT_REGISTRY, cross_connection_median_inflation,

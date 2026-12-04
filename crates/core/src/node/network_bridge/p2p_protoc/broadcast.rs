@@ -73,7 +73,7 @@ impl P2pConnManager {
                 })
             })
             .collect();
-        if net_msgs.is_empty() {
+        if net_msgs.is_empty() || self.connections.is_empty() {
             return;
         }
         let peers: Vec<SocketAddr> = self.connections.keys().copied().collect();
