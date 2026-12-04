@@ -25667,8 +25667,9 @@ fn test_quic_native_mixed_network_joins() {
 /// one fails if the native floor rises above this binary's version (no native
 /// variant goes out) or if `QUIC_NATIVE_PERCENT` goes to 0 (variants go out
 /// carrying a UDP decision, so no native decision and no native connection).
-/// It does not cover `GATEWAY_NATIVE_JOIN_PERCENT` (gateways are unmarked) or
-/// `NATIVE_DIAL_READY` (pinning the percent forces dial readiness on).
+/// The first two runs leave gateways unmarked, so only the third depends on
+/// `GATEWAY_NATIVE_JOIN_PERCENT`; none covers `NATIVE_DIAL_READY` (pinning
+/// the percent forces dial readiness on).
 ///
 /// The ack is on by default, as in production: without it a joiner that
 /// joined over UDP never learns its gateway's version, so no native offer
@@ -25676,7 +25677,9 @@ fn test_quic_native_mixed_network_joins() {
 /// ack off and pins that no native connect happens then; the third keeps the
 /// ack off but marks the gateways, so the joiners join natively and learn the
 /// gateway's version from its Hello, and pins that peers then connect
-/// natively to each other.
+/// natively to each other. The third run sets no advertised-version override,
+/// so it covers the native join's downstream behaviour, not the override
+/// plumbing (that is `test_advertised_version_override_reaches_peers_over_a_native_join`).
 #[test_log::test]
 fn test_simulation_with_the_version_ack_connects_natively() {
     const SEED: u64 = 0x0059_6491_0001;
