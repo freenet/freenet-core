@@ -194,6 +194,13 @@ impl SharedBandwidthHistory {
         }
     }
 
+    /// Construct an isolated instance for paused-time unit tests so they never
+    /// mutate the process-wide `BANDWIDTH_HISTORY` static.
+    #[cfg(test)]
+    pub(crate) fn new_for_test() -> Self {
+        Self::new()
+    }
+
     /// Read the transfer counters and record them.
     ///
     /// The counters and the clock are read while holding the lock, so when
@@ -228,15 +235,17 @@ impl SharedBandwidthHistory {
     }
 }
 
-/// Record one 1 Hz sample into the process-wide bandwidth history and the
-/// node's optional persisted transfer totals.
+/// Record one 1 Hz sample into `history` and the node's optional persisted
+/// transfer totals.
 ///
 /// Driven by the coalesced 1 Hz `telemetry_and_bandwidth_sampler` task in
-/// `node/p2p_impl.rs`.
-pub(crate) fn sample_once(
+/// `node/p2p_impl.rs` (with `&BANDWIDTH_HISTORY` in production, or a private
+/// [`SharedBandwidthHistory`] in paused-time unit tests).
+pub(crate) fn sample_once_into(
+    history: &SharedBandwidthHistory,
     transfer_totals: Option<&std::sync::Weak<super::transfer_totals::SharedTransferTotals>>,
 ) {
-    BANDWIDTH_HISTORY.sample();
+    history.sample();
     if let Some(totals) = transfer_totals.and_then(std::sync::Weak::upgrade) {
         totals.record_sample_from_metrics();
     }

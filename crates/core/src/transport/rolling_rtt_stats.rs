@@ -1377,13 +1377,24 @@ mod tests {
             + prod[start..]
                 .find("\n}\n")
                 .expect("sample_aggregate end missing");
-        let body = &prod[start..end];
-        assert!(
-            body.contains("median_inflation_from_snapshot(&snap)"),
-            "sample_aggregate must reuse its single snapshot"
+        // Strip line comments so commented-out calls cannot satisfy or spoof the pin.
+        let body: String = prod[start..end]
+            .lines()
+            .map(|line| line.split_once("//").map_or(line, |(code, _)| code))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let total_snapshots =
+            body.matches("registry_snapshot(").count() + body.matches("snapshot_registry(").count();
+        assert_eq!(
+            total_snapshots, 1,
+            "sample_aggregate must snapshot SHADOW_RTT_REGISTRY exactly once"
         );
         assert!(
-            !body.contains("cross_connection_median_inflation()"),
+            body.contains("median_inflation_from_snapshot(&snap)"),
+            "sample_aggregate must reuse its single snapshot for median inflation"
+        );
+        assert!(
+            !body.contains("cross_connection_median_inflation("),
             "sample_aggregate must not take a second SHADOW_RTT_REGISTRY snapshot"
         );
     }

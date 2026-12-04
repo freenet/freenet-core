@@ -325,22 +325,23 @@ impl<T: TimeSource + Send + Sync + 'static> SharedTransferTotals<T> {
         });
     }
 
-    fn record_sample_with(self: &Arc<Self>, read: impl FnOnce() -> (u64, u64)) {
+    fn record_sample_with(self: &Arc<Self>, read: impl Fn() -> (u64, u64)) {
         self.record_sample_with_date(read, || Local::now().date_naive());
     }
 
     fn record_sample_with_date(
         self: &Arc<Self>,
-        read: impl FnOnce() -> (u64, u64),
+        read: impl Fn() -> (u64, u64),
         today_fn: impl FnOnce() -> NaiveDate,
     ) {
-        // Fast path for an idle node: if counters have not changed, no disk
-        // flush is due, and retention pruning ran within `PRUNE_INTERVAL`,
-        // return without calling `Local::now()` or acquiring `in_flight_flush`.
+        // Fast path for an idle node: read counters under `inner` lock; if
+        // counters have not changed, no disk flush is due, and retention
+        // pruning ran within `PRUNE_INTERVAL`, return without calling
+        // `Local::now()` or acquiring `in_flight_flush`.
         let now = self.clock.now();
-        let (sent, received) = read();
         let (needs_record, needs_flush_check) = {
             let inner = self.inner.lock();
+            let (sent, received) = read();
             let counters_changed =
                 inner.last_sent != Some(sent) || inner.last_received != Some(received);
             let prune_due = inner
@@ -370,6 +371,9 @@ impl<T: TimeSource + Send + Sync + 'static> SharedTransferTotals<T> {
         let flush = {
             let mut inner = self.inner.lock();
             if let Some(today) = today {
+                // Re-read under `inner` lock so concurrent callers can never
+                // record a stale counter reading after a newer one.
+                let (sent, received) = read();
                 inner.record_at(today, sent, received);
                 inner.last_pruned_at = Some(now);
             }
@@ -634,14 +638,28 @@ mod tests {
             date_calls, 1,
             "flushing previously dirtied totals on an idle tick must not call today_fn"
         );
-        store.flush_async().await;
+        // Verify the periodic flush handle was actually scheduled by the idle tick
+        // itself (do NOT rely on `flush_async()`, which force-flushes unconditionally).
+        let periodic_handle = store
+            .in_flight_flush
+            .lock()
+            .handle
+            .take()
+            .expect("idle tick past FLUSH_INTERVAL must schedule periodic flush");
+        assert!(
+            !store.inner.lock().dirty,
+            "scheduled periodic flush must clear dirty flag"
+        );
+        periodic_handle.await.unwrap();
         assert!(
             path.exists(),
-            "pending dirty totals must still flush on idle tick"
+            "periodic flush scheduled on idle tick must persist transfer_totals.json"
         );
+        store.flush_async().await;
 
         // Re-insert an expired date on a fresh store and advance past PRUNE_INTERVAL
-        // with unchanged counters: pruning must still run once per PRUNE_INTERVAL.
+        // with unchanged counters: pruning must still run once per PRUNE_INTERVAL
+        // and then reset `last_pruned_at` so subsequent idle ticks skip date lookup.
         let vt2 = VirtualTime::new();
         let store2 = SharedTransferTotals::new_with_clock(None, vt2.clone(), 50, 50);
         store2.inner.lock().days.insert(
@@ -664,6 +682,18 @@ mod tests {
         assert!(
             !store2.inner.lock().days.contains_key(&old),
             "expired days must be pruned once PRUNE_INTERVAL elapses even while idle"
+        );
+        vt2.advance(Duration::from_secs(1));
+        store2.record_sample_with_date(
+            || (50, 50),
+            || {
+                prune_date_calls += 1;
+                date(2026, 4, 1)
+            },
+        );
+        assert_eq!(
+            prune_date_calls, 1,
+            "idle tick immediately after pruning must not call today_fn again"
         );
     }
 }

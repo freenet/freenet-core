@@ -15,7 +15,7 @@
 //!   emitted immediately.
 //! - **Fixed-window burst coalescing**: follow-up non-response announces
 //!   arriving within [`HOSTING_BROADCAST_COALESCE_WINDOW`] of the last flush
-//!   are merged into a single `BTreeMap<ContractInstanceId, HostingDelta>`
+//!   are merged into a single `BTreeMap<[u8; 32], HostingDelta>`
 //!   until `last_flushed + HOSTING_BROADCAST_COALESCE_WINDOW`. The deadline is
 //!   never extended on arrival, preventing starvation under continuous churn.
 //! - **Last-write-wins (no cancel-out)**: each contract's latest delta
@@ -23,12 +23,14 @@
 //!   `Added` against `Removed`. Cancelling out would drop retractions in a
 //!   `Removed -> Added -> Removed` burst or lose a retraction following a
 //!   leading-edge `Added`.
-//! - **Bounded batch & causal ordering**: reaching
-//!   [`HOSTING_BROADCAST_MAX_BATCH`] distinct contracts flushes immediately,
-//!   and any non-coalesceable message (`is_response: true`,
-//!   `HostingStateRequest`, `HostingStateResponse`,
-//!   `HostingStateDigestRequest`, `HostingStateUnchanged`) flushes any pending
-//!   batch first so neighbors observe updates in causal order.
+//! - **Bounded buffer threshold & causal ordering**: reaching
+//!   [`HOSTING_BROADCAST_MAX_BATCH`] distinct buffered contracts flushes the
+//!   pending batch immediately (this is a buffer flush threshold, not a wire
+//!   size cap on a single oversized incoming announce), and any
+//!   non-coalesceable message (`is_response: true`, `HostingStateRequest`,
+//!   `HostingStateResponse`, `HostingStateDigestRequest`,
+//!   `HostingStateUnchanged`) flushes any pending batch first so neighbors
+//!   observe updates in causal order.
 
 use std::collections::BTreeMap;
 
@@ -83,7 +85,7 @@ impl HostingBroadcastCoalescer {
         }
     }
 
-    /// Total `HostingAnnounce` events absorbed into a coalesced batch.
+    /// Total `HostingAnnounce` broadcasts saved by merging into an already-pending batch.
     pub(super) fn coalesced_events(&self) -> u64 {
         self.coalesced_events
     }
@@ -127,8 +129,15 @@ impl HostingBroadcastCoalescer {
                     ];
                 }
 
+                // Count broadcasts saved: merging into an already non-empty
+                // pending batch eliminates one wire fan-out (mirrors
+                // `BroadcastCoalescer::coalesced_updates`).
+                if !self.pending.is_empty() {
+                    self.coalesced_events = self.coalesced_events.saturating_add(1);
+                }
+
                 // Apply `added` then `removed` so an ID named in both lists
-                // resolves to `Removed`, matching `NeighborHostingTracker::handle_message`.
+                // resolves to `Removed`, matching `NeighborHostingManager::handle_message_at`.
                 for id in added {
                     self.pending
                         .insert(instance_id_bytes(id), HostingDelta::Added);
@@ -137,7 +146,6 @@ impl HostingBroadcastCoalescer {
                     self.pending
                         .insert(instance_id_bytes(id), HostingDelta::Removed);
                 }
-                self.coalesced_events = self.coalesced_events.saturating_add(1);
 
                 if self.pending.len() >= self.max_batch {
                     return [self.take_pending(now), None];
@@ -244,7 +252,8 @@ mod tests {
             Some(announce(vec![id(2), id(3)], vec![]))
         );
         assert_eq!(c.next_deadline(), None);
-        assert_eq!(c.coalesced_events(), 2);
+        // Two buffered events merged into one broadcast => 1 broadcast saved.
+        assert_eq!(c.coalesced_events(), 1);
 
         // After another quiet window, leading edge fires immediately again.
         let t3 = deadline + HOSTING_BROADCAST_COALESCE_WINDOW;
@@ -252,6 +261,14 @@ mod tests {
             c.submit(announce(vec![id(4)], vec![]), t3),
             [Some(announce(vec![id(4)], vec![])), None]
         );
+        // A lone buffered event flushed alone saves 0 broadcasts.
+        let t4 = t3 + Duration::from_millis(10);
+        assert_eq!(c.submit(announce(vec![id(5)], vec![]), t4), [None, None]);
+        assert_eq!(
+            c.drain_due(t3 + HOSTING_BROADCAST_COALESCE_WINDOW),
+            Some(announce(vec![id(5)], vec![]))
+        );
+        assert_eq!(c.coalesced_events(), 1);
     }
 
     #[test]
@@ -334,5 +351,95 @@ mod tests {
             c.submit(announce(vec![], vec![]), t1 + Duration::from_millis(10)),
             [None, None]
         );
+    }
+
+    #[test]
+    fn non_coalesceable_variants_preserve_causal_order_and_empty_leading_edge() {
+        let t0 = Instant::now();
+        let variants = [
+            NeighborHostingMessage::HostingStateRequest,
+            NeighborHostingMessage::HostingStateResponse {
+                contracts: vec![id(7)],
+            },
+            NeighborHostingMessage::HostingStateDigestRequest {
+                digest: 42,
+                count: 1,
+            },
+            NeighborHostingMessage::HostingStateUnchanged,
+        ];
+
+        for variant in variants {
+            let mut c = HostingBroadcastCoalescer::new();
+            // Submitting when pending is empty passes through and does NOT
+            // suppress the next announce's leading edge.
+            assert_eq!(c.submit(variant.clone(), t0), [None, Some(variant.clone())]);
+            assert_eq!(
+                c.submit(announce(vec![id(1)], vec![]), t0 + Duration::from_millis(5)),
+                [Some(announce(vec![id(1)], vec![])), None]
+            );
+
+            // Submitting while pending is non-empty flushes pending first.
+            let t1 = t0 + Duration::from_millis(20);
+            assert_eq!(c.submit(announce(vec![id(2)], vec![]), t1), [None, None]);
+            assert_eq!(
+                c.submit(variant.clone(), t1 + Duration::from_millis(5)),
+                [Some(announce(vec![id(2)], vec![])), Some(variant)]
+            );
+            assert_eq!(c.next_deadline(), None);
+        }
+    }
+
+    #[test]
+    fn edge_cases_past_deadline_submit_max_batch_followup_and_zero_limits() {
+        let t0 = Instant::now();
+
+        // Follow-up immediately after a max_batch flush must be buffered
+        // (proving `last_flushed` updated on max_batch flush).
+        let mut c = HostingBroadcastCoalescer::with_limits(Duration::from_millis(200), 2);
+        assert!(c.submit(announce(vec![id(0)], vec![]), t0)[0].is_some());
+        let t1 = t0 + Duration::from_millis(10);
+        assert_eq!(c.submit(announce(vec![id(1)], vec![]), t1), [None, None]);
+        assert_eq!(
+            c.submit(announce(vec![id(2)], vec![]), t1),
+            [Some(announce(vec![id(1), id(2)], vec![])), None]
+        );
+        let t2 = t1 + Duration::from_millis(5);
+        assert_eq!(c.submit(announce(vec![id(3)], vec![]), t2), [None, None]);
+        assert_eq!(c.next_deadline(), Some(t1 + Duration::from_millis(200)));
+
+        // Submit arriving at now >= deadline while pending is non-empty (and
+        // below max_batch) merges into pending and preserves the already-due
+        // deadline for drain_due.
+        let mut c2 = HostingBroadcastCoalescer::with_limits(Duration::from_millis(200), 4);
+        assert!(c2.submit(announce(vec![id(0)], vec![]), t0)[0].is_some());
+        assert_eq!(
+            c2.submit(
+                announce(vec![id(3)], vec![]),
+                t0 + Duration::from_millis(10)
+            ),
+            [None, None]
+        );
+        let t_late = t0 + Duration::from_millis(250);
+        assert_eq!(
+            c2.submit(announce(vec![id(4)], vec![]), t_late),
+            [None, None]
+        );
+        assert!(c2.next_deadline().unwrap() <= t_late);
+        assert_eq!(
+            c2.drain_due(t_late),
+            Some(announce(vec![id(3), id(4)], vec![]))
+        );
+
+        // Zero window always emits on leading edge; max_batch=0 clamps to 1.
+        let mut zero = HostingBroadcastCoalescer::with_limits(Duration::ZERO, 0);
+        assert_eq!(
+            zero.submit(announce(vec![id(1)], vec![]), t0),
+            [Some(announce(vec![id(1)], vec![])), None]
+        );
+        assert_eq!(
+            zero.submit(announce(vec![id(2)], vec![]), t0),
+            [Some(announce(vec![id(2)], vec![])), None]
+        );
+        assert_eq!(zero.next_deadline(), None);
     }
 }

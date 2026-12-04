@@ -47,18 +47,60 @@ impl P2pConnManager {
         &mut self,
         message: crate::message::NeighborHostingMessage,
     ) {
-        tracing::debug!(
-            message = ?message,
-            peer_count = self.connections.len(),
-            phase = "broadcast",
-            "Broadcasting hosting update to connected peers"
-        );
+        self.handle_hosting_broadcast_batch([Some(message), None])
+            .await;
+    }
 
-        let msg = crate::message::NetMessage::V1(crate::message::NetMessageV1::NeighborHosting {
-            message: message.clone(),
-        });
+    /// Broadcast up to two hosting update messages to all connected peers in
+    /// causal order (within a single spawned task in production so a flushed
+    /// pending announce always precedes a subsequent non-coalesceable message).
+    pub(super) async fn handle_hosting_broadcast_batch(
+        &mut self,
+        messages: [Option<crate::message::NeighborHostingMessage>; 2],
+    ) {
+        let net_msgs: Vec<crate::message::NetMessage> = messages
+            .into_iter()
+            .flatten()
+            .map(|message| {
+                tracing::debug!(
+                    message = ?message,
+                    peer_count = self.connections.len(),
+                    phase = "broadcast",
+                    "Broadcasting hosting update to connected peers"
+                );
+                crate::message::NetMessage::V1(crate::message::NetMessageV1::NeighborHosting {
+                    message,
+                })
+            })
+            .collect();
+        if net_msgs.is_empty() {
+            return;
+        }
         let peers: Vec<SocketAddr> = self.connections.keys().copied().collect();
-        Self::broadcast_to_peers(&self.bridge, peers, msg).await;
+        let bridge = self.bridge.clone();
+        let send_all = async move {
+            for msg in net_msgs {
+                for &peer_addr in &peers {
+                    // channel-safety: ok -- in production this future is detached via
+                    // `tokio::spawn(send_all)` below, so the blocking bridge.send cannot
+                    // stall the event loop; it is only awaited inline under
+                    // `simulation_tests` (single-threaded deterministic ordering).
+                    if let Err(e) = bridge.send(peer_addr, msg.clone()).await {
+                        tracing::warn!(
+                            peer_addr = %peer_addr,
+                            error = %e,
+                            "Failed to send broadcast message to peer"
+                        );
+                    }
+                }
+            }
+        };
+
+        #[cfg(not(feature = "simulation_tests"))]
+        tokio::spawn(send_all);
+
+        #[cfg(feature = "simulation_tests")]
+        send_all.await;
     }
 
     /// Broadcast ChangeInterests message to all connected peers.

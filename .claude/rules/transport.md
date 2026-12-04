@@ -175,21 +175,25 @@ Mechanism detail: docs/architecture/transport/rules-reference.md § Release cens
 
 ### Dashboard bandwidth sampler (#5152)
 
-`transport/bandwidth_history.rs` runs one more always-on 1 Hz task
-(`bandwidth_history_sampler`), separate from the shadow telemetry
-above: it reads `TRANSPORT_METRICS.cumulative_bytes_sent/received` into
-a fixed-size, one-minute rate buffer that only the local dashboard's
-Data Transfer chart reads, and feeds per-node persisted daily/monthly
-totals (`transport/transfer_totals.rs`, `SharedTransferTotals`) via a
-`Weak` handle so node teardown drops the store cleanly. `SharedTransferTotals`
-flushes atomically to `transfer_totals.json` in the node's data directory via
-`spawn_blocking` serialized by `io_lock` and tracked under `FlushSlot` so
-shutdown drains any in-flight flush without blocking Tokio workers. Neither
-the sampler nor `SharedTransferTotals` emits telemetry or is read on the data
-path. The sampler is registered with `BackgroundTaskMonitor`, and the history
-(`BANDWIDTH_HISTORY`) is process-global like the counters, so several nodes in
-one test process share it: `MIN_SAMPLE_SPACING` and reading the counters under
-the history lock keep two samplers from double-counting or wiping the series.
+`node/p2p_impl.rs` runs a single coalesced 1 Hz task
+(`telemetry_and_bandwidth_sampler`, registered with `BackgroundTaskMonitor`)
+that always drives `transport/bandwidth_history.rs` (reading
+`TRANSPORT_METRICS.cumulative_bytes_sent/received` into a fixed-size,
+one-minute rate buffer for the local dashboard's Data Transfer chart) and
+feeds per-node persisted daily/monthly totals (`transport/transfer_totals.rs`,
+`SharedTransferTotals`) via a `Weak` handle so node teardown drops the store
+cleanly. When telemetry is enabled outside test environments, the same 1 Hz
+loop also ticks the three shadow telemetry aggregators (`RttAggregator`,
+`DemandAggregator`, `OutboundClassAggregator`). `SharedTransferTotals` skips
+`Local::now()` wall-clock lookups while counters are idle (except once per
+`PRUNE_INTERVAL`) and flushes atomically to `transfer_totals.json` in the
+node's data directory via `spawn_blocking` serialized by `io_lock` and tracked
+under `FlushSlot` so shutdown drains any in-flight flush without blocking
+Tokio workers. Neither the bandwidth history nor `SharedTransferTotals` emits
+telemetry or is read on the data path. The history (`BANDWIDTH_HISTORY`) is
+process-global like the counters, so several nodes in one test process share
+it: `MIN_SAMPLE_SPACING` and reading the counters under the history lock keep
+two samplers from double-counting or wiping the series.
 
 ### Shadow demand / queue / OS-counter / class telemetry (Phase 1.6)
 

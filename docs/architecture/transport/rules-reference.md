@@ -329,10 +329,11 @@ packet absent from pending_receipts yields no ack-info and cannot abandon.
 
 `transport/rolling_rtt_stats.rs` maintains a process-wide
 `SHADOW_RTT_REGISTRY` (`DashMap<SocketAddr, Arc<dyn RttSnapshotProvider>>`)
-populated by `RollingRttStatsHandle` in every `RemoteConnection`. A
-1Hz aggregator spawned from `p2p_impl.rs` (registered with
-`BackgroundTaskMonitor` as `shadow_rtt_aggregator`) emits a
-`shadow_rtt_aggregate` event both as `tracing::debug!` (file-log
+populated by `RollingRttStatsHandle` in every `RemoteConnection`. The
+coalesced 1Hz `telemetry_and_bandwidth_sampler` task spawned from
+`p2p_impl.rs` (registered with `BackgroundTaskMonitor`) drives
+`RttAggregator` when telemetry is enabled outside test environments,
+emitting a `shadow_rtt_aggregate` event both as `tracing::debug!` (file-log
 mirror; visible via `RUST_LOG=…=debug` in debug builds, compiled
 out entirely in release builds via the `release_max_level_info`
 feature in `crates/core/Cargo.toml`) and via
@@ -360,8 +361,8 @@ The reference-ping spawn is **opt-in**: gated by
 gateway configs set it to `true`; developer machines and
 integration tests leave it off so they don't fire DNS traffic
 from CI runners (which would perturb timing-sensitive multi-node
-tests — see PR #4292 root-cause). The shadow aggregator is
-always-on; only reference-ping is gated.
+tests, see PR #4292 root-cause). The shadow aggregators run inside
+the coalesced 1Hz sampler whenever `telemetry.enabled && !is_test_environment`.
 
 ### Transport-redesign baseline telemetry (`transport_snapshot`)
 
@@ -591,9 +592,10 @@ by the 1Hz aggregator tasks:
   (gateways, hosted nodes, explicit `bandwidth-limit`, or
   `total_bandwidth_limit = 0`).
 
-Two always-on 1Hz tasks (spawned from `p2p_impl.rs`, registered with
-`BackgroundTaskMonitor` as `shadow_demand_aggregator` /
-`shadow_outbound_class_aggregator`) emit `shadow_rate_demand`
+Inside the same coalesced 1Hz `telemetry_and_bandwidth_sampler` task
+(spawned from `p2p_impl.rs` and registered with `BackgroundTaskMonitor`),
+`DemandAggregator` and `OutboundClassAggregator` run whenever telemetry is
+enabled outside test environments and emit `shadow_rate_demand`
 (achieved throughput vs `R`, active-connection count, broadcast-queue
 depth) and `shadow_outbound_class` (the must-flow / short / bulk byte
 split). Same OTLP shape and peer-id tagging as `shadow_rtt_aggregate`.

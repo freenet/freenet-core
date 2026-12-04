@@ -1002,14 +1002,12 @@ impl NodeP2P {
         // `ConnectionManager` learns the external address the id
         // follows it.
         //
-        // Gate on telemetry being enabled AND reference-ping being
-        // explicitly opted in: when telemetry is off
-        // (`telemetry-enabled = false`) or in test environments
-        // (detected by `--id` flag), `TelemetryReporter::new` returns
-        // `None` and `send_standalone_event_with_peer_id` silently
-        // drops events. The shadow aggregator is cheap to leave
-        // running (no I/O), but reference-ping issues a real UDP DNS
-        // query at 1Hz, so we must not fire that traffic by default.
+        // Gate shadow telemetry and OTLP rollup tasks on telemetry being
+        // enabled outside test environments (`telemetry-enabled = false` or
+        // `--id` causes `TelemetryReporter::new` to return `None` and
+        // `send_standalone_event_with_peer_id` to drop events). Reference-ping
+        // also requires explicit opt-in because it issues real UDP DNS queries
+        // at 1Hz.
         //
         // `reference_ping_enabled` defaults to `false`; production
         // gateway configs set it to `true` via
@@ -1050,7 +1048,7 @@ impl NodeP2P {
         // Single coalesced 1 Hz task driving dashboard bandwidth history,
         // transfer totals, and (when telemetry is active) the three shadow
         // telemetry aggregators (RTT, demand, outbound-class).
-        spawn_telemetry_and_bandwidth_sampler(
+        let telemetry_sampler_abort = spawn_telemetry_and_bandwidth_sampler(
             local_peer_id.clone(),
             shadow_telemetry_enabled,
             Some(Arc::downgrade(&transfer_totals)),
@@ -1231,7 +1229,11 @@ impl NodeP2P {
                 location: config.location,
                 client_events_task,
                 contract_executor_task,
-                detached_task_aborts: vec![client_events_abort, contract_executor_abort],
+                detached_task_aborts: vec![
+                    client_events_abort,
+                    contract_executor_abort,
+                    telemetry_sampler_abort,
+                ],
                 initial_join_task: None,
                 session_actor_task,
                 result_router_task,
@@ -1251,7 +1253,8 @@ impl NodeP2P {
 /// Tick 0 fires immediately to record the initial bandwidth baseline and align
 /// the shadow aggregators' starting counters; subsequent ticks run once per
 /// [`crate::transport::bandwidth_history::SAMPLE_INTERVAL`]. Registered with
-/// [`BackgroundTaskMonitor`] and runs until aborted on node teardown.
+/// [`BackgroundTaskMonitor`]; the returned `AbortHandle` is stored in
+/// `detached_task_aborts` so `ShutdownTeardown` aborts it when `run_node` exits.
 fn spawn_telemetry_and_bandwidth_sampler(
     local_peer_id: crate::tracing::telemetry::TelemetryPeerId,
     shadow_telemetry_enabled: bool,
@@ -1259,35 +1262,53 @@ fn spawn_telemetry_and_bandwidth_sampler(
         std::sync::Weak<crate::transport::transfer_totals::SharedTransferTotals>,
     >,
     monitor: &BackgroundTaskMonitor,
-) {
-    let handle = tokio::spawn(async move {
-        let mut ticker =
-            tokio::time::interval(crate::transport::bandwidth_history::SAMPLE_INTERVAL);
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-
-        // Immediate first tick: seed bandwidth history baseline and align
-        // shadow aggregators without emitting a zero-interval sample.
-        ticker.tick().await;
-        crate::transport::bandwidth_history::sample_once(transfer_totals.as_ref());
-        let mut shadow = shadow_telemetry_enabled.then(|| {
-            (
-                crate::transport::rolling_rtt_stats::RttAggregator::new(),
-                crate::transport::shadow_demand::DemandAggregator::new(),
-                crate::transport::shadow_demand::OutboundClassAggregator::new(),
-            )
-        });
-
-        loop {
-            ticker.tick().await;
-            crate::transport::bandwidth_history::sample_once(transfer_totals.as_ref());
-            if let Some((rtt, demand, outbound_class)) = &mut shadow {
-                rtt.tick(&local_peer_id);
-                demand.tick(&local_peer_id);
-                outbound_class.tick(&local_peer_id);
-            }
-        }
-    });
+) -> tokio::task::AbortHandle {
+    let handle = tokio::spawn(run_telemetry_and_bandwidth_sampler(
+        &crate::transport::bandwidth_history::BANDWIDTH_HISTORY,
+        local_peer_id,
+        shadow_telemetry_enabled,
+        transfer_totals,
+    ));
+    let abort_handle = handle.abort_handle();
     monitor.register("telemetry_and_bandwidth_sampler", handle);
+    abort_handle
+}
+
+/// Core 1 Hz sampler loop parameterized over `history` so paused-time unit
+/// tests can drive an isolated [`SharedBandwidthHistory`] without mutating the
+/// process-wide `BANDWIDTH_HISTORY` static.
+async fn run_telemetry_and_bandwidth_sampler(
+    history: &crate::transport::bandwidth_history::SharedBandwidthHistory,
+    local_peer_id: crate::tracing::telemetry::TelemetryPeerId,
+    shadow_telemetry_enabled: bool,
+    transfer_totals: Option<
+        std::sync::Weak<crate::transport::transfer_totals::SharedTransferTotals>,
+    >,
+) {
+    let mut ticker = tokio::time::interval(crate::transport::bandwidth_history::SAMPLE_INTERVAL);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+    // Immediate first tick: seed bandwidth history baseline and align
+    // shadow aggregators without emitting a zero-interval sample.
+    ticker.tick().await;
+    crate::transport::bandwidth_history::sample_once_into(history, transfer_totals.as_ref());
+    let mut shadow = shadow_telemetry_enabled.then(|| {
+        (
+            crate::transport::rolling_rtt_stats::RttAggregator::new(),
+            crate::transport::shadow_demand::DemandAggregator::new(),
+            crate::transport::shadow_demand::OutboundClassAggregator::new(),
+        )
+    });
+
+    loop {
+        ticker.tick().await;
+        crate::transport::bandwidth_history::sample_once_into(history, transfer_totals.as_ref());
+        if let Some((rtt, demand, outbound_class)) = &mut shadow {
+            rtt.tick(&local_peer_id);
+            demand.tick(&local_peer_id);
+            outbound_class.tick(&local_peer_id);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1678,52 +1699,101 @@ mod tests {
         h2.abort();
     }
 
-    /// Coalesced 1 Hz sampler must stay alive across a full 60-second rollup
-    /// cycle in both telemetry-enabled and telemetry-disabled modes without
-    /// triggering a fatal `BackgroundTaskMonitor` exit.
+    /// Coalesced 1 Hz sampler must execute real 1 Hz ticks across two full 30 s
+    /// `SHADOW_ROLLUP_WINDOW_SECS` rollup cycles in both telemetry-enabled and
+    /// telemetry-disabled modes without triggering a fatal `BackgroundTaskMonitor`
+    /// exit, using an isolated `SharedBandwidthHistory` so paused time never
+    /// mutates the process-wide `BANDWIDTH_HISTORY` static.
     #[tokio::test(start_paused = true)]
     async fn coalesced_telemetry_and_bandwidth_sampler_survives_rollup_cycle() {
         for telemetry_enabled in [false, true] {
             let monitor = BackgroundTaskMonitor::new();
+            let history = Arc::new(
+                crate::transport::bandwidth_history::SharedBandwidthHistory::new_for_test(),
+            );
+            let history_for_task = Arc::clone(&history);
             let peer_id = crate::tracing::telemetry::TelemetryPeerId::fixed("test-peer");
-            spawn_telemetry_and_bandwidth_sampler(peer_id, telemetry_enabled, None, &monitor);
+            let handle = tokio::spawn(async move {
+                run_telemetry_and_bandwidth_sampler(
+                    &history_for_task,
+                    peer_id,
+                    telemetry_enabled,
+                    None,
+                )
+                .await;
+            });
+            let abort_handle = handle.abort_handle();
+            monitor.register("telemetry_and_bandwidth_sampler", handle);
 
             let mut exit = std::pin::pin!(monitor.wait_for_any_exit());
-            tokio::time::advance(Duration::from_secs(65)).await;
-            let still_running = tokio::time::timeout(Duration::from_millis(50), &mut exit)
-                .await
-                .is_err();
+            // Use `sleep` (not `advance`) under paused time so Tokio auto-advances
+            // tick-by-tick through all 65 one-second intervals across two 30 s
+            // shadow rollup windows.
+            let exited = tokio::select! {
+                _ = tokio::time::sleep(Duration::from_secs(65)) => false,
+                _ = &mut exit => true,
+            };
             assert!(
-                still_running,
+                !exited,
                 "coalesced 1 Hz sampler must remain alive (telemetry_enabled={telemetry_enabled})"
             );
+            let recorded = history.recent().len();
+            assert!(
+                recorded >= 60,
+                "sampler loop must have executed 1 Hz ticks (got {recorded} samples, telemetry_enabled={telemetry_enabled})"
+            );
+            abort_handle.abort();
         }
     }
 
     /// Wiring pin: `NodeP2P::build` must use the single coalesced 1 Hz sampler
-    /// rather than four separate 1 Hz tasks, and must gate the payload/outbound
-    /// mix rollup tasks on `shadow_telemetry_enabled`.
+    /// passing `shadow_telemetry_enabled` rather than four separate 1 Hz tasks,
+    /// and must place both payload/outbound mix rollup spawns strictly inside
+    /// the `if shadow_telemetry_enabled { ... }` block.
     #[test]
     fn build_uses_coalesced_sampler_and_gates_telemetry_rollups() {
         let all = include_str!("p2p_impl.rs");
         let production = &all[..all
             .find("\n#[cfg(test)]\nmod tests {")
             .expect("test module not located")];
-        let code: String = production
-            .lines()
-            .map(|line| line.split_once("//").map_or(line, |(code, _)| code))
-            .collect::<Vec<_>>()
-            .join("\n");
-        let start = code
+        // Strip both `/* ... */` block comments and `//` line comments.
+        let mut stripped = String::with_capacity(production.len());
+        let bytes = production.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                i += 2;
+                while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                    i += 1;
+                }
+                i = (i + 2).min(bytes.len());
+            } else if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            } else {
+                stripped.push(bytes[i] as char);
+                i += 1;
+            }
+        }
+        let start = stripped
             .find("pub(crate) async fn build<")
             .expect("NodeP2P::build not found");
-        let (build, _) = code[start..]
+        let (build, _) = stripped[start..]
             .split_once("\n    }\n")
             .expect("could not locate the end of NodeP2P::build");
 
+        let sampler_pos = build
+            .find("spawn_telemetry_and_bandwidth_sampler(")
+            .expect("NodeP2P::build must spawn the coalesced 1 Hz sampler");
+        let sampler_end = sampler_pos
+            + build[sampler_pos..]
+                .find(");")
+                .expect("spawn_telemetry_and_bandwidth_sampler call terminator missing");
+        let sampler_call = &build[sampler_pos..sampler_end];
         assert!(
-            build.contains("spawn_telemetry_and_bandwidth_sampler("),
-            "NodeP2P::build must spawn the coalesced 1 Hz sampler"
+            sampler_call.contains("shadow_telemetry_enabled"),
+            "spawn_telemetry_and_bandwidth_sampler must pass shadow_telemetry_enabled"
         );
         for legacy in [
             "rolling_rtt_stats::spawn_aggregator(",
@@ -1737,18 +1807,35 @@ mod tests {
             );
         }
 
-        let gate_pos = build
-            .find("if shadow_telemetry_enabled {")
+        // Extract the exact brace-balanced `if shadow_telemetry_enabled { ... }` block.
+        let gate_anchor = "if shadow_telemetry_enabled {";
+        let gate_start = build
+            .find(gate_anchor)
             .expect("NodeP2P::build must gate payload/outbound mix aggregators");
-        let payload_pos = build
-            .find("spawn_payload_mix_aggregator(")
-            .expect("payload mix aggregator missing");
-        let outbound_pos = build
-            .find("spawn_outbound_mix_aggregator(")
-            .expect("outbound mix aggregator missing");
+        let body_start = gate_start + gate_anchor.len();
+        let mut depth = 1usize;
+        let mut gate_end = None;
+        for (offset, ch) in build[body_start..].char_indices() {
+            match ch {
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        gate_end = Some(body_start + offset);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let gate_body = &build[body_start..gate_end.expect("unclosed if shadow_telemetry_enabled")];
         assert!(
-            gate_pos < payload_pos && payload_pos < outbound_pos,
-            "payload/outbound mix aggregators must live inside the shadow_telemetry_enabled gate"
+            gate_body.contains("spawn_payload_mix_aggregator("),
+            "spawn_payload_mix_aggregator must be strictly inside if shadow_telemetry_enabled"
+        );
+        assert!(
+            gate_body.contains("spawn_outbound_mix_aggregator("),
+            "spawn_outbound_mix_aggregator must be strictly inside if shadow_telemetry_enabled"
         );
     }
 }
