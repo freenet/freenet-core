@@ -516,19 +516,40 @@ if load_step "$CROSS_YML" attach-to-release "Verify the draft's signature set wi
         "verify-release DIR --expect release"
 fi
 
-# Every place cross-compile.yml extracts freenet from a release archive must make
-# it executable within the next 4 lines, with the chmod at statement position
-# (not commented out). The draft-verify step is run for real above; this also
-# covers the previous-release gate's fetch(), which the harness cannot run.
-extract_sites=$(grep -cE 'tar -xzf [^#]*freenet-x86_64-unknown-linux-musl\.tar\.gz.* freenet( |$)' "$CROSS_YML")
-chmod_after=$(awk '
-    /tar -xzf [^#]*freenet-x86_64-unknown-linux-musl\.tar\.gz.* freenet( |$)/ { left = 4; next }
-    left > 0 { left--; if ($0 ~ /^[[:space:]]*chmod \+x "[^"]*\/freenet"/) { n++; left = 0 } }
-    END { print n + 0 }' "$CROSS_YML")
-check "every freenet extraction in cross-compile.yml is followed by chmod +x ($extract_sites sites)" \
-    "$chmod_after" "$extract_sites"
-check "cross-compile.yml still extracts freenet in the draft-verify step and the previous-release gate" \
-    "$extract_sites" 2
+# Every place cross-compile.yml extracts freenet from a release archive must, as
+# its next command (continuation lines and comments skipped), make THAT file executable: `chmod +x "<the -C dir>/freenet"`
+# alone on its line (a chmod of another path, a commented-out one, or one
+# followed by `&& chmod -x` does not count). Any `tar` spelling that extracts
+# the musl archive is a site. The draft-verify step is also run for real above;
+# this is what covers the previous-release gate's fetch() and the pre-flight
+# canary, which the harness cannot run.
+exec_bit_report=$(python3 - "$CROSS_YML" <<'PY'
+import re, sys
+lines = open(sys.argv[1]).read().split("\n")
+tar = re.compile(r'^\s*tar\s+-?[a-z]*x[a-z]*f\s+"?[^"\s]*freenet-x86_64-unknown-linux-musl\.tar\.gz"?\s+-C\s+"?([^"\s]+)"?')
+sites = bad = 0
+for i, line in enumerate(lines):
+    m = tar.match(line)
+    if not m:
+        continue
+    sites += 1
+    want = re.compile(r'^\s*chmod \+x "?' + re.escape(m.group(1)) + r'/freenet"?\s*(#.*)?$')
+    j = i + 1
+    # Skip the extraction's own continuation lines, then comment lines.
+    while j < len(lines) and lines[j - 1].rstrip().endswith("\\"):
+        j += 1
+    while j < len(lines) and lines[j].lstrip().startswith("#"):
+        j += 1
+    if not (j < len(lines) and want.match(lines[j])):
+        bad += 1
+        print(f"line {i + 1}: no chmod +x {m.group(1)}/freenet as the next command", file=sys.stderr)
+print(f"{sites} {bad}")
+PY
+)
+check "every freenet extraction in cross-compile.yml is made executable as its next command (sites unchecked)" \
+    "${exec_bit_report#* }" 0
+check "cross-compile.yml extracts freenet at 3 sites (draft verify, previous-release gate, canary)" \
+    "${exec_bit_report% *}" 3
 
 if [[ "$FAILURES" -ne 0 ]]; then
     echo "FAILED: $FAILURES check(s)" >&2
