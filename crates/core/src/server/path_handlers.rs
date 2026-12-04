@@ -2424,10 +2424,27 @@ async fn handle_get_response(
             })
         }
         Ok(other) => {
-            tracing::error!("Unexpected node response: {other:?}");
+            // Never Debug-format `other`: it can carry contract state (#6601).
+            let described = describe_host_callback_result(&other);
+            tracing::error!("Unexpected node response: {described}");
             Err(WebSocketApiError::NodeError {
-                error_cause: format!("Unexpected response from node: {other:?}"),
+                error_cause: format!("Unexpected response from node: {described}"),
             })
+        }
+    }
+}
+
+/// Payload-free description of a node callback result for logs and error text.
+fn describe_host_callback_result(result: &Option<HostCallbackResult>) -> String {
+    match result {
+        None => "no response".to_string(),
+        Some(HostCallbackResult::NewId { id }) => format!("NewId({id:?})"),
+        Some(HostCallbackResult::Result { result: Ok(_), .. }) => {
+            "Result(Ok(HostResponse))".to_string()
+        }
+        Some(HostCallbackResult::Result { result: Err(e), .. }) => format!("Result(Err({e}))"),
+        Some(HostCallbackResult::SubscriptionChannel { key, .. }) => {
+            format!("SubscriptionChannel({key})")
         }
     }
 }
