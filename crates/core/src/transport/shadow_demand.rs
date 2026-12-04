@@ -89,11 +89,13 @@
 
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
+#[cfg(test)]
 use std::time::Duration;
 
 use super::global_bandwidth::GlobalBandwidthManager;
 use super::shadow_stats::{SHADOW_ROLLUP_WINDOW_SECS, WindowedStat};
 use super::symmetric_message::SymmetricMessagePayload;
+#[cfg(test)]
 use crate::node::background_task_monitor::BackgroundTaskMonitor;
 use crate::transport::TRANSPORT_METRICS;
 
@@ -275,6 +277,7 @@ fn active_connections() -> usize {
 /// streams align at the collector. The aggregator samples the cheap
 /// process-global signals at this cadence but only *emits* one OTLP rollup per
 /// [`SHADOW_ROLLUP_WINDOW_SECS`] samples (see `shadow_stats.rs`).
+#[cfg(test)]
 const AGGREGATOR_INTERVAL: Duration = Duration::from_secs(1);
 
 /// One 1 Hz sample of the demand signals, taken at tick time.
@@ -340,17 +343,42 @@ impl DemandWindow {
     }
 }
 
-/// Spawn the `shadow_rate_demand` aggregator and register it with the
-/// `BackgroundTaskMonitor`. Always-on (cheap: atomic loads + one OTLP
-/// rollup per [`SHADOW_ROLLUP_WINDOW_SECS`]), like the RTT aggregator. Call
-/// once at node startup.
+/// Stateful 1 Hz `shadow_rate_demand` rollup driver.
 ///
-/// Emits achieved outbound throughput (a faithful proxy for offered
-/// demand, since the transport never drops outbound — it sleeps on the
-/// token bucket / cwnd instead, which surfaces as broadcast-queue depth),
-/// the active-connection count, the broadcast-queue depth, and the
-/// global-pool rate `R` when available — each as a per-window mean plus the
-/// distribution fields the #4074 floor analysis consumes.
+/// Driven by the coalesced 1 Hz `telemetry_and_bandwidth_sampler` task in
+/// `p2p_impl.rs`.
+pub(crate) struct DemandAggregator {
+    prev_sent: u64,
+    window: DemandWindow,
+}
+
+impl DemandAggregator {
+    /// Capture the throughput baseline at cadence alignment.
+    pub(crate) fn new() -> Self {
+        Self {
+            prev_sent: TRANSPORT_METRICS.cumulative_bytes_sent(),
+            window: DemandWindow::default(),
+        }
+    }
+
+    /// Advance one 1 Hz tick, emitting and resetting the rollup window every
+    /// [`SHADOW_ROLLUP_WINDOW_SECS`] ticks.
+    pub(crate) fn tick(&mut self, local_peer_id: &crate::tracing::telemetry::TelemetryPeerId) {
+        let now_sent = TRANSPORT_METRICS.cumulative_bytes_sent();
+        let sent_delta = now_sent.saturating_sub(self.prev_sent);
+        self.prev_sent = now_sent;
+        self.window.record(demand_sample(sent_delta));
+        if self.window.is_full() {
+            emit_demand_rollup(&local_peer_id.get(), &self.window);
+            self.window = DemandWindow::default();
+        }
+    }
+}
+
+/// Spawn the `shadow_rate_demand` aggregator in isolation for unit tests.
+/// Production nodes drive [`DemandAggregator`] from the coalesced 1 Hz sampler
+/// in `node/p2p_impl.rs`.
+#[cfg(test)]
 pub(crate) fn spawn_demand_aggregator(
     local_peer_id: crate::tracing::telemetry::TelemetryPeerId,
     monitor: &BackgroundTaskMonitor,
@@ -361,18 +389,10 @@ pub(crate) fn spawn_demand_aggregator(
         // Skip the immediate first tick; take the throughput baseline once
         // the loop is aligned to the cadence.
         ticker.tick().await;
-        let mut prev_sent = TRANSPORT_METRICS.cumulative_bytes_sent();
-        let mut window = DemandWindow::default();
+        let mut aggregator = DemandAggregator::new();
         loop {
             ticker.tick().await;
-            let now_sent = TRANSPORT_METRICS.cumulative_bytes_sent();
-            let sent_delta = now_sent.saturating_sub(prev_sent);
-            prev_sent = now_sent;
-            window.record(demand_sample(sent_delta));
-            if window.is_full() {
-                emit_demand_rollup(&local_peer_id.get(), &window);
-                window = DemandWindow::default();
-            }
+            aggregator.tick(&local_peer_id);
         }
     });
     monitor.register("shadow_demand_aggregator", handle);
@@ -463,12 +483,42 @@ impl ClassWindow {
     }
 }
 
-/// Spawn the `shadow_outbound_class` aggregator and register it with the
-/// `BackgroundTaskMonitor`. Always-on, like the demand aggregator. Reports
-/// the must-flow / short / bulk byte split that feeds both floor bounds
-/// (lower bound = must-flow rate when not bulk-transferring; upper bound
-/// combines with the OS counter), sampled at 1 Hz and emitted as one rollup
-/// per [`SHADOW_ROLLUP_WINDOW_SECS`].
+/// Stateful 1 Hz `shadow_outbound_class` rollup driver.
+///
+/// Driven by the coalesced 1 Hz `telemetry_and_bandwidth_sampler` task in
+/// `p2p_impl.rs`.
+pub(crate) struct OutboundClassAggregator {
+    prev: OutboundSnapshot,
+    window: ClassWindow,
+}
+
+impl OutboundClassAggregator {
+    /// Capture the outbound-class counter baseline at cadence alignment.
+    pub(crate) fn new() -> Self {
+        Self {
+            prev: snapshot_outbound(),
+            window: ClassWindow::default(),
+        }
+    }
+
+    /// Advance one 1 Hz tick, emitting and resetting the rollup window every
+    /// [`SHADOW_ROLLUP_WINDOW_SECS`] ticks.
+    pub(crate) fn tick(&mut self, local_peer_id: &crate::tracing::telemetry::TelemetryPeerId) {
+        let now = snapshot_outbound();
+        let (must_flow, short, bulk) = outbound_delta(self.prev, now);
+        self.prev = now;
+        self.window.record(must_flow, short, bulk);
+        if self.window.is_full() {
+            emit_class_rollup(&local_peer_id.get(), &self.window);
+            self.window = ClassWindow::default();
+        }
+    }
+}
+
+/// Spawn the `shadow_outbound_class` aggregator in isolation for unit tests.
+/// Production nodes drive [`OutboundClassAggregator`] from the coalesced 1 Hz
+/// sampler in `node/p2p_impl.rs`.
+#[cfg(test)]
 pub(crate) fn spawn_outbound_class_aggregator(
     local_peer_id: crate::tracing::telemetry::TelemetryPeerId,
     monitor: &BackgroundTaskMonitor,
@@ -477,18 +527,10 @@ pub(crate) fn spawn_outbound_class_aggregator(
         let mut ticker = tokio::time::interval(AGGREGATOR_INTERVAL);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         ticker.tick().await;
-        let mut prev = snapshot_outbound();
-        let mut window = ClassWindow::default();
+        let mut aggregator = OutboundClassAggregator::new();
         loop {
             ticker.tick().await;
-            let now = snapshot_outbound();
-            let (must_flow, short, bulk) = outbound_delta(prev, now);
-            prev = now;
-            window.record(must_flow, short, bulk);
-            if window.is_full() {
-                emit_class_rollup(&local_peer_id.get(), &window);
-                window = ClassWindow::default();
-            }
+            aggregator.tick(&local_peer_id);
         }
     });
     monitor.register("shadow_outbound_class_aggregator", handle);

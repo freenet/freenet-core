@@ -402,7 +402,7 @@ impl NeighborHostingManager {
         };
 
         if inserted {
-            info!(
+            debug!(
                 contract = %contract_key,
                 "NEIGHBOR_HOSTING: Added contract to locally hosted"
             );
@@ -637,7 +637,7 @@ impl NeighborHostingManager {
                     .map(|entry| entry.value().contracts.len())
                     .unwrap_or(0);
 
-                info!(
+                debug!(
                     peer = %from,
                     total_contracts = neighbor_contracts,
                     is_response = is_response,
@@ -825,7 +825,7 @@ impl NeighborHostingManager {
                     .filter(|id| !previously_known.contains(id)) // Only NEW from this peer
                     .collect();
 
-                info!(
+                debug!(
                     peer = %from,
                     contracts = count,
                     overlapping = overlapping.len(),

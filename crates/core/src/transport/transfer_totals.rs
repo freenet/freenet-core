@@ -28,6 +28,9 @@ const RETENTION_DAYS: i64 = 62;
 /// Minimum interval between background disk flushes while running.
 const FLUSH_INTERVAL: Duration = Duration::from_secs(60);
 
+/// Interval between retention-pruning passes when transfer counters are idle.
+const PRUNE_INTERVAL: Duration = Duration::from_secs(3600);
+
 const SCHEMA_VERSION: u32 = 1;
 
 static FLUSH_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -67,6 +70,7 @@ struct TransferTotalsInner {
     dirty: bool,
     path: Option<PathBuf>,
     last_flush_at: Option<Duration>,
+    last_pruned_at: Option<Duration>,
 }
 
 impl TransferTotalsInner {
@@ -273,6 +277,7 @@ impl SharedTransferTotals<RealTime> {
                 dirty: false,
                 path: Some(path),
                 last_flush_at: Some(now),
+                last_pruned_at: Some(now),
             }),
             io_lock: Arc::new(Mutex::new(())),
             in_flight_flush: Mutex::new(FlushSlot::default()),
@@ -302,6 +307,7 @@ impl<T: TimeSource + Send + Sync + 'static> SharedTransferTotals<T> {
                 dirty: false,
                 path,
                 last_flush_at: Some(now),
+                last_pruned_at: Some(now),
             }),
             io_lock: Arc::new(Mutex::new(())),
             in_flight_flush: Mutex::new(FlushSlot::default()),
@@ -320,9 +326,40 @@ impl<T: TimeSource + Send + Sync + 'static> SharedTransferTotals<T> {
     }
 
     fn record_sample_with(self: &Arc<Self>, read: impl FnOnce() -> (u64, u64)) {
+        self.record_sample_with_date(read, || Local::now().date_naive());
+    }
+
+    fn record_sample_with_date(
+        self: &Arc<Self>,
+        read: impl FnOnce() -> (u64, u64),
+        today_fn: impl FnOnce() -> NaiveDate,
+    ) {
+        // Fast path for an idle node: if counters have not changed, no disk
+        // flush is due, and retention pruning ran within `PRUNE_INTERVAL`,
+        // return without calling `Local::now()` or acquiring `in_flight_flush`.
+        let now = self.clock.now();
+        let (sent, received) = read();
+        let (needs_record, needs_flush_check) = {
+            let inner = self.inner.lock();
+            let counters_changed =
+                inner.last_sent != Some(sent) || inner.last_received != Some(received);
+            let prune_due = inner
+                .last_pruned_at
+                .is_none_or(|t| now.saturating_sub(t) >= PRUNE_INTERVAL);
+            let flush_due = inner.dirty
+                && inner.path.is_some()
+                && inner
+                    .last_flush_at
+                    .is_none_or(|last| now.saturating_sub(last) >= FLUSH_INTERVAL);
+            (counters_changed || prune_due, flush_due)
+        };
+        if !needs_record && !needs_flush_check {
+            return;
+        }
+
         // Wall-clock local date for user-facing calendar day/month rollovers;
         // flush throttling below uses `self.clock` (`TimeSource`).
-        let today = Local::now().date_naive();
+        let today = needs_record.then(today_fn);
         let mut slot = self.in_flight_flush.lock();
         if slot.closed {
             return;
@@ -332,12 +369,14 @@ impl<T: TimeSource + Send + Sync + 'static> SharedTransferTotals<T> {
         }
         let flush = {
             let mut inner = self.inner.lock();
-            let (sent, received) = read();
-            inner.record_at(today, sent, received);
+            if let Some(today) = today {
+                inner.record_at(today, sent, received);
+                inner.last_pruned_at = Some(now);
+            }
             if slot.handle.is_some() {
                 None
             } else {
-                inner.take_flush_payload(self.clock.now(), false)
+                inner.take_flush_payload(now, false)
             }
         };
 
@@ -534,5 +573,97 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().ends_with(".json.tmp"))
             .count();
         assert_eq!(tmp_count, 0, "failed flush must not leak temp files");
+    }
+
+    #[tokio::test]
+    async fn idle_samples_skip_local_date_lookup_until_change_or_prune_interval() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("transfer_totals.json");
+        let vt = VirtualTime::new();
+        let store = SharedTransferTotals::new_with_clock(Some(path.clone()), vt.clone(), 100, 200);
+
+        // Seed an old entry that should only be pruned once PRUNE_INTERVAL passes.
+        let old = date(2025, 1, 1);
+        store.inner.lock().days.insert(
+            old,
+            DayTotals {
+                uploaded: 10,
+                downloaded: 20,
+            },
+        );
+
+        let mut date_calls = 0usize;
+        // Repeated idle ticks before PRUNE_INTERVAL must never invoke today_fn.
+        for _ in 0..10 {
+            vt.advance(Duration::from_secs(1));
+            store.record_sample_with_date(
+                || (100, 200),
+                || {
+                    date_calls += 1;
+                    date(2026, 4, 1)
+                },
+            );
+        }
+        assert_eq!(
+            date_calls, 0,
+            "idle ticks within PRUNE_INTERVAL must skip wall-clock date lookup"
+        );
+        assert!(store.inner.lock().days.contains_key(&old));
+
+        // Counter change triggers date lookup once and marks state dirty.
+        store.record_sample_with_date(
+            || (150, 200),
+            || {
+                date_calls += 1;
+                date(2026, 4, 1)
+            },
+        );
+        assert_eq!(date_calls, 1);
+        assert!(!store.inner.lock().days.contains_key(&old));
+
+        // Idle tick after FLUSH_INTERVAL flushes dirty state without a date lookup.
+        vt.advance(FLUSH_INTERVAL + Duration::from_secs(1));
+        store.record_sample_with_date(
+            || (150, 200),
+            || {
+                date_calls += 1;
+                date(2026, 4, 1)
+            },
+        );
+        assert_eq!(
+            date_calls, 1,
+            "flushing previously dirtied totals on an idle tick must not call today_fn"
+        );
+        store.flush_async().await;
+        assert!(
+            path.exists(),
+            "pending dirty totals must still flush on idle tick"
+        );
+
+        // Re-insert an expired date on a fresh store and advance past PRUNE_INTERVAL
+        // with unchanged counters: pruning must still run once per PRUNE_INTERVAL.
+        let vt2 = VirtualTime::new();
+        let store2 = SharedTransferTotals::new_with_clock(None, vt2.clone(), 50, 50);
+        store2.inner.lock().days.insert(
+            old,
+            DayTotals {
+                uploaded: 1,
+                downloaded: 1,
+            },
+        );
+        let mut prune_date_calls = 0usize;
+        vt2.advance(PRUNE_INTERVAL);
+        store2.record_sample_with_date(
+            || (50, 50),
+            || {
+                prune_date_calls += 1;
+                date(2026, 4, 1)
+            },
+        );
+        assert_eq!(prune_date_calls, 1);
+        assert!(
+            !store2.inner.lock().days.contains_key(&old),
+            "expired days must be pruned once PRUNE_INTERVAL elapses even while idle"
+        );
     }
 }

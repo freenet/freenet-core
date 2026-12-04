@@ -32,7 +32,6 @@ use std::time::Duration;
 use parking_lot::Mutex;
 
 use super::metrics::TRANSPORT_METRICS;
-use crate::node::background_task_monitor::BackgroundTaskMonitor;
 use crate::simulation::{RealTime, TimeSource};
 
 /// How far back the chart reaches.
@@ -229,22 +228,25 @@ impl SharedBandwidthHistory {
     }
 }
 
-/// Spawn the 1 Hz sampler and register it with the `BackgroundTaskMonitor`.
-/// Each tick loads two atomics under an uncontended lock. Its exit would be
-/// fatal to the node (the monitor treats any exit so), and it has no exit or
-/// panic path.
-pub(crate) fn spawn_sampler(
-    monitor: &BackgroundTaskMonitor,
-    transfer_totals: Option<std::sync::Weak<super::transfer_totals::SharedTransferTotals>>,
+/// Record one 1 Hz sample into the process-wide bandwidth history and the
+/// node's optional persisted transfer totals.
+///
+/// Driven by the coalesced 1 Hz `telemetry_and_bandwidth_sampler` task in
+/// `node/p2p_impl.rs`.
+pub(crate) fn sample_once(
+    transfer_totals: Option<&std::sync::Weak<super::transfer_totals::SharedTransferTotals>>,
 ) {
-    let handle = tokio::spawn(run_sampler(&BANDWIDTH_HISTORY, transfer_totals));
-    monitor.register("bandwidth_history_sampler", handle);
+    BANDWIDTH_HISTORY.sample();
+    if let Some(totals) = transfer_totals.and_then(std::sync::Weak::upgrade) {
+        totals.record_sample_from_metrics();
+    }
 }
 
 /// Sample the transfer counters into `history` (and optional per-node
 /// `transfer_totals`, held weakly so node teardown drops it cleanly) once per
 /// [`SAMPLE_INTERVAL`], forever. Cancellation-safe: dropping it between ticks
 /// loses nothing.
+#[cfg(test)]
 async fn run_sampler(
     history: &SharedBandwidthHistory,
     transfer_totals: Option<std::sync::Weak<super::transfer_totals::SharedTransferTotals>>,

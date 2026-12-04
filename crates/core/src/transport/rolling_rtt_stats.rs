@@ -436,6 +436,7 @@ pub(crate) fn registry_snapshot() -> Vec<(SocketAddr, RttSnapshot)> {
 /// Any future controller built on this must require `recent.len() >= 3`
 /// before treating the result as a contention signal. Phase 1 only
 /// logs the value, so the small-N case is documentation, not a bug.
+#[cfg(test)]
 pub(crate) fn cross_connection_median_inflation() -> Option<Duration> {
     median_inflation_in(&SHADOW_RTT_REGISTRY)
 }
@@ -460,9 +461,17 @@ pub(crate) fn cross_connection_median_inflation() -> Option<Duration> {
 /// been monotone and safe; a median is not.) The only claims that
 /// survive cross-talk on the global map are monotone ones such as
 /// `is_some()`.
+#[cfg(test)]
 fn median_inflation_in(registry: &RttRegistry) -> Option<Duration> {
-    let mut inflations: Vec<u64> = snapshot_registry(registry)
-        .into_iter()
+    let snap = snapshot_registry(registry);
+    median_inflation_from_snapshot(&snap)
+}
+
+/// Compute the cross-peer median inflation from an already-captured registry
+/// snapshot, avoiding a second lock/allocation pass over `SHADOW_RTT_REGISTRY`.
+fn median_inflation_from_snapshot(snap: &[(SocketAddr, RttSnapshot)]) -> Option<Duration> {
+    let mut inflations: Vec<u64> = snap
+        .iter()
         .filter_map(|(_, s)| s.inflation.map(|d| d.as_nanos() as u64))
         .collect();
     if inflations.is_empty() {
@@ -475,23 +484,46 @@ fn median_inflation_in(registry: &RttRegistry) -> Option<Duration> {
 /// Period at which the aggregator wakes up to log a snapshot of the
 /// cross-connection signal. The RFC controller would consult the same
 /// signal at this cadence; Phase 1 just emits it as telemetry.
+#[cfg(test)]
 const AGGREGATOR_INTERVAL: Duration = Duration::from_secs(1);
 
-/// Spawn the cross-connection aggregator task and register it with the
-/// node's `BackgroundTaskMonitor`. Call once during node startup,
-/// before any `RollingRttStatsHandle` is constructed.
+/// Stateful 1 Hz cross-connection RTT rollup driver.
 ///
-/// `local_peer_id` is the local node's identity (typically the
-/// transport public key as a string). It is tagged onto every
-/// `shadow_rtt_aggregate` event so the collector can disaggregate
-/// samples by reporting node — without this, every node's samples
-/// land in the same anonymous bucket and per-node patterns
-/// (gateway vs leaf, contended vs idle) cannot be separated.
-///
-/// Per `.claude/rules/bug-prevention-patterns.md`: lifetime-of-node
-/// tasks must be tracked so the supervisor notices if they exit. The
-/// aggregator silently dying would freeze the shadow telemetry stream
-/// without any user-visible failure.
+/// Driven by the coalesced 1 Hz `telemetry_and_bandwidth_sampler` task in
+/// `p2p_impl.rs` so the node does not wake a separate timer task per telemetry
+/// stream.
+#[derive(Default)]
+pub(crate) struct RttAggregator {
+    window: RttWindow,
+}
+
+impl RttAggregator {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    /// Advance one 1 Hz tick, emitting and resetting the rollup window every
+    /// [`SHADOW_ROLLUP_WINDOW_SECS`] ticks.
+    pub(crate) fn tick(&mut self, local_peer_id: &crate::tracing::telemetry::TelemetryPeerId) {
+        // Sample the cross-connection signal at 1 Hz (also emits the
+        // local-only per-peer TRACE mirror), but only push a sample when
+        // the node actually has peers, preserving the original
+        // "no peers -> no signal" semantic across the rollup window.
+        if let Some(sample) = sample_aggregate() {
+            self.window.record(sample);
+        }
+        self.window.ticks += 1;
+        if self.window.ticks >= SHADOW_ROLLUP_WINDOW_SECS {
+            emit_aggregate_rollup(&local_peer_id.get(), &self.window);
+            self.window = RttWindow::default();
+        }
+    }
+}
+
+/// Spawn the cross-connection aggregator task in isolation for unit tests.
+/// Production nodes drive [`RttAggregator`] from the coalesced 1 Hz sampler in
+/// `node/p2p_impl.rs`.
+#[cfg(test)]
 pub(crate) fn spawn_aggregator(
     local_peer_id: crate::tracing::telemetry::TelemetryPeerId,
     monitor: &crate::node::background_task_monitor::BackgroundTaskMonitor,
@@ -503,21 +535,10 @@ pub(crate) fn spawn_aggregator(
         // sample to report.
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         ticker.tick().await;
-        let mut window = RttWindow::default();
+        let mut aggregator = RttAggregator::new();
         loop {
             ticker.tick().await;
-            // Sample the cross-connection signal at 1 Hz (also emits the
-            // local-only per-peer TRACE mirror), but only push a sample when
-            // the node actually has peers — preserving the original
-            // "no peers → no signal" semantic across the rollup window.
-            if let Some(sample) = sample_aggregate() {
-                window.record(sample);
-            }
-            window.ticks += 1;
-            if window.ticks >= SHADOW_ROLLUP_WINDOW_SECS {
-                emit_aggregate_rollup(&local_peer_id.get(), &window);
-                window = RttWindow::default();
-            }
+            aggregator.tick(&local_peer_id);
         }
     });
     monitor.register("shadow_rtt_aggregator", handle);
@@ -567,7 +588,7 @@ fn sample_aggregate() -> Option<RttSample> {
         .iter()
         .filter(|(_, s)| s.recent_median.is_some())
         .count();
-    let median_inflation_us = cross_connection_median_inflation().map(|d| d.as_micros() as u64);
+    let median_inflation_us = median_inflation_from_snapshot(&snap).map(|d| d.as_micros() as u64);
     // Per-peer detail at trace so dashboards can reconstruct the full
     // picture without paying for it in every release log.
     for (addr, s) in &snap {
@@ -1340,6 +1361,30 @@ mod tests {
         assert!(
             CONN_RTT_REGISTRY.get(&addr).is_none(),
             "entry must go with the connection"
+        );
+    }
+
+    #[test]
+    fn sample_aggregate_computes_median_from_single_snapshot() {
+        let src = include_str!("rolling_rtt_stats.rs");
+        let (prod, _) = src
+            .split_once("\n#[cfg(test)]\nmod tests")
+            .expect("rolling_rtt_stats.rs must contain tests module");
+        let start = prod
+            .find("fn sample_aggregate()")
+            .expect("sample_aggregate missing");
+        let end = start
+            + prod[start..]
+                .find("\n}\n")
+                .expect("sample_aggregate end missing");
+        let body = &prod[start..end];
+        assert!(
+            body.contains("median_inflation_from_snapshot(&snap)"),
+            "sample_aggregate must reuse its single snapshot"
+        );
+        assert!(
+            !body.contains("cross_connection_median_inflation()"),
+            "sample_aggregate must not take a second SHADOW_RTT_REGISTRY snapshot"
         );
     }
 }

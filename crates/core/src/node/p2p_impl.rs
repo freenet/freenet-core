@@ -1020,16 +1020,15 @@ impl NodeP2P {
         // accidentally firing DNS traffic and perturbing
         // timing-sensitive multi-node tests. It also avoids
         // surprising opt-out operators with default Cloudflare hits.
-        let reference_ping_enabled = config.config.telemetry.enabled
-            && !config.config.telemetry.is_test_environment
-            && config.config.telemetry.reference_ping_enabled;
+        let shadow_telemetry_enabled =
+            config.config.telemetry.enabled && !config.config.telemetry.is_test_environment;
+        let reference_ping_enabled =
+            shadow_telemetry_enabled && config.config.telemetry.reference_ping_enabled;
         // Phase 1.6 OS-interface-tx probe (#4074): same opt-in gating as
         // reference-ping (telemetry on + not a test env + flag set). It
         // reads /proc/net/dev at 1Hz, so it must not fire on dev machines
         // or in CI by default.
-        let iface_tx_enabled = config.config.telemetry.enabled
-            && !config.config.telemetry.is_test_environment
-            && config.config.telemetry.iface_tx_enabled;
+        let iface_tx_enabled = shadow_telemetry_enabled && config.config.telemetry.iface_tx_enabled;
         // A handle, not a string: a non-gateway node learns its external
         // address only after joining, and the long-running emitters below read
         // the current id on every emission. The one-shot startup events
@@ -1040,10 +1039,6 @@ impl NodeP2P {
         // below, but the payload-mix aggregator is spawned later (it needs
         // `op_manager`, which does not exist yet).
         let payload_mix_peer_id = local_peer_id.clone();
-        crate::transport::rolling_rtt_stats::spawn_aggregator(
-            local_peer_id.clone(),
-            &background_task_monitor,
-        );
         // Load per-node persisted daily/monthly transfer totals on a blocking
         // thread before starting the 1 Hz bandwidth sampler that feeds them (#6375).
         let transfer_totals = crate::transport::transfer_totals::SharedTransferTotals::load_async(
@@ -1052,22 +1047,13 @@ impl NodeP2P {
             crate::transport::TRANSPORT_METRICS.cumulative_bytes_received(),
         )
         .await;
-        // Feeds the dashboard's bandwidth chart (#5152): two atomic loads
-        // under an uncontended lock per second, into a fixed-size buffer.
-        crate::transport::bandwidth_history::spawn_sampler(
-            &background_task_monitor,
+        // Single coalesced 1 Hz task driving dashboard bandwidth history,
+        // transfer totals, and (when telemetry is active) the three shadow
+        // telemetry aggregators (RTT, demand, outbound-class).
+        spawn_telemetry_and_bandwidth_sampler(
+            local_peer_id.clone(),
+            shadow_telemetry_enabled,
             Some(Arc::downgrade(&transfer_totals)),
-        );
-        // Phase 1.6 demand + outbound-class aggregators (#4074). Both are
-        // always-on like the RTT aggregator: they only read atomics + the
-        // bandwidth handle and emit one OTLP event per second each (no
-        // I/O). Observation only.
-        crate::transport::shadow_demand::spawn_demand_aggregator(
-            local_peer_id.clone(),
-            &background_task_monitor,
-        );
-        crate::transport::shadow_demand::spawn_outbound_class_aggregator(
-            local_peer_id.clone(),
             &background_task_monitor,
         );
         if reference_ping_enabled {
@@ -1095,31 +1081,23 @@ impl NodeP2P {
         )?);
         op_manager.ring.attach_op_manager(&op_manager);
 
-        // Fan-out payload-mix rollup (#3335): which arm of the payload
-        // selection put bytes on the wire (delta vs each of the four
-        // full-state fallbacks), and which contracts those full states belong
-        // to. Always-on and observation-only, same as the shadow aggregators
-        // above. Spawned HERE rather than with them because it reads this
-        // node's own accumulator, which lives on `op_manager` — a process
-        // global would let one node's ticker drain another's records.
-        crate::node::network_bridge::broadcast_payload_mix::spawn_payload_mix_aggregator(
-            op_manager.payload_mix.clone(),
-            payload_mix_peer_id.clone(),
-            &background_task_monitor,
-        );
-
-        // Outbound message-kind census (#4956): the payload mix above covers
-        // only update fan-out, which a paired measurement against
-        // `resource_utilization` found to be roughly a quarter of what a node
-        // actually sends. This one covers every non-stream message, so the
-        // arms SUM to the node's message traffic and the residual against
-        // `cumulative_bytes_sent` names the transport overhead instead of
-        // hiding it. Same per-`op_manager` reasoning as above.
-        crate::node::network_bridge::outbound_message_mix::spawn_outbound_mix_aggregator(
-            op_manager.outbound_mix.clone(),
-            payload_mix_peer_id,
-            &background_task_monitor,
-        );
+        // Fan-out payload-mix (#3335) and outbound message-kind (#4956)
+        // rollups: pure OTLP-only periodic emitters backed by strictly bounded
+        // per-node accumulators on `op_manager`. Only spawned when telemetry
+        // is enabled outside test environments so disabled peers do not carry
+        // idle rollup timer tasks.
+        if shadow_telemetry_enabled {
+            crate::node::network_bridge::broadcast_payload_mix::spawn_payload_mix_aggregator(
+                op_manager.payload_mix.clone(),
+                payload_mix_peer_id.clone(),
+                &background_task_monitor,
+            );
+            crate::node::network_bridge::outbound_message_mix::spawn_outbound_mix_aggregator(
+                op_manager.outbound_mix.clone(),
+                payload_mix_peer_id,
+                &background_task_monitor,
+            );
+        }
 
         // `auto_update_state` (#5975): the updater's state as the binary read
         // it at startup, once per start. Sending is a no-op unless the
@@ -1263,6 +1241,53 @@ impl NodeP2P {
             shutdown_tx,
         ))
     }
+}
+
+/// Spawn the single coalesced 1 Hz task that drives dashboard bandwidth
+/// history, persisted transfer totals, and (when `shadow_telemetry_enabled`)
+/// the three shadow telemetry aggregators (`RttAggregator`, `DemandAggregator`,
+/// `OutboundClassAggregator`).
+///
+/// Tick 0 fires immediately to record the initial bandwidth baseline and align
+/// the shadow aggregators' starting counters; subsequent ticks run once per
+/// [`crate::transport::bandwidth_history::SAMPLE_INTERVAL`]. Registered with
+/// [`BackgroundTaskMonitor`] and runs until aborted on node teardown.
+fn spawn_telemetry_and_bandwidth_sampler(
+    local_peer_id: crate::tracing::telemetry::TelemetryPeerId,
+    shadow_telemetry_enabled: bool,
+    transfer_totals: Option<
+        std::sync::Weak<crate::transport::transfer_totals::SharedTransferTotals>,
+    >,
+    monitor: &BackgroundTaskMonitor,
+) {
+    let handle = tokio::spawn(async move {
+        let mut ticker =
+            tokio::time::interval(crate::transport::bandwidth_history::SAMPLE_INTERVAL);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+        // Immediate first tick: seed bandwidth history baseline and align
+        // shadow aggregators without emitting a zero-interval sample.
+        ticker.tick().await;
+        crate::transport::bandwidth_history::sample_once(transfer_totals.as_ref());
+        let mut shadow = shadow_telemetry_enabled.then(|| {
+            (
+                crate::transport::rolling_rtt_stats::RttAggregator::new(),
+                crate::transport::shadow_demand::DemandAggregator::new(),
+                crate::transport::shadow_demand::OutboundClassAggregator::new(),
+            )
+        });
+
+        loop {
+            ticker.tick().await;
+            crate::transport::bandwidth_history::sample_once(transfer_totals.as_ref());
+            if let Some((rtt, demand, outbound_class)) = &mut shadow {
+                rtt.tick(&local_peer_id);
+                demand.tick(&local_peer_id);
+                outbound_class.tick(&local_peer_id);
+            }
+        }
+    });
+    monitor.register("telemetry_and_bandwidth_sampler", handle);
 }
 
 #[cfg(test)]
@@ -1651,5 +1676,79 @@ mod tests {
         // Clean up the sleeping tasks
         h1.abort();
         h2.abort();
+    }
+
+    /// Coalesced 1 Hz sampler must stay alive across a full 60-second rollup
+    /// cycle in both telemetry-enabled and telemetry-disabled modes without
+    /// triggering a fatal `BackgroundTaskMonitor` exit.
+    #[tokio::test(start_paused = true)]
+    async fn coalesced_telemetry_and_bandwidth_sampler_survives_rollup_cycle() {
+        for telemetry_enabled in [false, true] {
+            let monitor = BackgroundTaskMonitor::new();
+            let peer_id = crate::tracing::telemetry::TelemetryPeerId::fixed("test-peer");
+            spawn_telemetry_and_bandwidth_sampler(peer_id, telemetry_enabled, None, &monitor);
+
+            let mut exit = std::pin::pin!(monitor.wait_for_any_exit());
+            tokio::time::advance(Duration::from_secs(65)).await;
+            let still_running = tokio::time::timeout(Duration::from_millis(50), &mut exit)
+                .await
+                .is_err();
+            assert!(
+                still_running,
+                "coalesced 1 Hz sampler must remain alive (telemetry_enabled={telemetry_enabled})"
+            );
+        }
+    }
+
+    /// Wiring pin: `NodeP2P::build` must use the single coalesced 1 Hz sampler
+    /// rather than four separate 1 Hz tasks, and must gate the payload/outbound
+    /// mix rollup tasks on `shadow_telemetry_enabled`.
+    #[test]
+    fn build_uses_coalesced_sampler_and_gates_telemetry_rollups() {
+        let all = include_str!("p2p_impl.rs");
+        let production = &all[..all
+            .find("\n#[cfg(test)]\nmod tests {")
+            .expect("test module not located")];
+        let code: String = production
+            .lines()
+            .map(|line| line.split_once("//").map_or(line, |(code, _)| code))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let start = code
+            .find("pub(crate) async fn build<")
+            .expect("NodeP2P::build not found");
+        let (build, _) = code[start..]
+            .split_once("\n    }\n")
+            .expect("could not locate the end of NodeP2P::build");
+
+        assert!(
+            build.contains("spawn_telemetry_and_bandwidth_sampler("),
+            "NodeP2P::build must spawn the coalesced 1 Hz sampler"
+        );
+        for legacy in [
+            "rolling_rtt_stats::spawn_aggregator(",
+            "bandwidth_history::spawn_sampler(",
+            "shadow_demand::spawn_demand_aggregator(",
+            "shadow_demand::spawn_outbound_class_aggregator(",
+        ] {
+            assert!(
+                !build.contains(legacy),
+                "NodeP2P::build must not spawn legacy separate 1 Hz task: {legacy}"
+            );
+        }
+
+        let gate_pos = build
+            .find("if shadow_telemetry_enabled {")
+            .expect("NodeP2P::build must gate payload/outbound mix aggregators");
+        let payload_pos = build
+            .find("spawn_payload_mix_aggregator(")
+            .expect("payload mix aggregator missing");
+        let outbound_pos = build
+            .find("spawn_outbound_mix_aggregator(")
+            .expect("outbound mix aggregator missing");
+        assert!(
+            gate_pos < payload_pos && payload_pos < outbound_pos,
+            "payload/outbound mix aggregators must live inside the shadow_telemetry_enabled gate"
+        );
     }
 }
