@@ -7675,7 +7675,7 @@ mod tests {
             op_manager
                 .ring
                 .outstanding_resync_requests
-                .consume(*key.id(), sender_addr),
+                .consume(*key.id(), sender_addr, 0),
             "the helper must have recorded the outstanding request, so the \
              matching ResyncResponse is authorized once (#4864 round-8)"
         );
@@ -7769,7 +7769,7 @@ mod tests {
             op_manager
                 .ring
                 .outstanding_resync_requests
-                .consume(*key.id(), sender_addr),
+                .consume(*key.id(), sender_addr, 0),
             "the outstanding record must still be present before the response lands"
         );
 

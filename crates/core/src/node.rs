@@ -6478,13 +6478,14 @@ async fn handle_interest_sync_message(
             // consume-on-first-match makes replay dead, and a stale (TTL-expired)
             // or absent entry drops the response without running WASM. Mixed-version
             // safe: an old peer only ever answers OUR request, so a legit response
-            // always has an entry unless it raced the 60s TTL (anti-entropy heals
-            // that corner).
-            if !op_manager
-                .ring
-                .outstanding_resync_requests
-                .consume(*key.id(), source)
-            {
+            // always has an entry unless it arrived past its deadline (60s plus
+            // its own transfer time at the transport's slowest stream rate,
+            // #6582; anti-entropy heals that corner).
+            if !op_manager.ring.outstanding_resync_requests.consume(
+                *key.id(),
+                source,
+                (state_bytes.len() + summary_bytes.len()) as u64,
+            ) {
                 crate::config::GlobalTestMetrics::record_resync_response_unsolicited();
                 tracing::debug!(
                     from = %source,
@@ -10621,6 +10622,20 @@ mod tests {
         assert!(
             region[consume..(consume + 120).min(region.len())].contains(".consume("),
             "the correlation must be a require-and-consume (.consume), not a peek"
+        );
+        // #6582: the deadline is sized from the response, so the call must pass
+        // the received length (state plus summary). Bounded to the call's own
+        // argument list: from the receiver up to the `) {` that opens the
+        // rejection branch.
+        let call_end = region[consume..]
+            .find(") {")
+            .expect("the consume call must be the `if !..` condition")
+            + consume;
+        let call = &region[consume..call_end];
+        assert!(
+            call.contains("state_bytes.len() + summary_bytes.len()"),
+            "consume must receive the response's size (state plus summary) so a \
+             large response gets its size-based deadline (#6582), got: {call}"
         );
     }
 

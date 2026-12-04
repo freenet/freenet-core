@@ -1728,9 +1728,10 @@ impl Ring {
             ring.resync_response_limiter.cleanup();
             ring.resync_response_global_limiter.cleanup();
 
-            // Reap outstanding-ResyncRequest correlation entries past their TTL
-            // (#4864 round-8) so a burst of requests whose responses never arrive
-            // cannot pin the map past OUTSTANDING_RESYNC_TTL.
+            // Reap outstanding-ResyncRequest correlation entries (#4864 round-8)
+            // once no response could still be accepted against them (about 85
+            // min, `resync_rate_limit::outstanding_reap_age`, #6582) so requests
+            // whose responses never arrive do not stay in the map.
             ring.outstanding_resync_requests.cleanup();
 
             // Sweep idle stranded-recovery buckets (#5846) so the per-requester
