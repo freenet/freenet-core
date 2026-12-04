@@ -10168,13 +10168,15 @@ fn test_relay_route_events_multihop() {
             num_nodes, // nodes
             3,         // ring_max_htl
             1,         // rnd_if_htl_above
-            // max_connections — deliberately LOW. A sparse mesh keeps requesters
-            // >=2 hops from the few holders, so GET/PUT requests forward through a
-            // non-holding relay and fire the route-event hooks. We assert only
-            // that the hooks fire, NOT that every GET resolves, so sparsity (which
-            // would fail a coverage assertion) is exactly what we want here.
-            4, // max_connections
-            3, // min_connections
+            // max_connections: one per peer (#6599). A smaller cap lets the
+            // first joiners fill each other's slots and shut the late joiners
+            // out for good; with one slot per peer no node can be full while
+            // another is unconnected. Sparsity comes from min_connections: few
+            // holders and 3-link nodes still leave requesters >=2 hops from a
+            // holder, so GET/PUT requests forward through a non-holding relay.
+            // We assert only that the hooks fire, NOT that every GET resolves.
+            num_nodes + 1, // max_connections
+            3,             // min_connections
             SEED,
         )
         .await
@@ -10228,7 +10230,7 @@ fn test_relay_route_events_multihop() {
     assert!(
         get_route_after > get_route_baseline,
         "RELAY_GET_ROUTE_EVENT_COUNT did not advance — in a sparse {num_nodes}-node \
-         mesh (max_connections=4) at least one GET must forward through a relay that \
+         mesh (min_connections=3) at least one GET must forward through a relay that \
          feeds a route event to the local Router (a NotFound reply counts too). \
          Baseline: {get_route_baseline}, after: {get_route_after}."
     );

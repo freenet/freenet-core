@@ -7897,3 +7897,130 @@ async fn resolve_unconnected_outbound_target_uses_registered_peer_only_for_match
         "unresolvable outbound request calls completed(tx), clearing registered target peer"
     );
 }
+
+/// Runs `nodes` joiners, all started at once, against one gateway with
+/// `max_connections` and `min_connections`, no operations, gateways marked
+/// native (the simulation default). Waits up to `bound` for every peer to
+/// have a ring connection, then `hold` more, and returns how the wait ended
+/// and the peers with no ring connection at the end.
+fn join_liveness(
+    name: &'static str,
+    seed: u64,
+    nodes: usize,
+    max_connections: usize,
+    min_connections: usize,
+    bound: Duration,
+    hold: Duration,
+) -> (
+    Option<crate::node::testing_impl::JoinConvergence>,
+    Vec<crate::node::testing_impl::NodeLabel>,
+) {
+    use crate::node::testing_impl::SimNetwork;
+    use crate::ring::PeerConnectionBackoff;
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let mut sim = rt.block_on(SimNetwork::new(
+        name,
+        1,
+        nodes,
+        3,
+        1,
+        max_connections,
+        min_connections,
+        seed,
+    ));
+    // An isolated joiner's retry cadence is the connect-failure backoff; CI
+    // sets FREENET_BACKOFF_BASE_SECS=5, so pin the production default.
+    sim.with_connect_backoff_base(PeerConnectionBackoff::DEFAULT_BASE_INTERVAL);
+    sim.wait_for_join_convergence_before_ops(1.0, bound);
+    let result = sim.run_controlled_simulation(
+        seed,
+        Vec::new(),
+        bound + hold + Duration::from_secs(60),
+        hold,
+    );
+    assert!(
+        result.turmoil_result.is_ok(),
+        "[{name}] simulation must complete: {:?}",
+        result.turmoil_result.err()
+    );
+    assert_eq!(
+        result.node_rings.len(),
+        nodes + 1,
+        "[{name}] every node started"
+    );
+    let mut unconnected: Vec<_> = result
+        .node_rings
+        .iter()
+        .filter(|(_, ring)| ring.connection_manager.connection_count() == 0)
+        .map(|(label, _)| label.clone())
+        .collect();
+    unconnected.sort_by_key(|label| label.to_string());
+    (result.join_convergence, unconnected)
+}
+
+/// Every node of a small simulated network gets into the ring and stays in
+/// it, when `max_connections` gives one slot per peer (#6599).
+///
+/// With a smaller cap a small simulation can shut its last joiners out for
+/// good: the gateway's start-up ramp admits five joiners a second, so the
+/// joiners land in waves, the first wave fills each other's slots, and every
+/// peer a later joiner's CONNECT can reach refuses it at its cap.
+///
+/// Measured, no operations. These tests with max_connections 4 instead of
+/// `nodes + 1`: all three seeds fail (6 of 16 peers joined at 60 s); with 8,
+/// seed `0xC0DE_B0CA_0040` fails (15 of 16) and seeds 1 and 2 pass. The same
+/// 15 nodes on seed `0xC0DE_B0CA_0040` for 600 s: at max 4, 10 nodes never
+/// got a ring connection; at 5, seven; at 8, one; at 12 and 17, none. At 11,
+/// 12 and 16, seeds 1 to 4 all converged at the first poll.
+/// 6 nodes at max 4 (min 2), 300 s: the last joiner never got in on 5 of 6
+/// seeds; at 5, every seed converged.
+///
+/// Production runs max 64 in a network far larger than any simulation, so
+/// this is a limit of small simulations, and the sims that hit it were
+/// restated with one slot per peer. A peer refuses at `max_connections - 1`
+/// links plus reservations, so with one slot per peer no peer can be full
+/// while another is unconnected to it.
+///
+/// The bound: at one slot per peer every seed measured converged at the
+/// barrier's first poll (5 s after the client's 3 s start). The ramp seats
+/// the 15 joiners in three one-second windows, and a refused QUIC Initial is
+/// retransmitted at 0.3, 0.6 and 1.2 s, so the last wave is admitted by about
+/// 3.3 s. 60 s leaves room for a joiner that loses one CONNECT and waits out
+/// the default connect backoff, and is far inside the time an isolated joiner
+/// stays isolated (the whole run). The hold then checks that no node drops
+/// back to zero.
+macro_rules! join_liveness_test {
+    ($($test:ident: $seed:expr),+ $(,)?) => {$(
+        #[test]
+        fn $test() {
+            let nodes = 15;
+            let (convergence, unconnected) = join_liveness(
+                concat!("join-liveness-", stringify!($test)),
+                $seed,
+                nodes,
+                nodes + 1,
+                3,
+                Duration::from_secs(60),
+                Duration::from_secs(300),
+            );
+            let convergence = convergence.expect("the run waited for join convergence");
+            assert!(
+                convergence.reached,
+                "not every peer reached a ring connection within 60 s: {convergence:?}"
+            );
+            assert!(
+                unconnected.is_empty(),
+                "peers with no ring connection after the hold: {unconnected:?}"
+            );
+        }
+    )+};
+}
+
+join_liveness_test! {
+    every_node_joins_the_ring_with_one_slot_per_peer: 0xC0DE_B0CA_0040,
+    every_node_joins_the_ring_with_one_slot_per_peer_seed_1: 1,
+    every_node_joins_the_ring_with_one_slot_per_peer_seed_2: 2,
+}

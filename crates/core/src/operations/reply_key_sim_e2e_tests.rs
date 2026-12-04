@@ -808,8 +808,15 @@ fn relay_get_forwarding_to_a_mismatching_hop_is_a_failed_attempt() {
     // The seed and the mismatching node's index are chosen so that the request
     // reaches it through a relay (checked by the preconditions below).
     let seed: u64 = 0x6880_0002_0003;
-    let mismatch_node: usize = 4;
-    let topo = relay_topo(mismatch_node);
+    let mismatch_node: usize = 8;
+    // One connection slot per peer, so no node can be full while another is
+    // unconnected (#6599: at 3 the last joiner never got in). Ten nodes, so
+    // the requester is still not adjacent to every node (at six it was).
+    let topo = Topo {
+        nodes: 10,
+        max_connections: 11,
+        ..relay_topo(mismatch_node)
+    };
     let (contract, claimed) = contract_pair(0xB2);
     let requested = contract.key();
     seam::clear(requested.id());
@@ -1100,7 +1107,9 @@ fn relay_forwarding_a_probe_to_a_mismatching_holder_does_not_launder_its_claim()
         network: "reply-key-put-probe-relay",
         seed: 0x0688_0000_2003,
         nodes: 6,
-        max_connections: 3,
+        // One connection slot per peer, so no node can be full while another
+        // is unconnected (#6599: at 3 the holder, the last joiner, never got in).
+        max_connections: 7,
         holder: 6,
         // Only a gateway's probe passes the version gate in simulations (see
         // `probe_reconciles`), so the gateway is the prober.
