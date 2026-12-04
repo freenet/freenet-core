@@ -43,8 +43,8 @@
 //!   comparison that finds the edge still stale while the attempt is
 //!   undelivered leaves the attempt pending and is counted in
 //!   [`FutileRepairSnapshot::outcomes_undelivered`]. The exemption is bounded:
-//!   after [`UNDELIVERED_FAILURE_LIMIT`] streamed legs to the peer failed while
-//!   a repair was pending (each failed leg spent the byte budget), or after
+//!   after [`UNDELIVERED_FAILURE_LIMIT`] streamed legs of this contract to the
+//!   peer failed while a repair was pending, or after
 //!   [`UNDELIVERED_GRACE`] with no delivery at all, stale comparisons are
 //!   judged anyway. Before this (#6574) every
 //!   heartbeat counted a heal still waiting in the queue as futile, so a paced
@@ -339,11 +339,17 @@ struct EdgeState {
     /// repair attempt was pending, since the last delivery or convergence.
     /// Failures with no attempt pending (ordinary fan-out during a congestion
     /// spell) are not counted, so they cannot make a later attempt be judged
-    /// before its own heal has left the queue. Cleared together with
-    /// `undelivered_since`, and like it deliberately NOT cleared by a futile
-    /// settlement: once the limit is reached, later attempts' stale
-    /// comparisons are judged at once until a delivery or convergence shows
-    /// the peer can receive our state again.
+    /// before its own heal has left the queue. Any streamed leg of this
+    /// contract to the peer counts, not only the heal: the queue keeps one
+    /// entry per (contract, peer), so whichever leg is sent stands in for the
+    /// heal, the same way any delivered leg counts as its delivery. Cleared
+    /// together with `undelivered_since`, and like it deliberately NOT cleared
+    /// by a futile settlement: once the limit is reached, later attempts'
+    /// stale comparisons are judged at once until a delivery or convergence
+    /// shows the peer can receive our state again. So a peer that recovers
+    /// after three failures is still judged until a leg reaches it, which for
+    /// a quiet, paced contract can take one leg interval; the eventual
+    /// delivery and converged verdict then clear the count and the streak.
     failed_deliveries: u8,
     /// Futile outcomes back-to-back; reset to zero by one converged verdict.
     consecutive_futile: u32,
@@ -1593,6 +1599,52 @@ mod tests {
         assert_eq!(snap.futile, 0, "the run restarted at convergence");
         assert_eq!(snap.futile_undelivered_expired, 0);
         assert_eq!(snap.outcomes_undelivered, 1);
+    }
+
+    /// The failure count survives quarantine: a dead peer's re-probe after the
+    /// cooldown is judged on its first stale comparison and re-quarantines the
+    /// edge, so the cooldown keeps doubling instead of restarting from fresh
+    /// failures each time. A change that resets the count on a futile
+    /// settlement fails here.
+    #[test]
+    fn a_dead_peer_is_requarantined_after_the_cooldown() {
+        let detector = FutileRepairDetector::with_capacity(16);
+        let mut now = t0();
+        let key = contract(1);
+        let p = peer(1);
+        let heartbeat = Duration::from_secs(300);
+        let mut rounds = 0;
+        while detector.snapshot().would_quarantine == 0 {
+            rounds += 1;
+            assert!(rounds < 50, "a dead peer must be quarantined");
+            if detector.try_begin_repair_attempt(&key, &p, now, false) {
+                detector.record_state_delivery_failed(&key, &p);
+            }
+            now += heartbeat;
+            detector.record_repair_outcome(&key, &p, false, OutcomeEvidence::Verdict, now);
+        }
+        let after = now + QUARANTINE_MAX_COOLDOWN * 2;
+        assert!(
+            detector.try_begin_repair_attempt(&key, &p, after, false),
+            "the cooldown has expired, so the re-probe is allowed"
+        );
+        let futile_before = detector.snapshot().futile;
+        detector.record_repair_outcome(
+            &key,
+            &p,
+            false,
+            OutcomeEvidence::Verdict,
+            after + heartbeat,
+        );
+        assert_eq!(
+            detector.snapshot().futile,
+            futile_before + 1,
+            "the re-probe is judged at once"
+        );
+        assert!(
+            !detector.try_begin_repair_attempt(&key, &p, after + heartbeat * 2, false),
+            "the edge is quarantined again"
+        );
     }
 
     /// #6574 residual: after the cooldown, a re-probe that has not been
