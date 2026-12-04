@@ -9215,13 +9215,16 @@ mod tests {
         let _handles = sim
             .start_with_rand_gen::<rand::rngs::SmallRng>(SEED, 1, 3)
             .await;
-        // Run until both facts hold, up to 60 s of virtual time: a datagram
-        // to or from node 2 was dropped, and the gateway accepted a peer other
-        // than node 2 (only node 1 can reach it). The short real sleep lets
-        // the node tasks run between steps; the loop waits on the condition,
-        // not on how long that takes.
+        // Run until both facts hold: a datagram to or from node 2 was
+        // dropped, and the gateway accepted a peer other than node 2 (only
+        // node 1 can reach it). Both come from the nodes' startup handshakes
+        // (node 2's intro, node 1's join), not from a periodic task, so they
+        // follow within a few steps. The loop is bounded by REAL time
+        // because those tasks also run on tokio's unpaused clock; 30 s is
+        // far above the few hundred milliseconds measured.
+        let real_start = std::time::Instant::now();
         let mut accepted = 0;
-        for _ in 0..600 {
+        while real_start.elapsed() < Duration::from_secs(30) {
             accepted = gateway_accepted(&connected_addrs(&logs).await, gateway, node2);
             if accepted > 0 && injector.lock().unwrap().stats.messages_dropped_crash > 0 {
                 break;

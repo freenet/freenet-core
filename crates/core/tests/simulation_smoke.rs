@@ -601,20 +601,22 @@ async fn test_partition_injection_bridge() {
     let fault_config = FaultConfig::builder().partition(partition).build();
     sim.with_fault_injection(fault_config);
 
-    // Run until the partition has dropped a datagram, up to 60 s of virtual
-    // time. Once formed, this network is silent: on VirtualTime the
-    // transport sends no keepalive (`VirtualTime::supports_keepalive`), so
-    // the first datagram after the handshakes is the gateway's
-    // connection-maintenance tick, a ConnectRequest routed through a node
-    // (measured at 15.4 s and 15.7 s of virtual time in two runs). That
-    // task waits on tokio's clock, which this test does not pause: it starts
-    // 2 s of real time after the node, then waits 5 s +-20% of real time per
-    // tick while below `min_connections` (60 s once above). `let_network_run`
-    // spends at least 10 ms of real time per 100 ms of virtual time, so the
-    // first tick comes within about 20 s of virtual time; the cap is three
-    // times that. The partition was installed after start, by replacing the
-    // injector; it must drop datagrams across the cut, not merely be
-    // recorded (#6496). Read before clearing, which resets the counters.
+    // Run until the partition has dropped a datagram, bounded by REAL time.
+    // Once formed, this network is silent on VirtualTime: the transport
+    // sends no keepalive (`VirtualTime::supports_keepalive`), and this
+    // manual path has no way to trigger a chosen operation (the event
+    // generator's operations are random). The first datagram after the
+    // handshakes is the gateway's connection-maintenance tick, a
+    // ConnectRequest routed through a node (measured at 15.4 s and 15.7 s
+    // of virtual time on a loaded machine). That task runs on tokio's clock,
+    // which this test does not pause, so it is bounded in real time, not
+    // virtual: it starts 2 s after the node, and its next tick follows
+    // within 6 s (5 s +-20%) below `min_connections` or 60 s at or above
+    // it. 90 s of real time covers the first two ticks either way, however
+    // fast virtual time runs. The partition was installed after start, by
+    // replacing the injector; it must drop datagrams across the cut, not
+    // merely be recorded (#6496). Read before clearing, which resets the
+    // counters.
     let read_stats = || {
         freenet::dev_tool::get_fault_injector("partition-test")
             .expect("the network has a fault injector")
@@ -623,15 +625,17 @@ async fn test_partition_injection_bridge() {
             .stats
             .clone()
     };
-    let mut ran = Duration::ZERO;
-    while read_stats().messages_dropped_partition == 0 && ran < Duration::from_secs(60) {
-        let_network_run(&mut sim, Duration::from_secs(2)).await;
-        ran += Duration::from_secs(2);
+    let real_start = std::time::Instant::now();
+    let limit = Duration::from_secs(90);
+    while read_stats().messages_dropped_partition == 0 && real_start.elapsed() < limit {
+        let_network_run(&mut sim, Duration::from_secs(1)).await;
     }
+    let ran = real_start.elapsed();
     let stats = read_stats();
     assert!(
         stats.messages_dropped_partition > 0,
-        "the partition must drop datagrams between its sides within {ran:?}: {stats:?}"
+        "the partition must drop datagrams between its sides within {ran:?} of real \
+         time: {stats:?}"
     );
     sim.clear_fault_injection();
 
