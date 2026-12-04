@@ -6957,6 +6957,13 @@ pub(super) async fn broadcast_to_single_peer(
                         "Broadcast stream completed successfully"
                     );
                 } else {
+                    // #6574: the leg spent the contract's byte budget and did
+                    // not arrive. Enough of these on one edge let a pending
+                    // repair be judged without a delivery, so a peer whose
+                    // streams never complete is still quarantined.
+                    op_manager
+                        .interest_manager
+                        .record_state_delivery_failed(&key, &peer_key);
                     tracing::debug!(
                         tx = %update_tx,
                         peer = %peer_addr,
@@ -8072,9 +8079,11 @@ mod tests {
 
     /// #6574: the futile-repair detector judges an anti-entropy repair only
     /// once a leg carrying our state was delivered, so the production delivery
-    /// hooks are its only input. If one is dropped, every edge on that path
-    /// stays "undelivered" and quarantine silently stops working until
-    /// `UNDELIVERED_GRACE` (the failure looks exactly like the guard working),
+    /// hooks are its only input. If the delivery hook is dropped, every edge
+    /// on that path stays "undelivered" and quarantine silently stops working
+    /// until `UNDELIVERED_GRACE`; if the failure hook is dropped, a peer whose
+    /// streams never complete escapes quarantine just as long (either failure
+    /// looks exactly like the guard working),
     /// and the detector's unit tests stay green because they call the hook
     /// directly. So pin each call, in its branch, at statement position:
     ///
@@ -8082,6 +8091,8 @@ mod tests {
     ///   or timed-out stream never counts;
     /// * inline leg: right after the budget commit in the `if res.is_ok() {`
     ///   arm, never in the error arm;
+    /// * failed streamed leg: first statement of the `else` arm of
+    ///   `if delivered {`;
     /// * simulation fan-out (`p2p_protoc/broadcast.rs`): first statement after
     ///   `send_success += 1;` in the success arm. The simulation's stream send
     ///   has no completion signal, so there "delivered" means "send accepted".
@@ -8120,6 +8131,18 @@ mod tests {
                  claim.commit_wire_bytes(inline_wire_bytes);}}{HOOK}"
             )),
             "the inline hook must follow the budget commit in `if res.is_ok() {{`"
+        );
+
+        const FAIL_HOOK: &str =
+            "op_manager.interest_manager.record_state_delivery_failed(&key,&peer_key);";
+        assert_eq!(
+            queue.matches(FAIL_HOOK).count(),
+            1,
+            "broadcast_to_single_peer must call the failure hook exactly once"
+        );
+        assert!(
+            queue.contains(&format!("}}else{{{FAIL_HOOK}tracing::debug!(tx=%update_tx,peer=%peer_addr,timeout_secs=completion_timeout")),
+            "the failure hook must be the first statement of the failed-stream arm"
         );
 
         let sim = compact_production(include_str!("p2p_protoc/broadcast.rs"));
