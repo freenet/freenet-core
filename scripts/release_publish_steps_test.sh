@@ -495,6 +495,27 @@ print("latest" in meta, "minor" in meta, names.index("Move the floating tags") >
 ' "$DOCKER_YML")" "False False True"
 
 echo
+# --- cross-compile.yml: the draft-verify step runs the binary it extracts ------
+#
+# Release archives store freenet as mode 0644 (the updater and the install
+# scripts set the mode themselves). This step extracted it and ran it at once,
+# so the 0.2.172 cut failed here with exit 126 before verifying anything. The
+# stand-in binary below is packed exactly that way and records its argv, so the
+# case fails if the step stops making it executable or stops running it.
+VERIFY="$TEST_TMP/verify-draft"
+if load_step "$CROSS_YML" attach-to-release "Verify the draft's signature set with this release's binary" "$VERIFY"; then
+    mkdir -p "$VERIFY/pack"
+    printf '#!/usr/bin/env bash\nprintf "%%s\\n" "$*" > "%s"\necho "OK: stand-in verify"\n' \
+        "$VERIFY/ran" > "$VERIFY/pack/freenet"
+    chmod 0644 "$VERIFY/pack/freenet"
+    tar -czf "$VERIFY/work/freenet-x86_64-unknown-linux-musl.tar.gz" -C "$VERIFY/pack" freenet
+    rc=$(run_step "$VERIFY" GITHUB_REF=refs/tags/v0.2.99 GITHUB_ENV="$VERIFY/github_env")
+    check "Verify draft: runs the extracted 0644 binary (exit status)" "$rc" 0
+    check "Verify draft: the binary was invoked as verify-release --expect release" \
+        "$(sed -E 's#verify-release [^ ]+ #verify-release DIR #' "$VERIFY/ran" 2>/dev/null)" \
+        "verify-release DIR --expect release"
+fi
+
 if [[ "$FAILURES" -ne 0 ]]; then
     echo "FAILED: $FAILURES check(s)" >&2
     exit 1

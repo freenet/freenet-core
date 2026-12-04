@@ -1010,6 +1010,10 @@ jobs:
           ls -l "$DRAFT_DIR"
           BIN_DIR="$(mktemp -d)"
           tar -xzf freenet-x86_64-unknown-linux-musl.tar.gz -C "$BIN_DIR" freenet
+          # The archive stores freenet as mode 0644 (the updater and install
+          # scripts set the mode themselves), so it must be made executable
+          # here. The 0.2.172 cut failed at this step with exit 126.
+          chmod +x "$BIN_DIR/freenet"
           "$BIN_DIR/freenet" verify-release "$DRAFT_DIR" --expect release
 
       # #6564. The fleet updates FROM the previous release, so ITS verifier
@@ -1055,6 +1059,7 @@ jobs:
               || { echo "::error::could not download v$1's freenet-x86_64-unknown-linux-musl.tar.gz" >&2; return 1; }
             tar -xzf "$d/freenet-x86_64-unknown-linux-musl.tar.gz" -C "$d" freenet \
               || { echo "::error::could not extract freenet from v$1's tarball" >&2; return 1; }
+            chmod +x "$d/freenet"   # stored as 0644 in the archive; see the step above
             echo "$d/freenet"
           }
           PREV_BIN=/nonexistent
