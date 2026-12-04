@@ -32,8 +32,9 @@
 //!      back through the live delegate stack.
 //!
 //! The local `POST /v1/hosted/pull-import` endpoint is NOT driven here: its
-//! outbound HTTPS fetch is locked to `https://try.freenet.org` (a strict SSRF
-//! allowlist), so it cannot be exercised against a loopback-bound test server.
+//! outbound HTTPS fetch is locked to the hosting node's public hostnames (a
+//! strict SSRF allowlist), so it cannot be exercised against a loopback-bound
+//! test server.
 //! Its gate + allowlist are covered by the `hosted_migrate` unit tests. To prove
 //! the pulled bundle is a real, importable bundle we feed it into the existing
 //! `POST /v1/import` endpoint directly (the same import `pull-import` would drive

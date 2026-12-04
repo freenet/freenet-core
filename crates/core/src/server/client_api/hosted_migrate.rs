@@ -129,6 +129,11 @@ const MIGRATION_PULL_TIMEOUT_SECS: u64 = 30;
 /// extend. It names the production hosting node's two hostnames: the hosted
 /// page sends its own origin as `source`, and the node is served as
 /// web.freenet.org and, under its older name, try.freenet.org.
+///
+/// Keep it in step with the hosting node's public hostnames. Every name here
+/// must resolve straight to the hosting node with TLS terminated there, never
+/// through a proxy such as a CDN: the pull response carries the bundle and its
+/// decryption key, so whoever terminates TLS for a listed name can read it.
 const ALLOWED_MIGRATION_HOSTS: &[&str] = &["web.freenet.org", "try.freenet.org"];
 
 // ---------------------------------------------------------------------------
