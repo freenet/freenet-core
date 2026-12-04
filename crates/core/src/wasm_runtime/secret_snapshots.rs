@@ -18,7 +18,7 @@
 //! #4146 the delegate's DEK, derived from the node KEK (a delegate does not
 //! configure its own cipher). Without that key the bytes are useless.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashSet};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -76,9 +76,8 @@ const MAX_SNAPSHOT_COLLISION_SUFFIX: u32 = 1024;
 ///   footprint of a measured production gateway (1.6 MB), so the budget is
 ///   generous in absolute terms.
 ///
-/// Note this is a PER-SECRET bound, so a node's total snapshot footprint is
-/// still `keys x 3 MiB` in the worst case; bounding the aggregate would need
-/// a cross-secret sweep, which is deliberately out of scope here.
+/// Note this is a PER-SECRET bound; the node-wide aggregate is bounded by
+/// [`DEFAULT_MAX_TOTAL_SNAPSHOT_BYTES`] via [`sweep_secret_snapshots`].
 pub const DEFAULT_MAX_SNAPSHOT_BYTES_PER_SECRET: u64 = 3 * 1024 * 1024;
 
 /// Floor on how many snapshots the byte budget is allowed to leave behind.
@@ -688,7 +687,9 @@ pub fn thin_snapshots(snap_dir: &Path, policy: &RetentionPolicy, now: SystemTime
     let keep = policy.select_keep_within_budget(now, &sized);
     for (i, candidate) in entries.iter().enumerate() {
         if !keep.contains(&i) {
-            if let Err(err) = fs::remove_file(&candidate.path) {
+            if let Err(err) = fs::remove_file(&candidate.path)
+                && err.kind() != std::io::ErrorKind::NotFound
+            {
                 tracing::warn!("failed to thin snapshot {:?}: {err}", candidate.path);
             }
         }
@@ -801,30 +802,72 @@ pub fn snapshot_active_value(
     active_path: &Path,
 ) -> std::io::Result<()> {
     let snap_dir = snapshot_dir_for_encoded(delegate_dir, secret_encoded);
-    fs::create_dir_all(&snap_dir)?;
-    // Tighten BOTH the intermediate `.snapshots/` umbrella AND the
-    // per-secret leaf. Only chmodding the leaf leaves `.snapshots/` at
-    // the process umask (typically 0o755), which lets any local user
-    // enumerate per-secret subdir names, write counts (epoch_ms
-    // filenames), and write timing.
     let snap_parent = delegate_dir.join(SNAPSHOTS_DIR);
-    if let Err(e) = ensure_owner_only_dir(&snap_parent) {
-        tracing::warn!(path = %snap_parent.display(), error = %e, "chmod snapshots parent dir failed");
-    }
-    if let Err(e) = ensure_owner_only_dir(&snap_dir) {
-        tracing::warn!(path = %snap_dir.display(), error = %e, "chmod snapshot dir failed");
-    }
-    let snap_path = next_snapshot_path(&snap_dir)?;
-    match fs::hard_link(active_path, &snap_path) {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(_) => {
-            // Hard-link unsupported (FAT, cross-device, etc.). Copy is
-            // slower but always works; the active file is not mutated
-            // here so the copy can't tear.
-            fs::copy(active_path, &snap_path).map(|_| ())
+    // Retry once if a concurrent empty-directory prune removes `snap_dir` or
+    // `snap_parent` between `create_dir_all` and `hard_link`/`copy` while
+    // `active_path` still exists.
+    for attempt in 0..2 {
+        fs::create_dir_all(&snap_dir)?;
+        // Tighten BOTH the intermediate `.snapshots/` umbrella AND the
+        // per-secret leaf. Only chmodding the leaf leaves `.snapshots/` at
+        // the process umask (typically 0o755), which lets any local user
+        // enumerate per-secret subdir names, write counts (epoch_ms
+        // filenames), and write timing.
+        if let Err(e) = ensure_owner_only_dir(&snap_parent) {
+            if attempt == 0 && e.kind() == std::io::ErrorKind::NotFound && active_path.exists() {
+                continue;
+            }
+            tracing::warn!(path = %snap_parent.display(), error = %e, "chmod snapshots parent dir failed");
+        }
+        if let Err(e) = ensure_owner_only_dir(&snap_dir) {
+            if attempt == 0 && e.kind() == std::io::ErrorKind::NotFound && active_path.exists() {
+                continue;
+            }
+            tracing::warn!(path = %snap_dir.display(), error = %e, "chmod snapshot dir failed");
+        }
+        let snap_path = match next_snapshot_path(&snap_dir) {
+            Ok(p) => p,
+            Err(e)
+                if attempt == 0
+                    && e.kind() == std::io::ErrorKind::NotFound
+                    && active_path.exists() =>
+            {
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
+        match fs::hard_link(active_path, &snap_path) {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if !active_path.exists() {
+                    return Ok(());
+                }
+                if attempt == 0 {
+                    continue;
+                }
+                return Err(e);
+            }
+            Err(_) => {
+                // Hard-link unsupported (FAT, cross-device, etc.). Copy is
+                // slower but always works; the active file is not mutated
+                // here so the copy can't tear.
+                match fs::copy(active_path, &snap_path) {
+                    Ok(_) => return Ok(()),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        if !active_path.exists() {
+                            return Ok(());
+                        }
+                        if attempt == 0 {
+                            continue;
+                        }
+                        return Err(e);
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
         }
     }
+    Ok(())
 }
 
 /// Error from the filesystem-level [`restore_snapshot_file`].
@@ -1065,6 +1108,9 @@ pub fn sweep_secret_snapshots(
     // Phase 1: per-secret thinning + empty-directory cleanup.
     for (_, delegate_dir) in &delegate_dirs {
         let snapshots_dir = delegate_dir.join(SNAPSHOTS_DIR);
+        if !fs::symlink_metadata(&snapshots_dir).is_ok_and(|md| md.file_type().is_dir()) {
+            continue;
+        }
         let Ok(snap_rd) = fs::read_dir(&snapshots_dir) else {
             continue;
         };
@@ -1095,7 +1141,6 @@ pub fn sweep_secret_snapshots(
         suffix_key: (u8, u32),
         delegate_bytes: [u8; 32],
         secret_encoded: String,
-        has_active_secret: bool,
         size_bytes: u64,
         path: PathBuf,
         secret_dir: PathBuf,
@@ -1103,11 +1148,13 @@ pub fn sweep_secret_snapshots(
     }
 
     let mut candidates: Vec<GlobalCandidate> = Vec::new();
-    let mut remaining_per_secret: BTreeMap<([u8; 32], String), usize> = BTreeMap::new();
     let mut total_bytes: u64 = 0;
 
     for (delegate_bytes, delegate_dir) in &delegate_dirs {
         let snapshots_dir = delegate_dir.join(SNAPSHOTS_DIR);
+        if !fs::symlink_metadata(&snapshots_dir).is_ok_and(|md| md.file_type().is_dir()) {
+            continue;
+        }
         let Ok(snap_rd) = fs::read_dir(&snapshots_dir) else {
             continue;
         };
@@ -1127,10 +1174,13 @@ pub fn sweep_secret_snapshots(
                 continue;
             };
             let secret_dir = secret_entry.path();
-            let has_active_secret = delegate_dir.join(&secret_encoded).is_file();
+            let active_path = delegate_dir.join(&secret_encoded);
+            let has_active_secret =
+                fs::symlink_metadata(&active_path).is_ok_and(|md| md.file_type().is_file());
             let Ok(files_rd) = fs::read_dir(&secret_dir) else {
                 continue;
             };
+            let mut secret_entries: Vec<GlobalCandidate> = Vec::new();
             for file_entry in files_rd.flatten() {
                 let is_file = file_entry
                     .file_type()
@@ -1145,10 +1195,7 @@ pub fn sweep_secret_snapshots(
                 };
                 let size_bytes = file_entry.metadata().map(|m| m.len()).unwrap_or(0);
                 total_bytes = total_bytes.saturating_add(size_bytes);
-                *remaining_per_secret
-                    .entry((*delegate_bytes, secret_encoded.clone()))
-                    .or_insert(0) += 1;
-                candidates.push(GlobalCandidate {
+                secret_entries.push(GlobalCandidate {
                     is_registered,
                     timestamp_ms,
                     suffix_key: match suffix {
@@ -1157,13 +1204,32 @@ pub fn sweep_secret_snapshots(
                     },
                     delegate_bytes: *delegate_bytes,
                     secret_encoded: secret_encoded.clone(),
-                    has_active_secret,
                     size_bytes,
                     path,
                     secret_dir: secret_dir.clone(),
                     snapshots_dir: snapshots_dir.clone(),
                 });
             }
+            if secret_entries.is_empty() {
+                continue;
+            }
+            // Structurally protect the newest snapshot(s) of every active
+            // secret by omitting them from `candidates`. Their bytes still
+            // count toward `total_bytes`, and even if an older sibling fails
+            // to unlink, the newest snapshot can never be evicted.
+            if has_active_secret {
+                secret_entries.sort_by(|a, b| {
+                    a.timestamp_ms
+                        .cmp(&b.timestamp_ms)
+                        .then_with(|| a.suffix_key.cmp(&b.suffix_key))
+                        .then_with(|| a.path.cmp(&b.path))
+                });
+                let evictable = secret_entries
+                    .len()
+                    .saturating_sub(MIN_SNAPSHOTS_KEPT_PER_ACTIVE_SECRET_GLOBAL);
+                secret_entries.truncate(evictable);
+            }
+            candidates.extend(secret_entries);
         }
     }
 
@@ -1180,41 +1246,26 @@ pub fn sweep_secret_snapshots(
             .then_with(|| a.suffix_key.cmp(&b.suffix_key))
             .then_with(|| a.delegate_bytes.cmp(&b.delegate_bytes))
             .then_with(|| a.secret_encoded.cmp(&b.secret_encoded))
+            .then_with(|| a.path.cmp(&b.path))
     });
 
-    let mut dirs_to_prune: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let mut dirs_to_prune: BTreeSet<(PathBuf, PathBuf)> = BTreeSet::new();
     for candidate in candidates {
         if total_bytes <= total_cap {
             break;
         }
-        let min_keep = if candidate.has_active_secret {
-            MIN_SNAPSHOTS_KEPT_PER_ACTIVE_SECRET_GLOBAL
-        } else {
-            0
-        };
-        let key = (candidate.delegate_bytes, candidate.secret_encoded);
-        let count = remaining_per_secret.get_mut(&key);
-        let Some(remaining) = count else {
-            continue;
-        };
-        if *remaining <= min_keep {
-            continue;
-        }
         match fs::remove_file(&candidate.path) {
             Ok(()) => {
-                *remaining -= 1;
                 total_bytes = total_bytes.saturating_sub(candidate.size_bytes);
                 outcome.global_evicted_files += 1;
                 outcome.global_evicted_bytes = outcome
                     .global_evicted_bytes
                     .saturating_add(candidate.size_bytes);
-                if *remaining == 0 {
-                    dirs_to_prune.push((candidate.secret_dir, candidate.snapshots_dir));
-                }
+                dirs_to_prune.insert((candidate.secret_dir, candidate.snapshots_dir));
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                *remaining -= 1;
                 total_bytes = total_bytes.saturating_sub(candidate.size_bytes);
+                dirs_to_prune.insert((candidate.secret_dir, candidate.snapshots_dir));
             }
             Err(e) => {
                 tracing::warn!(
@@ -1234,6 +1285,12 @@ pub fn sweep_secret_snapshots(
     outcome
 }
 
+/// Pure spawn predicate for [`spawn_secret_snapshot_sweep`], separated from
+/// process-global environment lookup so it can be unit-tested without env races.
+pub(crate) fn should_spawn_secret_snapshot_sweep(disable_env: Option<&std::ffi::OsStr>) -> bool {
+    disable_env.is_none()
+}
+
 /// Spawn the delayed-startup, periodic background secret snapshot maintenance
 /// sweep. Returns `None` when `FREENET_DISABLE_SECRET_SNAPSHOTS` is set.
 ///
@@ -1247,7 +1304,7 @@ pub fn spawn_secret_snapshot_sweep(
     initial_delay: Duration,
     interval: Duration,
 ) -> Option<tokio::task::JoinHandle<()>> {
-    if std::env::var_os(DISABLE_SNAPSHOTS_ENV).is_some() {
+    if !should_spawn_secret_snapshot_sweep(std::env::var_os(DISABLE_SNAPSHOTS_ENV).as_deref()) {
         return None;
     }
     let policy = RetentionPolicy::from_env();
@@ -1288,6 +1345,10 @@ pub fn spawn_secret_snapshot_sweep(
                         None
                     }
                 };
+                // Release the ReDb `Storage` clone before walking and unlinking
+                // snapshot files so a mid-sweep shutdown does not hold the
+                // database lock for the duration of the filesystem pass.
+                drop(storage);
                 sweep_secret_snapshots_if_safe(
                     &base,
                     &policy_for_pass,
@@ -2478,15 +2539,183 @@ mod tests {
             !d_dir.join(SNAPSHOTS_DIR).exists(),
             "empty .snapshots dir must be pruned"
         );
-        // Protected files untouched.
+        // Protected files untouched in Phase 1.
         assert_eq!(fs::read(d_dir.join(&s_enc)).unwrap(), b"live-secret");
         assert_eq!(fs::read(d_dir.join(".keys")).unwrap(), b"key-registry");
         assert_eq!(fs::read(base.join("node_kek")).unwrap(), b"kek-bytes");
-        assert!(
-            quarantine_snap.exists(),
-            "quarantine-* must never be touched"
+        assert_eq!(
+            list_snapshots(&quarantine_snap).unwrap().len(),
+            1,
+            "quarantine-* snapshot must never be touched by Phase 1"
         );
         assert!(users_file.exists(), "users/ markers must never be touched");
+
+        // Re-run with an aggressive Phase 2 global cap of 0 B: protected entries
+        // (including quarantine-* snapshots) must remain untouched.
+        let out_p2 = sweep_secret_snapshots(base, &policy, Some(0), None, now);
+        assert_eq!(out_p2.global_evicted_files, 0);
+        assert_eq!(fs::read(d_dir.join(&s_enc)).unwrap(), b"live-secret");
+        assert_eq!(fs::read(d_dir.join(".keys")).unwrap(), b"key-registry");
+        assert_eq!(fs::read(base.join("node_kek")).unwrap(), b"kek-bytes");
+        assert_eq!(
+            list_snapshots(&quarantine_snap).unwrap().len(),
+            1,
+            "quarantine-* snapshot must never be touched by Phase 2"
+        );
+        assert!(users_file.exists(), "users/ markers must never be touched");
+    }
+
+    #[test]
+    fn sweep_phase2_max_total_bytes_none_keeps_all_surviving_snapshots() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        let (_d_bytes, d_enc) = bs58_32(0x19);
+        let (_s_bytes, s_enc) = bs58_32(0x29);
+        let d_dir = base.join(&d_enc);
+        let snap_dir = snapshot_dir_for_encoded(&d_dir, &s_enc);
+        write_snapshot(&snap_dir, 1_000, &vec![b'a'; 1000]);
+        write_snapshot(&snap_dir, 2_000, &vec![b'b'; 1000]);
+        write_snapshot(&snap_dir, 3_000, &vec![b'c'; 1000]);
+
+        let policy = RetentionPolicy {
+            keep_last: 10,
+            buckets: vec![],
+            max_age: None,
+            max_total_bytes: None,
+        };
+        let now = UNIX_EPOCH + Duration::from_secs(100);
+        // All 3 snapshots (3000 B) survive Phase 1; `max_total_bytes = None`
+        // must disable Phase 2 completely and leave all 3 untouched.
+        let out = sweep_secret_snapshots(base, &policy, None, None, now);
+        assert_eq!(out.secrets_thinned, 1);
+        assert_eq!(out.global_evicted_files, 0);
+        assert_eq!(out.global_evicted_bytes, 0);
+        assert_eq!(list_snapshots(&snap_dir).unwrap().len(), 3);
+    }
+
+    #[test]
+    fn sweep_phase2_registered_none_evicts_oldest_first_equally_and_respects_exact_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        let (_d1_bytes, d1_enc) = bs58_32(0x71);
+        let (_d2_bytes, d2_enc) = bs58_32(0x72);
+        let (_s_bytes, s_enc) = bs58_32(0x73);
+
+        let d1_dir = base.join(&d1_enc);
+        let d2_dir = base.join(&d2_enc);
+        let d1_snaps = snapshot_dir_for_encoded(&d1_dir, &s_enc);
+        let d2_snaps = snapshot_dir_for_encoded(&d2_dir, &s_enc);
+        // No active blobs on either delegate -> floor = 0, allowing full prune
+        // of both per-secret and parent `.snapshots/` dirs in Phase 2.
+        write_snapshot(&d1_snaps, 10_000, &vec![b'1'; 1000]);
+        write_snapshot(&d2_snaps, 20_000, &vec![b'2'; 1000]);
+        write_snapshot(&d1_snaps, 30_000, &vec![b'3'; 1000]);
+
+        let policy = RetentionPolicy {
+            keep_last: 10,
+            buckets: vec![],
+            max_age: None,
+            max_total_bytes: None,
+        };
+        let now = UNIX_EPOCH + Duration::from_secs(100);
+
+        // Exact boundary: total_bytes == total_cap (3000 B) must evict nothing.
+        let exact = sweep_secret_snapshots(base, &policy, Some(3000), None, now);
+        assert_eq!(exact.global_evicted_files, 0);
+        assert_eq!(list_snapshots(&d1_snaps).unwrap().len(), 2);
+        assert_eq!(list_snapshots(&d2_snaps).unwrap().len(), 1);
+
+        // With `registered_delegates = None`, both delegates are treated
+        // equally: cap = 1000 B must evict strictly oldest-first across both
+        // delegates (d1@10_000 and d2@20_000), leaving only d1@30_000 and
+        // pruning d2's empty `.snapshots/` umbrella dir.
+        let out = sweep_secret_snapshots(base, &policy, Some(1000), None, now);
+        assert_eq!(out.global_evicted_files, 2);
+        assert_eq!(out.global_evicted_bytes, 2000);
+        let d1_left = list_snapshots(&d1_snaps).unwrap();
+        assert_eq!(d1_left.len(), 1);
+        assert_eq!(d1_left[0].timestamp_ms, 30_000);
+        assert!(
+            !d2_snaps.exists(),
+            "d2 per-secret snapshot dir must be pruned when emptied in Phase 2"
+        );
+        assert!(
+            !d2_dir.join(SNAPSHOTS_DIR).exists(),
+            "d2 empty .snapshots/ umbrella dir must be pruned in Phase 2"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sweep_ignores_symlinked_snapshots_dir() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("secrets");
+        let outside = dir.path().join("outside");
+        let (_d_bytes, d_enc) = bs58_32(0x81);
+        let (_s_bytes, s_enc) = bs58_32(0x82);
+
+        let d_dir = base.join(&d_enc);
+        fs::create_dir_all(&d_dir).unwrap();
+        let outside_secret = outside.join(&s_enc);
+        write_snapshot(&outside_secret, 1_000, b"external-file");
+        symlink(&outside, d_dir.join(SNAPSHOTS_DIR)).unwrap();
+
+        let policy = RetentionPolicy {
+            keep_last: 0,
+            buckets: vec![],
+            max_age: Some(Duration::from_secs(1)),
+            max_total_bytes: Some(0),
+        };
+        let out = sweep_secret_snapshots(
+            &base,
+            &policy,
+            Some(0),
+            None,
+            UNIX_EPOCH + Duration::from_secs(10_000),
+        );
+        assert_eq!(out.secrets_thinned, 0);
+        assert_eq!(out.global_evicted_files, 0);
+        assert_eq!(
+            list_snapshots(&outside_secret).unwrap().len(),
+            1,
+            "sweep must never follow a symlinked .snapshots directory"
+        );
+    }
+
+    #[test]
+    fn should_spawn_secret_snapshot_sweep_handles_env_values() {
+        use std::ffi::OsStr;
+
+        assert!(should_spawn_secret_snapshot_sweep(None));
+        assert!(!should_spawn_secret_snapshot_sweep(Some(OsStr::new(""))));
+        assert!(!should_spawn_secret_snapshot_sweep(Some(OsStr::new("1"))));
+        assert!(!should_spawn_secret_snapshot_sweep(Some(OsStr::new("0"))));
+    }
+
+    #[tokio::test]
+    async fn spawn_secret_snapshot_sweep_starts_and_aborts_cleanly() {
+        if std::env::var_os(DISABLE_SNAPSHOTS_ENV).is_some() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let secrets_dir = dir.path().join("secrets");
+        fs::create_dir_all(&secrets_dir).unwrap();
+        let db = Storage::new(dir.path()).await.unwrap();
+
+        let handle = spawn_secret_snapshot_sweep(
+            secrets_dir,
+            db,
+            Duration::from_secs(3600),
+            Duration::from_secs(3600),
+        )
+        .expect("sweep spawns when FREENET_DISABLE_SECRET_SNAPSHOTS is unset");
+        handle.abort();
+        let err = handle
+            .await
+            .expect_err("aborted sweep handle must resolve to cancelled JoinError");
+        assert!(err.is_cancelled());
     }
 
     #[test]
@@ -2596,6 +2825,23 @@ mod tests {
             list_snapshots(&snap_dir).unwrap().len(),
             2,
             "KEK mismatch guard must leave every snapshot untouched"
+        );
+
+        // Counterfactual: once KEK mismatch is false, the same sweep removes both.
+        let out_clear = sweep_secret_snapshots_if_safe(
+            base,
+            &policy,
+            Some(0),
+            None,
+            UNIX_EPOCH + Duration::from_secs(10_000),
+            false,
+        );
+        assert!(!out_clear.skipped_kek_mismatch);
+        assert_eq!(out_clear.secrets_thinned, 1);
+        assert_eq!(
+            list_snapshots(&snap_dir).unwrap().len(),
+            0,
+            "without KEK mismatch, expired snapshots must be thinned"
         );
     }
 }

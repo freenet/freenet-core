@@ -302,7 +302,8 @@ pub(super) fn enumerate_marked_users(base_path: &Path) -> Vec<UserId> {
     };
     let mut out = Vec::new();
     for entry in rd.flatten() {
-        if !entry.path().is_dir() {
+        let is_dir = entry.file_type().map(|ft| ft.is_dir()).unwrap_or(false);
+        if !is_dir {
             continue;
         }
         let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
@@ -330,7 +331,8 @@ fn enumerate_delegate_keys(base_path: &Path) -> Vec<[u8; 32]> {
     };
     let mut out = Vec::new();
     for entry in rd.flatten() {
-        if !entry.path().is_dir() {
+        let is_dir = entry.file_type().map(|ft| ft.is_dir()).unwrap_or(false);
+        if !is_dir {
             continue;
         }
         let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
@@ -509,44 +511,14 @@ pub struct SweepOutcome {
     pub skipped_gap: bool,
 }
 
-/// One sweep pass: reclaim every user whose last activity is older than `ttl`,
-/// with two clock-fault guards layered on the pure-age threshold.
-///
-/// Pure age threshold — NO "active" exemption that could become an unbounded GC
-/// blind spot (satisfies the repo's cleanup-must-be-time-bounded rule).
-///
-/// SAFETY (never reclaim an active user, never silently mass-delete on a clock
-/// fault):
-///   * A user with NO readable marker is SKIPPED (conservative — see
-///     [`read_user_last_seen`]).
-///   * The marker is RE-READ immediately before deleting, so a user who
-///     reconnected (and restamped) between `enumerate_marked_users` and the
-///     delete is re-checked against `now` and spared (reconnect-during-sweep
-///     race close).
-///   * GAP DETECTOR: if `prev_sweep_now` is `Some` and `now` advanced by MORE
-///     than `max_gap_secs` since it, the clock almost certainly jumped forward
-///     (or the node was suspended across a long gap) — the WHOLE pass is skipped
-///     (no delete) and `skipped_gap` is returned so the caller warns. This stops
-///     a between-sweeps forward jump BEFORE any delete.
-///   * PER-PASS CAP: at most `max_reclaims` users are reclaimed in one pass; the
-///     rest are deferred (idempotent reclaim makes deferral free). This bounds
-///     the blast radius of a clock fault that slips past the gap detector (e.g.
-///     a skew already present at the FIRST post-restart sweep, where there is no
-///     `prev_sweep_now`) and, via `capped`, surfaces the anomaly.
-///
-/// `now`/`ttl`/`prev_sweep_now`/`max_gap_secs`/`max_reclaims` are all parameters
-/// so the testable core is deterministic (no real clock or consts buried
-/// inside). Production passes [`wall_clock_unix_secs`], the operator TTL, the
-/// previous pass's `now`, `sweep_interval * SWEEP_MAX_GAP_INTERVAL_MULTIPLE`,
-/// and [`MAX_RECLAIMS_PER_SWEEP`]. `ttl == 0` is a no-op (callers also gate on
-/// `ttl > 0`).
 /// Discover hosted users that exist on disk under `<base>/<delegate>/users/<uid>/`
 /// without a `<base>/users/<uid>/.last_seen` marker (pre-#4577 users) and
 /// remove legacy per-user `.snapshots/` directories that predate #4561.
 ///
 /// Safety:
 /// - Never deletes active user secrets or `.keys` registries.
-/// - Only removes `<delegate>/users/<uid>/.snapshots/` (real directory, never symlink).
+/// - Never follows symlinks at `<base>/<delegate>`, `<delegate>/users`,
+///   `<uid>`, or `<uid>/.snapshots`.
 /// - Only seeds `.last_seen = now` when the marker file does NOT exist at all
 ///   (`NotFound` via `symlink_metadata`), giving unmarked pre-#4577 users a
 ///   full `ttl` grace period from discovery. A corrupt or unreadable existing
@@ -556,6 +528,9 @@ fn discover_unmarked_users_and_clean_legacy_snapshots(base_path: &Path, now: u64
         let delegate_users_dir = base_path
             .join(DelegateKey::new(key_bytes, CodeHash::from(&[0u8; 32])).encode())
             .join(USERS_DIR);
+        if !fs::symlink_metadata(&delegate_users_dir).is_ok_and(|md| md.file_type().is_dir()) {
+            continue;
+        }
         let Ok(rd) = fs::read_dir(&delegate_users_dir) else {
             continue;
         };
@@ -602,6 +577,39 @@ fn discover_unmarked_users_and_clean_legacy_snapshots(base_path: &Path, now: u64
     }
 }
 
+/// One sweep pass: reclaim every user whose last activity is older than `ttl`,
+/// with two clock-fault guards layered on the pure-age threshold.
+///
+/// Pure age threshold — NO "active" exemption that could become an unbounded GC
+/// blind spot (satisfies the repo's cleanup-must-be-time-bounded rule).
+///
+/// SAFETY (never reclaim an active user, never silently mass-delete on a clock
+/// fault):
+///   * A user with an ABSENT marker is seeded with `.last_seen = now` (a full
+///     `ttl` grace period before eligibility); a user with a CORRUPT or
+///     unreadable marker is left untouched and SKIPPED (conservative, see
+///     [`read_user_last_seen`]).
+///   * The marker is RE-READ immediately before deleting, so a user who
+///     reconnected (and restamped) between `enumerate_marked_users` and the
+///     delete is re-checked against `now` and spared (reconnect-during-sweep
+///     race close).
+///   * GAP DETECTOR: if `prev_sweep_now` is `Some` and `now` advanced by MORE
+///     than `max_gap_secs` since it, the clock almost certainly jumped forward
+///     (or the node was suspended across a long gap) — the WHOLE pass is skipped
+///     (no delete) and `skipped_gap` is returned so the caller warns. This stops
+///     a between-sweeps forward jump BEFORE any delete.
+///   * PER-PASS CAP: at most `max_reclaims` users are reclaimed in one pass; the
+///     rest are deferred (idempotent reclaim makes deferral free). This bounds
+///     the blast radius of a clock fault that slips past the gap detector (e.g.
+///     a skew already present at the FIRST post-restart sweep, where there is no
+///     `prev_sweep_now`) and, via `capped`, surfaces the anomaly.
+///
+/// `now`/`ttl`/`prev_sweep_now`/`max_gap_secs`/`max_reclaims` are all parameters
+/// so the testable core is deterministic (no real clock or consts buried
+/// inside). Production passes [`wall_clock_unix_secs`], the operator TTL, the
+/// previous pass's `now`, `sweep_interval * SWEEP_MAX_GAP_INTERVAL_MULTIPLE`,
+/// and [`MAX_RECLAIMS_PER_SWEEP`]. `ttl == 0` is a no-op (callers also gate on
+/// `ttl > 0`).
 pub fn reclaim_inactive_users(
     base_path: &Path,
     db: &Storage,

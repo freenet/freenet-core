@@ -432,27 +432,4 @@ mod batch_context_guard_tests {
             );
         }
     }
-
-    #[test]
-    fn unregister_delegate_clears_secret_store_cipher() {
-        let src = include_str!("interface.rs");
-        let (prod, _) = src
-            .split_once("\n#[cfg(test)]\nmod batch_context_guard_tests")
-            .expect("interface.rs must contain test module");
-        let start = prod
-            .find("fn unregister_delegate(")
-            .expect("unregister_delegate missing");
-        let body: String = prod[start..]
-            .lines()
-            .map(|line| line.split_once("//").map_or(line, |(code, _)| code))
-            .collect::<Vec<_>>()
-            .join("\n");
-        let removals = body
-            .matches("self.secret_store.remove_delegate_cipher(key)")
-            .count();
-        assert_eq!(
-            removals, 2,
-            "unregister_delegate must remove the cached cipher on both the unindexed and indexed branches"
-        );
-    }
 }
