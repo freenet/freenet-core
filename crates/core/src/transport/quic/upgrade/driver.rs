@@ -139,6 +139,7 @@ pub(in crate::transport::quic) async fn establish_gateway_join<T: TimeSource>(
     if window.is_zero() {
         return Err(GatewayAdmission::HandshakeFailed);
     }
+    let hello_version = joiner.hello_version();
     let Some(established) = clock.timeout(window, joiner.establish()).await else {
         return Err(GatewayAdmission::HandshakeFailed);
     };
@@ -153,8 +154,11 @@ pub(in crate::transport::quic) async fn establish_gateway_join<T: TimeSource>(
             return Err(GatewayAdmission::HandshakeFailed);
         }
     };
-    let own =
-        crate::transport::quic::native::setup::own_hello(connection.inner().remote_address(), 0);
+    let own = crate::transport::quic::native::setup::own_hello(
+        connection.inner().remote_address(),
+        0,
+        hello_version,
+    );
     let left = NATIVE_JOIN_WINDOW.saturating_sub(clock.now().saturating_sub(start));
     match crate::transport::quic::native::exchange::exchange_confirmed(
         &connection,

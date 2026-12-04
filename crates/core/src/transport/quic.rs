@@ -258,6 +258,9 @@ pub(crate) struct EndpointCore {
     /// against ([`QuicEndpoint::attach_joiner_cap`]). Until it is set, no
     /// joiner is admitted.
     joiner_cap: Arc<OnceLock<QuicPathPermits>>,
+    /// The version bytes this node's native Hello advertises
+    /// (`QuicSettings::hello_version`, `native_version::OWN` when unset).
+    hello_version: [u8; 8],
     /// Test hooks that inject faults into quinn's drivers.
     #[cfg(any(test, feature = "testing"))]
     faults: Arc<socket::SocketFaults>,
@@ -499,6 +502,12 @@ enum Ingress {
 }
 
 impl EndpointCore {
+    /// The version bytes this node's native Hello advertises: what its UDP
+    /// intro packet advertises (`QuicSettings::hello_version`).
+    pub(crate) fn hello_version(&self) -> [u8; 8] {
+        self.hello_version
+    }
+
     /// The node's buffer budget, which sets each data path's windows.
     pub(crate) fn buffer_budget(&self) -> &Arc<budget::QuicBudget> {
         &self.buffer_budget
@@ -754,6 +763,9 @@ impl QuicEndpoint {
                 buffer_budget,
                 admission: Arc::default(),
                 joiner_cap: Arc::default(),
+                hello_version: settings
+                    .hello_version
+                    .unwrap_or(super::connection_handler::native_version::OWN),
                 #[cfg(any(test, feature = "testing"))]
                 faults: faults.unwrap_or_default(),
                 #[cfg(any(test, feature = "testing"))]
@@ -1288,6 +1300,7 @@ impl EndpointCore {
             ticket,
             health: self.health.clone(),
             cap_holds: Arc::new(self.cap_holds.like()),
+            hello_version: self.hello_version,
         })
     }
 }
@@ -1341,6 +1354,9 @@ pub(crate) struct JoinerIncoming {
     ticket: admission::AdmissionTicket,
     health: Arc<EndpointHealth>,
     cap_holds: Arc<socket::CapHolds>,
+    /// The version the gateway's Hello advertises to the joiner
+    /// ([`EndpointCore::hello_version`]).
+    hello_version: [u8; 8],
 }
 
 /// What an admitted, unpromoted native joiner holds, from its admission until
@@ -1393,6 +1409,12 @@ impl JoinerIncoming {
     /// The address the attempt came from (normalized).
     pub(crate) fn source(&self) -> SocketAddr {
         self.permit.addr()
+    }
+
+    /// The version the gateway's Hello advertises to this joiner
+    /// ([`EndpointCore::hello_version`]).
+    pub(crate) fn hello_version(&self) -> [u8; 8] {
+        self.hello_version
     }
 
     /// Record when the join was queued, on the clock `establish_gateway_join` runs on,

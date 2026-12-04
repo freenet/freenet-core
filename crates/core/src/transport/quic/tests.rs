@@ -336,6 +336,7 @@ pub(in crate::transport::quic) fn settings() -> QuicSettings {
         idle_timeout: None,
         initial_window: Some(TEST_WINDOW),
         rate_limit: Default::default(),
+        hello_version: None,
     }
 }
 
@@ -1879,6 +1880,7 @@ fn the_initial_window_is_the_floor_for_the_memory() {
             idle_timeout: None,
             initial_window,
             rate_limit: Default::default(),
+            hello_version: None,
         }
         .window_bytes()
     };
@@ -1896,6 +1898,7 @@ fn the_initial_window_is_the_floor_for_the_memory() {
             idle_timeout: None,
             initial_window,
             rate_limit: Default::default(),
+            hello_version: None,
         }
         .initial_receive_window()
     };
@@ -1926,6 +1929,7 @@ fn windows_never_exceed_the_reassembly_allowance() {
                 idle_timeout: None,
                 initial_window,
                 rate_limit: Default::default(),
+                hello_version: None,
             };
             let window = settings.window_bytes();
             assert!(window <= CAP, "{memory_limit} B: window {window} > {CAP}");
@@ -6526,7 +6530,11 @@ fn an_admitted_join_exchanges_hellos_and_is_closed_at_the_hook() {
                         .await
                         .expect("the client connects");
                     if client_sends_hello {
-                        let own = super::native::setup::own_hello(b_addr, 0);
+                        let own = super::native::setup::own_hello(
+                            b_addr,
+                            0,
+                            crate::transport::connection_handler::native_version::OWN,
+                        );
                         let hello = super::native::exchange::exchange(
                             &connection,
                             &own,
@@ -6612,7 +6620,11 @@ fn a_gateway_hello_lost_at_first_is_retransmitted_before_the_join_closes() {
                     time.sleep(Duration::from_millis(500)).await;
                     muted.store(false, std::sync::atomic::Ordering::SeqCst);
                 };
-                let own = super::native::setup::own_hello(b_addr, 0);
+                let own = super::native::setup::own_hello(
+                    b_addr,
+                    0,
+                    crate::transport::connection_handler::native_version::OWN,
+                );
                 let (hello, ()) = tokio::join!(
                     super::native::exchange::exchange(
                         &connection,
@@ -6812,7 +6824,11 @@ fn a_joiner_is_charged_from_admission_and_released_at_each_exit() {
                         (&connection, exit)
                     {
                         if exit != "hello_failed" {
-                            let own = super::native::setup::own_hello(b_addr, 0);
+                            let own = super::native::setup::own_hello(
+                                b_addr,
+                                0,
+                                crate::transport::connection_handler::native_version::OWN,
+                            );
                             drop(
                                 super::native::exchange::exchange(
                                     connection,
@@ -7179,7 +7195,11 @@ fn a_gateway_listener_with_admission_hands_a_join_to_the_node() {
                 .connect_with(gateway, client_config, server_peer)
                 .await
                 .expect("the gateway admits the join");
-            let own = super::native::setup::own_hello(gateway, 0);
+            let own = super::native::setup::own_hello(
+                gateway,
+                0,
+                crate::transport::connection_handler::native_version::OWN,
+            );
             let hello = super::native::exchange::exchange(
                 &connection,
                 &own,

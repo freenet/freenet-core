@@ -420,6 +420,10 @@ pub(super) async fn bind_udp_listener<S: Socket>(
         .quic
         .clone()
         .map(|settings| super::quic::QuicSettings {
+            // The native Hello advertises what the UDP intro packet does.
+            hello_version: config
+                .advertised_version_override
+                .map(version_cmp::encode_version),
             rate_limit: super::quic::config::QuicRateLimit::new(
                 config.bandwidth_limit,
                 config.global_bandwidth.clone(),

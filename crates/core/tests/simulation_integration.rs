@@ -19919,6 +19919,10 @@ fn test_joiner_records_gateway_version_through_sim_handshake() {
 
         let mut sim =
             rt.block_on(async { SimNetwork::new(network_name, 1, 1, 7, 3, 10, 2, SEED).await });
+        // The ack is the UDP join's: a native gateway join learns the
+        // gateway's version from its Hello whether the ack is on or off, so
+        // the control arm would learn it too. Every arm joins over UDP.
+        sim.with_unmarked_gateways();
         // Both set explicitly: the ack is on by default, so the control arm
         // turns it off to reproduce the pre-#5161 behaviour.
         if enable_ack_version {
@@ -20092,6 +20096,10 @@ fn run_node_originated_summary_first_put(network_name: &str, ack: bool) -> (u64,
     let mut sim =
         rt.block_on(async { SimNetwork::new(network_name, 1, 1, 7, 3, 10, 2, SEED).await });
     sim.enable_summary_first_put();
+    // The ack is the UDP join's: a native gateway join learns the gateway's
+    // version from its Hello whether the ack is on or off. Both arms join
+    // over UDP, so the ack is what decides.
+    sim.with_unmarked_gateways();
     // The point of the test: without the ack the node's PUT cannot pass the
     // emission gate, and `delta_sends` is 0. Both arms set it explicitly.
     if ack {
@@ -21851,8 +21859,38 @@ fn test_quic_prefer_is_deterministic() {
 /// Skipped (with a log line) when min-compatible equals the real version,
 /// as it does at the first release of a new minor version, since an
 /// override could not then be told apart from the real version.
+///
+/// The joiner joins over UDP here; the native join's Hello is
+/// `test_advertised_version_override_reaches_peers_over_a_native_join`.
 #[test_log::test]
 fn test_advertised_version_override_reaches_peers() {
+    check_advertised_version_override("advertised-version", Join::Udp);
+}
+
+/// The same over a native gateway join (#6492): each side learns the other's
+/// version from its native Hello, so the Hello must carry the override as the
+/// intro packet does, on both the joiner's side (`native::setup::finish`) and
+/// the gateway's (`upgrade::driver::establish_gateway_join`). The
+/// version-carrying ack is OFF, so a joiner can learn its gateway's version
+/// only from a native Hello: the control run recording it both ways is what
+/// shows the join was native, and keeps the override arms from passing over a
+/// UDP join.
+#[test_log::test]
+fn test_advertised_version_override_reaches_peers_over_a_native_join() {
+    check_advertised_version_override("advertised-version-native", Join::Native);
+}
+
+#[derive(Clone, Copy)]
+enum Join {
+    /// Gateways unmarked, the version-carrying ack on.
+    Udp,
+    /// Gateways marked native, the version-carrying ack off.
+    Native,
+}
+
+/// The three runs of `test_advertised_version_override_reaches_peers` over
+/// `join`, networks named from `prefix`.
+fn check_advertised_version_override(prefix: &str, join: Join) {
     use freenet::dev_tool::NodeLabel;
     const SEED: u64 = 0x5940_E5A1_0003;
 
@@ -21862,16 +21900,31 @@ fn test_advertised_version_override_reaches_peers() {
     /// for the gateway)`.
     /// `node_version` / `gateway_version`: what each side advertises, when
     /// overridden.
-    fn run(name: &str, node_version: Version, gateway_version: Version) -> (Version, Version) {
+    fn run(
+        name: &str,
+        join: Join,
+        node_version: Version,
+        gateway_version: Version,
+    ) -> (Version, Version) {
         setup_deterministic_state(SEED);
         let rt = create_runtime();
         let gateway = NodeLabel::gateway(name, 0);
         let node = NodeLabel::node(name, 1);
         let mut sim = rt.block_on(async { SimNetwork::new(name, 1, 1, 7, 3, 10, 2, SEED).await });
-        // The joiner records the gateway's version only from the
-        // version-carrying ack; pinned on so this does not depend on the
-        // simulation default.
-        sim.enable_gateway_ack_version();
+        match join {
+            // The joiner records the gateway's version only from the
+            // version-carrying ack; pinned on so this does not depend on the
+            // simulation default.
+            Join::Udp => {
+                sim.with_unmarked_gateways();
+                sim.enable_gateway_ack_version();
+            }
+            // Off, so the only source of the gateway's version is its Hello.
+            Join::Native => {
+                sim.with_marked_gateways();
+                sim.disable_gateway_ack_version();
+            }
+        }
         sim.with_transport_quic("prefer");
         if let Some(version) = node_version {
             sim.with_node_advertised_version(&node, version);
@@ -21910,19 +21963,19 @@ fn test_advertised_version_override_reaches_peers() {
         return;
     }
     assert_eq!(
-        run("advertised-version-control", None, None),
+        run(&format!("{prefix}-control"), join, None, None),
         (Some(real), Some(real)),
         "without overrides both sides record the real version"
     );
     assert_eq!(
-        run("advertised-version-node", Some(min), None),
+        run(&format!("{prefix}-node"), join, Some(min), None),
         (Some(min), Some(real)),
-        "the gateway records the node's advertised version (intro packet)"
+        "the gateway records the node's advertised version (intro packet, or the joiner's Hello)"
     );
     assert_eq!(
-        run("advertised-version-gateway", None, Some(min)),
+        run(&format!("{prefix}-gateway"), join, None, Some(min)),
         (Some(real), Some(min)),
-        "the node records the gateway's advertised version (ack)"
+        "the node records the gateway's advertised version (ack, or the gateway's Hello)"
     );
 }
 
@@ -25627,6 +25680,10 @@ fn test_simulation_with_the_version_ack_connects_natively() {
         let rt = create_runtime();
         let (sim, trace) = rt.block_on(async {
             let mut sim = SimNetwork::new(name, 1, 6, 10, 3, 10, 3, SEED).await;
+            // The ack is the UDP join's: a native gateway join learns the
+            // gateway's version from its Hello whether the ack is on or off,
+            // so the no-ack run would go native. Both runs join over UDP.
+            sim.with_unmarked_gateways();
             if !ack {
                 sim.disable_gateway_ack_version();
             }

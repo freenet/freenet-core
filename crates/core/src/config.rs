@@ -3815,6 +3815,7 @@ impl NetworkApiConfig {
             initial_window: None,
             // The transport sets it from its bandwidth settings when it binds.
             rate_limit: Default::default(),
+            hello_version: None,
         })
     }
 
