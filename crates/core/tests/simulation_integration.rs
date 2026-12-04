@@ -13753,6 +13753,18 @@ fn run_close_cluster_placement(
         );
         // Every peer joined and the requester's links settled before it asks.
         sim.wait_for_join_convergence_before_ops(1.0, Duration::from_secs(120));
+        // The native restart ramp (#6460) admits the requester in a later wave,
+        // so its links can still be forming when every peer has one (#6492).
+        let gateway_label = NodeLabel::gateway(network_name, 0);
+        sim.wait_for_links_before_ops(
+            [1, 2, 7]
+                .into_iter()
+                .map(|n| NodeLabel::node(network_name, n))
+                .chain(std::iter::once(gateway_label))
+                .map(|to| (requester_label.clone(), to))
+                .collect(),
+            Duration::from_secs(60),
+        );
         sim.with_controlled_op_interval(Duration::from_secs(60));
         operations.push(ScheduledOperation::new(
             requester_label,
@@ -13767,7 +13779,7 @@ fn run_close_cluster_placement(
     let result = sim.run_controlled_simulation(
         SEED,
         operations,
-        Duration::from_secs(180),
+        Duration::from_secs(240),
         Duration::from_secs(60),
     );
     assert!(
@@ -13775,6 +13787,13 @@ fn run_close_cluster_placement(
         "simulation failed: {:?}",
         result.turmoil_result.err()
     );
+    if client_get {
+        result
+            .link_wait
+            .as_ref()
+            .expect("the client-GET run waits for the requester's links")
+            .assert_formed();
+    }
     (result, contract_key)
 }
 
@@ -14798,6 +14817,17 @@ fn test_terminal_advertisement_consult_closes_get_dead_end() {
 
     let host_label = NodeLabel::node(NETWORK_NAME, 7);
     let requester_label = NodeLabel::node(NETWORK_NAME, 8);
+    // The native restart ramp (#6460) admits the host in a later wave, so its
+    // cluster links can still be forming when the GET fires (#6492). Wait for
+    // its links to the four cluster peers nearest it (nodes 3 to 6): the GET
+    // dead-ends among them, and the one that consults must hold the host's
+    // advertisement.
+    sim.wait_for_links_before_ops(
+        (3..=6)
+            .map(|n| (host_label.clone(), NodeLabel::node(NETWORK_NAME, n)))
+            .collect(),
+        Duration::from_secs(60),
+    );
 
     // Setup sanity: the host must be strictly FARTHER from the key than the
     // closest cluster peer, so greedy routing lands on the cluster (terminus)
@@ -14851,6 +14881,11 @@ fn test_terminal_advertisement_consult_closes_get_dead_end() {
         result.turmoil_result.err()
     );
 
+    result
+        .link_wait
+        .as_ref()
+        .expect("the run waits for the host's cluster links")
+        .assert_formed();
     // The host still hosts the seeded contract.
     assert!(
         result.is_node_hosting(&host_label, &contract_key),

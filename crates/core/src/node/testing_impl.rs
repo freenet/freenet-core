@@ -676,6 +676,39 @@ pub struct ControlledSimulationResult {
     /// fail when its operations started against a partly-formed network
     /// instead of only logging it.
     pub join_convergence: Option<JoinConvergence>,
+    /// How the link barrier ended, when the test asked for one
+    /// (`wait_for_links_before_ops`); `None` otherwise.
+    pub link_wait: Option<LinkWait>,
+}
+
+/// How a controlled simulation's link barrier ended.
+#[cfg(any(test, feature = "testing", feature = "simulation_tests"))]
+#[derive(Debug, Clone)]
+pub struct LinkWait {
+    /// Virtual time the barrier waited.
+    pub waited: Duration,
+    /// Links still missing when it ended; empty when every link formed, in
+    /// which case the scheduled operations ran.
+    pub missing: Vec<(NodeLabel, NodeLabel)>,
+}
+
+#[cfg(any(test, feature = "testing", feature = "simulation_tests"))]
+impl LinkWait {
+    /// Panics naming the missing links unless every link formed.
+    #[track_caller]
+    pub fn assert_formed(&self) {
+        assert!(
+            self.missing.is_empty(),
+            "precondition: these ring links did not form within {:?}, so no \
+             operation ran: {}",
+            self.waited,
+            self.missing
+                .iter()
+                .map(|(a, b)| format!("{a} -> {b}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+    }
 }
 
 /// How a controlled simulation's join-convergence barrier ended.
@@ -1732,6 +1765,10 @@ pub struct SimNetwork {
     /// reliability. See `test_get_reliability_diagnostic`. Opt in via
     /// [`wait_for_join_convergence_before_ops`](Self::wait_for_join_convergence_before_ops).
     wait_for_join_before_ops: Option<(f64, Duration)>,
+    /// Ring links that must all exist before any scheduled operation fires,
+    /// and the most virtual time to wait for them. See
+    /// [`wait_for_links_before_ops`](Self::wait_for_links_before_ops).
+    wait_for_links_before_ops: Option<(Vec<(NodeLabel, NodeLabel)>, Duration)>,
     /// Optional override for the delay the controlled-event client waits after
     /// triggering each scheduled operation before triggering the next one.
     /// `None` (default) uses the historical fixed 3s settle. A test whose
@@ -2029,6 +2066,7 @@ impl SimNetwork {
             skip_convergence_wait: false,
             churn_config: None,
             wait_for_join_before_ops: None,
+            wait_for_links_before_ops: None,
             controlled_op_interval: None,
             governance_config_override: None,
             // Fail-closed by default: pin the placement-migration (`SubscribeHint`)
@@ -3253,6 +3291,25 @@ impl SimNetwork {
         // Clamp to [0, 1]: a fraction > 1.0 would make the target unreachable
         // and always burn the full `max_wait` before proceeding.
         self.wait_for_join_before_ops = Some((min_fraction.clamp(0.0, 1.0), max_wait));
+        self
+    }
+
+    /// Make `Self::run_controlled_simulation` wait, after any join barrier,
+    /// until every listed ring link exists (the first node holds the second as
+    /// a ring connection) before firing any scheduled operation, polling once
+    /// a virtual second. If `max_wait` passes first, NO scheduled operation
+    /// fires, and [`ControlledSimulationResult::link_wait`] names the links
+    /// still missing so the test can fail on them.
+    ///
+    /// For a test whose operation needs particular links in place: a join
+    /// barrier only counts peers with one ring connection.
+    #[allow(dead_code)]
+    pub fn wait_for_links_before_ops(
+        &mut self,
+        links: Vec<(NodeLabel, NodeLabel)>,
+        max_wait: Duration,
+    ) -> &mut Self {
+        self.wait_for_links_before_ops = Some((links, max_wait));
         self
     }
 
@@ -6674,6 +6731,9 @@ impl SimNetwork {
         // `wait_for_join_convergence_before_ops`). Captured by value into the
         // client closure.
         let wait_for_join_before_ops = self.wait_for_join_before_ops;
+        let wait_for_links_before_ops = self.wait_for_links_before_ops.clone();
+        let link_record: Arc<std::sync::Mutex<Option<LinkWait>>> = Default::default();
+        let link_record_client = link_record.clone();
         let total_peers_expected = self.number_of_nodes + self.number_of_gateways;
         // Delay between triggering successive regular operations (default 3s).
         let controlled_op_interval = self
@@ -6757,6 +6817,50 @@ impl SimNetwork {
                     }
                     tokio::time::sleep(poll_interval).await;
                     waited += poll_interval;
+                }
+            }
+
+            // Optional link barrier: every listed link must exist before any
+            // operation fires. If the bound passes first, no operation fires.
+            if let Some((links, max_wait)) = wait_for_links_before_ops {
+                let missing_links = || -> Vec<(NodeLabel, NodeLabel)> {
+                    links
+                        .iter()
+                        .filter(|(from, to)| {
+                            let ring = |label: &NodeLabel| {
+                                rings_for_client
+                                    .get(label)
+                                    .and_then(|slot| slot.lock().clone())
+                            };
+                            let to_addr =
+                                ring(to).and_then(|r| r.connection_manager.get_own_addr());
+                            !matches!(
+                                (ring(from), to_addr),
+                                (Some(r), Some(addr))
+                                    if r.connection_manager.get_peer_by_addr(addr).is_some()
+                            )
+                        })
+                        .cloned()
+                        .collect()
+                };
+                let mut waited = Duration::ZERO;
+                loop {
+                    let missing = missing_links();
+                    if missing.is_empty() || waited >= max_wait {
+                        let formed = missing.is_empty();
+                        tracing::info!(
+                            waited_secs = waited.as_secs(),
+                            ?missing,
+                            "controlled sim: link barrier ended"
+                        );
+                        *link_record_client.lock().unwrap() = Some(LinkWait { waited, missing });
+                        if !formed {
+                            return Ok(());
+                        }
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    waited += Duration::from_secs(1);
                 }
             }
 
@@ -6942,6 +7046,7 @@ impl SimNetwork {
             summarize_wasm_calls,
             zombie_sweep_observations,
             join_convergence: *join_record.lock().unwrap(),
+            link_wait: link_record.lock().unwrap().clone(),
         }
     }
 
