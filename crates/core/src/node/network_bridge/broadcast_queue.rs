@@ -6915,6 +6915,13 @@ pub(super) async fn broadcast_to_single_peer(
                 // v0.2.73 incident.
                 BROADCAST_STREAM_METRICS.record_attempt(delivered);
                 if delivered {
+                    if forced_leg.take().is_some_and(|leg| leg.delivered()) {
+                        record_propagation_event(
+                            op_manager,
+                            key.id(),
+                            PropagationEvent::VerifyForcedDelivered,
+                        );
+                    }
                     // #6574: a pending anti-entropy repair on this edge is
                     // judged only once our state actually reached the peer. A
                     // stream that failed or timed out gave the peer nothing to
@@ -6923,13 +6930,6 @@ pub(super) async fn broadcast_to_single_peer(
                     op_manager
                         .interest_manager
                         .record_state_delivered(&key, &peer_key);
-                    if forced_leg.take().is_some_and(|leg| leg.delivered()) {
-                        record_propagation_event(
-                            op_manager,
-                            key.id(),
-                            PropagationEvent::VerifyForcedDelivered,
-                        );
-                    }
                     if let Some(guard) = missing_attempt_guard.as_mut() {
                         guard.mark_delivered(payload_size);
                     }
@@ -8087,7 +8087,8 @@ mod tests {
     /// and the detector's unit tests stay green because they call the hook
     /// directly. So pin each call, in its branch, at statement position:
     ///
-    /// * streamed leg: first statement of the `if delivered {` arm, so a failed
+    /// * streamed leg: inside the `if delivered {` arm, right after the forced
+    ///   leg's report (which `verify_soon`'s own pin keeps first), so a failed
     ///   or timed-out stream never counts;
     /// * inline leg: right after the budget commit in the `if res.is_ok() {`
     ///   arm, never in the error arm;
@@ -8122,8 +8123,12 @@ mod tests {
              (stream delivered arm, inline success arm)"
         );
         assert!(
-            queue.contains(&format!("ifdelivered{{{HOOK}ifforced_leg.take()")),
-            "the stream hook must be the first statement of `if delivered {{`"
+            queue.contains(&format!(
+                "ifdelivered{{ifforced_leg.take().is_some_and(|leg|leg.delivered()){{\
+                 record_propagation_event(op_manager,key.id(),\
+                 PropagationEvent::VerifyForcedDelivered,);}}{HOOK}"
+            )),
+            "the stream hook must follow the forced-leg report in `if delivered {{`"
         );
         assert!(
             queue.contains(&format!(
