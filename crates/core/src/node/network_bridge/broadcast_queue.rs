@@ -8085,6 +8085,69 @@ mod tests {
     /// running the broadcast would be racy (concurrent tests share the global),
     /// so this pins the call sites in source instead — mirroring
     /// `migration_counter_sites_present` in `ring/placement_migration_metrics.rs`.
+    /// #6574: the futile-repair detector judges an anti-entropy repair only
+    /// once a leg carrying our state was delivered, so the production delivery
+    /// hooks are its only input. If one is dropped, every edge on that path
+    /// stays "undelivered" and quarantine silently stops working until
+    /// `UNDELIVERED_GRACE` (the failure looks exactly like the guard working),
+    /// and the detector's unit tests stay green because they call the hook
+    /// directly. So pin each call, in its branch, at statement position:
+    ///
+    /// * streamed leg: first statement of the `if delivered {` arm, so a failed
+    ///   or timed-out stream never counts;
+    /// * inline leg: right after the budget commit in the `if res.is_ok() {`
+    ///   arm, never in the error arm;
+    /// * simulation fan-out (`p2p_protoc/broadcast.rs`): first statement after
+    ///   `send_success += 1;` in the success arm.
+    ///
+    /// Comments and literals are stripped first, so a commented-out call does
+    /// not satisfy the pin. FALSIFY: delete or comment out any one of the
+    /// three calls, or move the stream call above `if delivered {`.
+    #[test]
+    fn futile_repair_delivery_hooks_sit_in_the_delivered_branches_pin() {
+        fn compact_production(src: &str) -> String {
+            let production = src
+                .split("\n#[cfg(test)]\nmod ")
+                .next()
+                .expect("split yields a part");
+            crate::contract::source_pin_util::strip_comments_and_literals(production)
+                .chars()
+                .filter(|c| !c.is_whitespace())
+                .collect()
+        }
+        const HOOK: &str = "op_manager.interest_manager.record_state_delivered(&key,&peer_key);";
+
+        let queue = compact_production(include_str!("broadcast_queue.rs"));
+        assert_eq!(
+            queue.matches(HOOK).count(),
+            2,
+            "broadcast_to_single_peer must call the delivery hook exactly twice \
+             (stream delivered arm, inline success arm)"
+        );
+        assert!(
+            queue.contains(&format!("ifdelivered{{{HOOK}ifforced_leg.take()")),
+            "the stream hook must be the first statement of `if delivered {{`"
+        );
+        assert!(
+            queue.contains(&format!(
+                "ifres.is_ok(){{ifletSome(claim)=budget_claim.take(){{\
+                 claim.commit_wire_bytes(inline_wire_bytes);}}{HOOK}"
+            )),
+            "the inline hook must follow the budget commit in `if res.is_ok() {{`"
+        );
+
+        let sim = compact_production(include_str!("p2p_protoc/broadcast.rs"));
+        assert_eq!(
+            sim.matches(HOOK).count(),
+            1,
+            "the simulation fan-out must call the delivery hook exactly once"
+        );
+        assert!(
+            sim.contains(&format!("}}else{{send_success+=1;{HOOK}")),
+            "the simulation hook must be the first statement of the success arm"
+        );
+    }
+
     #[test]
     fn broadcast_to_single_peer_records_attempt_on_every_streaming_exit_pin() {
         let src = include_str!("broadcast_queue.rs");
