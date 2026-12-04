@@ -11475,6 +11475,61 @@ fn a_throttle_pauses_idle_and_the_age_limit_counts_apart() {
     })
 }
 
+/// A throttle pauses the idle timer of a stream that is slowed, not of one
+/// that has stopped: a stream that receives no byte at all for
+/// `THROTTLED_IDLE_PERIODS` idle periods ends while the throttle lasts,
+/// long before its age limit, counted `ThrottledIdle`. Before #6607 the pause
+/// renewed itself every idle period, so a stream whose sender had gone quiet
+/// held its reassembly state until the throttle lapsed or the age limit
+/// came (an 18-minute stall of a 50 MB stream in the 2026-12-04 soak).
+#[test]
+fn a_throttle_does_not_pause_idle_for_a_stream_that_stopped() {
+    bounded(|| async move {
+        let _seed = GlobalRng::seed_guard(SEED);
+        let windows = Windows {
+            a: Some(test_budget(64 << 20, leaked_counters())),
+            b: Some(test_budget(64 << 20, leaked_counters())),
+        };
+        let p = paths_metered("quic-budget-throttle-stopped", windows).await;
+        let meter = p.b.meter().expect("b reads data under a budget").clone();
+        let idle = streaming_handle_idle_timeout();
+        let limit = idle * super::inbound::THROTTLED_IDLE_PERIODS;
+        let total = 10_000u64;
+        let age = max_inbound_stream_age(total);
+        assert!(
+            age > limit + idle * 2,
+            "premise: the age limit is well past the throttled idle limit"
+        );
+        let (raw, time) = (p.a_raw(), p.time());
+        let started = time.now_nanos();
+        let code = drive(&p.pair.time, age + LIMIT, async move {
+            let id = StreamId::next().0;
+            let mut bytes = header(1, 1, id, total, 0);
+            bytes.extend_from_slice(&payload(1000));
+            let mut send = raw.open_uni().await.unwrap();
+            send.write_all(&bytes).await.unwrap();
+            time.sleep(Duration::from_millis(100)).await;
+            // The throttle begins just after the stream's last byte and
+            // lasts past its age limit; the sender sends nothing more.
+            let now = time.now_nanos();
+            meter.throttle_for_test(now, now + 2 * age.as_nanos() as u64);
+            send.stopped().await.unwrap().map(|code| code.into_inner())
+        })
+        .await;
+        assert_eq!(code, Some(u64::from(stop_code::EVICTED)));
+        let waited = Duration::from_nanos(p.time().now_nanos() - started);
+        assert!(
+            waited >= limit && waited < limit + idle * 2,
+            "stopped at the throttled idle limit ({limit:?}), not the age limit ({age:?}): {waited:?}"
+        );
+        let stats = p.b.stats();
+        assert_eq!(stats.count(QuicInboundOutcome::ThrottledIdle), 1);
+        assert_eq!(stats.count(QuicInboundOutcome::ThrottledPastAge), 0);
+        assert_eq!(stats.shared_count(InboundStreamOutcome::EvictedIdle), 0);
+        assert_eq!(stats.shared_count(InboundStreamOutcome::EvictedAge), 0);
+    })
+}
+
 /// A stream's handle outlives its connection (the orphan registry, an op, a
 /// pipe fork) without keeping the connection in the buffer budget: the
 /// handle asks whether the path is throttled through a weak hold on the

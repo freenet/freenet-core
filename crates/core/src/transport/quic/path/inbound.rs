@@ -2041,6 +2041,15 @@ fn uncharged_age_limit() -> Duration {
 /// by the stream limit; there is no node-wide allowance.
 pub(in crate::transport::quic) const STREAM_AGE_LIMIT: Duration = Duration::from_secs(2 * 60 * 60);
 
+/// How many idle periods a stream may receive no byte at all while the
+/// buffer budget throttles its connection, before it ends anyway
+/// (`ReadFailure::ThrottledIdle`). A throttle holds a connection's windows
+/// below what it needs, which slows each stream (quinn shares the connection
+/// round-robin) but does not stop one; a stream that gets nothing for this
+/// long has a sender that stopped sending it. 4 x the 30 s production idle
+/// timeout is 2 minutes (#6607).
+pub(in crate::transport::quic) const THROTTLED_IDLE_PERIODS: u32 = 4;
+
 /// [`STREAM_AGE_LIMIT`], or the (longer) simulation idle threshold when it
 /// is on, as `inbound_stream_age_limit` does.
 pub(in crate::transport::quic) fn stream_age_limit() -> Duration {
