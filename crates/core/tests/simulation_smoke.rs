@@ -582,31 +582,39 @@ async fn test_partition_injection_bridge() {
     let pre_total: usize = pre_partition.values().sum();
     tracing::info!("Pre-partition: {} events", pre_total);
 
-    // Get actual node addresses from the simulation
+    // Cut the gateway off from both nodes, chosen by label so the split is
+    // the same in every process (`all_node_addresses` is a HashMap, whose
+    // order is not). Each node joined through the gateway and they have no
+    // link to each other, so the gateway's traffic crosses the cut whichever
+    // node it goes to.
     let all_addrs = sim.all_node_addresses();
-    assert!(
-        all_addrs.len() >= 2,
-        "Need at least 2 nodes for partition test"
-    );
-
-    // Create a partition using real addresses
-    let addrs: Vec<_> = all_addrs.values().copied().collect();
-    let mid = addrs.len() / 2;
-
-    let side_a: HashSet<_> = addrs[..mid].iter().copied().collect();
-    let side_b: HashSet<_> = addrs[mid..].iter().copied().collect();
+    let gateway = freenet::dev_tool::NodeLabel::gateway("partition-test", 0);
+    let side_a: HashSet<_> = [all_addrs[&gateway]].into();
+    let side_b: HashSet<_> = all_addrs
+        .iter()
+        .filter(|(label, _)| **label != gateway)
+        .map(|(_, addr)| *addr)
+        .collect();
+    assert_eq!(side_b.len(), 2, "test setup: two nodes beside the gateway");
 
     let partition = Partition::new(side_a, side_b).permanent(0);
     let fault_config = FaultConfig::builder().partition(partition).build();
     sim.with_fault_injection(fault_config);
 
-    // Let tokio tasks run during partition. Once formed, this network is
-    // silent for long stretches (measured: no datagram between 2 s and 14 s
-    // of virtual time), so run until the partition has dropped a datagram,
-    // up to a 60 s cap. The partition was installed after start, by
-    // replacing the injector; it must drop datagrams across the cut, not
-    // merely be recorded (#6496). Read before clearing, which resets the
-    // counters.
+    // Run until the partition has dropped a datagram, up to 60 s of virtual
+    // time. Once formed, this network is silent: on VirtualTime the
+    // transport sends no keepalive (`VirtualTime::supports_keepalive`), so
+    // the first datagram after the handshakes is the gateway's
+    // connection-maintenance tick, a ConnectRequest routed through a node
+    // (measured at 15.4 s and 15.7 s of virtual time in two runs). That
+    // task waits on tokio's clock, which this test does not pause: it starts
+    // 2 s of real time after the node, then waits 5 s +-20% of real time per
+    // tick while below `min_connections` (60 s once above). `let_network_run`
+    // spends at least 10 ms of real time per 100 ms of virtual time, so the
+    // first tick comes within about 20 s of virtual time; the cap is three
+    // times that. The partition was installed after start, by replacing the
+    // injector; it must drop datagrams across the cut, not merely be
+    // recorded (#6496). Read before clearing, which resets the counters.
     let read_stats = || {
         freenet::dev_tool::get_fault_injector("partition-test")
             .expect("the network has a fault injector")

@@ -69,9 +69,16 @@ impl SimulationRng {
     }
 
     /// Generates a random Duration within the given range.
+    ///
+    /// Bounds past `u64::MAX` nanoseconds saturate to it. An empty range
+    /// (also after saturating) returns its start without drawing, so this
+    /// never panics.
     pub fn gen_duration(&self, range: std::ops::Range<Duration>) -> Duration {
-        let start_nanos = range.start.as_nanos() as u64;
-        let end_nanos = range.end.as_nanos() as u64;
+        let start_nanos = u64::try_from(range.start.as_nanos()).unwrap_or(u64::MAX);
+        let end_nanos = u64::try_from(range.end.as_nanos()).unwrap_or(u64::MAX);
+        if end_nanos <= start_nanos {
+            return Duration::from_nanos(start_nanos);
+        }
         let nanos = self
             .inner
             .lock()
@@ -144,6 +151,22 @@ impl std::fmt::Debug for SimulationRng {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gen_duration_saturates_bounds_past_u64_nanos() {
+        let rng = SimulationRng::new(1);
+        let max = Duration::from_nanos(u64::MAX);
+        // Both bounds saturate to the same value: an empty range, no panic.
+        assert_eq!(rng.gen_duration(Duration::MAX / 2..Duration::MAX), max);
+        // Only the end saturates: still drawn, inside the saturated range.
+        let start = max - Duration::from_secs(1);
+        let d = rng.gen_duration(start..Duration::MAX);
+        assert!(d >= start && d < max, "{d:?}");
+        assert_eq!(
+            rng.gen_duration(Duration::from_millis(5)..Duration::from_millis(5)),
+            Duration::from_millis(5)
+        );
+    }
 
     #[test]
     fn test_determinism_same_seed() {

@@ -191,9 +191,8 @@ impl TestConfig {
                     "--latency-min ({min} ms) must not be greater than --latency-max ({max} ms)"
                 );
             }
-            (Some(min), Some(max)) if min == max => {
-                builder = builder.fixed_latency(Duration::from_millis(min));
-            }
+            // min == max is an empty range, which the builder turns into a
+            // fixed latency.
             (Some(min), Some(max)) => {
                 builder =
                     builder.latency_range(Duration::from_millis(min)..Duration::from_millis(max));
@@ -295,6 +294,8 @@ async fn config_sim_network(base_config: &TestConfig) -> anyhow::Result<SimNetwo
         .cloned()
         .unwrap_or_else(randomize_test_name);
     let seed = base_config.seed.unwrap_or(SimNetwork::DEFAULT_SEED);
+    // Validated before the network is built, so a bad argument costs nothing.
+    let fault_config = base_config.build_fault_config()?;
     let mut sim = SimNetwork::new(
         name,
         base_config.gateways,
@@ -311,7 +312,7 @@ async fn config_sim_network(base_config: &TestConfig) -> anyhow::Result<SimNetwo
     }
 
     // Apply fault injection if configured
-    if let Some(fault_config) = base_config.build_fault_config()? {
+    if let Some(fault_config) = fault_config {
         tracing::info!(
             "Enabling fault injection: loss={:?}, latency={:?}",
             base_config.message_loss,
@@ -432,6 +433,11 @@ mod tests {
             ..config_with_latency.clone()
         };
         let fixed = config_fixed.build_fault_config().unwrap().unwrap();
+        assert_eq!(
+            fixed.latency_range,
+            Some(Duration::from_millis(50)..Duration::from_nanos(50_000_001)),
+            "min == max must store the fixed-latency range"
+        );
         let rng = freenet::simulation::SimulationRng::new(1);
         assert_eq!(
             fixed.generate_latency(&rng),
