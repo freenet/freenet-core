@@ -314,17 +314,6 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           target/release/freenet.exe service --help
 
-      # #6564. This target's own release binary verifies the committed fixtures
-      # signed with the baked-in release and recovery key sets, with the same
-      # code the updater runs. Catches a target whose build cannot verify a
-      # required algorithm, or whose verifier differs, before anything ships.
-      - name: Verify the hybrid release signature with this target's binary
-        shell: bash
-        run: |
-          set -euo pipefail
-          ./target/release/freenet.exe verify-release crates/core/src/bin/commands/update/release-keys/fixture/release --expect release
-          ./target/release/freenet.exe verify-release crates/core/src/bin/commands/update/release-keys/fixture/recovery --expect recovery
-
       # --- Authenticode signing (Azure Artifact Signing) -------------------
       # freenet.exe IS the Windows installer, uninstaller, tray, service
       # wrapper and updater -- they are all the same self-contained binary
@@ -418,6 +407,21 @@ jobs:
               throw "Unexpected signer for ${f}: expected a subject containing 'CN=Freenet Project Inc', got '$($sig.SignerCertificate.Subject)'. Either the Azure certificate profile was repointed, or the certificate was legitimately reissued under a new name. See docs/RELEASING.md, 'Windows code signing (Authenticode)', and scripts/RELEASE_RECOVERY.md, 'Step 3: Tag Created but GitHub Release Missing'. Do NOT delete this check to unblock a release."
             }
           }
+
+      # #6564. This target's own release binary verifies the committed fixtures
+      # signed with the baked-in release and recovery key sets, with the same
+      # code the updater runs. Catches a target whose build cannot verify a
+      # required algorithm, or whose verifier differs, before anything ships.
+      # It runs AFTER Authenticode signing and its verification, so on a
+      # release it exercises the exact signed freenet.exe that is uploaded.
+      # It reads only the committed fixtures: it writes, checksums and uploads
+      # nothing (crates/core/tests/windows_signing_order.rs).
+      - name: Verify the hybrid release signature with this target's binary
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./target/release/freenet.exe verify-release crates/core/src/bin/commands/update/release-keys/fixture/release --expect release
+          ./target/release/freenet.exe verify-release crates/core/src/bin/commands/update/release-keys/fixture/recovery --expect recovery
 
       - name: Upload freenet binary
         uses: actions/upload-artifact@v7
