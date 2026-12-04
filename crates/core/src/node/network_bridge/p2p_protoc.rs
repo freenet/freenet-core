@@ -55,6 +55,7 @@ mod broadcast_coalescer;
 mod connection_lifecycle;
 mod connection_map;
 mod dispatch;
+mod hosting_coalescer;
 mod identity;
 #[cfg(all(test, not(feature = "simulation_tests")))]
 mod large_state_fanout_tests;
@@ -1745,8 +1746,9 @@ impl P2pConnManager {
     /// Runs the event listener with `UdpTransportSocket` (production mode).
     ///
     /// This is a convenience wrapper around `run_event_listener_with_socket<UdpTransportSocket>`.
+    /// Note: intentionally not instrumented here because `run_event_listener_with_socket`
+    /// already attaches the `network_event_listener` span.
     #[allow(clippy::too_many_arguments)]
-    #[tracing::instrument(name = "network_event_listener", fields(peer = %self.bridge.op_manager.ring.connection_manager.pub_key), skip_all)]
     pub async fn run_event_listener(
         self,
         op_manager: Arc<OpManager>,
@@ -2017,6 +2019,7 @@ impl P2pConnManager {
         const STATS_LOG_INTERVAL: Duration = Duration::from_secs(30);
         let mut zombie_sweep_state = ZombieSweepState::new(Instant::now());
         let mut broadcast_coalescer = broadcast_coalescer::BroadcastCoalescer::new();
+        let mut hosting_coalescer = hosting_coalescer::HostingBroadcastCoalescer::new();
         const SLOW_EVENT_THRESHOLD: Duration = Duration::from_millis(100);
 
         // Monitor both the event stream AND the UDP listen task.
@@ -2034,8 +2037,8 @@ impl P2pConnManager {
                 },
 
                 // Also wakes for a zombie sweep backlog deadline, pending-claim
-                // retry, held-native, and broadcast coalescer deadlines, so all
-                // run on a quiet node (see `zombie_sweep::next_wake`).
+                // retry, held-native, broadcast coalescer, and hosting coalescer
+                // deadlines, so all run on a quiet node (see `zombie_sweep::next_wake`).
                 wake = zombie_sweep::next_wake(
                     &mut select_stream,
                     zombie_sweep::earliest(
@@ -2045,7 +2048,10 @@ impl P2pConnManager {
                                 .deadline(ctx.addr_by_pub_key.may_have_pending_claims()),
                             zombie_sweep::earliest(
                                 ctx.held_native_deadline(),
-                                broadcast_coalescer.next_deadline(),
+                                zombie_sweep::earliest(
+                                    broadcast_coalescer.next_deadline(),
+                                    hosting_coalescer.next_deadline(),
+                                ),
                             ),
                         ),
                     ),
@@ -2103,11 +2109,13 @@ impl P2pConnManager {
                 pending_claim_retry.run_again_now(Instant::now());
             }
 
-            // Flush at most one due coalesced BroadcastStateChange per loop
-            // iteration so inline simulation sends cannot saturate the cap-512
-            // bridge channel; if more entries are due, `next_deadline()` stays
-            // `<= now` and drains the next one after servicing `select_stream`.
-            if let Some(pending) = broadcast_coalescer.drain_one_due(Instant::now()) {
+            // Flush at most one due coalesced broadcast per loop iteration so
+            // inline simulation sends cannot saturate the cap-512 bridge
+            // channel; drain hosting updates first (at most one batch per 200ms
+            // window) so they cannot starve behind continuous state broadcasts.
+            if let Some(hosting_msg) = hosting_coalescer.drain_due(Instant::now()) {
+                ctx.handle_hosting_broadcast(hosting_msg).await;
+            } else if let Some(pending) = broadcast_coalescer.drain_one_due(Instant::now()) {
                 ctx.handle_broadcast_state_change(
                     &op_manager,
                     pending.key,
@@ -2135,6 +2143,7 @@ impl P2pConnManager {
                     coalescer_superseded_retries = broadcast_coalescer.superseded_retries(),
                     coalescer_cap_bypasses = broadcast_coalescer.cap_bypass_flushes(),
                     coalescer_last_flushed_evictions = broadcast_coalescer.last_flushed_evictions(),
+                    coalesced_hosting_broadcasts = hosting_coalescer.coalesced_events(),
                     "Event loop stats"
                 );
                 if let Some(unexpected) = ring_transport_desync(
@@ -3527,7 +3536,8 @@ impl P2pConnManager {
                                 }
                             }
                             NodeEvent::BroadcastHostingUpdate { message } => {
-                                ctx.handle_hosting_broadcast(message).await;
+                                let batch = hosting_coalescer.submit(message, Instant::now());
+                                ctx.handle_hosting_broadcast_batch(batch).await;
                             }
                             NodeEvent::BroadcastChangeInterests { added, removed } => {
                                 ctx.handle_broadcast_change_interests(added, removed).await;
@@ -7853,6 +7863,87 @@ pub(crate) mod tests {
         assert!(
             arm.contains("Some(pending.origin)"),
             "BroadcastStateChange arm must pass captured Some(pending.origin) to handle_broadcast_state_change"
+        );
+    }
+
+    /// Wiring pin for `HostingBroadcastCoalescer` and single `network_event_listener` span.
+    #[test]
+    fn hosting_coalescer_event_loop_wiring_and_single_span_pin() {
+        const SOURCE: &str = include_str!("p2p_protoc.rs");
+        let (raw_prod, _) = SOURCE
+            .split_once("\n#[cfg(test)]\nmod ring_transport_desync_tests")
+            .expect("p2p_protoc.rs must contain test modules");
+        // Strip line comments so commented-out code cannot satisfy or spoof the pin.
+        let prod: String = raw_prod
+            .lines()
+            .map(|line| line.split_once("//").map_or(line, |(code, _)| code))
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        let next_wake_start = prod
+            .find("zombie_sweep::next_wake(")
+            .expect("event loop must call zombie_sweep::next_wake");
+        let next_wake_end = prod[next_wake_start..]
+            .find(") => {")
+            .map(|rel| next_wake_start + rel)
+            .expect("zombie_sweep::next_wake arm end missing");
+        let next_wake_block = &prod[next_wake_start..next_wake_end];
+        assert!(
+            next_wake_block.contains("hosting_coalescer.next_deadline()"),
+            "zombie_sweep::next_wake must arm hosting_coalescer.next_deadline()"
+        );
+
+        let drain_pos = prod
+            .find("hosting_coalescer.drain_due(")
+            .expect("event loop must drain coalesced hosting updates via drain_due");
+        assert!(
+            next_wake_start < drain_pos,
+            "hosting_coalescer.next_deadline() must precede hosting_coalescer.drain_due()"
+        );
+        let drain_end = prod[drain_pos..]
+            .find(".await;")
+            .map(|rel| drain_pos + rel)
+            .expect("drain_due block must await handle_hosting_broadcast");
+        assert!(
+            prod[drain_pos..drain_end].contains("ctx.handle_hosting_broadcast("),
+            "drain_due must dispatch to ctx.handle_hosting_broadcast"
+        );
+
+        let arm_start = prod
+            .find("NodeEvent::BroadcastHostingUpdate { message } =>")
+            .expect("NodeEvent::BroadcastHostingUpdate arm missing");
+        let arm_end = prod[arm_start..]
+            .find("NodeEvent::BroadcastChangeInterests")
+            .map(|rel| arm_start + rel)
+            .expect("NodeEvent::BroadcastChangeInterests arm missing");
+        let arm = &prod[arm_start..arm_end];
+        assert!(
+            arm.contains("hosting_coalescer.submit(")
+                && arm.contains("ctx.handle_hosting_broadcast_batch("),
+            "BroadcastHostingUpdate arm must route through hosting_coalescer.submit and handle_hosting_broadcast_batch"
+        );
+
+        // Verify the `network_event_listener` span appears once in production
+        // code and is attached to `run_event_listener_with_socket`, not
+        // `run_event_listener`.
+        let span_matches: Vec<usize> = prod
+            .match_indices("name = \"network_event_listener\"")
+            .map(|(idx, _)| idx)
+            .collect();
+        assert_eq!(
+            span_matches.len(),
+            1,
+            "network_event_listener span must be attached exactly once in p2p_protoc.rs"
+        );
+        let fn_wrapper = prod
+            .find("pub async fn run_event_listener(")
+            .expect("run_event_listener missing");
+        let fn_socket = prod
+            .find("pub async fn run_event_listener_with_socket<")
+            .expect("run_event_listener_with_socket missing");
+        assert!(
+            span_matches[0] > fn_wrapper && span_matches[0] < fn_socket,
+            "network_event_listener span must be attached to run_event_listener_with_socket, not run_event_listener"
         );
     }
 

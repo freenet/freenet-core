@@ -402,7 +402,7 @@ impl NeighborHostingManager {
         };
 
         if inserted {
-            info!(
+            debug!(
                 contract = %contract_key,
                 "NEIGHBOR_HOSTING: Added contract to locally hosted"
             );
@@ -595,10 +595,10 @@ impl NeighborHostingManager {
                 let mut newly_added: Vec<ContractInstanceId> = Vec::new();
                 let mut actually_removed: Vec<ContractInstanceId> = Vec::new();
                 let mut over_cap = 0usize;
-                {
+                let neighbor_contracts: usize = {
                     let removed_set: HashSet<ContractInstanceId> =
                         removed.iter().copied().collect();
-                    let mut apply = |view: &mut NeighborView| {
+                    let mut apply = |view: &mut NeighborView| -> usize {
                         for id in &removed_set {
                             if view.remove(id) {
                                 actually_removed.push(*id);
@@ -616,28 +616,25 @@ impl NeighborHostingManager {
                             view.insert(*id);
                             newly_added.push(*id);
                         }
+                        view.contracts.len()
                     };
                     if let Some(mut entry) = self.neighbor_contracts.get_mut(from) {
-                        apply(&mut entry);
+                        apply(&mut entry)
                     } else if !added.is_empty() {
                         apply(
                             self.neighbor_contracts
                                 .entry(from.clone())
                                 .or_default()
                                 .value_mut(),
-                        );
+                        )
+                    } else {
+                        0
                     }
-                }
+                };
                 self.note_over_cap(from, over_cap);
                 crate::config::GlobalTestMetrics::record_neighbor_hosting_update();
 
-                let neighbor_contracts: usize = self
-                    .neighbor_contracts
-                    .get(from)
-                    .map(|entry| entry.value().contracts.len())
-                    .unwrap_or(0);
-
-                info!(
+                debug!(
                     peer = %from,
                     total_contracts = neighbor_contracts,
                     is_response = is_response,
@@ -825,7 +822,7 @@ impl NeighborHostingManager {
                     .filter(|id| !previously_known.contains(id)) // Only NEW from this peer
                     .collect();
 
-                info!(
+                debug!(
                     peer = %from,
                     contracts = count,
                     overlapping = overlapping.len(),

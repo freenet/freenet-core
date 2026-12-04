@@ -1696,9 +1696,10 @@ fn rollup_window_secs(elapsed: Duration) -> u64 {
 /// Spawn the `broadcast_payload_mix` aggregator and register it with the
 /// [`BackgroundTaskMonitor`].
 ///
-/// Always-on and cheap: it takes one lock and drains a bounded map once per
-/// [`ROLLUP_WINDOW`]. Observation only — nothing reads these counters to make
-/// a decision, and nothing on the hot path ever reads them at all.
+/// Spawned when telemetry is enabled outside test environments (`p2p_impl.rs`):
+/// it takes one lock and drains a bounded map once per [`ROLLUP_WINDOW`].
+/// Observation only: nothing reads these counters to make a decision, and
+/// nothing on the hot path ever reads them at all.
 pub(crate) fn spawn_payload_mix_aggregator(
     mix: std::sync::Arc<PayloadMix>,
     local_peer_id: crate::tracing::telemetry::TelemetryPeerId,
