@@ -2446,6 +2446,20 @@ fn custom_domain_bridge_options(custom: &super::custom_domains::CustomDomainRequ
     .replace('<', "\\u003c")
 }
 
+/// The hosted bar's migration source as a JS literal: the node's public origin
+/// on a custom domain, `null` (use the page's own origin) elsewhere. JSON-encoded
+/// with `<` escaped so it can never close the surrounding `<script>`.
+fn hosted_bar_migrate_source(
+    custom_domain: Option<&super::custom_domains::CustomDomainRequest>,
+) -> String {
+    match custom_domain {
+        Some(custom) => serde_json::Value::from(&*custom.public_origin),
+        None => serde_json::Value::Null,
+    }
+    .to_string()
+    .replace('<', "\\u003c")
+}
+
 /// Generates the shell page HTML that wraps the contract in a sandboxed iframe.
 ///
 /// The shell page holds the auth token and proxies WebSocket connections via
@@ -2623,9 +2637,19 @@ fn shell_page_for(
     // export endpoint lands (P3 `secrets export` over HTTP, scoped to the
     // connection's user token).
     let (hosted_styles, hosted_bar) = if hosted_mode {
+        // The migration link names the origin the user's own peer pulls the
+        // bundle from, and that peer accepts only the node's public hostnames
+        // (`ALLOWED_MIGRATION_HOSTS`). On a custom domain the page's own origin
+        // is the domain owner's name, which is never on that list, so the bar
+        // is given the node's public origin instead. The pull token lives in
+        // this node's store, so pulling through the public origin reaches the
+        // same bundle. Elsewhere the bar uses the page's own origin.
+        let migrate_source = hosted_bar_migrate_source(custom_domain);
         (
             format!("\n<style>{HOSTED_BAR_STYLES}</style>"),
-            format!("{HOSTED_BAR_HTML}\n<script>{HOSTED_BAR_JS}</script>"),
+            format!(
+                "{HOSTED_BAR_HTML}\n<script>var FREENET_MIGRATE_SOURCE = {migrate_source};\n{HOSTED_BAR_JS}</script>"
+            ),
         )
     } else {
         (String::new(), String::new())
