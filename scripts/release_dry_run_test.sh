@@ -620,7 +620,7 @@ PY
 mkdir -p "$TEST_TMP/runner" "$TEST_TMP/origin/crates/core" "$TEST_TMP/origin/crates/fdev" "$TEST_TMP/origin/scripts"
 cp "$REPO_ROOT/crates/core/Cargo.toml" "$TEST_TMP/origin/crates/core/"
 cp "$REPO_ROOT/crates/fdev/Cargo.toml" "$TEST_TMP/origin/crates/fdev/"
-cp "$REPO_ROOT/scripts/verify_release_checkout.sh" "$REPO_ROOT/scripts/apply_version_bump.sh" "$TEST_TMP/origin/scripts/"
+cp "$REPO_ROOT/scripts/verify_release_checkout.sh" "$REPO_ROOT/scripts/apply_version_bump.sh" "$REPO_ROOT/scripts/check_crate_size.sh" "$TEST_TMP/origin/scripts/"
 echo "# lock" > "$TEST_TMP/origin/Cargo.lock"
 git -C "$TEST_TMP/origin" init -q -b main
 git -C "$TEST_TMP/origin" add -A
