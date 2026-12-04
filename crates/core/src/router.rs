@@ -415,6 +415,14 @@ pub(crate) struct NetworkEfficiencyV1 {
     ///   undercount, and the honest denominator for `futile + productive`
     ///   alongside `attempts`.
     ///
+    /// Not on this row: since #6574 a stale comparison on an edge whose
+    /// repair has not been delivered yet (paced in the broadcast queue, or a
+    /// failed stream) is deferred, not settled, and counted only in the
+    /// in-process `FutileRepairSnapshot::outcomes_undelivered` (like
+    /// `quarantine_suppressed`). A deferred comparison appears in no row here,
+    /// so `attempts` minus the settled rows also includes repairs still
+    /// waiting to be delivered.
+    ///
     /// Then read `tracked_edges` against `futile_repair::EDGE_CAPACITY`
     /// together with `evictions_losing_streak`: a saturated LRU makes every
     /// futility count an undercount, which is how `ms_unt_age` became useless.
