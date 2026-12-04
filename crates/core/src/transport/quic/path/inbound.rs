@@ -803,6 +803,9 @@ enum ReadFailure {
     /// The age limit came while the idle timer was paused for our own
     /// throttle ([`BodyReader::read_piece`]).
     ThrottledPastAge,
+    /// No byte for [`THROTTLED_IDLE_PERIODS`] idle periods, while the idle
+    /// timer was paused for our own throttle.
+    ThrottledIdle,
     Other,
 }
 
@@ -847,6 +850,10 @@ struct BodyReader<T: TimeSource> {
     /// Start time plus the age limit (the uncharged one until admitted).
     age_deadline: u64,
     last_progress: u64,
+    /// When a byte last arrived (or a consumer wait ended). Unlike
+    /// `last_progress`, a throttle pause does not move it, so a paused
+    /// stream that receives nothing still ends ([`THROTTLED_IDLE_PERIODS`]).
+    last_byte: u64,
     timer: Pin<Box<dyn Future<Output = ()> + Send>>,
     /// The deadline `timer` is armed for.
     timer_at: u64,
@@ -917,6 +924,7 @@ impl<T: TimeSource> BodyReader<T> {
             idle_nanos,
             age_deadline,
             last_progress: now,
+            last_byte: now,
             timer,
             timer_at,
             end: None,
@@ -1026,6 +1034,7 @@ impl<T: TimeSource> BodyReader<T> {
             Ok(Some(chunk)) => {
                 let now = self.time.now_nanos();
                 self.last_progress = now;
+                self.last_byte = now;
                 self.paused = false;
                 self.progressed = true;
                 let start = chunk.offset;
@@ -1107,10 +1116,18 @@ impl<T: TimeSource> BodyReader<T> {
                         self.paused = false;
                     }
                     // Idle first, as the UDP sweep does.
-                    if now >= self.last_progress.saturating_add(self.idle_nanos)
-                        && !self.pause_for_throttle(now, throttle)
-                    {
-                        return Err(ReadFailure::Idle);
+                    if now >= self.last_progress.saturating_add(self.idle_nanos) {
+                        if !self.pause_for_throttle(now, throttle) {
+                            return Err(ReadFailure::Idle);
+                        }
+                        // Paused: the throttle slows the stream, but a
+                        // stream that got nothing for this long has stopped.
+                        let limit = self
+                            .idle_nanos
+                            .saturating_mul(u64::from(THROTTLED_IDLE_PERIODS));
+                        if now >= self.last_byte.saturating_add(limit) {
+                            return Err(ReadFailure::ThrottledIdle);
+                        }
                     }
                     if now >= self.age_deadline && !self.extend_age(now) {
                         return Err(if self.paused {
@@ -1199,6 +1216,7 @@ impl<T: TimeSource> BodyReader<T> {
         // Re-arming alone would fail a wait longer than the idle timeout as
         // Idle at once, so progress is reset first.
         self.last_progress = self.time.now_nanos();
+        self.last_byte = self.last_progress;
         self.timer_at = self.deadline();
         self.timer = self.time.sleep_until(self.timer_at);
         Ok(out)
@@ -2305,7 +2323,7 @@ impl<T: TimeSource> Receiver<T> {
     fn fail(&self, reader: &mut BodyReader<T>, failure: ReadFailure, charged: Charged) {
         if let Some(source) = &reader.source {
             source.end(match failure {
-                ReadFailure::Idle => QuicSourceEnd::Idle,
+                ReadFailure::Idle | ReadFailure::ThrottledIdle => QuicSourceEnd::Idle,
                 // The age limit, reached while a throttle paused the idle timer.
                 ReadFailure::Age | ReadFailure::ThrottledPastAge => QuicSourceEnd::Age,
                 ReadFailure::Truncated(_)
@@ -2350,6 +2368,13 @@ impl<T: TimeSource> Receiver<T> {
                 // Not the peer's fault: counted apart from `EvictedIdle` and
                 // `EvictedAge`, so a budget that throttles too hard shows.
                 stats.record(QuicInboundOutcome::ThrottledPastAge);
+                reader.stop(stop_code::EVICTED);
+            }
+            ReadFailure::ThrottledIdle => {
+                // Counted apart from `EvictedIdle` too: it ended under our
+                // throttle, so whether the peer stopped or the throttle
+                // starved it cannot be told apart here.
+                stats.record(QuicInboundOutcome::ThrottledIdle);
                 reader.stop(stop_code::EVICTED);
             }
             ReadFailure::TooManyRanges => {

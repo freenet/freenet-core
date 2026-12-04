@@ -2880,9 +2880,13 @@ Inbound adapter: a Stream's payload goes into an ordinary StreamHandle,
     (budget::ConnMeter::throttled_since), a stream that made progress in
     the idle period before the throttle began has its idle timer paused
     (the slowdown is ours); its age limit still applies and is counted
-    ThrottledPastAge, never EvictedIdle / EvictedAge. A stream with no
-    byte received is never paused, and a pause ends with the throttle, so
-    an age limit reached after it lapsed is EvictedAge. A consumer in
+    ThrottledPastAge, never EvictedIdle / EvictedAge. A pause covers a
+    slowed stream, not a stopped one: a paused stream that receives no byte
+    for inbound::THROTTLED_IDLE_PERIODS (4) idle periods ends anyway,
+    counted ThrottledIdle (#6607; before it, a stream whose sender stopped
+    was held until the throttle lapsed or the age limit came). A stream
+    with no byte received is never paused, and a pause ends with the
+    throttle, so an age limit reached after it lapsed is EvictedAge. A consumer in
     assemble() waits another gap while the throttle lasts
     (streaming::ThrottleProbe on QuicSourcePath), so a throttled stream
     does not fail at its consumer either; the reader still ends it if the
