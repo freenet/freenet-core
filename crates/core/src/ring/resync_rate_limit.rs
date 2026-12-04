@@ -391,10 +391,12 @@ impl OutstandingResyncRequests {
     /// and an entry that old is an unanswered request far more often than a
     /// response still in flight, so it must not cost a new request its
     /// correlation. If every entry is younger than that, the brand-new key is
-    /// DROPPED (fail-closed): the eventual
-    /// response is then treated as unsolicited, so we forgo one heal that
-    /// anti-entropy recovers — never a correctness loss, and the cap keeps an
-    /// attacker from growing the map by inducing our emissions.
+    /// DROPPED (fail-closed): the eventual response is then treated as
+    /// unsolicited, so we forgo one heal that anti-entropy recovers — never a
+    /// correctness loss, and the cap keeps an attacker from growing the map by
+    /// inducing our emissions. A displaced entry's late response falls back to
+    /// anti-entropy the same way.
+    ///
     /// Returns `true` iff the request is now CORRELATED (an entry exists). A
     /// `false` return means the strict cap rejected a brand-new key, so no
     /// entry was stored — callers that later read [`Self::is_outstanding`] as a
