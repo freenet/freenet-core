@@ -942,6 +942,9 @@ jobs:
             SHA256SUMS.txt.sig
           if-no-files-found: ignore
           retention-days: 14
+          # A "Re-run failed jobs" attempt fails here again; replace the
+          # earlier attempt's artifact instead of erroring on the name.
+          overwrite: true
 
       - name: Upload binaries to release
         env:

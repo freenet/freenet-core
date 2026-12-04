@@ -157,6 +157,8 @@ has "$W" '^[[:space:]]*runs-on: macos-15-intel$' "x86_64 macOS verifies on a nat
 has "$W" '^[[:space:]]*needs: \[.*verify-x86_64-macos.*\]$' "attach-to-release needs verify-x86_64-macos"
 has "$W" '^[[:space:]]*for want in SHA256SUMS\.txt SHA256SUMS\.txt\.sigset SHA256SUMS\.txt\.sig; do$' "Gate B requires all three manifest assets"
 has "$W" '^[[:space:]]*name: unsigned-release-assets$' "a failed signing step keeps the unsigned assets for manual recovery"
+keep="$(awk '/- name: Keep the unsigned release assets for manual recovery signing$/{f=1} f && /^[[:space:]]*overwrite: true$/{print "yes"; exit} f && /^      - name:/ && !/Keep the unsigned/{exit}' "$W")"
+[ "$keep" = yes ] && ok "the unsigned-assets artifact is overwritten on a re-run attempt" || bad "the unsigned-assets artifact lacks overwrite: true"
 has "$W" '^[[:space:]]*sha256sum SHA256SUMS\.txt$' "the build log prints the manifest's sha256 for the manual runbook"
 has "$W" '^[[:space:]]*name: release-signing-dry-run$' "verify-signing-key uploads the release-signed fixture"
 

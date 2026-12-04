@@ -215,7 +215,12 @@ The oldest hybrid release is the lowest version >= `PQ_SIGNING_FIRST_VERSION`
 among all NON-DRAFT releases, prereleases included: a release pulled by marking
 it prerelease may still have installs. A release turned back into a draft drops
 out of this check, so prefer marking a bad release prerelease over re-drafting
-it.
+it. A pulled prerelease still has to serve its
+`freenet-x86_64-unknown-linux-musl.tar.gz`: if that asset was deleted, the
+check cannot fetch its verifier and every later release fails at "Verify the
+draft's signature set with the previous release's binary". Fix it by
+re-uploading that tarball (the exact bytes its `SHA256SUMS.txt` names), or by
+turning the release back into a draft, which removes it from the check.
 All of that runs before the crates.io publish. Gate B asserts the published
 release lists `SHA256SUMS.txt`, `.sigset` and `.sig`.
 
@@ -234,35 +239,57 @@ verified by the recovery key set. This path is manual: no workflow input
 automates it yet, and none of the automated draft gates, Gate A, the crates.io
 publish or Gate B run for it.
 
-1. **Build from the tag with CI, as normal.** If a lost secret was deleted,
-   `release.yml` `validate` refuses at "Verify the release signing key before
-   anything is created" or "Verify the post-quantum signing seed and the
-   baked-in key sets", before anything is created; set the deleted secret to a
-   non-empty dummy value for this cut and delete it again afterwards. The tag,
-   the draft release (with no assets) and all builds then complete, and
-   `cross-compile.yml` `attach-to-release` stops at "Sign SHA256SUMS.txt
-   (ed25519)" (Ed25519 key lost) or "Sign SHA256SUMS.txt (hybrid signature
-   set)" (seed lost). Nothing has been uploaded or published. The
+1. **Build from the tag with CI, as normal.** First make sure CI cannot sign
+   with the old key material:
+   - **A retired (not lost) key is still in its secret.** Replace or delete the
+     secret before the cut, or CI signs normally with the retired key.
+   - **A deleted secret** makes `release.yml` `validate` refuse at "Verify the
+     release signing key before anything is created" or "Verify the
+     post-quantum signing seed and the baked-in key sets", before anything is
+     created. Set it to a dummy for this cut and delete it again afterwards.
+     The dummy must NOT be a usable key: use a plain word such as `RETIRED`,
+     never a PEM block or 64 hex characters.
+
+   The tag, the draft release (with no assets) and all builds then complete,
+   and `cross-compile.yml` `attach-to-release` stops at "Sign SHA256SUMS.txt
+   (ed25519)" (Ed25519 key unusable) or "Sign SHA256SUMS.txt (hybrid signature
+   set)" (seed unusable). Nothing has been uploaded or published. The
    `unsigned-release-assets` artifact of that run holds the exact assets,
-   `SHA256SUMS.txt` and, if the Ed25519 key still worked, `SHA256SUMS.txt.sig`.
+   `SHA256SUMS.txt` and, if the Ed25519 step succeeded, `SHA256SUMS.txt.sig`.
 2. **Check the manifest before signing.** `gh run download <run id> -n unsigned-release-assets`,
    then compare `sha256sum SHA256SUMS.txt` with the value under "sha256 of
    SHA256SUMS.txt" in that run's "Generate SHA256 checksums" log, and check the
    assets with `sha256sum -c SHA256SUMS.txt`. Sign only if both match. On the
    offline machine:
    `freenet-release-sign sign --seed-file <recovery seed> --derive-ed25519 --manifest SHA256SUMS.txt --keyset recovery-keyset.bin --out SHA256SUMS.txt.sigset`.
-3. **Upload** the assets, `SHA256SUMS.txt`, `SHA256SUMS.txt.sigset` and, if it
-   exists, `SHA256SUMS.txt.sig` to the draft with `gh release upload vX.Y.Z ...`.
+   If the artifact has a `SHA256SUMS.txt.sig`, verify it against the committed
+   public key before using it, and drop it if this fails:
+   `openssl pkeyutl -verify -pubin -keyform DER -inkey docker/freenet-node/release-signing-key.der -rawin -in SHA256SUMS.txt -sigfile SHA256SUMS.txt.sig`.
+   A `.sig` made by a retired key must also be dropped.
+3. **Upload** the assets, `SHA256SUMS.txt`, `SHA256SUMS.txt.sigset` and the
+   verified `SHA256SUMS.txt.sig` (if any) to the draft with
+   `gh release upload vX.Y.Z ...`.
 4. **Verify the draft as nodes will.** Download the draft's `SHA256SUMS.txt*`
    into an empty directory and run `freenet verify-release <dir> --expect recovery`
    with this release's x86_64 Linux binary, the previous release's and the
    oldest hybrid release's. All must print OK. Then run Gate A by hand on
    this release's binary, as `attach-to-release` does:
-   `bash scripts/auto-update-canary.sh preflight <path to freenet>`.
-5. **Un-draft by hand**: publish the crates only after step 4 passed
-   (`scripts/RELEASE_RECOVERY.md`), then
-   `gh release edit vX.Y.Z --draft=false --latest` with `RELEASE_PAT`, so the
-   downstream release workflows fire.
+   `bash scripts/auto-update-canary.sh preflight <path to freenet>`. It must
+   exit 0. **This step replaces the Gate A check in `scripts/RELEASE_RECOVERY.md`
+   Step 4**: that check reads a CI step's conclusion, which a manual recovery
+   does not have, so do not go to its Step 4b.
+5. **Publish the crates, then un-draft**, from the release commit
+   (`git checkout vX.Y.Z`), in this order, as `attach-to-release` does:
+   1. `bash scripts/check_quic_data_ramp_t0.sh --version X.Y.Z --live true`
+      must pass. Do not publish around a refusal.
+   2. `cargo publish -p freenet`, wait about 30 seconds (fdev resolves freenet
+      from the registry), then `cargo publish -p fdev`. If one is already on
+      crates.io, skip it; `scripts/RELEASE_RECOVERY.md` Step 4 has a
+      `published` helper that tells "absent" from "unknown".
+   3. `gh release edit vX.Y.Z --draft=false --latest=<true|false>` with
+      `RELEASE_PAT`, so the downstream release workflows fire. Use `true` only
+      if this is the highest published version (as Step 4's un-draft
+      explains).
 
 **What losing the Ed25519 release key means.** Without it there is no
 `SHA256SUMS.txt.sig`, and everything that verifies only `.sig` cannot install
