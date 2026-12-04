@@ -1,2 +1,6 @@
 # Mark auto-generated files so GitHub collapses them in PRs
 crates/core/src/generated/* linguist-generated=true
+# #6564: signed release fixtures and key sets are byte-exact; a CRLF
+# conversion on a Windows checkout would break the signatures.
+crates/core/src/bin/commands/update/release-keys/** -text
+scripts/testdata/release-keys/** -text

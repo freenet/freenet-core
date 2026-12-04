@@ -175,6 +175,23 @@ jobs:
           fi
           echo "✅ FREENET_RELEASE_SIGNING_KEY is present."
 
+      # #6564. The hybrid signature set needs the post-quantum seed, and the
+      # binaries must not trust the PUBLIC placeholder key sets. Both are
+      # checked again in cross-compile.yml; here they cost nothing.
+      - name: Verify the post-quantum signing seed and the baked-in key sets
+        if: steps.mode.outputs.live == 'true'
+        env:
+          FREENET_RELEASE_PQ_SIGNING_SEED_PRESENT: ${{ secrets.FREENET_RELEASE_PQ_SIGNING_SEED != '' }}
+        run: |
+          set -euo pipefail
+          if [ "$FREENET_RELEASE_PQ_SIGNING_SEED_PRESENT" != "true" ]; then
+            echo "::error title=FREENET_RELEASE_PQ_SIGNING_SEED not set::cross-compile.yml refuses to publish a release without the hybrid signature set (SHA256SUMS.txt.sigset). Set the secret and re-run. See docs/RELEASING.md."
+            exit 1
+          else
+            echo "✅ FREENET_RELEASE_PQ_SIGNING_SEED is present."
+          fi
+          bash scripts/check-release-keys.sh
+
       - name: Resolve + validate version
         id: validate
         env:

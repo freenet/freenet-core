@@ -17,8 +17,10 @@ use crate::commands::update;
 
 const FDEV_ASSET_NAME: &str = "fdev-x86_64-pc-windows-msvc.zip";
 const FDEV_BINARY_NAME: &str = "fdev.exe";
-const CHECKSUMS_MANIFEST_NAME: &str = "SHA256SUMS.txt";
-const CHECKSUMS_SIGNATURE_NAME: &str = "SHA256SUMS.txt.sig";
+// The same asset names the updater looks the manifest and its hybrid
+// signature set up by (#6564).
+const CHECKSUMS_MANIFEST_NAME: &str = update::MANIFEST_ASSET;
+const CHECKSUMS_SIGNATURE_NAME: &str = update::SIGSET_ASSET;
 const RELEASE_DOWNLOAD_BASE_URL: &str = "https://github.com/freenet/freenet-core/releases/download";
 const MAX_ZIP_ENTRIES: usize = 1024;
 
@@ -150,8 +152,8 @@ pub fn run_install(progress: impl Fn(InstallProgress) + Send) -> Result<()> {
 /// Download and verify `fdev.exe` from the GitHub release matching the current
 /// package version.
 ///
-/// Fails closed if `SHA256SUMS.txt` or `SHA256SUMS.txt.sig` is missing, if the
-/// Ed25519 manifest signature does not verify against the baked-in release key,
+/// Fails closed if `SHA256SUMS.txt` or `SHA256SUMS.txt.sigset` is missing, if
+/// the hybrid manifest signature does not verify against a baked-in key set,
 /// if `fdev-x86_64-pc-windows-msvc.zip` is absent or ambiguous in the manifest,
 /// or if the downloaded archive's SHA-256 digest does not match.
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
@@ -203,11 +205,11 @@ fn download_fdev_blocking(
 }
 
 /// Fetch, authenticate, verify, and atomically install `fdev.exe` from a
-/// release base URL serving `SHA256SUMS.txt`, `SHA256SUMS.txt.sig`, and
+/// release base URL serving `SHA256SUMS.txt`, `SHA256SUMS.txt.sigset`, and
 /// `fdev-x86_64-pc-windows-msvc.zip`.
 ///
 /// Reuses the updater's hardened HTTP downloaders (OS root trust, redirect
-/// policy, timeouts, and streaming caps), Ed25519 manifest signature check,
+/// policy, timeouts, and streaming caps), hybrid manifest signature check,
 /// fail-closed checksum lookup, SHA-256 verification, and atomic binary
 /// replacement. Never installs or modifies `fdev.exe` on any error path.
 async fn download_fdev_from_base_url(
@@ -245,7 +247,7 @@ async fn download_fdev_from_base_url_in(
         .context("Failed to download SHA256SUMS.txt")?;
     let signature_bytes = update::download_optional_bytes(&signature_url)
         .await
-        .context("Failed to download SHA256SUMS.txt.sig")?;
+        .with_context(|| format!("Failed to download {CHECKSUMS_SIGNATURE_NAME}"))?;
     update::verify_release_manifest_signature(&manifest_bytes, signature_bytes.as_deref(), true)?;
 
     // 2. Parse the authenticated manifest bytes and look up the fdev archive
@@ -512,15 +514,24 @@ fn broadcast_environment_change() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ed25519_dalek::{Signer as _, SigningKey};
+    use crate::commands::update::test_signing::{self, TestSigner};
     use httptest::{Expectation, Server, matchers::*, responders::*};
     use sha2::{Digest as _, Sha256};
     use std::io::Write as _;
 
-    fn test_keypair(seed: u8) -> (SigningKey, [u8; 32]) {
-        let signing = SigningKey::from_bytes(&[seed; 32]);
-        let pubkey = signing.verifying_key().to_bytes();
-        (signing, pubkey)
+    /// A throwaway hybrid signer and the key sets that trust it.
+    fn test_keypair(
+        seed: u8,
+    ) -> (
+        TestSigner,
+        Vec<(
+            crate::commands::update::release_keys_for_tests::TrustedKeyset,
+            freenet_crypto::VerifyingKeySet,
+        )>,
+    ) {
+        let signing = TestSigner::new(seed);
+        let keysets = test_signing::release_only(&signing);
+        (signing, keysets)
     }
 
     fn sha256_hex(bytes: &[u8]) -> String {
@@ -547,9 +558,9 @@ mod tests {
         cursor.into_inner()
     }
 
-    fn signed_manifest_for(signing: &SigningKey, archive_bytes: &[u8]) -> (Vec<u8>, Vec<u8>) {
+    fn signed_manifest_for(signing: &TestSigner, archive_bytes: &[u8]) -> (Vec<u8>, Vec<u8>) {
         let manifest = format!("{}  {FDEV_ASSET_NAME}\n", sha256_hex(archive_bytes)).into_bytes();
-        let sig = signing.sign(&manifest).to_bytes().to_vec();
+        let sig = signing.sign(&manifest);
         (manifest, sig)
     }
 
@@ -581,8 +592,11 @@ mod tests {
                 .respond_with(status_code(200).body(manifest)),
         );
         server.expect(
-            Expectation::matching(request::method_path("GET", "/v0.2.171/SHA256SUMS.txt.sig"))
-                .respond_with(status_code(200).body(sig)),
+            Expectation::matching(request::method_path(
+                "GET",
+                "/v0.2.171/SHA256SUMS.txt.sigset",
+            ))
+            .respond_with(status_code(200).body(sig)),
         );
         server.expect(
             Expectation::matching(request::method_path(
@@ -594,8 +608,8 @@ mod tests {
 
         let install_dir = tempfile::tempdir().expect("temp install dir");
         let staging_root = tempfile::tempdir().expect("temp staging root");
-        update::with_test_release_pubkey(
-            pubkey,
+        update::with_test_release_keysets(
+            pubkey.clone(),
             download_fdev_from_base_url_in(
                 install_dir.path(),
                 Some(staging_root.path()),
@@ -635,8 +649,11 @@ mod tests {
                 .respond_with(status_code(200).body(manifest)),
         );
         server.expect(
-            Expectation::matching(request::method_path("GET", "/v0.2.171/SHA256SUMS.txt.sig"))
-                .respond_with(status_code(200).body(sig)),
+            Expectation::matching(request::method_path(
+                "GET",
+                "/v0.2.171/SHA256SUMS.txt.sigset",
+            ))
+            .respond_with(status_code(200).body(sig)),
         );
         server.expect(
             Expectation::matching(request::method_path(
@@ -650,8 +667,8 @@ mod tests {
         std::fs::write(install_dir.path().join(FDEV_BINARY_NAME), b"MZ-old-fdev-v1")
             .expect("seed existing fdev");
 
-        update::with_test_release_pubkey(
-            pubkey,
+        update::with_test_release_keysets(
+            pubkey.clone(),
             download_fdev_from_base_url(
                 install_dir.path(),
                 &server.url_str("/v0.2.171"),
@@ -678,6 +695,15 @@ mod tests {
         let (signing, pubkey) = test_keypair(0x22);
         let zip_bytes = build_zip(&[(FDEV_BINARY_NAME, b"MZ-fdev")]);
         let (manifest, _sig) = signed_manifest_for(&signing, &zip_bytes);
+        // The legacy raw-Ed25519 `.sig` (what every release before #6564
+        // published) is served and valid, and must not stand in for the set.
+        let legacy_sig = {
+            use ed25519_dalek::Signer as _;
+            ed25519_dalek::SigningKey::from_bytes(&[0x22; 32])
+                .sign(&manifest)
+                .to_bytes()
+                .to_vec()
+        };
 
         let server = Server::run();
         server.expect(
@@ -685,15 +711,23 @@ mod tests {
                 .respond_with(status_code(200).body(manifest)),
         );
         server.expect(
+            Expectation::matching(request::method_path(
+                "GET",
+                "/v0.2.171/SHA256SUMS.txt.sigset",
+            ))
+            .respond_with(status_code(404)),
+        );
+        server.expect(
             Expectation::matching(request::method_path("GET", "/v0.2.171/SHA256SUMS.txt.sig"))
-                .respond_with(status_code(404)),
+                .times(0..)
+                .respond_with(status_code(200).body(legacy_sig)),
         );
         // Archive endpoint intentionally has no expectation: download must abort
         // before requesting the archive.
 
         let install_dir = tempfile::tempdir().expect("temp install dir");
-        let err = update::with_test_release_pubkey(
-            pubkey,
+        let err = update::with_test_release_keysets(
+            pubkey.clone(),
             download_fdev_from_base_url(
                 install_dir.path(),
                 &server.url_str("/v0.2.171"),
@@ -706,7 +740,7 @@ mod tests {
 
         let msg = format!("{err:#}");
         assert!(
-            msg.contains("SHA256SUMS.txt.sig"),
+            msg.contains("SHA256SUMS.txt.sigset"),
             "error should mention missing signature, got: {msg}"
         );
         assert!(
@@ -729,13 +763,16 @@ mod tests {
                 .respond_with(status_code(200).body(manifest.clone())),
         );
         server.expect(
-            Expectation::matching(request::method_path("GET", "/v0.2.171/SHA256SUMS.txt.sig"))
-                .respond_with(status_code(200).body(forged_sig)),
+            Expectation::matching(request::method_path(
+                "GET",
+                "/v0.2.171/SHA256SUMS.txt.sigset",
+            ))
+            .respond_with(status_code(200).body(forged_sig)),
         );
 
         let install_dir = tempfile::tempdir().expect("temp install dir");
-        let err = update::with_test_release_pubkey(
-            pubkey,
+        let err = update::with_test_release_keysets(
+            pubkey.clone(),
             download_fdev_from_base_url(
                 install_dir.path(),
                 &server.url_str("/v0.2.171"),
@@ -760,12 +797,19 @@ mod tests {
                 .respond_with(status_code(200).body(manifest)),
         );
         server_bad_len.expect(
-            Expectation::matching(request::method_path("GET", "/v0.2.171/SHA256SUMS.txt.sig"))
-                .respond_with(status_code(200).body(vec![0u8; 16])),
+            Expectation::matching(request::method_path(
+                "GET",
+                "/v0.2.171/SHA256SUMS.txt.sigset",
+            ))
+            .respond_with(status_code(200).body({
+                // A genuine signature set from the trusted signer, cut short.
+                let (_, full) = signed_manifest_for(&good_signing, &zip_bytes);
+                full[..full.len() / 2].to_vec()
+            })),
         );
 
-        let err = update::with_test_release_pubkey(
-            pubkey,
+        let err = update::with_test_release_keysets(
+            pubkey.clone(),
             download_fdev_from_base_url(
                 install_dir.path(),
                 &server_bad_len.url_str("/v0.2.171"),
@@ -776,8 +820,8 @@ mod tests {
         .await
         .expect_err("truncated signature must fail closed");
         assert!(
-            format!("{err:#}").contains("wrong length"),
-            "error should mention wrong length, got: {err:#}"
+            format!("{err:#}").contains("is not a valid signature set"),
+            "error should say the signature set is malformed, got: {err:#}"
         );
         assert!(list_dir_entries(install_dir.path()).is_empty());
 
@@ -794,12 +838,15 @@ mod tests {
                 .respond_with(status_code(200).body(tampered_manifest)),
         );
         server_tampered.expect(
-            Expectation::matching(request::method_path("GET", "/v0.2.171/SHA256SUMS.txt.sig"))
-                .respond_with(status_code(200).body(valid_sig)),
+            Expectation::matching(request::method_path(
+                "GET",
+                "/v0.2.171/SHA256SUMS.txt.sigset",
+            ))
+            .respond_with(status_code(200).body(valid_sig)),
         );
 
-        let err = update::with_test_release_pubkey(
-            pubkey,
+        let err = update::with_test_release_keysets(
+            pubkey.clone(),
             download_fdev_from_base_url(
                 install_dir.path(),
                 &server_tampered.url_str("/v0.2.171"),
@@ -818,9 +865,9 @@ mod tests {
 
     #[tokio::test]
     async fn download_fdev_uses_baked_in_release_pubkey_by_default() {
-        // Without `with_test_release_pubkey`, `verify_release_manifest_signature`
-        // verifies against the baked-in `FREENET_RELEASE_PUBKEY`, so a manifest
-        // signed by a random key must be rejected.
+        // Without `with_test_release_keysets`, `verify_release_manifest_signature`
+        // verifies against the baked-in key sets, so a manifest signed by a
+        // random key set must be rejected.
         let (random_signing, _random_pubkey) = test_keypair(0x39);
         let zip_bytes = build_zip(&[(FDEV_BINARY_NAME, b"MZ-fdev")]);
         let (manifest, sig) = signed_manifest_for(&random_signing, &zip_bytes);
@@ -831,8 +878,11 @@ mod tests {
                 .respond_with(status_code(200).body(manifest)),
         );
         server.expect(
-            Expectation::matching(request::method_path("GET", "/v0.2.171/SHA256SUMS.txt.sig"))
-                .respond_with(status_code(200).body(sig)),
+            Expectation::matching(request::method_path(
+                "GET",
+                "/v0.2.171/SHA256SUMS.txt.sigset",
+            ))
+            .respond_with(status_code(200).body(sig)),
         );
 
         let install_dir = tempfile::tempdir().expect("temp install dir");
@@ -862,7 +912,7 @@ mod tests {
             sha256_hex(b"other-asset")
         )
         .into_bytes();
-        let missing_sig = signing.sign(&missing_manifest).to_bytes().to_vec();
+        let missing_sig = signing.sign(&missing_manifest);
 
         let server = Server::run();
         server.expect(
@@ -870,13 +920,16 @@ mod tests {
                 .respond_with(status_code(200).body(missing_manifest)),
         );
         server.expect(
-            Expectation::matching(request::method_path("GET", "/v0.2.171/SHA256SUMS.txt.sig"))
-                .respond_with(status_code(200).body(missing_sig)),
+            Expectation::matching(request::method_path(
+                "GET",
+                "/v0.2.171/SHA256SUMS.txt.sigset",
+            ))
+            .respond_with(status_code(200).body(missing_sig)),
         );
 
         let install_dir = tempfile::tempdir().expect("temp install dir");
-        let err = update::with_test_release_pubkey(
-            pubkey,
+        let err = update::with_test_release_keysets(
+            pubkey.clone(),
             download_fdev_from_base_url(
                 install_dir.path(),
                 &server.url_str("/v0.2.171"),
@@ -899,7 +952,7 @@ mod tests {
             sha256_hex(b"second"),
         )
         .into_bytes();
-        let dup_sig = signing.sign(&dup_manifest).to_bytes().to_vec();
+        let dup_sig = signing.sign(&dup_manifest);
 
         let server_dup = Server::run();
         server_dup.expect(
@@ -907,12 +960,15 @@ mod tests {
                 .respond_with(status_code(200).body(dup_manifest)),
         );
         server_dup.expect(
-            Expectation::matching(request::method_path("GET", "/v0.2.171/SHA256SUMS.txt.sig"))
-                .respond_with(status_code(200).body(dup_sig)),
+            Expectation::matching(request::method_path(
+                "GET",
+                "/v0.2.171/SHA256SUMS.txt.sigset",
+            ))
+            .respond_with(status_code(200).body(dup_sig)),
         );
 
-        let err = update::with_test_release_pubkey(
-            pubkey,
+        let err = update::with_test_release_keysets(
+            pubkey.clone(),
             download_fdev_from_base_url(
                 install_dir.path(),
                 &server_dup.url_str("/v0.2.171"),
@@ -942,8 +998,11 @@ mod tests {
                 .respond_with(status_code(200).body(manifest)),
         );
         server.expect(
-            Expectation::matching(request::method_path("GET", "/v0.2.171/SHA256SUMS.txt.sig"))
-                .respond_with(status_code(200).body(sig)),
+            Expectation::matching(request::method_path(
+                "GET",
+                "/v0.2.171/SHA256SUMS.txt.sigset",
+            ))
+            .respond_with(status_code(200).body(sig)),
         );
         server.expect(
             Expectation::matching(request::method_path(
@@ -958,8 +1017,8 @@ mod tests {
         std::fs::write(install_dir.path().join(FDEV_BINARY_NAME), existing_bytes)
             .expect("seed existing fdev");
 
-        let err = update::with_test_release_pubkey(
-            pubkey,
+        let err = update::with_test_release_keysets(
+            pubkey.clone(),
             download_fdev_from_base_url(
                 install_dir.path(),
                 &server.url_str("/v0.2.171"),
@@ -998,8 +1057,11 @@ mod tests {
                 .respond_with(status_code(200).body(manifest)),
         );
         server.expect(
-            Expectation::matching(request::method_path("GET", "/v0.2.171/SHA256SUMS.txt.sig"))
-                .respond_with(status_code(200).body(sig)),
+            Expectation::matching(request::method_path(
+                "GET",
+                "/v0.2.171/SHA256SUMS.txt.sigset",
+            ))
+            .respond_with(status_code(200).body(sig)),
         );
         server.expect(
             Expectation::matching(request::method_path(
@@ -1011,8 +1073,8 @@ mod tests {
 
         let install_dir = tempfile::tempdir().expect("temp install dir");
         let staging_root = tempfile::tempdir().expect("temp staging root");
-        let err = update::with_test_release_pubkey(
-            pubkey,
+        let err = update::with_test_release_keysets(
+            pubkey.clone(),
             download_fdev_from_base_url_in(
                 install_dir.path(),
                 Some(staging_root.path()),
@@ -1074,8 +1136,11 @@ mod tests {
                 .respond_with(status_code(200).body(manifest)),
         );
         server.expect(
-            Expectation::matching(request::method_path("GET", "/v0.2.171/SHA256SUMS.txt.sig"))
-                .respond_with(status_code(200).body(sig)),
+            Expectation::matching(request::method_path(
+                "GET",
+                "/v0.2.171/SHA256SUMS.txt.sigset",
+            ))
+            .respond_with(status_code(200).body(sig)),
         );
         server.expect(
             Expectation::matching(request::method_path(
@@ -1087,8 +1152,8 @@ mod tests {
 
         let install_dir = tempfile::tempdir().expect("temp install dir");
         let staging_root = tempfile::tempdir().expect("temp staging root");
-        let err = update::with_test_release_pubkey(
-            pubkey,
+        let err = update::with_test_release_keysets(
+            pubkey.clone(),
             download_fdev_from_base_url_in(
                 install_dir.path(),
                 Some(staging_root.path()),
@@ -1128,8 +1193,11 @@ mod tests {
                 .respond_with(status_code(200).body(manifest)),
         );
         server.expect(
-            Expectation::matching(request::method_path("GET", "/v0.2.171/SHA256SUMS.txt.sig"))
-                .respond_with(status_code(200).body(sig)),
+            Expectation::matching(request::method_path(
+                "GET",
+                "/v0.2.171/SHA256SUMS.txt.sigset",
+            ))
+            .respond_with(status_code(200).body(sig)),
         );
         server.expect(
             Expectation::matching(request::method_path(
@@ -1141,8 +1209,8 @@ mod tests {
 
         let install_dir = tempfile::tempdir().expect("temp install dir");
         let staging_root = tempfile::tempdir().expect("temp staging root");
-        let err = update::with_test_release_pubkey(
-            pubkey,
+        let err = update::with_test_release_keysets(
+            pubkey.clone(),
             download_fdev_from_base_url_in(
                 install_dir.path(),
                 Some(staging_root.path()),
@@ -1239,8 +1307,11 @@ mod tests {
                     .respond_with(status_code(200).body(manifest)),
             );
             server.expect(
-                Expectation::matching(request::method_path("GET", "/v0.2.171/SHA256SUMS.txt.sig"))
-                    .respond_with(status_code(200).body(sig)),
+                Expectation::matching(request::method_path(
+                    "GET",
+                    "/v0.2.171/SHA256SUMS.txt.sigset",
+                ))
+                .respond_with(status_code(200).body(sig)),
             );
             server.expect(
                 Expectation::matching(request::method_path(
@@ -1250,8 +1321,8 @@ mod tests {
                 .respond_with(status_code(200).body(zip_bytes)),
             );
 
-            let err = update::with_test_release_pubkey(
-                pubkey,
+            let err = update::with_test_release_keysets(
+                pubkey.clone(),
                 download_fdev_from_base_url(
                     &install_dir,
                     &server.url_str("/v0.2.171"),
@@ -1390,8 +1461,11 @@ mod tests {
                 .respond_with(status_code(200).body(manifest)),
         );
         server.expect(
-            Expectation::matching(request::method_path("GET", "/v0.2.171/SHA256SUMS.txt.sig"))
-                .respond_with(status_code(200).body(sig)),
+            Expectation::matching(request::method_path(
+                "GET",
+                "/v0.2.171/SHA256SUMS.txt.sigset",
+            ))
+            .respond_with(status_code(200).body(sig)),
         );
         // Spawn a raw HTTP/1.1 chunked responder with no Content-Length header
         // so the streaming cap (not just the Content-Length precheck) is exercised.
@@ -1434,7 +1508,7 @@ mod tests {
         });
 
         // Redirect from the httptest server to the raw chunked server so
-        // SHA256SUMS.txt + .sig come from `server` and the archive streams chunked.
+        // SHA256SUMS.txt + .sigset come from `server` and the archive streams chunked.
         server.expect(
             Expectation::matching(request::method_path(
                 "GET",
@@ -1448,8 +1522,8 @@ mod tests {
 
         let install_dir = tempfile::tempdir().expect("temp install dir");
         let staging_root = tempfile::tempdir().expect("temp staging root");
-        let err = update::with_test_release_pubkey(
-            pubkey,
+        let err = update::with_test_release_keysets(
+            pubkey.clone(),
             download_fdev_from_base_url_in(
                 install_dir.path(),
                 Some(staging_root.path()),

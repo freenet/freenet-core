@@ -310,6 +310,14 @@ jobs:
       - name: Self-test x86-64 baseline check
         run: bash scripts/check-x86-64-baseline_test.sh
 
+      # #6564 hybrid release signing: the placeholder-key release refusal, and
+      # the previous-release verifier gate (including that it FAILS rather than
+      # skipping past the first hybrid-signed release + 1) and its wiring.
+      - name: Self-test release key placeholder check
+        run: bash scripts/check-release-keys_test.sh
+      - name: Self-test previous-release signature gate
+        run: bash scripts/release-sigset-gate_test.sh
+
       # The release-time check that the QUIC data ramp release is cut within
       # 3 h of its ramp start (#5940): its decisions on a fixed clock, that it
       # is a no-op while QUIC_DATA_RAMP_RELEASE is None, and that release.yml's

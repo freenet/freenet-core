@@ -281,7 +281,10 @@ fn check_checksums_cover_signed_artifacts(yml: &str) -> Result<(), String> {
 
     // Staging (the zip/cp of the signed exe) and then checksum generation.
     let stage = sole_index(yml, range, "freenet-x86_64-pc-windows-msvc.zip", 1)?[0];
-    let checksums = sole_index(yml, range, "sha256sum", 1)?[0];
+    // The command that WRITES the manifest. Anchored on the redirect, not on
+    // `sha256sum` alone: the job also prints the manifest's own hash for the
+    // manual recovery runbook (#6564), which checksums nothing shipped.
+    let checksums = sole_index(yml, range, "> SHA256SUMS.txt", 1)?[0];
 
     for (label, idx) in [("freenet", dl_freenet), ("fdev", dl_fdev)] {
         if idx > stage {
@@ -328,6 +331,84 @@ fn windows_checksums_cover_the_signed_artifacts() {
     if let Err(e) = check_checksums_cover_signed_artifacts(&yml) {
         panic!("{e}");
     }
+}
+
+/// #6564: the Windows job's `verify-release` run must use the SIGNED binary
+/// (after signing and its verification) and must precede the uploads, and it
+/// must not write the binary or produce checksums.
+fn check_verify_release_runs_on_the_signed_binary(yml: &str) -> Result<(), String> {
+    let range = job_range(yml, "build-x86_64-windows")?;
+    let verify_release = sole_index(yml, range, "freenet.exe verify-release", 2)?;
+    let signed_check = sole_index(yml, range, "Get-AuthenticodeSignature $f", 1)?[0];
+    let first_upload = sole_index(yml, range, "actions/upload-artifact", 2)?[0];
+    for idx in &verify_release {
+        if *idx < signed_check {
+            return Err(format!(
+                "`freenet.exe verify-release` (line {}) runs BEFORE the Authenticode \
+                 verification (line {}): on a release it would exercise an unsigned binary, not \
+                 the one that ships.",
+                idx + 1,
+                signed_check + 1
+            ));
+        }
+        if *idx > first_upload {
+            return Err(format!(
+                "`freenet.exe verify-release` (line {}) runs AFTER the first upload (line {}); \
+                 a verifier failure must stop the build before anything is uploaded.",
+                idx + 1,
+                first_upload + 1
+            ));
+        }
+    }
+    let lines: Vec<&str> = yml.lines().collect();
+    for idx in verify_release {
+        let l = lines[idx];
+        if l.contains('>') || l.contains("sha256") {
+            return Err(format!(
+                "`verify-release` line {} redirects output or checksums: it must only read the \
+                 committed fixtures.\n  {}",
+                idx + 1,
+                l.trim()
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn windows_verify_release_runs_on_the_signed_binary() {
+    let yml = cross_compile_yml();
+    if let Err(e) = check_verify_release_runs_on_the_signed_binary(&yml) {
+        panic!("{e}");
+    }
+}
+
+#[test]
+fn windows_verify_release_before_signing_is_rejected() {
+    // Mutation: move the two real verify-release lines back above signing
+    // (before the smoke test). The guard must name the ordering, not a count.
+    let yml = cross_compile_yml();
+    let range = job_range(&yml, "build-x86_64-windows").expect("windows job");
+    let lines: Vec<&str> = yml.lines().collect();
+    let moved: Vec<String> = (range.0..range.1)
+        .filter(|i| lines[*i].contains("freenet.exe verify-release"))
+        .map(|i| lines[i].to_string())
+        .collect();
+    assert_eq!(moved.len(), 2, "expected the two fixture verifies");
+    let smoke = (range.0..range.1)
+        .find(|i| lines[*i].trim() == "- name: Smoke test")
+        .expect("smoke test step");
+    let mut mutated: Vec<String> = Vec::with_capacity(lines.len());
+    for (i, l) in lines.iter().enumerate() {
+        if i == smoke {
+            mutated.extend(moved.iter().cloned());
+        }
+        if !l.contains("freenet.exe verify-release") {
+            mutated.push(l.to_string());
+        }
+    }
+    let err = check_verify_release_runs_on_the_signed_binary(&mutated.join("\n")).unwrap_err();
+    assert!(err.contains("BEFORE the Authenticode"), "{err}");
 }
 
 #[test]
