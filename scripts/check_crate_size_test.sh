@@ -34,4 +34,12 @@ CARGO_TARGET_DIR="$TMP/t" CRATE_SIZE_LIMIT=1000 bash "$SCRIPT" >/dev/null 2>&1; 
 rm "$TMP/t/package/b-1.crate"
 CARGO_TARGET_DIR="$TMP/t" CRATE_SIZE_LIMIT=1000 bash "$SCRIPT" >/dev/null 2>&1; check "default dir via CARGO_TARGET_DIR passes" "$?" 0
 
+# `cargo publish --dry-run` (cargo 1.95) leaves the crate in package/tmp-crate,
+# not package/. The default must find it there, including an oversized one.
+rm -rf "$TMP/p"; mkdir -p "$TMP/p/package/tmp-crate"
+head -c 10 /dev/zero > "$TMP/p/package/tmp-crate/freenet-1.crate"
+CARGO_TARGET_DIR="$TMP/p" CRATE_SIZE_LIMIT=1000 bash "$SCRIPT" >/dev/null 2>&1; check "default dir finds the cargo publish tmp-crate layout" "$?" 0
+head -c 2000 /dev/zero > "$TMP/p/package/tmp-crate/freenet-1.crate"
+CARGO_TARGET_DIR="$TMP/p" CRATE_SIZE_LIMIT=1000 bash "$SCRIPT" >/dev/null 2>&1; check "oversized crate in tmp-crate fails" "$?" 1
+
 exit $((FAILURES > 0))
