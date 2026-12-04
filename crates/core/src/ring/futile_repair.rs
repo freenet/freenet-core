@@ -1377,6 +1377,42 @@ mod tests {
         assert!(now.saturating_duration_since(start) < UNDELIVERED_GRACE);
     }
 
+    /// A delivery resets the failed-leg count: failures before it say nothing
+    /// about whether the peer can receive our state now, so they must not
+    /// carry into the next attempt and judge it early.
+    #[test]
+    fn a_delivery_resets_the_failed_leg_count() {
+        let detector = FutileRepairDetector::with_capacity(16);
+        let start = t0();
+        let key = contract(1);
+        let p = peer(1);
+        assert!(detector.try_begin_repair_attempt(&key, &p, start, false));
+        for _ in 1..UNDELIVERED_FAILURE_LIMIT {
+            detector.record_state_delivery_failed(&key, &p);
+        }
+        detector.record_state_delivered(&key, &p);
+        let t1 = start + Duration::from_secs(300);
+        detector.record_repair_outcome(&key, &p, false, OutcomeEvidence::Verdict, t1);
+        assert_eq!(
+            detector.snapshot().futile,
+            1,
+            "the delivered attempt is judged"
+        );
+        assert!(detector.try_begin_repair_attempt(&key, &p, t1, false));
+        detector.record_state_delivery_failed(&key, &p);
+        detector.record_repair_outcome(
+            &key,
+            &p,
+            false,
+            OutcomeEvidence::Verdict,
+            t1 + Duration::from_secs(300),
+        );
+        let snap = detector.snapshot();
+        assert_eq!(snap.futile, 1, "one failure after a delivery is not enough");
+        assert_eq!(snap.futile_undelivered_expired, 0);
+        assert_eq!(snap.outcomes_undelivered, 1);
+    }
+
     /// The case review of the first #6574 fix found: the byte budget is per
     /// contract, so after the burst a multi-MB contract's legs to its co-hosts
     /// are paced one after another and the last co-host can wait many hours.
