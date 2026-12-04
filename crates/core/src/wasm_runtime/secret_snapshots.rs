@@ -800,6 +800,18 @@ pub fn snapshot_active_value(
     secret_encoded: &str,
     active_path: &Path,
 ) -> std::io::Result<()> {
+    snapshot_active_value_with_hook(delegate_dir, secret_encoded, active_path, |_, _| {})
+}
+
+fn snapshot_active_value_with_hook<F>(
+    delegate_dir: &Path,
+    secret_encoded: &str,
+    active_path: &Path,
+    mut before_link: F,
+) -> std::io::Result<()>
+where
+    F: FnMut(usize, &Path),
+{
     let snap_dir = snapshot_dir_for_encoded(delegate_dir, secret_encoded);
     let snap_parent = delegate_dir.join(SNAPSHOTS_DIR);
     // Retry once if a concurrent empty-directory prune removes `snap_dir` or
@@ -835,6 +847,7 @@ pub fn snapshot_active_value(
             }
             Err(e) => return Err(e),
         };
+        before_link(attempt, &snap_dir);
         match fs::hard_link(active_path, &snap_path) {
             Ok(()) => return Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -1310,6 +1323,11 @@ pub fn spawn_secret_snapshot_sweep(
     let max_total_bytes = total_snapshot_budget_from_env();
     let interval = interval.max(Duration::from_secs(1));
 
+    // Wall-clock `SystemTime::now()` and `tokio::time::{sleep, interval}` are
+    // intentional here (matching `spawn_inactive_user_sweep`): snapshot names
+    // persist UNIX epoch_ms across restarts so `TimeSource` cannot be compared
+    // to them, and `RuntimePool` skips spawning this sweep under
+    // `simulation_tests`.
     let handle = crate::config::GlobalExecutor::spawn(async move {
         if !initial_delay.is_zero() {
             tokio::time::sleep(initial_delay).await;
@@ -2460,6 +2478,76 @@ mod tests {
             .with_alphabet(bs58::Alphabet::BITCOIN)
             .into_string();
         (bytes, encoded)
+    }
+
+    #[test]
+    fn snapshot_active_value_retries_on_concurrent_dir_prune_and_handles_missing_active() {
+        let dir = tempfile::tempdir().unwrap();
+        let delegate_dir = dir.path().join("delegate");
+        fs::create_dir_all(&delegate_dir).unwrap();
+        let secret_encoded = "sec1";
+        let active_path = delegate_dir.join(secret_encoded);
+        fs::write(&active_path, b"live-ciphertext").unwrap();
+
+        // 1. Concurrent sweep prunes `snap_dir` and `.snapshots/` on attempt 0
+        //    right before `hard_link`: retry must recreate them and succeed.
+        let mut attempts = 0usize;
+        snapshot_active_value_with_hook(
+            &delegate_dir,
+            secret_encoded,
+            &active_path,
+            |attempt, snap_dir| {
+                attempts += 1;
+                if attempt == 0 {
+                    remove_empty_dir(snap_dir);
+                    remove_empty_dir(&delegate_dir.join(SNAPSHOTS_DIR));
+                }
+            },
+        )
+        .expect("single concurrent prune must recover on retry");
+        assert_eq!(attempts, 2);
+        let snap_dir = snapshot_dir_for_encoded(&delegate_dir, secret_encoded);
+        let snaps = list_snapshots(&snap_dir).unwrap();
+        assert_eq!(snaps.len(), 1);
+        assert_eq!(fs::read(&snaps[0].path).unwrap(), b"live-ciphertext");
+
+        // 2. If `active_path` vanishes concurrently on attempt 0, return Ok
+        //    immediately without retrying or creating a snapshot.
+        let secret_vanished = "sec2";
+        let vanished_path = delegate_dir.join(secret_vanished);
+        fs::write(&vanished_path, b"ephemeral").unwrap();
+        let mut vanished_attempts = 0usize;
+        snapshot_active_value_with_hook(&delegate_dir, secret_vanished, &vanished_path, |_, _| {
+            vanished_attempts += 1;
+            fs::remove_file(&vanished_path).unwrap();
+        })
+        .expect("vanished active blob is a clean no-op");
+        assert_eq!(vanished_attempts, 1);
+        assert!(
+            list_snapshots(&snapshot_dir_for_encoded(&delegate_dir, secret_vanished))
+                .unwrap()
+                .is_empty()
+        );
+
+        // 3. If both attempts encounter a pruned snapshot dir while
+        //    `active_path` still exists, surface Err(NotFound) instead of
+        //    silently claiming success.
+        let secret_persistent = "sec3";
+        let persistent_path = delegate_dir.join(secret_persistent);
+        fs::write(&persistent_path, b"still-present").unwrap();
+        let mut persistent_attempts = 0usize;
+        let err = snapshot_active_value_with_hook(
+            &delegate_dir,
+            secret_persistent,
+            &persistent_path,
+            |_, snap_dir| {
+                persistent_attempts += 1;
+                remove_empty_dir(snap_dir);
+            },
+        )
+        .expect_err("persistent missing snap_dir with live active_path must return Err");
+        assert_eq!(persistent_attempts, 2);
+        assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
     }
 
     #[test]

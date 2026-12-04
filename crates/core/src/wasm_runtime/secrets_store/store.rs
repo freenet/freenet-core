@@ -10039,8 +10039,8 @@ mod test {
         Ok(())
     }
 
-    /// A user with NO readable marker is left alone (conservative): "no activity
-    /// record" must never be read as "definitely inactive".
+    /// A user with NO marker yet is seeded with `.last_seen = now` on discovery
+    /// and granted a full TTL grace period instead of immediate reclaim.
     #[tokio::test]
     async fn user_without_marker_is_not_reclaimed() -> Result<(), Box<dyn std::error::Error>> {
         let temp_dir = tempfile::tempdir()?;
