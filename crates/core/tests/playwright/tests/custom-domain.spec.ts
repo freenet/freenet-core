@@ -19,6 +19,8 @@ const APP = "https://app.example.test";
 const PUBLIC = "https://try.example.test";
 // Any well-formed contract id other than the fixture's.
 const OTHER = "11111111111111111111111111111112";
+// The fixture contract's key, for its page on the public origin.
+const KEY = process.env.FREENET_CONTRACT_KEY;
 
 test.use({
   proxy: proxy ? { server: proxy } : undefined,
@@ -224,4 +226,51 @@ test("@custom-domain opening another contract's URL on a custom domain redirects
   await page.waitForURL(`${PUBLIC}/v1/contract/web/${OTHER}/`, {
     waitUntil: "commit",
   });
+});
+
+// "Move to my peer" in the hosted bar (#6588). The user's own peer accepts only
+// the node's public hostnames as a migration source, so on a custom domain the
+// link must name the public origin, not the domain owner's name. Only the
+// bar's own output is read: window.open is stubbed so nothing navigates to the
+// local peer.
+async function migrateLinkFrom(page: Page): Promise<URL> {
+  await page.evaluate(() => {
+    window.open = () => null;
+  });
+  await page.locator("#fnacctbtn").click();
+  await page.locator("#fnmigrate").click();
+  const link = page.locator("#fnmigratelink");
+  await expect(link).not.toHaveValue("");
+  return new URL(await link.inputValue());
+}
+
+test("@custom-domain the migrate link names the public origin, and its token pulls through it", async ({
+  page,
+}) => {
+  await page.goto(`${APP}/`);
+  await fixtureFrame(page);
+  const url = await migrateLinkFrom(page);
+  expect(url.origin + url.pathname).toBe("http://127.0.0.1:7509/hosted/import");
+  expect(url.searchParams.get("source")).toBe(PUBLIC);
+
+  // A token minted on the custom domain pulls through the public origin.
+  const pt = url.searchParams.get("pt");
+  expect(pt).toBeTruthy();
+  const pull = await page.request.get(
+    `${PUBLIC}/v1/hosted/migrate/pull?pt=${encodeURIComponent(pt!)}`,
+  );
+  expect(pull.status()).toBe(200);
+  expect((await pull.body()).length).toBeGreaterThan(0);
+});
+
+test("@custom-domain the migrate link on the public origin still names the page's own origin", async ({
+  page,
+}) => {
+  // Fail, rather than load a page for the key "undefined", if the harness did
+  // not pass the fixture's key.
+  expect(KEY, "FREENET_CONTRACT_KEY from playwright_shell.rs").toBeTruthy();
+  await page.goto(`${PUBLIC}/v1/contract/web/${KEY}/`);
+  await fixtureFrame(page);
+  const url = await migrateLinkFrom(page);
+  expect(url.searchParams.get("source")).toBe(PUBLIC);
 });

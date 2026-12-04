@@ -18,6 +18,9 @@ export default [
         // Minted by shell_user_token.js and read by the shell bridge / hosted
         // bar (separately injected <script> tags share the global scope).
         __freenet_user_token: 'readonly',
+        // Set by the shell before the hosted bar script (path_handlers.rs,
+        // hosted_bar_migrate_source): the migration source on a custom domain.
+        FREENET_MIGRATE_SOURCE: 'readonly',
       },
     },
     rules: {

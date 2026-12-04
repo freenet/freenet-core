@@ -84,6 +84,11 @@ know the server's addresses.
   `/v{1,2}/hosted/migrate/mint`, `/v{1,2}/hosted/migrate/pull` and
   `/freenet-notify-sw.js` (the notification service worker, which must be
   served from the origin that registers it).
+- The hosted bar's "move my data to my own peer" link names the server's
+  public origin (the first target) as its source, never the custom domain:
+  the user's own peer pulls only from the hostnames on its migration allowlist
+  (`ALLOWED_MIGRATION_HOSTS` in `client_api/hosted_migrate.rs`). The one-time
+  token minted on the custom domain is pulled through the public origin.
 
 Each custom domain is its own browser origin. Its owner can repoint DNS at
 any time and then run their own code on that origin, so visitors trust the

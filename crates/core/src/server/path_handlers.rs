@@ -2402,6 +2402,31 @@ pub(crate) async fn shell_html_for_handoff_test(
     String::from_utf8(body.to_vec()).expect("shell body is UTF-8")
 }
 
+/// Test access to the hosted-mode shell HTML on a custom domain.
+#[cfg(test)]
+pub(crate) async fn shell_html_for_custom_domain_test(
+    contract_key: &str,
+    custom: &super::custom_domains::CustomDomainRequest,
+) -> String {
+    let token = AuthToken::generate();
+    let resp = shell_page_for(
+        &token,
+        contract_key,
+        ApiVersion::V1,
+        None,
+        None,
+        true,
+        Some(custom),
+        None,
+    )
+    .expect("shell page renders")
+    .into_response();
+    let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .expect("shell body");
+    String::from_utf8(body.to_vec()).expect("shell body is UTF-8")
+}
+
 /// Test-only shorthand for [`shell_page_for`] on a request that did not come
 /// in on a custom domain.
 #[cfg(test)]
@@ -2442,6 +2467,20 @@ fn custom_domain_bridge_options(custom: &super::custom_domains::CustomDomainRequ
         "cleanUrls": true,
         "publicOrigin": &*custom.public_origin,
     })
+    .to_string()
+    .replace('<', "\\u003c")
+}
+
+/// The hosted bar's migration source as a JS literal: the node's public origin
+/// on a custom domain, `null` (use the page's own origin) elsewhere. JSON-encoded
+/// with `<` escaped so it can never close the surrounding `<script>`.
+fn hosted_bar_migrate_source(
+    custom_domain: Option<&super::custom_domains::CustomDomainRequest>,
+) -> String {
+    match custom_domain {
+        Some(custom) => serde_json::Value::from(&*custom.public_origin),
+        None => serde_json::Value::Null,
+    }
     .to_string()
     .replace('<', "\\u003c")
 }
@@ -2623,9 +2662,21 @@ fn shell_page_for(
     // export endpoint lands (P3 `secrets export` over HTTP, scoped to the
     // connection's user token).
     let (hosted_styles, hosted_bar) = if hosted_mode {
+        // The migration link names the origin the user's own peer pulls the
+        // bundle from, and that peer accepts only the sources in
+        // `ALLOWED_MIGRATION_HOSTS` (the public Freenet node's own hostnames, so
+        // this works when the first custom-domain target is one of them). On a
+        // custom domain the page's own origin
+        // is the domain owner's name, which is never on that list, so the bar
+        // is given the node's public origin instead. The pull token lives in
+        // this node's store, so pulling through the public origin reaches the
+        // same bundle. Elsewhere the bar uses the page's own origin.
+        let migrate_source = hosted_bar_migrate_source(custom_domain);
         (
             format!("\n<style>{HOSTED_BAR_STYLES}</style>"),
-            format!("{HOSTED_BAR_HTML}\n<script>{HOSTED_BAR_JS}</script>"),
+            format!(
+                "{HOSTED_BAR_HTML}\n<script>var FREENET_MIGRATE_SOURCE = {migrate_source};\n{HOSTED_BAR_JS}</script>"
+            ),
         )
     } else {
         (String::new(), String::new())
@@ -7811,6 +7862,55 @@ mod tests {
             "iframe sandbox missing `allow-downloads` — user-initiated \
              file downloads from sandboxed webapps will be silently blocked \
              by the browser. Got HTML:\n{html}"
+        );
+    }
+
+    fn custom_domain_request(origin: &str) -> crate::server::custom_domains::CustomDomainRequest {
+        crate::server::custom_domains::CustomDomainRequest {
+            host: "app.example.com".into(),
+            contract: freenet_stdlib::prelude::ContractInstanceId::new([1; 32]),
+            public_origin: std::sync::Arc::from(origin),
+        }
+    }
+
+    #[test]
+    fn hosted_bar_migrate_source_is_the_json_public_origin_or_null() {
+        let req = custom_domain_request("https://try.example.org");
+        assert_eq!(
+            hosted_bar_migrate_source(Some(&req)),
+            r#""https://try.example.org""#
+        );
+        assert_eq!(hosted_bar_migrate_source(None), "null");
+
+        // `<` is escaped so the literal can never close the surrounding script.
+        let hostile = custom_domain_request("https://try.example.org</script><b>");
+        let lit = hosted_bar_migrate_source(Some(&hostile));
+        assert!(!lit.contains('<'), "{lit}");
+        let v: serde_json::Value = serde_json::from_str(&lit).unwrap();
+        assert_eq!(v, "https://try.example.org</script><b>");
+    }
+
+    #[tokio::test]
+    async fn hosted_shell_names_the_public_origin_as_migrate_source_on_a_custom_domain() {
+        let key = "EqJ5YpEEV3XLqEvKWLQHFhGAac2qXzSUoE6k2zbdnXBr";
+        let req = custom_domain_request("https://try.example.org");
+        let custom = shell_html_for_custom_domain_test(key, &req).await;
+        assert!(
+            custom.contains(r#"var FREENET_MIGRATE_SOURCE = "https://try.example.org";"#),
+            "custom-domain hosted shell must name the public origin: {custom}"
+        );
+        // The assignment must precede the bar script that reads it.
+        let set = custom.find("var FREENET_MIGRATE_SOURCE").unwrap();
+        let used = custom.find("buildMigrateLink").unwrap();
+        assert!(
+            set < used,
+            "FREENET_MIGRATE_SOURCE must be set before the bar runs"
+        );
+
+        let plain = shell_html_for_handoff_test(true, None).await;
+        assert!(
+            plain.contains("var FREENET_MIGRATE_SOURCE = null;"),
+            "a non-custom hosted shell must leave the bar on the page origin: {plain}"
         );
     }
 
