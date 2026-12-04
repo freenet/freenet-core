@@ -152,6 +152,48 @@ handshake. The node records full request URIs only at debug level, which
 release builds compile out; configure the reverse proxy's access log to omit
 query strings.
 
+### Capacity
+
+`--hosted-max-active-users N` caps the users active at once (distinct user
+tokens with an open client-API connection; default 0, no cap). At the cap, a new
+visitor's shell load gets a small busy page instead (HTTP 503, `Retry-After:
+120`) linking to the Freenet install page and to the same app on the visitor's
+own peer at `http://127.0.0.1:7509/...`. Users already connected keep working.
+A visitor presenting a shell token the node registered for the same app (a
+reload, an in-app navigation, or anyone holding such a token, connected or
+not) is still served up to the connection cap, `N + max(N / 4, 1)`. A new
+user's connection past that is closed with code 4401, which makes the shell
+reload onto the busy page.
+
+One client address may hold at most `N / 20` of the users (at least 4; IPv6
+counted by /56), so one client cannot fill the cap with invented tokens. An
+address at its share gets the busy page too, including a user of it who
+reloads. Behind the reverse proxy the node learns the client's address from the
+`X-Freenet-Client-IP` header, honoured only from loopback; the proxy must
+overwrite it on every request (Caddy: `header_up X-Freenet-Client-IP
+{client_ip}`; nginx: `proxy_set_header X-Freenet-Client-IP $remote_addr;`).
+Without it, or with a value that is not one address (or two copies of it), the
+per-address limit is off and the node logs a warning. If a CDN or another proxy
+sits in front of yours, configure your proxy to take the client address from
+it (Caddy: `trusted_proxies` and `client_ip_headers`); otherwise every visitor
+shares the CDN's few addresses and the share caps the whole node. The share
+also turns people away below the cap when many share one address (a campus, a
+mobile carrier's NAT); the refusal log counts those separately (`*_by_source`).
+An IPv6 /48 holds 256 /56s, so one holder of a /48 can still take up to 256
+shares.
+
+The cap is one pool for everything the node hosts, custom domains included.
+Known limits: an idle open tab counts as active; at the connection cap, a
+user who reloads gets the busy page (their open tabs keep working); a user
+whose only connection drops at the connection cap can lose the slot before
+reconnecting; the shell's recovery reload is limited to 3 a minute, so a
+visitor whose reloads are already spent stays on a shell that does not
+connect rather than reaching the busy page; a browser that loads the page and
+opens its connection over different address families (IPv6 and IPv4) can be
+admitted to the page and refused the connection; and on a custom domain a reload is not recognised as a returning
+visitor, because the shell's token cookie is scoped to the `/v1/contract/web/`
+path the browser does not show there (#6593).
+
 On a loopback bind with hosted mode on, no exposure warning fires, including
 when a reverse proxy is in front of the node: every client-API connection
 there presents its own user token.

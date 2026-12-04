@@ -424,6 +424,7 @@ impl Default for ConfigArgs {
                 per_user_op_rate_limit: None,
                 per_user_op_burst: None,
                 per_user_export_min_interval_secs: None,
+                hosted_max_active_users: None,
                 custom_domain_targets: None,
                 identity_handoff_source: None,
                 identity_handoff_origins: None,
@@ -1052,6 +1053,9 @@ impl ConfigArgs {
             self.ws_api
                 .per_user_export_min_interval_secs
                 .get_or_insert(cfg.ws_api.per_user_export_min_interval_secs);
+            self.ws_api
+                .hosted_max_active_users
+                .get_or_insert(cfg.ws_api.hosted_max_active_users);
             if !cfg.ws_api.custom_domain_targets.is_empty() {
                 self.ws_api
                     .custom_domain_targets
@@ -1843,6 +1847,10 @@ impl ConfigArgs {
                     .ws_api
                     .per_user_export_min_interval_secs
                     .unwrap_or_else(default_per_user_export_min_interval_secs),
+                hosted_max_active_users: self
+                    .ws_api
+                    .hosted_max_active_users
+                    .unwrap_or_else(default_hosted_max_active_users),
                 custom_domain_targets: self
                     .ws_api
                     .custom_domain_targets
@@ -4397,6 +4405,20 @@ pub struct WebsocketApiArgs {
     )]
     pub per_user_export_min_interval_secs: Option<u64>,
 
+    /// Maximum number of hosted users active at once (distinct users with an
+    /// open client-API connection). Past it, new visitors get a small "busy"
+    /// page (HTTP 503 with Retry-After) that links to installing Freenet and
+    /// to the same app on the visitor's own peer, while users already
+    /// connected keep working, and connections are admitted up to a quarter
+    /// more (at least one) so visitors already shown the app can connect.
+    /// One client address may hold at most a twentieth of it (at least 4);
+    /// behind a reverse proxy the address comes from the X-Freenet-Client-IP
+    /// header, which the proxy must set.
+    /// Default: 0 (no limit). Hosted mode only.
+    // Internal: #5773.
+    #[arg(long = "hosted-max-active-users", env = "HOSTED_MAX_ACTIVE_USERS")]
+    pub hosted_max_active_users: Option<u64>,
+
     /// Serve custom domains: hostnames whose `_freenet.<host>` TXT record
     /// names a web contract (`contract=<id>`) and whose addresses overlap a
     /// target's. The first target is also the public origin used for links
@@ -4824,6 +4846,15 @@ pub struct WebsocketApiConfig {
     )]
     pub per_user_export_min_interval_secs: u64,
 
+    /// Maximum concurrently active hosted users (#5773). Past it, new visitors
+    /// are served the busy page instead of the shell. `0` disables the cap.
+    /// No effect outside hosted mode. Default 0.
+    #[serde(
+        default = "default_hosted_max_active_users",
+        rename = "hosted-max-active-users"
+    )]
+    pub hosted_max_active_users: u64,
+
     /// Hostnames that custom domains must point at (see
     /// `server::custom_domains`). Empty means custom domains are off.
     #[serde(default, rename = "custom-domain-targets")]
@@ -5004,6 +5035,12 @@ const fn default_per_user_export_min_interval_secs() -> u64 {
     crate::client_events::user_op_rate_limit::DEFAULT_PER_USER_EXPORT_MIN_INTERVAL_SECS
 }
 
+/// Default cap on concurrently active hosted users.
+#[inline]
+const fn default_hosted_max_active_users() -> u64 {
+    crate::server::client_api::hosted_admission::DEFAULT_HOSTED_MAX_ACTIVE_USERS
+}
+
 impl From<SocketAddr> for WebsocketApiConfig {
     fn from(addr: SocketAddr) -> Self {
         Self {
@@ -5017,6 +5054,7 @@ impl From<SocketAddr> for WebsocketApiConfig {
             per_user_op_rate_limit: default_per_user_op_rate_limit(),
             per_user_op_burst: default_per_user_op_burst(),
             per_user_export_min_interval_secs: default_per_user_export_min_interval_secs(),
+            hosted_max_active_users: default_hosted_max_active_users(),
             custom_domain_targets: Vec::new(),
             identity_handoff_source: None,
             identity_handoff_origins: Vec::new(),
@@ -5045,6 +5083,7 @@ impl Default for WebsocketApiConfig {
             per_user_op_rate_limit: default_per_user_op_rate_limit(),
             per_user_op_burst: default_per_user_op_burst(),
             per_user_export_min_interval_secs: default_per_user_export_min_interval_secs(),
+            hosted_max_active_users: default_hosted_max_active_users(),
             custom_domain_targets: Vec::new(),
             identity_handoff_source: None,
             identity_handoff_origins: Vec::new(),
@@ -8465,6 +8504,7 @@ hosted-mode = true
 per-user-op-rate-limit = 11
 per-user-op-burst = 101
 per-user-export-min-interval-secs = 12
+hosted-max-active-users = 13
 transport_keypair = "/tmp/freenet-5124/secrets/transport_keypair"
 nonce = "/tmp/freenet-5124/secrets/nonce"
 cipher = "/tmp/freenet-5124/secrets/delegate_cipher"
@@ -8615,6 +8655,7 @@ shutdown-drain-secs = 42
         // exercised beyond the renamed set.
         assert_eq!(cfg.network_api.congestion_control, "bbr");
         assert_eq!(cfg.ws_api.per_user_op_burst, 101);
+        assert_eq!(cfg.ws_api.hosted_max_active_users, 13);
         assert_eq!(cfg.shutdown_drain_secs, 42);
         assert_eq!(cfg.network_api.quic_max_paths.as_deref(), Some("7"));
         assert_eq!(cfg.network_api.quic_max_paths(), 7);
@@ -12186,6 +12227,7 @@ shutdown-drain-secs = 42
                 per_user_op_rate_limit: 33,
                 per_user_op_burst: 77,
                 per_user_export_min_interval_secs: 17,
+                hosted_max_active_users: 19,
                 custom_domain_targets: vec!["try.example.org".to_string()],
                 identity_handoff_source: Some("https://try.example.org".to_string()),
                 identity_handoff_origins: vec!["https://web.example.org".to_string()],
@@ -12482,6 +12524,7 @@ shutdown-drain-secs = 42
             per_user_op_rate_limit,
             per_user_op_burst,
             per_user_export_min_interval_secs,
+            hosted_max_active_users,
             custom_domain_targets,
             identity_handoff_source,
             identity_handoff_origins,
@@ -12522,6 +12565,10 @@ shutdown-drain-secs = 42
         assert_eq!(
             per_user_export_min_interval_secs, seed.ws_api.per_user_export_min_interval_secs,
             "ws_api.per_user_export_min_interval_secs"
+        );
+        assert_eq!(
+            hosted_max_active_users, seed.ws_api.hosted_max_active_users,
+            "ws_api.hosted_max_active_users"
         );
         assert_eq!(
             custom_domain_targets, seed.ws_api.custom_domain_targets,

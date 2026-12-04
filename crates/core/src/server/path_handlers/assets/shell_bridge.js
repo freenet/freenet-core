@@ -24,7 +24,8 @@ function freenetBridge(authToken, userToken, hostedMode, options) {
   var lastClipboard = 0;
   var lastDownload = 0;
   // Peer-restart recovery signal: the node closes a socket whose auth token is
-  // stale (e.g. after a restart wiped its in-memory token map) with the trusted
+  // stale (e.g. after a restart wiped its in-memory token map), or a hosted
+  // node at its active-user cap refuses a new user (#5773), with the trusted
   // WebSocket application close code 4401 (AUTH_TOKEN_INVALID_CLOSE_CODE in
   // client_events/websocket.rs; matched in isTrustedStaleTokenClose below). It
   // rides the close frame of a socket the shell opened to the node, so a
@@ -1744,6 +1745,9 @@ function freenetBridge(authToken, userToken, hostedMode, options) {
           // codes, so a contract can't forge 4401 by asking the shell to close
           // its own socket. On a genuine 4401 the shell re-mints its token by
           // reloading itself (bounded, fail-closed) — no iframe request needed.
+          // A hosted node at its active-user cap (#5773) closes a new user's
+          // connection with the same code; that reload then gets the node's
+          // busy page instead of the shell.
           if (isTrustedStaleTokenClose(e.code, ws._clientClosed)) {
             triggerRecoveryReload();
           }

@@ -180,6 +180,7 @@ fn sandbox_origin_from_headers(headers: &axum::http::HeaderMap) -> String {
 
 pub(crate) mod app_grants;
 pub(crate) mod bandwidth_limit;
+pub(crate) mod hosted_admission;
 pub(crate) mod hosted_export;
 pub(crate) mod hosted_import;
 pub(crate) mod hosted_migrate;
@@ -625,6 +626,7 @@ async fn web_home(
     origin_contracts: Option<&OriginContractMap>,
     custom_domain: Option<&crate::server::custom_domains::CustomDomainRequest>,
     handoff_source: Option<&str>,
+    admission: Option<&hosted_admission::HostedAdmission>,
 ) -> Result<axum::response::Response, WebSocketApiError> {
     // Check if this is the sandboxed iframe requesting its content
     let is_sandbox = query_string
@@ -646,6 +648,7 @@ async fn web_home(
     }
 
     // Root document load: render the shell that wraps the contract root.
+    let gate = shell_gate(admission, &req_headers, &key, origin_contracts, source_addr);
     render_shell_response(
         key,
         &config,
@@ -659,6 +662,7 @@ async fn web_home(
         origin_contracts,
         custom_domain,
         handoff_source,
+        gate,
     )
     .await
 }
@@ -694,6 +698,9 @@ async fn render_shell_response(
     // Set when this request is for an identity-handoff receiving origin: the
     // source origin the shell asks for an existing access key.
     handoff_source: Option<&str>,
+    // Hosted-mode admission control (#5773). `None` outside hosted mode or
+    // when the active-user cap is disabled.
+    admission: Option<hosted_admission::ShellGate<'_>>,
 ) -> Result<axum::response::Response, WebSocketApiError> {
     use headers::{Header, HeaderMapExt};
 
@@ -703,6 +710,29 @@ async fn render_shell_response(
     // refused request leaves no token behind.
     if !host_trusted {
         return Ok(untrusted_host_response());
+    }
+
+    // A hosted node at its active-user cap serves the busy page instead of
+    // the shell. Checked before the contract fetch and the token mint, so a
+    // turned-away visitor costs one small response. A refused request always
+    // gets the busy page: falling through would fetch the contract before the
+    // sub-path is validated. Its local link drops a sub-path or key that does
+    // not validate, down to the visitor's own node home page.
+    if let Some(gate) = admission.filter(|_| hosted_mode) {
+        if !gate
+            .admission
+            .admits_visitor(gate.returning_visitor, gate.source)
+        {
+            let local_path = hosted_admission::busy_page_local_path(
+                &key,
+                api_version,
+                sub_path,
+                query_string.as_deref(),
+            )
+            .or_else(|| hosted_admission::busy_page_local_path(&key, api_version, None, None))
+            .unwrap_or_else(|| "/".to_string());
+            return Ok(hosted_admission::busy_page_response(&local_path));
+        }
     }
 
     // Shell page: generate auth token, serve iframe wrapper with CSP.
@@ -802,6 +832,29 @@ fn hosted_mode_or_default(ext: Option<Extension<crate::server::HostedMode>>) -> 
     ext.map(|Extension(hm)| hm.0).unwrap_or(false)
 }
 
+/// The page gate's input for a shell load: the admission state, and whether
+/// the request presents a still-registered shell token for this same app (a
+/// reload or an in-app navigation by a visitor already let in).
+fn shell_gate<'a>(
+    admission: Option<&'a hosted_admission::HostedAdmission>,
+    headers: &axum::http::HeaderMap,
+    key: &str,
+    origin_contracts: Option<&OriginContractMap>,
+    peer: Option<std::net::SocketAddr>,
+) -> Option<hosted_admission::ShellGate<'a>> {
+    let admission = admission?;
+    let returning_visitor = match (origin_contracts, ContractInstanceId::from_base58(key)) {
+        (Some(map), Ok(contract)) => hosted_import::presented_tokens(headers, None)
+            .any(|token| map.get(&token).is_some_and(|o| o.contract_id == contract)),
+        _ => false,
+    };
+    Some(hosted_admission::ShellGate {
+        admission,
+        returning_visitor,
+        source: hosted_admission::client_source(peer.map(|p| p.ip()), headers),
+    })
+}
+
 /// The cookie carrying a shell page's app-identity token.
 ///
 /// `HttpOnly`: nothing in the shell or in a webapp reads it from script (the
@@ -891,6 +944,7 @@ async fn web_subpages(
     origin_contracts: Option<&OriginContractMap>,
     custom_domain: Option<&crate::server::custom_domains::CustomDomainRequest>,
     handoff_source: Option<&str>,
+    admission: Option<&hosted_admission::HostedAdmission>,
 ) -> Result<axum::response::Response, WebSocketApiError> {
     let is_sandbox = query_string
         .as_ref()
@@ -938,6 +992,7 @@ async fn web_subpages(
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
     if should_serve_shell_for_subpage(is_sandbox, &last_path, fetch_dest) {
+        let gate = shell_gate(admission, &req_headers, &key, origin_contracts, source_addr);
         return render_shell_response(
             key,
             config,
@@ -951,6 +1006,7 @@ async fn web_subpages(
             origin_contracts,
             custom_domain,
             handoff_source,
+            gate,
         )
         .await;
     }
@@ -2347,6 +2403,7 @@ mod tests {
                     None,
                     None,
                     None,
+                    None,
                 )
                 .await
                 .map(|_| ())
@@ -2386,6 +2443,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         )
         .await
         .expect("sandbox document load must redirect, not error");
@@ -2408,6 +2466,7 @@ mod tests {
             false,
             None,
             true,
+            None,
             None,
             None,
             None,
@@ -2456,6 +2515,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         )
         .await
         .expect("a refused shell is a response, not an error");
@@ -2479,6 +2539,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         )
         .await
         .expect("a refused shell is a response, not an error");
@@ -2487,6 +2548,329 @@ mod tests {
             rx.try_recv().is_err(),
             "deep-link shell must not reach the node"
         );
+    }
+
+    /// A hosted node at its active-user cap (#5773) serves the busy page in
+    /// place of the shell to a NEW visitor, on both shell entry points, without
+    /// minting a token or reaching the node. Everything else goes on to the
+    /// node: a returning visitor (live shell token for the same app), the
+    /// sandbox iframe and asset loads an admitted user's app depends on, a node
+    /// below the cap, and a node that is not hosted.
+    ///
+    /// An address holding its share of active users is refused the shell too.
+    ///
+    /// FALSIFY: remove the admission check in `render_shell_response` (the
+    /// busy arms reach the node); gate before the sandbox/asset branches (those
+    /// arms get 503); ignore `returning_visitor` (the returning arms get 503);
+    /// drop the `hosted_mode` filter (the not-hosted arms get 503); pass
+    /// `ClientSource(None)` to the page gate (the per-address arm reaches the
+    /// node).
+    #[tokio::test]
+    async fn a_hosted_node_at_capacity_serves_the_busy_page_instead_of_the_shell() {
+        use hosted_admission::HostedAdmission;
+
+        #[derive(Clone, Copy, Debug)]
+        enum Load {
+            Root,
+            Deep,
+            SandboxRoot,
+            SandboxDeep,
+            Asset,
+            BadDeep,
+        }
+        #[derive(Debug)]
+        enum Outcome {
+            Busy(String),
+            ReachedNode,
+        }
+
+        async fn load(
+            what: Load,
+            key: String,
+            hosted: bool,
+            admission: HostedAdmission,
+            origin: OriginContractMap,
+            cookie: Option<String>,
+            client_ip: Option<&'static str>,
+        ) -> Outcome {
+            let (tx, mut rx) = mpsc::channel(4);
+            let rs = HttpClientApiRequest::from_sender(tx);
+            let mut headers = axum::http::HeaderMap::new();
+            if let Some(cookie) = cookie {
+                headers.insert(axum::http::header::COOKIE, cookie.parse().unwrap());
+            }
+            // As the TLS proxy delivers it: from loopback, naming the client.
+            let peer = client_ip.map(|ip| {
+                headers.insert(hosted_admission::CLIENT_IP_HEADER, ip.parse().unwrap());
+                std::net::SocketAddr::from(([127, 0, 0, 1], 40000))
+            });
+            // What a browser sends: the shell is a document, the app frame an
+            // iframe; an asset fetch is left without the header.
+            match what {
+                Load::Root | Load::Deep | Load::BadDeep => {
+                    headers.insert("sec-fetch-dest", "document".parse().unwrap());
+                }
+                Load::SandboxRoot | Load::SandboxDeep => {
+                    headers.insert("sec-fetch-dest", "iframe".parse().unwrap());
+                }
+                Load::Asset => {}
+            }
+            let mut call = tokio::spawn(async move {
+                let admission = Some(&admission);
+                let origin = Some(&origin);
+                let config = localhost_config();
+                let resp = match what {
+                    Load::Root | Load::SandboxRoot => {
+                        web_home(
+                            Path(key),
+                            Extension(rs),
+                            axum::extract::State(config),
+                            headers,
+                            ApiVersion::V1,
+                            match what {
+                                Load::SandboxRoot => Some("__sandbox=1".to_string()),
+                                Load::Root
+                                | Load::Deep
+                                | Load::SandboxDeep
+                                | Load::Asset
+                                | Load::BadDeep => Some("invitation=abc".to_string()),
+                            },
+                            hosted,
+                            peer,
+                            true,
+                            origin,
+                            None,
+                            None,
+                            admission,
+                        )
+                        .await
+                    }
+                    Load::Deep | Load::SandboxDeep | Load::Asset | Load::BadDeep => {
+                        web_subpages(
+                            key,
+                            match what {
+                                Load::Asset => "app.js".to_string(),
+                                // Rejected by the sub-path validation.
+                                Load::BadDeep => "a b".to_string(),
+                                Load::Root | Load::Deep | Load::SandboxRoot | Load::SandboxDeep => {
+                                    "page2".to_string()
+                                }
+                            },
+                            ApiVersion::V2,
+                            matches!(what, Load::SandboxDeep).then(|| "__sandbox=1".to_string()),
+                            headers,
+                            &config,
+                            rs,
+                            hosted,
+                            peer,
+                            true,
+                            origin,
+                            None,
+                            None,
+                            admission,
+                        )
+                        .await
+                    }
+                };
+                resp.expect("a response, not an error")
+            });
+            // Biased so a finished call is read first: it drops the node
+            // sender as it returns, which also makes `rx.recv()` ready (None).
+            tokio::select! {
+                biased;
+                done = &mut call => {
+                    let resp = done.unwrap();
+                    assert_eq!(resp.status(), axum::http::StatusCode::SERVICE_UNAVAILABLE, "{what:?}");
+                    assert_eq!(resp.headers()[axum::http::header::RETRY_AFTER], "120");
+                    assert!(
+                        resp.headers().get(axum::http::header::SET_COOKIE).is_none(),
+                        "{what:?}: the busy page sets no token cookie"
+                    );
+                    assert!(rx.try_recv().is_err(), "{what:?}: a busy page never reaches the node");
+                    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+                    Outcome::Busy(String::from_utf8(bytes.to_vec()).unwrap())
+                }
+                reached = rx.recv() => {
+                    assert!(reached.is_some(), "{what:?}");
+                    call.abort();
+                    Outcome::ReachedNode
+                }
+                _ = tokio::time::sleep(std::time::Duration::from_secs(10)) => {
+                    panic!("{what:?}: neither a response nor a request to the node")
+                }
+            }
+        }
+
+        let key = valid_contract_key_b58();
+        let contract = ContractInstanceId::from_base58(&key).unwrap();
+        let full = HostedAdmission::new(1).unwrap(); // page cap 1, connection cap 2
+        let _active = full
+            .admit_connection(crate::wasm_runtime::UserId::new([7; 32]), None)
+            .unwrap();
+        let origin: OriginContractMap = Arc::new(crate::util::compact_dashmap());
+        let mine = AuthToken::generate();
+        let elsewhere = AuthToken::generate();
+        origin.insert(
+            mine.clone(),
+            OriginContract::new(contract, ClientId::next()),
+        );
+        origin.insert(
+            elsewhere.clone(),
+            OriginContract::new(ContractInstanceId::new([9; 32]), ClientId::next()),
+        );
+        let cookie = |t: &AuthToken| Some(format!("authorization=Bearer {}", t.as_str()));
+        let unknown = AuthToken::generate();
+
+        // A new visitor at the cap gets the busy page on both entry points,
+        // linking the same app on their own peer.
+        let run_from = |what, hosted, adm: &HostedAdmission, cookie, client_ip| {
+            load(
+                what,
+                key.clone(),
+                hosted,
+                adm.clone(),
+                origin.clone(),
+                cookie,
+                client_ip,
+            )
+        };
+        let run =
+            |what, hosted, adm: &HostedAdmission, cookie| run_from(what, hosted, adm, cookie, None);
+        let Outcome::Busy(html) = run(Load::Root, true, &full, None).await else {
+            panic!("a new visitor at the cap gets the busy page");
+        };
+        assert!(
+            html.contains(&format!(
+                "http://127.0.0.1:7509/v1/contract/web/{key}/?invitation=abc"
+            )),
+            "links the same app on the visitor's own peer"
+        );
+        let Outcome::Busy(html) = run(Load::Deep, true, &full, None).await else {
+            panic!("a deep link at the cap gets the busy page");
+        };
+        assert!(
+            html.contains(&format!(
+                "http://127.0.0.1:7509/v2/contract/web/{key}/page2"
+            )),
+            "a deep link keeps its version and path"
+        );
+        // A sub-path the shell would reject still gets the busy page rather
+        // than falling through to a contract fetch; its local link is the
+        // app's root.
+        let Outcome::Busy(html) = run(Load::BadDeep, true, &full, None).await else {
+            panic!("an invalid sub-path at the cap gets the busy page");
+        };
+        assert!(
+            html.contains(&format!("http://127.0.0.1:7509/v2/contract/web/{key}/\"")),
+            "the local link falls back to the app root: {html}"
+        );
+        for token in [&elsewhere, &unknown] {
+            assert!(
+                matches!(
+                    run(Load::Root, true, &full, cookie(token)).await,
+                    Outcome::Busy(_)
+                ),
+                "a token for another app, or one the node never issued, is no pass"
+            );
+        }
+
+        assert_eq!(origin.len(), 2, "a busy page registers no token");
+
+        // Everything below goes on to the node.
+        let open = HostedAdmission::new(5).unwrap();
+        let cases = [
+            (
+                Load::Root,
+                true,
+                &full,
+                cookie(&mine),
+                "returning visitor, root",
+            ),
+            (
+                Load::Deep,
+                true,
+                &full,
+                cookie(&mine),
+                "returning visitor, deep link",
+            ),
+            (Load::SandboxRoot, true, &full, None, "sandbox iframe, root"),
+            (
+                Load::SandboxDeep,
+                true,
+                &full,
+                None,
+                "sandbox iframe, sub-page",
+            ),
+            (Load::Asset, true, &full, None, "app asset"),
+            (Load::Root, true, &open, None, "below the cap, root"),
+            (Load::Deep, true, &open, None, "below the cap, deep link"),
+            (Load::Root, false, &full, None, "not hosted, root"),
+            (Load::Deep, false, &full, None, "not hosted, deep link"),
+        ];
+        for (what, hosted, adm, cookie, label) in cases {
+            assert!(
+                matches!(run(what, hosted, adm, cookie).await, Outcome::ReachedNode),
+                "{label}: must reach the node"
+            );
+        }
+
+        // An address holding its share of active users (4 at a cap of 40) is
+        // refused the shell, new or returning, as its connection would be: a
+        // visitor the connection gate turned away reloads onto the busy page
+        // rather than a shell that cannot connect. Other addresses go on.
+        let shared = HostedAdmission::new(40).unwrap();
+        let _office: Vec<_> = (1..=4u8)
+            .map(|n| {
+                shared
+                    .admit_connection(
+                        crate::wasm_runtime::UserId::new([n; 32]),
+                        Some("203.0.113.1".parse().unwrap()),
+                    )
+                    .unwrap()
+            })
+            .collect();
+        for cookie in [None, cookie(&mine)] {
+            assert!(
+                matches!(
+                    run_from(
+                        Load::Root,
+                        true,
+                        &shared,
+                        cookie.clone(),
+                        Some("203.0.113.1")
+                    )
+                    .await,
+                    Outcome::Busy(_)
+                ),
+                "an address at its share gets the busy page (cookie: {})",
+                cookie.is_some()
+            );
+            assert!(
+                matches!(
+                    run_from(
+                        Load::Root,
+                        true,
+                        &shared,
+                        cookie.clone(),
+                        Some("203.0.113.2")
+                    )
+                    .await,
+                    Outcome::ReachedNode
+                ),
+                "another address is unaffected (cookie: {})",
+                cookie.is_some()
+            );
+        }
+
+        // At the connection cap even a returning visitor gets the busy page,
+        // so the shell's recovery reload after a refused connection shows it.
+        let _second = full
+            .admit_connection(crate::wasm_runtime::UserId::new([8; 32]), None)
+            .unwrap();
+        assert!(matches!(
+            run(Load::Root, true, &full, cookie(&mine)).await,
+            Outcome::Busy(_)
+        ));
     }
 
     /// `request_host_trusted` applies the node's Host allowlist, and with no
@@ -3296,6 +3680,40 @@ mod tests {
     /// The token cookie is `HttpOnly` (script on another localhost port could
     /// otherwise read it; cookies are not port-isolated), and keeps its
     /// existing scoping.
+    /// The page gate recognises a returning visitor by the cookie the shell
+    /// sets, so the two must agree on its name and value format.
+    #[test]
+    fn the_page_gate_recognises_the_shell_s_own_cookie() {
+        let key = valid_contract_key_b58();
+        let contract = ContractInstanceId::from_base58(&key).unwrap();
+        let token = AuthToken::generate();
+        let origin: OriginContractMap = Arc::new(crate::util::compact_dashmap());
+        origin.insert(
+            token.clone(),
+            OriginContract::new(contract, ClientId::next()),
+        );
+        let admission = hosted_admission::HostedAdmission::new(1).unwrap();
+        let cookie = shell_token_cookie(&token, &key, ApiVersion::V1, false);
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(
+            axum::http::header::COOKIE,
+            format!("{}={}", cookie.name(), cookie.value())
+                .parse()
+                .unwrap(),
+        );
+        let gate = shell_gate(Some(&admission), &headers, &key, Some(&origin), None).unwrap();
+        assert!(gate.returning_visitor);
+        let gate = shell_gate(
+            Some(&admission),
+            &axum::http::HeaderMap::new(),
+            &key,
+            Some(&origin),
+            None,
+        )
+        .unwrap();
+        assert!(!gate.returning_visitor, "no cookie, no pass");
+    }
+
     #[test]
     fn shell_token_cookie_is_http_only() {
         let token = AuthToken::from("tok".to_owned());
@@ -3349,6 +3767,7 @@ mod tests {
             false,
             None,
             true,
+            None,
             None,
             None,
             None,
@@ -3433,6 +3852,7 @@ mod tests {
                     false,
                     None,
                     true,
+                    None,
                     None,
                     None,
                     None,

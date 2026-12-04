@@ -62,6 +62,7 @@ async fn web_home_v2(
         origin_contracts,
         extensions.get::<crate::server::custom_domains::CustomDomainRequest>(),
         handoff_source,
+        extensions.get::<super::hosted_admission::HostedAdmission>(),
     )
     .await
 }
@@ -98,6 +99,7 @@ async fn web_subpages_v2(
         origin_contracts,
         extensions.get::<crate::server::custom_domains::CustomDomainRequest>(),
         handoff_source,
+        extensions.get::<super::hosted_admission::HostedAdmission>(),
     )
     .await
 }

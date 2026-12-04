@@ -301,6 +301,8 @@ enum SpecSet {
     /// `@identity-handoff` specs, run by [`identity_handoff_via_playwright`].
     #[cfg_attr(not(all(debug_assertions, feature = "testing")), allow(dead_code))]
     IdentityHandoff,
+    /// `@busy-page` specs, run by [`hosted_busy_page_via_playwright`].
+    BusyPage,
 }
 
 /// Run `npx playwright test` against the shell URL. Assumes deps + browsers are
@@ -327,10 +329,14 @@ fn run_playwright_with(
         .envs(env.iter().map(|(k, v)| (*k, v.as_str())))
         .args(["playwright", "test"])
         .args(match specs {
-            SpecSet::NotHosted => ["--grep-invert", "@hosted|@custom-domain|@identity-handoff"],
+            SpecSet::NotHosted => [
+                "--grep-invert",
+                "@hosted|@custom-domain|@identity-handoff|@busy-page",
+            ],
             SpecSet::Hosted => ["--grep", "@hosted"],
             SpecSet::CustomDomain => ["--grep", "@custom-domain"],
             SpecSet::IdentityHandoff => ["--grep", "@identity-handoff"],
+            SpecSet::BusyPage => ["--grep", "@busy-page"],
         })
         .status()
         .map_err(|e| anyhow::anyhow!("failed to spawn `npx playwright test` in {dir:?}: {e}"))?;
@@ -761,6 +767,57 @@ async fn hosted_shell_permission_token_via_playwright() -> anyhow::Result<()> {
         // 4. The hosted specs.
         let url = shell_url.clone();
         tokio::task::spawn_blocking(move || run_playwright(&url, SpecSet::Hosted)).await??;
+        drop(proxy);
+        Ok(())
+    }
+    .await;
+    node.stop().await;
+    result
+}
+
+// ---------------------------------------------------------------------------
+// Busy-page pass
+// ---------------------------------------------------------------------------
+
+/// A hosted node at its active-user cap, in all three engines (#5773).
+///
+/// Like the hosted pass, with `hosted-max-active-users = 1`, so one user fills
+/// the page gate and two fill the connection cap. The `@busy-page` specs in
+/// `tests/hosted-busy-page.spec.ts` check what only a browser shows: that the
+/// busy page's script runs under its CSP hash, that its links are right, and
+/// that a visitor whose connection is refused (4401) is reloaded by the shell
+/// onto the busy page and can get in from its retry link once there is room.
+/// The TLS proxy sends no `X-Freenet-Client-IP`, so the per-address share is
+/// not in play here; the Rust tests cover it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn hosted_busy_page_via_playwright() -> anyhow::Result<()> {
+    if !playwright_enabled() {
+        tracing::warn!(
+            "{PLAYWRIGHT_ENV} not set: skipping the busy-page pass without \
+             booting a node."
+        );
+        return Ok(());
+    }
+    let (_data_dir, node, contract_key) =
+        publish_then_restart_hosted(None, |ws| ws.hosted_max_active_users = Some(1), |_| {})
+            .await?;
+    let result = async {
+        let local_shell = format!(
+            "http://127.0.0.1:{}/v1/contract/web/{contract_key}/",
+            node.ws_port
+        );
+        let served = wait_for_shell(&local_shell, Duration::from_secs(120)).await;
+        anyhow::ensure!(
+            matches!(served, Ok(true)),
+            "the hosted node never served the published shell: {served:?}"
+        );
+        let proxy = TlsProxy::start(node.ws_port)?;
+        let shell_url = format!(
+            "https://127.0.0.1:{}/v1/contract/web/{contract_key}/",
+            proxy.port
+        );
+        let url = shell_url.clone();
+        tokio::task::spawn_blocking(move || run_playwright(&url, SpecSet::BusyPage)).await??;
         drop(proxy);
         Ok(())
     }

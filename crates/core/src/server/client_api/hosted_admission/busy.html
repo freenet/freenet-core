@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Freenet is busy here</title>
+<link rel="icon" type="image/svg+xml" href="https://freenet.org/freenet_logo.svg">
+<style>
+:root{--bg:#f4f7fb;--card:#fff;--ink:#14202e;--muted:#5a6878;--accent:#0b6bcb;--accent-ink:#fff;--line:#dde5ee}
+@media (prefers-color-scheme:dark){:root{--bg:#0d141c;--card:#16202b;--ink:#e8eef5;--muted:#9aa8b8;--accent:#4aa3ff;--accent-ink:#06121f;--line:#26323f}}
+*{box-sizing:border-box}
+body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;padding:24px 16px;background:var(--bg);color:var(--ink);font:16px/1.55 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+main{width:100%;max-width:480px;background:var(--card);border:1px solid var(--line);border-radius:16px;padding:36px 32px;box-shadow:0 12px 40px rgba(0,0,0,.08)}
+img{display:block;height:44px;width:auto;margin:0 0 24px}
+h1{font-size:1.5rem;line-height:1.25;margin:0 0 12px}
+p{margin:0 0 14px;color:var(--muted)}
+.actions{display:flex;flex-direction:column;gap:10px;margin:26px 0 18px}
+a.btn{display:block;text-align:center;text-decoration:none;font-weight:600;padding:13px 18px;border-radius:10px;border:1px solid var(--accent)}
+a.primary{background:var(--accent);color:var(--accent-ink)}
+a.secondary{color:var(--accent)}
+.note{font-size:.875rem;margin:0}
+p a{color:var(--accent)}
+</style>
+</head>
+<body>
+<main>
+<img src="https://freenet.org/freenet_logo.svg" alt="Freenet">
+<h1>This server is busy right now</h1>
+<p>This server lets anyone try Freenet in a web browser, and it has no room for you at the moment. <a id="retry" href="">Try again in a few minutes</a>.</p>
+<p>The app you opened lives on Freenet, a peer-to-peer network for apps that run without central servers. It doesn't need this server at all: install Freenet and you can use it on your own computer, with nobody in the middle.</p>
+<div class="actions">
+<a class="btn primary" href="{{INSTALL_URL}}">Get Freenet (free)</a>
+<a class="btn secondary" id="local" href="{{LOCAL_URL}}">Open this app on my computer</a>
+</div>
+<p class="note">Already installed Freenet? The second button opens this app on your own computer, while Freenet is running there.</p>
+</main>
+<script>{{SCRIPT}}</script>
+</body>
+</html>
