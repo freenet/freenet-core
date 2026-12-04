@@ -5956,8 +5956,9 @@ async fn an_unpromoted_transient_dial_holds_its_slot_past_the_ttl() {
 /// adds the 3 s the controlled-event client waits before it starts.
 ///
 /// This is a bound read off the retry schedule and checked against the seeds
-/// below (slowest run 343 s of the 363 s this gives for 24 and 8), not a
-/// proof: nothing stops a joiner being evicted a third time.
+/// below (slowest run 343 s of the 363 s this gives for 24 and 8, measured
+/// with UDP gateway joins at max_connections 10), not a proof: nothing stops
+/// a joiner being evicted a third time.
 fn join_time_budget(nodes: usize, budget: usize) -> Duration {
     use crate::ring::PeerConnectionBackoff;
     use crate::util::backoff::ExponentialBackoff;
@@ -5993,7 +5994,17 @@ fn join_behind_one_address(
         .enable_all()
         .build()
         .unwrap();
-    let mut sim = rt.block_on(SimNetwork::new(name, 1, nodes, 7, 3, 10, 2, seed));
+    // max_connections 16, not 10 (#6599): at 10 these 25 peers saturate, so
+    // relays refuse a late joiner's CONNECTs. Measured, gateways marked native,
+    // four seeds below: at 10 the last joiner got in at 125, 215, 155 and
+    // 625 s, the last past `join_time_budget`, with 43 to 222 evictions,
+    // because each native eviction closes the joiner's connection and it
+    // re-dials and evicts the next unpromoted joiner. At 13 seed 3 still took
+    // 200 s (72 evictions), at 15 seed 2 took 35 s, and at 14, 16, 18 and 24
+    // every seed had every peer joined within 10 s, with 9 to 12
+    // evictions. Gateways unmarked at 16: 60 to 70 s, 8 or 9 evictions. Stays
+    // below 25, where the nearest-neighbour lattice would switch on.
+    let mut sim = rt.block_on(SimNetwork::new(name, 1, nodes, 7, 3, 16, 2, seed));
     sim.with_start_backoff(Duration::ZERO);
     sim.with_transient_budget(budget);
     sim.with_connect_backoff_base(PeerConnectionBackoff::DEFAULT_BASE_INTERVAL);
@@ -6040,7 +6051,9 @@ fn join_behind_one_address(
 ///
 /// One test per seed, because how late the last joiner is depends on the
 /// seed: with the connect backoff at its default the last joiner got in at
-/// 38 to 343 s across seeds, and a single seed that happened to finish early
+/// 38 to 343 s across seeds (UDP gateway joins at max_connections 10; the
+/// current figures are at `join_behind_one_address`), and a single seed that
+/// happened to finish early
 /// hid that for as long as nothing disturbed its random stream.
 ///
 /// The share itself is not reached here: the gateway's start-up admission
