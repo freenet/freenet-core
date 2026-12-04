@@ -25,10 +25,12 @@
 //!    - On a cache hit that does NOT match `state_hash`, it queries only
 //!      `GetSummaryQuery` (zero full-state bytes read) to attach its local
 //!      summary.
-//!    - On a cache miss, it runs a single `GetStateAndSummaryQuery` (bounded by
-//!      [`INBOUND_OFFER_HANDLER_TIMEOUT`]), hashes and caches the stored state
-//!      if the generation did not change, and replies `AlreadyHave` or
-//!      `WantState { receiver_summary }`.
+//!    - On a cache miss, it runs a single `GetStateAndSummaryQuery`, hashes
+//!      and caches the stored state if the generation did not change, and
+//!      replies `AlreadyHave` or `WantState { receiver_summary }`. If the read
+//!      outlasts [`INBOUND_OFFER_HANDLER_TIMEOUT`] it replies
+//!      `WantState { receiver_summary: None }` at once and keeps waiting up to
+//!      [`INBOUND_OFFER_LATE_RESULT_WAIT`] so the hash is still cached.
 //! 3. When the sender receives `WantState { receiver_summary: Some(summary) }`,
 //!    it warms its peer-summary cache via `upsert_peer_summary_bounded` and
 //!    runs metered `compute_delta`:
@@ -80,7 +82,9 @@ pub(crate) const MAX_CONCURRENT_INBOUND_OFFERS_PER_PEER: usize = 2;
 
 /// Global cap on estimated concurrent state sizes read by in-flight inbound
 /// `OfferState` tasks (16 MiB). Prevents simultaneous multi-MiB state reads
-/// from causing transient memory spikes on 1 GiB nodes.
+/// from causing transient memory spikes on 1 GiB nodes. One state larger than
+/// this is still read when nothing else is in flight, and then holds the cap
+/// alone (see [`StreamOfferRegistry::try_admit_inbound_offer`]).
 pub(crate) const MAX_INBOUND_OFFER_INFLIGHT_SIZE: usize = 16 * 1024 * 1024;
 
 /// Minimum interval between admitted inbound `OfferState` handler runs for the
@@ -133,10 +137,26 @@ pub(crate) const ASYNC_HASH_OFFLOAD_THRESHOLD: usize = 64 * 1024;
 pub(crate) const STREAM_OFFER_WAIT_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Maximum time the receiver waits on `GetStateAndSummaryQuery` before replying
-/// `WantState { receiver_summary: None }`. Strictly shorter than
+/// `WantState { receiver_summary: None }` (it may keep waiting for the result
+/// afterwards, see [`INBOUND_OFFER_LATE_RESULT_WAIT`]). Strictly shorter than
 /// [`STREAM_OFFER_WAIT_TIMEOUT`] so slow executors still answer before sender
 /// fallback.
 pub(crate) const INBOUND_OFFER_HANDLER_TIMEOUT: Duration = Duration::from_millis(1200);
+
+/// How long the receiver keeps waiting for a `GetStateAndSummaryQuery` result
+/// after it has already answered `WantState` at
+/// [`INBOUND_OFFER_HANDLER_TIMEOUT`]. The handler reads the state regardless,
+/// so the result is used to warm the BLAKE3 cache: without this, a state whose
+/// read always exceeds the reply timeout (a 50 MB state on a slow node) never
+/// gets a cached hash and every offer for it pays the read and still streams.
+/// The inbound permit is held for this wait, so the read stays counted: the
+/// contract handler serves the read on its own loop whether or not anyone
+/// waits. The cost is that the permit occupies a concurrency slot and its
+/// budget share for that long, and an oversize one refuses every other cold
+/// full-state offer (they fall back to the full stream, as before). The
+/// value is not derived from a measurement; it is a generous ceiling on a
+/// 50 MB read plus queueing on a loaded node.
+pub(crate) const INBOUND_OFFER_LATE_RESULT_WAIT: Duration = Duration::from_secs(10);
 
 /// Deserialize an `Option<Vec<u8>>` while rejecting any length strictly above
 /// [`MAX_OFFER_SUMMARY_LEN`] before allocating the buffer.
@@ -514,6 +534,20 @@ impl StreamOfferRegistry {
     /// Admit an inbound `OfferState` handler task if global concurrency,
     /// per-peer concurrency, and estimated in-flight state size are all within
     /// bounds (call after [`Self::allow_inbound_offer_reply`] has succeeded).
+    ///
+    /// A state larger than the whole in-flight budget is admitted only when no
+    /// state bytes are in flight, and then holds the budget alone until its
+    /// permit drops. Refusing it outright made every state above
+    /// [`MAX_INBOUND_OFFER_INFLIGHT_SIZE`] answer `WantState` on a cold hash
+    /// cache, so its sender streamed the full state to a peer that already held
+    /// it, spending the sender's per-contract broadcast budget (#5057) on a
+    /// copy nobody needed (#6605). A zero-size admission is never refused for
+    /// size; only summary-only queries use it (the full-state read admits at
+    /// least 1 byte even when its size is unknown). While an oversize read is
+    /// held, every other full-state read on the node is refused and falls back
+    /// to the full stream. A read of unknown size still counts as 1 byte, so
+    /// peak state-read memory is the larger of the budget and one state only
+    /// for reads whose size is recorded.
     pub(crate) fn try_admit_inbound_offer(
         self: &Arc<Self>,
         peer: SocketAddr,
@@ -531,10 +565,12 @@ impl StreamOfferRegistry {
             Self::record_saturation(&self.inbound_admit_rejected, "inbound_per_peer_cap", peer);
             return None;
         }
-        if estimated_state_size > self.max_inbound_inflight_size
-            || state.inflight_size.saturating_add(estimated_state_size)
-                > self.max_inbound_inflight_size
-        {
+        let over_budget = estimated_state_size > 0
+            && state.inflight_size.saturating_add(estimated_state_size)
+                > self.max_inbound_inflight_size;
+        let oversize_alone =
+            estimated_state_size > self.max_inbound_inflight_size && state.inflight_size == 0;
+        if over_budget && !oversize_alone {
             drop(state);
             Self::record_saturation(&self.inbound_admit_rejected, "inbound_size_cap", peer);
             return None;
@@ -814,9 +850,11 @@ pub(crate) fn handle_inbound_offer_state(
         .ring
         .committed_state_size(&key)
         .map_or(0, |sz| usize::try_from(sz).unwrap_or(usize::MAX));
+    // This path reads the full state, so it must never take the zero-size
+    // admission meant for summary-only queries, even when the size is unknown.
     let Some(permit) = op_manager
         .stream_offers
-        .try_admit_inbound_offer(sender_addr, estimated_size)
+        .try_admit_inbound_offer(sender_addr, estimated_size.max(1))
     else {
         tracing::debug!(
             tx = %id,
@@ -837,19 +875,38 @@ pub(crate) fn handle_inbound_offer_state(
         return;
     };
 
-    // Fire-and-forget bounded task: lifetime is strictly capped by
-    // `INBOUND_OFFER_HANDLER_TIMEOUT` and concurrency/memory are bounded by the
-    // RAII `InboundOfferPermit` moved into the task.
+    // Fire-and-forget bounded task: its wait is capped by
+    // `INBOUND_OFFER_HANDLER_TIMEOUT` plus `INBOUND_OFFER_LATE_RESULT_WAIT`
+    // (plus hashing), and concurrency/memory are bounded by the RAII
+    // `InboundOfferPermit` moved into the task.
     drop(crate::config::GlobalExecutor::spawn(async move {
         let _permit = permit;
-        let query_res = tokio::time::timeout(
-            INBOUND_OFFER_HANDLER_TIMEOUT,
-            op_manager.notify_contract_handler_prioritized(
-                ContractHandlerEvent::GetStateAndSummaryQuery { key },
-                Priority::NetworkRelay,
-            ),
-        )
-        .await;
+        let query = op_manager.notify_contract_handler_prioritized(
+            ContractHandlerEvent::GetStateAndSummaryQuery { key },
+            Priority::NetworkRelay,
+        );
+        tokio::pin!(query);
+        let mut replied = false;
+        let query_res = match tokio::time::timeout(INBOUND_OFFER_HANDLER_TIMEOUT, &mut query).await
+        {
+            Ok(res) => Ok(res),
+            Err(_) => {
+                // Answer before the sender's own offer timeout, then keep
+                // waiting: the handler reads the state anyway, and its result
+                // still warms the hash cache for later offers.
+                send_offer_response(
+                    &op_manager,
+                    sender_addr,
+                    id,
+                    key,
+                    OfferDecision::WantState {
+                        receiver_summary: None,
+                    },
+                );
+                replied = true;
+                tokio::time::timeout(INBOUND_OFFER_LATE_RESULT_WAIT, &mut query).await
+            }
+        };
 
         let decision = match query_res {
             Ok(Ok(ContractHandlerEvent::GetStateAndSummaryResponse {
@@ -884,7 +941,9 @@ pub(crate) fn handle_inbound_offer_state(
             },
         };
 
-        send_offer_response(&op_manager, sender_addr, id, key, decision);
+        if !replied {
+            send_offer_response(&op_manager, sender_addr, id, key, decision);
+        }
     }));
 }
 
@@ -1310,8 +1369,23 @@ mod tests {
         let p2 = addr(10_302);
         let t0 = Instant::now();
 
-        // Single state > max_inbound_inflight_size is rejected immediately.
-        assert!(reg.try_admit_inbound_offer(p1, 1_000_001).is_none());
+        // A single state > max_inbound_inflight_size is admitted only alone,
+        // and holds the whole budget until released.
+        let oversize = reg.try_admit_inbound_offer(p1, 1_000_001).unwrap();
+        assert!(reg.try_admit_inbound_offer(p2, 1).is_none());
+        assert!(reg.try_admit_inbound_offer(p2, 1_000_001).is_none());
+        // A summary-only (zero-size) query reads no state and is not refused
+        // for size while the oversize read holds the budget.
+        let summary_only = reg.try_admit_inbound_offer(p2, 0).unwrap();
+        drop(summary_only);
+        drop(oversize);
+        let small = reg.try_admit_inbound_offer(p2, 1).unwrap();
+        assert!(
+            reg.try_admit_inbound_offer(p1, 1_000_001).is_none(),
+            "an oversize read must not join one already in flight"
+        );
+        drop(small);
+        assert_eq!(reg.inbound_inflight_size(), 0);
 
         assert!(reg.allow_inbound_offer_reply(p1, k1, t0));
         // Same (peer, contract) inside 50ms interval is throttled.
@@ -1446,6 +1520,8 @@ mod tests {
     #[derive(Clone)]
     enum HandlerSnapshotBehavior {
         Ok(Vec<u8>, Vec<u8>),
+        /// Like `Ok`, but the state read answers only after this delay.
+        Slow(Duration, Vec<u8>, Vec<u8>),
         Err,
         Hang,
     }
@@ -1511,6 +1587,19 @@ mod tests {
                         snap_q.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         let behavior = snapshot_behavior.lock().clone();
                         match behavior {
+                            HandlerSnapshotBehavior::Slow(delay, state, summary) => {
+                                tokio::time::sleep(delay).await;
+                                let resp = ContractHandlerEvent::GetStateAndSummaryResponse {
+                                    key,
+                                    snapshot: Ok((
+                                        WrappedState::new(state),
+                                        StateSummary::from(summary),
+                                    )),
+                                };
+                                if ch_channel.send_to_sender(id, resp).await.is_err() {
+                                    break;
+                                }
+                            }
                             HandlerSnapshotBehavior::Ok(state, summary) => {
                                 let resp = ContractHandlerEvent::GetStateAndSummaryResponse {
                                     key,
@@ -1543,7 +1632,8 @@ mod tests {
                         sum_q.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         let behavior = snapshot_behavior.lock().clone();
                         match behavior {
-                            HandlerSnapshotBehavior::Ok(_state, summary) => {
+                            HandlerSnapshotBehavior::Ok(_state, summary)
+                            | HandlerSnapshotBehavior::Slow(_, _state, summary) => {
                                 let resp = ContractHandlerEvent::GetSummaryResponse {
                                     key,
                                     summary: Ok(StateSummary::from(summary)),
@@ -1625,6 +1715,169 @@ mod tests {
             },
             other => panic!("expected SendNetMessage NodeEvent, got {other:?}"),
         }
+    }
+
+    /// A hosted state larger than `MAX_INBOUND_OFFER_INFLIGHT_SIZE`, offered
+    /// with a matching hash on a cold cache, must be recognised as already
+    /// held. Before the fix the size guard refused it and answered `WantState`,
+    /// so the sender streamed the whole state (50 MB in the 2026-12-04 soak)
+    /// to a peer that already had it.
+    #[tokio::test]
+    async fn oversize_hosted_state_with_matching_hash_answers_already_have() {
+        use std::sync::atomic::Ordering;
+
+        let state_bytes = vec![0x5au8; 4096];
+        let snap_behavior = Arc::new(Mutex::new(HandlerSnapshotBehavior::Ok(
+            state_bytes.clone(),
+            vec![0x22u8; 32],
+        )));
+        let delta_behavior = Arc::new(Mutex::new(HandlerDeltaBehavior::Ok(Vec::new())));
+        let (op_manager, mut notifications, snapshot_queries, _summary, _delta, _guard) =
+            build_offer_test_op_manager(
+                "offer-inbound-oversize",
+                Arc::clone(&snap_behavior),
+                delta_behavior,
+            )
+            .await;
+
+        let key = make_contract_key(12);
+        let recorded_size = (MAX_INBOUND_OFFER_INFLIGHT_SIZE as u64) * 3;
+        let _ = op_manager.ring.host_contract(
+            key,
+            recorded_size,
+            crate::ring::AccessType::Put,
+            crate::ring::HostingCause::Other,
+        );
+        // `committed_state_size` (the handler's size estimate) is read from
+        // the disk tracker, which the test node has no instance of.
+        op_manager
+            .ring
+            .seed_disk_tracker_for_test([(key, recorded_size)]);
+        assert!(
+            op_manager.ring.committed_state_size(&key).unwrap_or(0) as usize
+                > MAX_INBOUND_OFFER_INFLIGHT_SIZE,
+            "the test must exercise a state above the in-flight budget"
+        );
+
+        let tx = Transaction::new::<UpdateMsg>();
+        let peer = addr(18_200);
+        handle_inbound_offer_state(
+            Arc::clone(&op_manager),
+            tx,
+            key,
+            state_blake3_hash(&state_bytes),
+            peer,
+        );
+        let (to, id, got_key, decision) = recv_offer_response(&mut notifications).await;
+        assert_eq!((to, id, got_key), (peer, tx, key));
+        assert_eq!(decision, OfferDecision::AlreadyHave);
+        assert_eq!(snapshot_queries.load(Ordering::Relaxed), 1);
+        wait_for_inbound_release(&op_manager).await;
+
+        // The read cached the hash: another peer's offer is answered without
+        // reading the state again.
+        let tx2 = Transaction::new::<UpdateMsg>();
+        handle_inbound_offer_state(
+            Arc::clone(&op_manager),
+            tx2,
+            key,
+            state_blake3_hash(&state_bytes),
+            addr(18_201),
+        );
+        let (_, id, _, decision) = recv_offer_response(&mut notifications).await;
+        assert_eq!((id, decision), (tx2, OfferDecision::AlreadyHave));
+        assert_eq!(snapshot_queries.load(Ordering::Relaxed), 1);
+    }
+
+    /// Poll until no inbound offer permit is held. The permit drops after the
+    /// reply is sent, so an immediate check would race the handler task.
+    async fn wait_for_inbound_release(op_manager: &Arc<OpManager>) {
+        for _ in 0..1000 {
+            if op_manager.stream_offers.inbound_active_len() == 0 {
+                assert_eq!(op_manager.stream_offers.inbound_inflight_size(), 0);
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("inbound offer permit was never released");
+    }
+
+    /// A state read that outlasts `INBOUND_OFFER_HANDLER_TIMEOUT` is answered
+    /// `WantState` on time, and its late result still caches the hash, so the
+    /// next offer for the same state is `AlreadyHave` without another read.
+    /// Before, the late result was dropped and every offer for a state whose
+    /// read is slow (a 50 MB state) paid the read and was still streamed.
+    #[tokio::test(start_paused = true)]
+    async fn slow_state_read_still_warms_hash_cache_after_timely_want_state() {
+        use std::sync::atomic::Ordering;
+
+        let state_bytes = vec![0x6bu8; 4096];
+        let delay = INBOUND_OFFER_HANDLER_TIMEOUT + Duration::from_millis(600);
+        let snap_behavior = Arc::new(Mutex::new(HandlerSnapshotBehavior::Slow(
+            delay,
+            state_bytes.clone(),
+            vec![0x33u8; 32],
+        )));
+        let delta_behavior = Arc::new(Mutex::new(HandlerDeltaBehavior::Ok(Vec::new())));
+        let (op_manager, mut notifications, snapshot_queries, _summary, _delta, _guard) =
+            build_offer_test_op_manager("offer-inbound-slow", snap_behavior, delta_behavior).await;
+        let key = make_contract_key(13);
+        let _ = op_manager.ring.host_contract(
+            key,
+            state_bytes.len() as u64,
+            crate::ring::AccessType::Put,
+            crate::ring::HostingCause::Other,
+        );
+
+        let tx = Transaction::new::<UpdateMsg>();
+        handle_inbound_offer_state(
+            Arc::clone(&op_manager),
+            tx,
+            key,
+            state_blake3_hash(&state_bytes),
+            addr(18_300),
+        );
+        let (_, id, _, decision) = recv_offer_response(&mut notifications).await;
+        assert_eq!(
+            (id, decision),
+            (
+                tx,
+                OfferDecision::WantState {
+                    receiver_summary: None
+                }
+            )
+        );
+        assert_eq!(
+            op_manager.stream_offers.inbound_active_len(),
+            1,
+            "the permit stays held while the read the handler is doing finishes"
+        );
+        assert_eq!(
+            op_manager.stream_offers.inbound_inflight_size(),
+            1,
+            "a full-state read of unknown size is admitted as at least 1 byte"
+        );
+        assert!(
+            notifications.notifications_receiver.try_recv().is_err(),
+            "exactly one reply per offer"
+        );
+        wait_for_inbound_release(&op_manager).await;
+        assert!(
+            notifications.notifications_receiver.try_recv().is_err(),
+            "the late result must not send a second reply"
+        );
+
+        let tx2 = Transaction::new::<UpdateMsg>();
+        handle_inbound_offer_state(
+            Arc::clone(&op_manager),
+            tx2,
+            key,
+            state_blake3_hash(&state_bytes),
+            addr(18_301),
+        );
+        let (_, id, _, decision) = recv_offer_response(&mut notifications).await;
+        assert_eq!((id, decision), (tx2, OfferDecision::AlreadyHave));
+        assert_eq!(snapshot_queries.load(Ordering::Relaxed), 1);
     }
 
     #[tokio::test]
@@ -1922,11 +2175,28 @@ mod tests {
                 receiver_summary: None,
             }
         );
-        tokio::task::yield_now().await;
+        // The permit is held while the late result is awaited, and released
+        // once INBOUND_OFFER_LATE_RESULT_WAIT runs out on a handler that
+        // never answers.
+        assert_eq!(op_manager.stream_offers.inbound_active_len(), 1);
+        // Paused (current-thread runtime, shared by the handler task) for the
+        // rest of this test, so the waits below cost no wall time.
+        tokio::time::pause();
+        tokio::time::sleep(INBOUND_OFFER_LATE_RESULT_WAIT - Duration::from_secs(1)).await;
+        assert_eq!(
+            op_manager.stream_offers.inbound_active_len(),
+            1,
+            "the permit must be held for the whole late-result wait"
+        );
+        tokio::time::sleep(Duration::from_secs(2)).await;
         assert_eq!(
             op_manager.stream_offers.inbound_active_len(),
             0,
-            "inbound permit must be released after handler timeout"
+            "inbound permit must be released after the late-result wait"
+        );
+        assert!(
+            notifications.notifications_receiver.try_recv().is_err(),
+            "a handler that never answers gets exactly one reply"
         );
     }
 
