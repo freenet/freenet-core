@@ -669,7 +669,7 @@ pub(super) async fn get_contract_snapshot(
         Ok(other) => {
             tracing::warn!(
                 contract = %key,
-                response = ?other,
+                response = %other,
                 "Unexpected response to GetStateAndSummaryQuery"
             );
             None
