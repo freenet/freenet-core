@@ -14,8 +14,11 @@ readme = "README.md"
 # a test/bench target; the library, the binaries and the `testing` feature that
 # fdev enables do not need it. Do not exclude files that `test_utils`,
 # `client_events::test`, `transport::test_net` and similar `testing`-feature
-# modules pull in. release.yml's verify_publishable fails if a .crate is over
-# the limit.
+# modules pull in. Nothing builds the packaged crate with `--features testing`,
+# so a new non-test dependency on an excluded file under that feature would
+# only break fdev's build of the published crate. `cargo test` also cannot run
+# from the unpacked crate. ci.yml and release.yml fail if a .crate is over the
+# limit.
 exclude = [
     # Test data for the compile-limit tests; not needed to build the crate.
     "src/wasm_runtime/engine/reference_shapes.json",

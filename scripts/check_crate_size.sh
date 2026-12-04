@@ -25,7 +25,7 @@ for dir in "$@"; do
     for crate in "$dir"/*.crate; do
         [[ -f "$crate" ]] || continue
         found=$((found + 1))
-        size=$(stat -c %s "$crate")
+        size=$(wc -c < "$crate")
         name=$(basename "$crate")
         if (( size > LIMIT )); then
             echo "::error::$name is $size bytes, over crates.io's upload limit of $LIMIT bytes" >&2

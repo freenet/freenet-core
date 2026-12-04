@@ -25,4 +25,13 @@ check "error annotation emitted" "$(grep -c '::error::' "$TMP/err")" 1
 rm -rf "$TMP/empty"; mkdir "$TMP/empty"
 bash "$SCRIPT" "$TMP/empty" >/dev/null 2>&1; check "no crate found fails" "$?" 1
 
+# Default directory is $CARGO_TARGET_DIR/package, and one bad crate among
+# several fails the run.
+rm -rf "$TMP/t"; mkdir -p "$TMP/t/package"
+head -c 10 /dev/zero > "$TMP/t/package/a-1.crate"
+head -c 2000 /dev/zero > "$TMP/t/package/b-1.crate"
+CARGO_TARGET_DIR="$TMP/t" CRATE_SIZE_LIMIT=1000 bash "$SCRIPT" >/dev/null 2>&1; check "default dir via CARGO_TARGET_DIR, mixed crates fail" "$?" 1
+rm "$TMP/t/package/b-1.crate"
+CARGO_TARGET_DIR="$TMP/t" CRATE_SIZE_LIMIT=1000 bash "$SCRIPT" >/dev/null 2>&1; check "default dir via CARGO_TARGET_DIR passes" "$?" 0
+
 exit $((FAILURES > 0))
