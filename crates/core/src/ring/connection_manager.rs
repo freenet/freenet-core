@@ -1168,7 +1168,14 @@ impl ConnectionManager {
             }
         };
 
-        if open == 0 {
+        // The first-connection fast path admits only the FIRST candidate: one
+        // with no open connection AND no other pending reservation. Without the
+        // `reserved_before == 0` term every concurrent CONNECT reaching a peer
+        // whose first connection is still forming was accepted regardless of
+        // `max_connections`, and the excess was refused later at promotion
+        // without telling the joiner (#6597). Later candidates go through the
+        // cap below like any other.
+        if open == 0 && reserved_before == 0 {
             tracing::debug!(
                 addr = %addr,
                 peer_location = %location,
@@ -1266,7 +1273,15 @@ impl ConnectionManager {
         // node genuinely needs more connections.
         // total_conn (which includes pending) is still used for max_connections
         // to prevent over-commitment.
-        let accepted = if total_conn >= self.max_connections {
+        //
+        // `total_conn` already counts THIS candidate (the `+ 1`), so it is the
+        // count we would hold after accepting. Reject only when that exceeds
+        // `max_connections`; `>=` refused the last slot, capping CONNECT
+        // admission at max - 1 while the promotion gates and the outbound
+        // pre-flight (`refuses_connection_at_cap`) allow max. In a small network
+        // that closed every reachable peer at max - 1 and left late joiners at
+        // zero ring connections permanently (#6599).
+        let accepted = if total_conn > self.max_connections {
             tracing::debug!(
                 addr = %addr,
                 peer_location = %location,
@@ -1359,7 +1374,7 @@ impl ConnectionManager {
         // long link on the next over-max prune tick (see
         // `admits_lattice_edge_over_cap`).
         let accepted = accepted
-            || (nn_override && total_conn < self.max_connections)
+            || (nn_override && total_conn <= self.max_connections)
             // At/over max, admit a strictly-closer per-side nearest (tighten OR
             // fill) within the over-cap ceiling.
             || self.admits_lattice_edge_over_cap(location);
@@ -6655,16 +6670,22 @@ mod tests {
 
     #[test]
     fn test_should_accept_at_max_connections() {
-        // The should_accept logic calculates total_conn = reserved_before + 1 + open
-        // It rejects when total_conn >= max_connections
-        // So with max=4 and 3 open connections: total_conn = 0 + 1 + 3 = 4 >= 4, rejected
-        // Therefore we can only have max_connections - 1 open before the next is rejected
+        // `should_accept` computes total_conn = reserved_before + 1 + open, the
+        // count this peer would hold after accepting the candidate, and rejects
+        // only when that EXCEEDS max_connections. So with max=4 the 4th
+        // connection (open=3, total_conn=4) is accepted and the 5th (open=4,
+        // total_conn=5) is rejected: CONNECT admission reaches max, the same cap
+        // the promotion gates and `refuses_connection_at_cap` enforce.
+        //
+        // This test used to pin max - 1 (`>=`). That refused the last slot, and
+        // in a small network every reachable peer closed at max - 1, so a late
+        // joiner rejected by all of them stayed at zero ring connections
+        // forever (#6599).
         //
         // Mechanism 3 (nearest-neighbor lattice) force-accepts a strictly-closer
-        // per-side nearest even over max (here the 4th candidate is a new per-side
-        // nearest given the derived own location), so disable the lattice to
-        // isolate the pure cap arithmetic. The over-max lattice admission is
-        // exercised by add_connection_admits_lattice_edge_over_max,
+        // per-side nearest even over max, so disable the lattice to isolate the
+        // pure cap arithmetic. The over-max lattice admission is exercised by
+        // add_connection_admits_lattice_edge_over_max,
         // admits_lattice_edge_over_cap_predicate, and
         // lifecycle_gates_apply_lattice_over_cap_predicate.
         let _nn_guard = NnLatticeOverrideGuard;
@@ -6672,31 +6693,74 @@ mod tests {
         let cm = make_connection_manager(Some(make_addr(8000)), 1, 4, false);
         let keypair = TransportKeypair::new();
 
-        // Accept and add first connection (open=1, next attempt: 0+1+1=2 < 4)
-        let addr1 = make_addr(8001);
-        let loc1 = Location::new(0.1);
-        assert!(cm.should_accept(loc1, addr1));
-        cm.add_connection(loc1, addr1, keypair.public().clone(), true);
+        // open = 0, 1, 2, 3: total_conn = 1, 2, 3, 4 <= max, all accepted.
+        for i in 0..4u16 {
+            let addr = make_addr(8001 + i);
+            let loc = Location::new(0.1 * f64::from(i + 1));
+            assert!(
+                cm.should_accept(loc, addr),
+                "connection {} (open={i}) must be accepted",
+                i + 1
+            );
+            cm.add_connection(loc, addr, keypair.public().clone(), true);
+        }
+        assert_eq!(cm.connection_count(), 4);
 
-        // Accept and add second connection (open=2, next attempt: 0+1+2=3 < 4)
-        let addr2 = make_addr(8002);
-        let loc2 = Location::new(0.2);
-        assert!(cm.should_accept(loc2, addr2));
-        cm.add_connection(loc2, addr2, keypair.public().clone(), true);
-
-        // Accept and add third connection (open=3, next attempt: 0+1+3=4 >= 4)
-        let addr3 = make_addr(8003);
-        let loc3 = Location::new(0.3);
-        assert!(cm.should_accept(loc3, addr3));
-        cm.add_connection(loc3, addr3, keypair.public().clone(), true);
-
-        // Fourth connection should be rejected (open=3, total_conn=4 >= max=4)
-        let addr4 = make_addr(8004);
-        let loc4 = Location::new(0.4);
-        assert!(!cm.should_accept(loc4, addr4));
+        // open = 4 = max: total_conn = 5 > max, rejected.
+        assert!(!cm.should_accept(Location::new(0.6), make_addr(8010)));
         // `_nn_guard` restores the production default (flag ON, floor RE-ARMED) on
         // drop — even on panic — so this test's `set_nn_lattice_enabled(false)`
         // cannot leak to a later same-thread test.
+    }
+
+    /// The cap counts pending reservations: at open = max - 2 with one
+    /// reservation outstanding, the next candidate brings the speculative
+    /// total to exactly max (accepted) and the one after to max + 1 (rejected).
+    #[test]
+    fn should_accept_cap_counts_pending_reservations_at_the_boundary() {
+        let _nn_guard = NnLatticeOverrideGuard;
+        set_nn_lattice_enabled(false);
+        let cm = make_connection_manager(Some(make_addr(8000)), 1, 4, false);
+        let keypair = TransportKeypair::new();
+        for i in 0..2u16 {
+            let addr = make_addr(8001 + i);
+            let loc = Location::new(0.1 * f64::from(i + 1));
+            assert!(cm.should_accept(loc, addr));
+            cm.add_connection(loc, addr, keypair.public().clone(), true);
+        }
+        // open = 2, reserved = 0: total_conn = 3 (max - 1), accepted and held
+        // as a pending reservation.
+        assert!(cm.should_accept(Location::new(0.3), make_addr(8003)));
+        // open = 2, reserved = 1: total_conn = 4 (max), accepted.
+        assert!(cm.should_accept(Location::new(0.4), make_addr(8004)));
+        // open = 2, reserved = 2: total_conn = 5 (max + 1), rejected.
+        assert!(!cm.should_accept(Location::new(0.5), make_addr(8005)));
+    }
+
+    /// #6597: a burst of concurrent CONNECTs reaching a peer with no open
+    /// connection is admitted only up to max_connections. The first-connection
+    /// fast path used to accept every one of them while `open == 0`, whatever
+    /// the cap; the excess was refused later at promotion without telling the
+    /// joiner, which kept a one-sided link until the zombie sweep.
+    #[test]
+    fn concurrent_accepts_at_zero_open_stay_within_the_cap() {
+        let _nn_guard = NnLatticeOverrideGuard;
+        set_nn_lattice_enabled(false);
+        for is_gateway in [false, true] {
+            let max = 4;
+            let cm = make_connection_manager(Some(make_addr(8000)), 1, max, is_gateway);
+            let accepted = (0..15u16)
+                .filter(|i| {
+                    cm.should_accept(Location::new(0.05 * f64::from(i + 1)), make_addr(8100 + i))
+                })
+                .count();
+            assert_eq!(cm.connection_count(), 0, "nothing was added");
+            assert_eq!(
+                accepted, max,
+                "is_gateway={is_gateway}: 15 concurrent candidates at open == 0 \
+                 must admit exactly max_connections"
+            );
+        }
     }
 
     /// `should_accept` must name the candidate to the evaluator. With a
