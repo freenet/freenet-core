@@ -2663,8 +2663,10 @@ fn shell_page_for(
     // connection's user token).
     let (hosted_styles, hosted_bar) = if hosted_mode {
         // The migration link names the origin the user's own peer pulls the
-        // bundle from, and that peer accepts only the node's public hostnames
-        // (`ALLOWED_MIGRATION_HOSTS`). On a custom domain the page's own origin
+        // bundle from, and that peer accepts only the sources in
+        // `ALLOWED_MIGRATION_HOSTS` (the public Freenet node's own hostnames, so
+        // this works when the first custom-domain target is one of them). On a
+        // custom domain the page's own origin
         // is the domain owner's name, which is never on that list, so the bar
         // is given the node's public origin instead. The pull token lives in
         // this node's store, so pulling through the public origin reaches the

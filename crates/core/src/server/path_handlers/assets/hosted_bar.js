@@ -148,7 +148,8 @@
 
   // The origin the user's own peer pulls the bundle from. On a custom domain
   // the shell passes the node's public origin, because the peer only accepts
-  // the node's public hostnames; elsewhere it is this page's own origin.
+  // the sources on its migration allowlist (the public Freenet node's own
+  // hostnames), never a custom domain; elsewhere it is this page's own origin.
   var MIGRATE_SOURCE =
     typeof FREENET_MIGRATE_SOURCE === 'string' && FREENET_MIGRATE_SOURCE
       ? FREENET_MIGRATE_SOURCE

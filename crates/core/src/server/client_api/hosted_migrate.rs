@@ -127,8 +127,11 @@ const MIGRATION_PULL_TIMEOUT_SECS: u64 = 30;
 /// allowlist: a caller-supplied `source` must be `https`, on the default port,
 /// with a host in this list. Kept a small constant list so it is trivial to
 /// extend. It names the production hosting node's two hostnames: the hosted
-/// page sends its own origin as `source`, and the node is served as
-/// web.freenet.org and, under its older name, try.freenet.org.
+/// page sends its own origin as `source` (on a custom domain, the node's public
+/// origin, its first custom-domain target, instead), and the node is served as
+/// web.freenet.org and, under its older name, try.freenet.org. Another
+/// operator's hosted node is not on this list, so its users cannot migrate.
+/// Custom domains are never added: their DNS belongs to the domain owner.
 ///
 /// Keep it in step with the hosting node's public hostnames. Every name here
 /// must resolve straight to the hosting node with TLS terminated there, never
@@ -1087,7 +1090,8 @@ mod tests {
         );
     }
 
-    /// The hosted page sends its own origin as `source`, so a user on the
+    /// The hosted page sends its own origin as `source` (or, on a custom
+    /// domain, the node's public origin), so a user on the
     /// node's current name, web.freenet.org, must be accepted too. Before this
     /// the allowlist named only try.freenet.org and the local peer refused the
     /// migration with "migration source is not an allowed origin".
