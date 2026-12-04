@@ -2901,9 +2901,9 @@ Inbound adapter: a Stream's payload goes into an ordinary StreamHandle,
     waiting longer would write into a stream nobody assembles. The throttle cannot tell why a connection was held back:
     a peer sending flat out into the window it was given marks its own
     connection throttled and pauses its other active streams' idle timers,
-    which gives it nothing a byte per idle period would not (each stream
-    still ends at its age limit), and such holds are counted
-    ThrottledPastAge too.
+    so it can keep a stream open on one byte per THROTTLED_IDLE_PERIODS
+    idle periods (each stream still ends at its age limit), and such holds
+    are counted ThrottledPastAge or ThrottledIdle too.
     In simulation each stream's last armed timer stays in VirtualTime's
     pending wakeups until its deadline (VirtualSleep has no drop
     deregistration); the timer is replaced only when it fires.
