@@ -7,8 +7,11 @@
 # Usage: check_crate_size.sh [package-dir ...]
 #   Each argument is a directory searched for *.crate files. The default is
 #   both target/package (where `cargo package` writes the crate) and
-#   target/package/tmp-crate (where `cargo publish --dry-run` writes it since
-#   cargo 1.9x; the 0.2.172 release found no crate in target/package alone).
+#   target/package/tmp-crate (where `cargo publish --dry-run` writes it in
+#   cargo 1.95; the 0.2.172 release found no crate in target/package alone).
+#   cargo does not document either location: if it moves the crate again this
+#   script fails with "no .crate file found", on PRs first (ci.yml runs the
+#   release's `cargo publish --dry-run`; check_crate_size_test.sh pins that).
 #   CARGO_TARGET_DIR is honoured for the default.
 #
 # Environment: CRATE_SIZE_LIMIT (default 10485760), CRATE_SIZE_WARN (default 9 MiB).
