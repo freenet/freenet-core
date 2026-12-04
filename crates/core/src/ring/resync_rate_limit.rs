@@ -305,7 +305,8 @@ pub(crate) const OUTSTANDING_RESYNC_TTL: Duration = Duration::from_secs(60);
 /// `MIN_INBOUND_STREAM_RATE_BYTES_PER_SEC` (32 KiB/s), the slowest rate the
 /// transport keeps an inbound stream alive for.
 ///
-/// A flat 60 s was shorter than the transport's own patience. The response is
+/// A flat 60 s was shorter than the transport allows a stream: it keeps one
+/// alive down to 32 KiB/s, and at least 5 minutes. The response is
 /// one message, checked only once fully reassembled, and the responder's
 /// uplink is shared by everything it sends (the default 1 MB/s node-wide cap
 /// on regular peers). A 5.8 MB web container at the full cap takes about 6 s
@@ -330,7 +331,12 @@ pub(crate) fn resync_response_deadline(response_bytes: u64) -> Duration {
 /// whose response could still be accepted. About 85 minutes. Entries exist only
 /// for requests this node emitted, which the emit limiter holds to about one a
 /// minute per contract, and a re-emit to the same peer refreshes its entry
-/// rather than adding one; the strict [`MAX_TRACKED_KEYS`] cap still applies.
+/// rather than adding one. The busiest node in about 100 minutes of fleet
+/// telemetry (2026-12-03) sent 120 resync messages, requests and responses
+/// together, against the [`MAX_TRACKED_KEYS`] cap of 16,384. Should the map
+/// fill anyway, [`OutstandingResyncRequests::record`] displaces an entry older
+/// than [`OUTSTANDING_RESYNC_TTL`] before it refuses a new one, so keeping
+/// entries this long never costs a new request its correlation.
 fn outstanding_reap_age() -> Duration {
     resync_response_deadline(crate::transport::peer_connection::streaming::MAX_STREAM_TOTAL_BYTES)
 }
@@ -378,8 +384,14 @@ impl OutstandingResyncRequests {
 
     /// Record that we emitted a `ResyncRequest` for `contract` to `target`.
     ///
-    /// Re-emitting to the same `(contract, target)` refreshes the timestamp. A
-    /// brand-new key at the strict cap is DROPPED (fail-closed): the eventual
+    /// Re-emitting to the same `(contract, target)` refreshes the timestamp. At
+    /// the strict cap, a brand-new key first displaces the oldest entry older
+    /// than [`OUTSTANDING_RESYNC_TTL`] (#6582): entries are kept up to
+    /// [`outstanding_reap_age`] only so a large response can still use them,
+    /// and an entry that old is an unanswered request far more often than a
+    /// response still in flight, so it must not cost a new request its
+    /// correlation. If every entry is younger than that, the brand-new key is
+    /// DROPPED (fail-closed): the eventual
     /// response is then treated as unsolicited, so we forgo one heal that
     /// anti-entropy recovers — never a correctness loss, and the cap keeps an
     /// attacker from growing the map by inducing our emissions.
@@ -390,8 +402,16 @@ impl OutstandingResyncRequests {
     #[must_use]
     pub fn record(&self, contract: ContractInstanceId, target: SocketAddr) -> bool {
         let now = self.time_source.now();
+        let key = (contract, target);
+        if let Some(mut emitted) = self.entries.get_mut(&key) {
+            *emitted = now;
+            return true;
+        }
+        if self.size.load(Ordering::Relaxed) >= self.max_tracked {
+            self.displace_oldest_past_ttl(now);
+        }
         use dashmap::mapref::entry::Entry;
-        match self.entries.entry((contract, target)) {
+        match self.entries.entry(key) {
             Entry::Occupied(mut occ) => {
                 *occ.get_mut() = now;
                 true
@@ -404,6 +424,32 @@ impl OutstandingResyncRequests {
                 }
                 vac.insert(now);
                 true
+            }
+        }
+    }
+
+    /// Remove the oldest entry emitted more than [`OUTSTANDING_RESYNC_TTL`]
+    /// ago, if there is one. Scans the whole map, so it is called only when
+    /// the map is full, at most once per [`Self::record`], and `record` runs
+    /// only for this node's own rate-limited emissions.
+    fn displace_oldest_past_ttl(&self, now: Instant) {
+        let ttl = self.ttl;
+        let oldest = self
+            .entries
+            .iter()
+            .filter(|e| now.saturating_duration_since(*e.value()) > ttl)
+            .min_by_key(|e| *e.value())
+            .map(|e| *e.key());
+        // The iterator's shard locks are released before this remove.
+        if let Some(key) = oldest {
+            if self
+                .entries
+                .remove_if(&key, |_, emitted| {
+                    now.saturating_duration_since(*emitted) > ttl
+                })
+                .is_some()
+            {
+                self.size.fetch_sub(1, Ordering::Relaxed);
             }
         }
     }
@@ -459,6 +505,11 @@ impl OutstandingResyncRequests {
     ///   ship full state again, onto a receiver whose queue was just full;
     /// - the entry expired (TTL) — unreachable inside the retry window, which
     ///   is bounded by one reservation interval well under the TTL.
+    ///
+    /// This deliberately keeps the bare [`OUTSTANDING_RESYNC_TTL`], while
+    /// [`Self::consume`] accepts a large response for longer
+    /// ([`resync_response_deadline`]). The two disagree only after 60 s, past
+    /// the whole retry span (pinned below the TTL in `op_ctx_task.rs`).
     ///
     /// `true` (request still outstanding) is the case where a retry can help.
     ///
@@ -675,8 +726,8 @@ mod tests {
         Duration::from_secs(bytes.div_ceil(rate))
     }
 
-    /// #6582: a solicited response is accepted for as long as the transport
-    /// itself would keep its stream alive, not a flat 60 s from emission.
+    /// #6582: a solicited response is accepted for 60 s plus its transfer time
+    /// at the transport's slowest stream rate, not a flat 60 s from emission.
     #[test]
     fn outstanding_resync_deadline_scales_with_response_size() {
         let ts = SharedMockTimeSource::new();
@@ -775,6 +826,69 @@ mod tests {
         assert!(!m.is_outstanding(overflow_c, overflow_peer));
         // Its response is therefore treated as unsolicited.
         assert!(!m.consume(overflow_c, overflow_peer, SMALL_RESPONSE));
+    }
+
+    /// #6582: entries now outlive the 60 s TTL (so a large response can still
+    /// use them), but a full map of such old entries must not refuse a new
+    /// request: the oldest one past the TTL gives way. Entries younger than the
+    /// TTL are never displaced, so the cap stays strict for them.
+    #[test]
+    fn outstanding_resync_full_map_displaces_oldest_entry_past_ttl() {
+        let ts = SharedMockTimeSource::new();
+        let m = new_outstanding_resync_requests(Arc::new(ts.clone()));
+        let key = |i: usize| {
+            (
+                ContractInstanceId::new([(i % 256) as u8; 32]),
+                SocketAddr::from(([10, (i >> 16) as u8, (i >> 8) as u8, i as u8], 40000)),
+            )
+        };
+        // The first entry is the oldest; the rest are recorded 1 s later.
+        let (c0, p0) = key(0);
+        assert!(m.record(c0, p0));
+        ts.advance_time(Duration::from_secs(1));
+        for i in 1..MAX_TRACKED_KEYS {
+            let (c, p) = key(i);
+            assert!(m.record(c, p));
+        }
+        assert_eq!(m.len(), MAX_TRACKED_KEYS);
+
+        // Every entry is under the TTL: a new key is refused, nothing displaced.
+        let new_c = ContractInstanceId::new([0xAB; 32]);
+        let new_p = SocketAddr::from(([172, 16, 0, 1], 41000));
+        assert!(
+            !m.record(new_c, new_p),
+            "a full map of live entries stays strict"
+        );
+        assert_eq!(m.len(), MAX_TRACKED_KEYS);
+
+        // Past the TTL (still well inside the reap age, so cleanup keeps them):
+        // the new key displaces exactly the oldest entry.
+        ts.advance_time(OUTSTANDING_RESYNC_TTL);
+        m.cleanup();
+        assert_eq!(
+            m.len(),
+            MAX_TRACKED_KEYS,
+            "cleanup keeps them until the reap age"
+        );
+        assert!(
+            m.record(new_c, new_p),
+            "an entry past the TTL must give way to a new request"
+        );
+        assert_eq!(
+            m.len(),
+            MAX_TRACKED_KEYS,
+            "displacement keeps the map at the cap"
+        );
+        assert!(
+            !m.consume(c0, p0, SMALL_RESPONSE),
+            "the oldest entry is the one displaced"
+        );
+        let (c1, p1) = key(1);
+        assert!(
+            m.consume(c1, p1, WEB_CONTAINER_RESPONSE),
+            "younger entries are kept, and a large response can still use one"
+        );
+        assert!(m.consume(new_c, new_p, SMALL_RESPONSE));
     }
 
     #[test]

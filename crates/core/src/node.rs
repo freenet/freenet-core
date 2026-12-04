@@ -10623,6 +10623,20 @@ mod tests {
             region[consume..(consume + 120).min(region.len())].contains(".consume("),
             "the correlation must be a require-and-consume (.consume), not a peek"
         );
+        // #6582: the deadline is sized from the response, so the call must pass
+        // the received length (state plus summary). Bounded to the call's own
+        // argument list: from the receiver up to the `) {` that opens the
+        // rejection branch.
+        let call_end = region[consume..]
+            .find(") {")
+            .expect("the consume call must be the `if !..` condition")
+            + consume;
+        let call = &region[consume..call_end];
+        assert!(
+            call.contains("state_bytes.len() + summary_bytes.len()"),
+            "consume must receive the response's size (state plus summary) so a \
+             large response gets its size-based deadline (#6582), got: {call}"
+        );
     }
 
     // Superseded: Old addr-only equality (same_addr_different_keys → equal) was replaced
