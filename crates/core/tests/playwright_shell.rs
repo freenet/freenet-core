@@ -910,11 +910,15 @@ async fn custom_domain_clean_urls_via_playwright() -> anyhow::Result<()> {
         );
 
         let url = format!("https://{CUSTOM_DOMAIN}/");
+        let key = contract_key.clone();
         tokio::task::spawn_blocking(move || {
             run_playwright_with(
                 &url,
                 SpecSet::CustomDomain,
-                &[("FREENET_HTTP_PROXY", proxy_url)],
+                &[
+                    ("FREENET_HTTP_PROXY", proxy_url),
+                    ("FREENET_CONTRACT_KEY", key),
+                ],
             )
         })
         .await??;
