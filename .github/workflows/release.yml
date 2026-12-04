@@ -507,6 +507,7 @@ jobs:
           # commit's tree, which is the possibly older ship commit.
           mkdir -p "$RUNNER_TEMP/release-tools"
           cp scripts/verify_release_checkout.sh "$RUNNER_TEMP/release-tools/"
+          cp scripts/check_crate_size.sh "$RUNNER_TEMP/release-tools/"
           git fetch --no-tags --depth=1 origin "$SHIP_SHA"
           git fetch --no-tags "$RUNNER_TEMP/bump/release-bump.bundle" "refs/heads/release/v$EXPECTED_VERSION"
           git checkout --detach "$RELEASE_SHA"
@@ -524,6 +525,10 @@ jobs:
           echo "📦 [DRY RUN] Verifying freenet $EXPECTED_VERSION can be published to crates.io..."
           cargo publish -p freenet --dry-run
           echo "✅ freenet dry-run successful"
+
+      # The dry run does not check the registry's 10 MiB upload limit.
+      - name: Check the packaged crate is under the crates.io size limit
+        run: bash "$RUNNER_TEMP/release-tools/check_crate_size.sh"
 
       # Read-only. GitHub's generate-notes endpoint needs write access, so the
       # preview lists the commits it would summarise instead. It is an
@@ -661,6 +666,7 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/release-tools"
           cp scripts/verify_release_checkout.sh "$RUNNER_TEMP/release-tools/"
+          cp scripts/check_crate_size.sh "$RUNNER_TEMP/release-tools/"
 
       - name: Checkout the validated release commit
         uses: actions/checkout@v7
@@ -684,6 +690,11 @@ jobs:
           echo "📦 [DRY RUN] Verifying freenet ${{ needs.validate.outputs.version }} can be published to crates.io..."
           cargo publish -p freenet --dry-run
           echo "✅ freenet dry-run successful (the real publish runs after Gate A, in cross-compile.yml)"
+
+      # The dry run does not check the registry's 10 MiB upload limit
+      # (freenet 0.2.172 passed it and was then refused with a 413).
+      - name: Check the packaged crate is under the crates.io size limit
+        run: bash "$RUNNER_TEMP/release-tools/check_crate_size.sh"
 
   create_release:
     name: Create GitHub release
