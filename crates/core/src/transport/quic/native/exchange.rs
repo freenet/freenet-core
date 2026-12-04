@@ -168,7 +168,7 @@ async fn exchange_inner<T: TimeSource>(
             Err(reason) => {
                 connection
                     .closer()
-                    .close_with_reason(QuicCloseCode::VersionIncompatible, &native_version::OWN);
+                    .close_with_reason(QuicCloseCode::VersionIncompatible, &own.protoc_version);
                 return Err(HelloFailure::Incompatible(reason));
             }
         },
@@ -216,7 +216,7 @@ mod tests {
     use super::*;
     use crate::simulation::VirtualTime;
     use crate::transport::quic::QuicPeerPermit;
-    use crate::transport::quic::tests::{Pair, bounded, drive, pair};
+    use crate::transport::quic::tests::{Pair, bounded, drive, other_hello_version, pair};
 
     const LIMIT: Duration = Duration::from_secs(8);
 
@@ -318,8 +318,10 @@ mod tests {
     }
 
     /// A version below this build's floor: the reader closes with
-    /// VERSION_INCOMPATIBLE and its own version bytes as the reason, and the
-    /// other side reads that as a rejection of its version.
+    /// VERSION_INCOMPATIBLE and the version its own Hello carries as the
+    /// reason (here not `native_version::OWN`, as on a node whose advertised
+    /// version is overridden), and the other side reads that as a rejection
+    /// of its version.
     #[test]
     fn an_incompatible_version_is_closed_with_this_nodes_version() {
         bounded(|| async {
@@ -329,10 +331,11 @@ mod tests {
             // 0.1.0 with floor 0.1.0: below every floor this crate can have,
             // and not asking this node to update.
             let old = [0xFF, 0, 1, 0, 0, 0, 0, 1];
+            let (advertised, _) = other_hello_version();
             let (ra, rb, _a, b) = both(
                 &pair.time,
                 a,
-                hello(native_version::OWN, pair.b_addr),
+                hello(advertised, pair.b_addr),
                 b,
                 hello(old, pair.a_addr),
             )
@@ -351,10 +354,7 @@ mod tests {
             .await;
             assert_eq!(
                 closed_with(&b),
-                Some((
-                    QuicCloseCode::VersionIncompatible,
-                    native_version::OWN.to_vec()
-                ))
+                Some((QuicCloseCode::VersionIncompatible, advertised.to_vec()))
             );
         });
     }

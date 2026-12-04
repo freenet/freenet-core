@@ -336,6 +336,35 @@ pub(in crate::transport::quic) fn settings() -> QuicSettings {
         idle_timeout: None,
         initial_window: Some(TEST_WINDOW),
         rate_limit: Default::default(),
+        hello_version: None,
+    }
+}
+
+/// A native Hello version this build accepts that is not
+/// `native_version::OWN`: this build's version with its patch one higher (the
+/// floor is kept), with what `native_version::check` decodes it as. A Hello
+/// site that sends OWN instead of the endpoint's `hello_version` is then
+/// visible in what the peer decodes.
+pub(in crate::transport::quic) fn other_hello_version() -> ([u8; 8], (u8, u8, u16)) {
+    use crate::transport::connection_handler::native_version;
+    let own = native_version::check(&native_version::OWN).expect("own version");
+    let version = (own.0, own.1, own.2 + 1);
+    let mut bytes = native_version::OWN;
+    bytes[3..5].copy_from_slice(&version.2.to_be_bytes());
+    assert_ne!(bytes, native_version::OWN);
+    assert_eq!(
+        native_version::check(&bytes),
+        Ok(version),
+        "premise: a version this build accepts"
+    );
+    (bytes, version)
+}
+
+/// [`settings`] whose native Hello carries `version`.
+pub(in crate::transport::quic) fn settings_with_hello(version: [u8; 8]) -> QuicSettings {
+    QuicSettings {
+        hello_version: Some(version),
+        ..settings()
     }
 }
 
@@ -1879,6 +1908,7 @@ fn the_initial_window_is_the_floor_for_the_memory() {
             idle_timeout: None,
             initial_window,
             rate_limit: Default::default(),
+            hello_version: None,
         }
         .window_bytes()
     };
@@ -1896,6 +1926,7 @@ fn the_initial_window_is_the_floor_for_the_memory() {
             idle_timeout: None,
             initial_window,
             rate_limit: Default::default(),
+            hello_version: None,
         }
         .initial_receive_window()
     };
@@ -1926,6 +1957,7 @@ fn windows_never_exceed_the_reassembly_allowance() {
                 idle_timeout: None,
                 initial_window,
                 rate_limit: Default::default(),
+                hello_version: None,
             };
             let window = settings.window_bytes();
             assert!(window <= CAP, "{memory_limit} B: window {window} > {CAP}");
@@ -6526,7 +6558,11 @@ fn an_admitted_join_exchanges_hellos_and_is_closed_at_the_hook() {
                         .await
                         .expect("the client connects");
                     if client_sends_hello {
-                        let own = super::native::setup::own_hello(b_addr, 0);
+                        let own = super::native::setup::own_hello(
+                            b_addr,
+                            0,
+                            crate::transport::connection_handler::native_version::OWN,
+                        );
                         let hello = super::native::exchange::exchange(
                             &connection,
                             &own,
@@ -6612,7 +6648,11 @@ fn a_gateway_hello_lost_at_first_is_retransmitted_before_the_join_closes() {
                     time.sleep(Duration::from_millis(500)).await;
                     muted.store(false, std::sync::atomic::Ordering::SeqCst);
                 };
-                let own = super::native::setup::own_hello(b_addr, 0);
+                let own = super::native::setup::own_hello(
+                    b_addr,
+                    0,
+                    crate::transport::connection_handler::native_version::OWN,
+                );
                 let (hello, ()) = tokio::join!(
                     super::native::exchange::exchange(
                         &connection,
@@ -6812,7 +6852,11 @@ fn a_joiner_is_charged_from_admission_and_released_at_each_exit() {
                         (&connection, exit)
                     {
                         if exit != "hello_failed" {
-                            let own = super::native::setup::own_hello(b_addr, 0);
+                            let own = super::native::setup::own_hello(
+                                b_addr,
+                                0,
+                                crate::transport::connection_handler::native_version::OWN,
+                            );
                             drop(
                                 super::native::exchange::exchange(
                                     connection,
@@ -7179,7 +7223,11 @@ fn a_gateway_listener_with_admission_hands_a_join_to_the_node() {
                 .connect_with(gateway, client_config, server_peer)
                 .await
                 .expect("the gateway admits the join");
-            let own = super::native::setup::own_hello(gateway, 0);
+            let own = super::native::setup::own_hello(
+                gateway,
+                0,
+                crate::transport::connection_handler::native_version::OWN,
+            );
             let hello = super::native::exchange::exchange(
                 &connection,
                 &own,
@@ -7344,6 +7392,123 @@ fn a_native_join_reaches_an_admitting_gateway_whatever_the_key_order() {
         joiner_higher[0], joiner_higher[1],
         "premise: both key orders"
     );
+}
+
+/// Both Hellos of a native join carry the endpoint's `hello_version`, not
+/// `native_version::OWN`: the gateway decodes the joiner's (`join_native`'s
+/// `finish`) and the joiner decodes the gateway's
+/// (`upgrade::driver::establish_gateway_join`).
+#[test]
+fn a_native_join_carries_each_endpoints_hello_version() {
+    use super::native::punch::PunchBudget;
+    use super::native::setup::{NativePeer, join_native};
+    use super::upgrade::driver::establish_gateway_join;
+    bounded(|| async move {
+        let _seed = GlobalRng::seed_guard(SEED);
+        let (bytes, version) = other_hello_version();
+        let net = crate::transport::test_net::subnet();
+        let pair = pair_with(
+            "quic-native-join-version",
+            net.addr(1),
+            net.addr(2),
+            None,
+            settings_with_hello(bytes),
+        )
+        .await;
+        assert_eq!(pair.a.hello_version(), bytes);
+        assert_eq!(pair.b.hello_version(), bytes);
+        let (joiner, gateway, gateway_addr) = (pair.a.clone(), pair.b.clone(), pair.b_addr);
+        let key = pair.b_keys.public().clone();
+        assert!(enable_admission(&gateway, pair.time.clone()));
+        let time = pair.time.clone();
+        let (joined, admitted) = drive(&pair.time, Duration::from_secs(60), async move {
+            let client = async {
+                let budget = PunchBudget::default();
+                let peer = NativePeer {
+                    addr: gateway_addr,
+                    key: &key,
+                    is_gateway: false,
+                };
+                let deadline = time.now() + Duration::from_secs(20);
+                join_native(&joiner, &budget, peer, 0, &time, deadline).await
+            };
+            let server = async {
+                match gateway.accept_attempt().await {
+                    Some(super::EndpointAttempt::Joiner(joiner)) => {
+                        establish_gateway_join(joiner, &time).await
+                    }
+                    Some(super::EndpointAttempt::Allowed(_)) | None => {
+                        panic!("an admitted joiner")
+                    }
+                }
+            };
+            tokio::join!(client, server)
+        })
+        .await;
+        let joined = joined.expect("the joiner's native join");
+        let admitted = admitted.unwrap_or_else(|outcome| panic!("the gateway's join: {outcome:?}"));
+        assert_eq!(
+            joined.peer.hello.protoc_version, bytes,
+            "the gateway's Hello carries its hello_version"
+        );
+        assert_eq!(joined.peer.version, version);
+        assert_eq!(
+            admitted.version, version,
+            "the joiner's Hello carries its hello_version"
+        );
+    });
+}
+
+/// Production pin: an endpoint built from settings with no `hello_version`
+/// sends `native_version::OWN`; `bind_udp_listener` sets `hello_version` from
+/// the node's advertised-version override (none in production) and leaves it
+/// unset without one.
+#[test]
+fn the_native_hello_version_is_own_unless_the_advertised_version_is_overridden() {
+    use crate::transport::connection_handler::{
+        UdpTransportConfig, bind_udp_listener, native_version,
+    };
+    bounded(|| async move {
+        let _seed = GlobalRng::seed_guard(SEED);
+        let net = crate::transport::test_net::subnet();
+        let pair = pair("quic-hello-version-default", net.addr(1), net.addr(2), None).await;
+        assert_eq!(settings().hello_version, None);
+        assert_eq!(pair.a.hello_version(), native_version::OWN);
+        drop(pair);
+
+        let (bytes, version) = other_hello_version();
+        for (port, advertised, expected) in [
+            (5111u16, None, native_version::OWN),
+            (5112, Some(version), bytes),
+        ] {
+            let network = "quic-hello-version-bind";
+            let time = VirtualTime::new();
+            let _clock = Registration::time_source(network, time.clone());
+            let addr = net.addr_port(3, port);
+            let _net = Registration::address(addr, network);
+            let (outbound, _inbound, listener) = bind_udp_listener::<SimulationSocket>(
+                TransportKeypair::new(),
+                addr.ip(),
+                addr.port(),
+                false,
+                UdpTransportConfig {
+                    quic: Some(settings()),
+                    advertised_version_override: advertised,
+                    ..UdpTransportConfig::default()
+                },
+            )
+            .await
+            .unwrap();
+            let endpoint = outbound.quic_endpoint().expect("an endpoint");
+            assert_eq!(
+                endpoint.hello_version(),
+                expected,
+                "advertised override {advertised:?}"
+            );
+            listener.abort();
+            crate::transport::in_memory_socket::clear_quic_endpoint_clocks(network);
+        }
+    })
 }
 
 /// A native join to a gateway that does not admit joins (admission off, or

@@ -363,6 +363,7 @@ impl Link {
             idle_timeout: None,
             initial_window: Some(crate::transport::quic::budget::MIN_WINDOW_BYTES),
             rate_limit,
+            hello_version: None,
         };
         let (a_keys, b_keys) = (TransportKeypair::new(), TransportKeypair::new());
         let a = super::super::QuicEndpoint::bind(

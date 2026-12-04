@@ -6070,6 +6070,7 @@ impl Scripted {
             idle_timeout,
             initial_window: Some(super::super::tests::TEST_WINDOW),
             rate_limit: Default::default(),
+            hello_version: None,
         };
         let (a_keys, b_keys) = (TransportKeypair::new(), TransportKeypair::new());
         let mut tasks = Vec::new();

@@ -30,6 +30,7 @@ use super::hello::Hello;
 use super::punch::{CLIENT_BYTES_PER_DIAL, PUNCH_BYTES_PER_DIAL, PunchBudget, PunchRefusal, punch};
 use super::waiters::{MAX_IN_FLIGHT, NativeAttempt, NativeWaiter, NativeWaiters, Slot};
 use crate::simulation::TimeSource;
+#[cfg(test)]
 use crate::transport::connection_handler::native_version;
 use crate::transport::crypto::TransportPublicKey;
 use crate::transport::normalize_mapped_addr;
@@ -161,12 +162,15 @@ fn window_end<T: TimeSource>(
     Ok(end)
 }
 
-/// This node's Hello to `peer`. The observed address is normalized, so an
-/// IPv4 peer reached through an IPv4-mapped IPv6 address is encoded as IPv4
-/// (family 4), as the reader's counters compare it.
-pub(in crate::transport) fn own_hello(peer: SocketAddr, caps: u32) -> Hello {
+/// This node's Hello to `peer`, advertising `version` (the endpoint's
+/// [`hello_version`](crate::transport::quic::EndpointCore::hello_version):
+/// `native_version::OWN` except in a simulation emulating an older node). The
+/// observed address is normalized, so an IPv4 peer reached through an
+/// IPv4-mapped IPv6 address is encoded as IPv4 (family 4), as the reader's
+/// counters compare it.
+pub(in crate::transport) fn own_hello(peer: SocketAddr, caps: u32, version: [u8; 8]) -> Hello {
     Hello {
-        protoc_version: native_version::OWN,
+        protoc_version: version,
         caps,
         observed: normalize_mapped_addr(peer),
     }
@@ -260,7 +264,7 @@ pub(in crate::transport) async fn connect_native<T: TimeSource>(
     // its connection. Each dial is a new connection (a new DCID).
     let attempt = || async {
         let connection = endpoint.dial_native(peer.addr, peer.key).await?;
-        finish(connection, peer, caps, clock, end).await
+        finish(connection, peer, caps, endpoint.hello_version(), clock, end).await
     };
     // `biased`: the race first, as the punch arm never completes.
     tokio::select! {
@@ -306,7 +310,7 @@ pub(in crate::transport) async fn join_native<T: TimeSource>(
         .map_err(NativeSetupError::OverBudget)?;
     let attempt = || async {
         let connection = endpoint.dial_native(peer.addr, peer.key).await?;
-        finish(connection, peer, caps, clock, end).await
+        finish(connection, peer, caps, endpoint.hello_version(), clock, end).await
     };
     race_attempts(attempt, budget, peer, clock, end).await
 }
@@ -446,7 +450,7 @@ pub(in crate::transport) async fn accept_native<T: TimeSource>(
     };
     drop(waiter);
     drop(permit);
-    finish(connection, peer, caps, clock, end).await
+    finish(connection, peer, caps, endpoint.hello_version(), clock, end).await
 }
 
 /// When a client that started at `start` with its window ending at `end`
@@ -461,10 +465,11 @@ async fn finish<T: TimeSource>(
     connection: QuicConnection,
     peer: NativePeer<'_>,
     caps: u32,
+    version: [u8; 8],
     clock: &T,
     end: Duration,
 ) -> Result<NativeConnection, NativeSetupError> {
-    let own = own_hello(peer.addr, caps);
+    let own = own_hello(peer.addr, caps, version);
     let left = end.saturating_sub(clock.now());
     let hello = exchange(&connection, &own, peer.is_gateway, clock, left).await?;
     Ok(NativeConnection {
@@ -482,7 +487,9 @@ mod tests {
     use crate::config::GlobalRng;
     use crate::transport::demux::{PUNCH_FIRST_BYTE, PUNCH_LEN};
     use crate::transport::quic::native::punch::PUNCH_BUDGET_BYTES;
-    use crate::transport::quic::tests::{Pair, bounded, drive, pair};
+    use crate::transport::quic::tests::{
+        Pair, bounded, drive, other_hello_version, pair, pair_with, settings_with_hello,
+    };
 
     const SEED: u64 = 0x0059_40A4_B002;
     const LIMIT: Duration = Duration::from_secs(120);
@@ -573,6 +580,70 @@ mod tests {
             assert!(server.connection.closer().is_open());
             assert!(punches(&pair, a_addr, b_addr) >= 1);
             assert!(punches(&pair, b_addr, a_addr) >= 1);
+        });
+    }
+
+    /// A peer-to-peer native setup sends each endpoint's `hello_version`,
+    /// not `native_version::OWN`: the server decodes the client's
+    /// (`connect_native`) and the client decodes the server's
+    /// (`accept_native`).
+    #[test]
+    fn a_native_connection_carries_each_endpoints_hello_version() {
+        bounded(|| async {
+            let _seed = GlobalRng::seed_guard(SEED);
+            let (bytes, version) = other_hello_version();
+            let net = crate::transport::test_net::subnet();
+            let pair = pair_with(
+                "native-setup-version",
+                net.addr(1),
+                net.addr(2),
+                None,
+                settings_with_hello(bytes),
+            )
+            .await;
+            let waiters = Arc::new(NativeWaiters::default());
+            let (a, b, clock) = (pair.a.clone(), pair.b.clone(), pair.time.clone());
+            let (a_addr, b_addr) = (pair.a_addr, pair.b_addr);
+            let (a_key, b_key) = (pair.a_keys.public().clone(), pair.b_keys.public().clone());
+            let w = waiters.clone();
+            let (client, server) = drive(&pair.time, LIMIT, async move {
+                let router = route(&b, &w);
+                let deadline = clock.now() + Duration::from_secs(60);
+                let budgets = (PunchBudget::default(), PunchBudget::default());
+                let both = tokio::join!(
+                    connect_native(
+                        &a,
+                        &budgets.0,
+                        test_peer(b_addr, &b_key),
+                        0,
+                        &clock,
+                        deadline
+                    ),
+                    accept_native(
+                        &b,
+                        &w,
+                        &budgets.1,
+                        test_peer(a_addr, &a_key),
+                        0,
+                        &clock,
+                        deadline
+                    ),
+                );
+                router.abort();
+                both
+            })
+            .await;
+            let (client, server) = (client.expect("client"), server.expect("server"));
+            assert_eq!(
+                client.peer.hello.protoc_version, bytes,
+                "accept_native's Hello carries the server's hello_version"
+            );
+            assert_eq!(client.peer.version, version);
+            assert_eq!(
+                server.peer.hello.protoc_version, bytes,
+                "connect_native's Hello carries the client's hello_version"
+            );
+            assert_eq!(server.peer.version, version);
         });
     }
 
@@ -889,7 +960,7 @@ mod tests {
                             };
                             let connection = a.dial_native(b_addr, &b_key).await?;
                             let end = clock.now() + NATIVE_WINDOW;
-                            finish(connection, to_b, 0, &clock, end).await
+                            finish(connection, to_b, 0, native_version::OWN, &clock, end).await
                         })
                     })
                     .collect();
@@ -913,7 +984,7 @@ mod tests {
     #[test]
     fn the_hello_encodes_a_mapped_peer_address_as_ipv4() {
         let mapped: SocketAddr = "[::ffff:198.51.100.1]:31337".parse().unwrap();
-        let bytes = own_hello(mapped, 0).encode();
+        let bytes = own_hello(mapped, 0, native_version::OWN).encode();
         assert_eq!(bytes[18], 4, "family");
         assert_eq!(&bytes[19..23], &[198, 51, 100, 1]);
         let decoded = Hello::decode(&bytes).unwrap();
@@ -922,7 +993,7 @@ mod tests {
             "198.51.100.1:31337".parse::<SocketAddr>().unwrap()
         );
         let v6: SocketAddr = "[2001:db8::1]:31337".parse().unwrap();
-        assert_eq!(own_hello(v6, 0).encode()[18], 6);
+        assert_eq!(own_hello(v6, 0, native_version::OWN).encode()[18], 6);
     }
 
     /// With less than MIN_WINDOW_LEFT before the deadline, neither side

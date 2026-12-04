@@ -659,6 +659,13 @@ pub(crate) struct QuicSettings {
     /// from its bandwidth settings when it binds (`bind_udp_listener`);
     /// none in what the config produces.
     pub rate_limit: QuicRateLimit,
+    /// The version bytes this node's native Hello advertises
+    /// (`native::setup::own_hello`), in the UDP intro packet's encoding.
+    /// `None` advertises `native_version::OWN`, as every production node does.
+    /// Set by the transport when it binds (`bind_udp_listener`) from
+    /// `UdpTransportConfig::advertised_version_override`, so a simulated node
+    /// emulating an older release advertises that release on QUIC as on UDP.
+    pub hello_version: Option<[u8; 8]>,
 }
 
 impl QuicSettings {

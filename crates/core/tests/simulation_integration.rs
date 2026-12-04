@@ -19919,6 +19919,10 @@ fn test_joiner_records_gateway_version_through_sim_handshake() {
 
         let mut sim =
             rt.block_on(async { SimNetwork::new(network_name, 1, 1, 7, 3, 10, 2, SEED).await });
+        // The ack is the UDP join's: a native gateway join learns the
+        // gateway's version from its Hello whether the ack is on or off, so
+        // the control arm would learn it too. Every arm joins over UDP.
+        sim.with_unmarked_gateways();
         // Both set explicitly: the ack is on by default, so the control arm
         // turns it off to reproduce the pre-#5161 behaviour.
         if enable_ack_version {
@@ -20092,6 +20096,10 @@ fn run_node_originated_summary_first_put(network_name: &str, ack: bool) -> (u64,
     let mut sim =
         rt.block_on(async { SimNetwork::new(network_name, 1, 1, 7, 3, 10, 2, SEED).await });
     sim.enable_summary_first_put();
+    // The ack is the UDP join's: a native gateway join learns the gateway's
+    // version from its Hello whether the ack is on or off. Both arms join
+    // over UDP, so the ack is what decides.
+    sim.with_unmarked_gateways();
     // The point of the test: without the ack the node's PUT cannot pass the
     // emission gate, and `delta_sends` is 0. Both arms set it explicitly.
     if ack {
@@ -21847,12 +21855,41 @@ fn test_quic_prefer_is_deterministic() {
 /// time advertises this binary's min-compatible version (the oldest a peer
 /// accepts) while the other keeps the real one, so a side that recorded its
 /// own advertised version instead of its peer's would fail. A control run
-/// without overrides records the real version both ways.
-/// Skipped (with a log line) when min-compatible equals the real version,
-/// as it does at the first release of a new minor version, since an
-/// override could not then be told apart from the real version.
+/// without overrides records the real version both ways. Fails, rather than
+/// skipping, when min-compatible equals the real version (see
+/// `check_advertised_version_override`).
+///
+/// The joiner joins over UDP here; the native join's Hello is
+/// `test_advertised_version_override_reaches_peers_over_a_native_join`.
 #[test_log::test]
 fn test_advertised_version_override_reaches_peers() {
+    check_advertised_version_override("advertised-version", Join::Udp);
+}
+
+/// The same over a native gateway join (#6492): each side learns the other's
+/// version from its native Hello, so the Hello must carry the override as the
+/// intro packet does, on both the joiner's side (`native::setup::finish`) and
+/// the gateway's (`upgrade::driver::establish_gateway_join`). The
+/// version-carrying ack is OFF, so a joiner can learn its gateway's version
+/// only from a native Hello: in every run, the joiner recording a version for
+/// its gateway at all shows the join was native, so no arm can pass over a
+/// UDP join.
+#[test_log::test]
+fn test_advertised_version_override_reaches_peers_over_a_native_join() {
+    check_advertised_version_override("advertised-version-native", Join::Native);
+}
+
+#[derive(Clone, Copy)]
+enum Join {
+    /// Gateways unmarked, the version-carrying ack on.
+    Udp,
+    /// Gateways marked native, the version-carrying ack off.
+    Native,
+}
+
+/// The three runs of `test_advertised_version_override_reaches_peers` over
+/// `join`, networks named from `prefix`.
+fn check_advertised_version_override(prefix: &str, join: Join) {
     use freenet::dev_tool::NodeLabel;
     const SEED: u64 = 0x5940_E5A1_0003;
 
@@ -21862,16 +21899,31 @@ fn test_advertised_version_override_reaches_peers() {
     /// for the gateway)`.
     /// `node_version` / `gateway_version`: what each side advertises, when
     /// overridden.
-    fn run(name: &str, node_version: Version, gateway_version: Version) -> (Version, Version) {
+    fn run(
+        name: &str,
+        join: Join,
+        node_version: Version,
+        gateway_version: Version,
+    ) -> (Version, Version) {
         setup_deterministic_state(SEED);
         let rt = create_runtime();
         let gateway = NodeLabel::gateway(name, 0);
         let node = NodeLabel::node(name, 1);
         let mut sim = rt.block_on(async { SimNetwork::new(name, 1, 1, 7, 3, 10, 2, SEED).await });
-        // The joiner records the gateway's version only from the
-        // version-carrying ack; pinned on so this does not depend on the
-        // simulation default.
-        sim.enable_gateway_ack_version();
+        match join {
+            // The joiner records the gateway's version only from the
+            // version-carrying ack; pinned on so this does not depend on the
+            // simulation default.
+            Join::Udp => {
+                sim.with_unmarked_gateways();
+                sim.enable_gateway_ack_version();
+            }
+            // Off, so the only source of the gateway's version is its Hello.
+            Join::Native => {
+                sim.with_marked_gateways();
+                sim.disable_gateway_ack_version();
+            }
+        }
         sim.with_transport_quic("prefer");
         if let Some(version) = node_version {
             sim.with_node_advertised_version(&node, version);
@@ -21902,27 +21954,30 @@ fn test_advertised_version_override_reaches_peers() {
         SimNetwork::min_compatible_protocol_version(),
         SimNetwork::real_protocol_version(),
     );
-    if min == real {
-        tracing::warn!(
-            ?real,
-            "SKIPPED: min-compatible equals the real version, so no older version can be advertised"
-        );
-        return;
-    }
+    // Advertising the floor needs a floor below the real version. When a
+    // release raises the floor to itself no other version is compatible, so
+    // there is nothing to advertise; fail then instead of silently checking
+    // nothing, and the release that raises the floor decides what this test
+    // should advertise.
+    assert!(
+        min < real,
+        "min-compatible {min:?} must be below the real version {real:?} for an override \
+         to be told apart from it"
+    );
     assert_eq!(
-        run("advertised-version-control", None, None),
+        run(&format!("{prefix}-control"), join, None, None),
         (Some(real), Some(real)),
         "without overrides both sides record the real version"
     );
     assert_eq!(
-        run("advertised-version-node", Some(min), None),
+        run(&format!("{prefix}-node"), join, Some(min), None),
         (Some(min), Some(real)),
-        "the gateway records the node's advertised version (intro packet)"
+        "the gateway records the node's advertised version (intro packet, or the joiner's Hello)"
     );
     assert_eq!(
-        run("advertised-version-gateway", None, Some(min)),
+        run(&format!("{prefix}-gateway"), join, None, Some(min)),
         (Some(real), Some(min)),
-        "the node records the gateway's advertised version (ack)"
+        "the node records the gateway's advertised version (ack, or the gateway's Hello)"
     );
 }
 
@@ -25612,21 +25667,36 @@ fn test_quic_native_mixed_network_joins() {
 /// one fails if the native floor rises above this binary's version (no native
 /// variant goes out) or if `QUIC_NATIVE_PERCENT` goes to 0 (variants go out
 /// carrying a UDP decision, so no native decision and no native connection).
-/// It does not cover `GATEWAY_NATIVE_JOIN_PERCENT` (gateways are unmarked) or
-/// `NATIVE_DIAL_READY` (pinning the percent forces dial readiness on).
+/// The first two runs leave gateways unmarked, so only the third depends on
+/// `GATEWAY_NATIVE_JOIN_PERCENT`; none covers `NATIVE_DIAL_READY` (pinning
+/// the percent forces dial readiness on).
 ///
-/// The ack is on by default, as in production: without it a joiner never
-/// learns its gateway's version, so no native offer leaves the first hop. The
-/// first run uses the default; the second turns the ack off and pins that no
-/// native connect happens then.
+/// The ack is on by default, as in production: without it a joiner that
+/// joined over UDP never learns its gateway's version, so no native offer
+/// leaves the first hop. The first run uses the default; the second turns the
+/// ack off and pins that no native connect happens then; the third keeps the
+/// ack off but marks the gateways, so the joiners join natively and learn the
+/// gateway's version from its Hello, and pins that peers then connect
+/// natively to each other. The third run sets no advertised-version override,
+/// so it covers the native join's downstream behaviour, not the override
+/// plumbing (that is `test_advertised_version_override_reaches_peers_over_a_native_join`).
 #[test_log::test]
 fn test_simulation_with_the_version_ack_connects_natively() {
     const SEED: u64 = 0x0059_6491_0001;
-    let run = |name: &'static str, ack: bool| {
+    let run = |name: &'static str, ack: bool, marked: bool| {
         setup_deterministic_state(SEED);
         let rt = create_runtime();
         let (sim, trace) = rt.block_on(async {
             let mut sim = SimNetwork::new(name, 1, 6, 10, 3, 10, 3, SEED).await;
+            // The ack is the UDP join's: a native gateway join learns the
+            // gateway's version from its Hello whether the ack is on or off,
+            // so the no-ack run would go native. The first two runs join over
+            // UDP; the third joins natively.
+            if marked {
+                sim.with_marked_gateways();
+            } else {
+                sim.with_unmarked_gateways();
+            }
             if !ack {
                 sim.disable_gateway_ack_version();
             }
@@ -25639,7 +25709,7 @@ fn test_simulation_with_the_version_ack_connects_natively() {
         trace
     };
 
-    let with_ack = run("native-release-behaviour", true);
+    let with_ack = run("native-release-behaviour", true, false);
     assert!(
         with_ack.responses_native() > 0,
         "by default (the version ack on), native-variant responses go on the wire"
@@ -25658,13 +25728,30 @@ fn test_simulation_with_the_version_ack_connects_natively() {
         "by default, a simulation forms native connections"
     );
 
-    let without_ack = run("native-release-behaviour-no-ack", false);
+    let without_ack = run("native-release-behaviour-no-ack", false, false);
     assert_eq!(
         without_ack.responses_native(),
         0,
         "without the version ack, no native variant goes out"
     );
     assert_eq!(without_ack.native_established(), 0);
+
+    // #6492: after a NATIVE gateway join (gateways marked), with the ack
+    // off, the joiner learns its gateway's version from the gateway's Hello,
+    // so peers still decide connects natively and form native connections.
+    let native_join = run("native-release-behaviour-native-join", false, true);
+    assert!(
+        native_join.responses_native() > 0,
+        "after a native gateway join, native-variant responses go on the wire"
+    );
+    assert!(
+        native_join
+            .decisions()
+            .iter()
+            .any(|(_, _, native, _)| *native),
+        "after a native gateway join, acceptors decide some connects natively"
+    );
+    assert!(native_join.native_established() > 0);
 }
 
 /// Native connects on at 0% change no connection: every node may dial
