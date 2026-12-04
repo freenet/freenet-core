@@ -73,6 +73,9 @@ struct TestConfig {
     /// Run on the legacy UDP transport (`transport-quic = off`) instead of the
     /// simulation default of QUIC data (`run_direct` only).
     legacy_udp: bool,
+    /// Join gateways over UDP (`SimNetwork::with_unmarked_gateways`) instead
+    /// of the simulation default of native gateway joins.
+    unmarked_gateways: bool,
 }
 
 impl TestConfig {
@@ -98,6 +101,7 @@ impl TestConfig {
             use_mock_wasm: false,
             streaming_threshold: None,
             legacy_udp: false,
+            unmarked_gateways: false,
         }
     }
 
@@ -123,6 +127,7 @@ impl TestConfig {
             use_mock_wasm: false,
             streaming_threshold: None,
             legacy_udp: false,
+            unmarked_gateways: false,
         }
     }
 
@@ -148,6 +153,7 @@ impl TestConfig {
             use_mock_wasm: false,
             streaming_threshold: None,
             legacy_udp: false,
+            unmarked_gateways: false,
         }
     }
 
@@ -193,6 +199,7 @@ impl TestConfig {
             use_mock_wasm: false,
             streaming_threshold: None,
             legacy_udp: false,
+            unmarked_gateways: false,
         }
     }
 
@@ -297,6 +304,13 @@ impl TestConfig {
         self
     }
 
+    /// Join every gateway over UDP, as today's published index does, for a
+    /// test whose premise is a UDP gateway join. Say why at the call site.
+    fn with_unmarked_gateways(mut self) -> Self {
+        self.unmarked_gateways = true;
+        self
+    }
+
     /// Run the simulation and return results.
     fn run(self) -> TestResult {
         use freenet::simulation::FaultConfig;
@@ -316,6 +330,9 @@ impl TestConfig {
                 self.seed,
             )
             .await;
+            if self.unmarked_gateways {
+                sim.with_unmarked_gateways();
+            }
 
             // Apply fault injection if configured (latency and/or message loss)
             let has_latency = self.latency_range.is_some();
@@ -421,6 +438,9 @@ impl TestConfig {
             }
             if self.legacy_udp {
                 sim.with_transport_quic("off");
+            }
+            if self.unmarked_gateways {
+                sim.with_unmarked_gateways();
             }
 
             // Apply fault injection if configured (latency and/or message loss)
@@ -1740,6 +1760,11 @@ impl Drop for ForceNoopGate {
 fn test_noop_gate_on_quick_simulation_converges() {
     let gate = ForceNoopGate::on();
     TestConfig::small("noop-gate-quick", 0xC1F1_ED5E_ED00)
+        // The #5795 NoOp gate lives in the legacy UDP `PeerConnection`; with
+        // native gateway joins no UDP connection exists and the gate cannot be
+        // exercised (`assert_applied` would fail). Gateway joins stay on UDP
+        // until the gate goes with UDP removal (#6492).
+        .with_unmarked_gateways()
         .with_nodes(4)
         .with_max_contracts(5)
         .with_iterations(50)
@@ -1758,6 +1783,11 @@ fn test_noop_gate_on_quick_simulation_converges() {
 fn test_noop_gate_on_medium_simulation_converges() {
     let gate = ForceNoopGate::on();
     TestConfig::medium("noop-gate-medium", 0xC1F1_ED7E_ED01)
+        // The #5795 NoOp gate lives in the legacy UDP `PeerConnection`; with
+        // native gateway joins no UDP connection exists and the gate cannot be
+        // exercised (`assert_applied` would fail). Gateway joins stay on UDP
+        // until the gate goes with UDP removal (#6492).
+        .with_unmarked_gateways()
         .run()
         .assert_ok()
         .verify_operation_coverage()
@@ -1772,6 +1802,11 @@ fn test_noop_gate_on_medium_simulation_converges() {
 fn test_noop_gate_on_lossy_simulation_completes() {
     let gate = ForceNoopGate::on();
     let result = TestConfig::small("noop-gate-lossy", 0xFA17_0055_0001)
+        // The #5795 NoOp gate lives in the legacy UDP `PeerConnection`; with
+        // native gateway joins no UDP connection exists and the gate cannot be
+        // exercised (`assert_applied` would fail). Gateway joins stay on UDP
+        // until the gate goes with UDP removal (#6492).
+        .with_unmarked_gateways()
         .with_nodes(4)
         .with_max_contracts(5)
         .with_iterations(60)
@@ -6718,6 +6753,7 @@ fn test_subscription_renewal_at_scale() {
         use_mock_wasm: false,
         streaming_threshold: None,
         legacy_udp: false,
+        unmarked_gateways: false,
     };
 
     let max_contracts = config.max_contracts; // Save before config.run() moves it
@@ -13407,15 +13443,20 @@ fn test_get_retry_reaches_single_host_after_one_timeout() {
 
 /// The native counterpart of `test_get_retry_reaches_single_host_after_one_timeout`,
 /// on the transport production runs: the same silent single host, with
-/// native connects. A native path to a peer that stops answering is closed by
-/// the dark-path rule (`transport/quic/recycle.rs`; `dark_close_bound` puts the
-/// latest close at about 67-74 s after the silence begins) rather than kept to
-/// quinn's idle timeout as a UDP session is. Measured on this seed, the
-/// requester's GET records no timeout here, so the timeout premise of the UDP
-/// arm is not asserted; which mechanism ends the first attempt is not pinned.
-/// What this pins is the outcome, on a network that formed native connections:
-/// the requester still ends up with the state once the host recovers (red if
-/// the host never recovers).
+/// native connects and native gateway joins, so every link to the host is
+/// native. A native path to a peer that stops answering is closed by the
+/// dark-path rule (`transport/quic/recycle.rs`; measured 31-37 s after the
+/// silence begins in this shape, `dark_close_bound` puts the latest at about
+/// 67-74 s) rather than kept to quinn's idle timeout as a UDP session is. So
+/// the host is silent here for about 10 s, inside the rule's
+/// `ACK_WATCH_WINDOW`, where no path can be closed: an ~80 s silence (the UDP
+/// arm's) closes every path to the host and the GET ends NotFound before the
+/// host returns, which is the dark rule working, not a retry defect (#6492).
+/// The requester's GET records no timeout here, so the timeout premise of the
+/// UDP arm is not asserted; which mechanism ends the first attempt is not
+/// pinned. What this pins is the outcome, on a network that formed native
+/// connections: the requester still ends up with the state once the host
+/// recovers (red if the host never recovers).
 #[test_log::test]
 fn test_get_reaches_single_host_after_it_goes_silent_on_native_connects() {
     run_get_retry_single_host("get-retry-single-host-native", false);
@@ -13502,14 +13543,16 @@ fn run_get_retry_single_host(network_name: &str, udp_connect: bool) {
                 subscribe: false,
             },
         ),
-        // Stay crashed for ~75 virtual seconds (15 fillers at 5 s): past the
-        // first attempt's 60 s deadline, so that attempt TIMES OUT (the
-        // transport keeps retransmitting into the silent host), but inside
-        // the 120 s connection idle timeout, so the host is still a routing
-        // candidate when the retry is sent. The retry reaches it once it
-        // recovers.
+        // UDP arm: stay crashed for ~75 virtual seconds (15 fillers at 5 s):
+        // past the first attempt's 60 s deadline, so that attempt TIMES OUT
+        // (the transport keeps retransmitting into the silent host), but
+        // inside the 120 s connection idle timeout, so the host is still a
+        // routing candidate when the retry is sent. The retry reaches it once
+        // it recovers. Native arm: no fillers, about 10 s of silence, inside
+        // the dark-path rule's window (see the native test's doc).
     ]);
-    for _ in 0..15 {
+    let silent_fillers = if udp_connect { 15 } else { 0 };
+    for _ in 0..silent_fillers {
         operations.push(ScheduledOperation::new(
             NodeLabel::gateway(network_name, 0),
             SimOperation::Get {
@@ -28588,12 +28631,17 @@ fn no_reachable_peer_fails(network: &'static str, seed: u64, streaming: bool) {
             "premise: an attempt was seen to end undelivered, not just packets dropped"
         );
     } else {
-        // A non-streaming attempt on a dead peer times out (ambiguous) and the
-        // retry goes to the other dead peer, which times out too, so no attempt
-        // is seen as undelivered; the PUT must still fail.
+        // Every link to the two dead peers is native (native gateway joins), so
+        // the dark-path rule closes both about 37 s after the crashes, inside
+        // the attempt's 60 s deadline. The in-flight attempt ends with its
+        // peer disconnected (counted undelivered) and the ring is empty, so
+        // there is no peer to advance to. Over UDP links nothing noticed the
+        // dead peers for ~2 min, so the attempt timed out and advanced to the
+        // other dead peer instead (#6492). Either way the PUT must fail.
         assert!(
-            run.retry_advances > 0,
-            "premise: the first attempt failed and the PUT advanced to the other peer"
+            run.undelivered_attempts > 0,
+            "premise: the dark-path rule closed the dead first hop mid-attempt, so the \
+             attempt ended with its peer disconnected"
         );
     }
     assert!(
