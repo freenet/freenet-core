@@ -1880,7 +1880,7 @@ impl SecretsStore {
         // apply, so nothing is exempt indefinitely, and the next ordinary
         // `store_secret` enforces the budget in full. See
         // `RetentionPolicy::without_byte_budget`.
-        if self.snapshots_enabled {
+        if take_snapshot {
             let snap_dir = snapshot_dir_for(&scope_path, key);
             if snap_dir.exists() {
                 thin_snapshots(
@@ -10786,6 +10786,60 @@ mod test {
             read_user_last_seen(&secrets_dir, &u3),
             None,
             "users behind symlinked <base>/<delegate> must not be discovered"
+        );
+
+        // 4. Expired marked user reclaim must NOT traverse symlinked `<delegate>/users`.
+        let (u4, u4_dek) = fresh_user(&secrets_dir, 0x94);
+        store_one_user_secret(
+            &mut store,
+            d1.key(),
+            &u4,
+            &u4_dek,
+            &SecretsId::new(vec![4]),
+            b"real-secret",
+        );
+        // Also plant a target dir matching `u4` inside `outside_users` (pointed to by `d2/users`).
+        let outside_u4 = outside_users.join(u4.encode());
+        std::fs::create_dir_all(&outside_u4)?;
+        let outside_u4_sentinel = outside_u4.join("keep-u4");
+        std::fs::write(&outside_u4_sentinel, b"do-not-delete")?;
+        let t_old = 1_000_000u64;
+        stamp_user_last_seen(&secrets_dir, &u4, t_old, 0);
+        let reclaimed_u4 = reclaim_all(&secrets_dir, &db, t_old + 30 * 86_400 + 1, 30 * 86_400);
+        assert_eq!(reclaimed_u4, 1);
+        assert!(
+            !scope_user_dir(&secrets_dir, d1.key(), &u4).exists(),
+            "real user dir under d1 must be reclaimed"
+        );
+        assert!(
+            outside_u4_sentinel.exists(),
+            "reclaim must never follow symlinked <delegate>/users outside secrets_dir"
+        );
+
+        // 5. Symlinked `<base>/users` must not be traversed for enumeration, stamping, or reclaim.
+        let secrets_dir_sym = temp_dir.path().join("s_sym_users");
+        std::fs::create_dir_all(&secrets_dir_sym)?;
+        let outside_markers = outside_dir.join("markers-target");
+        let outside_m_user = outside_markers.join(u4.encode());
+        std::fs::create_dir_all(&outside_m_user)?;
+        let outside_m_file = outside_m_user.join(LAST_SEEN_FILE);
+        std::fs::write(&outside_m_file, b"1000")?;
+        symlink(&outside_markers, secrets_dir_sym.join(USERS_DIR))?;
+        // Plant an unmarked user under a real delegate dir in `secrets_dir_sym` too.
+        let real_d_user = secrets_dir_sym
+            .join(d1.key().encode())
+            .join(USERS_DIR)
+            .join(u1.encode());
+        std::fs::create_dir_all(&real_d_user)?;
+        let reclaimed_sym = reclaim_all(&secrets_dir_sym, &db, 9_000_000_000, 30 * 86_400);
+        assert_eq!(reclaimed_sym, 0);
+        assert!(
+            outside_m_file.exists(),
+            "symlinked <base>/users marker target must not be deleted"
+        );
+        assert!(
+            !outside_markers.join(u1.encode()).exists(),
+            "discovery must not stamp markers through a symlinked <base>/users"
         );
         Ok(())
     }

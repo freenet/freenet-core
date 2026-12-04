@@ -380,9 +380,9 @@ impl RetentionPolicy {
     /// [`Self::default`] with the operator's [`SNAPSHOT_BUDGET_ENV`] override
     /// applied.
     ///
-    /// This is the ONLY place in this module that reads the environment, and
-    /// it has no test that mutates `environ` — see [`Self::with_budget_from`]
-    /// for why. Production stores are built from this (see
+    /// Keeping this separate from [`Self::default`] lets unit tests construct
+    /// deterministic policies without mutating `environ` (see
+    /// [`Self::with_budget_from`]). Production stores are built from this (see
     /// `SecretsStore::new`); anything that thins with a real byte budget
     /// should use it rather than [`Self::default`], or the operator's
     /// override silently stops applying.
@@ -417,12 +417,11 @@ impl RetentionPolicy {
     ///   inspect, and restore again across the full retained history.
     ///
     /// - **`SecretsStore::restore_snapshot` (the in-process API):** the
-    ///   exemption lasts only until the next `store_secret` for that secret.
-    ///   `store_secret` thins with the FULL policy on every call — it is
-    ///   gated on whether snapshots are enabled, not on whether this
-    ///   particular write took a snapshot — so a live node whose delegate
-    ///   touches that secret collapses the restored history to the floor,
-    ///   including on one of the identical re-writes that skip snapshotting.
+    ///   exemption lasts only until the next `store_secret` for that secret
+    ///   or the next periodic background snapshot maintenance sweep.
+    ///   Both apply the FULL retention policy, so on a live node either a
+    ///   delegate touching that secret (even an identical re-write that skips
+    ///   snapshotting) or a scheduled sweep collapses the restored history.
     ///   Do NOT read this method as buying a working window on a live node.
     ///   (Today that API has no production callers; it is exercised by tests
     ///   and available to embedders.)
@@ -2550,10 +2549,14 @@ mod tests {
         );
         assert!(users_file.exists(), "users/ markers must never be touched");
 
-        // Re-run with an aggressive Phase 2 global cap of 0 B: protected entries
-        // (including quarantine-* snapshots) must remain untouched.
+        // Re-run with an active Phase 2 eviction pass (`Some(0)` over fresh
+        // surviving snapshots): only the older snapshot is evicted (floor = 1
+        // for the active secret), and all protected entries remain untouched.
+        write_snapshot(&snap_dir, 9_990_000, b"fresh-1");
+        write_snapshot(&snap_dir, 9_995_000, b"fresh-2");
         let out_p2 = sweep_secret_snapshots(base, &policy, Some(0), None, now);
-        assert_eq!(out_p2.global_evicted_files, 0);
+        assert_eq!(out_p2.global_evicted_files, 1);
+        assert_eq!(list_snapshots(&snap_dir).unwrap().len(), 1);
         assert_eq!(fs::read(d_dir.join(&s_enc)).unwrap(), b"live-secret");
         assert_eq!(fs::read(d_dir.join(".keys")).unwrap(), b"key-registry");
         assert_eq!(fs::read(base.join("node_kek")).unwrap(), b"kek-bytes");

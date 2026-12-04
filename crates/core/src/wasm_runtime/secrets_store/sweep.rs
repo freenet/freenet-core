@@ -213,11 +213,11 @@ pub fn wall_clock_unix_secs() -> u64 {
 /// `None` if the marker is absent or unreadable/corrupt.
 ///
 /// A missing OR unparseable marker returns `None`. The caller
-/// ([`reclaim_inactive_users`]) treats `None` CONSERVATIVELY — it does NOT
+/// ([`reclaim_inactive_users`]) treats `None` CONSERVATIVELY: it does NOT
 /// reclaim a user whose marker it cannot read, because "no readable activity
-/// record" must never be interpreted as "definitely inactive". (A user that has
-/// secrets but somehow no marker is left alone rather than risking deletion of
-/// live data; the marker is (re)written on their next request anyway.)
+/// record" must never be interpreted as "definitely inactive". (Unmarked users
+/// discovered on disk are seeded with a full `ttl` grace period before
+/// eligibility; corrupt/unreadable markers remain untouched and skipped.)
 pub(super) fn read_user_last_seen(base_path: &Path, user_id: &UserId) -> Option<u64> {
     let path = user_activity_dir(base_path, user_id).join(LAST_SEEN_FILE);
     let raw = fs::read_to_string(&path).ok()?;
@@ -290,8 +290,32 @@ pub fn stamp_user_last_seen(
 /// A missing `<base>/users/` dir ⇒ no hosted users ⇒ empty. Any other read
 /// error is logged and treated as empty for THIS pass (the sweep retries next
 /// interval) rather than aborting the node.
+/// Return `true` iff `path` exists as a real directory (never following symlinks).
+fn is_real_dir(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|md| md.file_type().is_dir())
+}
+
+/// Return `true` iff `path` is either absent (`NotFound`) or a real directory
+/// (never a symlink or non-directory file).
+fn is_absent_or_real_dir(path: &Path) -> bool {
+    match fs::symlink_metadata(path) {
+        Ok(md) => md.file_type().is_dir(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+        Err(_) => false,
+    }
+}
+
 pub(super) fn enumerate_marked_users(base_path: &Path) -> Vec<UserId> {
     let users_root = base_path.join(USERS_DIR);
+    match fs::symlink_metadata(&users_root) {
+        Ok(md) if md.file_type().is_dir() => {}
+        Ok(_) => return Vec::new(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
+        Err(e) => {
+            tracing::warn!(error = %e, dir = %users_root.display(), "inactive-user sweep: cannot stat users dir");
+            return Vec::new();
+        }
+    }
     let rd = match fs::read_dir(&users_root) {
         Ok(rd) => rd,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
@@ -398,11 +422,20 @@ fn reclaim_user_with_index_rows(
     // (1) disk: remove the per-(delegate,user) secret subtree under EVERY
     // delegate. The dir name is key-only (`DelegateKey::encode()` renders the
     // 32-byte key), so a zero code_hash placeholder produces the correct path.
+    // Guard both `<delegate>/users` and `<delegate>/users/<uid>` with
+    // `is_real_dir` so `remove_dir_all` never traverses a symlink outside
+    // `secrets_dir`.
     for key_bytes in enumerate_delegate_keys(base_path) {
-        let user_dir = base_path
+        let delegate_users_dir = base_path
             .join(DelegateKey::new(key_bytes, CodeHash::from(&[0u8; 32])).encode())
-            .join(USERS_DIR)
-            .join(user_id.encode());
+            .join(USERS_DIR);
+        if !is_real_dir(&delegate_users_dir) {
+            continue;
+        }
+        let user_dir = delegate_users_dir.join(user_id.encode());
+        if !is_real_dir(&user_dir) {
+            continue;
+        }
         match fs::remove_dir_all(&user_dir) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -425,17 +458,20 @@ fn reclaim_user_with_index_rows(
     // tree LAST, so that if we crash before this point the user still has a
     // marker and the next sweep re-evaluates them (and re-runs the idempotent
     // delete) rather than the marker vanishing while secrets linger.
+    let users_root = base_path.join(USERS_DIR);
     let marker_dir = user_activity_dir(base_path, user_id);
-    match fs::remove_dir_all(&marker_dir) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => {
-            tracing::warn!(
-                user_id = %user_id.encode(),
-                dir = %marker_dir.display(),
-                error = %e,
-                "inactive-user reclaim: failed to remove activity-marker dir (will retry next sweep)"
-            );
+    if is_real_dir(&users_root) && is_real_dir(&marker_dir) {
+        match fs::remove_dir_all(&marker_dir) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                tracing::warn!(
+                    user_id = %user_id.encode(),
+                    dir = %marker_dir.display(),
+                    error = %e,
+                    "inactive-user reclaim: failed to remove activity-marker dir (will retry next sweep)"
+                );
+            }
         }
     }
 
@@ -565,13 +601,18 @@ fn discover_unmarked_users_and_clean_legacy_snapshots(base_path: &Path, now: u64
                 );
             }
 
-            // Backfill `.last_seen = now` only when the marker file is absent.
-            let marker_path = user_activity_dir(base_path, &user_id).join(LAST_SEEN_FILE);
-            if matches!(
-                fs::symlink_metadata(&marker_path),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound
-            ) {
-                stamp_user_last_seen(base_path, &user_id, now, 0);
+            // Backfill `.last_seen = now` only when the marker file is absent
+            // and neither `<base>/users` nor `<base>/users/<uid>` is a symlink.
+            let users_root = base_path.join(USERS_DIR);
+            let marker_dir = user_activity_dir(base_path, &user_id);
+            if is_absent_or_real_dir(&users_root) && is_absent_or_real_dir(&marker_dir) {
+                let marker_path = marker_dir.join(LAST_SEEN_FILE);
+                if matches!(
+                    fs::symlink_metadata(&marker_path),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound
+                ) {
+                    stamp_user_last_seen(base_path, &user_id, now, 0);
+                }
             }
         }
     }
