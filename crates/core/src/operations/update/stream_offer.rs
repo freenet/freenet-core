@@ -151,8 +151,9 @@ pub(crate) const INBOUND_OFFER_HANDLER_TIMEOUT: Duration = Duration::from_millis
 /// gets a cached hash and every offer for it pays the read and still streams.
 /// The inbound permit is held for this wait, so the read stays counted: the
 /// contract handler serves the read on its own loop whether or not anyone
-/// waits. The cost is that a held permit refuses other cold offers for that
-/// long (they fall back to the full stream, as all of them did before). The
+/// waits. The cost is that the permit occupies a concurrency slot and its
+/// budget share for that long, and an oversize one refuses every other cold
+/// full-state offer (they fall back to the full stream, as before). The
 /// value is not derived from a measurement; it is a generous ceiling on a
 /// 50 MB read plus queueing on a loaded node.
 pub(crate) const INBOUND_OFFER_LATE_RESULT_WAIT: Duration = Duration::from_secs(10);
@@ -1850,6 +1851,11 @@ mod tests {
             op_manager.stream_offers.inbound_active_len(),
             1,
             "the permit stays held while the read the handler is doing finishes"
+        );
+        assert_eq!(
+            op_manager.stream_offers.inbound_inflight_size(),
+            1,
+            "a full-state read of unknown size is admitted as at least 1 byte"
         );
         assert!(
             notifications.notifications_receiver.try_recv().is_err(),
