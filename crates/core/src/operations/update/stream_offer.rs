@@ -514,6 +514,15 @@ impl StreamOfferRegistry {
     /// Admit an inbound `OfferState` handler task if global concurrency,
     /// per-peer concurrency, and estimated in-flight state size are all within
     /// bounds (call after [`Self::allow_inbound_offer_reply`] has succeeded).
+    ///
+    /// A state larger than the whole in-flight budget is admitted only when
+    /// nothing else is in flight, and then holds the budget alone until its
+    /// permit drops. Refusing it outright made every state above
+    /// [`MAX_INBOUND_OFFER_INFLIGHT_SIZE`] answer `WantState` on a cold hash
+    /// cache, so its sender streamed the full state to a peer that already held
+    /// it. Each such leg also spent the sender's per-contract broadcast budget,
+    /// which then held back the real update for hours (50 MB soak, 2026-12-04).
+    /// Peak read memory is therefore the larger of the budget and one state.
     pub(crate) fn try_admit_inbound_offer(
         self: &Arc<Self>,
         peer: SocketAddr,
@@ -531,10 +540,11 @@ impl StreamOfferRegistry {
             Self::record_saturation(&self.inbound_admit_rejected, "inbound_per_peer_cap", peer);
             return None;
         }
-        if estimated_state_size > self.max_inbound_inflight_size
-            || state.inflight_size.saturating_add(estimated_state_size)
-                > self.max_inbound_inflight_size
-        {
+        let over_budget = state.inflight_size.saturating_add(estimated_state_size)
+            > self.max_inbound_inflight_size;
+        let oversize_alone =
+            estimated_state_size > self.max_inbound_inflight_size && state.inflight_size == 0;
+        if over_budget && !oversize_alone {
             drop(state);
             Self::record_saturation(&self.inbound_admit_rejected, "inbound_size_cap", peer);
             return None;
@@ -1310,8 +1320,19 @@ mod tests {
         let p2 = addr(10_302);
         let t0 = Instant::now();
 
-        // Single state > max_inbound_inflight_size is rejected immediately.
-        assert!(reg.try_admit_inbound_offer(p1, 1_000_001).is_none());
+        // A single state > max_inbound_inflight_size is admitted only alone,
+        // and holds the whole budget until released.
+        let oversize = reg.try_admit_inbound_offer(p1, 1_000_001).unwrap();
+        assert!(reg.try_admit_inbound_offer(p2, 1).is_none());
+        assert!(reg.try_admit_inbound_offer(p2, 1_000_001).is_none());
+        drop(oversize);
+        let small = reg.try_admit_inbound_offer(p2, 1).unwrap();
+        assert!(
+            reg.try_admit_inbound_offer(p1, 1_000_001).is_none(),
+            "an oversize read must not join one already in flight"
+        );
+        drop(small);
+        assert_eq!(reg.inbound_inflight_size(), 0);
 
         assert!(reg.allow_inbound_offer_reply(p1, k1, t0));
         // Same (peer, contract) inside 50ms interval is throttled.
@@ -1625,6 +1646,63 @@ mod tests {
             },
             other => panic!("expected SendNetMessage NodeEvent, got {other:?}"),
         }
+    }
+
+    /// A hosted state larger than `MAX_INBOUND_OFFER_INFLIGHT_SIZE`, offered
+    /// with a matching hash on a cold cache, must be recognised as already
+    /// held. Before the fix the size guard refused it and answered `WantState`,
+    /// so the sender streamed the whole state (50 MB in the 2026-12-04 soak)
+    /// to a peer that already had it.
+    #[tokio::test]
+    async fn oversize_hosted_state_with_matching_hash_answers_already_have() {
+        use std::sync::atomic::Ordering;
+
+        let state_bytes = vec![0x5au8; 4096];
+        let snap_behavior = Arc::new(Mutex::new(HandlerSnapshotBehavior::Ok(
+            state_bytes.clone(),
+            vec![0x22u8; 32],
+        )));
+        let delta_behavior = Arc::new(Mutex::new(HandlerDeltaBehavior::Ok(Vec::new())));
+        let (op_manager, mut notifications, snapshot_queries, _summary, _delta, _guard) =
+            build_offer_test_op_manager(
+                "offer-inbound-oversize",
+                Arc::clone(&snap_behavior),
+                delta_behavior,
+            )
+            .await;
+
+        let key = make_contract_key(12);
+        let recorded_size = (MAX_INBOUND_OFFER_INFLIGHT_SIZE as u64) * 3;
+        let _ = op_manager.ring.host_contract(
+            key,
+            recorded_size,
+            crate::ring::AccessType::Put,
+            crate::ring::HostingCause::Other,
+        );
+        // `committed_state_size` (the handler's size estimate) is read from
+        // the disk tracker, which the test node has no instance of.
+        op_manager
+            .ring
+            .seed_disk_tracker_for_test([(key, recorded_size)]);
+        assert!(
+            op_manager.ring.committed_state_size(&key).unwrap_or(0) as usize
+                > MAX_INBOUND_OFFER_INFLIGHT_SIZE,
+            "the test must exercise a state above the in-flight budget"
+        );
+
+        let tx = Transaction::new::<UpdateMsg>();
+        let peer = addr(18_200);
+        handle_inbound_offer_state(
+            Arc::clone(&op_manager),
+            tx,
+            key,
+            state_blake3_hash(&state_bytes),
+            peer,
+        );
+        let (to, id, got_key, decision) = recv_offer_response(&mut notifications).await;
+        assert_eq!((to, id, got_key), (peer, tx, key));
+        assert_eq!(decision, OfferDecision::AlreadyHave);
+        assert_eq!(snapshot_queries.load(Ordering::Relaxed), 1);
     }
 
     #[tokio::test]
