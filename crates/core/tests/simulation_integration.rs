@@ -7582,6 +7582,13 @@ fn test_late_joiner_receives_current_state() {
 /// holds itself. The one scheduled operation is a PUT from that node, which
 /// stores the contract at the node first, so the contract in its store at
 /// the end would mean an operation ran.
+///
+/// A join barrier for every peer runs before the link barrier, and the test
+/// asserts it was reached: a PUT from a node that has not joined is refused
+/// (`PeerNotJoined`) and stores nothing either, so without it "stored
+/// nothing" could pass with the link barrier broken. Mutation-checked:
+/// deleting the link barrier's early return (so operations fire after the
+/// timeout) makes this test fail on the stored contract.
 #[test_log::test]
 fn test_link_barrier_that_times_out_runs_no_operation_and_names_the_link() {
     use freenet::dev_tool::{NodeLabel, ScheduledOperation, SimOperation};
@@ -7594,6 +7601,7 @@ fn test_link_barrier_that_times_out_runs_no_operation_and_names_the_link() {
     let rt = create_runtime();
     let mut sim = rt.block_on(SimNetwork::new(NETWORK_NAME, 1, 3, 7, 3, 10, 2, SEED));
     let node = NodeLabel::node(NETWORK_NAME, 1);
+    sim.wait_for_join_convergence_before_ops(1.0, Duration::from_secs(60));
     sim.wait_for_links_before_ops(vec![(node.clone(), node.clone())], MAX_WAIT);
 
     let contract = SimOperation::create_test_contract(0x1A);
@@ -7609,7 +7617,7 @@ fn test_link_barrier_that_times_out_runs_no_operation_and_names_the_link() {
     let result = sim.run_controlled_simulation(
         SEED,
         operations,
-        Duration::from_secs(60),
+        Duration::from_secs(120),
         Duration::from_secs(10),
     );
     assert!(
@@ -7618,6 +7626,14 @@ fn test_link_barrier_that_times_out_runs_no_operation_and_names_the_link() {
         result.turmoil_result.err()
     );
 
+    let join = result
+        .join_convergence
+        .expect("the run asked for a join barrier");
+    assert!(
+        join.reached,
+        "premise: every peer joined before the operations were due, so a PUT that \
+         fired would not be refused as PeerNotJoined: {join:?}"
+    );
     let link_wait = result
         .link_wait
         .as_ref()
@@ -25628,9 +25644,11 @@ fn test_quic_native_gateway_join_dead_before_a_frame_goes_legacy_next() {
 /// Returns, per run, how many rescues the broken node collected and how many
 /// native decisions it made after its second.
 ///
-/// `name` is the network name, which feeds the trajectory, so each caller
-/// passes its own: two tests sharing one name share a trace and a fault
-/// injector when `cargo test` runs them in one process.
+/// `name` is the network name. Each caller passes its own so that, when
+/// `cargo test` runs both tests in one process, they do not share a trace or
+/// a fault injector, which are keyed by name. On these runs the name did not
+/// change the outcome: the 384-run sweep under the pinned test's name gave
+/// the same figures as under the other name.
 ///
 /// How many rescues a broken node collects depends on where the seed's joiners
 /// send their CONNECTs, which every change to the join path moves, so both
