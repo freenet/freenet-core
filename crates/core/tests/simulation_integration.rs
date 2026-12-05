@@ -13519,8 +13519,8 @@ fn test_get_retry_reaches_single_host_after_one_timeout() {
 /// the host is silent here for about 15 s (10 s after the GET), short of the
 /// first dark close, and no link to it closes (asserted): an ~80 s silence
 /// (the UDP arm's) closes every path to the host and the GET ends NotFound
-/// before the host returns, which is the dark rule working, not a retry
-/// defect (#6492). The requester's GET records no timeout here, so the
+/// before the host returns: the dark-path rule closing every path, tracked
+/// in #6637. The requester's GET records no timeout here, so the
 /// timeout premise of the UDP arm is not asserted; which mechanism ends the
 /// first attempt is not pinned. What this pins, on a network that formed
 /// native connections: the requester's one GET outlasts the 5 s operation
