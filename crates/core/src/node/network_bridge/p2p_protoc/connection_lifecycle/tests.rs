@@ -8165,9 +8165,9 @@ fn joiners_behind_one_address_recover_from_saturation_native() {
 /// Today's production join path until gateways are marked native. Over UDP an
 /// eviction is silent, so evictions stay few. Seed 2: 120 s, 8 evictions, at
 /// most 1 of one joiner, in both builds (270 s, 11, 1 or 205 s, 9, 1 after
-/// #6576). Seed 1: 240 s, 16, 2 or 90 s, 8, 1; seed 3 before #6618: 70 s, 7,
-/// 1. The bounds are twice the slowest seed-2 measurement (after #6576) and
-/// twice the largest counts seen on it. The premise bound of 90 s is against
+/// #6576). Seed 1: 240 s, 16, 2 or 90 s, 8, 1; seed 3 before #6618: 70 s,
+/// 7, 1. The bounds are twice the slowest seed-2 measurement (after #6576)
+/// and twice the largest counts seen on it. The premise bound of 90 s is against
 /// 70 s for the same run at max_connections 16, in both builds.
 #[test]
 fn joiners_behind_one_address_recover_from_saturation_on_udp_gateway_joins() {
