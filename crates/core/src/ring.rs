@@ -2347,6 +2347,10 @@ impl Ring {
             snapshot.hosting_resident_overhead_bytes = Some(hosting.resident_overhead_bytes);
             snapshot.hosting_resident_overhead_evictions_total =
                 Some(hosting.resident_overhead_evictions_total);
+            // Rate-capped passes (#6632): climbing means the resident budget
+            // fell well below what this peer hosts and eviction is being paced.
+            snapshot.hosting_resident_overhead_eviction_deferrals_total =
+                Some(hosting.resident_overhead_eviction_deferrals_total);
             snapshot.hosting_resident_overhead_evicted_charged_bytes_total =
                 Some(hosting.resident_overhead_evicted_charged_bytes_total);
             // All neighbour-record bytes, hosted or not (#5647): compared with
@@ -13930,8 +13934,10 @@ mod hosting_stats_mirror_source_tests {
     /// scrape below can only under-count (a declaration shape it cannot parse),
     /// and a floor set below the true count lets exactly that go unnoticed.
     /// Adding a field means bumping this deliberately AND mirroring the field.
-    // 20 since idle-TTL eviction added `idle_ttl_evictions_total`.
-    const EXPECTED_HOSTING_CACHE_STATS_FIELDS: usize = 20;
+    // 20 since idle-TTL eviction added `idle_ttl_evictions_total`; 21 since
+    // the resident eviction rate cap (#6632) added
+    // `resident_overhead_eviction_deferrals_total`.
+    const EXPECTED_HOSTING_CACHE_STATS_FIELDS: usize = 21;
 
     fn production_source() -> &'static str {
         const FULL: &str = include_str!("ring.rs");

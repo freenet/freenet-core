@@ -493,6 +493,13 @@ pub(crate) struct HostingCacheStats {
     /// [`HostingCache::resident_overhead_evictions_total`] for the exact
     /// semantics (may overlap with [`Self::budget_evictions_total`]).
     pub resident_overhead_evictions_total: u64,
+    /// Monotonic count of eviction passes that stopped while still over the
+    /// resident-overhead budget because the per-window rate cap was spent
+    /// (#6632). A pass, not a contract: a node paced through a large budget drop
+    /// counts one per arrival or sweep until it is back under budget. Nonzero
+    /// and climbing means the resident budget fell well below what the peer
+    /// hosts; see [`MAX_RESIDENT_NET_EVICTIONS_PER_WINDOW`].
+    pub resident_overhead_eviction_deferrals_total: u64,
     /// Monotonic sum of the resident bytes CHARGED to contracts at the moment
     /// resident-overhead pressure evicted them (#5647): what the accounting
     /// stopped counting, not a measurement of memory released. The
@@ -1227,6 +1234,11 @@ pub struct HostingCache<T: TimeSource> {
     /// hosted contracts hold, not just state bytes, is shaping retention. See
     /// [`HostingCacheStats::resident_overhead_evictions_total`].
     resident_overhead_evictions_total: u64,
+    /// See [`HostingCacheStats::resident_overhead_eviction_deferrals_total`].
+    resident_overhead_eviction_deferrals_total: u64,
+    /// Current window of the resident-only eviction rate cap (#6632); `None`
+    /// until the first resident-only eviction decision.
+    resident_eviction_window: Option<ResidentEvictionWindow>,
     /// Monotonic sum of the resident bytes charged to contracts evicted while
     /// resident-overhead pressure was active (#5647): [`HOSTED_ENTRY_BYTES`]
     /// plus the entry's charged interest bytes, per victim. See
@@ -1542,6 +1554,62 @@ pub(crate) const MIN_CO_HOST_CONNECTION_AGE_FOR_IDLE_EVICTION: Duration =
 /// `ChangeInterests`.
 pub(crate) const MAX_IDLE_EVICTIONS_PER_SWEEP: usize = 64;
 
+/// Most contracts that resident-overhead pressure ALONE may shed per
+/// [`RESIDENT_EVICTION_WINDOW`], NET of the contracts this peer began hosting
+/// in the same window (#6632).
+///
+/// Without a cap, a drop in the resident-overhead budget is applied in one
+/// pass: v0.2.172 (#6527) dropped desktop budgets to their 64 MiB floor and
+/// the largest holders deleted 4k-30k hosted copies each within minutes of
+/// upgrading. Paced at 64 a minute, a 30k-contract drop takes about eight
+/// hours, long enough for the post-release hosting-capacity check to see it.
+///
+/// Net of admissions, because `evict_over_budget` also runs on every arrival
+/// (`host_contract`): an eviction-only cap would let a peer admitting more than
+/// 64 contracts a minute grow without bound while over budget. Offsetting
+/// admissions keeps steady-state churn unthrottled and paces only the backlog.
+///
+/// Evictions where the state-byte (disk) axis is also over budget are not
+/// capped, so disk use stays bounded, and neither is the
+/// [`MemoryPressure::Overflow`] valve.
+///
+/// Consequences to keep in view:
+/// - The hosted set shrinks by up to the cap NET per window whatever the
+///   arrival rate: each arrival is offset by one eviction on top of the base
+///   allowance. So a backlog of B excess contracts takes about
+///   `B / MAX_RESIDENT_NET_EVICTIONS_PER_WINDOW` windows (30k: about eight
+///   hours), and the peer stays over its resident budget for that long.
+/// - Windows are fixed, not sliding, so up to twice the cap can go in quick
+///   succession across a window boundary.
+/// - Resident growth from neighbour summaries (`interest_bytes`) has no
+///   matching admission, so shedding for it is paced too. That memory is
+///   bounded by the summary trim, not by this cap.
+///
+/// Interim safeguard, not retention policy: it paces a shed without judging
+/// whether the shed is warranted. Remove it when the resident-overhead proxy
+/// stops driving eviction (the hosting-retention redesign, #6636).
+pub(crate) const MAX_RESIDENT_NET_EVICTIONS_PER_WINDOW: u64 = 64;
+
+/// Window over which [`MAX_RESIDENT_NET_EVICTIONS_PER_WINDOW`] applies. Measured
+/// in elapsed time, never in passes: `evict_over_budget` runs on every arrival
+/// as well as on the periodic sweep, so a per-pass cap would not bound the rate.
+pub(crate) const RESIDENT_EVICTION_WINDOW: Duration = Duration::from_secs(60);
+
+/// Accounting for the current [`RESIDENT_EVICTION_WINDOW`] (#6632).
+#[derive(Clone, Copy, Debug)]
+struct ResidentEvictionWindow {
+    start: Instant,
+    /// Total hosting begins (all causes) when the window opened; admissions in
+    /// the window are the difference from the current total.
+    begins_at_start: u64,
+    /// Resident-only evictions taken in this window.
+    evicted: u64,
+    /// Whether this window has already logged that the cap paused eviction.
+    /// Arrivals keep re-entering the eviction pass while the peer is over
+    /// budget, so without this the pause line would be written per arrival.
+    pause_logged: bool,
+}
+
 /// Minimum continuous duration (6 minutes, strictly longer than the 5-minute
 /// `INTEREST_HEARTBEAT_INTERVAL` full-set `NeighborHosting` refresh) over which
 /// an idle contract must retain its closer-co-host quorum before idle-TTL
@@ -1588,6 +1656,8 @@ impl<T: TimeSource> HostingCache<T> {
             interest_bytes_total: 0,
             interest_bytes_provider: None,
             resident_overhead_evictions_total: 0,
+            resident_overhead_eviction_deferrals_total: 0,
+            resident_eviction_window: None,
             resident_overhead_evicted_charged_bytes_total: 0,
             resident_overhead_breach_since: None,
             eviction_victim_counts: [[0; STATE_SIZE_BUCKET_COUNT]; 3],
@@ -1702,9 +1772,12 @@ impl<T: TimeSource> HostingCache<T> {
     /// so the manager tears down its subscription state. Overflow-pressure
     /// evictions additionally increment [`Self::oom_valve_evictions_total`].
     ///
-    /// Eviction stops as soon as `current_bytes <= budget_bytes`. Returns the
-    /// evicted contracts; the generation is captured atomically under the cache's
-    /// write lock so the `EvictContract` deletion-time guard can detect a re-host
+    /// Eviction stops as soon as both axes are back within budget, or, when
+    /// resident overhead is the only axis over budget under
+    /// [`MemoryPressure::AtCapacity`], when the per-window rate cap is spent
+    /// ([`MAX_RESIDENT_NET_EVICTIONS_PER_WINDOW`], #6632): the ranking is the
+    /// same, only paced. Returns the evicted contracts; the generation is
+    /// captured atomically under the cache's write lock so the `EvictContract` deletion-time guard can detect a re-host
     /// that races with this eviction (see `RuntimePool::remove_contract`).
     ///
     /// do NOT revert to byte-only / recency-only LRU as the PRIMARY key — see
@@ -1731,6 +1804,38 @@ impl<T: TimeSource> HostingCache<T> {
             return Vec::new();
         }
 
+        // Rate cap on resident-only evictions (#6632). Only the resident axis is
+        // over budget here (the state-byte axis is within it), so if this
+        // window's allowance is spent there is nothing this pass may do. Return
+        // before the sweep-entry log below: a node paced through a large budget
+        // drop stays over budget for hours, and that line would otherwise fire
+        // on every arrival.
+        let rate_capped = matches!(pressure, MemoryPressure::AtCapacity);
+        let cap_now = self.time_source.now();
+        if rate_capped
+            && self.current_bytes <= self.budget_bytes
+            && self.resident_eviction_allowance(cap_now) == 0
+        {
+            self.resident_overhead_eviction_deferrals_total = self
+                .resident_overhead_eviction_deferrals_total
+                .saturating_add(1);
+            return Vec::new();
+        }
+        // While a window's allowance has been spent and its pause logged, every
+        // arrival still re-enters this pass (its own admission adds one to the
+        // allowance, so it evicts one victim). Those passes are routine pacing,
+        // not news: keep them out of the log so an hours-long paced shed costs
+        // a bounded number of lines per window rather than several per arrival.
+        let paced_quietly = rate_capped
+            && self.current_bytes <= self.budget_bytes
+            && self
+                .resident_eviction_window
+                .is_some_and(|w| w.pause_logged);
+        // Set when the rate cap, not the budget, ended this pass; suppresses the
+        // op-scoped backstop warning below, which would otherwise read every
+        // paced arrival as the pathological case.
+        let mut stopped_by_rate_cap = false;
+
         // Visibility for the axis this run actually triggered on (#5325):
         // the hosting cache previously logged neither its budget nor its
         // current usage at any level, so an OOM investigation had no signal
@@ -1749,17 +1854,20 @@ impl<T: TimeSource> HostingCache<T> {
         // per SWEEP (not once per evicted contract), so a chronically
         // over-budget node logs at most once per periodic-sweep cadence
         // (`CLEANUP_INTERVAL`, currently 5s), not a line per contract.
-        tracing::info!(
-            current_bytes = self.current_bytes,
-            budget_bytes = self.budget_bytes,
-            contract_count = self.contracts.len(),
-            resident_overhead_bytes = self.resident_overhead_bytes(),
-            resident_overhead_budget_bytes = self.resident_overhead_budget_bytes,
-            "hosting cache over budget; running eviction sweep"
-        );
+        if !paced_quietly {
+            tracing::info!(
+                current_bytes = self.current_bytes,
+                budget_bytes = self.budget_bytes,
+                contract_count = self.contracts.len(),
+                resident_overhead_bytes = self.resident_overhead_bytes(),
+                resident_overhead_budget_bytes = self.resident_overhead_budget_bytes,
+                "hosting cache over budget; running eviction sweep"
+            );
+        }
 
         // Collect eviction-eligible entries with their ordering keys, then evict
-        // lowest-priority first until back under budget. O(n log n) per
+        // lowest-priority first until back under budget (or until the resident
+        // rate cap pauses a resident-only shed, #6632). O(n log n) per
         // over-budget event; n is the hosted-contract count (hundreds to ~1k),
         // and this only runs when actually over budget.
         //
@@ -1832,7 +1940,40 @@ impl<T: TimeSource> HostingCache<T> {
             // captured alongside for the per-victim log line below.
             let resident_pressure_active = self.resident_overhead_over_budget();
             let state_byte_pressure_active = self.current_bytes > self.budget_bytes;
+            // Only an eviction that resident pressure ALONE is driving counts
+            // against the rate cap (#6632); disk-budget evictions stay uncapped.
+            let resident_only =
+                rate_capped && resident_pressure_active && !state_byte_pressure_active;
+            if resident_only && self.resident_eviction_allowance(cap_now) == 0 {
+                self.resident_overhead_eviction_deferrals_total = self
+                    .resident_overhead_eviction_deferrals_total
+                    .saturating_add(1);
+                // At most once per window: arrivals offset by an eviction reach
+                // this point on every pass while the peer is over budget.
+                let first_pause = self
+                    .resident_eviction_window
+                    .as_mut()
+                    .is_some_and(|w| !std::mem::replace(&mut w.pause_logged, true));
+                if first_pause {
+                    tracing::info!(
+                        contract_count = self.contracts.len(),
+                        resident_overhead_bytes = self.resident_overhead_bytes(),
+                        resident_overhead_budget_bytes = self.resident_overhead_budget_bytes,
+                        window_secs = RESIDENT_EVICTION_WINDOW.as_secs(),
+                        max_net_evictions = MAX_RESIDENT_NET_EVICTIONS_PER_WINDOW,
+                        "resident-overhead eviction paused by the per-window rate cap (#6632); \
+                         the peer stays over its resident budget until later windows"
+                    );
+                }
+                stopped_by_rate_cap = true;
+                break;
+            }
             if let Some(entry) = self.contracts.remove(&key) {
+                if resident_only {
+                    if let Some(window) = self.resident_eviction_window.as_mut() {
+                        window.evicted = window.evicted.saturating_add(1);
+                    }
+                }
                 let was_in_use = local + downstream > 0;
                 self.current_bytes = self.current_bytes.saturating_sub(entry.size_bytes);
                 self.interest_bytes_total = self
@@ -1861,21 +2002,26 @@ impl<T: TimeSource> HostingCache<T> {
                     let last_genuine_access_secs_ago = entry
                         .last_genuine_access
                         .map(|at| now.saturating_duration_since(at).as_secs());
-                    tracing::info!(
-                        contract = %key,
-                        local_subscriptions = local,
-                        downstream_subscribers = downstream,
-                        read_count = entry.read_count,
-                        last_genuine_access_secs_ago,
-                        state_bytes = entry.size_bytes,
-                        interest_bytes = entry.interest_bytes,
-                        state_byte_pressure_also_active = state_byte_pressure_active,
-                        "resident-overhead pressure evicted a contract (#5325) — \
-                         local_subscriptions/downstream_subscribers should be 0 \
-                         and last_genuine_access_secs_ago should be large (or \
-                         absent = never accessed this run) for this to be a \
-                         correct, low-demand victim"
-                    );
+                    // A subscribed victim is logged even while pacing quietly:
+                    // shedding real demand is exactly what this line exists to
+                    // make visible.
+                    if !paced_quietly || was_in_use {
+                        tracing::info!(
+                            contract = %key,
+                            local_subscriptions = local,
+                            downstream_subscribers = downstream,
+                            read_count = entry.read_count,
+                            last_genuine_access_secs_ago,
+                            state_bytes = entry.size_bytes,
+                            interest_bytes = entry.interest_bytes,
+                            state_byte_pressure_also_active = state_byte_pressure_active,
+                            "resident-overhead pressure evicted a contract (#5325) — \
+                             local_subscriptions/downstream_subscribers should be 0 \
+                             and last_genuine_access_secs_ago should be large (or \
+                             absent = never accessed this run) for this to be a \
+                             correct, low-demand victim"
+                        );
+                    }
                 }
                 self.record_eviction_victim(usize::from(was_in_use), entry.size_bytes);
                 // Field falsifier for the single riskiest new behavior: shedding a
@@ -1948,6 +2094,7 @@ impl<T: TimeSource> HostingCache<T> {
         if self.current_bytes > self.budget_bytes || self.resident_overhead_over_budget() {
             if let Some(protected_key) = protected {
                 if matches!(pressure, MemoryPressure::AtCapacity)
+                    && !stopped_by_rate_cap
                     && self.contracts.contains_key(protected_key)
                 {
                     tracing::warn!(
@@ -2644,6 +2791,34 @@ impl<T: TimeSource> HostingCache<T> {
         self.resident_overhead_bytes() > self.resident_overhead_budget_bytes
     }
 
+    /// Resident-only evictions still allowed in the current
+    /// [`RESIDENT_EVICTION_WINDOW`] (#6632): [`MAX_RESIDENT_NET_EVICTIONS_PER_WINDOW`]
+    /// plus the contracts this peer began hosting in the window, minus the
+    /// resident-only evictions already taken. Opens a new window when the
+    /// current one has elapsed (or none exists yet).
+    fn resident_eviction_allowance(&mut self, now: Instant) -> u64 {
+        let begins = self
+            .hosting_begins
+            .iter()
+            .fold(0u64, |acc, n| acc.saturating_add(*n));
+        let window = match self.resident_eviction_window {
+            Some(w) if now.saturating_duration_since(w.start) < RESIDENT_EVICTION_WINDOW => w,
+            _ => {
+                let w = ResidentEvictionWindow {
+                    start: now,
+                    begins_at_start: begins,
+                    evicted: 0,
+                    pause_logged: false,
+                };
+                self.resident_eviction_window = Some(w);
+                w
+            }
+        };
+        MAX_RESIDENT_NET_EVICTIONS_PER_WINDOW
+            .saturating_add(begins.saturating_sub(window.begins_at_start))
+            .saturating_sub(window.evicted)
+    }
+
     /// Whether resident-overhead pressure is SUSTAINED enough to act as an
     /// eviction trigger (#5325 PR review, Must-Fix #1) — the second half of
     /// `evict_over_budget`'s "am I over budget" predicate, alongside
@@ -2721,6 +2896,8 @@ impl<T: TimeSource> HostingCache<T> {
             resident_overhead_budget_bytes: self.resident_overhead_budget_bytes,
             resident_overhead_bytes: self.resident_overhead_bytes(),
             resident_overhead_evictions_total: self.resident_overhead_evictions_total,
+            resident_overhead_eviction_deferrals_total: self
+                .resident_overhead_eviction_deferrals_total,
             resident_overhead_evicted_charged_bytes_total: self
                 .resident_overhead_evicted_charged_bytes_total,
         }
@@ -5538,6 +5715,319 @@ mod tests {
         assert_eq!(stats.resident_overhead_bytes, 10 * HOSTED_ENTRY_BYTES);
     }
 
+    /// Fill a cache with `n` zero-subscriber contracts under a resident budget
+    /// of `budget_entries` hosted entries, then let the breach become sustained
+    /// so the next pass may evict. Nothing evicts during the fill: the
+    /// sustained-breach gate holds the resident axis back.
+    fn over_resident_budget(
+        n: u32,
+        budget_entries: u64,
+    ) -> (HostingCache<SharedMockTimeSource>, SharedMockTimeSource) {
+        let (mut cache, clock) = make_cache(GIB);
+        cache.set_resident_overhead_budget_bytes(budget_entries * HOSTED_ENTRY_BYTES);
+        for i in 0..n {
+            cache.record_access(make_key_u32(i), 10, AccessType::Put, 1, |_| (0, 0));
+        }
+        assert_eq!(cache.len(), n as usize, "the fill must not evict");
+        clock.advance_time(RESIDENT_OVERHEAD_SUSTAINED_WINDOW / 2 + Duration::from_secs(1));
+        (cache, clock)
+    }
+
+    /// #6632 regression: a resident budget that drops far below the hosted set
+    /// is shed at most [`MAX_RESIDENT_NET_EVICTIONS_PER_WINDOW`] per
+    /// [`RESIDENT_EVICTION_WINDOW`], not in one pass. Before the cap, v0.2.172's
+    /// budget drop deleted up to 30k hosted copies per peer in a single sweep.
+    #[test]
+    fn resident_budget_drop_is_shed_at_the_capped_rate_not_in_one_pass() {
+        let cap = MAX_RESIDENT_NET_EVICTIONS_PER_WINDOW as usize;
+        let (mut cache, clock) = over_resident_budget(200, 10);
+
+        let first = cache.sweep_expired(|_: &ContractKey| (0, 0), MemoryPressure::AtCapacity);
+        assert_eq!(first.len(), cap, "one window sheds exactly the cap");
+        assert_eq!(cache.len(), 200 - cap);
+        assert_eq!(cache.stats().resident_overhead_evictions_total, cap as u64);
+        assert_eq!(
+            cache.stats().resident_overhead_eviction_deferrals_total,
+            1,
+            "the pass that spent the allowance while still over budget is counted"
+        );
+
+        // Same window: the allowance is spent, so a further pass sheds nothing
+        // and is counted as deferred.
+        clock.advance_time(RESIDENT_EVICTION_WINDOW - Duration::from_secs(1));
+        let second = cache.sweep_expired(|_: &ContractKey| (0, 0), MemoryPressure::AtCapacity);
+        assert!(
+            second.is_empty(),
+            "no more evictions inside the spent window"
+        );
+        assert_eq!(cache.stats().resident_overhead_eviction_deferrals_total, 2);
+
+        // Next window: another `cap`.
+        clock.advance_time(Duration::from_secs(1));
+        let third = cache.sweep_expired(|_: &ContractKey| (0, 0), MemoryPressure::AtCapacity);
+        assert_eq!(third.len(), cap);
+        assert_eq!(cache.len(), 200 - 2 * cap);
+
+        // Eventually back to the budget, and the paced passes stop there.
+        for _ in 0..4 {
+            clock.advance_time(RESIDENT_EVICTION_WINDOW);
+            cache.sweep_expired(|_: &ContractKey| (0, 0), MemoryPressure::AtCapacity);
+        }
+        assert_eq!(cache.len(), 10, "pacing delays the shed, never prevents it");
+        let deferrals = cache.stats().resident_overhead_eviction_deferrals_total;
+        clock.advance_time(RESIDENT_EVICTION_WINDOW);
+        cache.sweep_expired(|_: &ContractKey| (0, 0), MemoryPressure::AtCapacity);
+        assert_eq!(
+            cache.stats().resident_overhead_eviction_deferrals_total,
+            deferrals,
+            "an in-budget pass is not a deferral"
+        );
+    }
+
+    /// #6632: the cap is NET of admissions. `evict_over_budget` also runs on
+    /// every arrival, so an eviction-only cap would let a node that keeps
+    /// admitting grow without bound while over its resident budget. Arrivals
+    /// inside a spent window must each be offset by an eviction.
+    #[test]
+    fn resident_rate_cap_offsets_admissions_so_the_hosted_set_cannot_grow() {
+        let cap = MAX_RESIDENT_NET_EVICTIONS_PER_WINDOW as usize;
+        let (mut cache, _clock) = over_resident_budget(200, 10);
+        cache.sweep_expired(|_: &ContractKey| (0, 0), MemoryPressure::AtCapacity);
+        assert_eq!(cache.len(), 200 - cap, "allowance spent for this window");
+
+        let deferrals = cache.stats().resident_overhead_eviction_deferrals_total;
+        for i in 1000..1100u32 {
+            cache.record_access(make_key_u32(i), 10, AccessType::Put, 1, |_| (0, 0));
+        }
+        assert_eq!(
+            cache.len(),
+            200 - cap,
+            "100 arrivals in a spent window must each be offset by an eviction"
+        );
+        assert_eq!(
+            cache.stats().resident_overhead_eviction_deferrals_total,
+            deferrals + 100,
+            "each arrival's pass stops at the cap while still over budget"
+        );
+    }
+
+    /// #6632: within one window, arrivals interleaved with periodic sweeps
+    /// still leave the set exactly one cap smaller. Each arrival adds one to
+    /// the allowance and takes one victim, so the backlog drains at the cap
+    /// whatever the arrival rate (it is not held flat while arrivals continue).
+    #[test]
+    fn arrivals_interleaved_with_sweeps_drain_the_cap_net_per_window() {
+        let cap = MAX_RESIDENT_NET_EVICTIONS_PER_WINDOW as usize;
+        let (mut cache, clock) = over_resident_budget(200, 10);
+        // Open the window first, so every arrival below falls inside it and is
+        // credited (an arrival that itself opens a window is counted in the
+        // window's starting total, an off-by-one with no practical effect).
+        assert_eq!(
+            cache.resident_eviction_allowance(clock.now()),
+            MAX_RESIDENT_NET_EVICTIONS_PER_WINDOW
+        );
+        for round in 0..10u32 {
+            for j in 0..10u32 {
+                cache.record_access(
+                    make_key_u32(1000 + round * 10 + j),
+                    10,
+                    AccessType::Put,
+                    1,
+                    |_| (0, 0),
+                );
+            }
+            cache.sweep_expired(|_: &ContractKey| (0, 0), MemoryPressure::AtCapacity);
+            clock.advance_time(Duration::from_secs(5));
+        }
+        assert_eq!(
+            cache.len(),
+            200 - cap,
+            "100 arrivals and 10 sweeps inside one window: net shrink is exactly the cap"
+        );
+    }
+
+    /// #6632: an hours-long paced shed must not log on every arrival. Once a
+    /// window's pause has been logged, arrivals (each offset by one eviction)
+    /// emit no sweep-entry line, no per-victim line, and no op-scoped backstop
+    /// warning, which would misreport routine pacing as the pathological case.
+    #[test]
+    fn paced_arrivals_do_not_log_per_arrival() {
+        let (mut cache, clock) = over_resident_budget(200, 10);
+        let count =
+            |logs: &[String], needle: &str| logs.iter().filter(|l| l.contains(needle)).count();
+        let noisy = |l: &String| {
+            l.contains("running eviction sweep")
+                || l.contains("resident-overhead pressure evicted")
+                || l.contains("op-scoped backstop")
+                || l.contains("paused by the per-window rate cap")
+        };
+
+        let (logs, guard) = crate::util::test_log_capture::install();
+
+        // Positive control: the first pass of a window is NOT quiet, so the
+        // capture must see its lines. Without this, a blind capture or a
+        // reworded message would let the quiet assertion below pass vacuously.
+        cache.sweep_expired(|_: &ContractKey| (0, 0), MemoryPressure::AtCapacity);
+        let after_first = {
+            let l = logs.lock().unwrap();
+            assert_eq!(count(&l, "running eviction sweep"), 1, "captured: {l:?}");
+            assert_eq!(count(&l, "paused by the per-window rate cap"), 1);
+            assert_eq!(
+                count(&l, "resident-overhead pressure evicted"),
+                MAX_RESIDENT_NET_EVICTIONS_PER_WINDOW as usize
+            );
+            l.len()
+        };
+
+        // Paced arrivals in the spent window: each is offset by one eviction
+        // and logs nothing.
+        for i in 1000..1020u32 {
+            cache.record_access(make_key_u32(i), 10, AccessType::Put, 1, |_| (0, 0));
+        }
+        assert_eq!(
+            cache.len(),
+            200 - MAX_RESIDENT_NET_EVICTIONS_PER_WINDOW as usize
+        );
+        let after_arrivals = {
+            let l = logs.lock().unwrap();
+            let quiet: Vec<_> = l[after_first..].iter().filter(|x| noisy(x)).collect();
+            assert!(
+                quiet.is_empty(),
+                "20 paced arrivals logged {} eviction lines: {quiet:?}",
+                quiet.len()
+            );
+            l.len()
+        };
+
+        // The next window logs its pause again, exactly once.
+        clock.advance_time(RESIDENT_EVICTION_WINDOW);
+        cache.sweep_expired(|_: &ContractKey| (0, 0), MemoryPressure::AtCapacity);
+        drop(guard);
+        let l = logs.lock().unwrap();
+        assert_eq!(
+            count(&l[after_arrivals..], "paused by the per-window rate cap"),
+            1,
+            "a new window logs its pause once"
+        );
+    }
+
+    /// #6632: quiet pacing never hides the shedding of a SUBSCRIBED contract.
+    /// When only subscribed incumbents remain, each paced arrival sheds a
+    /// subscribed incumbent, and that per-victim line must still be logged.
+    #[test]
+    fn paced_shedding_of_a_subscribed_contract_is_still_logged() {
+        // Incumbents (keys 0..200) carry a local subscription; arrivals do not.
+        let counts = |k: &ContractKey| {
+            if (0..200u32).any(|i| make_key_u32(i) == *k) {
+                (1, 0)
+            } else {
+                (0, 0)
+            }
+        };
+        let (mut cache, _clock) = over_resident_budget(200, 10);
+        cache.sweep_expired(counts, MemoryPressure::AtCapacity);
+        assert!(
+            cache
+                .resident_eviction_window
+                .is_some_and(|w| w.pause_logged)
+        );
+
+        let (logs, guard) = crate::util::test_log_capture::install();
+        // The arrival is protected, so its one-victim allowance falls on a
+        // subscribed incumbent.
+        cache.record_access(make_key_u32(1000), 10, AccessType::Put, 1, counts);
+        drop(guard);
+        assert_eq!(
+            cache.stats().subscribed_evictions_total,
+            MAX_RESIDENT_NET_EVICTIONS_PER_WINDOW + 1
+        );
+        let l = logs.lock().unwrap();
+        let victim_lines: Vec<_> = l
+            .iter()
+            .filter(|x| x.contains("resident-overhead pressure evicted"))
+            .collect();
+        assert_eq!(victim_lines.len(), 1, "captured: {l:?}");
+        assert!(victim_lines[0].contains("local_subscriptions=1"));
+    }
+
+    /// #6632: the pause log fires once per window, and a new window may log
+    /// it again.
+    #[test]
+    fn pause_log_flag_resets_when_the_window_rolls_over() {
+        let (mut cache, clock) = over_resident_budget(200, 10);
+        cache.sweep_expired(|_: &ContractKey| (0, 0), MemoryPressure::AtCapacity);
+        assert!(
+            cache
+                .resident_eviction_window
+                .is_some_and(|w| w.pause_logged)
+        );
+        clock.advance_time(RESIDENT_EVICTION_WINDOW);
+        assert_eq!(
+            cache.resident_eviction_allowance(clock.now()),
+            MAX_RESIDENT_NET_EVICTIONS_PER_WINDOW
+        );
+        assert!(
+            cache
+                .resident_eviction_window
+                .is_some_and(|w| !w.pause_logged),
+            "a fresh window has not logged its pause yet"
+        );
+    }
+
+    /// #6632: admissions credit only the window they happened in. Arrivals in
+    /// one window must not enlarge the next window's allowance.
+    #[test]
+    fn admissions_do_not_carry_into_the_next_window() {
+        let cap = MAX_RESIDENT_NET_EVICTIONS_PER_WINDOW as usize;
+        let (mut cache, clock) = over_resident_budget(200, 10);
+        cache.sweep_expired(|_: &ContractKey| (0, 0), MemoryPressure::AtCapacity);
+        for i in 1000..1005u32 {
+            cache.record_access(make_key_u32(i), 10, AccessType::Put, 1, |_| (0, 0));
+        }
+        assert_eq!(cache.len(), 200 - cap);
+
+        clock.advance_time(RESIDENT_EVICTION_WINDOW);
+        let next = cache.sweep_expired(|_: &ContractKey| (0, 0), MemoryPressure::AtCapacity);
+        assert_eq!(
+            next.len(),
+            cap,
+            "the new window allows exactly the cap, not the cap plus last window's arrivals"
+        );
+    }
+
+    /// #6632: the `Overflow` valve is not rate-capped. A resident-only breach
+    /// under `Overflow` is shed to the budget in one pass, even with the
+    /// window's allowance spent.
+    #[test]
+    fn overflow_pressure_is_not_rate_capped() {
+        let cap = MAX_RESIDENT_NET_EVICTIONS_PER_WINDOW as usize;
+        let (mut cache, _clock) = over_resident_budget(200, 10);
+        cache.sweep_expired(|_: &ContractKey| (0, 0), MemoryPressure::AtCapacity);
+        assert_eq!(cache.len(), 200 - cap, "allowance spent");
+        let evicted = cache.sweep_expired(|_: &ContractKey| (0, 0), MemoryPressure::Overflow);
+        assert_eq!(evicted.len(), 200 - cap - 10);
+        assert_eq!(cache.len(), 10);
+    }
+
+    /// #6632: only evictions that resident pressure ALONE drives are capped.
+    /// When the state-byte (disk) budget is also exceeded, eviction is not
+    /// paced, so disk use stays bounded.
+    #[test]
+    fn state_byte_pressure_is_not_rate_capped() {
+        let (mut cache, _clock) = over_resident_budget(200, 10);
+        // 10-byte contracts: a 1,000-byte state budget holds 100 of them.
+        cache.set_budget_bytes(1_000);
+        let evicted = cache.sweep_expired(|_: &ContractKey| (0, 0), MemoryPressure::AtCapacity);
+        // 100 uncapped disk-driven evictions, then a full resident-only window
+        // (disk evictions must not be charged to it).
+        assert_eq!(
+            evicted.len(),
+            100 + MAX_RESIDENT_NET_EVICTIONS_PER_WINDOW as usize,
+            "disk evictions are uncapped and not charged to the resident window"
+        );
+        assert!(cache.stats().current_bytes <= 1_000);
+    }
+
     /// Negative/boundary counterpart: resident overhead sitting exactly AT
     /// the budget must not evict (mirrors
     /// `evict_cost_pressure_exact_share_boundary_not_shed`'s boundary
@@ -5678,9 +6168,20 @@ mod tests {
         assert_eq!(cache.stats().contract_count, 1057);
 
         // Confirm the axis is not simply inert: given enough sustained time,
-        // it does eventually shed down to the budget (256 entries).
+        // it does eventually shed down to the budget (256 entries). Since #6632
+        // it does so at the capped rate, one window at a time, not in one pass.
         clock.advance_time(RESIDENT_OVERHEAD_SUSTAINED_WINDOW / 2 + Duration::from_secs(1));
         cache.sweep_expired(|_: &ContractKey| (0, 0), MemoryPressure::AtCapacity);
+        assert_eq!(
+            cache.stats().contract_count,
+            1057 - MAX_RESIDENT_NET_EVICTIONS_PER_WINDOW,
+            "the first sustained sweep sheds one window's cap, not the whole excess"
+        );
+        let windows_needed = (1057 - 256_u64).div_ceil(MAX_RESIDENT_NET_EVICTIONS_PER_WINDOW);
+        for _ in 1..windows_needed {
+            clock.advance_time(RESIDENT_EVICTION_WINDOW);
+            cache.sweep_expired(|_: &ContractKey| (0, 0), MemoryPressure::AtCapacity);
+        }
         assert_eq!(cache.stats().contract_count, 256);
     }
 
