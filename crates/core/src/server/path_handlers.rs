@@ -627,7 +627,9 @@ impl Default for UnpackNegativeCache {
     fn default() -> Self {
         Self {
             // Infallible by construction: MAX_NEGATIVE_UNPACK_ENTRIES is 512 > 0.
-            entries: lru::LruCache::new(
+            // Use `sparse` so the cache allocates lazily rather than eagerly sizing
+            // its hash table for 512 entries up front.
+            entries: lru::LruCache::sparse(
                 std::num::NonZeroUsize::new(MAX_NEGATIVE_UNPACK_ENTRIES).unwrap(),
             ),
         }
