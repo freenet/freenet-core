@@ -170,13 +170,41 @@ EOF
 # Serialise whole announce runs on RIVER_SRC_DIR: two concurrent runs would
 # fight over the same worktree and cargo target dir (one rewriting sources under
 # the other's running cargo). The lock fd stays open for the life of the script.
+#
+# fd 9 is the lock. Every child command below is started with `9>&-` so that no
+# straggler (a detached git gc, a cargo/rustc process that outlives `timeout`)
+# inherits it and keeps the lock after this script exits; git is also told not
+# to auto-gc or run background maintenance.
 acquire_announce_lock() {
-    mkdir -p "$(dirname "$RIVER_SRC_DIR")" || return 1
-    exec 9>"$RIVER_SRC_DIR.lock" || return 1
-    if ! flock -w "$RIVER_LOCK_WAIT" 9; then
-        log "ERROR: another announce holds $RIVER_SRC_DIR.lock; gave up after ${RIVER_LOCK_WAIT}s"
+    if ! command -v flock >/dev/null 2>&1; then
+        log "ERROR: flock is not installed (util-linux); cannot serialise announces"
         return 1
     fi
+    mkdir -p "$(dirname "$RIVER_SRC_DIR")" || return 1
+    exec 9>"$RIVER_SRC_DIR.lock" || return 1
+    local rc=0
+    flock -w "$RIVER_LOCK_WAIT" 9 || rc=$?
+    if [[ $rc -ne 0 ]]; then
+        log "ERROR: could not take $RIVER_SRC_DIR.lock (flock rc=$rc; rc 1 means another announce held it for ${RIVER_LOCK_WAIT}s)"
+        return 1
+    fi
+}
+
+# git for RIVER_REPO/RIVER_SRC_DIR: no auto-gc/maintenance, lock fd closed.
+rgit() { git -c gc.auto=0 -c maintenance.auto=false "$@" 9>&-; }
+
+# Remove git's registration of the worktree at $1 from RIVER_REPO, and nothing
+# else: other agents' registrations (river has ~90) are never pruned.
+drop_worktree_registration() {
+    local common d
+    common=$(git -C "$RIVER_REPO" rev-parse --git-common-dir 2>/dev/null) || return 0
+    [[ "$common" == /* ]] || common="$RIVER_REPO/$common"
+    for d in "$common"/worktrees/*/; do
+        [[ -f "${d}gitdir" ]] || continue
+        if [[ "$(cat "${d}gitdir")" == "$1/.git" ]]; then
+            rm -rf "$d"
+        fi
+    done
 }
 
 # Make RIVER_SRC_DIR a detached worktree of RIVER_REPO at the latest RIVER_REF.
@@ -185,9 +213,12 @@ acquire_announce_lock() {
 # and any existing RIVER_SRC_DIR without the marker (a human's checkout, a
 # detached one included) is refused rather than clobbered.
 #
-# A fetch failure is logged at ERROR and the last fetched ref is used (an old
-# riverctl fails safe by refusing to write; a missing announcement is worse than
-# a slightly old tree). The fetch is non-interactive and time-bounded.
+# A fetch failure is NOT fatal: it is logged as "ERROR: git fetch ... failed" and
+# the last fetched ref is used (an old riverctl fails safe by refusing to write;
+# a missing announcement is worse than a slightly old tree). The fetch is
+# non-interactive and time-bounded. The worktree is created at "$RIVER_SRC_DIR.new",
+# gets its marker, and is then moved into place, so a crash never leaves a
+# registered RIVER_SRC_DIR without the marker.
 RIVER_SRC_MARKER=".river-announce-worktree"
 prepare_river_src() {
     if [[ -z "$RIVER_REPO" || ! -d "$RIVER_REPO" ]]; then
@@ -200,7 +231,7 @@ prepare_river_src() {
     remotes=$(git -C "$RIVER_REPO" remote 2>/dev/null || true)
     if [[ "$RIVER_REF" == */* ]] && grep -qxF "$remote" <<<"$remotes"; then
         if ! GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND="ssh -o BatchMode=yes -o ConnectTimeout=20" \
-            timeout "$RIVER_FETCH_TIMEOUT" git -C "$RIVER_REPO" fetch --quiet "$remote" "$branch"; then
+            timeout "$RIVER_FETCH_TIMEOUT" git -c gc.auto=0 -c maintenance.auto=false -C "$RIVER_REPO" fetch --quiet "$remote" "$branch" 9>&-; then
             log "ERROR: git fetch $remote $branch failed in $RIVER_REPO; building the last fetched $RIVER_REF, which may be stale"
         fi
     fi
@@ -214,7 +245,7 @@ prepare_river_src() {
             log "ERROR: $RIVER_SRC_DIR exists but was not created by this script (no $RIVER_SRC_MARKER); refusing to touch it. Point RIVER_SRC_DIR elsewhere."
             return 1
         fi
-        git -C "$RIVER_SRC_DIR" checkout --quiet --force --detach "$sha" \
+        rgit -C "$RIVER_SRC_DIR" checkout --quiet --force --detach "$sha" \
             || { log "ERROR: could not check out $RIVER_REF in $RIVER_SRC_DIR"; return 1; }
     else
         if [[ -e "$RIVER_SRC_DIR" ]]; then
@@ -223,13 +254,22 @@ prepare_river_src() {
             elif [[ -n "$(ls -A "$RIVER_SRC_DIR" 2>/dev/null)" ]]; then
                 log "ERROR: $RIVER_SRC_DIR exists, is not empty and was not created by this script; refusing to use it"
                 return 1
+            else
+                rmdir "$RIVER_SRC_DIR" || return 1   # empty: git worktree move needs it absent
             fi
         fi
+        drop_worktree_registration "$RIVER_SRC_DIR"
+        # Create at a temporary sibling, write the marker, then move into place,
+        # so a crash can never leave a registered RIVER_SRC_DIR without its
+        # marker. A leftover "$RIVER_SRC_DIR.new" is always ours (by name).
+        local tmp="$RIVER_SRC_DIR.new"
+        drop_worktree_registration "$tmp"
+        rm -rf "$tmp"
         mkdir -p "$(dirname "$RIVER_SRC_DIR")"
-        git -C "$RIVER_REPO" worktree prune
-        git -C "$RIVER_REPO" worktree add --quiet --detach "$RIVER_SRC_DIR" "$sha" \
+        { rgit -C "$RIVER_REPO" worktree add --quiet --detach "$tmp" "$sha" \
+            && : > "$tmp/$RIVER_SRC_MARKER" \
+            && rgit -C "$RIVER_REPO" worktree move "$tmp" "$RIVER_SRC_DIR"; } \
             || { log "ERROR: could not create worktree $RIVER_SRC_DIR from $RIVER_REF"; return 1; }
-        : > "$RIVER_SRC_DIR/$RIVER_SRC_MARKER"
     fi
     log "riverctl source: $RIVER_SRC_DIR at $(git -C "$RIVER_SRC_DIR" rev-parse --short HEAD) ($RIVER_REF, committed $(git -C "$RIVER_SRC_DIR" log -1 --format=%cs))"
 }
@@ -253,7 +293,7 @@ prepare_river_src() {
 build_riverctl() {
     cd "$RIVER_SRC_DIR" || return 1
     log "building riverctl once before the readiness probe"
-    RIVER_SKIP_CONTRACT_CHECK=1 timeout "$RIVER_BUILD_TIMEOUT" cargo build --quiet -p riverctl
+    RIVER_SKIP_CONTRACT_CHECK=1 timeout -k 10 "$RIVER_BUILD_TIMEOUT" cargo build --quiet -p riverctl 9>&-
 }
 
 # Read room state via riverctl (the same owner-signed `message list` GET that
@@ -265,7 +305,7 @@ read_room_state() {
     RIVER_SKIP_CONTRACT_CHECK=1 timeout "$READ_PROBE_TIMEOUT" \
         cargo run --quiet -p riverctl -- \
             --signing-key-file "$SIGNING_KEY_FILE" \
-            message list "$ROOM_OWNER_VK" >/dev/null 2>&1
+            message list "$ROOM_OWNER_VK" >/dev/null 2>&1 9>&-
 }
 
 # Emit the room's message list to stdout (the rendered text verify_converged
@@ -277,7 +317,7 @@ read_room_messages() {
     RIVER_SKIP_CONTRACT_CHECK=1 timeout "$READ_PROBE_TIMEOUT" \
         cargo run --quiet -p riverctl -- \
             --signing-key-file "$SIGNING_KEY_FILE" \
-            message list "$ROOM_OWNER_VK" 2>/dev/null
+            message list "$ROOM_OWNER_VK" 2>/dev/null 9>&-
 }
 
 # Confirm the just-sent message converged into room state. riverctl prints
@@ -494,7 +534,7 @@ post_message() {
     RIVER_SKIP_CONTRACT_CHECK=1 timeout 180 \
         cargo run --quiet -p riverctl -- \
             --signing-key-file "$SIGNING_KEY_FILE" \
-            message send "$ROOM_OWNER_VK" "$MESSAGE"
+            message send "$ROOM_OWNER_VK" "$MESSAGE" 9>&-
 }
 
 # Run post_message and propagate riverctl's REAL exit code on failure.

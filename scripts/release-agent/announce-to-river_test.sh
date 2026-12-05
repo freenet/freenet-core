@@ -592,6 +592,8 @@ check "parse_args: unexpected extra positional exits via usage" "$rc" "42"
 eval "$(awk '/^prepare_river_src\(\) \{/,/^}/' "$ANNOUNCE_SH")"
 eval "$(awk '/^acquire_announce_lock\(\) \{/,/^}/' "$ANNOUNCE_SH")"
 eval "$(grep -E '^RIVER_SRC_MARKER=' "$ANNOUNCE_SH")"
+eval "$(grep -E '^rgit\(\)' "$ANNOUNCE_SH")"
+eval "$(awk '/^drop_worktree_registration\(\) \{/,/^}/' "$ANNOUNCE_SH")"
 LOGF="$TMP/log"; : > "$LOGF"
 log() { echo "$*" >> "$LOGF"; }
 PR="$TMP/prep"; mkdir -p "$PR"
@@ -637,6 +639,45 @@ check "prepare_river_src: refuses a non-empty directory it did not create" "$rc"
 
 rc=0; ( RIVER_REF="origin/no-such-branch"; prepare_river_src ) >/dev/null 2>&1 || rc=$?
 check "prepare_river_src: unresolvable ref fails" "$rc" "1"
+
+# --force: cargo can rewrite a tracked file (Cargo.lock) in the worktree; a
+# refresh must still succeed, or the announcer wedges on its own build output.
+echo base > "$PR/origin/tracked.txt"; git -C "$PR/origin" add tracked.txt
+git -C "$PR/origin" -c user.email=t@t -c user.name=t commit -q -m tracked
+prepare_river_src >/dev/null 2>&1
+echo "build output" >> "$RIVER_SRC_DIR/tracked.txt"
+echo changed > "$PR/origin/tracked.txt"
+git -C "$PR/origin" -c user.email=t@t -c user.name=t commit -q -am tracked2
+rc=0; prepare_river_src >/dev/null 2>&1 || rc=$?
+check "prepare_river_src: refresh succeeds over a dirty tracked file (checkout --force)" "$rc" "0"
+check "prepare_river_src: the dirty file is reset to the new commit" "$(cat "$RIVER_SRC_DIR/tracked.txt")" "changed"
+
+# Never prune other people's registrations: a stale worktree entry of someone
+# else must survive our run.
+git -C "$PR/repo" worktree add -q --detach "$PR/other-agent" "$human_head"
+rm -rf "$PR/other-agent"
+git -C "$PR/repo" worktree list --porcelain | grep -qF "$PR/other-agent" && other_before=yes || other_before=no
+rm -rf "$RIVER_SRC_DIR"; git -C "$PR/repo" worktree prune   # force a fresh create below
+git -C "$PR/repo" worktree add -q --detach "$PR/other-agent2" "$human_head"; rm -rf "$PR/other-agent2"
+prepare_river_src >/dev/null 2>&1
+git -C "$PR/repo" worktree list --porcelain | grep -qF "$PR/other-agent2" && other_after=yes || other_after=no
+check "prepare_river_src: another agent's stale worktree registration is NOT pruned" "$other_after" "yes"
+git -C "$PR/repo" worktree prune
+
+# Crash recovery. (a) a crash after `worktree add` of the temporary sibling
+# leaves "$RIVER_SRC_DIR.new" registered with no marker; the next run must clean
+# it and succeed. (b) an empty directory without a marker is accepted.
+rm -rf "$RIVER_SRC_DIR"; git -C "$PR/repo" worktree prune
+git -C "$PR/repo" worktree add -q --detach "$RIVER_SRC_DIR.new" "$human_head"
+rc=0; prepare_river_src >/dev/null 2>&1 || rc=$?
+check "prepare_river_src: recovers from a crash that left a registered .new worktree" "$rc" "0"
+check "prepare_river_src: recovery leaves the final worktree with its marker" \
+    "$([[ -f "$RIVER_SRC_DIR/$RIVER_SRC_MARKER" && ! -e "$RIVER_SRC_DIR.new" ]] && echo yes)" "yes"
+git -C "$PR/repo" worktree remove --force "$RIVER_SRC_DIR"
+mkdir -p "$RIVER_SRC_DIR"
+rc=0; prepare_river_src >/dev/null 2>&1 || rc=$?
+check "prepare_river_src: an empty directory without a marker is accepted and filled" \
+    "$rc $([[ -f "$RIVER_SRC_DIR/$RIVER_SRC_MARKER" ]] && echo marker)" "0 marker"
 
 # Fetch failure: logged at ERROR, the last fetched ref is still built, rc 0.
 git -C "$PR/origin" -c user.email=t@t -c user.name=t commit -q --allow-empty -m four
@@ -685,6 +726,78 @@ check "acquire_announce_lock: a second announce times out while the first holds 
 wait "$holder" 2>/dev/null || true
 rc=0; ( RIVER_LOCK_WAIT=1; acquire_announce_lock ) >/dev/null 2>&1 || rc=$?
 check "acquire_announce_lock: succeeds once the lock is free" "$rc" "0"
+
+# ── the whole script, with stub cargo/timeout/git ─────────────────────
+# A column-0 grep cannot see a call wrapped in `if false;` or a heredoc, or a
+# `cd` reverted to the human's checkout. Run the real script end to end and
+# assert what every cargo invocation SEES: its cwd must be RIVER_SRC_DIR, the
+# lock fd must be closed in it, and the build runs under `timeout -k 10 <limit>`.
+FX="$TMP/full"; mkdir -p "$FX/bin" "$FX/home"
+git init -q -b main "$FX/origin"
+git -C "$FX/origin" -c user.email=t@t -c user.name=t commit -q --allow-empty -m one
+git clone -q "$FX/origin" "$FX/repo"; git -C "$FX/repo" checkout -q -b human-branch
+echo k > "$FX/key"; echo '{}' > "$FX/rooms.json"
+FULL_MSG="Freenet v9.9.9 released"; echo "$FULL_MSG" > "$FX/messages"
+cat > "$FX/bin/cargo" <<STUB
+#!/bin/bash
+echo "cwd=\$(pwd -P) fd9=\$([[ -e /proc/self/fd/9 ]] && echo open || echo closed) args=\$*" >> "$FX/cargo.log"
+case "\$*" in *"message list"*) cat "$FX/messages" ;; esac
+exit 0
+STUB
+cat > "$FX/bin/timeout" <<STUB
+#!/bin/bash
+echo "\$*" >> "$FX/timeout.log"
+exec /usr/bin/timeout "\$@"
+STUB
+cat > "$FX/bin/git" <<STUB
+#!/bin/bash
+echo "\$*" >> "$FX/git.log"
+exec /usr/bin/git "\$@"
+STUB
+chmod +x "$FX/bin/"*
+# A copy that does not read nova's real /etc/freenet-release-agent/announce.env.
+sed 's#/etc/freenet-release-agent/announce.env#/nonexistent/announce.env#g' "$ANNOUNCE_SH" > "$FX/announce.sh"
+run_full() { # runs the script copy; prints rc
+    : > "$FX/cargo.log"; : > "$FX/timeout.log"; : > "$FX/git.log"
+    env -i HOME="$FX/home" PATH="$FX/bin:/usr/bin:/bin" \
+        RIVER_REPO="$FX/repo" RIVER_SRC_DIR="$FX/src" RIVER_REF=origin/main \
+        SIGNING_KEY_FILE="$FX/key" ROOMS_JSON="$FX/rooms.json" \
+        NODE_WAIT_INTERVAL=0 VERIFY_INTERVAL=0 VERIFY_ATTEMPTS=2 \
+        bash "${1:-$FX/announce.sh}" "$FULL_MSG" >"$FX/out" 2>&1
+    echo $?
+}
+rc=$(run_full)
+if [[ "$rc" != 0 ]]; then sed 's/^/    | /' "$FX/out" >&2; fi
+check "whole script: runs to success with stubs" "$rc" "0"
+src_real="$(cd "$FX/src" 2>/dev/null && pwd -P)"
+n_calls=$(grep -c '^cwd=' "$FX/cargo.log" || true)
+n_bad=$(grep -c "^cwd=$src_real " "$FX/cargo.log" || true)
+check "whole script: cargo was invoked (build, probe, send, verify)" "$([[ "$n_calls" -ge 4 ]] && echo yes)" "yes"
+check "whole script: EVERY cargo invocation runs in RIVER_SRC_DIR, never the human's checkout" "$n_bad" "$n_calls"
+check "whole script: the lock fd is closed in cargo" "$(grep -c 'fd9=open' "$FX/cargo.log" || true)" "0"
+check "whole script: the build runs under timeout -k 10 <limit>" \
+    "$(grep -c '^-k 10 1800 cargo build' "$FX/timeout.log" || true)" "1"
+check "whole script: every git fetch/checkout/worktree call disables auto-gc" \
+    "$(grep -E ' (fetch|checkout|worktree) ' "$FX/git.log" | grep -vc 'gc.auto=0' || true)" "0"
+check "whole script: the human's checkout stays on its branch" "$(git -C "$FX/repo" branch --show-current)" "human-branch"
+
+# Mutations of the call itself must fail this test, not just the grep pin.
+for wrap in 'if false; then prepare_river_src || exit 1; fi' ": <<'DEAD'
+prepare_river_src || exit 1
+DEAD" 'true'; do
+    awk -v w="$wrap" '/^prepare_river_src \|\| exit 1$/ {print w; next} {print}' "$FX/announce.sh" > "$FX/mut.sh"
+    rm -rf "$FX/src"; git -C "$FX/repo" worktree prune
+    mrc=$(run_full "$FX/mut.sh")
+    check "whole script: a dead prepare_river_src call ($(printf '%s' "$wrap" | head -1)) fails the run" "$([[ "$mrc" != 0 ]] && echo yes)" "yes"
+done
+# cd reverted to the human's checkout in build_riverctl must be seen.
+sed 's#^build_riverctl() {#build_riverctl() { cd "$RIVER_REPO"; #' "$FX/announce.sh" > "$FX/mut.sh"
+sed -i '/^build_riverctl() {/,/^}/ s#cd "$RIVER_SRC_DIR" || return 1#:#' "$FX/mut.sh"
+rm -rf "$FX/src"; git -C "$FX/repo" worktree prune
+run_full "$FX/mut.sh" >/dev/null
+bad=$(grep -vc "^cwd=$(cd "$FX/src" && pwd -P) " "$FX/cargo.log" || true)
+check "whole script: a build_riverctl cd reverted to the human's checkout is detected" "$([[ "$bad" -ge 1 ]] && echo yes)" "yes"
+rm -rf "$FX/src"; git -C "$FX/repo" worktree prune
 
 # ── call-site pin ────────────────────────────────────────────────────
 # The function tests above call prepare_river_src directly, so they stay green

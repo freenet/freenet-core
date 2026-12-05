@@ -79,9 +79,13 @@ cargo run -p riverctl message send <ROOM_VK> "<message>"
 ```
 
 `announce-to-river.sh` never builds riverctl from a human's River checkout. On
-each run it takes a lock, fetches, and checks out RIVER_REF in a detached
-worktree it owns (a marker file records ownership; it refuses any other
-directory). Settings, via the unit's `Environment=` or
+each run it takes a lock (`$RIVER_SRC_DIR.lock`, via `flock`; a missing
+`flock` binary is reported as such), fetches, and checks out RIVER_REF in a
+detached worktree it owns. The worktree is created at `$RIVER_SRC_DIR.new` and
+moved into place after a marker file (`.river-announce-worktree`) is written,
+so ownership is always recorded. It refuses any non-empty directory, or any
+checkout, that lacks the marker; an existing EMPTY directory is accepted and
+filled. It never prunes other worktree registrations of `RIVER_REPO`. Settings, via the unit's `Environment=` or
 `/etc/freenet-release-agent/announce.env`:
 
 | Variable | Default | Meaning |
@@ -92,7 +96,11 @@ directory). Settings, via the unit's `Environment=` or
 
 The release agent does not time the announce script out after its first second
 (it only checks for an early failed exit), so the cold build does not hit an
-agent-side limit.
+agent-side limit. The flip side: a failure after that first second (a refused
+directory, an unresolvable ref, a lock timeout, a build failure) is logged by the
+script (journal) but is not reported back to the agent, so read the announce log
+if an announcement does not appear. A failed fetch is not fatal: it is logged as
+`ERROR: git fetch ... failed` and the last fetched ref is built.
 
 This endpoint is **opt-in via config** (`river_announce_command` and
 `river_announce_user` in `config.toml`). Gateways without a local
