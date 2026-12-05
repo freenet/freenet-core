@@ -7017,6 +7017,11 @@ impl Ring {
                     "Detected suspend/resume (boot-time jump) — dropping all connections and clearing state"
                 );
                 reset_all_backoff();
+                op_manager
+                    .bootstrap_pacer
+                    .lock()
+                    .force_reset_for_suspend(tokio::time::Instant::now());
+                op_manager.gateway_backoff_cleared.notify_waiters();
                 // Clear recently-failed addresses since they may be reachable again.
                 self.connection_manager.cleanup_all_failed_addrs();
                 // Drop all connections (including transient gateway connections).

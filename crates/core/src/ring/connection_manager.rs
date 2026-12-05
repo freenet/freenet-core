@@ -2956,7 +2956,7 @@ impl ConnectionManager {
     /// Uses two-phase locking to respect the documented lock ordering
     /// (`location_for_peer` before `pending_reservations`). See module-level
     /// comment for the ordering rationale.
-    pub fn clear_pending_reservations_for(&self, addrs: &[SocketAddr]) {
+    pub fn clear_pending_reservations_for(&self, addrs: &[SocketAddr]) -> usize {
         // Phase 1: Remove from pending_reservations, collect which were actually removed.
         // Release this lock before acquiring location_for_peer to avoid ABBA deadlock
         // with prune_connection (which acquires location_for_peer → pending_reservations).
@@ -3000,6 +3000,14 @@ impl ConnectionManager {
                 );
             }
         }
+        removed.len()
+    }
+
+    /// Release a pending reservation for `addr` without touching an established
+    /// ring connection or logging a warning when no reservation exists.
+    /// Returns `true` if a pending reservation was removed.
+    pub fn release_pending_reservation(&self, addr: SocketAddr) -> bool {
+        self.clear_pending_reservations_for(&[addr]) > 0
     }
 
     /// Clears the pending reservations a bootstrap round made: for each
@@ -3299,11 +3307,19 @@ impl ConnectionManager {
 
     fn prune_connection(&self, addr: SocketAddr, is_alive: bool) -> Option<Location> {
         let connection_type = if is_alive { "active" } else { "in transit" };
-        tracing::info!(
-            addr = %addr,
-            connection_type,
-            "Pruning connection from ring topology"
-        );
+        if is_alive {
+            tracing::info!(
+                addr = %addr,
+                connection_type,
+                "Pruning connection from ring topology"
+            );
+        } else {
+            tracing::debug!(
+                addr = %addr,
+                connection_type,
+                "Pruning connection from ring topology"
+            );
+        }
 
         let mut locations_for_peer = self.location_for_peer.write();
 
@@ -3340,7 +3356,7 @@ impl ConnectionManager {
             } else {
                 let removed = self.pending_reservations.write().remove(&addr).is_some();
                 if !removed {
-                    tracing::warn!(
+                    tracing::debug!(
                         addr = %addr,
                         "prune_connection: no pending reservation to release for in-transit peer"
                     );
@@ -3468,10 +3484,11 @@ impl ConnectionManager {
         // We release the pending_reservations lock before phase 2 to avoid deadlock:
         // prune_connection acquires location_for_peer(W) → pending_reservations(W),
         // so we must not hold pending_reservations while acquiring location_for_peer.
-        let (stale_reservations, valid_pending_addrs) = {
+        let (stale_reservations, valid_pending_addrs, expired_addrs) = {
             let now = Instant::now();
             let mut pending = self.pending_reservations.write();
             let before = pending.len();
+            let mut expired = HashSet::new();
             pending.retain(|addr, (_loc, created)| {
                 let age = now.duration_since(*created);
                 if age > PENDING_RESERVATION_TTL {
@@ -3480,6 +3497,7 @@ impl ConnectionManager {
                         age_secs = age.as_secs(),
                         "Removing stale pending reservation"
                     );
+                    expired.insert(*addr);
                     false
                 } else {
                     true
@@ -3487,7 +3505,7 @@ impl ConnectionManager {
             });
             let stale = before - pending.len();
             let valid: Vec<SocketAddr> = pending.keys().copied().collect();
-            (stale, valid)
+            (stale, valid, expired)
         }; // pending_reservations lock released
 
         // Phase 2: Clean orphaned location_for_peer entries — addresses with no
@@ -3513,11 +3531,19 @@ impl ConnectionManager {
                 if valid_pending_addrs.contains(addr) {
                     return true;
                 }
-                tracing::warn!(
-                    addr = %addr,
-                    location = %loc,
-                    "Removing orphaned location_for_peer entry (no connection or reservation)"
-                );
+                if expired_addrs.contains(addr) {
+                    tracing::debug!(
+                        addr = %addr,
+                        location = %loc,
+                        "Removing location_for_peer entry for expired reservation"
+                    );
+                } else {
+                    tracing::warn!(
+                        addr = %addr,
+                        location = %loc,
+                        "Removing orphaned location_for_peer entry (no connection or reservation)"
+                    );
+                }
                 false
             });
             before - locations.len()
@@ -10176,6 +10202,182 @@ mod tests {
         assert_eq!(
             cm.connected_peer_locations_and_keys_min_age(min_age),
             vec![(Location::new(0.25), pk)]
+        );
+    }
+
+    #[test]
+    fn test_prune_in_transit_logs_debug_not_info_or_warn() {
+        let cm = make_connection_manager(Some(make_addr(8100)), 5, 20, false);
+        let keypair = TransportKeypair::new();
+        let active_addr = make_addr(8101);
+        let absent_addr = make_addr(8102);
+
+        assert!(cm.add_connection(
+            Location::new(0.2),
+            active_addr,
+            keypair.public().clone(),
+            false
+        ));
+
+        let (logs, guard) = crate::util::test_log_capture::install();
+        assert_eq!(cm.prune_in_transit_connection(absent_addr), None);
+        assert!(cm.prune_alive_connection(active_addr).is_some());
+        drop(guard);
+
+        let captured = logs.lock().unwrap();
+        assert!(
+            captured.iter().any(|line| {
+                line.starts_with("DEBUG ")
+                    && line.contains("Pruning connection from ring topology")
+                    && line.contains(&absent_addr.to_string())
+            }),
+            "in-transit prune must log at DEBUG; captured: {captured:?}"
+        );
+        assert!(
+            !captured.iter().any(|line| {
+                line.starts_with("INFO ")
+                    && line.contains("Pruning connection from ring topology")
+                    && line.contains(&absent_addr.to_string())
+            }),
+            "in-transit prune must NOT log at INFO; captured: {captured:?}"
+        );
+        assert!(
+            captured.iter().any(|line| {
+                line.starts_with("DEBUG ")
+                    && line.contains("no pending reservation to release for in-transit peer")
+                    && line.contains(&absent_addr.to_string())
+            }),
+            "missing in-transit reservation must log at DEBUG; captured: {captured:?}"
+        );
+        assert!(
+            !captured.iter().any(|line| {
+                line.starts_with("WARN ")
+                    && line.contains("no pending reservation to release for in-transit peer")
+            }),
+            "missing in-transit reservation must NOT log at WARN; captured: {captured:?}"
+        );
+        assert!(
+            captured.iter().any(|line| {
+                line.starts_with("INFO ")
+                    && line.contains("Pruning connection from ring topology")
+                    && line.contains(&active_addr.to_string())
+            }),
+            "active prune must keep logging at INFO; captured: {captured:?}"
+        );
+    }
+
+    #[test]
+    fn test_cleanup_stale_reservations_warns_once_for_expired_and_warns_for_genuine_orphan() {
+        let cm = make_connection_manager(Some(make_addr(8110)), 5, 20, false);
+        let keypair = TransportKeypair::new();
+        let existing_addr = make_addr(8111);
+        let expired_addr = make_addr(8112);
+        let orphan_addr = make_addr(8113);
+
+        assert!(cm.add_connection(
+            Location::new(0.1),
+            existing_addr,
+            keypair.public().clone(),
+            false
+        ));
+        assert!(cm.should_accept(Location::new(0.4), expired_addr));
+        age_reservation(&cm, expired_addr, Duration::from_secs(120));
+
+        // Genuine orphan: present only in location_for_peer, never in pending_reservations.
+        cm.location_for_peer
+            .write()
+            .insert(orphan_addr, Location::new(0.7));
+
+        let (logs, guard) = crate::util::test_log_capture::install();
+        let removed = cm.cleanup_stale_reservations();
+        drop(guard);
+
+        assert_eq!(
+            removed, 3,
+            "1 expired reservation + 1 companion location + 1 genuine orphan"
+        );
+        assert!(!cm.location_for_peer.read().contains_key(&expired_addr));
+        assert!(!cm.location_for_peer.read().contains_key(&orphan_addr));
+
+        let captured = logs.lock().unwrap();
+        assert!(
+            captured.iter().any(|line| {
+                line.starts_with("WARN ")
+                    && line.contains("Removing stale pending reservation")
+                    && line.contains(&expired_addr.to_string())
+            }),
+            "expired reservation must emit Phase 1 WARN; captured: {captured:?}"
+        );
+        assert!(
+            !captured.iter().any(|line| {
+                line.starts_with("WARN ")
+                    && line.contains("Removing orphaned location_for_peer entry")
+                    && line.contains(&expired_addr.to_string())
+            }),
+            "expired reservation companion location must NOT double-warn; captured: {captured:?}"
+        );
+        assert!(
+            captured.iter().any(|line| {
+                line.starts_with("DEBUG ")
+                    && line.contains("Removing location_for_peer entry for expired reservation")
+                    && line.contains(&expired_addr.to_string())
+            }),
+            "expired reservation companion location must log at DEBUG; captured: {captured:?}"
+        );
+        assert!(
+            captured.iter().any(|line| {
+                line.starts_with("WARN ")
+                    && line.contains("Removing orphaned location_for_peer entry")
+                    && line.contains(&orphan_addr.to_string())
+            }),
+            "genuine orphan location must still emit WARN; captured: {captured:?}"
+        );
+    }
+
+    #[test]
+    fn test_release_pending_reservation_preserves_established_and_silent_when_absent() {
+        let cm = make_connection_manager(Some(make_addr(8120)), 5, 20, false);
+        let keypair = TransportKeypair::new();
+        let established_addr = make_addr(8121);
+        let pending_addr = make_addr(8122);
+        let absent_addr = make_addr(8123);
+
+        assert!(cm.add_connection(
+            Location::new(0.15),
+            established_addr,
+            keypair.public().clone(),
+            false,
+        ));
+        assert!(cm.should_accept(Location::new(0.45), pending_addr));
+        assert!(cm.has_connection_or_pending(pending_addr));
+
+        let (logs, guard) = crate::util::test_log_capture::install();
+        assert!(
+            cm.release_pending_reservation(pending_addr),
+            "releasing an existing pending reservation must return true"
+        );
+        assert!(
+            !cm.has_connection_or_pending(pending_addr),
+            "released pending reservation must clear has_connection_or_pending"
+        );
+        assert!(
+            !cm.release_pending_reservation(absent_addr),
+            "releasing an absent address must return false"
+        );
+        assert!(
+            !cm.release_pending_reservation(established_addr),
+            "releasing an established peer with no reservation must return false"
+        );
+        drop(guard);
+
+        assert!(
+            cm.is_in_ring(established_addr),
+            "release_pending_reservation must NEVER remove an established ring connection"
+        );
+        let captured = logs.lock().unwrap();
+        assert!(
+            !captured.iter().any(|line| line.starts_with("WARN ")),
+            "release_pending_reservation must not emit WARN logs; captured: {captured:?}"
         );
     }
 }

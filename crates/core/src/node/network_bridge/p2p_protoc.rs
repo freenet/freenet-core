@@ -1610,9 +1610,14 @@ impl P2pConnManager {
             return None;
         }
 
-        // Try to get full peer info from operation state (needed for handshake)
-        // Uses peek method to avoid pop/push overhead
-        let target_peer = self.bridge.op_manager.peek_target_peer(&tx);
+        // Try to get full peer info from operation state (needed for handshake).
+        // Filter by target_addr so a secondary hop in the same transaction
+        // cannot resolve to the initial peer's key.
+        let target_peer = self
+            .bridge
+            .op_manager
+            .peek_target_peer(&tx)
+            .filter(|p| p.socket_addr() == Some(target_addr));
 
         // If peek_target_peer returns None (e.g., for Put/Get operations which
         // only store addresses, not full peer info), try looking up the peer
@@ -2622,6 +2627,14 @@ impl P2pConnManager {
                                     let Some(target_peer) = ctx
                                         .resolve_unconnected_outbound_target(tx, target_addr, &msg)
                                     else {
+                                        if !is_gossip_or_control_message(&msg) {
+                                            orphan_transaction(
+                                                &mut state,
+                                                &ctx.bridge.op_manager.ring.live_tx_tracker,
+                                                tx,
+                                                target_addr,
+                                            );
+                                        }
                                         continue;
                                     };
 
@@ -3861,12 +3874,11 @@ fn orphan_transaction(
 }
 
 /// The origin of the event loop's dial for a message to a peer it has no
-/// transport to. The target is a configured gateway or a peer the ring still
-/// lists (`peek_target_peer` always returns `None` since #4110, so nothing
-/// else reaches the dial), so a non-gateway target is a ring peer whose
-/// transport was lost. The message may be from any op: a relayed request, a
-/// reply, or our own CONNECT request routed through that peer (for example
-/// by `acquire_new`). Cached-peer joins never reach this dial (#5954).
+/// transport to. The target is a configured gateway, a peer registered via
+/// `register_target_peer` (such as a cached peer fast-reconnect), or a ring
+/// peer whose transport was lost. The message may be from any op: a relayed
+/// request, a reply, or our own CONNECT request routed through that peer (for
+/// example by `acquire_new`).
 fn unconnected_dial_origin(is_gw: bool) -> crate::transport::NatAttemptOrigin {
     if is_gw {
         crate::transport::NatAttemptOrigin::Gateway
@@ -6235,6 +6247,16 @@ pub(crate) mod tests {
                 "P2pBridgeEvent::NodeAction(NodeEvent::ConnectPeer{peer:target_peer.clone(),tx,callback,is_gw,origin:unconnected_dial_origin(is_gw),transport:crate::operations::connect::native::DialTransport::Udp,}),"
             ),
             "the dial's origin must come from unconnected_dial_origin"
+        );
+    }
+
+    #[test]
+    fn unresolvable_outbound_target_orphans_non_gossip_transaction() {
+        let code = event_loop_code();
+        let needle = "letSome(target_peer)=ctx.resolve_unconnected_outbound_target(tx,target_addr,&msg)else{if!is_gossip_or_control_message(&msg){orphan_transaction(&mutstate,&ctx.bridge.op_manager.ring.live_tx_tracker,tx,target_addr,);}continue;};";
+        assert!(
+            code.contains(needle),
+            "OutboundMessageWithTarget None fallback must orphan non-gossip unresolvable transactions so waiters wake immediately"
         );
     }
 

@@ -8803,4 +8803,78 @@ mod relay_subscribe_admission_tests {
             "failing put_contract must wake subscribe promptly to forward (150 ms << 2 s)"
         );
     }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn handle_unsubscribe_inbound_transient_sender_logs_debug_not_warn() {
+        let (op_manager, _rx, _peers, _guards, store) =
+            op_manager_with_peers_and_store("relay-unsub-transient", 0).await;
+
+        let key = ContractKey::from_id_and_code(
+            ContractInstanceId::new([0x92; 32]),
+            CodeHash::new([0x93; 32]),
+        );
+        *store.lock() = Some((key, WrappedState::new(vec![0x44u8; 16])));
+
+        let transient_addr: SocketAddr = "198.51.100.240:9401".parse().unwrap();
+        let unknown_addr: SocketAddr = "198.51.100.240:9402".parse().unwrap();
+        op_manager
+            .ring
+            .connection_manager
+            .register_transient(
+                transient_addr,
+                Some(crate::ring::Location::from_address(&transient_addr)),
+            )
+            .expect("register transient peer");
+        assert!(
+            op_manager
+                .ring
+                .connection_manager
+                .is_transient(transient_addr)
+        );
+
+        let (logs, guard) = crate::util::test_log_capture::install();
+        let tx_transient = Transaction::new::<SubscribeMsg>();
+        super::super::handle_unsubscribe_inbound(
+            &op_manager,
+            tx_transient,
+            *key.id(),
+            Some(transient_addr),
+        )
+        .await;
+        let tx_unknown = Transaction::new::<SubscribeMsg>();
+        super::super::handle_unsubscribe_inbound(
+            &op_manager,
+            tx_unknown,
+            *key.id(),
+            Some(unknown_addr),
+        )
+        .await;
+        drop(guard);
+
+        let captured = logs.lock().unwrap();
+        assert!(
+            captured.iter().any(|line| {
+                line.starts_with("DEBUG ")
+                    && line.contains("Unsubscribe from transient connection")
+                    && line.contains(&transient_addr.to_string())
+            }),
+            "transient sender must log DEBUG instead of WARN; captured: {captured:?}"
+        );
+        assert!(
+            !captured.iter().any(|line| {
+                line.starts_with("WARN ")
+                    && line.contains("could not resolve sender peer")
+                    && line.contains(&transient_addr.to_string())
+            }),
+            "transient sender must NOT log unresolvable-sender WARN; captured: {captured:?}"
+        );
+        assert!(
+            captured.iter().any(|line| {
+                line.starts_with("WARN ")
+                    && line.contains("could not resolve sender peer, downstream entry not removed")
+                    && line.contains(&unknown_addr.to_string())
+            }),
+            "unknown non-transient sender must still log WARN; captured: {captured:?}"
+        );
+    }
 }

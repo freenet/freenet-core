@@ -938,6 +938,11 @@ impl P2pConnManager {
                         );
                     })
                     .ok();
+                self.bridge
+                    .op_manager
+                    .ring
+                    .connection_manager
+                    .release_pending_reservation(peer_addr);
                 return Ok(());
             }
             tracing::debug!(
@@ -1035,6 +1040,11 @@ impl P2pConnManager {
                     .await;
                     fail_awaiting_connection_callbacks(state, peer_addr).await;
                 }
+                self.bridge
+                    .op_manager
+                    .ring
+                    .connection_manager
+                    .release_pending_reservation(peer_addr);
                 return Ok(());
             }
 
@@ -1088,6 +1098,11 @@ impl P2pConnManager {
                     );
                 })
                 .ok();
+            self.bridge
+                .op_manager
+                .ring
+                .connection_manager
+                .release_pending_reservation(peer_addr);
             return Ok(());
         }
 
@@ -1126,6 +1141,7 @@ impl P2pConnManager {
                         );
                     })
                     .ok();
+                connection_manager.release_pending_reservation(peer_addr);
                 return Ok(());
             }
         }
@@ -2931,9 +2947,14 @@ impl P2pConnManager {
                 crate::node::network_status::record_peer_connected(peer_addr, None, None);
             }
             if promote_to_ring {
-                // Only prune reservation when promoting to ring - transient connections
-                // don't go through should_accept() so they have no reservation to prune
-                let pending_loc = connection_manager.prune_in_transit_connection(peer_addr);
+                // Only prune reservation when promoting a non-transient connection:
+                // transient connections don't go through should_accept() so they
+                // have no reservation to prune.
+                let pending_loc = if !is_transient {
+                    connection_manager.prune_in_transit_connection(peer_addr)
+                } else {
+                    None
+                };
                 // Safe to unwrap: promote_to_ring is only true when peer_id.is_some()
                 let peer = peer_id
                     .as_ref()
@@ -3071,9 +3092,10 @@ impl P2pConnManager {
                 // 4. We resume and would register as transient (re-inserting a dropped entry)
                 // 5. TTL timer fires and removes the connection from ring!
                 //
-                // By checking has_connection_or_pending, we skip transient registration if the
-                // connection was already promoted to ring during our await points.
-                if connection_manager.has_connection_or_pending(peer_addr) {
+                // By checking is_in_ring, we skip transient registration only if the
+                // connection was already promoted to ring during our await points
+                // (not merely because a pending reservation exists for the address).
+                if connection_manager.is_in_ring(peer_addr) {
                     tracing::debug!(
                         %peer_addr,
                         "Skipping transient registration - connection already in ring topology"
@@ -3131,7 +3153,7 @@ impl P2pConnManager {
                             // claim and promotes this connection into the
                             // ring (`release_identity`). Then it is not
                             // transient and must not take a slot.
-                            promoted_meanwhile = cm.has_connection_or_pending(peer_addr);
+                            promoted_meanwhile = cm.is_in_ring(peer_addr);
                             if !promoted_meanwhile {
                                 registered = cm.register_transient(peer_addr, Some(loc));
                             }

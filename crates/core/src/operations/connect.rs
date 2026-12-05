@@ -2255,6 +2255,17 @@ pub(crate) async fn join_ring_request(
     op_manager: &OpManager,
     overall_timeout: Option<std::time::Duration>,
 ) -> Result<(), OpError> {
+    join_ring_request_inner(gateway, op_manager, overall_timeout, true)
+        .await
+        .map(|_| ())
+}
+
+async fn join_ring_request_inner(
+    gateway: &PeerKeyLocation,
+    op_manager: &OpManager,
+    overall_timeout: Option<std::time::Duration>,
+    count_jitter_failure: bool,
+) -> Result<usize, OpError> {
     use crate::node::ConnectionError;
     let gateway_location = gateway.location().ok_or_else(|| {
         tracing::error!(
@@ -2445,7 +2456,10 @@ pub(crate) async fn join_ring_request(
         op_ctx_task::ClientConnectKind::Standard,
     )
     .await;
-    if jittered.load(std::sync::atomic::Ordering::Relaxed) && !matches!(connected, Ok(n) if n > 0) {
+    if count_jitter_failure
+        && jittered.load(std::sync::atomic::Ordering::Relaxed)
+        && !matches!(connected, Ok(n) if n > 0)
+    {
         // A jittered attempt ended without a connection: the next one
         // jitters further (#4362). Gap-targeted attempts never touched the
         // counter, as before.
@@ -2454,7 +2468,7 @@ pub(crate) async fn join_ring_request(
             .connection_manager
             .increment_connect_jitter_failures(Instant::now());
     }
-    connected.map(|_| ())
+    connected
 }
 
 /// Resolve the socket address of a gateway selected for a version probe.
@@ -2632,11 +2646,33 @@ pub(crate) async fn initial_join_procedure(
                             // Driver returns Ok(()) on internal timeout
                             // — same outcome as the legacy "timed out"
                             // branch.
-                            match join_ring_request(&peer, &op_mgr, Some(CACHED_PEER_TIMEOUT)).await
+                            match join_ring_request_inner(
+                                &peer,
+                                &op_mgr,
+                                Some(CACHED_PEER_TIMEOUT),
+                                false,
+                            )
+                            .await
                             {
-                                Ok(()) => {
-                                    tracing::info!(peer = %peer, "Reconnected to cached peer");
+                                Ok(n)
+                                    if n > 0
+                                        || peer.socket_addr().is_some_and(|a| {
+                                            op_mgr.ring.connection_manager.is_in_ring(a)
+                                        }) =>
+                                {
+                                    tracing::info!(
+                                        peer = %peer,
+                                        connected = n,
+                                        "Reconnected to cached peer"
+                                    );
                                     true
+                                }
+                                Ok(_) => {
+                                    tracing::debug!(
+                                        peer = %peer,
+                                        "Cached peer reconnection timed out without establishing a ring connection"
+                                    );
+                                    false
                                 }
                                 Err(e) => {
                                     tracing::debug!(
@@ -2707,6 +2743,13 @@ pub(crate) async fn initial_join_procedure(
             } else {
                 None
             };
+            if bootstrap_round.is_some() {
+                let owned = op_manager.bootstrap_pacer.lock().take_owned_reservations();
+                op_manager
+                    .ring
+                    .connection_manager
+                    .clear_owned_reservations(&owned);
+            }
             // A paced round's joins were spawned; the pacer spaces the next.
             let mut round_issued = false;
 
@@ -2727,7 +2770,7 @@ pub(crate) async fn initial_join_procedure(
                 round_recorded = true;
             };
 
-            let unconnected_gateways: Vec<_> =
+            let mut unconnected_gateways: Vec<_> =
                 op_manager.ring.is_not_connected(gateways.iter()).collect();
 
             tracing::debug!(
@@ -2736,7 +2779,7 @@ pub(crate) async fn initial_join_procedure(
                 unconnected_gateways.len()
             );
 
-            let unconnected_count = unconnected_gateways.len();
+            let mut unconnected_count = unconnected_gateways.len();
 
             // When fully isolated (0 connections) but all gateways appear "connected/pending",
             // force-clear stale pending reservations so gateways become retryable immediately.
@@ -2747,15 +2790,21 @@ pub(crate) async fn initial_join_procedure(
             if open_conns == 0 && unconnected_count == 0 {
                 let gateway_addrs: Vec<_> =
                     gateways.iter().filter_map(|gw| gw.socket_addr()).collect();
-                op_manager
+                let cleared = op_manager
                     .ring
                     .connection_manager
                     .clear_pending_reservations_for(&gateway_addrs);
-                tracing::warn!(
-                    total_gateways = gateways.len(),
-                    "Fully isolated: cleared stale gateway reservations to unblock recovery"
-                );
-                // Don't clear gateway backoff here — let the normal exponential backoff
+                if cleared > 0 {
+                    tracing::warn!(
+                        cleared,
+                        total_gateways = gateways.len(),
+                        "Fully isolated: cleared stale gateway reservations to unblock recovery"
+                    );
+                    unconnected_gateways =
+                        op_manager.ring.is_not_connected(gateways.iter()).collect();
+                    unconnected_count = unconnected_gateways.len();
+                }
+                // Don't clear gateway backoff here: let the normal exponential backoff
                 // control retry timing to avoid thundering herd when multiple peers lose
                 // connectivity simultaneously. The 120-second isolation recovery in
                 // connection_maintenance resets both backoff and reservations periodically.
@@ -3466,7 +3515,10 @@ mod tests {
                     )
                     .expect("OpManager"),
                 );
-                op_manager.ring.attach_op_manager(&op_manager);
+                // Do not attach op_manager to ring here: connection_maintenance's
+                // periodic isolation recovery calls backoff_reset() every 30s and
+                // cancels saturated rounds, whereas this test pins initial_join_procedure's
+                // round cap and slot-release behavior in isolation.
                 op_manager
                     .ring
                     .connection_manager
@@ -3505,7 +3557,7 @@ mod tests {
                             held.push(reply);
                         }
                     };
-                collect_until(Duration::from_secs(50), &mut requests, &mut held).await;
+                collect_until(Duration::from_secs(85), &mut requests, &mut held).await;
 
                 let rounds = |requests: &[Duration]| {
                     let mut starts: Vec<Duration> = Vec::new();
@@ -3541,11 +3593,11 @@ mod tests {
                 // close): its slot frees, and the next round follows at once,
                 // the backoff having long passed.
                 held.drain(..2);
-                collect_until(Duration::from_secs(60), &mut requests, &mut held).await;
+                collect_until(Duration::from_secs(95), &mut requests, &mut held).await;
                 handle.abort();
                 let after: Vec<_> = requests
                     .iter()
-                    .filter(|t| **t >= Duration::from_secs(50))
+                    .filter(|t| **t >= Duration::from_secs(85))
                     .collect();
                 assert_eq!(
                     after.len(),
@@ -3553,7 +3605,7 @@ mod tests {
                     "a freed slot must start one more round; requests at {requests:?}"
                 );
                 assert!(
-                    after.iter().all(|t| **t < Duration::from_secs(53)),
+                    after.iter().all(|t| **t < Duration::from_secs(88)),
                     "the round must follow the freed slot promptly; requests at {requests:?}"
                 );
                 drop(held);
@@ -4305,6 +4357,284 @@ mod tests {
             assert_eq!(
                 t.gateway, 0,
                 "every gateway is connected, so nothing may be dialled; got {t:?}"
+            );
+        });
+    }
+
+    #[test]
+    fn cached_peer_timeout_does_not_log_reconnected_or_increment_jitter_failures() {
+        with_network_status_lock(async {
+            tokio::time::pause();
+            let cached_peer = bootstrap_gateway(25901);
+            let cached_addr = cached_peer.socket_addr().unwrap();
+
+            let config_args = crate::config::ConfigArgs {
+                id: Some("cached-peer-timeout-no-false-log".to_string()),
+                mode: Some(crate::contract::OperationMode::Local),
+                ..Default::default()
+            };
+            let node_config =
+                crate::node::NodeConfig::new(config_args.build().await.expect("Config"))
+                    .await
+                    .expect("NodeConfig");
+            let (notification_rx, notification_tx) = crate::node::event_loop_notification_channel();
+            let (ops_ch_channel, ch_channel, _wait_for_event) =
+                crate::contract::contract_handler_channel();
+            let connection_manager = crate::ring::ConnectionManager::new(&node_config);
+            let (result_router_tx, result_router_rx) = tokio::sync::mpsc::channel(100);
+            let task_monitor = crate::node::background_task_monitor::BackgroundTaskMonitor::new();
+            let op_manager = Arc::new(
+                OpManager::new(
+                    notification_tx,
+                    ops_ch_channel,
+                    &node_config,
+                    crate::tracing::DynamicRegister::new(vec![]),
+                    connection_manager,
+                    result_router_tx,
+                    &task_monitor,
+                )
+                .expect("OpManager"),
+            );
+            op_manager.ring.attach_op_manager(&op_manager);
+            op_manager
+                .ring
+                .connection_manager
+                .set_own_addr_local_for_test("127.0.0.1:14901".parse().unwrap());
+            let cache_dir = op_manager
+                .ring
+                .peer_cache_dir
+                .as_ref()
+                .expect("non-gateway node has peer_cache_dir");
+            std::fs::create_dir_all(cache_dir).expect("create peer_cache_dir");
+            let cache = crate::ring::peer_cache::PeerCache {
+                peers: vec![crate::ring::peer_cache::CachedPeer {
+                    pub_key: cached_peer.pub_key().clone(),
+                    addr: cached_addr,
+                    saved_at: std::time::SystemTime::now(),
+                }],
+            };
+            cache.save(cache_dir).expect("save peer cache");
+            let crate::node::EventLoopNotificationsReceiver {
+                notifications_receiver,
+                mut op_execution_receiver,
+            } = notification_rx;
+            std::mem::forget((ch_channel, result_router_rx, notifications_receiver));
+
+            // 1. Direct unit check of join_ring_request_inner: count_jitter_failure=false
+            // leaves connect_jitter_failures at 0, while true increments it.
+            let op_mgr_direct = op_manager.clone();
+            let peer_direct = cached_peer.clone();
+            let direct_task = tokio::spawn(async move {
+                join_ring_request_inner(
+                    &peer_direct,
+                    &op_mgr_direct,
+                    Some(Duration::from_millis(50)),
+                    false,
+                )
+                .await
+            });
+            let (held_direct, _msg, target) =
+                tokio::time::timeout(Duration::from_secs(1), op_execution_receiver.recv())
+                    .await
+                    .expect("direct request sent")
+                    .expect("channel open");
+            assert_eq!(target, Some(cached_addr));
+            let direct_connected = tokio::time::timeout(Duration::from_secs(1), direct_task)
+                .await
+                .expect("direct task exits on timeout")
+                .expect("no panic")
+                .expect("timeout returns Ok(0)");
+            drop(held_direct);
+            assert_eq!(direct_connected, 0);
+            assert_eq!(
+                op_manager
+                    .ring
+                    .connection_manager
+                    .connect_jitter_failures_at(Instant::now()),
+                0,
+                "cached-peer attempt with count_jitter_failure=false must not increment jitter failures"
+            );
+
+            // 2. Full initial_join_procedure cached-peer phase: timeout logs
+            // successes=0, never logs "Reconnected to cached peer", and keeps
+            // connect_jitter_failures at 0.
+            let gateways = vec![bootstrap_gateway(25902)];
+            let (logs, guard) = crate::util::test_log_capture::install();
+            let handle = initial_join_procedure(op_manager.clone(), &gateways)
+                .await
+                .expect("spawn join procedure");
+            let (held_cached, _msg, target) =
+                tokio::time::timeout(Duration::from_secs(1), op_execution_receiver.recv())
+                    .await
+                    .expect("cached peer connect sent")
+                    .expect("channel open");
+            assert_eq!(target, Some(cached_addr));
+            // Wait past CACHED_PEER_TIMEOUT (5s in paused time) until gateway round starts.
+            let (_held_gw, _gw_msg, gw_target) =
+                tokio::time::timeout(Duration::from_secs(10), op_execution_receiver.recv())
+                    .await
+                    .expect("gateway bootstrap starts after cached peer timeout")
+                    .expect("channel open");
+            assert_eq!(gw_target, gateways[0].socket_addr());
+            handle.abort();
+            drop(held_cached);
+            drop(guard);
+
+            assert_eq!(
+                op_manager
+                    .ring
+                    .connection_manager
+                    .connect_jitter_failures_at(Instant::now()),
+                0,
+                "cached-peer timeout in initial_join_procedure must not pollute connect_jitter_failures"
+            );
+            let captured = logs.lock().unwrap();
+            assert!(
+                captured.iter().any(|line| {
+                    line.contains("Cached peer reconnection complete")
+                        && line.contains("successes=0")
+                }),
+                "cached peer completion must report successes=0 on timeout; captured: {captured:?}"
+            );
+            assert!(
+                !captured
+                    .iter()
+                    .any(|line| line.contains("Reconnected to cached peer")),
+                "timed-out cached peer must NEVER log 'Reconnected to cached peer'; captured: {captured:?}"
+            );
+        });
+    }
+
+    #[test]
+    fn isolated_second_round_clears_owned_reservations_without_spurious_warn() {
+        with_network_status_lock(async {
+            tokio::time::pause();
+            let config_args = crate::config::ConfigArgs {
+                id: Some("isolated-owned-res-no-warn".to_string()),
+                mode: Some(crate::contract::OperationMode::Local),
+                ..Default::default()
+            };
+            let node_config =
+                crate::node::NodeConfig::new(config_args.build().await.expect("Config"))
+                    .await
+                    .expect("NodeConfig");
+            let (notification_rx, notification_tx) = crate::node::event_loop_notification_channel();
+            let (ops_ch_channel, ch_channel, _wait_for_event) =
+                crate::contract::contract_handler_channel();
+            let connection_manager = crate::ring::ConnectionManager::new(&node_config);
+            let (result_router_tx, result_router_rx) = tokio::sync::mpsc::channel(100);
+            let task_monitor = crate::node::background_task_monitor::BackgroundTaskMonitor::new();
+            let op_manager = Arc::new(
+                OpManager::new(
+                    notification_tx,
+                    ops_ch_channel,
+                    &node_config,
+                    crate::tracing::DynamicRegister::new(vec![]),
+                    connection_manager,
+                    result_router_tx,
+                    &task_monitor,
+                )
+                .expect("OpManager"),
+            );
+            op_manager.ring.attach_op_manager(&op_manager);
+            op_manager
+                .ring
+                .connection_manager
+                .set_own_addr_local_for_test("127.0.0.1:14902".parse().unwrap());
+            let crate::node::EventLoopNotificationsReceiver {
+                notifications_receiver,
+                mut op_execution_receiver,
+            } = notification_rx;
+            std::mem::forget((ch_channel, result_router_rx, notifications_receiver));
+
+            let gateways = vec![bootstrap_gateway(25910)];
+            let (logs, guard) = crate::util::test_log_capture::install();
+            let handle = initial_join_procedure(op_manager.clone(), &gateways)
+                .await
+                .expect("spawn join procedure");
+
+            // Collect 2 rounds while holding Round 1's reply channel open so its
+            // owned pending reservation is still present when Round 2 begins.
+            let mut held = Vec::new();
+            for _ in 0..2 {
+                let (reply, _msg, target) =
+                    tokio::time::timeout(Duration::from_secs(15), op_execution_receiver.recv())
+                        .await
+                        .expect("round CONNECT sent")
+                        .expect("channel open");
+                assert_eq!(target, gateways[0].socket_addr());
+                held.push(reply);
+            }
+            handle.abort();
+            drop(guard);
+            drop(held);
+
+            let totals = RoundTotals::read();
+            assert_eq!(
+                totals.gateway, 2,
+                "both rounds must be classified as ConnectIssuedGateway; got {totals:?}"
+            );
+            assert_eq!(
+                totals.routed, 0,
+                "second round must NOT fall through to ConnectIssuedRouted; got {totals:?}"
+            );
+            let captured = logs.lock().unwrap();
+            assert!(
+                captured
+                    .iter()
+                    .filter(|line| line.contains("Attempting connection to gateway"))
+                    .count()
+                    >= 2,
+                "both rounds must take the gateway-dial branch; captured: {captured:?}"
+            );
+            assert!(
+                !captured.iter().any(|line| {
+                    line.contains("Fully isolated: cleared stale gateway reservations")
+                }),
+                "owned reservations from Round 1 must NOT trigger spurious WARN on Round 2; captured: {captured:?}"
+            );
+        });
+    }
+
+    #[test]
+    fn isolated_non_owned_reservations_warn_once_and_route_as_gateway_round() {
+        with_network_status_lock(async {
+            let op_manager =
+                bootstrap_test_op_manager("isolated-non-owned-res", "127.0.0.1:14903").await;
+            let gateways = vec![bootstrap_gateway(25920)];
+            let gw_addr = gateways[0].socket_addr().unwrap();
+            // Inject a non-owned pending reservation (not recorded in bootstrap_pacer).
+            op_manager.ring.connection_manager.inject_reservation(
+                gw_addr,
+                Location::from_address(&gw_addr),
+                Instant::now(),
+            );
+            assert_eq!(op_manager.ring.is_not_connected(gateways.iter()).count(), 0);
+
+            let (logs, guard) = crate::util::test_log_capture::install();
+            let handle = initial_join_procedure(op_manager.clone(), &gateways)
+                .await
+                .expect("spawn join procedure");
+            let totals = wait_for_startup_round(Duration::from_secs(10)).await;
+            handle.abort();
+            drop(guard);
+
+            assert_eq!(
+                totals.gateway, 1,
+                "after clearing non-owned stale reservations, round must recompute and issue gateway round; got {totals:?}"
+            );
+            assert_eq!(
+                totals.routed, 0,
+                "must NOT misclassify recovered round as ConnectIssuedRouted; got {totals:?}"
+            );
+            let captured = logs.lock().unwrap();
+            assert!(
+                captured.iter().any(|line| {
+                    line.starts_with("WARN ")
+                        && line.contains("Fully isolated: cleared stale gateway reservations")
+                        && line.contains("cleared=1")
+                }),
+                "clearing genuine non-owned stale reservation must emit WARN with cleared=1; captured: {captured:?}"
             );
         });
     }
