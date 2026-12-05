@@ -7,13 +7,15 @@ name: Trial - free runners
 # is not a required check and nothing waits on it. The real job is unchanged.
 #
 # Pinned to ubuntu-24.04, NOT ubuntu-latest. ubuntu-latest is now the 26.04
-# image, whose apt mold (2.40) rejects the freenet-ping-app test link with a
-# duplicate `__frnt_set_id` symbol (two freenet-stdlib builds are linked in;
-# apps/freenet-ping's lockfile carries three stdlib versions). Ubicloud's image is 24.04 with mold 2.30, which accepts it. Both
-# trial runs on ubuntu-latest (2026-12-02/03) failed only on that link error.
-#
-# `Unit & Integration` has no copy: its one trial run (on ubuntu-latest) hit
-# the same link error (2026-12-02, job 143774630017).
+# image (mold 2.40), where linking the freenet-ping-app tests fails with a
+# duplicate `__frnt_set_id` symbol: the root Cargo.lock has two freenet-stdlib
+# versions (0.1.40 and 0.12.2) and both export it (#5950). Ubicloud runs
+# 24.04 with mold 2.30, which links. Image and mold changed together, so the mold
+# version is the likely cause, not an isolated one. Both trial runs on
+# ubuntu-latest (2026-12-02/03) failed only on that link error, as did the
+# one `Unit & Integration` trial run (job 143774630017), which is why that
+# job has no copy here. A real move must pin ubuntu-24.04 or fix the
+# duplicate symbol first.
 #
 # A TRIAL JOB STAYS GREEN WHEN ITS BUILD OR TESTS FAIL, so it does not read as
 # red CI on a PR. The failure shows as a warning annotation and as a
@@ -23,10 +25,11 @@ name: Trial - free runners
 # pattern into a real gate.
 #
 # Reading the numbers:
-# - No Rust cache. GitHub's 10 GB cache is already full, and trial entries
-#   would evict the ones the Windows/macOS jobs restore. So build time here is
-#   a cold build, slower than a moved job with a warm cache would be. Compare
-#   test results and nextest run times, not job wall-clock.
+# - No Rust cache. The entry the real job restores is written by
+#   ci-cache-warm.yml on a Ubicloud runner, so a moved job would need that
+#   warm job moved with it. Build time here is therefore a cold build, slower
+#   than a moved job with a warm cache would be. Compare test results and
+#   nextest run times, not job wall-clock.
 # - The job timeout is longer than the real one to leave room for that cold
 #   build. The test step timeout keeps a hung run bounded.
 #
