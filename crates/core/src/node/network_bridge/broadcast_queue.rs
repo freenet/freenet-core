@@ -5033,6 +5033,31 @@ mod queue {
                 "gateway-scaled queue (depth 800) must hold 300 entries with zero evictions"
             );
             assert_eq!(queue.queue.lock().await.entries.len(), 300);
+
+            // Enqueue past the 800 cap and confirm capacity eviction enforces 800.
+            for i in 300..805u16 {
+                let mut id = [0u8; 32];
+                id[..2].copy_from_slice(&i.to_le_bytes());
+                let key = ContractKey::from_id_and_code(
+                    ContractInstanceId::new(id),
+                    freenet_stdlib::prelude::CodeHash::new([1u8; 32]),
+                );
+                let outcome = queue
+                    .enqueue_in_lane(
+                        QueuedPayloadClass::Small,
+                        key,
+                        PeerKeyLocation::random(),
+                        state(16),
+                        crate::node::network_bridge::broadcast_queue::no_fanout(),
+                    )
+                    .await;
+                total_evicted += outcome.evicted.len();
+            }
+            assert_eq!(
+                total_evicted, 5,
+                "enqueuing 805 distinct entries into an 800-deep gateway queue must evict 5"
+            );
+            assert_eq!(queue.queue.lock().await.entries.len(), 800);
         }
 
         /// Each lane has its OWN `Notify`. With one shared `Notify` and

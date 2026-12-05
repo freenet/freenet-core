@@ -376,32 +376,29 @@ impl P2pBridge {
     /// On-loop callers on `P2pConnManager` should prefer
     /// `P2pConnManager::try_send_to_connected_peer` to dispatch directly to
     /// `self.connections` without looping through `ev_listener_tx`.
-    /// Only records `sending_transaction` once the message is actually enqueued.
+    /// Reserves a channel slot first so `sending_transaction` runs before the
+    /// message is visible to the receiver (Initialize-Before-Send) and never
+    /// runs on a dropped send.
     #[cfg_attr(not(test), allow(dead_code))]
     fn try_send(&self, target_addr: SocketAddr, msg: NetMessage) -> super::ConnResult<()> {
-        let target = self.resolve_target(target_addr);
-        let tx = *msg.id();
-        let requested_location = msg.requested_location();
-        match self
-            .ev_listener_tx
-            .try_send(P2pBridgeEvent::Message(target.clone(), Box::new(msg)))
-        {
-            Ok(()) => {
-                self.op_manager
-                    .sending_transaction_parts(&target, tx, requested_location);
+        match self.ev_listener_tx.try_reserve() {
+            Ok(permit) => {
+                let target = self.resolve_target(target_addr);
+                self.op_manager.sending_transaction(&target, &msg);
+                permit.send(P2pBridgeEvent::Message(target, Box::new(msg)));
                 Ok(())
             }
-            Err(mpsc::error::TrySendError::Full(_)) => {
+            Err(mpsc::error::TrySendError::Full(())) => {
                 tracing::warn!(
                     peer_addr = %target_addr,
                     phase = "backpressure",
-                    "Event-loop bridge channel full; dropped outbound message from an \
-                     on-loop caller (will be recovered by op retry / periodic re-sync). \
+                    "Event-loop bridge channel full; dropped outbound message \
+                     (will be recovered by op retry / periodic re-sync). \
                      Sustained occurrences indicate fan-out / migration load."
                 );
                 Err(ConnectionError::SendNotCompleted(target_addr))
             }
-            Err(mpsc::error::TrySendError::Closed(_)) => {
+            Err(mpsc::error::TrySendError::Closed(())) => {
                 tracing::debug!(
                     peer_addr = %target_addr,
                     phase = "send",
@@ -595,6 +592,21 @@ pub(super) enum DirectSendOutcome {
     ChannelFull,
     /// Peer's outbound connection channel is closed (shutting down).
     ChannelClosed,
+}
+
+/// Returns `true` for best-effort gossip/control variants that always carry
+/// `Transaction::NULL` and whose `NetEventLog::from_outbound_msg` is
+/// `EventKind::Ignored`.
+fn is_gossip_or_control_message(msg: &NetMessage) -> bool {
+    matches!(
+        msg,
+        NetMessage::V1(
+            NetMessageV1::NeighborHosting { .. }
+                | NetMessageV1::InterestSync { .. }
+                | NetMessageV1::ReadyState { .. }
+                | NetMessageV1::SubscribeHint(_)
+        )
+    )
 }
 
 /// Entry in the connections HashMap, keyed by SocketAddr.
@@ -1560,23 +1572,41 @@ impl P2pConnManager {
     /// Resolve the peer info needed to auto-dial a disconnected target for an
     /// outbound message.
     ///
-    /// Gossip/control messages carrying `Transaction::NULL` (`NeighborHosting`,
-    /// `InterestSync`, `ReadyState`, `SubscribeHint`) are best-effort updates
-    /// for live connections only and must never auto-dial a disconnected peer
-    /// (not even a configured gateway) or call `op_manager.completed`.
+    /// Gossip/control messages (`NeighborHosting`, `InterestSync`, `ReadyState`,
+    /// `SubscribeHint`) are best-effort updates for live connections only and
+    /// return `None` at debug level without auto-dialing (even a configured
+    /// gateway) or calling `op_manager.completed`.
+    ///
+    /// Any other message carrying `Transaction::NULL` also refuses auto-dial
+    /// (since `Transaction::NULL` can be wire-spoofed on operational messages),
+    /// logging a warning and marking it completed.
     fn resolve_unconnected_outbound_target(
         &self,
         tx: Transaction,
         target_addr: SocketAddr,
         msg: &NetMessage,
     ) -> Option<PeerKeyLocation> {
-        if tx == *Transaction::NULL {
+        if is_gossip_or_control_message(msg) {
             tracing::debug!(
                 msg_type = %msg,
                 peer_addr = %target_addr,
                 phase = "send",
-                "Skipping outbound Transaction::NULL message to disconnected peer"
+                "Skipping outbound gossip/control message to disconnected peer"
             );
+            return None;
+        }
+
+        if tx == *Transaction::NULL {
+            tracing::warn!(
+                tx = %tx,
+                msg_type = %msg,
+                peer_addr = %target_addr,
+                active_connections = self.connections.len(),
+                phase = "connect",
+                "Refusing to auto-dial disconnected peer for non-gossip message \
+                 carrying Transaction::NULL"
+            );
+            self.bridge.op_manager.completed(tx);
             return None;
         }
 
@@ -1629,32 +1659,31 @@ impl P2pConnManager {
     /// Direct, non-blocking on-loop dispatch to an already-connected peer's
     /// outbound channel, bypassing `ev_listener_tx`.
     ///
-    /// Runs every outbound side effect (`reply_key_fault_injection::outbound`,
-    /// `op_manager.sending_transaction`, and `log_register.register_events`)
-    /// only when the peer's channel actually accepts the message. Never routes
+    /// Reserves a channel slot first so every outbound side effect
+    /// (`reply_key_fault_injection::outbound`, `op_manager.sending_transaction`,
+    /// and `log_register.register_events`) runs only when the send succeeds,
+    /// with `sending_transaction` ordered strictly before the message becomes
+    /// visible to the connection task (Initialize-Before-Send). Never routes
     /// disconnected peers into the auto-dial path.
     pub(super) async fn try_send_to_connected_peer(
         &self,
         target_addr: SocketAddr,
         msg: NetMessage,
     ) -> DirectSendOutcome {
-        let msg = crate::operations::reply_key_fault_injection::outbound(
-            &self.bridge.op_manager,
-            target_addr,
-            msg,
-        );
-        let outcome = self.try_send_to_connected_peer_inner(target_addr, &msg);
-        if outcome == DirectSendOutcome::Sent {
-            self.bridge
-                .log_register
-                .register_events(NetEventLog::from_outbound_msg(
-                    &msg,
-                    &self.bridge.op_manager.ring,
-                    Some(target_addr),
-                ))
-                .await;
+        match self.try_send_to_connected_peer_inner(target_addr, msg) {
+            Ok(sent_msg) => {
+                self.bridge
+                    .log_register
+                    .register_events(NetEventLog::from_outbound_msg(
+                        &sent_msg,
+                        &self.bridge.op_manager.ring,
+                        Some(target_addr),
+                    ))
+                    .await;
+                DirectSendOutcome::Sent
+            }
+            Err(outcome) => outcome,
         }
-        outcome
     }
 
     /// Synchronous variant of [`Self::try_send_to_connected_peer`] for
@@ -1666,19 +1695,22 @@ impl P2pConnManager {
         target_addr: SocketAddr,
         msg: NetMessage,
     ) -> DirectSendOutcome {
-        let msg = crate::operations::reply_key_fault_injection::outbound(
-            &self.bridge.op_manager,
-            target_addr,
-            msg,
+        debug_assert!(
+            is_gossip_or_control_message(&msg),
+            "try_send_to_connected_peer_sync is only valid for EventKind::Ignored \
+             gossip/control messages (got {msg})"
         );
-        self.try_send_to_connected_peer_inner(target_addr, &msg)
+        match self.try_send_to_connected_peer_inner(target_addr, msg) {
+            Ok(_) => DirectSendOutcome::Sent,
+            Err(outcome) => outcome,
+        }
     }
 
     fn try_send_to_connected_peer_inner(
         &self,
         target_addr: SocketAddr,
-        msg: &NetMessage,
-    ) -> DirectSendOutcome {
+        msg: NetMessage,
+    ) -> Result<NetMessage, DirectSendOutcome> {
         let Some(peer_connection) = self.connections.get(&target_addr) else {
             tracing::debug!(
                 tx = %msg.id(),
@@ -1687,26 +1719,34 @@ impl P2pConnManager {
                 phase = "send",
                 "Peer not connected; skipping direct on-loop send"
             );
-            return DirectSendOutcome::NotConnected;
+            return Err(DirectSendOutcome::NotConnected);
         };
 
-        match peer_connection.sender.try_send(Left(msg.clone())) {
-            Ok(()) => {
-                let target = self.bridge.resolve_target(target_addr);
-                self.bridge.op_manager.sending_transaction(&target, msg);
-                tracing::debug!(
-                    tx = %msg.id(),
-                    msg_type = %msg,
-                    peer_addr = %target_addr,
-                    direction = "outbound",
-                    phase = "send",
-                    "Sent outbound message directly to connected peer"
-                );
-                DirectSendOutcome::Sent
+        let permit = match peer_connection.sender.try_reserve() {
+            Ok(permit) => permit,
+            Err(mpsc::error::TrySendError::Full(())) => return Err(DirectSendOutcome::ChannelFull),
+            Err(mpsc::error::TrySendError::Closed(())) => {
+                return Err(DirectSendOutcome::ChannelClosed);
             }
-            Err(mpsc::error::TrySendError::Full(_)) => DirectSendOutcome::ChannelFull,
-            Err(mpsc::error::TrySendError::Closed(_)) => DirectSendOutcome::ChannelClosed,
-        }
+        };
+
+        let msg = crate::operations::reply_key_fault_injection::outbound(
+            &self.bridge.op_manager,
+            target_addr,
+            msg,
+        );
+        let target = self.bridge.resolve_target(target_addr);
+        self.bridge.op_manager.sending_transaction(&target, &msg);
+        tracing::debug!(
+            tx = %msg.id(),
+            msg_type = %msg,
+            peer_addr = %target_addr,
+            direction = "outbound",
+            phase = "send",
+            "Sent outbound message directly to connected peer"
+        );
+        permit.send(Left(msg.clone()));
+        Ok(msg)
     }
 
     pub(in crate::node) fn listening_port(&self) -> u16 {
@@ -8969,11 +9009,17 @@ pub(crate) mod tests {
     #[test]
     fn inline_bridge_sends_are_non_blocking() {
         let src = production_src();
-        let direct = src.matches("self.try_send_to_connected_peer").count();
-        assert!(
-            direct >= 5,
-            "expected at least five inline-on-loop self.try_send_to_connected_peer* \
-             call sites (2 fan-out loops + 2 unicast handlers + migration nudge), found {direct}."
+        let direct_async = src.matches("self.try_send_to_connected_peer(").count();
+        assert_eq!(
+            direct_async, 4,
+            "expected four inline-on-loop self.try_send_to_connected_peer(...) \
+             call sites (2 fan-out loops + 2 unicast handlers), found {direct_async}."
+        );
+        let direct_sync = src.matches("self.try_send_to_connected_peer_sync(").count();
+        assert_eq!(
+            direct_sync, 1,
+            "expected one inline-on-loop self.try_send_to_connected_peer_sync(...) \
+             call site (migration nudge), found {direct_sync}."
         );
         assert!(
             !src.contains("self.bridge.send("),
@@ -8984,6 +9030,15 @@ pub(crate) mod tests {
             !src.contains("self.bridge.try_send("),
             "on-loop self.bridge.try_send(...) self-loops into ev_listener_tx — \
              must dispatch directly via self.try_send_to_connected_peer*."
+        );
+        // Pin SITE 1 as the sole `ev_listener_tx.try_send(` call site so
+        // on-loop senders (such as migration.rs) cannot revert to raw
+        // `self.bridge.ev_listener_tx.try_send(...)`.
+        let raw_ev_try_send = src.matches("ev_listener_tx.try_send(").count();
+        assert_eq!(
+            raw_ev_try_send, 1,
+            "expected exactly one ev_listener_tx.try_send( site (SITE 1 ConnectPeer \
+             auto-dial), found {raw_ev_try_send}."
         );
     }
 

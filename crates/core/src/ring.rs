@@ -1901,14 +1901,20 @@ impl Ring {
             let sender = op_manager.to_event_listener.notifications_sender();
             let mut peers_sent = 0usize;
             for (i, (peer_addr, peer_pub_key)) in peers.into_iter().enumerate() {
-                // Re-check live ring membership right before sending: the cycle
-                // spreads sends across ~5 min, so a peer snapshotted at cycle
-                // start may have disconnected during an earlier `spread_delay`
-                // sleep.
-                if !ring.connection_manager.is_in_ring(peer_addr) {
+                // Re-check live ring membership AND peer identity right before
+                // sending: the cycle spreads sends across ~5 min, so a peer
+                // snapshotted at cycle start may have disconnected or been
+                // replaced (NAT port reuse / keypair restart) during an earlier
+                // `spread_delay` sleep.
+                let still_same_ring_peer = ring.connection_manager.is_in_ring(peer_addr)
+                    && ring
+                        .connection_manager
+                        .get_peer_by_addr(peer_addr)
+                        .is_some_and(|p| p.pub_key() == &peer_pub_key);
+                if !still_same_ring_peer {
                     tracing::debug!(
                         peer = %peer_addr,
-                        "Interest heartbeat: skipping peer disconnected during cycle"
+                        "Interest heartbeat: skipping peer disconnected or replaced during cycle"
                     );
                     continue;
                 }
@@ -11654,6 +11660,7 @@ mod hosting_heartbeat_pin_test {
 
         let addr_a: std::net::SocketAddr = "192.0.2.20:9110".parse().unwrap();
         let addr_b: std::net::SocketAddr = "192.0.2.21:9111".parse().unwrap();
+        let addr_c: std::net::SocketAddr = "192.0.2.22:9112".parse().unwrap();
         let peer_a = PeerId::new(
             crate::transport::TransportKeypair::new().public().clone(),
             addr_a,
@@ -11662,6 +11669,10 @@ mod hosting_heartbeat_pin_test {
             crate::transport::TransportKeypair::new().public().clone(),
             addr_b,
         );
+        let peer_c = PeerId::new(
+            crate::transport::TransportKeypair::new().public().clone(),
+            addr_c,
+        );
         op_manager
             .ring
             .add_connection(Location::from_address(&addr_a), peer_a.clone(), false)
@@ -11669,6 +11680,10 @@ mod hosting_heartbeat_pin_test {
         op_manager
             .ring
             .add_connection(Location::from_address(&addr_b), peer_b.clone(), false)
+            .await;
+        op_manager
+            .ring
+            .add_connection(Location::from_address(&addr_c), peer_c.clone(), false)
             .await;
 
         let hb_task = tokio::spawn(Ring::interest_heartbeat(op_manager.ring.clone()));
@@ -11692,13 +11707,16 @@ mod hosting_heartbeat_pin_test {
             }
         };
 
-        // Disconnect the OTHER peer while interest_heartbeat is sleeping in
-        // `spread_delay` before reaching it.
-        let (disconnected_addr, disconnected_peer) = if first_target == addr_a {
-            (addr_b, peer_b)
-        } else {
-            (addr_a, peer_a)
-        };
+        // Disconnect ONE of the two remaining peers during `spread_delay` while
+        // keeping the third peer alive in the ring to prove the cycle continues
+        // serving surviving peers.
+        let remaining = [(addr_a, peer_a), (addr_b, peer_b), (addr_c, peer_c)]
+            .into_iter()
+            .filter(|(addr, _)| *addr != first_target)
+            .collect::<Vec<_>>();
+        let (disconnected_addr, disconnected_peer) = remaining[0].clone();
+        let (surviving_addr, _) = remaining[1].clone();
+
         op_manager
             .ring
             .prune_connection(
@@ -11713,11 +11731,19 @@ mod hosting_heartbeat_pin_test {
                 .is_in_ring(disconnected_addr),
             "disconnected peer must no longer be in ring"
         );
+        assert!(
+            op_manager
+                .ring
+                .connection_manager
+                .is_in_ring(surviving_addr),
+            "surviving peer must remain in ring"
+        );
 
-        // Advance past the rest of the cycle (spread_delay is half of
-        // INTEREST_HEARTBEAT_INTERVAL) and collect any events sent.
+        // Advance past the rest of the cycle and collect events for both the
+        // disconnected peer and the surviving third peer.
         let deadline = tokio::time::Instant::now() + INTEREST_HEARTBEAT_INTERVAL;
         let mut sent_to_disconnected = Vec::new();
+        let mut sent_to_surviving = Vec::new();
         while tokio::time::Instant::now() < deadline {
             tokio::select! {
                 ev = notification_rx.notifications_receiver.recv() => {
@@ -11731,6 +11757,15 @@ mod hosting_heartbeat_pin_test {
                         {
                             sent_to_disconnected.push("SendNetMessage(NeighborHosting)");
                         }
+                        either::Either::Right(NodeEvent::SendInterestMessage { target, .. }) if target == surviving_addr => {
+                            sent_to_surviving.push("SendInterestMessage");
+                        }
+                        either::Either::Right(NodeEvent::SendNetMessage { target, msg })
+                            if target == surviving_addr
+                                && matches!(*msg, NetMessage::V1(NetMessageV1::NeighborHosting { .. })) =>
+                        {
+                            sent_to_surviving.push("SendNetMessage(NeighborHosting)");
+                        }
                         either::Either::Left(_) | either::Either::Right(_) => {}
                     }
                 }
@@ -11738,6 +11773,10 @@ mod hosting_heartbeat_pin_test {
             }
         }
 
+        assert!(
+            !hb_task.is_finished(),
+            "interest_heartbeat task must still be running cleanly before shutdown"
+        );
         op_manager.ring.trigger_shutdown();
         hb_task.abort();
 
@@ -11745,6 +11784,12 @@ mod hosting_heartbeat_pin_test {
             sent_to_disconnected.is_empty(),
             "interest_heartbeat must skip peer {disconnected_addr} disconnected during spread_delay, \
              but emitted: {sent_to_disconnected:?}"
+        );
+        assert!(
+            sent_to_surviving.contains(&"SendInterestMessage")
+                && sent_to_surviving.contains(&"SendNetMessage(NeighborHosting)"),
+            "surviving peer {surviving_addr} must still receive both heartbeat messages in the same cycle, \
+             got: {sent_to_surviving:?}"
         );
     }
 }

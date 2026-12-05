@@ -6956,7 +6956,7 @@ async fn p2p_bridge_try_send_does_not_record_sending_transaction_when_full() {
     let _ = h.mgr.conn_bridge_rx.try_recv().expect("channel was full");
     h.mgr
         .bridge
-        .try_send(peer_addr, msg)
+        .try_send(peer_addr, msg.clone())
         .expect("try_send must succeed once a slot is available");
     assert!(
         h.mgr
@@ -6967,6 +6967,42 @@ async fn p2p_bridge_try_send_does_not_record_sending_transaction_when_full() {
             .has_live_connection(peer_addr),
         "successful try_send must record sending_transaction in live_tx_tracker"
     );
+
+    // Closed bridge channel: try_send must fail and NOT record the new transaction.
+    let closed_peer: SocketAddr = "192.0.2.16:9107".parse().unwrap();
+    h.use_addr(closed_peer);
+    h.mgr.conn_bridge_rx.close();
+    let tx_closed = Transaction::new::<crate::operations::get::GetMsg>();
+    assert!(
+        h.mgr
+            .bridge
+            .try_send(
+                closed_peer,
+                NetMessage::V1(NetMessageV1::Aborted(tx_closed))
+            )
+            .is_err(),
+        "try_send must fail when ev_listener_tx is closed"
+    );
+    assert!(
+        !h.mgr
+            .bridge
+            .op_manager
+            .ring
+            .live_tx_tracker
+            .has_live_connection(closed_peer),
+        "closed try_send must NOT record sending_transaction in live_tx_tracker"
+    );
+}
+
+#[test]
+fn bridge_channel_capacity_scales_proportionally_and_clamps() {
+    assert_eq!(super::bridge_channel_capacity(0), 512);
+    assert_eq!(super::bridge_channel_capacity(16), 512);
+    assert_eq!(super::bridge_channel_capacity(64), 512);
+    assert_eq!(super::bridge_channel_capacity(200), 1600);
+    assert_eq!(super::bridge_channel_capacity(256), 2048);
+    assert_eq!(super::bridge_channel_capacity(10_000), 2048);
+    assert_eq!(super::bridge_channel_capacity(usize::MAX), 2048);
 }
 
 /// Regression test (Fix 2c): gateway `ev_listener_tx` bridge channel capacity
@@ -6987,10 +7023,10 @@ async fn gateway_bridge_channel_capacity_scales_with_max_connections() {
         cfg.max_number_conn = Some(200);
     })
     .await;
-    assert!(
-        gateway.mgr.bridge.ev_listener_tx.max_capacity() >= 1024,
-        "gateway (max_connections=200) must scale bridge capacity above 512, got {}",
-        gateway.mgr.bridge.ev_listener_tx.max_capacity()
+    assert_eq!(
+        gateway.mgr.bridge.ev_listener_tx.max_capacity(),
+        1600,
+        "gateway (max_connections=200) must scale bridge capacity to 1600"
     );
 }
 
@@ -7026,6 +7062,17 @@ async fn disconnected_null_tx_gossip_does_not_auto_dial_even_for_gateway() {
         )),
     ];
 
+    // Seed `Transaction::NULL` in `live_tx_tracker` to verify that gossip skips
+    // do NOT invoke `op_manager.completed(Transaction::NULL)`, while a
+    // non-gossip message carrying `Transaction::NULL` DOES invoke `completed`
+    // (and still refuses to auto-dial even a configured gateway).
+    h.mgr
+        .bridge
+        .op_manager
+        .ring
+        .live_tx_tracker
+        .add_transaction(gw_addr, *Transaction::NULL);
+
     for msg in &null_messages {
         let tx = *msg.id();
         assert_eq!(tx, *Transaction::NULL);
@@ -7033,9 +7080,38 @@ async fn disconnected_null_tx_gossip_does_not_auto_dial_even_for_gateway() {
             h.mgr
                 .resolve_unconnected_outbound_target(tx, gw_addr, msg)
                 .is_none(),
-            "Transaction::NULL message ({msg}) must NOT resolve a target for auto-dial even for a configured gateway"
+            "gossip/control message ({msg}) must NOT resolve a target for auto-dial even for a configured gateway"
+        );
+        assert!(
+            h.mgr
+                .bridge
+                .op_manager
+                .ring
+                .live_tx_tracker
+                .has_live_connection(gw_addr),
+            "gossip/control skip must NOT call op_manager.completed(Transaction::NULL)"
         );
     }
+
+    // Non-gossip operational message spoofed with `Transaction::NULL`: must
+    // still refuse to auto-dial the configured gateway, AND must call
+    // `op_manager.completed(Transaction::NULL)`.
+    let spoofed_non_gossip = NetMessage::V1(NetMessageV1::Aborted(*Transaction::NULL));
+    assert!(
+        h.mgr
+            .resolve_unconnected_outbound_target(*Transaction::NULL, gw_addr, &spoofed_non_gossip)
+            .is_none(),
+        "non-gossip Transaction::NULL must NOT auto-dial even a configured gateway"
+    );
+    assert!(
+        !h.mgr
+            .bridge
+            .op_manager
+            .ring
+            .live_tx_tracker
+            .has_live_connection(gw_addr),
+        "non-gossip Transaction::NULL must invoke op_manager.completed(Transaction::NULL)"
+    );
 
     // Sanity: a real non-NULL transaction to the same gateway still resolves for initial dial.
     let connect_tx = Transaction::new::<crate::operations::connect::ConnectMsg>();
@@ -7069,10 +7145,10 @@ async fn gateway_broadcast_queue_scales_depth_with_max_connections() {
         cfg.max_number_conn = Some(200);
     })
     .await;
-    assert!(
-        gateway.mgr.broadcast_queue.max_queue_depth() >= 800,
-        "gateway (max_connections=200) must scale broadcast queue depth proportionally, got {}",
-        gateway.mgr.broadcast_queue.max_queue_depth()
+    assert_eq!(
+        gateway.mgr.broadcast_queue.max_queue_depth(),
+        800,
+        "gateway (max_connections=200) must scale broadcast queue depth to 800"
     );
 }
 
@@ -7155,4 +7231,82 @@ async fn direct_on_loop_send_skips_disconnected_and_full_peer_without_recording_
         "only the accepted send (tx_fill), not the ChannelFull drop (tx_dropped), may be recorded"
     );
     let _ = full_peer_rx.try_recv().expect("tx_fill buffered");
+
+    // 3. Closed per-peer outbound channel: returns ChannelClosed without
+    //    recording `sending_transaction`.
+    drop(full_peer_rx);
+    let tx_closed = Transaction::new::<crate::operations::subscribe::SubscribeMsg>();
+    let closed_outcome = h
+        .mgr
+        .try_send_to_connected_peer(
+            full_peer_addr,
+            NetMessage::V1(NetMessageV1::Aborted(tx_closed)),
+        )
+        .await;
+    assert_eq!(closed_outcome, super::DirectSendOutcome::ChannelClosed);
+    assert!(
+        !h.mgr
+            .bridge
+            .op_manager
+            .ring
+            .live_tx_tracker
+            .has_live_connection(full_peer_addr),
+        "ChannelClosed direct send must not record sending_transaction"
+    );
+}
+
+/// Coverage for `try_send_to_connected_peer_sync` across all four
+/// `DirectSendOutcome` states (`Sent`, `NotConnected`, `ChannelFull`,
+/// `ChannelClosed`).
+#[tokio::test]
+async fn try_send_to_connected_peer_sync_covers_all_outcomes() {
+    let mut h = Harness::new("direct-send-sync-outcomes").await;
+    let missing_addr: SocketAddr = "192.0.2.17:9108".parse().unwrap();
+    let peer_addr: SocketAddr = "192.0.2.18:9109".parse().unwrap();
+    h.use_addr(missing_addr);
+    let mut peer_rx = insert_synthetic_connection(&mut h, peer_addr, 1);
+
+    let hint = || {
+        NetMessage::V1(NetMessageV1::SubscribeHint(
+            crate::message::SubscribeHintMsg {
+                key: freenet_stdlib::prelude::ContractKey::from_id_and_code(
+                    freenet_stdlib::prelude::ContractInstanceId::new([3u8; 32]),
+                    freenet_stdlib::prelude::CodeHash::new([4u8; 32]),
+                ),
+                holder: h
+                    .mgr
+                    .bridge
+                    .op_manager
+                    .ring
+                    .connection_manager
+                    .own_location(),
+            },
+        ))
+    };
+
+    assert_eq!(
+        h.mgr.try_send_to_connected_peer_sync(missing_addr, hint()),
+        super::DirectSendOutcome::NotConnected
+    );
+    assert_eq!(
+        h.mgr.try_send_to_connected_peer_sync(peer_addr, hint()),
+        super::DirectSendOutcome::Sent
+    );
+    assert_eq!(
+        h.mgr.try_send_to_connected_peer_sync(peer_addr, hint()),
+        super::DirectSendOutcome::ChannelFull
+    );
+    assert!(matches!(
+        peer_rx.try_recv(),
+        Ok(Either::Left(NetMessage::V1(NetMessageV1::SubscribeHint(_))))
+    ));
+    drop(peer_rx);
+    assert_eq!(
+        h.mgr.try_send_to_connected_peer_sync(peer_addr, hint()),
+        super::DirectSendOutcome::ChannelClosed
+    );
+    assert!(
+        h.mgr.conn_bridge_rx.try_recv().is_err(),
+        "try_send_to_connected_peer_sync must never touch ev_listener_tx"
+    );
 }

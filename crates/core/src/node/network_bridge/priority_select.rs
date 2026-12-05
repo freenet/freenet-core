@@ -381,16 +381,14 @@ where
                             Self::CONN_BRIDGE_FAIR_QUOTA.saturating_sub(1);
                     }
                     this.pre_bridge_streak = 0;
-                    this.high_priority_streak += 1;
+                    this.high_priority_streak = this.high_priority_streak.saturating_add(1);
                     return Poll::Ready(Some(SelectResult::ConnBridge(Some(msg))));
                 }
                 Poll::Ready(None) => {
                     this.conn_bridge_closed = true;
                     this.conn_bridge_fair_remaining = 0;
                     this.pre_bridge_streak = 0;
-                    if first_closed_channel.is_none() {
-                        first_closed_channel = Some(SelectResult::ConnBridge(None));
-                    }
+                    return Poll::Ready(Some(SelectResult::ConnBridge(None)));
                 }
                 Poll::Pending => {
                     this.conn_bridge_fair_remaining = 0;

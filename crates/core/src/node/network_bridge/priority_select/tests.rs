@@ -3097,7 +3097,6 @@ async fn test_anti_starvation_includes_handshake() {
 async fn test_anti_starvation_conn_bridge_serviced_under_p1_load() {
     const P1_COUNT: usize = 200;
     const P5_COUNT: usize = 20;
-    let burst = PrioritySelectStream::<MockHandshakeStream, MockClientStream, MockExecutorStream>::MAX_HIGH_PRIORITY_BURST as usize;
 
     let (notif_tx, notif_rx) = mpsc::channel(P1_COUNT + 10);
     let (_, op_rx) = mpsc::channel(1);
@@ -3147,14 +3146,379 @@ async fn test_anti_starvation_conn_bridge_serviced_under_p1_load() {
         .rposition(|&e| e == "notification")
         .expect("Notification events must be present");
 
-    assert!(
-        first_bridge_idx <= burst,
-        "First ConnBridge at index {first_bridge_idx} exceeds burst bound {burst} (starved by P1)"
+    let pre_bridge_burst = PrioritySelectStream::<
+        MockHandshakeStream,
+        MockClientStream,
+        MockExecutorStream,
+    >::MAX_PRE_BRIDGE_BURST as usize;
+    let bridge_quota = PrioritySelectStream::<
+        MockHandshakeStream,
+        MockClientStream,
+        MockExecutorStream,
+    >::CONN_BRIDGE_FAIR_QUOTA as usize;
+
+    assert_eq!(
+        first_bridge_idx, pre_bridge_burst,
+        "First ConnBridge must fire at exact MAX_PRE_BRIDGE_BURST ({pre_bridge_burst}), got {first_bridge_idx}"
     );
     assert!(
         first_bridge_idx < last_notif_idx,
         "ConnBridge must interleave with P1, not wait until all P1 drain"
     );
+    // Verify the first fair turn drains exactly `CONN_BRIDGE_FAIR_QUOTA`
+    // consecutive ConnBridge items and then yields back to P1.
+    for offset in 0..bridge_quota {
+        assert_eq!(
+            events[pre_bridge_burst + offset],
+            "conn_bridge",
+            "fair turn item {offset} should be conn_bridge"
+        );
+    }
+    assert_eq!(
+        events[pre_bridge_burst + bridge_quota],
+        "notification",
+        "after draining CONN_BRIDGE_FAIR_QUOTA ({bridge_quota}) items, stream must yield back to P1"
+    );
+}
+
+/// Regression test (Phase 1b closure): when `conn_bridge` closes while P1 has
+/// ready items, `SelectResult::ConnBridge(None)` must be emitted immediately
+/// and exactly once (never swallowed by Phase 2 returning a P1 item).
+#[tokio::test]
+#[test_log::test]
+async fn test_conn_bridge_closure_emitted_once_under_p1_load() {
+    use futures::StreamExt;
+
+    const P1_COUNT: usize = 64;
+    let pre_bridge_burst = PrioritySelectStream::<
+        MockHandshakeStream,
+        MockClientStream,
+        MockExecutorStream,
+    >::MAX_PRE_BRIDGE_BURST as usize;
+
+    let (notif_tx, notif_rx) = mpsc::channel(P1_COUNT + 4);
+    let (_, op_rx) = mpsc::channel(1);
+    let (_, conn_event_rx) = mpsc::channel(1);
+    let (bridge_tx, bridge_rx) = mpsc::channel::<P2pBridgeEvent>(1);
+    let (_, node_rx) = mpsc::channel(1);
+
+    for _ in 0..P1_COUNT {
+        notif_tx.send(dummy_notif_msg()).await.unwrap();
+    }
+    // Close conn_bridge immediately while P1 is saturated.
+    drop(bridge_tx);
+    drop(notif_tx);
+
+    let stream = PrioritySelectStream::new(
+        notif_rx,
+        op_rx,
+        bridge_rx,
+        create_mock_handshake_stream(),
+        node_rx,
+        MockClientStream,
+        MockExecutorStream,
+        conn_event_rx,
+    );
+    tokio::pin!(stream);
+
+    let mut notif_seen = 0usize;
+    let mut bridge_close_positions = Vec::new();
+    let mut step = 0usize;
+    while let Ok(Some(item)) = timeout(Duration::from_millis(100), stream.as_mut().next()).await {
+        match item {
+            SelectResult::Notification(Some(_)) => notif_seen += 1,
+            SelectResult::ConnBridge(None) => bridge_close_positions.push(step),
+            SelectResult::Notification(None)
+            | SelectResult::OpExecution(_)
+            | SelectResult::PeerConnection(_)
+            | SelectResult::ConnBridge(Some(_))
+            | SelectResult::Handshake(_)
+            | SelectResult::NodeController(_)
+            | SelectResult::ClientTransaction(_)
+            | SelectResult::ExecutorTransaction(_) => {}
+        }
+        step += 1;
+        if notif_seen == P1_COUNT && !bridge_close_positions.is_empty() {
+            break;
+        }
+    }
+
+    assert_eq!(notif_seen, P1_COUNT, "all P1 notifications must drain");
+    assert_eq!(
+        bridge_close_positions,
+        vec![pre_bridge_burst],
+        "SelectResult::ConnBridge(None) must be emitted exactly once at MAX_PRE_BRIDGE_BURST ({pre_bridge_burst})"
+    );
+}
+
+/// Regression test (Phase 1b Pending fallthrough + immediate wakeup): when
+/// `pre_bridge_streak` reaches `MAX_PRE_BRIDGE_BURST` and `conn_bridge` is
+/// Pending, P1 continues without stalling; as soon as a `conn_bridge` item
+/// arrives, the very next poll services it immediately.
+#[tokio::test]
+#[test_log::test]
+async fn test_conn_bridge_pending_at_burst_falls_through_then_services_immediately() {
+    use futures::StreamExt;
+
+    let pre_bridge_burst = PrioritySelectStream::<
+        MockHandshakeStream,
+        MockClientStream,
+        MockExecutorStream,
+    >::MAX_PRE_BRIDGE_BURST as usize;
+
+    let (notif_tx, notif_rx) = mpsc::channel(64);
+    let (_, op_rx) = mpsc::channel(1);
+    let (_, conn_event_rx) = mpsc::channel(1);
+    let (bridge_tx, bridge_rx) = mpsc::channel::<P2pBridgeEvent>(4);
+    let (_, node_rx) = mpsc::channel(1);
+
+    for _ in 0..(pre_bridge_burst + 10) {
+        notif_tx.send(dummy_notif_msg()).await.unwrap();
+    }
+
+    let stream = PrioritySelectStream::new(
+        notif_rx,
+        op_rx,
+        bridge_rx,
+        create_mock_handshake_stream(),
+        node_rx,
+        MockClientStream,
+        MockExecutorStream,
+        conn_event_rx,
+    );
+    tokio::pin!(stream);
+
+    // Poll `pre_bridge_burst + 2` times while `conn_bridge` is open & Pending:
+    // every poll must fall through to P1 without blocking.
+    for i in 0..(pre_bridge_burst + 2) {
+        let item = timeout(Duration::from_millis(100), stream.as_mut().next())
+            .await
+            .expect("must not block when conn_bridge is Pending")
+            .expect("stream must yield P1");
+        assert!(
+            matches!(item, SelectResult::Notification(Some(_))),
+            "expected P1 notification at poll {i}, got {item:?}"
+        );
+    }
+
+    // Now enqueue a single ConnBridge item while P1 still has items ready:
+    // because `pre_bridge_streak >= MAX_PRE_BRIDGE_BURST`, the very next poll
+    // must service ConnBridge immediately.
+    bridge_tx
+        .send(P2pBridgeEvent::NodeAction(NodeEvent::Disconnect {
+            cause: None,
+        }))
+        .await
+        .unwrap();
+    let item = timeout(Duration::from_millis(100), stream.as_mut().next())
+        .await
+        .expect("must yield immediately")
+        .expect("stream must yield ConnBridge");
+    assert!(
+        matches!(item, SelectResult::ConnBridge(Some(_))),
+        "expected immediate ConnBridge service after Pending fallthrough, got {item:?}"
+    );
+}
+
+/// Regression test (Phase 1b partial drain): when `conn_bridge` holds fewer
+/// than `CONN_BRIDGE_FAIR_QUOTA` items (e.g. 3), draining them to Pending
+/// clears `conn_bridge_fair_remaining` and returns cleanly to P1.
+#[tokio::test]
+#[test_log::test]
+async fn test_conn_bridge_partial_drain_below_quota_resumes_p1() {
+    use futures::StreamExt;
+
+    let pre_bridge_burst = PrioritySelectStream::<
+        MockHandshakeStream,
+        MockClientStream,
+        MockExecutorStream,
+    >::MAX_PRE_BRIDGE_BURST as usize;
+    const PARTIAL_BRIDGE: usize = 3;
+
+    let (notif_tx, notif_rx) = mpsc::channel(64);
+    let (_, op_rx) = mpsc::channel(1);
+    let (_, conn_event_rx) = mpsc::channel(1);
+    let (bridge_tx, bridge_rx) = mpsc::channel::<P2pBridgeEvent>(8);
+    let (_, node_rx) = mpsc::channel(1);
+
+    for _ in 0..(pre_bridge_burst + 20) {
+        notif_tx.send(dummy_notif_msg()).await.unwrap();
+    }
+    for _ in 0..PARTIAL_BRIDGE {
+        bridge_tx
+            .send(P2pBridgeEvent::NodeAction(NodeEvent::Disconnect {
+                cause: None,
+            }))
+            .await
+            .unwrap();
+    }
+
+    let stream = PrioritySelectStream::new(
+        notif_rx,
+        op_rx,
+        bridge_rx,
+        create_mock_handshake_stream(),
+        node_rx,
+        MockClientStream,
+        MockExecutorStream,
+        conn_event_rx,
+    );
+    tokio::pin!(stream);
+
+    // 16 P1s, then 3 ConnBridge items, then P1 resumes cleanly for another full burst.
+    let mut seq = Vec::new();
+    for _ in 0..(pre_bridge_burst + PARTIAL_BRIDGE + 4) {
+        let item = timeout(Duration::from_millis(100), stream.as_mut().next())
+            .await
+            .expect("must not stall")
+            .expect("stream yields");
+        match item {
+            SelectResult::Notification(Some(_)) => seq.push("notification"),
+            SelectResult::ConnBridge(Some(_)) => seq.push("conn_bridge"),
+            other @ (SelectResult::Notification(None)
+            | SelectResult::OpExecution(_)
+            | SelectResult::PeerConnection(_)
+            | SelectResult::ConnBridge(None)
+            | SelectResult::Handshake(_)
+            | SelectResult::NodeController(_)
+            | SelectResult::ClientTransaction(_)
+            | SelectResult::ExecutorTransaction(_)) => panic!("unexpected event {other:?}"),
+        }
+    }
+
+    assert!(seq[..pre_bridge_burst].iter().all(|&e| e == "notification"));
+    assert!(
+        seq[pre_bridge_burst..pre_bridge_burst + PARTIAL_BRIDGE]
+            .iter()
+            .all(|&e| e == "conn_bridge")
+    );
+    assert!(
+        seq[pre_bridge_burst + PARTIAL_BRIDGE..]
+            .iter()
+            .all(|&e| e == "notification"),
+        "P1 must resume once partial ConnBridge backlog hits Pending"
+    );
+
+    // Send one more ConnBridge item now: `conn_bridge_fair_remaining` was
+    // cleared on Pending, so P1 must remain preferred until the next burst.
+    bridge_tx
+        .send(P2pBridgeEvent::NodeAction(NodeEvent::Disconnect {
+            cause: None,
+        }))
+        .await
+        .unwrap();
+    let next = timeout(Duration::from_millis(100), stream.as_mut().next())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(next, SelectResult::Notification(Some(_))),
+        "remaining fair quota must have been cleared when ConnBridge returned Pending"
+    );
+}
+
+/// Regression test (Phase 1b P2/P3/P4 triggers): sustained P3 (`OpExecution`)
+/// and P4 (`PeerConnection`) traffic also increment `pre_bridge_streak` and
+/// trigger P5 `ConnBridge` fairness at `MAX_PRE_BRIDGE_BURST`.
+#[tokio::test]
+#[test_log::test]
+async fn test_anti_starvation_conn_bridge_serviced_under_p3_and_p4_load() {
+    let pre_bridge_burst = PrioritySelectStream::<
+        MockHandshakeStream,
+        MockClientStream,
+        MockExecutorStream,
+    >::MAX_PRE_BRIDGE_BURST as usize;
+
+    // Case A: P3 OpExecution flood
+    {
+        let (_, notif_rx) = mpsc::channel(1);
+        let (op_tx, op_rx) = mpsc::channel::<OpExecutionPayload>(64);
+        let (_, conn_event_rx) = mpsc::channel(1);
+        let (bridge_tx, bridge_rx) = mpsc::channel(8);
+        let (_, node_rx) = mpsc::channel(1);
+
+        for _ in 0..(pre_bridge_burst + 10) {
+            let msg = NetMessage::V1(crate::message::NetMessageV1::Aborted(
+                crate::message::Transaction::new::<crate::operations::put::PutMsg>(),
+            ));
+            let (cb, _) = mpsc::channel(1);
+            op_tx.send((cb, msg, None)).await.unwrap();
+        }
+        bridge_tx
+            .send(P2pBridgeEvent::NodeAction(NodeEvent::Disconnect {
+                cause: None,
+            }))
+            .await
+            .unwrap();
+        drop(op_tx);
+        drop(bridge_tx);
+
+        let stream = PrioritySelectStream::new(
+            notif_rx,
+            op_rx,
+            bridge_rx,
+            create_mock_handshake_stream(),
+            node_rx,
+            MockClientStream,
+            MockExecutorStream,
+            conn_event_rx,
+        );
+        tokio::pin!(stream);
+        let events = drain_stream(&mut stream, pre_bridge_burst + 20).await;
+        let idx = events
+            .iter()
+            .position(|&e| e == "conn_bridge")
+            .expect("ConnBridge must be serviced under P3 flood");
+        assert_eq!(
+            idx, pre_bridge_burst,
+            "P3 load must trigger ConnBridge fairness at MAX_PRE_BRIDGE_BURST"
+        );
+    }
+
+    // Case B: P4 PeerConnection flood
+    {
+        let (_, notif_rx) = mpsc::channel(1);
+        let (_, op_rx) = mpsc::channel::<OpExecutionPayload>(1);
+        let (conn_event_tx, conn_event_rx) = mpsc::channel(64);
+        let (bridge_tx, bridge_rx) = mpsc::channel(8);
+        let (_, node_rx) = mpsc::channel(1);
+
+        for _ in 0..(pre_bridge_burst + 10) {
+            conn_event_tx
+                .send(ConnEvent::NodeAction(NodeEvent::Disconnect { cause: None }))
+                .await
+                .unwrap();
+        }
+        bridge_tx
+            .send(P2pBridgeEvent::NodeAction(NodeEvent::Disconnect {
+                cause: None,
+            }))
+            .await
+            .unwrap();
+        drop(conn_event_tx);
+        drop(bridge_tx);
+
+        let stream = PrioritySelectStream::new(
+            notif_rx,
+            op_rx,
+            bridge_rx,
+            create_mock_handshake_stream(),
+            node_rx,
+            MockClientStream,
+            MockExecutorStream,
+            conn_event_rx,
+        );
+        tokio::pin!(stream);
+        let events = drain_stream(&mut stream, pre_bridge_burst + 20).await;
+        let idx = events
+            .iter()
+            .position(|&e| e == "conn_bridge")
+            .expect("ConnBridge must be serviced under P4 flood");
+        assert_eq!(
+            idx, pre_bridge_burst,
+            "P4 load must trigger ConnBridge fairness at MAX_PRE_BRIDGE_BURST"
+        );
+    }
 }
 
 /// Regression test (Fix 2b): protecting P5 (`ConnBridge`) must preserve existing
