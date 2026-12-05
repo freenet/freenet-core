@@ -448,11 +448,7 @@ chmod +x "$E2E/bin/curl"
 cat > "$E2E/scriptdir/deploy-local-gateway.sh" <<EOF
 #!/bin/bash
 [[ "\$1" == "--binary" ]] || exit 2
-mode=\$(cat "$E2E/deploy-mode" 2>/dev/null || echo ok)
-[[ "\$mode" == "fail-before-swap" ]] && exit 1
 cp "\$2" "$E2E/installed/freenet" && touch "$E2E/deployed"
-[[ "\$mode" == "fail-after-swap" ]] && exit 1
-exit 0
 EOF
 chmod +x "$E2E/scriptdir/deploy-local-gateway.sh"
 
@@ -548,29 +544,6 @@ else
     fail "downloads: expected 3 hardened curl calls into /tmp/freenet-update.XXXXXX (calls=$calls hardened=$hardened fresh=$fresh)"
     sed 's/^/    | /' "$E2E/curl-argv" >&2
 fi
-
-# Deploy fails AFTER the swap (new version on disk): the companion stagger must
-# still be queued, and the run must still exit non-zero. A failure BEFORE the
-# swap (old version still on disk) must queue nothing.
-touch "$TMP/loaded-freenet-gateway-stagger.service"
-ru_reset
-echo fail-after-swap > "$E2E/deploy-mode"; rm -f "$TMP/started"
-rc=$(run_update)
-if [[ "$rc" != 0 && -e "$E2E/deployed" ]] && grep -q 'start --no-block freenet-gateway-stagger.service' "$TMP/started" 2>/dev/null; then
-    pass "deploy fails after the swap: stagger queued, exit non-zero"
-else
-    fail "deploy failing AFTER the swap must still queue the stagger and exit non-zero (rc=$rc)"
-    dump_log
-fi
-echo fail-before-swap > "$E2E/deploy-mode"; rm -f "$TMP/started"
-rc=$(run_update)
-if [[ "$rc" != 0 && ! -e "$E2E/deployed" && ! -e "$TMP/started" ]]; then
-    pass "deploy fails before the swap: stagger NOT queued, exit non-zero"
-else
-    fail "deploy failing BEFORE the swap must not queue the stagger (rc=$rc, started=$(cat "$TMP/started" 2>/dev/null))"
-    dump_log
-fi
-rm -f "$E2E/deploy-mode" "$TMP/loaded-freenet-gateway-stagger.service" "$TMP/started"
 
 # (2) The same, correctly signed release under the SHIPPED key: refused. Proves
 # the trusted key is the production one unless this harness replaces it.

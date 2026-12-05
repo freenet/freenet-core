@@ -776,11 +776,12 @@ As of #5236 the greps above return 20 scripts setting `pipefail` and ~69
 candidate sites across all of `scripts/`. The gateway-tooling sites have since
 been fixed (v0.2.172 rollout): `deploy-local-gateway.sh` and
 `gateway-auto-update.sh` piped `systemctl list-unit-files` into `grep -q`, and a
-present unit read as missing, which aborted a deploy after the binary swap. They
+present unit read as missing, which aborted a deploy after the binary swap (SIGPIPE
+under `pipefail` is the likely cause; it was not reproduced, 0/500 at idle). They
 now ask one unpiped question (`unit_is_loaded`, `systemctl show -p LoadState`)
 with a bounded retry and four distinct outcomes (loaded, not-found, unusable,
 unknown), and their `launchctl list | grep -q`, `openssl version | grep -q` and
-`deploy-to-gateways.sh` journal-check sites capture the output first. Keep it
+`deploy-to-gateways.sh` journal-check, the cgroup read in `deploy-local-gateway.sh` and the `rustsec-watch.sh` self-test sites capture the output first. Keep it
 that way: do not re-pipe a command's output into `grep -q` under `pipefail`, and
 do not collapse "could not ask" into "no".
 

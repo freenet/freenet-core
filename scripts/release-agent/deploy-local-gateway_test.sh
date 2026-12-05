@@ -72,6 +72,9 @@ case "\$1" in
     else
         cat "$TMP/cgroup-content" 2>/dev/null || true
     fi
+    # Optionally die of SIGPIPE after writing, like a producer whose consumer
+    # (grep -q) has already exited: a pipe-into-grep consumer of this read sees 141.
+    [[ -f "$TMP/cgroup-sigpipe" ]] && { trap - PIPE; kill -PIPE \$\$; }
     exit 0
     ;;
   *) exec "\$@" ;;
@@ -122,12 +125,14 @@ case "\$1" in
         echo "Failed to connect to bus: transient" >&2 ; exit 1
       fi
       [[ -f "$TMP/loadstate-stderr" ]] && cat "$TMP/loadstate-stderr" >&2
-      if [[ -f "$TMP/loadstate-value" ]]; then cat "$TMP/loadstate-value"
+      u="\${@: -1}"
+      if [[ -f "$TMP/loadstate-value-\$u" ]]; then cat "$TMP/loadstate-value-\$u"
+      elif [[ -f "$TMP/loadstate-value" ]]; then cat "$TMP/loadstate-value"
       elif [[ "$unit_found" == "true" ]]; then echo loaded; else echo not-found; fi
       exit 0
     fi
     echo "$mainpid" ;;
-  start|stop|restart|disable|enable|daemon-reload) exit 0 ;;
+  start|stop|restart|disable|enable|daemon-reload) echo "\$*" >> "$TMP/systemctl-calls"; exit 0 ;;
   *) exit 0 ;;
 esac
 EOF
@@ -232,25 +237,28 @@ else
     fail "unit check: a single transient systemctl failure must be retried (got $rc)"
 fi
 
-# Persistent failure = UNKNOWN: bounded retries (exactly 3 calls, the first
-# failing start_service aborts the deploy), logs systemctl's stderr, and must
-# NOT claim the unit file is missing.
+# Persistent failure = UNKNOWN: bounded retries (3 calls from start_service, 3
+# more from verify_service, which the deploy now reaches because start_service no
+# longer aborts), logs systemctl's stderr, and must NOT claim the unit file is
+# missing. verify_service's own "cannot determine" branch must be what fails it.
 rm -f "$TMP/loadstate-calls"; echo 99 > "$TMP/loadstate-fail-first"
 write_systemctl 0 true 4242
 rc=$(run_deploy)
 if [[ "$rc" != "0" ]] && grep -q "Failed to connect to bus: transient" "$TMP/last-output" \
-    && [[ "$(cat "$TMP/loadstate-calls")" == "3" ]] && ! grep -q "unit file not found" "$TMP/last-output"; then
-    pass "unit check: persistent failure = unknown: 3 bounded tries, real output logged, not reported as 'not found'"
+    && [[ "$(cat "$TMP/loadstate-calls")" == "6" ]] && ! grep -q "unit file not found" "$TMP/last-output" \
+    && grep -q "Cannot start freenet-gateway" "$TMP/last-output" \
+    && grep -q "Cannot determine the state of freenet-gateway.service" "$TMP/last-output"; then
+    pass "unit check: persistent failure = unknown: bounded tries, start_service and verify_service both fail it, never 'not found'"
 else
-    fail "unit check: persistent failure must be bounded (3 calls), logged, non-zero and not 'not found' (rc=$rc calls=$(cat "$TMP/loadstate-calls" 2>/dev/null))"
+    fail "unit check: persistent failure must be bounded (3+3 calls), reach verify_service, logged, non-zero and not 'not found' (rc=$rc calls=$(cat "$TMP/loadstate-calls" 2>/dev/null))"
 fi
 rm -f "$TMP/loadstate-fail-first"
 
 # UNIT_CHECK_RETRIES=0 still makes one attempt.
 rm -f "$TMP/loadstate-calls"; echo 99 > "$TMP/loadstate-fail-first"
 rc=$(UNIT_CHECK_RETRIES=0 run_deploy)
-if [[ "$rc" != "0" && "$(cat "$TMP/loadstate-calls")" == "1" ]]; then
-    pass "unit check: UNIT_CHECK_RETRIES=0 makes exactly one attempt"
+if [[ "$rc" != "0" && "$(cat "$TMP/loadstate-calls")" == "2" ]]; then
+    pass "unit check: UNIT_CHECK_RETRIES=0 makes exactly one attempt per check"
 else
     fail "unit check: UNIT_CHECK_RETRIES=0 should make one attempt (rc=$rc calls=$(cat "$TMP/loadstate-calls" 2>/dev/null))"
 fi
@@ -277,14 +285,16 @@ else
     fail "unit check: not-found must return at once (rc=$rc calls=$(cat "$TMP/loadstate-calls" 2>/dev/null))"
 fi
 
-# masked / bad-setting / error: the unit exists but is unusable. Return at once
-# (one call: start_service aborts the deploy) with an accurate message.
+# masked / bad-setting / error: the unit exists but is unusable. Each check
+# returns at once (one call from start_service, one from verify_service, whose
+# "cannot determine" branch is what fails the deploy) with an accurate message.
 for st in masked bad-setting error; do
     rm -f "$TMP/loadstate-calls"; echo "$st" > "$TMP/loadstate-value"
     write_systemctl 0 true 4242
     rc=$(run_deploy)
-    if [[ "$rc" != "0" && "$(cat "$TMP/loadstate-calls")" == "1" ]] \
-        && grep -q "LoadState=$st" "$TMP/last-output" && ! grep -q "unit file not found" "$TMP/last-output"; then
+    if [[ "$rc" != "0" && "$(cat "$TMP/loadstate-calls")" == "2" ]] \
+        && grep -q "LoadState=$st" "$TMP/last-output" && ! grep -q "unit file not found" "$TMP/last-output" \
+        && grep -q "Cannot determine the state of freenet-gateway.service: LoadState=$st" "$TMP/last-output"; then
         pass "unit check: LoadState=$st returns at once with an accurate message"
     else
         fail "unit check: LoadState=$st must fail at once, not as 'not found' (rc=$rc calls=$(cat "$TMP/loadstate-calls" 2>/dev/null))"
@@ -292,6 +302,51 @@ for st in masked bad-setting error; do
 done
 rm -f "$TMP/loadstate-calls" "$TMP/loadstate-value"
 write_systemctl 0 true 4242
+
+# --all-instances: a unit that cannot be started (masked gateway) must NOT abort
+# the loop. The peers after it must still be started, and the run must fail.
+# Dry run, so nothing is really stopped or verified.
+rm -f "$TMP/systemctl-calls"; echo masked > "$TMP/loadstate-value-freenet-gateway.service"
+write_systemctl 0 true 4242
+bash "$DEPLOY_SH" --binary "$TMP/source-binary" --service freenet-gateway \
+    --install-path "$TMP/install/freenet" --all-instances --dry-run >"$TMP/last-output" 2>&1
+rc=$?
+if [[ "$rc" != "0" ]] && grep -q "Cannot start freenet-gateway" "$TMP/last-output" \
+    && grep -q "Starting systemd service (freenet-peer-01)... \[DRY RUN\]" "$TMP/last-output" \
+    && grep -q "Starting systemd service (freenet-peer-10)... \[DRY RUN\]" "$TMP/last-output"; then
+    pass "start_service: an unusable unit does not abort --all-instances; later units still start and the run fails"
+else
+    fail "start_service: an unusable unit must be recorded, later units still started, run non-zero (rc=$rc)"
+fi
+rm -f "$TMP/loadstate-value-freenet-gateway.service"
+
+# The cgroup read must be captured before grep, not piped: a producer that
+# writes the matching line and then dies of SIGPIPE must still attribute the
+# freenet child to this unit (the pipe form reads 141 as "not this unit").
+write_systemctl 0 true 0      # active, MainPID 0 (wrapper ExecStart)
+write_pgrep found
+echo "0::/system.slice/freenet-gateway.service" > "$TMP/cgroup-content"
+touch "$TMP/cgroup-sigpipe"
+rc=$(run_deploy)
+if [[ "$rc" == "0" ]]; then
+    pass "verify_service: cgroup read dying of SIGPIPE still attributes the child to this unit (captured, not piped)"
+else
+    fail "verify_service: cgroup capture must survive a SIGPIPE-prone producer (got $rc)"
+fi
+rm -f "$TMP/cgroup-sigpipe"
+write_systemctl 0 true 4242
+write_pgrep found
+
+# unit_is_loaded is duplicated in deploy-local-gateway.sh and gateway-auto-update.sh
+# (each is installed alone into /usr/local/bin, so neither can source a shared
+# file). Pin the two bodies identical so a fix to one cannot drift from the other.
+extract_unit_fn() { awk '/^unit_is_loaded\(\) \{/,/^}/' "$1"; }
+a_fn=$(extract_unit_fn "$DEPLOY_SH"); b_fn=$(extract_unit_fn "$SCRIPT_DIR/../gateway-auto-update.sh")
+if [[ -n "$a_fn" && "$a_fn" == "$b_fn" ]]; then
+    pass "unit_is_loaded: identical in deploy-local-gateway.sh and gateway-auto-update.sh"
+else
+    fail "unit_is_loaded: the two copies have drifted (or one is missing); keep them identical"
+fi
 
 # ── active but no running freenet process → failure (exit 1) ─────────
 # active (exited) / oneshot misconfig: the unit reads active but there is no

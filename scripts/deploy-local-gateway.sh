@@ -296,8 +296,10 @@ stop_service() {
 # Replaces `systemctl list-unit-files X | grep -q X`. Under `set -o pipefail`
 # `grep -q` exits on the first match, systemctl can die of SIGPIPE (141) before
 # finishing its output, and pipefail turned that into "unit not found" for a
-# unit that exists (the v0.2.172 and v0.2.167 rollouts). `2>/dev/null` also hid
-# any transient systemctl error. This is ONE unpiped query. Only stdout is
+# unit that exists. That is the LIKELY cause of the false "unit file not found"
+# seen at the v0.2.172 and v0.2.167 rollouts; it was not reproduced (0/500 at
+# idle), and `2>/dev/null` also hid any transient systemctl error, so the
+# single query below plus a bounded retry covers both explanations. This is ONE unpiped query. Only stdout is
 # compared; stderr is kept apart and only logged. UNIT_CHECK_RETRIES (min 1,
 # default 3) and UNIT_CHECK_RETRY_SLEEP (default 1s) tune the retry.
 unit_is_loaded() {
@@ -351,8 +353,12 @@ start_service() {
             local unit_rc=0
             unit_is_loaded "$service_arg.service" || unit_rc=$?
             if [[ $unit_rc -ge 2 ]]; then
+                # Do NOT abort (set -e): with --all-instances the later units
+                # were already stopped (and disabled) and would stay down. Record
+                # the failure, keep starting the rest, fail at the end.
                 echo "  ❌ Cannot start $service_arg: $UNIT_CHECK_DETAIL"
-                return 1
+                START_FAILED=true
+                return 0
             fi
             if [[ $unit_rc -eq 0 ]]; then
                 echo -n "  Starting systemd service ($service_arg)... "
@@ -625,6 +631,7 @@ verify_service() {
 }
 
 # Determine which services to deploy
+START_FAILED=false
 SERVICES_TO_DEPLOY=("$SERVICE_NAME")
 if [[ "$ALL_INSTANCES" == "true" ]]; then
     SERVICES_TO_DEPLOY=(freenet-gateway freenet-peer-{01..10})
@@ -689,6 +696,10 @@ if [[ "$DRY_RUN" == "false" ]] && [[ "$SERVICE_MANAGER" == "systemd" ]]; then
         fi
     done
 fi
+
+# A unit that could not be started is a failed deploy even where verification
+# is skipped (dry run) or would not notice.
+[[ "$START_FAILED" == "true" ]] && VERIFICATION_FAILED=true
 
 # Exit with error if verification failed
 if [[ "$VERIFICATION_FAILED" == "true" ]]; then

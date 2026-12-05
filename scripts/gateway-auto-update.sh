@@ -792,8 +792,10 @@ cleanup() {
 # Replaces `systemctl list-unit-files X | grep -q X`. Under `set -o pipefail`
 # `grep -q` exits on the first match, systemctl can die of SIGPIPE (141) before
 # finishing its output, and pipefail turned that into "unit not found" for a
-# unit that exists (the v0.2.172 and v0.2.167 rollouts). `2>/dev/null` also hid
-# any transient systemctl error. This is ONE unpiped query. Only stdout is
+# unit that exists. That is the LIKELY cause of the false "unit file not found"
+# seen at the v0.2.172 and v0.2.167 rollouts; it was not reproduced (0/500 at
+# idle), and `2>/dev/null` also hid any transient systemctl error, so the
+# single query below plus a bounded retry covers both explanations. This is ONE unpiped query. Only stdout is
 # compared; stderr is kept apart and only logged. UNIT_CHECK_RETRIES (min 1,
 # default 3) and UNIT_CHECK_RETRY_SLEEP (default 1s) tune the retry.
 unit_is_loaded() {
@@ -941,14 +943,6 @@ main() {
         if [[ "$DRY_RUN" == "false" ]]; then
             if ! deploy_update "$binary_path"; then
                 log ERROR "Failed to deploy update"
-                # A failure AFTER the swap (e.g. post-start verification) leaves
-                # the new binary on disk with the companion still on the old one.
-                # Queue its restart only when the target version really is on
-                # disk; a failure before the swap must not restart anything.
-                if [[ "$(semver_cmp "$(get_current_version)" "$latest_version")" == 0 ]]; then
-                    log WARN "v$latest_version is on disk despite the failed deploy; queueing the companion restart anyway"
-                    schedule_companion_restart || true
-                fi
                 exit 1
             fi
 
