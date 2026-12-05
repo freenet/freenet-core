@@ -2,13 +2,18 @@ name: Trial - free runners
 
 # TEMPORARY, added 2026-12-02. Remove by 2026-12-16.
 #
-# A shadow copy of ci.yml's `NAT Validation` job on the free `ubuntu-latest`
+# A shadow copy of ci.yml's `NAT Validation` job on the free `ubuntu-24.04`
 # runner, to find out whether the real job could move off Ubicloud (#6244). It
 # is not a required check and nothing waits on it. The real job is unchanged.
 #
-# `Unit & Integration` has no copy: on its one trial run, test compilation hit
-# a mold duplicate-symbol link error and the free runner then shut down before
-# any test ran (2026-12-02, job 143774630017; causes not established).
+# Pinned to ubuntu-24.04, NOT ubuntu-latest. ubuntu-latest is now the 26.04
+# image, whose apt mold (2.40) rejects the freenet-ping-app test link with a
+# duplicate `__frnt_set_id` symbol (two freenet-stdlib builds are linked in;
+# apps/freenet-ping's lockfile carries three stdlib versions). Ubicloud's image is 24.04 with mold 2.30, which accepts it. Both
+# trial runs on ubuntu-latest (2026-12-02/03) failed only on that link error.
+#
+# `Unit & Integration` has no copy: its one trial run (on ubuntu-latest) hit
+# the same link error (2026-12-02, job 143774630017).
 #
 # A TRIAL JOB STAYS GREEN WHEN ITS BUILD OR TESTS FAIL, so it does not read as
 # red CI on a PR. The failure shows as a warning annotation and as a
@@ -43,8 +48,8 @@ concurrency:
 
 jobs:
   nat_validation:
-    name: "Trial (non-gating): NAT Validation on ubuntu-latest"
-    runs-on: ubuntu-latest
+    name: "Trial (non-gating): NAT Validation on ubuntu-24.04"
+    runs-on: ubuntu-24.04
     timeout-minutes: 60
     if: "!startsWith(github.head_ref, 'release/v') && !startsWith(github.head_ref, 'dependabot/')"
 
