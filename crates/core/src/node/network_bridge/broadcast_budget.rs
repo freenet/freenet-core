@@ -54,24 +54,32 @@ use crate::util::time_source::DynTimeSource;
 ///
 /// At the default 1 MB/s peer cap this is 20,000 B/s, so a relay that ends
 /// 50 MiB in debt (one maximum-size leg) is clear again in about 44 minutes,
-/// where the former flat 4 KiB/s took about 3.6 hours (#6592). A replay of
-/// 85,206 live `(peer, contract)` series from 2026-12-05 (0.2.172 fleet,
-/// about 7 h) released 0.1% more of the observed broadcast bytes than the
-/// flat 4 KiB/s; the upper bound for demand the live budget had already
-/// coalesced was about 5 KB/s on each of 9 peers. No chat-room pair was paced
-/// at either rate.
+/// where the former flat 4 KiB/s took about 3.6 hours (#6592). For any cap
+/// above about 20 KiB/s this share, not `NODE_CAP_SINGLE_CONTRACT_SHARE`, is
+/// the limit that binds.
+///
+/// The bound is per contract, not per node: about 50 contracts paced at the
+/// same time can claim a default peer's whole uplink (about 250 at the former
+/// 4 KiB/s). The offline replay of live traffic behind this choice is in the
+/// PR that introduced it (#6583).
 pub(crate) const NODE_CAP_CONTRACT_RATE_SHARE: f64 = 0.02;
 
 /// Lower floor on the cap-derived rate: 4 KiB/s (~14.7 MB/h, ~350 MB/day per
 /// contract per node), the flat rate #5057 shipped with. It applies to caps
-/// below 200 KiB/s; `NODE_CAP_SINGLE_CONTRACT_SHARE` can still take a very
-/// small cap below it.
+/// below 200 KiB/s, except that `NODE_CAP_SINGLE_CONTRACT_SHARE` takes a cap
+/// below about 20 KiB/s under it (`total-bandwidth-limit` has no minimum).
 pub(crate) const CONTRACT_BUDGET_FLOOR_BYTES_PER_SEC: f64 = 4.0 * 1024.0;
 
 /// Sustained per-contract rate on a node WITHOUT an upload cap, and the
 /// ceiling for a capped one: 32 KiB/s (~2.8 GB/day per contract per node).
 /// Applying it to capped nodes too means that setting a cap never gives a
 /// contract more than an uncapped node would.
+///
+/// "Without an upload cap" means no total cap: gateways, hosted-mode servers,
+/// `total-bandwidth-limit = 0`, and a peer that set only the per-connection
+/// `bandwidth-limit` (`NetworkApiConfig::effective_total_bandwidth_limit`).
+/// A per-connection limit bounds each connection, not the node's total
+/// uplink, so there is no total for the share to be taken from.
 pub(crate) const UNCAPPED_CONTRACT_BUDGET_BYTES_PER_SEC: f64 = 32.0 * 1024.0;
 
 /// Default per-contract burst capacity: 64 MiB, about 11 full-state legs of a
@@ -84,8 +92,9 @@ pub(crate) const UNCAPPED_CONTRACT_BUDGET_BYTES_PER_SEC: f64 = 32.0 * 1024.0;
 /// an occasional republish reach every co-host immediately. A contract
 /// republishing continuously is still paced to the sustained rate (see
 /// [`NODE_CAP_CONTRACT_RATE_SHARE`]): a full refill takes about 56 minutes at
-/// the default peer's 20,000 B/s and about 34 minutes uncapped. The one-shot exposure grows from 2 MiB to 64 MiB per contract
-/// per node (plus one leg, which could already be up to `MAX_STATE_SIZE`).
+/// the default peer's 20,000 B/s and about 34 minutes uncapped. The one-shot
+/// exposure grows from 2 MiB to 64 MiB per contract per node (plus one leg,
+/// which could already be up to `MAX_STATE_SIZE`).
 /// This is the burst of a node WITHOUT an upload cap; a capped node's burst
 /// is sized from its uplink instead (see `BURST_UPLINK_SECONDS`).
 pub(crate) const DEFAULT_CONTRACT_BURST_BYTES: f64 = 64.0 * 1024.0 * 1024.0;
@@ -99,22 +108,23 @@ pub(crate) const NODE_CAP_SINGLE_CONTRACT_SHARE: f64 = 0.20;
 pub(crate) const MIN_CONTRACT_BUDGET_BYTES_PER_SEC: f64 = 512.0;
 
 /// Burst capacity, in seconds of sustained rate, on a node with no upload cap:
-/// 16384 s * 4 KiB/s = 64 MiB, so any uncapped rate of at least 4 KiB/s gets
+/// 16384 s * 4 KiB/s = 64 MiB, so any uncapped rate of at least the floor gets
 /// the full [`DEFAULT_CONTRACT_BURST_BYTES`]. Only a test budget built with a
 /// smaller rate gets a proportionally smaller burst.
-const BURST_SECONDS: f64 = 16_384.0;
+const BURST_SECONDS: f64 = DEFAULT_CONTRACT_BURST_BYTES / CONTRACT_BUDGET_FLOOR_BYTES_PER_SEC;
 
 /// On a node with an upload cap, one contract's burst may use at most this
 /// many seconds of the node's WHOLE uplink, or the pre-#6574 burst
 /// (`LEGACY_BURST_SECONDS` of the per-contract rate) if that is larger: at a
-/// 20 KiB/s cap that floor is 2 MiB, about 102 s. Without it the 64 MiB burst would
-/// occupy a 20 KiB/s uplink for about 55 minutes, because the per-contract
-/// rate sits at its 4 KiB/s floor for any cap between 20 and 200 KiB/s.
+/// 20 KiB/s cap that floor is 2 MiB, about 102 s. Without it the 64 MiB burst
+/// would occupy a 20 KiB/s uplink for about 55 minutes, because the
+/// per-contract rate sits at its 4 KiB/s floor for any cap between 20 and
+/// 200 KiB/s.
 const BURST_UPLINK_SECONDS: f64 = 100.0;
 
 /// Floor for a capped node's burst, in seconds of its per-contract rate: the
-/// pre-#6574 scaling (2 MiB at the 4 KiB/s floor), so no capped node gets a smaller
-/// burst than it had before.
+/// pre-#6574 scaling (2 MiB at the 4 KiB/s floor), so no capped node gets a
+/// smaller burst than it had before.
 const LEGACY_BURST_SECONDS: f64 = 512.0;
 
 /// Hard ceiling on negative token debt per contract (50 MiB, matching
@@ -370,7 +380,9 @@ impl BroadcastBudget {
     }
 
     /// Effective `(rate_bps, burst_bytes)` given the node's current live
-    /// upload cap. Lock-free (`AtomicUsize::load`).
+    /// upload cap. Lock-free (`AtomicUsize::load`). A bucket refills lazily,
+    /// so a cap change also applies to the time since that bucket was last
+    /// touched.
     pub(crate) fn effective_limits(&self) -> (f64, f64) {
         let cap = self
             .global_bandwidth
@@ -1120,17 +1132,28 @@ mod tests {
         assert_eq!(contract_rate_for_cap(Some(1_000_000), ceiling), 20_000.0);
         // Capped, 2% above the ceiling (10 MB/s -> 200 KB/s): the ceiling.
         assert_eq!(contract_rate_for_cap(Some(10_000_000), ceiling), ceiling);
-        // Exactly at the ceiling (2% of 1,638,400 = 32 KiB/s).
-        assert_eq!(contract_rate_for_cap(Some(1_638_400), ceiling), ceiling);
         // Below the floor (100 KB/s -> 2,000 B/s): the 4 KiB/s floor.
         assert_eq!(
             contract_rate_for_cap(Some(100_000), ceiling),
             CONTRACT_BUDGET_FLOOR_BYTES_PER_SEC
         );
-        // Exactly at the floor (2% of 204,800 = 4 KiB/s).
+        // Around the two boundaries, derived from the constants so a change
+        // of share moves them with it: the rate rises strictly with the cap
+        // between floor and ceiling, and is clamped outside.
+        let floor_cap =
+            (CONTRACT_BUDGET_FLOOR_BYTES_PER_SEC / NODE_CAP_CONTRACT_RATE_SHARE) as usize;
+        let ceiling_cap = (ceiling / NODE_CAP_CONTRACT_RATE_SHARE) as usize;
         assert_eq!(
-            contract_rate_for_cap(Some(204_800), ceiling),
+            contract_rate_for_cap(Some(floor_cap - 1_000), ceiling),
             CONTRACT_BUDGET_FLOOR_BYTES_PER_SEC
+        );
+        let just_above_floor = contract_rate_for_cap(Some(floor_cap + 1_000), ceiling);
+        assert!(just_above_floor > CONTRACT_BUDGET_FLOOR_BYTES_PER_SEC);
+        let just_below_ceiling = contract_rate_for_cap(Some(ceiling_cap - 1_000), ceiling);
+        assert!(just_below_ceiling < ceiling && just_below_ceiling > just_above_floor);
+        assert_eq!(
+            contract_rate_for_cap(Some(ceiling_cap + 1_000), ceiling),
+            ceiling
         );
         // A very small cap: 20% of the cap binds below the floor.
         assert_eq!(contract_rate_for_cap(Some(10_000), ceiling), 2_000.0);
@@ -1143,16 +1166,27 @@ mod tests {
         assert_eq!(contract_rate_for_cap(Some(1_000_000), 1_000.0), 1_000.0);
 
         // The live budget reads the node's cap, and follows a live change.
+        // The burst is unchanged by #6583: 64 MiB uncapped and at 1 MB/s
+        // (100 s of uplink exceeds it), 100 s of uplink at 100 KB/s.
         let budget = Arc::new(BroadcastBudget::new(Arc::new(SharedMockTimeSource::new())));
         let mgr = Arc::new(GlobalBandwidthManager::new(0, None));
         budget.attach_global_bandwidth(Arc::clone(&mgr));
-        assert_eq!(budget.effective_limits().0, ceiling);
+        assert_eq!(
+            budget.effective_limits(),
+            (ceiling, DEFAULT_CONTRACT_BURST_BYTES)
+        );
         mgr.set_total_limit(1_000_000);
-        assert_eq!(budget.effective_limits().0, 20_000.0);
+        assert_eq!(
+            budget.effective_limits(),
+            (20_000.0, DEFAULT_CONTRACT_BURST_BYTES)
+        );
         mgr.set_total_limit(100_000);
         assert_eq!(
-            budget.effective_limits().0,
-            CONTRACT_BUDGET_FLOOR_BYTES_PER_SEC
+            budget.effective_limits(),
+            (
+                CONTRACT_BUDGET_FLOOR_BYTES_PER_SEC,
+                100_000.0 * BURST_UPLINK_SECONDS
+            )
         );
     }
 
@@ -1211,6 +1245,49 @@ mod tests {
         assert_clears(None, MAX_DEBT_BYTES / (32.0 * 1024.0));
         // A cap with 2% below the floor keeps the floor's 12,800 s.
         assert_clears(Some(100_000), MAX_DEBT_BYTES / (4.0 * 1024.0));
+
+        // A cap raised while a bucket is in debt: the rest of the debt is
+        // repaid at the new rate. 1000 s at 100 KB/s (4 KiB/s) repays
+        // 4,096,000 B; the remaining 48,332,800 B at 1 MB/s (20,000 B/s)
+        // take 2416.64 s.
+        let clock = SharedMockTimeSource::new();
+        let budget = Arc::new(BroadcastBudget::new(Arc::new(clock.clone())));
+        let mgr = Arc::new(GlobalBandwidthManager::new(100_000, None));
+        budget.attach_global_bandwidth(Arc::clone(&mgr));
+        let c = cid(10);
+        let (ns, nl) = notifies();
+        let (_, _, burst) = budget.snapshot();
+        match budget.try_acquire(&c, 1024, &ns, &nl) {
+            BudgetDecision::Ready(claim) => {
+                claim.commit_wire_bytes(burst as usize + MAX_DEBT_BYTES as usize)
+            }
+            BudgetDecision::Deferred { .. } | BudgetDecision::InFlightSerialized => {
+                panic!("a full bucket must admit the first leg")
+            }
+        }
+        // The queue re-checks a deferred contract at least every
+        // `MAX_WAKE_POLL_INTERVAL`, which refills the bucket at the rate in
+        // force; one check here stands in for those.
+        clock.advance_time(Duration::from_secs(1000));
+        let (now, rate, burst) = budget.snapshot();
+        assert!(matches!(
+            budget.check_ready_at(&c, 1024, now, rate, burst),
+            BudgetCheck::Deferred { .. }
+        ));
+        mgr.set_total_limit(1_000_000);
+        let rest = (MAX_DEBT_BYTES - 1000.0 * CONTRACT_BUDGET_FLOOR_BYTES_PER_SEC) / 20_000.0;
+        clock.advance_time(Duration::from_secs_f64(rest - 1.0));
+        let (now, rate, burst) = budget.snapshot();
+        assert!(matches!(
+            budget.check_ready_at(&c, 1024, now, rate, burst),
+            BudgetCheck::Deferred { .. }
+        ));
+        clock.advance_time(Duration::from_secs(2));
+        let (now, rate, burst) = budget.snapshot();
+        assert!(matches!(
+            budget.check_ready_at(&c, 1024, now, rate, burst),
+            BudgetCheck::Ready
+        ));
     }
 
     #[test]
