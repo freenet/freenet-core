@@ -5233,8 +5233,10 @@ mod tests {
     /// The desktop profile's envelope covers its reloadable caches and QUIC
     /// transport only. The hosting resident-overhead budget is sized from the
     /// real memory limit on every profile (`hosting_memory_limit`), so it is
-    /// checked against host shapes by the aggregate-safety test above, not
-    /// against the 512 MiB desktop cap.
+    /// not checked against the 512 MiB desktop cap. The aggregate-safety test
+    /// above covers desktop only indirectly: it checks server rows, and each
+    /// desktop term (caches, QUIC, hosting) is at most the server term at the
+    /// same memory limit.
     #[test]
     fn desktop_profile_caches_stay_within_envelope() {
         let limit = crate::config::DESKTOP_MEMORY_LIMIT_BYTES as u64;
