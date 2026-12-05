@@ -23007,6 +23007,11 @@ fn test_quic_data_path_cut_mid_transfer_falls_back_to_udp() {
         1,
         "the node must ask its only peer again, once"
     );
+    assert_eq!(
+        GlobalTestMetrics::client_put_failures(),
+        0,
+        "the retried PUT must report success to the client"
+    );
 }
 
 /// #6592 (b): the originator's PUT stream to its first hop is given up by the
@@ -23134,6 +23139,12 @@ fn test_put_stream_failed_by_the_transport_is_retried_on_another_peer() {
     assert!(
         GlobalTestMetrics::put_retry_advances() >= 1,
         "the PUT must move on to another candidate after the cut stream"
+    );
+    assert_eq!(
+        GlobalTestMetrics::put_live_hop_reasks(),
+        0,
+        "untried peers were left, so the retry must go to one of them, not \
+         back to the cut hop"
     );
     assert_eq!(
         GlobalTestMetrics::client_put_failures(),

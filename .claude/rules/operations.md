@@ -317,10 +317,12 @@ may have stored the PUT, but the originator cannot tell), as does a loopback
 dispatch failure (`PUT_FORWARD_UNDELIVERED_CAUSE`, reported instead of the old
 local success of #3465; the hop is cleared, so no peer is blamed or excluded
 for it), as does a payload stream the transport gave up (#6592: the loopback
-streaming branch awaits the transport's `StreamSendOutcome`, and on `Dropped`
-or `EgressAbandoned` emits `TransactionOrphaned { tx, peer: hop }`, so it
-reaches the driver as a lost connection; the hop stays recorded, so it is
-blamed and excluded). When an attempt ended that way, no untried peer is
+streaming branch awaits the transport's `StreamSendOutcome`, bounded by
+`STREAMING_ATTEMPT_TIMEOUT_CAP`; on `Dropped` it emits `TransactionOrphaned {
+tx, peer: hop }`, so it reaches the driver as a lost connection and the hop is
+blamed and excluded; on `EgressAbandoned`, this node's own uplink deadline, it
+clears the hop and reports `PUT_FORWARD_UNDELIVERED_CAUSE`, so nobody is
+blamed). When an attempt ended that way, no untried peer is
 left and the cap still allows one, the driver asks that hop once more if it
 is still connected (`reask_live_hop`, once per PUT): a stream failure usually
 leaves the connection up, and on a one-peer node that hop is the only retry.

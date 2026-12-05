@@ -320,23 +320,38 @@ fn reask_live_hop(
     Some(peer)
 }
 
-/// Whether the transport's answer for the originator-loopback payload stream
-/// means the first hop did not get the whole payload (#6592).
-///
-/// `Dropped` and `EgressAbandoned` end the attempt as undelivered. `Dropped`
-/// also covers a QUIC stream whose acknowledgement never came back, which the
-/// hop may in fact hold; that is the same position as a first hop whose
-/// connection drops before it replies, and it is treated the same way.
-/// `Delivered` leaves the attempt to its reply or its stall watchdog. A sender
-/// dropped without an answer says nothing about the hop, so it changes nothing
-/// either.
-fn loopback_stream_send_failed(
-    outcome: Result<crate::transport::StreamSendOutcome, tokio::sync::oneshot::error::RecvError>,
-) -> bool {
+/// What the transport's answer for the originator-loopback payload stream
+/// means for the attempt (#6592).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LoopbackStreamVerdict {
+    /// `Dropped`: the hop did not get the whole payload, or the transport
+    /// cannot say it did (a QUIC stream whose acknowledgement never came back,
+    /// which the hop may in fact hold; the same position as a first hop whose
+    /// connection drops before it replies). The attempt ends as a lost
+    /// connection to that hop: it is blamed and excluded.
+    HopFailed,
+    /// `EgressAbandoned`: this node's own uplink deadline ended the stream.
+    /// The attempt ends as undelivered without blaming or excluding the hop,
+    /// like a loopback dispatch failure.
+    LocalEgressAbandoned,
+    /// `Delivered`, a sender dropped without an answer, or no answer within
+    /// the attempt's ceiling: nothing is known about the hop, so the attempt
+    /// is left to its reply or its stall watchdog.
+    NoVerdict,
+}
+
+fn loopback_stream_verdict(
+    outcome: Option<
+        Result<crate::transport::StreamSendOutcome, tokio::sync::oneshot::error::RecvError>,
+    >,
+) -> LoopbackStreamVerdict {
     use crate::transport::StreamSendOutcome;
     match outcome {
-        Ok(StreamSendOutcome::Dropped | StreamSendOutcome::EgressAbandoned) => true,
-        Ok(StreamSendOutcome::Delivered) | Err(_) => false,
+        Some(Ok(StreamSendOutcome::Dropped)) => LoopbackStreamVerdict::HopFailed,
+        Some(Ok(StreamSendOutcome::EgressAbandoned)) => LoopbackStreamVerdict::LocalEgressAbandoned,
+        Some(Ok(StreamSendOutcome::Delivered)) | Some(Err(_)) | None => {
+            LoopbackStreamVerdict::NoVerdict
+        }
     }
 }
 
@@ -3928,51 +3943,81 @@ where
             // Wait for the transport's verdict on the payload. This task is
             // the loopback relay's own, not the event loop, so waiting here
             // holds nothing else up. Every transport path answers the sender
-            // or drops it, and each wait is bounded (QUIC send deadlines; the
-            // UDP egress and cwnd-wait timeouts, the latter answering
-            // `Dropped` since #6592). A sender dropped without an answer (a
-            // stream task torn down with its connection) says nothing about
-            // the hop, so the stall watchdog stays the backstop there.
-            if loopback_stream_send_failed(completion_rx.await) {
-                // The hop did not get the whole payload (or the transport
-                // cannot say it did). End the attempt now as a lost
-                // connection to that hop, through the same channel the prune
-                // path uses (`TransactionOrphaned` -> `PeerDisconnected`):
-                // `drive_retry_loop` blames the hop, `PutRetryDriver` counts
-                // the attempt undelivered and excludes the hop, and the next
-                // candidate is tried within the streaming budget. The hop
-                // stays recorded so the attribution holds. `EgressAbandoned`
-                // is this node's own uplink deadline, so the hop is blamed for
-                // a local cause there; the retry is still right, and a router
-                // label is the only cost.
-                tracing::warn!(
-                    tx = %incoming_tx,
-                    contract = %key,
-                    target = %next_addr,
-                    %stream_id,
-                    phase = "relay_put_loopback_stream_failed",
-                    "PUT relay (loopback): the transport gave up the payload \
-                     stream to the first hop; ending the attempt as \
-                     undelivered so the client driver tries its next \
-                     candidate (#6592)"
-                );
-                if let Err(err) = op_manager
-                    .notify_node_event(crate::message::NodeEvent::TransactionOrphaned {
-                        tx: incoming_tx,
-                        peer: next_addr,
-                    })
-                    .await
-                {
-                    // Only when the event loop is gone or wedged; the attempt
-                    // then ends on its stall watchdog, as before #6592.
+            // or drops it (the UDP cwnd-wait abort answers `Dropped` since
+            // #6592), and the wait is also bounded by the attempt's own
+            // ceiling, so a stream parked in a wedged connection task cannot
+            // hold this task and its relay guard longer than the attempt.
+            let completion = tokio::time::timeout(
+                crate::operations::STREAMING_ATTEMPT_TIMEOUT_CAP,
+                completion_rx,
+            )
+            .await
+            .ok();
+            match loopback_stream_verdict(completion) {
+                LoopbackStreamVerdict::HopFailed => {
+                    // End the attempt now as a lost connection to the hop,
+                    // through the same channel the prune path uses
+                    // (`TransactionOrphaned` -> `PeerDisconnected`):
+                    // `drive_retry_loop` blames the hop, `PutRetryDriver`
+                    // counts the attempt undelivered and excludes the hop, and
+                    // the next candidate is tried within the streaming budget.
+                    // The hop stays recorded so the attribution holds.
                     tracing::warn!(
                         tx = %incoming_tx,
-                        error = %err,
-                        "PUT relay (loopback): failed to notify TransactionOrphaned \
-                         for a failed payload stream; the attempt ends on its \
-                         stall watchdog"
+                        contract = %key,
+                        target = %next_addr,
+                        %stream_id,
+                        phase = "relay_put_loopback_stream_failed",
+                        "PUT relay (loopback): the transport gave up the payload \
+                         stream to the first hop; ending the attempt as \
+                         undelivered so the client driver tries its next \
+                         candidate (#6592)"
                     );
+                    if let Err(err) = op_manager
+                        .notify_node_event(crate::message::NodeEvent::TransactionOrphaned {
+                            tx: incoming_tx,
+                            peer: next_addr,
+                        })
+                        .await
+                    {
+                        // Only when the event loop is gone or wedged; the
+                        // attempt then ends on its stall watchdog, as before
+                        // #6592.
+                        tracing::warn!(
+                            tx = %incoming_tx,
+                            error = %err,
+                            "PUT relay (loopback): failed to notify TransactionOrphaned \
+                             for a failed payload stream; the attempt ends on its \
+                             stall watchdog"
+                        );
+                    }
                 }
+                LoopbackStreamVerdict::LocalEgressAbandoned => {
+                    // This node's uplink ran out of time, which says nothing
+                    // about the hop: report the forward as undelivered with the
+                    // hop cleared, exactly as a dispatch failure (#3465), so no
+                    // peer is blamed or excluded for it.
+                    tracing::warn!(
+                        tx = %incoming_tx,
+                        contract = %key,
+                        target = %next_addr,
+                        %stream_id,
+                        phase = "relay_put_loopback_egress_abandoned",
+                        "PUT relay (loopback): this node's egress deadline ended \
+                         the payload stream; reporting the forward as \
+                         undelivered so the client driver tries again (#6592)"
+                    );
+                    op_manager.attempt_hop_registry().clear_hop(&incoming_tx);
+                    return relay_put_send_error(
+                        op_manager,
+                        incoming_tx,
+                        PUT_FORWARD_UNDELIVERED_CAUSE.to_string(),
+                        upstream_addr,
+                        true,
+                    )
+                    .await;
+                }
+                LoopbackStreamVerdict::NoVerdict => {}
             }
         } else {
             let forward = NetMessage::from(PutMsg::Request {
@@ -10141,25 +10186,38 @@ mod tests {
         assert_eq!(streaming_attempt_plan(elapsed), None);
     }
 
-    /// #6592: which transport answers for the loopback payload stream end the
-    /// attempt as undelivered. Only a drop or an egress abandon does; a
-    /// delivery, or a sender dropped without an answer, leaves the attempt to
-    /// its reply or its stall watchdog.
+    /// #6592: what each transport answer for the loopback payload stream
+    /// means for the attempt. A drop blames the hop; this node's own egress
+    /// abandon ends the attempt without blaming it; a delivery, a sender
+    /// dropped without an answer, or no answer within the ceiling leaves the
+    /// attempt to its reply or its stall watchdog.
     #[test]
-    fn loopback_stream_send_failed_decision_table() {
+    fn loopback_stream_verdict_decision_table() {
         use crate::transport::StreamSendOutcome;
-        assert!(loopback_stream_send_failed(Ok(StreamSendOutcome::Dropped)));
-        assert!(loopback_stream_send_failed(Ok(
-            StreamSendOutcome::EgressAbandoned
-        )));
-        assert!(!loopback_stream_send_failed(Ok(
-            StreamSendOutcome::Delivered
-        )));
+        assert_eq!(
+            loopback_stream_verdict(Some(Ok(StreamSendOutcome::Dropped))),
+            LoopbackStreamVerdict::HopFailed
+        );
+        assert_eq!(
+            loopback_stream_verdict(Some(Ok(StreamSendOutcome::EgressAbandoned))),
+            LoopbackStreamVerdict::LocalEgressAbandoned
+        );
+        assert_eq!(
+            loopback_stream_verdict(Some(Ok(StreamSendOutcome::Delivered))),
+            LoopbackStreamVerdict::NoVerdict
+        );
         let (tx, rx) = tokio::sync::oneshot::channel::<StreamSendOutcome>();
         drop(tx);
         let closed = rx.blocking_recv();
         assert!(closed.is_err(), "premise: a dropped sender reads as closed");
-        assert!(!loopback_stream_send_failed(closed));
+        assert_eq!(
+            loopback_stream_verdict(Some(closed)),
+            LoopbackStreamVerdict::NoVerdict
+        );
+        assert_eq!(
+            loopback_stream_verdict(None),
+            LoopbackStreamVerdict::NoVerdict
+        );
     }
 
     /// #6592: the same-hop re-ask after a lost-connection attempt. It needs
@@ -10203,7 +10261,8 @@ mod tests {
         let tests_at = src
             .find("\n#[cfg(test)]\nmod tests {")
             .expect("test module");
-        let production = &src[..tests_at];
+        // Comments stripped, so a commented-out call cannot satisfy the pin.
+        let production = crate::contract::source_pin_util::strip_comments(&src[..tests_at]);
         let send_at = production
             .find(".send_stream_with_progress(")
             .expect("loopback streaming forward");
@@ -10213,25 +10272,42 @@ mod tests {
             after_send[..call_end].contains("Some(completion_tx)"),
             "the loopback stream send must pass its completion channel"
         );
-        let check = "if loopback_stream_send_failed(completion_rx.await) {";
+        let check = "match loopback_stream_verdict(completion) {";
         let check_at = after_send.find(check).expect(
-            "the loopback branch must await the completion and decide on it \
-             through loopback_stream_send_failed",
+            "the loopback branch must decide on the transport's answer \
+             through loopback_stream_verdict",
         );
         let line_start = after_send[..check_at].rfind('\n').map_or(0, |n| n + 1);
         assert!(
             after_send[line_start..check_at].trim().is_empty(),
             "the completion check must be at statement position"
         );
-        let orphan = after_send[check_at..]
-            .find("NodeEvent::TransactionOrphaned {")
-            .expect("a failed stream must orphan the attempt");
-        let next_arm = after_send[check_at..]
-            .find("} else {")
-            .expect("end of the streaming branch");
         assert!(
-            orphan < next_arm,
-            "the TransactionOrphaned notice must sit inside the streaming branch"
+            after_send[..check_at].contains("completion_rx,"),
+            "the verdict must be taken on the receiver paired with the send"
+        );
+        let branch_end = after_send[check_at..]
+            .find("LoopbackStreamVerdict::NoVerdict => {}")
+            .expect("end of the verdict match");
+        let arms = &after_send[check_at..check_at + branch_end];
+        let hop_failed = arms
+            .find("LoopbackStreamVerdict::HopFailed =>")
+            .expect("a hop failure arm");
+        let egress = arms
+            .find("LoopbackStreamVerdict::LocalEgressAbandoned =>")
+            .expect("an egress abandon arm");
+        assert!(hop_failed < egress, "arm order changed; update the pin");
+        let hop_arm = &arms[hop_failed..egress];
+        assert!(
+            hop_arm.contains("NodeEvent::TransactionOrphaned {")
+                && hop_arm.contains("peer: next_addr"),
+            "a failed stream must orphan the attempt against its hop"
+        );
+        let egress_arm = &arms[egress..];
+        assert!(
+            egress_arm.contains("clear_hop(&incoming_tx)")
+                && egress_arm.contains("PUT_FORWARD_UNDELIVERED_CAUSE"),
+            "an egress abandon must report the forward undelivered with the hop cleared"
         );
     }
 
