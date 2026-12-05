@@ -25411,8 +25411,7 @@ fn run_native_no_frames_sim(
 /// that end's still-transient UDP entry in place (the native-first order), so
 /// the trace must record it. The network name feeds the trajectory, so the
 /// sibling's failing seed 0x0059_40A5_00F1 does not take this order under this
-/// test's name; 0x0059_40A5_00F9 and 0x0059_40A5_010D are the 2 of 80 seeds
-/// (0x..F1 to 0x..140) that do. A deleted or broken recording would let the
+/// test's name; the pinned seed below does. A deleted or broken recording would let the
 /// premise check pass on every seed; this fails instead. The native
 /// connection then carries traffic, so the other end swaps it in.
 #[test_log::test]

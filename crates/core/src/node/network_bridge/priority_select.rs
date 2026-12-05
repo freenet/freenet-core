@@ -92,8 +92,9 @@ where
     /// Counts consecutive items returned from channels polled ahead of P5
     /// ConnBridge (P1 Notification, P2 Handshake, P3 OpExecution, P4
     /// PeerConnection). When this reaches MAX_PRE_BRIDGE_BURST, P5 ConnBridge
-    /// gets a bounded fair turn so sustained P1-P4 traffic cannot starve
-    /// `rx_bridge_cmd` indefinitely.
+    /// gets a bounded fair turn so sustained P1/P3/P4 traffic cannot starve
+    /// `rx_bridge_cmd` indefinitely. P2 Handshake still takes precedence over
+    /// P5 fair turns while Handshake items are ready.
     pre_bridge_streak: u32,
 
     /// Remaining items in the current P5 ConnBridge anti-starvation fair turn.
@@ -366,16 +367,21 @@ where
         // Phase 1b: Bounded anti-starvation fairness for P5 ConnBridge.
         // Runs strictly AFTER Phase 0 (P7/P8 buffer drain) and Phase 1a
         // (Handshake + Tier-2 anti-starvation), so Handshake and Tier-2 burst
-        // bounds are never loosened while sustained P1-P4 traffic can no longer
-        // starve `rx_bridge_cmd` indefinitely. Also yields to Handshake (P2)
-        // on continuation turns so P5 never preempts connection lifecycle events.
+        // bounds are never loosened while sustained P1/P3/P4 traffic can no
+        // longer starve `rx_bridge_cmd` indefinitely. When `conn_bridge` has
+        // queued items, also yields to Handshake (P2) so P5 never preempts
+        // connection lifecycle events (gated on `!conn_bridge.is_empty()` so
+        // an empty bridge cannot invert P2 ahead of P1 after Phase 1a).
         let mut conn_bridge_polled_in_phase1 = false;
         let mut handshake_polled_in_phase1b = false;
         if !this.conn_bridge_closed
             && (this.conn_bridge_fair_remaining > 0
                 || this.pre_bridge_streak >= Self::MAX_PRE_BRIDGE_BURST)
         {
-            if !force_polled_in_phase1 && !this.handshake_closed {
+            if !force_polled_in_phase1
+                && !this.handshake_closed
+                && !this.conn_bridge.as_ref().is_empty()
+            {
                 handshake_polled_in_phase1b = true;
                 match Pin::new(&mut this.handshake_handler).poll_next(cx) {
                     Poll::Ready(Some(event)) => {

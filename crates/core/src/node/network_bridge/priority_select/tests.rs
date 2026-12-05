@@ -3393,15 +3393,29 @@ async fn test_phase1b_handshake_preempts_conn_bridge_continuation_and_closure() 
         .unwrap();
     assert!(matches!(first_bridge, SelectResult::ConnBridge(Some(_))));
 
-    // Enqueue a Handshake event mid-quota: P2 must preempt P5 continuation.
+    // First Handshake event is served by Phase 1a (which also resets
+    // `high_priority_streak` to 0 while keeping `conn_bridge_fair_remaining > 0`).
     hs_tx.send(dummy_handshake_event()).await.unwrap();
-    let hs_item = timeout(Duration::from_millis(100), stream.as_mut().next())
+    let hs_item_phase1a = timeout(Duration::from_millis(100), stream.as_mut().next())
         .await
         .unwrap()
         .unwrap();
     assert!(
-        matches!(hs_item, SelectResult::Handshake(Some(_))),
-        "P2 Handshake must preempt P5 ConnBridge continuation, got {hs_item:?}"
+        matches!(hs_item_phase1a, SelectResult::Handshake(Some(_))),
+        "P2 Handshake must preempt on Phase 1a, got {hs_item_phase1a:?}"
+    );
+
+    // Second Handshake event enters Phase 1b directly (`high_priority_streak == 0`,
+    // so Phase 1a is skipped while `conn_bridge_fair_remaining > 0` and
+    // `conn_bridge` still has ready items): P2 must preempt P5 continuation in Phase 1b.
+    hs_tx.send(dummy_handshake_event()).await.unwrap();
+    let hs_item_phase1b = timeout(Duration::from_millis(100), stream.as_mut().next())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(hs_item_phase1b, SelectResult::Handshake(Some(_))),
+        "P2 Handshake must preempt P5 ConnBridge continuation in Phase 1b, got {hs_item_phase1b:?}"
     );
 
     // Close Handshake while ConnBridge still has ready items in its fair quota:
@@ -3424,6 +3438,245 @@ async fn test_phase1b_handshake_preempts_conn_bridge_continuation_and_closure() 
     assert!(
         matches!(next_bridge, SelectResult::ConnBridge(Some(_))),
         "ConnBridge fair turn must resume after Handshake closure, got {next_bridge:?}"
+    );
+}
+
+/// Regression test: when `conn_bridge` is empty after Phase 1a resets
+/// `high_priority_streak`, Phase 1b must not poll P2 Handshake ahead of P1.
+#[tokio::test]
+#[test_log::test]
+async fn test_phase1b_empty_conn_bridge_does_not_invert_p2_over_p1() {
+    use futures::StreamExt;
+
+    let burst = PrioritySelectStream::<
+        MockHandshakeReceiverStream,
+        MockClientStream,
+        MockExecutorStream,
+    >::MAX_PRE_BRIDGE_BURST as usize;
+
+    let (notif_tx, notif_rx) = mpsc::channel(64);
+    let (_, op_rx) = mpsc::channel(1);
+    let (_, conn_event_rx) = mpsc::channel(1);
+    let (_bridge_tx, bridge_rx) = mpsc::channel::<P2pBridgeEvent>(8);
+    let (hs_tx, hs_rx) = mpsc::channel(8);
+    let (_, node_rx) = mpsc::channel(1);
+
+    for _ in 0..(burst + 4) {
+        notif_tx.send(dummy_notif_msg()).await.unwrap();
+    }
+
+    let stream = PrioritySelectStream::new(
+        notif_rx,
+        op_rx,
+        bridge_rx,
+        MockHandshakeReceiverStream { rx: hs_rx },
+        node_rx,
+        MockClientStream,
+        MockExecutorStream,
+        conn_event_rx,
+    );
+    tokio::pin!(stream);
+
+    // Drain MAX_PRE_BRIDGE_BURST P1 notifications so both streaks reach 32.
+    for _ in 0..burst {
+        let item = timeout(Duration::from_millis(100), stream.as_mut().next())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(item, SelectResult::Notification(Some(_))));
+    }
+
+    // Queue 2 Handshake items while keeping `conn_bridge` empty.
+    hs_tx.send(dummy_handshake_event()).await.unwrap();
+    hs_tx.send(dummy_handshake_event()).await.unwrap();
+
+    // Poll 32: Phase 1a serves Handshake #1 and resets `high_priority_streak = 0`,
+    // leaving `pre_bridge_streak == 33`.
+    let hs1 = timeout(Duration::from_millis(100), stream.as_mut().next())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(hs1, SelectResult::Handshake(Some(_))));
+
+    // Poll 33: `conn_bridge` is empty, so Phase 1b must not invert P2 over P1.
+    let next = timeout(Duration::from_millis(100), stream.as_mut().next())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(next, SelectResult::Notification(Some(_))),
+        "empty conn_bridge in Phase 1b must preserve P1 > P2 ordering, got {next:?}"
+    );
+}
+
+/// Regression test: reaching Phase 2 P5 `conn_bridge` while empty resets
+/// `pre_bridge_streak` so a subsequent P1+P5 burst gets a full P1 burst first.
+#[tokio::test]
+#[test_log::test]
+async fn test_phase2_conn_bridge_pending_resets_pre_bridge_streak() {
+    use futures::{Stream, StreamExt};
+    use std::task::{Context, Poll};
+
+    let burst = PrioritySelectStream::<
+        MockHandshakeStream,
+        MockClientStream,
+        MockExecutorStream,
+    >::MAX_PRE_BRIDGE_BURST as usize;
+
+    let (notif_tx, notif_rx) = mpsc::channel(64);
+    let (_op_tx, op_rx) = mpsc::channel(1);
+    let (_conn_event_tx, conn_event_rx) = mpsc::channel(1);
+    let (bridge_tx, bridge_rx) = mpsc::channel::<P2pBridgeEvent>(8);
+    let (_node_tx, node_rx) = mpsc::channel(1);
+
+    for _ in 0..(burst - 1) {
+        notif_tx.send(dummy_notif_msg()).await.unwrap();
+    }
+
+    let stream = PrioritySelectStream::new(
+        notif_rx,
+        op_rx,
+        bridge_rx,
+        create_mock_handshake_stream(),
+        node_rx,
+        MockClientStream,
+        MockExecutorStream,
+        conn_event_rx,
+    );
+    tokio::pin!(stream);
+
+    // Drain (burst - 1) P1 items so `pre_bridge_streak == burst - 1`.
+    for _ in 0..(burst - 1) {
+        let item = timeout(Duration::from_millis(100), stream.as_mut().next())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(item, SelectResult::Notification(Some(_))));
+    }
+
+    // Idle poll reaches Phase 2 P5 (`conn_bridge`), observes Pending + empty,
+    // and resets `pre_bridge_streak` to 0.
+    let waker = futures::task::noop_waker();
+    let mut cx = Context::from_waker(&waker);
+    assert!(matches!(stream.as_mut().poll_next(&mut cx), Poll::Pending));
+
+    // Enqueue a full burst of P1 notifications plus 1 ConnBridge item.
+    for _ in 0..burst {
+        notif_tx.send(dummy_notif_msg()).await.unwrap();
+    }
+    bridge_tx
+        .send(P2pBridgeEvent::NodeAction(NodeEvent::Disconnect {
+            cause: None,
+        }))
+        .await
+        .unwrap();
+
+    // All `burst` P1 items must be served before ConnBridge.
+    for i in 0..burst {
+        let item = timeout(Duration::from_millis(100), stream.as_mut().next())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(item, SelectResult::Notification(Some(_))),
+            "item {i} must be P1 Notification after Phase 2 idle reset, got {item:?}"
+        );
+    }
+    let bridge_item = timeout(Duration::from_millis(100), stream.as_mut().next())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(bridge_item, SelectResult::ConnBridge(Some(_))));
+}
+
+/// Regression test: if tokio cooperative budget exhaustion causes `conn_bridge`
+/// to return `Poll::Pending` while items remain queued, Phase 1b must preserve
+/// `conn_bridge_fair_remaining` so the fair turn resumes on the next poll.
+#[tokio::test(flavor = "current_thread")]
+#[test_log::test]
+async fn test_phase1b_coop_budget_pending_preserves_conn_bridge_fair_turn() {
+    use futures::{Stream, StreamExt};
+    use std::task::Poll;
+
+    let burst = PrioritySelectStream::<
+        MockHandshakeStream,
+        MockClientStream,
+        MockExecutorStream,
+    >::MAX_PRE_BRIDGE_BURST as usize;
+
+    let (notif_tx, notif_rx) = mpsc::channel(64);
+    let (_, op_rx) = mpsc::channel(1);
+    let (_, conn_event_rx) = mpsc::channel(1);
+    let (bridge_tx, bridge_rx) = mpsc::channel::<P2pBridgeEvent>(16);
+    let (_, node_rx) = mpsc::channel(1);
+
+    for _ in 0..(burst + 8) {
+        notif_tx.send(dummy_notif_msg()).await.unwrap();
+    }
+    for _ in 0..4 {
+        bridge_tx
+            .send(P2pBridgeEvent::NodeAction(NodeEvent::Disconnect {
+                cause: None,
+            }))
+            .await
+            .unwrap();
+    }
+
+    let stream = PrioritySelectStream::new(
+        notif_rx,
+        op_rx,
+        bridge_rx,
+        create_mock_handshake_stream(),
+        node_rx,
+        MockClientStream,
+        MockExecutorStream,
+        conn_event_rx,
+    );
+    tokio::pin!(stream);
+
+    // Enter a Phase 1b continuation turn (`conn_bridge_fair_remaining > 0`)
+    // with 3 ConnBridge items still queued and P1 saturated.
+    for _ in 0..burst {
+        let item = stream.as_mut().next().await.unwrap();
+        assert!(matches!(item, SelectResult::Notification(Some(_))));
+    }
+    let first_bridge = stream.as_mut().next().await.unwrap();
+    assert!(matches!(first_bridge, SelectResult::ConnBridge(Some(_))));
+
+    // Exhaust tokio's per-poll cooperative budget inside a single poll_fn,
+    // then poll `stream` once so `conn_bridge.poll_next` returns Pending due
+    // to coop exhaustion while non-empty.
+    let (burn_tx, mut burn_rx) = mpsc::channel::<()>(256);
+    for _ in 0..256 {
+        burn_tx.send(()).await.unwrap();
+    }
+    let mut hit_coop_pending = false;
+    std::future::poll_fn(|cx| {
+        while matches!(burn_rx.poll_recv(cx), Poll::Ready(Some(()))) {}
+        assert!(
+            !burn_rx.is_empty(),
+            "burner channel must still have items, proving coop budget was exhausted"
+        );
+        let polled = stream.as_mut().poll_next(cx);
+        hit_coop_pending = matches!(polled, Poll::Pending);
+        Poll::Ready(())
+    })
+    .await;
+    assert!(
+        hit_coop_pending,
+        "stream.poll_next must return Pending under exhausted coop budget"
+    );
+
+    // Yield once so tokio refreshes the task's cooperative budget; the next
+    // poll must still resume ConnBridge's fair continuation turn, not fall back to P1.
+    tokio::task::yield_now().await;
+    let resumed = timeout(Duration::from_millis(100), stream.as_mut().next())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(resumed, SelectResult::ConnBridge(Some(_))),
+        "coop-budget Pending on non-empty conn_bridge must preserve fair turn, got {resumed:?}"
     );
 }
 
@@ -3472,7 +3725,7 @@ async fn test_conn_bridge_partial_drain_below_quota_resumes_p1() {
     );
     tokio::pin!(stream);
 
-    // 16 P1s, then 3 ConnBridge items, then P1 resumes cleanly for another full burst.
+    // `pre_bridge_burst` P1s, then 3 ConnBridge items, then P1 resumes cleanly for another full burst.
     let mut seq = Vec::new();
     for _ in 0..(pre_bridge_burst + PARTIAL_BRIDGE + 4) {
         let item = timeout(Duration::from_millis(100), stream.as_mut().next())
