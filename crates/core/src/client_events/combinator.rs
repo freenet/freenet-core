@@ -940,4 +940,87 @@ mod test {
         .expect("recv timed out — combinator should continue with live slots");
         assert!(result.is_ok(), "dead slot should not kill combinator");
     }
+
+    #[tokio::test]
+    async fn send_with_delegate_origin_forwards_metadata_to_inner_proxy() {
+        type RecordedResponse = (ClientId, HostResult, Option<([u8; 32], bool)>);
+
+        struct RecordingProxy {
+            req_rx: Receiver<OpenRequest<'static>>,
+            out_tx: Sender<RecordedResponse>,
+        }
+
+        impl ClientEventsProxy for RecordingProxy {
+            fn recv(&mut self) -> BoxFuture<'_, HostIncomingMsg> {
+                async move {
+                    match self.req_rx.recv().await {
+                        Some(req) => Ok(req),
+                        None => Err(ErrorKind::ChannelClosed.into()),
+                    }
+                }
+                .boxed()
+            }
+
+            fn send(
+                &mut self,
+                id: ClientId,
+                response: Result<HostResponse, ClientError>,
+            ) -> BoxFuture<'_, Result<(), ClientError>> {
+                self.send_with_delegate_origin(id, response, None)
+            }
+
+            fn send_with_delegate_origin(
+                &mut self,
+                id: ClientId,
+                response: Result<HostResponse, ClientError>,
+                delegate_origin: Option<([u8; 32], bool)>,
+            ) -> BoxFuture<'_, Result<(), ClientError>> {
+                async move {
+                    self.out_tx
+                        .send((id, response, delegate_origin))
+                        .await
+                        .expect("recording receiver alive");
+                    Ok(())
+                }
+                .boxed()
+            }
+        }
+
+        let (req_tx, req_rx) = channel(4);
+        let (out_tx, mut out_rx) = channel(4);
+        let proxy: BoxedClient = Box::new(RecordingProxy { req_rx, out_tx });
+        let mut combinator = ClientEventsCombinator::new([proxy]);
+
+        let ext_id = ClientId::next();
+        req_tx
+            .send(OpenRequest::new(ext_id, Box::new(ClientRequest::Close)))
+            .await
+            .unwrap();
+        let mapped = tokio::time::timeout(std::time::Duration::from_secs(5), combinator.recv())
+            .await
+            .expect("recv timed out")
+            .expect("recv request");
+
+        let origin = ([0xABu8; 32], true);
+        combinator
+            .send_with_delegate_origin(
+                mapped.client_id,
+                Err(ErrorKind::OperationError {
+                    cause: "register failed".into(),
+                }
+                .into()),
+                Some(origin),
+            )
+            .await
+            .unwrap();
+
+        let (got_id, got_res, got_origin) =
+            tokio::time::timeout(std::time::Duration::from_secs(5), out_rx.recv())
+                .await
+                .expect("forwarded send timed out")
+                .expect("forwarded send received");
+        assert_eq!(got_id, ext_id);
+        assert!(got_res.is_err());
+        assert_eq!(got_origin, Some(origin));
+    }
 }

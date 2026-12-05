@@ -22,11 +22,11 @@ pub enum WebContractError {
     /// one of the per-entry unpack checks (file size, total size, entry count,
     /// entry type, path). The message is shown to whoever asked for the site,
     /// since it is the only way a site's author learns why the page does not
-    /// load. The decompressed-stream cap and the state-framing checks in
-    /// `TryFrom` still report `UnpackingError`, or `StoringError` when the cap
-    /// trips while extracting a file's data; both are shown
-    /// generically. They fire only for padded or malformed archives, never for
-    /// an ordinary site under the network's state-size limit.
+    /// load. The decompressed-stream cap, state-framing checks, duplicate or
+    /// conflicting entries, and mid-file stream truncation/corruption report
+    /// `UnpackingError`, which is shown generically and negatively cached by
+    /// state hash. `StoringError` is reserved for genuine local filesystem/OS
+    /// errors while writing the unpacked tree.
     ///
     /// Up to [`SHOWN_PATH_MAX_CHARS`] characters of the archive author's own
     /// text (an entry path) therefore appear on a page at the node's origin:
@@ -159,18 +159,20 @@ pub const MAX_ARCHIVE_PATH_DEPTH: usize = 64;
 /// Matches the common `PATH_MAX`; real site paths are far shorter.
 pub const MAX_ARCHIVE_PATH_BYTES: usize = 4096;
 
-/// Raised inside [`extract_entry_safely`] when creating the folders on an
-/// entry's path would take the archive past [`MAX_ARCHIVE_ENTRIES`].
-#[derive(Debug)]
-struct EntryBudgetSpent;
-
-impl std::fmt::Display for EntryBudgetSpent {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("web archive entry limit reached while creating folders")
-    }
+/// Classification of failures inside [`extract_entry_safely`] so deterministic
+/// archive defects (`UnpackingError` / `Refused`) stay cleanly separated from
+/// local OS/filesystem write errors (`StoringError`).
+enum ExtractError {
+    EntryBudgetSpent,
+    Archive(anyhow::Error),
+    Storage(std::io::Error),
 }
 
-impl std::error::Error for EntryBudgetSpent {}
+impl From<std::io::Error> for ExtractError {
+    fn from(err: std::io::Error) -> Self {
+        Self::Storage(err)
+    }
+}
 
 fn too_many_entries() -> WebContractError {
     WebContractError::Refused(format!(
@@ -354,6 +356,8 @@ impl WebApp {
         // `MAX_ARCHIVE_ENTRIES` files would otherwise scan the list once per
         // entry.
         let mut created_set: HashSet<PathBuf> = created.iter().cloned().collect();
+        let mut seen_files: HashSet<PathBuf> = HashSet::new();
+        let mut seen_dirs: HashSet<PathBuf> = HashSet::new();
         let mut canon_dst: Option<PathBuf> = None;
         let mut total: u64 = 0;
         let mut count: usize = 0;
@@ -433,8 +437,8 @@ impl WebApp {
                 )));
             }
 
-            let normal_parts =
-                collect_normal_components(&path).map_err(WebContractError::StoringError)?;
+            let normal_parts = collect_normal_components(&path)
+                .map_err(|e| WebContractError::UnpackingError(anyhow::anyhow!(e)))?;
             if normal_parts.len() > MAX_ARCHIVE_PATH_DEPTH {
                 return Err(reject(format!(
                     "the website contains {}, more than {MAX_ARCHIVE_PATH_DEPTH} levels deep, \
@@ -446,10 +450,54 @@ impl WebApp {
                 if entry_type == EntryType::Directory {
                     continue;
                 }
-                return Err(WebContractError::StoringError(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    "regular file entry has empty normalized path",
+                return Err(WebContractError::UnpackingError(anyhow::anyhow!(
+                    "regular file entry has empty normalized path"
                 )));
+            }
+
+            let ends_with_slash = entry.path_bytes().ends_with(b"/");
+            let is_legacy_bsd_dir = entry_type == EntryType::Regular
+                && entry.header().as_ustar().is_none()
+                && ends_with_slash;
+            if entry_type == EntryType::Regular
+                && ends_with_slash
+                && (!is_legacy_bsd_dir || size != 0)
+            {
+                return Err(WebContractError::UnpackingError(anyhow::anyhow!(
+                    "regular file entry path must not end with '/'"
+                )));
+            }
+            let is_dir = entry_type == EntryType::Directory || is_legacy_bsd_dir;
+
+            // Detect archive-internal duplicate entries and file/directory path
+            // collisions before touching the filesystem so they classify as
+            // deterministic `UnpackingError` (negatively cached) rather than
+            // local filesystem `StoringError`.
+            let mut rel = PathBuf::new();
+            for part in &normal_parts[..normal_parts.len() - 1] {
+                rel.push(part);
+                if seen_files.contains(&rel) {
+                    return Err(WebContractError::UnpackingError(anyhow::anyhow!(
+                        "archive entry parent path collides with an earlier regular file"
+                    )));
+                }
+                seen_dirs.insert(rel.clone());
+            }
+            rel.push(normal_parts[normal_parts.len() - 1]);
+            if is_dir {
+                if seen_files.contains(&rel) {
+                    return Err(WebContractError::UnpackingError(anyhow::anyhow!(
+                        "archive directory entry collides with an earlier regular file"
+                    )));
+                }
+                seen_dirs.insert(rel);
+            } else {
+                if seen_files.contains(&rel) || seen_dirs.contains(&rel) {
+                    return Err(WebContractError::UnpackingError(anyhow::anyhow!(
+                        "duplicate or conflicting archive file entry"
+                    )));
+                }
+                seen_files.insert(rel);
             }
 
             let resolved_dst = match &canon_dst {
@@ -488,20 +536,16 @@ impl WebApp {
             let folder_budget = MAX_ARCHIVE_ENTRIES - count;
             match extract_entry_safely(
                 &mut entry,
-                entry_type,
+                is_dir,
                 size,
                 &normal_parts,
                 resolved_dst,
                 folder_budget,
             ) {
                 Ok(folders_created) => count += folders_created,
-                Err(e)
-                    if e.get_ref()
-                        .is_some_and(|inner| inner.is::<EntryBudgetSpent>()) =>
-                {
-                    return Err(too_many_entries());
-                }
-                Err(e) => return Err(WebContractError::StoringError(e)),
+                Err(ExtractError::EntryBudgetSpent) => return Err(too_many_entries()),
+                Err(ExtractError::Archive(e)) => return Err(WebContractError::UnpackingError(e)),
+                Err(ExtractError::Storage(e)) => return Err(WebContractError::StoringError(e)),
             }
         }
 
@@ -582,13 +626,13 @@ fn collect_normal_components(path: &Path) -> std::io::Result<Vec<&std::ffi::OsSt
 /// directories/files with safe default non-executable permissions.
 fn extract_entry_safely<R: Read>(
     entry: &mut tar::Entry<'_, R>,
-    entry_type: tar::EntryType,
+    is_dir: bool,
     size: u64,
     normal_parts: &[&std::ffi::OsStr],
     canon_dst: &Path,
     folder_budget: usize,
-) -> std::io::Result<usize> {
-    use std::io::ErrorKind;
+) -> Result<usize, ExtractError> {
+    use std::io::{ErrorKind, Write};
 
     let Some((leaf, parents)) = normal_parts.split_last() else {
         return Ok(0);
@@ -603,54 +647,42 @@ fn extract_entry_safely<R: Read>(
         match std::fs::symlink_metadata(&cur) {
             Ok(meta) => {
                 if meta.file_type().is_symlink() {
-                    return Err(std::io::Error::new(
+                    return Err(ExtractError::Storage(std::io::Error::new(
                         ErrorKind::InvalidInput,
                         format!("refusing to traverse symlink parent `{}`", cur.display()),
-                    ));
+                    )));
                 }
                 if !meta.is_dir() {
-                    return Err(std::io::Error::new(
+                    return Err(ExtractError::Storage(std::io::Error::new(
                         ErrorKind::AlreadyExists,
                         format!("parent path `{}` is not a directory", cur.display()),
-                    ));
+                    )));
                 }
             }
             Err(e) if e.kind() == ErrorKind::NotFound => {
                 if folders_created == folder_budget {
-                    return Err(std::io::Error::other(EntryBudgetSpent));
+                    return Err(ExtractError::EntryBudgetSpent);
                 }
                 create_dir_safe(&cur)?;
                 folders_created += 1;
             }
-            Err(e) => return Err(e),
+            Err(e) => return Err(ExtractError::Storage(e)),
         }
     }
 
     // Defense in depth: verify the resolved parent directory stays within `canon_dst`.
     let canon_parent = cur.canonicalize()?;
     if !canon_parent.starts_with(canon_dst) {
-        return Err(std::io::Error::new(
+        return Err(ExtractError::Storage(std::io::Error::new(
             ErrorKind::InvalidInput,
             format!(
                 "path `{}` escapes destination directory",
                 canon_parent.display()
             ),
-        ));
+        )));
     }
 
     let file_dst = canon_parent.join(leaf);
-    let ends_with_slash = entry.path_bytes().ends_with(b"/");
-    let is_legacy_bsd_dir = entry_type == tar::EntryType::Regular
-        && entry.header().as_ustar().is_none()
-        && ends_with_slash;
-    if entry_type == tar::EntryType::Regular && ends_with_slash && (!is_legacy_bsd_dir || size != 0)
-    {
-        return Err(std::io::Error::new(
-            ErrorKind::InvalidInput,
-            "regular file entry path must not end with '/'",
-        ));
-    }
-    let is_dir = entry_type == tar::EntryType::Directory || is_legacy_bsd_dir;
 
     if is_dir {
         match create_dir_safe(&file_dst) {
@@ -660,10 +692,10 @@ fn extract_entry_safely<R: Read>(
                 if !meta.file_type().is_symlink() && meta.is_dir() {
                     Ok(folders_created)
                 } else {
-                    Err(e)
+                    Err(ExtractError::Storage(e))
                 }
             }
-            Err(e) => Err(e),
+            Err(e) => Err(ExtractError::Storage(e)),
         }
     } else {
         let mut opts = std::fs::OpenOptions::new();
@@ -674,12 +706,25 @@ fn extract_entry_safely<R: Read>(
             opts.mode(0o644);
         }
         let mut file = opts.open(&file_dst)?;
-        let written = std::io::copy(entry, &mut file)?;
+        // Separate archive-stream read errors (corrupt/truncated xz/tar or
+        // LimitedReader cap -> Archive/UnpackingError) from local disk write
+        // errors (ENOSPC/EIO -> Storage/StoringError).
+        let mut buf = [0u8; 16 * 1024];
+        let mut written: u64 = 0;
+        loop {
+            let n = match entry.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) => return Err(ExtractError::Archive(anyhow::anyhow!(e))),
+            };
+            file.write_all(&buf[..n]).map_err(ExtractError::Storage)?;
+            written += n as u64;
+        }
         if written != size {
-            return Err(std::io::Error::new(
-                ErrorKind::UnexpectedEof,
-                "failed to write entire file",
-            ));
+            return Err(ExtractError::Archive(anyhow::anyhow!(
+                "failed to write entire file: archive entry truncated ({written} of {size} bytes)"
+            )));
         }
         Ok(folders_created)
     }
@@ -2191,8 +2236,8 @@ mod tests {
             .unpack(dst.path())
             .expect_err("truncated tar entry must fail");
         assert!(
-            matches!(err, WebContractError::StoringError(_)),
-            "expected StoringError on truncated entry, got: {err:?}"
+            matches!(err, WebContractError::UnpackingError(_)),
+            "expected UnpackingError on truncated entry, got: {err:?}"
         );
         assert!(
             dir_is_empty(dst.path()),
@@ -2215,7 +2260,7 @@ mod tests {
         let dst = tempfile::tempdir().unwrap();
         assert!(matches!(
             web.unpack(dst.path()),
-            Err(WebContractError::StoringError(_))
+            Err(WebContractError::UnpackingError(_))
         ));
         assert!(dir_is_empty(dst.path()));
 
@@ -2235,7 +2280,7 @@ mod tests {
         let dst = tempfile::tempdir().unwrap();
         assert!(matches!(
             web.unpack(dst.path()),
-            Err(WebContractError::StoringError(_))
+            Err(WebContractError::UnpackingError(_))
         ));
         assert!(dir_is_empty(dst.path()));
 
@@ -2255,7 +2300,7 @@ mod tests {
         let dst = tempfile::tempdir().unwrap();
         assert!(matches!(
             web.unpack(dst.path()),
-            Err(WebContractError::StoringError(_))
+            Err(WebContractError::UnpackingError(_))
         ));
         assert!(dir_is_empty(dst.path()));
 
@@ -2270,7 +2315,7 @@ mod tests {
         let dst = tempfile::tempdir().unwrap();
         assert!(matches!(
             web.unpack(dst.path()),
-            Err(WebContractError::StoringError(_))
+            Err(WebContractError::UnpackingError(_))
         ));
         assert!(dir_is_empty(dst.path()));
 
@@ -2285,7 +2330,7 @@ mod tests {
         let dst = tempfile::tempdir().unwrap();
         assert!(matches!(
             web.unpack(dst.path()),
-            Err(WebContractError::StoringError(_))
+            Err(WebContractError::UnpackingError(_))
         ));
         assert!(dir_is_empty(dst.path()));
     }

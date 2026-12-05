@@ -1833,8 +1833,9 @@ pub mod test {
     /// an error) and does NOT fall back to the loop, which would let a later
     /// request for the same delegate overtake it on the lane.
     ///
-    /// FALSIFY: in `offer_to_delegate_lane`, return `Some(..)` (fall back) from
-    /// the `Full` arm; the request reaches the loop's channel.
+    /// FALSIFY: in `offer_to_delegate_lane`, return
+    /// `DelegateLaneOffer::FallbackToLoop(..)` from the `Full` arm; the
+    /// request reaches the loop's channel.
     #[tokio::test]
     async fn a_full_delegate_lane_refuses_without_falling_back() -> anyhow::Result<()> {
         let (send, mut rcv, _) = contract_handler_channel();
@@ -1920,9 +1921,9 @@ pub mod test {
     /// does not read as no traffic. The counter is process-global and only
     /// increases, so the assertion is on a delta.
     ///
-    /// FALSIFY: refuse in the `Closed` arm (return `None`), or rebuild the
-    /// event with a fresh id/responder (the client is not answered); or drop
-    /// the `record_forward(LaneDown)` call (the count does not move).
+    /// FALSIFY: refuse in the `Closed` arm (return `DelegateLaneOffer::Refused(..)`),
+    /// or rebuild the event with a fresh id/responder (the client is not answered);
+    /// or drop the `record_forward(LaneDown)` call (the count does not move).
     #[tokio::test]
     async fn a_closed_delegate_lane_falls_back_to_the_loop() -> anyhow::Result<()> {
         use crate::contract::delegate_lane::{ForwardReason, routing_counts};
@@ -2004,10 +2005,13 @@ pub mod test {
                     lane_ticket: Default::default(),
                 };
                 tasks.push(GlobalExecutor::spawn(async move {
-                    if matches!(
-                        s.send_to_handler(ev).await,
-                        Ok(ContractHandlerEvent::DelegateResponse(Err(_)))
-                    ) {
+                    if let Ok(ContractHandlerEvent::DelegateResponse(Err(err))) =
+                        s.send_to_handler(ev).await
+                    {
+                        assert!(
+                            err.to_string().contains("delegate lane intake full"),
+                            "expected typed intake-full refusal, got: {err}"
+                        );
                         r.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     }
                 }));

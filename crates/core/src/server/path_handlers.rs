@@ -162,16 +162,19 @@ enum TerminalAbsenceKind {
 const UNPACK_FAILED_PREFIX: &str = "failed unpacking contract: ";
 
 /// The error `unpack_if_stale` returns when unpacking `key`'s archive fails:
-/// always an `InvalidParam` (400) carrying [`unpack_failed_message`], which
-/// the negative cache records.
+/// always an `InvalidParam` (400) carrying [`unpack_failed_message`].
 ///
-/// That includes a [`WebContractError::StoringError`], although it can be a
-/// node fault (disk full). Extraction also reads the entry's data and refuses
-/// a duplicate entry (`create_new(true)`), so a truncated or corrupt stream,
-/// the decoder cap tripping mid-file, or a crafted duplicate all surface as
-/// the same variant. Leaving those uncached
-/// would let a hostile archive be fetched and unpacked again on every request;
-/// caching a real disk fault only delays its retry to the end of the window.
+/// Two negative caches build on this:
+/// - `RefreshState::last_cold_failure` suppresses repeated cold-cache network
+///   GETs on `variable_content` / `serve_sandbox_content` for the TTL window
+///   whenever `InvalidParam` starts with [`UNPACK_FAILED_PREFIX`].
+/// - `WebappCache::negative_unpack_cache` caches deterministic archive failures
+///   (`Refused` and `UnpackingError`, including duplicate/colliding entries,
+///   stream-limit violations, and mid-file truncation) by
+///   `(ContractInstanceId, blake3 state_hash)` inside `unpack_if_stale` so all
+///   routes (including `contract_home`) skip re-unpacking until the contract
+///   state changes. Genuine local filesystem errors (`StoringError`) are
+///   excluded from `negative_unpack_cache` so disk faults recover on retry.
 fn unpack_error(key: &str, err: &WebContractError) -> WebSocketApiError {
     WebSocketApiError::InvalidParam {
         error_cause: unpack_failed_message(key, err),
@@ -596,32 +599,6 @@ struct SweepState {
     in_progress: bool,
 }
 
-/// Where the extracted webapp cache lives, how large it may grow, and how often
-/// that bound is enforced.
-///
-/// **Injected from the node's configuration, never read from a global.** Every
-/// path the handlers touch — `<key>/`, `<key>.hash`, and the sweep root — is
-/// derived from `root`, which the router builds once from
-/// `WebsocketApiConfig::webapp_cache_dir` and hands to every handler through the
-/// axum `State`.
-///
-/// That injection is a safety property, not a convenience, and it took two
-/// attempts to get right. The sweep DELETES, and several tests drive
-/// `unpack_if_stale` end to end, so a root read from a process global made
-/// `cargo test -p freenet` evict the developer's real
-/// `~/.cache/freenet/webapp_cache` down to the production budget — and, because
-/// the in-flight guards are per-process while the directory is per-user, it
-/// could evict entries a node running as the same user was actively serving.
-/// The first fix gated a temp-dir redirect on `#[cfg(test)]`, which covers unit
-/// tests only: `cfg(test)` is false when an integration test links the lib as an
-/// ordinary dependency, so `tests/playwright_shell.rs` — which boots a real node
-/// and fetches a shell page on a plain `cargo test` — still swept the real cache.
-/// Threading the root has no such blind spot: a caller that does not supply one
-/// does not compile.
-///
-/// Because the root comes from the node's config, a test node pointed at a
-/// `tempfile::tempdir()` data dir gets an isolated cache for free, and two nodes
-/// run by the same user no longer share one directory.
 /// Cap on entries retained in [`WebappCache`]'s negative unpack cache.
 ///
 /// Each entry holds one `ContractInstanceId`, its 32-byte `blake3` state hash,
@@ -630,11 +607,10 @@ struct SweepState {
 const MAX_NEGATIVE_UNPACK_ENTRIES: usize = 512;
 
 /// Bounded LRU negative cache of deterministic web-archive unpack failures
-/// (`Refused`, `UnpackingError`, `FileNotFound`), keyed by
-/// `(ContractInstanceId, state_hash)`.
+/// (`Refused` and `UnpackingError`), keyed by `(ContractInstanceId, state_hash)`.
 ///
-/// Transient local I/O errors (`StoringError`) are excluded so disk faults can
-/// recover on retry.
+/// Transient local filesystem errors (`StoringError`) are excluded so disk
+/// faults can recover on retry.
 struct UnpackNegativeCache {
     entries: lru::LruCache<ContractInstanceId, ([u8; 32], Arc<str>)>,
 }
@@ -677,6 +653,32 @@ impl UnpackNegativeCache {
     }
 }
 
+/// Where the extracted webapp cache lives, how large it may grow, and how often
+/// that bound is enforced.
+///
+/// **Injected from the node's configuration, never read from a global.** Every
+/// path the handlers touch (`<key>/`, `<key>.hash`, and the sweep root) is
+/// derived from `root`, which the router builds once from
+/// `WebsocketApiConfig::webapp_cache_dir` and hands to every handler through the
+/// axum `State`.
+///
+/// That injection is a safety property, not a convenience, and it took two
+/// attempts to get right. The sweep DELETES, and several tests drive
+/// `unpack_if_stale` end to end, so a root read from a process global made
+/// `cargo test -p freenet` evict the developer's real
+/// `~/.cache/freenet/webapp_cache` down to the production budget, and, because
+/// the in-flight guards are per-process while the directory is per-user, it
+/// could evict entries a node running as the same user was actively serving.
+/// The first fix gated a temp-dir redirect on `#[cfg(test)]`, which covers unit
+/// tests only: `cfg(test)` is false when an integration test links the lib as an
+/// ordinary dependency, so `tests/playwright_shell.rs` (which boots a real node
+/// and fetches a shell page on a plain `cargo test`) still swept the real cache.
+/// Threading the root has no such blind spot: a caller that does not supply one
+/// does not compile.
+///
+/// Because the root comes from the node's config, a test node pointed at a
+/// `tempfile::tempdir()` data dir gets an isolated cache for free, and two nodes
+/// run by the same user no longer share one directory.
 #[derive(Clone, Debug)]
 pub(crate) struct WebappCache {
     root: PathBuf,
@@ -1939,7 +1941,21 @@ async fn unpack_if_stale(
     let contract_key = contract.key();
     let instance_id = *contract_key.id();
     let path = cache.entry_dir(&instance_id);
-    let current_hash = hash_state(state_bytes);
+    // One owned copy of the state, shared across off-worker hashing and unpack
+    // without extra copies. Large states (> 64 KiB) hash on `spawn_blocking`
+    // so multi-megabyte archives never stall Tokio async workers.
+    const ASYNC_HASH_INLINE_THRESHOLD: usize = 64 * 1024;
+    let state_shared: Arc<[u8]> = Arc::from(state_bytes);
+    let current_hash = if state_shared.len() > ASYNC_HASH_INLINE_THRESHOLD {
+        let bytes = Arc::clone(&state_shared);
+        tokio::task::spawn_blocking(move || hash_state(&bytes))
+            .await
+            .map_err(|e| WebSocketApiError::NodeError {
+                error_cause: format!("webapp state hash task failed: {e}"),
+            })?
+    } else {
+        hash_state(&state_shared)
+    };
     let hash_path = cache.hash_path(&instance_id);
 
     let _guard = acquire_cache_lock(&instance_id).await;
@@ -1968,9 +1984,18 @@ async fn unpack_if_stale(
 
     // Check the per-node negative cache before spawning a blocking unpack task:
     // if this exact `(instance_id, state_hash)` already failed deterministically
-    // (`Refused` / `UnpackingError` / `FileNotFound`), return the cached HTTP
-    // 400 error immediately at DEBUG without re-decompressing or repeating WARN.
-    let state_hash: [u8; 32] = *blake3::hash(state_bytes).as_bytes();
+    // (`Refused` or `UnpackingError`), return the cached HTTP 400 immediately
+    // at DEBUG without re-decompressing or repeating WARN.
+    let state_hash: [u8; 32] = if state_shared.len() > ASYNC_HASH_INLINE_THRESHOLD {
+        let bytes = Arc::clone(&state_shared);
+        tokio::task::spawn_blocking(move || *blake3::hash(&bytes).as_bytes())
+            .await
+            .map_err(|e| WebSocketApiError::NodeError {
+                error_cause: format!("webapp blake3 hash task failed: {e}"),
+            })?
+    } else {
+        *blake3::hash(&state_shared).as_bytes()
+    };
     if let Some(cached_cause) = cache.get_negative_unpack(&instance_id, &state_hash) {
         debug!(
             contract = %contract_key,
@@ -1991,8 +2016,6 @@ async fn unpack_if_stale(
     // concurrently. The task finishes (and releases the lock) regardless of
     // whether anyone is still waiting on it.
     let contract_owned = contract.clone();
-    // One owned copy of the state, shared with the blocking task by refcount.
-    let state_shared: Arc<[u8]> = Arc::from(state_bytes);
     let path_owned = path.clone();
     let hash_path_owned = hash_path.clone();
     let unpack_slots = cache.unpacks.clone();
@@ -6113,8 +6136,8 @@ mod tests {
             .unpack(tempfile::tempdir().unwrap().path())
             .expect_err("premise: the duplicate entry is refused");
         assert!(
-            matches!(err, WebContractError::StoringError(_)),
-            "premise: a duplicate surfaces as StoringError, got {err:?}"
+            matches!(err, WebContractError::UnpackingError(_)),
+            "premise: a duplicate entry surfaces as UnpackingError, got {err:?}"
         );
         assert!(matches!(
             unpack_error("KEY", &err),
@@ -11550,6 +11573,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "trace")]
     #[tokio::test]
     async fn unpack_if_stale_negative_caches_bad_state_hash_and_recovers_on_new_hash() {
         let root = tempfile::tempdir().unwrap();
@@ -11653,20 +11677,19 @@ mod tests {
         );
     }
 
+    #[cfg(all(unix, feature = "trace"))]
     #[tokio::test]
     async fn unpack_if_stale_does_not_negative_cache_storing_error() {
         let root = tempfile::tempdir().unwrap();
         let cache = WebappCache::with_root(root.path().to_path_buf());
-        // Duplicate entry triggers WebContractError::StoringError during extraction.
         let mut archive = tar::Builder::new(std::io::Cursor::new(Vec::new()));
-        for _ in 0..2 {
-            let mut header = tar::Header::new_gnu();
-            header.set_size(1);
-            header.set_mode(0o644);
-            archive
-                .append_data(&mut header, "dup.txt", &b"x"[..])
-                .unwrap();
-        }
+        let html = b"<html><body>valid</body></html>";
+        let mut header = tar::Header::new_gnu();
+        header.set_size(html.len() as u64);
+        header.set_mode(0o644);
+        archive
+            .append_data(&mut header, "index.html", &html[..])
+            .unwrap();
         let packed = WebApp::from_data(Vec::new(), archive)
             .unwrap()
             .pack()
@@ -11678,11 +11701,35 @@ mod tests {
         let instance_id = *contract.key().id();
         let state_hash = *blake3::hash(&packed).as_bytes();
 
+        // Pause unpack right after `create_dir_all` and plant a pre-existing
+        // dangling symlink at `entry_dir/index.html` so `WebApp::unpack` hits a
+        // genuine local filesystem `WebContractError::StoringError` (works
+        // identically under root and non-root test runners).
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(Semaphore::new(0));
+        UNPACK_TEST_GATES.insert(instance_id, (started.clone(), release.clone()));
+
         let (logs, log_guard) = crate::util::test_log_capture::install();
 
-        let err1 = unpack_if_stale(&contract, &packed, &cache)
+        let first_handle = {
+            let contract = contract.clone();
+            let packed = packed.clone();
+            let cache = cache.clone();
+            tokio::spawn(async move { unpack_if_stale(&contract, &packed, &cache).await })
+        };
+        started.notified().await;
+        std::os::unix::fs::symlink(
+            root.path().join("nonexistent-target"),
+            cache.entry_dir(&instance_id).join("index.html"),
+        )
+        .expect("plant blocker symlink");
+        UNPACK_TEST_GATES.remove(&instance_id);
+        release.add_permits(1);
+
+        let err1 = first_handle
             .await
-            .expect_err("StoringError must fail unpack");
+            .unwrap()
+            .expect_err("local filesystem StoringError must fail unpack");
         assert!(matches!(err1, WebSocketApiError::InvalidParam { .. }));
         assert!(
             cache
@@ -11691,10 +11738,15 @@ mod tests {
             "StoringError must NOT be negatively cached"
         );
 
-        let err2 = unpack_if_stale(&contract, &packed, &cache)
+        // Second call with the same state recovers cleanly once the local fault is gone.
+        unpack_if_stale(&contract, &packed, &cache)
             .await
-            .expect_err("second call must re-run unpack");
-        assert!(matches!(err2, WebSocketApiError::InvalidParam { .. }));
+            .expect("retry after transient local StoringError must succeed");
+        assert!(
+            tokio::fs::try_exists(cache.entry_dir(&instance_id).join("index.html"))
+                .await
+                .unwrap()
+        );
 
         drop(log_guard);
         let captured = logs.lock().unwrap();
@@ -11703,9 +11755,163 @@ mod tests {
             .filter(|line| line.starts_with("ERROR ") && line.contains("web archive not unpacked:"))
             .count();
         assert_eq!(
-            error_count, 2,
-            "StoringError must stay at ERROR and retry on each call: {captured:?}"
+            error_count, 1,
+            "StoringError must log at ERROR once on the failed attempt: {captured:?}"
         );
+    }
+
+    #[cfg(feature = "trace")]
+    #[tokio::test]
+    async fn unpack_if_stale_negative_caches_unpacking_error_and_contract_home_replays_it() {
+        let root = tempfile::tempdir().unwrap();
+        let cache = WebappCache::with_root(root.path().to_path_buf());
+
+        // Duplicate entry produces WebContractError::UnpackingError.
+        let mut dup_tar = tar::Builder::new(std::io::Cursor::new(Vec::new()));
+        for _ in 0..2 {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(1);
+            header.set_mode(0o644);
+            dup_tar
+                .append_data(&mut header, "dup.txt", &b"x"[..])
+                .unwrap();
+        }
+        let dup_state = WebApp::from_data(Vec::new(), dup_tar)
+            .unwrap()
+            .pack()
+            .unwrap();
+        let contract = ContractContainer::Wasm(ContractWasmAPIVersion::V1(WrappedContract::new(
+            Arc::new(ContractCode::from(vec![0x7C; 16])),
+            Parameters::from(vec![0]),
+        )));
+        let instance_id = *contract.key().id();
+        let key_str = instance_id.encode();
+
+        let (logs, log_guard) = crate::util::test_log_capture::install();
+
+        // Drive two consecutive `contract_home` calls against the same bad
+        // contract state; the second uses a 0-permit unpack semaphore to prove
+        // it hits `negative_unpack_cache` without spawning a blocking unpack.
+        let (sender, mut rx) = request_channel();
+        let first_task = {
+            let sender = sender.clone();
+            let cache = cache.clone();
+            let key_str = key_str.clone();
+            tokio::spawn(async move {
+                contract_home(
+                    key_str,
+                    sender,
+                    AuthToken::generate(),
+                    ApiVersion::V1,
+                    None,
+                    None,
+                    false,
+                    &cache,
+                    None,
+                    None,
+                )
+                .await
+            })
+        };
+        let cb1 = expect_fetch_pair_holding_callbacks(&mut rx, instance_id).await;
+        cb1.try_send(HostCallbackResult::Result {
+            id: crate::client_events::ClientId::next(),
+            result: Ok(HostResponse::ContractResponse(
+                ContractResponse::GetResponse {
+                    key: contract.key(),
+                    contract: Some(contract.clone()),
+                    state: WrappedState::new(dup_state.clone()),
+                },
+            )),
+            delegate_origin: None,
+        })
+        .unwrap();
+        let first_err = first_task
+            .await
+            .unwrap()
+            .err()
+            .expect("first contract_home with corrupt archive must fail");
+        let WebSocketApiError::InvalidParam {
+            error_cause: first_cause,
+        } = first_err
+        else {
+            panic!("expected InvalidParam, got {first_err:?}");
+        };
+        // Drain the trailing Disconnect from the first call.
+        let _ = rx.recv().await;
+
+        let zero_slot_cache = WebappCache {
+            unpacks: Arc::new(Semaphore::new(0)),
+            ..cache.clone()
+        };
+        let second_task = {
+            let sender = sender.clone();
+            tokio::spawn(async move {
+                contract_home(
+                    key_str,
+                    sender,
+                    AuthToken::generate(),
+                    ApiVersion::V1,
+                    None,
+                    None,
+                    false,
+                    &zero_slot_cache,
+                    None,
+                    None,
+                )
+                .await
+            })
+        };
+        let cb2 = expect_fetch_pair_holding_callbacks(&mut rx, instance_id).await;
+        cb2.try_send(HostCallbackResult::Result {
+            id: crate::client_events::ClientId::next(),
+            result: Ok(HostResponse::ContractResponse(
+                ContractResponse::GetResponse {
+                    key: contract.key(),
+                    contract: Some(contract.clone()),
+                    state: WrappedState::new(dup_state),
+                },
+            )),
+            delegate_origin: None,
+        })
+        .unwrap();
+        let second_err = tokio::time::timeout(Duration::from_secs(2), second_task)
+            .await
+            .expect("second contract_home must hit negative cache without waiting on unpack slot")
+            .unwrap()
+            .err()
+            .expect("second contract_home must still fail");
+        let WebSocketApiError::InvalidParam {
+            error_cause: second_cause,
+        } = second_err
+        else {
+            panic!("expected InvalidParam on replay, got {second_err:?}");
+        };
+        assert_eq!(second_cause, first_cause);
+
+        drop(log_guard);
+        let captured = logs.lock().unwrap();
+        let warn_count = captured
+            .iter()
+            .filter(|line| line.starts_with("WARN ") && line.contains("web archive not unpacked:"))
+            .count();
+        let error_count = captured
+            .iter()
+            .filter(|line| line.starts_with("ERROR ") && line.contains("web archive not unpacked:"))
+            .count();
+        let debug_skips = captured
+            .iter()
+            .filter(|line| {
+                line.starts_with("DEBUG ")
+                    && line.contains("web archive unpack skipped (negatively cached state hash)")
+            })
+            .count();
+        assert_eq!(warn_count, 1, "UnpackingError must WARN once: {captured:?}");
+        assert_eq!(
+            error_count, 0,
+            "UnpackingError must not log ERROR: {captured:?}"
+        );
+        assert_eq!(debug_skips, 1, "replay must log DEBUG skip: {captured:?}");
     }
 
     #[test]
@@ -11718,25 +11924,32 @@ mod tests {
             ids.push(ContractInstanceId::new(b));
         }
         let h = [0xAAu8; 32];
+        let wrong_h = [0xBBu8; 32];
         for id in &ids[..MAX_NEGATIVE_UNPACK_ENTRIES] {
             neg.insert(*id, h, Arc::from("refused"));
         }
-        // Touch ids[0] so ids[1] becomes the least-recently-used entry.
-        assert!(neg.get(&ids[0], &h).is_some());
+        // Wrong-hash miss on ids[0] must NOT promote ids[0] in the LRU (peek guard).
+        assert!(neg.get(&ids[0], &wrong_h).is_none());
         neg.insert(ids[MAX_NEGATIVE_UNPACK_ENTRIES], h, Arc::from("newest"));
+        assert!(
+            neg.get(&ids[0], &h).is_none(),
+            "wrong-hash miss must not have promoted ids[0]; ids[0] should be evicted as LRU"
+        );
+        assert!(neg.get(&ids[1], &h).is_some(), "ids[1] remains cached");
+
+        // Now ids[1] was touched (promoted), so ids[2] is LRU when inserting another key.
+        let extra_id = ContractInstanceId::new([0xFFu8; 32]);
+        neg.insert(extra_id, h, Arc::from("extra"));
 
         assert_eq!(neg.entries.len(), MAX_NEGATIVE_UNPACK_ENTRIES);
         assert!(
-            neg.get(&ids[0], &h).is_some(),
-            "recently accessed entry kept"
+            neg.get(&ids[1], &h).is_some(),
+            "matching-hash hit must promote entry so it survives eviction"
         );
         assert!(
-            neg.get(&ids[1], &h).is_none(),
-            "LRU entry evicted at capacity"
+            neg.get(&ids[2], &h).is_none(),
+            "unaccessed LRU entry must be evicted at capacity"
         );
-        assert!(
-            neg.get(&ids[MAX_NEGATIVE_UNPACK_ENTRIES], &h).is_some(),
-            "newest entry inserted"
-        );
+        assert!(neg.get(&extra_id, &h).is_some(), "newest entry inserted");
     }
 }

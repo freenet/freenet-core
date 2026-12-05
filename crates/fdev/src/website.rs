@@ -130,7 +130,7 @@ fn compress_directory(dir: &Path) -> anyhow::Result<Vec<u8>> {
 
     // The archive is built in memory, so check file sizes from metadata first:
     // a site with a file over the node's limit is refused without reading it.
-    check_unpack_limits(&prescan_sizes(dir), dir)?;
+    check_unpack_limits(&prescan_sizes(dir), dir, true)?;
 
     // Create tar archive
     let mut tar_buf = Vec::new();
@@ -187,7 +187,19 @@ pub(crate) fn ensure_within_unpack_limits(
     dir: &Path,
 ) -> anyhow::Result<ArchiveStats> {
     let stats = archive_stats(tar_bytes)?;
-    check_unpack_limits(&stats, dir)?;
+    check_unpack_limits(&stats, dir, true)?;
+    Ok(stats)
+}
+
+/// Same node unpack-limit check as [`ensure_within_unpack_limits`], formatted
+/// for a pre-compressed archive file (`--webapp-archive`) rather than a source
+/// directory.
+pub(crate) fn ensure_archive_within_unpack_limits(
+    tar_bytes: &[u8],
+    archive_path: &Path,
+) -> anyhow::Result<ArchiveStats> {
+    let stats = archive_stats(tar_bytes)?;
+    check_unpack_limits(&stats, archive_path, false)?;
     Ok(stats)
 }
 
@@ -222,14 +234,24 @@ pub(crate) struct ArchiveStats {
     largest: Option<(u64, PathBuf)>,
     deepest: Option<(usize, PathBuf)>,
     unsupported: Option<(PathBuf, tar::EntryType)>,
+    invalid_path: Option<(PathBuf, &'static str)>,
+    duplicate_or_conflicting: Option<PathBuf>,
 }
 
 fn archive_stats(tar_bytes: &[u8]) -> anyhow::Result<ArchiveStats> {
+    use std::collections::HashSet;
+    use std::path::Component;
+
     let mut stats = ArchiveStats::default();
+    let mut seen_files: HashSet<PathBuf> = HashSet::new();
+    let mut seen_dirs: HashSet<PathBuf> = HashSet::new();
+
     for entry in tar::Archive::new(tar_bytes).entries()? {
         let entry = entry?;
         stats.entries += 1;
-        let path_len = entry.path_bytes().len();
+        let path_bytes = entry.path_bytes();
+        let path_len = path_bytes.len();
+        let ends_with_slash = path_bytes.ends_with(b"/");
         let path = entry.path()?.into_owned();
         if stats
             .longest_path
@@ -239,22 +261,96 @@ fn archive_stats(tar_bytes: &[u8]) -> anyhow::Result<ArchiveStats> {
             stats.longest_path = Some((path_len, path.clone()));
         }
         let entry_type = entry.header().entry_type();
-        let depth = path
+
+        // Reject absolute/rooted paths and `..` traversal (matching
+        // `app_packaging::WebApp::unpack`).
+        if stats.invalid_path.is_none()
+            && (path.is_absolute()
+                || path.components().any(|c| {
+                    matches!(
+                        c,
+                        Component::ParentDir | Component::Prefix(_) | Component::RootDir
+                    )
+                }))
+        {
+            stats.invalid_path = Some((path.clone(), "points outside the website"));
+        }
+
+        let normal_parts: Vec<&std::ffi::OsStr> = path
             .components()
-            .filter(|c| matches!(c, std::path::Component::Normal(_)))
-            .count();
+            .filter_map(|c| match c {
+                Component::Normal(p) => Some(p),
+                _ => None,
+            })
+            .collect();
+        let depth = normal_parts.len();
         if stats.deepest.as_ref().is_none_or(|(d, _)| depth > *d) {
             stats.deepest = Some((depth, path.clone()));
         }
         match entry_type {
             tar::EntryType::Regular => {
                 let size = entry.size();
+                let is_legacy_bsd_dir = entry.header().as_ustar().is_none() && ends_with_slash;
+                if stats.invalid_path.is_none() {
+                    if normal_parts.is_empty() {
+                        stats.invalid_path =
+                            Some((path.clone(), "regular file has empty normalized path"));
+                    } else if ends_with_slash && (!is_legacy_bsd_dir || size != 0) {
+                        stats.invalid_path =
+                            Some((path.clone(), "regular file path must not end with '/'"));
+                    }
+                }
+                if !normal_parts.is_empty() && stats.duplicate_or_conflicting.is_none() {
+                    let mut rel = PathBuf::new();
+                    for part in &normal_parts[..normal_parts.len() - 1] {
+                        rel.push(part);
+                        if seen_files.contains(&rel) {
+                            stats.duplicate_or_conflicting = Some(path.clone());
+                            break;
+                        }
+                        seen_dirs.insert(rel.clone());
+                    }
+                    if stats.duplicate_or_conflicting.is_none() {
+                        rel.push(normal_parts[normal_parts.len() - 1]);
+                        if is_legacy_bsd_dir {
+                            if seen_files.contains(&rel) {
+                                stats.duplicate_or_conflicting = Some(path.clone());
+                            } else {
+                                seen_dirs.insert(rel);
+                            }
+                        } else if seen_files.contains(&rel) || seen_dirs.contains(&rel) {
+                            stats.duplicate_or_conflicting = Some(path.clone());
+                        } else {
+                            seen_files.insert(rel);
+                        }
+                    }
+                }
                 stats.total = stats.total.saturating_add(size);
                 if stats.largest.as_ref().is_none_or(|(l, _)| size > *l) {
                     stats.largest = Some((size, path));
                 }
             }
-            tar::EntryType::Directory => {}
+            tar::EntryType::Directory => {
+                if !normal_parts.is_empty() && stats.duplicate_or_conflicting.is_none() {
+                    let mut rel = PathBuf::new();
+                    for part in &normal_parts[..normal_parts.len() - 1] {
+                        rel.push(part);
+                        if seen_files.contains(&rel) {
+                            stats.duplicate_or_conflicting = Some(path.clone());
+                            break;
+                        }
+                        seen_dirs.insert(rel.clone());
+                    }
+                    if stats.duplicate_or_conflicting.is_none() {
+                        rel.push(normal_parts[normal_parts.len() - 1]);
+                        if seen_files.contains(&rel) {
+                            stats.duplicate_or_conflicting = Some(path.clone());
+                        } else {
+                            seen_dirs.insert(rel);
+                        }
+                    }
+                }
+            }
             other => {
                 if stats.unsupported.is_none() {
                     stats.unsupported = Some((path, other));
@@ -266,23 +362,45 @@ fn archive_stats(tar_bytes: &[u8]) -> anyhow::Result<ArchiveStats> {
 }
 
 /// The decision half of [`ensure_within_unpack_limits`].
-fn check_unpack_limits(stats: &ArchiveStats, dir: &Path) -> anyhow::Result<()> {
+fn check_unpack_limits(stats: &ArchiveStats, source: &Path, is_dir: bool) -> anyhow::Result<()> {
     // Sizes in exact bytes: a site one byte over a limit would otherwise read
     // as "128.0 MiB, over the 128 MiB limit".
     let mib = |bytes: u64| bytes / (1024 * 1024);
     let entries = stats.entries;
     if entries > MAX_WEBSITE_ENTRIES {
-        anyhow::bail!(
-            "{dir} has {entries} files and folders (counting {dir} itself); Freenet nodes \
-             refuse to open a website with more than {MAX_WEBSITE_ENTRIES}. Split it into \
-             several websites or combine small files.",
-            dir = dir.display(),
-        );
+        if is_dir {
+            anyhow::bail!(
+                "{dir} has {entries} files and folders (counting {dir} itself); Freenet nodes \
+                 refuse to open a website with more than {MAX_WEBSITE_ENTRIES}. Split it into \
+                 several websites or combine small files.",
+                dir = source.display(),
+            );
+        } else {
+            anyhow::bail!(
+                "{archive} has {entries} files and folders; Freenet nodes refuse to open a \
+                 website with more than {MAX_WEBSITE_ENTRIES}. Split it into several websites \
+                 or combine small files.",
+                archive = source.display(),
+            );
+        }
     }
     if let Some((path, entry_type)) = &stats.unsupported {
         anyhow::bail!(
             "{} is a {entry_type:?} entry; Freenet nodes refuse to open a website containing \
              anything other than regular files and folders.",
+            path.display(),
+        );
+    }
+    if let Some((path, reason)) = &stats.invalid_path {
+        anyhow::bail!(
+            "{} is an invalid archive path ({reason}); Freenet nodes refuse to unpack it.",
+            path.display(),
+        );
+    }
+    if let Some(path) = &stats.duplicate_or_conflicting {
+        anyhow::bail!(
+            "{} duplicates or conflicts with an earlier entry in the archive; Freenet nodes \
+             refuse to unpack it.",
             path.display(),
         );
     }
@@ -310,13 +428,17 @@ fn check_unpack_limits(stats: &ArchiveStats, dir: &Path) -> anyhow::Result<()> {
     }
     let total = stats.total;
     if total > MAX_WEBSITE_UNPACKED_BYTES {
+        let largest_listing = if is_dir {
+            largest_files(source)
+        } else {
+            String::new()
+        };
         anyhow::bail!(
-            "{dir} is {total} bytes before compression; Freenet nodes refuse to open a \
+            "{source} is {total} bytes before compression; Freenet nodes refuse to open a \
              website larger than {MAX_WEBSITE_UNPACKED_BYTES} bytes ({} MiB) unpacked. Host \
-             large media separately and link to it.{}",
+             large media separately and link to it.{largest_listing}",
             mib(MAX_WEBSITE_UNPACKED_BYTES),
-            largest_files(dir),
-            dir = dir.display(),
+            source = source.display(),
         );
     }
     if let Some((size, path)) = stats
@@ -892,17 +1014,21 @@ mod tests {
             largest: Some((largest, PathBuf::from("media/big.webm"))),
             deepest: Some((2, PathBuf::from("media/big.webm"))),
             unsupported,
+            invalid_path: None,
+            duplicate_or_conflicting: None,
         };
 
         check_unpack_limits(
             &stats(MAX_WEBSITE_UNPACKED_BYTES, MAX_WEBSITE_FILE_BYTES, None),
             dir.path(),
+            true,
         )
         .expect("at the byte limits must be accepted");
 
         let err = check_unpack_limits(
             &stats(MAX_WEBSITE_FILE_BYTES + 1, MAX_WEBSITE_FILE_BYTES + 1, None),
             dir.path(),
+            true,
         )
         .expect_err("a file over the node's limit must be refused")
         .to_string();
@@ -914,10 +1040,23 @@ mod tests {
         let err = check_unpack_limits(
             &stats(MAX_WEBSITE_UNPACKED_BYTES + 1, MAX_WEBSITE_FILE_BYTES, None),
             dir.path(),
+            true,
         )
         .expect_err("a site over the node's total limit must be refused")
         .to_string();
         assert!(err.contains("unpacked"), "{err}");
+
+        let archive_err = check_unpack_limits(
+            &stats(MAX_WEBSITE_UNPACKED_BYTES + 1, MAX_WEBSITE_FILE_BYTES, None),
+            Path::new("webapp.tar.xz"),
+            false,
+        )
+        .expect_err("an archive over the node's total limit must be refused")
+        .to_string();
+        assert!(
+            archive_err.contains("unpacked") && !archive_err.contains("Largest files in"),
+            "archive error should not walk a directory: {archive_err}"
+        );
 
         let err = check_unpack_limits(
             &stats(
@@ -926,6 +1065,7 @@ mod tests {
                 Some((PathBuf::from("hole.bin"), tar::EntryType::GNUSparse)),
             ),
             dir.path(),
+            true,
         )
         .expect_err("an entry type nodes refuse must be refused")
         .to_string();

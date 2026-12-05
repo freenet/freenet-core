@@ -237,46 +237,6 @@ impl<K: Eq + Hash + Clone> TrackedBackoff<K> {
         self.evict_if_needed();
     }
 
-    /// Record a violation while a key is already in backoff: increments the
-    /// consecutive-failure count, extends `retry_after` (never shortening an
-    /// existing longer window), and returns the new remaining backoff duration.
-    pub fn escalate_backoff(&mut self, key: K) -> Duration {
-        let now = Instant::now();
-
-        let consecutive_failures = {
-            let entry = self.entries.entry(key.clone()).or_insert(BackoffEntry {
-                consecutive_failures: 0,
-                last_failure: now,
-                retry_after: now,
-            });
-            entry.consecutive_failures = entry.consecutive_failures.saturating_add(1);
-            entry.last_failure = now;
-            entry.consecutive_failures
-        };
-
-        let backoff = self.config.delay_for_failures(consecutive_failures);
-        // Apply +/-20% jitter to prevent thundering herd (per code-style rules).
-        let jitter_factor: f64 = GlobalRng::random_range(0.8_f64..=1.2_f64);
-        let jittered_backoff = backoff.mul_f64(jitter_factor);
-        let candidate = now + jittered_backoff;
-
-        let retry_after = if let Some(entry) = self.entries.get_mut(&key) {
-            entry.retry_after = entry.retry_after.max(candidate);
-            entry.retry_after
-        } else {
-            candidate
-        };
-
-        tracing::debug!(
-            failures = consecutive_failures,
-            backoff_ms = retry_after.saturating_duration_since(now).as_millis() as u64,
-            "Backoff escalated for key"
-        );
-
-        self.evict_if_needed();
-        retry_after.saturating_duration_since(now)
-    }
-
     /// Record a fixed, non-escalating short backoff for a key.
     ///
     /// Unlike [`record_failure`](Self::record_failure), this does NOT increment
@@ -738,5 +698,60 @@ mod tests {
         assert!(!tracker.is_in_backoff(&1u32));
         assert!(!tracker.is_in_backoff(&2u32));
         assert!(tracker.is_in_backoff(&3u32));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_record_success_with_decay_halves_and_removes() {
+        let config = ExponentialBackoff::new(Duration::from_millis(100), Duration::from_secs(30));
+        let mut tracker: TrackedBackoff<u32> = TrackedBackoff::new(config, 16);
+
+        // No-op on unknown key.
+        tracker.record_success_with_decay(&99);
+        assert_eq!(tracker.len(), 0);
+        assert_eq!(tracker.failure_count(&99), 0);
+
+        // Build a streak of 6 failures.
+        for _ in 0..6 {
+            tracker.record_failure(1);
+        }
+        assert_eq!(tracker.failure_count(&1), 6);
+        assert!(tracker.remaining_backoff(&1).is_some());
+
+        // First success immediately clears active retry window while halving 6 -> 3.
+        tracker.record_success_with_decay(&1);
+        assert!(tracker.remaining_backoff(&1).is_none());
+        assert_eq!(tracker.failure_count(&1), 3);
+        assert_eq!(tracker.len(), 1);
+
+        // Subsequent successes halve 3 -> 1 -> 0 (removed).
+        tracker.record_success_with_decay(&1);
+        assert_eq!(tracker.failure_count(&1), 1);
+        assert_eq!(tracker.len(), 1);
+
+        tracker.record_success_with_decay(&1);
+        assert_eq!(tracker.failure_count(&1), 0);
+        assert_eq!(tracker.len(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_cleanup_expired_retains_grace_then_evicts() {
+        let config = ExponentialBackoff::new(Duration::from_millis(100), Duration::from_secs(5));
+        let mut tracker: TrackedBackoff<u32> = TrackedBackoff::new(config, 16);
+
+        tracker.record_failure(1);
+        assert_eq!(tracker.len(), 1);
+
+        // Past retry_after (~120ms) but within max_stale (5s): entry is retained
+        // so consecutive failures still escalate if the next probe fails.
+        tokio::time::advance(Duration::from_secs(1)).await;
+        tracker.cleanup_expired();
+        assert_eq!(tracker.len(), 1);
+        assert_eq!(tracker.failure_count(&1), 1);
+
+        // Past both retry_after and max_stale (5s): entry is evicted cleanly.
+        tokio::time::advance(Duration::from_secs(5)).await;
+        tracker.cleanup_expired();
+        assert_eq!(tracker.len(), 0);
+        assert_eq!(tracker.failure_count(&1), 0);
     }
 }

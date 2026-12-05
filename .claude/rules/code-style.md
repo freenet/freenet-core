@@ -264,7 +264,7 @@ DO NOT hand-roll exponential backoff logic.
   → See also: ConnectionBackoff (ring/), PeerConnectionBackoff (ring/)
 
 TrackedBackoff<K> provides:
-  - Per-key failure counting with record_failure(key) / record_success(key)
+  - Per-key failure counting with record_failure(key) / record_success(key) / record_success_with_decay(key)
   - Automatic exponential delay: base * 2^failures, capped at max
   - LRU eviction when max_entries exceeded
   - remaining_backoff(key) → Option<Duration>

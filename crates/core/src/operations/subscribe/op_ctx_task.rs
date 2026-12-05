@@ -7124,9 +7124,15 @@ mod relay_subscribe_admission_tests {
 
     type SentSubMessages = Arc<parking_lot::Mutex<Vec<(NetMessage, Option<SocketAddr>)>>>;
 
+    enum TestHandlerMode {
+        DropResponder,
+        DropChannel,
+        HoldSilent,
+    }
+
     async fn build_with_handler(
         id: &str,
-        drop_channel: bool,
+        mode: TestHandlerMode,
     ) -> (Arc<OpManager>, SentSubMessages, Box<dyn std::any::Any>) {
         let config_args = crate::config::ConfigArgs {
             id: Some(id.to_string()),
@@ -7144,14 +7150,24 @@ mod relay_subscribe_admission_tests {
         } = notification_rx;
         let (ops_ch_channel, mut ch_channel, wait_for_event) =
             crate::contract::contract_handler_channel();
-        if drop_channel {
-            drop(ch_channel);
-        } else {
-            tokio::spawn(async move {
-                while let Ok((ev_id, _event, _priority)) = ch_channel.recv_from_sender().await {
-                    ch_channel.drop_waiting_response(ev_id);
-                }
-            });
+        match mode {
+            TestHandlerMode::DropChannel => {
+                drop(ch_channel);
+            }
+            TestHandlerMode::DropResponder => {
+                tokio::spawn(async move {
+                    while let Ok((ev_id, _event, _priority)) = ch_channel.recv_from_sender().await {
+                        ch_channel.drop_waiting_response(ev_id);
+                    }
+                });
+            }
+            TestHandlerMode::HoldSilent => {
+                tokio::spawn(async move {
+                    while ch_channel.recv_from_sender().await.is_ok() {
+                        // Intentionally keep waiting_responses open until timeout.
+                    }
+                });
+            }
         }
         let sent = Arc::new(parking_lot::Mutex::new(Vec::new()));
         let log = sent.clone();
@@ -7207,7 +7223,7 @@ mod relay_subscribe_admission_tests {
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn run_relay_subscribe_answers_not_found_on_handler_drop() {
         let (op_manager, sent, _guards) =
-            build_with_handler("relay-sub-handler-drop-nf", false).await;
+            build_with_handler("relay-sub-handler-drop-nf", TestHandlerMode::DropResponder).await;
         let tx = Transaction::new::<SubscribeMsg>();
         let instance_id = ContractInstanceId::new([0x8f; 32]);
         start_relay_subscribe(
@@ -7253,7 +7269,7 @@ mod relay_subscribe_admission_tests {
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn run_relay_subscribe_sends_compensating_not_found_on_closed_handler_channel() {
         let (op_manager, sent, _guards) =
-            build_with_handler("relay-sub-handler-closed-nf", true).await;
+            build_with_handler("relay-sub-handler-closed-nf", TestHandlerMode::DropChannel).await;
         let tx = Transaction::new::<SubscribeMsg>();
         let instance_id = ContractInstanceId::new([0x92; 32]);
         start_relay_subscribe(
@@ -7282,6 +7298,65 @@ mod relay_subscribe_admission_tests {
             )),
             "closed handler channel must trigger compensating NotFound from run_relay_subscribe: {:?}",
             *msgs
+        );
+    }
+
+    /// When the contract handler holds the responder open past the timeout
+    /// (`ContractError::HandlerTimeout`), `has_contract_for_relay` maps it to
+    /// `LocalContractWait::HandlerOverloaded` for remote relays
+    /// (`!originator_loopback`) and propagates `Err(OpError::ContractError(HandlerTimeout))`
+    /// for local loopback (`originator_loopback == true`).
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn has_contract_for_relay_maps_handler_timeout_by_loopback_mode() {
+        let (op_manager, _sent, _guards) =
+            build_with_handler("relay-sub-handler-timeout", TestHandlerMode::HoldSilent).await;
+        let instance_id = ContractInstanceId::new([0x93; 32]);
+
+        let relay_start = tokio::time::Instant::now();
+        let relay_res = super::super::has_contract_for_relay(&op_manager, instance_id, false).await;
+        let relay_elapsed = relay_start.elapsed();
+        assert!(
+            relay_elapsed >= crate::config::OPERATION_TTL,
+            "relay check must actually hit HandlerTimeout, elapsed {relay_elapsed:?}"
+        );
+        assert!(
+            matches!(
+                relay_res,
+                Ok(super::super::LocalContractWait::HandlerOverloaded)
+            ),
+            "remote relay HandlerTimeout must map to HandlerOverloaded, got {}",
+            match relay_res {
+                Ok(super::super::LocalContractWait::Found(_)) => "Ok(Found)".to_string(),
+                Ok(super::super::LocalContractWait::Missing) => "Ok(Missing)".to_string(),
+                Ok(super::super::LocalContractWait::HandlerOverloaded) =>
+                    "Ok(HandlerOverloaded)".to_string(),
+                Err(err) => format!("Err({err})"),
+            }
+        );
+
+        let loopback_start = tokio::time::Instant::now();
+        let loopback_res =
+            super::super::has_contract_for_relay(&op_manager, instance_id, true).await;
+        let loopback_elapsed = loopback_start.elapsed();
+        assert!(
+            loopback_elapsed >= crate::config::OPERATION_TTL,
+            "loopback check must actually hit HandlerTimeout, elapsed {loopback_elapsed:?}"
+        );
+        assert!(
+            matches!(
+                loopback_res,
+                Err(crate::operations::OpError::ContractError(
+                    crate::contract::ContractError::HandlerTimeout(_)
+                ))
+            ),
+            "originator loopback HandlerTimeout must propagate Err(HandlerTimeout), got {}",
+            match loopback_res {
+                Ok(super::super::LocalContractWait::Found(_)) => "Ok(Found)".to_string(),
+                Ok(super::super::LocalContractWait::Missing) => "Ok(Missing)".to_string(),
+                Ok(super::super::LocalContractWait::HandlerOverloaded) =>
+                    "Ok(HandlerOverloaded)".to_string(),
+                Err(err) => format!("Err({err})"),
+            }
         );
     }
 

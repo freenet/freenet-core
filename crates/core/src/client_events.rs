@@ -494,21 +494,7 @@ where
                     }
                 };
                 let cli_id = req.client_id;
-                let delegate_origin =
-                    if let ClientRequest::DelegateOp(delegate_req) = &*req.request {
-                        let is_register = matches!(
-                            delegate_req,
-                            freenet_stdlib::client_api::DelegateRequest::RegisterDelegate { .. }
-                        );
-                        delegate_req
-                            .key()
-                            .bytes()
-                            .try_into()
-                            .ok()
-                            .map(|key: [u8; 32]| (key, is_register))
-                    } else {
-                        None
-                    };
+                let delegate_origin = delegate_origin_for_request(&req.request);
                 let res = process_open_request(req, op_manager.clone(), request_router.clone()).await;
                 results.push(async move {
                     let outcome = match res.await {
@@ -699,6 +685,27 @@ where
                 }
             },
         }
+    }
+}
+
+/// Extract originating `(delegate_key_bytes, is_register)` metadata from a
+/// client request so delegate failures flattened to `OperationError` or keyless
+/// `DelegateError::ExecutionError` can still arm per-delegate backoff on the
+/// matching WebSocket connection lane.
+fn delegate_origin_for_request(req: &ClientRequest<'_>) -> Option<([u8; 32], bool)> {
+    if let ClientRequest::DelegateOp(delegate_req) = req {
+        let is_register = matches!(
+            delegate_req,
+            freenet_stdlib::client_api::DelegateRequest::RegisterDelegate { .. }
+        );
+        delegate_req
+            .key()
+            .bytes()
+            .try_into()
+            .ok()
+            .map(|key: [u8; 32]| (key, is_register))
+    } else {
+        None
     }
 }
 
@@ -3038,6 +3045,59 @@ mod delegate_request_outcome_tests {
             ),
             "a non-executor error must be handed back unchanged"
         );
+    }
+
+    #[test]
+    fn delegate_origin_for_request_classifies_delegate_and_non_delegate_ops() {
+        use freenet_stdlib::client_api::{ContractRequest, DelegateRequest, NodeQuery};
+        use freenet_stdlib::prelude::{
+            ContractInstanceId, Delegate, DelegateCode, DelegateContainer, DelegateWasmAPIVersion,
+            Parameters,
+        };
+
+        let code = DelegateCode::from(vec![1u8, 2, 3, 4]);
+        let params = Parameters::from(vec![5u8]);
+        let container =
+            DelegateContainer::Wasm(DelegateWasmAPIVersion::V1(Delegate::from((&code, &params))));
+        let key = container.key().clone();
+        let expected_bytes: [u8; 32] = key.bytes().try_into().unwrap();
+
+        let app_req = ClientRequest::DelegateOp(DelegateRequest::ApplicationMessages {
+            key: key.clone(),
+            params: Parameters::from(vec![]),
+            inbound: vec![],
+        });
+        assert_eq!(
+            delegate_origin_for_request(&app_req),
+            Some((expected_bytes, false))
+        );
+
+        let unreg_req = ClientRequest::DelegateOp(DelegateRequest::UnregisterDelegate(key.clone()));
+        assert_eq!(
+            delegate_origin_for_request(&unreg_req),
+            Some((expected_bytes, false))
+        );
+
+        let reg_req = ClientRequest::DelegateOp(DelegateRequest::RegisterDelegate {
+            delegate: container,
+            cipher: [0u8; 32],
+            nonce: [0u8; 24],
+        });
+        assert_eq!(
+            delegate_origin_for_request(&reg_req),
+            Some((expected_bytes, true))
+        );
+
+        let contract_req = ClientRequest::ContractOp(ContractRequest::Get {
+            key: ContractInstanceId::new([7u8; 32]),
+            return_contract_code: false,
+            subscribe: false,
+            blocking_subscribe: false,
+        });
+        assert_eq!(delegate_origin_for_request(&contract_req), None);
+
+        let query_req = ClientRequest::NodeQueries(NodeQuery::ConnectedPeers);
+        assert_eq!(delegate_origin_for_request(&query_req), None);
     }
 
     #[test]

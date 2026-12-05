@@ -7279,6 +7279,71 @@ mod tests {
         ));
     }
 
+    /// When `FetchCodeByHash` hits `ContractError::HandlerTimeout`,
+    /// `lookup_local_code` returns `LocalCodeLookup::Overloaded` rather than
+    /// misclassifying the timeout as `Miss`.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn lookup_local_code_maps_handler_timeout_to_overloaded() {
+        let config_args = crate::config::ConfigArgs {
+            id: Some("lookup-local-code-handler-timeout".to_string()),
+            mode: Some(crate::contract::OperationMode::Local),
+            ..Default::default()
+        };
+        let node_config = crate::node::NodeConfig::new(config_args.build().await.expect("Config"))
+            .await
+            .expect("NodeConfig");
+        let (_notification_rx, notification_tx) = crate::node::event_loop_notification_channel();
+        let (ops_ch_channel, mut ch_channel, _wait_for_event) =
+            crate::contract::contract_handler_channel();
+        tokio::spawn(async move {
+            while ch_channel.recv_from_sender().await.is_ok() {
+                // Intentionally keep waiting_responses open until timeout.
+            }
+        });
+        let connection_manager = crate::ring::ConnectionManager::new(&node_config);
+        let (result_router_tx, _result_router_rx) = mpsc::channel(16);
+        let task_monitor = crate::node::background_task_monitor::BackgroundTaskMonitor::new();
+        let op_manager = OpManager::new(
+            notification_tx,
+            ops_ch_channel,
+            &node_config,
+            crate::tracing::DynamicRegister::new(vec![]),
+            connection_manager,
+            result_router_tx,
+            &task_monitor,
+        )
+        .expect("OpManager::new");
+
+        let code_hash = CodeHash::new([0xEF; 32]);
+        let start = tokio::time::Instant::now();
+        let res = op_manager
+            .lookup_local_code(code_hash, crate::contract::Priority::NetworkRelay)
+            .await;
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed >= RELAY_HANDLER_TIMEOUT,
+            "relay FetchCodeByHash must hit HandlerTimeout, elapsed {elapsed:?}"
+        );
+        assert!(
+            matches!(res, LocalCodeLookup::Overloaded),
+            "HandlerTimeout on FetchCodeByHash must return Overloaded, got {res:?}"
+        );
+
+        let client_start = tokio::time::Instant::now();
+        let client_res = op_manager
+            .lookup_local_code(code_hash, crate::contract::Priority::ClientLocal)
+            .await;
+        let client_elapsed = client_start.elapsed();
+        assert!(
+            client_elapsed >= RELAY_HANDLER_TIMEOUT,
+            "client FetchCodeByHash must hit HandlerTimeout, elapsed {client_elapsed:?}"
+        );
+        assert!(
+            matches!(client_res, LocalCodeLookup::Overloaded),
+            "ClientLocal HandlerTimeout on FetchCodeByHash must return Overloaded, got {client_res:?}"
+        );
+    }
+
     #[tokio::test]
     async fn outbound_target_peer_register_peek_unregister_and_completed() {
         let config_args = crate::config::ConfigArgs {
