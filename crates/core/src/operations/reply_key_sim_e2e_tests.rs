@@ -811,14 +811,19 @@ fn relay_subscribe_forwarding_to_a_mismatching_hop_does_not_subscribe_under_its_
 fn relay_get_forwarding_to_a_mismatching_hop_is_a_failed_attempt() {
     // The seed and the mismatching node's index are chosen so that the request
     // reaches it through a relay (checked by the preconditions below).
-    let seed: u64 = 0x6880_0002_0003;
-    let mismatch_node: usize = 8;
-    // One connection slot per peer, so no node can be full while another is
-    // unconnected (#6599: at 3 the last joiner never got in). Ten nodes, so
-    // the requester is still not adjacent to every node (at six it was).
+    let seed: u64 = 0x6880_0002_0004;
+    let mismatch_node: usize = 7;
+    // Ten nodes at max 6: room for every joiner (at 3 the last joiner never
+    // got in, #6599; the join barrier is asserted below) while the requester
+    // still has fewer neighbours than peers. One slot per peer (max 11) made
+    // the mesh complete after #6576, so the requester was adjacent to every
+    // node. Swept at max 6 (seeds 0x..0003 to 0x..0006, mismatching node 5 to
+    // 10): this pair and node 6 on the same seed meet every precondition; in
+    // most other runs the GET found a correct copy without meeting the
+    // mismatching node through a relay, or ended NotFound.
     let topo = Topo {
         nodes: 10,
-        max_connections: 11,
+        max_connections: 6,
         ..relay_topo(mismatch_node)
     };
     let (contract, claimed) = contract_pair(0xB2);
@@ -835,6 +840,15 @@ fn relay_get_forwarding_to_a_mismatching_hop_is_a_failed_attempt() {
     assert!(
         seam::replies_rewritten(requested.id()) > 0,
         "precondition: the mismatching node must have answered"
+    );
+    let join = s
+        .result
+        .join_convergence
+        .as_ref()
+        .expect("join barrier set");
+    assert!(
+        join.reached,
+        "precondition: every node joined before the GET ({join:?})"
     );
     s.assert_requester_is_not_adjacent_to_a_mismatch_node();
     assert_get_recovered(&s, false);

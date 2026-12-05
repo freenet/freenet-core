@@ -6054,8 +6054,9 @@ fn join_behind_one_address(
 /// One test per seed, because how late the last joiner is depends on the
 /// seed, and a single seed that happened to finish early once hid a slow
 /// one for as long as nothing disturbed its random stream. At
-/// max_connections 16 every seed had every node joined within 10 s, so the
-/// bound is twice that; the saturated shape at 10 has its own tests below.
+/// max_connections 20 every seed had every node joined within 10 s; the
+/// bound and why 20 are measured in the macro. The saturated shape at 10
+/// has its own tests below.
 ///
 /// The share itself is not reached here: the gateway's start-up admission
 /// ramp (5 handshakes a second) keeps far fewer than 16 joiners unpromoted at
@@ -6068,27 +6069,31 @@ macro_rules! joiners_behind_one_address_test {
             // The network name is per variant: the per-network data directory
             // and virtual-time registration are keyed on it, so variants
             // sharing a name collide when they share a process.
-            // max_connections 16, not 10 (#6599): at 10 these 25 peers
+            // max_connections 20, not 10 (#6599): at 10 these 25 peers
             // saturate, so relays refuse a late joiner's CONNECTs. Measured,
             // gateways marked native, four seeds below: at 10 the last joiner
             // got in at 125, 215, 155 and 625 s, with 43 to 222 evictions,
-            // because each
-            // native eviction closes the joiner's connection and it re-dials
-            // and evicts the next unpromoted joiner. At 13 seed 3 still took
-            // 200 s (72 evictions), at 15 seed 2 took 35 s, and at 14, 16, 18
-            // and 24 every seed had every peer joined within 10 s, with 9 to
-            // 12 evictions. Gateways unmarked at 16: 60 to 70 s, 8 or 9
-            // evictions. Stays below 25, where the nearest-neighbour lattice
-            // would switch on. The saturated shape keeps its own tests below.
-            // The 20 s bound is twice the 10 s measured at 16.
+            // because each native eviction closes the joiner's connection and
+            // it re-dials and evicts the next unpromoted joiner. That slow
+            // shape reaches above 10 too: after #6576, at 14 seed 2 took
+            // 105 s (38 evictions) and at 16 seed 1 took 90 s (33 evictions),
+            // while at 18, 20 and 24 every seed had every peer joined within
+            // 10 s with 9 to 12 evictions (at most one per joiner), in both
+            // test builds (the CI unit job's features and
+            // `simulation_tests,testing`). 20 keeps two
+            // steps clear of that edge and stays below 25, where the
+            // nearest-neighbour lattice would switch on. The 60 s bound is six
+            // times the 10 s measured at 18 and 20 and below the 90 to 105 s
+            // of the slow shape, so a run that falls into it fails. The
+            // saturated shape keeps its own tests below.
             let run = join_behind_one_address(
                 concat!("transient-evict-one-address-", stringify!($test)),
                 $seed,
                 24,
                 8,
-                16,
+                20,
                 false,
-                Duration::from_secs(20),
+                Duration::from_secs(60),
             );
             assert!(
                 run.evicted > 0,
@@ -6096,7 +6101,7 @@ macro_rules! joiners_behind_one_address_test {
             );
             assert!(
                 run.joined_after.is_some(),
-                "not every node joined within 20 s; never joined by the end: {:?}",
+                "not every node joined within 60 s; never joined by the end: {:?}",
                 run.unconnected
             );
         }
@@ -8066,15 +8071,19 @@ join_liveness_test! {
 /// unpromoted joiner. Pins that the ring still forms in bounded time and that
 /// no one joiner is evicted without bound.
 ///
-/// Measured on seed 2: native, every node joined at 155 s with 43 evictions
-/// and at most 3 of one joiner; over UDP gateway joins, 135 s, 8 evictions,
-/// at most 1. The bounds (join time, total evictions, evictions of one
-/// joiner) are twice those. Every node gets the same transient budget, so
+/// Measured on seed 2 after #6576, in the two builds that run this crate's
+/// tests (the CI unit job's features, and `simulation_tests,testing`), which
+/// take different trajectories: native, every node joined at 215 s with 69
+/// evictions and at most 4 of one joiner, or at 320 s with 104 and 6; over
+/// UDP gateway joins, 270 s, 11 evictions, at most 1, or 205 s, 9, 1. Before
+/// #6576 it was 155 s, 43, 3 and 135 s, 8, 1. The bounds (join time, total
+/// evictions, evictions of one joiner) are twice the larger of the two
+/// builds. Every node gets the same transient budget, so
 /// the total is summed over every node; on seed 2 every eviction was at the
 /// gateway, both ways. The most evictions of one joiner are read at the
 /// gateway. The premise that the shape is
 /// saturated is that it forms slower than the same run at max_connections 16
-/// does (within 10 s marked, 70 s unmarked). Seed 3 is documented here, not
+/// does (10 s marked, remeasured after #6576; 70 s unmarked, before it). Seed 3 is documented here, not
 /// pinned: marked, it took 625 s, 222 evictions and up to 12 of one joiner,
 /// at 147 s of wall time; seed 2 saturates at under a third of that.
 fn joiners_behind_one_address_recover_from_saturation(
@@ -8127,9 +8136,9 @@ fn joiners_behind_one_address_recover_from_saturation_native() {
         "one-address-saturated-native",
         false,
         Duration::from_secs(60),
-        Duration::from_secs(310),
-        86,
-        6,
+        Duration::from_secs(640),
+        208,
+        12,
     );
 }
 
@@ -8140,8 +8149,8 @@ fn joiners_behind_one_address_recover_from_saturation_on_udp_gateway_joins() {
         "one-address-saturated-udp-gw",
         true,
         Duration::from_secs(100),
-        Duration::from_secs(270),
-        16,
+        Duration::from_secs(540),
+        22,
         2,
     );
 }

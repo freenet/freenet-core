@@ -15116,7 +15116,9 @@ fn test_terminal_advertisement_consult_closes_get_dead_end() {
         (3..=6)
             .map(|n| (host_label.clone(), NodeLabel::node(NETWORK_NAME, n)))
             .collect(),
-        Duration::from_secs(60),
+        // The links are up within 5 s on seeds 0x..0005 to 0x..0009; on
+        // this seed, after #6576, the host's link to node 3 took 90 s.
+        Duration::from_secs(180),
     );
 
     // Setup sanity: the host must be strictly FARTHER from the key than the
@@ -25435,19 +25437,19 @@ fn test_quic_native_gateway_join_dead_before_a_frame_goes_legacy_next() {
 #[test_log::test]
 fn test_quic_native_broken_acceptor_keeps_deciding_native() {
     use freenet::dev_tool::NodeLabel;
-    const SEED: u64 = 0x0059_40A5_00F8;
+    const SEED: u64 = 0x0059_40A5_00F4;
     const THRESHOLD: usize = 3;
     let name = "native-broken-acceptor";
-    // The fourth node by label (a regular node): on this seed, with native
-    // gateway joins, it is the most loaded broken acceptor (3 rescues, 5
-    // native decisions), so with its path broken it meets several joiners.
-    // Native gateway joins spread the first CONNECTs over more acceptors than
-    // UDP joins did, so a broken node reaches three rescues only on some
-    // seeds; the earlier seed (0x0059_40A5_00F1, index 2) was chosen under
-    // UDP gateway joins and gave the node 1 rescue (#6492). Swept: seeds
-    // 0x...F1 to 0x...F8, every regular index; only F1 index 8 (3 rescues,
-    // 3 decisions) and this one reach the threshold.
-    let broken_index = 3;
+    // The third node by label (a regular node): on this seed, with native
+    // gateway joins and the hybrid key exchange (#6576), it makes 3 rescues
+    // and 4 native decisions, so with its path broken it meets several
+    // joiners. Native gateway joins spread the first CONNECTs over more
+    // acceptors than UDP joins did, so a broken node reaches three rescues
+    // only on a few seeds (#6492). Swept after #6576: seeds 0x...F1 to
+    // 0x...FC, every regular index (96 runs): rescues were 0 in 15, 1 in 46,
+    // 2 in 19 and 3 in 4 (F1 index 5, F2 index 6, F4 index 2, FA index 8).
+    // Before #6576 the seed was F8 index 3, which now makes 0 rescues.
+    let broken_index = 2;
     let mut broken = None;
     let run = run_native_connect_sim(name, SEED, 200, |sim| {
         sim.with_native_connect(100);
@@ -25982,10 +25984,14 @@ fn run_native_no_frames_sim(
     seed: u64,
     quic_delay: Option<u64>,
     intro_delay: Option<u64>,
+    unmarked_gateways: bool,
 ) -> NativeConnectRun {
     use freenet::dev_tool::{NatFiltering, SimNat};
     let nat = SimNat::all(NatFiltering::PortRestricted);
     let run = run_native_connect_sim_with(name, seed, 200, Some(nat), |sim| {
+        if unmarked_gateways {
+            sim.with_unmarked_gateways();
+        }
         sim.with_native_connect(100);
         sim.without_native_probes();
         if let Some(ms) = quic_delay {
@@ -26011,11 +26017,16 @@ fn run_native_no_frames_sim(
 #[test_log::test]
 fn test_quic_native_without_frames_premise_check_sees_native_first() {
     let name = "native-no-frames-premise";
-    // Re-seeded in #6625 from 0x0059_40A5_0120 (previously 0x0059_40A5_00F9):
-    // releasing gateway pending reservations on join_ring_request exit shifts
-    // gateway routing so the gateway-to-gateway native-first replacement occurs
-    // on 0073.
-    let run = run_native_no_frames_sim(name, 0x0059_40A5_0073, Some(600), None);
+    // UDP gateway joins: with native gateway joins none of the 80 seeds
+    // 0x..F1 to 0x..140 takes the native-first order under this name (swept
+    // after #6576; every run recorded no replacement and no swap), so no
+    // seed could pin the check. The recording does not depend on how nodes
+    // reached the gateway, so this pins it on main's network, with main's
+    // seed: re-seeded in #6625 from 0x0059_40A5_0120 (previously
+    // 0x0059_40A5_00F9): releasing gateway pending reservations on
+    // join_ring_request exit shifts gateway routing so the gateway-to-gateway
+    // native-first replacement occurs on 0073.
+    let run = run_native_no_frames_sim(name, 0x0059_40A5_0073, Some(600), None, true);
     let t = &run.wire.trace;
     let native_first = t.udp_replaced_by_native();
     assert!(
@@ -26060,7 +26071,7 @@ fn test_quic_native_without_frames_keeps_udp() {
     // with the hybrid group and without it.
     for (run_id, seed, quic_delay, intro_delay) in [(0u8, 0x0059_40A5_00F2u64, Some(600), None)] {
         let name = format!("native-no-frames-{run_id}");
-        let run = run_native_no_frames_sim(&name, seed, quic_delay, intro_delay);
+        let run = run_native_no_frames_sim(&name, seed, quic_delay, intro_delay, false);
         let t = &run.wire.trace;
         let transports = t.transports();
         let mut mismatched = Vec::new();
