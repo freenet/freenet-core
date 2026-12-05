@@ -13536,6 +13536,9 @@ fn run_get_retry_single_host(network_name: &str, silence: SingleHostSilence) {
     use freenet::dev_tool::{Location, NodeLabel, ScheduledOperation, SimNetwork, SimOperation};
 
     const SEED: u64 = 0x5657_0002_0001;
+    // The ring's max HTL: a GET's originator registers its own Request at
+    // this HTL, every relay's is lower.
+    const MAX_HTL: usize = 6;
     setup_deterministic_state(SEED);
 
     let contract = SimOperation::create_test_contract(0x57);
@@ -13557,7 +13560,7 @@ fn run_get_retry_single_host(network_name: &str, silence: SingleHostSilence) {
             network_name,
             1,
             num_nodes,
-            6,
+            MAX_HTL,
             4,
             8,
             5,
@@ -13711,12 +13714,12 @@ fn run_get_retry_single_host(network_name: &str, silence: SingleHostSilence) {
             None => by_tx.push((l.tx, vec![l.clone()])),
         }
     }
-    // (outcome, started, ended, transaction) of each client GET. Log times
-    // are taken in execution order, so they order events, but they are not
-    // virtual time.
-    let mut own_gets: Vec<_> = by_tx
+    // (outcome, ClientTerminal time) of each client GET, one per client
+    // transaction. Log times are taken in execution order, so they order
+    // events, but they are not virtual time.
+    let mut terminals: Vec<_> = by_tx
         .iter()
-        .filter_map(|(tx, group)| {
+        .filter_map(|(_, group)| {
             let one = freenet::tracing::summarize_client_get_outcomes(group);
             let outcome = if one.successes > 0 {
                 "success"
@@ -13727,15 +13730,45 @@ fn run_get_retry_single_host(network_name: &str, silence: SingleHostSilence) {
             } else {
                 return None;
             };
-            Some((
-                outcome,
-                group[0].datetime,
-                group[group.len() - 1].datetime,
-                *tx,
-            ))
+            let terminal = group
+                .iter()
+                .find(|l| {
+                    freenet::tracing::summarize_client_get_outcomes(std::slice::from_ref(l)).total()
+                        > 0
+                })
+                .expect("the group holds the terminal event");
+            Some((outcome, terminal.datetime))
         })
         .collect();
-    own_gets.sort_by_key(|g| g.2);
+    terminals.sort_by_key(|t| t.1);
+    // The requester's attempts as originator, each its own transaction (a
+    // retry uses a fresh attempt tx). A client GET owns the attempts made
+    // after the previous one ended and before its own terminal.
+    let attempts: Vec<_> = logs
+        .iter()
+        .filter(|l| {
+            l.peer_id.socket_addr() == requester_addr && l.kind.get_request_htl() == Some(MAX_HTL)
+        })
+        .map(|l| (l.tx, l.datetime))
+        .collect();
+    // (outcome, first attempt, terminal, attempt txs) of each client GET.
+    let mut own_gets = Vec::new();
+    let mut previous_end = None;
+    for (outcome, ended) in terminals {
+        let mine: Vec<_> = attempts
+            .iter()
+            .filter(|(_, at)| previous_end.is_none_or(|p| *at > p) && *at <= ended)
+            .copied()
+            .collect();
+        let started = mine
+            .iter()
+            .map(|(_, at)| *at)
+            .min()
+            .expect("a client GET made at least one attempt");
+        let txs: Vec<_> = mine.iter().map(|(tx, _)| *tx).collect();
+        own_gets.push((outcome, started, ended, txs));
+        previous_end = Some(ended);
+    }
     // Link changes between the requester and the host, in order.
     let link_events: Vec<_> = logs
         .iter()
@@ -13782,12 +13815,13 @@ fn run_get_retry_single_host(network_name: &str, silence: SingleHostSilence) {
         outcomes, expected,
         "the requester's client GET outcomes, in order"
     );
-    let (_, first_started, first_ended, first_tx) = own_gets[0];
+    let (first_started, first_ended) = (own_gets[0].1, own_gets[0].2);
+    let first_attempts = &own_gets[0].3;
     if silence != SingleHostSilence::NativeLong {
-        // The GET met the silence: it was issued after the crash and still
-        // running when the next filler started, 5 s later with the host still
-        // silent, and the host itself handled it, which it can only do once
-        // it has recovered.
+        // The GET met the silence: it was issued after the crash and its
+        // ClientTerminal came after the next filler started, 5 s later with
+        // the host still silent; and the host itself handled one of its
+        // attempts, which it can only do once it has recovered.
         let next_filler = filler_starts
             .iter()
             .map(|(_, started)| *started)
@@ -13801,15 +13835,18 @@ fn run_get_retry_single_host(network_name: &str, silence: SingleHostSilence) {
         );
         assert!(
             logs.iter()
-                .any(|l| l.tx == first_tx && l.peer_id.socket_addr() == host_addr),
-            "premise: the GET reached the host after it recovered"
+                .any(|l| first_attempts.contains(&l.tx) && l.peer_id.socket_addr() == host_addr),
+            "premise: one of the GET's attempts ({} of them) reached the host after it recovered",
+            first_attempts.len()
         );
     }
     if silence == SingleHostSilence::NativeShort {
         assert!(
-            !link_events.iter().any(|(kind, _)| *kind == "down"),
+            !link_events.iter().any(|(kind, at)| {
+                *kind == "down" && *at >= first_started && *at <= first_ended
+            }),
             "premise: the silence stays inside the dark-path window, so no link to the host \
-             closes: {link_events:?}"
+             closes while the GET runs: {link_events:?}"
         );
     }
     if silence == SingleHostSilence::NativeLong {
@@ -25111,7 +25148,7 @@ fn test_quic_native_at_the_shipped_percent_decides_most_pairs_native() {
     );
     assert!(
         refused <= 4,
-        "at most 4 `Full` refusals (2 measured, #6615): {causes:?}"
+        "{refused} `Full` refusals, at most 4 allowed (2 measured, #6615): {causes:?}"
     );
     assert_eq!(
         all.iter().filter(|(_, _, _, in_slice)| !in_slice).count() as u64,
@@ -28775,6 +28812,8 @@ struct DeadFirstHopRun {
     /// Times the client PUT moved on to another candidate after a failed
     /// attempt. Non-zero only if the first hop failed, whatever the failure kind.
     retry_advances: u64,
+    /// Gateway joins that went native.
+    gateway_native_joins: u64,
 }
 
 /// Gateway + two peers, streaming-size state. The listed peers are crashed
@@ -28811,6 +28850,7 @@ fn run_dead_first_hop_put(
     if unmarked_gateways {
         sim.with_unmarked_gateways();
     }
+    let wire = sim.native_wire_trace();
     sim.with_controlled_op_interval(Duration::from_secs(5));
     sim.wait_for_join_convergence_before_ops(1.0, Duration::from_secs(120));
 
@@ -28850,6 +28890,7 @@ fn run_dead_first_hop_put(
         crash_packets_dropped: result.crash_packets_dropped(),
         undelivered_attempts: GlobalTestMetrics::put_undelivered_attempts(),
         retry_advances: GlobalTestMetrics::put_retry_advances(),
+        gateway_native_joins: wire.gateway_join_native_established(),
     }
 }
 
@@ -28895,6 +28936,12 @@ fn test_put_dead_first_hop_is_retried_to_another_peer_non_streaming_on_udp_gatew
 fn dead_first_hop_is_retried_non_streaming(network: &'static str, seed: u64, unmarked: bool) {
     for (idx, (crashed, survivor)) in [(2usize, 1usize), (1, 2)].into_iter().enumerate() {
         let run = run_dead_first_hop_put(network, seed + idx as u64, &[crashed], false, unmarked);
+        if unmarked {
+            assert_eq!(
+                run.gateway_native_joins, 0,
+                "premise: every gateway join went over UDP"
+            );
+        }
         assert!(
             run.crash_packets_dropped > 0,
             "premise: the crash blocked traffic (crashed node {crashed})"
@@ -28986,6 +29033,12 @@ fn test_put_no_reachable_peer_advances_through_dead_peers_on_udp_gateway_links()
 
 fn no_reachable_peer_fails(network: &'static str, seed: u64, streaming: bool, unmarked: bool) {
     let run = run_dead_first_hop_put(network, seed, &[1, 2], streaming, unmarked);
+    if unmarked {
+        assert_eq!(
+            run.gateway_native_joins, 0,
+            "premise: every gateway join went over UDP"
+        );
+    }
     assert!(
         run.crash_packets_dropped > 0,
         "premise: the crashes blocked traffic"

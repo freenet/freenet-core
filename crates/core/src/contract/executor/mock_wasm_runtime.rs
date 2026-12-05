@@ -389,19 +389,31 @@ mod versioned_merge_tests {
         assert_eq!(fold_by_version(&v1, &mixed), v2);
     }
 
+    /// The calling function's path within the crate, for [`in_own_process`]:
+    /// taken from the function itself, so a test cannot name another one.
+    macro_rules! this_test {
+        () => {{
+            fn here() {}
+            let path = std::any::type_name_of_val(&here);
+            let path = path.strip_suffix("::here").expect("a nested fn path");
+            path.split_once("::").expect("a crate prefix").1
+        }};
+    }
+
     /// Runs `body` in a child copy of this test binary, alone: the hooks it
     /// arms are process-global, and plain `cargo test` runs the lib's tests
-    /// as threads of one process. The parent checks that the child really ran
-    /// exactly this test, so a rename fails closed.
+    /// as threads of one process. `test` is the caller's [`this_test!`]. The
+    /// parent checks that the child really ran exactly this test, so a rename
+    /// fails closed.
     fn in_own_process(test: &str, body: impl FnOnce()) {
         const CHILD: &str = "FREENET_VERSIONED_MERGE_TEST_CHILD";
         if std::env::var_os(CHILD).is_some() {
             body();
             return;
         }
-        let name = format!("contract::executor::mock_wasm_runtime::versioned_merge_tests::{test}");
+        let name = test;
         let out = std::process::Command::new(std::env::current_exe().expect("test binary"))
-            .args([name.as_str(), "--exact", "--test-threads=1"])
+            .args([name, "--exact", "--test-threads=1"])
             .env(CHILD, "1")
             .output()
             .expect("spawn the child test");
@@ -423,61 +435,55 @@ mod versioned_merge_tests {
 
     #[test]
     fn the_armed_count_follows_merge_by_version_and_forget() {
-        in_own_process(
-            "the_armed_count_follows_merge_by_version_and_forget",
-            || {
-                use super::sim_hooks::VERSIONED_MERGES_ARMED;
-                use crate::dev_tool::sim_related_state;
-                use std::sync::atomic::Ordering;
-                let (a, b) = (*key(0xA1).id(), *key(0xA2).id());
-                assert_eq!(VERSIONED_MERGES_ARMED.load(Ordering::Relaxed), 0);
-                sim_related_state::merge_by_version(a);
-                sim_related_state::merge_by_version(b);
-                sim_related_state::merge_by_version(a);
-                assert_eq!(VERSIONED_MERGES_ARMED.load(Ordering::Relaxed), 2);
-                sim_related_state::forget(a);
-                assert_eq!(VERSIONED_MERGES_ARMED.load(Ordering::Relaxed), 1);
-                assert!(super::sim_hooks::on_update_state(&a).is_none());
-                sim_related_state::forget(b);
-                assert_eq!(VERSIONED_MERGES_ARMED.load(Ordering::Relaxed), 0);
-                assert!(super::sim_hooks::on_update_state(&b).is_none());
-            },
-        );
+        in_own_process(this_test!(), || {
+            use super::sim_hooks::VERSIONED_MERGES_ARMED;
+            use crate::dev_tool::sim_related_state;
+            use std::sync::atomic::Ordering;
+            let (a, b) = (*key(0xA1).id(), *key(0xA2).id());
+            assert_eq!(VERSIONED_MERGES_ARMED.load(Ordering::Relaxed), 0);
+            sim_related_state::merge_by_version(a);
+            sim_related_state::merge_by_version(b);
+            sim_related_state::merge_by_version(a);
+            assert_eq!(VERSIONED_MERGES_ARMED.load(Ordering::Relaxed), 2);
+            sim_related_state::forget(a);
+            assert_eq!(VERSIONED_MERGES_ARMED.load(Ordering::Relaxed), 1);
+            assert!(super::sim_hooks::on_update_state(&a).is_none());
+            sim_related_state::forget(b);
+            assert_eq!(VERSIONED_MERGES_ARMED.load(Ordering::Relaxed), 0);
+            assert!(super::sim_hooks::on_update_state(&b).is_none());
+        });
     }
 
     #[test]
     fn a_versioned_merge_takes_precedence_and_keeps_the_merge_count() {
-        in_own_process(
-            "a_versioned_merge_takes_precedence_and_keeps_the_merge_count",
-            || {
-                use super::UpdateOverride;
-                use super::sim_hooks::{BAD_CONTRACT_MODULUS, MERGE_COUNTS, on_update_state};
-                use crate::dev_tool::sim_related_state;
-                use std::sync::atomic::Ordering;
-                let (versioned, other) = (*key(0xB1).id(), *key(0xB2).id());
-                // Modulus 1 selects every contract as a bad contract.
-                BAD_CONTRACT_MODULUS.store(1, Ordering::Relaxed);
-                sim_related_state::merge_by_version(versioned);
-                assert!(matches!(
-                    on_update_state(&versioned),
-                    Some(UpdateOverride::MergeByVersion)
-                ));
-                assert!(matches!(
-                    on_update_state(&other),
-                    Some(UpdateOverride::NonIdempotent(_))
-                ));
-                let counts = MERGE_COUNTS.lock().unwrap().clone().unwrap_or_default();
-                assert_eq!(counts.get(&versioned), Some(&1), "counted while versioned");
-                assert_eq!(counts.get(&other), Some(&1));
-                BAD_CONTRACT_MODULUS.store(0, Ordering::Relaxed);
-                sim_related_state::forget(versioned);
-            },
-        );
+        in_own_process(this_test!(), || {
+            use super::UpdateOverride;
+            use super::sim_hooks::{BAD_CONTRACT_MODULUS, MERGE_COUNTS, on_update_state};
+            use crate::dev_tool::sim_related_state;
+            use std::sync::atomic::Ordering;
+            let (versioned, other) = (*key(0xB1).id(), *key(0xB2).id());
+            // Modulus 1 selects every contract as a bad contract.
+            BAD_CONTRACT_MODULUS.store(1, Ordering::Relaxed);
+            sim_related_state::merge_by_version(versioned);
+            assert!(matches!(
+                on_update_state(&versioned),
+                Some(UpdateOverride::MergeByVersion)
+            ));
+            assert!(matches!(
+                on_update_state(&other),
+                Some(UpdateOverride::NonIdempotent(_))
+            ));
+            let counts = MERGE_COUNTS.lock().unwrap().clone().unwrap_or_default();
+            assert_eq!(counts.get(&versioned), Some(&1), "counted while versioned");
+            assert_eq!(counts.get(&other), Some(&1));
+            BAD_CONTRACT_MODULUS.store(0, Ordering::Relaxed);
+            sim_related_state::forget(versioned);
+        });
     }
 
     #[test]
     fn update_state_merges_by_version_when_armed() {
-        in_own_process("update_state_merges_by_version_when_armed", || {
+        in_own_process(this_test!(), || {
             use super::*;
             use crate::dev_tool::sim_related_state;
             use freenet_stdlib::prelude::Parameters;

@@ -5944,8 +5944,11 @@ async fn an_unpromoted_transient_dial_holds_its_slot_past_the_ttl() {
 
 /// What a [`join_behind_one_address`] run found.
 struct OneAddressJoin {
-    /// Transient evictions, counted at the gateway only.
+    /// Transient evictions at the gateway.
     evicted: u64,
+    /// Transient evictions summed over every node: `with_transient_budget`
+    /// gives every node the same budget, not only the gateway.
+    evicted_by_all: u64,
     /// The most evictions any one joiner took at the gateway.
     most_evictions_of_one_joiner: u64,
     /// Virtual time until every node had a ring connection, if it happened.
@@ -6029,6 +6032,11 @@ fn join_behind_one_address(
     );
     OneAddressJoin {
         evicted: cm.transient_evictions(),
+        evicted_by_all: result
+            .node_rings
+            .values()
+            .map(|ring| ring.connection_manager.transient_evictions())
+            .sum(),
         most_evictions_of_one_joiner: cm.max_transient_evictions_of_one_victim(),
         joined_after: result
             .join_convergence
@@ -8061,8 +8069,10 @@ join_liveness_test! {
 /// Measured on seed 2: native, every node joined at 155 s with 43 evictions
 /// and at most 3 of one joiner; over UDP gateway joins, 135 s, 8 evictions,
 /// at most 1. The bounds (join time, total evictions, evictions of one
-/// joiner) are twice those. Evictions are read at the gateway only, the one
-/// node with a transient budget this small. The premise that the shape is
+/// joiner) are twice those. Every node gets the same transient budget, so
+/// the total is summed over every node; on seed 2 every eviction was at the
+/// gateway, both ways. The most evictions of one joiner are read at the
+/// gateway. The premise that the shape is
 /// saturated is that it forms slower than the same run at max_connections 16
 /// does (within 10 s marked, 70 s unmarked). Seed 3 is documented here, not
 /// pinned: marked, it took 625 s, 222 evictions and up to 12 of one joiner,
@@ -8088,13 +8098,20 @@ fn joiners_behind_one_address_recover_from_saturation(
         );
     };
     assert!(
+        run.unconnected.is_empty(),
+        "[{name}] nodes with no ring connection at the end: {:?}",
+        run.unconnected
+    );
+    assert!(
         joined_after > slower_than,
         "[{name}] premise: the saturated ring forms slower than {slower_than:?} (every \
          node joined at {joined_after:?}), or this is not the saturated shape"
     );
     assert!(
-        run.evicted <= evictions,
-        "[{name}] the gateway evicted {} times (bound {evictions})",
+        run.evicted_by_all <= evictions,
+        "[{name}] {} transient evictions over all nodes, {} at the gateway (bound \
+         {evictions})",
+        run.evicted_by_all,
         run.evicted
     );
     assert!(
