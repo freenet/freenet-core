@@ -22802,7 +22802,12 @@ fn incompressible_bytes(seed: u64, len: usize) -> Vec<u8> {
 fn test_quic_data_path_cut_mid_transfer_falls_back_to_udp() {
     use freenet::dev_tool::{NodeLabel, ScheduledOperation, SimOperation};
     const NETWORK: &str = "quic-data-cut";
-    const SEED: u64 = 0x5940_E5B6_0004;
+    // Re-seeded in #6618 from 0x5940_E5B6_0004 (000b passes on both main and
+    // #6618): direct on-loop dispatch in `on_ring_connection_established`
+    // shifted node 1's background CONNECT cycle ~1s earlier on 0004 so a
+    // 10-CONNECT burst landed at 58.73s inside the pre-dark STALLED_SENDS_LIMIT
+    // window instead of exhausting stream credits at 43.4s.
+    const SEED: u64 = 0x5940_E5B6_000b;
     const STATE_LEN: usize = 1024 * 1024;
     const CUT_AFTER_BYTES: u64 = 384 * 1024;
     setup_deterministic_state(SEED);
@@ -25543,7 +25548,9 @@ fn test_quic_native_symmetric_nat_pairs_fail_and_nodes_still_join() {
     // (the heal send moving off the event loop did) moves this run to another
     // trajectory, so the seed is one for which it holds on both sides of that
     // change.
-    const SEED: u64 = 4;
+    // Re-seeded in #6618 from 4: event-loop scheduling changes shifted the
+    // seeded trajectory off the UDP-fallback-after-native-failure premise.
+    const SEED: u64 = 5;
     let name = "native-nat-symmetric";
     let nat = SimNat {
         classes: vec![NatFiltering::Symmetric, NatFiltering::PortRestricted],
