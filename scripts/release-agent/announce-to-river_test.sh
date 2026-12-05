@@ -583,6 +583,44 @@ rc=0
 ( usage() { exit 42; }; parse_args "first" "second" ) >/dev/null 2>&1 || rc=$?
 check "parse_args: unexpected extra positional exits via usage" "$rc" "42"
 
+# ── prepare_river_src() ──────────────────────────────────────────────
+#
+# 2026-12-05: the announcer built riverctl from river/main, which a human had
+# left on a stale branch 415 commits behind, so riverctl refused to write.
+# prepare_river_src must build from a detached worktree at origin/main and
+# never touch the human's checkout.
+eval "$(awk '/^prepare_river_src\(\) \{/,/^}/' "$ANNOUNCE_SH")"
+log() { :; }
+PR="$TMP/prep"; mkdir -p "$PR"
+git init -q -b main "$PR/origin" && git -C "$PR/origin" -c user.email=t@t -c user.name=t commit -q --allow-empty -m one
+git clone -q "$PR/origin" "$PR/repo"
+git -C "$PR/repo" checkout -q -b stale-human-branch
+git -C "$PR/origin" -c user.email=t@t -c user.name=t commit -q --allow-empty -m two
+new_head="$(git -C "$PR/origin" rev-parse HEAD)"
+human_head="$(git -C "$PR/repo" rev-parse HEAD)"
+RIVER_REPO="$PR/repo"; RIVER_DIR="$PR/src"; RIVER_REF="origin/main"
+timeout() { shift; "$@"; }
+
+prepare_river_src
+check "prepare_river_src: creates a worktree at the latest origin/main" \
+    "$(git -C "$RIVER_DIR" rev-parse HEAD)" "$new_head"
+check "prepare_river_src: leaves the human's checkout on its branch and commit" \
+    "$(git -C "$RIVER_REPO" rev-parse --abbrev-ref HEAD) $(git -C "$RIVER_REPO" rev-parse HEAD)" "stale-human-branch $human_head"
+
+git -C "$PR/origin" -c user.email=t@t -c user.name=t commit -q --allow-empty -m three
+new_head="$(git -C "$PR/origin" rev-parse HEAD)"
+prepare_river_src
+check "prepare_river_src: second run refreshes the existing worktree" \
+    "$(git -C "$RIVER_DIR" rev-parse HEAD)" "$new_head"
+
+rc=0; RIVER_DIR="$RIVER_REPO" prepare_river_src >/dev/null 2>&1 || rc=$?
+check "prepare_river_src: refuses to move a RIVER_DIR that is on a branch" "$rc" "1"
+check "prepare_river_src: refusal leaves the branch commit untouched" \
+    "$(git -C "$RIVER_REPO" rev-parse HEAD)" "$human_head"
+
+rc=0; RIVER_REF="origin/no-such-branch" prepare_river_src >/dev/null 2>&1 || rc=$?
+check "prepare_river_src: unresolvable ref fails" "$rc" "1"
+
 # ── result ───────────────────────────────────────────────────────────
 
 if (( FAILURES > 0 )); then

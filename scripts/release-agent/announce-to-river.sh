@@ -21,7 +21,17 @@ if [[ -f /etc/freenet-release-agent/announce.env ]]; then
     source /etc/freenet-release-agent/announce.env
 fi
 
-RIVER_DIR="${RIVER_DIR:-$HOME/code/freenet/river/main}"
+# riverctl is built from a DEDICATED detached worktree of the River repo that
+# is refreshed to RIVER_REF on every run (see prepare_river_src). It must not
+# build from RIVER_REPO's own checkout: that is a working copy humans and agents
+# leave on arbitrary branches. On 2026-12-05 it sat on a Nov 20 publish branch,
+# 415 commits behind, and its riverctl refused to write ("River's room contract
+# is NEWER than this riverctl"), so the 0.2.172 announcement failed. The source
+# build (not the installed binary) is deliberate: the embedded
+# room_contract.wasm must match the deployed room (see post_message).
+RIVER_REPO="${RIVER_REPO:-$HOME/code/freenet/river/main}"
+RIVER_DIR="${RIVER_DIR:-$HOME/.cache/river-announce-src}"
+RIVER_REF="${RIVER_REF:-origin/main}"
 ROOM_OWNER_VK="${ROOM_OWNER_VK:-4uNUKFzZQCnzo4K2ecZ16cMsYEEfoaRS35z6exEsbvm4}"
 SIGNING_KEY_FILE="${SIGNING_KEY_FILE:-$HOME/.config/freenet-river-official/room_owner_signing_key.bin}"
 ROOMS_JSON="${ROOMS_JSON:-$HOME/.local/share/river/rooms.json}"
@@ -146,6 +156,46 @@ Usage: $0 <message>
 Posts <message> to the Freenet Official River room.
 EOF
     exit 1
+}
+
+# Make RIVER_DIR a detached worktree of RIVER_REPO at the latest RIVER_REF.
+# RIVER_REPO's own checkout and branch are never touched. A fetch failure is
+# logged and the existing worktree is used as-is (an old riverctl fails safe by
+# refusing to write; a missing announcement is worse than a slightly old tree).
+# Refuses to move a RIVER_DIR that is on a branch, so pointing RIVER_DIR at a
+# human's checkout cannot switch its branch.
+prepare_river_src() {
+    if [[ -z "$RIVER_REPO" || ! -d "$RIVER_REPO" ]]; then
+        log "ERROR: river repo not found at $RIVER_REPO (set RIVER_REPO)"
+        return 1
+    fi
+    local remote="${RIVER_REF%%/*}" branch="${RIVER_REF#*/}"
+    if [[ "$RIVER_REF" != */* ]]; then
+        remote=""
+    fi
+    if [[ -n "$remote" ]]; then
+        if ! timeout 120 git -C "$RIVER_REPO" fetch --quiet "$remote" "$branch"; then
+            log "WARN: git fetch $remote $branch failed in $RIVER_REPO; using the last fetched $RIVER_REF"
+        fi
+    fi
+    if ! git -C "$RIVER_REPO" rev-parse --verify --quiet "$RIVER_REF^{commit}" >/dev/null; then
+        log "ERROR: $RIVER_REF does not resolve in $RIVER_REPO"
+        return 1
+    fi
+    if [[ -e "$RIVER_DIR/.git" ]]; then
+        if git -C "$RIVER_DIR" symbolic-ref -q HEAD >/dev/null; then
+            log "ERROR: $RIVER_DIR is on a branch; refusing to move it (RIVER_DIR must be a detached announce worktree)"
+            return 1
+        fi
+        git -C "$RIVER_DIR" checkout --quiet --force --detach "$(git -C "$RIVER_REPO" rev-parse "$RIVER_REF^{commit}")" \
+            || { log "ERROR: could not check out $RIVER_REF in $RIVER_DIR"; return 1; }
+    else
+        mkdir -p "$(dirname "$RIVER_DIR")"
+        git -C "$RIVER_REPO" worktree prune
+        git -C "$RIVER_REPO" worktree add --quiet --detach "$RIVER_DIR" "$RIVER_REF" \
+            || { log "ERROR: could not create worktree $RIVER_DIR from $RIVER_REF"; return 1; }
+    fi
+    log "riverctl source: $RIVER_DIR at $(git -C "$RIVER_DIR" rev-parse --short HEAD) ($RIVER_REF)"
 }
 
 # Build riverctl ONCE, before the wait loop, so every subsequent
@@ -487,10 +537,8 @@ if [[ ${#MESSAGE} -gt 4096 ]]; then
     exit 1
 fi
 
-if [[ ! -d "$RIVER_DIR" ]]; then
-    log "ERROR: river repo not found at $RIVER_DIR (set RIVER_DIR)"
-    exit 1
-fi
+# Must precede every riverctl use: the later steps all `cd "$RIVER_DIR"`.
+prepare_river_src || exit 1
 if [[ ! -f "$SIGNING_KEY_FILE" ]]; then
     log "ERROR: signing key not found at $SIGNING_KEY_FILE"
     exit 1
