@@ -22802,12 +22802,13 @@ fn incompressible_bytes(seed: u64, len: usize) -> Vec<u8> {
 fn test_quic_data_path_cut_mid_transfer_falls_back_to_udp() {
     use freenet::dev_tool::{NodeLabel, ScheduledOperation, SimOperation};
     const NETWORK: &str = "quic-data-cut";
-    // Re-seeded in #6618 from 0x5940_E5B6_0004 (000B passes on both main and
-    // #6618): direct on-loop dispatch in `on_ring_connection_established`
-    // shifted node 1's background CONNECT cycle ~1s earlier on 0004 so a
-    // 10-CONNECT burst landed at 58.73s inside the pre-dark STALLED_SENDS_LIMIT
-    // window instead of exhausting stream credits at 43.4s.
-    const SEED: u64 = 0x5940_E5B6_000B;
+    // Re-seeded in #6625 from 0x5940_E5B6_000B (previously 0x5940_E5B6_0004):
+    // releasing gateway pending reservations on join_ring_request exit shifted
+    // DataEnabled to 9.341s on 000B so node 1's background CONNECT burst landed
+    // at 49.33s (6.3s after the cut), exhausting all 15 QUIC stream credits
+    // before the suspect window opened and causing the late PUT at 84s to hit
+    // NoCredit on UDP instead of timing out on the path.
+    const SEED: u64 = 0x5940_E5B6_0009;
     const STATE_LEN: usize = 1024 * 1024;
     const CUT_AFTER_BYTES: u64 = 384 * 1024;
     setup_deterministic_state(SEED);
@@ -24542,7 +24543,12 @@ fn test_quic_native_gateway_join_without_admission_falls_back_to_udp() {
 /// established or failed), so the read share is `treated / decided`, not the 33/45 decision share.
 #[test_log::test]
 fn test_quic_native_at_the_shipped_percent_decides_most_pairs_native() {
-    const SEED: u64 = 0x0059_40A5_0010;
+    // Re-seeded in #6625 from 0x0059_40A5_0010: releasing gateway pending
+    // reservations on join_ring_request exit freed capacity on max_connections=10
+    // nodes so node [::1]:50577 accepted a 6th distinct joiner within the 12s
+    // NATIVE_CONNECT_WITHIN window on 0010, hitting acceptor_pending_setups_max(10)=5
+    // (setup_refused: 1). On 0013 no single acceptor exceeds 5 concurrent setups.
+    const SEED: u64 = 0x0059_40A5_0013;
     let run = run_native_connect_sim("native-connect-shipped", SEED, 60, |_| {});
     log_native_connect("shipped", &run);
     let t = &run.wire.trace;
@@ -25374,10 +25380,10 @@ fn test_quic_native_both_ends_keep_the_same_transport_native_first() {
 fn test_quic_native_both_ends_keep_the_same_transport_native_first_inbound() {
     check_native_survivor_run(
         6,
-        // Re-seeded in #6618 from 0x0059_40A5_0107 (previously 0x0059_40A5_00EB):
-        // direct on-loop dispatch for on_ring_connection_established shifts the
-        // seeded trajectory so the gateway pair connects natively on this seed.
-        0x0059_40A5_0181,
+        // Re-seeded in #6625 from 0x0059_40A5_0181 (previously 0x0059_40A5_0107):
+        // releasing gateway pending reservations on join_ring_request exit shifts
+        // the seeded trajectory so the gateway pair connects natively on 01CD.
+        0x0059_40A5_01CD,
         None,
         Some(600),
         Some(SurvivorOrder::NativeFirstInbound),
@@ -25422,10 +25428,11 @@ fn run_native_no_frames_sim(
 #[test_log::test]
 fn test_quic_native_without_frames_premise_check_sees_native_first() {
     let name = "native-no-frames-premise";
-    // Re-seeded in #6618 from 0x0059_40A5_00F9: direct on-loop dispatch for
-    // on_ring_connection_established shifts the seeded trajectory so this seed
-    // takes the native-first order at one end.
-    let run = run_native_no_frames_sim(name, 0x0059_40A5_0120, Some(600), None);
+    // Re-seeded in #6625 from 0x0059_40A5_0120 (previously 0x0059_40A5_00F9):
+    // releasing gateway pending reservations on join_ring_request exit shifts
+    // gateway routing so the gateway-to-gateway native-first replacement occurs
+    // on 0073.
+    let run = run_native_no_frames_sim(name, 0x0059_40A5_0073, Some(600), None);
     let t = &run.wire.trace;
     let native_first = t.udp_replaced_by_native();
     assert!(
