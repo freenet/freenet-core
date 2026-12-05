@@ -23884,7 +23884,10 @@ fn quic_mesh_peers(
 /// nor sent a single upgrade message.
 #[test_log::test]
 fn test_quic_mixed_modes_form_paths_only_between_shadow_nodes() {
-    const SEED: u64 = 0x5940_E5C0_1003;
+    // Re-seeded in #6618 from 0x5940_E5C0_1003: direct on-loop dispatch for
+    // on_ring_connection_established shifts the seeded connection trajectory so
+    // the below-floor peer no longer promotes with a shadow initiator on 0x..1003.
+    const SEED: u64 = 0x5940_E5C0_1005;
     const ANSWER_FLOOR: (u8, u8, u16) = (0, 2, 149);
     let baseline = run_quic_shadow_sim("quic-mixed-off", SEED, (2, 4), 8, |_, _, _| {});
     let mixed = run_quic_shadow_sim("quic-mixed", SEED, (2, 4), 8, |sim, trace, labels| {
@@ -25366,10 +25369,10 @@ fn test_quic_native_both_ends_keep_the_same_transport_native_first() {
 fn test_quic_native_both_ends_keep_the_same_transport_native_first_inbound() {
     check_native_survivor_run(
         6,
-        // Re-seeded from 0x0059_40A5_00EB: the direct runner's convergence poll
-        // now reads node stores, so it no longer polls an extra 60 s round on
-        // the #5172 phantom divergence that the old seed's decision fell in.
-        0x0059_40A5_0107,
+        // Re-seeded in #6618 from 0x0059_40A5_0107 (previously 0x0059_40A5_00EB):
+        // direct on-loop dispatch for on_ring_connection_established shifts the
+        // seeded trajectory so the gateway pair connects natively on this seed.
+        0x0059_40A5_0181,
         None,
         Some(600),
         Some(SurvivorOrder::NativeFirstInbound),
@@ -25415,7 +25418,10 @@ fn run_native_no_frames_sim(
 #[test_log::test]
 fn test_quic_native_without_frames_premise_check_sees_native_first() {
     let name = "native-no-frames-premise";
-    let run = run_native_no_frames_sim(name, 0x0059_40A5_00F9, Some(600), None);
+    // Re-seeded in #6618 from 0x0059_40A5_00F9: direct on-loop dispatch for
+    // on_ring_connection_established shifts the seeded trajectory so this seed
+    // takes the native-first order at one end.
+    let run = run_native_no_frames_sim(name, 0x0059_40A5_0120, Some(600), None);
     let t = &run.wire.trace;
     let native_first = t.udp_replaced_by_native();
     assert!(

@@ -1656,12 +1656,23 @@ impl P2pConnManager {
         target_peer
     }
 
+    /// Test-only outbound rewrite seam wrapper (identity in release builds).
+    /// Kept as the single reference in `p2p_protoc.rs` so both
+    /// `OutboundMessageWithTarget` and direct on-loop sends pass through it.
+    fn apply_outbound_rewrite(&self, target_addr: SocketAddr, msg: NetMessage) -> NetMessage {
+        crate::operations::reply_key_fault_injection::outbound(
+            &self.bridge.op_manager,
+            target_addr,
+            msg,
+        )
+    }
+
     /// Direct, non-blocking on-loop dispatch to an already-connected peer's
     /// outbound channel, bypassing `ev_listener_tx`.
     ///
-    /// Reserves a channel slot first so every outbound side effect
-    /// (`reply_key_fault_injection::outbound`, `op_manager.sending_transaction`,
-    /// and `log_register.register_events`) runs only when the send succeeds,
+    /// Reserves a channel slot first so every outbound side effect (outbound
+    /// rewrite seam, `op_manager.sending_transaction`, and
+    /// `log_register.register_events`) runs only when the send succeeds,
     /// with `sending_transaction` ordered strictly before the message becomes
     /// visible to the connection task (Initialize-Before-Send). Never routes
     /// disconnected peers into the auto-dial path.
@@ -1730,11 +1741,7 @@ impl P2pConnManager {
             }
         };
 
-        let msg = crate::operations::reply_key_fault_injection::outbound(
-            &self.bridge.op_manager,
-            target_addr,
-            msg,
-        );
+        let msg = self.apply_outbound_rewrite(target_addr, msg);
         let target = self.bridge.resolve_target(target_addr);
         self.bridge.op_manager.sending_transaction(&target, &msg);
         tracing::debug!(
@@ -2518,11 +2525,7 @@ impl P2pConnManager {
                             // Test seam: every outbound message (bridge sends and
                             // op-driver sends alike) passes here. Identity in
                             // release builds.
-                            let msg = crate::operations::reply_key_fault_injection::outbound(
-                                &ctx.bridge.op_manager,
-                                target_addr,
-                                msg,
-                            );
+                            let msg = ctx.apply_outbound_rewrite(target_addr, msg);
                             // This variant uses an explicit target address from P2pBridge::send(),
                             // which is critical for NAT scenarios where the address in the message
                             // differs from the actual transport address we should send to.

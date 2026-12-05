@@ -3251,13 +3251,13 @@ async fn test_conn_bridge_closure_emitted_once_under_p1_load() {
     );
 }
 
-/// Regression test (Phase 1b Pending fallthrough + immediate wakeup): when
-/// `pre_bridge_streak` reaches `MAX_PRE_BRIDGE_BURST` and `conn_bridge` is
-/// Pending, P1 continues without stalling; as soon as a `conn_bridge` item
-/// arrives, the very next poll services it immediately.
+/// Regression test (Phase 1b Pending reset): when `pre_bridge_streak` reaches
+/// `MAX_PRE_BRIDGE_BURST` while `conn_bridge` is Pending (not starved), the
+/// streak resets so a subsequent `conn_bridge` arrival does NOT immediately
+/// invert priority ahead of P1-P4 until P1-P4 sustain another full burst.
 #[tokio::test]
 #[test_log::test]
-async fn test_conn_bridge_pending_at_burst_falls_through_then_services_immediately() {
+async fn test_conn_bridge_pending_resets_streak_and_preserves_p1_priority() {
     use futures::StreamExt;
 
     let pre_bridge_burst = PrioritySelectStream::<
@@ -3266,13 +3266,13 @@ async fn test_conn_bridge_pending_at_burst_falls_through_then_services_immediate
         MockExecutorStream,
     >::MAX_PRE_BRIDGE_BURST as usize;
 
-    let (notif_tx, notif_rx) = mpsc::channel(64);
+    let (notif_tx, notif_rx) = mpsc::channel(pre_bridge_burst * 3);
     let (_, op_rx) = mpsc::channel(1);
     let (_, conn_event_rx) = mpsc::channel(1);
     let (bridge_tx, bridge_rx) = mpsc::channel::<P2pBridgeEvent>(4);
     let (_, node_rx) = mpsc::channel(1);
 
-    for _ in 0..(pre_bridge_burst + 10) {
+    for _ in 0..(pre_bridge_burst * 2 + 4) {
         notif_tx.send(dummy_notif_msg()).await.unwrap();
     }
 
@@ -3289,7 +3289,9 @@ async fn test_conn_bridge_pending_at_burst_falls_through_then_services_immediate
     tokio::pin!(stream);
 
     // Poll `pre_bridge_burst + 2` times while `conn_bridge` is open & Pending:
-    // every poll must fall through to P1 without blocking.
+    // at poll `pre_bridge_burst`, Phase 1b sees Pending and resets
+    // `pre_bridge_streak` to 0, then Phase 2 delivers P1 (streak becomes 1,
+    // then 2 on the next poll).
     for i in 0..(pre_bridge_burst + 2) {
         let item = timeout(Duration::from_millis(100), stream.as_mut().next())
             .await
@@ -3302,21 +3304,126 @@ async fn test_conn_bridge_pending_at_burst_falls_through_then_services_immediate
     }
 
     // Now enqueue a single ConnBridge item while P1 still has items ready:
-    // because `pre_bridge_streak >= MAX_PRE_BRIDGE_BURST`, the very next poll
-    // must service ConnBridge immediately.
+    // because `pre_bridge_streak` reset when ConnBridge was Pending (currently
+    // 2 < MAX_PRE_BRIDGE_BURST), P1 must stay preferred until the remaining
+    // `pre_bridge_burst - 2` P1 items drain.
     bridge_tx
         .send(P2pBridgeEvent::NodeAction(NodeEvent::Disconnect {
             cause: None,
         }))
         .await
         .unwrap();
+    for i in 0..(pre_bridge_burst - 2) {
+        let item = timeout(Duration::from_millis(100), stream.as_mut().next())
+            .await
+            .expect("must yield immediately")
+            .expect("stream must yield P1");
+        assert!(
+            matches!(item, SelectResult::Notification(Some(_))),
+            "P1 priority must be preserved at post-reset poll {i}, got {item:?}"
+        );
+    }
     let item = timeout(Duration::from_millis(100), stream.as_mut().next())
         .await
         .expect("must yield immediately")
         .expect("stream must yield ConnBridge");
     assert!(
         matches!(item, SelectResult::ConnBridge(Some(_))),
-        "expected immediate ConnBridge service after Pending fallthrough, got {item:?}"
+        "expected ConnBridge service once post-reset streak reaches MAX_PRE_BRIDGE_BURST, got {item:?}"
+    );
+}
+
+/// Regression test (Phase 1b Handshake precedence): P2 Handshake must preempt
+/// P5 ConnBridge during Phase 1b continuation turns, and Handshake closure must
+/// be emitted immediately rather than swallowed by ready ConnBridge items.
+#[tokio::test]
+#[test_log::test]
+async fn test_phase1b_handshake_preempts_conn_bridge_continuation_and_closure() {
+    use futures::StreamExt;
+
+    let pre_bridge_burst = PrioritySelectStream::<
+        MockHandshakeStream,
+        MockClientStream,
+        MockExecutorStream,
+    >::MAX_PRE_BRIDGE_BURST as usize;
+
+    let (notif_tx, notif_rx) = mpsc::channel(pre_bridge_burst + 10);
+    let (_, op_rx) = mpsc::channel(1);
+    let (_, conn_event_rx) = mpsc::channel(1);
+    let (bridge_tx, bridge_rx) = mpsc::channel::<P2pBridgeEvent>(16);
+    let (_, node_rx) = mpsc::channel(1);
+    let (hs_tx, hs_rx) = mpsc::channel(4);
+
+    for _ in 0..(pre_bridge_burst + 4) {
+        notif_tx.send(dummy_notif_msg()).await.unwrap();
+    }
+    for _ in 0..8 {
+        bridge_tx
+            .send(P2pBridgeEvent::NodeAction(NodeEvent::Disconnect {
+                cause: None,
+            }))
+            .await
+            .unwrap();
+    }
+
+    let stream = PrioritySelectStream::new(
+        notif_rx,
+        op_rx,
+        bridge_rx,
+        MockHandshakeReceiverStream { rx: hs_rx },
+        node_rx,
+        MockClientStream,
+        MockExecutorStream,
+        conn_event_rx,
+    );
+    tokio::pin!(stream);
+
+    // Drain MAX_PRE_BRIDGE_BURST P1 notifications, then 1 ConnBridge item to
+    // enter a Phase 1b continuation turn (`conn_bridge_fair_remaining > 0`).
+    for _ in 0..pre_bridge_burst {
+        let item = timeout(Duration::from_millis(100), stream.as_mut().next())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(item, SelectResult::Notification(Some(_))));
+    }
+    let first_bridge = timeout(Duration::from_millis(100), stream.as_mut().next())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(first_bridge, SelectResult::ConnBridge(Some(_))));
+
+    // Enqueue a Handshake event mid-quota: P2 must preempt P5 continuation.
+    hs_tx.send(dummy_handshake_event()).await.unwrap();
+    let hs_item = timeout(Duration::from_millis(100), stream.as_mut().next())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(hs_item, SelectResult::Handshake(Some(_))),
+        "P2 Handshake must preempt P5 ConnBridge continuation, got {hs_item:?}"
+    );
+
+    // Close Handshake while ConnBridge still has ready items in its fair quota:
+    // Handshake(None) must be emitted immediately, never swallowed.
+    drop(hs_tx);
+    let hs_close = timeout(Duration::from_millis(100), stream.as_mut().next())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(hs_close, SelectResult::Handshake(None)),
+        "Handshake(None) must be emitted immediately during Phase 1b, got {hs_close:?}"
+    );
+
+    // Next poll resumes the remaining ConnBridge fair quota.
+    let next_bridge = timeout(Duration::from_millis(100), stream.as_mut().next())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(next_bridge, SelectResult::ConnBridge(Some(_))),
+        "ConnBridge fair turn must resume after Handshake closure, got {next_bridge:?}"
     );
 }
 
@@ -3580,13 +3687,14 @@ async fn test_anti_starvation_conn_bridge_preserves_tier2_and_handshake_bounds()
         .position(|&e| e == "client_transaction")
         .unwrap();
 
-    assert!(
-        first_bridge <= burst,
-        "first ConnBridge at {first_bridge} exceeds burst {burst}"
+    assert_eq!(
+        first_hs, burst,
+        "first Handshake at {first_hs} must preempt ConnBridge at burst {burst}"
     );
     assert!(
-        first_hs <= burst,
-        "first Handshake at {first_hs} exceeds burst {burst}"
+        first_bridge <= burst + 1,
+        "first ConnBridge at {first_bridge} exceeds burst + 1 ({})",
+        burst + 1
     );
     // Handshake is served at `burst`, resetting streak; P7 is served no later
     // than `2 * burst + 1` (existing invariant when Handshake preempts Phase 1).

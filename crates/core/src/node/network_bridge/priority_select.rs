@@ -173,8 +173,10 @@ where
 
     /// Maximum consecutive P1-P4 items before granting P5 ConnBridge a bounded
     /// fair turn, preventing sustained P1-P4 traffic from starving
-    /// `rx_bridge_cmd` (`ev_listener_tx`).
-    pub(crate) const MAX_PRE_BRIDGE_BURST: u32 = 16;
+    /// `rx_bridge_cmd` (`ev_listener_tx`). Matches `MAX_HIGH_PRIORITY_BURST`
+    /// so normal bursts below the anti-starvation threshold preserve strict
+    /// priority ordering.
+    pub(crate) const MAX_PRE_BRIDGE_BURST: u32 = 32;
 
     /// Maximum consecutive P5 ConnBridge items drained per anti-starvation turn
     /// (bounded so ConnBridge drains efficiently under P1-P4 load while
@@ -365,12 +367,29 @@ where
         // Runs strictly AFTER Phase 0 (P7/P8 buffer drain) and Phase 1a
         // (Handshake + Tier-2 anti-starvation), so Handshake and Tier-2 burst
         // bounds are never loosened while sustained P1-P4 traffic can no longer
-        // starve `rx_bridge_cmd` indefinitely.
+        // starve `rx_bridge_cmd` indefinitely. Also yields to Handshake (P2)
+        // on continuation turns so P5 never preempts connection lifecycle events.
         let mut conn_bridge_polled_in_phase1 = false;
+        let mut handshake_polled_in_phase1b = false;
         if !this.conn_bridge_closed
             && (this.conn_bridge_fair_remaining > 0
                 || this.pre_bridge_streak >= Self::MAX_PRE_BRIDGE_BURST)
         {
+            if !force_polled_in_phase1 && !this.handshake_closed {
+                handshake_polled_in_phase1b = true;
+                match Pin::new(&mut this.handshake_handler).poll_next(cx) {
+                    Poll::Ready(Some(event)) => {
+                        this.high_priority_streak = this.high_priority_streak.saturating_add(1);
+                        this.pre_bridge_streak = this.pre_bridge_streak.saturating_add(1);
+                        return Poll::Ready(Some(SelectResult::Handshake(Some(event))));
+                    }
+                    Poll::Ready(None) => {
+                        this.handshake_closed = true;
+                        return Poll::Ready(Some(SelectResult::Handshake(None)));
+                    }
+                    Poll::Pending => {}
+                }
+            }
             conn_bridge_polled_in_phase1 = true;
             match Pin::new(&mut this.conn_bridge).poll_next(cx) {
                 Poll::Ready(Some(msg)) => {
@@ -391,7 +410,14 @@ where
                     return Poll::Ready(Some(SelectResult::ConnBridge(None)));
                 }
                 Poll::Pending => {
-                    this.conn_bridge_fair_remaining = 0;
+                    // Only clear fairness state when the channel is genuinely
+                    // empty. If tokio's cooperative budget preempted poll_next
+                    // while items remain queued, preserve the streak / fair
+                    // quota so the turn resumes immediately after the yield.
+                    if this.conn_bridge.as_ref().is_empty() {
+                        this.conn_bridge_fair_remaining = 0;
+                        this.pre_bridge_streak = 0;
+                    }
                 }
             }
         }
@@ -432,8 +458,8 @@ where
         }
 
         // Priority 2: Handshake handler — connection lifecycle events
-        // Skip if already polled during Phase 1 force-poll
-        if !force_polled_in_phase1 && !this.handshake_closed {
+        // Skip if already polled during Phase 1a or Phase 1b
+        if !force_polled_in_phase1 && !handshake_polled_in_phase1b && !this.handshake_closed {
             match Pin::new(&mut this.handshake_handler).poll_next(cx) {
                 Poll::Ready(Some(event)) => {
                     this.high_priority_streak += 1;
@@ -502,7 +528,14 @@ where
                         first_closed_channel = Some(SelectResult::ConnBridge(None));
                     }
                 }
-                Poll::Pending => {}
+                Poll::Pending => {
+                    // Normal polling reached P5 and found ConnBridge genuinely
+                    // empty (not coop-preempted), so it is not starved; clear
+                    // any accumulated streak.
+                    if this.conn_bridge.as_ref().is_empty() {
+                        this.pre_bridge_streak = 0;
+                    }
+                }
             }
         }
 
