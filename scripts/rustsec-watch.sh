@@ -93,8 +93,9 @@ case "$mode" in scheduled | pr) ;; *) echo "usage: $0 scheduled | pr <base-ref>"
 
 # Self-test: the watch must be able to see a known advisory.
 audit "$root/scripts/rustsec-watch-fixture.lock" "$work/fixture.json"
-findings "$work/fixture.json" fixture | cut -f1 | grep -qx RUSTSEC-2023-0063 \
-  || die "self-test failed: scripts/rustsec-watch-fixture.lock should report RUSTSEC-2023-0063 and did not (cargo-audit output changed, or the advisory database is empty)"
+fixture_ids=$(findings "$work/fixture.json" fixture | cut -f1 || true) # captured, not piped into grep -q (SIGPIPE under pipefail)
+grep -qx RUSTSEC-2023-0063 <<<"$fixture_ids" \
+  || die "self-test failed: scripts/rustsec-watch-fixture.lock should report RUSTSEC-2023-0063 and did not (cargo-audit or jq failed, its output changed, or the advisory database is empty)"
 
 collect "$root/Cargo.lock" "$map" x "$work/all.tsv"
 dedupe "$work/all.tsv"

@@ -258,7 +258,7 @@ verify_deployment() {
     test_output=$(ssh $ssh_opts freenet@$hostname "sudo journalctl -u freenet-gateway -n 100 --no-pager" 2>&1 || true)
     
     # Look for successful startup and no critical errors
-    if echo "$test_output" | grep -q "Opening network listener" && ! echo "$test_output" | grep -i "panic\|crash\|error.*failed"; then
+    if grep -q "Opening network listener" <<<"$test_output" && ! echo "$test_output" | grep -i "panic\|crash\|error.*failed"; then
         echo -e "  ${GREEN}✓${NC} Version: $version"
         echo -e "  ${GREEN}✓${NC} Service: Running"
         return 0

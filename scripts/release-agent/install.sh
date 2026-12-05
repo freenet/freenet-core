@@ -84,7 +84,8 @@ fi
 install -m 0755 -o root -g root \
     "$SCRIPT_DIR/../deploy-local-gateway.sh" \
     "$DEPLOY_SCRIPT"
-if ! openssl version 2>/dev/null | grep -qE '^OpenSSL ([3-9]|[1-9][0-9])\.'; then
+openssl_version=$(openssl version 2>/dev/null || true)  # not piped: SIGPIPE under pipefail
+if ! grep -qE '^OpenSSL ([3-9]|[1-9][0-9])\.' <<<"$openssl_version"; then
     echo "WARNING: OpenSSL >= 3.0 not found; gateway-auto-update.sh will refuse every update until it is installed." >&2
 fi
 

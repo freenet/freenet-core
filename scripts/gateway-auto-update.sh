@@ -779,7 +779,58 @@ cleanup() {
     fi
 }
 
-# Main function
+# unit_is_loaded <unit>: ask systemd whether <unit> is loaded and usable.
+#
+# Return codes (callers MUST handle all four; 3 is never "absent"):
+#   0  LoadState=loaded
+#   1  LoadState=not-found: definitively no such unit (returned at once)
+#   2  the unit exists but cannot be used (masked, bad-setting, error, merged,
+#      stub...): returned at once, UNIT_CHECK_DETAIL names the LoadState
+#   3  UNKNOWN: systemctl kept failing or printed nothing after all retries
+# UNIT_CHECK_DETAIL always holds a human-readable reason after a non-zero return.
+#
+# Replaces `systemctl list-unit-files X | grep -q X`. Under `set -o pipefail`
+# `grep -q` exits on the first match, systemctl can die of SIGPIPE (141) before
+# finishing its output, and pipefail turned that into "unit not found" for a
+# unit that exists. That is the LIKELY cause of the false "unit file not found"
+# seen at the v0.2.172 and v0.2.167 rollouts; it was not reproduced (0/500 at
+# idle), and `2>/dev/null` also hid any transient systemctl error, so the
+# single query below plus a bounded retry covers both explanations. This is ONE unpiped query. Only stdout is
+# compared; stderr is kept apart and only logged. UNIT_CHECK_RETRIES (min 1,
+# default 3) and UNIT_CHECK_RETRY_SLEEP (default 1s) tune the retry.
+unit_is_loaded() {
+    local unit="$1" out="" err="" rc=0 attempt errf
+    local tries="${UNIT_CHECK_RETRIES:-3}"
+    [[ "$tries" =~ ^[0-9]+$ ]] && ((tries >= 1)) || tries=1
+    errf=$(mktemp 2>/dev/null) || errf=/dev/null
+    UNIT_CHECK_DETAIL=""
+    for ((attempt = 1; attempt <= tries; attempt++)); do
+        rc=0
+        out=$(systemctl show -p LoadState --value "$unit" 2>"$errf") || rc=$?
+        err=$(head -c 400 "$errf" 2>/dev/null | tr '\n\r' '  ' || true)
+        out="${out//[$'\r\n']/ }"
+        if [[ $rc -eq 0 ]]; then
+            case "$out" in
+                loaded) [[ "$errf" == /dev/null ]] || rm -f "$errf"; return 0 ;;
+                not-found)
+                    [[ "$errf" == /dev/null ]] || rm -f "$errf"
+                    UNIT_CHECK_DETAIL="LoadState=not-found"
+                    return 1 ;;
+                masked | bad-setting | error | merged | stub)
+                    [[ "$errf" == /dev/null ]] || rm -f "$errf"
+                    UNIT_CHECK_DETAIL="LoadState=$out (the unit exists but cannot be used)"
+                    echo "  unit_is_loaded($unit): $UNIT_CHECK_DETAIL" >&2
+                    return 2 ;;
+            esac
+        fi
+        UNIT_CHECK_DETAIL="systemctl show rc=$rc stdout='$out' stderr='$err'"
+        echo "  unit_is_loaded($unit): attempt $attempt/$tries: $UNIT_CHECK_DETAIL" >&2
+        if ((attempt < tries)); then sleep "${UNIT_CHECK_RETRY_SLEEP:-1}"; fi
+    done
+    [[ "$errf" == /dev/null ]] || rm -f "$errf"
+    return 3
+}
+
 # Hosts with a companion gateway (nova: freenet-gateway-2) install
 # freenet-gateway-stagger.service. The companion is deliberately NOT tied to the
 # primary's stop/start, so after a successful primary update this queues a
@@ -795,9 +846,16 @@ schedule_companion_restart() {
     if [[ "$ALL_INSTANCES" != "true" && "$SERVICE_NAME" != "freenet-gateway" ]]; then
         return 0
     fi
-    if ! systemctl list-unit-files "$stagger_unit" 2>/dev/null | grep -q "$stagger_unit"; then
-        return 0
-    fi
+    local unit_rc=0
+    unit_is_loaded "$stagger_unit" || unit_rc=$?
+    case "$unit_rc" in
+        0) ;;
+        1) return 0 ;;  # no stagger unit on this host
+        *)
+            log ERROR "Cannot queue $stagger_unit ($UNIT_CHECK_DETAIL); the companion gateway is still on the OLD binary"
+            return 1
+            ;;
+    esac
     if ! systemctl start --no-block "$stagger_unit"; then
         log ERROR "Could not queue $stagger_unit; the companion gateway is still on the OLD binary"
         return 1
@@ -805,6 +863,7 @@ schedule_companion_restart() {
     log INFO "Queued $stagger_unit: the companion gateway restarts once '$SERVICE_NAME' has been healthy for ~10 min (journalctl -u $stagger_unit)"
 }
 
+# Main function
 main() {
     log INFO "Freenet Gateway Auto-Update starting..."
 

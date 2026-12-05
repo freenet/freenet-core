@@ -773,14 +773,17 @@ small-fixture test cannot see this class at all.
 
 **The rest of `scripts/` is NOT pinned and has not been audited site by site.**
 As of #5236 the greps above return 20 scripts setting `pipefail` and ~69
-candidate sites across all of `scripts/`. Two that look worth a closer read
-when someone next touches those files, neither investigated here:
-`deploy-to-gateways.sh`'s health check pipes 100 journalctl lines into
-`grep -q` and consumes the status, and `deploy-local-gateway.sh` pipes
-`systemctl list-unit-files` (47 KB on one ordinary host, and it grows with the
-machine) into `grep -q` at five sites. Both would fail in the safe direction —
-reporting a healthy service as unhealthy — which is precisely the direction
-that survives unnoticed.
+candidate sites across all of `scripts/`. The gateway-tooling sites have since
+been fixed (v0.2.172 rollout): `deploy-local-gateway.sh` and
+`gateway-auto-update.sh` piped `systemctl list-unit-files` into `grep -q`, and a
+present unit read as missing, which aborted a deploy after the binary swap (SIGPIPE
+under `pipefail` is the likely cause; it was not reproduced, 0/500 at idle). They
+now ask one unpiped question (`unit_is_loaded`, `systemctl show -p LoadState`)
+with a bounded retry and four distinct outcomes (loaded, not-found, unusable,
+unknown), and their `launchctl list | grep -q`, `openssl version | grep -q` and
+`deploy-to-gateways.sh` journal-check, the cgroup read in `deploy-local-gateway.sh` and the `rustsec-watch.sh` self-test sites capture the output first. Keep it
+that way: do not re-pipe a command's output into `grep -q` under `pipefail`, and
+do not collapse "could not ask" into "no".
 
 
 ## A count cap enforced by REFUSAL, over entries that ordinary use refreshes

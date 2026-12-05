@@ -67,6 +67,14 @@ case "\$1" in
     echo "\$state"
     [[ "\$state" == "active" ]] && exit 0 || exit 3
     ;;
+  show)
+    # LoadState: not-found unless a test marks a unit loaded.
+    if [[ "\$*" == *LoadState* ]]; then
+      unit="\${@: -1}"
+      if [[ -f "$TMP/loaded-\$unit" ]]; then echo loaded; else echo not-found; fi
+    fi
+    exit 0 ;;
+  start) echo "\$*" >> "$TMP/started"; exit 0 ;;
   *) exit 0 ;;
 esac
 EOF
@@ -237,15 +245,24 @@ mkdir -p "$SC"
 cat > "$SC/systemctl" <<EOF
 #!/bin/bash
 case "\$1" in
-  list-unit-files) [[ -f "$SC/has-unit" ]] && echo "\$2 static"; exit 0 ;;
+  # Legacy form: emit the line, then die of SIGPIPE like systemctl under grep -q.
+  list-unit-files) [[ -f "$SC/has-unit" ]] && echo "\$2 static"; trap - PIPE; kill -PIPE \$\$ ;;
+  show)
+    n=\$(cat "$SC/calls" 2>/dev/null || echo 0); n=\$((n+1)); echo \$n > "$SC/calls"
+    if [[ -f "$SC/fail-first" && \$n -le \$(cat "$SC/fail-first") ]]; then echo "transient bus error" >&2; exit 1; fi
+    [[ -f "$SC/stderr-noise" ]] && cat "$SC/stderr-noise" >&2
+    if [[ -f "$SC/loadstate" ]]; then cat "$SC/loadstate"
+    elif [[ -f "$SC/has-unit" ]]; then echo loaded; else echo not-found; fi
+    exit 0 ;;
   start) echo "\$*" >> "$SC/started"; [[ -f "$SC/start-fails" ]] && exit 1; exit 0 ;;
 esac
 exit 0
 EOF
 chmod +x "$SC/systemctl"
-sc_reset() { rm -f "$SC/has-unit" "$SC/started" "$SC/start-fails"; }
+sc_reset() { rm -f "$SC/has-unit" "$SC/started" "$SC/start-fails" "$SC/calls" "$SC/fail-first" "$SC/loadstate" "$SC/stderr-noise" "$SC/out"; }
+export UNIT_CHECK_RETRY_SLEEP=0
 # shellcheck disable=SC2030  # subshell-local on purpose
-sc_run() { ( PATH="$SC:$PATH"; SERVICE_NAME="${1:-freenet-gateway}"; ALL_INSTANCES="${2:-false}"; schedule_companion_restart >/dev/null 2>&1 ); }
+sc_run() { ( PATH="$SC:$PATH"; SERVICE_NAME="${1:-freenet-gateway}"; ALL_INSTANCES="${2:-false}"; schedule_companion_restart >"$SC/out" 2>&1 ); }
 
 sc_reset; touch "$SC/has-unit"
 if sc_run && grep -q 'start --no-block freenet-gateway-stagger.service' "$SC/started" 2>/dev/null; then
@@ -273,6 +290,62 @@ if sc_run freenet-gateway true && grep -q 'start --no-block freenet-gateway-stag
     pass "schedule_companion_restart: --all-instances also queues the stagger"
 else
     fail "schedule_companion_restart: --all-instances deploys the primary too, so it must queue the stagger"
+fi
+
+sc_reset; touch "$SC/has-unit"; echo 1 > "$SC/fail-first"
+if sc_run && grep -q 'start --no-block freenet-gateway-stagger.service' "$SC/started" 2>/dev/null; then
+    pass "schedule_companion_restart: a transient systemctl failure is retried, unit still found"
+else
+    fail "schedule_companion_restart: one transient systemctl failure must not hide the stagger unit"
+fi
+
+sc_reset; touch "$SC/has-unit"
+if sc_run && grep -q 'start --no-block' "$SC/started" 2>/dev/null; then
+    pass "schedule_companion_restart: survives a systemctl whose list-unit-files dies of SIGPIPE"
+else
+    fail "schedule_companion_restart: SIGPIPE-prone list-unit-files must not hide the stagger unit"
+fi
+
+# UNKNOWN (systemctl keeps failing) must be loud: ERROR + return 1, bounded tries.
+sc_reset; touch "$SC/has-unit"; echo 99 > "$SC/fail-first"
+if ! sc_run && grep -q 'ERROR' "$SC/out" && grep -q 'OLD binary' "$SC/out" && [[ ! -e "$SC/started" ]] \
+    && [[ "$(cat "$SC/calls")" == "3" ]]; then
+    pass "schedule_companion_restart: unknown unit state -> ERROR + return 1 after 3 bounded tries"
+else
+    fail "schedule_companion_restart: an unknown unit state must log ERROR and return 1, not skip silently"
+fi
+sc_reset; echo 99 > "$SC/fail-first"
+if ! UNIT_CHECK_RETRIES=0 sc_run && [[ "$(cat "$SC/calls")" == "1" ]]; then
+    pass "unit check: UNIT_CHECK_RETRIES=0 makes one attempt"
+else
+    fail "unit check: UNIT_CHECK_RETRIES=0 should make exactly one attempt"
+fi
+
+# not-found: definitive, no retry, quiet skip.
+sc_reset
+if sc_run && [[ "$(cat "$SC/calls")" == "1" && ! -e "$SC/started" ]]; then
+    pass "unit check: not-found is not retried (1 call) and skips quietly"
+else
+    fail "unit check: not-found must return at once"
+fi
+
+# masked / bad-setting / error: exists but unusable -> loud failure, no retry.
+for st in masked bad-setting error; do
+    sc_reset; echo "$st" > "$SC/loadstate"
+    if ! sc_run && [[ "$(cat "$SC/calls")" == "1" ]] && grep -q "ERROR" "$SC/out" \
+        && grep -q "LoadState=$st" "$SC/out" && [[ ! -e "$SC/started" ]]; then
+        pass "unit check: LoadState=$st returns at once and fails loudly with an accurate message"
+    else
+        fail "unit check: LoadState=$st must fail at once with ERROR and its own name"
+    fi
+done
+
+# stderr noise beside a successful exit is not a bad state.
+sc_reset; touch "$SC/has-unit"; echo "Warning: unit changed on disk" > "$SC/stderr-noise"
+if sc_run && [[ "$(cat "$SC/calls")" == "1" ]] && grep -q 'start --no-block' "$SC/started" 2>/dev/null; then
+    pass "unit check: stderr noise with exit 0 still reads as loaded"
+else
+    fail "unit check: stderr noise must not hide a loaded unit"
 fi
 
 sc_reset; touch "$SC/has-unit" "$SC/start-fails"
