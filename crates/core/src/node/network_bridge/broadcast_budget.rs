@@ -54,9 +54,10 @@ use crate::util::time_source::DynTimeSource;
 ///
 /// At the default 1 MB/s peer cap this is 20,000 B/s, so a relay that ends
 /// 50 MiB in debt (one maximum-size leg) is clear again in about 44 minutes,
-/// where the former flat 4 KiB/s took about 3.6 hours (#6592). For any cap
-/// above about 20 KiB/s this share, not `NODE_CAP_SINGLE_CONTRACT_SHARE`, is
-/// the limit that binds.
+/// where the former flat 4 KiB/s took about 3.6 hours (#6592). The share
+/// binds for caps between about 200 KiB/s and 1.6 MB/s; below that the 4 KiB/s
+/// floor does, above it the 32 KiB/s ceiling. `NODE_CAP_SINGLE_CONTRACT_SHARE`
+/// binds only below about 20 KiB/s.
 ///
 /// The bound is per contract, not per node: about 50 contracts paced at the
 /// same time can claim a default peer's whole uplink (about 250 at the former
@@ -1265,9 +1266,9 @@ mod tests {
                 panic!("a full bucket must admit the first leg")
             }
         }
-        // The queue re-checks a deferred contract at least every
-        // `MAX_WAKE_POLL_INTERVAL`, which refills the bucket at the rate in
-        // force; one check here stands in for those.
+        // While a deferred contract has queued legs, the queue re-checks it
+        // at least every `MAX_WAKE_POLL_INTERVAL`, which refills the bucket
+        // at the rate in force; one check here stands in for those.
         clock.advance_time(Duration::from_secs(1000));
         let (now, rate, burst) = budget.snapshot();
         assert!(matches!(
