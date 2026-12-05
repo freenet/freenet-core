@@ -81,11 +81,11 @@ cargo run -p riverctl message send <ROOM_VK> "<message>"
 `announce-to-river.sh` never builds riverctl from a human's River checkout. On
 each run it takes a lock (`$RIVER_SRC_DIR.lock`, via `flock`; a missing
 `flock` binary is reported as such), fetches, and checks out RIVER_REF in a
-detached worktree it owns. The worktree is created at `$RIVER_SRC_DIR.new` and
+detached worktree it owns. The worktree is created at a unique `$RIVER_SRC_DIR.new.XXXXXX` and
 moved into place after a marker file (`.river-announce-worktree`) is written,
 so ownership is always recorded. It refuses any non-empty directory, or any
 checkout, that lacks the marker; an existing EMPTY directory is accepted and
-filled. It never prunes other worktree registrations of `RIVER_REPO`. Settings, via the unit's `Environment=` or
+filled. Leftover `.new.*` directories are removed only if they carry the marker. It never prunes other worktree registrations of `RIVER_REPO`. Settings, via the unit's `Environment=` or
 `/etc/freenet-release-agent/announce.env`:
 
 | Variable | Default | Meaning |

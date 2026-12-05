@@ -216,9 +216,10 @@ drop_worktree_registration() {
 # A fetch failure is NOT fatal: it is logged as "ERROR: git fetch ... failed" and
 # the last fetched ref is used (an old riverctl fails safe by refusing to write;
 # a missing announcement is worse than a slightly old tree). The fetch is
-# non-interactive and time-bounded. The worktree is created at "$RIVER_SRC_DIR.new",
-# gets its marker, and is then moved into place, so a crash never leaves a
-# registered RIVER_SRC_DIR without the marker.
+# non-interactive and time-bounded. The worktree is created at a unique
+# "$RIVER_SRC_DIR.new.XXXXXX", gets its marker, and is then moved into place, so
+# a crash never leaves a registered RIVER_SRC_DIR without the marker. Only
+# marker-carrying leftovers of ours are ever cleaned.
 RIVER_SRC_MARKER=".river-announce-worktree"
 prepare_river_src() {
     if [[ -z "$RIVER_REPO" || ! -d "$RIVER_REPO" ]]; then
@@ -250,7 +251,7 @@ prepare_river_src() {
     else
         if [[ -e "$RIVER_SRC_DIR" ]]; then
             if [[ -f "$RIVER_SRC_DIR/$RIVER_SRC_MARKER" ]]; then
-                rm -rf "$RIVER_SRC_DIR"   # ours, but its worktree link was lost
+                rm -rf "$RIVER_SRC_DIR"   # carries our marker: ours, but its worktree link was lost
             elif [[ -n "$(ls -A "$RIVER_SRC_DIR" 2>/dev/null)" ]]; then
                 log "ERROR: $RIVER_SRC_DIR exists, is not empty and was not created by this script; refusing to use it"
                 return 1
@@ -258,14 +259,25 @@ prepare_river_src() {
                 rmdir "$RIVER_SRC_DIR" || return 1   # empty: git worktree move needs it absent
             fi
         fi
+        # The path is absent now, so a registration still pointing at it is stale
+        # and dropping it loses nothing (it would otherwise block the move).
         drop_worktree_registration "$RIVER_SRC_DIR"
-        # Create at a temporary sibling, write the marker, then move into place,
-        # so a crash can never leave a registered RIVER_SRC_DIR without its
-        # marker. A leftover "$RIVER_SRC_DIR.new" is always ours (by name).
-        local tmp="$RIVER_SRC_DIR.new"
-        drop_worktree_registration "$tmp"
-        rm -rf "$tmp"
+        # Create at a unique temporary sibling, write the marker, then move into
+        # place. Leftovers of a crashed run ("$RIVER_SRC_DIR.new.*") are removed
+        # ONLY if they carry our marker; anything else at such a path is left
+        # alone and logged. We only ever drop the registration of a path we made.
+        local leftover tmp
+        for leftover in "$RIVER_SRC_DIR".new.*; do
+            [[ -d "$leftover" ]] || continue
+            if [[ -f "$leftover/$RIVER_SRC_MARKER" ]]; then
+                drop_worktree_registration "$leftover"
+                rm -rf "$leftover"
+            else
+                log "WARN: leaving $leftover alone (no $RIVER_SRC_MARKER; not created by this script)"
+            fi
+        done
         mkdir -p "$(dirname "$RIVER_SRC_DIR")"
+        tmp=$(mktemp -d "$RIVER_SRC_DIR.new.XXXXXX") || return 1
         { rgit -C "$RIVER_REPO" worktree add --quiet --detach "$tmp" "$sha" \
             && : > "$tmp/$RIVER_SRC_MARKER" \
             && rgit -C "$RIVER_REPO" worktree move "$tmp" "$RIVER_SRC_DIR"; } \

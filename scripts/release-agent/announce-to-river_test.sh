@@ -664,15 +664,33 @@ git -C "$PR/repo" worktree list --porcelain | grep -qF "$PR/other-agent2" && oth
 check "prepare_river_src: another agent's stale worktree registration is NOT pruned" "$other_after" "yes"
 git -C "$PR/repo" worktree prune
 
-# Crash recovery. (a) a crash after `worktree add` of the temporary sibling
-# leaves "$RIVER_SRC_DIR.new" registered with no marker; the next run must clean
-# it and succeed. (b) an empty directory without a marker is accepted.
+# Crash recovery and ownership of temporary paths. Leftovers named
+# "$RIVER_SRC_DIR.new.*" are removed ONLY if they carry our marker; an unrelated
+# directory or a human's worktree at such a path must survive untouched.
 rm -rf "$RIVER_SRC_DIR"; git -C "$PR/repo" worktree prune
+# (a) a human's registered worktree at ".new" and ".new.human", plus a plain dir.
 git -C "$PR/repo" worktree add -q --detach "$RIVER_SRC_DIR.new" "$human_head"
+echo precious > "$RIVER_SRC_DIR.new/human.txt"
+git -C "$PR/repo" worktree add -q --detach "$RIVER_SRC_DIR.new.human" "$human_head"
+echo precious > "$RIVER_SRC_DIR.new.human/human.txt"
+mkdir -p "$RIVER_SRC_DIR.new.plain"; echo precious > "$RIVER_SRC_DIR.new.plain/human.txt"
+# (b) a marked leftover of a crashed run of ours, registered.
+git -C "$PR/repo" worktree add -q --detach "$RIVER_SRC_DIR.new.crashed" "$human_head"
+: > "$RIVER_SRC_DIR.new.crashed/$RIVER_SRC_MARKER"
 rc=0; prepare_river_src >/dev/null 2>&1 || rc=$?
-check "prepare_river_src: recovers from a crash that left a registered .new worktree" "$rc" "0"
-check "prepare_river_src: recovery leaves the final worktree with its marker" \
-    "$([[ -f "$RIVER_SRC_DIR/$RIVER_SRC_MARKER" && ! -e "$RIVER_SRC_DIR.new" ]] && echo yes)" "yes"
+check "prepare_river_src: succeeds with unrelated .new paths around" "$rc" "0"
+check "prepare_river_src: an unmarked '.new' human worktree survives untouched" \
+    "$(cat "$RIVER_SRC_DIR.new/human.txt" 2>/dev/null) $(git -C "$PR/repo" worktree list --porcelain | grep -cxF "worktree $RIVER_SRC_DIR.new")" "precious 1"
+check "prepare_river_src: an unmarked '.new.human' worktree survives untouched" \
+    "$(cat "$RIVER_SRC_DIR.new.human/human.txt" 2>/dev/null) $(git -C "$PR/repo" worktree list --porcelain | grep -cF "$RIVER_SRC_DIR.new.human")" "precious 1"
+check "prepare_river_src: an unmarked plain '.new.plain' directory survives untouched" \
+    "$(cat "$RIVER_SRC_DIR.new.plain/human.txt" 2>/dev/null)" "precious"
+check "prepare_river_src: a marked leftover is cleaned (directory and registration)" \
+    "$([[ ! -e "$RIVER_SRC_DIR.new.crashed" ]] && ! git -C "$PR/repo" worktree list --porcelain | grep -qF "$RIVER_SRC_DIR.new.crashed" && echo yes)" "yes"
+check "prepare_river_src: the final worktree exists with its marker" \
+    "$([[ -f "$RIVER_SRC_DIR/$RIVER_SRC_MARKER" ]] && echo yes)" "yes"
+git -C "$PR/repo" worktree remove --force "$RIVER_SRC_DIR.new.human"; git -C "$PR/repo" worktree remove --force "$RIVER_SRC_DIR.new"
+rm -rf "$RIVER_SRC_DIR.new.plain"
 git -C "$PR/repo" worktree remove --force "$RIVER_SRC_DIR"
 mkdir -p "$RIVER_SRC_DIR"
 rc=0; prepare_river_src >/dev/null 2>&1 || rc=$?
