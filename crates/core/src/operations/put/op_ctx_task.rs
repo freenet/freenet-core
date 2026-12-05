@@ -6363,6 +6363,7 @@ where
     let stream_data = match stream_handle.assemble().await {
         Ok(data) => data,
         Err(err) => {
+            stream_handle.cancel();
             tracing::error!(
                 tx = %incoming_tx,
                 %stream_id,

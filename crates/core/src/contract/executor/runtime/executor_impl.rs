@@ -3553,9 +3553,9 @@ where
             }
 
             let mut failures = Vec::with_capacity(32);
-            // Clients whose notification was dropped because their channel was
-            // full. Their cached summary is invalidated below so the NEXT
-            // notification is sent as full state — see the `Full` arm (#4681).
+            // Clients whose cached summary must be invalidated to `None` so
+            // subsequent notifications send full state: clients whose channel
+            // was full (#4681), or whose `get_state_delta` failed.
             let mut resync_clients: Vec<ClientId> = Vec::new();
             let mut delta_computations = 0usize;
             // Pre-allocate full state once for subscribers that don't get deltas
@@ -3572,14 +3572,23 @@ where
                         if let Some(m) = exec_metrics {
                             m.record_delta_wasm_uncached();
                         }
-                        self.runtime
+                        match self
+                            .runtime
                             .get_state_delta(&key, params, new_state, summary)
-                            .map_err(|err| {
-                                tracing::error!("{err}");
-                                ExecutorError::execution(err, Some(InnerOpError::Upsert(key)))
-                            })?
-                            .to_owned()
-                            .into()
+                        {
+                            Ok(delta) => delta.to_owned().into(),
+                            Err(err) => {
+                                resync_clients.push(*peer_key);
+                                tracing::warn!(
+                                    client = %peer_key,
+                                    contract = %key,
+                                    error = %err,
+                                    "Failed to compute state delta for subscriber (shared storage); \
+                                     clearing cached summary and falling back to full state"
+                                );
+                                UpdateData::State(full_state.clone())
+                            }
+                        }
                     }
                     Some(_) => {
                         // Delta computation cap reached: send full state instead of
@@ -3648,9 +3657,9 @@ where
                 }
             }
 
-            // Force a full-state resync for every client whose notification was
-            // dropped by a full channel (#4681). The summary is set to `None`
-            // rather than removed so the client stays registered; the
+            // Force full-state resync for every client whose channel was full
+            // (#4681) or whose `get_state_delta` failed. Setting the summary to
+            // `None` rather than removing it keeps the client registered; the
             // delta/full-state match above reads `None` as "send full state".
             if !resync_clients.is_empty() {
                 if let Some(mut contract_summaries) = shared_summaries.get_mut(&instance_id) {
@@ -3737,8 +3746,9 @@ where
 
             let mut failures = Vec::with_capacity(32);
             // See the shared arm: clients whose notification a full channel
-            // dropped, whose cached summary is invalidated so the next update
-            // resyncs them with full state (#4681).
+            // Clients whose cached summary is invalidated so future updates
+            // send full state (channel-full drops per #4681, or `get_state_delta`
+            // failures).
             let mut resync_clients: Vec<ClientId> = Vec::new();
             let mut delta_computations = 0usize;
             // Pre-allocate full state once for subscribers that don't get deltas
@@ -3754,14 +3764,23 @@ where
                         if let Some(m) = exec_metrics {
                             m.record_delta_wasm_uncached();
                         }
-                        self.runtime
+                        match self
+                            .runtime
                             .get_state_delta(&key, params, new_state, &*summary)
-                            .map_err(|err| {
-                                tracing::error!("{err}");
-                                ExecutorError::execution(err, Some(InnerOpError::Upsert(key)))
-                            })?
-                            .to_owned()
-                            .into()
+                        {
+                            Ok(delta) => delta.to_owned().into(),
+                            Err(err) => {
+                                resync_clients.push(*peer_key);
+                                tracing::warn!(
+                                    client = %peer_key,
+                                    contract = %key,
+                                    error = %err,
+                                    "Failed to compute state delta for subscriber; \
+                                     clearing cached summary and falling back to full state"
+                                );
+                                UpdateData::State(full_state.clone())
+                            }
+                        }
                     }
                     Some(_) => {
                         tracing::debug!(
@@ -3817,7 +3836,8 @@ where
                 }
             }
 
-            // Full-channel resync, local twin of the shared arm (#4681).
+            // Full-state resync (channel-full drops and delta errors), local
+            // twin of the shared arm.
             for client in &resync_clients {
                 if let Some(summary) = summaries.get_mut(client) {
                     *summary = None;

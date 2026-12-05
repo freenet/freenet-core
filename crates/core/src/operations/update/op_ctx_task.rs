@@ -2412,7 +2412,19 @@ async fn drive_relay_broadcast_to(
             // the downstream branch logic is untouched.
             let queue_full = err.is_contract_queue_full() || err.is_scheduler_timeout();
 
-            if is_delta && !queue_full {
+            if err.is_missing_contract_parameters() && !queue_full {
+                // Missing contract parameters (e.g. parameters never stored or
+                // contract evicted concurrently): a `ResyncRequest` cannot heal
+                // this because `ResyncResponse` carries only state + summary
+                // (never code or parameters). Route to `try_auto_fetch_contract`,
+                // which fetches full code + parameters when the contract is
+                // still in use and stays quiet when it was evicted (#4473).
+                op_manager.try_auto_fetch_contract(
+                    &key,
+                    sender_addr,
+                    AutoFetchReason::InboundRelay,
+                );
+            } else if is_delta && !queue_full && op_manager.ring.may_merge_relayed_update(&key) {
                 // #5510: count THIS cause at the branch that DECIDES it, which
                 // is here — above the emit cap, not inside it.
                 //
@@ -2520,17 +2532,21 @@ async fn drive_relay_broadcast_to(
             } else if queue_full {
                 // Issue #4857: a queue-full drop is SILENT — the sender cached
                 // our summary on send-Ok and will never re-send the dropped
-                // change. Emit a rate-limited ResyncRequest so it re-syncs. The
-                // auto-fetch branch stays suppressed on queue-full (we already
-                // hold the contract). Shared with the streaming driver.
-                send_dropped_broadcast_resync_request(
-                    op_manager,
-                    key,
-                    sender_addr,
-                    incoming_tx,
-                    DroppedBroadcastReason::QueueFull,
-                )
-                .await;
+                // change. Emit a rate-limited ResyncRequest so it re-syncs
+                // (guarded on still hosting/using the contract so an evicted
+                // contract never emits a futile ResyncRequest). The auto-fetch
+                // branch stays suppressed on queue-full (we already hold the
+                // contract). Shared with the streaming driver.
+                if op_manager.ring.may_merge_relayed_update(&key) {
+                    send_dropped_broadcast_resync_request(
+                        op_manager,
+                        key,
+                        sender_addr,
+                        incoming_tx,
+                        DroppedBroadcastReason::QueueFull,
+                    )
+                    .await;
+                }
             }
             return Err(err);
         }
@@ -2941,6 +2957,29 @@ async fn drive_relay_request_update_streaming(
         "UPDATE relay (driver streaming): processing RequestUpdateStreaming"
     );
 
+    // Validate advertised `total_size` BEFORE claiming the stream.
+    // `UpdateStreamingPayload` carries `related_contracts` (up to
+    // `WEBSOCKET_MAX_MESSAGE_SIZE` = 100 MiB) plus `value` (up to
+    // `MAX_STATE_SIZE` = 50 MiB), so its wire ceiling is
+    // `MAX_STREAM_TOTAL_BYTES` (158 MiB, see `streaming.rs`).
+    let max_update_stream_bytes =
+        crate::transport::peer_connection::streaming::MAX_STREAM_TOTAL_BYTES;
+    if total_size == 0 || total_size > max_update_stream_bytes {
+        op_manager
+            .orphan_stream_registry()
+            .abandon_claim(sender_addr, stream_id);
+        tracing::warn!(
+            tx = %incoming_tx,
+            contract = %key,
+            %stream_id,
+            total_size,
+            max_bytes = max_update_stream_bytes,
+            sender = %sender_addr,
+            "UPDATE relay (driver streaming): rejecting invalid RequestUpdateStreaming advertised total_size"
+        );
+        return Err(OpError::invalid_transition(incoming_tx));
+    }
+
     // Step 1: claim stream.
     let stream_handle = match op_manager
         .orphan_stream_registry()
@@ -2967,7 +3006,27 @@ async fn drive_relay_request_update_streaming(
         }
     };
 
-    // Step 2: assemble stream.
+    // Verify transport stream length BEFORE awaiting assembly so a peer cannot
+    // advertise a small `total_size` in the control header while streaming a
+    // larger payload on `stream_id`.
+    let handle_bytes = stream_handle.total_bytes();
+    if handle_bytes != total_size || handle_bytes > max_update_stream_bytes {
+        stream_handle.cancel();
+        tracing::warn!(
+            tx = %incoming_tx,
+            contract = %key,
+            %stream_id,
+            handle_bytes,
+            advertised = total_size,
+            sender = %sender_addr,
+            "UPDATE relay (driver streaming): RequestUpdateStreaming stream length mismatches advertised total_size"
+        );
+        return Err(OpError::invalid_transition(incoming_tx));
+    }
+
+    // Step 2: assemble stream, then drop `stream_handle` immediately so the
+    // transport buffer and connection `InboundStreamBudget` charge are freed
+    // before deserialization and WASM merge.
     let stream_data = match stream_handle.assemble().await {
         Ok(data) => {
             tracing::debug!(
@@ -2980,6 +3039,7 @@ async fn drive_relay_request_update_streaming(
             data
         }
         Err(e) => {
+            stream_handle.cancel();
             tracing::error!(
                 tx = %incoming_tx,
                 %stream_id,
@@ -2989,9 +3049,31 @@ async fn drive_relay_request_update_streaming(
             return Err(OpError::StreamCancelled);
         }
     };
+    drop(stream_handle);
 
-    // Step 3: deserialize payload.
-    let payload: UpdateStreamingPayload = match bincode::deserialize(&stream_data) {
+    if stream_data.len() as u64 != total_size {
+        tracing::warn!(
+            tx = %incoming_tx,
+            contract = %key,
+            %stream_id,
+            assembled = stream_data.len(),
+            expected = total_size,
+            sender = %sender_addr,
+            "UPDATE relay (driver streaming): RequestUpdateStreaming assembled size mismatches advertised total_size"
+        );
+        return Err(OpError::invalid_transition(incoming_tx));
+    }
+
+    // Step 3: bounded bincode deserialize (rejecting trailing garbage), then
+    // drop `stream_data` immediately so the raw wire buffer is not retained on
+    // this async frame across forwarding or WASM merge.
+    use bincode::Options;
+    let payload: UpdateStreamingPayload = match bincode::DefaultOptions::new()
+        .with_fixint_encoding()
+        .reject_trailing_bytes()
+        .with_limit(stream_data.len() as u64)
+        .deserialize(&stream_data)
+    {
         Ok(p) => p,
         Err(e) => {
             tracing::error!(
@@ -3002,11 +3084,25 @@ async fn drive_relay_request_update_streaming(
             return Err(OpError::invalid_transition(incoming_tx));
         }
     };
+    drop(stream_data);
 
     let UpdateStreamingPayload {
         related_contracts,
         value,
     } = payload;
+
+    if value.size() > crate::wasm_runtime::MAX_STATE_SIZE {
+        tracing::warn!(
+            tx = %incoming_tx,
+            contract = %key,
+            %stream_id,
+            state_bytes = value.size(),
+            limit_bytes = crate::wasm_runtime::MAX_STATE_SIZE,
+            sender = %sender_addr,
+            "UPDATE relay (driver streaming): rejecting oversized RequestUpdateStreaming state"
+        );
+        return Err(OpError::invalid_transition(incoming_tx));
+    }
 
     if !op_manager.ring.may_merge_relayed_update(&key) {
         tracing::debug!(
@@ -3591,15 +3687,18 @@ async fn apply_streaming_broadcast(
                 // the sender believing we are current while our subsequent CRDT
                 // deltas merge onto a diverged base WITHOUT error — the
                 // delta-apply-failure heal never fires. Emit the same
-                // rate-limited ResyncRequest as the non-streaming path.
-                send_dropped_broadcast_resync_request(
-                    op_manager,
-                    key,
-                    sender_addr,
-                    incoming_tx,
-                    DroppedBroadcastReason::QueueFull,
-                )
-                .await;
+                // rate-limited ResyncRequest as the non-streaming path when the
+                // contract is still hosted or in use.
+                if op_manager.ring.may_merge_relayed_update(&key) {
+                    send_dropped_broadcast_resync_request(
+                        op_manager,
+                        key,
+                        sender_addr,
+                        incoming_tx,
+                        DroppedBroadcastReason::QueueFull,
+                    )
+                    .await;
+                }
             }
             return Err(err);
         }
@@ -5294,6 +5393,9 @@ mod tests {
         /// idempotent re-apply). The state did NOT advance, so the contract-side
         /// backoff clear must NOT fire (#4864 round-5 item 4).
         SuccessNoChange,
+        /// Fail with `missing contract parameters` (e.g., params missing or
+        /// concurrently reclaimed).
+        MissingParams,
     }
 
     /// Build a node whose stand-in contract handler resolves every DELTA
@@ -5392,6 +5494,17 @@ mod tests {
                                 DeltaOutcome::SuccessNoChange => {
                                     ContractHandlerEvent::UpdateResponse {
                                         new_value: Ok(WrappedState::from(vec![1u8, 2, 3])),
+                                        state_changed: false,
+                                    }
+                                }
+                                DeltaOutcome::MissingParams => {
+                                    ContractHandlerEvent::UpdateResponse {
+                                        new_value: Err(crate::contract::ExecutorError::request(
+                                            freenet_stdlib::client_api::ContractError::Put {
+                                                key,
+                                                cause: "missing contract parameters".into(),
+                                            },
+                                        )),
                                         state_changed: false,
                                     }
                                 }
@@ -5844,6 +5957,321 @@ mod tests {
             update_queries.load(Ordering::Relaxed),
             0,
             "none of the rejected DoS inputs may invoke WASM"
+        );
+    }
+
+    /// Regression test: when a relayed DELTA update fails with
+    /// "missing contract parameters", `drive_relay_broadcast_to` must NOT emit
+    /// a `ResyncRequest` (which carries only state+summary, never params) and
+    /// instead must route to `try_auto_fetch_contract` (which fetches full code
+    /// and parameters when the contract is in use, and stays quiet when not).
+    #[tokio::test(flavor = "current_thread")]
+    async fn drive_relay_broadcast_to_delta_missing_params_auto_fetches_instead_of_resync() {
+        let (op_manager, mut rx, _update_queries, _guard) =
+            build_broadcast_test_node("delta-missing-params", DeltaOutcome::MissingParams).await;
+        let key = ContractKey::from_id_and_code(
+            ContractInstanceId::new([191u8; 32]),
+            CodeHash::new([192u8; 32]),
+        );
+        host_for_test(&op_manager, key);
+        // Mark contract in-use with a local client so auto-fetch is armed.
+        op_manager
+            .ring
+            .add_client_subscription(key.id(), crate::client_events::ClientId::next());
+        let (sender_addr, _peer_key) = connect_test_peer(&op_manager, 19191, 0.42);
+
+        let res = drive_relay_broadcast_to(
+            &op_manager,
+            Transaction::new::<UpdateMsg>(),
+            key,
+            DeltaOrFullState::Delta(vec![1u8, 2, 3]),
+            Vec::new(),
+            sender_addr,
+            crate::ring::broadcast_coverage::CoveredPeers::empty(),
+            false,
+        )
+        .await;
+        assert!(res.is_err(), "missing params update must return Err");
+
+        // Must NOT record an outstanding ResyncRequest or send ResyncRequest.
+        assert!(
+            !op_manager
+                .ring
+                .outstanding_resync_requests
+                .is_outstanding(*key.id(), sender_addr),
+            "delta missing-params failure must not emit ResyncRequest (ResyncResponse has no params)"
+        );
+        while let Ok(ev) = rx.notifications_receiver.try_recv() {
+            assert!(
+                !matches!(
+                    ev,
+                    either::Right(crate::message::NodeEvent::SendInterestMessage {
+                        message: crate::message::InterestMessage::ResyncRequest { .. },
+                        ..
+                    })
+                ),
+                "unexpected ResyncRequest emitted on missing contract parameters"
+            );
+        }
+        // Must have attempted auto-fetch (recorded in pending_contract_fetches).
+        assert!(
+            op_manager.pending_contract_fetches.contains_key(key.id()),
+            "delta missing-params on an in-use contract must trigger try_auto_fetch_contract"
+        );
+
+        // 2. Missing-params delta on a hosted-but-NOT-in-use contract must stay
+        //    quiet: no ResyncRequest AND no auto-fetch (#4473).
+        let key_quiet = ContractKey::from_id_and_code(
+            ContractInstanceId::new([195u8; 32]),
+            CodeHash::new([196u8; 32]),
+        );
+        host_for_test(&op_manager, key_quiet);
+        let res_quiet = drive_relay_broadcast_to(
+            &op_manager,
+            Transaction::new::<UpdateMsg>(),
+            key_quiet,
+            DeltaOrFullState::Delta(vec![4u8, 5, 6]),
+            Vec::new(),
+            sender_addr,
+            crate::ring::broadcast_coverage::CoveredPeers::empty(),
+            false,
+        )
+        .await;
+        assert!(res_quiet.is_err());
+        assert!(
+            !op_manager
+                .ring
+                .outstanding_resync_requests
+                .is_outstanding(*key_quiet.id(), sender_addr),
+            "non-in-use missing-params delta must not emit ResyncRequest"
+        );
+        assert!(
+            !op_manager
+                .pending_contract_fetches
+                .contains_key(key_quiet.id()),
+            "non-in-use missing-params delta must not trigger auto-fetch"
+        );
+        assert!(
+            drain_resync_targets(&mut rx, key_quiet).is_empty(),
+            "non-in-use missing-params delta must emit no ResyncRequest event"
+        );
+    }
+
+    /// Regression test: if a contract is concurrently evicted while a delta
+    /// `UpdateQuery` is in flight and that delta fails with a normal merge
+    /// error, `drive_relay_broadcast_to` must NOT emit a `ResyncRequest` for
+    /// the now-unhosted contract.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn drive_relay_broadcast_to_concurrent_eviction_suppresses_resync_request() {
+        let config_args = crate::config::ConfigArgs {
+            id: Some("delta-evict-suppress-resync".to_string()),
+            mode: Some(crate::contract::OperationMode::Local),
+            ..Default::default()
+        };
+        let node_config =
+            crate::node::NodeConfig::new(config_args.build().await.expect("build Config"))
+                .await
+                .expect("build NodeConfig");
+        let (mut rx, notification_tx) = crate::node::event_loop_notification_channel();
+        let (ops_ch_channel, mut ch_channel, _wait_for_event) =
+            crate::contract::contract_handler_channel();
+        let connection_manager = crate::ring::ConnectionManager::new(&node_config);
+        let (result_router_tx, _result_router_rx) = tokio::sync::mpsc::channel(100);
+        let task_monitor = crate::node::background_task_monitor::BackgroundTaskMonitor::new();
+        let op_manager = std::sync::Arc::new(
+            crate::node::OpManager::new(
+                notification_tx,
+                ops_ch_channel,
+                &node_config,
+                crate::tracing::DynamicRegister::new(vec![]),
+                connection_manager,
+                result_router_tx,
+                &task_monitor,
+            )
+            .expect("build OpManager"),
+        );
+        op_manager.ring.attach_op_manager(&op_manager);
+        op_manager
+            .ring
+            .connection_manager
+            .set_own_addr_local_for_test("127.0.0.1:19400".parse().unwrap());
+
+        let key = ContractKey::from_id_and_code(
+            ContractInstanceId::new([197u8; 32]),
+            CodeHash::new([198u8; 32]),
+        );
+        host_for_test(&op_manager, key);
+        // Age past COST_RATE_MIN_WINDOW so cost eviction can shed `key` mid-UpdateQuery.
+        tokio::time::advance(std::time::Duration::from_secs(310)).await;
+        let (sender_addr, _peer_key) = connect_test_peer(&op_manager, 19401, 0.42);
+
+        // Stand-in handler that evicts the contract mid-UpdateQuery and returns
+        // a normal delta rejection error.
+        let op_mgr_for_handler = op_manager.clone();
+        let _handler = tokio::spawn(async move {
+            while let Ok((id, ev, _prio)) = ch_channel.recv_from_sender().await {
+                if let ContractHandlerEvent::UpdateQuery { key: k, .. } = ev {
+                    let evicted = op_mgr_for_handler.ring.trigger_cost_eviction_for_test(&k);
+                    assert_eq!(evicted, 1, "expected mid-flight cost eviction");
+                    let resp = ContractHandlerEvent::UpdateResponse {
+                        new_value: Err(crate::contract::ExecutorError::request(
+                            freenet_stdlib::client_api::RequestError::ContractError(
+                                freenet_stdlib::client_api::ContractError::Update {
+                                    key: k,
+                                    cause: "execution error: invalid delta".into(),
+                                },
+                            ),
+                        )),
+                        state_changed: false,
+                    };
+                    if ch_channel.send_to_sender(id, resp).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+
+        let res = drive_relay_broadcast_to(
+            &op_manager,
+            Transaction::new::<UpdateMsg>(),
+            key,
+            DeltaOrFullState::Delta(vec![7u8, 8, 9]),
+            Vec::new(),
+            sender_addr,
+            crate::ring::broadcast_coverage::CoveredPeers::empty(),
+            false,
+        )
+        .await;
+        assert!(res.is_err());
+        assert!(!op_manager.ring.may_merge_relayed_update(&key));
+        assert!(
+            !op_manager
+                .ring
+                .outstanding_resync_requests
+                .is_outstanding(*key.id(), sender_addr),
+            "evicted contract must not record an outstanding ResyncRequest"
+        );
+        assert!(
+            drain_resync_targets(&mut rx, key).is_empty(),
+            "evicted contract must not emit a ResyncRequest"
+        );
+    }
+
+    /// Regression test: `drive_relay_request_update_streaming` must enforce
+    /// `total_size` and `stream_handle.total_bytes()` bounds before assembly,
+    /// reject oversized inner state payloads, and cancel the stream handle on
+    /// mismatch or assembly error so inbound stream buffers are released
+    /// immediately.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn drive_relay_request_update_streaming_enforces_size_and_cancels_on_error() {
+        let (op_manager, _rx, _update_queries, _guard) =
+            build_broadcast_test_node("req-upd-stream-bounds", DeltaOutcome::Success).await;
+        let key = ContractKey::from_id_and_code(
+            ContractInstanceId::new([193u8; 32]),
+            CodeHash::new([194u8; 32]),
+        );
+        let sender_addr: SocketAddr = "127.0.0.1:19393".parse().unwrap();
+
+        // 0a. total_size == 0 is rejected before claiming and abandons/cancels any parked orphan.
+        let sid_zero = crate::transport::peer_connection::StreamId::next();
+        let handle_zero =
+            crate::transport::peer_connection::streaming::StreamHandle::new(sid_zero, 64);
+        op_manager.orphan_stream_registry().register_test_orphan(
+            sender_addr,
+            sid_zero,
+            handle_zero.clone(),
+        );
+        let res_zero = drive_relay_request_update_streaming(
+            &op_manager,
+            Transaction::new::<UpdateMsg>(),
+            key,
+            sid_zero,
+            0,
+            sender_addr,
+        )
+        .await;
+        assert!(res_zero.is_err(), "total_size == 0 must be rejected");
+        assert!(
+            handle_zero.is_cancelled(),
+            "parked orphan handle must be cancelled via abandon_claim when total_size == 0"
+        );
+
+        // 0b. total_size > MAX_STREAM_TOTAL_BYTES is rejected before claiming and cancels parked orphan.
+        let sid_over = crate::transport::peer_connection::StreamId::next();
+        let handle_over =
+            crate::transport::peer_connection::streaming::StreamHandle::new(sid_over, 64);
+        op_manager.orphan_stream_registry().register_test_orphan(
+            sender_addr,
+            sid_over,
+            handle_over.clone(),
+        );
+        let res_over = drive_relay_request_update_streaming(
+            &op_manager,
+            Transaction::new::<UpdateMsg>(),
+            key,
+            sid_over,
+            crate::transport::peer_connection::streaming::MAX_STREAM_TOTAL_BYTES + 1,
+            sender_addr,
+        )
+        .await;
+        assert!(
+            res_over.is_err(),
+            "total_size > MAX_STREAM_TOTAL_BYTES must be rejected"
+        );
+        assert!(
+            handle_over.is_cancelled(),
+            "parked orphan handle must be cancelled via abandon_claim when total_size exceeds ceiling"
+        );
+
+        // 1. Mismatched stream_handle.total_bytes() vs advertised total_size cancels handle.
+        let sid_mismatch = crate::transport::peer_connection::StreamId::next();
+        let handle_mismatch =
+            crate::transport::peer_connection::streaming::StreamHandle::new(sid_mismatch, 1024);
+        op_manager.orphan_stream_registry().register_test_orphan(
+            sender_addr,
+            sid_mismatch,
+            handle_mismatch.clone(),
+        );
+        let res_mismatch = drive_relay_request_update_streaming(
+            &op_manager,
+            Transaction::new::<UpdateMsg>(),
+            key,
+            sid_mismatch,
+            2048,
+            sender_addr,
+        )
+        .await;
+        assert!(
+            res_mismatch.is_err(),
+            "mismatched stream_handle.total_bytes() must be rejected"
+        );
+        assert!(
+            handle_mismatch.is_cancelled(),
+            "mismatched stream handle must be cancelled"
+        );
+
+        // 2. Assembly failure (inactivity timeout) cancels the handle.
+        let sid_timeout = crate::transport::peer_connection::StreamId::next();
+        let handle_timeout =
+            crate::transport::peer_connection::streaming::StreamHandle::new(sid_timeout, 2048);
+        op_manager.orphan_stream_registry().register_test_orphan(
+            sender_addr,
+            sid_timeout,
+            handle_timeout.clone(),
+        );
+        let res_timeout = drive_relay_request_update_streaming(
+            &op_manager,
+            Transaction::new::<UpdateMsg>(),
+            key,
+            sid_timeout,
+            2048,
+            sender_addr,
+        )
+        .await;
+        assert!(res_timeout.is_err(), "assembly timeout must return Err");
+        assert!(
+            handle_timeout.is_cancelled(),
+            "stream handle must be cancelled on assembly error"
         );
     }
 

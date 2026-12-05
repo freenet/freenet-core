@@ -783,6 +783,12 @@ pub(crate) fn reclaim_evicted_contract(
     // skips, so doing it here, before the bytes are (or are not) deleted, is
     // safe. See `crate::ring::applied_payloads`.
     op_manager.ring.applied_payloads.reset(&key);
+    if !op_manager.ring.may_merge_relayed_update(&key) {
+        op_manager
+            .ring
+            .outstanding_resync_requests
+            .remove_contract(*key.id());
+    }
 
     // Disk reclamation after hosting-cache eviction is what makes the hosting
     // budget a real disk bound, so it is NOT background-tier: `Background`
@@ -1675,6 +1681,21 @@ mod reclaim_retraction_pin_tests {
         assert!(
             !code.contains(&["Priority::Back", "ground"].concat()),
             "EvictContract enforces a resource bound and must never be Background"
+        );
+    }
+
+    #[test]
+    fn reclaim_evicted_contract_clears_outstanding_resync_requests_when_unhosted() {
+        let src = include_str!("operations.rs");
+        let needle = ["fn ", "reclaim_evicted_contract("].concat();
+        let code = extract_fn_code(src, &needle);
+        assert!(
+            code.contains("outstanding_resync_requests")
+                && code.contains(".remove_contract(*key.id())")
+                && code.contains("!op_manager.ring.may_merge_relayed_update(&key)"),
+            "`reclaim_evicted_contract` must clear `outstanding_resync_requests` for \
+             evicted contracts when `!may_merge_relayed_update(&key)` so in-flight \
+             ResyncResponses arriving post-eviction are dropped cleanly"
         );
     }
 

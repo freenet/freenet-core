@@ -527,6 +527,23 @@ impl OutstandingResyncRequests {
             .is_some_and(|emitted| now.saturating_duration_since(*emitted) <= self.ttl)
     }
 
+    /// Remove all outstanding `ResyncRequest` entries for `contract` (called
+    /// when a contract is evicted so in-flight `ResyncResponse`s arriving after
+    /// eviction are dropped cleanly instead of failing with missing parameters).
+    pub fn remove_contract(&self, contract: ContractInstanceId) {
+        if self.size.load(Ordering::Relaxed) == 0 {
+            return;
+        }
+        self.entries.retain(|(c, _), _| {
+            if *c == contract {
+                self.size.fetch_sub(1, Ordering::Relaxed);
+                false
+            } else {
+                true
+            }
+        });
+    }
+
     /// Drop entries older than [`outstanding_reap_age`]. Call from the Ring
     /// reaper so a burst of requests whose responses never arrive cannot pin
     /// memory indefinitely.
@@ -1071,5 +1088,32 @@ mod tests {
         ts.advance_time(Duration::from_secs(10));
         l.cleanup();
         assert_eq!(l.len(), 1, "recently-used key must be preserved");
+    }
+
+    #[test]
+    fn outstanding_remove_contract_clears_all_peers_and_keeps_size_accurate() {
+        let ts = SharedMockTimeSource::new();
+        let map = new_outstanding_resync_requests(Arc::new(ts));
+        let c1 = mk_contract(1);
+        let c2 = mk_contract(2);
+        let p1 = mk_peer(1);
+        let p2 = mk_peer(2);
+
+        assert!(map.record(c1, p1));
+        assert!(map.record(c1, p2));
+        assert!(map.record(c2, p1));
+        assert_eq!(map.len(), 3);
+        assert_eq!(map.size.load(Ordering::Relaxed), 3);
+
+        map.remove_contract(c1);
+        assert_eq!(map.len(), 1);
+        assert_eq!(map.size.load(Ordering::Relaxed), 1);
+        assert!(!map.is_outstanding(c1, p1));
+        assert!(!map.is_outstanding(c1, p2));
+        assert!(!map.consume(c1, p1, 100));
+        assert!(map.is_outstanding(c2, p1));
+        assert!(map.consume(c2, p1, 100));
+        assert_eq!(map.len(), 0);
+        assert_eq!(map.size.load(Ordering::Relaxed), 0);
     }
 }

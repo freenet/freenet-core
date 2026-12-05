@@ -6497,6 +6497,21 @@ async fn handle_interest_sync_message(
                 return None;
             }
 
+            // Guard against concurrent eviction between `ResyncRequest` emit (or
+            // `consume`) and `UpdateQuery`: applying state to an already-evicted
+            // contract would either bump its state_generation (blocking disk
+            // reclamation in `RuntimePool::remove_contract`) or fail with
+            // missing parameters and upsert a stale peer summary.
+            if !op_manager.ring.may_merge_relayed_update(&key) {
+                tracing::debug!(
+                    from = %source,
+                    contract = %key,
+                    event = "resync_dropped_unhosted",
+                    "ResyncResponse dropped: contract is no longer hosted or in use"
+                );
+                return None;
+            }
+
             // Deliberately NOT gated by the applied-payload record
             // (`crate::ring::applied_payloads`) either. This node requested
             // this response because its state differs from the sender's, and a
@@ -6596,6 +6611,27 @@ async fn handle_interest_sync_message(
                         changed = false,
                         "ResyncResponse state unchanged (already had this state)"
                     );
+                }
+                Ok(ContractHandlerEvent::UpdateResponse {
+                    new_value: Err(err),
+                    ..
+                }) if err.is_missing_contract_parameters() => {
+                    tracing::warn!(
+                        from = %source,
+                        contract = %key,
+                        event = "resync_missing_params",
+                        error = %err,
+                        "ResyncResponse failed due to missing contract parameters; triggering auto-fetch if in use"
+                    );
+                    if op_manager.ring.contract_in_use(&key) {
+                        op_manager.try_auto_fetch_contract(
+                            &key,
+                            source,
+                            crate::operations::update::AutoFetchReason::InboundRelay,
+                        );
+                    } else if !op_manager.ring.may_merge_relayed_update(&key) {
+                        return None;
+                    }
                 }
                 Ok(other) => {
                     // Display, not Debug, for `other` — `?other` Debug-prints
@@ -10395,6 +10431,12 @@ mod tests {
         );
         let source: SocketAddr = "127.0.0.1:15300".parse().unwrap();
         let state_bytes = vec![7u8, 7, 7];
+        let _ = op_manager.ring.host_contract(
+            key,
+            state_bytes.len() as u64,
+            crate::ring::AccessType::Get,
+            crate::ring::HostingCause::Other,
+        );
         let set = &op_manager.ring.applied_payloads;
         set.record_absorbed(&key, set.payload_hash(false, &state_bytes));
         assert!(set.contains(&key, set.payload_hash(false, &state_bytes)));
@@ -10511,6 +10553,12 @@ mod tests {
             freenet_stdlib::prelude::CodeHash::new([205u8; 32]),
         );
         let source: SocketAddr = "127.0.0.1:15300".parse().unwrap();
+        let _ = op_manager.ring.host_contract(
+            key,
+            3,
+            crate::ring::AccessType::Get,
+            crate::ring::HostingCause::Other,
+        );
 
         // Seed the outstanding entry: WE sent a ResyncRequest to `source` for
         // `key`, so the incoming response is solicited.
@@ -10591,6 +10639,255 @@ mod tests {
             crate::config::GlobalTestMetrics::resync_responses_unsolicited(),
             1,
             "the replayed response must be counted as an unsolicited drop (#4864 round-8)"
+        );
+    }
+
+    /// Regression test: a solicited `ResyncResponse` whose contract was
+    /// concurrently evicted (`!may_merge_relayed_update`) must be dropped before
+    /// `UpdateQuery` so it neither bumps `state_generation` (blocking disk
+    /// reclamation) nor upserts a stale peer summary.
+    #[tokio::test]
+    async fn resync_response_dropped_when_contract_unhosted() {
+        use crate::contract::ContractHandlerEvent;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let config_args = crate::config::ConfigArgs {
+            id: Some("resync-resp-unhosted-drop".to_string()),
+            mode: Some(crate::contract::OperationMode::Local),
+            ..Default::default()
+        };
+        let node_config = NodeConfig::new(config_args.build().await.expect("build Config"))
+            .await
+            .expect("build NodeConfig");
+        let (_notification_rx, notification_tx) = crate::node::event_loop_notification_channel();
+        let (ops_ch_channel, mut ch_channel, _wait_for_event) =
+            crate::contract::contract_handler_channel();
+        let connection_manager = crate::ring::ConnectionManager::new(&node_config);
+        let (result_router_tx, _result_router_rx) = tokio::sync::mpsc::channel(100);
+        let task_monitor = crate::node::background_task_monitor::BackgroundTaskMonitor::new();
+        let op_manager = std::sync::Arc::new(
+            crate::node::OpManager::new(
+                notification_tx,
+                ops_ch_channel,
+                &node_config,
+                crate::tracing::DynamicRegister::new(vec![]),
+                connection_manager,
+                result_router_tx,
+                &task_monitor,
+            )
+            .expect("build OpManager"),
+        );
+        op_manager.ring.attach_op_manager(&op_manager);
+        op_manager
+            .ring
+            .connection_manager
+            .set_own_addr_local_for_test("127.0.0.1:14301".parse().unwrap());
+
+        let update_query_seen = std::sync::Arc::new(AtomicBool::new(false));
+        let handler_flag = update_query_seen.clone();
+        let _handler = tokio::spawn(async move {
+            while let Ok((id, ev, _priority)) = ch_channel.recv_from_sender().await {
+                if let ContractHandlerEvent::UpdateQuery { .. } = ev {
+                    handler_flag.store(true, Ordering::SeqCst);
+                    if ch_channel
+                        .send_to_sender(
+                            id,
+                            ContractHandlerEvent::UpdateResponse {
+                                new_value: Ok(freenet_stdlib::prelude::WrappedState::new(vec![1])),
+                                state_changed: true,
+                            },
+                        )
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            }
+        });
+
+        let key = freenet_stdlib::prelude::ContractKey::from_id_and_code(
+            freenet_stdlib::prelude::ContractInstanceId::new([206u8; 32]),
+            freenet_stdlib::prelude::CodeHash::new([207u8; 32]),
+        );
+        let source: SocketAddr = "127.0.0.1:15301".parse().unwrap();
+
+        // Seed outstanding entry WITHOUT hosting the contract (simulates eviction race).
+        assert!(
+            op_manager
+                .ring
+                .outstanding_resync_requests
+                .record(*key.id(), source)
+        );
+        assert!(!op_manager.ring.may_merge_relayed_update(&key));
+
+        let resp = handle_interest_sync_message(
+            &op_manager,
+            source,
+            crate::message::InterestMessage::ResyncResponse {
+                key,
+                state_bytes: vec![1u8, 2, 3],
+                summary_bytes: vec![4u8, 5, 6],
+            },
+        )
+        .await;
+        assert!(resp.is_none());
+        assert!(
+            !update_query_seen.load(Ordering::SeqCst),
+            "ResyncResponse for an evicted/unhosted contract must not invoke UpdateQuery"
+        );
+        assert_eq!(
+            op_manager.ring.outstanding_resync_requests.len(),
+            0,
+            "consumed correlation entry must not remain"
+        );
+    }
+
+    /// Regression test: when a solicited `ResyncResponse` fails `UpdateQuery`
+    /// with `missing contract parameters`, it triggers `try_auto_fetch_contract`
+    /// when the contract is in use, and stays quiet when hosted without active
+    /// demand (#4473).
+    #[tokio::test]
+    async fn resync_response_missing_params_auto_fetches_when_in_use_and_stays_quiet_otherwise() {
+        use crate::contract::ContractHandlerEvent;
+
+        let config_args = crate::config::ConfigArgs {
+            id: Some("resync-resp-missing-params".to_string()),
+            mode: Some(crate::contract::OperationMode::Local),
+            ..Default::default()
+        };
+        let node_config = NodeConfig::new(config_args.build().await.expect("build Config"))
+            .await
+            .expect("build NodeConfig");
+        let (_notification_rx, notification_tx) = crate::node::event_loop_notification_channel();
+        let (ops_ch_channel, mut ch_channel, _wait_for_event) =
+            crate::contract::contract_handler_channel();
+        let connection_manager = crate::ring::ConnectionManager::new(&node_config);
+        let (result_router_tx, _result_router_rx) = tokio::sync::mpsc::channel(100);
+        let task_monitor = crate::node::background_task_monitor::BackgroundTaskMonitor::new();
+        let op_manager = std::sync::Arc::new(
+            crate::node::OpManager::new(
+                notification_tx,
+                ops_ch_channel,
+                &node_config,
+                crate::tracing::DynamicRegister::new(vec![]),
+                connection_manager,
+                result_router_tx,
+                &task_monitor,
+            )
+            .expect("build OpManager"),
+        );
+        op_manager.ring.attach_op_manager(&op_manager);
+        op_manager
+            .ring
+            .connection_manager
+            .set_own_addr_local_for_test("127.0.0.1:14302".parse().unwrap());
+
+        let _handler = tokio::spawn(async move {
+            while let Ok((id, ev, _priority)) = ch_channel.recv_from_sender().await {
+                if let ContractHandlerEvent::UpdateQuery { key, .. } = ev {
+                    if ch_channel
+                        .send_to_sender(
+                            id,
+                            ContractHandlerEvent::UpdateResponse {
+                                new_value: Err(crate::contract::ExecutorError::request(
+                                    freenet_stdlib::client_api::RequestError::ContractError(
+                                        freenet_stdlib::client_api::ContractError::Put {
+                                            key,
+                                            cause: "missing contract parameters".into(),
+                                        },
+                                    ),
+                                )),
+                                state_changed: false,
+                            },
+                        )
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            }
+        });
+
+        let source: SocketAddr = "127.0.0.1:15302".parse().unwrap();
+        let source_key = crate::transport::TransportKeypair::new();
+        assert!(op_manager.ring.connection_manager.add_connection(
+            crate::ring::Location::new(0.5),
+            source,
+            source_key.public().clone(),
+            false,
+        ));
+
+        // 1. Hosted + in use -> triggers try_auto_fetch_contract.
+        let key_in_use = freenet_stdlib::prelude::ContractKey::from_id_and_code(
+            freenet_stdlib::prelude::ContractInstanceId::new([208u8; 32]),
+            freenet_stdlib::prelude::CodeHash::new([209u8; 32]),
+        );
+        let _ = op_manager.ring.host_contract(
+            key_in_use,
+            8,
+            crate::ring::AccessType::Get,
+            crate::ring::HostingCause::Other,
+        );
+        op_manager
+            .ring
+            .add_client_subscription(key_in_use.id(), crate::client_events::ClientId::next());
+        assert!(
+            op_manager
+                .ring
+                .outstanding_resync_requests
+                .record(*key_in_use.id(), source)
+        );
+        let _ = handle_interest_sync_message(
+            &op_manager,
+            source,
+            crate::message::InterestMessage::ResyncResponse {
+                key: key_in_use,
+                state_bytes: vec![1u8, 2, 3],
+                summary_bytes: vec![4u8],
+            },
+        )
+        .await;
+        assert!(
+            op_manager
+                .pending_contract_fetches
+                .contains_key(key_in_use.id()),
+            "ResyncResponse missing-params on in-use contract must trigger auto-fetch"
+        );
+
+        // 2. Hosted but NOT in use -> stays quiet (#4473).
+        let key_idle = freenet_stdlib::prelude::ContractKey::from_id_and_code(
+            freenet_stdlib::prelude::ContractInstanceId::new([210u8; 32]),
+            freenet_stdlib::prelude::CodeHash::new([211u8; 32]),
+        );
+        let _ = op_manager.ring.host_contract(
+            key_idle,
+            8,
+            crate::ring::AccessType::Get,
+            crate::ring::HostingCause::Other,
+        );
+        assert!(
+            op_manager
+                .ring
+                .outstanding_resync_requests
+                .record(*key_idle.id(), source)
+        );
+        let _ = handle_interest_sync_message(
+            &op_manager,
+            source,
+            crate::message::InterestMessage::ResyncResponse {
+                key: key_idle,
+                state_bytes: vec![1u8, 2, 3],
+                summary_bytes: vec![4u8],
+            },
+        )
+        .await;
+        assert!(
+            !op_manager
+                .pending_contract_fetches
+                .contains_key(key_idle.id()),
+            "ResyncResponse missing-params on non-in-use contract must stay quiet"
         );
     }
 

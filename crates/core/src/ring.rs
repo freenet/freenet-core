@@ -4232,6 +4232,44 @@ impl Ring {
         self.hosting_manager.is_hosting_contract(key)
     }
 
+    /// Whether `key` is quarantined from passive `TransitGet` re-admission
+    /// after a cost-pressure eviction.
+    #[inline]
+    pub fn is_cost_eviction_quarantined(&self, key: &ContractKey) -> bool {
+        self.hosting_manager.is_cost_eviction_quarantined(key)
+    }
+
+    /// Record a skipped passive `TransitGet` local-cache write caused by
+    /// cost-eviction quarantine.
+    #[inline]
+    pub(crate) fn record_cost_eviction_quarantine_skip(&self) {
+        self.hosting_manager.record_cost_eviction_quarantine_skip();
+    }
+
+    /// Total passive `TransitGet` local-cache writes skipped due to
+    /// cost-eviction quarantine.
+    #[cfg_attr(not(test), allow(dead_code))]
+    #[inline]
+    pub(crate) fn cost_eviction_quarantine_skips(&self) -> u64 {
+        self.hosting_manager.cost_eviction_quarantine_skips()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn trigger_cost_eviction_for_test(&self, key: &ContractKey) -> usize {
+        let mut rates = std::collections::HashMap::new();
+        rates.insert(*key.id(), 20.0);
+        let axes = vec![hosting::CostAxisPressure {
+            axis: "broadcast_messages_per_sec",
+            total_rate: 22.0,
+            floor: hosting::BROADCAST_MESSAGES_PRESSURE_FLOOR_PER_SEC,
+            rates,
+        }];
+        self.hosting_manager
+            .sweep_expired_hosting_with_cost(&axes)
+            .expired
+            .len()
+    }
+
     /// The composed #4610 summarize/broadcast gate (see
     /// [`HostingManager::should_summarize_or_broadcast`]):
     /// `(is_hosting_contract || contract_in_use) && contract_state_present`.

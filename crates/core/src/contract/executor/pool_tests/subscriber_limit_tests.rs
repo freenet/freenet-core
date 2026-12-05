@@ -1490,3 +1490,257 @@ fn pool_subscriber_limit_error_resolves_real_key() {
          client can never match against the refused contract (regression)"
     );
 }
+
+/// Regression test (local storage arm): when `get_state_delta` fails for one
+/// subscriber (e.g., malformed/empty cached summary causing CBOR EOF), the
+/// error must NOT abort `send_update_notification` for remaining subscribers.
+/// The failing subscriber must receive a full-state fallback, have its
+/// poisoned summary cleared so subsequent updates do not re-trigger the
+/// error, and every remaining healthy subscriber must still receive its
+/// notification.
+#[tokio::test(flavor = "current_thread")]
+async fn bad_summary_delta_error_falls_back_and_notifies_remaining_subscribers_local() {
+    let mut executor = create_executor().await;
+    executor.mock_runtime_mut().get_state_delta_error_when = Some(|summary| summary.is_empty());
+
+    let contract = test_contract(b"bad_summary_fanout_local");
+    let key = contract.key();
+    let instance_id = *key.id();
+
+    let bad_client = ClientId::next();
+    let healthy_client = ClientId::next();
+    let (bad_tx, mut bad_rx) = tokio::sync::mpsc::channel(SUBSCRIBER_NOTIFICATION_CHANNEL_SIZE);
+    let (healthy_tx, mut healthy_rx) =
+        tokio::sync::mpsc::channel(SUBSCRIBER_NOTIFICATION_CHANNEL_SIZE);
+
+    // Put the failing subscriber FIRST so `?` would abort before healthy_client.
+    executor.update_notifications.insert(
+        instance_id,
+        vec![(bad_client, bad_tx), (healthy_client, healthy_tx)],
+    );
+    executor.subscriber_summaries.insert(
+        instance_id,
+        std::collections::HashMap::from([
+            (bad_client, Some(StateSummary::from(vec![]).into_owned())),
+            (
+                healthy_client,
+                Some(StateSummary::from(vec![1u8, 2, 3]).into_owned()),
+            ),
+        ]),
+    );
+
+    executor
+        .upsert_contract_state(
+            key,
+            either::Either::Left(WrappedState::new(vec![9, 9, 9])),
+            RelatedContracts::default(),
+            Some(contract),
+        )
+        .await
+        .expect("store contract");
+
+    match bad_rx
+        .try_recv()
+        .expect("subscriber with failing summary must receive full-state fallback")
+    {
+        Ok(freenet_stdlib::client_api::HostResponse::ContractResponse(
+            ContractResponse::UpdateNotification { update, .. },
+        )) => {
+            assert!(
+                matches!(update, UpdateData::State(_)),
+                "failing-delta subscriber must get full state fallback, got {update:?}"
+            );
+        }
+        other => panic!("expected UpdateNotification for bad_client, got {other:?}"),
+    }
+
+    match healthy_rx
+        .try_recv()
+        .expect("remaining healthy subscriber must still receive its notification")
+    {
+        Ok(freenet_stdlib::client_api::HostResponse::ContractResponse(
+            ContractResponse::UpdateNotification { update, .. },
+        )) => {
+            assert!(
+                matches!(update, UpdateData::Delta(_)),
+                "healthy subscriber must still receive delta notification, got {update:?}"
+            );
+        }
+        other => panic!("expected UpdateNotification for healthy_client, got {other:?}"),
+    }
+
+    assert!(
+        executor
+            .subscriber_summaries
+            .get(&instance_id)
+            .and_then(|s| s.get(&bad_client))
+            .expect("bad_client must remain registered")
+            .is_none(),
+        "poisoned summary must be cleared to None after delta error"
+    );
+
+    // Second update: because bad_client's summary was cleared to None,
+    // get_state_delta must NOT be invoked on an empty summary again,
+    // bad_client receives full state, and healthy_client keeps receiving deltas.
+    executor.mock_runtime_mut().get_state_delta_error_when = Some(|summary| {
+        assert!(
+            !summary.is_empty(),
+            "cleared bad_client summary must not invoke get_state_delta on second update"
+        );
+        false
+    });
+    executor
+        .upsert_contract_state(
+            key,
+            either::Either::Left(WrappedState::new(vec![8, 8, 8])),
+            RelatedContracts::default(),
+            None,
+        )
+        .await
+        .expect("second update");
+    match bad_rx
+        .try_recv()
+        .expect("bad_client must receive second notification")
+    {
+        Ok(freenet_stdlib::client_api::HostResponse::ContractResponse(
+            ContractResponse::UpdateNotification { update, .. },
+        )) => assert!(matches!(update, UpdateData::State(_))),
+        other => panic!("expected full-state notification on second update, got {other:?}"),
+    }
+    match healthy_rx
+        .try_recv()
+        .expect("healthy_client must receive second notification")
+    {
+        Ok(freenet_stdlib::client_api::HostResponse::ContractResponse(
+            ContractResponse::UpdateNotification { update, .. },
+        )) => assert!(matches!(update, UpdateData::Delta(_))),
+        other => panic!("expected delta notification on second update, got {other:?}"),
+    }
+}
+
+/// Regression test (shared storage arm): production twin of the bad-summary
+/// fan-out isolation test.
+#[tokio::test(flavor = "current_thread")]
+async fn bad_summary_delta_error_falls_back_and_notifies_remaining_subscribers_shared() {
+    let mut executor = create_executor().await;
+    executor.mock_runtime_mut().get_state_delta_error_when = Some(|summary| summary.is_empty());
+
+    let shared_notifications = std::sync::Arc::new(dashmap::DashMap::new());
+    let shared_summaries = std::sync::Arc::new(dashmap::DashMap::new());
+    executor.set_shared_notifications(
+        shared_notifications.clone(),
+        shared_summaries.clone(),
+        std::sync::Arc::new(dashmap::DashMap::new()),
+    );
+
+    let contract = test_contract(b"bad_summary_fanout_shared");
+    let key = contract.key();
+    let instance_id = *key.id();
+
+    let bad_client = ClientId::next();
+    let healthy_client = ClientId::next();
+    let (bad_tx, mut bad_rx) = tokio::sync::mpsc::channel(SUBSCRIBER_NOTIFICATION_CHANNEL_SIZE);
+    let (healthy_tx, mut healthy_rx) =
+        tokio::sync::mpsc::channel(SUBSCRIBER_NOTIFICATION_CHANNEL_SIZE);
+
+    shared_notifications.insert(
+        instance_id,
+        vec![(bad_client, bad_tx), (healthy_client, healthy_tx)],
+    );
+    shared_summaries.insert(
+        instance_id,
+        std::collections::HashMap::from([
+            (bad_client, Some(StateSummary::from(vec![]).into_owned())),
+            (
+                healthy_client,
+                Some(StateSummary::from(vec![1u8, 2, 3]).into_owned()),
+            ),
+        ]),
+    );
+
+    executor
+        .upsert_contract_state(
+            key,
+            either::Either::Left(WrappedState::new(vec![9, 9, 9])),
+            RelatedContracts::default(),
+            Some(contract),
+        )
+        .await
+        .expect("store contract");
+
+    match bad_rx
+        .try_recv()
+        .expect("subscriber with failing summary must receive full-state fallback")
+    {
+        Ok(freenet_stdlib::client_api::HostResponse::ContractResponse(
+            ContractResponse::UpdateNotification { update, .. },
+        )) => {
+            assert!(
+                matches!(update, UpdateData::State(_)),
+                "failing-delta subscriber must get full state fallback, got {update:?}"
+            );
+        }
+        other => panic!("expected UpdateNotification for bad_client, got {other:?}"),
+    }
+
+    match healthy_rx
+        .try_recv()
+        .expect("remaining healthy subscriber must still receive its notification")
+    {
+        Ok(freenet_stdlib::client_api::HostResponse::ContractResponse(
+            ContractResponse::UpdateNotification { update, .. },
+        )) => {
+            assert!(
+                matches!(update, UpdateData::Delta(_)),
+                "healthy subscriber must still receive delta notification, got {update:?}"
+            );
+        }
+        other => panic!("expected UpdateNotification for healthy_client, got {other:?}"),
+    }
+
+    assert!(
+        shared_summaries
+            .get(&instance_id)
+            .and_then(|s| s.get(&bad_client).cloned())
+            .expect("bad_client must remain registered")
+            .is_none(),
+        "poisoned summary must be cleared to None after delta error on shared arm"
+    );
+
+    // Second update: cleared bad_client summary skips get_state_delta and sends
+    // full state while healthy_client keeps receiving deltas.
+    executor.mock_runtime_mut().get_state_delta_error_when = Some(|summary| {
+        assert!(
+            !summary.is_empty(),
+            "cleared bad_client summary must not invoke get_state_delta on second update (shared)"
+        );
+        false
+    });
+    executor
+        .upsert_contract_state(
+            key,
+            either::Either::Left(WrappedState::new(vec![8, 8, 8])),
+            RelatedContracts::default(),
+            None,
+        )
+        .await
+        .expect("second update shared");
+    match bad_rx
+        .try_recv()
+        .expect("bad_client must receive second notification (shared)")
+    {
+        Ok(freenet_stdlib::client_api::HostResponse::ContractResponse(
+            ContractResponse::UpdateNotification { update, .. },
+        )) => assert!(matches!(update, UpdateData::State(_))),
+        other => panic!("expected full-state notification on second update, got {other:?}"),
+    }
+    match healthy_rx
+        .try_recv()
+        .expect("healthy_client must receive second notification (shared)")
+    {
+        Ok(freenet_stdlib::client_api::HostResponse::ContractResponse(
+            ContractResponse::UpdateNotification { update, .. },
+        )) => assert!(matches!(update, UpdateData::Delta(_))),
+        other => panic!("expected delta notification on second update, got {other:?}"),
+    }
+}
