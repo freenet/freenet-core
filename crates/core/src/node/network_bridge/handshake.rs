@@ -2245,7 +2245,7 @@ mod tests {
     fn the_resend_waiter_still_waits_what_the_join_budget_assumes() {
         const SOURCE: &str = include_str!("p2p_protoc.rs");
         let after = SOURCE
-            .find("origin: unconnected_dial_origin(is_gw),")
+            .find("origin: unconnected_dial_origin(is_configured_gw),")
             .expect("the unconnected dial");
         let waiter = &SOURCE[after..];
         let at = waiter

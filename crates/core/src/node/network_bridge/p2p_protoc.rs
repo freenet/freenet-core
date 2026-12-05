@@ -2700,7 +2700,7 @@ impl P2pConnManager {
                                             tx,
                                             callback,
                                             is_gw,
-                                            origin: unconnected_dial_origin(is_gw),
+                                            origin: unconnected_dial_origin(is_configured_gw),
                                             transport: crate::operations::connect::native::DialTransport::Udp,
                                         }),
                                     ) {
@@ -3895,7 +3895,7 @@ fn orphan_transaction(
 /// `SubscribeMsg::Response` must never kill a live driver sharing `tx` (#6512).
 fn is_outbound_request_awaiting_reply(msg: &NetMessage) -> bool {
     use crate::operations::{
-        connect::ConnectMsg, get::GetMsg, put::PutMsg, subscribe::SubscribeMsg, update::UpdateMsg,
+        connect::ConnectMsg, get::GetMsg, put::PutMsg, subscribe::SubscribeMsg,
     };
     let NetMessage::V1(v1) = msg;
     match v1 {
@@ -3906,17 +3906,11 @@ fn is_outbound_request_awaiting_reply(msg: &NetMessage) -> bool {
             PutMsg::Request { .. }
                 | PutMsg::RequestStreaming { .. }
                 | PutMsg::ProbeRequest { .. }
-                | PutMsg::ProbeReconcile { .. }
                 | PutMsg::RequestCodeHash { .. }
         ),
         NetMessageV1::Subscribe(s) => matches!(s, SubscribeMsg::Request { .. }),
-        NetMessageV1::Update(u) => matches!(
-            u,
-            UpdateMsg::RequestUpdate { .. }
-                | UpdateMsg::RequestUpdateStreaming { .. }
-                | UpdateMsg::OfferState { .. }
-        ),
-        NetMessageV1::Aborted(_)
+        NetMessageV1::Update(_)
+        | NetMessageV1::Aborted(_)
         | NetMessageV1::NeighborHosting { .. }
         | NetMessageV1::InterestSync { .. }
         | NetMessageV1::ReadyState { .. }
@@ -6295,9 +6289,9 @@ pub(crate) mod tests {
             .expect("the unconnected-dial ConnectPeer");
         assert!(
             code[dispatch..].starts_with(
-                "P2pBridgeEvent::NodeAction(NodeEvent::ConnectPeer{peer:target_peer.clone(),tx,callback,is_gw,origin:unconnected_dial_origin(is_gw),transport:crate::operations::connect::native::DialTransport::Udp,}),"
+                "P2pBridgeEvent::NodeAction(NodeEvent::ConnectPeer{peer:target_peer.clone(),tx,callback,is_gw,origin:unconnected_dial_origin(is_configured_gw),transport:crate::operations::connect::native::DialTransport::Udp,}),"
             ),
-            "the dial's origin must come from unconnected_dial_origin"
+            "the dial's origin must come from unconnected_dial_origin(is_configured_gw)"
         );
     }
 
@@ -6312,12 +6306,18 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn is_outbound_request_awaiting_reply_distinguishes_requests_from_fire_and_forget() {
+    fn is_outbound_request_awaiting_reply_matches_only_reply_waiting_requests() {
         use std::net::SocketAddr;
 
         use crate::message::{NetMessage, NetMessageV1, Transaction};
-        use crate::operations::{connect::ConnectMsg, subscribe::SubscribeMsg};
+        use crate::operations::{
+            connect::ConnectMsg, put::PutMsg, subscribe::SubscribeMsg, update::UpdateMsg,
+        };
         use crate::ring::{Location, PeerKeyLocation};
+        use freenet_stdlib::prelude::{
+            CodeHash, ContractInstanceId, ContractKey, RelatedContracts, StateDelta, WrappedState,
+        };
+
         let tx = Transaction::new::<ConnectMsg>();
         let key = crate::transport::TransportKeypair::new().public().clone();
         let addr: SocketAddr = "198.51.100.240:9430".parse().unwrap();
@@ -6337,7 +6337,8 @@ pub(crate) mod tests {
             desired_location: Location::from_address(&addr),
         }));
         let sub_tx = Transaction::new::<SubscribeMsg>();
-        let instance_id = freenet_stdlib::prelude::ContractInstanceId::new([7u8; 32]);
+        let instance_id = ContractInstanceId::new([7u8; 32]);
+        let contract_key = ContractKey::from_id_and_code(instance_id, CodeHash::new([8u8; 32]));
         let sub_req = NetMessage::V1(NetMessageV1::Subscribe(SubscribeMsg::Request {
             id: sub_tx,
             instance_id,
@@ -6351,11 +6352,45 @@ pub(crate) mod tests {
             result: crate::operations::subscribe::SubscribeMsgResult::NotFound,
             hop_count: 1,
         }));
+        let put_tx = Transaction::new::<PutMsg>();
+        let probe_reconcile = NetMessage::V1(NetMessageV1::Put(PutMsg::ProbeReconcile {
+            id: put_tx,
+            key: contract_key,
+            delta: StateDelta::from(vec![4, 5, 6]),
+            htl: 2,
+            skip_list: std::collections::HashSet::new(),
+        }));
+        let upd_tx = Transaction::new::<UpdateMsg>();
+        let offer_state = NetMessage::V1(NetMessageV1::Update(UpdateMsg::OfferState {
+            id: upd_tx,
+            key: contract_key,
+            state_hash: [9u8; 32],
+            total_size: 1024,
+        }));
+        let req_update = NetMessage::V1(NetMessageV1::Update(UpdateMsg::RequestUpdate {
+            id: upd_tx,
+            key: contract_key,
+            related_contracts: RelatedContracts::default(),
+            value: WrappedState::new(vec![1u8; 8]),
+        }));
+        let req_update_streaming =
+            NetMessage::V1(NetMessageV1::Update(UpdateMsg::RequestUpdateStreaming {
+                id: upd_tx,
+                stream_id: crate::transport::StreamId::next(),
+                key: contract_key,
+                total_size: 1024,
+            }));
 
         assert!(super::is_outbound_request_awaiting_reply(&req));
         assert!(super::is_outbound_request_awaiting_reply(&sub_req));
         assert!(!super::is_outbound_request_awaiting_reply(&rejected));
         assert!(!super::is_outbound_request_awaiting_reply(&sub_resp));
+        assert!(!super::is_outbound_request_awaiting_reply(&probe_reconcile));
+        assert!(!super::is_outbound_request_awaiting_reply(&offer_state));
+        assert!(!super::is_outbound_request_awaiting_reply(&req_update));
+        assert!(!super::is_outbound_request_awaiting_reply(
+            &req_update_streaming
+        ));
         assert!(!super::is_outbound_request_awaiting_reply(&NetMessage::V1(
             NetMessageV1::Aborted(tx)
         )));

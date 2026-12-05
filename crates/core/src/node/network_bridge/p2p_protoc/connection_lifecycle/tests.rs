@@ -7612,8 +7612,14 @@ async fn handle_successful_connection_gateway_transient_promotion_consumes_reser
     }
 
     // 2. Reserved transient on gateway (e.g. gateway-to-gateway bootstrap) consumes
-    //    its pending reservation BEFORE refuses_connection_at_cap and never leaks it.
+    //    its pending reservation BEFORE refuses_connection_at_cap and uses the
+    //    reserved location instead of recomputing Location::from_address.
     let reserved_loc = Location::new(0.42);
+    assert_ne!(
+        Location::from_address(&reserved_addr),
+        reserved_loc,
+        "test setup: reserved_loc must differ from address-derived location"
+    );
     cm.inject_reservation(reserved_addr, reserved_loc, tokio::time::Instant::now());
     assert_eq!(cm.get_reserved_connections(), 1);
     h.establish(
@@ -7624,10 +7630,128 @@ async fn handle_successful_connection_gateway_transient_promotion_consumes_reser
     .await;
     assert!(cm.is_in_ring(reserved_addr));
     assert_eq!(
+        cm.get_configured_location_for_peer(reserved_addr),
+        Some(reserved_loc),
+        "gateway transient promotion must preserve the reserved location returned by take_pending_reservation"
+    );
+    assert_eq!(
         cm.get_reserved_connections(),
         0,
         "gateway transient promotion must consume its pending reservation"
     );
+
+    // 3. At-cap gateway refusal: transient connection with a pending reservation
+    //    is rejected by refuses_connection_at_cap (add_connection skipped), and
+    //    the reservation is still consumed without leaking.
+    let mut h_cap = Harness::with_config("gw-transient-at-cap-no-leak", |cfg| {
+        cfg.max_number_conn = Some(1);
+    })
+    .await;
+    let cm_cap = h_cap.mgr.bridge.op_manager.ring.connection_manager.clone();
+    assert!(cm_cap.is_gateway());
+    for i in 0..8u16 {
+        let filler: SocketAddr = format!("198.51.100.242:{}", 9600 + i).parse().unwrap();
+        let _ = cm_cap.add_connection(
+            Location::from_address(&filler),
+            filler,
+            TransportKeypair::new().public().clone(),
+            false,
+        );
+    }
+    let cap_rejected_addr: SocketAddr = "198.51.100.240:9422".parse().unwrap();
+    h_cap.use_addr(cap_rejected_addr);
+    assert!(
+        cm_cap.refuses_connection_at_cap(Location::from_address(&cap_rejected_addr)),
+        "test setup: cap_rejected_addr must be refused at cap"
+    );
+    cm_cap.inject_reservation(
+        cap_rejected_addr,
+        Location::from_address(&cap_rejected_addr),
+        tokio::time::Instant::now(),
+    );
+    assert_eq!(cm_cap.get_reserved_connections(), 1);
+    let cap_key = TransportKeypair::new().public().clone();
+    h_cap
+        .mgr
+        .handle_successful_connection(
+            Some(PeerKeyLocation::new(cap_key, cap_rejected_addr)),
+            Box::new(IdleConnection::new(cap_rejected_addr)),
+            &mut h_cap.state,
+            None,
+            true,
+            &h_cap.handshake,
+            IdentitySource::Dialled,
+        )
+        .await
+        .expect("handle_successful_connection at cap");
+    assert!(
+        !cm_cap.is_in_ring(cap_rejected_addr),
+        "at-cap gateway must refuse promotion into ring"
+    );
+    assert_eq!(
+        cm_cap.get_reserved_connections(),
+        0,
+        "at-cap gateway refusal must NOT leak the pending reservation"
+    );
+    assert!(
+        !cm_cap.has_connection_or_pending(cap_rejected_addr),
+        "at-cap gateway refusal must leave no pending reservation or location entry"
+    );
+}
+
+#[tokio::test]
+async fn cached_peer_transient_dial_keeps_non_gateway_origin_and_gateway_join_false() {
+    let mut h = Harness::with_non_gateway_ring("cached-peer-transient-origin").await;
+    let cached_addr: SocketAddr = "198.51.100.240:9423".parse().unwrap();
+    h.use_addr(cached_addr);
+    let cached_peer = PeerKeyLocation::new(TransportKeypair::new().public().clone(), cached_addr);
+    let tx = Transaction::new::<crate::operations::connect::ConnectMsg>();
+
+    // Cached-peer fast-reconnect dials as transient (`transient = true`) with
+    // `origin = unconnected_dial_origin(false) = RingPeerNoTransport` (NOT Gateway).
+    let (cb_tx, _cb_rx) = mpsc::channel(1);
+    h.mgr
+        .handle_connect_peer(
+            cached_peer,
+            Box::new(cb_tx),
+            tx,
+            &h.handshake,
+            &mut h.state,
+            true,
+            crate::transport::NatAttemptOrigin::RingPeerNoTransport,
+            crate::operations::connect::native::DialTransport::Udp,
+        )
+        .await
+        .expect("handle_connect_peer cached peer");
+
+    let cmd = tokio::time::timeout(std::time::Duration::from_secs(1), h.handshake_rx.recv())
+        .await
+        .expect("handshake command sent")
+        .expect("handshake channel open");
+    match cmd {
+        HandshakeCommand::Connect {
+            transient,
+            origin,
+            gateway_join,
+            ..
+        } => {
+            assert!(transient, "cached peer dial must be transient");
+            assert_eq!(
+                origin,
+                crate::transport::NatAttemptOrigin::RingPeerNoTransport,
+                "non-gateway cached peer must NOT be coerced to NatAttemptOrigin::Gateway"
+            );
+            assert!(
+                !gateway_join,
+                "non-gateway cached peer must NOT set gateway_join=true"
+            );
+        }
+        other @ (HandshakeCommand::ExpectInbound { .. }
+        | HandshakeCommand::DropConnection { .. }
+        | HandshakeCommand::Barrier(_)) => {
+            panic!("expected HandshakeCommand::Connect, got {other:?}")
+        }
+    }
 }
 
 #[tokio::test]

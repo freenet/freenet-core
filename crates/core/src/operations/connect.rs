@@ -2256,15 +2256,11 @@ pub(crate) fn prepare_join_request(
 struct OwnedReservationGuard<'a> {
     op_manager: &'a OpManager,
     addr: SocketAddr,
-    token: Option<u64>,
+    token: u64,
 }
 
 impl<'a> OwnedReservationGuard<'a> {
-    fn capture(op_manager: &'a OpManager, addr: SocketAddr) -> Self {
-        let token = op_manager
-            .ring
-            .connection_manager
-            .pending_reservation_token(addr);
+    fn new(op_manager: &'a OpManager, addr: SocketAddr, token: u64) -> Self {
         Self {
             op_manager,
             addr,
@@ -2275,12 +2271,10 @@ impl<'a> OwnedReservationGuard<'a> {
 
 impl Drop for OwnedReservationGuard<'_> {
     fn drop(&mut self) {
-        if let Some(token) = self.token {
-            self.op_manager
-                .ring
-                .connection_manager
-                .release_pending_reservation_if_token(self.addr, token);
-        }
+        self.op_manager
+            .ring
+            .connection_manager
+            .release_pending_reservation_if_token(self.addr, self.token);
     }
 }
 
@@ -2304,6 +2298,9 @@ async fn join_ring_request_inner(
     round_cancel: Option<tokio_util::sync::CancellationToken>,
 ) -> Result<usize, OpError> {
     use crate::node::ConnectionError;
+    if round_cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
+        return Ok(0);
+    }
     let gateway_location = gateway.location().ok_or_else(|| {
         tracing::error!(
             phase = "error",
@@ -2317,14 +2314,14 @@ async fn join_ring_request_inner(
         OpError::ConnError(ConnectionError::LocationUnknown)
     })?;
 
-    if !op_manager
+    let Some(token) = op_manager
         .ring
         .connection_manager
-        .should_accept(gateway_location, gateway_addr)
-    {
+        .should_accept_with_token(gateway_location, gateway_addr)
+    else {
         return Err(OpError::ConnError(ConnectionError::UnwantedConnection));
-    }
-    let _reservation_guard = OwnedReservationGuard::capture(op_manager, gateway_addr);
+    };
+    let _reservation_guard = OwnedReservationGuard::new(op_manager, gateway_addr, token);
 
     let own = op_manager.ring.connection_manager.own_location();
     let base_location = own.location().unwrap_or_else(Location::random);
@@ -4576,6 +4573,33 @@ mod tests {
                 .ring
                 .connection_manager
                 .release_pending_reservation(gw_overlap_addr);
+            // 1c. Pre-cancelled round_cancel short-circuits before reserving or sending.
+            let pre_cancelled = tokio_util::sync::CancellationToken::new();
+            pre_cancelled.cancel();
+            let skipped_gw = bootstrap_gateway(25911);
+            let skipped_addr = skipped_gw.socket_addr().unwrap();
+            let skipped_res = join_ring_request_inner(
+                &skipped_gw,
+                &op_manager,
+                Some(Duration::from_millis(50)),
+                true,
+                Some(pre_cancelled),
+            )
+            .await
+            .expect("pre-cancelled join returns Ok(0)");
+            assert_eq!(skipped_res, 0);
+            assert!(
+                !op_manager
+                    .ring
+                    .connection_manager
+                    .has_connection_or_pending(skipped_addr),
+                "pre-cancelled join must not create a pending reservation"
+            );
+            assert!(
+                op_execution_receiver.try_recv().is_err(),
+                "pre-cancelled join must not emit a ConnectMsg::Request"
+            );
+
             // Reset jitter failures so section 2 verifies cached-peer phase keeps it unchanged.
             let jitter_before_cached = op_manager
                 .ring

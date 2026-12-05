@@ -1098,6 +1098,14 @@ impl ConnectionManager {
     /// that needs the own location guards `get_stored_location()` and falls
     /// through to a location-independent decision.
     pub fn should_accept(&self, location: Location, addr: SocketAddr) -> bool {
+        self.should_accept_with_token(location, addr).is_some()
+    }
+
+    /// Like [`Self::should_accept`], returning the exact monotonic reservation
+    /// token allocated on acceptance so callers can release only their own
+    /// reservation via [`Self::release_pending_reservation_if_token`] without
+    /// a separate lookup race.
+    pub fn should_accept_with_token(&self, location: Location, addr: SocketAddr) -> Option<u64> {
         // Don't accept connections from ourselves
         if let Some(own_addr) = self.get_own_addr() {
             if own_addr == addr {
@@ -1106,7 +1114,7 @@ impl ConnectionManager {
                     peer_location = %location,
                     "should_accept: rejecting self-connection attempt"
                 );
-                return false;
+                return None;
             }
         }
         let open = self.connection_count();
@@ -1150,13 +1158,13 @@ impl ConnectionManager {
                 peer_location = %location,
                 "Peer already pending/connected; rejecting to route uphill for diversity"
             );
-            return false;
+            return None;
         }
 
+        let token = self
+            .next_reservation_token
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         {
-            let token = self
-                .next_reservation_token
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let mut pending = self.pending_reservations.write();
             pending.insert(addr, (location, Instant::now(), token));
         }
@@ -1175,7 +1183,7 @@ impl ConnectionManager {
                     "connection counters would overflow; rejecting connection"
                 );
                 self.pending_reservations.write().remove(&addr);
-                return false;
+                return None;
             }
         };
 
@@ -1185,7 +1193,7 @@ impl ConnectionManager {
                 peer_location = %location,
                 "should_accept: first connection -> accepting"
             );
-            return true;
+            return Some(token);
         }
 
         // Nearest-neighbor lattice clause (mechanism 3). BEFORE the Kleinberg
@@ -1387,6 +1395,7 @@ impl ConnectionManager {
         );
         if !accepted {
             self.pending_reservations.write().remove(&addr);
+            None
         } else {
             tracing::debug!(
                 addr = %addr,
@@ -1395,8 +1404,8 @@ impl ConnectionManager {
                 "should_accept: accepted (reserving spot)"
             );
             self.record_pending_location(addr, location);
+            Some(token)
         }
-        accepted
     }
 
     /// Compute the Kleinberg gap score for a candidate connection.
@@ -2958,16 +2967,18 @@ impl ConnectionManager {
     }
 
     /// Remove `location_for_peer` entries for `addrs` that are NOT backed by
-    /// an established connection in `connections_by_location`.
+    /// an established connection in `connections_by_location` or a fresh
+    /// entry in `pending_reservations`.
     ///
     /// Lock ordering: `location_for_peer(W)` (#1) then
-    /// `connections_by_location(R)` (#2). Never holds `pending_reservations`.
+    /// `connections_by_location(R)` (#2) then `pending_reservations(R)` (#3).
     fn clear_unestablished_location_for_peers(&self, addrs: &[SocketAddr]) {
         if addrs.is_empty() {
             return;
         }
         let mut location_for_peer = self.location_for_peer.write();
         let connections = self.connections_by_location.read();
+        let pending = self.pending_reservations.read();
         for addr in addrs {
             let established = location_for_peer.get(addr).is_some_and(|loc| {
                 connections.get(loc).is_some_and(|conns| {
@@ -2976,7 +2987,7 @@ impl ConnectionManager {
                         .any(|c| c.location.socket_addr() == Some(*addr))
                 })
             });
-            if established {
+            if established || pending.contains_key(addr) {
                 continue;
             }
             location_for_peer.remove(addr);
@@ -3018,6 +3029,7 @@ impl ConnectionManager {
 
     /// Return the current monotonic ownership token for a pending reservation
     /// at `addr`, if one exists.
+    #[cfg(test)]
     pub fn pending_reservation_token(&self, addr: SocketAddr) -> Option<u64> {
         self.pending_reservations
             .read()
@@ -6806,13 +6818,31 @@ mod tests {
         let production = &source[..source
             .find("#[cfg(test)]\nmod tests {")
             .expect("the test module")];
-        let start = production
+        let wrapper_start = production
             .find("pub fn should_accept(&self, location: Location, addr: SocketAddr)")
             .expect("should_accept");
+        let wrapper_end = wrapper_start
+            + production[wrapper_start..]
+                .find("\n    }\n")
+                .expect("the end of should_accept");
+        let wrapper_code: String = production[wrapper_start..wrapper_end]
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n")
+            .split_whitespace()
+            .collect();
+        assert!(
+            wrapper_code.contains("self.should_accept_with_token(location,addr).is_some()"),
+            "should_accept must delegate directly to should_accept_with_token"
+        );
+        let start = production
+            .find("pub fn should_accept_with_token(&self, location: Location, addr: SocketAddr)")
+            .expect("should_accept_with_token");
         let end = start
             + production[start..]
                 .find("\n    }\n")
-                .expect("the end of should_accept");
+                .expect("the end of should_accept_with_token");
         let code: String = production[start..end]
             .lines()
             .filter(|line| !line.trim_start().starts_with("//"))
@@ -6822,7 +6852,7 @@ mod tests {
             .collect();
         assert!(
             code.contains(".evaluate_new_connection_with_score(addr,score,"),
-            "should_accept passes the candidate's address to the evaluator"
+            "should_accept_with_token passes the candidate's address to the evaluator"
         );
     }
 
@@ -10495,6 +10525,14 @@ mod tests {
         drop(take_guard);
         assert!(cm.is_in_ring(established_addr));
         let take_captured = take_logs.lock().unwrap();
+        assert!(
+            take_captured.iter().any(|line| {
+                line.starts_with("DEBUG ")
+                    && line.contains("Cleared stale pending reservation for isolated peer recovery")
+                    && line.contains(&pending_addr.to_string())
+            }),
+            "take_pending_reservation must log DEBUG when consuming a present reservation; captured: {take_captured:?}"
+        );
         assert!(
             !take_captured.iter().any(|line| line.starts_with("WARN ")),
             "take_pending_reservation must not warn when absent; captured: {take_captured:?}"
