@@ -780,6 +780,35 @@ cleanup() {
 }
 
 # Main function
+# unit_is_loaded <unit>: true iff systemd has the unit loaded (LoadState=loaded).
+#
+# Replaces `systemctl list-unit-files X | grep -q X`: under `set -o pipefail`
+# `grep -q` exits on the first match, systemctl can die of SIGPIPE (141) before
+# finishing its output, and pipefail turned that into "unit not found" for a
+# unit that exists (0.2.172 deploy, 2026-12-05; 0.2.167, 2026-11-26). Also,
+# `2>/dev/null` hid any transient systemctl error. This is a single, unpiped
+# query; a definitive "not-found" answer returns immediately, any other
+# non-"loaded" answer (empty, error text) is logged and retried.
+# UNIT_CHECK_RETRIES / UNIT_CHECK_RETRY_SLEEP tune the retry (tests set sleep 0).
+unit_is_loaded() {
+    local unit="$1" out="" rc=0 attempt
+    local tries="${UNIT_CHECK_RETRIES:-3}"
+    for ((attempt = 1; attempt <= tries; attempt++)); do
+        rc=0
+        out=$(systemctl show -p LoadState --value "$unit" 2>&1) || rc=$?
+        out="${out//[$'\r\n']/ }"
+        if [[ $rc -eq 0 && "$out" == "loaded" ]]; then
+            return 0
+        fi
+        if [[ $rc -eq 0 && "$out" == "not-found" ]]; then
+            return 1
+        fi
+        echo "  unit_is_loaded($unit): attempt $attempt/$tries got rc=$rc output='$out'" >&2
+        if ((attempt < tries)); then sleep "${UNIT_CHECK_RETRY_SLEEP:-1}"; fi
+    done
+    return 1
+}
+
 # Hosts with a companion gateway (nova: freenet-gateway-2) install
 # freenet-gateway-stagger.service. The companion is deliberately NOT tied to the
 # primary's stop/start, so after a successful primary update this queues a
@@ -795,7 +824,7 @@ schedule_companion_restart() {
     if [[ "$ALL_INSTANCES" != "true" && "$SERVICE_NAME" != "freenet-gateway" ]]; then
         return 0
     fi
-    if ! systemctl list-unit-files "$stagger_unit" 2>/dev/null | grep -q "$stagger_unit"; then
+    if ! unit_is_loaded "$stagger_unit"; then
         return 0
     fi
     if ! systemctl start --no-block "$stagger_unit"; then

@@ -237,13 +237,19 @@ mkdir -p "$SC"
 cat > "$SC/systemctl" <<EOF
 #!/bin/bash
 case "\$1" in
-  list-unit-files) [[ -f "$SC/has-unit" ]] && echo "\$2 static"; exit 0 ;;
+  list-unit-files) [[ -f "$SC/has-unit" ]] && echo "\$2 static"; kill -PIPE \$\$ ;;  # dies of SIGPIPE like systemctl under grep -q
+  show)
+    n=\$(cat "$SC/calls" 2>/dev/null || echo 0); n=\$((n+1)); echo \$n > "$SC/calls"
+    if [[ -f "$SC/fail-first" && \$n -le \$(cat "$SC/fail-first") ]]; then echo "transient bus error"; exit 1; fi
+    if [[ -f "$SC/has-unit" ]]; then echo loaded; else echo not-found; fi
+    exit 0 ;;
   start) echo "\$*" >> "$SC/started"; [[ -f "$SC/start-fails" ]] && exit 1; exit 0 ;;
 esac
 exit 0
 EOF
 chmod +x "$SC/systemctl"
-sc_reset() { rm -f "$SC/has-unit" "$SC/started" "$SC/start-fails"; }
+sc_reset() { rm -f "$SC/has-unit" "$SC/started" "$SC/start-fails" "$SC/calls" "$SC/fail-first"; }
+export UNIT_CHECK_RETRY_SLEEP=0
 # shellcheck disable=SC2030  # subshell-local on purpose
 sc_run() { ( PATH="$SC:$PATH"; SERVICE_NAME="${1:-freenet-gateway}"; ALL_INSTANCES="${2:-false}"; schedule_companion_restart >/dev/null 2>&1 ); }
 
@@ -273,6 +279,13 @@ if sc_run freenet-gateway true && grep -q 'start --no-block freenet-gateway-stag
     pass "schedule_companion_restart: --all-instances also queues the stagger"
 else
     fail "schedule_companion_restart: --all-instances deploys the primary too, so it must queue the stagger"
+fi
+
+sc_reset; touch "$SC/has-unit"; echo 1 > "$SC/fail-first"
+if sc_run && grep -q 'start --no-block freenet-gateway-stagger.service' "$SC/started" 2>/dev/null; then
+    pass "schedule_companion_restart: a transient systemctl failure is retried, unit still found"
+else
+    fail "schedule_companion_restart: one transient systemctl failure must not hide the stagger unit"
 fi
 
 sc_reset; touch "$SC/has-unit" "$SC/start-fails"

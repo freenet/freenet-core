@@ -283,13 +283,42 @@ stop_service() {
     esac
 }
 
+# unit_is_loaded <unit>: true iff systemd has the unit loaded (LoadState=loaded).
+#
+# Replaces `systemctl list-unit-files X | grep -q X`: under `set -o pipefail`
+# `grep -q` exits on the first match, systemctl can die of SIGPIPE (141) before
+# finishing its output, and pipefail turned that into "unit not found" for a
+# unit that exists (0.2.172 deploy, 2026-12-05; 0.2.167, 2026-11-26). Also,
+# `2>/dev/null` hid any transient systemctl error. This is a single, unpiped
+# query; a definitive "not-found" answer returns immediately, any other
+# non-"loaded" answer (empty, error text) is logged and retried.
+# UNIT_CHECK_RETRIES / UNIT_CHECK_RETRY_SLEEP tune the retry (tests set sleep 0).
+unit_is_loaded() {
+    local unit="$1" out="" rc=0 attempt
+    local tries="${UNIT_CHECK_RETRIES:-3}"
+    for ((attempt = 1; attempt <= tries; attempt++)); do
+        rc=0
+        out=$(systemctl show -p LoadState --value "$unit" 2>&1) || rc=$?
+        out="${out//[$'\r\n']/ }"
+        if [[ $rc -eq 0 && "$out" == "loaded" ]]; then
+            return 0
+        fi
+        if [[ $rc -eq 0 && "$out" == "not-found" ]]; then
+            return 1
+        fi
+        echo "  unit_is_loaded($unit): attempt $attempt/$tries got rc=$rc output='$out'" >&2
+        if ((attempt < tries)); then sleep "${UNIT_CHECK_RETRY_SLEEP:-1}"; fi
+    done
+    return 1
+}
+
 start_service() {
     local service_arg="$1"
 
     case "$SERVICE_MANAGER" in
         systemd)
             # Check if unit file exists by querying systemctl directly
-            if systemctl list-unit-files "$service_arg.service" 2>/dev/null | grep -q "$service_arg.service"; then
+            if unit_is_loaded "$service_arg.service"; then
                 echo -n "  Starting systemd service ($service_arg)... "
                 if [[ "$DRY_RUN" == "true" ]]; then
                     echo "[DRY RUN]"
@@ -344,7 +373,7 @@ verify_service() {
             # cannot be confirmed running — reporting success here is exactly
             # the false-success class that left nova "deployed" with a dead
             # gateway on 2026-06-18 (#4492).
-            if ! systemctl list-unit-files "$service_arg.service" 2>/dev/null | grep -q "$service_arg.service"; then
+            if ! unit_is_loaded "$service_arg.service"; then
                 echo "  ⚠️  Service unit file not found for $service_arg; cannot verify it is running"
                 echo "     This deploy CANNOT be confirmed — treating as a verification failure."
                 return 1

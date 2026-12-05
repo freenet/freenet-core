@@ -110,9 +110,21 @@ case "\$1" in
     [[ "\$*" == *"--quiet"* ]] || echo "active"
     exit $active_exit
     ;;
-  list-unit-files) $unit_line ; exit 0 ;;
+  # Legacy query (the old list-unit-files|grep -q form): emit the line, then die
+  # of SIGPIPE like systemctl does when grep -q closes the pipe early. Any code
+  # still using that form sees status 141 under pipefail => false negative.
+  list-unit-files) $unit_line ; kill -PIPE \$\$ ;;
   is-enabled) exit 1 ;;
-  show) echo "$mainpid" ;;
+  show)
+    if [[ "\$*" == *LoadState* ]]; then
+      n=\$(cat "$TMP/loadstate-calls" 2>/dev/null || echo 0); n=\$((n+1)); echo \$n > "$TMP/loadstate-calls"
+      if [[ -f "$TMP/loadstate-fail-first" && \$n -le \$(cat "$TMP/loadstate-fail-first") ]]; then
+        echo "Failed to connect to bus: transient" ; exit 1
+      fi
+      if [[ "$unit_found" == "true" ]]; then echo loaded; else echo not-found; fi
+      exit 0
+    fi
+    echo "$mainpid" ;;
   start|stop|restart|disable|enable|daemon-reload) exit 0 ;;
   *) exit 0 ;;
 esac
@@ -193,6 +205,41 @@ if [[ "$rc" != "0" ]]; then
 else
     fail "verify_service: missing unit must NOT exit 0 (got $rc)"
 fi
+
+# ── unit check survives SIGPIPE-style systemctl and one transient failure ──
+# 2026-12-05: `systemctl list-unit-files | grep -q` under pipefail reported a
+# present unit as missing. The stub's list-unit-files dies of SIGPIPE; a
+# single-query LoadState check is unaffected.
+export UNIT_CHECK_RETRY_SLEEP=0
+rm -f "$TMP/loadstate-calls" "$TMP/loadstate-fail-first"
+write_systemctl 0 true 4242
+write_pgrep found
+rc=$(run_deploy)
+if [[ "$rc" == "0" ]]; then
+    pass "unit check: systemctl list-unit-files dying of SIGPIPE does not hide a present unit"
+else
+    fail "unit check: SIGPIPE-prone list-unit-files must not cause a false 'unit not found' (got $rc)"
+fi
+
+rm -f "$TMP/loadstate-calls"; echo 1 > "$TMP/loadstate-fail-first"
+write_systemctl 0 true 4242
+rc=$(run_deploy)
+if [[ "$rc" == "0" ]]; then
+    pass "unit check: one transient systemctl failure is retried, deploy exits 0"
+else
+    fail "unit check: a single transient systemctl failure must be retried (got $rc)"
+fi
+
+rm -f "$TMP/loadstate-calls"; echo 99 > "$TMP/loadstate-fail-first"
+write_systemctl 0 true 4242
+rc=$(run_deploy)
+if [[ "$rc" != "0" ]] && grep -q "Failed to connect to bus: transient" "$TMP/last-output"; then
+    pass "unit check: persistent failure still fails and logs systemctl's actual output"
+else
+    fail "unit check: persistent failure must exit non-zero and log the systemctl output (got $rc)"
+fi
+rm -f "$TMP/loadstate-calls" "$TMP/loadstate-fail-first"
+write_systemctl 0 true 4242
 
 # ── active but no running freenet process → failure (exit 1) ─────────
 # active (exited) / oneshot misconfig: the unit reads active but there is no
