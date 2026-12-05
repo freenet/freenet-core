@@ -354,7 +354,7 @@ read_room_state() {
 # after the subcommand) fails these assertions.
 eval "$(awk '/^post_message\(\) \{/,/^}/' "$ANNOUNCE_SH")"
 
-RIVER_DIR="$TMP"
+RIVER_SRC_DIR="$TMP"
 SIGNING_KEY_FILE="$TMP/owner_key.bin"
 ROOM_OWNER_VK="OWNERVK111"
 MESSAGE="Freenet vX.Y.Z released"
@@ -582,6 +582,285 @@ check "parse_args: --target-version without an argument exits via usage" "$rc" "
 rc=0
 ( usage() { exit 42; }; parse_args "first" "second" ) >/dev/null 2>&1 || rc=$?
 check "parse_args: unexpected extra positional exits via usage" "$rc" "42"
+
+# ── prepare_river_src() ──────────────────────────────────────────────
+#
+# At the v0.2.172 rollout the announcer built riverctl from river/main, which a
+# human had left on a stale branch 415 commits behind, so riverctl refused to
+# write. prepare_river_src must build from a detached worktree at origin/main
+# that THIS SCRIPT created, and never touch anyone else's checkout.
+eval "$(awk '/^prepare_river_src\(\) \{/,/^}/' "$ANNOUNCE_SH")"
+eval "$(awk '/^acquire_announce_lock\(\) \{/,/^}/' "$ANNOUNCE_SH")"
+eval "$(grep -E '^RIVER_SRC_MARKER=' "$ANNOUNCE_SH")"
+eval "$(grep -E '^rgit\(\)' "$ANNOUNCE_SH")"
+eval "$(awk '/^drop_worktree_registration\(\) \{/,/^}/' "$ANNOUNCE_SH")"
+LOGF="$TMP/log"; : > "$LOGF"
+log() { echo "$*" >> "$LOGF"; }
+PR="$TMP/prep"; mkdir -p "$PR"
+git init -q -b main "$PR/origin" && git -C "$PR/origin" -c user.email=t@t -c user.name=t commit -q --allow-empty -m one
+git clone -q "$PR/origin" "$PR/repo"
+git -C "$PR/repo" checkout -q -b stale-human-branch
+git -C "$PR/origin" -c user.email=t@t -c user.name=t commit -q --allow-empty -m two
+new_head="$(git -C "$PR/origin" rev-parse HEAD)"
+human_head="$(git -C "$PR/repo" rev-parse HEAD)"
+RIVER_REPO="$PR/repo"; RIVER_SRC_DIR="$PR/src"; RIVER_REF="origin/main"
+RIVER_FETCH_TIMEOUT=30
+GIT_TERMINAL_PROMPT=1   # the function must override this for its own fetch
+
+prepare_river_src
+check "prepare_river_src: creates a worktree at the latest origin/main" \
+    "$(git -C "$RIVER_SRC_DIR" rev-parse HEAD)" "$new_head"
+check "prepare_river_src: writes the ownership marker" "$([[ -f "$RIVER_SRC_DIR/$RIVER_SRC_MARKER" ]] && echo yes)" "yes"
+check "prepare_river_src: leaves the human's checkout on its branch and commit" \
+    "$(git -C "$RIVER_REPO" rev-parse --abbrev-ref HEAD) $(git -C "$RIVER_REPO" rev-parse HEAD)" "stale-human-branch $human_head"
+
+git -C "$PR/origin" -c user.email=t@t -c user.name=t commit -q --allow-empty -m three
+new_head="$(git -C "$PR/origin" rev-parse HEAD)"
+prepare_river_src
+check "prepare_river_src: second run refreshes the existing worktree" \
+    "$(git -C "$RIVER_SRC_DIR" rev-parse HEAD)" "$new_head"
+
+# Never clobber a directory this script did not create: a human's checkout on a
+# branch, a human's DETACHED checkout, and a non-empty plain directory.
+rc=0; ( RIVER_SRC_DIR="$RIVER_REPO"; prepare_river_src ) >/dev/null 2>&1 || rc=$?
+check "prepare_river_src: refuses a branch checkout it did not create" "$rc" "1"
+check "prepare_river_src: refusal leaves the branch commit untouched" \
+    "$(git -C "$RIVER_REPO" rev-parse HEAD)" "$human_head"
+git -C "$PR/repo" worktree add -q --detach "$PR/human-detached" "$human_head"
+echo "uncommitted human work" > "$PR/human-detached/notes.txt"
+git -C "$PR/human-detached" add notes.txt
+rc=0; ( RIVER_SRC_DIR="$PR/human-detached"; prepare_river_src ) >/dev/null 2>&1 || rc=$?
+check "prepare_river_src: refuses a human's DETACHED checkout (no marker)" "$rc" "1"
+check "prepare_river_src: the detached checkout's staged work survives" \
+    "$(git -C "$PR/human-detached" status --short)" "A  notes.txt"
+mkdir -p "$PR/plain"; echo x > "$PR/plain/file"
+rc=0; ( RIVER_SRC_DIR="$PR/plain"; prepare_river_src ) >/dev/null 2>&1 || rc=$?
+check "prepare_river_src: refuses a non-empty directory it did not create" "$rc" "1"
+
+rc=0; ( RIVER_REF="origin/no-such-branch"; prepare_river_src ) >/dev/null 2>&1 || rc=$?
+check "prepare_river_src: unresolvable ref fails" "$rc" "1"
+
+# --force: cargo can rewrite a tracked file (Cargo.lock) in the worktree; a
+# refresh must still succeed, or the announcer wedges on its own build output.
+echo base > "$PR/origin/tracked.txt"; git -C "$PR/origin" add tracked.txt
+git -C "$PR/origin" -c user.email=t@t -c user.name=t commit -q -m tracked
+prepare_river_src >/dev/null 2>&1
+echo "build output" >> "$RIVER_SRC_DIR/tracked.txt"
+echo changed > "$PR/origin/tracked.txt"
+git -C "$PR/origin" -c user.email=t@t -c user.name=t commit -q -am tracked2
+rc=0; prepare_river_src >/dev/null 2>&1 || rc=$?
+check "prepare_river_src: refresh succeeds over a dirty tracked file (checkout --force)" "$rc" "0"
+check "prepare_river_src: the dirty file is reset to the new commit" "$(cat "$RIVER_SRC_DIR/tracked.txt")" "changed"
+
+# Never prune other people's registrations: a stale worktree entry of someone
+# else must survive our run.
+git -C "$PR/repo" worktree add -q --detach "$PR/other-agent" "$human_head"
+rm -rf "$PR/other-agent"
+git -C "$PR/repo" worktree list --porcelain | grep -qF "$PR/other-agent" && other_before=yes || other_before=no
+rm -rf "$RIVER_SRC_DIR"; git -C "$PR/repo" worktree prune   # force a fresh create below
+git -C "$PR/repo" worktree add -q --detach "$PR/other-agent2" "$human_head"; rm -rf "$PR/other-agent2"
+prepare_river_src >/dev/null 2>&1
+git -C "$PR/repo" worktree list --porcelain | grep -qF "$PR/other-agent2" && other_after=yes || other_after=no
+check "prepare_river_src: another agent's stale worktree registration is NOT pruned" "$other_after" "yes"
+git -C "$PR/repo" worktree prune
+
+# Crash recovery and ownership of temporary paths. Leftovers named
+# "$RIVER_SRC_DIR.new.*" are removed ONLY if they carry our marker; an unrelated
+# directory or a human's worktree at such a path must survive untouched.
+rm -rf "$RIVER_SRC_DIR"; git -C "$PR/repo" worktree prune
+# (a) a human's registered worktree at ".new" and ".new.human", plus a plain dir.
+git -C "$PR/repo" worktree add -q --detach "$RIVER_SRC_DIR.new" "$human_head"
+echo precious > "$RIVER_SRC_DIR.new/human.txt"
+git -C "$PR/repo" worktree add -q --detach "$RIVER_SRC_DIR.new.human" "$human_head"
+echo precious > "$RIVER_SRC_DIR.new.human/human.txt"
+mkdir -p "$RIVER_SRC_DIR.new.plain"; echo precious > "$RIVER_SRC_DIR.new.plain/human.txt"
+# (b) a marked leftover of a crashed run of ours, registered.
+git -C "$PR/repo" worktree add -q --detach "$RIVER_SRC_DIR.new.crashed" "$human_head"
+: > "$RIVER_SRC_DIR.new.crashed/$RIVER_SRC_MARKER"
+rc=0; prepare_river_src >/dev/null 2>&1 || rc=$?
+check "prepare_river_src: succeeds with unrelated .new paths around" "$rc" "0"
+check "prepare_river_src: an unmarked '.new' human worktree survives untouched" \
+    "$(cat "$RIVER_SRC_DIR.new/human.txt" 2>/dev/null) $(git -C "$PR/repo" worktree list --porcelain | grep -cxF "worktree $RIVER_SRC_DIR.new")" "precious 1"
+check "prepare_river_src: an unmarked '.new.human' worktree survives untouched" \
+    "$(cat "$RIVER_SRC_DIR.new.human/human.txt" 2>/dev/null) $(git -C "$PR/repo" worktree list --porcelain | grep -cF "$RIVER_SRC_DIR.new.human")" "precious 1"
+check "prepare_river_src: an unmarked plain '.new.plain' directory survives untouched" \
+    "$(cat "$RIVER_SRC_DIR.new.plain/human.txt" 2>/dev/null)" "precious"
+check "prepare_river_src: a marked leftover is cleaned (directory and registration)" \
+    "$([[ ! -e "$RIVER_SRC_DIR.new.crashed" ]] && ! git -C "$PR/repo" worktree list --porcelain | grep -qF "$RIVER_SRC_DIR.new.crashed" && echo yes)" "yes"
+check "prepare_river_src: the final worktree exists with its marker" \
+    "$([[ -f "$RIVER_SRC_DIR/$RIVER_SRC_MARKER" ]] && echo yes)" "yes"
+git -C "$PR/repo" worktree remove --force "$RIVER_SRC_DIR.new.human"; git -C "$PR/repo" worktree remove --force "$RIVER_SRC_DIR.new"
+rm -rf "$RIVER_SRC_DIR.new.plain"
+git -C "$PR/repo" worktree remove --force "$RIVER_SRC_DIR"
+mkdir -p "$RIVER_SRC_DIR"
+rc=0; prepare_river_src >/dev/null 2>&1 || rc=$?
+check "prepare_river_src: an empty directory without a marker is accepted and filled" \
+    "$rc $([[ -f "$RIVER_SRC_DIR/$RIVER_SRC_MARKER" ]] && echo marker)" "0 marker"
+
+# Symlinked parent and trailing slash: git records the real path, so a stale
+# registration must still be recognised and dropped (else "missing but already
+# registered" wedges the script).
+mkdir -p "$PR/real-parent"; ln -s "$PR/real-parent" "$PR/link-parent"
+rm -rf "$RIVER_SRC_DIR"; git -C "$PR/repo" worktree prune
+RIVER_SRC_DIR="$PR/link-parent/sym-src/"; RIVER_SRC_DIR="${RIVER_SRC_DIR%/}"
+prepare_river_src >/dev/null 2>&1
+rm -rf "$PR/real-parent/sym-src"    # leaves a stale registration (real path)
+rc=0; prepare_river_src >/dev/null 2>&1 || rc=$?
+check "prepare_river_src: a stale registration under a symlinked parent is dropped and recreated" \
+    "$rc $([[ -f "$RIVER_SRC_DIR/$RIVER_SRC_MARKER" ]] && echo marker)" "0 marker"
+RIVER_SRC_DIR="$PR/src"
+git -C "$PR/repo" worktree prune
+rm -rf "$PR/real-parent/sym-src"; git -C "$PR/repo" worktree prune
+prepare_river_src >/dev/null 2>&1
+
+# A marked directory whose checkout fails (its admin entry in the repo is gone)
+# is discarded and recreated, not left to wedge the announcer.
+for g in "$PR/repo"/.git/worktrees/*/gitdir; do
+    if [[ "$(cat "$g")" == "$(realpath -m "$RIVER_SRC_DIR")/.git" ]]; then rm -rf "$(dirname "$g")"; fi
+done
+rc=0; prepare_river_src >/dev/null 2>&1 || rc=$?
+check "prepare_river_src: a marked dir with a lost admin entry is recreated" \
+    "$rc $(git -C "$RIVER_SRC_DIR" rev-parse --is-inside-work-tree 2>/dev/null) $([[ -f "$RIVER_SRC_DIR/$RIVER_SRC_MARKER" ]] && echo marker)" "0 true marker"
+
+# Fetch failure: logged at ERROR, the last fetched ref is still built, rc 0.
+git -C "$PR/origin" -c user.email=t@t -c user.name=t commit -q --allow-empty -m four
+before="$(git -C "$RIVER_SRC_DIR" rev-parse HEAD)"
+: > "$LOGF"
+rc=0; ( timeout() { return 1; }; prepare_river_src ) >/dev/null 2>&1 || rc=$?
+check "prepare_river_src: a failed fetch still succeeds (uses the last fetched ref)" "$rc" "0"
+check "prepare_river_src: a failed fetch leaves the worktree on the old commit" \
+    "$(git -C "$RIVER_SRC_DIR" rev-parse HEAD)" "$before"
+check "prepare_river_src: a failed fetch is logged at ERROR" "$(grep -c '^ERROR: git fetch' "$LOGF")" "1"
+
+# The fetch must be non-interactive (GIT_TERMINAL_PROMPT=0, ssh BatchMode) and
+# time-bounded: record what timeout's child sees.
+seen="$TMP/fetch-env"
+( timeout() { echo "$1 prompt=$GIT_TERMINAL_PROMPT ssh=$GIT_SSH_COMMAND" > "$seen"; shift; "$@"; }; prepare_river_src ) >/dev/null 2>&1
+check "prepare_river_src: fetch runs under timeout, no terminal prompt, ssh BatchMode" \
+    "$(grep -c '^30 prompt=0 ssh=ssh -o BatchMode=yes' "$seen")" "1"
+
+# ── announce.env compatibility ───────────────────────────────────────
+# nova's /etc/freenet-release-agent/announce.env sets RIVER_DIR to the river
+# checkout (on a branch). A legacy RIVER_DIR must be read as the REPO, and the
+# build worktree must come from RIVER_SRC_DIR, so that value keeps working.
+eval_defaults() { # prints "REPO SRC" under the given environment
+    ( unset RIVER_REPO RIVER_SRC_DIR RIVER_DIR; eval "$1"
+      eval "$(grep -E '^(RIVER_REPO|RIVER_SRC_DIR|RIVER_REF)=' "$ANNOUNCE_SH")"
+      echo "$RIVER_REPO $RIVER_SRC_DIR" )
+}
+legacy="/home/ian/code/freenet/river/main"
+check "compat: legacy RIVER_DIR (announce.env) is the repo" \
+    "$(HOME=/h eval_defaults "RIVER_DIR=$legacy")" "$legacy /h/.cache/river-announce-src"
+check "compat: RIVER_REPO wins over a legacy RIVER_DIR" \
+    "$(HOME=/h eval_defaults "RIVER_DIR=$legacy; RIVER_REPO=/r")" "/r /h/.cache/river-announce-src"
+check "compat: defaults with neither set" \
+    "$(HOME=/h eval_defaults ":")" "/h/code/freenet/river/main /h/.cache/river-announce-src"
+# End to end: the legacy value, a checkout on a BRANCH, builds from a fresh worktree.
+rm -rf "$PR/src"
+rc=0; ( RIVER_REPO="$PR/repo"; unset RIVER_DIR; prepare_river_src ) >/dev/null 2>&1 || rc=$?
+check "compat: a branch-checked-out repo given as the legacy RIVER_DIR still announces" "$rc" "0"
+
+# ── concurrency: one announce at a time ──────────────────────────────
+( exec 9>"$PR/src.lock"; flock 9; sleep 3 ) &
+holder=$!
+sleep 0.5
+rc=0; ( RIVER_LOCK_WAIT=1; acquire_announce_lock ) >/dev/null 2>&1 || rc=$?
+check "acquire_announce_lock: a second announce times out while the first holds the lock" "$rc" "1"
+wait "$holder" 2>/dev/null || true
+rc=0; ( RIVER_LOCK_WAIT=1; acquire_announce_lock ) >/dev/null 2>&1 || rc=$?
+check "acquire_announce_lock: succeeds once the lock is free" "$rc" "0"
+
+# ── the whole script, with stub cargo/timeout/git ─────────────────────
+# A column-0 grep cannot see a call wrapped in `if false;` or a heredoc, or a
+# `cd` reverted to the human's checkout. Run the real script end to end and
+# assert what every cargo invocation SEES: its cwd must be RIVER_SRC_DIR, the
+# lock fd must be closed in it, and the build runs under `timeout -k 10 <limit>`.
+FX="$TMP/full"; mkdir -p "$FX/bin" "$FX/home"
+git init -q -b main "$FX/origin"
+git -C "$FX/origin" -c user.email=t@t -c user.name=t commit -q --allow-empty -m one
+git clone -q "$FX/origin" "$FX/repo"; git -C "$FX/repo" checkout -q -b human-branch
+echo k > "$FX/key"; echo '{}' > "$FX/rooms.json"
+FULL_MSG="Freenet v9.9.9 released"; echo "$FULL_MSG" > "$FX/messages"
+cat > "$FX/bin/cargo" <<STUB
+#!/bin/bash
+echo "cwd=\$(pwd -P) fd9=\$([[ -e /proc/self/fd/9 ]] && echo open || echo closed) args=\$*" >> "$FX/cargo.log"
+case "\$*" in *"message list"*) cat "$FX/messages" ;; esac
+exit 0
+STUB
+cat > "$FX/bin/timeout" <<STUB
+#!/bin/bash
+echo "\$*" >> "$FX/timeout.log"
+exec /usr/bin/timeout "\$@"
+STUB
+cat > "$FX/bin/git" <<STUB
+#!/bin/bash
+echo "\$*" >> "$FX/git.log"
+exec /usr/bin/git "\$@"
+STUB
+chmod +x "$FX/bin/"*
+# A copy that does not read nova's real /etc/freenet-release-agent/announce.env.
+sed 's#/etc/freenet-release-agent/announce.env#/nonexistent/announce.env#g' "$ANNOUNCE_SH" > "$FX/announce.sh"
+run_full() { # runs the script copy; prints rc
+    : > "$FX/cargo.log"; : > "$FX/timeout.log"; : > "$FX/git.log"
+    env -i HOME="$FX/home" PATH="$FX/bin:/usr/bin:/bin" \
+        RIVER_REPO="$FX/repo" RIVER_SRC_DIR="$FX/src" RIVER_REF=origin/main \
+        SIGNING_KEY_FILE="$FX/key" ROOMS_JSON="$FX/rooms.json" \
+        NODE_WAIT_INTERVAL=0 VERIFY_INTERVAL=0 VERIFY_ATTEMPTS=2 \
+        bash "${1:-$FX/announce.sh}" "$FULL_MSG" >"$FX/out" 2>&1
+    echo $?
+}
+rc=$(run_full)
+if [[ "$rc" != 0 ]]; then sed 's/^/    | /' "$FX/out" >&2; fi
+check "whole script: runs to success with stubs" "$rc" "0"
+src_real="$(cd "$FX/src" 2>/dev/null && pwd -P)"
+n_calls=$(grep -c '^cwd=' "$FX/cargo.log" || true)
+n_bad=$(grep -c "^cwd=$src_real " "$FX/cargo.log" || true)
+check "whole script: cargo was invoked (build, probe, send, verify)" "$([[ "$n_calls" -ge 4 ]] && echo yes)" "yes"
+check "whole script: EVERY cargo invocation runs in RIVER_SRC_DIR, never the human's checkout" "$n_bad" "$n_calls"
+check "whole script: the lock fd is closed in cargo" "$(grep -c 'fd9=open' "$FX/cargo.log" || true)" "0"
+check "whole script: the build runs under timeout -k 10 <limit>" \
+    "$(grep -c '^-k 10 1800 cargo build' "$FX/timeout.log" || true)" "1"
+check "whole script: every git fetch/checkout/worktree call disables auto-gc" \
+    "$(grep -E ' (fetch|checkout|worktree) ' "$FX/git.log" | grep -vc 'gc.auto=0' || true)" "0"
+check "whole script: the human's checkout stays on its branch" "$(git -C "$FX/repo" branch --show-current)" "human-branch"
+
+# Mutations of the call itself must fail this test, not just the grep pin.
+for wrap in 'if false; then prepare_river_src || exit 1; fi' ": <<'DEAD'
+prepare_river_src || exit 1
+DEAD" 'true'; do
+    awk -v w="$wrap" '/^prepare_river_src \|\| exit 1$/ {print w; next} {print}' "$FX/announce.sh" > "$FX/mut.sh"
+    rm -rf "$FX/src"; git -C "$FX/repo" worktree prune
+    mrc=$(run_full "$FX/mut.sh")
+    check "whole script: a dead prepare_river_src call ($(printf '%s' "$wrap" | head -1)) fails the run" "$([[ "$mrc" != 0 ]] && echo yes)" "yes"
+done
+# cd reverted to the human's checkout in build_riverctl must be seen.
+sed 's#^build_riverctl() {#build_riverctl() { cd "$RIVER_REPO"; #' "$FX/announce.sh" > "$FX/mut.sh"
+sed -i '/^build_riverctl() {/,/^}/ s#cd "$RIVER_SRC_DIR" || return 1#:#' "$FX/mut.sh"
+rm -rf "$FX/src"; git -C "$FX/repo" worktree prune
+run_full "$FX/mut.sh" >/dev/null
+bad=$(grep -vc "^cwd=$(cd "$FX/src" && pwd -P) " "$FX/cargo.log" || true)
+check "whole script: a build_riverctl cd reverted to the human's checkout is detected" "$([[ "$bad" -ge 1 ]] && echo yes)" "yes"
+rm -rf "$FX/src"; git -C "$FX/repo" worktree prune
+
+# ── call-site pin ────────────────────────────────────────────────────
+# The function tests above call prepare_river_src directly, so they stay green
+# if the script stops calling it. Pin the call: it must appear at statement
+# position (column 0, not commented out, not stubbed to `true`), before the
+# first build, with the lock taken first.
+call_line=$(grep -nE '^prepare_river_src( \|\| exit 1)?$' "$ANNOUNCE_SH" | head -1 | cut -d: -f1 || true)
+lock_line=$(grep -nE '^acquire_announce_lock( \|\| exit 1)?$' "$ANNOUNCE_SH" | head -1 | cut -d: -f1 || true)
+build_line=$(grep -nE '^if ! build_riverctl' "$ANNOUNCE_SH" | head -1 | cut -d: -f1 || true)
+check "call site: prepare_river_src is called at statement position" "$([[ -n "$call_line" ]] && echo yes)" "yes"
+check "call site: prepare_river_src exits the script on failure" \
+    "$(sed -n "${call_line:-0}p" "$ANNOUNCE_SH")" "prepare_river_src || exit 1"
+check "call site: prepare_river_src runs before the first build" \
+    "$([[ -n "$call_line" && -n "$build_line" && "$call_line" -lt "$build_line" ]] && echo yes)" "yes"
+check "call site: the lock is taken before prepare_river_src" \
+    "$([[ -n "$lock_line" && -n "$call_line" && "$lock_line" -lt "$call_line" ]] && echo yes)" "yes"
+# No top-level (column 0) cd into the source dir may precede the call.
+first_cd=$(awk '/^cd .*RIVER_SRC_DIR/ {print NR; exit}' "$ANNOUNCE_SH" || true)
+check "call site: no top-level cd into the source dir before the call" \
+    "$([[ -z "$first_cd" || "$first_cd" -gt "${call_line:-0}" ]] && echo yes)" "yes"
 
 # ── result ───────────────────────────────────────────────────────────
 
