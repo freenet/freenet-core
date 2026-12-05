@@ -22793,11 +22793,20 @@ fn incompressible_bytes(seed: u64, len: usize) -> Vec<u8> {
 /// The path goes dark in the middle of a transfer: after 384 KiB of QUIC
 /// datagrams have moved between the node and the gateway, every later one is
 /// lost, while their UDP session carries on. The path has a UDP session, so
-/// neither end's acknowledgement watch (`recycle::DARK_CLOSES_WITH_UDP`) nor
-/// its stall count closes it while it is dark; each end's sends go suspect,
-/// so new data goes on UDP, and quinn's idle timeout ends the path. It falls
-/// back with the UDP session up, the pair is offered a path again, and the
-/// gateway ends with the whole state.
+/// neither end's acknowledgement watch (`recycle::DARK_CLOSES_WITH_UDP`)
+/// closes it while it is dark; each end's sends go suspect, so new data goes
+/// on UDP, and quinn's idle timeout ends the path. It falls back with the UDP
+/// session up, the pair is offered a path again, and the gateway ends with the
+/// whole state.
+///
+/// The node's PUT stream is cut, so its loopback relay ends that attempt as
+/// undelivered and asks the gateway again (#6592). The gateway stores the
+/// retried PUT and answers it with a burst of sends on the path, which is dark
+/// but not yet suspect on its side, so the gateway's stall count may close
+/// the path first (`STALLED_SENDS_LIMIT` sends already on it). That close is
+/// the stall count working as documented on `route::StallCount`; the guard
+/// here is that neither end is closed by the acknowledgement watch's dark rule
+/// (stall-closed 0 with a `Reset` fallback).
 #[test_log::test]
 fn test_quic_data_path_cut_mid_transfer_falls_back_to_udp() {
     use freenet::dev_tool::{NodeLabel, ScheduledOperation, SimOperation};
@@ -22812,6 +22821,7 @@ fn test_quic_data_path_cut_mid_transfer_falls_back_to_udp() {
     const STATE_LEN: usize = 1024 * 1024;
     const CUT_AFTER_BYTES: u64 = 384 * 1024;
     setup_deterministic_state(SEED);
+    GlobalTestMetrics::reset();
     let contract = SimOperation::create_test_contract(0x63);
     let key = contract.key();
     let warm_up = SimOperation::create_test_contract(0x64);
@@ -22824,7 +22834,7 @@ fn test_quic_data_path_cut_mid_transfer_falls_back_to_udp() {
     let node = NodeLabel::node(NETWORK, 1);
     let gateway = NodeLabel::gateway(NETWORK, 0);
     let rt = create_runtime();
-    let (sim, trace, nodes) = rt.block_on(async {
+    let (sim, trace, nodes, gateway_addr) = rt.block_on(async {
         let mut sim = SimNetwork::new(NETWORK, 1, 1, 7, 3, 10, 2, SEED).await;
         // Tests the post-connect UDP-to-QUIC upgrade, which a native connect
         // or native gateway join never reaches.
@@ -22845,7 +22855,8 @@ fn test_quic_data_path_cut_mid_transfer_falls_back_to_udp() {
         sim.with_quic_idle_timeout(Duration::from_secs(60));
         sim.drop_quic_datagrams_between_after(&node, &gateway, Duration::ZERO, CUT_AFTER_BYTES);
         let nodes: Vec<_> = sim.all_node_addresses().values().copied().collect();
-        (sim, trace, nodes)
+        let gateway_addr = sim.all_node_addresses()[&gateway];
+        (sim, trace, nodes, gateway_addr)
     });
     drop(rt);
     let operations = vec![
@@ -22902,9 +22913,11 @@ fn test_quic_data_path_cut_mid_transfer_falls_back_to_udp() {
         assert!(run.whats(*address, "DataEnabled") >= 1, "{}", run.dump());
     }
     let records = run.trace.records();
-    // Each end fell back once, on the idle timeout, and sent no close of its
-    // own on the path (before 0.2.159 the watch's dark rule closed it, which
-    // the machine read as `Reset`).
+    // Each end fell back once and went suspect before it. The node fell back
+    // on the idle timeout and sent no close of its own on the path (before
+    // 0.2.159 the watch's dark rule closed it, which the machine read as
+    // `Reset`). The gateway did the same, or its stall count closed the path
+    // with DOWNGRADE (see the doc comment).
     for address in &run.nodes {
         let of_node = |what: &str| {
             records
@@ -22920,12 +22933,25 @@ fn test_quic_data_path_cut_mid_transfer_falls_back_to_udp() {
             .iter()
             .any(|r| r.what == "path stall-closed: 0, first closed by this node with: None");
         let went_suspect = !of_node("path was suspect: entered 1").is_empty();
+        let stall_closed = of_node("path stall-closed: ").iter().any(|r| {
+            r.what == "path stall-closed: 1, first closed by this node with: Some(Downgrade)"
+        });
+        let idle_fallback = causes == ["Fallback(Idle)"] && closed_by_none;
+        // The gateway's stall close comes from its answer to the retried PUT,
+        // so it is accepted only when that retry happened.
+        let stall_fallback = *address == gateway_addr
+            && causes == ["Fallback(Reset)"]
+            && stall_closed
+            && GlobalTestMetrics::put_live_hop_reasks() == 1;
         assert!(
-            causes == ["Fallback(Idle)"] && closed_by_none && went_suspect,
-            "{address} fell back once, on the idle timeout of the dark path, \
-             suspect before it: {}",
+            (idle_fallback || stall_fallback) && went_suspect,
+            "{address} fell back once, on the idle timeout of the dark path (or, \
+             for the gateway, its stall count), suspect before it: {}",
             run.dump()
         );
+        if !idle_fallback {
+            continue;
+        }
         // The idle timeout (60 s here) runs from the last packet received, no
         // earlier than the last data, so the fallback comes at least that long
         // after it; at most that plus the time the end takes to reach the
@@ -22971,6 +22997,161 @@ fn test_quic_data_path_cut_mid_transfer_falls_back_to_udp() {
         .and_then(|storage| storage.get_stored_state(&key))
         .expect("the gateway stored the state");
     assert_eq!(stored.as_ref(), state.as_slice());
+    // The node's only peer is the gateway, so its cut stream is retried by
+    // asking the gateway again, exactly once per PUT.
+    assert!(
+        GlobalTestMetrics::put_undelivered_attempts() >= 1,
+        "the cut payload stream must end its attempt as undelivered"
+    );
+    assert_eq!(
+        GlobalTestMetrics::put_live_hop_reasks(),
+        1,
+        "the node must ask its only peer again, once"
+    );
+    assert_eq!(
+        GlobalTestMetrics::client_put_failures(),
+        0,
+        "the retried PUT must report success to the client"
+    );
+}
+
+/// #6592 (b): the originator's PUT stream to its first hop is dropped by the
+/// transport (`Dropped`), and the PUT must still be placed on another peer.
+///
+/// Every QUIC datagram between the originator and each other node is lost once
+/// the pair has moved `CUT_AFTER_BYTES`, while their UDP sessions carry on, so
+/// the payload stream to whichever peer the originator picks first is cut
+/// mid-transfer and the transport fails it. Before the fix the loopback relay
+/// never heard that: the attempt ended only on the 240 s stall watchdog, a
+/// stall is ambiguous, the streaming PUT had no advancement left, and it ended
+/// as a local success held by the originator alone. In the field (v0.2.172)
+/// that left a 5 MB contract on the writer and one far peer, and a GET from a
+/// fresh node returned NotFound.
+///
+/// With the fix the failed stream ends the attempt as undelivered, the client
+/// driver retries the next candidate (on UDP, since the dark path's sends go
+/// suspect), and a peer other than the originator stores the state, well
+/// before the stall watchdog could have ended the attempt.
+#[test_log::test]
+fn test_put_stream_failed_by_the_transport_is_retried_on_another_peer() {
+    use freenet::dev_tool::{NodeLabel, ScheduledOperation, SimOperation};
+    const NETWORK: &str = "put-stream-cut";
+    const SEED: u64 = 0x6592_B000_0001;
+    const STATE_LEN: usize = 1024 * 1024;
+    const CUT_AFTER_BYTES: u64 = 256 * 1024;
+    setup_deterministic_state(SEED);
+    GlobalTestMetrics::reset();
+    let contract = SimOperation::create_test_contract(0x6B);
+    let key = contract.key();
+    let warm_up = SimOperation::create_test_contract(0x6C);
+    // Incompressible, so the stream stays larger than the cut on the wire.
+    let state = incompressible_bytes(SEED, STATE_LEN);
+
+    let originator = NodeLabel::node(NETWORK, 1);
+    let gateway = NodeLabel::gateway(NETWORK, 0);
+    let rt = create_runtime();
+    let (sim, labels) = rt.block_on(async {
+        let mut sim = SimNetwork::new(NETWORK, 1, 4, 7, 3, 10, 2, SEED).await;
+        sim.with_udp_connect();
+        sim.enable_gateway_ack_version();
+        sim.with_streaming_threshold(64 * 1024);
+        sim.with_controlled_op_interval(Duration::from_secs(40));
+        sim.wait_for_join_convergence_before_ops(1.0, Duration::from_secs(60));
+        let trace = sim.quic_upgrade_trace();
+        let labels: Vec<_> = sim.all_node_addresses().keys().cloned().collect();
+        for label in &labels {
+            sim.with_node_transport_quic(label, "prefer");
+            sim.with_node_quic_data_percent(label, 100);
+        }
+        run_as_first_negotiating_release(&trace);
+        sim.with_quic_idle_timeout(Duration::from_secs(60));
+        for label in labels
+            .iter()
+            .filter(|l| **l != originator && **l != gateway)
+        {
+            sim.drop_quic_datagrams_between_after(
+                &originator,
+                label,
+                Duration::ZERO,
+                CUT_AFTER_BYTES,
+            );
+        }
+        (sim, labels)
+    });
+    drop(rt);
+    let operations = vec![
+        // Gives the paths time to come up and carry data before the cut.
+        ScheduledOperation::new(
+            originator.clone(),
+            SimOperation::Put {
+                contract: warm_up,
+                state: vec![1; 64],
+                subscribe: false,
+            },
+        ),
+        ScheduledOperation::new(
+            originator.clone(),
+            SimOperation::Put {
+                contract,
+                state: state.clone(),
+                subscribe: false,
+            },
+        ),
+    ];
+    // The run ends 150 s after the large PUT is issued, well short of the
+    // 240 s stall watchdog, so a peer holding the state by the end was reached
+    // by a retry the transport's failure triggered, not by the watchdog.
+    let result = sim.run_controlled_simulation(
+        SEED,
+        operations,
+        Duration::from_secs(600),
+        Duration::from_secs(150),
+    );
+    assert!(
+        result.turmoil_result.is_ok(),
+        "simulation failed: {:?}",
+        result.turmoil_result.err()
+    );
+    let holders: Vec<&NodeLabel> = labels
+        .iter()
+        .filter(|label| {
+            result
+                .node_storages
+                .get(*label)
+                .and_then(|storage| storage.get_stored_state(&key))
+                .is_some_and(|stored| stored.as_ref() == state.as_slice())
+        })
+        .collect();
+    assert!(
+        holders.contains(&&originator),
+        "premise: the originator stored its own PUT; holders: {holders:?}"
+    );
+    assert!(
+        holders.iter().any(|label| **label != originator),
+        "the PUT whose first stream the transport gave up must be placed on \
+         another peer; holders: {holders:?}"
+    );
+    // The failure path ran: without these the test would pass vacuously if
+    // routing ever picked the uncut gateway first.
+    assert!(
+        GlobalTestMetrics::put_undelivered_attempts() >= 1,
+        "a cut payload stream must end its attempt as undelivered"
+    );
+    assert!(
+        GlobalTestMetrics::put_retry_advances() >= 1,
+        "the PUT must move on to another candidate after the cut stream"
+    );
+    assert_eq!(
+        GlobalTestMetrics::put_live_hop_reasks(),
+        0,
+        "untried peers were left, so the retry must go to one of them, not \
+         back to the cut hop"
+    );
+    assert_eq!(
+        GlobalTestMetrics::client_put_failures(),
+        0,
+        "both PUTs must report success to the client"
+    );
 }
 
 /// A gateway with a gating bug: it advertises its data bit but refuses data. The

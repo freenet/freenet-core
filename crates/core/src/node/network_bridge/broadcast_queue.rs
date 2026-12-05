@@ -5730,8 +5730,8 @@ pub(super) const LARGE_LANE_PERMITS: usize = queue::DEFAULT_LARGE_PAYLOAD_CONCUR
 /// The argument is the result of `timeout(.., completion_rx).await`:
 /// - `Ok(Ok(Delivered))` → delivered.
 /// - `Ok(Ok(Dropped))`   → dropped (an explicit drop path signaled the permit).
-/// - `Ok(Err(_))`        → dropped (oneshot dropped without a signal, e.g. the
-///   cwnd-wait early return in `outbound_stream.rs`).
+/// - `Ok(Err(_))`        → dropped (oneshot dropped without a signal, e.g. a
+///   stream task torn down with its connection).
 /// - `Err(_)`            → dropped (we timed out waiting for completion).
 fn streaming_completion_delivered(completion: StreamCompletionResult) -> bool {
     matches!(completion, Ok(Ok(StreamSendOutcome::Delivered)))
@@ -7603,9 +7603,9 @@ mod tests {
         PeerKey(TransportKeypair::new().public().clone())
     }
 
-    /// A `RecvError` modeling the oneshot being dropped without a signal — the
-    /// path `outbound_stream.rs` takes on a cwnd-wait early return. Awaiting a
-    /// oneshot whose sender was dropped resolves to `Err(RecvError)`.
+    /// A `RecvError` modeling the oneshot being dropped without a signal (a
+    /// stream task torn down with its connection). Awaiting a oneshot whose
+    /// sender was dropped resolves to `Err(RecvError)`.
     async fn dropped_oneshot() -> Result<StreamSendOutcome, tokio::sync::oneshot::error::RecvError>
     {
         let (tx, rx) = tokio::sync::oneshot::channel::<StreamSendOutcome>();
@@ -7648,8 +7648,7 @@ mod tests {
             "an explicit Dropped outcome must NOT be treated as a delivery (#4235)"
         );
 
-        // Oneshot dropped without a signal (cwnd-wait early return) →
-        // NOT a delivery.
+        // Oneshot dropped without a signal → NOT a delivery.
         assert!(
             !streaming_completion_delivered(Ok(dropped_oneshot().await)),
             "a dropped completion oneshot must NOT be treated as a delivery (#4235)"

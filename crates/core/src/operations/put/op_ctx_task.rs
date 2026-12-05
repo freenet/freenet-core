@@ -286,6 +286,74 @@ fn exhausted_attempt_is_local_success(
     is_streaming && local_store_committed && !forward_undelivered
 }
 
+/// The peer to ask once more when an attempt's connection was reported lost,
+/// no untried peer is left, and the advancement cap allowed another attempt
+/// (#6592).
+///
+/// A lost connection and a payload stream the transport dropped (`Dropped`) both reach the
+/// driver as `PeerDisconnected`. After a real disconnect the hop is no longer
+/// connected and `connected_peer` finds nothing. After a stream failure the
+/// connection is usually still up (the failure is scoped to the stream), and
+/// on a node whose only peer that is, asking it again is the only retry there
+/// is: without it the PUT failed after one stream. One re-ask per PUT. A
+/// disconnect followed by a reconnect at the same address also finds the
+/// peer, which is harmless: it is a connected peer.
+///
+/// The returned peer becomes the driver's `current_target`, but nothing pins
+/// the loopback relay to it: the hop stays in the first-pick exclusions, and
+/// the relay ignores those only when they would exclude every candidate. So on
+/// a node whose every candidate was excluded this way the relay picks among
+/// all of them, and with one peer that is the hop asked again. The router
+/// labels by the hop the relay actually used, so attribution is unaffected.
+fn reask_live_hop(
+    cap_allowed: bool,
+    reasked: &mut bool,
+    disconnected_hop: Option<std::net::SocketAddr>,
+    connected_peer: impl FnOnce(std::net::SocketAddr) -> Option<PeerKeyLocation>,
+) -> Option<PeerKeyLocation> {
+    if !cap_allowed || *reasked {
+        return None;
+    }
+    let peer = connected_peer(disconnected_hop?)?;
+    *reasked = true;
+    crate::config::GlobalTestMetrics::record_put_live_hop_reask();
+    Some(peer)
+}
+
+/// What the transport's answer for the originator-loopback payload stream
+/// means for the attempt (#6592).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LoopbackStreamVerdict {
+    /// `Dropped`: the hop did not get the whole payload, or the transport
+    /// cannot say it did (a QUIC stream whose acknowledgement never came back,
+    /// which the hop may in fact hold; the same position as a first hop whose
+    /// connection drops before it replies, except that the connection is
+    /// usually still up). The attempt ends as a lost connection to that hop:
+    /// it is blamed and excluded, and may be asked once more (`reask_live_hop`).
+    HopFailed,
+    /// `Delivered`, `EgressAbandoned`, a sender dropped without an answer, or
+    /// no answer within the wait: nothing is known against the hop, so the
+    /// attempt is left to its reply or its stall watchdog, as before #6592.
+    /// `EgressAbandoned` is this node's own uplink deadline: blaming the hop
+    /// would be wrong, and an immediate retry would resend the payload into
+    /// the same capped uplink.
+    NoVerdict,
+}
+
+fn loopback_stream_verdict(
+    outcome: Option<
+        Result<crate::transport::StreamSendOutcome, tokio::sync::oneshot::error::RecvError>,
+    >,
+) -> LoopbackStreamVerdict {
+    use crate::transport::StreamSendOutcome;
+    match outcome {
+        Some(Ok(StreamSendOutcome::Dropped)) => LoopbackStreamVerdict::HopFailed,
+        Some(Ok(StreamSendOutcome::Delivered | StreamSendOutcome::EgressAbandoned))
+        | Some(Err(_))
+        | None => LoopbackStreamVerdict::NoVerdict,
+    }
+}
+
 /// Cause reported to the client when a PUT never left this node and no peer
 /// was left to try. It says the state IS stored locally, so a client that
 /// re-PUTs the same version is not surprised by "version must be higher" (#3465).
@@ -550,6 +618,14 @@ async fn drive_client_put_inner(
         /// while another candidate exists; `retry_failure_label` then
         /// consumes it.
         last_reply_wrong_key: bool,
+        /// The first hop of the attempt that just ended with its connection
+        /// reported lost (`on_attempt_peer_disconnected`). Cleared when the
+        /// next attempt starts. Read by `advance`, which may ask that hop
+        /// once more when no other candidate is left and its connection is
+        /// in fact still up (#6592).
+        last_disconnected_hop: Option<std::net::SocketAddr>,
+        /// The one same-hop re-ask has been used (#6592).
+        reasked_live_hop: bool,
     }
 
     impl PutRetryDriver<'_> {
@@ -577,6 +653,7 @@ async fn drive_client_put_inner(
 
         fn new_attempt_tx(&mut self) -> Transaction {
             self.last_failure_undelivered = false;
+            self.last_disconnected_hop = None;
             Transaction::new::<PutMsg>()
         }
 
@@ -665,14 +742,34 @@ async fn drive_client_put_inner(
                 }
                 None => None,
             };
-            match advance_to_next_peer(
+            let retries_before = self.retries;
+            let next = advance_to_next_peer(
                 self.op_manager,
                 &self.key,
                 &mut self.tried,
                 &mut self.retries,
                 advancement_cap(self.max_advancements, self.undelivered_attempts),
-            ) {
-                Some((next_target, _next_addr)) => {
+            )
+            .map(|(next_target, _)| next_target)
+            .or_else(|| {
+                // `advance_to_next_peer` counts an advancement before it
+                // looks for a peer, so a count that moved means the cap
+                // allowed one and no untried peer was left.
+                let cap_allowed = self.retries > retries_before;
+                reask_live_hop(
+                    cap_allowed,
+                    &mut self.reasked_live_hop,
+                    self.last_disconnected_hop,
+                    |addr| {
+                        self.op_manager
+                            .ring
+                            .connection_manager
+                            .get_peer_by_addr(addr)
+                    },
+                )
+            });
+            match next {
+                Some(next_target) => {
                     crate::config::GlobalTestMetrics::record_put_retry_advance();
                     self.current_target = next_target;
                     if let Some(ceiling) = planned_ceiling {
@@ -727,6 +824,7 @@ async fn drive_client_put_inner(
             self.last_failure_undelivered = true;
             crate::config::GlobalTestMetrics::record_put_undelivered_attempt();
             exclude_first_hop(&mut self.excluded_first_hops, Some(hop));
+            self.last_disconnected_hop = hop.socket_addr();
         }
 
         fn on_attempt_timed_out(&mut self, hop: Option<&PeerKeyLocation>) {
@@ -836,6 +934,8 @@ async fn drive_client_put_inner(
         excluded_first_hops: initial_exclusions,
         last_reply_overloaded: false,
         last_reply_wrong_key: false,
+        last_disconnected_hop: None,
+        reasked_live_hop: false,
         undelivered_attempts: 0,
         last_failure_undelivered: false,
         isolated_after_undelivered: false,
@@ -3799,6 +3899,13 @@ where
             // stream-inactivity timeout (#4001). `None` here (non-streaming
             // relay, no registered handle) degrades to the plain send.
             let progress = op_manager.stream_progress_registry().get(&incoming_tx);
+            // #6592: ask the transport how the transfer ends. Without this a
+            // transfer the transport gave up on (the first hop never got the
+            // whole payload) was invisible here: the attempt only ended on the
+            // 240 s stall watchdog, a stall is ambiguous (#5458), so the PUT
+            // finished as a local success held only by this node, far from its
+            // key, and GETs for it found nothing.
+            let (completion_tx, completion_rx) = tokio::sync::oneshot::channel();
             if let Err(err) = conn_manager
                 .send_stream_with_progress(
                     next_addr,
@@ -3806,6 +3913,7 @@ where
                     bytes::Bytes::from(payload_bytes),
                     None,
                     progress.clone(),
+                    Some(completion_tx),
                     crate::node::OutboundStreamKind::Put,
                 )
                 .await
@@ -3830,6 +3938,62 @@ where
                     true,
                 )
                 .await;
+            }
+            // Wait for the transport's verdict on the payload. This task is
+            // the loopback relay's own, not the event loop, so waiting here
+            // holds nothing else up. Every transport path answers the sender
+            // or drops it (the UDP cwnd-wait abort answers `Dropped` since
+            // #6592). The wait is also capped at `STREAMING_ATTEMPT_TIMEOUT_CAP`
+            // from here, so a stream parked in a wedged connection task holds
+            // this task and its relay guard at most that long. It is not
+            // cancelled when the attempt ends first; a late answer then finds
+            // no waiter and changes nothing.
+            let completion = tokio::time::timeout(
+                crate::operations::STREAMING_ATTEMPT_TIMEOUT_CAP,
+                completion_rx,
+            )
+            .await
+            .ok();
+            match loopback_stream_verdict(completion) {
+                LoopbackStreamVerdict::HopFailed => {
+                    // End the attempt now as a lost connection to the hop,
+                    // through the same channel the prune path uses
+                    // (`TransactionOrphaned` -> `PeerDisconnected`):
+                    // `drive_retry_loop` blames the hop, `PutRetryDriver`
+                    // counts the attempt undelivered and excludes the hop, and
+                    // the next candidate is tried within the streaming budget.
+                    // The hop stays recorded so the attribution holds.
+                    tracing::warn!(
+                        tx = %incoming_tx,
+                        contract = %key,
+                        target = %next_addr,
+                        %stream_id,
+                        phase = "relay_put_loopback_stream_failed",
+                        "PUT relay (loopback): the transport gave up the payload \
+                         stream to the first hop; ending the attempt as \
+                         undelivered so the client driver tries its next \
+                         candidate (#6592)"
+                    );
+                    if let Err(err) = op_manager
+                        .notify_node_event(crate::message::NodeEvent::TransactionOrphaned {
+                            tx: incoming_tx,
+                            peer: next_addr,
+                        })
+                        .await
+                    {
+                        // Only when the event loop is gone or wedged; the
+                        // attempt then ends on its stall watchdog, as before
+                        // #6592.
+                        tracing::warn!(
+                            tx = %incoming_tx,
+                            error = %err,
+                            "PUT relay (loopback): failed to notify TransactionOrphaned \
+                             for a failed payload stream; the attempt ends on its \
+                             stall watchdog"
+                        );
+                    }
+                }
+                LoopbackStreamVerdict::NoVerdict => {}
             }
         } else {
             let forward = NetMessage::from(PutMsg::Request {
@@ -9996,6 +10160,131 @@ mod tests {
         let elapsed = progress.now().saturating_sub(started);
         assert!(elapsed >= CAP, "the VirtualTime clock must have advanced");
         assert_eq!(streaming_attempt_plan(elapsed), None);
+    }
+
+    /// #6592: what each transport answer for the loopback payload stream
+    /// means for the attempt. Only a drop ends it against the hop; a delivery,
+    /// this node's own egress abandon, a sender dropped without an answer, or
+    /// no answer within the wait leaves the attempt to its reply or its stall
+    /// watchdog.
+    #[test]
+    fn loopback_stream_verdict_decision_table() {
+        use crate::transport::StreamSendOutcome;
+        assert_eq!(
+            loopback_stream_verdict(Some(Ok(StreamSendOutcome::Dropped))),
+            LoopbackStreamVerdict::HopFailed
+        );
+        assert_eq!(
+            loopback_stream_verdict(Some(Ok(StreamSendOutcome::EgressAbandoned))),
+            LoopbackStreamVerdict::NoVerdict,
+            "this node's uplink deadline says nothing against the hop"
+        );
+        assert_eq!(
+            loopback_stream_verdict(Some(Ok(StreamSendOutcome::Delivered))),
+            LoopbackStreamVerdict::NoVerdict
+        );
+        let (tx, rx) = tokio::sync::oneshot::channel::<StreamSendOutcome>();
+        drop(tx);
+        let closed = rx.blocking_recv();
+        assert!(closed.is_err(), "premise: a dropped sender reads as closed");
+        assert_eq!(
+            loopback_stream_verdict(Some(closed)),
+            LoopbackStreamVerdict::NoVerdict
+        );
+        assert_eq!(
+            loopback_stream_verdict(None),
+            LoopbackStreamVerdict::NoVerdict
+        );
+    }
+
+    /// #6592: the same-hop re-ask after a lost-connection attempt. It needs
+    /// room under the cap, a recorded hop that is still connected, and is
+    /// used at most once per PUT.
+    #[test]
+    fn reask_live_hop_decision_table() {
+        let hop = PeerKeyLocation::random();
+        let addr = hop.socket_addr().expect("random peer has an address");
+        let connected = |_: std::net::SocketAddr| Some(hop.clone());
+        let gone = |_: std::net::SocketAddr| None;
+
+        let mut reasked = false;
+        assert!(reask_live_hop(false, &mut reasked, Some(addr), connected).is_none());
+        assert!(!reasked, "no cap room: nothing used");
+        assert!(reask_live_hop(true, &mut reasked, None, connected).is_none());
+        assert!(!reasked, "no recorded hop: nothing used");
+        assert!(reask_live_hop(true, &mut reasked, Some(addr), gone).is_none());
+        assert!(!reasked, "hop disconnected: nothing used");
+        assert_eq!(
+            reask_live_hop(true, &mut reasked, Some(addr), connected),
+            Some(hop.clone())
+        );
+        assert!(reasked);
+        assert!(
+            reask_live_hop(true, &mut reasked, Some(addr), connected).is_none(),
+            "one re-ask per PUT"
+        );
+    }
+
+    /// #6592: the originator-loopback streaming forward must hand the
+    /// transport a completion channel and act on its answer. Without either,
+    /// a stream the transport drops ends only on the stall watchdog and
+    /// the PUT reports a local success far from the key. The behavioural
+    /// guard is `test_put_stream_failed_by_the_transport_is_retried_on_another_peer`
+    /// in `tests/simulation_integration.rs`; this pins the two calls so a
+    /// refactor of the branch cannot drop them silently.
+    #[test]
+    fn loopback_streaming_forward_acts_on_the_transport_completion() {
+        let src = include_str!("op_ctx_task.rs");
+        let tests_at = src
+            .find("\n#[cfg(test)]\nmod tests {")
+            .expect("test module");
+        // Comments stripped, so a commented-out call cannot satisfy the pin.
+        let production = crate::contract::source_pin_util::strip_comments(&src[..tests_at]);
+        let send_at = production
+            .find(".send_stream_with_progress(")
+            .expect("loopback streaming forward");
+        let after_send = &production[send_at..];
+        let call_end = after_send.find(".await").expect("send is awaited");
+        assert!(
+            after_send[..call_end].contains("Some(completion_tx)"),
+            "the loopback stream send must pass its completion channel"
+        );
+        let check = "match loopback_stream_verdict(completion) {";
+        let check_at = after_send.find(check).expect(
+            "the loopback branch must decide on the transport's answer \
+             through loopback_stream_verdict",
+        );
+        let line_start = after_send[..check_at].rfind('\n').map_or(0, |n| n + 1);
+        assert!(
+            after_send[line_start..check_at].trim().is_empty(),
+            "the completion check must be at statement position"
+        );
+        assert!(
+            after_send[..check_at].contains(
+                "tokio::time::timeout(\n                crate::operations::STREAMING_ATTEMPT_TIMEOUT_CAP,\n                completion_rx,"
+            ),
+            "the verdict must wait on the receiver paired with the send, for \
+             up to the streaming attempt cap"
+        );
+        let branch_end = after_send[check_at..]
+            .find("LoopbackStreamVerdict::NoVerdict => {}")
+            .expect("end of the verdict match");
+        let hop_arm = &after_send[check_at..check_at + branch_end];
+        assert!(
+            hop_arm.contains("LoopbackStreamVerdict::HopFailed =>"),
+            "a hop failure arm"
+        );
+        let orphan = hop_arm
+            .find("NodeEvent::TransactionOrphaned {")
+            .expect("a failed stream must orphan the attempt");
+        assert!(
+            hop_arm[orphan..].contains("peer: next_addr"),
+            "the orphan notice must name the hop the stream went to"
+        );
+        assert!(
+            !hop_arm.contains("clear_hop("),
+            "the hop must stay recorded so the failure is attributed to it"
+        );
     }
 
     /// #5458: the decision table for `exhausted_attempt_is_local_success`.

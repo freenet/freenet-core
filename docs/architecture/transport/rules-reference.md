@@ -302,6 +302,9 @@ channel) cannot pin flight size at cwnd and stall every subsequent stream
      stream's still-tracked packets and returns their byte total; the abort
      then release_flightsize(total). This frees the stranded bytes in one
      shot instead of waiting ~6s for each fragment to abandon individually.
+     The cwnd-wait abort answers the stream's completion with
+     StreamSendOutcome::Dropped (#6592), so a sender that waits on it (the
+     PUT originator-loopback relay) learns of the failure at once.
 
 Each in-flight packet is released EXACTLY ONCE across these paths, because
 drop_stream / Abandon / ACK each REMOVE the packet from pending_receipts; a

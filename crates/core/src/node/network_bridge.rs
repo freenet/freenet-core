@@ -69,10 +69,15 @@ pub(crate) trait NetworkBridge: Send + Sync {
 
     /// Like [`Self::send_stream`] but attaches an optional stream-progress
     /// liveness handle (#4001) so the transport records a tick per dispatched
-    /// fragment. Used ONLY by the originator-loopback PUT relay so the
-    /// retry-loop task can apply a true stream-inactivity timeout. The default
-    /// delegates to [`Self::send_stream`] (handle dropped), keeping mock and
+    /// fragment, and an optional `completion_tx` the transport answers with
+    /// how the transfer ended. Used ONLY by the originator-loopback PUT relay:
+    /// the progress handle lets the retry-loop task apply a true
+    /// stream-inactivity timeout, and the completion tells it promptly when the
+    /// transport gave the transfer up (#6592). The default delegates to
+    /// [`Self::send_stream`] (handle and `completion_tx` dropped, so a waiter
+    /// sees the channel close and learns nothing), keeping mock and
     /// non-streaming bridges unchanged.
+    #[allow(clippy::too_many_arguments)]
     fn send_stream_with_progress(
         &self,
         target_addr: SocketAddr,
@@ -80,6 +85,7 @@ pub(crate) trait NetworkBridge: Send + Sync {
         data: bytes::Bytes,
         metadata: Option<bytes::Bytes>,
         _progress: Option<crate::operations::stream_progress::StreamProgressHandle>,
+        _completion_tx: Option<tokio::sync::oneshot::Sender<crate::transport::StreamSendOutcome>>,
         stream_kind: outbound_message_mix::OutboundStreamKind,
     ) -> impl Future<Output = ConnResult<()>> + Send {
         self.send_stream(target_addr, stream_id, data, metadata, stream_kind)
