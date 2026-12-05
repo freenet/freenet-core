@@ -884,7 +884,7 @@ impl ExecutorError {
         self.refusal.is_some()
     }
 
-    /// Whether the delegate returned `DelegateError::Deser` (client-caused input
+    /// Whether the delegate returned `DelegateError::Deser` (typed guest
     /// deserialization failure). Stamped from the typed `RuntimeInnerError`
     /// variant so guest `Other` error text cannot spoof it.
     pub(crate) fn is_delegate_deser(&self) -> bool {

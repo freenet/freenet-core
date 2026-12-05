@@ -2269,8 +2269,8 @@ fn stall_close_message(udp_fallback: bool) -> &'static str {
         "QUIC path: the peer stopped delivering on this path (see the stall \
          reason); closing the path and falling back to UDP"
     } else {
-        "QUIC native path: the peer stopped delivering on this path (see the \
-         stall reason); closing the connection"
+        "QUIC path (no UDP fallback): the peer stopped delivering on this path \
+         (see the stall reason); closing the path"
     }
 }
 

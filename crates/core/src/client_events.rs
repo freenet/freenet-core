@@ -501,7 +501,13 @@ where
                         Ok(Some(Either::Right(mut cb))) => {
                             match cb.recv().await {
                                 Some(res) => (cli_id, Ok(Some(res))),
-                                None => (cli_id, Err(ClientError::from(ErrorKind::ChannelClosed))),
+                                None => {
+                                    tracing::error!(
+                                        client_id = %cli_id,
+                                        "Node query callback channel closed before response"
+                                    );
+                                    (cli_id, Err(ClientError::from(ErrorKind::ChannelClosed)))
+                                }
                             }
                         }
                         Ok(None) => (cli_id, Ok(None)),
@@ -644,10 +650,9 @@ where
                     }
                     (_, Ok(None)) => continue,
                     (cli_id, Err(err)) => {
-                        // A missing delegate is routine migration-probe traffic
-                        // (#5727), already warned about once by the executor
-                        // loop; logging it here at error would put one line per
-                        // probe into the error log used for triage.
+                        // Errors are logged once at their origin/classification
+                        // boundary; keep this client-send boundary at DEBUG so
+                        // we never duplicate or escalate WARN/ERROR lines.
                         if is_routine_delegate_client_error(&err) {
                             tracing::debug!(
                                 client_id = %cli_id,
@@ -655,8 +660,6 @@ where
                                 "Sending missing-delegate or refused-delegate response to client"
                             );
                         } else {
-                            // Errors are already logged once at their origin/classification
-                            // boundary; avoid re-logging or escalating WARN/DEBUG errors here.
                             tracing::debug!(
                                 client_id = %cli_id,
                                 error = %err,
@@ -839,9 +842,9 @@ fn typed_delegate_client_error(err: Error) -> Result<ClientError, Error> {
     }
 }
 
-/// True for the typed client errors `typed_delegate_client_error` produces —
-/// a missing delegate (#5727) or a refusal — so the send path
-/// keeps them out of the error log; both were already logged once upstream.
+/// True for the typed client errors `typed_delegate_client_error` produces
+/// (a missing delegate (#5727) or a refusal), so the send path can label them
+/// distinctly at DEBUG; both were already logged once upstream.
 ///
 /// The refusal is matched by variant AND message here because the flag that
 /// identified it does not survive into a `ClientError`. That affects only the
@@ -1332,6 +1335,7 @@ async fn process_open_request(
                                             full_key,
                                         )
                                         .await;
+                                        op_manager.ring.record_get_served_locally();
                                         return Ok(Some(Either::Left(QueryResult::GetResult {
                                             key: full_key,
                                             state,
@@ -3957,7 +3961,7 @@ mod pre_join_and_logging_tests {
 
     #[test]
     fn delegate_request_outcome_does_not_duplicate_executor_error_log() {
-        let (logs, _guard) = test_log_capture::install();
+        let (logs, guard) = test_log_capture::install();
         let exec_err = crate::contract::ExecutorError::other(anyhow::anyhow!("boom"));
         let res = delegate_request_outcome(
             Ok(ContractHandlerEvent::DelegateResponse(Err(exec_err))),
@@ -3966,11 +3970,18 @@ mod pre_join_and_logging_tests {
             &test_delegate_key(),
             None,
         );
+        drop(guard);
         assert!(matches!(res, Err(Error::Executor(_))));
         let captured = logs.lock().unwrap();
         assert!(
             !captured.iter().any(|l| l.starts_with("ERROR")),
             "delegate_request_outcome must not duplicate ERROR log already emitted by executor: {captured:?}"
+        );
+        assert!(
+            captured
+                .iter()
+                .any(|l| l.starts_with("DEBUG") && l.contains("Delegate execution failed")),
+            "delegate_request_outcome must still record failure at DEBUG: {captured:?}"
         );
     }
 
@@ -4039,27 +4050,72 @@ mod pre_join_and_logging_tests {
         let (resp_rx, _resp_tx) = crate::contract::client_responses_channel();
         let (node_ctrl_tx, _node_ctrl_rx) = mpsc::channel(4);
 
-        let (logs, _guard) = test_log_capture::install();
+        let (logs, guard) = test_log_capture::install();
         let loop_fut = client_event_handling(op_manager, proxy, resp_rx, node_ctrl_tx);
         tokio::pin!(loop_fut);
         let mut seen = Vec::new();
-        while seen.len() < 2 {
-            tokio::select! {
-                _ = &mut loop_fut => panic!("client_event_handling exited early"),
-                item = received_rx.recv() => {
-                    seen.push(item.expect("response delivered"));
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while seen.len() < 2 {
+                tokio::select! {
+                    _ = &mut loop_fut => panic!("client_event_handling exited early"),
+                    item = received_rx.recv() => {
+                        seen.push(item.expect("response delivered"));
+                    }
                 }
             }
-        }
+        })
+        .await
+        .expect("timed out waiting for client error responses");
+        drop(guard);
+
+        let del_err = seen
+            .iter()
+            .find(|(id, _)| *id == cli_del)
+            .expect("delegate response delivered")
+            .1
+            .as_ref()
+            .expect_err("delegate call must return error");
         assert!(
-            seen.iter().all(|(_, r)| r.is_err()),
-            "both client requests must deliver errors to clients: {seen:?}"
+            matches!(del_err.kind(), ErrorKind::OperationError { .. }),
+            "expected OperationError for delegate failure, got {:?}",
+            del_err.kind()
         );
+        let get_err = seen
+            .iter()
+            .find(|(id, _)| *id == cli_get)
+            .expect("get response delivered")
+            .1
+            .as_ref()
+            .expect_err("pre-join cache miss must return error");
+        assert!(
+            matches!(get_err.kind(), ErrorKind::PeerNotJoined),
+            "expected PeerNotJoined for pre-join cache miss, got {:?}",
+            get_err.kind()
+        );
+
         let captured = logs.lock().unwrap();
         let error_lines: Vec<_> = captured.iter().filter(|l| l.starts_with("ERROR")).collect();
         assert!(
             error_lines.is_empty(),
             "client_event_handling must not emit duplicate ERROR logs for Executor or PeerNotJoined: {error_lines:?}"
+        );
+        assert!(
+            captured.iter().any(|l| {
+                l.starts_with("DEBUG") && l.contains("Operation error (already logged at origin)")
+            }),
+            "expected DEBUG log for executor error in results.push: {captured:?}"
+        );
+        assert!(
+            captured
+                .iter()
+                .any(|l| l.starts_with("WARN") && l.contains("peer has not joined")),
+            "expected WARN log for PeerNotJoined: {captured:?}"
+        );
+        assert!(
+            captured
+                .iter()
+                .any(|l| l.starts_with("DEBUG") && l.contains("Sending error response to client")),
+            "expected DEBUG log at send boundary: {captured:?}"
         );
     }
 
@@ -4081,8 +4137,9 @@ mod pre_join_and_logging_tests {
         );
         req.notification_channel = Some(tx);
 
-        let (logs, _guard) = test_log_capture::install();
+        let (logs, guard) = test_log_capture::install();
         let res = process_open_request(req, op_manager, None).await.await;
+        drop(guard);
         assert!(matches!(res, Ok(None)));
         let captured = logs.lock().unwrap();
         assert!(
@@ -4111,11 +4168,12 @@ mod pre_join_and_logging_tests {
             })),
         );
 
-        let (logs, _guard) = test_log_capture::install();
+        let (logs, guard) = test_log_capture::install();
         // We only need process_open_request to advance past the network-GET
         // subscription_listener check; op_manager has no ring peers so it may
         // fail cleanly right after the check.
         let _outcome = process_open_request(req, op_manager, None).await.await;
+        drop(guard);
         let captured = logs.lock().unwrap();
         assert!(
             !captured
