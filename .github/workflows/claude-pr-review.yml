@@ -103,7 +103,6 @@ name: Claude PR Rule Review
 #
 # Complements (does not replace):
 # - ci.yml: cargo fmt, clippy, tests, conventional commits, rule lint
-# - claude.yml: interactive @claude mentions
 # - claude-ci-analysis (in ci.yml): failure debugging
 
 on:
