@@ -555,6 +555,14 @@ impl Executor<Runtime> {
                                 delegate_key = %key_display,
                                 "Delegate request refused: parameters do not match the delegate key"
                             );
+                        } else if exec_err.is_delegate_deser() {
+                            // Client-supplied payload failed guest deserialization: warn, not error.
+                            tracing::warn!(
+                                delegate_key = %key_display,
+                                error = %exec_err,
+                                phase = "deser_failed",
+                                "Delegate failed to deserialize request"
+                            );
                         } else {
                             tracing::error!(
                                 delegate_key = %key_display,
