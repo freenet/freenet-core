@@ -370,25 +370,27 @@ impl P2pBridge {
         )
     }
 
-    /// Non-blocking variant of [`NetworkBridge::send`] for callers that run
-    /// INLINE on the network event-loop task.
+    /// Non-blocking variant of [`NetworkBridge::send`] for callers that cannot
+    /// block on `ev_listener_tx`.
     ///
-    /// `send` does `ev_listener_tx.send(..).await` on the cap-512 bridge channel
-    /// that the event loop itself drains; awaiting it from an on-loop caller is a
-    /// self-deadlock cycle under fan-out back-pressure (#4145). This variant uses
-    /// `try_send`: on a full or closed channel it drops the message and returns
-    /// `SendNotCompleted` so the caller can log it. The dropped message is
-    /// recovered by the caller's own path (op retry, or the periodic
-    /// InterestSync / subscription-renewal re-sync for interest/cache fan-out) —
-    /// see each call site's rationale. Returns `Ok(())` on a successful enqueue.
+    /// On-loop callers on `P2pConnManager` should prefer
+    /// `P2pConnManager::try_send_to_connected_peer` to dispatch directly to
+    /// `self.connections` without looping through `ev_listener_tx`.
+    /// Only records `sending_transaction` once the message is actually enqueued.
+    #[cfg_attr(not(test), allow(dead_code))]
     fn try_send(&self, target_addr: SocketAddr, msg: NetMessage) -> super::ConnResult<()> {
         let target = self.resolve_target(target_addr);
-        self.op_manager.sending_transaction(&target, &msg);
+        let tx = *msg.id();
+        let requested_location = msg.requested_location();
         match self
             .ev_listener_tx
-            .try_send(P2pBridgeEvent::Message(target, Box::new(msg)))
+            .try_send(P2pBridgeEvent::Message(target.clone(), Box::new(msg)))
         {
-            Ok(()) => Ok(()),
+            Ok(()) => {
+                self.op_manager
+                    .sending_transaction_parts(&target, tx, requested_location);
+                Ok(())
+            }
             Err(mpsc::error::TrySendError::Full(_)) => {
                 tracing::warn!(
                     peer_addr = %target_addr,
@@ -561,6 +563,39 @@ impl NetworkBridge for P2pBridge {
 
 type PeerConnChannelSender = Sender<Either<NetMessage, ConnEvent>>;
 type PeerConnChannelRecv = Receiver<Either<NetMessage, ConnEvent>>;
+
+/// Default (and floor) capacity of the `ev_listener_tx` bridge command channel.
+const DEFAULT_BRIDGE_CHANNEL_CAPACITY: usize = 512;
+
+/// Upper bound on connection-scaled `ev_listener_tx` bridge channel capacity.
+const MAX_BRIDGE_CHANNEL_CAPACITY: usize = 2048;
+
+/// Derive the `ev_listener_tx` bridge channel capacity from `max_connections`:
+/// `64 * 8 = 512` for regular peers, `200 * 8 = 1600` for default gateways,
+/// clamped to `[512, 2048]`.
+const fn bridge_channel_capacity(max_connections: usize) -> usize {
+    let scaled = max_connections.saturating_mul(8);
+    if scaled < DEFAULT_BRIDGE_CHANNEL_CAPACITY {
+        DEFAULT_BRIDGE_CHANNEL_CAPACITY
+    } else if scaled > MAX_BRIDGE_CHANNEL_CAPACITY {
+        MAX_BRIDGE_CHANNEL_CAPACITY
+    } else {
+        scaled
+    }
+}
+
+/// Outcome of a direct, non-blocking on-loop send to an already-connected peer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum DirectSendOutcome {
+    /// Message was accepted by the peer's outbound connection channel.
+    Sent,
+    /// Peer is not currently present in `self.connections`.
+    NotConnected,
+    /// Peer's outbound connection channel is full (backpressure).
+    ChannelFull,
+    /// Peer's outbound connection channel is closed (shutting down).
+    ChannelClosed,
+}
 
 /// Entry in the connections HashMap, keyed by SocketAddr.
 #[derive(Debug)]
@@ -1522,6 +1557,158 @@ impl P2pConnManager {
         removed
     }
 
+    /// Resolve the peer info needed to auto-dial a disconnected target for an
+    /// outbound message.
+    ///
+    /// Gossip/control messages carrying `Transaction::NULL` (`NeighborHosting`,
+    /// `InterestSync`, `ReadyState`, `SubscribeHint`) are best-effort updates
+    /// for live connections only and must never auto-dial a disconnected peer
+    /// (not even a configured gateway) or call `op_manager.completed`.
+    fn resolve_unconnected_outbound_target(
+        &self,
+        tx: Transaction,
+        target_addr: SocketAddr,
+        msg: &NetMessage,
+    ) -> Option<PeerKeyLocation> {
+        if tx == *Transaction::NULL {
+            tracing::debug!(
+                msg_type = %msg,
+                peer_addr = %target_addr,
+                phase = "send",
+                "Skipping outbound Transaction::NULL message to disconnected peer"
+            );
+            return None;
+        }
+
+        // Try to get full peer info from operation state (needed for handshake)
+        // Uses peek method to avoid pop/push overhead
+        let target_peer = self.bridge.op_manager.peek_target_peer(&tx);
+
+        // If peek_target_peer returns None (e.g., for Put/Get operations which
+        // only store addresses, not full peer info), try looking up the peer
+        // in the connection_manager by address. This enables response routing
+        // when the connection still exists but operation state lacks full peer info.
+        let target_peer = target_peer.or_else(|| {
+            self.bridge
+                .op_manager
+                .ring
+                .connection_manager
+                .get_peer_location_by_addr(target_addr)
+        });
+
+        // If still not found, check if this is a known gateway.
+        // Gateways have their public keys configured at startup.
+        let target_peer = target_peer.or_else(|| {
+            self.gateways
+                .iter()
+                .find(|gw| gw.socket_addr() == Some(target_addr))
+                .cloned()
+        });
+
+        if target_peer.is_none() {
+            // Can't establish connection without peer info.
+            // This happens when the connection was dropped before we could
+            // route the response. Since the peer is no longer in
+            // connection_manager, we can't re-establish the connection.
+            // Log at warn level since this can legitimately happen with
+            // transient connections that time out before response routing.
+            tracing::warn!(
+                tx = %tx,
+                peer_addr = %target_addr,
+                active_connections = self.connections.len(),
+                phase = "connect",
+                "Cannot establish connection - peer not found in connection_manager. \
+                 Connection likely dropped before response could be routed."
+            );
+            self.bridge.op_manager.completed(tx);
+        }
+
+        target_peer
+    }
+
+    /// Direct, non-blocking on-loop dispatch to an already-connected peer's
+    /// outbound channel, bypassing `ev_listener_tx`.
+    ///
+    /// Runs every outbound side effect (`reply_key_fault_injection::outbound`,
+    /// `op_manager.sending_transaction`, and `log_register.register_events`)
+    /// only when the peer's channel actually accepts the message. Never routes
+    /// disconnected peers into the auto-dial path.
+    pub(super) async fn try_send_to_connected_peer(
+        &self,
+        target_addr: SocketAddr,
+        msg: NetMessage,
+    ) -> DirectSendOutcome {
+        let msg = crate::operations::reply_key_fault_injection::outbound(
+            &self.bridge.op_manager,
+            target_addr,
+            msg,
+        );
+        let outcome = self.try_send_to_connected_peer_inner(target_addr, &msg);
+        if outcome == DirectSendOutcome::Sent {
+            self.bridge
+                .log_register
+                .register_events(NetEventLog::from_outbound_msg(
+                    &msg,
+                    &self.bridge.op_manager.ring,
+                    Some(target_addr),
+                ))
+                .await;
+        }
+        outcome
+    }
+
+    /// Synchronous variant of [`Self::try_send_to_connected_peer`] for
+    /// non-async on-loop callers sending control messages whose
+    /// `NetEventLog::from_outbound_msg` is `EventKind::Ignored` (e.g.
+    /// `SubscribeHint`).
+    pub(super) fn try_send_to_connected_peer_sync(
+        &self,
+        target_addr: SocketAddr,
+        msg: NetMessage,
+    ) -> DirectSendOutcome {
+        let msg = crate::operations::reply_key_fault_injection::outbound(
+            &self.bridge.op_manager,
+            target_addr,
+            msg,
+        );
+        self.try_send_to_connected_peer_inner(target_addr, &msg)
+    }
+
+    fn try_send_to_connected_peer_inner(
+        &self,
+        target_addr: SocketAddr,
+        msg: &NetMessage,
+    ) -> DirectSendOutcome {
+        let Some(peer_connection) = self.connections.get(&target_addr) else {
+            tracing::debug!(
+                tx = %msg.id(),
+                msg_type = %msg,
+                peer_addr = %target_addr,
+                phase = "send",
+                "Peer not connected; skipping direct on-loop send"
+            );
+            return DirectSendOutcome::NotConnected;
+        };
+
+        match peer_connection.sender.try_send(Left(msg.clone())) {
+            Ok(()) => {
+                let target = self.bridge.resolve_target(target_addr);
+                self.bridge.op_manager.sending_transaction(&target, msg);
+                tracing::debug!(
+                    tx = %msg.id(),
+                    msg_type = %msg,
+                    peer_addr = %target_addr,
+                    direction = "outbound",
+                    phase = "send",
+                    "Sent outbound message directly to connected peer"
+                );
+                DirectSendOutcome::Sent
+            }
+            Err(mpsc::error::TrySendError::Full(_)) => DirectSendOutcome::ChannelFull,
+            Err(mpsc::error::TrySendError::Closed(_)) => DirectSendOutcome::ChannelClosed,
+        }
+    }
+
     pub(in crate::node) fn listening_port(&self) -> u16 {
         self.listening_port
     }
@@ -1539,12 +1726,17 @@ impl P2pConnManager {
         let gateways_arc = Arc::new(gateways.clone());
         let key_pair = config.key_pair.clone();
 
-        // Bridge channel capacity: must exceed the max number of connected peers
-        // to avoid self-deadlock when the event loop broadcasts inline. The primary
-        // mitigation is spawning fan-out via broadcast_to_peers(), but this provides
-        // defense-in-depth. Do NOT fan-out more than this many sends inline on the
-        // event loop — use broadcast_to_peers() instead.
-        let (tx_bridge_cmd, rx_bridge_cmd) = mpsc::channel(512);
+        let max_connections = config
+            .max_number_conn
+            .unwrap_or(config.config.network_api.max_connections);
+
+        // Bridge channel capacity: scaled from max_connections (512 for
+        // regular peers, 1600 for 200-connection gateways, capped at 2048) to
+        // absorb off-loop fan-out bursts without backpressure drops. On-loop
+        // handlers dispatch directly to `self.connections` and bypass this
+        // channel.
+        let (tx_bridge_cmd, rx_bridge_cmd) =
+            mpsc::channel(bridge_channel_capacity(max_connections));
         let bridge = P2pBridge::new(
             tx_bridge_cmd,
             op_manager,
@@ -1739,6 +1931,9 @@ impl P2pConnManager {
             broadcast_queue: super::broadcast_queue::BroadcastQueue::with_spacing_and_budget(
                 broadcast_spacing,
                 broadcast_budget,
+            )
+            .with_max_queue_depth(
+                super::broadcast_queue::max_queue_depth_for_connections(max_connections),
             ),
         })
     }
@@ -2381,48 +2576,9 @@ impl P2pConnManager {
                                     // No existing connection - need to establish one first.
                                     // This happens for initial Connect requests to a gateway.
                                     let tx = *msg.id();
-
-                                    // Try to get full peer info from operation state (needed for handshake)
-                                    // Uses peek method to avoid pop/push overhead
-                                    let target_peer = ctx.bridge.op_manager.peek_target_peer(&tx);
-
-                                    // If peek_target_peer returns None (e.g., for Put/Get operations which
-                                    // only store addresses, not full peer info), try looking up the peer
-                                    // in the connection_manager by address. This enables response routing
-                                    // when the connection still exists but operation state lacks full peer info.
-                                    let target_peer = target_peer.or_else(|| {
-                                        ctx.bridge
-                                            .op_manager
-                                            .ring
-                                            .connection_manager
-                                            .get_peer_location_by_addr(target_addr)
-                                    });
-
-                                    // If still not found, check if this is a known gateway.
-                                    // Gateways have their public keys configured at startup.
-                                    let target_peer = target_peer.or_else(|| {
-                                        ctx.gateways
-                                            .iter()
-                                            .find(|gw| gw.socket_addr() == Some(target_addr))
-                                            .cloned()
-                                    });
-
-                                    let Some(target_peer) = target_peer else {
-                                        // Can't establish connection without peer info.
-                                        // This happens when the connection was dropped before we could
-                                        // route the response. Since the peer is no longer in
-                                        // connection_manager, we can't re-establish the connection.
-                                        // Log at warn level since this can legitimately happen with
-                                        // transient connections that time out before response routing.
-                                        tracing::warn!(
-                                            tx = %tx,
-                                            peer_addr = %target_addr,
-                                            active_connections = ctx.connections.len(),
-                                            phase = "connect",
-                                            "Cannot establish connection - peer not found in connection_manager. \
-                                             Connection likely dropped before response could be routed."
-                                        );
-                                        ctx.bridge.op_manager.completed(tx);
+                                    let Some(target_peer) = ctx
+                                        .resolve_unconnected_outbound_target(tx, target_addr, &msg)
+                                    else {
                                         continue;
                                     };
 
@@ -8801,32 +8957,33 @@ pub(crate) mod tests {
         );
     }
 
-    /// Source-scrape pin (review item 2): the four inline-on-event-loop
-    /// `P2pBridge::send` callers — both connection-establishment interest/cache
-    /// fan-out loops, plus the two unicast NodeEvent handlers — must use the
-    /// non-blocking `bridge.try_send(`, never `bridge.send(...).await`. A
-    /// blocking send there awaits the cap-512 ev_listener_tx the event loop
-    /// itself drains (#4145). The off-loop callers (`broadcast_to_peers`'
-    /// spawned task, the sim-only `broadcast_state_to_peers`) and the
-    /// op-driver/contract-task callers stay blocking and are NOT matched here.
+    /// Source-scrape pin: inline-on-event-loop send paths (both
+    /// connection-establishment interest/cache fan-out loops, both unicast
+    /// NodeEvent handlers, and the placement-migration nudge) must dispatch
+    /// directly via `self.try_send_to_connected_peer*` rather than looping
+    /// back through `self.bridge.send(...).await` (deadlock, #4145) or
+    /// `self.bridge.try_send(...)` (self-loop into the P5-starved
+    /// `ev_listener_tx`). The off-loop callers (`broadcast_to_peers`' spawned
+    /// task, the sim-only `broadcast_state_to_peers`) and op-driver/contract
+    /// tasks stay on the bare `bridge.send(` receiver and are NOT matched here.
     #[test]
     fn inline_bridge_sends_are_non_blocking() {
         let src = production_src();
-        // The four converted call sites all read `self.bridge.try_send(`.
-        let converted = src.matches("self.bridge.try_send(").count();
+        let direct = src.matches("self.try_send_to_connected_peer").count();
         assert!(
-            converted >= 4,
-            "#4145 item 2: expected at least four inline-on-loop self.bridge.try_send(...) \
-             call sites (2 fan-out loops + 2 unicast handlers), found {converted}."
+            direct >= 5,
+            "expected at least five inline-on-loop self.try_send_to_connected_peer* \
+             call sites (2 fan-out loops + 2 unicast handlers + migration nudge), found {direct}."
         );
-        // The blocking `self.bridge.send(...).await` form must be GONE from
-        // production (the remaining blocking bridge.send callers use the bare
-        // `bridge.send(` receiver — broadcast_to_peers' spawned task and the
-        // sim-only broadcast_state_to_peers — not `self.bridge.send(`).
         assert!(
             !src.contains("self.bridge.send("),
             "#4145 item 2: a blocking self.bridge.send(...).await remains on an \
-             inline-on-event-loop path — must be self.bridge.try_send()."
+             inline-on-event-loop path — must use self.try_send_to_connected_peer*."
+        );
+        assert!(
+            !src.contains("self.bridge.try_send("),
+            "on-loop self.bridge.try_send(...) self-loops into ev_listener_tx — \
+             must dispatch directly via self.try_send_to_connected_peer*."
         );
     }
 

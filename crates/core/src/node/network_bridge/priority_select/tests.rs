@@ -3089,6 +3089,150 @@ async fn test_anti_starvation_includes_handshake() {
     );
 }
 
+/// Regression test (Fix 2a): sustained P1 (Notification) traffic must not starve
+/// P5 (`ConnBridge` / `rx_bridge_cmd`). Before this fix, P5 had no anti-starvation
+/// protection, so all 200 P1 items drained before the first `ConnBridge` item.
+#[tokio::test]
+#[test_log::test]
+async fn test_anti_starvation_conn_bridge_serviced_under_p1_load() {
+    const P1_COUNT: usize = 200;
+    const P5_COUNT: usize = 20;
+    let burst = PrioritySelectStream::<MockHandshakeStream, MockClientStream, MockExecutorStream>::MAX_HIGH_PRIORITY_BURST as usize;
+
+    let (notif_tx, notif_rx) = mpsc::channel(P1_COUNT + 10);
+    let (_, op_rx) = mpsc::channel(1);
+    let (_, conn_event_rx) = mpsc::channel(1);
+    let (bridge_tx, bridge_rx) = mpsc::channel(P5_COUNT + 10);
+    let (_, node_rx) = mpsc::channel(1);
+
+    for _ in 0..P1_COUNT {
+        notif_tx.send(dummy_notif_msg()).await.unwrap();
+    }
+    for _ in 0..P5_COUNT {
+        bridge_tx
+            .send(P2pBridgeEvent::NodeAction(NodeEvent::Disconnect {
+                cause: None,
+            }))
+            .await
+            .unwrap();
+    }
+    drop(notif_tx);
+    drop(bridge_tx);
+
+    let stream = PrioritySelectStream::new(
+        notif_rx,
+        op_rx,
+        bridge_rx,
+        create_mock_handshake_stream(),
+        node_rx,
+        MockClientStream,
+        MockExecutorStream,
+        conn_event_rx,
+    );
+    tokio::pin!(stream);
+
+    let events = drain_stream(&mut stream, P1_COUNT + P5_COUNT + 20).await;
+
+    let total_notif = events.iter().filter(|&&e| e == "notification").count();
+    let total_bridge = events.iter().filter(|&&e| e == "conn_bridge").count();
+    assert_eq!(total_notif, P1_COUNT, "all P1 notifications received");
+    assert_eq!(total_bridge, P5_COUNT, "all P5 conn_bridge events received");
+
+    let first_bridge_idx = events
+        .iter()
+        .position(|&e| e == "conn_bridge")
+        .expect("ConnBridge events must be present");
+    let last_notif_idx = events
+        .iter()
+        .rposition(|&e| e == "notification")
+        .expect("Notification events must be present");
+
+    assert!(
+        first_bridge_idx <= burst,
+        "First ConnBridge at index {first_bridge_idx} exceeds burst bound {burst} (starved by P1)"
+    );
+    assert!(
+        first_bridge_idx < last_notif_idx,
+        "ConnBridge must interleave with P1, not wait until all P1 drain"
+    );
+}
+
+/// Regression test (Fix 2b): protecting P5 (`ConnBridge`) must preserve existing
+/// Handshake and Tier-2 (P7/P8) anti-starvation bounds simultaneously.
+#[tokio::test]
+#[test_log::test]
+async fn test_anti_starvation_conn_bridge_preserves_tier2_and_handshake_bounds() {
+    const P1_COUNT: usize = 200;
+    const P5_COUNT: usize = 100;
+    const P7_COUNT: usize = 10;
+    let burst = PrioritySelectStream::<MockHandshakeStream, MockClientStream, MockExecutorStream>::MAX_HIGH_PRIORITY_BURST as usize;
+
+    let (notif_tx, notif_rx) = mpsc::channel(P1_COUNT + 10);
+    let (_, op_rx) = mpsc::channel(1);
+    let (_, conn_event_rx) = mpsc::channel(1);
+    let (bridge_tx, bridge_rx) = mpsc::channel(P5_COUNT + 10);
+    let (_, node_rx) = mpsc::channel(1);
+    let (hs_tx, hs_rx) = mpsc::channel(5);
+    let (client_tx, client_rx) = mpsc::channel(P7_COUNT + 10);
+
+    for _ in 0..P1_COUNT {
+        notif_tx.send(dummy_notif_msg()).await.unwrap();
+    }
+    for _ in 0..P5_COUNT {
+        bridge_tx
+            .send(P2pBridgeEvent::NodeAction(NodeEvent::Disconnect {
+                cause: None,
+            }))
+            .await
+            .unwrap();
+    }
+    hs_tx.send(dummy_handshake_event()).await.unwrap();
+    for _ in 0..P7_COUNT {
+        client_tx.send(dummy_client_tx()).await.unwrap();
+    }
+    drop(notif_tx);
+    drop(bridge_tx);
+    drop(hs_tx);
+    drop(client_tx);
+
+    let stream = PrioritySelectStream::new(
+        notif_rx,
+        op_rx,
+        bridge_rx,
+        MockHandshakeReceiverStream { rx: hs_rx },
+        node_rx,
+        MockClientReceiverStream { rx: client_rx },
+        MockExecutorStream,
+        conn_event_rx,
+    );
+    tokio::pin!(stream);
+
+    let events = drain_stream(&mut stream, P1_COUNT + P5_COUNT + P7_COUNT + 20).await;
+
+    let first_bridge = events.iter().position(|&e| e == "conn_bridge").unwrap();
+    let first_hs = events.iter().position(|&e| e == "handshake").unwrap();
+    let first_p7 = events
+        .iter()
+        .position(|&e| e == "client_transaction")
+        .unwrap();
+
+    assert!(
+        first_bridge <= burst,
+        "first ConnBridge at {first_bridge} exceeds burst {burst}"
+    );
+    assert!(
+        first_hs <= burst,
+        "first Handshake at {first_hs} exceeds burst {burst}"
+    );
+    // Handshake is served at `burst`, resetting streak; P7 is served no later
+    // than `2 * burst + 1` (existing invariant when Handshake preempts Phase 1).
+    assert!(
+        first_p7 <= burst * 2 + 1,
+        "first P7 at {first_p7} exceeds bound {}",
+        burst * 2 + 1
+    );
+}
+
 // =============================================================================
 // Property-based tests (issue #3074)
 // =============================================================================

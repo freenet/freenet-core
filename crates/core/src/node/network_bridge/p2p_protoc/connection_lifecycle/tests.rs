@@ -6781,3 +6781,378 @@ async fn a_native_join_without_a_connect_request_is_closed_after_the_deadline() 
     );
     tokio::time::sleep(super::NATIVE_JOIN_REQUEST_WITHIN * 2).await;
 }
+
+/// Helper: insert a synthetic open connection entry into `h.mgr.connections`
+/// returning the receiver end of its outbound channel so tests can assert
+/// direct delivery without spawning a real transport listener.
+fn insert_synthetic_connection(
+    h: &mut Harness,
+    addr: SocketAddr,
+    capacity: usize,
+) -> mpsc::Receiver<Either<NetMessage, ConnEvent>> {
+    h.use_addr(addr);
+    let (tx, rx) = mpsc::channel(capacity);
+    let now = Instant::now();
+    h.mgr.insert_connection(
+        addr,
+        ConnectionEntry {
+            sender: tx,
+            identity: Default::default(),
+            receipt: None,
+            connection_id: super::next_connection_id(),
+            created_at: now,
+            link_use: zombie_sweep::LinkUseStamp::new(now),
+            remote_version: None,
+            native: false,
+            frame_seen: true,
+        },
+    );
+    rx
+}
+
+/// Helper: fill `ev_listener_tx` completely so any `ev_listener_tx.try_send`
+/// fails with `TrySendError::Full`.
+fn saturate_bridge_channel(mgr: &P2pConnManager) -> usize {
+    let mut filled = 0;
+    while mgr
+        .bridge
+        .ev_listener_tx
+        .try_send(P2pBridgeEvent::NodeAction(NodeEvent::Disconnect {
+            cause: None,
+        }))
+        .is_ok()
+    {
+        filled += 1;
+    }
+    assert!(filled > 0, "bridge channel must accept at least one item");
+    filled
+}
+
+/// Regression test (Fix 1a): on-loop `handle_send_interest_message` and
+/// `handle_send_net_message` must dispatch directly to `self.connections`
+/// without looping through `ev_listener_tx`, so a saturated bridge channel
+/// cannot drop Plumtree control messages or InterestSync.
+#[tokio::test]
+async fn on_loop_send_handlers_deliver_directly_when_bridge_channel_is_full() {
+    let mut h = Harness::new("direct-send-full-bridge").await;
+    let peer_addr: SocketAddr = "192.0.2.10:9101".parse().unwrap();
+    let mut peer_rx = insert_synthetic_connection(&mut h, peer_addr, 16);
+
+    saturate_bridge_channel(&h.mgr);
+
+    h.mgr
+        .handle_send_interest_message(
+            peer_addr,
+            crate::message::InterestMessage::Interests { hashes: vec![42] },
+        )
+        .await;
+    h.mgr
+        .handle_send_net_message(
+            peer_addr,
+            NetMessage::V1(NetMessageV1::NeighborHosting {
+                message: crate::message::NeighborHostingMessage::HostingStateRequest,
+            }),
+        )
+        .await;
+
+    let first = peer_rx.try_recv().expect(
+        "InterestSync must arrive directly on peer channel even when ev_listener_tx is full",
+    );
+    assert!(matches!(
+        first,
+        Either::Left(NetMessage::V1(NetMessageV1::InterestSync { .. }))
+    ));
+
+    let second = peer_rx.try_recv().expect(
+        "SendNetMessage must arrive directly on peer channel even when ev_listener_tx is full",
+    );
+    assert!(matches!(
+        second,
+        Either::Left(NetMessage::V1(NetMessageV1::NeighborHosting { .. }))
+    ));
+}
+
+/// Regression test (Fix 1b): `promote_existing_connection` must deliver
+/// `on_ring_connection_established` messages directly to `self.connections`
+/// even when `ev_listener_tx` is completely full.
+#[tokio::test]
+async fn on_ring_connection_established_delivers_directly_when_bridge_channel_is_full() {
+    let mut h = Harness::new("direct-promote-full-bridge").await;
+    let peer_addr: SocketAddr = "192.0.2.11:9102".parse().unwrap();
+    let peer_key = crate::transport::TransportKeypair::new().public().clone();
+    let mut peer_rx = insert_synthetic_connection(&mut h, peer_addr, 16);
+
+    // Register a local interest hash so `on_ring_connection_established` emits
+    // both `InterestSync` and `NeighborHosting`.
+    let contract_key = freenet_stdlib::prelude::ContractKey::from_id_and_code(
+        freenet_stdlib::prelude::ContractInstanceId::new([7u8; 32]),
+        freenet_stdlib::prelude::CodeHash::new([8u8; 32]),
+    );
+    h.mgr
+        .bridge
+        .op_manager
+        .interest_manager
+        .register_local_hosting(&contract_key);
+
+    saturate_bridge_channel(&h.mgr);
+
+    let outcome = h
+        .mgr
+        .promote_existing_connection(peer_addr, &peer_key, None)
+        .await;
+    assert_eq!(outcome, Promotion::Promoted);
+
+    let mut received_interest = false;
+    let mut received_hosting = false;
+    while let Ok(item) = peer_rx.try_recv() {
+        match item {
+            Either::Left(NetMessage::V1(NetMessageV1::InterestSync { .. })) => {
+                received_interest = true;
+            }
+            Either::Left(NetMessage::V1(NetMessageV1::NeighborHosting { .. })) => {
+                received_hosting = true;
+            }
+            Either::Left(_) | Either::Right(_) => {}
+        }
+    }
+    assert!(
+        received_interest,
+        "InterestSync from on_ring_connection_established must be delivered directly even when ev_listener_tx is full"
+    );
+    assert!(
+        received_hosting,
+        "NeighborHosting from on_ring_connection_established must be delivered directly even when ev_listener_tx is full"
+    );
+}
+
+/// Regression test (Fix 1c): `P2pBridge::try_send` must only call
+/// `op_manager.sending_transaction` after `ev_listener_tx.try_send` succeeds.
+#[tokio::test]
+async fn p2p_bridge_try_send_does_not_record_sending_transaction_when_full() {
+    let mut h = Harness::new("bridge-try-send-no-record-on-full").await;
+    let peer_addr: SocketAddr = "192.0.2.12:9103".parse().unwrap();
+    h.use_addr(peer_addr);
+
+    saturate_bridge_channel(&h.mgr);
+
+    let tx = Transaction::new::<crate::operations::put::PutMsg>();
+    let msg = NetMessage::V1(NetMessageV1::Aborted(tx));
+
+    assert!(
+        h.mgr.bridge.try_send(peer_addr, msg.clone()).is_err(),
+        "try_send must fail when ev_listener_tx is full"
+    );
+    assert!(
+        !h.mgr
+            .bridge
+            .op_manager
+            .ring
+            .live_tx_tracker
+            .has_live_connection(peer_addr),
+        "dropped try_send must NOT record sending_transaction in live_tx_tracker"
+    );
+
+    // Free one slot and retry: now it must succeed and record the transaction.
+    let _ = h.mgr.conn_bridge_rx.try_recv().expect("channel was full");
+    h.mgr
+        .bridge
+        .try_send(peer_addr, msg)
+        .expect("try_send must succeed once a slot is available");
+    assert!(
+        h.mgr
+            .bridge
+            .op_manager
+            .ring
+            .live_tx_tracker
+            .has_live_connection(peer_addr),
+        "successful try_send must record sending_transaction in live_tx_tracker"
+    );
+}
+
+/// Regression test (Fix 2c): gateway `ev_listener_tx` bridge channel capacity
+/// must scale with `max_connections` while keeping regular nodes at 512.
+#[tokio::test]
+async fn gateway_bridge_channel_capacity_scales_with_max_connections() {
+    let regular = Harness::with_config("bridge-cap-regular", |cfg| {
+        cfg.max_number_conn = Some(64);
+    })
+    .await;
+    assert_eq!(
+        regular.mgr.bridge.ev_listener_tx.max_capacity(),
+        512,
+        "regular node (max_connections=64) keeps default 512 bridge capacity"
+    );
+
+    let gateway = Harness::with_config("bridge-cap-gateway", |cfg| {
+        cfg.max_number_conn = Some(200);
+    })
+    .await;
+    assert!(
+        gateway.mgr.bridge.ev_listener_tx.max_capacity() >= 1024,
+        "gateway (max_connections=200) must scale bridge capacity above 512, got {}",
+        gateway.mgr.bridge.ev_listener_tx.max_capacity()
+    );
+}
+
+/// Regression test (Fix 3a): disconnected `Transaction::NULL` gossip/control
+/// messages must never resolve into the auto-dial path, not even when the
+/// target address is a configured gateway, while real operation transactions
+/// (like Connect) still resolve the gateway for initial dial.
+#[tokio::test]
+async fn disconnected_null_tx_gossip_does_not_auto_dial_even_for_gateway() {
+    let mut h = Harness::new("null-tx-no-autodial").await;
+    let gw_addr: SocketAddr = "192.0.2.13:9104".parse().unwrap();
+    h.use_addr(gw_addr);
+    let gw_key = crate::transport::TransportKeypair::new().public().clone();
+    let gw_pkl = crate::ring::PeerKeyLocation::new(gw_key, gw_addr);
+    h.mgr.gateways.push(gw_pkl.clone());
+
+    let null_messages = [
+        NetMessage::V1(NetMessageV1::NeighborHosting {
+            message: crate::message::NeighborHostingMessage::HostingStateRequest,
+        }),
+        NetMessage::V1(NetMessageV1::InterestSync {
+            message: crate::message::InterestMessage::Interests { hashes: vec![1] },
+        }),
+        NetMessage::V1(NetMessageV1::ReadyState { ready: true }),
+        NetMessage::V1(NetMessageV1::SubscribeHint(
+            crate::message::SubscribeHintMsg {
+                key: freenet_stdlib::prelude::ContractKey::from_id_and_code(
+                    freenet_stdlib::prelude::ContractInstanceId::new([1u8; 32]),
+                    freenet_stdlib::prelude::CodeHash::new([2u8; 32]),
+                ),
+                holder: gw_pkl.clone(),
+            },
+        )),
+    ];
+
+    for msg in &null_messages {
+        let tx = *msg.id();
+        assert_eq!(tx, *Transaction::NULL);
+        assert!(
+            h.mgr
+                .resolve_unconnected_outbound_target(tx, gw_addr, msg)
+                .is_none(),
+            "Transaction::NULL message ({msg}) must NOT resolve a target for auto-dial even for a configured gateway"
+        );
+    }
+
+    // Sanity: a real non-NULL transaction to the same gateway still resolves for initial dial.
+    let connect_tx = Transaction::new::<crate::operations::connect::ConnectMsg>();
+    let non_null_msg = NetMessage::V1(NetMessageV1::Aborted(connect_tx));
+    let resolved = h
+        .mgr
+        .resolve_unconnected_outbound_target(connect_tx, gw_addr, &non_null_msg);
+    assert_eq!(
+        resolved.and_then(|p| p.socket_addr()),
+        Some(gw_addr),
+        "real non-NULL transactions must still resolve a configured gateway for auto-dial"
+    );
+}
+
+/// Regression test (Fix 4a): `BroadcastQueue` depth must scale with
+/// `max_connections` for gateways while keeping regular nodes at 256.
+#[cfg(not(feature = "simulation_tests"))]
+#[tokio::test]
+async fn gateway_broadcast_queue_scales_depth_with_max_connections() {
+    let regular = Harness::with_config("bq-depth-regular", |cfg| {
+        cfg.max_number_conn = Some(64);
+    })
+    .await;
+    assert_eq!(
+        regular.mgr.broadcast_queue.max_queue_depth(),
+        256,
+        "regular node (max_connections=64) keeps default 256 broadcast queue depth"
+    );
+
+    let gateway = Harness::with_config("bq-depth-gateway", |cfg| {
+        cfg.max_number_conn = Some(200);
+    })
+    .await;
+    assert!(
+        gateway.mgr.broadcast_queue.max_queue_depth() >= 800,
+        "gateway (max_connections=200) must scale broadcast queue depth proportionally, got {}",
+        gateway.mgr.broadcast_queue.max_queue_depth()
+    );
+}
+
+/// Edge-case coverage for Fix 1 + Fix 3: direct on-loop sends to a disconnected
+/// peer or a peer with a full outbound channel do NOT loop through
+/// `ev_listener_tx` and do NOT record `sending_transaction`.
+#[tokio::test]
+async fn direct_on_loop_send_skips_disconnected_and_full_peer_without_recording_tx() {
+    let mut h = Harness::new("direct-send-edge-cases").await;
+    let disconnected_addr: SocketAddr = "192.0.2.14:9105".parse().unwrap();
+    let full_peer_addr: SocketAddr = "192.0.2.15:9106".parse().unwrap();
+    h.use_addr(disconnected_addr);
+    let mut full_peer_rx = insert_synthetic_connection(&mut h, full_peer_addr, 1);
+
+    // 1. Disconnected peer: neither `ev_listener_tx` nor `live_tx_tracker` is touched.
+    h.mgr
+        .handle_send_interest_message(
+            disconnected_addr,
+            crate::message::InterestMessage::Interests { hashes: vec![1] },
+        )
+        .await;
+    h.mgr
+        .handle_send_net_message(
+            disconnected_addr,
+            NetMessage::V1(NetMessageV1::NeighborHosting {
+                message: crate::message::NeighborHostingMessage::HostingStateRequest,
+            }),
+        )
+        .await;
+    assert!(
+        h.mgr.conn_bridge_rx.try_recv().is_err(),
+        "direct on-loop send to disconnected peer must never enqueue onto ev_listener_tx"
+    );
+    assert!(
+        !h.mgr
+            .bridge
+            .op_manager
+            .ring
+            .live_tx_tracker
+            .has_live_connection(disconnected_addr),
+        "disconnected direct send must not record sending_transaction"
+    );
+
+    // 2. Full per-peer outbound channel: first send fills cap-1 channel;
+    //    second send returns ChannelFull and does NOT record its transaction.
+    let tx_fill = Transaction::new::<crate::operations::put::PutMsg>();
+    let tx_dropped = Transaction::new::<crate::operations::get::GetMsg>();
+    let fill_outcome = h
+        .mgr
+        .try_send_to_connected_peer(
+            full_peer_addr,
+            NetMessage::V1(NetMessageV1::Aborted(tx_fill)),
+        )
+        .await;
+    assert_eq!(fill_outcome, super::DirectSendOutcome::Sent);
+
+    let full_outcome = h
+        .mgr
+        .try_send_to_connected_peer(
+            full_peer_addr,
+            NetMessage::V1(NetMessageV1::Aborted(tx_dropped)),
+        )
+        .await;
+    assert_eq!(full_outcome, super::DirectSendOutcome::ChannelFull);
+    assert!(
+        h.mgr.conn_bridge_rx.try_recv().is_err(),
+        "direct on-loop send must never touch ev_listener_tx"
+    );
+    // Only `tx_fill` was accepted and recorded.
+    let pruned = h
+        .mgr
+        .bridge
+        .op_manager
+        .ring
+        .live_tx_tracker
+        .prune_transactions_from_peer(full_peer_addr);
+    assert_eq!(
+        pruned,
+        vec![tx_fill],
+        "only the accepted send (tx_fill), not the ChannelFull drop (tx_dropped), may be recorded"
+    );
+    let _ = full_peer_rx.try_recv().expect("tx_fill buffered");
+}

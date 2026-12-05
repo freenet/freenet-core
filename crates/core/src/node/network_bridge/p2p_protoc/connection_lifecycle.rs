@@ -768,26 +768,27 @@ impl P2pConnManager {
                 Some(pkl),
             );
 
-            // tell the promoted peer about our subscriptions and cache.
-            // Non-blocking (#4145): handle_connect_peer runs INLINE on the
-            // event-loop task, and bridge.send() awaits the cap-512
-            // ev_listener_tx that this same task drains, a self-stall under
-            // the connection-churn the SubscribeHint nudge drives. Use
-            // bridge.try_send: a dropped interest/cache message is recovered
-            // by the periodic InterestSync exchange + subscription-renewal
-            // background task, which re-advertise our interests to this peer.
+            // Tell the promoted peer about our subscriptions and cache directly
+            // via `self.connections` (bypassing `ev_listener_tx`, which this
+            // event loop drains at P5). A drop on a full peer channel is
+            // recovered by the periodic InterestSync exchange and subscription
+            // renewal background task.
             for (target, msg) in self
                 .bridge
                 .op_manager
                 .on_ring_connection_established(peer_addr, &key)
             {
-                if let Err(e) = self.bridge.try_send(target, msg) {
-                    tracing::warn!(
-                        %peer_addr,
-                        error = %e,
-                        "Failed to send interest/cache data on transient promotion \
-                         (will re-sync via periodic InterestSync/renewal)"
-                    );
+                match self.try_send_to_connected_peer(target, msg).await {
+                    DirectSendOutcome::Sent | DirectSendOutcome::NotConnected => {}
+                    outcome @ (DirectSendOutcome::ChannelFull
+                    | DirectSendOutcome::ChannelClosed) => {
+                        tracing::warn!(
+                            %peer_addr,
+                            ?outcome,
+                            "Failed to send interest/cache data on transient promotion \
+                             (will re-sync via periodic InterestSync/renewal)"
+                        );
+                    }
                 }
             }
 
@@ -3010,26 +3011,27 @@ impl P2pConnManager {
                     crate::node::network_status::record_nat_attempt(true);
                 }
 
-                // tell the new peer about our subscriptions and cache.
-                // Non-blocking (#4145): handle_successful_connection runs INLINE
-                // on the event-loop task, and bridge.send() awaits the cap-512
-                // ev_listener_tx that this same task drains — a self-stall on
-                // exactly the connection-establishment fan-out the SubscribeHint
-                // nudge drives. Use bridge.try_send: a dropped interest/cache
-                // message is recovered by the periodic InterestSync exchange +
-                // subscription-renewal background task.
+                // Tell the new peer about our subscriptions and cache directly
+                // via `self.connections` (bypassing `ev_listener_tx`, which
+                // this event loop drains at P5). A drop on a full peer channel
+                // is recovered by the periodic InterestSync exchange and
+                // subscription renewal background task.
                 for (target, msg) in self
                     .bridge
                     .op_manager
                     .on_ring_connection_established(peer_addr, peer.pub_key())
                 {
-                    if let Err(e) = self.bridge.try_send(target, msg) {
-                        tracing::warn!(
-                            %peer_addr,
-                            error = %e,
-                            "Failed to send interest/cache data to new peer \
-                             (will re-sync via periodic InterestSync/renewal)"
-                        );
+                    match self.try_send_to_connected_peer(target, msg).await {
+                        DirectSendOutcome::Sent | DirectSendOutcome::NotConnected => {}
+                        outcome @ (DirectSendOutcome::ChannelFull
+                        | DirectSendOutcome::ChannelClosed) => {
+                            tracing::warn!(
+                                %peer_addr,
+                                ?outcome,
+                                "Failed to send interest/cache data to new peer \
+                                 (will re-sync via periodic InterestSync/renewal)"
+                            );
+                        }
                     }
                 }
 

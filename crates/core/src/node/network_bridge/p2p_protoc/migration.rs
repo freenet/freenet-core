@@ -137,15 +137,16 @@ impl P2pConnManager {
         }
         // The migration target is a connected neighbor we just looked up and
         // version-checked, so it resolves via `get_peer_by_addr`.
-        let Some(target_pkl) = self
+        if self
             .bridge
             .op_manager
             .ring
             .connection_manager
             .get_peer_by_addr(addr)
-        else {
+            .is_none()
+        {
             return;
-        };
+        }
         let me = self
             .bridge
             .op_manager
@@ -157,23 +158,18 @@ impl P2pConnManager {
         ));
         // Placement-migration telemetry (#4404 follow-up): count the dispatch of
         // this nudge. Counted here, at the point we commit to sending, so the
-        // `sent` total reflects nudges we attempted to dispatch (a bridge-full
+        // `sent` total reflects nudges we attempted to dispatch (a full-channel
         // drop below is self-healing and re-tried on the next migration trigger).
         self.bridge
             .op_manager
             .ring
             .placement_migration_metrics()
             .record_sent();
-        self.bridge
-            .op_manager
-            .sending_transaction(&target_pkl, &msg);
-        // Non-blocking dispatch: never `.send().await` from the event loop.
-        if let Err(e) = self
-            .bridge
-            .ev_listener_tx
-            .try_send(P2pBridgeEvent::Message(target_pkl, Box::new(msg)))
-        {
-            tracing::debug!(%addr, %key, error = %e, "SubscribeHint nudge dropped (bridge busy or closed)");
+        // Direct non-blocking dispatch on `self.connections` (bypassing
+        // `ev_listener_tx` and recording `sending_transaction` only on success).
+        let outcome = self.try_send_to_connected_peer_sync(addr, msg);
+        if outcome != DirectSendOutcome::Sent {
+            tracing::debug!(%addr, %key, ?outcome, "SubscribeHint nudge dropped (peer disconnected or channel busy)");
         }
     }
 

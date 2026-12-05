@@ -137,17 +137,20 @@ impl P2pConnManager {
         let msg =
             crate::message::NetMessage::V1(crate::message::NetMessageV1::InterestSync { message });
 
-        // Non-blocking (#4145): this handler is dispatched INLINE on the
-        // event-loop task from the NodeEvent::SendInterestMessage arm, so
-        // bridge.send()'s await on the cap-512 ev_listener_tx (drained by this
-        // same task) would self-stall. A dropped InterestSync is recovered by
-        // the next periodic InterestSync exchange / summary reconciliation.
-        if let Err(e) = self.bridge.try_send(target, msg) {
-            tracing::warn!(
-                peer_addr = %target,
-                error = %e,
-                "Failed to send interest message to peer (will re-sync periodically)"
-            );
+        // Direct non-blocking dispatch on `self.connections`: this handler runs
+        // inline on the event loop, so looping back through `ev_listener_tx`
+        // (which is drained at P5 below P1 Notification) caused bridge-full
+        // drops under burst load. Disconnected peers are skipped at debug level
+        // without warning or auto-dialing.
+        match self.try_send_to_connected_peer(target, msg).await {
+            DirectSendOutcome::Sent | DirectSendOutcome::NotConnected => {}
+            outcome @ (DirectSendOutcome::ChannelFull | DirectSendOutcome::ChannelClosed) => {
+                tracing::warn!(
+                    peer_addr = %target,
+                    ?outcome,
+                    "Failed to send interest message to peer (will re-sync periodically)"
+                );
+            }
         }
     }
 
@@ -169,19 +172,22 @@ impl P2pConnManager {
             "Sending net message to peer"
         );
 
-        // Non-blocking (#4145): dispatched INLINE on the event-loop task from
-        // the NodeEvent::SendNetMessage arm, so bridge.send()'s await on the
-        // cap-512 ev_listener_tx (drained by this same task) would self-stall.
-        // This path carries the CONNECT joiner's upstream ConnectFailed; if the
-        // message is dropped here, the upstream connect operation still fails on
-        // its own OPERATION_TTL rather than hanging — so dropping is safe, and a
-        // wedged event loop (the alternative) would be strictly worse.
-        if let Err(e) = self.bridge.try_send(target, msg) {
-            tracing::warn!(
-                peer_addr = %target,
-                error = %e,
-                "Failed to send net message to peer (upstream op falls back to TTL)"
-            );
+        // Direct non-blocking dispatch on `self.connections`: this handler runs
+        // inline on the event loop, so looping back through `ev_listener_tx`
+        // caused bridge-full drops of Plumtree OfferState/BroadcastPrune/
+        // OfferResponse and NeighborHosting messages. Disconnected peers are
+        // skipped at debug level without warning or auto-dialing; if a peer's
+        // own outbound channel is full/closed, upstream ops still recover via
+        // OPERATION_TTL / periodic re-sync.
+        match self.try_send_to_connected_peer(target, msg).await {
+            DirectSendOutcome::Sent | DirectSendOutcome::NotConnected => {}
+            outcome @ (DirectSendOutcome::ChannelFull | DirectSendOutcome::ChannelClosed) => {
+                tracing::warn!(
+                    peer_addr = %target,
+                    ?outcome,
+                    "Failed to send net message to peer (upstream op falls back to TTL)"
+                );
+            }
         }
     }
 

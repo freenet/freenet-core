@@ -89,6 +89,19 @@ where
     /// the Handshake channel are force-polled first to prevent starvation.
     high_priority_streak: u32,
 
+    /// Counts consecutive items returned from channels polled ahead of P5
+    /// ConnBridge (P1 Notification, P2 Handshake, P3 OpExecution, P4
+    /// PeerConnection). When this reaches MAX_PRE_BRIDGE_BURST, P5 ConnBridge
+    /// gets a bounded fair turn so sustained P1-P4 traffic cannot starve
+    /// `rx_bridge_cmd` indefinitely.
+    pre_bridge_streak: u32,
+
+    /// Remaining items in the current P5 ConnBridge anti-starvation fair turn.
+    /// Reset immediately if `conn_bridge` returns Pending or closes, and still
+    /// yields to Phase 0 / Phase 1a (Handshake + Tier-2) when
+    /// `high_priority_streak` hits MAX_HIGH_PRIORITY_BURST.
+    conn_bridge_fair_remaining: u32,
+
     /// P7/P8 items batch-drained during a Phase 1 force-poll. Returned with
     /// absolute priority in Phase 0 so a backlog clears in O(N) rather than
     /// O(N × burst). See `poll_next` Phase 1 for the full rationale (#4056).
@@ -143,6 +156,8 @@ where
             client_transaction_closed: false,
             executor_transaction_closed: false,
             high_priority_streak: 0,
+            pre_bridge_streak: 0,
+            conn_bridge_fair_remaining: 0,
             p7_buffer: VecDeque::new(),
             p8_buffer: VecDeque::new(),
             p7_close_pending: false,
@@ -155,6 +170,16 @@ where
     /// of connection lifecycle events and client/executor transactions under
     /// sustained high-priority traffic. See issues #3074, #3224.
     pub(crate) const MAX_HIGH_PRIORITY_BURST: u32 = 32;
+
+    /// Maximum consecutive P1-P4 items before granting P5 ConnBridge a bounded
+    /// fair turn, preventing sustained P1-P4 traffic from starving
+    /// `rx_bridge_cmd` (`ev_listener_tx`).
+    pub(crate) const MAX_PRE_BRIDGE_BURST: u32 = 16;
+
+    /// Maximum consecutive P5 ConnBridge items drained per anti-starvation turn
+    /// (bounded so ConnBridge drains efficiently under P1-P4 load while
+    /// preserving Handshake and Tier-2 burst bounds).
+    pub(crate) const CONN_BRIDGE_FAIR_QUOTA: u32 = 8;
 }
 
 impl<H, C, E> Stream for PrioritySelectStream<H, C, E>
@@ -336,6 +361,43 @@ where
             // (incrementing streak past MAX) or re-enters Phase 1 directly.
         }
 
+        // Phase 1b: Bounded anti-starvation fairness for P5 ConnBridge.
+        // Runs strictly AFTER Phase 0 (P7/P8 buffer drain) and Phase 1a
+        // (Handshake + Tier-2 anti-starvation), so Handshake and Tier-2 burst
+        // bounds are never loosened while sustained P1-P4 traffic can no longer
+        // starve `rx_bridge_cmd` indefinitely.
+        let mut conn_bridge_polled_in_phase1 = false;
+        if !this.conn_bridge_closed
+            && (this.conn_bridge_fair_remaining > 0
+                || this.pre_bridge_streak >= Self::MAX_PRE_BRIDGE_BURST)
+        {
+            conn_bridge_polled_in_phase1 = true;
+            match Pin::new(&mut this.conn_bridge).poll_next(cx) {
+                Poll::Ready(Some(msg)) => {
+                    if this.conn_bridge_fair_remaining > 0 {
+                        this.conn_bridge_fair_remaining -= 1;
+                    } else {
+                        this.conn_bridge_fair_remaining =
+                            Self::CONN_BRIDGE_FAIR_QUOTA.saturating_sub(1);
+                    }
+                    this.pre_bridge_streak = 0;
+                    this.high_priority_streak += 1;
+                    return Poll::Ready(Some(SelectResult::ConnBridge(Some(msg))));
+                }
+                Poll::Ready(None) => {
+                    this.conn_bridge_closed = true;
+                    this.conn_bridge_fair_remaining = 0;
+                    this.pre_bridge_streak = 0;
+                    if first_closed_channel.is_none() {
+                        first_closed_channel = Some(SelectResult::ConnBridge(None));
+                    }
+                }
+                Poll::Pending => {
+                    this.conn_bridge_fair_remaining = 0;
+                }
+            }
+        }
+
         // Phase 2: Normal priority polling
         //
         // Priority order rationale:
@@ -358,6 +420,7 @@ where
             match Pin::new(&mut this.notification).poll_next(cx) {
                 Poll::Ready(Some(msg)) => {
                     this.high_priority_streak += 1;
+                    this.pre_bridge_streak = this.pre_bridge_streak.saturating_add(1);
                     return Poll::Ready(Some(SelectResult::Notification(Some(msg))));
                 }
                 Poll::Ready(None) => {
@@ -376,6 +439,7 @@ where
             match Pin::new(&mut this.handshake_handler).poll_next(cx) {
                 Poll::Ready(Some(event)) => {
                     this.high_priority_streak += 1;
+                    this.pre_bridge_streak = this.pre_bridge_streak.saturating_add(1);
                     return Poll::Ready(Some(SelectResult::Handshake(Some(event))));
                 }
                 Poll::Ready(None) => {
@@ -393,6 +457,7 @@ where
             match Pin::new(&mut this.op_execution).poll_next(cx) {
                 Poll::Ready(Some(msg)) => {
                     this.high_priority_streak += 1;
+                    this.pre_bridge_streak = this.pre_bridge_streak.saturating_add(1);
                     return Poll::Ready(Some(SelectResult::OpExecution(Some(msg))));
                 }
                 Poll::Ready(None) => {
@@ -410,6 +475,7 @@ where
             match Pin::new(&mut this.conn_events).poll_next(cx) {
                 Poll::Ready(Some(event)) => {
                     this.high_priority_streak += 1;
+                    this.pre_bridge_streak = this.pre_bridge_streak.saturating_add(1);
                     return Poll::Ready(Some(SelectResult::PeerConnection(Some(event))));
                 }
                 Poll::Ready(None) => {
@@ -423,14 +489,17 @@ where
         }
 
         // Priority 5: Connection bridge
-        if !this.conn_bridge_closed {
+        // Skip if already polled during Phase 1b anti-starvation
+        if !conn_bridge_polled_in_phase1 && !this.conn_bridge_closed {
             match Pin::new(&mut this.conn_bridge).poll_next(cx) {
                 Poll::Ready(Some(msg)) => {
                     this.high_priority_streak += 1;
+                    this.pre_bridge_streak = 0;
                     return Poll::Ready(Some(SelectResult::ConnBridge(Some(msg))));
                 }
                 Poll::Ready(None) => {
                     this.conn_bridge_closed = true;
+                    this.pre_bridge_streak = 0;
                     if first_closed_channel.is_none() {
                         first_closed_channel = Some(SelectResult::ConnBridge(None));
                     }

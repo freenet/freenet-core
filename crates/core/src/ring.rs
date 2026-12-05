@@ -1901,6 +1901,17 @@ impl Ring {
             let sender = op_manager.to_event_listener.notifications_sender();
             let mut peers_sent = 0usize;
             for (i, (peer_addr, peer_pub_key)) in peers.into_iter().enumerate() {
+                // Re-check live ring membership right before sending: the cycle
+                // spreads sends across ~5 min, so a peer snapshotted at cycle
+                // start may have disconnected during an earlier `spread_delay`
+                // sleep.
+                if !ring.connection_manager.is_in_ring(peer_addr) {
+                    tracing::debug!(
+                        peer = %peer_addr,
+                        "Interest heartbeat: skipping peer disconnected during cycle"
+                    );
+                    continue;
+                }
                 let use_digests = ring
                     .connection_manager
                     .supports_anti_entropy_digests(peer_addr);
@@ -11587,6 +11598,153 @@ mod hosting_heartbeat_pin_test {
             "there must be NO separate `hosting_heartbeat` task — its startup \
              `GlobalRng` draw perturbed the deterministic sim harness. The \
              re-request is piggybacked on `interest_heartbeat` instead."
+        );
+    }
+
+    /// Regression test (Fix 3b): a peer that disconnects during the
+    /// `spread_delay` sleep of `interest_heartbeat` must be skipped before
+    /// sending `SendInterestMessage` or `SendNetMessage(NeighborHosting)`.
+    #[tokio::test(start_paused = true)]
+    async fn interest_heartbeat_skips_peer_disconnected_during_spread_delay() {
+        use crate::dev_tool::{Location, PeerId};
+        use crate::message::{NetMessage, NetMessageV1, NodeEvent};
+        use crate::ring::interest::INTEREST_HEARTBEAT_INTERVAL;
+
+        let config_args = crate::config::ConfigArgs {
+            id: Some("heartbeat-skip-disconnected".to_string()),
+            mode: Some(crate::contract::OperationMode::Local),
+            ..Default::default()
+        };
+        let node_config =
+            crate::node::NodeConfig::new(config_args.build().await.expect("build Config"))
+                .await
+                .expect("build NodeConfig");
+        let (mut notification_rx, notification_tx) = crate::node::event_loop_notification_channel();
+        let (ops_ch_channel, _ch_channel, _wait_for_event) =
+            crate::contract::contract_handler_channel();
+        let connection_manager = crate::ring::ConnectionManager::new(&node_config);
+        let (result_router_tx, _result_router_rx) = tokio::sync::mpsc::channel(100);
+        let task_monitor = crate::node::background_task_monitor::BackgroundTaskMonitor::new();
+        let op_manager = std::sync::Arc::new(
+            crate::node::OpManager::new(
+                notification_tx,
+                ops_ch_channel,
+                &node_config,
+                crate::tracing::DynamicRegister::new(vec![]),
+                connection_manager,
+                result_router_tx,
+                &task_monitor,
+            )
+            .expect("build OpManager"),
+        );
+        op_manager.ring.attach_op_manager(&op_manager);
+        // Abort background tasks spawned by Ring::new so only our controlled
+        // interest_heartbeat task runs under paused virtual time.
+        task_monitor.abort_all();
+
+        // Register a local interest hash so both SendInterestMessage and
+        // SendNetMessage(NeighborHosting) are eligible for every live peer.
+        let contract_key = freenet_stdlib::prelude::ContractKey::from_id_and_code(
+            freenet_stdlib::prelude::ContractInstanceId::new([9u8; 32]),
+            freenet_stdlib::prelude::CodeHash::new([10u8; 32]),
+        );
+        op_manager
+            .interest_manager
+            .register_local_hosting(&contract_key);
+
+        let addr_a: std::net::SocketAddr = "192.0.2.20:9110".parse().unwrap();
+        let addr_b: std::net::SocketAddr = "192.0.2.21:9111".parse().unwrap();
+        let peer_a = PeerId::new(
+            crate::transport::TransportKeypair::new().public().clone(),
+            addr_a,
+        );
+        let peer_b = PeerId::new(
+            crate::transport::TransportKeypair::new().public().clone(),
+            addr_b,
+        );
+        op_manager
+            .ring
+            .add_connection(Location::from_address(&addr_a), peer_a.clone(), false)
+            .await;
+        op_manager
+            .ring
+            .add_connection(Location::from_address(&addr_b), peer_b.clone(), false)
+            .await;
+
+        let hb_task = tokio::spawn(Ring::interest_heartbeat(op_manager.ring.clone()));
+
+        // Wait for the first peer's heartbeat message (SendInterestMessage or
+        // SendNetMessage(NeighborHosting)) to be emitted at cycle start.
+        let first_target = loop {
+            tokio::select! {
+                ev = notification_rx.notifications_receiver.recv() => {
+                    match ev.expect("notification channel open") {
+                        either::Either::Right(NodeEvent::SendInterestMessage { target, .. })
+                        | either::Either::Right(NodeEvent::SendNetMessage { target, .. }) => {
+                            break target;
+                        }
+                        either::Either::Left(_) | either::Either::Right(_) => {}
+                    }
+                }
+                _ = tokio::time::sleep(INTEREST_HEARTBEAT_INTERVAL + std::time::Duration::from_secs(60)) => {
+                    panic!("timed out waiting for first interest_heartbeat send");
+                }
+            }
+        };
+
+        // Disconnect the OTHER peer while interest_heartbeat is sleeping in
+        // `spread_delay` before reaching it.
+        let (disconnected_addr, disconnected_peer) = if first_target == addr_a {
+            (addr_b, peer_b)
+        } else {
+            (addr_a, peer_a)
+        };
+        op_manager
+            .ring
+            .prune_connection(
+                disconnected_peer,
+                crate::tracing::DisconnectReason::RemoteDropped,
+            )
+            .await;
+        assert!(
+            !op_manager
+                .ring
+                .connection_manager
+                .is_in_ring(disconnected_addr),
+            "disconnected peer must no longer be in ring"
+        );
+
+        // Advance past the rest of the cycle (spread_delay is half of
+        // INTEREST_HEARTBEAT_INTERVAL) and collect any events sent.
+        let deadline = tokio::time::Instant::now() + INTEREST_HEARTBEAT_INTERVAL;
+        let mut sent_to_disconnected = Vec::new();
+        while tokio::time::Instant::now() < deadline {
+            tokio::select! {
+                ev = notification_rx.notifications_receiver.recv() => {
+                    match ev.expect("notification channel open") {
+                        either::Either::Right(NodeEvent::SendInterestMessage { target, .. }) if target == disconnected_addr => {
+                            sent_to_disconnected.push("SendInterestMessage");
+                        }
+                        either::Either::Right(NodeEvent::SendNetMessage { target, msg })
+                            if target == disconnected_addr
+                                && matches!(*msg, NetMessage::V1(NetMessageV1::NeighborHosting { .. })) =>
+                        {
+                            sent_to_disconnected.push("SendNetMessage(NeighborHosting)");
+                        }
+                        either::Either::Left(_) | either::Either::Right(_) => {}
+                    }
+                }
+                _ = tokio::time::sleep_until(deadline) => break,
+            }
+        }
+
+        op_manager.ring.trigger_shutdown();
+        hb_task.abort();
+
+        assert!(
+            sent_to_disconnected.is_empty(),
+            "interest_heartbeat must skip peer {disconnected_addr} disconnected during spread_delay, \
+             but emitted: {sent_to_disconnected:?}"
         );
     }
 }
