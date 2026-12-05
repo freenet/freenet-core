@@ -23014,8 +23014,8 @@ fn test_quic_data_path_cut_mid_transfer_falls_back_to_udp() {
     );
 }
 
-/// #6592 (b): the originator's PUT stream to its first hop is given up by the
-/// transport, and the PUT must still be placed on another peer.
+/// #6592 (b): the originator's PUT stream to its first hop is dropped by the
+/// transport (`Dropped`), and the PUT must still be placed on another peer.
 ///
 /// Every QUIC datagram between the originator and each other node is lost once
 /// the pair has moved `CUT_AFTER_BYTES`, while their UDP sessions carry on, so

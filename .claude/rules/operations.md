@@ -316,12 +316,13 @@ an empty pick. A dropped connection counts as an undelivered attempt (the hop
 may have stored the PUT, but the originator cannot tell), as does a loopback
 dispatch failure (`PUT_FORWARD_UNDELIVERED_CAUSE`, reported instead of the old
 local success of #3465; the hop is cleared, so no peer is blamed or excluded
-for it), as does a payload stream the transport gave up (#6592: the loopback
+for it), as does a payload stream the transport dropped (#6592: the loopback
 streaming branch awaits the transport's `StreamSendOutcome`, capped at
 `STREAMING_ATTEMPT_TIMEOUT_CAP`; on `Dropped` it emits `TransactionOrphaned {
 tx, peer: hop }`, so it reaches the driver as a lost connection and the hop is
-blamed and excluded; `EgressAbandoned`, this node's own uplink deadline, is
-left to the stall watchdog like `Delivered`). When an attempt ended as a lost
+blamed and excluded. `EgressAbandoned`, this node's own uplink deadline, is
+not undelivered: like `Delivered`, the attempt is left to its reply or its
+stall watchdog). When an attempt ended as a lost
 connection (a real one or a `Dropped` stream), no untried peer is left and the
 cap still allows one, the driver asks that hop once more if it is still
 connected (`reask_live_hop`, once per PUT): a stream failure usually leaves the
@@ -643,7 +644,7 @@ at the dispatch site. Do NOT treat as an error.
 
 When a connection is pruned, `handle_orphaned_transactions` wakes each
 parked driver. The PUT originator-loopback relay also emits
-`TransactionOrphaned` for a payload stream the transport gave up (#6592),
+`TransactionOrphaned` for a payload stream the transport dropped (`Dropped`, #6592),
 with the connection usually still up, so `PeerDisconnected` does not prove
 the connection is gone. The cause travels **through the waiter channel itself**:
 the `TransactionOrphaned { tx, peer }` event-loop handler does

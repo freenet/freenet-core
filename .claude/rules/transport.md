@@ -93,7 +93,7 @@ Global pool mode (default on regular peers at 1 MB/s per #6045; can be toggled l
 - `StreamPacing` checks the gap BEFORE every take, after every sleep and every cwnd-wait poll; at `PACED_WAIT_DEADLINE` the stream fails stream-scoped, flight released (first fragment too).
 - Unpaced debt is capped at `DEBT_LIMIT`. `poll_admit` is `Ready` exactly when `try_take` would succeed (`admits`) and takes nothing.
 - Every take is at most one datagram within the burst (QUIC: one segment per transmit, debug-asserted); the node sends at most burst + rate x interval + bytes forgiven.
-- A deadline death signals `StreamSendOutcome::EgressAbandoned`, not `Dropped`; every consumer treats anything but `Delivered` as not delivered; keep it that way when adding a variant (#6143).
+- A deadline death signals `StreamSendOutcome::EgressAbandoned`, not `Dropped`; every consumer treats anything but `Delivered` as not delivered; keep it that way when adding a variant (#6143). The PUT loopback relay's verdict (`loopback_stream_verdict`) takes no action on `EgressAbandoned` (only `Dropped` ends the attempt against the hop): a local deadline says nothing against the hop, so the attempt waits for its reply or stall watchdog.
 - The QUIC endpoint MUST run on the cap's clock. Tests assert on per-cap `EgressCap::stats()`, never the global counters.
 
 Mechanism detail: docs/architecture/transport/rules-reference.md § Node-wide egress cap (#5940 decision 3)

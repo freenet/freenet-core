@@ -10227,7 +10227,7 @@ mod tests {
 
     /// #6592: the originator-loopback streaming forward must hand the
     /// transport a completion channel and act on its answer. Without either,
-    /// a stream the transport gives up ends only on the stall watchdog and
+    /// a stream the transport drops ends only on the stall watchdog and
     /// the PUT reports a local success far from the key. The behavioural
     /// guard is `test_put_stream_failed_by_the_transport_is_retried_on_another_peer`
     /// in `tests/simulation_integration.rs`; this pins the two calls so a
