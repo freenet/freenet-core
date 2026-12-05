@@ -5253,21 +5253,6 @@ mod tests {
         );
     }
 
-    /// The hosting budget follows the host, not the desktop cap: on a 16 GiB
-    /// host it is 2 GiB at the default share (the pre-#6527 value), and
-    /// `hosting_memory_limit` reads the real limit, never the capped one.
-    #[test]
-    fn hosting_budget_scales_past_the_desktop_cap() {
-        assert_eq!(
-            resident_overhead_budget_for(16 * GIB, DEFAULT_RESIDENT_OVERHEAD_MEM_SHARE),
-            2 * GIB
-        );
-        assert_eq!(
-            hosting_memory_limit(),
-            total_ram_or_fallback(read_total_ram_bytes())
-        );
-    }
-
     /// #5647 regression, in onlyabrak's production shape: 1,627 hosted
     /// contracts that share one module and whose summaries are small, with a
     /// ~1.66 GB resident budget. The old count axis charged 1 MiB each

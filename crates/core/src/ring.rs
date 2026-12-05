@@ -9025,16 +9025,21 @@ mod k_closest_source_tests {
             "reconfiguring the share must recompute from host RAM, not the desktop cap"
         );
         assert_eq!(ring.neighbour_summary_budget(), expected_quarter / 4);
-        // Decisive on any host larger than the desktop cap (every CI runner and
-        // workstation): the capped computation could never exceed half the cap.
+        // The decisive check: a capped computation could never exceed half the
+        // desktop cap. It needs a host larger than the cap, or capped and
+        // uncapped sizing coincide and every assertion above passes vacuously,
+        // so that is a hard precondition rather than a silent skip.
         let desktop_cap = crate::config::DESKTOP_MEMORY_LIMIT_BYTES as u64;
-        if host_ram > desktop_cap {
-            ring.configure_resident_overhead_mem_share(0.5);
-            assert!(
-                ring.hosting_manager.resident_overhead_budget_bytes() > desktop_cap / 2,
-                "a desktop peer's hosting budget is still capped by the 512 MiB desktop profile"
-            );
-        }
+        assert!(
+            host_ram > desktop_cap,
+            "this test needs a host (or cgroup) with more than 512 MiB of memory to tell \
+             capped from uncapped hosting sizing; found {host_ram} bytes"
+        );
+        ring.configure_resident_overhead_mem_share(0.5);
+        assert!(
+            ring.hosting_manager.resident_overhead_budget_bytes() > desktop_cap / 2,
+            "a desktop peer's hosting budget is still capped by the 512 MiB desktop profile"
+        );
         ring.trigger_shutdown();
     }
 

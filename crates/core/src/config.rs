@@ -235,10 +235,9 @@ pub struct ConfigArgs {
 
     /// Fraction (0.0 to 1.0) of this node's memory limit that hosted contracts
     /// may hold in RAM (mainly the summaries neighbours send so the node can
-    /// keep each hosted contract up to date). For gateways and hosted-mode
-    /// nodes, the limit is physical RAM (or a smaller cgroup / systemd
-    /// `MemoryMax` limit); for desktop peers, the effective limit is capped at
-    /// 512 MiB. The budget is never below 64 MiB. Past it, the node stops
+    /// keep each hosted contract up to date). The limit is physical RAM (or a
+    /// smaller cgroup / systemd `MemoryMax` limit) on every node, desktop peers
+    /// included. The budget is never below 64 MiB. Past it, the node stops
     /// hosting its least-demanded contracts. A separate axis from
     /// `--max-hosting-storage`, which bounds state bytes on disk. Default:
     /// 0.125.
@@ -2186,9 +2185,9 @@ pub struct Config {
     /// operator override survives a flag-less restart.
     #[serde(default = "default_max_hosting_disk", rename = "max-hosting-disk")]
     pub max_hosting_disk: u64,
-    /// Fraction (0.0-1.0) of the node's effective memory limit (cgroup-aware,
-    /// capped at 512 MiB for desktop peers) that hosted contracts may hold in
-    /// RAM (#5647). Default 0.125 (1/8). Persisted so an operator override
+    /// Fraction (0.0-1.0) of the node's memory limit (cgroup-aware, never capped
+    /// by the desktop memory profile) that hosted contracts may hold in RAM
+    /// (#5647). Default 0.125 (1/8). Persisted so an operator override
     /// survives a flag-less restart.
     #[serde(default = "default_hosting_mem_share", rename = "hosting-mem-share")]
     pub hosting_mem_share: f64,
