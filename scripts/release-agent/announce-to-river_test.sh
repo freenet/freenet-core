@@ -697,6 +697,31 @@ rc=0; prepare_river_src >/dev/null 2>&1 || rc=$?
 check "prepare_river_src: an empty directory without a marker is accepted and filled" \
     "$rc $([[ -f "$RIVER_SRC_DIR/$RIVER_SRC_MARKER" ]] && echo marker)" "0 marker"
 
+# Symlinked parent and trailing slash: git records the real path, so a stale
+# registration must still be recognised and dropped (else "missing but already
+# registered" wedges the script).
+mkdir -p "$PR/real-parent"; ln -s "$PR/real-parent" "$PR/link-parent"
+rm -rf "$RIVER_SRC_DIR"; git -C "$PR/repo" worktree prune
+RIVER_SRC_DIR="$PR/link-parent/sym-src/"; RIVER_SRC_DIR="${RIVER_SRC_DIR%/}"
+prepare_river_src >/dev/null 2>&1
+rm -rf "$PR/real-parent/sym-src"    # leaves a stale registration (real path)
+rc=0; prepare_river_src >/dev/null 2>&1 || rc=$?
+check "prepare_river_src: a stale registration under a symlinked parent is dropped and recreated" \
+    "$rc $([[ -f "$RIVER_SRC_DIR/$RIVER_SRC_MARKER" ]] && echo marker)" "0 marker"
+RIVER_SRC_DIR="$PR/src"
+git -C "$PR/repo" worktree prune
+rm -rf "$PR/real-parent/sym-src"; git -C "$PR/repo" worktree prune
+prepare_river_src >/dev/null 2>&1
+
+# A marked directory whose checkout fails (its admin entry in the repo is gone)
+# is discarded and recreated, not left to wedge the announcer.
+for g in "$PR/repo"/.git/worktrees/*/gitdir; do
+    if [[ "$(cat "$g")" == "$(realpath -m "$RIVER_SRC_DIR")/.git" ]]; then rm -rf "$(dirname "$g")"; fi
+done
+rc=0; prepare_river_src >/dev/null 2>&1 || rc=$?
+check "prepare_river_src: a marked dir with a lost admin entry is recreated" \
+    "$rc $(git -C "$RIVER_SRC_DIR" rev-parse --is-inside-work-tree 2>/dev/null) $([[ -f "$RIVER_SRC_DIR/$RIVER_SRC_MARKER" ]] && echo marker)" "0 true marker"
+
 # Fetch failure: logged at ERROR, the last fetched ref is still built, rc 0.
 git -C "$PR/origin" -c user.email=t@t -c user.name=t commit -q --allow-empty -m four
 before="$(git -C "$RIVER_SRC_DIR" rev-parse HEAD)"

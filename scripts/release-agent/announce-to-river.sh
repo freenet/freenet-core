@@ -37,6 +37,7 @@ fi
 #   RIVER_REF      what to build (default origin/main).
 RIVER_REPO="${RIVER_REPO:-${RIVER_DIR:-$HOME/code/freenet/river/main}}"
 RIVER_SRC_DIR="${RIVER_SRC_DIR:-$HOME/.cache/river-announce-src}"
+RIVER_SRC_DIR="${RIVER_SRC_DIR%/}"
 RIVER_REF="${RIVER_REF:-origin/main}"
 RIVER_LOCK_WAIT="${RIVER_LOCK_WAIT:-1800}"
 RIVER_BUILD_TIMEOUT="${RIVER_BUILD_TIMEOUT:-1800}"
@@ -196,12 +197,15 @@ rgit() { git -c gc.auto=0 -c maintenance.auto=false "$@" 9>&-; }
 # Remove git's registration of the worktree at $1 from RIVER_REPO, and nothing
 # else: other agents' registrations (river has ~90) are never pruned.
 drop_worktree_registration() {
-    local common d
+    local common d want
     common=$(git -C "$RIVER_REPO" rev-parse --git-common-dir 2>/dev/null) || return 0
     [[ "$common" == /* ]] || common="$RIVER_REPO/$common"
+    # git records the real path, so compare canonical paths on both sides (a
+    # symlinked parent or trailing slash would otherwise never match).
+    want=$(realpath -m "${1%/}/.git")
     for d in "$common"/worktrees/*/; do
         [[ -f "${d}gitdir" ]] || continue
-        if [[ "$(cat "${d}gitdir")" == "$1/.git" ]]; then
+        if [[ "$(realpath -m "$(cat "${d}gitdir")")" == "$want" ]]; then
             rm -rf "$d"
         fi
     done
@@ -241,14 +245,22 @@ prepare_river_src() {
         log "ERROR: $RIVER_REF does not resolve in $RIVER_REPO"
         return 1
     fi
+    local need_create=true
     if [[ -e "$RIVER_SRC_DIR/.git" ]]; then
         if [[ ! -f "$RIVER_SRC_DIR/$RIVER_SRC_MARKER" ]]; then
             log "ERROR: $RIVER_SRC_DIR exists but was not created by this script (no $RIVER_SRC_MARKER); refusing to touch it. Point RIVER_SRC_DIR elsewhere."
             return 1
         fi
-        rgit -C "$RIVER_SRC_DIR" checkout --quiet --force --detach "$sha" \
-            || { log "ERROR: could not check out $RIVER_REF in $RIVER_SRC_DIR"; return 1; }
-    else
+        if rgit -C "$RIVER_SRC_DIR" checkout --quiet --force --detach "$sha"; then
+            need_create=false
+        else
+            # Ours (it has the marker) but unusable, e.g. its admin entry in
+            # RIVER_REPO is gone: discard it and create afresh below.
+            log "WARN: could not check out $RIVER_REF in $RIVER_SRC_DIR; removing it and recreating"
+            rm -rf "$RIVER_SRC_DIR"
+        fi
+    fi
+    if [[ "$need_create" == true ]]; then
         if [[ -e "$RIVER_SRC_DIR" ]]; then
             if [[ -f "$RIVER_SRC_DIR/$RIVER_SRC_MARKER" ]]; then
                 rm -rf "$RIVER_SRC_DIR"   # carries our marker: ours, but its worktree link was lost
