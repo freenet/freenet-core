@@ -3157,8 +3157,8 @@ mod cleanup_tests {
     ///   exactly 1 token (not 2).
     /// - Real INFO bursts are capped at the exact remaining budget (verified on
     ///   both lower and upper bounds) and per-callsite caps isolate callsites.
-    #[test]
-    fn rate_filter_bypasses_spans_and_suppressed_events_and_preserves_span_fields() {
+    #[tokio::test(start_paused = true)]
+    async fn rate_filter_bypasses_spans_and_suppressed_events_and_preserves_span_fields() {
         use super::{
             EventScopeResetSubscriber, RateLimitedSink, build_error_filter, build_rate_filter,
         };
@@ -3310,7 +3310,7 @@ mod cleanup_tests {
         );
         assert!(
             error_captured.contains("moka_warn_reaches_error_layer"),
-            "moka WARN must still reach error_layer via error_pre_filter: {error_captured}"
+            "moka WARN must still reach error_layer via build_error_filter: {error_captured}"
         );
         assert!(
             main_captured.contains("child_warn_must_survive_with_span_fields")
@@ -3374,8 +3374,8 @@ mod cleanup_tests {
     /// composition AND the stdout-mode `filter_layer.and(rate_filter)`
     /// composition, without breaking span lifecycle callbacks or spending
     /// tokens on events outside `[probe]`.
-    #[test]
-    fn rate_filter_preserves_span_scoped_directives_in_file_and_stdout_shapes() {
+    #[tokio::test(start_paused = true)]
+    async fn rate_filter_preserves_span_scoped_directives_in_file_and_stdout_shapes() {
         use super::{
             EventScopeResetSubscriber, RateLimitedSink, build_error_filter, build_rate_filter,
         };

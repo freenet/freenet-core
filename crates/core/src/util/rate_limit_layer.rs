@@ -10,11 +10,13 @@
 //!   `tracing::warn!` macro) before it ever consumes the global budget.
 //!
 //! Both expose `should_allow(...) -> bool` and are safe to clone / share
-//! across threads. Use them via
-//! [`tracing_subscriber::filter::DynFilterFn`] — NOT `filter_fn`, which
-//! caches `Interest::always` per callsite and silently disables any
-//! stateful rate-limit filter. See the example below and the comment in
-//! `init_tracer` for the full story.
+//! across threads. For single-sink subscribers, compose them via
+//! [`tracing_subscriber::filter::DynFilterFn`] after `EnvFilter` using
+//! `FilterExt::and` (NOT `filter_fn`, which caches `Interest::always` per
+//! callsite and silently disables any stateful rate-limit filter). For
+//! multi-sink subscribers with distinct per-sink `EnvFilter`s, wrap each sink
+//! in `RateLimitedSink` with `EventScopeResetSubscriber` so shared events are
+//! charged once while preserving span-scoped directives (see `init_tracer`).
 //!
 //! # Example
 //!

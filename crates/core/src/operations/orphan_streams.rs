@@ -455,10 +455,16 @@ impl OrphanStreamRegistry {
     ///
     /// # Errors
     ///
-    /// Returns `OrphanStreamError::AlreadyClaimed` if another caller already
-    /// claimed this stream (deduplication).
-    /// Returns `OrphanStreamError::Timeout` if the stream doesn't arrive within
-    /// the timeout period.
+    /// - `OrphanStreamError::AlreadyClaimed` if another caller already claimed
+    ///   this stream (deduplication).
+    /// - `OrphanStreamError::Timeout` if the stream does not arrive within the
+    ///   timeout period.
+    /// - `OrphanStreamError::Refused` if the transport refused or aborted the
+    ///   inbound stream before announcement.
+    /// - `OrphanStreamError::Disconnected` if the peer's connection dropped
+    ///   while waiting for the stream.
+    /// - `OrphanStreamError::WaiterCancelled` if the waiter channel closed
+    ///   locally.
     /// `peer_addr` is the remote address of the peer that sent this stream,
     /// used to scope lookups and prevent StreamId collisions across peers.
     pub async fn claim_or_wait(
