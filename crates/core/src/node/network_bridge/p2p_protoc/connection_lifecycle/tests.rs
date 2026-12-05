@@ -6086,9 +6086,10 @@ macro_rules! joiners_behind_one_address_test {
             // both test builds (the CI unit job's features and
             // `simulation_tests,testing`). 20 keeps two steps clear of that
             // edge and stays below 25, where the nearest-neighbour lattice
-            // would switch on. Re-measured at 0e421e211 (main 6c51f3ea5,
-            // after #6618): at 20 every seed below joined in 10 s with 9 to 12
-            // evictions, at most one per joiner, in both builds. The 60 s bound is six
+            // would switch on. Re-measured after #6618 (0e421e211) and after
+            // #6625 (88a5fc80b rebased on main 7cdebf325): at 20 every seed
+            // below, and seeds 4 and 5, joined in 10 s with 9 to 12 evictions,
+            // at most one per joiner, in both builds. The 60 s bound is six
             // times the 10 s measured at 18 and 20 and below the 90 to 105 s
             // of the slow shape, so a run that falls into it fails. The
             // saturated shape keeps its own tests below.
@@ -8072,117 +8073,132 @@ join_liveness_test! {
 
 /// The saturated shape `joiners_behind_one_address_test!` moved away from
 /// (#6599): the same 24 joiners at max_connections 10, where relays refuse
-/// late joiners' CONNECTs and the gateway's transient budget of 8 fills. Pins
-/// that the ring still forms within `joined_within`, that the budget is
-/// reached, and that no one joiner is evicted more than
-/// `most_evictions_of_one_joiner` times; `evictions`, when given, also bounds
-/// the total.
+/// late joiners' CONNECTs and the gateway's transient budget of 8 fills. Runs
+/// every seed in [`SATURATION_SEEDS`] and pins, for each, that the ring still
+/// forms within `joined_within`, that the budget is reached, and that no one
+/// joiner is evicted more than `most_evictions_of_one_joiner` times;
+/// `evictions`, when given, also bounds the total. Returns each seed's join
+/// time, for the caller's premise that the shape is saturated.
+///
+/// Several seeds, because how a run moves through the saturated shape has
+/// changed with every recent change to the join path (#6576, #6618, #6625),
+/// and a single seed chosen to meet a premise stopped meeting it each time.
 ///
 /// Every node gets the same transient budget, so the total is summed over
-/// every node; the most evictions of one joiner are read at the gateway. The
-/// premise that the shape is saturated is that it forms slower than
-/// `slower_than`, set against the same seed and join path at
-/// max_connections 20. Each variant gives its own measurements.
+/// every node; the most evictions of one joiner are read at the gateway.
 ///
 /// The two builds that run this crate's tests (the CI unit job's features,
 /// and `simulation_tests,testing`) take different trajectories, so each
-/// measurement below gives both, in that order. Measured at 0e421e211 (main
-/// 6c51f3ea5, after #6618) unless a commit is named.
+/// variant's doc gives both, in that order. Measured at 88a5fc80b rebased on
+/// main 7cdebf325 (after #6625) unless a commit is named.
 fn joiners_behind_one_address_recover_from_saturation(
     name: &'static str,
-    seed: u64,
     unmarked: bool,
-    slower_than: Duration,
     joined_within: Duration,
     evictions: Option<u64>,
     most_evictions_of_one_joiner: u64,
-) {
-    let run = join_behind_one_address(name, seed, 24, 8, 10, unmarked, joined_within);
-    assert!(
-        run.evicted > 0,
-        "the budget was never reached; the test would be vacuous"
-    );
-    let Some(joined_after) = run.joined_after else {
-        panic!(
-            "[{name}] not every node joined within {joined_within:?}; never joined by the \
-             end: {:?}",
-            run.unconnected
-        );
-    };
-    assert!(
-        run.unconnected.is_empty(),
-        "[{name}] nodes with no ring connection at the end: {:?}",
-        run.unconnected
-    );
-    assert!(
-        joined_after > slower_than,
-        "[{name}] premise: the saturated ring forms slower than {slower_than:?} (every \
-         node joined at {joined_after:?}), or this is not the saturated shape"
-    );
-    assert!(
-        run.most_evictions_of_one_joiner <= most_evictions_of_one_joiner,
-        "[{name}] one joiner was evicted {} times (bound {most_evictions_of_one_joiner}); \
-         an evicted joiner that re-dials and evicts the next is #6626",
-        run.most_evictions_of_one_joiner
-    );
-    if let Some(evictions) = evictions {
-        assert!(
-            run.evicted_by_all <= evictions,
-            "[{name}] {} transient evictions over all nodes, {} at the gateway (bound \
-             {evictions})",
-            run.evicted_by_all,
-            run.evicted
-        );
-    }
+) -> Vec<Duration> {
+    SATURATION_SEEDS
+        .iter()
+        .map(|&seed| {
+            let run = join_behind_one_address(name, seed, 24, 8, 10, unmarked, joined_within);
+            assert!(
+                run.evicted > 0,
+                "[{name} seed {seed}] the budget was never reached; the run would be vacuous"
+            );
+            let Some(joined_after) = run.joined_after else {
+                panic!(
+                    "[{name} seed {seed}] not every node joined within {joined_within:?}; \
+                     never joined by the end: {:?}",
+                    run.unconnected
+                );
+            };
+            assert!(
+                run.unconnected.is_empty(),
+                "[{name} seed {seed}] nodes with no ring connection at the end: {:?}",
+                run.unconnected
+            );
+            assert!(
+                run.most_evictions_of_one_joiner <= most_evictions_of_one_joiner,
+                "[{name} seed {seed}] one joiner was evicted {} times (bound \
+                 {most_evictions_of_one_joiner}); an evicted joiner that re-dials and evicts \
+                 the next is #6626",
+                run.most_evictions_of_one_joiner
+            );
+            if let Some(evictions) = evictions {
+                assert!(
+                    run.evicted_by_all <= evictions,
+                    "[{name} seed {seed}] {} transient evictions over all nodes, {} at the \
+                     gateway (bound {evictions})",
+                    run.evicted_by_all,
+                    run.evicted
+                );
+            }
+            joined_after
+        })
+        .collect()
 }
 
-/// No bound on join time or total evictions; a loose bound on the evictions
-/// of one joiner. With native gateway joins an eviction closes the joiner's
-/// connection, so it re-dials after its backoff and evicts the next
-/// unpromoted joiner while the budget stays full (#6626). The result is a
-/// heavy tail that moves with unrelated changes: seed 2 went from 155 s, 43
-/// evictions, at most 3 of one joiner, to 215 s, 69, 4 after #6576, to 905 s,
-/// 287, 16 after #6618 in the CI build, and was 95 s, 32, 3 in the other build
-/// at the same commit. Seed 3 took 625 s, 222, 12 before #6618. Seed 1:
-/// 155 s, 49, 3, or 500 s, 160, 9 (93 s of wall time). The window is three
-/// times the slowest seed-1 run, and the per-joiner bound of 30 is about
-/// three times its 9, so a joiner evicted without end still fails. At
-/// max_connections 20 seed 1 joined in 10 s with 10 evictions in both builds,
-/// against the 60 s premise bound.
+const SATURATION_SEEDS: [u64; 5] = [1, 2, 3, 4, 5];
+
+/// No bound on total evictions; a loose bound on the evictions of one joiner.
+/// With native gateway joins an eviction closes the joiner's connection, so it
+/// re-dials after its backoff and evicts the next unpromoted joiner while the
+/// budget stays full (#6626), and the tail has moved with unrelated changes:
+/// seed 2 went from 155 s, 43 evictions, at most 3 of one joiner, to 215 s,
+/// 69, 4 after #6576, and to 905 s, 287, 16 after #6618 in the CI build.
+/// After #6625 seeds 1 to 4 join in 35 s with 9 to 14 evictions and at most 1
+/// of one joiner, and seed 5 in 100 s, 33, 2; in the other build seeds 1 to 3
+/// take 35 s, seed 4 215 s, 64, 4 and seed 5 175 s, 61, 4. The window is the
+/// one used when a single seed took 500 s; the per-joiner bound of 30 is
+/// about twice the most ever seen (16), so a joiner evicted without end still
+/// fails. Premise: at max_connections 20 every one of these seeds joins in
+/// 10 s in both builds, so each saturated run must take longer than 20 s
+/// (35 s at the fastest).
 #[test]
 fn joiners_behind_one_address_recover_from_saturation_native() {
-    joiners_behind_one_address_recover_from_saturation(
+    let joined = joiners_behind_one_address_recover_from_saturation(
         "one-address-saturated-native",
-        1,
         false,
-        Duration::from_secs(60),
         Duration::from_secs(1500),
         None,
         30,
     );
+    for (seed, joined_after) in SATURATION_SEEDS.iter().zip(&joined) {
+        assert!(
+            *joined_after > Duration::from_secs(20),
+            "[seed {seed}] premise: the saturated ring forms slower than 20 s (every node \
+             joined at {joined_after:?}), or this is not the saturated shape"
+        );
+    }
 }
 
 /// Today's production join path until gateways are marked native. Over UDP an
-/// eviction is silent, so evictions stay few. Seed 2: 120 s, 8 evictions, at
-/// most 1 of one joiner, in both builds (270 s, 11, 1 or 205 s, 9, 1 after
-/// #6576). Seed 1: 240 s, 16, 2 or 90 s, 8, 1; seed 3 before #6618: 70 s,
-/// 7, 1. The bounds are twice the slowest seed-2 measurement (after #6576)
-/// and twice the largest counts seen on it. The premise is weaker than the
-/// native one, because UDP gateway joins are slow even unsaturated: at
-/// max_connections 20 seed 2 joined in 70 s with 9 evictions, and at 16 in
-/// 65 s, in both builds (seeds 1 and 3: 65 to 70 s). The 95 s bound sits
-/// midway between that 70 s and the saturated 120 s, 25 s from each. Seed 1
-/// saturated (90 s in one build) is too close to the unsaturated shape to
-/// pin this way.
+/// eviction is silent, so evictions stay few: after #6625, 7 to 8 per run and
+/// at most 1 of one joiner in the CI build, 7 to 15 and at most 2 in the other.
+/// The bounds per run are twice those (30 and 4). Seeds 1 to 5 joined in
+/// 100, 125, 105, 65 and 100 s, or 225, 100, 105, 60 and 70 s; the 540 s
+/// window is more than twice the slowest.
+///
+/// Saturation does not always slow a UDP-joined ring: unsaturated, at
+/// max_connections 20, these seeds join in 65 to 70 s in both builds, because
+/// UDP gateway joins are slow anyway, and seed 4 saturated joined at 60 to
+/// 65 s. So the premise is over the set: the slowest seed must take longer
+/// than 95 s, which the slowest run (125 s or 225 s) clears by 30 s and the
+/// unsaturated runs miss by 25 s.
 #[test]
 fn joiners_behind_one_address_recover_from_saturation_on_udp_gateway_joins() {
-    joiners_behind_one_address_recover_from_saturation(
+    let joined = joiners_behind_one_address_recover_from_saturation(
         "one-address-saturated-udp-gw",
-        2,
         true,
-        Duration::from_secs(95),
         Duration::from_secs(540),
-        Some(22),
-        2,
+        Some(30),
+        4,
+    );
+    let slowest = joined.iter().max().copied().unwrap_or_default();
+    assert!(
+        slowest > Duration::from_secs(95),
+        "premise: the slowest saturated run forms slower than 95 s (join times {joined:?}), \
+         or no seed reached the saturated shape"
     );
 }
