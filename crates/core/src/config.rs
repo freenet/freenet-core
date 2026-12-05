@@ -235,10 +235,9 @@ pub struct ConfigArgs {
 
     /// Fraction (0.0 to 1.0) of this node's memory limit that hosted contracts
     /// may hold in RAM (mainly the summaries neighbours send so the node can
-    /// keep each hosted contract up to date). For gateways and hosted-mode
-    /// nodes, the limit is physical RAM (or a smaller cgroup / systemd
-    /// `MemoryMax` limit); for desktop peers, the effective limit is capped at
-    /// 512 MiB. The budget is never below 64 MiB. Past it, the node stops
+    /// keep each hosted contract up to date). The limit is physical RAM (or a
+    /// smaller cgroup / systemd `MemoryMax` limit) on every node, desktop peers
+    /// included. The budget is never below 64 MiB. Past it, the node stops
     /// hosting its least-demanded contracts. A separate axis from
     /// `--max-hosting-storage`, which bounds state bytes on disk. Default:
     /// 0.125.
@@ -2186,9 +2185,9 @@ pub struct Config {
     /// operator override survives a flag-less restart.
     #[serde(default = "default_max_hosting_disk", rename = "max-hosting-disk")]
     pub max_hosting_disk: u64,
-    /// Fraction (0.0-1.0) of the node's effective memory limit (cgroup-aware,
-    /// capped at 512 MiB for desktop peers) that hosted contracts may hold in
-    /// RAM (#5647). Default 0.125 (1/8). Persisted so an operator override
+    /// Fraction (0.0-1.0) of the node's memory limit (cgroup-aware, never capped
+    /// by the desktop memory profile) that hosted contracts may hold in RAM
+    /// (#5647). Default 0.125 (1/8). Persisted so an operator override
     /// survives a flag-less restart.
     #[serde(default = "default_hosting_mem_share", rename = "hosting-mem-share")]
     pub hosting_mem_share: f64,
@@ -2352,10 +2351,14 @@ pub(crate) enum MemoryProfile {
 ///
 /// Caps the effective RAM input passed to resident cache budgets (compiled
 /// module caches, redb page cache, Wasmtime store arenas, summary/delta caches,
-/// hosting resident overhead, interest delta cache, delegate park/context
-/// caches, and outbound transfer budget) so a desktop peer on a high-RAM laptop
-/// stays polite in the background. On hosts with less than 512 MiB of usable
-/// RAM, the smaller host/cgroup limit still governs.
+/// interest delta cache, delegate park/context caches, and outbound transfer
+/// budget) so a desktop peer on a high-RAM laptop stays polite in the
+/// background. On hosts with less than 512 MiB of usable RAM, the smaller
+/// host/cgroup limit still governs.
+///
+/// The hosting resident-overhead budget is deliberately NOT capped by this: it
+/// bounds how many contracts the peer hosts for the network, not a reloadable
+/// cache. See `ring::hosting::hosting_memory_limit`.
 pub(crate) const DESKTOP_MEMORY_LIMIT_BYTES: usize = 512 * 1024 * 1024;
 
 /// QUIC memory scaling cap for a [`MemoryProfile::Desktop`] peer (2 GiB).
@@ -2432,22 +2435,6 @@ impl MemoryProfile {
                     host_ram
                 } else {
                     DESKTOP_MEMORY_LIMIT_BYTES
-                }
-            }
-            Self::Server => host_ram,
-        }
-    }
-
-    /// `u64` counterpart of [`Self::effective_memory_limit`] for callers that
-    /// carry RAM sizes in `u64` (such as hosting resident-overhead budgets).
-    pub(crate) const fn effective_memory_limit_u64(self, host_ram: u64) -> u64 {
-        let cap = DESKTOP_MEMORY_LIMIT_BYTES as u64;
-        match self {
-            Self::Desktop => {
-                if host_ram < cap {
-                    host_ram
-                } else {
-                    cap
                 }
             }
             Self::Server => host_ram,
@@ -12817,19 +12804,6 @@ shutdown-drain-secs = 42
         assert_eq!(
             MemoryProfile::Desktop.effective_memory_limit(256 * MIB),
             256 * MIB
-        );
-        assert_eq!(MemoryProfile::Desktop.effective_memory_limit_u64(0), 0);
-        assert_eq!(
-            MemoryProfile::Desktop.effective_memory_limit_u64(DESKTOP_MEMORY_LIMIT_BYTES as u64),
-            DESKTOP_MEMORY_LIMIT_BYTES as u64
-        );
-        assert_eq!(
-            MemoryProfile::Desktop.effective_memory_limit_u64((64 * GIB) as u64),
-            (512 * MIB) as u64
-        );
-        assert_eq!(
-            MemoryProfile::Desktop.effective_memory_limit_u64((256 * MIB) as u64),
-            (256 * MIB) as u64
         );
         assert_eq!(MemoryProfile::Desktop.effective_quic_memory_limit(0), 0);
         assert_eq!(

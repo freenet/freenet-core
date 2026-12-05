@@ -3632,8 +3632,9 @@ mod tests {
             (
                 "DESKTOP_MEMORY_LIMIT_BYTES",
                 "effective RAM cap applied by MemoryProfile::Desktop before feeding the \
-                 summed cache and hosting budget functions (config::MemoryProfile); not a \
-                 separate budget on top of them",
+                 summed cache budget functions (config::MemoryProfile); never applied to \
+                 the hosting budget (ring::hosting::hosting_memory_limit); not a separate \
+                 budget on top of them",
             ),
             (
                 "DESKTOP_QUIC_MEMORY_LIMIT_BYTES",

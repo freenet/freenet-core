@@ -72,6 +72,10 @@ pub(crate) use cache::budget_for_ram as hosting_budget_for_ram;
 /// the operator-facing default and the in-code fallback can never drift. The
 /// default is RAM-scaled (capability-relative, A2) rather than a flat constant.
 pub(crate) use cache::default_hosting_budget_bytes;
+pub(crate) use cache::hosting_memory_limit;
+#[cfg(test)]
+pub(crate) use cache::resident_overhead_budget_for;
+#[cfg(test)]
 pub(crate) use cache::total_ram_or_fallback;
 pub use cache::{AccessType, EvictedInUseTeardown, RecordAccessResult};
 /// Cost-pressure eviction inputs + day-one calibration constants (cost-aware
