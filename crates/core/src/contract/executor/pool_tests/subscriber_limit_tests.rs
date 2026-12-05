@@ -1578,6 +1578,44 @@ async fn bad_summary_delta_error_falls_back_and_notifies_remaining_subscribers_l
             .is_none(),
         "poisoned summary must be cleared to None after delta error"
     );
+
+    // Second update: because bad_client's summary was cleared to None,
+    // get_state_delta must NOT be invoked on an empty summary again,
+    // bad_client receives full state, and healthy_client keeps receiving deltas.
+    executor.mock_runtime_mut().get_state_delta_error_when = Some(|summary| {
+        assert!(
+            !summary.is_empty(),
+            "cleared bad_client summary must not invoke get_state_delta on second update"
+        );
+        false
+    });
+    executor
+        .upsert_contract_state(
+            key,
+            either::Either::Left(WrappedState::new(vec![8, 8, 8])),
+            RelatedContracts::default(),
+            None,
+        )
+        .await
+        .expect("second update");
+    match bad_rx
+        .try_recv()
+        .expect("bad_client must receive second notification")
+    {
+        Ok(freenet_stdlib::client_api::HostResponse::ContractResponse(
+            ContractResponse::UpdateNotification { update, .. },
+        )) => assert!(matches!(update, UpdateData::State(_))),
+        other => panic!("expected full-state notification on second update, got {other:?}"),
+    }
+    match healthy_rx
+        .try_recv()
+        .expect("healthy_client must receive second notification")
+    {
+        Ok(freenet_stdlib::client_api::HostResponse::ContractResponse(
+            ContractResponse::UpdateNotification { update, .. },
+        )) => assert!(matches!(update, UpdateData::Delta(_))),
+        other => panic!("expected delta notification on second update, got {other:?}"),
+    }
 }
 
 /// Regression test (shared storage arm): production twin of the bad-summary
@@ -1668,4 +1706,41 @@ async fn bad_summary_delta_error_falls_back_and_notifies_remaining_subscribers_s
             .is_none(),
         "poisoned summary must be cleared to None after delta error on shared arm"
     );
+
+    // Second update: cleared bad_client summary skips get_state_delta and sends
+    // full state while healthy_client keeps receiving deltas.
+    executor.mock_runtime_mut().get_state_delta_error_when = Some(|summary| {
+        assert!(
+            !summary.is_empty(),
+            "cleared bad_client summary must not invoke get_state_delta on second update (shared)"
+        );
+        false
+    });
+    executor
+        .upsert_contract_state(
+            key,
+            either::Either::Left(WrappedState::new(vec![8, 8, 8])),
+            RelatedContracts::default(),
+            None,
+        )
+        .await
+        .expect("second update shared");
+    match bad_rx
+        .try_recv()
+        .expect("bad_client must receive second notification (shared)")
+    {
+        Ok(freenet_stdlib::client_api::HostResponse::ContractResponse(
+            ContractResponse::UpdateNotification { update, .. },
+        )) => assert!(matches!(update, UpdateData::State(_))),
+        other => panic!("expected full-state notification on second update, got {other:?}"),
+    }
+    match healthy_rx
+        .try_recv()
+        .expect("healthy_client must receive second notification (shared)")
+    {
+        Ok(freenet_stdlib::client_api::HostResponse::ContractResponse(
+            ContractResponse::UpdateNotification { update, .. },
+        )) => assert!(matches!(update, UpdateData::Delta(_))),
+        other => panic!("expected delta notification on second update, got {other:?}"),
+    }
 }

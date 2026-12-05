@@ -508,31 +508,23 @@ async fn local_reput_merge_notifies_subscribed_delegates() -> Result<(), Box<dyn
     Ok(())
 }
 
-/// The behaviour change this PR makes deliberate: a failed WebSocket
-/// notification (leg 2) must NOT fail the PUT, and must NOT abort legs 3 and 4.
+/// The behaviour change this PR makes deliberate: a failed `get_state_delta`
+/// during WebSocket notification (leg 2) must NOT fail the PUT, must NOT abort
+/// legs 3 and 4, and must isolate the failing subscriber by clearing its cached
+/// summary and falling back to full state rather than aborting fan-out for
+/// other subscribers.
 ///
 /// `perform_contract_put` used to map a `send_update_notification` error into
 /// `StdContractError::Put` and return it — reporting a PUT as FAILED after its
 /// state was already stored and metered, over a `get_state_delta` trap
 /// belonging to some *other* client's cached summary. Routing through
-/// `finalize_state_commit` makes every leg best-effort.
+/// `finalize_state_commit` makes every leg best-effort, and per-subscriber
+/// fallback inside `send_update_notification` keeps healthy subscribers
+/// receiving notifications while healing the failing subscriber with full state.
 ///
-/// Neither behaviour was ever regression-tested: `grep -rn "failed while
-/// sending notifications"` finds nothing in the tree, so the OLD behaviour had
-/// no test either and a silent revert in either direction would have gone
-/// unnoticed.
-///
-/// The assertion that matters most is the last one. "Every leg is best-effort"
-/// is implied by the structure of `finalize_state_commit` and pinned by nothing:
-/// a `?` reintroduced anywhere in legs 2 or 3 would abort the rest of the
-/// fan-out silently, which is the exact failure class this whole PR exists to
-/// close.
-///
-/// Forcing the error needs no production seam. `send_update_notification`
-/// computes a delta for any subscriber holding a cached summary and propagates
-/// the failure with `?`, so a contract whose `get_state_delta` always fails
-/// (`test-contract-delta-trap`) plus a subscriber registered WITH a summary is
-/// enough.
+/// Forcing the delta trap needs no production seam: a contract whose
+/// `get_state_delta` always fails (`test-contract-delta-trap`) plus a
+/// subscriber registered WITH a summary exercises the delta path directly.
 #[tokio::test(flavor = "multi_thread")]
 async fn failed_ws_notification_neither_fails_the_put_nor_stops_the_other_legs()
 -> Result<(), Box<dyn std::error::Error>> {
@@ -548,9 +540,9 @@ async fn failed_ws_notification_neither_fails_the_put_nor_stops_the_other_legs()
     harness.executor.set_delegate_notification_tx(delegate_tx);
 
     // A WS client WITH a cached summary. The summary is what selects the delta
-    // path; without it the executor sends full state, `get_state_delta` is
-    // never called, and this test would pass while exercising nothing — which
-    // is why the "client received nothing" assertion below is not optional.
+    // path; when `test-contract-delta-trap`'s `get_state_delta` traps, leg 2
+    // must clear this subscriber's summary to `None` and fall back to sending
+    // full state rather than aborting fan-out.
     let (ws_tx, mut ws_rx) = tokio::sync::mpsc::channel(8);
     ContractExecutor::register_contract_notifier(
         &mut harness.executor,
@@ -564,12 +556,12 @@ async fn failed_ws_notification_neither_fails_the_put_nor_stops_the_other_legs()
     let state = WrappedState::new(b"state whose delta computation traps".to_vec());
     let response = put(&mut harness.executor, contract.clone(), state.clone()).await;
 
-    // 1. The commit is not failed by the notification failure.
+    // 1. The commit is not failed by the delta trap.
     assert!(
         response.is_ok(),
-        "a failed send_update_notification must not fail the PUT: the state is \
-         already stored and metered by the time leg 2 runs, and the trap belongs \
-         to another client's subscription. Got: {response:?}"
+        "a get_state_delta trap in send_update_notification must not fail the PUT: \
+         the state is already stored and metered by the time leg 2 runs, and the trap \
+         belongs to another client's subscription. Got: {response:?}"
     );
 
     // 2. The state really is durable, so the assertions below are about a
@@ -586,15 +578,31 @@ async fn failed_ws_notification_neither_fails_the_put_nor_stops_the_other_legs()
         "the stored state must be the one that was PUT"
     );
 
-    // 3. Leg 2 really did fail — otherwise this test proves nothing. The delta
-    //    trap aborts the subscriber loop before any `try_send`, so the client
-    //    gets nothing at all.
+    // 3. Leg 2 really did trap in `get_state_delta` and recovered via full-state
+    //    fallback + summary invalidation: the WS client gets `UpdateData::State`
+    //    (not a Delta) and its cached summary is cleared to `None`.
+    match ws_rx.try_recv() {
+        Ok(Ok(freenet_stdlib::client_api::HostResponse::ContractResponse(
+            freenet_stdlib::client_api::ContractResponse::UpdateNotification { update, .. },
+        ))) => {
+            assert!(
+                matches!(update, freenet_stdlib::prelude::UpdateData::State(ref s) if s.as_ref() == state.as_ref()),
+                "delta trap must fall back to full state notification, got: {update:?}"
+            );
+        }
+        other => panic!(
+            "expected full-state fallback UpdateNotification after delta trap, got: {other:?}"
+        ),
+    }
     assert!(
-        ws_rx.try_recv().is_err(),
-        "the WS client must have received NOTHING: if a notification arrived, \
-         get_state_delta was never called and leg 2 did not fail, so the rest of \
-         this test is vacuous. Check that the subscriber was registered with a \
-         summary and that the fixture is test-contract-delta-trap"
+        harness
+            .executor
+            .subscriber_summaries
+            .get(contract_key.id())
+            .and_then(|m| m.get(&ClientId::FIRST))
+            .expect("WS subscriber must remain registered")
+            .is_none(),
+        "cached summary must be cleared to None after get_state_delta trap"
     );
 
     // 4. Leg 3 still fires.

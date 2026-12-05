@@ -4239,6 +4239,21 @@ impl Ring {
         self.hosting_manager.is_cost_eviction_quarantined(key)
     }
 
+    /// Record a skipped passive `TransitGet` local-cache write caused by
+    /// cost-eviction quarantine.
+    #[inline]
+    pub(crate) fn record_cost_eviction_quarantine_skip(&self) {
+        self.hosting_manager.record_cost_eviction_quarantine_skip();
+    }
+
+    /// Total passive `TransitGet` local-cache writes skipped due to
+    /// cost-eviction quarantine.
+    #[cfg_attr(not(test), allow(dead_code))]
+    #[inline]
+    pub(crate) fn cost_eviction_quarantine_skips(&self) -> u64 {
+        self.hosting_manager.cost_eviction_quarantine_skips()
+    }
+
     #[cfg(test)]
     pub(crate) fn trigger_cost_eviction_for_test(&self, key: &ContractKey) -> usize {
         let mut rates = std::collections::HashMap::new();

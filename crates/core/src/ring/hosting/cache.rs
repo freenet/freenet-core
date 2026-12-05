@@ -3299,6 +3299,7 @@ impl<T: TimeSource> HostingCache<T> {
         };
 
         self.contracts.insert(key, contract);
+        self.cost_eviction_quarantine.remove(key.id());
         self.current_bytes = self.current_bytes.saturating_add(size_bytes);
         // Counted HERE, past the `contains_key` early-return above, so a
         // duplicate load is not counted as a second begin. The four
@@ -7226,28 +7227,54 @@ mod tests {
         assert!(cache.is_cost_eviction_quarantined(k.id()));
         time.advance_time(Duration::from_secs(1));
         assert!(!cache.is_cost_eviction_quarantined(k.id()));
+        // Running evict_cost_pressure sweeps expired entries from the backing map.
+        let _ = cache.evict_cost_pressure(&|_| (0, 0), &[]);
+        assert!(
+            cache.cost_eviction_quarantine.is_empty(),
+            "evict_cost_pressure must prune expired quarantine entries"
+        );
 
-        // Cap bound: inserting > MAX_COST_EVICTION_QUARANTINE_ENTRIES stays bounded
-        // and deterministically evicts the oldest entry.
-        let mut first_id = None;
-        for i in 0..(MAX_COST_EVICTION_QUARANTINE_ENTRIES + 8) {
+        // Cap bound: equal-timestamp entries use deterministic key-byte tiebreak,
+        // and re-inserting an already-quarantined key at cap does not evict others.
+        let same_ts = time.now();
+        for i in 0..MAX_COST_EVICTION_QUARANTINE_ENTRIES {
             let mut bytes = [0u8; 32];
             bytes[..4].copy_from_slice(&(i as u32).to_be_bytes());
-            let id = ContractInstanceId::new(bytes);
-            if i == 0 {
-                first_id = Some(id);
-            }
-            time.advance_time(Duration::from_millis(1));
-            let now = time.now();
-            cache.record_cost_eviction_quarantine(id, now);
+            cache.record_cost_eviction_quarantine(ContractInstanceId::new(bytes), same_ts);
         }
         assert_eq!(
             cache.cost_eviction_quarantine.len(),
             MAX_COST_EVICTION_QUARANTINE_ENTRIES
         );
-        assert!(
-            !cache.is_cost_eviction_quarantined(&first_id.unwrap()),
-            "oldest quarantine entry must be displaced when cap is exceeded"
+        // Re-inserting an existing key refreshes its timestamp without displacing anything.
+        let existing_id = ContractInstanceId::new([0u8; 32]);
+        time.advance_time(Duration::from_secs(1));
+        cache.record_cost_eviction_quarantine(existing_id, time.now());
+        assert_eq!(
+            cache.cost_eviction_quarantine.len(),
+            MAX_COST_EVICTION_QUARANTINE_ENTRIES
         );
+        // Inserting one more new key at cap displaces the deterministically lowest
+        // key among the oldest-timestamp entries (id = 1, since id = 0 was refreshed).
+        let mut id_one_bytes = [0u8; 32];
+        id_one_bytes[..4].copy_from_slice(&1u32.to_be_bytes());
+        let id_one = ContractInstanceId::new(id_one_bytes);
+        let overflow_id = ContractInstanceId::new([0xFF; 32]);
+        cache.record_cost_eviction_quarantine(overflow_id, time.now());
+        assert_eq!(
+            cache.cost_eviction_quarantine.len(),
+            MAX_COST_EVICTION_QUARANTINE_ENTRIES
+        );
+        assert!(cache.is_cost_eviction_quarantined(&existing_id));
+        assert!(!cache.is_cost_eviction_quarantined(&id_one));
+        assert!(cache.is_cost_eviction_quarantined(&overflow_id));
+
+        // Once the earlier entries expire, inserting a new key at cap prunes expired
+        // entries rather than displacing live entries.
+        time.advance_time(COST_EVICTION_QUARANTINE_TTL);
+        let fresh_id = ContractInstanceId::new([0xEE; 32]);
+        cache.record_cost_eviction_quarantine(fresh_id, time.now());
+        assert_eq!(cache.cost_eviction_quarantine.len(), 1);
+        assert!(cache.is_cost_eviction_quarantined(&fresh_id));
     }
 }

@@ -531,18 +531,17 @@ impl OutstandingResyncRequests {
     /// when a contract is evicted so in-flight `ResyncResponse`s arriving after
     /// eviction are dropped cleanly instead of failing with missing parameters).
     pub fn remove_contract(&self, contract: ContractInstanceId) {
-        let mut removed = 0usize;
+        if self.size.load(Ordering::Relaxed) == 0 {
+            return;
+        }
         self.entries.retain(|(c, _), _| {
             if *c == contract {
-                removed += 1;
+                self.size.fetch_sub(1, Ordering::Relaxed);
                 false
             } else {
                 true
             }
         });
-        if removed > 0 {
-            self.size.fetch_sub(removed, Ordering::Relaxed);
-        }
     }
 
     /// Drop entries older than [`outstanding_reap_age`]. Call from the Ring

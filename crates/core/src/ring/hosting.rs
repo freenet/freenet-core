@@ -755,6 +755,10 @@ pub(crate) struct HostingManager {
     /// `serves / (serves + forwards)`. Monotonic per-node scalars.
     local_get_serves: AtomicU64,
     local_get_forwards: AtomicU64,
+    /// Monotonic count of passive `TransitGet` local-cache writes skipped
+    /// because the contract was recently shed by `evict_cost_pressure` and has
+    /// no active demand (counted refusal per bug-prevention-patterns.md).
+    cost_eviction_quarantine_skips: AtomicU64,
     /// Local `UpdateNotification` delivery outcomes (#4681). PER-NODE, not
     /// process-global: the simulation harness runs many nodes as tasks inside
     /// ONE process, so a `static` counter here would report the aggregate
@@ -978,6 +982,7 @@ impl HostingManager {
             own_location: RwLock::new(None),
             local_get_serves: AtomicU64::new(0),
             local_get_forwards: AtomicU64::new(0),
+            cost_eviction_quarantine_skips: AtomicU64::new(0),
             notifications_dropped_channel_full: AtomicU64::new(0),
             notifications_dropped_channel_closed: AtomicU64::new(0),
             notifications_no_local_subscriber: AtomicU64::new(0),
@@ -3274,6 +3279,20 @@ impl HostingManager {
         self.hosting_cache
             .read()
             .is_cost_eviction_quarantined(key.id())
+    }
+
+    /// Record a skipped passive `TransitGet` local-cache write caused by
+    /// cost-eviction quarantine.
+    pub(crate) fn record_cost_eviction_quarantine_skip(&self) {
+        self.cost_eviction_quarantine_skips
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Total passive `TransitGet` local-cache writes skipped due to
+    /// cost-eviction quarantine.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn cost_eviction_quarantine_skips(&self) -> u64 {
+        self.cost_eviction_quarantine_skips.load(Ordering::Relaxed)
     }
 
     /// Whether this node has STORED STATE for `key` in the contract state

@@ -635,6 +635,7 @@ async fn drive_client_get_inner(
                         contract.clone(),
                         true, // client driver: this node initiated the GET
                         crate::ring::HostingCause::ClientGet,
+                        false,
                     )
                     .await;
                     driver.note_stored_state(key, state_stored.accepted_remote);
@@ -1793,6 +1794,7 @@ async fn resolve_originator_code_hash(
                     Some(contract),
                     is_client_requester,
                     cause,
+                    false,
                 )
                 .await;
                 progress.state_stored = cached.accepted_remote;
@@ -2428,6 +2430,7 @@ fn note_reply_not_for_request() {
 // demand signal, so the peer HOSTS the contract (WASM+state, kept fresh in the
 // update mesh) until LRU eviction. There is no cache tier. Slated to be renamed
 // hosting-* AFTER 0.2.94. See .claude/rules/hosting-invariants.md + epic #4642.
+#[allow(clippy::too_many_arguments)]
 async fn cache_contract_locally(
     op_manager: &OpManager,
     requested: &ContractInstanceId,
@@ -2436,6 +2439,7 @@ async fn cache_contract_locally(
     contract: Option<ContractContainer>,
     is_client_requester: bool,
     cause: crate::ring::HostingCause,
+    for_subscription: bool,
 ) -> CacheOutcome {
     // EXPERIMENT-ONLY (findability_probe): suppress RELAY-path GET-return caching
     // so the seeded copy cannot self-scatter along successful GET return paths
@@ -2464,16 +2468,19 @@ async fn cache_contract_locally(
         return CacheOutcome::default();
     }
     // Skip passive transit-GET local caching for contracts recently shed by
-    // cost-pressure eviction unless this node now has active demand for them.
-    // Prevents immediate re-admission churn of zero-subscriber storm contracts
-    // while still serving the upstream requester (who already received Found)
-    // and allowing ClientGet/SubOpGet/PUT/SUBSCRIBE to re-admit and clear
-    // quarantine immediately.
+    // cost-pressure eviction unless this node now has active demand for them
+    // (or this relay GET carries `subscribe = true`, which is about to register
+    // a downstream subscriber). Prevents immediate re-admission churn of
+    // zero-subscriber storm contracts while still serving the upstream
+    // requester and allowing ClientGet/SubOpGet/PUT/SUBSCRIBE to re-admit and
+    // clear quarantine immediately.
     if !is_client_requester
+        && !for_subscription
         && cause == crate::ring::HostingCause::TransitGet
         && op_manager.ring.is_cost_eviction_quarantined(&key)
         && !op_manager.ring.contract_in_use(&key)
     {
+        op_manager.ring.record_cost_eviction_quarantine_skip();
         tracing::debug!(
             %key,
             "get: skipping transit-GET local caching for cost-eviction quarantined contract"
@@ -2979,6 +2986,7 @@ async fn assemble_and_cache_stream(
         contract,
         is_client_requester,
         cause,
+        false,
     )
     .await;
     Ok(StreamProgress {
@@ -3604,6 +3612,7 @@ async fn drive_sub_op_get(
                         contract.clone(),
                         false, // sub-op: not a client-originating GET
                         crate::ring::HostingCause::SubOpGet,
+                        false,
                     )
                     .await;
                 }
@@ -5933,6 +5942,7 @@ where
             contract,
             false,
             hosting_cause,
+            subscribe,
         )
         .await;
         send_result?;
@@ -5999,6 +6009,7 @@ where
                 contract,
                 false,
                 hosting_cause,
+                subscribe,
             )
             .await;
             send_result?;
@@ -6187,6 +6198,7 @@ where
                         contract,
                         false,
                         hosting_cause,
+                        subscribe,
                     )
                     .await;
                     send_result?;
@@ -6686,6 +6698,7 @@ where
                     contract,
                     false,
                     hosting_cause,
+                    subscribe,
                 )
                 .await;
                 let state_present = cached.local_copy;
@@ -6852,6 +6865,7 @@ where
                                         contract,
                                         false,
                                         hosting_cause,
+                                        subscribe,
                                     )
                                     .await
                                     .accepted_remote;
@@ -7014,6 +7028,7 @@ where
                                     contract,
                                     false,
                                     hosting_cause,
+                                    subscribe,
                                 )
                                 .await;
                                 // Existence proof (#5657) requires state from
@@ -10918,10 +10933,10 @@ mod tests {
             }
             assert_eq!(
                 args.len(),
-                7,
-                "relay callsite #{idx} should pass seven arguments (op_manager, \
-                 requested, key, state, contract, is_client_requester, cause). \
-                 Call text: {call}"
+                8,
+                "relay callsite #{idx} should pass eight arguments (op_manager, \
+                 requested, key, state, contract, is_client_requester, cause, \
+                 for_subscription). Call text: {call}"
             );
             assert_eq!(
                 args[1], "&instance_id",
@@ -16244,6 +16259,7 @@ mod reply_hosting_gate_tests {
             container,
             client,
             crate::ring::HostingCause::Other,
+            false,
         )
         .await;
         let hosted_count = op_manager.ring.hosting_contracts_count();
@@ -16400,6 +16416,7 @@ mod reply_hosting_gate_tests {
             None,
             false,
             crate::ring::HostingCause::Other,
+            false,
         )
         .await;
         assert!(outcome.accepted_remote && outcome.local_copy);
@@ -16456,6 +16473,7 @@ mod reply_hosting_gate_tests {
             Some(code),
             false,
             crate::ring::HostingCause::Other,
+            false,
         )
         .await;
         assert!(held.local_copy && !held.accepted_remote);
@@ -18860,7 +18878,10 @@ mod code_hash_first_get_tests {
         assert_eq!(evicted, 1, "precondition: contract cost-evicted");
         assert!(!op_manager.ring.is_hosting_contract(&key));
 
-        // 1. TransitGet must NOT re-host the cost-evicted contract during quarantine.
+        // 1. Passive TransitGet (for_subscription=false, !contract_in_use) must
+        //    NOT re-host the cost-evicted contract during quarantine and must
+        //    increment the refusal counter.
+        let before_skips = op_manager.ring.cost_eviction_quarantine_skips();
         let transit_outcome = cache_contract_locally(
             &op_manager,
             key.id(),
@@ -18869,6 +18890,7 @@ mod code_hash_first_get_tests {
             Some(contract.clone()),
             false,
             crate::ring::HostingCause::TransitGet,
+            false,
         )
         .await;
         assert!(
@@ -18879,8 +18901,87 @@ mod code_hash_first_get_tests {
             !op_manager.ring.is_hosting_contract(&key),
             "cost-evicted contract must stay unhosted on TransitGet"
         );
+        assert_eq!(
+            op_manager.ring.cost_eviction_quarantine_skips(),
+            before_skips + 1,
+            "skipped TransitGet must increment cost_eviction_quarantine_skips"
+        );
 
-        // 2. ClientGet (real local demand) MUST bypass and clear quarantine.
+        // 2. SubOpGet (is_client_requester=false, for_subscription=false) MUST
+        //    bypass and clear quarantine.
+        let sub_op_outcome = cache_contract_locally(
+            &op_manager,
+            key.id(),
+            key,
+            state.clone(),
+            Some(contract.clone()),
+            false,
+            crate::ring::HostingCause::SubOpGet,
+            false,
+        )
+        .await;
+        assert!(
+            sub_op_outcome.local_copy,
+            "SubOpGet must bypass cost-eviction quarantine"
+        );
+        assert!(
+            op_manager.ring.is_hosting_contract(&key)
+                && !op_manager.ring.is_cost_eviction_quarantined(&key),
+            "SubOpGet must re-host the contract and clear quarantine"
+        );
+
+        // 3. Re-evict and verify subscribe=true TransitGet (for_subscription=true)
+        //    bypasses and clears quarantine so downstream subscriber registration succeeds.
+        tokio::time::advance(std::time::Duration::from_secs(310)).await;
+        assert_eq!(op_manager.ring.trigger_cost_eviction_for_test(&key), 1);
+        assert!(op_manager.ring.is_cost_eviction_quarantined(&key));
+        let sub_transit_outcome = cache_contract_locally(
+            &op_manager,
+            key.id(),
+            key,
+            state.clone(),
+            Some(contract.clone()),
+            false,
+            crate::ring::HostingCause::TransitGet,
+            true,
+        )
+        .await;
+        assert!(
+            sub_transit_outcome.local_copy && !op_manager.ring.is_cost_eviction_quarantined(&key),
+            "TransitGet with for_subscription=true must bypass and clear quarantine"
+        );
+
+        // 4. Re-evict, mark contract_in_use, and verify TransitGet bypasses quarantine.
+        tokio::time::advance(std::time::Duration::from_secs(310)).await;
+        assert_eq!(op_manager.ring.trigger_cost_eviction_for_test(&key), 1);
+        assert!(op_manager.ring.is_cost_eviction_quarantined(&key));
+        let sub_client = crate::client_events::ClientId::next();
+        op_manager
+            .ring
+            .add_client_subscription(key.id(), sub_client);
+        let in_use_outcome = cache_contract_locally(
+            &op_manager,
+            key.id(),
+            key,
+            state.clone(),
+            Some(contract.clone()),
+            false,
+            crate::ring::HostingCause::TransitGet,
+            false,
+        )
+        .await;
+        assert!(
+            in_use_outcome.local_copy && !op_manager.ring.is_cost_eviction_quarantined(&key),
+            "TransitGet when contract_in_use must bypass and clear quarantine"
+        );
+        op_manager
+            .ring
+            .remove_client_from_all_subscriptions(sub_client);
+
+        // 5. Re-evict and verify ClientGet bypasses and clears quarantine.
+        tokio::time::advance(std::time::Duration::from_secs(310)).await;
+        assert_eq!(op_manager.ring.trigger_cost_eviction_for_test(&key), 1);
+        assert!(op_manager.ring.is_cost_eviction_quarantined(&key));
         let client_outcome = cache_contract_locally(
             &op_manager,
             key.id(),
@@ -18889,6 +18990,7 @@ mod code_hash_first_get_tests {
             Some(contract),
             true,
             crate::ring::HostingCause::ClientGet,
+            false,
         )
         .await;
         assert!(
@@ -18896,8 +18998,42 @@ mod code_hash_first_get_tests {
             "ClientGet must bypass cost-eviction quarantine"
         );
         assert!(
-            op_manager.ring.is_hosting_contract(&key),
+            op_manager.ring.is_hosting_contract(&key)
+                && !op_manager.ring.is_cost_eviction_quarantined(&key),
             "ClientGet must re-host the contract and clear quarantine"
+        );
+    }
+
+    /// Regression test: when `assemble_and_cache_stream` fails assembly
+    /// (inactivity timeout), it must cancel the stream handle so inbound
+    /// transport buffers are released immediately.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn assemble_and_cache_stream_cancels_handle_on_assembly_error() {
+        let (op_manager, _rx, peers, _guards, _store) =
+            op_manager_with_peers_and_store("get-stream-cancel-on-err", 1).await;
+        let peer_addr = peers[0].socket_addr().unwrap();
+        let (_c, key, _code) = clean_contract(93);
+
+        let sid = StreamId::next();
+        let handle = crate::transport::peer_connection::streaming::StreamHandle::new(sid, 4096);
+        op_manager
+            .orphan_stream_registry()
+            .register_test_orphan(peer_addr, sid, handle.clone());
+
+        let res = assemble_and_cache_stream(
+            &op_manager,
+            peer_addr,
+            sid,
+            key,
+            key.id(),
+            false,
+            crate::ring::HostingCause::ClientGet,
+        )
+        .await;
+        assert!(res.is_err(), "inactivity timeout must return Err");
+        assert!(
+            handle.is_cancelled(),
+            "assemble_and_cache_stream must cancel handle on assembly error"
         );
     }
 

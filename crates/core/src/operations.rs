@@ -1684,6 +1684,21 @@ mod reclaim_retraction_pin_tests {
         );
     }
 
+    #[test]
+    fn reclaim_evicted_contract_clears_outstanding_resync_requests_when_unhosted() {
+        let src = include_str!("operations.rs");
+        let needle = ["fn ", "reclaim_evicted_contract("].concat();
+        let code = extract_fn_code(src, &needle);
+        assert!(
+            code.contains("outstanding_resync_requests")
+                && code.contains(".remove_contract(*key.id())")
+                && code.contains("!op_manager.ring.may_merge_relayed_update(&key)"),
+            "`reclaim_evicted_contract` must clear `outstanding_resync_requests` for \
+             evicted contracts when `!may_merge_relayed_update(&key)` so in-flight \
+             ResyncResponses arriving post-eviction are dropped cleanly"
+        );
+    }
+
     /// The emission must stay INSIDE the guard. The helper's protection is the
     /// `on_contract_unhosted_unless_rehosted` return value; a refactor that
     /// inlined `try_notify_node_event` at the call site — or emitted a retraction
