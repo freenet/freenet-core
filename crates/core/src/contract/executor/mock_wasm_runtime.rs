@@ -388,6 +388,145 @@ mod versioned_merge_tests {
         ];
         assert_eq!(fold_by_version(&v1, &mixed), v2);
     }
+
+    /// Runs `body` in a child copy of this test binary, alone: the hooks it
+    /// arms are process-global, and plain `cargo test` runs the lib's tests
+    /// as threads of one process. The parent checks that the child really ran
+    /// exactly this test, so a rename fails closed.
+    fn in_own_process(test: &str, body: impl FnOnce()) {
+        const CHILD: &str = "FREENET_VERSIONED_MERGE_TEST_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            body();
+            return;
+        }
+        let name = format!("contract::executor::mock_wasm_runtime::versioned_merge_tests::{test}");
+        let out = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args([name.as_str(), "--exact", "--test-threads=1"])
+            .env(CHILD, "1")
+            .output()
+            .expect("spawn the child test");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && stdout.contains("1 passed"),
+            "child run of {name} failed or ran no test:\n{stdout}\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    fn key(byte: u8) -> freenet_stdlib::prelude::ContractKey {
+        use freenet_stdlib::prelude::{CodeHash, ContractInstanceId, ContractKey};
+        ContractKey::from_id_and_code(
+            ContractInstanceId::new([byte; 32]),
+            CodeHash::new([byte; 32]),
+        )
+    }
+
+    #[test]
+    fn the_armed_count_follows_merge_by_version_and_forget() {
+        in_own_process(
+            "the_armed_count_follows_merge_by_version_and_forget",
+            || {
+                use super::sim_hooks::VERSIONED_MERGES_ARMED;
+                use crate::dev_tool::sim_related_state;
+                use std::sync::atomic::Ordering;
+                let (a, b) = (*key(0xA1).id(), *key(0xA2).id());
+                assert_eq!(VERSIONED_MERGES_ARMED.load(Ordering::Relaxed), 0);
+                sim_related_state::merge_by_version(a);
+                sim_related_state::merge_by_version(b);
+                sim_related_state::merge_by_version(a);
+                assert_eq!(VERSIONED_MERGES_ARMED.load(Ordering::Relaxed), 2);
+                sim_related_state::forget(a);
+                assert_eq!(VERSIONED_MERGES_ARMED.load(Ordering::Relaxed), 1);
+                assert!(super::sim_hooks::on_update_state(&a).is_none());
+                sim_related_state::forget(b);
+                assert_eq!(VERSIONED_MERGES_ARMED.load(Ordering::Relaxed), 0);
+                assert!(super::sim_hooks::on_update_state(&b).is_none());
+            },
+        );
+    }
+
+    #[test]
+    fn a_versioned_merge_takes_precedence_and_keeps_the_merge_count() {
+        in_own_process(
+            "a_versioned_merge_takes_precedence_and_keeps_the_merge_count",
+            || {
+                use super::UpdateOverride;
+                use super::sim_hooks::{BAD_CONTRACT_MODULUS, MERGE_COUNTS, on_update_state};
+                use crate::dev_tool::sim_related_state;
+                use std::sync::atomic::Ordering;
+                let (versioned, other) = (*key(0xB1).id(), *key(0xB2).id());
+                // Modulus 1 selects every contract as a bad contract.
+                BAD_CONTRACT_MODULUS.store(1, Ordering::Relaxed);
+                sim_related_state::merge_by_version(versioned);
+                assert!(matches!(
+                    on_update_state(&versioned),
+                    Some(UpdateOverride::MergeByVersion)
+                ));
+                assert!(matches!(
+                    on_update_state(&other),
+                    Some(UpdateOverride::NonIdempotent(_))
+                ));
+                let counts = MERGE_COUNTS.lock().unwrap().clone().unwrap_or_default();
+                assert_eq!(counts.get(&versioned), Some(&1), "counted while versioned");
+                assert_eq!(counts.get(&other), Some(&1));
+                BAD_CONTRACT_MODULUS.store(0, Ordering::Relaxed);
+                sim_related_state::forget(versioned);
+            },
+        );
+    }
+
+    #[test]
+    fn update_state_merges_by_version_when_armed() {
+        in_own_process("update_state_merges_by_version_when_armed", || {
+            use super::*;
+            use crate::dev_tool::sim_related_state;
+            use freenet_stdlib::prelude::Parameters;
+            let mut runtime = MockWasmRuntime {
+                contract_store: InMemoryContractStore::default(),
+                validate_overrides: HashMap::new(),
+                update_overrides: HashMap::new(),
+                update_validates_ids: Default::default(),
+                delegate_script: DelegateScript::default(),
+                delegate_calls: DelegateCallLog::default(),
+                delegate_contexts: DelegateContexts::default(),
+                delegate_observations: DelegateObservations::default(),
+                capabilities: None,
+                delegate_codes: HashMap::new(),
+                registered_params: RegisteredParams::default(),
+                unregistered_delegates: UnregisteredDelegates::default(),
+                delegate_wrong_variant: std::sync::Arc::default(),
+                delegate_pause_after: std::sync::Arc::default(),
+                delegate_run_hook: std::sync::Arc::default(),
+                delegate_lane: None,
+            };
+            let key = key(0xC1);
+            let (v1, v2) = (versioned(1, b"old"), versioned(2, b"new"));
+            let stale = [UpdateData::Delta(StateDelta::from(v1.clone()))];
+            let apply = |runtime: &mut MockWasmRuntime| {
+                runtime
+                    .update_state(
+                        &key,
+                        &Parameters::from(vec![]),
+                        &WrappedState::new(v2.clone()),
+                        &stale,
+                    )
+                    .expect("update applies")
+                    .new_state
+                    .expect("a new state")
+                    .as_ref()
+                    .to_vec()
+            };
+            // Unarmed, the default merge adopts the stale delta.
+            assert_eq!(apply(&mut runtime), v1);
+            sim_related_state::merge_by_version(*key.id());
+            assert_eq!(
+                apply(&mut runtime),
+                v2,
+                "armed, the stale delta must not revert"
+            );
+            sim_related_state::forget(*key.id());
+        });
+    }
 }
 
 pub(crate) struct MockWasmRuntime {

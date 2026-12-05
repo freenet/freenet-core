@@ -359,9 +359,10 @@ impl TestConfig {
 
             let logs_handle = sim.event_logs_handle();
             let final_states = sim.final_state_handle();
-            (sim, (logs_handle, final_states))
+            let native_trace = sim.native_wire_trace();
+            (sim, (logs_handle, final_states, native_trace))
         });
-        let (logs_handle, final_states) = logs_handle;
+        let (logs_handle, final_states, native_trace) = logs_handle;
 
         let sleep_duration = self.sleep_after_events;
         let event_wait = self.event_wait;
@@ -395,6 +396,7 @@ impl TestConfig {
             event_count,
             require_convergence: self.require_convergence,
             logs_handle,
+            native_trace,
         }
     }
 
@@ -469,6 +471,7 @@ impl TestConfig {
             let logs_handle = sim.event_logs_handle();
             (sim, logs_handle)
         });
+        let native_trace = sim.native_wire_trace();
 
         drop(rt);
 
@@ -501,6 +504,7 @@ impl TestConfig {
             event_count,
             require_convergence: self.require_convergence,
             logs_handle,
+            native_trace,
         }
     }
 }
@@ -514,6 +518,8 @@ struct TestResult {
     event_count: usize,
     require_convergence: bool,
     logs_handle: Arc<Mutex<Vec<freenet::tracing::NetLogMessage>>>,
+    /// The run's connect wire trace.
+    native_trace: freenet::dev_tool::NativeWireTrace,
 }
 
 impl TestResult {
@@ -1835,12 +1841,16 @@ fn test_noop_gate_on_lossy_simulation_completes() {
 /// CI simulation test - medium network with more operations.
 #[test_log::test]
 fn ci_medium_simulation() {
-    TestConfig::medium("ci-medium-sim", 0xC1F1_ED7E_ED01)
+    let result = TestConfig::medium("ci-medium-sim", 0xC1F1_ED7E_ED01)
         .run()
         .assert_ok()
         .verify_operation_coverage()
         .check_convergence()
         .verify_state_report();
+    assert!(
+        result.native_trace.gateway_join_native_established() > 0,
+        "premise of the UDP-gateway control: the default joins gateways natively"
+    );
 }
 
 /// `ci_medium_simulation` with gateway joins over UDP: today's production join
@@ -1850,13 +1860,18 @@ fn ci_medium_simulation() {
 /// (#6492).
 #[test_log::test]
 fn ci_medium_simulation_on_udp_gateway_joins() {
-    TestConfig::medium("ci-medium-sim-udp-gw", 0xC1F1_ED7E_ED01)
+    let result = TestConfig::medium("ci-medium-sim-udp-gw", 0xC1F1_ED7E_ED01)
         .with_unmarked_gateways()
         .run()
         .assert_ok()
         .verify_operation_coverage()
         .check_convergence()
         .verify_state_report();
+    assert_eq!(
+        result.native_trace.gateway_join_native_established(),
+        0,
+        "every gateway join went over UDP"
+    );
 }
 
 // =============================================================================
@@ -10146,9 +10161,11 @@ fn test_get_routing_coverage_low_htl() {
 /// (its #3431 coverage assertion). The #4348 connection-convergence fix made
 /// that mesh converge dense enough that ops resolved in 0-1 hops, so
 /// `RELAY_*_ROUTE_EVENT_COUNT` never advanced — the test was implicitly relying
-/// on the under-connectivity bug #4348 fixed. This dedicated test instead uses a
-/// deliberately SPARSE topology where multi-hop forwarding is structural, and
-/// asserts ONLY that the route-event hooks fire. It makes NO GET-coverage claim
+/// on the under-connectivity bug #4348 fixed. This dedicated test instead uses
+/// low HTL, few holders and `min_connections` 3 so that some requests forward
+/// through a non-holding relay (nothing here caps the mesh's density, so that
+/// is the expected shape, not a guarantee), and asserts ONLY that the
+/// route-event hooks fire, which fails if no request was relayed. It makes NO GET-coverage claim
 /// (a NotFound reply still exercises the relay route-event hook), so improved
 /// connectivity can never invalidate it.
 ///
@@ -10187,10 +10204,11 @@ fn test_relay_route_events_multihop() {
             // max_connections: one per peer (#6599). A smaller cap lets the
             // first joiners fill each other's slots and shut the late joiners
             // out for good; with one slot per peer no node can be full while
-            // another is unconnected. Sparsity comes from min_connections: few
-            // holders and 3-link nodes still leave requesters >=2 hops from a
-            // holder, so GET/PUT requests forward through a non-holding relay.
-            // We assert only that the hooks fire, NOT that every GET resolves.
+            // another is unconnected. Nothing caps density now; with few
+            // holders some requests are still expected to forward through a
+            // non-holding relay, and the hook counters below fail if none
+            // does. We assert only that the hooks fire, NOT that every GET
+            // resolves.
             num_nodes + 1, // max_connections
             3,             // min_connections
             SEED,
@@ -13469,15 +13487,16 @@ fn test_get_retry_reaches_single_host_after_one_timeout() {
 /// dark-path rule (`transport/quic/recycle.rs`; measured 31-37 s after the
 /// silence begins in this shape, `dark_close_bound` puts the latest at about
 /// 67-74 s) rather than kept to quinn's idle timeout as a UDP session is. So
-/// the host is silent here for about 10 s, inside the rule's
-/// `ACK_WATCH_WINDOW`, where no path can be closed: an ~80 s silence (the UDP
-/// arm's) closes every path to the host and the GET ends NotFound before the
-/// host returns, which is the dark rule working, not a retry defect (#6492).
-/// The requester's GET records no timeout here, so the timeout premise of the
-/// UDP arm is not asserted; which mechanism ends the first attempt is not
-/// pinned. What this pins is the outcome, on a network that formed native
-/// connections: the requester's one GET succeeds once the host recovers (red
-/// if the host never recovers), and the crash dropped real traffic. The
+/// the host is silent here for about 15 s (10 s after the GET), short of the
+/// first dark close, and no link to it closes (asserted): an ~80 s silence
+/// (the UDP arm's) closes every path to the host and the GET ends NotFound
+/// before the host returns, which is the dark rule working, not a retry
+/// defect (#6492). The requester's GET records no timeout here, so the
+/// timeout premise of the UDP arm is not asserted; which mechanism ends the
+/// first attempt is not pinned. What this pins, on a network that formed
+/// native connections: the requester's one GET outlasts the 5 s operation
+/// spacing (it is still running when the next filler starts), the host
+/// handles it, and it succeeds (red if the host never recovers). The
 /// long-silence case is
 /// `test_get_after_a_long_native_silence_is_not_found_then_succeeds_once_relinked`.
 #[test_log::test]
@@ -13490,10 +13509,10 @@ fn test_get_reaches_single_host_after_it_goes_silent_on_native_connects() {
 
 /// The single host silent for the UDP arm's ~75 s on native connects: long
 /// enough for the dark-path rule to close every path to it. Pins what happens
-/// today: the GET issued in the silence ends NotFound (the host is no longer
-/// a candidate; the sim has no counter for dark closes, so the close itself
-/// is not asserted), and a GET from the same requester after the host
-/// recovers succeeds, because the network links to the host again (#6492).
+/// today, which is not necessarily the behaviour wanted: the GET issued in
+/// the silence ends NotFound, the requester's link to the host drops between
+/// the two GETs and is back before the second, and a GET from the same
+/// requester after the host recovers succeeds (#6492).
 #[test_log::test]
 fn test_get_after_a_long_native_silence_is_not_found_then_succeeds_once_relinked() {
     run_get_retry_single_host("get-single-host-native-long", SingleHostSilence::NativeLong);
@@ -13550,9 +13569,15 @@ fn run_get_retry_single_host(network_name: &str, silence: SingleHostSilence) {
     sim.disable_placement_migration();
     let native_trace = sim.native_wire_trace();
     let logs_handle = sim.event_logs_handle();
+    let gateway_addr = sim
+        .node_address(&NodeLabel::gateway(network_name, 0))
+        .expect("the gateway has an address");
     let requester_addr = sim
         .node_address(&NodeLabel::node(network_name, 3))
         .expect("the requester has an address");
+    let host_addr = sim
+        .node_address(&NodeLabel::node(network_name, 1))
+        .expect("the host has an address");
     // The timeout arm runs UDP connects: it needs the first attempt to TIME
     // OUT against a silent host that stays connected, and a native path to a
     // silent peer is closed by the dark-path rule instead (see the native
@@ -13600,8 +13625,9 @@ fn run_get_retry_single_host(network_name: &str, silence: SingleHostSilence) {
         // (the transport keeps retransmitting into the silent host), but
         // inside the 120 s connection idle timeout, so the host is still a
         // routing candidate when the retry is sent. The retry reaches it once
-        // it recovers. Native arm: no fillers, about 10 s of silence, inside
-        // the dark-path rule's window (see the native test's doc).
+        // it recovers. Native short arm: one filler, about 10 s of silence
+        // after the GET, short of the dark-path close (see the native test's
+        // doc).
     ]);
     let filler_get = || {
         ScheduledOperation::new(
@@ -13613,8 +13639,9 @@ fn run_get_retry_single_host(network_name: &str, silence: SingleHostSilence) {
             },
         )
     };
+    // The filler after the GET is also the marker the GET must outlast.
     let silent_fillers = if silence == SingleHostSilence::NativeShort {
-        0
+        1
     } else {
         15
     };
@@ -13665,35 +13692,148 @@ fn run_get_retry_single_host(network_name: &str, silence: SingleHostSilence) {
         result.crash_packets_dropped() > 0,
         "premise: the host's crash must drop real traffic"
     );
-    // The requester's own client GETs, in order: each terminal event alone
-    // summarizes to that GET's outcome. The gateway's filler GETs are
-    // recorded at the gateway, so they are not counted.
+    // The requester's own client GETs, one per transaction, ordered by when
+    // each ended: a transaction's events summarize to its outcome, and its
+    // first event at the requester marks when it started. The gateway's
+    // filler GETs are recorded at the gateway, so they are not counted.
     let mut logs = rt.block_on(async { logs_handle.lock().await.clone() });
-    logs.retain(|l| l.peer_id.socket_addr() == requester_addr);
     logs.sort_by_key(|l| l.datetime);
-    let own_gets: Vec<&'static str> = logs
+    let mut by_tx: Vec<(
+        freenet::dev_tool::Transaction,
+        Vec<freenet::tracing::NetLogMessage>,
+    )> = Vec::new();
+    for l in logs
         .iter()
-        .filter_map(|l| {
-            let one = freenet::tracing::summarize_client_get_outcomes(std::slice::from_ref(l));
-            if one.successes > 0 {
-                Some("success")
+        .filter(|l| l.peer_id.socket_addr() == requester_addr)
+    {
+        match by_tx.iter_mut().find(|(tx, _)| *tx == l.tx) {
+            Some((_, group)) => group.push(l.clone()),
+            None => by_tx.push((l.tx, vec![l.clone()])),
+        }
+    }
+    // (outcome, started, ended, transaction) of each client GET. Log times
+    // are taken in execution order, so they order events, but they are not
+    // virtual time.
+    let mut own_gets: Vec<_> = by_tx
+        .iter()
+        .filter_map(|(tx, group)| {
+            let one = freenet::tracing::summarize_client_get_outcomes(group);
+            let outcome = if one.successes > 0 {
+                "success"
             } else if one.not_found > 0 {
-                Some("not_found")
+                "not_found"
             } else if one.timeout_exhausted > 0 {
-                Some("timeout_exhausted")
+                "timeout_exhausted"
             } else {
-                None
-            }
+                return None;
+            };
+            Some((
+                outcome,
+                group[0].datetime,
+                group[group.len() - 1].datetime,
+                *tx,
+            ))
         })
         .collect();
+    own_gets.sort_by_key(|g| g.2);
+    // Link changes between the requester and the host, in order.
+    let link_events: Vec<_> = logs
+        .iter()
+        .filter_map(|l| {
+            let between = |a: std::net::SocketAddr, b: std::net::SocketAddr| {
+                (a == requester_addr && b == host_addr) || (a == host_addr && b == requester_addr)
+            };
+            if let Some((this, other)) = l.kind.connect_connected_addrs() {
+                return between(this, other).then_some(("up", l.datetime));
+            }
+            if let freenet::tracing::EventKind::Disconnected { from, .. } = &l.kind {
+                return between(l.peer_id.socket_addr(), from.socket_addr())
+                    .then_some(("down", l.datetime));
+            }
+            None
+        })
+        .collect();
+    // When each of the gateway's client GETs (the fillers, one every 5 s)
+    // started.
+    let mut filler_starts = Vec::new();
+    for (tx, started) in logs
+        .iter()
+        .filter(|l| l.peer_id.socket_addr() == gateway_addr)
+        .map(|l| (l.tx, l.datetime))
+    {
+        if !filler_starts.iter().any(|(seen, _)| *seen == tx) {
+            filler_starts.push((tx, started));
+        }
+    }
+    filler_starts.retain(|(tx, _)| {
+        let group: Vec<_> = logs
+            .iter()
+            .filter(|l| l.tx == *tx && l.peer_id.socket_addr() == gateway_addr)
+            .cloned()
+            .collect();
+        freenet::tracing::summarize_client_get_outcomes(&group).total() > 0
+    });
+    let outcomes: Vec<&str> = own_gets.iter().map(|g| g.0).collect();
     let expected: &[&str] = match silence {
         SingleHostSilence::UdpTimeout | SingleHostSilence::NativeShort => &["success"],
         SingleHostSilence::NativeLong => &["not_found", "success"],
     };
     assert_eq!(
-        own_gets, expected,
+        outcomes, expected,
         "the requester's client GET outcomes, in order"
     );
+    let (_, first_started, first_ended, first_tx) = own_gets[0];
+    if silence != SingleHostSilence::NativeLong {
+        // The GET met the silence: it was issued after the crash and still
+        // running when the next filler started, 5 s later with the host still
+        // silent, and the host itself handled it, which it can only do once
+        // it has recovered.
+        let next_filler = filler_starts
+            .iter()
+            .map(|(_, started)| *started)
+            .filter(|started| *started > first_started)
+            .min()
+            .expect("a filler runs after the requester's GET");
+        assert!(
+            first_ended > next_filler,
+            "premise: the requester's GET outlasted the 5 s operation spacing, so it met the \
+             silent host"
+        );
+        assert!(
+            logs.iter()
+                .any(|l| l.tx == first_tx && l.peer_id.socket_addr() == host_addr),
+            "premise: the GET reached the host after it recovered"
+        );
+    }
+    if silence == SingleHostSilence::NativeShort {
+        assert!(
+            !link_events.iter().any(|(kind, _)| *kind == "down"),
+            "premise: the silence stays inside the dark-path window, so no link to the host \
+             closes: {link_events:?}"
+        );
+    }
+    if silence == SingleHostSilence::NativeLong {
+        // The link to the host closes after the first GET starts and is back
+        // before the second starts.
+        let second_started = own_gets[1].1;
+        let last_down = link_events
+            .iter()
+            .filter(|(kind, at)| *kind == "down" && *at > first_started && *at < second_started)
+            .map(|(_, at)| *at)
+            .max()
+            .unwrap_or_else(|| {
+                panic!(
+                    "the requester's link to the host must drop between the two GETs: \
+                     {link_events:?}"
+                )
+            });
+        assert!(
+            link_events
+                .iter()
+                .any(|(kind, at)| *kind == "up" && *at > last_down && *at < second_started),
+            "the link must be back before the second GET: {link_events:?}"
+        );
+    }
 
     // Preconditions. Without them the outcome below says nothing about a
     // timed-out hop: this test once passed because the first attempt never
@@ -13727,7 +13867,7 @@ fn run_get_retry_single_host(network_name: &str, silence: SingleHostSilence) {
         .is_some_and(|s| s.get_stored_state(&contract_key).is_some());
     assert!(
         requester_has_state,
-        "after one timeout the GET's retry must reach the recovered single host"
+        "the requester must end up with the state from the recovered single host"
     );
 }
 
@@ -24949,7 +25089,8 @@ fn test_quic_native_at_the_shipped_percent_decides_most_pairs_native() {
     // (#6492). It is counted separately and must be the only refusal kind.
     // Today a `Full` refusal decides UDP and the joiner dials UDP at once;
     // once UDP is removed it has no UDP arm to fall to, so the joiner must
-    // retry natively instead (D-8/D-9).
+    // retry natively instead (#6615, before D-9). Measured: 2 of 39
+    // decisions; the ceiling is twice that.
     let causes = t.decision_causes();
     let refusals = t.setup_refusal_kinds();
     println!("SHIPPED decision causes: {causes:?} setup refusals: {refusals:?}");
@@ -24967,6 +25108,10 @@ fn test_quic_native_at_the_shipped_percent_decides_most_pairs_native() {
         refusals.get("full").copied().unwrap_or(0),
         refused,
         "every refused setup is a `Full` refusal; any other kind is a regression: {refusals:?}"
+    );
+    assert!(
+        refused <= 4,
+        "at most 4 `Full` refusals (2 measured, #6615): {causes:?}"
     );
     assert_eq!(
         all.iter().filter(|(_, _, _, in_slice)| !in_slice).count() as u64,
@@ -27682,7 +27827,12 @@ fn rsm_d1_run_with(
     // after v2 (a co-host broadcast overtaking the UPDATE, which native
     // gateway joins make likely by giving the putter several direct links)
     // must not revert a node, as the mock's default last-writer-wins merge
-    // does (#6492).
+    // does (#6492). This hides no repair defect: under last-writer-wins,
+    // seed 0x5253_4D00 at the 1 ms interval, all 5 holders, the putter
+    // included, ended on the stale v1 with post_wait 90 s and again with
+    // 900 s (three anti-entropy rounds). Every summary matched, so
+    // anti-entropy had no mismatch to repair; a repair defect would leave
+    // holders split between v1 and v2.
     sim_related_state::merge_by_version(*gated_key.id());
     let skipped0 = sim_related_state::stores_skipped(*gated_key.id());
     let fetch0 = sim_related_state::related_fetches(*gated_key.id());
@@ -28728,10 +28878,23 @@ fn test_put_dead_first_hop_is_retried_to_another_peer() {
 /// peer off the path, which would make the test vacuous); `advances` proves it.
 #[test_log::test]
 fn test_put_dead_first_hop_is_retried_to_another_peer_non_streaming() {
-    let network = "put-dead-first-hop-retry-ns";
-    let seed = 0x5E4_0000_0101;
+    dead_first_hop_is_retried_non_streaming("put-dead-first-hop-retry-ns", 0x5E4_0000_0101, false);
+}
+
+/// The same with UDP gateway joins, today's production join path until
+/// gateways are marked native: the gateway's links to both peers are UDP.
+#[test_log::test]
+fn test_put_dead_first_hop_is_retried_to_another_peer_non_streaming_on_udp_gateway_links() {
+    dead_first_hop_is_retried_non_streaming(
+        "put-dead-first-hop-retry-ns-udp",
+        0x5E4_0000_0101,
+        true,
+    );
+}
+
+fn dead_first_hop_is_retried_non_streaming(network: &'static str, seed: u64, unmarked: bool) {
     for (idx, (crashed, survivor)) in [(2usize, 1usize), (1, 2)].into_iter().enumerate() {
-        let run = run_dead_first_hop_put(network, seed + idx as u64, &[crashed], false, false);
+        let run = run_dead_first_hop_put(network, seed + idx as u64, &[crashed], false, unmarked);
         assert!(
             run.crash_packets_dropped > 0,
             "premise: the crash blocked traffic (crashed node {crashed})"
