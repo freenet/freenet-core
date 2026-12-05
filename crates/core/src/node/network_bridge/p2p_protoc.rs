@@ -3899,16 +3899,43 @@ fn is_outbound_request_awaiting_reply(msg: &NetMessage) -> bool {
     };
     let NetMessage::V1(v1) = msg;
     match v1 {
-        NetMessageV1::Connect(c) => matches!(c, ConnectMsg::Request { .. }),
-        NetMessageV1::Get(g) => matches!(g, GetMsg::Request { .. } | GetMsg::FetchCode { .. }),
-        NetMessageV1::Put(p) => matches!(
-            p,
+        NetMessageV1::Connect(c) => match c {
+            ConnectMsg::Request { .. } => true,
+            ConnectMsg::Response { .. }
+            | ConnectMsg::ObservedAddress { .. }
+            | ConnectMsg::Rejected { .. }
+            | ConnectMsg::ConnectFailed { .. } => false,
+        },
+        NetMessageV1::Get(g) => match g {
+            GetMsg::Request { .. } | GetMsg::FetchCode { .. } => true,
+            GetMsg::Response { .. }
+            | GetMsg::ResponseStreaming { .. }
+            | GetMsg::ResponseStreamingAck { .. }
+            | GetMsg::ForwardingAck { .. }
+            | GetMsg::ResponseCodeHash { .. }
+            | GetMsg::ResponseCodeHashStreaming { .. }
+            | GetMsg::CodeResponse { .. }
+            | GetMsg::CodeResponseStreaming { .. } => false,
+        },
+        NetMessageV1::Put(p) => match p {
             PutMsg::Request { .. }
-                | PutMsg::RequestStreaming { .. }
-                | PutMsg::ProbeRequest { .. }
-                | PutMsg::RequestCodeHash { .. }
-        ),
-        NetMessageV1::Subscribe(s) => matches!(s, SubscribeMsg::Request { .. }),
+            | PutMsg::RequestStreaming { .. }
+            | PutMsg::ProbeRequest { .. }
+            | PutMsg::RequestCodeHash { .. } => true,
+            PutMsg::Response { .. }
+            | PutMsg::ResponseStreaming { .. }
+            | PutMsg::ForwardingAck { .. }
+            | PutMsg::Error { .. }
+            | PutMsg::ProbeResponse { .. }
+            | PutMsg::ProbeReconcile { .. }
+            | PutMsg::NeedCode { .. } => false,
+        },
+        NetMessageV1::Subscribe(s) => match s {
+            SubscribeMsg::Request { .. } => true,
+            SubscribeMsg::Response { .. }
+            | SubscribeMsg::Unsubscribe { .. }
+            | SubscribeMsg::ForwardingAck { .. } => false,
+        },
         NetMessageV1::Update(_)
         | NetMessageV1::Aborted(_)
         | NetMessageV1::NeighborHosting { .. }
@@ -6311,12 +6338,16 @@ pub(crate) mod tests {
 
         use crate::message::{NetMessage, NetMessageV1, Transaction};
         use crate::operations::{
-            connect::ConnectMsg, put::PutMsg, subscribe::SubscribeMsg, update::UpdateMsg,
+            connect::ConnectMsg, get::GetMsg, put::PutMsg, subscribe::SubscribeMsg,
+            update::UpdateMsg,
         };
         use crate::ring::{Location, PeerKeyLocation};
         use freenet_stdlib::prelude::{
-            CodeHash, ContractInstanceId, ContractKey, RelatedContracts, StateDelta, WrappedState,
+            CodeHash, ContractCode, ContractContainer, ContractInstanceId, ContractKey,
+            ContractWasmAPIVersion, Parameters, RelatedContracts, StateDelta, StateSummary,
+            WrappedContract, WrappedState,
         };
+        use std::sync::Arc;
 
         let tx = Transaction::new::<ConnectMsg>();
         let key = crate::transport::TransportKeypair::new().public().clone();
@@ -6338,7 +6369,21 @@ pub(crate) mod tests {
         }));
         let sub_tx = Transaction::new::<SubscribeMsg>();
         let instance_id = ContractInstanceId::new([7u8; 32]);
-        let contract_key = ContractKey::from_id_and_code(instance_id, CodeHash::new([8u8; 32]));
+        let code_hash = CodeHash::new([8u8; 32]);
+        let contract_key = ContractKey::from_id_and_code(instance_id, code_hash);
+        let get_tx = Transaction::new::<GetMsg>();
+        let get_req = NetMessage::V1(NetMessageV1::Get(GetMsg::Request {
+            id: get_tx,
+            instance_id,
+            fetch_contract: true,
+            htl: 3,
+            visited: crate::operations::VisitedPeers::new(&get_tx),
+            subscribe: false,
+        }));
+        let get_fetch_code = NetMessage::V1(NetMessageV1::Get(GetMsg::FetchCode {
+            id: get_tx,
+            code_hash,
+        }));
         let sub_req = NetMessage::V1(NetMessageV1::Subscribe(SubscribeMsg::Request {
             id: sub_tx,
             instance_id,
@@ -6353,6 +6398,44 @@ pub(crate) mod tests {
             hop_count: 1,
         }));
         let put_tx = Transaction::new::<PutMsg>();
+        let dummy_contract =
+            ContractContainer::Wasm(ContractWasmAPIVersion::V1(WrappedContract::new(
+                Arc::new(ContractCode::from(vec![1u8])),
+                Parameters::from(vec![]),
+            )));
+        let put_req = NetMessage::V1(NetMessageV1::Put(PutMsg::Request {
+            id: put_tx,
+            contract: dummy_contract,
+            related_contracts: RelatedContracts::default(),
+            value: WrappedState::new(vec![1u8; 4]),
+            htl: 2,
+            skip_list: std::collections::HashSet::new(),
+        }));
+        let put_req_streaming = NetMessage::V1(NetMessageV1::Put(PutMsg::RequestStreaming {
+            id: put_tx,
+            stream_id: crate::transport::StreamId::next(),
+            contract_key,
+            total_size: 1024,
+            htl: 2,
+            skip_list: std::collections::HashSet::new(),
+            subscribe: false,
+        }));
+        let put_probe_req = NetMessage::V1(NetMessageV1::Put(PutMsg::ProbeRequest {
+            id: put_tx,
+            contract_key,
+            summary: StateSummary::from(vec![1, 2, 3]),
+            htl: 2,
+            skip_list: std::collections::HashSet::new(),
+        }));
+        let put_req_code_hash = NetMessage::V1(NetMessageV1::Put(PutMsg::RequestCodeHash {
+            id: put_tx,
+            key: contract_key,
+            params: Parameters::from(vec![]),
+            related_contracts: RelatedContracts::default(),
+            value: WrappedState::new(vec![1u8; 4]),
+            htl: 2,
+            skip_list: std::collections::HashSet::new(),
+        }));
         let probe_reconcile = NetMessage::V1(NetMessageV1::Put(PutMsg::ProbeReconcile {
             id: put_tx,
             key: contract_key,
@@ -6382,6 +6465,16 @@ pub(crate) mod tests {
             }));
 
         assert!(super::is_outbound_request_awaiting_reply(&req));
+        assert!(super::is_outbound_request_awaiting_reply(&get_req));
+        assert!(super::is_outbound_request_awaiting_reply(&get_fetch_code));
+        assert!(super::is_outbound_request_awaiting_reply(&put_req));
+        assert!(super::is_outbound_request_awaiting_reply(
+            &put_req_streaming
+        ));
+        assert!(super::is_outbound_request_awaiting_reply(&put_probe_req));
+        assert!(super::is_outbound_request_awaiting_reply(
+            &put_req_code_hash
+        ));
         assert!(super::is_outbound_request_awaiting_reply(&sub_req));
         assert!(!super::is_outbound_request_awaiting_reply(&rejected));
         assert!(!super::is_outbound_request_awaiting_reply(&sub_resp));

@@ -7457,6 +7457,57 @@ async fn handle_connect_peer_early_returns_release_pending_reservation() {
     );
     h.state.awaiting_connection.remove(&cap_addr);
 
+    // 3a-native. With a QUIC-native dial in flight (`native_pending`), reservation must survive.
+    h.state.native_pending.insert(cap_addr);
+    let (cb_tx, _cb_rx) = mpsc::channel(1);
+    h.mgr
+        .handle_connect_peer(
+            cap_peer.clone(),
+            Box::new(cb_tx),
+            Transaction::new::<crate::operations::connect::ConnectMsg>(),
+            &h.handshake,
+            &mut h.state,
+            false,
+            crate::transport::NatAttemptOrigin::ConnectAcceptor,
+            crate::operations::connect::native::DialTransport::Udp,
+        )
+        .await
+        .expect("handle_connect_peer at cap while native_pending");
+    assert!(
+        cm.has_connection_or_pending(cap_addr),
+        "at-cap early return must NOT wipe reservation owned by native_pending dial"
+    );
+    h.state.native_pending.remove(&cap_addr);
+
+    // 3a-udp-beside-native. With a UDP-beside-native dial in flight, reservation must survive.
+    let (beside_cb, _beside_rx) = mpsc::channel(1);
+    h.state.udp_beside_native.insert(
+        cap_addr,
+        vec![(
+            Transaction::new::<crate::operations::connect::ConnectMsg>(),
+            Box::new(beside_cb),
+        )],
+    );
+    let (cb_tx, _cb_rx) = mpsc::channel(1);
+    h.mgr
+        .handle_connect_peer(
+            cap_peer.clone(),
+            Box::new(cb_tx),
+            Transaction::new::<crate::operations::connect::ConnectMsg>(),
+            &h.handshake,
+            &mut h.state,
+            false,
+            crate::transport::NatAttemptOrigin::ConnectAcceptor,
+            crate::operations::connect::native::DialTransport::Udp,
+        )
+        .await
+        .expect("handle_connect_peer at cap while udp_beside_native");
+    assert!(
+        cm.has_connection_or_pending(cap_addr),
+        "at-cap early return must NOT wipe reservation owned by udp_beside_native dial"
+    );
+    h.state.udp_beside_native.remove(&cap_addr);
+
     // 3b. With no in-flight dial, at-cap early return releases the reservation.
     let (cb_tx, _cb_rx) = mpsc::channel(1);
     h.mgr

@@ -1114,6 +1114,70 @@ mod tests {
     }
 
     #[test]
+    fn backoff_reset_cancels_all_ttl_expired_rounds_at_and_above_boundary_and_keeps_younger() {
+        let sat = pacer(600);
+        let t0 = Instant::now();
+        let ttl = crate::config::OPERATION_TTL;
+        let reset_at = t0 + ttl + Duration::from_secs(10);
+
+        // Saturate MAX_OUTSTANDING_BOOTSTRAP_ROUNDS (4):
+        // - round 0: age = ttl + 10s (> OPERATION_TTL) -> cancelled
+        // - round 1: age = ttl (exact == OPERATION_TTL boundary) -> cancelled
+        // - round 2: age = ttl - 1s (just below OPERATION_TTL) -> kept
+        // - round 3: age = BOOTSTRAP_RETRY_CAP_FLOOR (so last_issued is not recent) -> kept
+        let starts = [
+            t0,
+            reset_at - ttl,
+            reset_at - ttl + Duration::from_secs(1),
+            reset_at - BOOTSTRAP_RETRY_CAP_FLOOR,
+        ];
+        assert_eq!(starts.len(), MAX_OUTSTANDING_BOOTSTRAP_ROUNDS);
+        assert!(
+            starts.windows(2).all(|w| w[0] < w[1]),
+            "test setup: round starts must be strictly increasing"
+        );
+
+        let mut rounds = Vec::new();
+        let mut tokens = Vec::new();
+        for (idx, &started) in starts.iter().enumerate() {
+            sat.lock().next_allowed = None;
+            let mut round = BootstrapRoundGuard::try_begin(&sat, started).unwrap();
+            tokens.push(round.cancel_token());
+            {
+                let mut p = sat.lock();
+                p.issue(started);
+                if idx + 1 == MAX_OUTSTANDING_BOOTSTRAP_ROUNDS {
+                    p.next_allowed = Some(started + Duration::from_secs(300));
+                }
+            }
+            round.issued = true;
+            rounds.push(round);
+        }
+
+        sat.lock().backoff_reset(reset_at);
+
+        assert!(
+            tokens[0].is_cancelled(),
+            "round older than OPERATION_TTL must be cancelled"
+        );
+        assert!(
+            tokens[1].is_cancelled(),
+            "round at exact OPERATION_TTL (>= boundary) must be cancelled"
+        );
+        assert!(
+            !tokens[2].is_cancelled(),
+            "round 1s younger than OPERATION_TTL must stay alive"
+        );
+        assert!(!tokens[3].is_cancelled(), "youngest round must stay alive");
+        let wait_after = sat.lock().wait_until(reset_at);
+        assert!(
+            wait_after.is_none_or(|t| t <= reset_at + BOOTSTRAP_RETRY_BASE),
+            "stale backoff_reset must shorten next_allowed: {wait_after:?}"
+        );
+        drop(rounds);
+    }
+
+    #[test]
     fn force_reset_for_suspend_ignores_recent_round_and_cancels_all_outstanding() {
         let pacer = pacer(600);
         let now = Instant::now();
