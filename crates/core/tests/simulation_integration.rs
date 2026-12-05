@@ -1843,6 +1843,22 @@ fn ci_medium_simulation() {
         .verify_state_report();
 }
 
+/// `ci_medium_simulation` with gateway joins over UDP: today's production join
+/// path until gateways are marked native. The default marks every simulated
+/// gateway native, so this is the control that keeps ring formation and
+/// PUT/GET/SUBSCRIBE/UPDATE convergence covered on the path the field runs
+/// (#6492).
+#[test_log::test]
+fn ci_medium_simulation_on_udp_gateway_joins() {
+    TestConfig::medium("ci-medium-sim-udp-gw", 0xC1F1_ED7E_ED01)
+        .with_unmarked_gateways()
+        .run()
+        .assert_ok()
+        .verify_operation_coverage()
+        .check_convergence()
+        .verify_state_report();
+}
+
 // =============================================================================
 // MockWasmRuntime Tests
 // =============================================================================
@@ -13440,7 +13456,10 @@ fn test_serve_during_demandless_copy_served_locally_never_dark() {
 /// per network.
 #[test_log::test]
 fn test_get_retry_reaches_single_host_after_one_timeout() {
-    run_get_retry_single_host("get-retry-single-host-timeout", true);
+    run_get_retry_single_host(
+        "get-retry-single-host-timeout",
+        SingleHostSilence::UdpTimeout,
+    );
 }
 
 /// The native counterpart of `test_get_retry_reaches_single_host_after_one_timeout`,
@@ -13457,17 +13476,44 @@ fn test_get_retry_reaches_single_host_after_one_timeout() {
 /// The requester's GET records no timeout here, so the timeout premise of the
 /// UDP arm is not asserted; which mechanism ends the first attempt is not
 /// pinned. What this pins is the outcome, on a network that formed native
-/// connections: the requester still ends up with the state once the host
-/// recovers (red if the host never recovers).
+/// connections: the requester's one GET succeeds once the host recovers (red
+/// if the host never recovers), and the crash dropped real traffic. The
+/// long-silence case is
+/// `test_get_after_a_long_native_silence_is_not_found_then_succeeds_once_relinked`.
 #[test_log::test]
 fn test_get_reaches_single_host_after_it_goes_silent_on_native_connects() {
-    run_get_retry_single_host("get-retry-single-host-native", false);
+    run_get_retry_single_host(
+        "get-retry-single-host-native",
+        SingleHostSilence::NativeShort,
+    );
 }
 
-/// The scenario of the two single-host GET tests. `udp_connect` runs UDP
-/// connects and also asserts the requester's own GET timed out (the premise of
-/// the retry test); with native connects only the outcome is asserted.
-fn run_get_retry_single_host(network_name: &str, udp_connect: bool) {
+/// The single host silent for the UDP arm's ~75 s on native connects: long
+/// enough for the dark-path rule to close every path to it. Pins what happens
+/// today: the GET issued in the silence ends NotFound (the host is no longer
+/// a candidate; the sim has no counter for dark closes, so the close itself
+/// is not asserted), and a GET from the same requester after the host
+/// recovers succeeds, because the network links to the host again (#6492).
+#[test_log::test]
+fn test_get_after_a_long_native_silence_is_not_found_then_succeeds_once_relinked() {
+    run_get_retry_single_host("get-single-host-native-long", SingleHostSilence::NativeLong);
+}
+
+/// How long the single host stays silent, and on which transport.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SingleHostSilence {
+    /// UDP connects, ~75 s: the GET's first attempt times out.
+    UdpTimeout,
+    /// Native connects, ~10 s: inside the dark-path rule's window.
+    NativeShort,
+    /// Native connects, ~75 s: past the dark-path close.
+    NativeLong,
+}
+
+/// The scenario of the single-host GET tests. `UdpTimeout` also asserts the
+/// requester's own GET timed out (the premise of the retry test).
+fn run_get_retry_single_host(network_name: &str, silence: SingleHostSilence) {
+    let udp_connect = silence == SingleHostSilence::UdpTimeout;
     use freenet::dev_tool::{Location, NodeLabel, ScheduledOperation, SimNetwork, SimOperation};
 
     const SEED: u64 = 0x5657_0002_0001;
@@ -13503,6 +13549,10 @@ fn run_get_retry_single_host(network_name: &str, udp_connect: bool) {
     });
     sim.disable_placement_migration();
     let native_trace = sim.native_wire_trace();
+    let logs_handle = sim.event_logs_handle();
+    let requester_addr = sim
+        .node_address(&NodeLabel::node(network_name, 3))
+        .expect("the requester has an address");
     // The timeout arm runs UDP connects: it needs the first attempt to TIME
     // OUT against a silent host that stays connected, and a native path to a
     // silent peer is closed by the dark-path rule instead (see the native
@@ -13553,26 +13603,47 @@ fn run_get_retry_single_host(network_name: &str, udp_connect: bool) {
         // it recovers. Native arm: no fillers, about 10 s of silence, inside
         // the dark-path rule's window (see the native test's doc).
     ]);
-    let silent_fillers = if udp_connect { 15 } else { 0 };
-    for _ in 0..silent_fillers {
-        operations.push(ScheduledOperation::new(
+    let filler_get = || {
+        ScheduledOperation::new(
             NodeLabel::gateway(network_name, 0),
             SimOperation::Get {
                 contract_id: filler,
                 return_contract_code: false,
                 subscribe: false,
             },
-        ));
-    }
+        )
+    };
+    let silent_fillers = if silence == SingleHostSilence::NativeShort {
+        0
+    } else {
+        15
+    };
+    operations.extend((0..silent_fillers).map(|_| filler_get()));
     operations.push(ScheduledOperation::new(
         host.clone(),
         SimOperation::RecoverNode,
     ));
+    if silence == SingleHostSilence::NativeLong {
+        // About 2 virtual minutes for the network to link to the host again,
+        // then the same requester asks again.
+        operations.extend((0..24).map(|_| filler_get()));
+        operations.push(ScheduledOperation::new(
+            requester.clone(),
+            SimOperation::Get {
+                contract_id,
+                return_contract_code: true,
+                subscribe: false,
+            },
+        ));
+    }
 
+    // Room for the join barrier at its bound, every operation 5 s apart and
+    // the post-wait.
+    let run_for = 3 + 120 + 5 * operations.len() as u64 + 240 + 60;
     let result = sim.run_controlled_simulation(
         SEED,
         operations,
-        Duration::from_secs(600),
+        Duration::from_secs(run_for.max(600)),
         Duration::from_secs(240),
     );
     assert!(
@@ -13590,6 +13661,39 @@ fn run_get_retry_single_host(network_name: &str, udp_connect: bool) {
             "premise: the native arm must form native connections, or it repeats the UDP arm"
         );
     }
+    assert!(
+        result.crash_packets_dropped() > 0,
+        "premise: the host's crash must drop real traffic"
+    );
+    // The requester's own client GETs, in order: each terminal event alone
+    // summarizes to that GET's outcome. The gateway's filler GETs are
+    // recorded at the gateway, so they are not counted.
+    let mut logs = rt.block_on(async { logs_handle.lock().await.clone() });
+    logs.retain(|l| l.peer_id.socket_addr() == requester_addr);
+    logs.sort_by_key(|l| l.datetime);
+    let own_gets: Vec<&'static str> = logs
+        .iter()
+        .filter_map(|l| {
+            let one = freenet::tracing::summarize_client_get_outcomes(std::slice::from_ref(l));
+            if one.successes > 0 {
+                Some("success")
+            } else if one.not_found > 0 {
+                Some("not_found")
+            } else if one.timeout_exhausted > 0 {
+                Some("timeout_exhausted")
+            } else {
+                None
+            }
+        })
+        .collect();
+    let expected: &[&str] = match silence {
+        SingleHostSilence::UdpTimeout | SingleHostSilence::NativeShort => &["success"],
+        SingleHostSilence::NativeLong => &["not_found", "success"],
+    };
+    assert_eq!(
+        own_gets, expected,
+        "the requester's client GET outcomes, in order"
+    );
 
     // Preconditions. Without them the outcome below says nothing about a
     // timed-out hop: this test once passed because the first attempt never
@@ -13776,10 +13880,19 @@ fn run_close_cluster_placement(
         ));
     }
 
+    // Room for both barriers at their bounds (120 s join, 60 s links), two
+    // operations 60 s apart, the 60 s post-wait and start-up, so a barrier
+    // that runs to its bound fails on its own assertion, not on the
+    // simulation running out of time.
+    let run_for = if client_get {
+        3 + 120 + 60 + 2 * 60 + 60 + 60
+    } else {
+        240
+    };
     let result = sim.run_controlled_simulation(
         SEED,
         operations,
-        Duration::from_secs(240),
+        Duration::from_secs(run_for),
         Duration::from_secs(60),
     );
     assert!(
@@ -14869,6 +14982,9 @@ fn test_terminal_advertisement_consult_closes_get_dead_end() {
         ),
     ];
 
+    // Covers the link barrier at its 60 s bound, the two operations, the
+    // 60 s post-wait and start-up (3 + 60 + 2 * 3 + 60 = 129 s), so a barrier
+    // that runs to its bound fails on its own assertion.
     let result = sim.run_controlled_simulation(
         SEED,
         operations,
@@ -24097,8 +24213,8 @@ fn run_quic_restart_sim_with(
         let mut sim = SimNetwork::new(name, 1, 1, 7, 3, 10, 2, seed).await;
         sim.enable_gateway_ack_version();
         sim.with_transport_quic("shadow");
-        // These runs depend on the gateway join going over UDP; say so, so the
-        // shape survives a default that marks gateways native.
+        // These runs depend on the gateway join going over UDP, and the
+        // default marks every gateway native.
         sim.with_unmarked_gateways();
         let trace = sim.quic_upgrade_trace();
         run_as_first_negotiating_release(&trace);
@@ -24798,10 +24914,12 @@ fn test_quic_native_gateway_join_without_admission_falls_back_to_udp() {
 /// UDP-decided connects coexist in one mesh, and every node joins. The treated
 /// share is read from the sim: each native pair is two native dials
 /// (`established + failed`, one per side), against `joiner_decisions` decided
-/// joins, which differs from the decision share: seeded, 33 of 45 decisions
-/// are native and the 12 UDP ones are pairs that already held a transport
-/// (`decision_causes`), while `treated` is half the native dials (each pair is two dials,
-/// established or failed), so the read share is `treated / decided`, not the 33/45 decision share.
+/// joins, which differs from the decision share: seeded, 28 of 39 decisions
+/// are native, 9 are pairs that already held a transport and 2 are setups
+/// the acceptor refused as `Full`, which decide UDP (`decision_causes`),
+/// while `treated` is half the native dials (each pair is two dials,
+/// established or failed), so the read share is `treated / decided`, not the
+/// 28/39 decision share.
 #[test_log::test]
 fn test_quic_native_at_the_shipped_percent_decides_most_pairs_native() {
     // Re-seeded in #6625 from 0x0059_40A5_0010: releasing gateway pending
@@ -28519,6 +28637,7 @@ fn run_dead_first_hop_put(
     seed: u64,
     crash_node_numbers: &[usize],
     streaming: bool,
+    unmarked_gateways: bool,
 ) -> DeadFirstHopRun {
     use freenet::dev_tool::{NodeLabel, ScheduledOperation, SimOperation};
 
@@ -28538,6 +28657,9 @@ fn run_dead_first_hop_put(
     let mut sim = rt.block_on(async { SimNetwork::new(network, 1, 2, 7, 3, 10, 2, seed).await });
     if streaming {
         sim.with_streaming_threshold(64 * 1024);
+    }
+    if unmarked_gateways {
+        sim.with_unmarked_gateways();
     }
     sim.with_controlled_op_interval(Duration::from_secs(5));
     sim.wait_for_join_convergence_before_ops(1.0, Duration::from_secs(120));
@@ -28609,7 +28731,7 @@ fn test_put_dead_first_hop_is_retried_to_another_peer_non_streaming() {
     let network = "put-dead-first-hop-retry-ns";
     let seed = 0x5E4_0000_0101;
     for (idx, (crashed, survivor)) in [(2usize, 1usize), (1, 2)].into_iter().enumerate() {
-        let run = run_dead_first_hop_put(network, seed + idx as u64, &[crashed], false);
+        let run = run_dead_first_hop_put(network, seed + idx as u64, &[crashed], false, false);
         assert!(
             run.crash_packets_dropped > 0,
             "premise: the crash blocked traffic (crashed node {crashed})"
@@ -28646,7 +28768,7 @@ fn test_put_dead_first_hop_is_retried_to_another_peer_non_streaming() {
 fn dead_first_hop_is_retried(network: &'static str, seed: u64) {
     let mut undelivered = 0;
     for (idx, (crashed, survivor)) in [(1usize, 2usize), (2, 1)].into_iter().enumerate() {
-        let run = run_dead_first_hop_put(network, seed + idx as u64, &[crashed], true);
+        let run = run_dead_first_hop_put(network, seed + idx as u64, &[crashed], true, false);
         undelivered += run.undelivered_attempts;
         assert!(
             run.crash_packets_dropped > 0,
@@ -28679,7 +28801,7 @@ fn dead_first_hop_is_retried(network: &'static str, seed: u64) {
 /// the fix: the streaming test (it reported the #5458 local success).
 #[test_log::test]
 fn test_put_no_reachable_peer_reports_failure_not_success() {
-    no_reachable_peer_fails("put-no-reachable-peer", 0x5E4_0000_0010, true);
+    no_reachable_peer_fails("put-no-reachable-peer", 0x5E4_0000_0010, true, false);
 }
 
 /// Non-regression guard, NOT a red-before test: a non-streaming PUT that
@@ -28687,11 +28809,20 @@ fn test_put_no_reachable_peer_reports_failure_not_success() {
 /// streaming-only). It keeps that from widening.
 #[test_log::test]
 fn test_put_no_reachable_peer_reports_failure_not_success_non_streaming() {
-    no_reachable_peer_fails("put-no-reachable-peer-ns", 0x5E4_0000_0110, false);
+    no_reachable_peer_fails("put-no-reachable-peer-ns", 0x5E4_0000_0110, false, false);
 }
 
-fn no_reachable_peer_fails(network: &'static str, seed: u64, streaming: bool) {
-    let run = run_dead_first_hop_put(network, seed, &[1, 2], streaming);
+/// The non-streaming case with UDP gateway joins, today's production join path
+/// until gateways are marked native: the gateway's links to the two dead
+/// peers are UDP, so nothing notices them for ~2 min, the first attempt times
+/// out and the PUT advances through the dead peers before it fails.
+#[test_log::test]
+fn test_put_no_reachable_peer_advances_through_dead_peers_on_udp_gateway_links() {
+    no_reachable_peer_fails("put-no-reachable-peer-ns-udp", 0x5E4_0000_0110, false, true);
+}
+
+fn no_reachable_peer_fails(network: &'static str, seed: u64, streaming: bool, unmarked: bool) {
+    let run = run_dead_first_hop_put(network, seed, &[1, 2], streaming, unmarked);
     assert!(
         run.crash_packets_dropped > 0,
         "premise: the crashes blocked traffic"
@@ -28700,6 +28831,12 @@ fn no_reachable_peer_fails(network: &'static str, seed: u64, streaming: bool) {
         assert!(
             run.undelivered_attempts > 0,
             "premise: an attempt was seen to end undelivered, not just packets dropped"
+        );
+    } else if unmarked {
+        assert!(
+            run.retry_advances > 0,
+            "premise: over UDP gateway links the first attempt timed out and the PUT \
+             advanced to the other dead peer"
         );
     } else {
         // Every link to the two dead peers is native (native gateway joins), so

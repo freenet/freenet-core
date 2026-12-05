@@ -704,7 +704,7 @@ impl LinkWait {
             self.waited,
             self.missing
                 .iter()
-                .map(|(a, b)| format!("{a} -> {b}"))
+                .map(|(a, b)| format!("{a} <-> {b}"))
                 .collect::<Vec<_>>()
                 .join(", ")
         );
@@ -3295,15 +3295,16 @@ impl SimNetwork {
     }
 
     /// Make `Self::run_controlled_simulation` wait, after any join barrier,
-    /// until every listed ring link exists (the first node holds the second as
-    /// a ring connection) before firing any scheduled operation, polling once
-    /// a virtual second. If `max_wait` passes first, NO scheduled operation
-    /// fires, and [`ControlledSimulationResult::link_wait`] names the links
-    /// still missing so the test can fail on them.
+    /// until every listed ring link exists (each node holds the other, by
+    /// public key, as a ring connection) before firing any scheduled
+    /// operation, polling once a virtual second. If `max_wait` passes first,
+    /// NO scheduled operation fires, and
+    /// [`ControlledSimulationResult::link_wait`] names the links still
+    /// missing. The caller must assert [`LinkWait::assert_formed`]: the run
+    /// itself still returns normally when the links never formed.
     ///
     /// For a test whose operation needs particular links in place: a join
     /// barrier only counts peers with one ring connection.
-    #[allow(dead_code)]
     pub fn wait_for_links_before_ops(
         &mut self,
         links: Vec<(NodeLabel, NodeLabel)>,
@@ -6823,21 +6824,30 @@ impl SimNetwork {
             // Optional link barrier: every listed link must exist before any
             // operation fires. If the bound passes first, no operation fires.
             if let Some((links, max_wait)) = wait_for_links_before_ops {
+                // A link exists when each end holds the other as a ring
+                // connection, matched by public key so another peer at the
+                // same location cannot stand in for it.
                 let missing_links = || -> Vec<(NodeLabel, NodeLabel)> {
+                    let ring = |label: &NodeLabel| {
+                        rings_for_client
+                            .get(label)
+                            .and_then(|slot| slot.lock().clone())
+                    };
+                    let holds = |holder: &crate::ring::Ring, peer: &crate::ring::Ring| {
+                        let key = peer.connection_manager.own_location().pub_key().clone();
+                        holder
+                            .connection_manager
+                            .get_connections_by_location()
+                            .values()
+                            .flatten()
+                            .any(|conn| *conn.location.pub_key() == key)
+                    };
                     links
                         .iter()
-                        .filter(|(from, to)| {
-                            let ring = |label: &NodeLabel| {
-                                rings_for_client
-                                    .get(label)
-                                    .and_then(|slot| slot.lock().clone())
-                            };
-                            let to_addr =
-                                ring(to).and_then(|r| r.connection_manager.get_own_addr());
+                        .filter(|(a, b)| {
                             !matches!(
-                                (ring(from), to_addr),
-                                (Some(r), Some(addr))
-                                    if r.connection_manager.get_peer_by_addr(addr).is_some()
+                                (ring(a), ring(b)),
+                                (Some(ra), Some(rb)) if holds(&ra, &rb) && holds(&rb, &ra)
                             )
                         })
                         .cloned()

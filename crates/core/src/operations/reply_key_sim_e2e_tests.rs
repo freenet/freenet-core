@@ -743,6 +743,9 @@ fn put_reply_for_another_key_is_not_accepted() {
 /// gateway holds it. The requester must not be adjacent to the mismatching node,
 /// so a request that reaches it is forwarded by a correct relay, which must
 /// treat the mismatching reply as a failed attempt.
+///
+/// At max 3 with native gateway joins node 6 never joins the ring (#6599);
+/// the tests built on this shape do not use it.
 fn relay_topo(mismatch_node: usize) -> Topo {
     Topo {
         nodes: 6,
@@ -761,6 +764,7 @@ fn relay_subscribe_forwarding_to_a_mismatching_hop_does_not_subscribe_under_its_
     // Re-chosen when simulations began connecting natively by default: the
     // native mesh differs, and 0x0688_0000_2003 with node 6 put the requester
     // next to the mismatching node.
+    // Node 6 never joins at this max_connections (#6599); this test does not use it.
     let seed: u64 = 0x0688_0000_2005;
     let mismatch_node: usize = 3;
     let topo = relay_topo(mismatch_node);
@@ -844,6 +848,7 @@ fn relay_put_forwarding_to_a_mismatching_hop_is_answered_as_the_storer() {
     // Re-chosen when simulations began connecting natively by default: the
     // native mesh differs, and 0x0688_0000_2003 with node 6 put the requester
     // next to the mismatching node.
+    // Node 6 never joins at this max_connections (#6599); this test does not use it.
     let seed: u64 = 0x0688_0000_2004;
     let mismatch_node: usize = 3;
     let topo = relay_topo(mismatch_node);
@@ -894,6 +899,7 @@ fn relay_streaming_put_forwarding_to_a_mismatching_hop_is_answered_as_the_storer
     // Re-chosen when simulations began connecting natively by default: the
     // native mesh differs, and the earlier seeds either put the requester
     // next to the mismatching node or never routed the request through it.
+    // Node 6 never joins at this max_connections (#6599); this test does not use it.
     let seed: u64 = 0x0688_0000_2008;
     let mismatch_node: usize = 3;
     let topo = Topo {

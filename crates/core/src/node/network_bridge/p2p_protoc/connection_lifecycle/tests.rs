@@ -5982,33 +5982,53 @@ fn join_time_budget(nodes: usize, budget: usize) -> Duration {
 /// The connect-failure backoff is pinned to the production default: CI sets
 /// `FREENET_BACKOFF_BASE_SECS=5`, and how long an evicted joiner waits is
 /// what decides when the last one gets in.
+/// What a [`join_behind_one_address`] run found.
+struct OneAddressJoin {
+    /// Transient evictions at the gateway.
+    evicted: u64,
+    /// The most evictions any one joiner took.
+    most_evictions_of_one_joiner: u64,
+    /// Virtual time until every node had a ring connection, if it happened.
+    joined_after: Option<Duration>,
+    /// Nodes with no ring connection at the end.
+    unconnected: Vec<crate::node::testing_impl::NodeLabel>,
+}
+
+/// `nodes` joiners behind one address join a gateway holding `budget`
+/// transient connections, with `max_connections` per peer, gateways joined
+/// over UDP if `unmarked`. The run ends once every node has a ring connection
+/// or `allowed` passes.
 fn join_behind_one_address(
     name: &'static str,
     seed: u64,
     nodes: usize,
     budget: usize,
-) -> (u64, Vec<crate::node::testing_impl::NodeLabel>) {
+    max_connections: usize,
+    unmarked: bool,
+    allowed: Duration,
+) -> OneAddressJoin {
     use crate::node::testing_impl::{NodeLabel, SimNetwork};
     use crate::ring::PeerConnectionBackoff;
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .unwrap();
-    // max_connections 16, not 10 (#6599): at 10 these 25 peers saturate, so
-    // relays refuse a late joiner's CONNECTs. Measured, gateways marked native,
-    // four seeds below: at 10 the last joiner got in at 125, 215, 155 and
-    // 625 s, the last past `join_time_budget`, with 43 to 222 evictions,
-    // because each native eviction closes the joiner's connection and it
-    // re-dials and evicts the next unpromoted joiner. At 13 seed 3 still took
-    // 200 s (72 evictions), at 15 seed 2 took 35 s, and at 14, 16, 18 and 24
-    // every seed had every peer joined within 10 s, with 9 to 12
-    // evictions. Gateways unmarked at 16: 60 to 70 s, 8 or 9 evictions. Stays
-    // below 25, where the nearest-neighbour lattice would switch on.
-    let mut sim = rt.block_on(SimNetwork::new(name, 1, nodes, 7, 3, 16, 2, seed));
+    let mut sim = rt.block_on(SimNetwork::new(
+        name,
+        1,
+        nodes,
+        7,
+        3,
+        max_connections,
+        2,
+        seed,
+    ));
+    if unmarked {
+        sim.with_unmarked_gateways();
+    }
     sim.with_start_backoff(Duration::ZERO);
     sim.with_transient_budget(budget);
     sim.with_connect_backoff_base(PeerConnectionBackoff::DEFAULT_BASE_INTERVAL);
-    let allowed = join_time_budget(nodes, budget);
     // Ends the run as soon as every node has a ring connection.
     sim.wait_for_join_convergence_before_ops(1.0, allowed);
     let result = sim.run_controlled_simulation(
@@ -6042,7 +6062,16 @@ fn join_behind_one_address(
         nodes + 1,
         "[{name}] every node started"
     );
-    (cm.transient_evictions(), unconnected)
+    OneAddressJoin {
+        evicted: cm.transient_evictions(),
+        most_evictions_of_one_joiner: cm.max_transient_evictions_of_one_victim(),
+        joined_after: result
+            .join_convergence
+            .as_ref()
+            .filter(|c| c.reached)
+            .map(|c| c.waited),
+        unconnected,
+    }
 }
 
 /// Many joiners from one address against a gateway with a small transient
@@ -6067,17 +6096,32 @@ macro_rules! joiners_behind_one_address_test {
             // The network name is per variant: the per-network data directory
             // and virtual-time registration are keyed on it, so variants
             // sharing a name collide when they share a process.
-            let (evicted, unconnected) = join_behind_one_address(
+            // max_connections 16, not 10 (#6599): at 10 these 25 peers
+            // saturate, so relays refuse a late joiner's CONNECTs. Measured,
+            // gateways marked native, four seeds below: at 10 the last joiner
+            // got in at 125, 215, 155 and 625 s, the last past
+            // `join_time_budget`, with 43 to 222 evictions, because each
+            // native eviction closes the joiner's connection and it re-dials
+            // and evicts the next unpromoted joiner. At 13 seed 3 still took
+            // 200 s (72 evictions), at 15 seed 2 took 35 s, and at 14, 16, 18
+            // and 24 every seed had every peer joined within 10 s, with 9 to
+            // 12 evictions. Gateways unmarked at 16: 60 to 70 s, 8 or 9
+            // evictions. Stays below 25, where the nearest-neighbour lattice
+            // would switch on. The saturated shape keeps its own tests below.
+            let run = join_behind_one_address(
                 concat!("transient-evict-one-address-", stringify!($test)),
                 $seed,
                 24,
                 8,
+                16,
+                false,
+                join_time_budget(24, 8),
             );
             assert!(
-                evicted > 0,
+                run.evicted > 0,
                 "the budget was never reached; the test would be vacuous"
             );
-            assert!(unconnected.is_empty(), "never joined: {unconnected:?}");
+            assert!(run.unconnected.is_empty(), "never joined: {:?}", run.unconnected);
         }
     )+};
 }
@@ -7998,7 +8042,7 @@ fn join_liveness(
 /// while another is unconnected to it.
 ///
 /// The bound: at one slot per peer every seed measured converged at the
-/// barrier's first poll (5 s after the client's 3 s start). The ramp seats
+/// barrier's first poll, which runs as the client starts at 3 s. The ramp seats
 /// the 15 joiners in three one-second windows, and a refused QUIC Initial is
 /// retransmitted at 0.3, 0.6 and 1.2 s, so the last wave is admitted by about
 /// 3.3 s. 60 s leaves room for a joiner that loses one CONNECT and waits out
@@ -8036,4 +8080,71 @@ join_liveness_test! {
     every_node_joins_the_ring_with_one_slot_per_peer: 0xC0DE_B0CA_0040,
     every_node_joins_the_ring_with_one_slot_per_peer_seed_1: 1,
     every_node_joins_the_ring_with_one_slot_per_peer_seed_2: 2,
+}
+
+/// The saturated shape `joiners_behind_one_address_test!` moved away from
+/// (#6599): the same 24 joiners at max_connections 10, where relays refuse
+/// late joiners' CONNECTs and, with native gateway joins, each eviction
+/// closes the joiner's connection, so it re-dials and evicts the next
+/// unpromoted joiner. Pins that the ring still forms in bounded time and that
+/// no one joiner is evicted without bound.
+///
+/// Measured on seed 2: native, every node joined at 155 s with 43 evictions
+/// and at most 3 of one joiner; over UDP gateway joins, 135 s, 8 evictions,
+/// at most 1. The bounds are twice those. The premise that the shape is
+/// saturated is that it forms slower than the same run at max_connections 16
+/// does (within 10 s marked, 70 s unmarked). Seed 3 is the slowest seed measured
+/// (625 s, 222 evictions, up to 12 of one joiner, 147 s of wall time); seed 2
+/// saturates as well at under a third of the wall time.
+fn joiners_behind_one_address_recover_from_saturation(
+    name: &'static str,
+    unmarked: bool,
+    slower_than: Duration,
+    joined_within: Duration,
+    most_evictions_of_one_joiner: u64,
+) {
+    let run = join_behind_one_address(name, 2, 24, 8, 10, unmarked, joined_within);
+    assert!(
+        run.evicted > 0,
+        "the budget was never reached; the test would be vacuous"
+    );
+    assert!(
+        run.unconnected.is_empty(),
+        "[{name}] never joined within {joined_within:?}: {:?}",
+        run.unconnected
+    );
+    let joined_after = run.joined_after.expect("every node joined");
+    assert!(
+        joined_after > slower_than,
+        "[{name}] premise: the saturated ring forms slower than {slower_than:?} (every \
+         node joined at {joined_after:?}), or this is not the saturated shape"
+    );
+    assert!(
+        run.most_evictions_of_one_joiner <= most_evictions_of_one_joiner,
+        "[{name}] one joiner was evicted {} times (bound {most_evictions_of_one_joiner})",
+        run.most_evictions_of_one_joiner
+    );
+}
+
+#[test]
+fn joiners_behind_one_address_recover_from_saturation_native() {
+    joiners_behind_one_address_recover_from_saturation(
+        "one-address-saturated-native",
+        false,
+        Duration::from_secs(60),
+        Duration::from_secs(310),
+        6,
+    );
+}
+
+/// Today's production join path until gateways are marked native.
+#[test]
+fn joiners_behind_one_address_recover_from_saturation_on_udp_gateway_joins() {
+    joiners_behind_one_address_recover_from_saturation(
+        "one-address-saturated-udp-gw",
+        true,
+        Duration::from_secs(100),
+        Duration::from_secs(270),
+        2,
+    );
 }

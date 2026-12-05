@@ -150,6 +150,7 @@ pub mod dev_tool {
     pub mod sim_related_state {
         use crate::contract::executor::mock_wasm_runtime::sim_hooks;
         use freenet_stdlib::prelude::ContractInstanceId;
+        use std::sync::atomic::Ordering;
 
         /// Make `contract`'s `validate_state` request `related` and accept the
         /// state once it is supplied (non-empty).
@@ -167,11 +168,10 @@ pub mod dev_tool {
         /// wins. Without it the mock adopts the last state to arrive, so a
         /// stale copy delivered after a newer one reverts a node.
         pub fn merge_by_version(contract: ContractInstanceId) {
-            sim_hooks::VERSIONED_MERGES
-                .lock()
-                .unwrap()
-                .get_or_insert_with(Default::default)
-                .insert(contract);
+            let mut set = sim_hooks::VERSIONED_MERGES.lock().unwrap();
+            let set = set.get_or_insert_with(Default::default);
+            set.insert(contract);
+            sim_hooks::VERSIONED_MERGES_ARMED.store(set.len(), Ordering::Relaxed);
         }
 
         /// Forget `contract`'s requirement and versioned merge, and only
@@ -182,6 +182,7 @@ pub mod dev_tool {
             }
             if let Some(set) = sim_hooks::VERSIONED_MERGES.lock().unwrap().as_mut() {
                 set.remove(&contract);
+                sim_hooks::VERSIONED_MERGES_ARMED.store(set.len(), Ordering::Relaxed);
             }
         }
 

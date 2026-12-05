@@ -747,6 +747,10 @@ pub(crate) struct ConnectionManager {
     transient_source_share: usize,
     transient_source_refusals: Arc<AtomicU64>,
     transient_evictions: Arc<AtomicU64>,
+    /// Transient evictions per victim address, for tests that bound how often
+    /// one joiner is evicted.
+    #[cfg(test)]
+    transient_evictions_by_victim: Arc<DashMap<SocketAddr, u64>>,
     /// Transient entries in registration order, as `(addr, generation)`;
     /// entries no longer in the map are skipped and dropped lazily.
     transient_order: Arc<Mutex<std::collections::VecDeque<(SocketAddr, u64)>>>,
@@ -1038,6 +1042,8 @@ impl ConnectionManager {
             transient_source_share: transient_source_share(transient_budget),
             transient_source_refusals: Arc::new(AtomicU64::new(0)),
             transient_evictions: Arc::new(AtomicU64::new(0)),
+            #[cfg(test)]
+            transient_evictions_by_victim: Arc::default(),
             transient_order: Arc::new(Mutex::new(std::collections::VecDeque::new())),
             transient_generation: Arc::new(AtomicU64::new(0)),
             transient_promoted_within_ttl: Arc::new(crate::util::compact_dashmap()),
@@ -2487,6 +2493,13 @@ impl ConnectionManager {
     pub(crate) fn record_transient_eviction(&self, victim: SocketAddr) {
         crate::node::network_status::record_transient_evicted();
         let evicted = self.transient_evictions.fetch_add(1, Ordering::Relaxed) + 1;
+        #[cfg(test)]
+        {
+            *self
+                .transient_evictions_by_victim
+                .entry(victim)
+                .or_insert(0) += 1;
+        }
         if evicted.is_power_of_two() {
             tracing::info!(
                 %victim,
@@ -2595,6 +2608,16 @@ impl ConnectionManager {
     #[cfg(test)]
     pub fn transient_evictions(&self) -> u64 {
         self.transient_evictions.load(Ordering::Relaxed)
+    }
+
+    /// The most transient evictions any one victim address took.
+    #[cfg(test)]
+    pub fn max_transient_evictions_of_one_victim(&self) -> u64 {
+        self.transient_evictions_by_victim
+            .iter()
+            .map(|e| *e.value())
+            .max()
+            .unwrap_or(0)
     }
 
     /// Most transient slots one source may hold.
