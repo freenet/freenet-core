@@ -35,6 +35,9 @@
 //!
 //! It deliberately does NOT count as a crash:
 //!   * exit 0 (graceful shutdown), 43 (another instance already running),
+//!   * the signal names TERM/INT/HUP: termination requests, forwarded by an
+//!     old (pre-#5242) systemd unit for a deliberate stop that landed before
+//!     the node installed its SIGTERM handler (#5245),
 //!   * exit 42. Under a systemd unit or the macOS launchd CLI wrapper (both set
 //!     [`SYSTEMD_FAST_CRASH_ENV_VAR`]) a real sub-60s crash uses 45, so a 42 is
 //!     the node *voluntarily* stepping forward to a newer release: counting it
@@ -1739,8 +1742,19 @@ pub(crate) fn classify_stop(status: &str) -> StopClass {
         // 42 is ambiguous and we choose not-a-crash to avoid a spurious
         // backward rollback (see module docs).
         "42" => StopClass::NotCrash,
-        // 45 (fast crash), 1, 101, 134/137/139, signal names (SEGV/ABRT/KILL),
-        // or any other/unrecognized status -> a crash.
+        // Signal NAMES for termination requests (#5245). systemd forwards the
+        // name when the node dies under the default disposition, which is what
+        // a deliberate `systemctl stop` (or Ctrl+C / SIGHUP) does if it lands
+        // before the node installs its own handler. Units since #5242 skip the
+        // hook for that case via $SERVICE_RESULT; this covers units that have
+        // not been re-templated yet. Accepted cost: a stop that hung past
+        // TimeoutStopSec and died while systemd was still on SIGTERM is no
+        // longer counted (one escalated to SIGKILL still is). The node never
+        // reports a fault by dying to one of these signals (see the
+        // "TWO CONSEQUENCES" note on the unit's ExecStopPost line).
+        "TERM" | "INT" | "HUP" => StopClass::NotCrash,
+        // 45 (fast crash), 1, 101, 134/137/139, fault signal names
+        // (SEGV/ABRT/KILL/BUS/...), or any other/unrecognized status -> a crash.
         _ => StopClass::Crash,
     }
 }
@@ -2034,12 +2048,18 @@ pub(crate) mod tests {
     #[test]
     fn classify_stop_crash_vs_not() {
         // Clean / voluntary-update / already-running: never a crash.
-        for s in ["0", "2", "42", "43", "44", " 42 ", "0\n"] {
+        // TERM/INT/HUP are termination requests (#5245).
+        for s in [
+            "0", "2", "42", "43", "44", " 42 ", "0\n", "TERM", "INT", "HUP", " TERM ",
+        ] {
             assert_eq!(classify_stop(s), StopClass::NotCrash, "status {s:?}");
         }
-        // Fast crash, panics, signals (numeric and name), early errors, unknown.
+        // Fast crash, panics, fault signals (numeric and name), early errors,
+        // unknown. Signal names are matched exactly, so a lowercase or
+        // SIG-prefixed spelling stays a crash.
         for s in [
-            "45", "1", "101", "134", "137", "139", "SEGV", "ABRT", "KILL", "garbage",
+            "45", "1", "101", "134", "137", "139", "SEGV", "ABRT", "KILL", "garbage", "term",
+            "SIGTERM", "BUS", "ILL", "FPE",
         ] {
             assert_eq!(classify_stop(s), StopClass::Crash, "status {s:?}");
         }
@@ -2555,6 +2575,42 @@ pub(crate) mod tests {
                 PostStopOutcome::Proceed
             );
             assert_eq!(read_probation_at(dir).unwrap().crash_count, 0);
+        }
+    }
+
+    #[test]
+    fn a_deliberate_stop_signal_name_during_probation_is_not_a_crash() {
+        // #5245: an old (pre-#5242) systemd unit runs the post-stop hook for a
+        // `systemctl stop` that lands before the node installs its SIGTERM
+        // handler, and forwards the signal NAME. TERM/INT/HUP are termination
+        // requests, so they must not count toward a post-update rollback.
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        setup_probation(dir, "0.2.84", "0.2.83");
+        for _ in 0..ROLLBACK_CRASH_THRESHOLD + 1 {
+            for s in ["TERM", "INT", "HUP", " TERM\n"] {
+                assert_eq!(
+                    handle_post_stop_at(dir, s, "0.2.84"),
+                    PostStopOutcome::Proceed,
+                    "status {s:?}"
+                );
+                assert_eq!(
+                    read_probation_at(dir).unwrap().crash_count,
+                    0,
+                    "status {s:?} must not increment crash_count"
+                );
+            }
+        }
+        // The other direction: signal names that ARE faults still count, so
+        // this test fails if crash classification is disabled wholesale.
+        for (expected, s) in [(1, "SEGV"), (2, "ABRT")] {
+            assert_eq!(
+                handle_post_stop_at(dir, s, "0.2.84"),
+                PostStopOutcome::CrashRecorded {
+                    crash_count: expected
+                },
+                "status {s:?}"
+            );
         }
     }
 

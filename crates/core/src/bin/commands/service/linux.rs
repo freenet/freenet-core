@@ -2509,9 +2509,11 @@ mod tests {
             },
             StopPostCase {
                 // The #5227 case as an OLD systemd would report it: no
-                // $SERVICE_RESULT means the guard cannot fire, so the stop is
-                // still (wrongly) counted. Pinned to keep the degradation
-                // honest rather than implying <232 is covered.
+                // $SERVICE_RESULT means the guard cannot fire, so the hook
+                // still runs. Pinned to keep the degradation honest rather
+                // than implying <232 is covered at the unit layer. Since
+                // #5245 `rollback::classify_stop` does not count the forwarded
+                // "TERM" as a crash, so the stop is not scored either way.
                 scenario: "legacy systemd (<232), no $SERVICE_RESULT, killed by SIGTERM",
                 service_result: None,
                 exit_code: None,
