@@ -737,6 +737,18 @@ impl QuicPathStats {
     }
 }
 
+/// Shared handle through which a QUIC receive task notifies the node's
+/// `InboundStreamRegistry` when an inbound stream is refused or fails before
+/// registration. Populated when the owning connection attaches its registry.
+pub(in crate::transport) type SharedInboundStreamSink = Arc<
+    parking_lot::RwLock<
+        Option<(
+            std::net::SocketAddr,
+            Arc<dyn crate::transport::InboundStreamRegistry>,
+        )>,
+    >,
+>;
+
 /// Where the paths of one UDP session deliver data. The session holds these for
 /// its lifetime and each path it builds takes a clone, so a message that arrived
 /// before its path ended is still delivered. A reader still waiting for room
@@ -745,6 +757,7 @@ impl QuicPathStats {
 pub(in crate::transport) struct QuicDataSenders {
     shorts: mpsc::Sender<InboundShort>,
     streams: mpsc::Sender<InboundStreamArrival>,
+    refused_streams: SharedInboundStreamSink,
 }
 
 /// The receiving ends of [`QuicDataSenders`], held by the connection's `recv`.
@@ -753,6 +766,7 @@ pub(in crate::transport) struct QuicDataSenders {
 pub(in crate::transport) struct QuicDataInbox {
     pub(in crate::transport) shorts: mpsc::Receiver<InboundShort>,
     pub(in crate::transport) streams: mpsc::Receiver<InboundStreamArrival>,
+    pub(in crate::transport) refused_streams: SharedInboundStreamSink,
 }
 
 /// The data channels of one UDP session.
@@ -763,12 +777,18 @@ pub(in crate::transport) fn data_channels() -> (QuicDataSenders, QuicDataInbox) 
 fn channels_of(short_capacity: usize, stream_capacity: usize) -> (QuicDataSenders, QuicDataInbox) {
     let (shorts_tx, shorts) = mpsc::channel(short_capacity);
     let (streams_tx, streams) = mpsc::channel(stream_capacity);
+    let refused_streams: SharedInboundStreamSink = Arc::new(parking_lot::RwLock::new(None));
     (
         QuicDataSenders {
             shorts: shorts_tx,
             streams: streams_tx,
+            refused_streams: refused_streams.clone(),
         },
-        QuicDataInbox { shorts, streams },
+        QuicDataInbox {
+            shorts,
+            streams,
+            refused_streams,
+        },
     )
 }
 
@@ -988,7 +1008,11 @@ impl QuicPath {
     ) -> (Self, QuicInbound) {
         let (data, inbox) = channels_of(limits.short_capacity, limits.stream_capacity);
         let (path, controls) = Self::with_budget(connection, time, limits, budget, data, windows);
-        let QuicDataInbox { shorts, streams } = inbox;
+        let QuicDataInbox {
+            shorts,
+            streams,
+            refused_streams: _,
+        } = inbox;
         (
             path,
             QuicInbound {

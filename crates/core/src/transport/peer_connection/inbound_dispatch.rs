@@ -32,6 +32,11 @@ pub(super) struct InboundDispatch {
     /// Set by the node layer after connection establishment.
     pub(super) inbound_stream_registry:
         Option<std::sync::Arc<dyn crate::transport::InboundStreamRegistry>>,
+    /// Generation token returned by `InboundStreamRegistry::register_connection`
+    /// when `inbound_stream_registry` was attached. Passed back to
+    /// `cancel_peer_waiters` on drop so a dropped connection only wakes its own
+    /// waiters and never cancels waiters registered after a fast reconnect.
+    pub(super) conn_gen: Option<u64>,
     /// LRU cache of recently dispatched metadata hashes (capacity 1000), used to dedup
     /// embedded-metadata-in-fragment-#1 against the separate ShortMessage.
     ///
@@ -46,6 +51,22 @@ pub(super) struct InboundDispatch {
 }
 
 impl InboundDispatch {
+    /// Attach `registry` for `remote_addr`, registering this connection's
+    /// generation token (and releasing any previously attached registry first).
+    pub(super) fn set_registry(
+        &mut self,
+        remote_addr: SocketAddr,
+        registry: std::sync::Arc<dyn crate::transport::InboundStreamRegistry>,
+    ) {
+        if let Some(old_registry) = self.inbound_stream_registry.take() {
+            let old_gen = self.conn_gen.take().unwrap_or(0);
+            old_registry.cancel_peer_waiters(remote_addr, old_gen);
+        }
+        let conn_gen = registry.register_connection(remote_addr);
+        self.inbound_stream_registry = Some(registry);
+        self.conn_gen = Some(conn_gen);
+    }
+
     /// Compute a fast hash of the given bytes for dedup tracking.
     pub(super) fn msg_hash(bytes: &[u8]) -> u64 {
         use std::hash::{Hash, Hasher};
@@ -122,6 +143,9 @@ impl InboundDispatch {
         if handle.is_cancelled() {
             drop(handle);
             budget.lock().release_if_gone(InboundKey::Quic(stream_id));
+            if let Some(registry) = &self.inbound_stream_registry {
+                registry.fail_inbound_stream(remote_addr, stream_id);
+            }
             return TakenStream::Dropped;
         }
         let Some(registry) = &self.inbound_stream_registry else {

@@ -57,7 +57,8 @@ use crate::transport::quic::QuicConnection;
 use crate::transport::quic::config::QuicRateLimit;
 use crate::transport::quic::path::pacer::LimitPacer;
 use crate::transport::quic::path::{
-    InboundShort, InboundStreamArrival, QuicPath, QuicPathLimits, QuicSendEvent, data_channels,
+    InboundShort, InboundStreamArrival, QuicPath, QuicPathLimits, QuicSendEvent,
+    SharedInboundStreamSink, data_channels,
 };
 use crate::transport::quic::upgrade::data_route::{DataRoute, RouteNote, ShortRefused};
 use crate::transport::quic::upgrade::driver::PathClock;
@@ -76,6 +77,7 @@ pub(crate) struct NativePeerConnection {
     /// still holds is delivered before the connection reads as ended.
     shorts: Option<mpsc::Receiver<InboundShort>>,
     streams: Option<mpsc::Receiver<InboundStreamArrival>>,
+    refused_streams: SharedInboundStreamSink,
     /// Kept open, unread: a native path sends no control frames, and one that
     /// arrives is dropped and counted by the path when the channel is full.
     _controls: tokio::sync::mpsc::Receiver<bytes::Bytes>,
@@ -165,9 +167,11 @@ impl NativePeerConnection {
             route,
             shorts: Some(inbox.shorts),
             streams: Some(inbox.streams),
+            refused_streams: inbox.refused_streams,
             _controls: controls,
             dispatch: InboundDispatch {
                 inbound_stream_registry: None,
+                conn_gen: None,
                 dispatched_msg_hashes: lru::LruCache::sparse(DEDUP_CACHE_CAPACITY),
                 completed_inbound_streams: lru::LruCache::sparse(COMPLETED_STREAM_MEMORY),
             },
@@ -367,6 +371,7 @@ impl Drop for NativePeerConnection {
         }
         self.route.path().end_as_data_path();
         self.route.path().close(QuicCloseCode::NodeDroppedPeer);
+        *self.refused_streams.write() = None;
         if let Some(registry) = &self.dispatch.inbound_stream_registry {
             // Collected first, so the budget is not locked while the registry
             // runs.
@@ -377,6 +382,7 @@ impl Drop for NativePeerConnection {
                     (id, crate::transport::StreamIdentity::from_buffer(buffer))
                 }),
             );
+            registry.cancel_peer_waiters(self.remote_addr, self.dispatch.conn_gen.unwrap_or(0));
         }
     }
 }
@@ -471,7 +477,8 @@ impl PeerConnectionApi for NativePeerConnection {
     }
 
     fn set_inbound_stream_registry(&mut self, registry: Arc<dyn InboundStreamRegistry>) {
-        self.dispatch.inbound_stream_registry = Some(registry);
+        *self.refused_streams.write() = Some((self.remote_addr, Arc::clone(&registry)));
+        self.dispatch.set_registry(self.remote_addr, registry);
     }
 
     /// The key was proven in the handshake; a promotion under another key is

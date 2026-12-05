@@ -200,6 +200,7 @@ pub(in crate::transport::quic) struct Receiver<T> {
     stats: Arc<QuicPathStats>,
     shorts: mpsc::Sender<InboundShort>,
     streams: mpsc::Sender<InboundStreamArrival>,
+    refused_streams: super::SharedInboundStreamSink,
     controls: mpsc::Sender<Bytes>,
     /// Source of the budget keys short messages are charged under.
     next_short_key: AtomicU32,
@@ -365,7 +366,11 @@ impl<T: TimeSource> Receiver<T> {
         closer: super::super::QuicCloser,
         staging_cap: usize,
     ) -> Self {
-        let super::QuicDataSenders { shorts, streams } = data;
+        let super::QuicDataSenders {
+            shorts,
+            streams,
+            refused_streams,
+        } = data;
         let node = stats.node();
         Self {
             time,
@@ -373,6 +378,7 @@ impl<T: TimeSource> Receiver<T> {
             stats,
             shorts,
             streams,
+            refused_streams,
             controls,
             next_short_key: AtomicU32::new(1),
             accept_data,
@@ -2457,6 +2463,15 @@ impl<T: TimeSource> Receiver<T> {
         reader.stop(stop_code::BUDGET_REFUSED);
     }
 
+    /// Notify the operations-level `InboundStreamRegistry` that `stream_id`
+    /// was refused or failed before announcement so a companion metadata
+    /// waiter fails fast instead of waiting out `STREAM_CLAIM_TIMEOUT`.
+    fn notify_stream_refused(&self, stream_id: StreamId) {
+        if let Some((peer_addr, registry)) = self.refused_streams.read().as_ref() {
+            registry.fail_inbound_stream(*peer_addr, stream_id);
+        }
+    }
+
     /// A key for a short message's charge that no held charge uses. Short
     /// keys are `InboundKey::QuicShort`, so they never meet a `Stream` id of
     /// this path or a stream id of the UDP connection sharing the budget.
@@ -2623,6 +2638,7 @@ impl<T: TimeSource> Receiver<T> {
             }
             if let Err(rejection) = budget.check(total, Releaser::Quic) {
                 drop(budget);
+                self.notify_stream_refused(stream_id);
                 self.refuse(
                     &mut reader,
                     rejection,
@@ -2702,6 +2718,7 @@ impl<T: TimeSource> Receiver<T> {
                     (Ok(metadata), _) => Some(metadata),
                     // Recorded where the piece was refused.
                     (Err(_), Some(code)) => {
+                        self.notify_stream_refused(stream_id);
                         if code == stop_code::CANCELLED {
                             ended_locally(&mut reader);
                         }
@@ -2709,6 +2726,7 @@ impl<T: TimeSource> Receiver<T> {
                         return;
                     }
                     (Err(failure), None) => {
+                        self.notify_stream_refused(stream_id);
                         self.fail(&mut reader, failure, Charged::Yes);
                         return;
                     }
@@ -2731,6 +2749,7 @@ impl<T: TimeSource> Receiver<T> {
         });
         drop(handle);
         if let Err(code) = fed {
+            self.notify_stream_refused(stream_id);
             if code == stop_code::CANCELLED {
                 ended_locally(&mut reader);
             }
@@ -2787,6 +2806,7 @@ impl<T: TimeSource> Receiver<T> {
                                 &piece,
                             ) {
                                 waiting.disarm();
+                                self.notify_stream_refused(stream_id);
                                 return;
                             }
                         }
@@ -2804,18 +2824,21 @@ impl<T: TimeSource> Receiver<T> {
                     Ok(Ok(permit)) => permit,
                     // The node's consumer of new streams is gone.
                     Ok(Err(_)) => {
+                        self.notify_stream_refused(stream_id);
                         self.stats.record(QuicInboundOutcome::StreamDroppedFull);
                         ended_locally(&mut reader);
                         reader.stop(stop_code::CHANNEL_FULL);
                         return;
                     }
                     Err(failure) => {
+                        self.notify_stream_refused(stream_id);
                         self.fail(&mut reader, failure, Charged::Yes);
                         return;
                     }
                 }
             }
             Err(mpsc::error::TrySendError::Closed(())) => {
+                self.notify_stream_refused(stream_id);
                 self.stats.record(QuicInboundOutcome::StreamDroppedFull);
                 ended_locally(&mut reader);
                 reader.stop(stop_code::CHANNEL_FULL);
@@ -2876,6 +2899,7 @@ impl<T: TimeSource> Receiver<T> {
         let prefix = match reader.read_exact(prefix_len).await {
             Ok(bytes) => bytes,
             Err(failure) => {
+                self.notify_stream_refused(stream_id);
                 self.fail(&mut reader, failure, Charged::No);
                 return;
             }
@@ -2891,6 +2915,7 @@ impl<T: TimeSource> Receiver<T> {
                 .expect("exact 8-byte uncompressed length"),
         );
         if let Err(rejection) = check_declared_stream_length(uncompressed_len) {
+            self.notify_stream_refused(stream_id);
             self.stats.record(QuicInboundOutcome::of_header_error(
                 &HeaderError::InvalidLength(rejection),
             ));
@@ -2909,6 +2934,7 @@ impl<T: TimeSource> Receiver<T> {
         // memory-amplification attacks where a peer declares a tiny `uncompressed_len`
         // with a huge compressed body.
         if header.total_len() >= uncompressed_len {
+            self.notify_stream_refused(stream_id);
             self.stats.record(QuicInboundOutcome::of_header_error(
                 &HeaderError::InvalidLength(StreamLengthRejection::TooLarge),
             ));
@@ -2940,6 +2966,7 @@ impl<T: TimeSource> Receiver<T> {
             }
             if let Err(rejection) = budget.check(charge_bytes, Releaser::Quic) {
                 drop(budget);
+                self.notify_stream_refused(stream_id);
                 self.refuse(
                     &mut reader,
                     rejection,
@@ -2973,6 +3000,7 @@ impl<T: TimeSource> Receiver<T> {
         ) {
             Ok(dec) => dec,
             Err(err) => {
+                self.notify_stream_refused(stream_id);
                 tracing::warn!(%err, "QUIC path: failed to initialize zstd stream decoder");
                 self.fail(&mut reader, ReadFailure::Other, Charged::Yes);
                 reader.stop(stop_code::FRAGMENT_REFUSED);
@@ -3035,6 +3063,7 @@ impl<T: TimeSource> Receiver<T> {
         });
         drop(handle_for_stage);
         if let Some(code) = staged_err {
+            self.notify_stream_refused(stream_id);
             if code == stop_code::CANCELLED {
                 ended_locally(&mut reader);
             } else if let Some(source) = &reader.source {
@@ -3083,6 +3112,7 @@ impl<T: TimeSource> Receiver<T> {
                                 &piece,
                             ) {
                                 waiting.disarm();
+                                self.notify_stream_refused(stream_id);
                                 return;
                             }
                         }
@@ -3098,18 +3128,21 @@ impl<T: TimeSource> Receiver<T> {
                 match waited {
                     Ok(Ok(permit)) => permit,
                     Ok(Err(_)) => {
+                        self.notify_stream_refused(stream_id);
                         self.stats.record(QuicInboundOutcome::StreamDroppedFull);
                         ended_locally(&mut reader);
                         reader.stop(stop_code::CHANNEL_FULL);
                         return;
                     }
                     Err(failure) => {
+                        self.notify_stream_refused(stream_id);
                         self.fail(&mut reader, failure, Charged::Yes);
                         return;
                     }
                 }
             }
             Err(mpsc::error::TrySendError::Closed(())) => {
+                self.notify_stream_refused(stream_id);
                 self.stats.record(QuicInboundOutcome::StreamDroppedFull);
                 ended_locally(&mut reader);
                 reader.stop(stop_code::CHANNEL_FULL);

@@ -670,6 +670,40 @@ where
         .and(LevelFilter::WARN)
 }
 
+/// Build the dynamic rate-limiting filter shared by file and stdout tracers.
+///
+/// Non-events (spans such as `info_span!` and `#[instrument]`) always bypass
+/// rate limiting so zero-output spans never burn per-callsite or global event
+/// tokens and never strip span context from child WARN/ERROR events.
+///
+/// Events that `event_enabled` rejects (for example, DEBUG/TRACE or targets
+/// silenced by `RUST_LOG`) return `false` before charging either limiter.
+fn build_rate_filter<S, F>(
+    event_enabled: F,
+    rate_limiter: crate::util::rate_limit_layer::RateLimiter,
+    per_callsite: Option<crate::util::rate_limit_layer::PerCallsiteRateLimiter>,
+) -> tracing_subscriber::filter::DynFilterFn<
+    S,
+    impl Fn(&tracing::Metadata<'_>, &tracing_subscriber::layer::Context<'_, S>) -> bool,
+>
+where
+    F: Fn(&tracing::Metadata<'_>, &tracing_subscriber::layer::Context<'_, S>) -> bool,
+{
+    tracing_subscriber::filter::DynFilterFn::new(move |meta, cx| {
+        if !meta.is_event() {
+            return true;
+        }
+        if !event_enabled(meta, cx) {
+            return false;
+        }
+        per_callsite
+            .as_ref()
+            .map(|pc| pc.should_allow(meta))
+            .unwrap_or(true)
+            && rate_limiter.should_allow()
+    })
+}
+
 pub fn init_tracer(
     level: Option<LevelFilter>,
     _endpoint: Option<String>,
@@ -859,14 +893,18 @@ pub fn init_tracer(
             // so `enabled` is invoked per event. (Caught by codex review on
             // PR #4273 — see the PR thread.)
             if let Some(rate_limiter) = rate_limiter.clone() {
+                use tracing_subscriber::layer::Filter;
                 let per_callsite = per_callsite_limiter.clone();
-                let rate_filter = tracing_subscriber::filter::DynFilterFn::new(move |meta, _cx| {
-                    per_callsite
-                        .as_ref()
-                        .map(|pc| pc.should_allow(meta))
-                        .unwrap_or(true)
-                        && rate_limiter.should_allow()
-                });
+                let main_pre_filter = build_filter(default_filter);
+                let error_pre_filter = build_error_filter::<Registry>(&error_log_directives());
+                let rate_filter = build_rate_filter(
+                    move |meta, cx| {
+                        Filter::enabled(&main_pre_filter, meta, cx)
+                            || Filter::enabled(&error_pre_filter, meta, cx)
+                    },
+                    rate_limiter,
+                    per_callsite,
+                );
                 let base = Registry::default().with(rate_filter);
 
                 // Create layers for main and error logs (typed against rate-filtered registry)
@@ -1079,21 +1117,15 @@ fn init_stdout_tracer(
         }
     }
 
-    // Apply rate limiting as a global filter if enabled.
-    // See the equivalent block in `init_tracer` above for why this MUST
-    // use `DynFilterFn` rather than `filter_fn`.
+    // Apply rate limiting AFTER `filter_layer` so suppressed events never
+    // consume rate-limit tokens, and bypass non-events (spans) inside
+    // `build_rate_filter` so span creation never burns tokens or loses context.
     if let Some(rate_limiter) = rate_limiter {
+        use tracing_subscriber::filter::FilterExt;
         let per_callsite = per_callsite_limiter.clone();
-        let rate_filter = tracing_subscriber::filter::DynFilterFn::new(move |meta, _cx| {
-            per_callsite
-                .as_ref()
-                .map(|pc| pc.should_allow(meta))
-                .unwrap_or(true)
-                && rate_limiter.should_allow()
-        });
-        let base = Registry::default().with(rate_filter);
+        let rate_filter = build_rate_filter(|_meta, _cx| true, rate_limiter, per_callsite);
         let layer = make_layer(to_stderr, use_json);
-        let subscriber = base.with(layer.with_filter(filter_layer));
+        let subscriber = Registry::default().with(layer.with_filter(filter_layer.and(rate_filter)));
         tracing::subscriber::set_global_default(subscriber).expect("Error setting subscriber");
     } else {
         let layer = make_layer(to_stderr, use_json);
@@ -2845,6 +2877,94 @@ mod cleanup_tests {
             ),
             "init_tracer must wire error_appender through build_non_blocking_writer with \
              ERROR_LOG_BUFFERED_LINES_LIMIT"
+        );
+    }
+
+    /// Regression test: high-frequency `info_span!` creation (>30/sec) must
+    /// NEVER be rate-limited, must NEVER consume global `RateLimiter` tokens,
+    /// must NOT consume `PerCallsiteRateLimiter` budget, and must preserve
+    /// span fields on child WARN/ERROR events. Suppressed DEBUG events must
+    /// also consume zero rate-limit tokens.
+    #[test]
+    fn rate_filter_bypasses_spans_and_suppressed_events_and_preserves_span_fields() {
+        use super::build_rate_filter;
+        use crate::util::rate_limit_layer::{PerCallsiteRateLimiter, RateLimiter};
+        use std::io::Write;
+        use std::sync::{Arc, Mutex};
+        use tracing_subscriber::Layer as _;
+        use tracing_subscriber::Registry;
+        use tracing_subscriber::layer::{Filter, SubscriberExt};
+
+        #[derive(Clone)]
+        struct CaptureWriter(Arc<Mutex<Vec<u8>>>);
+        impl Write for CaptureWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for CaptureWriter {
+            type Writer = CaptureWriter;
+            fn make_writer(&'a self) -> Self::Writer {
+                self.clone()
+            }
+        }
+
+        let sink = Arc::new(Mutex::new(Vec::new()));
+        // Tight global budget (5 events/sec) and tight per-callsite budget (5/sec)
+        // so that if 60 spans or 60 suppressed DEBUG events consumed tokens, the
+        // child WARN event below would be dropped completely.
+        let global_limiter = RateLimiter::new(5);
+        let per_callsite = PerCallsiteRateLimiter::new(5);
+        let pre_filter = tracing_subscriber::EnvFilter::builder().parse_lossy("info");
+        let rate_filter = build_rate_filter(
+            move |meta, cx| Filter::enabled(&pre_filter, meta, cx),
+            global_limiter,
+            Some(per_callsite),
+        );
+        let fmt_layer = tracing_subscriber::fmt::layer()
+            .with_level(true)
+            .with_ansi(false)
+            .with_writer(CaptureWriter(sink.clone()))
+            .with_filter(tracing_subscriber::EnvFilter::builder().parse_lossy("info"));
+        let subscriber = Registry::default().with(rate_filter).with(fmt_layer);
+
+        tracing::subscriber::with_default(subscriber, || {
+            // 60 suppressed DEBUG events must burn zero tokens.
+            for i in 0..60 {
+                tracing::debug!(iter = i, "suppressed_debug_event");
+            }
+            // 60 info_span! entries (>30/s per-callsite and >5/s global) must
+            // burn zero tokens and preserve span fields on the 60th span's WARN.
+            for i in 0..60 {
+                let span = tracing::info_span!("hot_span_tracer_test", contract_tag = i);
+                let _enter = span.enter();
+                if i == 59 {
+                    tracing::warn!("child_warn_must_survive_with_span_fields");
+                }
+            }
+            // Real INFO events past the 5/s cap must still be rate-limited.
+            for i in 0..20 {
+                tracing::info!(iter = i, "rate_limited_info_event");
+            }
+        });
+
+        let captured = String::from_utf8(sink.lock().unwrap().clone()).unwrap();
+        assert!(
+            captured.contains("child_warn_must_survive_with_span_fields"),
+            "child WARN after 60 spans and 60 suppressed DEBUGs must not be starved: {captured}"
+        );
+        assert!(
+            captured.contains("hot_span_tracer_test") && captured.contains("contract_tag=59"),
+            "span name and fields must be preserved on the child WARN event: {captured}"
+        );
+        let info_count = captured.matches("rate_limited_info_event").count();
+        assert!(
+            info_count <= 4,
+            "real INFO events past the remaining global/per-callsite budget must be capped (got {info_count}): {captured}"
         );
     }
 }

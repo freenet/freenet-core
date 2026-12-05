@@ -683,13 +683,22 @@ fn log_update_contract_failure(key: &ContractKey, err: &ExecutorError) {
         );
     } else if err.is_contract_queue_full() {
         // Issue #4251: transient backpressure, not operator-actionable. A
-        // hot contract fires this hundreds of times/sec — DEBUG keeps real
+        // hot contract fires this hundreds of times/sec; DEBUG keeps real
         // failures visible at ERROR.
         tracing::debug!(
             contract = %key,
             error = %err,
             event = "queue_full",
             "Update skipped: per-contract queue saturated"
+        );
+    } else if err.is_scheduler_timeout() {
+        // Execution pool saturated before guest ran (transient load);
+        // matches `log_broadcast_to_streaming_failure`.
+        tracing::debug!(
+            contract = %key,
+            error = %err,
+            event = "scheduler_overloaded",
+            "Update skipped: execution pool saturated, guest never ran (transient)"
         );
     } else {
         tracing::error!(
@@ -768,6 +777,17 @@ pub(crate) fn log_broadcast_to_streaming_failure(
             error = %err,
             event = "scheduler_overloaded",
             "BroadcastToStreaming update skipped: execution pool saturated, guest never ran (transient)"
+        );
+    } else if err.is_contract_exec_rejection() {
+        // The contract IS ready locally and WASM ran, but execution failed
+        // (e.g. OOG, trap, timeout). Keep WARN without falsely claiming
+        // the contract is not ready locally.
+        tracing::warn!(
+            tx = %tx,
+            %key,
+            error = %err,
+            event = "contract_exec_failed",
+            "BroadcastToStreaming update failed during contract execution"
         );
     } else {
         tracing::warn!(
@@ -2704,6 +2724,45 @@ mod tests {
             assert!(
                 !needs_auto_fetch,
                 "out-of-gas must NOT trigger self-heal auto-fetch (contract code is present locally; the broader is_contract_exec_rejection predicate catches this case independently of log severity)"
+            );
+            assert!(
+                logger.contains("contract_exec_failed"),
+                "out-of-gas must emit event=contract_exec_failed, got: {:?}",
+                logger.logs()
+            );
+            assert!(
+                !logger
+                    .logs()
+                    .iter()
+                    .any(|l| l.contains("contract not ready locally")),
+                "out-of-gas must not falsely claim contract not ready locally, got: {:?}",
+                logger.logs()
+            );
+        }
+
+        #[test]
+        fn update_contract_failure_logs_debug_for_scheduler_timeout() {
+            let logger = TestLogger::new().capture_logs().with_level("debug").init();
+
+            log_update_contract_failure(&make_contract_key(1), &scheduler_timeout_failure());
+
+            assert!(
+                logger.contains("scheduler_overloaded"),
+                "scheduler timeout must emit event=scheduler_overloaded, got: {:?}",
+                logger.logs()
+            );
+            assert!(
+                !logger.logs().iter().any(|l| l.contains("ERROR")),
+                "scheduler timeout must NOT log at ERROR, got: {:?}",
+                logger.logs()
+            );
+            assert!(
+                !logger
+                    .logs()
+                    .iter()
+                    .any(|l| l.contains("Failed to update contract value")),
+                "scheduler timeout must NOT emit the generic ERROR message, got: {:?}",
+                logger.logs()
             );
         }
     }

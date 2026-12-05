@@ -528,30 +528,10 @@ async fn drive_client_update(
                         .into())));
                     }
 
-                    // Issue #4251: per-contract queue saturation is
-                    // transient backpressure, not an operator-actionable
-                    // failure. On a hot contract this fires hundreds of
-                    // times per second; ERROR-level here drowns real
-                    // failures on the originator path. Real WASM faults
-                    // (OOG, traps, missing parameters) keep the ERROR
-                    // level.
-                    if err.is_contract_queue_full() {
-                        tracing::debug!(
-                            tx = %client_tx,
-                            contract = %key,
-                            error = %err,
-                            event = "queue_full",
-                            "update: per-contract queue saturated before forwarding"
-                        );
-                    } else {
-                        tracing::error!(
-                            tx = %client_tx,
-                            contract = %key,
-                            error = %err,
-                            phase = "error",
-                            "update: failed to apply update locally before forwarding"
-                        );
-                    }
+                    // Transient load (queue full, scheduler timeout) logs at
+                    // DEBUG; benign contract invalid-update rejections log at
+                    // INFO; real WASM/storage faults keep ERROR.
+                    log_client_update_local_apply_error(&client_tx, &key, &err);
                     return Err(err);
                 }
             };
@@ -633,6 +613,118 @@ fn classify_update_outcome_for_op_stats(outcome: &DriverOutcome) -> bool {
     matches!(outcome, DriverOutcome::Publish(Ok(_)))
 }
 
+fn log_client_update_local_apply_error(tx: &Transaction, key: &ContractKey, err: &OpError) {
+    if err.is_contract_queue_full() {
+        tracing::debug!(
+            tx = %tx,
+            contract = %key,
+            error = %err,
+            event = "queue_full",
+            "update: per-contract queue saturated before forwarding"
+        );
+    } else if err.is_scheduler_timeout() {
+        tracing::debug!(
+            tx = %tx,
+            contract = %key,
+            error = %err,
+            event = "scheduler_overloaded",
+            "update: execution pool saturated before forwarding (transient)"
+        );
+    } else if err.is_invalid_update_rejection() {
+        tracing::info!(
+            tx = %tx,
+            contract = %key,
+            error = %err,
+            event = "merge_rejected_invalid_update",
+            "update: contract rejected incoming update before forwarding"
+        );
+    } else {
+        tracing::error!(
+            tx = %tx,
+            contract = %key,
+            error = %err,
+            phase = "error",
+            "update: failed to apply update locally before forwarding"
+        );
+    }
+}
+
+fn log_client_update_infrastructure_error(tx: &Transaction, err: &OpError) {
+    if err.is_contract_queue_full() {
+        tracing::debug!(
+            tx = %tx,
+            error = %err,
+            event = "queue_full",
+            "update: contract queue saturated; publishing client error"
+        );
+    } else if err.is_scheduler_timeout() {
+        tracing::debug!(
+            tx = %tx,
+            error = %err,
+            event = "scheduler_overloaded",
+            "update: execution pool saturated; publishing client error"
+        );
+    } else if err.is_invalid_update_rejection() {
+        tracing::info!(
+            tx = %tx,
+            error = %err,
+            event = "merge_rejected_invalid_update",
+            "update: contract rejected incoming update; publishing client error"
+        );
+    } else {
+        tracing::warn!(
+            tx = %tx,
+            error = %err,
+            "update: infrastructure error; publishing synthesized client error"
+        );
+    }
+}
+
+fn log_relay_update_driver_error(
+    tx: &Transaction,
+    key: &ContractKey,
+    err: &OpError,
+    phase: &'static str,
+    msg: &'static str,
+) {
+    if err.is_contract_queue_full() {
+        tracing::debug!(
+            tx = %tx,
+            %key,
+            error = %err,
+            phase,
+            event = "queue_full",
+            "{msg}"
+        );
+    } else if err.is_scheduler_timeout() {
+        tracing::debug!(
+            tx = %tx,
+            %key,
+            error = %err,
+            phase,
+            event = "scheduler_overloaded",
+            "{msg}"
+        );
+    } else if err.is_invalid_update_rejection() {
+        tracing::info!(
+            tx = %tx,
+            %key,
+            error = %err,
+            phase,
+            event = "merge_rejected_invalid_update",
+            "{msg}"
+        );
+    } else {
+        tracing::warn!(
+            tx = %tx,
+            %key,
+            error = %err,
+            phase,
+            "{msg}"
+        );
+    }
+}
+
 fn deliver_outcome(op_manager: &OpManager, client_tx: Transaction, outcome: DriverOutcome) {
     // Dashboard op_stats UPDATE counter (issue #4010). The legacy
     // `report_result` recording path is bypassed for driver
@@ -667,11 +759,7 @@ fn deliver_outcome(op_manager: &OpManager, client_tx: Transaction, outcome: Driv
             op_manager.send_client_result(client_tx, result);
         }
         DriverOutcome::InfrastructureError(err) => {
-            tracing::warn!(
-                tx = %client_tx,
-                error = %err,
-                "update: infrastructure error; publishing synthesized client error"
-            );
+            log_client_update_infrastructure_error(&client_tx, &err);
             let synthesized: HostResult = Err(ErrorKind::OperationError {
                 cause: format!("UPDATE failed: {err}").into(),
             }
@@ -1102,24 +1190,13 @@ async fn run_relay_request_update(
     )
     .await
     {
-        if err.is_contract_queue_full() {
-            tracing::debug!(
-                tx = %incoming_tx,
-                %key,
-                error = %err,
-                phase = "relay_update_request_error",
-                event = "queue_full",
-                "UPDATE relay: RequestUpdate driver returned error"
-            );
-        } else {
-            tracing::warn!(
-                tx = %incoming_tx,
-                %key,
-                error = %err,
-                phase = "relay_update_request_error",
-                "UPDATE relay: RequestUpdate driver returned error"
-            );
-        }
+        log_relay_update_driver_error(
+            &incoming_tx,
+            &key,
+            &err,
+            "relay_update_request_error",
+            "UPDATE relay: RequestUpdate driver returned error",
+        );
     }
 }
 
@@ -1148,24 +1225,13 @@ async fn run_relay_broadcast_to(
     )
     .await
     {
-        if err.is_contract_queue_full() {
-            tracing::debug!(
-                tx = %incoming_tx,
-                %key,
-                error = %err,
-                phase = "relay_update_broadcast_error",
-                event = "queue_full",
-                "UPDATE relay: BroadcastTo driver returned error"
-            );
-        } else {
-            tracing::warn!(
-                tx = %incoming_tx,
-                %key,
-                error = %err,
-                phase = "relay_update_broadcast_error",
-                "UPDATE relay: BroadcastTo driver returned error"
-            );
-        }
+        log_relay_update_driver_error(
+            &incoming_tx,
+            &key,
+            &err,
+            "relay_update_broadcast_error",
+            "UPDATE relay: BroadcastTo driver returned error",
+        );
     }
 }
 
@@ -2425,100 +2491,116 @@ async fn drive_relay_broadcast_to(
                     AutoFetchReason::InboundRelay,
                 );
             } else if is_delta && !queue_full && op_manager.ring.may_merge_relayed_update(&key) {
-                // #5510: count THIS cause at the branch that DECIDES it, which
-                // is here — above the emit cap, not inside it.
-                //
-                // `GlobalTestMetrics::resync_requests()` is the total across
-                // every cause, and since this PR there are several, so a test
-                // asserting "no delta failed" cannot use the total without
-                // mistaking a rate-limited broadcast repair for the #2763
-                // summary-caching regression. But the counter must describe the
-                // FAILURE, not the emission: `simulation_integration.rs` reads
-                // it as "no delta failed to apply", and a delta that failed
-                // while the global cap happened to be exhausted failed just the
-                // same. Counting inside the `if` would have made the assertion
-                // quietly weaker exactly when the node is busy enough for the
-                // cap to bind — which is when a real regression is most likely.
-                // Same rule as `.claude/rules/bug-prevention-patterns.md`: the
-                // metric is produced by the code that makes the decision.
-                crate::config::GlobalTestMetrics::record_delta_failure_resync();
+                // If the contract rejected the delta as an invalid update and our
+                // local summary already matches the sender's non-empty summary, we
+                // already hold the same state (e.g. stale version / duplicate).
+                // `send_summary_back_on_rejection` above will refresh the sender's
+                // cached summary of us, so skip the futile ResyncRequest round-trip.
+                let summary_already_matches =
+                    if err.is_invalid_update_rejection() && !sender_summary_bytes.is_empty() {
+                        op_manager
+                            .interest_manager
+                            .get_contract_summary(op_manager, &key)
+                            .await
+                            .is_some_and(|ours| ours.as_ref() == sender_summary_bytes.as_slice())
+                    } else {
+                        false
+                    };
 
-                // Delta application failed → send ResyncRequest. Mirrors
-                // update.rs:710-758. Rate-limited per-contract (#4861): a poison
-                // contract that fails deltas from many senders must not drive a
-                // full-state resync storm. When the emit is suppressed, skip the
-                // sender summary-clear too — it is part of the resync handshake,
-                // so clearing it without emitting would just force the sender to
-                // full-state us on the next interest cycle.
-                if op_manager
-                    .ring
-                    .resync_emit_limiter
-                    .check_and_record(*key.id())
-                {
-                    tracing::warn!(
-                        tx = %incoming_tx,
-                        contract = %key,
-                        sender = %sender_addr,
-                        error = %err,
-                        event = "delta_apply_failed",
-                        "UPDATE relay: delta apply failed, sending ResyncRequest"
-                    );
-
-                    if let Some(sender_pkl) = op_manager
-                        .ring
-                        .connection_manager
-                        .get_peer_by_addr(sender_addr)
-                    {
-                        let sender_key = crate::ring::PeerKey::from(sender_pkl.pub_key().clone());
-                        op_manager.interest_manager.clear_peer_summary(
-                            &key,
-                            &sender_key,
-                            crate::ring::interest::SummaryMissingReason::ClearedByDeltaApplyFailure,
-                        );
-                    }
-
-                    tracing::info!(
-                        tx = %incoming_tx,
-                        contract = %key,
-                        target = %sender_addr,
-                        event = "resync_request_sent",
-                        "UPDATE relay: sending ResyncRequest after delta failure"
-                    );
-                    // #4864 round-8: record the outstanding request so only the
-                    // matching ResyncResponse from this peer is authorized (once)
-                    // at the receive arm; unsolicited/replayed responses are
-                    // dropped without running WASM.
-                    //
-                    // The correlated/uncorrelated distinction only matters for the
-                    // queue-full retry's gate (#4863); this path has no retry, so
-                    // a strict-cap rejection just means the eventual response is
-                    // dropped as unsolicited and anti-entropy heals instead.
-                    let _correlated = op_manager
-                        .ring
-                        .outstanding_resync_requests
-                        .record(*key.id(), sender_addr);
-                    if let Err(e) = op_manager
-                        .notify_node_event(NodeEvent::SendInterestMessage {
-                            target: sender_addr,
-                            message: InterestMessage::ResyncRequest { key },
-                        })
-                        .await
-                    {
-                        tracing::warn!(
-                            tx = %incoming_tx,
-                            error = %e,
-                            "UPDATE relay: failed to send ResyncRequest"
-                        );
-                    }
-                } else {
-                    crate::config::GlobalTestMetrics::record_resync_request_suppressed();
+                if summary_already_matches {
                     tracing::debug!(
                         tx = %incoming_tx,
                         contract = %key,
-                        target = %sender_addr,
-                        event = "resync_request_suppressed",
-                        "UPDATE relay: ResyncRequest suppressed by per-contract rate limit"
+                        sender = %sender_addr,
+                        event = "delta_reject_summary_matched",
+                        "UPDATE relay: skipping ResyncRequest after InvalidUpdate rejection because local summary already matches sender"
                     );
+                } else {
+                    // #5510: count THIS cause at the branch that DECIDES it, which
+                    // is here (above the emit cap, not inside it).
+                    crate::config::GlobalTestMetrics::record_delta_failure_resync();
+
+                    // Delta application failed -> send ResyncRequest. Rate-limited
+                    // per-contract (#4861): a poison contract that fails deltas from
+                    // many senders must not drive a full-state resync storm. When
+                    // the emit is suppressed, skip the sender summary-clear too.
+                    if op_manager
+                        .ring
+                        .resync_emit_limiter
+                        .check_and_record(*key.id())
+                    {
+                        if err.is_invalid_update_rejection() {
+                            tracing::info!(
+                                tx = %incoming_tx,
+                                contract = %key,
+                                sender = %sender_addr,
+                                error = %err,
+                                event = "delta_apply_failed",
+                                "UPDATE relay: delta apply rejected by contract, sending ResyncRequest"
+                            );
+                        } else {
+                            tracing::warn!(
+                                tx = %incoming_tx,
+                                contract = %key,
+                                sender = %sender_addr,
+                                error = %err,
+                                event = "delta_apply_failed",
+                                "UPDATE relay: delta apply failed, sending ResyncRequest"
+                            );
+                        }
+
+                        if let Some(sender_pkl) = op_manager
+                            .ring
+                            .connection_manager
+                            .get_peer_by_addr(sender_addr)
+                        {
+                            let sender_key =
+                                crate::ring::PeerKey::from(sender_pkl.pub_key().clone());
+                            op_manager.interest_manager.clear_peer_summary(
+                                &key,
+                                &sender_key,
+                                crate::ring::interest::SummaryMissingReason::ClearedByDeltaApplyFailure,
+                            );
+                        }
+
+                        tracing::info!(
+                            tx = %incoming_tx,
+                            contract = %key,
+                            target = %sender_addr,
+                            event = "resync_request_sent",
+                            "UPDATE relay: sending ResyncRequest after delta failure"
+                        );
+                        // #4864 round-8: record the outstanding request so only the
+                        // matching ResyncResponse from this peer is authorized (once)
+                        // at the receive arm; unsolicited/replayed responses are
+                        // dropped without running WASM.
+                        let _correlated = op_manager
+                            .ring
+                            .outstanding_resync_requests
+                            .record(*key.id(), sender_addr);
+                        if let Err(e) = op_manager
+                            .notify_node_event(NodeEvent::SendInterestMessage {
+                                target: sender_addr,
+                                message: InterestMessage::ResyncRequest { key },
+                            })
+                            .await
+                        {
+                            tracing::warn!(
+                                tx = %incoming_tx,
+                                error = %e,
+                                "UPDATE relay: failed to send ResyncRequest"
+                            );
+                        }
+                    } else {
+                        crate::config::GlobalTestMetrics::record_resync_request_suppressed();
+                        tracing::debug!(
+                            tx = %incoming_tx,
+                            contract = %key,
+                            target = %sender_addr,
+                            event = "resync_request_suppressed",
+                            "UPDATE relay: ResyncRequest suppressed by per-contract rate limit"
+                        );
+                    }
                 }
             } else if !is_delta && !err.is_contract_exec_rejection() && !queue_full {
                 // Full state failed and the merge function did NOT reject it
@@ -2860,24 +2942,13 @@ async fn run_relay_request_update_streaming(
     )
     .await
     {
-        if err.is_contract_queue_full() {
-            tracing::debug!(
-                tx = %incoming_tx,
-                %key,
-                error = %err,
-                phase = "relay_update_streaming_request_error",
-                event = "queue_full",
-                "UPDATE relay (driver streaming): RequestUpdateStreaming driver returned error"
-            );
-        } else {
-            tracing::warn!(
-                tx = %incoming_tx,
-                %key,
-                error = %err,
-                phase = "relay_update_streaming_request_error",
-                "UPDATE relay (driver streaming): RequestUpdateStreaming driver returned error"
-            );
-        }
+        log_relay_update_driver_error(
+            &incoming_tx,
+            &key,
+            &err,
+            "relay_update_streaming_request_error",
+            "UPDATE relay (driver streaming): RequestUpdateStreaming driver returned error",
+        );
     }
 }
 
@@ -2907,24 +2978,13 @@ async fn run_relay_broadcast_to_streaming(
     )
     .await
     {
-        if err.is_contract_queue_full() {
-            tracing::debug!(
-                tx = %incoming_tx,
-                %key,
-                error = %err,
-                phase = "relay_update_streaming_broadcast_error",
-                event = "queue_full",
-                "UPDATE relay (driver streaming): BroadcastToStreaming driver returned error"
-            );
-        } else {
-            tracing::warn!(
-                tx = %incoming_tx,
-                %key,
-                error = %err,
-                phase = "relay_update_streaming_broadcast_error",
-                "UPDATE relay (driver streaming): BroadcastToStreaming driver returned error"
-            );
-        }
+        log_relay_update_driver_error(
+            &incoming_tx,
+            &key,
+            &err,
+            "relay_update_streaming_broadcast_error",
+            "UPDATE relay (driver streaming): BroadcastToStreaming driver returned error",
+        );
     }
 }
 
@@ -8791,23 +8851,51 @@ mod tests {
             let body = &src[start..start + 1 + end];
 
             assert!(
-                body.contains("is_contract_queue_full()"),
-                "{wrapper} must gate its WARN log on \
-                 err.is_contract_queue_full() — see issue #4251 and PR #4253"
-            );
-            assert!(
-                body.contains("event = \"queue_full\""),
-                "{wrapper} must tag the DEBUG branch with \
-                 event = \"queue_full\" so log filtering / telemetry can \
-                 distinguish queue-full backpressure from real failures"
-            );
-            assert!(
-                body.contains("tracing::debug!") && body.contains("tracing::warn!"),
-                "{wrapper} must keep BOTH a debug! (queue_full) and a warn! \
-                 (real failures) call — an inversion that maps queue_full to \
-                 warn would re-open the spam"
+                body.contains("log_relay_update_driver_error("),
+                "{wrapper} must route errors through log_relay_update_driver_error"
             );
         }
+
+        let helper_start = src
+            .find("fn log_relay_update_driver_error(")
+            .expect("log_relay_update_driver_error not found");
+        let after_helper = &src[helper_start + 1..];
+        let helper_end = after_helper
+            .find("\nfn ")
+            .or_else(|| after_helper.find("\n#[cfg(test)]"))
+            .unwrap_or(after_helper.len());
+        let helper_body = &src[helper_start..helper_start + 1 + helper_end];
+
+        assert!(
+            helper_body.contains("is_contract_queue_full()"),
+            "log_relay_update_driver_error must gate its WARN log on err.is_contract_queue_full()"
+        );
+        assert!(
+            helper_body.contains("is_scheduler_timeout()"),
+            "log_relay_update_driver_error must gate scheduler timeouts to DEBUG"
+        );
+        assert!(
+            helper_body.contains("is_invalid_update_rejection()"),
+            "log_relay_update_driver_error must gate invalid-update rejections to INFO"
+        );
+        assert!(
+            helper_body.contains("event = \"queue_full\""),
+            "log_relay_update_driver_error must tag the DEBUG branch with event = \"queue_full\""
+        );
+        assert!(
+            helper_body.contains("event = \"scheduler_overloaded\""),
+            "log_relay_update_driver_error must tag scheduler timeouts with event = \"scheduler_overloaded\""
+        );
+        assert!(
+            helper_body.contains("event = \"merge_rejected_invalid_update\""),
+            "log_relay_update_driver_error must tag invalid-update rejections with event = \"merge_rejected_invalid_update\""
+        );
+        assert!(
+            helper_body.contains("tracing::debug!")
+                && helper_body.contains("tracing::info!")
+                && helper_body.contains("tracing::warn!"),
+            "log_relay_update_driver_error must keep debug!, info!, and warn! branches"
+        );
     }
 
     /// Pin: `BroadcastToStreaming` driver must classify failures via
@@ -10033,5 +10121,222 @@ mod relay_request_loop_tests {
             "a streaming request this node already relayed must start no driver"
         );
         assert_eq!(op_manager.recent_relay_update_requests.returned_total(), 1);
+    }
+
+    #[test]
+    fn relay_and_client_update_log_severity_guards() {
+        use crate::contract::ExecutorError;
+        use crate::util::test_log_capture;
+        use freenet_stdlib::client_api::{ContractError as StdContractError, RequestError};
+
+        let key = ContractKey::from_id_and_code(
+            ContractInstanceId::new([191u8; 32]),
+            CodeHash::new([192u8; 32]),
+        );
+        let tx = Transaction::new::<UpdateMsg>();
+        let invalid_req: RequestError =
+            StdContractError::update_exec_error(key, "invalid contract update").into();
+        let invalid_err: OpError = ExecutorError::from(invalid_req).into();
+        let queue_full_err: OpError =
+            ExecutorError::other(crate::contract::ContractQueueFull).into();
+        let scheduler_timeout_err: OpError = ExecutorError::test_host_scheduler_timeout(key).into();
+        let real_err: OpError =
+            ExecutorError::request(freenet_stdlib::client_api::ContractError::Put {
+                key,
+                cause: "missing contract parameters".into(),
+            })
+            .into();
+
+        // 1. InvalidUpdate rejection must log at INFO (never WARN or ERROR).
+        let (messages, guard) = test_log_capture::install();
+        log_relay_update_driver_error(&tx, &key, &invalid_err, "relay_test", "relay msg");
+        log_client_update_local_apply_error(&tx, &key, &invalid_err);
+        log_client_update_infrastructure_error(&tx, &invalid_err);
+        drop(guard);
+        let logs = messages.lock().unwrap().clone();
+        assert_eq!(
+            logs.iter()
+                .filter(|l| l.starts_with("INFO") && l.contains("merge_rejected_invalid_update"))
+                .count(),
+            3,
+            "all three update error loggers must emit INFO for InvalidUpdate: {logs:#?}"
+        );
+        assert!(
+            !logs
+                .iter()
+                .any(|l| l.starts_with("WARN") || l.starts_with("ERROR")),
+            "InvalidUpdate must never emit WARN or ERROR: {logs:#?}"
+        );
+
+        // 2. Queue-full and scheduler timeout must log at DEBUG (never WARN/ERROR).
+        let (messages, guard) = test_log_capture::install();
+        for transient in [&queue_full_err, &scheduler_timeout_err] {
+            log_relay_update_driver_error(&tx, &key, transient, "relay_test", "relay msg");
+            log_client_update_local_apply_error(&tx, &key, transient);
+            log_client_update_infrastructure_error(&tx, transient);
+        }
+        drop(guard);
+        let logs = messages.lock().unwrap().clone();
+        assert!(
+            !logs
+                .iter()
+                .any(|l| l.starts_with("WARN") || l.starts_with("ERROR")),
+            "queue_full and scheduler_timeout must never emit WARN or ERROR: {logs:#?}"
+        );
+
+        // 3. Real failure still logs at WARN/ERROR.
+        let (messages, guard) = test_log_capture::install();
+        log_relay_update_driver_error(&tx, &key, &real_err, "relay_test", "relay msg");
+        log_client_update_local_apply_error(&tx, &key, &real_err);
+        log_client_update_infrastructure_error(&tx, &real_err);
+        drop(guard);
+        let logs = messages.lock().unwrap().clone();
+        assert!(
+            logs.iter().filter(|l| l.starts_with("WARN")).count() >= 2,
+            "real failures must keep WARN on relay and infrastructure paths: {logs:#?}"
+        );
+        assert!(
+            logs.iter().any(|l| l.starts_with("ERROR")),
+            "real failures must keep ERROR on client local apply path: {logs:#?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn broadcast_to_skips_resync_when_invalid_update_summary_matches_and_emits_when_differs()
+    {
+        use freenet_stdlib::client_api::{ContractError as StdContractError, RequestError};
+
+        let config_args = crate::config::ConfigArgs {
+            id: Some("delta-reject-summary-match".to_string()),
+            mode: Some(crate::contract::OperationMode::Local),
+            ..Default::default()
+        };
+        let node_config =
+            crate::node::NodeConfig::new(config_args.build().await.expect("build Config"))
+                .await
+                .expect("build NodeConfig");
+        let (mut notification_rx, notification_tx) = crate::node::event_loop_notification_channel();
+        let (ops_ch_channel, mut ch_channel, _wait_for_event) =
+            crate::contract::contract_handler_channel();
+        let connection_manager = crate::ring::ConnectionManager::new(&node_config);
+        let (result_router_tx, _result_router_rx) = tokio::sync::mpsc::channel(100);
+        let task_monitor = crate::node::background_task_monitor::BackgroundTaskMonitor::new();
+        let op_manager = Arc::new(
+            OpManager::new(
+                notification_tx,
+                ops_ch_channel,
+                &node_config,
+                crate::tracing::DynamicRegister::new(vec![]),
+                connection_manager,
+                result_router_tx,
+                &task_monitor,
+            )
+            .expect("build OpManager"),
+        );
+        op_manager.ring.attach_op_manager(&op_manager);
+        op_manager
+            .ring
+            .connection_manager
+            .set_own_addr_local_for_test("127.0.0.1:12410".parse().unwrap());
+
+        let local_summary = vec![0xAAu8, 0xBB, 0xCC, 0xDD];
+        let summary_for_handler = local_summary.clone();
+        let _handler = tokio::spawn(async move {
+            while let Ok((id, ev, _priority)) = ch_channel.recv_from_sender().await {
+                #[allow(clippy::wildcard_enum_match_arm)]
+                let response = match ev {
+                    ContractHandlerEvent::GetQuery { .. } => ContractHandlerEvent::GetResponse {
+                        key: None,
+                        response: Ok(StoreResponse {
+                            state: None,
+                            contract: None,
+                        }),
+                    },
+                    ContractHandlerEvent::GetSummaryQuery { key } => {
+                        ContractHandlerEvent::GetSummaryResponse {
+                            key,
+                            summary: Ok(StateSummary::from(summary_for_handler.clone())),
+                        }
+                    }
+                    ContractHandlerEvent::UpdateQuery { key, .. } => {
+                        let req: RequestError =
+                            StdContractError::update_exec_error(key, "invalid contract update")
+                                .into();
+                        ContractHandlerEvent::UpdateResponse {
+                            new_value: Err(req.into()),
+                            state_changed: false,
+                        }
+                    }
+                    other => panic!("unexpected handler event: {other:?}"),
+                };
+                if ch_channel.send_to_sender(id, response).await.is_err() {
+                    break;
+                }
+            }
+        });
+
+        let key = ContractKey::from_id_and_code(
+            ContractInstanceId::new([195u8; 32]),
+            CodeHash::new([196u8; 32]),
+        );
+        let _ = op_manager.ring.host_contract(
+            key,
+            8,
+            crate::ring::AccessType::Get,
+            crate::ring::HostingCause::Other,
+        );
+        let sender_addr: SocketAddr = "127.0.0.1:13510".parse().unwrap();
+
+        let drain_resyncs =
+            |rx: &mut crate::node::EventLoopNotificationsReceiver| -> Vec<SocketAddr> {
+                let mut out = Vec::new();
+                while let Ok(Either::Right(NodeEvent::SendInterestMessage {
+                    target,
+                    message: InterestMessage::ResyncRequest { key: k },
+                })) = rx.notifications_receiver.try_recv()
+                {
+                    if k == key {
+                        out.push(target);
+                    }
+                }
+                out
+            };
+
+        // 1. Same summary as sender -> InvalidUpdate must NOT emit ResyncRequest.
+        let res = drive_relay_broadcast_to(
+            &op_manager,
+            Transaction::new::<UpdateMsg>(),
+            key,
+            DeltaOrFullState::Delta(vec![10, 20, 30]),
+            local_summary.clone(),
+            sender_addr,
+            crate::ring::broadcast_coverage::CoveredPeers::empty(),
+            false,
+        )
+        .await;
+        assert!(res.is_err());
+        assert!(
+            drain_resyncs(&mut notification_rx).is_empty(),
+            "when local summary already matches sender, InvalidUpdate delta must not emit ResyncRequest"
+        );
+
+        // 2. Different summary from sender -> InvalidUpdate MUST emit ResyncRequest.
+        let res = drive_relay_broadcast_to(
+            &op_manager,
+            Transaction::new::<UpdateMsg>(),
+            key,
+            DeltaOrFullState::Delta(vec![40, 50, 60]),
+            vec![0x11u8, 0x22, 0x33, 0x44],
+            sender_addr,
+            crate::ring::broadcast_coverage::CoveredPeers::empty(),
+            false,
+        )
+        .await;
+        assert!(res.is_err());
+        assert_eq!(
+            drain_resyncs(&mut notification_rx),
+            vec![sender_addr],
+            "when local summary differs from sender, InvalidUpdate delta must still emit ResyncRequest to converge"
+        );
     }
 }

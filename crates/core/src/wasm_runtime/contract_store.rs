@@ -713,6 +713,10 @@ impl ContractStore {
             .exists()
     }
 
+    pub(crate) fn contracts_dir(&self) -> &std::path::Path {
+        &self.contracts_dir
+    }
+
     pub fn code_hash_from_key(&self, key: &ContractKey) -> Option<CodeHash> {
         self.key_to_code_part.get(key.id()).map(|r| *r.value())
     }

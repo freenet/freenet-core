@@ -292,10 +292,17 @@ impl PerCallsiteRateLimiter {
 
     /// Returns `true` if the event should be allowed through, `false` to drop.
     ///
+    /// Non-events (spans) always pass through without consuming budget: spans
+    /// emit no log output on their own, and dropping them strips span context
+    /// from child WARN/ERROR events.
+    ///
     /// Cheap fast path: one DashMap lookup + two atomic ops on the hot path.
     /// Degrades to "pass" if the tracked-callsite cap is reached so an
     /// unbounded number of distinct callsites cannot OOM the process.
     pub fn should_allow(&self, metadata: &Metadata<'_>) -> bool {
+        if !metadata.is_event() {
+            return true;
+        }
         self.should_allow_inner(metadata.callsite(), metadata.name())
     }
 
@@ -874,5 +881,101 @@ mod tests {
         let b = drive(&limiter2, &CS_X, 3, "shared_state");
         assert_eq!(a, 3);
         assert_eq!(b, 0, "limiter2 must observe limiter1's exhausted state");
+    }
+
+    /// Spans produce no log output of their own and must never be counted,
+    /// dropped, or stripped of context by `PerCallsiteRateLimiter`, even when
+    /// created far faster than the per-callsite event cap.
+    #[cfg(feature = "trace")]
+    #[test]
+    fn per_callsite_bypasses_spans_and_preserves_span_context() {
+        use std::sync::Mutex;
+        use std::sync::atomic::AtomicUsize;
+        use tracing_core::Event;
+        use tracing_subscriber::Layer;
+        use tracing_subscriber::layer::{Context, SubscriberExt};
+        use tracing_subscriber::registry::LookupSpan;
+
+        struct SpanContextCheckLayer {
+            spans_entered: Arc<AtomicUsize>,
+            event_span_names: Arc<Mutex<Vec<String>>>,
+        }
+
+        impl<S> Layer<S> for SpanContextCheckLayer
+        where
+            S: tracing::Subscriber + for<'a> LookupSpan<'a>,
+        {
+            fn on_new_span(
+                &self,
+                _attrs: &tracing_core::span::Attributes<'_>,
+                _id: &tracing_core::span::Id,
+                _ctx: Context<'_, S>,
+            ) {
+                self.spans_entered.fetch_add(1, Ordering::SeqCst);
+            }
+
+            fn on_event(&self, _event: &Event<'_>, ctx: Context<'_, S>) {
+                if let Some(scope) = ctx.event_scope(_event) {
+                    let names: Vec<String> =
+                        scope.from_root().map(|s| s.name().to_string()).collect();
+                    self.event_span_names.lock().unwrap().push(names.join("::"));
+                } else {
+                    self.event_span_names.lock().unwrap().push(String::new());
+                }
+            }
+        }
+
+        let spans_entered = Arc::new(AtomicUsize::new(0));
+        let event_span_names = Arc::new(Mutex::new(Vec::new()));
+        let check_layer = SpanContextCheckLayer {
+            spans_entered: spans_entered.clone(),
+            event_span_names: event_span_names.clone(),
+        };
+
+        let limiter = PerCallsiteRateLimiter::new(3);
+        let pc = limiter.clone();
+        let filter =
+            tracing_subscriber::filter::DynFilterFn::new(move |meta, _cx| pc.should_allow(meta));
+        let subscriber = tracing_subscriber::registry()
+            .with(filter)
+            .with(check_layer);
+
+        tracing::subscriber::with_default(subscriber, || {
+            for i in 0..50 {
+                let span = tracing::info_span!("hot_zero_output_span", iter = i);
+                let _enter = span.enter();
+                if i == 49 {
+                    tracing::warn!("child_warn_in_50th_span");
+                }
+            }
+        });
+
+        assert_eq!(
+            spans_entered.load(Ordering::SeqCst),
+            50,
+            "all 50 spans must be created without being rate-limited"
+        );
+        let observed_scopes = event_span_names.lock().unwrap().clone();
+        assert_eq!(
+            observed_scopes,
+            vec!["hot_zero_output_span".to_string()],
+            "child WARN event in the 50th span must retain its span context"
+        );
+        // Only the single WARN event callsite should be tracked, never the span callsite.
+        assert_eq!(
+            limiter.inner.callsites.len(),
+            1,
+            "span callsites must not occupy PerCallsiteRateLimiter slots"
+        );
+        let total_dropped: u64 = limiter
+            .inner
+            .callsites
+            .iter()
+            .map(|e| e.total_dropped.load(Ordering::Relaxed))
+            .sum();
+        assert_eq!(
+            total_dropped, 0,
+            "spans must never be counted as dropped by PerCallsiteRateLimiter"
+        );
     }
 }

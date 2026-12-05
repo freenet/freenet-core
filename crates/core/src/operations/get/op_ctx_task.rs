@@ -1654,7 +1654,11 @@ pub(crate) enum StreamFailure {
 /// claim another task already owns, are not.
 pub(crate) fn stream_failure_is_peer_caused(failure: &StreamFailure) -> bool {
     match failure {
-        StreamFailure::Claim(OrphanStreamError::Timeout) => true,
+        StreamFailure::Claim(
+            OrphanStreamError::Timeout
+            | OrphanStreamError::Refused
+            | OrphanStreamError::Disconnected,
+        ) => true,
         StreamFailure::Claim(
             OrphanStreamError::WaiterCancelled | OrphanStreamError::AlreadyClaimed,
         ) => false,
@@ -12952,6 +12956,8 @@ mod route_attempt_driver_tests {
         use crate::operations::orphan_streams::OrphanStreamError as Claim;
         for (failure, peer_caused) in [
             (StreamFailure::Claim(Claim::Timeout), true),
+            (StreamFailure::Claim(Claim::Refused), true),
+            (StreamFailure::Claim(Claim::Disconnected), true),
             (StreamFailure::Claim(Claim::WaiterCancelled), false),
             (StreamFailure::Claim(Claim::AlreadyClaimed), false),
             (StreamFailure::Assembly(StreamError::Cancelled), true),

@@ -6629,18 +6629,45 @@ async fn handle_interest_sync_message(
                             source,
                             crate::operations::update::AutoFetchReason::InboundRelay,
                         );
-                    } else if !op_manager.ring.may_merge_relayed_update(&key) {
-                        return None;
                     }
+                    // Do not upsert the sender's summary when apply failed.
+                    return None;
+                }
+                Ok(ContractHandlerEvent::UpdateResponse {
+                    new_value: Err(err),
+                    ..
+                }) => {
+                    if err.is_contract_exec_rejection()
+                        && !err.is_contract_queue_full()
+                        && !err.is_scheduler_timeout()
+                    {
+                        let class = if err.is_wasm_timeout() {
+                            crate::ring::merge_backoff::MergeFailureClass::Timeout
+                        } else {
+                            crate::ring::merge_backoff::MergeFailureClass::Invalid
+                        };
+                        let payload_hash =
+                            crate::ring::merge_backoff::merge_payload_hash(false, &state_bytes);
+                        op_manager.ring.merge_backoff.record_failure(
+                            key.id(),
+                            source,
+                            class,
+                            payload_hash,
+                        );
+                    }
+                    tracing::debug!(
+                        from = %source,
+                        contract = %key,
+                        event = "resync_failed",
+                        error = %err,
+                        "ResyncResponse update failed"
+                    );
+                    // Do not upsert the sender's summary when apply failed.
+                    return None;
                 }
                 Ok(other) => {
-                    // Display, not Debug, for `other` — `?other` Debug-prints
-                    // the full UpdateResponse, expands the inner
-                    // anyhow::Error, and emits a ~15-line backtrace per call
-                    // under queue saturation (issue #4251).
-                    // ContractHandlerEvent's hand-written Display
-                    // (`contract/handler.rs:706`) gives a single-line variant
-                    // summary without expanding nested anyhow chains.
+                    // Display, not Debug, for `other` so nested anyhow chains
+                    // stay single-line under saturation (issue #4251).
                     tracing::debug!(
                         from = %source,
                         contract = %key,
@@ -6648,6 +6675,7 @@ async fn handle_interest_sync_message(
                         response = %other,
                         "Unexpected response to resync update"
                     );
+                    return None;
                 }
                 Err(e) => {
                     tracing::error!(
@@ -6657,6 +6685,7 @@ async fn handle_interest_sync_message(
                         error = %e,
                         "Failed to apply resync state"
                     );
+                    return None;
                 }
             }
 
@@ -10888,6 +10917,132 @@ mod tests {
                 .pending_contract_fetches
                 .contains_key(key_idle.id()),
             "ResyncResponse missing-params on non-in-use contract must stay quiet"
+        );
+    }
+
+    /// Regression test: when a solicited `ResyncResponse` fails `UpdateQuery`
+    /// with a contract exec rejection, it must NOT upsert the sender's summary
+    /// into `interest_manager` and MUST record the failure in `merge_backoff`.
+    #[tokio::test]
+    async fn resync_response_failed_apply_does_not_poison_summary_and_records_merge_backoff() {
+        use crate::contract::ContractHandlerEvent;
+        use crate::ring::merge_backoff::{MergeDecision, merge_payload_hash};
+
+        let config_args = crate::config::ConfigArgs {
+            id: Some("resync-resp-failed-apply".to_string()),
+            mode: Some(crate::contract::OperationMode::Local),
+            ..Default::default()
+        };
+        let node_config = NodeConfig::new(config_args.build().await.expect("build Config"))
+            .await
+            .expect("build NodeConfig");
+        let (_notification_rx, notification_tx) = crate::node::event_loop_notification_channel();
+        let (ops_ch_channel, mut ch_channel, _wait_for_event) =
+            crate::contract::contract_handler_channel();
+        let connection_manager = crate::ring::ConnectionManager::new(&node_config);
+        let (result_router_tx, _result_router_rx) = tokio::sync::mpsc::channel(100);
+        let task_monitor = crate::node::background_task_monitor::BackgroundTaskMonitor::new();
+        let op_manager = std::sync::Arc::new(
+            crate::node::OpManager::new(
+                notification_tx,
+                ops_ch_channel,
+                &node_config,
+                crate::tracing::DynamicRegister::new(vec![]),
+                connection_manager,
+                result_router_tx,
+                &task_monitor,
+            )
+            .expect("build OpManager"),
+        );
+        op_manager.ring.attach_op_manager(&op_manager);
+        op_manager
+            .ring
+            .connection_manager
+            .set_own_addr_local_for_test("127.0.0.1:14312".parse().unwrap());
+
+        let _handler = tokio::spawn(async move {
+            while let Ok((id, ev, _priority)) = ch_channel.recv_from_sender().await {
+                if let ContractHandlerEvent::UpdateQuery { key, .. } = ev {
+                    let req: freenet_stdlib::client_api::RequestError =
+                        freenet_stdlib::client_api::ContractError::update_exec_error(
+                            key,
+                            "invalid contract update",
+                        )
+                        .into();
+                    if ch_channel
+                        .send_to_sender(
+                            id,
+                            ContractHandlerEvent::UpdateResponse {
+                                new_value: Err(req.into()),
+                                state_changed: false,
+                            },
+                        )
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            }
+        });
+
+        let source: SocketAddr = "127.0.0.1:15312".parse().unwrap();
+        let source_key = crate::transport::TransportKeypair::new();
+        let peer_key = crate::ring::PeerKey::from(source_key.public().clone());
+        assert!(op_manager.ring.connection_manager.add_connection(
+            crate::ring::Location::new(0.5),
+            source,
+            source_key.public().clone(),
+            false,
+        ));
+
+        let key = freenet_stdlib::prelude::ContractKey::from_id_and_code(
+            freenet_stdlib::prelude::ContractInstanceId::new([212u8; 32]),
+            freenet_stdlib::prelude::CodeHash::new([213u8; 32]),
+        );
+        let _ = op_manager.ring.host_contract(
+            key,
+            8,
+            crate::ring::AccessType::Get,
+            crate::ring::HostingCause::Other,
+        );
+        let state_bytes = vec![9u8, 8, 7, 6];
+        let summary_bytes = vec![0xAAu8, 0xBB];
+        assert!(
+            op_manager
+                .ring
+                .outstanding_resync_requests
+                .record(*key.id(), source)
+        );
+
+        let reply = handle_interest_sync_message(
+            &op_manager,
+            source,
+            crate::message::InterestMessage::ResyncResponse {
+                key,
+                state_bytes: state_bytes.clone(),
+                summary_bytes,
+            },
+        )
+        .await;
+        assert!(reply.is_none());
+
+        assert!(
+            op_manager
+                .interest_manager
+                .get_peer_summary(&key, &peer_key)
+                .is_none(),
+            "failed ResyncResponse apply must NOT upsert sender summary into interest_manager"
+        );
+
+        let payload_hash = merge_payload_hash(false, &state_bytes);
+        assert_eq!(
+            op_manager
+                .ring
+                .merge_backoff
+                .check(key.id(), source, payload_hash),
+            MergeDecision::KnownFailedPayload,
+            "failed ResyncResponse exec rejection must record failure in merge_backoff"
         );
     }
 

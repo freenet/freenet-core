@@ -177,31 +177,140 @@ const _: () = assert!(
      module-cache miss."
 );
 
-fn warn_on_host_clock_import(key: &ContractKey, code_hash: &CodeHash, code: &[u8]) -> bool {
+/// Persisted marker file inside the contract store directory recording
+/// `(CARGO_PKG_VERSION, code_hash)` pairs that have already emitted the
+/// deprecation WARN on this store. On restart of the same release, repeats
+/// downgrade to DEBUG while new contracts and new releases still WARN once.
+const HOST_CLOCK_WARNED_MARKER_FILE: &str = ".host_clock_warned";
+
+static HOST_CLOCK_MARKER_IO_LOCK: Mutex<()> = Mutex::new(());
+static HOST_CLOCK_MARKER_TMP_SEQ: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Returns `true` if `code_hash` was already recorded in `marker_dir` for
+/// `version` (so a restart can downgrade the notice to DEBUG). Otherwise
+/// records `code_hash` (up to `cap` entries, resetting on version change) and
+/// returns `false` so the caller emits WARN. All I/O is best-effort and never
+/// fails contract loading.
+fn check_and_record_persisted_host_clock_warning(
+    marker_dir: &std::path::Path,
+    version: &str,
+    cap: usize,
+    code_hash: &CodeHash,
+) -> bool {
+    let encoded_hash = code_hash.encode();
+    let expected_header = format!("version={version}");
+    let marker_path = marker_dir.join(HOST_CLOCK_WARNED_MARKER_FILE);
+
+    let _io_guard = HOST_CLOCK_MARKER_IO_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+
+    let mut persisted: Vec<String> = Vec::new();
+    let mut seen_set: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+    if let Ok(contents) = std::fs::read_to_string(&marker_path) {
+        let mut lines = contents.lines();
+        if lines.next().is_some_and(|first| first == expected_header) {
+            for line in lines {
+                let entry = line.trim();
+                if entry.is_empty() {
+                    continue;
+                }
+                if persisted.len() >= cap {
+                    break;
+                }
+                if seen_set.insert(entry.to_string()) {
+                    persisted.push(entry.to_string());
+                }
+            }
+        }
+    }
+
+    if seen_set.contains(&encoded_hash) {
+        return true;
+    }
+
+    if persisted.len() < cap {
+        persisted.push(encoded_hash);
+        let mut out = String::with_capacity(expected_header.len() + 1 + persisted.len() * 48);
+        out.push_str(&expected_header);
+        out.push('\n');
+        for hash in &persisted {
+            out.push_str(hash);
+            out.push('\n');
+        }
+        let seq = HOST_CLOCK_MARKER_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp_name = format!(
+            "{HOST_CLOCK_WARNED_MARKER_FILE}.tmp.{}.{seq}",
+            std::process::id()
+        );
+        let tmp_path = marker_dir.join(tmp_name);
+        if let Err(err) = std::fs::write(&tmp_path, out.as_bytes())
+            .and_then(|()| std::fs::rename(&tmp_path, &marker_path))
+        {
+            drop(std::fs::remove_file(&tmp_path));
+            tracing::debug!(
+                path = %marker_path.display(),
+                error = %err,
+                "Failed to persist host-clock deprecation marker (non-fatal)"
+            );
+        }
+    }
+
+    false
+}
+
+fn warn_on_host_clock_import(
+    key: &ContractKey,
+    code_hash: &CodeHash,
+    code: &[u8],
+    marker_dir: Option<&std::path::Path>,
+) -> bool {
     static SEEN: std::sync::OnceLock<Mutex<std::collections::HashSet<CodeHash>>> =
         std::sync::OnceLock::new();
 
     // Parse BEFORE the lock, and take the lock only for a contract that
     // actually imports the clock.
-    //
-    // Restores the ordering this function had before `decide_host_clock_warning`
-    // was extracted. The extraction was for testability and never needed the
-    // parse under the mutex; leaving it there meant EVERY module-cache miss took
-    // a process-global lock, including the overwhelming majority of contracts
-    // that import no clock. (It did not serialise compiles — the guard is
-    // dropped before `engine.compile` runs in the caller — but a global lock
-    // held across a parse for no reason is the wrong shape.)
-    //
-    // `decide_host_clock_warning` re-checks. That is deliberate: it is the
-    // tested unit and has to stand alone, the check is pure, and it
-    // short-circuits at the import section, so for the ~dozens of
-    // clock-importing contracts network-wide the duplicate is sub-microsecond
-    // against a Cranelift compile in the hundreds of milliseconds.
     if !crate::conformance::imports_host_clock(code) {
         return false;
     }
     let seen = SEEN.get_or_init(Default::default);
-    if !decide_host_clock_warning(seen, SEEN_CAP, code_hash, code) {
+    warn_on_host_clock_import_with_marker(
+        seen,
+        SEEN_CAP,
+        key,
+        code_hash,
+        code,
+        marker_dir,
+        env!("CARGO_PKG_VERSION"),
+    )
+}
+
+fn warn_on_host_clock_import_with_marker(
+    seen: &Mutex<std::collections::HashSet<CodeHash>>,
+    cap: usize,
+    key: &ContractKey,
+    code_hash: &CodeHash,
+    code: &[u8],
+    marker_dir: Option<&std::path::Path>,
+    version: &str,
+) -> bool {
+    if !decide_host_clock_warning(seen, cap, code_hash, code) {
+        return false;
+    }
+    let already_persisted = marker_dir.is_some_and(|dir| {
+        check_and_record_persisted_host_clock_warning(dir, version, cap, code_hash)
+    });
+    if already_persisted {
+        tracing::debug!(
+            contract = %key,
+            %code_hash,
+            namespace = crate::conformance::HOST_CLOCK_NAMESPACE,
+            function = crate::conformance::HOST_CLOCK_IMPORT,
+            docs = crate::conformance::HOST_CLOCK_DEPRECATION_DOC,
+            "Contract imports deprecated host wall clock (already warned for this release; see docs)"
+        );
         return false;
     }
     tracing::warn!(
@@ -210,14 +319,7 @@ fn warn_on_host_clock_import(key: &ContractKey, code_hash: &CodeHash, code: &[u8
         namespace = crate::conformance::HOST_CLOCK_NAMESPACE,
         function = crate::conformance::HOST_CLOCK_IMPORT,
         docs = crate::conformance::HOST_CLOCK_DEPRECATION_DOC,
-        "this contract imports the host wall clock, which is DEPRECATED for \
-         contracts: a merge that reads the clock is not a function of its \
-         inputs, so replicas of this contract are not guaranteed to converge. \
-         In a future release the call will TRAP (issue #5465) — the contract \
-         will still load, but any actual call to the clock will fail that \
-         operation. A contract that imports the symbol without reaching it \
-         keeps working and needs no re-key. Delegates are unaffected. See the \
-         docs link for what to do instead"
+        "Contract imports deprecated host wall clock (future releases will trap; see docs)"
     );
     true
 }
@@ -1694,7 +1796,12 @@ impl Runtime {
             // Deprecation notice for #5465. On the cache-MISS path on purpose;
             // see `warn_on_host_clock_import` for why here and not
             // `store_contract`, and for the once-per-code-hash bound.
-            warn_on_host_clock_import(key, &code_hash, &code);
+            warn_on_host_clock_import(
+                key,
+                &code_hash,
+                &code,
+                Some(self.contract_store.contracts_dir()),
+            );
             let module = super::classify_compile_result(self.engine.compile_contract(&code))?;
             let compiled_size = self.engine.module_compiled_size(&module);
             // Re-check cache: the lock was released before compilation, so
@@ -2608,7 +2715,7 @@ mod host_clock_deprecation {
         let code = clock_module("a_clock_importing_contract_warns");
         let (key, hash) = key_for(&code);
         assert!(
-            warn_on_host_clock_import(&key, &hash, &code),
+            warn_on_host_clock_import(&key, &hash, &code, None),
             "a contract importing the host clock must draw the deprecation warning"
         );
     }
@@ -2621,7 +2728,7 @@ mod host_clock_deprecation {
         );
         let (key, hash) = key_for(&code);
         assert!(
-            !warn_on_host_clock_import(&key, &hash, &code),
+            !warn_on_host_clock_import(&key, &hash, &code, None),
             "warning on a contract that imports no clock would make the notice \
              worthless: every contract would carry it"
         );
@@ -2634,10 +2741,10 @@ mod host_clock_deprecation {
     fn the_same_contract_warns_exactly_once_per_process() {
         let code = clock_module("the_same_contract_warns_exactly_once_per_process");
         let (key, hash) = key_for(&code);
-        assert!(warn_on_host_clock_import(&key, &hash, &code));
+        assert!(warn_on_host_clock_import(&key, &hash, &code, None));
         for _ in 0..5 {
             assert!(
-                !warn_on_host_clock_import(&key, &hash, &code),
+                !warn_on_host_clock_import(&key, &hash, &code, None),
                 "the same contract warned more than once; the once-per-code-hash \
                  bound is gone and a module-cache thrash now floods the log"
             );
@@ -2654,11 +2761,133 @@ mod host_clock_deprecation {
         assert_ne!(first, second, "fixtures must be byte-distinct");
         let (key_a, hash_a) = key_for(&first);
         let (key_b, hash_b) = key_for(&second);
-        assert!(warn_on_host_clock_import(&key_a, &hash_a, &first));
+        assert!(warn_on_host_clock_import(&key_a, &hash_a, &first, None));
         assert!(
-            warn_on_host_clock_import(&key_b, &hash_b, &second),
+            warn_on_host_clock_import(&key_b, &hash_b, &second, None),
             "a DIFFERENT clock-reading contract was silenced by the first one's \
              warning; the dedup is keyed on the wrong thing"
+        );
+    }
+
+    /// Persisted marker downgrades repeat host-clock warnings across restarts
+    /// of the same release to DEBUG, while new code hashes and new releases
+    /// still emit WARN, and the marker file stays bounded by `cap`.
+    #[test]
+    fn persisted_marker_downgrades_repeat_warning_across_restarts_and_warns_on_new_hash_or_version()
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let code_a = clock_module("persisted_marker_a");
+        let code_b = clock_module("persisted_marker_b");
+        let code_c = clock_module("persisted_marker_c");
+        let (key_a, hash_a) = key_for(&code_a);
+        let (key_b, hash_b) = key_for(&code_b);
+        let (key_c, hash_c) = key_for(&code_c);
+
+        // Boot 1 (fresh store): emits WARN carrying docs link and contract key.
+        let boot1_seen = Mutex::new(std::collections::HashSet::new());
+        let (messages, guard) = crate::util::test_log_capture::install();
+        assert!(warn_on_host_clock_import_with_marker(
+            &boot1_seen,
+            2,
+            &key_a,
+            &hash_a,
+            &code_a,
+            Some(dir.path()),
+            "0.2.99",
+        ));
+        drop(guard);
+        let logs = messages.lock().unwrap().clone();
+        assert!(
+            logs.iter().any(|l| {
+                l.starts_with("WARN")
+                    && l.contains(crate::conformance::HOST_CLOCK_DEPRECATION_DOC)
+                    && l.contains(&key_a.to_string())
+            }),
+            "fresh store must emit WARN naming docs and contract key: {logs:#?}"
+        );
+
+        // Boot 2 (simulated restart against same store + same version):
+        // repeat code_hash_a downgrades to DEBUG (no WARN), while new code_hash_b
+        // still emits WARN.
+        let boot2_seen = Mutex::new(std::collections::HashSet::new());
+        let (messages, guard) = crate::util::test_log_capture::install();
+        assert!(
+            !warn_on_host_clock_import_with_marker(
+                &boot2_seen,
+                2,
+                &key_a,
+                &hash_a,
+                &code_a,
+                Some(dir.path()),
+                "0.2.99",
+            ),
+            "restart on same version must downgrade persisted code_hash_a to DEBUG"
+        );
+        assert!(
+            warn_on_host_clock_import_with_marker(
+                &boot2_seen,
+                2,
+                &key_b,
+                &hash_b,
+                &code_b,
+                Some(dir.path()),
+                "0.2.99",
+            ),
+            "new code_hash_b must still emit WARN on restart"
+        );
+        // Cap = 2: code_hash_c exceeds cap so it still warns and is not persisted.
+        assert!(warn_on_host_clock_import_with_marker(
+            &boot2_seen,
+            2,
+            &key_c,
+            &hash_c,
+            &code_c,
+            Some(dir.path()),
+            "0.2.99",
+        ));
+        drop(guard);
+        let logs = messages.lock().unwrap().clone();
+        assert!(
+            !logs
+                .iter()
+                .any(|l| l.starts_with("WARN") && l.contains(&key_a.to_string())),
+            "code_hash_a must not re-emit WARN on restart of same version: {logs:#?}"
+        );
+        assert!(
+            logs.iter()
+                .any(|l| l.starts_with("WARN") && l.contains(&key_b.to_string())),
+            "code_hash_b must emit WARN: {logs:#?}"
+        );
+        let marker_contents =
+            std::fs::read_to_string(dir.path().join(HOST_CLOCK_WARNED_MARKER_FILE)).unwrap();
+        let persisted_hashes: Vec<&str> = marker_contents.lines().skip(1).collect();
+        assert_eq!(
+            persisted_hashes.len(),
+            2,
+            "marker file must remain capped at cap=2 entries: {marker_contents:?}"
+        );
+
+        // Boot 3 (simulated release upgrade): new version emits WARN again for code_hash_a.
+        let boot3_seen = Mutex::new(std::collections::HashSet::new());
+        let (messages, guard) = crate::util::test_log_capture::install();
+        assert!(
+            warn_on_host_clock_import_with_marker(
+                &boot3_seen,
+                2,
+                &key_a,
+                &hash_a,
+                &code_a,
+                Some(dir.path()),
+                "0.3.0",
+            ),
+            "new release version must warn once again for code_hash_a"
+        );
+        drop(guard);
+        let logs = messages.lock().unwrap().clone();
+        assert!(
+            logs.iter()
+                .any(|l| l.starts_with("WARN") && l.contains(&key_a.to_string())),
+            "upgraded version must emit WARN for code_hash_a: {logs:#?}"
         );
     }
 
