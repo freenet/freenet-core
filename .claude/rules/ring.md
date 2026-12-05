@@ -64,7 +64,7 @@ WHEN accepting a new connection (should_accept):
      530 MiB (QUIC cap 24; Desktop never raises a smaller host limit) runs below
      the floor with data on, and the lattice turns itself off there. Otherwise
      the floor's job is to keep the sparse
-     simulation suite (configs top out at max=16) at its pre-lattice baseline;
+     simulation suite (configs stay below max=25) at its pre-lattice baseline;
      production-scale sim tests (max=64 or gateway max=200) exercise the
      lattice.
      The single activation gate is nn_lattice_active_for(max_connections) /

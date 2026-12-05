@@ -676,6 +676,39 @@ pub struct ControlledSimulationResult {
     /// fail when its operations started against a partly-formed network
     /// instead of only logging it.
     pub join_convergence: Option<JoinConvergence>,
+    /// How the link barrier ended, when the test asked for one
+    /// (`wait_for_links_before_ops`); `None` otherwise.
+    pub link_wait: Option<LinkWait>,
+}
+
+/// How a controlled simulation's link barrier ended.
+#[cfg(any(test, feature = "testing", feature = "simulation_tests"))]
+#[derive(Debug, Clone)]
+pub struct LinkWait {
+    /// Virtual time the barrier waited.
+    pub waited: Duration,
+    /// Links still missing when it ended; empty when every link formed, in
+    /// which case the scheduled operations ran.
+    pub missing: Vec<(NodeLabel, NodeLabel)>,
+}
+
+#[cfg(any(test, feature = "testing", feature = "simulation_tests"))]
+impl LinkWait {
+    /// Panics naming the missing links unless every link formed.
+    #[track_caller]
+    pub fn assert_formed(&self) {
+        assert!(
+            self.missing.is_empty(),
+            "precondition: these ring links did not form within {:?}, so no \
+             operation ran: {}",
+            self.waited,
+            self.missing
+                .iter()
+                .map(|(a, b)| format!("{a} <-> {b}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+    }
 }
 
 /// How a controlled simulation's join-convergence barrier ended.
@@ -1562,11 +1595,13 @@ pub(crate) const SIM_NATIVE_GATEWAY_JOIN_PERCENT: u8 =
 /// Whether a default simulation marks every gateway native in its nodes'
 /// gateway lists, as the published index marks a gateway that admits native
 /// joins. Without the mark no joiner dials a gateway natively, whatever
-/// [`SIM_NATIVE_GATEWAY_JOIN_PERCENT`] is. Off, as in the published index
-/// today, which marks no gateway: the field joins every gateway over UDP and
-/// connects natively only between peers. `SimNetwork::with_marked_gateways`
-/// runs the marked shape.
-pub(crate) const SIM_GATEWAYS_MARKED_NATIVE: bool = false;
+/// [`SIM_NATIVE_GATEWAY_JOIN_PERCENT`] is. On: simulations run the network
+/// as it will be once the index marks gateways (the native gateway join
+/// trial, then UDP removal), so joiners try a native gateway join first.
+/// The published index today marks no gateway, so the field still joins
+/// every gateway over UDP; `SimNetwork::with_unmarked_gateways` runs that
+/// shape, for a test whose premise is a UDP gateway join (#6492).
+pub(crate) const SIM_GATEWAYS_MARKED_NATIVE: bool = true;
 
 /// Band of loopback ports [`SimNetwork`] derives peer ports from.
 const SIM_PORT_BASE: u16 = 50000;
@@ -1730,6 +1765,10 @@ pub struct SimNetwork {
     /// reliability. See `test_get_reliability_diagnostic`. Opt in via
     /// [`wait_for_join_convergence_before_ops`](Self::wait_for_join_convergence_before_ops).
     wait_for_join_before_ops: Option<(f64, Duration)>,
+    /// Ring links that must all exist before any scheduled operation fires,
+    /// and the most virtual time to wait for them. See
+    /// [`wait_for_links_before_ops`](Self::wait_for_links_before_ops).
+    wait_for_links_before_ops: Option<(Vec<(NodeLabel, NodeLabel)>, Duration)>,
     /// Optional override for the delay the controlled-event client waits after
     /// triggering each scheduled operation before triggering the next one.
     /// `None` (default) uses the historical fixed 3s settle. A test whose
@@ -2027,6 +2066,7 @@ impl SimNetwork {
             skip_convergence_wait: false,
             churn_config: None,
             wait_for_join_before_ops: None,
+            wait_for_links_before_ops: None,
             controlled_op_interval: None,
             governance_config_override: None,
             // Fail-closed by default: pin the placement-migration (`SubscribeHint`)
@@ -2531,10 +2571,10 @@ impl SimNetwork {
 
     /// Leaves every gateway unmarked in each node's gateway list, as the
     /// published index is today: it marks no gateway native, so production
-    /// joins every gateway over UDP and goes native only between peers. The
-    /// simulation default today ([`SIM_GATEWAYS_MARKED_NATIVE`]); a test that
-    /// depends on that join path says so with this, so it keeps its shape if
-    /// the default ever marks gateways. Call before the simulation starts.
+    /// joins every gateway over UDP and goes native only between peers. Not
+    /// the simulation default ([`SIM_GATEWAYS_MARKED_NATIVE`] marks them); a
+    /// test whose premise is a UDP gateway join says so with this, with the
+    /// reason at the call site. Call before the simulation starts.
     #[cfg(any(test, feature = "testing"))]
     pub fn with_unmarked_gateways(&mut self) -> &mut Self {
         self.mark_gateways(false)
@@ -2544,8 +2584,10 @@ impl SimNetwork {
     /// published index marks a gateway that admits native joins, so joiners
     /// try a native join first at this release's `GATEWAY_NATIVE_JOIN_PERCENT`.
     /// The shape of a network once gateways are marked again (the native
-    /// gateway join trial, then UDP removal). Call before the simulation
-    /// starts.
+    /// gateway join trial, then UDP removal), and the simulation default
+    /// ([`SIM_GATEWAYS_MARKED_NATIVE`]); a test that depends on native
+    /// gateway joins says so with this, so it keeps its shape if the default
+    /// changes. Call before the simulation starts.
     #[cfg(any(test, feature = "testing"))]
     pub fn with_marked_gateways(&mut self) -> &mut Self {
         self.mark_gateways(true)
@@ -3249,6 +3291,26 @@ impl SimNetwork {
         // Clamp to [0, 1]: a fraction > 1.0 would make the target unreachable
         // and always burn the full `max_wait` before proceeding.
         self.wait_for_join_before_ops = Some((min_fraction.clamp(0.0, 1.0), max_wait));
+        self
+    }
+
+    /// Make `Self::run_controlled_simulation` wait, after any join barrier,
+    /// until every listed ring link exists (each node holds the other, by
+    /// public key, as a ring connection) before firing any scheduled
+    /// operation, polling once a virtual second. If `max_wait` passes first,
+    /// NO scheduled operation fires, and
+    /// [`ControlledSimulationResult::link_wait`] names the links still
+    /// missing. The caller must assert [`LinkWait::assert_formed`]: the run
+    /// itself still returns normally when the links never formed.
+    ///
+    /// For a test whose operation needs particular links in place: a join
+    /// barrier only counts peers with one ring connection.
+    pub fn wait_for_links_before_ops(
+        &mut self,
+        links: Vec<(NodeLabel, NodeLabel)>,
+        max_wait: Duration,
+    ) -> &mut Self {
+        self.wait_for_links_before_ops = Some((links, max_wait));
         self
     }
 
@@ -4356,9 +4418,10 @@ impl SimNetwork {
                 ..
             } in &gateways
             {
-                // Unmarked, as in today's published index: a default joiner
-                // joins the gateway over UDP. `with_marked_gateways` marks
-                // them.
+                // Marked by default (`SIM_GATEWAYS_MARKED_NATIVE`): a default
+                // joiner tries a native gateway join first.
+                // `with_unmarked_gateways` runs today's published index, which
+                // marks no gateway.
                 config.add_gateway(
                     InitPeerNode::new(peer_key_location.clone(), *location)
                         .with_native(SIM_GATEWAYS_MARKED_NATIVE),
@@ -6669,6 +6732,9 @@ impl SimNetwork {
         // `wait_for_join_convergence_before_ops`). Captured by value into the
         // client closure.
         let wait_for_join_before_ops = self.wait_for_join_before_ops;
+        let wait_for_links_before_ops = self.wait_for_links_before_ops.clone();
+        let link_record: Arc<std::sync::Mutex<Option<LinkWait>>> = Default::default();
+        let link_record_client = link_record.clone();
         let total_peers_expected = self.number_of_nodes + self.number_of_gateways;
         // Delay between triggering successive regular operations (default 3s).
         let controlled_op_interval = self
@@ -6752,6 +6818,59 @@ impl SimNetwork {
                     }
                     tokio::time::sleep(poll_interval).await;
                     waited += poll_interval;
+                }
+            }
+
+            // Optional link barrier: every listed link must exist before any
+            // operation fires. If the bound passes first, no operation fires.
+            if let Some((links, max_wait)) = wait_for_links_before_ops {
+                // A link exists when each end holds the other as a ring
+                // connection, matched by public key so another peer at the
+                // same location cannot stand in for it.
+                let missing_links = || -> Vec<(NodeLabel, NodeLabel)> {
+                    let ring = |label: &NodeLabel| {
+                        rings_for_client
+                            .get(label)
+                            .and_then(|slot| slot.lock().clone())
+                    };
+                    let holds = |holder: &crate::ring::Ring, peer: &crate::ring::Ring| {
+                        let key = peer.connection_manager.own_location().pub_key().clone();
+                        holder
+                            .connection_manager
+                            .get_connections_by_location()
+                            .values()
+                            .flatten()
+                            .any(|conn| *conn.location.pub_key() == key)
+                    };
+                    links
+                        .iter()
+                        .filter(|(a, b)| {
+                            !matches!(
+                                (ring(a), ring(b)),
+                                (Some(ra), Some(rb)) if holds(&ra, &rb) && holds(&rb, &ra)
+                            )
+                        })
+                        .cloned()
+                        .collect()
+                };
+                let mut waited = Duration::ZERO;
+                loop {
+                    let missing = missing_links();
+                    if missing.is_empty() || waited >= max_wait {
+                        let formed = missing.is_empty();
+                        tracing::info!(
+                            waited_secs = waited.as_secs(),
+                            ?missing,
+                            "controlled sim: link barrier ended"
+                        );
+                        *link_record_client.lock().unwrap() = Some(LinkWait { waited, missing });
+                        if !formed {
+                            return Ok(());
+                        }
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    waited += Duration::from_secs(1);
                 }
             }
 
@@ -6937,6 +7056,7 @@ impl SimNetwork {
             summarize_wasm_calls,
             zombie_sweep_observations,
             join_convergence: *join_record.lock().unwrap(),
+            link_wait: link_record.lock().unwrap().clone(),
         }
     }
 
@@ -10221,9 +10341,10 @@ mod tests {
     /// default simulation makes no native connect without the version ack):
     /// both shares pinned to the release constants (not 0, which hid every
     /// native-only bug from the suite, and not `None`, which would let a
-    /// change to how a node resolves its default move simulations), and no
-    /// gateway marked native, as in today's published index. The helpers
-    /// reach the configs they name.
+    /// change to how a node resolves its default move simulations), and every
+    /// gateway marked native, the index once gateways are marked (today's
+    /// index marks none; `with_unmarked_gateways` runs it). The helpers reach
+    /// the configs they name.
     #[tokio::test(flavor = "current_thread")]
     async fn default_simulation_runs_the_release_native_connect_config() {
         use crate::operations::connect::native::{
@@ -10245,8 +10366,8 @@ mod tests {
                 "{label}"
             );
             assert!(
-                config.gateways.iter().all(|gateway| !gateway.native),
-                "{label}: no gateway is marked native by default"
+                config.gateways.iter().all(|gateway| gateway.native),
+                "{label}: every gateway is marked native by default"
             );
         }
         let regular = &labels[1];
