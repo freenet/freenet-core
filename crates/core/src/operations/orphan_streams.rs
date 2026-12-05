@@ -465,6 +465,7 @@ impl OrphanStreamRegistry {
     ///   while waiting for the stream.
     /// - `OrphanStreamError::WaiterCancelled` if the waiter channel closed
     ///   locally.
+    ///
     /// `peer_addr` is the remote address of the peer that sent this stream,
     /// used to scope lookups and prevent StreamId collisions across peers.
     pub async fn claim_or_wait(
