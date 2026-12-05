@@ -10267,7 +10267,8 @@ fn test_relay_route_events_multihop() {
     // Two seeds, and the counters are summed over them: whether a given
     // seed's GETs pass through a relay moves with every change to the join
     // path. Measured at 88a5fc80b rebased on main 7cdebf325 (after #6625),
-    // `simulation_tests,testing`: a GET was relayed on 6 of seeds 0x..40 to
+    // and again at 7b1df67b0 (main fcdc9788d, after #6633 and #6634) with the
+    // same result, `simulation_tests,testing`: a GET was relayed on 6 of seeds 0x..40 to
     // 0x..47 (not on 0x..40 or 0x..43); before #6625 on all 8. Run in
     // sequence in one process, as here, 0x..41 and 0x..42 each relayed 3 GETs
     // and 1 PUT.
@@ -15224,8 +15225,8 @@ fn test_terminal_advertisement_consult_closes_get_dead_end() {
             .collect(),
         // The links are up within 5 s on seeds 0x..0005 to 0x..0009 (after
         // #6576); on this seed, after #6576, the host's link to node 3 took
-        // 90 s, and at 6d68686eb (after #6618) all four were up in 5 s. The
-        // wait is logged below.
+        // 90 s, and at 6d68686eb (after #6618) and 7b1df67b0 (after #6633)
+        // all four were up in 5 s. The wait is logged below.
         Duration::from_secs(180),
     );
 
@@ -25265,7 +25266,8 @@ fn test_quic_native_gateway_join_without_admission_falls_back_to_udp() {
 /// transport and 1 is a setup the acceptor refused as `Full`, which decides
 /// UDP (`decision_causes`). A native gateway join is a native setup too, but
 /// follows no decision, so it is not in `treated`: measured at 88a5fc80b
-/// rebased on main 7cdebf325 (after #6625), 72 native dials were two for each
+/// rebased on main 7cdebf325 (after #6625) and again at 7b1df67b0 (main
+/// fcdc9788d, after #6633 and #6634), 72 native dials were two for each
 /// of the 28 decided setups plus one for each of 16 native gateway joins.
 #[test_log::test]
 fn test_quic_native_at_the_shipped_percent_decides_most_pairs_native() {
@@ -25634,7 +25636,9 @@ fn test_quic_native_gateway_join_dead_before_a_frame_goes_legacy_next() {
 /// send their CONNECTs, which every change to the join path moves, so both
 /// callers pass sets and require the property of at least one run.
 ///
-/// Swept at 88a5fc80b rebased on main 7cdebf325 (after #6625), in the
+/// Swept at 88a5fc80b rebased on main 7cdebf325 (after #6625), and again at
+/// 7b1df67b0 (main fcdc9788d, after #6633 and #6634) under the pinned test's
+/// network name with the same figures, in the
 /// `simulation_tests,testing` build, seeds 0x...F1 to 0x...120, every regular
 /// index 2 to 9 (0 and 1 are the gateways; 384 runs): rescues were 0 in 105, 1
 /// in 187, 2 in 80, 3 in 11 and 4 in 1, and 46 of the 48 seeds had a run with
@@ -25752,7 +25756,7 @@ fn test_quic_native_broken_acceptor_is_rescued_and_others_stay_native() {
 /// second: at least one must reach three rescues, and at least one must
 /// decide native after its second rescue, so a rule that demotes a node on its
 /// second rescue fails here. Measured in the `simulation_tests,testing`
-/// build: 0114 node 7 made 4 rescues and 5 native decisions; 0103 node 4,
+/// build, at 7b1df67b0 under this test's network name: 0114 node 7 made 4 rescues and 5 native decisions; 0103 node 4,
 /// 0107 node 3 and 0108 node 2 made 3, with 2, 1 and 1 native decisions after
 /// the second.
 ///
@@ -26410,8 +26414,9 @@ fn test_quic_native_without_frames_keeps_udp() {
     // with the hybrid group and without it. Re-measured at 0e421e211 (main
     // 6c51f3ea5, after #6618, `simulation_tests,testing`) with native gateway
     // joins, seeds 0x..F0 to 0x..12F: all 64 held the premise and passed
-    // every assertion below, and again at 88a5fc80b rebased on main 7cdebf325
-    // (after #6625), so on native gateway joins the premise check never
+    // every assertion below, again at 88a5fc80b rebased on main 7cdebf325
+    // (after #6625), and again at 7b1df67b0 (main fcdc9788d, after #6633 and
+    // #6634), so on native gateway joins the premise check never
     // fires. The check itself is pinned on UDP gateway joins by
     // `test_quic_native_without_frames_premise_check_sees_native_first`.
     for (run_id, seed, quic_delay, intro_delay) in [(0u8, 0x0059_40A5_00F2u64, Some(600), None)] {
@@ -29551,7 +29556,8 @@ fn run_put_stop_sim_with(
     // after #6618, `simulation_tests,testing`): 11 of 17 unmarked and 12 of
     // 17 marked. Re-measured at 88a5fc80b rebased on main 7cdebf325 (after
     // #6625, same build): 16 of 17 unmarked (0x6D570007 misses) and 10 of 17
-    // marked; 0x6D570016 at 1.2 MB reaches it both ways. The misses are
+    // marked; 0x6D570016 at 1.2 MB reaches it both ways. The same at
+    // 7b1df67b0 (main fcdc9788d, after #6633 and #6634). The misses are
     // tracked in #6603.
     sim.with_unmarked_gateways();
     sim.disable_placement_migration();

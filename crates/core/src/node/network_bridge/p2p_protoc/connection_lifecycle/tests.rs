@@ -6086,8 +6086,9 @@ macro_rules! joiners_behind_one_address_test {
             // both test builds (the CI unit job's features and
             // `simulation_tests,testing`). 20 keeps two steps clear of that
             // edge and stays below 25, where the nearest-neighbour lattice
-            // would switch on. Re-measured after #6618 (0e421e211) and after
-            // #6625 (88a5fc80b rebased on main 7cdebf325): at 20 every seed
+            // would switch on. Re-measured after #6618 (0e421e211), after
+            // #6625 (88a5fc80b rebased on main 7cdebf325) and at 7b1df67b0
+            // (main fcdc9788d, after #6633 and #6634): at 20 every seed
             // below, and seeds 4 and 5, joined in 10 s with 9 to 12 evictions,
             // at most one per joiner, in both builds. The 60 s bound is six
             // times the 10 s measured at 18 and 20 and below the 90 to 105 s
@@ -8125,9 +8126,9 @@ fn join_time_budget(nodes: usize, budget: usize) -> Duration {
 /// and `simulation_tests,testing`) take different trajectories, so each
 /// variant's doc gives both, in that order. Only the CI unit build's figures
 /// matter for CI: these are lib tests, which only the Unit & Integration job
-/// runs. Measured at 4e39cdee3 (main 9d1d496ec, after #6625 and #6627), with
-/// each test under its own network name as it runs now, unless a commit is
-/// named.
+/// runs. Measured at 4e39cdee3 (main 9d1d496ec, after #6625 and #6627) and
+/// again at 7b1df67b0 (main fcdc9788d, after #6625, #6633 and #6634), with the same figures, each test under its own network
+/// name as it runs now, unless a commit is named.
 fn joiners_behind_one_address_recover_from_saturation(
     name: &'static str,
     seeds: &[u64],
