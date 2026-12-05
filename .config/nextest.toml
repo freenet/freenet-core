@@ -224,6 +224,17 @@ filter = "test(test_quic_data_ramp_stops_against_a_node_on_the_default_off_relea
 slow-timeout = { period = "180s", terminate-after = 2 }
 retries = 0
 
+# Saturation on UDP gateway joins (#6492, connection_lifecycle tests): five
+# seeds in one test, because its premise is over the set (the slowest seed must
+# take longer than 95 s). Deterministic direct-runner simulations, so
+# retries = 0. Measured on nova: 98 to 153 s alone across both builds; in a
+# full `--lib` run at load average 34 on 16 cores it was killed at 240 s once and took
+# 339 s once. Cap: 600 s.
+[[profile.ci.overrides]]
+filter = "test(joiners_behind_one_address_recover_from_saturation_on_udp_gateway_joins)"
+slow-timeout = { period = "300s", terminate-after = 2 }
+retries = 0
+
 [profile.nightly]
 # Nightly tests run longer by design; no retries since failures need investigation.
 retries = 0
