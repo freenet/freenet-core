@@ -260,7 +260,7 @@ stop_service() {
             ;;
         launchd)
             # macOS launchd support
-            if launchctl list | grep -q "$SERVICE_NAME" 2>/dev/null; then
+            if launchd_has_service; then
                 echo -n "  Stopping launchd service... "
                 if [[ "$DRY_RUN" == "true" ]]; then
                     echo "[DRY RUN]"
@@ -283,33 +283,63 @@ stop_service() {
     esac
 }
 
-# unit_is_loaded <unit>: true iff systemd has the unit loaded (LoadState=loaded).
+# unit_is_loaded <unit>: ask systemd whether <unit> is loaded and usable.
 #
-# Replaces `systemctl list-unit-files X | grep -q X`: under `set -o pipefail`
+# Return codes (callers MUST handle all four; 3 is never "absent"):
+#   0  LoadState=loaded
+#   1  LoadState=not-found: definitively no such unit (returned at once)
+#   2  the unit exists but cannot be used (masked, bad-setting, error, merged,
+#      stub...): returned at once, UNIT_CHECK_DETAIL names the LoadState
+#   3  UNKNOWN: systemctl kept failing or printed nothing after all retries
+# UNIT_CHECK_DETAIL always holds a human-readable reason after a non-zero return.
+#
+# Replaces `systemctl list-unit-files X | grep -q X`. Under `set -o pipefail`
 # `grep -q` exits on the first match, systemctl can die of SIGPIPE (141) before
 # finishing its output, and pipefail turned that into "unit not found" for a
-# unit that exists (0.2.172 deploy, 2026-12-05; 0.2.167, 2026-11-26). Also,
-# `2>/dev/null` hid any transient systemctl error. This is a single, unpiped
-# query; a definitive "not-found" answer returns immediately, any other
-# non-"loaded" answer (empty, error text) is logged and retried.
-# UNIT_CHECK_RETRIES / UNIT_CHECK_RETRY_SLEEP tune the retry (tests set sleep 0).
+# unit that exists (the v0.2.172 and v0.2.167 rollouts). `2>/dev/null` also hid
+# any transient systemctl error. This is ONE unpiped query. Only stdout is
+# compared; stderr is kept apart and only logged. UNIT_CHECK_RETRIES (min 1,
+# default 3) and UNIT_CHECK_RETRY_SLEEP (default 1s) tune the retry.
 unit_is_loaded() {
-    local unit="$1" out="" rc=0 attempt
+    local unit="$1" out="" err="" rc=0 attempt errf
     local tries="${UNIT_CHECK_RETRIES:-3}"
+    [[ "$tries" =~ ^[0-9]+$ ]] && ((tries >= 1)) || tries=1
+    errf=$(mktemp 2>/dev/null) || errf=/dev/null
+    UNIT_CHECK_DETAIL=""
     for ((attempt = 1; attempt <= tries; attempt++)); do
         rc=0
-        out=$(systemctl show -p LoadState --value "$unit" 2>&1) || rc=$?
+        out=$(systemctl show -p LoadState --value "$unit" 2>"$errf") || rc=$?
+        err=$(head -c 400 "$errf" 2>/dev/null | tr '\n\r' '  ' || true)
         out="${out//[$'\r\n']/ }"
-        if [[ $rc -eq 0 && "$out" == "loaded" ]]; then
-            return 0
+        if [[ $rc -eq 0 ]]; then
+            case "$out" in
+                loaded) [[ "$errf" == /dev/null ]] || rm -f "$errf"; return 0 ;;
+                not-found)
+                    [[ "$errf" == /dev/null ]] || rm -f "$errf"
+                    UNIT_CHECK_DETAIL="LoadState=not-found"
+                    return 1 ;;
+                masked | bad-setting | error | merged | stub)
+                    [[ "$errf" == /dev/null ]] || rm -f "$errf"
+                    UNIT_CHECK_DETAIL="LoadState=$out (the unit exists but cannot be used)"
+                    echo "  unit_is_loaded($unit): $UNIT_CHECK_DETAIL" >&2
+                    return 2 ;;
+            esac
         fi
-        if [[ $rc -eq 0 && "$out" == "not-found" ]]; then
-            return 1
-        fi
-        echo "  unit_is_loaded($unit): attempt $attempt/$tries got rc=$rc output='$out'" >&2
+        UNIT_CHECK_DETAIL="systemctl show rc=$rc stdout='$out' stderr='$err'"
+        echo "  unit_is_loaded($unit): attempt $attempt/$tries: $UNIT_CHECK_DETAIL" >&2
         if ((attempt < tries)); then sleep "${UNIT_CHECK_RETRY_SLEEP:-1}"; fi
     done
-    return 1
+    [[ "$errf" == /dev/null ]] || rm -f "$errf"
+    return 3
+}
+
+# launchd_has_service: is $SERVICE_NAME known to launchctl? Captures the list
+# first: `launchctl list | grep -q` under pipefail reads a present service as
+# absent when grep exits before launchctl finishes writing (SIGPIPE).
+launchd_has_service() {
+    local listing
+    listing=$(launchctl list 2>/dev/null) || true
+    grep -q "$SERVICE_NAME" <<<"$listing"
 }
 
 start_service() {
@@ -318,7 +348,13 @@ start_service() {
     case "$SERVICE_MANAGER" in
         systemd)
             # Check if unit file exists by querying systemctl directly
-            if unit_is_loaded "$service_arg.service"; then
+            local unit_rc=0
+            unit_is_loaded "$service_arg.service" || unit_rc=$?
+            if [[ $unit_rc -ge 2 ]]; then
+                echo "  ❌ Cannot start $service_arg: $UNIT_CHECK_DETAIL"
+                return 1
+            fi
+            if [[ $unit_rc -eq 0 ]]; then
                 echo -n "  Starting systemd service ($service_arg)... "
                 if [[ "$DRY_RUN" == "true" ]]; then
                     echo "[DRY RUN]"
@@ -337,7 +373,7 @@ start_service() {
             fi
             ;;
         launchd)
-            if launchctl list | grep -q "$SERVICE_NAME" 2>/dev/null; then
+            if launchd_has_service; then
                 echo -n "  Starting launchd service... "
                 if [[ "$DRY_RUN" == "true" ]]; then
                     echo "[DRY RUN]"
@@ -373,8 +409,14 @@ verify_service() {
             # cannot be confirmed running — reporting success here is exactly
             # the false-success class that left nova "deployed" with a dead
             # gateway on 2026-06-18 (#4492).
-            if ! unit_is_loaded "$service_arg.service"; then
+            local unit_rc=0
+            unit_is_loaded "$service_arg.service" || unit_rc=$?
+            if [[ $unit_rc -eq 1 ]]; then
                 echo "  ⚠️  Service unit file not found for $service_arg; cannot verify it is running"
+                echo "     This deploy CANNOT be confirmed — treating as a verification failure."
+                return 1
+            elif [[ $unit_rc -ne 0 ]]; then
+                echo "  ⚠️  Cannot determine the state of $service_arg.service: $UNIT_CHECK_DETAIL"
                 echo "     This deploy CANNOT be confirmed — treating as a verification failure."
                 return 1
             fi
@@ -436,8 +478,9 @@ verify_service() {
                         # wildcard, and `freenet-gateway.service` does not match
                         # a sibling like `freenet-gateway-hector.service` (the
                         # `-` vs `.` boundary differs).
-                        if sudo cat "/proc/$candidate_pid/cgroup" 2>/dev/null \
-                            | grep -qF "$service_arg.service"; then
+                        local candidate_cgroup
+                        candidate_cgroup=$(sudo cat "/proc/$candidate_pid/cgroup" 2>/dev/null || true)
+                        if grep -qF "$service_arg.service" <<<"$candidate_cgroup"; then
                             freenet_pid="$candidate_pid"
                             break
                         fi

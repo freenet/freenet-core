@@ -101,7 +101,7 @@ export PATH="$TMP/bin:$PATH"
 # $3=mainpid.
 write_systemctl() {
     local active_exit="$1" unit_found="$2" mainpid="$3"
-    local unit_line=""
+    local unit_line=":"
     [[ "$unit_found" == "true" ]] && unit_line='echo "freenet-gateway.service enabled"'
     cat > "$TMP/bin/systemctl" <<EOF
 #!/bin/bash
@@ -113,15 +113,17 @@ case "\$1" in
   # Legacy query (the old list-unit-files|grep -q form): emit the line, then die
   # of SIGPIPE like systemctl does when grep -q closes the pipe early. Any code
   # still using that form sees status 141 under pipefail => false negative.
-  list-unit-files) $unit_line ; kill -PIPE \$\$ ;;
+  list-unit-files) $unit_line ; trap - PIPE; kill -PIPE \$\$ ;;
   is-enabled) exit 1 ;;
   show)
     if [[ "\$*" == *LoadState* ]]; then
       n=\$(cat "$TMP/loadstate-calls" 2>/dev/null || echo 0); n=\$((n+1)); echo \$n > "$TMP/loadstate-calls"
       if [[ -f "$TMP/loadstate-fail-first" && \$n -le \$(cat "$TMP/loadstate-fail-first") ]]; then
-        echo "Failed to connect to bus: transient" ; exit 1
+        echo "Failed to connect to bus: transient" >&2 ; exit 1
       fi
-      if [[ "$unit_found" == "true" ]]; then echo loaded; else echo not-found; fi
+      [[ -f "$TMP/loadstate-stderr" ]] && cat "$TMP/loadstate-stderr" >&2
+      if [[ -f "$TMP/loadstate-value" ]]; then cat "$TMP/loadstate-value"
+      elif [[ "$unit_found" == "true" ]]; then echo loaded; else echo not-found; fi
       exit 0
     fi
     echo "$mainpid" ;;
@@ -207,7 +209,7 @@ else
 fi
 
 # ── unit check survives SIGPIPE-style systemctl and one transient failure ──
-# 2026-12-05: `systemctl list-unit-files | grep -q` under pipefail reported a
+# v0.2.172 rollout: `systemctl list-unit-files | grep -q` under pipefail reported a
 # present unit as missing. The stub's list-unit-files dies of SIGPIPE; a
 # single-query LoadState check is unaffected.
 export UNIT_CHECK_RETRY_SLEEP=0
@@ -230,15 +232,65 @@ else
     fail "unit check: a single transient systemctl failure must be retried (got $rc)"
 fi
 
+# Persistent failure = UNKNOWN: bounded retries (exactly 3 calls, the first
+# failing start_service aborts the deploy), logs systemctl's stderr, and must
+# NOT claim the unit file is missing.
 rm -f "$TMP/loadstate-calls"; echo 99 > "$TMP/loadstate-fail-first"
 write_systemctl 0 true 4242
 rc=$(run_deploy)
-if [[ "$rc" != "0" ]] && grep -q "Failed to connect to bus: transient" "$TMP/last-output"; then
-    pass "unit check: persistent failure still fails and logs systemctl's actual output"
+if [[ "$rc" != "0" ]] && grep -q "Failed to connect to bus: transient" "$TMP/last-output" \
+    && [[ "$(cat "$TMP/loadstate-calls")" == "3" ]] && ! grep -q "unit file not found" "$TMP/last-output"; then
+    pass "unit check: persistent failure = unknown: 3 bounded tries, real output logged, not reported as 'not found'"
 else
-    fail "unit check: persistent failure must exit non-zero and log the systemctl output (got $rc)"
+    fail "unit check: persistent failure must be bounded (3 calls), logged, non-zero and not 'not found' (rc=$rc calls=$(cat "$TMP/loadstate-calls" 2>/dev/null))"
 fi
-rm -f "$TMP/loadstate-calls" "$TMP/loadstate-fail-first"
+rm -f "$TMP/loadstate-fail-first"
+
+# UNIT_CHECK_RETRIES=0 still makes one attempt.
+rm -f "$TMP/loadstate-calls"; echo 99 > "$TMP/loadstate-fail-first"
+rc=$(UNIT_CHECK_RETRIES=0 run_deploy)
+if [[ "$rc" != "0" && "$(cat "$TMP/loadstate-calls")" == "1" ]]; then
+    pass "unit check: UNIT_CHECK_RETRIES=0 makes exactly one attempt"
+else
+    fail "unit check: UNIT_CHECK_RETRIES=0 should make one attempt (rc=$rc calls=$(cat "$TMP/loadstate-calls" 2>/dev/null))"
+fi
+rm -f "$TMP/loadstate-fail-first"
+
+# stderr noise next to a successful exit must not be mistaken for a bad state.
+rm -f "$TMP/loadstate-calls"; echo "Warning: unit file changed on disk, run daemon-reload" > "$TMP/loadstate-stderr"
+rc=$(run_deploy)
+if [[ "$rc" == "0" && "$(cat "$TMP/loadstate-calls")" == "2" ]]; then
+    pass "unit check: stderr noise with exit 0 still reads as loaded (no retries)"
+else
+    fail "unit check: stderr noise must not turn 'loaded' into a failure (rc=$rc calls=$(cat "$TMP/loadstate-calls" 2>/dev/null))"
+fi
+rm -f "$TMP/loadstate-stderr"
+
+# not-found is definitive: no retry (one call from start_service, one from
+# verify_service), and it keeps its own message.
+rm -f "$TMP/loadstate-calls"
+write_systemctl 0 false 4242
+rc=$(run_deploy)
+if [[ "$rc" != "0" && "$(cat "$TMP/loadstate-calls")" == "2" ]] && grep -q "unit file not found" "$TMP/last-output"; then
+    pass "unit check: not-found is not retried and keeps the 'not found' message"
+else
+    fail "unit check: not-found must return at once (rc=$rc calls=$(cat "$TMP/loadstate-calls" 2>/dev/null))"
+fi
+
+# masked / bad-setting / error: the unit exists but is unusable. Return at once
+# (one call: start_service aborts the deploy) with an accurate message.
+for st in masked bad-setting error; do
+    rm -f "$TMP/loadstate-calls"; echo "$st" > "$TMP/loadstate-value"
+    write_systemctl 0 true 4242
+    rc=$(run_deploy)
+    if [[ "$rc" != "0" && "$(cat "$TMP/loadstate-calls")" == "1" ]] \
+        && grep -q "LoadState=$st" "$TMP/last-output" && ! grep -q "unit file not found" "$TMP/last-output"; then
+        pass "unit check: LoadState=$st returns at once with an accurate message"
+    else
+        fail "unit check: LoadState=$st must fail at once, not as 'not found' (rc=$rc calls=$(cat "$TMP/loadstate-calls" 2>/dev/null))"
+    fi
+done
+rm -f "$TMP/loadstate-calls" "$TMP/loadstate-value"
 write_systemctl 0 true 4242
 
 # ── active but no running freenet process → failure (exit 1) ─────────
