@@ -8084,13 +8084,23 @@ join_liveness_test! {
 /// changed with every recent change to the join path (#6576, #6618, #6625),
 /// and a single seed chosen to meet a premise stopped meeting it each time.
 ///
+/// Main bounded the join time with `join_time_budget`, derived from the
+/// production backoff schedule (363 s for 24 joiners and a budget of 8). The
+/// fixed windows and eviction caps the callers pass stand in for it until
+/// #6626 (an evicted native joiner re-dials and evicts the next) is fixed;
+/// after that the native variant should get a derived bound and a total
+/// eviction bound again.
+///
 /// Every node gets the same transient budget, so the total is summed over
 /// every node; the most evictions of one joiner are read at the gateway.
 ///
 /// The two builds that run this crate's tests (the CI unit job's features,
 /// and `simulation_tests,testing`) take different trajectories, so each
-/// variant's doc gives both, in that order. Measured at 88a5fc80b rebased on
-/// main 7cdebf325 (after #6625) unless a commit is named.
+/// variant's doc gives both, in that order. Only the CI unit build's figures
+/// matter for CI: these are lib tests, which only the Unit & Integration job
+/// runs. Measured at 4e39cdee3 (main 9d1d496ec, after #6625 and #6627), with
+/// each test under its own network name as it runs now, unless a commit is
+/// named.
 fn joiners_behind_one_address_recover_from_saturation(
     name: &'static str,
     seeds: &[u64],
@@ -8140,24 +8150,26 @@ fn joiners_behind_one_address_recover_from_saturation(
         .collect()
 }
 
-/// No bound on total evictions; a loose bound on the evictions of one joiner.
-/// With native gateway joins an eviction closes the joiner's connection, so it
+/// No bound on total evictions; a bound on the evictions of one joiner. With
+/// native gateway joins an eviction closes the joiner's connection, so it
 /// re-dials after its backoff and evicts the next unpromoted joiner while the
 /// budget stays full (#6626), and the tail has moved with unrelated changes:
 /// seed 2 went from 155 s, 43 evictions, at most 3 of one joiner, to 215 s,
 /// 69, 4 after #6576, and to 905 s, 287, 16 after #6618 in the CI build.
-/// After #6625 seeds 1 to 4 join in 35 s with 9 to 14 evictions and at most 1
-/// of one joiner, and seed 5 in 100 s, 33, 2; in the other build seeds 1 to 3
-/// take 35 s, seed 4 215 s, 64, 4 and seed 5 175 s, 61, 4. The window is the
-/// one used when a single seed took 500 s; the per-joiner bound of 30 is
-/// about twice the most ever seen (16), so a joiner evicted without end still
+/// Now, seeds 1 to 4 join in 35 s with 9 to 14 evictions and at most 1 of one
+/// joiner, and seed 5 in 100 s, 33, 2; in the other build seeds 1 to 3 take
+/// 35 s, seed 4 215 s, 64, 4 and seed 5 175 s, 61, 4. The window is the one
+/// used when a single seed took 500 s. The per-joiner bound of 12 is three
+/// times the most seen now (4), so the #6618-era storm (16 of one joiner)
 /// fails. Premise: at max_connections 20 every one of these seeds joins in
-/// 10 s in both builds, so each saturated run must take longer than 20 s
-/// (35 s at the fastest).
+/// 10 s in both builds, so each saturated run must take longer than 20 s; the
+/// fastest takes 35 s.
 ///
 /// One test per seed, so they run in parallel: five saturated runs in one
 /// test took 196 s of wall time in the CI build, close to the 240 s the CI
-/// profile allows a test.
+/// profile allows a test. One seed takes 16 to 41 s in the CI build (seed 5
+/// the longest) at load average 16 on 16 cores, and up to 130 s (seed 4) in
+/// the other build at load average 30.
 macro_rules! saturation_native_test {
     ($($test:ident: $seed:expr),+ $(,)?) => {$(
         #[test]
@@ -8169,7 +8181,7 @@ macro_rules! saturation_native_test {
                 false,
                 Duration::from_secs(1500),
                 None,
-                30,
+                12,
             );
             assert!(
                 joined[0] > Duration::from_secs(20),
@@ -8190,20 +8202,21 @@ saturation_native_test! {
 }
 
 /// Today's production join path until gateways are marked native, over seeds
-/// 1 to 5 in one test, because its premise is over the set (114 s of wall
-/// time in the CI build). Over UDP an eviction is silent, so evictions stay
-/// few: after #6625, 7 to 8 per run and
-/// at most 1 of one joiner in the CI build, 7 to 15 and at most 2 in the other.
-/// The bounds per run are twice those (30 and 4). Seeds 1 to 5 joined in
-/// 100, 125, 105, 65 and 100 s, or 225, 100, 105, 60 and 70 s; the 540 s
-/// window is more than twice the slowest.
+/// 1 to 5 in one test, because its premise is over the set (120 s of wall
+/// time in the CI build; see `.config/nextest.toml` for its cap). Over UDP an
+/// eviction is silent, so evictions stay few: 6 to 8 per run and at most 1 of
+/// one joiner in the CI build, 6 to 15 and at most 2 in the other. The bounds
+/// per run (30 and 4) are twice the most seen in either build. Seeds 1 to 5
+/// joined in 100, 70, 85, 65 and 90 s, or 225, 220, 85, 100 and 90 s; the
+/// 540 s window is more than twice the slowest.
 ///
 /// Saturation does not always slow a UDP-joined ring: unsaturated, at
-/// max_connections 20, these seeds join in 65 to 70 s in both builds, because
-/// UDP gateway joins are slow anyway, and seed 4 saturated joined at 60 to
-/// 65 s. So the premise is over the set: the slowest seed must take longer
-/// than 95 s, which the slowest run (125 s or 225 s) clears by 30 s and the
-/// unsaturated runs miss by 25 s.
+/// max_connections 20, these seeds join in 60 to 70 s in both builds, because
+/// UDP gateway joins are slow anyway, and saturated seeds 2 and 4 joined in 70
+/// and 65 s in the CI build. So the premise is over the set: at least two
+/// seeds must take longer than 75 s. No unsaturated run does (70 s at most);
+/// in the CI build three saturated seeds do, the second slowest at 90 s, and
+/// in the other build all five.
 #[test]
 fn joiners_behind_one_address_recover_from_saturation_on_udp_gateway_joins() {
     let joined = joiners_behind_one_address_recover_from_saturation(
@@ -8214,10 +8227,13 @@ fn joiners_behind_one_address_recover_from_saturation_on_udp_gateway_joins() {
         Some(30),
         4,
     );
-    let slowest = joined.iter().max().copied().unwrap_or_default();
+    let slow = joined
+        .iter()
+        .filter(|t| **t > Duration::from_secs(75))
+        .count();
     assert!(
-        slowest > Duration::from_secs(95),
-        "premise: the slowest saturated run forms slower than 95 s (join times {joined:?}), \
-         or no seed reached the saturated shape"
+        slow >= 2,
+        "premise: at least two saturated runs form slower than 75 s (join times {joined:?}), \
+         or the seeds no longer reach the saturated shape"
     );
 }

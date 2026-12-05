@@ -1170,7 +1170,10 @@ fn test_same_seed_same_trace_with_native_connects() {
             sim.with_transport_quic("prefer");
             sim.with_release_native_share();
         });
-        assert!(native > 0, "{name}: premise: native connections formed");
+        assert!(
+            native > 0,
+            "{name}: premise: native connections formed between peers"
+        );
         trace
     };
     let names: Vec<String> = (1..=RUNS).map(|i| format!("native-det-run{i}")).collect();
@@ -1206,7 +1209,8 @@ fn assert_same_traces(trace: impl Fn(&str) -> Vec<String>, names: &[&str]) {
 /// One gateway and 9 nodes on the turmoil runner, `configure` applied: four
 /// contracts PUT and subscribed, then `rounds` rounds of an UPDATE and two
 /// GETs, one operation every 2 s. Returns every event's kind, transaction and
-/// peer in order, and how many native connections formed.
+/// peer in order, and how many native connections between regular nodes were
+/// held when the run ended.
 fn busy_sim_trace(
     name: &str,
     seed: u64,
@@ -1224,6 +1228,12 @@ fn busy_sim_trace(
         let native = sim.native_wire_trace();
         (sim, logs_handle, native)
     });
+    let gateways: std::collections::BTreeSet<SocketAddr> = sim
+        .all_node_addresses()
+        .iter()
+        .filter(|(label, _)| label.is_gateway())
+        .map(|(_, addr)| *addr)
+        .collect();
     let contracts: Vec<_> = (0..CONTRACTS)
         .map(|i| SimOperation::create_test_contract(0x60 + i))
         .collect();
@@ -1296,7 +1306,7 @@ fn busy_sim_trace(
             .map(|log| format!("{} {} {}", log.kind.variant_name(), log.tx, log.peer_id))
             .collect()
     });
-    (trace, native.native_established())
+    (trace, native_peer_links(&native, &gateways, None) as u64)
 }
 
 /// **STRICT** determinism test: verifies that same seed produces EXACTLY identical events.
@@ -10182,12 +10192,14 @@ fn test_relay_route_events_multihop() {
         SimOperation, register_crdt_contract,
     };
 
-    // Three seeds, and the counters are summed over them: whether a given
+    // Two seeds, and the counters are summed over them: whether a given
     // seed's GETs pass through a relay moves with every change to the join
     // path. Measured at 88a5fc80b rebased on main 7cdebf325 (after #6625),
     // `simulation_tests,testing`: a GET was relayed on 6 of seeds 0x..40 to
-    // 0x..47 (not on 0x..40 or 0x..43). Before #6625 it was 8 of 8.
-    const SEEDS: [u64; 3] = [0xC0DE_B0CA_0040, 0xC0DE_B0CA_0041, 0xC0DE_B0CA_0042];
+    // 0x..47 (not on 0x..40 or 0x..43); before #6625 on all 8. Run in
+    // sequence in one process, as here, 0x..41 and 0x..42 each relayed 3 GETs
+    // and 1 PUT.
+    const SEEDS: [u64; 2] = [0xC0DE_B0CA_0041, 0xC0DE_B0CA_0042];
 
     let get_route_baseline = RELAY_GET_ROUTE_EVENT_COUNT.load(Ordering::SeqCst);
     let put_route_baseline = RELAY_PUT_ROUTE_EVENT_COUNT.load(Ordering::SeqCst);
@@ -10212,7 +10224,8 @@ fn test_relay_route_events_multihop() {
                 // relay. Measured after #6618 on seeds 0x..40 to 0x..47: at 6 a GET
                 // was relayed on all 8 (every node joined on 4 of them); at 7 on 6
                 // of 8; at 8 on 1 of 4; at one slot per peer (16) on 1 of 8, the
-                // mesh being dense enough that GETs resolve in one hop. Below one
+                // mesh being dense enough that GETs resolve in one hop. After
+                // #6625, at 6 on 6 of 8 (see SEEDS above). Below one
                 // slot per peer a late joiner can be shut out (#6599), which this
                 // test does not need: it asserts only that the hooks fire, NOT that
                 // every GET resolves or every node joins.
@@ -13702,9 +13715,11 @@ fn run_get_retry_single_host(network_name: &str, silence: SingleHostSilence) {
         "the host still holds the seeded contract"
     );
     if !udp_connect {
+        let gateways = std::collections::BTreeSet::from([gateway_addr]);
         assert!(
-            native_trace.native_established() > 0,
-            "premise: the native arm must form native connections, or it repeats the UDP arm"
+            native_peer_links(&native_trace, &gateways, None) > 0,
+            "premise: the native arm must form native connections between peers, or it \
+             repeats the UDP arm"
         );
     }
     assert!(
@@ -24993,6 +25008,47 @@ fn native_shorts_sent(upgrades: &freenet::dev_tool::QuicUpgradeTrace) -> usize {
         .count()
 }
 
+/// Short messages sent on a native path between two regular nodes: a native
+/// gateway join gives a native path too, so [`native_shorts_sent`] alone says
+/// nothing about paths between peers.
+fn native_peer_shorts_sent(
+    upgrades: &freenet::dev_tool::QuicUpgradeTrace,
+    gateways: &std::collections::BTreeSet<SocketAddr>,
+) -> usize {
+    upgrades
+        .records()
+        .iter()
+        .filter(|r| {
+            r.session == 0
+                && !gateways.contains(&r.node)
+                && !gateways.contains(&r.peer)
+                && r.what.starts_with("sent a short on the path: Sent")
+        })
+        .count()
+}
+
+/// Native connections held between two regular nodes when the run ended, as
+/// (node, peer) entries, leaving out any entry of `skip`. With gateways
+/// marked, each native gateway join is counted by `native_established` as an
+/// established native dial, so that total says nothing about connections
+/// between peers; this does.
+fn native_peer_links(
+    t: &freenet::dev_tool::NativeWireTrace,
+    gateways: &std::collections::BTreeSet<SocketAddr>,
+    skip: Option<SocketAddr>,
+) -> usize {
+    t.transports()
+        .into_iter()
+        .filter(|((own, peer), native)| {
+            *native
+                && !gateways.contains(own)
+                && !gateways.contains(peer)
+                && skip != Some(*own)
+                && skip != Some(*peer)
+        })
+        .count()
+}
+
 /// Every acceptor decision that was UDP although its pair was in the slice
 /// came from a refused setup (the acceptor had no room), and from nothing
 /// else. In particular none is `not_ready` or `outside_slice`: nothing lowers
@@ -25041,10 +25097,13 @@ fn test_quic_native_connections_form_and_carry_messages() {
     });
     log_native_connect("on", &run);
     let t = &run.wire.trace;
-    assert!(t.native_established() > 0, "native connections formed");
     assert!(
-        native_shorts_sent(&run.upgrades) > 0,
-        "messages went over native paths"
+        native_peer_links(t, &run.gateways, None) > 0,
+        "native connections formed between peers"
+    );
+    assert!(
+        native_peer_shorts_sent(&run.upgrades, &run.gateways) > 0,
+        "messages went over native paths between peers"
     );
     assert_eq!(
         t.native_failures_without_fallback(),
@@ -25115,40 +25174,45 @@ fn test_quic_native_gateway_join_without_admission_falls_back_to_udp() {
 /// The shipped default: no override, so each node runs this release's
 /// `QUIC_NATIVE_PERCENT` (100) with its endpoint up. Native-decided and
 /// UDP-decided connects coexist in one mesh, and every node joins. The treated
-/// share is read from the sim: each native pair is two native dials
-/// (`established + failed`, one per side), against `joiner_decisions` decided
-/// joins, which differs from the decision share: seeded, 28 of 35 decisions
-/// are native, 6 are pairs that already held a transport and 1 is a setup
-/// the acceptor refused as `Full`, which decides UDP (`decision_causes`),
-/// while `treated` is half the native dials that followed a decision (each
-/// pair is two dials, established or failed), so the read share is
-/// `treated / decided`, not the 28/35 decision share. With gateways marked
-/// native, each established native gateway join is also counted as one
-/// established native dial and follows no acceptor decision, so those are
-/// left out: measured at
-/// 88a5fc80b rebased on main 7cdebf325 (after #6625), 72 native dials were
-/// 56 for the 28 native decisions plus 16 for the 16 native gateway joins.
+/// share is read from the sim: `treated` is the native setups that followed a
+/// native acceptor decision, one per CONNECT and pair, counted where the
+/// setups are recorded (`native_setups_after_native_decision`), against
+/// `joiner_decisions` decided joins. That differs from the decision share:
+/// seeded, 28 of 35 decisions are native, 6 are pairs that already held a
+/// transport and 1 is a setup the acceptor refused as `Full`, which decides
+/// UDP (`decision_causes`). A native gateway join is a native setup too, but
+/// follows no decision, so it is not in `treated`: measured at 88a5fc80b
+/// rebased on main 7cdebf325 (after #6625), 72 native dials were two for each
+/// of the 28 decided setups plus one for each of 16 native gateway joins.
 #[test_log::test]
 fn test_quic_native_at_the_shipped_percent_decides_most_pairs_native() {
     // Re-seeded in #6625 from 0x0059_40A5_0010: releasing gateway pending
     // reservations on join_ring_request exit freed capacity on max_connections=10
     // nodes so node [::1]:50577 accepted a 6th distinct joiner within the 20s
     // NATIVE_CONNECT_WITHIN window on 0010, hitting acceptor_pending_setups_max(10)=5
-    // (setup_refused: 1). On 0013 no single acceptor exceeds 5 concurrent setups.
+    // (setup_refused: 1). On 0013, with gateways unmarked as on main, no single
+    // acceptor exceeds 5 concurrent setups; with them marked native (this
+    // test's configuration) one setup is refused as `Full`, below.
     const SEED: u64 = 0x0059_40A5_0013;
     let run = run_native_connect_sim("native-connect-shipped", SEED, 60, |_| {});
     log_native_connect("shipped", &run);
     let t = &run.wire.trace;
     let decided = t.joiner_decisions();
-    let native_dials = t.native_established() + t.native_failed();
+    let treated = t.native_setups_after_native_decision();
     let gateway_joins = t.gateway_join_native_established();
-    let treated = native_dials.saturating_sub(gateway_joins) as f64 / 2.0;
     println!(
-        "SHIPPED decided={decided} native_dials={native_dials} \
-         native_gateway_joins={gateway_joins} treated={treated}"
+        "SHIPPED decided={decided} treated={treated} native_gateway_joins={gateway_joins} \
+         native_dials={}",
+        t.native_established() + t.native_failed()
     );
     assert!(decided >= 20, "premise: enough decisions to read a share");
-    assert!(native_dials > 0, "some pairs decided native");
+    // Each joiner joins every gateway once (8 regular nodes, 2 gateways).
+    // Pinned so that a change to how gateway joins are made shows here, now
+    // that the share no longer reads them.
+    assert!(
+        gateway_joins > 0 && gateway_joins <= 16,
+        "premise: native gateway joins, at most one per joiner and gateway: {gateway_joins}"
+    );
     // Every acceptor decision has a cause, produced where the arm is chosen
     // (`native::acceptor_verdict`). At 100 percent the slice is the whole
     // bucket range and nothing holds an endpoint down, so each decision is
@@ -25162,7 +25226,7 @@ fn test_quic_native_at_the_shipped_percent_decides_most_pairs_native() {
     // Today a `Full` refusal decides UDP and the joiner dials UDP at once;
     // once UDP is removed it has no UDP arm to fall to, so the joiner must
     // retry natively instead (#6615, before D-9). Measured: 2 of 39
-    // decisions before #6625 and 1 of 35 after it; the ceiling is twice the 2.
+    // decisions before #6625 and 1 of 35 after it; the ceiling is twice the 1.
     let causes = t.decision_causes();
     let refusals = t.setup_refusal_kinds();
     println!("SHIPPED decision causes: {causes:?} setup refusals: {refusals:?}");
@@ -25170,6 +25234,7 @@ fn test_quic_native_at_the_shipped_percent_decides_most_pairs_native() {
     let held = causes.get("held").copied().unwrap_or(0);
     let native_count = causes.get("native").copied().unwrap_or(0);
     let refused = causes.get("setup_refused").copied().unwrap_or(0);
+    assert!(native_count > 0, "some pairs decided native");
     assert_eq!(
         native_count + held + refused,
         all.len() as u64,
@@ -25182,8 +25247,8 @@ fn test_quic_native_at_the_shipped_percent_decides_most_pairs_native() {
         "every refused setup is a `Full` refusal; any other kind is a regression: {refusals:?}"
     );
     assert!(
-        refused <= 4,
-        "{refused} `Full` refusals, at most 4 allowed (2 measured, #6615): {causes:?}"
+        refused <= 2,
+        "{refused} `Full` refusals, at most 2 allowed (1 measured, #6615): {causes:?}"
     );
     assert_eq!(
         all.iter().filter(|(_, _, _, in_slice)| !in_slice).count() as u64,
@@ -25194,7 +25259,7 @@ fn test_quic_native_at_the_shipped_percent_decides_most_pairs_native() {
         all.iter().filter(|(_, _, native, _)| *native).count() as u64,
         causes.get("native").copied().unwrap_or(0)
     );
-    let share = treated / decided as f64;
+    let share = treated as f64 / decided as f64;
     assert!(
         (0.5..=1.0).contains(&share),
         "native share {share:.2} of {decided} decisions: at 100% most decided pairs go native"
@@ -25458,47 +25523,36 @@ fn test_quic_native_gateway_join_dead_before_a_frame_goes_legacy_next() {
     assert!(connected);
 }
 
-/// One node whose native path is broken (every QUIC datagram to and from it
-/// dropped, UDP working) as acceptor: each native setup offered to it fails
-/// and UDP rescues the join, it collects a rescue for each, and every other
-/// pair keeps native. The node offers nothing native as joiner
-/// (`with_node_native_joiner_off`), standing in for a node that rarely joins
-/// (a gateway, a peer at its target).
+/// Runs of one node whose native path is broken (every QUIC datagram to and
+/// from it dropped, UDP working), as acceptor: each native setup offered to it
+/// fails and UDP rescues the join. The node offers nothing native as joiner
+/// (`with_node_native_joiner_off`), standing in for a node that rarely joins (a
+/// gateway, a peer at its target). Each (seed, regular node index) in `runs`
+/// is one run, and every run must show: each in-slice UDP decision is an
+/// admission refusal, the broken node made at least as many native decisions
+/// as it collected rescues, native connections formed between other peers,
+/// and every node joined. Returns, over the runs, how many gave two rescues,
+/// how many gave three, and how many had a native decision after the second.
 ///
-/// What this does NOT cover: that rescues never demote the node. A rescue
-/// needs a native decision by this node first, so N rescues already imply N
-/// native decisions, and a decision after a rescue is rare because the mesh
-/// has mostly settled by then (in the sweep below, after the first rescue in
-/// 13 of 384 runs, after the third in none). A returning "demote on the
-/// third rescue" rule would pass here. That behaviour is pinned at the
-/// state level by `rescues_in_either_role_never_turn_native_off`
-/// (connection lifecycle).
+/// How many rescues a broken node collects depends on where the seed's joiners
+/// send their CONNECTs, which every change to the join path moves, so both
+/// callers pass sets and require the property of at least one run.
 ///
-/// Breaks every regular node in turn, on two seeds (16 runs), because how
-/// many rescues a broken node collects depends on where the seed's joiners
-/// send their CONNECTs, which every change to the join path moves. Fails
-/// closed: at least one run must give the broken node two rescues, and in
-/// every run each in-slice UDP decision must be an admission refusal, other
-/// pairs must still form native connections, and every node must join.
-#[test_log::test]
-fn test_quic_native_broken_acceptor_is_rescued_and_others_stay_native() {
+/// Swept at 88a5fc80b rebased on main 7cdebf325 (after #6625), in the
+/// `simulation_tests,testing` build, seeds 0x...F1 to 0x...120, every regular
+/// index 2 to 9 (0 and 1 are the gateways; 384 runs): rescues were 0 in 105, 1
+/// in 187, 2 in 80, 3 in 11 and 4 in 1, and 46 of the 48 seeds had a run with
+/// two or more. A native decision by the broken node after its first rescue
+/// came in 13 runs, after its second in 3, after its third in none. Before
+/// #6625 a pinned set of five (seed, node) pairs that each made three rescues
+/// made none.
+fn broken_acceptor_runs(runs: impl IntoIterator<Item = (u64, usize)>) -> (usize, usize, usize) {
     use freenet::dev_tool::NodeLabel;
-    const REPEATED: usize = 2;
     let name = "native-broken-acceptor";
-    // Swept at 88a5fc80b rebased on main 7cdebf325 (after #6625), in the
-    // `simulation_tests,testing` build, seeds 0x...F1 to 0x...120, every
-    // regular index 2 to 9 (0 and 1 are the gateways; 384 runs): rescues were
-    // 0 in 105, 1 in 187, 2 in 80, 3 in 11 and 4 in 1, and 46 of the 48 seeds
-    // had a run with two or more. A native decision by the broken node after
-    // its first rescue came in 13 runs, after its second in 3, after its
-    // third in none. Before #6625 a pinned set of five (seed, node) pairs that
-    // each made three rescues made none.
-    const SEEDS: [u64; 2] = [0x0059_40A5_00F1, 0x0059_40A5_00F2];
-    let pairs = SEEDS
-        .iter()
-        .flat_map(|&seed| (2..=9usize).map(move |index| (seed, index)));
-    let mut exercised = 0;
-    for (seed, broken_index) in pairs {
+    let mut two_rescues = 0;
+    let mut three_rescues = 0;
+    let mut native_after_second = 0;
+    for (seed, broken_index) in runs {
         let mut broken = None;
         let run = run_native_connect_sim(name, seed, 200, |sim| {
             sim.with_native_connect(100);
@@ -25521,20 +25575,40 @@ fn test_quic_native_broken_acceptor_is_rescued_and_others_stay_native() {
         log_native_connect(name, &run);
         let broken = broken.expect("premise: the broken node was chosen");
         let t = &run.wire.trace;
-        let decisions = t.decisions();
-        let rescues = t.rescues_of(broken).len();
-        let natives = decisions
+        let rescues = t.rescues_of(broken);
+        let natives: Vec<u64> = t
+            .decisions()
             .iter()
             .filter(|(own, _, native, _)| *own == broken && *native)
-            .count();
-        tracing::info!(seed, broken_index, %broken, rescues, natives, "broken acceptor run");
-        if rescues >= REPEATED {
-            exercised += 1;
-        }
+            .map(|(_, order, _, _)| *order)
+            .collect();
+        let after_second = rescues
+            .get(1)
+            .map_or(0, |second| natives.iter().filter(|o| *o > second).count());
+        tracing::info!(
+            seed,
+            broken_index,
+            %broken,
+            rescues = rescues.len(),
+            natives = natives.len(),
+            after_second,
+            "broken acceptor run"
+        );
+        two_rescues += usize::from(rescues.len() >= 2);
+        three_rescues += usize::from(rescues.len() >= 3);
+        native_after_second += usize::from(after_second > 0);
         assert_in_slice_udp_only_from_refused_setups(t, "broken acceptor");
         assert!(
-            t.native_established() > 0,
-            "seed {seed:#x}: premise: pairs without the broken node still connect natively"
+            natives.len() >= rescues.len(),
+            "seed {seed:#x} node {broken_index}: the broken node kept deciding native: \
+             {} native decisions for {} rescues",
+            natives.len(),
+            rescues.len()
+        );
+        assert!(
+            native_peer_links(t, &run.gateways, Some(broken)) > 0,
+            "seed {seed:#x} node {broken_index}: premise: pairs of peers without the broken \
+             node still connect natively"
         );
         let (peers, connected) = quic_mesh_peers_and_connected(&run.wire.mesh);
         assert_eq!(
@@ -25544,10 +25618,60 @@ fn test_quic_native_broken_acceptor_is_rescued_and_others_stay_native() {
         );
         assert!(connected);
     }
+    (two_rescues, three_rescues, native_after_second)
+}
+
+/// One broken acceptor (see [`broken_acceptor_runs`]) is rescued and every
+/// other pair keeps native. Breaks every regular node in turn, on two seeds
+/// (16 runs), and needs at least one run in which the broken node made two
+/// rescues.
+#[test_log::test]
+fn test_quic_native_broken_acceptor_is_rescued_and_others_stay_native() {
+    const SEEDS: [u64; 2] = [0x0059_40A5_00F1, 0x0059_40A5_00F2];
+    let (two_rescues, _, _) = broken_acceptor_runs(
+        SEEDS
+            .iter()
+            .flat_map(|&seed| (2..=9usize).map(move |index| (seed, index))),
+    );
     assert!(
-        exercised > 0,
-        "premise: in no run did the broken node make {REPEATED} rescues; re-sweep the \
-         seeds"
+        two_rescues > 0,
+        "premise: in no run did the broken node make two rescues; re-sweep the seeds"
+    );
+}
+
+/// A broken acceptor (see [`broken_acceptor_runs`]) keeps deciding native as
+/// its rescues accumulate. Four (seed, node) pairs from the sweep that reached
+/// three rescues or more, three of them with a native decision after the
+/// second: at least one must reach three rescues, and at least one must
+/// decide native after its second rescue, so a rule that demotes a node on its
+/// second rescue fails here. Measured in the `simulation_tests,testing`
+/// build: 0114 node 7 made 4 rescues and 5 native decisions; 0103 node 4,
+/// 0107 node 3 and 0108 node 2 made 3, with 2, 1 and 1 native decisions after
+/// the second.
+///
+/// What this does NOT cover: a native decision after the third rescue (none
+/// of 384 swept runs had one: the mesh has settled by then), so a "demote on
+/// the third rescue" rule passes here. `rescues_in_either_role_never_turn_
+/// native_off` (connection lifecycle) covers that at the state level: ten
+/// rescues with distinct peers per round, as acceptor, as joiner, from a
+/// gateway join and from a ring peer, with native checked on after each round.
+#[test_log::test]
+fn test_quic_native_broken_acceptor_keeps_deciding_native() {
+    const PINNED: [(u64, usize); 4] = [
+        (0x0059_40A5_0114, 7),
+        (0x0059_40A5_0103, 4),
+        (0x0059_40A5_0107, 3),
+        (0x0059_40A5_0108, 2),
+    ];
+    let (_, three_rescues, native_after_second) = broken_acceptor_runs(PINNED);
+    assert!(
+        three_rescues > 0,
+        "premise: in no run did the broken node make three rescues; re-sweep for PINNED"
+    );
+    assert!(
+        native_after_second > 0,
+        "no broken node decided native after its second rescue (demoted?), or the pinned \
+         runs moved; re-sweep for PINNED"
     );
 }
 
@@ -25569,12 +25693,12 @@ fn test_quic_native_connections_form_behind_each_nat_class() {
         log_native_connect(&name, &run);
         let t = &run.wire.trace;
         assert!(
-            t.native_established() > 0,
-            "{filtering:?}: native connections formed"
+            native_peer_links(t, &run.gateways, None) > 0,
+            "{filtering:?}: native connections formed between peers"
         );
         assert!(
-            native_shorts_sent(&run.upgrades) > 0,
-            "{filtering:?}: messages went over native paths"
+            native_peer_shorts_sent(&run.upgrades, &run.gateways) > 0,
+            "{filtering:?}: messages went over native paths between peers"
         );
         // A full-cone NAT admits anything once its node has sent anything,
         // and every node's first datagram goes to a gateway, so only the
@@ -26340,6 +26464,7 @@ fn test_quic_native_connect_is_deterministic() {
             sim.with_native_connect(100);
         });
         let t = &run.wire.trace;
+        let peer_links = native_peer_links(t, &run.gateways, None);
         let shorts: Vec<(std::net::SocketAddr, std::net::SocketAddr, String)> = run
             .upgrades
             .records()
@@ -26349,6 +26474,7 @@ fn test_quic_native_connect_is_deterministic() {
             .collect();
         (
             (
+                peer_links as u64,
                 t.native_established(),
                 t.native_failed(),
                 t.responses_native(),
@@ -26359,7 +26485,10 @@ fn test_quic_native_connect_is_deterministic() {
     };
     let first = once("native-det-run1");
     let second = once("native-det-run2");
-    assert!(first.0.0 > 0, "premise: native connections formed");
+    assert!(
+        first.0.0 > 0,
+        "premise: native connections formed between peers"
+    );
     assert_eq!(first.0, second.0, "the same native counts");
     assert_eq!(first.1, second.1, "the same native path records");
     assert_eq!(first.2, second.2, "the same mesh");
@@ -26383,7 +26512,10 @@ fn test_quic_native_mixed_network_joins() {
     });
     log_native_connect("mixed", &run);
     let t = &run.wire.trace;
-    assert!(t.native_established() > 0, "native formed between on nodes");
+    assert!(
+        native_peer_links(t, &run.gateways, None) > 0,
+        "native formed between on nodes"
+    );
     assert_eq!(t.undecodable_closes(), 0);
     let (peers, connected) = quic_mesh_peers_and_connected(&run.wire.mesh);
     assert_eq!(peers.len(), run.wire.nodes, "every node joined");
@@ -26435,12 +26567,18 @@ fn test_simulation_with_the_version_ack_connects_natively() {
             (sim, trace)
         });
         drop(rt);
+        let gateways: std::collections::BTreeSet<SocketAddr> = sim
+            .all_node_addresses()
+            .iter()
+            .filter(|(label, _)| label.is_gateway())
+            .map(|(_, addr)| *addr)
+            .collect();
         sim.run_simulation_direct::<rand::rngs::SmallRng>(SEED, 2, 150, Duration::from_millis(200))
             .expect("direct simulation should succeed");
-        trace
+        (trace, gateways)
     };
 
-    let with_ack = run("native-release-behaviour", true, false);
+    let (with_ack, with_ack_gateways) = run("native-release-behaviour", true, false);
     assert!(
         with_ack.responses_native() > 0,
         "by default (the version ack on), native-variant responses go on the wire"
@@ -26455,11 +26593,11 @@ fn test_simulation_with_the_version_ack_connects_natively() {
         "by default, acceptors decide some connects natively"
     );
     assert!(
-        with_ack.native_established() > 0,
-        "by default, a simulation forms native connections"
+        native_peer_links(&with_ack, &with_ack_gateways, None) > 0,
+        "by default, a simulation forms native connections between peers"
     );
 
-    let without_ack = run("native-release-behaviour-no-ack", false, false);
+    let (without_ack, _) = run("native-release-behaviour-no-ack", false, false);
     assert_eq!(
         without_ack.responses_native(),
         0,
@@ -26470,7 +26608,8 @@ fn test_simulation_with_the_version_ack_connects_natively() {
     // #6492: after a NATIVE gateway join (gateways marked), with the ack
     // off, the joiner learns its gateway's version from the gateway's Hello,
     // so peers still decide connects natively and form native connections.
-    let native_join = run("native-release-behaviour-native-join", false, true);
+    let (native_join, native_join_gateways) =
+        run("native-release-behaviour-native-join", false, true);
     assert!(
         native_join.responses_native() > 0,
         "after a native gateway join, native-variant responses go on the wire"
@@ -26482,7 +26621,10 @@ fn test_simulation_with_the_version_ack_connects_natively() {
             .any(|(_, _, native, _)| *native),
         "after a native gateway join, acceptors decide some connects natively"
     );
-    assert!(native_join.native_established() > 0);
+    assert!(
+        native_peer_links(&native_join, &native_join_gateways, None) > 0,
+        "after a native gateway join, peers connect natively to each other"
+    );
 }
 
 /// Native connects on at 0% change no connection: every node may dial

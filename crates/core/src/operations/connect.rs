@@ -870,10 +870,11 @@ impl RelayState {
         if decision == native::NativeDecision::Native {
             match ctx.admit_native_setup(&self.request.joiner) {
                 Ok(ticket) => admission = Some(ticket),
-                Err(_refusal) => {
+                #[cfg_attr(not(any(test, feature = "testing")), allow(unused_variables))]
+                Err(refusal) => {
                     #[cfg(any(test, feature = "testing"))]
                     {
-                        setup_refused = Some(_refusal.label());
+                        setup_refused = Some(refusal.label());
                     }
                     decision = native::NativeDecision::Udp;
                     arm = None;
@@ -900,6 +901,7 @@ impl RelayState {
                         arm_cause
                     },
                     refusal: setup_refused,
+                    joiner: self.request.joiner.socket_addr(),
                 },
             );
         }

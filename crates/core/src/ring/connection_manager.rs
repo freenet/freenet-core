@@ -234,8 +234,8 @@ pub(crate) fn nn_lattice_enabled() -> bool {
 /// structure, so it should not run the lattice.
 ///
 /// Setting the floor at `DEFAULT_MIN_CONNECTIONS` also keeps the WHOLE sparse
-/// simulation suite at its pre-lattice baseline: sim configs top out at
-/// `max_connections = 16` (with a handful of production-scale max=200 tests that
+/// simulation suite at its pre-lattice baseline: sim configs stay below
+/// `max_connections = 25` (with a handful of production-scale max=200 tests that
 /// DO exercise the lattice and pass), so a floor of 25 disables the feature for
 /// every sparse sim test — they run exactly as they did before this feature
 /// existed. A lower floor (e.g. 15) was evaluated but rejected: the sim's DEFAULT
