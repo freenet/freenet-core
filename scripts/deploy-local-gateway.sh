@@ -352,12 +352,32 @@ start_service() {
             # Check if unit file exists by querying systemctl directly
             local unit_rc=0
             unit_is_loaded "$service_arg.service" || unit_rc=$?
-            if [[ $unit_rc -ge 2 ]]; then
-                # Do NOT abort (set -e): with --all-instances the later units
-                # were already stopped (and disabled) and would stay down. Record
-                # the failure, keep starting the rest, fail at the end.
+            if [[ $unit_rc -eq 2 ]]; then
+                # Exists but unusable (masked etc.). Do NOT abort (set -e): with
+                # --all-instances the later units were already stopped (and
+                # disabled) and would stay down. Record the failure, keep
+                # starting the rest, fail at the end.
                 echo "  ❌ Cannot start $service_arg: $UNIT_CHECK_DETAIL"
+                echo "     $service_arg was left STOPPED, and DISABLED if it was enabled before this deploy."
                 START_FAILED=true
+                return 0
+            fi
+            if [[ $unit_rc -eq 3 ]]; then
+                # UNKNOWN: systemctl kept failing, but the unit almost certainly
+                # exists. Re-enable and try to start it anyway; only a failed
+                # start counts as a failure.
+                echo "  ⚠️  State of $service_arg unknown ($UNIT_CHECK_DETAIL); attempting to start it anyway"
+                if [[ "$DRY_RUN" != "true" ]]; then
+                    if [[ -f /tmp/freenet-deploy-reenable.list ]] && grep -q "^$service_arg$" /tmp/freenet-deploy-reenable.list; then
+                        sudo systemctl enable "$service_arg.service" --quiet || true
+                    fi
+                    if sudo systemctl start "$service_arg.service"; then
+                        echo "  Starting systemd service ($service_arg)... ✓"
+                    else
+                        echo "  ❌ Starting $service_arg failed"
+                        START_FAILED=true
+                    fi
+                fi
                 return 0
             fi
             if [[ $unit_rc -eq 0 ]]; then

@@ -117,7 +117,7 @@ case "\$1" in
   # of SIGPIPE like systemctl does when grep -q closes the pipe early. Any code
   # still using that form sees status 141 under pipefail => false negative.
   list-unit-files) $unit_line ; trap - PIPE; kill -PIPE \$\$ ;;
-  is-enabled) exit 1 ;;
+  is-enabled) [[ -f "$TMP/is-enabled-yes" ]] && exit 0; exit 1 ;;
   show)
     if [[ "\$*" == *LoadState* ]]; then
       n=\$(cat "$TMP/loadstate-calls" 2>/dev/null || echo 0); n=\$((n+1)); echo \$n > "$TMP/loadstate-calls"
@@ -246,7 +246,7 @@ write_systemctl 0 true 4242
 rc=$(run_deploy)
 if [[ "$rc" != "0" ]] && grep -q "Failed to connect to bus: transient" "$TMP/last-output" \
     && [[ "$(cat "$TMP/loadstate-calls")" == "6" ]] && ! grep -q "unit file not found" "$TMP/last-output" \
-    && grep -q "Cannot start freenet-gateway" "$TMP/last-output" \
+    && grep -q "State of freenet-gateway unknown" "$TMP/last-output" \
     && grep -q "Cannot determine the state of freenet-gateway.service" "$TMP/last-output"; then
     pass "unit check: persistent failure = unknown: bounded tries, start_service and verify_service both fail it, never 'not found'"
 else
@@ -294,13 +294,31 @@ for st in masked bad-setting error; do
     rc=$(run_deploy)
     if [[ "$rc" != "0" && "$(cat "$TMP/loadstate-calls")" == "2" ]] \
         && grep -q "LoadState=$st" "$TMP/last-output" && ! grep -q "unit file not found" "$TMP/last-output" \
-        && grep -q "Cannot determine the state of freenet-gateway.service: LoadState=$st" "$TMP/last-output"; then
+        && grep -q "Cannot determine the state of freenet-gateway.service: LoadState=$st" "$TMP/last-output" \
+        && grep -q "left STOPPED" "$TMP/last-output"; then
         pass "unit check: LoadState=$st returns at once with an accurate message"
     else
         fail "unit check: LoadState=$st must fail at once, not as 'not found' (rc=$rc calls=$(cat "$TMP/loadstate-calls" 2>/dev/null))"
     fi
 done
 rm -f "$TMP/loadstate-calls" "$TMP/loadstate-value"
+write_systemctl 0 true 4242
+
+# UNKNOWN (rc 3, a transient systemctl failure): the unit almost certainly
+# exists, so start_service must still re-enable it (it was enabled before the
+# stop) and attempt the start. Only a failed start would count as a failure here.
+rm -f "$TMP/systemctl-calls" "$TMP/loadstate-calls"; echo 99 > "$TMP/loadstate-fail-first"
+touch "$TMP/is-enabled-yes"
+write_systemctl 0 true 4242
+rc=$(run_deploy)
+if grep -q "^enable freenet-gateway.service" "$TMP/systemctl-calls" \
+    && grep -q "^start freenet-gateway.service" "$TMP/systemctl-calls" \
+    && grep -q "attempting to start it anyway" "$TMP/last-output"; then
+    pass "start_service: UNKNOWN unit state still re-enables and starts the unit"
+else
+    fail "start_service: an UNKNOWN unit state must still re-enable and attempt the start (rc=$rc)"
+fi
+rm -f "$TMP/loadstate-fail-first" "$TMP/is-enabled-yes" "$TMP/loadstate-calls"
 write_systemctl 0 true 4242
 
 # --all-instances: a unit that cannot be started (masked gateway) must NOT abort
