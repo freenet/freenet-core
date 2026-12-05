@@ -10250,10 +10250,14 @@ fn test_relay_route_events_multihop() {
         ));
     }
 
+    // Covers start-up, the join barrier at its 120 s bound, the 20
+    // operations 3 s apart and the 90 s post-wait (3 + 120 + 20 * 3 + 90 =
+    // 273 s), with 57 s to spare. The limit is a ceiling: the run ends after
+    // the post-wait.
     let result = sim.run_controlled_simulation(
         SEED,
         operations,
-        Duration::from_secs(300),
+        Duration::from_secs(330),
         Duration::from_secs(90),
     );
     assert!(
@@ -15119,8 +15123,9 @@ fn test_terminal_advertisement_consult_closes_get_dead_end() {
         (3..=6)
             .map(|n| (host_label.clone(), NodeLabel::node(NETWORK_NAME, n)))
             .collect(),
-        // The links are up within 5 s on seeds 0x..0005 to 0x..0009; on
-        // this seed, after #6576, the host's link to node 3 took 90 s.
+        // The links are up within 5 s on seeds 0x..0005 to 0x..0009 (after
+        // #6576); on this seed, after #6576, the host's link to node 3 took
+        // 90 s. The wait is logged below.
         Duration::from_secs(180),
     );
 
@@ -15164,13 +15169,15 @@ fn test_terminal_advertisement_consult_closes_get_dead_end() {
         ),
     ];
 
-    // Covers the link barrier at its 60 s bound, the two operations, the
-    // 60 s post-wait and start-up (3 + 60 + 2 * 3 + 60 = 129 s), so a barrier
-    // that runs to its bound fails on its own assertion.
+    // Covers start-up, the link barrier at its 180 s bound, the two
+    // operations and the 60 s post-wait (3 + 180 + 2 * 3 + 60 = 249 s), with
+    // 21 s to spare, so a barrier that runs to its bound fails on
+    // `assert_formed` naming the missing link, not on the time limit. The
+    // limit is a ceiling: the run ends after the post-wait.
     let result = sim.run_controlled_simulation(
         SEED,
         operations,
-        Duration::from_secs(180),
+        Duration::from_secs(270),
         Duration::from_secs(60),
     );
     assert!(
@@ -15179,11 +15186,12 @@ fn test_terminal_advertisement_consult_closes_get_dead_end() {
         result.turmoil_result.err()
     );
 
-    result
+    let link_wait = result
         .link_wait
         .as_ref()
-        .expect("the run waits for the host's cluster links")
-        .assert_formed();
+        .expect("the run waits for the host's cluster links");
+    tracing::info!(waited = ?link_wait.waited, "host cluster link wait");
+    link_wait.assert_formed();
     // The host still hosts the seeded contract.
     assert!(
         result.is_node_hosting(&host_label, &contract_key),
@@ -25437,78 +25445,98 @@ fn test_quic_native_gateway_join_dead_before_a_frame_goes_legacy_next() {
 /// there is no demotion, and each such join costs the joiner one UDP
 /// fallback. The node offers nothing native as joiner
 /// (`with_node_native_joiner_off`), standing in for a node that rarely joins
-/// (a gateway, a peer at its target). Every other pair keeps native. Fails
-/// closed: the broken node must have decided native at least 3 times, and
-/// other pairs must still form native connections.
+/// (a gateway, a peer at its target). Every other pair keeps native.
+///
+/// Runs over several (seed, node) pairs because a broken node reaches three
+/// rescues on few of them, and which ones moves with main. Fails closed: at
+/// least one run must give the broken node three rescues, every such run
+/// must show it deciding native at least 3 times, and in every run other
+/// pairs must still form native connections.
 #[test_log::test]
 fn test_quic_native_broken_acceptor_keeps_deciding_native() {
     use freenet::dev_tool::NodeLabel;
-    const SEED: u64 = 0x0059_40A5_00F4;
     const THRESHOLD: usize = 3;
     let name = "native-broken-acceptor";
-    // The third node by label (a regular node): on this seed, with native
-    // gateway joins and the hybrid key exchange (#6576), it makes 3 rescues
-    // and 4 native decisions, so with its path broken it meets several
-    // joiners. Native gateway joins spread the first CONNECTs over more
-    // acceptors than UDP joins did, so a broken node reaches three rescues
-    // only on a few seeds (#6492). Swept after #6576: seeds 0x...F1 to
-    // 0x...FC, every regular index (96 runs): rescues were 0 in 15, 1 in 46,
-    // 2 in 19 and 3 in 4 (F1 index 5, F2 index 6, F4 index 2, FA index 8).
-    // Before #6576 the seed was F8 index 3, which now makes 0 rescues.
-    let broken_index = 2;
-    let mut broken = None;
-    let run = run_native_connect_sim(name, SEED, 200, |sim| {
-        sim.with_native_connect(100);
-        let mut labels: Vec<(NodeLabel, std::net::SocketAddr)> = sim
-            .all_node_addresses()
-            .iter()
-            .map(|(l, a)| (l.clone(), *a))
-            .collect();
-        labels.sort();
-        let (label, addr) = labels[broken_index].clone();
-        assert!(!label.is_gateway(), "premise: a regular node");
-        broken = Some(addr);
-        sim.with_node_native_joiner_off(&label);
-        for (other, _) in &labels {
-            if *other != label {
-                sim.drop_quic_datagrams_between(&label, other, Duration::ZERO);
+    // (seed, index of the broken node among the sorted labels). Swept at
+    // 0e421e211 (main 6c51f3ea5, after #6618) in the `simulation_tests,testing`
+    // build, seeds 0x...F1 to 0x...FC, every regular index (84 runs): rescues
+    // were 0 in 26, 1 in 37, 2 in 16 and 3 in 5, and these are the five with
+    // 3; none reached 4. After #6576 it was 15, 46, 19 and 4 of 96 runs, and
+    // F4 index 2 was the only pair in both sets. Native gateway joins spread
+    // the first CONNECTs over more acceptors than UDP joins did, so few
+    // pairs reach three (#6492).
+    const PAIRS: [(u64, usize); 5] = [
+        (0x0059_40A5_00F4, 2),
+        (0x0059_40A5_00F8, 8),
+        (0x0059_40A5_00F9, 2),
+        (0x0059_40A5_00FA, 8),
+        (0x0059_40A5_00FB, 8),
+    ];
+    let mut exercised = 0;
+    for (seed, broken_index) in PAIRS {
+        let mut broken = None;
+        let run = run_native_connect_sim(name, seed, 200, |sim| {
+            sim.with_native_connect(100);
+            let mut labels: Vec<(NodeLabel, std::net::SocketAddr)> = sim
+                .all_node_addresses()
+                .iter()
+                .map(|(l, a)| (l.clone(), *a))
+                .collect();
+            labels.sort();
+            let (label, addr) = labels[broken_index].clone();
+            assert!(!label.is_gateway(), "premise: a regular node");
+            broken = Some(addr);
+            sim.with_node_native_joiner_off(&label);
+            for (other, _) in &labels {
+                if *other != label {
+                    sim.drop_quic_datagrams_between(&label, other, Duration::ZERO);
+                }
             }
+        });
+        log_native_connect(name, &run);
+        let broken = broken.expect("premise: the broken node was chosen");
+        let t = &run.wire.trace;
+        let decisions = t.decisions();
+        // The old rule demoted a node on its third rescue, so a run where the
+        // broken node made fewer shows nothing about demotion. Decisions AFTER
+        // the third rescue cannot be required here: in this harness (8 regular
+        // nodes; also tried 14 and 24) the mesh has settled before the rescues
+        // land, so no request reaches the node afterwards. That behaviour is
+        // pinned at the state level by `rescues_in_either_role_never_turn_native_off`
+        // (connection lifecycle), and every in-slice UDP decision must be an
+        // admission refusal.
+        let rescues = t.rescues_of(broken).len();
+        let natives = decisions
+            .iter()
+            .filter(|(own, _, native, _)| *own == broken && *native)
+            .count();
+        tracing::info!(seed, broken_index, %broken, rescues, natives, "broken acceptor run");
+        if rescues >= THRESHOLD {
+            exercised += 1;
+            assert!(
+                natives >= THRESHOLD,
+                "seed {seed:#x} index {broken_index}: the broken node made {rescues} rescues \
+                 but decided native only {natives} times"
+            );
         }
-    });
-    log_native_connect(name, &run);
-    let broken = broken.expect("premise: the broken node was chosen");
-    let t = &run.wire.trace;
-    let decisions = t.decisions();
-    // The old rule demoted a node on its third rescue, so the broken node
-    // must have made at least three. Decisions AFTER the third rescue cannot
-    // be required here: in this harness (8 regular nodes; also tried 14 and
-    // 24) the mesh has settled before the rescues land, so no request reaches
-    // the node afterwards. That behaviour is pinned at the state level by
-    // `rescues_in_either_role_never_turn_native_off` (connection lifecycle),
-    // and every in-slice UDP decision must be an admission refusal.
-    let rescues = t.rescues_of(broken);
+        assert_in_slice_udp_only_from_refused_setups(t, "broken acceptor");
+        assert!(
+            t.native_established() > 0,
+            "seed {seed:#x}: premise: pairs without the broken node still connect natively"
+        );
+        let (peers, connected) = quic_mesh_peers_and_connected(&run.wire.mesh);
+        assert_eq!(
+            peers.len(),
+            run.wire.nodes,
+            "seed {seed:#x}: every node joined"
+        );
+        assert!(connected);
+    }
     assert!(
-        rescues.len() >= THRESHOLD,
-        "premise: the broken node made at least {THRESHOLD} rescues ({})",
-        rescues.len()
+        exercised > 0,
+        "premise: in no run did the broken node make {THRESHOLD} rescues, so none tests \
+         that rescues do not demote it; re-sweep the pairs"
     );
-    let natives = decisions
-        .iter()
-        .filter(|(own, _, native, _)| *own == broken && *native)
-        .count();
-    tracing::info!(%broken, rescues = rescues.len(), natives, "broken acceptor run");
-    assert!(
-        natives >= THRESHOLD,
-        "premise: the broken node decided native at least {THRESHOLD} times ({natives})"
-    );
-    assert_in_slice_udp_only_from_refused_setups(t, "broken acceptor");
-    assert!(
-        t.native_established() > 0,
-        "premise: pairs without the broken node still connect natively"
-    );
-    let (peers, connected) = quic_mesh_peers_and_connected(&run.wire.mesh);
-    assert_eq!(peers.len(), run.wire.nodes, "every node joined");
-    assert!(connected);
 }
 
 /// Behind each NAT filtering class, native connections form between peers
@@ -26074,7 +26102,12 @@ fn test_quic_native_without_frames_keeps_udp() {
     // Re-seeded in #6576 from 0x0059_40A5_00F1: under the hybrid key exchange
     // that seed (and 0x..F7, 2 of 64 seeds measured) takes the native-first
     // order the premise check rejects. This seed holds the premise and passes
-    // with the hybrid group and without it.
+    // with the hybrid group and without it. Re-measured at 0e421e211 (main
+    // 6c51f3ea5, after #6618, `simulation_tests,testing`) with native gateway
+    // joins, seeds 0x..F0 to 0x..12F: all 64 held the premise and passed
+    // every assertion below, so on native gateway joins the premise check
+    // never fires. The check itself is pinned on UDP gateway joins by
+    // `test_quic_native_without_frames_premise_check_sees_native_first`.
     for (run_id, seed, quic_delay, intro_delay) in [(0u8, 0x0059_40A5_00F2u64, Some(600), None)] {
         let name = format!("native-no-frames-{run_id}");
         let run = run_native_no_frames_sim(&name, seed, quic_delay, intro_delay, false);
@@ -29167,15 +29200,19 @@ fn run_put_stop_sim_with(
         )
         .await
     });
-    // UDP gateway joins. These runs test the PUT stop rule, and with native
-    // gateway joins the 24 nodes at max 6 (below one slot per peer, #6599)
-    // shut a different late joiner out. Measured after #6576 on the control
-    // run (no sparse nodes, no forced pick, 300 kB) over seeds 0x6D570001
-    // to 0x6D570011: unmarked, the PUT reached the nearest node on 15 of 17;
-    // marked, on 11 of 17. Of the six marked misses, the nearest node never
-    // joined in three, the stop was correct for the hop's own neighbours in
-    // two, and in one (0x6D57000C) the closest host had a strictly closer
-    // neighbour at the end of the run, as did 0x6D570016 at 1.2 MB (#6603).
+    // UDP gateway joins, main's configuration for these runs: they test the
+    // PUT stop rule, not the join path, and with native gateway joins the 24
+    // nodes at max 6 (below one slot per peer, #6599) shut a different late
+    // joiner out. Control run (no sparse nodes, no forced pick, 300 kB),
+    // seeds 0x6D570001 to 0x6D570011, the PUT reaching the nearest node:
+    // after #6576, 15 of 17 unmarked and 11 of 17 marked; of the six marked
+    // misses, the nearest node never joined in three, the stop was correct
+    // for the hop's own neighbours in two, and in one (0x6D57000C) the
+    // closest host had a strictly closer neighbour at the end of the run, as
+    // did 0x6D570016 at 1.2 MB. Re-measured at 0e421e211 (main 6c51f3ea5,
+    // after #6618, `simulation_tests,testing`): 11 of 17 unmarked and 12 of
+    // 17 marked, so the two no longer differ; 0x6D570016 at 1.2 MB reaches
+    // it both ways. The misses are tracked in #6603.
     sim.with_unmarked_gateways();
     sim.disable_placement_migration();
     sim.with_streaming_threshold(64 * 1024);

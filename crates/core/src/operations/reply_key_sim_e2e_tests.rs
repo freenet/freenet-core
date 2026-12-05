@@ -577,6 +577,11 @@ fn get_streaming_header_for_another_key_advances_to_the_matching_candidate() {
         seam::replies_rewritten_as(requested.id(), seam::GET_STREAMING) >= 1,
         "precondition: a mismatching streaming GET header must have been sent"
     );
+    assert!(
+        seam::embedded_rewritten_as(requested.id(), seam::GET_STREAMING) >= 1,
+        "the header copy in the stream's first fragment must carry the same key as the \
+         header message"
+    );
     assert_get_recovered(&s, true);
     seam::clear(requested.id());
 }

@@ -7638,6 +7638,13 @@ pub(crate) mod tests {
             "StreamSend dispatch must define a named SEND_TIMEOUT constant \
              so the bound is greppable. See #4145. Body:\n{body}"
         );
+        // Split so this file's text holds no extra mention of the seam module,
+        // which `seam_module_and_every_outside_reference_are_cfg_gated` counts.
+        assert!(
+            body.contains(concat!("reply_key_fault_", "injection::outbound_embedded(")),
+            "StreamSend dispatch must pass the header copy in the first fragment \
+             through the reply-key test seam. Body:\n{body}"
+        );
         // Load-bearing invariant: ALL THREE non-success arms (closed /
         // timeout / no-connection) MUST signal `completion_tx` so the
         // broadcast queue's semaphore permit releases immediately.
@@ -7695,6 +7702,13 @@ pub(crate) mod tests {
             body.contains(".reserve()"),
             "PipeStream dispatch must use `reserve()` instead of `send().await` — \
              see #4145. Body:\n{body}"
+        );
+        // Split so this file's text holds no extra mention of the seam module,
+        // which `seam_module_and_every_outside_reference_are_cfg_gated` counts.
+        assert!(
+            body.contains(concat!("reply_key_fault_", "injection::outbound_embedded(")),
+            "PipeStream dispatch must pass the header copy in the first fragment \
+             through the reply-key test seam. Body:\n{body}"
         );
     }
 
