@@ -472,9 +472,6 @@ pub(crate) struct Ring {
     /// Whether this peer is a gateway or not. This will affect behavior of the node when acquiring
     /// and dropping connections.
     pub(crate) is_gateway: bool,
-    /// Resident memory profile for this node (`Desktop` vs `Server`), used when
-    /// recomputing the hosting resident-overhead budget on each sweep tick.
-    memory_profile: crate::config::MemoryProfile,
     /// Shared connection backoff tracker for all connection failure types.
     connection_backoff: Arc<parking_lot::Mutex<ConnectionBackoff>>,
     /// Per-contract backoff for contract-directed CONNECT attempts.
@@ -882,11 +879,6 @@ impl Ring {
                 .with_max_connections(max_connections),
         ));
         crate::node::network_status::set_router(router.clone());
-        let memory_profile = if is_gateway {
-            crate::config::MemoryProfile::Server
-        } else {
-            config.memory_profile()
-        };
         let hosting_manager = hosting::HostingManager::with_time_source(
             config.config.max_hosting_storage,
             config
@@ -894,17 +886,14 @@ impl Ring {
                 .clone()
                 .unwrap_or_else(|| time_source.clone()),
         );
-        // Apply the node's configured hosting memory share and profile-capped
-        // resident-overhead budget immediately at startup so admission,
-        // telemetry, and `attach_op_manager`'s neighbour-summary budget see the
-        // effective desktop/server ceiling from boot rather than waiting 70-90s
-        // for the first sweep tick.
+        // Apply the node's configured hosting memory share and resident-overhead
+        // budget immediately at startup so admission, telemetry, and
+        // `attach_op_manager`'s neighbour-summary budget see it from boot rather
+        // than waiting 70-90s for the first sweep tick. Sized from the real
+        // host/cgroup limit on every profile: see `hosting_memory_limit`.
         hosting_manager.configure_resident_overhead_mem_share(config.config.hosting_mem_share);
-        let initial_ram =
-            memory_profile.effective_memory_limit_u64(crate::ring::hosting::total_ram_or_fallback(
-                crate::wasm_runtime::read_total_ram_bytes(),
-            ));
-        hosting_manager.recompute_resident_overhead_budget(initial_ram);
+        hosting_manager
+            .recompute_resident_overhead_budget(crate::ring::hosting::hosting_memory_limit());
         let ring = Ring {
             max_hops_to_live,
             router,
@@ -965,7 +954,6 @@ impl Ring {
             event_register: Box::new(event_register),
             op_manager: RwLock::new(None),
             is_gateway,
-            memory_profile,
             connection_backoff: Arc::new(Mutex::new(ConnectionBackoff::new())),
             contract_connect_backoff: Mutex::new(HashMap::new()),
             time_source,
@@ -3824,17 +3812,12 @@ impl Ring {
             }
 
             // Resident-overhead budget (#5325, #5647): the share of the node's
-            // effective memory limit (capped by `MemoryProfile` on desktop
-            // peers) that hosted contracts may hold in RAM. Recomputed every
-            // tick so a cgroup limit changed at runtime is picked up, and
+            // memory limit that hosted contracts may hold in RAM. Recomputed
+            // every tick so a cgroup limit changed at runtime is picked up, and
             // BEFORE the sweep below, so the neighbour-summary budget it
             // installs and the eviction it runs both use the current value.
-            // Falls back to 1 GiB in the rare case the RAM read itself fails.
-            let total_ram = ring.memory_profile.effective_memory_limit_u64(
-                crate::ring::hosting::total_ram_or_fallback(
-                    crate::wasm_runtime::read_total_ram_bytes(),
-                ),
-            );
+            // Never capped by `MemoryProfile`: see `hosting_memory_limit`.
+            let total_ram = crate::ring::hosting::hosting_memory_limit();
             ring.hosting_manager
                 .recompute_resident_overhead_budget(total_ram);
 
@@ -4325,21 +4308,15 @@ impl Ring {
 
     /// Install the operator-configurable share of the node's memory limit
     /// that hosted contracts may hold in RAM (`--hosting-mem-share`, #5333,
-    /// #5647). Immediately recomputes the resident-overhead budget under this
-    /// ring's memory profile and refreshes the attached interest manager's
+    /// #5647). Immediately recomputes the resident-overhead budget from the
+    /// node's memory limit and refreshes the attached interest manager's
     /// neighbour-summary budget; the 60s sweep also recomputes on every tick.
     #[cfg(test)]
     pub fn configure_resident_overhead_mem_share(&self, mem_share: f64) {
         self.hosting_manager
             .configure_resident_overhead_mem_share(mem_share);
-        let total_ram =
-            self.memory_profile.effective_memory_limit_u64(
-                crate::ring::hosting::total_ram_or_fallback(
-                    crate::wasm_runtime::read_total_ram_bytes(),
-                ),
-            );
         self.hosting_manager
-            .recompute_resident_overhead_budget(total_ram);
+            .recompute_resident_overhead_budget(crate::ring::hosting::hosting_memory_limit());
         if let Some(op_manager) = self.upgrade_op_manager() {
             op_manager
                 .interest_manager
@@ -8974,9 +8951,7 @@ mod k_closest_source_tests {
             .collect::<String>()
             .replace(",)", ")");
         let needle = concat!(
-            "lettotal_ram=ring.memory_profile.effective_memory_limit_u64(",
-            "crate::ring::hosting::total_ram_or_fallback(",
-            "crate::wasm_runtime::read_total_ram_bytes()));",
+            "lettotal_ram=crate::ring::hosting::hosting_memory_limit();",
             "ring.hosting_manager.recompute_resident_overhead_budget(total_ram);"
         );
         let recompute_at = code.find(needle).unwrap_or_else(|| {
@@ -8994,13 +8969,14 @@ mod k_closest_source_tests {
         );
     }
 
+    /// Regression for the v0.2.172 hosting collapse: #6527 sized a desktop
+    /// peer's hosting resident-overhead budget from the 512 MiB desktop cap,
+    /// which put it at the 64 MiB floor and made desktop peers evict most of
+    /// what they hosted. A desktop (non-gateway, non-hosted) peer must size the
+    /// budget from the real host/cgroup limit, from boot and on reconfiguration,
+    /// and `--hosting-mem-share` must scale it beyond the desktop cap.
     #[tokio::test]
-    async fn ring_new_initializes_desktop_resident_overhead_budget_immediately() {
-        // Desktop profile caps effective RAM at 512 MiB; at a non-default 0.5
-        // hosting_mem_share that yields 256 MiB (strictly above the 64 MiB
-        // floor, proving `configure_resident_overhead_mem_share` ran in
-        // `Ring::new`) and a 64 MiB neighbour-summary budget immediately at
-        // startup (before the first 60s sweep tick).
+    async fn desktop_hosting_budget_is_sized_from_host_ram_not_the_desktop_cap() {
         let dir = tempfile::tempdir().unwrap();
         let args = crate::config::ConfigArgs {
             mode: Some(crate::contract::OperationMode::Local),
@@ -9014,6 +8990,11 @@ mod k_closest_source_tests {
         };
         let cfg = args.build().await.unwrap();
         let node_cfg = crate::node::NodeConfig::new(cfg).await.unwrap();
+        // The scenario under test: a background desktop peer.
+        assert_eq!(
+            node_cfg.memory_profile(),
+            crate::config::MemoryProfile::Desktop
+        );
         let (_event_loop_rx, event_loop_tx) = crate::node::event_loop_notification_channel();
         let conn_mgr = crate::ring::ConnectionManager::new(&node_cfg);
         let task_monitor = crate::node::background_task_monitor::BackgroundTaskMonitor::new();
@@ -9026,33 +9007,34 @@ mod k_closest_source_tests {
             &task_monitor,
         )
         .expect("build Ring");
-        const MIB: u64 = 1024 * 1024;
-        let effective_ram =
-            node_cfg.memory_profile().effective_memory_limit_u64(
-                crate::ring::hosting::total_ram_or_fallback(
-                    crate::wasm_runtime::read_total_ram_bytes(),
-                ),
-            );
-        assert!(effective_ram <= crate::config::DESKTOP_MEMORY_LIMIT_BYTES as u64);
-        let expected_half = (effective_ram / 2).max(64 * MIB);
-        let expected_quarter = (effective_ram / 4).max(64 * MIB);
+        let host_ram = crate::ring::hosting::total_ram_or_fallback(
+            crate::wasm_runtime::read_total_ram_bytes(),
+        );
+        let expected_half = crate::ring::hosting::resident_overhead_budget_for(host_ram, 0.5);
+        let expected_quarter = crate::ring::hosting::resident_overhead_budget_for(host_ram, 0.25);
         assert_eq!(
             ring.hosting_manager.resident_overhead_budget_bytes(),
             expected_half,
-            "Ring::new must apply both hosting_mem_share and the 512 MiB desktop cap immediately"
+            "Ring::new must size a desktop peer's hosting budget from host RAM at boot"
         );
-        assert_eq!(
-            ring.neighbour_summary_budget(),
-            expected_half / 4,
-            "Ring::new must derive neighbour_summary_budget from the desktop startup budget"
-        );
-        // Reconfiguring the share immediately recomputes under the desktop cap.
+        assert_eq!(ring.neighbour_summary_budget(), expected_half / 4);
         ring.configure_resident_overhead_mem_share(0.25);
         assert_eq!(
             ring.hosting_manager.resident_overhead_budget_bytes(),
-            expected_quarter
+            expected_quarter,
+            "reconfiguring the share must recompute from host RAM, not the desktop cap"
         );
         assert_eq!(ring.neighbour_summary_budget(), expected_quarter / 4);
+        // Decisive on any host larger than the desktop cap (every CI runner and
+        // workstation): the capped computation could never exceed half the cap.
+        let desktop_cap = crate::config::DESKTOP_MEMORY_LIMIT_BYTES as u64;
+        if host_ram > desktop_cap {
+            ring.configure_resident_overhead_mem_share(0.5);
+            assert!(
+                ring.hosting_manager.resident_overhead_budget_bytes() > desktop_cap / 2,
+                "a desktop peer's hosting budget is still capped by the 512 MiB desktop profile"
+            );
+        }
         ring.trigger_shutdown();
     }
 

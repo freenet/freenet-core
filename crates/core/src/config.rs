@@ -2352,10 +2352,14 @@ pub(crate) enum MemoryProfile {
 ///
 /// Caps the effective RAM input passed to resident cache budgets (compiled
 /// module caches, redb page cache, Wasmtime store arenas, summary/delta caches,
-/// hosting resident overhead, interest delta cache, delegate park/context
-/// caches, and outbound transfer budget) so a desktop peer on a high-RAM laptop
-/// stays polite in the background. On hosts with less than 512 MiB of usable
-/// RAM, the smaller host/cgroup limit still governs.
+/// interest delta cache, delegate park/context caches, and outbound transfer
+/// budget) so a desktop peer on a high-RAM laptop stays polite in the
+/// background. On hosts with less than 512 MiB of usable RAM, the smaller
+/// host/cgroup limit still governs.
+///
+/// The hosting resident-overhead budget is deliberately NOT capped by this: it
+/// bounds how many contracts the peer hosts for the network, not a reloadable
+/// cache. See `ring::hosting::hosting_memory_limit`.
 pub(crate) const DESKTOP_MEMORY_LIMIT_BYTES: usize = 512 * 1024 * 1024;
 
 /// QUIC memory scaling cap for a [`MemoryProfile::Desktop`] peer (2 GiB).

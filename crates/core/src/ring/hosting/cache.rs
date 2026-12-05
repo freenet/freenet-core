@@ -252,6 +252,23 @@ pub(crate) fn total_ram_or_fallback(read: Option<usize>) -> u64 {
     read.map(|v| v as u64).unwrap_or(FALLBACK_TOTAL_RAM_BYTES)
 }
 
+/// The memory limit the hosting resident-overhead budget is sized from on
+/// EVERY node: the host/cgroup limit itself ([`total_ram_or_fallback`] of
+/// `read_total_ram_bytes`), never the [`crate::config::MemoryProfile`] cap.
+///
+/// Do NOT route this through `MemoryProfile::effective_memory_limit*`. The
+/// desktop profile's 512 MiB cap exists to keep RELOADABLE caches small (module
+/// caches, page cache, summary/delta caches): evicting from those costs a disk
+/// read. This budget is different in kind: it bounds how many contracts the
+/// peer hosts, and evicting from it drops the copy from the network. #6527
+/// applied the desktop cap here, which put every desktop peer at the 64 MiB
+/// floor and made them evict most of what they hosted on upgrade to v0.2.172.
+/// An operator who wants a smaller hosting footprint sets
+/// `--hosting-mem-share`; one who wants a larger one raises it.
+pub(crate) fn hosting_memory_limit() -> u64 {
+    total_ram_or_fallback(read_total_ram_bytes())
+}
+
 /// Resident-overhead budget for a node whose memory limit is `total_ram`:
 /// `mem_share` of it, at least [`MIN_RESIDENT_OVERHEAD_BUDGET_BYTES`].
 ///
@@ -5213,24 +5230,41 @@ mod tests {
         }
     }
 
+    /// The desktop profile's envelope covers its reloadable caches and QUIC
+    /// transport only. The hosting resident-overhead budget is sized from the
+    /// real memory limit on every profile (`hosting_memory_limit`), so it is
+    /// checked against host shapes by the aggregate-safety test above, not
+    /// against the 512 MiB desktop cap.
     #[test]
-    fn desktop_profile_caches_plus_hosting_stay_within_envelope() {
+    fn desktop_profile_caches_stay_within_envelope() {
         let limit = crate::config::DESKTOP_MEMORY_LIMIT_BYTES as u64;
         let pool_size = crate::config::DESKTOP_MAX_RUNTIME_POOL_SIZE;
         let caches = crate::contract::declared_cache_ceiling(limit as usize, pool_size) as u64;
-        let hosting = resident_overhead_budget_for(limit, DEFAULT_RESIDENT_OVERHEAD_MEM_SHARE);
         let transport = crate::transport::quic::config::quic_memory_ceiling(
             crate::config::DESKTOP_QUIC_MEMORY_LIMIT_BYTES,
         ) as u64;
-        assert_eq!(hosting, 64 * MIB);
         assert!(
-            caches + hosting <= 350 * MIB,
-            "desktop caches ({caches}) + hosting ({hosting}) must stay within 350 MiB"
+            caches <= 286 * MIB,
+            "desktop caches ({caches}) must stay within 286 MiB"
         );
         assert!(
-            caches + hosting + transport <= 620 * MIB,
-            "desktop caches ({caches}) + hosting ({hosting}) + QUIC transport ({transport}) \
-             must stay within 620 MiB"
+            caches + transport <= 556 * MIB,
+            "desktop caches ({caches}) + QUIC transport ({transport}) must stay within 556 MiB"
+        );
+    }
+
+    /// The hosting budget follows the host, not the desktop cap: on a 16 GiB
+    /// host it is 2 GiB at the default share (the pre-#6527 value), and
+    /// `hosting_memory_limit` reads the real limit, never the capped one.
+    #[test]
+    fn hosting_budget_scales_past_the_desktop_cap() {
+        assert_eq!(
+            resident_overhead_budget_for(16 * GIB, DEFAULT_RESIDENT_OVERHEAD_MEM_SHARE),
+            2 * GIB
+        );
+        assert_eq!(
+            hosting_memory_limit(),
+            total_ram_or_fallback(read_total_ram_bytes())
         );
     }
 
