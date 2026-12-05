@@ -22793,11 +22793,20 @@ fn incompressible_bytes(seed: u64, len: usize) -> Vec<u8> {
 /// The path goes dark in the middle of a transfer: after 384 KiB of QUIC
 /// datagrams have moved between the node and the gateway, every later one is
 /// lost, while their UDP session carries on. The path has a UDP session, so
-/// neither end's acknowledgement watch (`recycle::DARK_CLOSES_WITH_UDP`) nor
-/// its stall count closes it while it is dark; each end's sends go suspect,
-/// so new data goes on UDP, and quinn's idle timeout ends the path. It falls
-/// back with the UDP session up, the pair is offered a path again, and the
-/// gateway ends with the whole state.
+/// neither end's acknowledgement watch (`recycle::DARK_CLOSES_WITH_UDP`)
+/// closes it while it is dark; each end's sends go suspect, so new data goes
+/// on UDP, and quinn's idle timeout ends the path. It falls back with the UDP
+/// session up, the pair is offered a path again, and the gateway ends with the
+/// whole state.
+///
+/// The node's PUT stream is cut, so its loopback relay ends that attempt as
+/// undelivered and asks the gateway again (#6592). The gateway stores the
+/// retried PUT and answers it with a burst of sends on the path, which is dark
+/// but not yet suspect on its side, so the gateway's stall count may close
+/// the path first (`STALLED_SENDS_LIMIT` sends already on it). That close is
+/// the stall count working as documented on `route::StallCount`; the guard
+/// here is that neither end is closed by the acknowledgement watch's dark rule
+/// (stall-closed 0 with a `Reset` fallback).
 #[test_log::test]
 fn test_quic_data_path_cut_mid_transfer_falls_back_to_udp() {
     use freenet::dev_tool::{NodeLabel, ScheduledOperation, SimOperation};
@@ -22823,7 +22832,7 @@ fn test_quic_data_path_cut_mid_transfer_falls_back_to_udp() {
     let node = NodeLabel::node(NETWORK, 1);
     let gateway = NodeLabel::gateway(NETWORK, 0);
     let rt = create_runtime();
-    let (sim, trace, nodes) = rt.block_on(async {
+    let (sim, trace, nodes, gateway_addr) = rt.block_on(async {
         let mut sim = SimNetwork::new(NETWORK, 1, 1, 7, 3, 10, 2, SEED).await;
         // Tests the post-connect UDP-to-QUIC upgrade, which a native connect
         // or native gateway join never reaches.
@@ -22844,7 +22853,8 @@ fn test_quic_data_path_cut_mid_transfer_falls_back_to_udp() {
         sim.with_quic_idle_timeout(Duration::from_secs(60));
         sim.drop_quic_datagrams_between_after(&node, &gateway, Duration::ZERO, CUT_AFTER_BYTES);
         let nodes: Vec<_> = sim.all_node_addresses().values().copied().collect();
-        (sim, trace, nodes)
+        let gateway_addr = sim.all_node_addresses()[&gateway];
+        (sim, trace, nodes, gateway_addr)
     });
     drop(rt);
     let operations = vec![
@@ -22901,9 +22911,11 @@ fn test_quic_data_path_cut_mid_transfer_falls_back_to_udp() {
         assert!(run.whats(*address, "DataEnabled") >= 1, "{}", run.dump());
     }
     let records = run.trace.records();
-    // Each end fell back once, on the idle timeout, and sent no close of its
-    // own on the path (before 0.2.159 the watch's dark rule closed it, which
-    // the machine read as `Reset`).
+    // Each end fell back once and went suspect before it. The node fell back
+    // on the idle timeout and sent no close of its own on the path (before
+    // 0.2.159 the watch's dark rule closed it, which the machine read as
+    // `Reset`). The gateway did the same, or its stall count closed the path
+    // with DOWNGRADE (see the doc comment).
     for address in &run.nodes {
         let of_node = |what: &str| {
             records
@@ -22919,12 +22931,21 @@ fn test_quic_data_path_cut_mid_transfer_falls_back_to_udp() {
             .iter()
             .any(|r| r.what == "path stall-closed: 0, first closed by this node with: None");
         let went_suspect = !of_node("path was suspect: entered 1").is_empty();
+        let stall_closed = of_node("path stall-closed: ").iter().any(|r| {
+            r.what == "path stall-closed: 1, first closed by this node with: Some(Downgrade)"
+        });
+        let idle_fallback = causes == ["Fallback(Idle)"] && closed_by_none;
+        let stall_fallback =
+            *address == gateway_addr && causes == ["Fallback(Reset)"] && stall_closed;
         assert!(
-            causes == ["Fallback(Idle)"] && closed_by_none && went_suspect,
-            "{address} fell back once, on the idle timeout of the dark path, \
-             suspect before it: {}",
+            (idle_fallback || stall_fallback) && went_suspect,
+            "{address} fell back once, on the idle timeout of the dark path (or, \
+             for the gateway, its stall count), suspect before it: {}",
             run.dump()
         );
+        if !idle_fallback {
+            continue;
+        }
         // The idle timeout (60 s here) runs from the last packet received, no
         // earlier than the last data, so the fallback comes at least that long
         // after it; at most that plus the time the end takes to reach the

@@ -286,6 +286,30 @@ fn exhausted_attempt_is_local_success(
     is_streaming && local_store_committed && !forward_undelivered
 }
 
+/// The peer to ask once more when an attempt's connection was reported lost,
+/// no untried peer is left, and the advancement cap allowed another attempt
+/// (#6592).
+///
+/// A lost connection and a payload stream the transport gave up both reach the
+/// driver as `PeerDisconnected`. After a real disconnect the hop is no longer
+/// connected and `connected_peer` finds nothing. After a stream failure the
+/// connection is usually still up (the failure is scoped to the stream), and
+/// on a node whose only peer that is, asking it again is the only retry there
+/// is: without it the PUT failed after one stream. One re-ask per PUT.
+fn reask_live_hop(
+    cap_allowed: bool,
+    reasked: &mut bool,
+    disconnected_hop: Option<std::net::SocketAddr>,
+    connected_peer: impl FnOnce(std::net::SocketAddr) -> Option<PeerKeyLocation>,
+) -> Option<PeerKeyLocation> {
+    if !cap_allowed || *reasked {
+        return None;
+    }
+    let peer = connected_peer(disconnected_hop?)?;
+    *reasked = true;
+    Some(peer)
+}
+
 /// Whether the transport's answer for the originator-loopback payload stream
 /// means the first hop did not get the whole payload (#6592).
 ///
@@ -570,6 +594,14 @@ async fn drive_client_put_inner(
         /// while another candidate exists; `retry_failure_label` then
         /// consumes it.
         last_reply_wrong_key: bool,
+        /// The first hop of the attempt that just ended with its connection
+        /// reported lost (`on_attempt_peer_disconnected`). Cleared when the
+        /// next attempt starts. Read by `advance`, which may ask that hop
+        /// once more when no other candidate is left and its connection is
+        /// in fact still up (#6592).
+        last_disconnected_hop: Option<std::net::SocketAddr>,
+        /// The one same-hop re-ask has been used (#6592).
+        reasked_live_hop: bool,
     }
 
     impl PutRetryDriver<'_> {
@@ -597,6 +629,7 @@ async fn drive_client_put_inner(
 
         fn new_attempt_tx(&mut self) -> Transaction {
             self.last_failure_undelivered = false;
+            self.last_disconnected_hop = None;
             Transaction::new::<PutMsg>()
         }
 
@@ -685,14 +718,34 @@ async fn drive_client_put_inner(
                 }
                 None => None,
             };
-            match advance_to_next_peer(
+            let retries_before = self.retries;
+            let next = advance_to_next_peer(
                 self.op_manager,
                 &self.key,
                 &mut self.tried,
                 &mut self.retries,
                 advancement_cap(self.max_advancements, self.undelivered_attempts),
-            ) {
-                Some((next_target, _next_addr)) => {
+            )
+            .map(|(next_target, _)| next_target)
+            .or_else(|| {
+                // `advance_to_next_peer` counts an advancement before it
+                // looks for a peer, so a count that moved means the cap
+                // allowed one and no untried peer was left.
+                let cap_allowed = self.retries > retries_before;
+                reask_live_hop(
+                    cap_allowed,
+                    &mut self.reasked_live_hop,
+                    self.last_disconnected_hop,
+                    |addr| {
+                        self.op_manager
+                            .ring
+                            .connection_manager
+                            .get_peer_by_addr(addr)
+                    },
+                )
+            });
+            match next {
+                Some(next_target) => {
                     crate::config::GlobalTestMetrics::record_put_retry_advance();
                     self.current_target = next_target;
                     if let Some(ceiling) = planned_ceiling {
@@ -747,6 +800,7 @@ async fn drive_client_put_inner(
             self.last_failure_undelivered = true;
             crate::config::GlobalTestMetrics::record_put_undelivered_attempt();
             exclude_first_hop(&mut self.excluded_first_hops, Some(hop));
+            self.last_disconnected_hop = hop.socket_addr();
         }
 
         fn on_attempt_timed_out(&mut self, hop: Option<&PeerKeyLocation>) {
@@ -856,6 +910,8 @@ async fn drive_client_put_inner(
         excluded_first_hops: initial_exclusions,
         last_reply_overloaded: false,
         last_reply_wrong_key: false,
+        last_disconnected_hop: None,
+        reasked_live_hop: false,
         undelivered_attempts: 0,
         last_failure_undelivered: false,
         isolated_after_undelivered: false,
@@ -10083,6 +10139,34 @@ mod tests {
         let closed = rx.blocking_recv();
         assert!(closed.is_err(), "premise: a dropped sender reads as closed");
         assert!(!loopback_stream_send_failed(closed));
+    }
+
+    /// #6592: the same-hop re-ask after a lost-connection attempt. It needs
+    /// room under the cap, a recorded hop that is still connected, and is
+    /// used at most once per PUT.
+    #[test]
+    fn reask_live_hop_decision_table() {
+        let hop = PeerKeyLocation::random();
+        let addr = hop.socket_addr().expect("random peer has an address");
+        let connected = |_: std::net::SocketAddr| Some(hop.clone());
+        let gone = |_: std::net::SocketAddr| None;
+
+        let mut reasked = false;
+        assert!(reask_live_hop(false, &mut reasked, Some(addr), connected).is_none());
+        assert!(!reasked, "no cap room: nothing used");
+        assert!(reask_live_hop(true, &mut reasked, None, connected).is_none());
+        assert!(!reasked, "no recorded hop: nothing used");
+        assert!(reask_live_hop(true, &mut reasked, Some(addr), gone).is_none());
+        assert!(!reasked, "hop disconnected: nothing used");
+        assert_eq!(
+            reask_live_hop(true, &mut reasked, Some(addr), connected),
+            Some(hop.clone())
+        );
+        assert!(reasked);
+        assert!(
+            reask_live_hop(true, &mut reasked, Some(addr), connected).is_none(),
+            "one re-ask per PUT"
+        );
     }
 
     /// #6592: the originator-loopback streaming forward must hand the
