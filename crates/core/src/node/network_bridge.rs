@@ -85,9 +85,7 @@ pub(crate) trait NetworkBridge: Send + Sync {
         data: bytes::Bytes,
         metadata: Option<bytes::Bytes>,
         _progress: Option<crate::operations::stream_progress::StreamProgressHandle>,
-        _completion_tx: Option<
-            tokio::sync::oneshot::Sender<crate::transport::StreamSendOutcome>,
-        >,
+        _completion_tx: Option<tokio::sync::oneshot::Sender<crate::transport::StreamSendOutcome>>,
         stream_kind: outbound_message_mix::OutboundStreamKind,
     ) -> impl Future<Output = ConnResult<()>> + Send {
         self.send_stream(target_addr, stream_id, data, metadata, stream_kind)

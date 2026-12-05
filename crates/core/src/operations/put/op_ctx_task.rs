@@ -10064,6 +10064,72 @@ mod tests {
         assert_eq!(streaming_attempt_plan(elapsed), None);
     }
 
+    /// #6592: which transport answers for the loopback payload stream end the
+    /// attempt as undelivered. Only a drop or an egress abandon does; a
+    /// delivery, or a sender dropped without an answer, leaves the attempt to
+    /// its reply or its stall watchdog.
+    #[test]
+    fn loopback_stream_send_failed_decision_table() {
+        use crate::transport::StreamSendOutcome;
+        assert!(loopback_stream_send_failed(Ok(StreamSendOutcome::Dropped)));
+        assert!(loopback_stream_send_failed(Ok(
+            StreamSendOutcome::EgressAbandoned
+        )));
+        assert!(!loopback_stream_send_failed(Ok(
+            StreamSendOutcome::Delivered
+        )));
+        let (tx, rx) = tokio::sync::oneshot::channel::<StreamSendOutcome>();
+        drop(tx);
+        let closed = rx.blocking_recv();
+        assert!(closed.is_err(), "premise: a dropped sender reads as closed");
+        assert!(!loopback_stream_send_failed(closed));
+    }
+
+    /// #6592: the originator-loopback streaming forward must hand the
+    /// transport a completion channel and act on its answer. Without either,
+    /// a stream the transport gives up ends only on the stall watchdog and
+    /// the PUT reports a local success far from the key. The behavioural
+    /// guard is `test_put_stream_failed_by_the_transport_is_retried_on_another_peer`
+    /// in `tests/simulation_integration.rs`; this pins the two calls so a
+    /// refactor of the branch cannot drop them silently.
+    #[test]
+    fn loopback_streaming_forward_acts_on_the_transport_completion() {
+        let src = include_str!("op_ctx_task.rs");
+        let tests_at = src
+            .find("\n#[cfg(test)]\nmod tests {")
+            .expect("test module");
+        let production = &src[..tests_at];
+        let send_at = production
+            .find(".send_stream_with_progress(")
+            .expect("loopback streaming forward");
+        let after_send = &production[send_at..];
+        let call_end = after_send.find(".await").expect("send is awaited");
+        assert!(
+            after_send[..call_end].contains("Some(completion_tx)"),
+            "the loopback stream send must pass its completion channel"
+        );
+        let check = "if loopback_stream_send_failed(completion_rx.await) {";
+        let check_at = after_send.find(check).expect(
+            "the loopback branch must await the completion and decide on it \
+             through loopback_stream_send_failed",
+        );
+        let line_start = after_send[..check_at].rfind('\n').map_or(0, |n| n + 1);
+        assert!(
+            after_send[line_start..check_at].trim().is_empty(),
+            "the completion check must be at statement position"
+        );
+        let orphan = after_send[check_at..]
+            .find("NodeEvent::TransactionOrphaned {")
+            .expect("a failed stream must orphan the attempt");
+        let next_arm = after_send[check_at..]
+            .find("} else {")
+            .expect("end of the streaming branch");
+        assert!(
+            orphan < next_arm,
+            "the TransactionOrphaned notice must sit inside the streaming branch"
+        );
+    }
+
     /// #5458: the decision table for `exhausted_attempt_is_local_success`.
     /// Only the streaming-AND-committed cell may report success; the other
     /// three must keep reporting the real failure.

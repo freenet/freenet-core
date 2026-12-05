@@ -23021,7 +23021,10 @@ fn test_put_stream_failed_by_the_transport_is_retried_on_another_peer() {
         }
         run_as_first_negotiating_release(&trace);
         sim.with_quic_idle_timeout(Duration::from_secs(60));
-        for label in labels.iter().filter(|l| **l != originator && **l != gateway) {
+        for label in labels
+            .iter()
+            .filter(|l| **l != originator && **l != gateway)
+        {
             sim.drop_quic_datagrams_between_after(
                 &originator,
                 label,
