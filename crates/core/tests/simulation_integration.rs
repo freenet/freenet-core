@@ -13541,7 +13541,7 @@ fn test_get_reaches_single_host_after_it_goes_silent_on_native_connects() {
 /// today, which is not necessarily the behaviour wanted: the GET issued in
 /// the silence ends NotFound, the requester's link to the host drops between
 /// the two GETs and is back before the second, and a GET from the same
-/// requester after the host recovers succeeds (#6492).
+/// requester after the host recovers succeeds (#6637).
 #[test_log::test]
 fn test_get_after_a_long_native_silence_is_not_found_then_succeeds_once_relinked() {
     run_get_retry_single_host("get-single-host-native-long", SingleHostSilence::NativeLong);
