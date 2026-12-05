@@ -494,43 +494,58 @@ where
                     }
                 };
                 let cli_id = req.client_id;
+                let delegate_origin =
+                    if let ClientRequest::DelegateOp(delegate_req) = &*req.request {
+                        let is_register = matches!(
+                            delegate_req,
+                            freenet_stdlib::client_api::DelegateRequest::RegisterDelegate { .. }
+                        );
+                        delegate_req
+                            .key()
+                            .bytes()
+                            .try_into()
+                            .ok()
+                            .map(|key: [u8; 32]| (key, is_register))
+                    } else {
+                        None
+                    };
                 let res = process_open_request(req, op_manager.clone(), request_router.clone()).await;
                 results.push(async move {
-                    match res.await {
-                        Ok(Some(Either::Left(res))) => (cli_id, Ok(Some(res))),
+                    let outcome = match res.await {
+                        Ok(Some(Either::Left(res))) => Ok(Some(res)),
                         Ok(Some(Either::Right(mut cb))) => {
                             match cb.recv().await {
-                                Some(res) => (cli_id, Ok(Some(res))),
+                                Some(res) => Ok(Some(res)),
                                 None => {
                                     tracing::error!(
                                         client_id = %cli_id,
                                         "Node query callback channel closed before response"
                                     );
-                                    (cli_id, Err(ClientError::from(ErrorKind::ChannelClosed)))
+                                    Err(ClientError::from(ErrorKind::ChannelClosed))
                                 }
                             }
                         }
-                        Ok(None) => (cli_id, Ok(None)),
+                        Ok(None) => Ok(None),
                         Err(Error::Disconnected) => {
                             tracing::debug!(client_id = %cli_id, "Client disconnected");
-                            (cli_id, Err(ClientError::from(ErrorKind::Disconnect)))
+                            Err(ClientError::from(ErrorKind::Disconnect))
                         }
                         Err(Error::PeerNotJoined) => {
                             tracing::warn!(
                                 client_id = %cli_id,
                                 "Operation rejected: peer has not joined network yet - client should retry after join"
                             );
-                            (cli_id, Err(ErrorKind::PeerNotJoined.into()))
+                            Err(ErrorKind::PeerNotJoined.into())
                         }
                         Err(Error::EmptyRing) => {
                             tracing::warn!(
                                 client_id = %cli_id,
                                 "Operation rejected: no ring connections found - client should retry after connections are established"
                             );
-                            (cli_id, Err(ErrorKind::EmptyRing.into()))
+                            Err(ErrorKind::EmptyRing.into())
                         }
                         Err(err) => match typed_delegate_client_error(err) {
-                            Ok(typed) => (cli_id, Err(typed)),
+                            Ok(typed) => Err(typed),
                             Err(
                                 err @ (Error::Executor(_)
                                 | Error::Registration(_)
@@ -543,7 +558,7 @@ where
                                     error = %err,
                                     "Operation error (already logged at origin)"
                                 );
-                                (cli_id, Err(ErrorKind::OperationError { cause: format!("{err}").into() }.into()))
+                                Err(ErrorKind::OperationError { cause: format!("{err}").into() }.into())
                             }
                             Err(err) => {
                                 tracing::error!(
@@ -551,10 +566,11 @@ where
                                     error = %err,
                                     "Operation error"
                                 );
-                                (cli_id, Err(ErrorKind::OperationError { cause: format!("{err}").into() }.into()))
+                                Err(ErrorKind::OperationError { cause: format!("{err}").into() }.into())
                             }
                         },
-                    }
+                    };
+                    (cli_id, outcome, delegate_origin)
                 });
             },
             res = client_responses.recv(), if responses_open => {
@@ -584,7 +600,7 @@ where
                     unreachable!("results.next() should only return None if results is empty, which is guarded against");
                 };
                 match f_res {
-                    (cli_id, Ok(Some(res))) => {
+                    (cli_id, Ok(Some(res)), delegate_origin) => {
                         let res = match res {
                             QueryResult::Connections(conns) => {
                                 // Connected peers must have known addresses - use type-safe conversion
@@ -640,7 +656,10 @@ where
                                 "Sending client operation response"
                             );
                         }
-                        if let Err(err) = client_events.send(cli_id, res).await {
+                        if let Err(err) = client_events
+                            .send_with_delegate_origin(cli_id, res, delegate_origin)
+                            .await
+                        {
                             tracing::debug!(
                                 client_id = %cli_id,
                                 error = %err,
@@ -648,8 +667,8 @@ where
                             );
                         }
                     }
-                    (_, Ok(None)) => continue,
-                    (cli_id, Err(err)) => {
+                    (_, Ok(None), _) => continue,
+                    (cli_id, Err(err), delegate_origin) => {
                         // Errors are logged once at their origin/classification
                         // boundary; keep this client-send boundary at DEBUG so
                         // we never duplicate or escalate WARN/ERROR lines.
@@ -666,7 +685,10 @@ where
                                 "Sending error response to client"
                             );
                         }
-                        if let Err(send_err) = client_events.send(cli_id, Err(err)).await {
+                        if let Err(send_err) = client_events
+                            .send_with_delegate_origin(cli_id, Err(err), delegate_origin)
+                            .await
+                        {
                             tracing::debug!(
                                 client_id = %cli_id,
                                 error = %send_err,

@@ -622,12 +622,67 @@ struct SweepState {
 /// Because the root comes from the node's config, a test node pointed at a
 /// `tempfile::tempdir()` data dir gets an isolated cache for free, and two nodes
 /// run by the same user no longer share one directory.
+/// Cap on entries retained in [`WebappCache`]'s negative unpack cache.
+///
+/// Each entry holds one `ContractInstanceId`, its 32-byte `blake3` state hash,
+/// and the bounded refusal/unpack error message, keeping worst-case memory well
+/// under 512 KiB. Uses LRU eviction so busy keys never starve newcomers.
+const MAX_NEGATIVE_UNPACK_ENTRIES: usize = 512;
+
+/// Bounded LRU negative cache of deterministic web-archive unpack failures
+/// (`Refused`, `UnpackingError`, `FileNotFound`), keyed by
+/// `(ContractInstanceId, state_hash)`.
+///
+/// Transient local I/O errors (`StoringError`) are excluded so disk faults can
+/// recover on retry.
+struct UnpackNegativeCache {
+    entries: lru::LruCache<ContractInstanceId, ([u8; 32], Arc<str>)>,
+}
+
+impl std::fmt::Debug for UnpackNegativeCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UnpackNegativeCache")
+            .field("len", &self.entries.len())
+            .finish()
+    }
+}
+
+impl Default for UnpackNegativeCache {
+    fn default() -> Self {
+        Self {
+            // Infallible by construction: MAX_NEGATIVE_UNPACK_ENTRIES is 512 > 0.
+            entries: lru::LruCache::new(
+                std::num::NonZeroUsize::new(MAX_NEGATIVE_UNPACK_ENTRIES).unwrap(),
+            ),
+        }
+    }
+}
+
+impl UnpackNegativeCache {
+    fn get(&mut self, id: &ContractInstanceId, state_hash: &[u8; 32]) -> Option<Arc<str>> {
+        if let Some((cached_hash, _)) = self.entries.peek(id) {
+            if cached_hash == state_hash {
+                return self.entries.get(id).map(|(_, msg)| Arc::clone(msg));
+            }
+        }
+        None
+    }
+
+    fn insert(&mut self, id: ContractInstanceId, state_hash: [u8; 32], error_cause: Arc<str>) {
+        self.entries.put(id, (state_hash, error_cause));
+    }
+
+    fn remove(&mut self, id: &ContractInstanceId) {
+        self.entries.pop(id);
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct WebappCache {
     root: PathBuf,
     max_bytes: u64,
     sweep: Arc<parking_lot::Mutex<SweepState>>,
-    /// Permits for in-flight speculative fetches — see
+    /// Permits for in-flight speculative fetches - see
     /// [`SPECULATIVE_FETCH_LIMIT`].
     ///
     /// Carried here rather than in a process global for the same reason `root`
@@ -638,6 +693,10 @@ pub(crate) struct WebappCache {
     /// Permits for in-flight unpacks, see [`MAX_CONCURRENT_UNPACKS`]. Per node
     /// for the same reason as `speculative_fetches`.
     unpacks: Arc<Semaphore>,
+    /// Bounded LRU negative cache of deterministic unpack failures by
+    /// `(ContractInstanceId, state_hash)`. Per node so simulated nodes and
+    /// tests stay isolated.
+    negative_unpack_cache: Arc<parking_lot::Mutex<UnpackNegativeCache>>,
 }
 
 impl WebappCache {
@@ -683,6 +742,9 @@ impl WebappCache {
             sweep: Arc::new(parking_lot::Mutex::new(SweepState::default())),
             speculative_fetches: Arc::new(Semaphore::new(SPECULATIVE_FETCH_LIMIT)),
             unpacks: Arc::new(Semaphore::new(MAX_CONCURRENT_UNPACKS)),
+            negative_unpack_cache: Arc::new(
+                parking_lot::Mutex::new(UnpackNegativeCache::default()),
+            ),
         }
     }
 
@@ -720,6 +782,21 @@ impl WebappCache {
     /// the "cache is populated" marker and as the LRU last-used timestamp.
     fn hash_path(&self, instance_id: &ContractInstanceId) -> PathBuf {
         self.root.join(format!("{}.hash", instance_id.encode()))
+    }
+
+    fn get_negative_unpack(
+        &self,
+        instance_id: &ContractInstanceId,
+        state_hash: &[u8; 32],
+    ) -> Option<Arc<str>> {
+        self.negative_unpack_cache
+            .lock()
+            .get(instance_id, state_hash)
+    }
+
+    #[cfg(test)]
+    fn clear_negative_unpack(&self, instance_id: &ContractInstanceId) {
+        self.negative_unpack_cache.lock().remove(instance_id);
     }
 }
 
@@ -1889,6 +1966,21 @@ async fn unpack_if_stale(
         return Ok(());
     }
 
+    // Check the per-node negative cache before spawning a blocking unpack task:
+    // if this exact `(instance_id, state_hash)` already failed deterministically
+    // (`Refused` / `UnpackingError` / `FileNotFound`), return the cached HTTP
+    // 400 error immediately at DEBUG without re-decompressing or repeating WARN.
+    let state_hash: [u8; 32] = *blake3::hash(state_bytes).as_bytes();
+    if let Some(cached_cause) = cache.get_negative_unpack(&instance_id, &state_hash) {
+        debug!(
+            contract = %contract_key,
+            "web archive unpack skipped (negatively cached state hash): {cached_cause}"
+        );
+        return Err(WebSocketApiError::InvalidParam {
+            error_cause: cached_cause.to_string(),
+        });
+    }
+
     debug!("State changed or not cached, unpacking webapp");
 
     // The mutation below runs in a DETACHED task that owns the per-contract
@@ -1904,6 +1996,7 @@ async fn unpack_if_stale(
     let path_owned = path.clone();
     let hash_path_owned = hash_path.clone();
     let unpack_slots = cache.unpacks.clone();
+    let negative_cache = cache.negative_unpack_cache.clone();
     crate::config::GlobalExecutor::spawn(async move {
         let _guard = _guard;
         // Queue for a node-wide unpack slot, held until the unpack finishes.
@@ -1920,12 +2013,6 @@ async fn unpack_if_stale(
         let contract = &contract_owned;
         let path = path_owned;
         let hash_path = hash_path_owned;
-
-        fn err(err: WebContractError, contract: &ContractContainer) -> WebSocketApiError {
-            let key = contract.key();
-            tracing::error!(contract = %key, "web archive not unpacked: {err}");
-            unpack_error(&key.to_string(), &err)
-        }
 
         // Clear existing cache if any; NotFound is already treated as Ok(()).
         // Propagate genuine cleanup failures as NodeError so a local disk/lock
@@ -1946,13 +2033,45 @@ async fn unpack_if_stale(
         let unpack_path = path.clone();
         #[cfg(test)]
         unpack_test_gate(&instance_id).await;
-        let unpacked = tokio::task::spawn_blocking(move || {
+        let unpack_result = tokio::task::spawn_blocking(move || {
             WebApp::try_from(&*state_shared).and_then(|mut web| web.unpack(&unpack_path))
         })
-        .await
-        .map_err(|e| WebContractError::UnpackingError(anyhow::anyhow!(e)))
-        .and_then(|result| result)
-        .map_err(|e| err(e, contract));
+        .await;
+        let unpacked: Result<(), WebSocketApiError> = match unpack_result {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(err)) => {
+                let key = contract.key();
+                let api_err = unpack_error(&key.to_string(), &err);
+                match err {
+                    WebContractError::Refused(_)
+                    | WebContractError::UnpackingError(_)
+                    | WebContractError::FileNotFound(_) => {
+                        tracing::warn!(contract = %key, "web archive not unpacked: {err}");
+                        if let WebSocketApiError::InvalidParam { ref error_cause } = api_err {
+                            negative_cache.lock().insert(
+                                instance_id,
+                                state_hash,
+                                Arc::<str>::from(error_cause.as_str()),
+                            );
+                        }
+                    }
+                    WebContractError::StoringError(_) => {
+                        // Local I/O fault (or extraction write error): log at
+                        // ERROR and do NOT negatively cache so transient disk
+                        // faults recover on retry.
+                        tracing::error!(contract = %key, "web archive not unpacked: {err}");
+                    }
+                }
+                Err(api_err)
+            }
+            Err(join_err) => {
+                let key = contract.key();
+                tracing::error!(contract = %key, "web archive unpack task failed: {join_err}");
+                Err(WebSocketApiError::NodeError {
+                    error_cause: format!("webapp unpack blocking task failed: {join_err}"),
+                })
+            }
+        };
         if let Err(unpack_failed) = unpacked {
             // Take the directory back out. A contract that is not a web archive
             // fails here every time it is requested, and the sweep would never
@@ -1979,6 +2098,9 @@ async fn unpack_if_stale(
             .map_err(|e| WebSocketApiError::NodeError {
                 error_cause: format!("Failed to write state hash: {e}"),
             })?;
+
+        // Evict any prior negative cache entry now that a valid state unpacked.
+        negative_cache.lock().remove(&instance_id);
 
         Ok::<(), WebSocketApiError>(())
     })
@@ -3227,6 +3349,7 @@ mod tests {
             .ok();
         CONTRACT_CACHE_REFRESH.remove(instance_id);
         CONTRACT_REFRESH_LOCKS.remove(instance_id);
+        test_webapp_cache().clear_negative_unpack(instance_id);
     }
 
     // =========================================================================
@@ -3260,6 +3383,9 @@ mod tests {
             sweep: Arc::new(parking_lot::Mutex::new(SweepState::default())),
             speculative_fetches: Arc::new(Semaphore::new(SPECULATIVE_FETCH_LIMIT)),
             unpacks: Arc::new(Semaphore::new(MAX_CONCURRENT_UNPACKS)),
+            negative_unpack_cache: Arc::new(
+                parking_lot::Mutex::new(UnpackNegativeCache::default()),
+            ),
         }
     }
 
@@ -4924,6 +5050,7 @@ mod tests {
                 result: Ok(HostResponse::ContractResponse(ContractResponse::NotFound {
                     instance_id,
                 })),
+                delegate_origin: None,
             })
             .expect("callback receiver live for the NotFound reply");
         assert!(
@@ -5008,6 +5135,7 @@ mod tests {
                         state: WrappedState::new(Vec::new()),
                     },
                 )),
+                delegate_origin: None,
             })
             .expect("callback receiver live for the GetResponse");
         assert!(
@@ -5111,6 +5239,7 @@ mod tests {
                 result: Ok(HostResponse::ContractResponse(ContractResponse::NotFound {
                     instance_id,
                 })),
+                delegate_origin: None,
             })
             .expect("callback receiver live for the NotFound reply");
         assert!(
@@ -6045,6 +6174,7 @@ mod tests {
                         state,
                     },
                 )),
+                delegate_origin: None,
             })
             .expect("callback receiver live for the GetResponse");
         let first = tokio::time::timeout(std::time::Duration::from_secs(10), first)
@@ -6973,6 +7103,7 @@ mod tests {
                 result: Ok(HostResponse::QueryResponse(QueryResponse::NodeDiagnostics(
                     build_reply(query_id),
                 ))),
+                delegate_origin: None,
             })
             .expect("callback receiver live for NodeDiagnostics reply");
         // Drain the trailing Disconnect the query helper sends on its way out.
@@ -7269,6 +7400,7 @@ mod tests {
                         state: state.clone(),
                     },
                 )),
+                delegate_origin: None,
             })
             .expect("callback receiver live for GetResponse");
         // Drain the trailing Disconnect the handler sends on the way out.
@@ -7402,6 +7534,7 @@ mod tests {
                         state: WrappedState::new(Vec::new()),
                     },
                 )),
+                delegate_origin: None,
             })
             .expect("callback receiver live for GetResponse");
 
@@ -7448,6 +7581,7 @@ mod tests {
                         state: WrappedState::new(Vec::new()),
                     },
                 )),
+                delegate_origin: None,
             })),
             &test_webapp_cache(),
         )
@@ -7526,6 +7660,7 @@ mod tests {
                 result: Ok(HostResponse::ContractResponse(ContractResponse::NotFound {
                     instance_id,
                 })),
+                delegate_origin: None,
             }));
 
         let result = handle_get_response(instance_id, recv_result, &test_webapp_cache()).await;
@@ -7601,6 +7736,7 @@ mod tests {
                 result: Ok(HostResponse::ContractResponse(
                     ContractResponse::PutResponse { key },
                 )),
+                delegate_origin: None,
             }));
 
         let result = handle_get_response(instance_id, recv_result, &test_webapp_cache()).await;
@@ -7634,6 +7770,7 @@ mod tests {
                     cause: "contract banned".into(),
                 }
                 .into()),
+                delegate_origin: None,
             }));
 
         let result = handle_get_response(instance_id, recv_result, &test_webapp_cache()).await;
@@ -11410,6 +11547,196 @@ mod tests {
         assert!(
             SHELL_BRIDGE_JS.contains("connections.clear()"),
             "navigate handler must clear the connections map"
+        );
+    }
+
+    #[tokio::test]
+    async fn unpack_if_stale_negative_caches_bad_state_hash_and_recovers_on_new_hash() {
+        let root = tempfile::tempdir().unwrap();
+        let cache = WebappCache::with_root(root.path().to_path_buf());
+        let (contract, bad_state) = oversized_archive_contract_and_state(&[0x5A; 16]);
+        let instance_id = *contract.key().id();
+
+        let (logs, log_guard) = crate::util::test_log_capture::install();
+
+        // 1. First unpack with bad state fails with InvalidParam, logs WARN once,
+        // and records `(instance_id, state_hash)` in the negative cache.
+        let first_err = unpack_if_stale(&contract, bad_state.as_ref(), &cache)
+            .await
+            .expect_err("oversized archive must fail");
+        let WebSocketApiError::InvalidParam {
+            error_cause: first_cause,
+        } = first_err
+        else {
+            panic!("expected InvalidParam, got {first_err:?}");
+        };
+
+        // 2. Drain all unpack permits on a clone sharing the same negative cache:
+        // a cache hit must return immediately without acquiring an unpack slot
+        // or spawning the blocking unpack task.
+        let zero_slot_cache = WebappCache {
+            unpacks: Arc::new(Semaphore::new(0)),
+            ..cache.clone()
+        };
+        let second_err = tokio::time::timeout(
+            Duration::from_secs(2),
+            unpack_if_stale(&contract, bad_state.as_ref(), &zero_slot_cache),
+        )
+        .await
+        .expect("negatively cached replay must not block on unpack semaphore")
+        .expect_err("cached bad state must still return error");
+        let WebSocketApiError::InvalidParam {
+            error_cause: second_cause,
+        } = second_err
+        else {
+            panic!("expected InvalidParam on replay, got {second_err:?}");
+        };
+        assert_eq!(second_cause, first_cause);
+
+        // 3. Updating to a new valid state hash bypasses the negative cache,
+        // unpacks successfully, and evicts the negative entry.
+        let mut good_tar = tar::Builder::new(std::io::Cursor::new(Vec::new()));
+        let html = b"<html><body>ok</body></html>";
+        let mut header = tar::Header::new_gnu();
+        header.set_size(html.len() as u64);
+        header.set_mode(0o644);
+        good_tar
+            .append_data(&mut header, "index.html", &html[..])
+            .unwrap();
+        let good_state = WebApp::from_data(Vec::new(), good_tar)
+            .unwrap()
+            .pack()
+            .unwrap();
+        unpack_if_stale(&contract, &good_state, &cache)
+            .await
+            .expect("new valid state hash must unpack cleanly");
+        assert!(
+            tokio::fs::try_exists(cache.entry_dir(&instance_id).join("index.html"))
+                .await
+                .unwrap(),
+            "valid archive must be unpacked to disk"
+        );
+        let bad_hash = *blake3::hash(bad_state.as_ref()).as_bytes();
+        assert!(
+            cache.get_negative_unpack(&instance_id, &bad_hash).is_none(),
+            "successful unpack must evict prior negative cache entry"
+        );
+
+        drop(log_guard);
+        let captured = logs.lock().unwrap();
+        let warn_count = captured
+            .iter()
+            .filter(|line| line.starts_with("WARN ") && line.contains("web archive not unpacked:"))
+            .count();
+        let error_count = captured
+            .iter()
+            .filter(|line| line.starts_with("ERROR ") && line.contains("web archive not unpacked:"))
+            .count();
+        let debug_skip_count = captured
+            .iter()
+            .filter(|line| {
+                line.starts_with("DEBUG ")
+                    && line.contains("web archive unpack skipped (negatively cached state hash)")
+            })
+            .count();
+        assert_eq!(
+            warn_count, 1,
+            "bad archive must emit WARN once, not on replay: {captured:?}"
+        );
+        assert_eq!(
+            error_count, 0,
+            "Refused/UnpackingError must log at WARN, not ERROR: {captured:?}"
+        );
+        assert_eq!(
+            debug_skip_count, 1,
+            "second call with same bad state hash must log DEBUG skip: {captured:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn unpack_if_stale_does_not_negative_cache_storing_error() {
+        let root = tempfile::tempdir().unwrap();
+        let cache = WebappCache::with_root(root.path().to_path_buf());
+        // Duplicate entry triggers WebContractError::StoringError during extraction.
+        let mut archive = tar::Builder::new(std::io::Cursor::new(Vec::new()));
+        for _ in 0..2 {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(1);
+            header.set_mode(0o644);
+            archive
+                .append_data(&mut header, "dup.txt", &b"x"[..])
+                .unwrap();
+        }
+        let packed = WebApp::from_data(Vec::new(), archive)
+            .unwrap()
+            .pack()
+            .unwrap();
+        let contract = ContractContainer::Wasm(ContractWasmAPIVersion::V1(WrappedContract::new(
+            Arc::new(ContractCode::from(vec![0x6B; 16])),
+            Parameters::from(vec![0]),
+        )));
+        let instance_id = *contract.key().id();
+        let state_hash = *blake3::hash(&packed).as_bytes();
+
+        let (logs, log_guard) = crate::util::test_log_capture::install();
+
+        let err1 = unpack_if_stale(&contract, &packed, &cache)
+            .await
+            .expect_err("StoringError must fail unpack");
+        assert!(matches!(err1, WebSocketApiError::InvalidParam { .. }));
+        assert!(
+            cache
+                .get_negative_unpack(&instance_id, &state_hash)
+                .is_none(),
+            "StoringError must NOT be negatively cached"
+        );
+
+        let err2 = unpack_if_stale(&contract, &packed, &cache)
+            .await
+            .expect_err("second call must re-run unpack");
+        assert!(matches!(err2, WebSocketApiError::InvalidParam { .. }));
+
+        drop(log_guard);
+        let captured = logs.lock().unwrap();
+        let error_count = captured
+            .iter()
+            .filter(|line| line.starts_with("ERROR ") && line.contains("web archive not unpacked:"))
+            .count();
+        assert_eq!(
+            error_count, 2,
+            "StoringError must stay at ERROR and retry on each call: {captured:?}"
+        );
+    }
+
+    #[test]
+    fn unpack_negative_cache_evicts_lru_at_capacity() {
+        let mut neg = UnpackNegativeCache::default();
+        let mut ids = Vec::new();
+        for i in 0..=MAX_NEGATIVE_UNPACK_ENTRIES {
+            let mut b = [0u8; 32];
+            b[0..8].copy_from_slice(&(i as u64).to_be_bytes());
+            ids.push(ContractInstanceId::new(b));
+        }
+        let h = [0xAAu8; 32];
+        for id in &ids[..MAX_NEGATIVE_UNPACK_ENTRIES] {
+            neg.insert(*id, h, Arc::from("refused"));
+        }
+        // Touch ids[0] so ids[1] becomes the least-recently-used entry.
+        assert!(neg.get(&ids[0], &h).is_some());
+        neg.insert(ids[MAX_NEGATIVE_UNPACK_ENTRIES], h, Arc::from("newest"));
+
+        assert_eq!(neg.entries.len(), MAX_NEGATIVE_UNPACK_ENTRIES);
+        assert!(
+            neg.get(&ids[0], &h).is_some(),
+            "recently accessed entry kept"
+        );
+        assert!(
+            neg.get(&ids[1], &h).is_none(),
+            "LRU entry evicted at capacity"
+        );
+        assert!(
+            neg.get(&ids[MAX_NEGATIVE_UNPACK_ENTRIES], &h).is_some(),
+            "newest entry inserted"
         );
     }
 }

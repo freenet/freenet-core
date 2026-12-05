@@ -2208,7 +2208,10 @@ impl OpManager {
                 );
                 LocalCodeLookup::Miss
             }
-            Err(crate::contract::ContractError::NoEvHandlerResponse) => LocalCodeLookup::Overloaded,
+            Err(
+                crate::contract::ContractError::NoEvHandlerResponse
+                | crate::contract::ContractError::HandlerTimeout(_),
+            ) => LocalCodeLookup::Overloaded,
             Err(error) => {
                 tracing::debug!(
                     code_hash = %code_hash,

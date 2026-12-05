@@ -237,6 +237,46 @@ impl<K: Eq + Hash + Clone> TrackedBackoff<K> {
         self.evict_if_needed();
     }
 
+    /// Record a violation while a key is already in backoff: increments the
+    /// consecutive-failure count, extends `retry_after` (never shortening an
+    /// existing longer window), and returns the new remaining backoff duration.
+    pub fn escalate_backoff(&mut self, key: K) -> Duration {
+        let now = Instant::now();
+
+        let consecutive_failures = {
+            let entry = self.entries.entry(key.clone()).or_insert(BackoffEntry {
+                consecutive_failures: 0,
+                last_failure: now,
+                retry_after: now,
+            });
+            entry.consecutive_failures = entry.consecutive_failures.saturating_add(1);
+            entry.last_failure = now;
+            entry.consecutive_failures
+        };
+
+        let backoff = self.config.delay_for_failures(consecutive_failures);
+        // Apply +/-20% jitter to prevent thundering herd (per code-style rules).
+        let jitter_factor: f64 = GlobalRng::random_range(0.8_f64..=1.2_f64);
+        let jittered_backoff = backoff.mul_f64(jitter_factor);
+        let candidate = now + jittered_backoff;
+
+        let retry_after = if let Some(entry) = self.entries.get_mut(&key) {
+            entry.retry_after = entry.retry_after.max(candidate);
+            entry.retry_after
+        } else {
+            candidate
+        };
+
+        tracing::debug!(
+            failures = consecutive_failures,
+            backoff_ms = retry_after.saturating_duration_since(now).as_millis() as u64,
+            "Backoff escalated for key"
+        );
+
+        self.evict_if_needed();
+        retry_after.saturating_duration_since(now)
+    }
+
     /// Record a fixed, non-escalating short backoff for a key.
     ///
     /// Unlike [`record_failure`](Self::record_failure), this does NOT increment
@@ -282,6 +322,29 @@ impl<K: Eq + Hash + Clone> TrackedBackoff<K> {
     pub fn record_success(&mut self, key: &K) {
         if self.entries.remove(key).is_some() {
             tracing::debug!("Backoff cleared for key");
+        }
+    }
+
+    /// Clear any active retry window on success while halving the accumulated
+    /// failure count (removing the entry once it reaches 0).
+    ///
+    /// Healthy requests proceed immediately (`remaining_backoff` returns
+    /// `None`), while an intermittent-success client cannot reset a long
+    /// failure streak back to the base delay on a single response.
+    pub fn record_success_with_decay(&mut self, key: &K) {
+        if let Some(entry) = self.entries.get_mut(key) {
+            let decayed = entry.consecutive_failures / 2;
+            if decayed == 0 {
+                self.entries.remove(key);
+                tracing::debug!("Backoff cleared for key");
+            } else {
+                entry.consecutive_failures = decayed;
+                entry.retry_after = Instant::now();
+                tracing::debug!(
+                    remaining_failures = decayed,
+                    "Backoff window cleared and failure count decayed on success"
+                );
+            }
         }
     }
 

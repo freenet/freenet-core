@@ -172,16 +172,31 @@ fn load_contract_for_publish(
     Ok(container)
 }
 
-/// Inspect a pre-compressed `.tar.xz` webapp archive for an `index.html` entry
-/// using the same bounded liblzma decoder memory limit as the node runtime.
-fn archive_contains_index_html(archive: &[u8]) -> anyhow::Result<bool> {
+/// Decompress and validate a pre-compressed `.tar.xz` webapp archive against
+/// the same node unpack limits as `fdev website publish` and `fdev build`:
+/// liblzma decoder memory limit, total decompressed stream cap, full xz/tar
+/// integrity, entry count, unpacked byte limits, path depth/bytes, and entry
+/// types. Returns `Ok(true)` if an `index.html` entry is present.
+fn validate_webapp_archive(archive: &[u8], source: &std::path::Path) -> anyhow::Result<bool> {
     use std::io::Cursor;
     use tar::Archive;
 
     let stream =
         xz2::stream::Stream::new_stream_decoder(freenet::server::MAX_XZ_DECODER_MEM_BYTES, 0)?;
     let decoder = XzDecoder::new_stream(Cursor::new(archive), stream);
-    let mut tar = Archive::new(decoder);
+    let max_stream = freenet::server::MAX_DECOMPRESSED_STREAM_BYTES;
+    let mut tar_buf = Vec::new();
+    decoder.take(max_stream + 1).read_to_end(&mut tar_buf)?;
+    if tar_buf.len() as u64 > max_stream {
+        anyhow::bail!(
+            "{} exceeds the node's {max_stream}-byte decompressed web archive limit",
+            source.display()
+        );
+    }
+
+    crate::website::ensure_within_unpack_limits(&tar_buf, source)?;
+
+    let mut tar = Archive::new(Cursor::new(&tar_buf));
     for entry in tar.entries()? {
         let entry = entry?;
         let path = entry.path()?;
@@ -192,6 +207,11 @@ fn archive_contains_index_html(archive: &[u8]) -> anyhow::Result<bool> {
         }
     }
     Ok(false)
+}
+
+#[cfg(test)]
+fn archive_contains_index_html(archive: &[u8]) -> anyhow::Result<bool> {
+    validate_webapp_archive(archive, std::path::Path::new("<webapp-archive>"))
 }
 
 async fn put_contract(
@@ -215,8 +235,8 @@ async fn put_contract(
             vec![]
         };
 
-        // Validate archive has index.html (warning only)
-        if !archive_contains_index_html(&archive)? {
+        // Validate archive against node unpack limits and check for index.html (warning only)
+        if !validate_webapp_archive(&archive, webapp_archive)? {
             tracing::warn!("Warning: No index.html found at root of webapp archive");
         }
 
@@ -1052,6 +1072,103 @@ mod tests {
             !archive_contains_index_html(&build_archive("app.js"))
                 .expect("valid archive without index.html"),
             "archive without index.html must return false"
+        );
+    }
+
+    #[test]
+    fn validate_webapp_archive_rejects_limit_violations_and_corrupt_streams() {
+        use std::io::Write;
+        let source = std::path::Path::new("site.tar.xz");
+
+        let compress = |tar_bytes: &[u8]| -> Vec<u8> {
+            let mut enc = xz2::write::XzEncoder::new(Vec::new(), 1);
+            enc.write_all(tar_bytes).unwrap();
+            enc.finish().unwrap()
+        };
+
+        // 1. Archive exceeding MAX_WEBSITE_ENTRIES (valid 0-byte files).
+        let mut too_many_tar = Vec::new();
+        {
+            let mut tar = tar::Builder::new(&mut too_many_tar);
+            for i in 0..=freenet::dev_tool::MAX_WEBSITE_ENTRIES {
+                let mut hdr = tar::Header::new_gnu();
+                hdr.set_size(0);
+                hdr.set_mode(0o644);
+                hdr.set_cksum();
+                tar.append_data(&mut hdr, format!("f{i}.txt"), std::io::empty())
+                    .unwrap();
+            }
+            tar.finish().unwrap();
+        }
+        let err = validate_webapp_archive(&compress(&too_many_tar), source)
+            .expect_err("archive exceeding MAX_WEBSITE_ENTRIES must be rejected");
+        assert!(
+            err.to_string().contains("files and folders"),
+            "expected entry-count refusal error, got: {err:#}"
+        );
+
+        // 2. Archive containing a symlink (unsupported entry type).
+        let mut symlink_tar = Vec::new();
+        {
+            let mut tar = tar::Builder::new(&mut symlink_tar);
+            let mut hdr = tar::Header::new_gnu();
+            hdr.set_entry_type(tar::EntryType::Symlink);
+            hdr.set_size(0);
+            hdr.set_mode(0o777);
+            tar.append_link(&mut hdr, "link", "index.html").unwrap();
+            tar.finish().unwrap();
+        }
+        let err = validate_webapp_archive(&compress(&symlink_tar), source)
+            .expect_err("symlink entry must be rejected");
+        assert!(
+            err.to_string().contains("Symlink"),
+            "expected unsupported entry type error, got: {err:#}"
+        );
+
+        // 3. Archive exceeding MAX_WEBSITE_PATH_DEPTH.
+        let deep_path = format!(
+            "{}/index.html",
+            vec!["a"; freenet::dev_tool::MAX_WEBSITE_PATH_DEPTH].join("/")
+        );
+        let mut deep_tar = Vec::new();
+        {
+            let mut tar = tar::Builder::new(&mut deep_tar);
+            let data = b"<html>deep</html>";
+            let mut hdr = tar::Header::new_gnu();
+            hdr.set_size(data.len() as u64);
+            hdr.set_mode(0o644);
+            hdr.set_cksum();
+            tar.append_data(&mut hdr, &deep_path, &data[..]).unwrap();
+            tar.finish().unwrap();
+        }
+        let err = validate_webapp_archive(&compress(&deep_tar), source)
+            .expect_err("deeply nested path must be rejected");
+        assert!(
+            err.to_string().contains("levels deep"),
+            "expected path-depth refusal error, got: {err:#}"
+        );
+
+        // 4. Corrupt / truncated xz stream must be rejected.
+        let mut valid_tar = Vec::new();
+        {
+            let mut tar = tar::Builder::new(&mut valid_tar);
+            let data = b"<html>ok</html>";
+            let mut hdr = tar::Header::new_gnu();
+            hdr.set_size(data.len() as u64);
+            hdr.set_mode(0o644);
+            hdr.set_cksum();
+            tar.append_data(&mut hdr, "index.html", &data[..]).unwrap();
+            tar.finish().unwrap();
+        }
+        let valid_xz = compress(&valid_tar);
+        assert!(
+            validate_webapp_archive(&valid_xz, source).expect("valid archive must pass"),
+            "valid archive with index.html must return Ok(true)"
+        );
+        let truncated_xz = &valid_xz[..valid_xz.len() - 4];
+        assert!(
+            validate_webapp_archive(truncated_xz, source).is_err(),
+            "truncated xz stream must be rejected"
         );
     }
 

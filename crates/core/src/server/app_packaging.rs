@@ -188,7 +188,7 @@ pub(crate) const TAR_ENTRY_OVERHEAD_BYTES: u64 = 4096;
 /// included. Backstops the per-entry checks: whatever the tar headers claim,
 /// the decoder is never asked for more than this. 256 MiB + 16384 x 4 KiB =
 /// 320 MiB.
-pub(crate) const MAX_DECOMPRESSED_STREAM_BYTES: u64 =
+pub const MAX_DECOMPRESSED_STREAM_BYTES: u64 =
     MAX_UNPACKED_TOTAL_BYTES + MAX_ARCHIVE_ENTRIES as u64 * TAR_ENTRY_OVERHEAD_BYTES;
 
 /// Upper bound on liblzma decoder memory (including the LZMA2 dictionary)

@@ -17,6 +17,20 @@ pub trait ClientEventsProxy {
         response: Result<HostResponse, ClientError>,
     ) -> BoxFuture<'_, Result<(), ClientError>>;
 
+    /// Sends a response from the host to the client application, along with
+    /// optional originating delegate metadata `(delegate_key_bytes, is_register)`
+    /// when the response answers a `ClientRequest::DelegateOp`.
+    ///
+    /// Defaults to ignoring the metadata and forwarding to [`Self::send`].
+    fn send_with_delegate_origin(
+        &mut self,
+        id: ClientId,
+        response: Result<HostResponse, ClientError>,
+        _delegate_origin: Option<([u8; 32], bool)>,
+    ) -> BoxFuture<'_, Result<(), ClientError>> {
+        self.send(id, response)
+    }
+
     /// Wire this proxy's HTTP layer to the live node, so HTTP-only operations
     /// that must reach the executor (the hosted-mode export endpoint, P3-live of
     /// #4381) can route through the node's `OpManager`. Called ONCE at node

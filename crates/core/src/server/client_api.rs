@@ -1483,7 +1483,11 @@ impl ClientEventsProxy for HttpClientApi {
                     .map_err(|err| matches!(err.kind(), ErrorKind::Disconnect))
                     .err()
                     .unwrap_or(false);
-                match ch.try_send(HostCallbackResult::Result { id, result }) {
+                match ch.try_send(HostCallbackResult::Result {
+                    id,
+                    result,
+                    delegate_origin: None,
+                }) {
                     Ok(()) if !should_rm => {
                         // still alive connection, keep it
                         self.response_channels.insert(id, ch);
@@ -3095,6 +3099,7 @@ mod tests {
                                                 state: state.clone(),
                                             },
                                         )),
+                                        delegate_origin: None,
                                     })
                                     .is_ok();
                             }
@@ -3533,6 +3538,7 @@ mod tests {
                                                 state: state.clone(),
                                             },
                                         )),
+                                        delegate_origin: None,
                                     })
                                     .is_ok();
                             }
@@ -4472,6 +4478,7 @@ mod tests {
                                             state: state.clone(),
                                         },
                                     )),
+                                    delegate_origin: None,
                                 })
                                 .is_ok();
                         }
@@ -4782,6 +4789,7 @@ mod tests {
                                     result: Ok(HostResponse::ContractResponse(
                                         ContractResponse::NotFound { instance_id: key },
                                     )),
+                                    delegate_origin: None,
                                 })
                                 .is_ok();
                         }
@@ -4896,6 +4904,7 @@ mod tests {
                                             state: state.clone(),
                                         },
                                     )),
+                                    delegate_origin: None,
                                 })
                                 .is_ok();
                         }
