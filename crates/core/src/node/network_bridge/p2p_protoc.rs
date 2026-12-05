@@ -2909,6 +2909,14 @@ impl P2pConnManager {
                             progress,
                             stream_kind,
                         } => {
+                            // Test seam: the header copy in the first fragment
+                            // names the same key as the header message.
+                            let metadata =
+                                crate::operations::reply_key_fault_injection::outbound_embedded(
+                                    &ctx.bridge.op_manager,
+                                    target_addr,
+                                    metadata,
+                                );
                             // The event loop must never block indefinitely on a single
                             // congested peer. Reserve a slot with the same 500 ms
                             // ceiling as OutboundMessageWithTarget; if the peer's
@@ -2989,6 +2997,13 @@ impl P2pConnManager {
                             metadata,
                             stream_kind,
                         } => {
+                            // Test seam, as for StreamSend.
+                            let metadata =
+                                crate::operations::reply_key_fault_injection::outbound_embedded(
+                                    &ctx.bridge.op_manager,
+                                    target_addr,
+                                    metadata,
+                                );
                             // Same 500 ms reserve ceiling as StreamSend /
                             // OutboundMessageWithTarget. If the peer is congested
                             // we drop the pipe rather than stall the loop; the

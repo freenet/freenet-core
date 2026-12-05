@@ -180,6 +180,38 @@ pub mod seam {
         target: SocketAddr,
         msg: NetMessage,
     ) -> NetMessage {
+        rewrite_counted(sender, target, msg, true)
+    }
+
+    /// Apply the rules to the serialized header a stream carries in its first
+    /// fragment (`metadata`). The receiver dispatches that copy like the header
+    /// message itself, and whichever arrives first is the one its operation
+    /// acts on, so the copy must name the same key as the header. Counted
+    /// once, on the header message: a reply is one reply however many copies
+    /// of its header travel.
+    pub(crate) fn rewrite_embedded(
+        sender: Option<SocketAddr>,
+        target: SocketAddr,
+        metadata: bytes::Bytes,
+    ) -> bytes::Bytes {
+        if !ANY_RULE.load(Ordering::Acquire) {
+            return metadata;
+        }
+        let Ok(msg) = bincode::deserialize::<NetMessage>(&metadata) else {
+            return metadata;
+        };
+        let msg = rewrite_counted(sender, target, msg, false);
+        bincode::serialize(&msg)
+            .map(bytes::Bytes::from)
+            .unwrap_or(metadata)
+    }
+
+    fn rewrite_counted(
+        sender: Option<SocketAddr>,
+        target: SocketAddr,
+        msg: NetMessage,
+        count: bool,
+    ) -> NetMessage {
         if !ANY_RULE.load(Ordering::Acquire) {
             return msg;
         }
@@ -216,12 +248,15 @@ pub mod seam {
             let requested = *key.id();
             if let Some(claimed) = s.rules.get(&(sender, requested)).copied() {
                 *key = claimed;
+                if !count {
+                    return msg;
+                }
                 *s.told.entry(requested).or_insert(0) += 1;
                 *s.told_by_variant.entry((requested, variant)).or_insert(0) += 1;
                 *s.told_between
                     .entry((requested, variant, sender, target))
                     .or_insert(0) += 1;
-            } else {
+            } else if count {
                 // No rule for this sender and key. If the reply nevertheless
                 // carries a substituted key, this node passed it along.
                 let substituted_for = s
@@ -237,6 +272,28 @@ pub mod seam {
             }
         }
         msg
+    }
+}
+
+/// The header copy a stream about to be sent by this node carries in its
+/// first fragment, rewritten by the test seam like the header message
+/// ([`outbound`]). Identity outside test builds.
+#[inline]
+pub(crate) fn outbound_embedded(
+    op_manager: &crate::node::OpManager,
+    target: std::net::SocketAddr,
+    metadata: Option<bytes::Bytes>,
+) -> Option<bytes::Bytes> {
+    #[cfg(any(test, feature = "testing"))]
+    {
+        metadata.map(|m| {
+            seam::rewrite_embedded(op_manager.ring.connection_manager.get_own_addr(), target, m)
+        })
+    }
+    #[cfg(not(any(test, feature = "testing")))]
+    {
+        let _ = (op_manager, target);
+        metadata
     }
 }
 
@@ -320,12 +377,27 @@ mod tests {
 
         // Any other file naming the seam (outside this file and the sims).
         let p2p = include_str!("../node/network_bridge/p2p_protoc.rs");
+        let through_wrappers = p2p.matches("reply_key_fault_injection::outbound(").count()
+            + p2p
+                .matches("reply_key_fault_injection::outbound_embedded(")
+                .count();
         assert_eq!(
             p2p.matches("reply_key_fault_injection").count(),
-            1,
-            "p2p_protoc.rs must reach the seam only through `outbound`"
+            through_wrappers,
+            "p2p_protoc.rs must reach the seam only through `outbound` and `outbound_embedded`"
         );
-        assert!(p2p.contains("reply_key_fault_injection::outbound("));
+        assert_eq!(
+            p2p.matches("reply_key_fault_injection::outbound(").count(),
+            1,
+            "the header message is rewritten at the one send site"
+        );
+        // Both stream sends (StreamSend and PipeStream) rewrite the header
+        // copy in the first fragment.
+        assert_eq!(
+            p2p.matches("reply_key_fault_injection::outbound_embedded(")
+                .count(),
+            2
+        );
     }
 
     #[test]
@@ -350,6 +422,31 @@ mod tests {
         assert!(
             ungated.contains("msg"),
             "the non-testing branch returns the message"
+        );
+    }
+
+    #[test]
+    fn outbound_embedded_is_the_identity_without_the_testing_feature() {
+        let own = include_str!("reply_key_fault_injection.rs");
+        let body = own
+            .split("pub(crate) fn outbound_embedded(")
+            .nth(1)
+            .expect("outbound_embedded present");
+        let body = body.split("\n}\n").next().unwrap();
+        let (gated, ungated) = body
+            .split_once("#[cfg(not(any(test, feature = \"testing\")))]")
+            .expect("outbound_embedded has a non-testing branch");
+        assert!(
+            gated.contains("seam::rewrite_embedded"),
+            "testing branch must call the seam"
+        );
+        assert!(
+            !ungated.contains("rewrite") && !ungated.contains("seam"),
+            "the non-testing branch must not touch the seam: {ungated}"
+        );
+        assert!(
+            ungated.contains("metadata"),
+            "the non-testing branch returns the metadata"
         );
     }
 }

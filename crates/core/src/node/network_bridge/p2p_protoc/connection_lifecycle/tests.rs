@@ -6075,14 +6075,18 @@ macro_rules! joiners_behind_one_address_test {
             // got in at 125, 215, 155 and 625 s, with 43 to 222 evictions,
             // because each native eviction closes the joiner's connection and
             // it re-dials and evicts the next unpromoted joiner. That slow
-            // shape reaches above 10 too: after #6576, at 14 seed 2 took
-            // 105 s (38 evictions) and at 16 seed 1 took 90 s (33 evictions),
-            // while at 18, 20 and 24 every seed had every peer joined within
-            // 10 s with 9 to 12 evictions (at most one per joiner), in both
-            // test builds (the CI unit job's features and
-            // `simulation_tests,testing`). 20 keeps two
-            // steps clear of that edge and stays below 25, where the
-            // nearest-neighbour lattice would switch on. The 60 s bound is six
+            // shape reaches above 10 too, since every cap below 25 is under
+            // one slot per peer: before #6576 seed 3 took 200 s at 13 and seed
+            // 2 took 35 s at 15. After #6576, at 14 seed 2 took 105 s (38
+            // evictions) and at 16 seed 1 took 90 s (33 evictions); with its
+            // hybrid key-exchange group removed, every seed at 14 and 16 took
+            // 10 s again, so the hybrid handshake moved which seeds meet the
+            // slow shape. At 18, 20 and 24 every seed had every peer joined
+            // within 10 s with 9 to 12 evictions (at most one per joiner), in
+            // both test builds (the CI unit job's features and
+            // `simulation_tests,testing`). 20 keeps two steps clear of that
+            // edge and stays below 25, where the nearest-neighbour lattice
+            // would switch on. The 60 s bound is six
             // times the 10 s measured at 18 and 20 and below the 90 to 105 s
             // of the slow shape, so a run that falls into it fails. The
             // saturated shape keeps its own tests below.

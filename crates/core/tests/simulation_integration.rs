@@ -29161,6 +29161,16 @@ fn run_put_stop_sim_with(
         )
         .await
     });
+    // UDP gateway joins. These runs test the PUT stop rule, and with native
+    // gateway joins the 24 nodes at max 6 (below one slot per peer, #6599)
+    // shut a different late joiner out. Measured after #6576 on the control
+    // run (no sparse nodes, no forced pick, 300 kB) over seeds 0x6D570001
+    // to 0x6D570011: unmarked, the PUT reached the nearest node on 15 of 17;
+    // marked, on 11 of 17. Of the six marked misses, the nearest node never
+    // joined in three, the stop was correct for the hop's own neighbours in
+    // two, and in one (0x6D57000C) the closest host had a strictly closer
+    // neighbour at the end of the run, as did 0x6D570016 at 1.2 MB (#6603).
+    sim.with_unmarked_gateways();
     sim.disable_placement_migration();
     sim.with_streaming_threshold(64 * 1024);
     sim.with_controlled_op_interval(Duration::from_secs(5));
