@@ -1007,6 +1007,7 @@ mod tests {
     #[test]
     fn unpack_limit_check_refuses_oversized_file_total_and_unsupported_entries() {
         let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("big.bin"), vec![0u8; 64]).unwrap();
         let stats = |total, largest, unsupported| ArchiveStats {
             entries: 3,
             longest_path: None,
@@ -1044,18 +1045,39 @@ mod tests {
         )
         .expect_err("a site over the node's total limit must be refused")
         .to_string();
-        assert!(err.contains("unpacked"), "{err}");
+        assert!(
+            err.contains("unpacked") && err.contains("Largest files (before compression):"),
+            "directory error should list largest files: {err}"
+        );
 
         let archive_err = check_unpack_limits(
             &stats(MAX_WEBSITE_UNPACKED_BYTES + 1, MAX_WEBSITE_FILE_BYTES, None),
-            Path::new("webapp.tar.xz"),
+            dir.path(),
             false,
         )
         .expect_err("an archive over the node's total limit must be refused")
         .to_string();
         assert!(
-            archive_err.contains("unpacked") && !archive_err.contains("Largest files in"),
+            archive_err.contains("unpacked")
+                && !archive_err.contains("Largest files (before compression):"),
             "archive error should not walk a directory: {archive_err}"
+        );
+
+        let mut too_many = stats(1, 1, None);
+        too_many.entries = MAX_WEBSITE_ENTRIES + 1;
+        let dir_entries_err = check_unpack_limits(&too_many, dir.path(), true)
+            .expect_err("directory over entry limit must be refused")
+            .to_string();
+        assert!(
+            dir_entries_err.contains("counting "),
+            "directory entry-count error should mention counting the root dir: {dir_entries_err}"
+        );
+        let archive_entries_err = check_unpack_limits(&too_many, dir.path(), false)
+            .expect_err("archive over entry limit must be refused")
+            .to_string();
+        assert!(
+            !archive_entries_err.contains("counting "),
+            "archive entry-count error should not mention counting a root dir: {archive_entries_err}"
         );
 
         let err = check_unpack_limits(

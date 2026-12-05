@@ -6114,12 +6114,12 @@ mod tests {
         );
     }
 
-    /// A crafted duplicate entry fails during extraction as a
-    /// `StoringError`, the same variant a full disk produces. It must still
-    /// come back as a recordable refusal (`InvalidParam` with
-    /// `UNPACK_FAILED_PREFIX`, which `refresh_cache_if_due` negative-caches),
-    /// or a hostile archive is fetched and unpacked again on every request.
-    /// The body stays generic: an I/O error can name a local path.
+    /// A crafted duplicate entry fails during extraction as an
+    /// `UnpackingError`, which `UnpackNegativeCache` caches per
+    /// `(ContractInstanceId, state_hash)` and `unpack_error` maps to a
+    /// recordable refusal (`InvalidParam` with `UNPACK_FAILED_PREFIX`),
+    /// preventing a hostile archive from being re-extracted on every request.
+    /// The body stays generic so internal details are never leaked.
     #[test]
     fn an_archive_failing_inside_unpack_in_is_still_a_cached_refusal() {
         let mut archive = tar::Builder::new(std::io::Cursor::new(Vec::new()));

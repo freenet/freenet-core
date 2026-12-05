@@ -256,8 +256,8 @@ impl DelegateRateLimiter {
     /// Opportunistically evict idle entries whose backoff and grace period have
     /// elapsed, and drop stale in-window warning markers.
     fn cleanup_expired(&mut self) {
-        self.backoff.cleanup_expired();
-        self.register_backoff.cleanup_expired();
+        self.backoff.cleanup_after_retry_grace();
+        self.register_backoff.cleanup_after_retry_grace();
         let backoff = &self.backoff;
         let register_backoff = &self.register_backoff;
         self.warned_in_window.retain(|(lane, key)| match lane {
@@ -5938,6 +5938,53 @@ mod tests {
         assert_eq!(limiter.failure_count_in(&key, BackoffLane::Operations), 0);
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn test_rate_limiter_retains_ceiling_streak_across_retry_grace() {
+        let mut limiter = DelegateRateLimiter::new();
+        let key = [3u8; 32];
+
+        // Escalate Operations backoff all the way to the 30s ceiling (10 failures:
+        // 100ms * 2^9 = 51.2s clamped to 30s, +/-20% jitter -> [24s, 36s]).
+        for _ in 0..10 {
+            limiter.record_error_in(&key, BackoffLane::Operations);
+        }
+        assert_eq!(limiter.failure_count_in(&key, BackoffLane::Operations), 10);
+
+        // Advance past the full maximum jittered ceiling window (36s) so a probe
+        // runs and fails. `cleanup_after_retry_grace` must retain the ceiling
+        // streak across the retry boundary instead of resetting to 1 (100ms).
+        tokio::time::advance(Duration::from_secs(37)).await;
+        assert!(
+            limiter
+                .check_backoff_in(&key, BackoffLane::Operations)
+                .is_none(),
+            "probe must be allowed once ceiling window has elapsed"
+        );
+        limiter.record_error_in(&key, BackoffLane::Operations);
+        assert_eq!(
+            limiter.failure_count_in(&key, BackoffLane::Operations),
+            11,
+            "failing probe right after a 30s ceiling window must keep escalating, not reset to 1"
+        );
+        let next_window = limiter
+            .check_backoff_in(&key, BackoffLane::Operations)
+            .expect("11th failure must arm backoff");
+        assert!(
+            next_window >= Duration::from_secs(24) && next_window <= Duration::from_secs(36),
+            "11th failure must stay at 30s (+/-20%) ceiling, got {next_window:?}"
+        );
+
+        // Advancing past retry_after + 30s grace (max 36s + 30s + 1s = 67s)
+        // still evicts idle entries cleanly.
+        tokio::time::advance(Duration::from_secs(67)).await;
+        limiter.cleanup_expired();
+        assert_eq!(
+            limiter.failure_count_in(&key, BackoffLane::Operations),
+            0,
+            "idle entry past retry_after + max grace must be evicted"
+        );
+    }
+
     #[test]
     fn test_delegate_error_key_extraction() {
         use freenet_stdlib::prelude::DelegateKey;
@@ -8738,7 +8785,7 @@ mod tests {
     }
 
     #[cfg(feature = "trace")]
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn flatbuffers_client_errors_use_error_union_tag_and_dedup_blocked_node_queries() {
         let key_bytes = [0x42u8; 32];
         let fbs_delegate_raw = build_fbs_delegate_app_msg(key_bytes);
@@ -9231,8 +9278,9 @@ mod tests {
         let key_bytes = [0x55u8; 32];
         let key = DelegateKey::new(key_bytes, CodeHash::new([0x66u8; 32]));
 
-        // Arm Operations backoff to 2 failures (~200ms) via host error responses.
-        for _ in 0..2 {
+        // Arm Operations backoff to 8 failures (100ms * 2^7 = 12.8s, +/-20% ->
+        // 10.24s..15.36s window) so the window cannot expire naturally under CI load.
+        for _ in 0..8 {
             h.callbacks
                 .try_send(HostCallbackResult::Result {
                     id: h.client_id,

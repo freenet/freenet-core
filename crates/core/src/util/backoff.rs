@@ -349,7 +349,6 @@ impl<K: Eq + Hash + Clone> TrackedBackoff<K> {
     /// history the moment the delay ends, and the next failure restarts from
     /// the first delay. This variant keeps the history for a whole `max` after
     /// the key may be retried, so a key that keeps failing keeps escalating.
-    #[cfg(any(test, target_os = "linux"))] // its only caller is the Linux compile worker
     pub fn cleanup_after_retry_grace(&mut self) {
         let now = Instant::now();
         let grace = self.config.max();
