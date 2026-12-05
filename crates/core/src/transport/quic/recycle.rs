@@ -2254,13 +2254,23 @@ pub(crate) async fn watch_acknowledgements<T: TimeSource>(
                 tracing::warn!(
                     remote = %connection.remote_address(),
                     stall = watch.stall().map_or("", Stall::label),
-                    "QUIC path: the peer stopped delivering on this path (see the stall \
-                     reason); closing the path (a connection with a UDP session \
-                     falls back to UDP)"
+                    udp_fallback,
+                    "{}",
+                    stall_close_message(udp_fallback)
                 );
             }
             return;
         }
+    }
+}
+
+fn stall_close_message(udp_fallback: bool) -> &'static str {
+    if udp_fallback {
+        "QUIC path: the peer stopped delivering on this path (see the stall \
+         reason); closing the path and falling back to UDP"
+    } else {
+        "QUIC path (no UDP fallback): the peer stopped delivering on this path \
+         (see the stall reason); closing the path"
     }
 }
 

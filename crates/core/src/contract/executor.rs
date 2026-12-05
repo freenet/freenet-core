@@ -303,6 +303,10 @@ pub struct ExecutorError {
     /// [`Self::is_unregister_hosted`] and
     /// [`Self::is_hosted_run_without_user`].
     refusal: Option<DelegateRefusal>,
+    /// Set ONLY by [`ExecutorError::execution`] from the typed
+    /// `RuntimeInnerError::DelegateExecError(DelegateExecError::DelegateError(DelegateError::Deser(_)))`
+    /// variant so guest `Other` error text cannot spoof it.
+    delegate_deser: bool,
 }
 
 /// A delegate request the node refused because of the request itself, before
@@ -376,6 +380,7 @@ impl ExecutorError {
             fatal: false,
             host_timeout: None,
             refusal: None,
+            delegate_deser: false,
         }
     }
 
@@ -386,6 +391,7 @@ impl ExecutorError {
             fatal: false,
             host_timeout: None,
             refusal: None,
+            delegate_deser: false,
         }
     }
 
@@ -395,6 +401,7 @@ impl ExecutorError {
             fatal: false,
             host_timeout: None,
             refusal: None,
+            delegate_deser: false,
         }
     }
 
@@ -438,9 +445,18 @@ impl ExecutorError {
             }
             _ => None,
         };
+        let delegate_deser = matches!(
+            outer_error.deref(),
+            RuntimeInnerError::DelegateExecError(
+                crate::wasm_runtime::DelegateExecError::DelegateError(
+                    freenet_stdlib::prelude::DelegateError::Deser(_)
+                )
+            )
+        );
         let mut err = Self::execution_classified(outer_error, op);
         err.host_timeout = host_timeout;
         err.refusal = refusal;
+        err.delegate_deser = delegate_deser;
         err
     }
 
@@ -782,6 +798,7 @@ impl ExecutorError {
             fatal: false,
             host_timeout: None,
             refusal: None,
+            delegate_deser: false,
         }
     }
 
@@ -797,6 +814,7 @@ impl ExecutorError {
                     fatal: self.fatal,
                     host_timeout: self.host_timeout,
                     refusal: self.refusal,
+                    delegate_deser: self.delegate_deser,
                 }),
             },
             inner @ Either::Left(_) => Err(Self {
@@ -804,6 +822,7 @@ impl ExecutorError {
                 fatal: self.fatal,
                 host_timeout: self.host_timeout,
                 refusal: self.refusal,
+                delegate_deser: self.delegate_deser,
             }),
         }
     }
@@ -863,6 +882,13 @@ impl ExecutorError {
     /// itself, before running or changing anything: any refusal above.
     pub(crate) fn is_delegate_refusal(&self) -> bool {
         self.refusal.is_some()
+    }
+
+    /// Whether the delegate returned `DelegateError::Deser` (typed guest
+    /// deserialization failure). Stamped from the typed `RuntimeInnerError`
+    /// variant so guest `Other` error text cannot spoof it.
+    pub(crate) fn is_delegate_deser(&self) -> bool {
+        self.delegate_deser
     }
 
     pub fn unwrap_request(self) -> RequestError {
@@ -938,6 +964,7 @@ impl From<RequestError> for ExecutorError {
             fatal: false,
             host_timeout: None,
             refusal: None,
+            delegate_deser: false,
         }
     }
 }
@@ -958,6 +985,7 @@ impl From<Box<RequestError>> for ExecutorError {
             fatal: false,
             host_timeout: None,
             refusal: None,
+            delegate_deser: false,
         }
     }
 }
@@ -4124,6 +4152,35 @@ mod tests {
             assert!(
                 !err.is_contract_exec_rejection(),
                 "Non-request errors should NOT be recognized as exec rejections"
+            );
+        }
+
+        #[test]
+        fn delegate_deser_is_classified_from_typed_variant_not_text() {
+            use crate::wasm_runtime::{ContractError, DelegateExecError, RuntimeInnerError};
+            use freenet_stdlib::prelude::{CodeHash, DelegateError as StdExecDelegateError};
+            let key = DelegateKey::new([0x61; 32], CodeHash::new([0x62; 32]));
+            let deser_ce: ContractError = RuntimeInnerError::DelegateExecError(
+                DelegateExecError::DelegateError(StdExecDelegateError::Deser("bad cbor".into())),
+            )
+            .into();
+            let deser_err =
+                ExecutorError::execution(deser_ce, Some(InnerOpError::Delegate(key.clone())));
+            assert!(
+                deser_err.is_delegate_deser(),
+                "typed DelegateError::Deser must classify as is_delegate_deser()"
+            );
+
+            let spoofed_ce: ContractError =
+                RuntimeInnerError::DelegateExecError(DelegateExecError::DelegateError(
+                    StdExecDelegateError::Other("de/serialization error: bad cbor".into()),
+                ))
+                .into();
+            let spoofed_err =
+                ExecutorError::execution(spoofed_ce, Some(InnerOpError::Delegate(key)));
+            assert!(
+                !spoofed_err.is_delegate_deser(),
+                "DelegateError::Other text must NOT spoof is_delegate_deser()"
             );
         }
 

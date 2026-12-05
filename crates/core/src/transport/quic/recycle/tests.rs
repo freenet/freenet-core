@@ -2230,3 +2230,22 @@ fn credit_raised_every_other_interval_still_closes() {
         "{closed:?}"
     );
 }
+
+#[test]
+fn stall_close_message_distinguishes_native_and_udp_fallback() {
+    let no_fallback_msg = stall_close_message(false);
+    assert!(
+        !no_fallback_msg.contains("falling back"),
+        "non-fallback stall close message must not claim UDP fallback: {no_fallback_msg}"
+    );
+    assert!(
+        no_fallback_msg.contains("no UDP fallback") && no_fallback_msg.contains("closing the path"),
+        "non-fallback stall close message must clearly state no UDP fallback: {no_fallback_msg}"
+    );
+
+    let udp_msg = stall_close_message(true);
+    assert!(
+        udp_msg.contains("UDP") && udp_msg.contains("falling back"),
+        "UDP-backed stall close message must mention UDP fallback: {udp_msg}"
+    );
+}

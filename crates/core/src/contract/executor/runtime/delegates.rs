@@ -542,33 +542,49 @@ impl Executor<Runtime> {
                         let key_display = key.to_string();
                         let exec_err =
                             ExecutorError::execution(err, Some(InnerOpError::Delegate(key)));
-                        // Downgrade "not found" to warn — expected during legacy
-                        // migration probes when old delegate WASM isn't on this node
-                        if exec_err.is_missing_delegate() {
-                            tracing::warn!(
-                                delegate_key = %key_display,
-                                "Delegate not found in store (expected for migration probes)"
-                            );
-                        } else if exec_err.is_params_mismatch() {
-                            // Caused by the request, not by this node: warn.
-                            tracing::warn!(
-                                delegate_key = %key_display,
-                                "Delegate request refused: parameters do not match the delegate key"
-                            );
-                        } else {
-                            tracing::error!(
-                                delegate_key = %key_display,
-                                error = %exec_err,
-                                phase = "execution_failed",
-                                "Failed executing delegate"
-                            );
-                        }
+                        log_delegate_application_messages_error(&key_display, &exec_err);
                         Err(exec_err)
                     }
                 }
             }
-            _ => Err(ExecutorError::other(anyhow::anyhow!("not supported"))),
+            _ => {
+                tracing::warn!("Unsupported delegate request variant");
+                Err(ExecutorError::other(anyhow::anyhow!("not supported")))
+            }
         }
+    }
+}
+
+fn log_delegate_application_messages_error(key_display: &str, exec_err: &ExecutorError) {
+    // Downgrade "not found" to warn: expected during legacy migration probes
+    // when old delegate WASM is not on this node.
+    if exec_err.is_missing_delegate() {
+        tracing::warn!(
+            delegate_key = %key_display,
+            "Delegate not found in store (expected for migration probes)"
+        );
+    } else if exec_err.is_params_mismatch() {
+        // Caused by the request, not by this node: warn.
+        tracing::warn!(
+            delegate_key = %key_display,
+            "Delegate request refused: parameters do not match the delegate key"
+        );
+    } else if exec_err.is_delegate_deser() {
+        // Typed guest deserialization error (bad payload, ABI mismatch, or
+        // stored context decode): warn once here rather than error.
+        tracing::warn!(
+            delegate_key = %key_display,
+            error = %exec_err,
+            phase = "deser_failed",
+            "Delegate returned deserialization error"
+        );
+    } else {
+        tracing::error!(
+            delegate_key = %key_display,
+            error = %exec_err,
+            phase = "execution_failed",
+            "Failed executing delegate"
+        );
     }
 }
 
@@ -918,6 +934,53 @@ mod resolve_message_origin_tests {
             gate < first_branch,
             "the connection-scope gate must run BEFORE any origin branch, so a \
              branch added later is covered by construction"
+        );
+    }
+
+    #[test]
+    fn log_delegate_application_messages_error_classifies_deser_as_warn_and_other_as_error() {
+        use crate::wasm_runtime::{DelegateExecError, RuntimeInnerError};
+        use freenet_stdlib::prelude::DelegateError;
+
+        let key = dkey(0xD1);
+        let key_display = key.to_string();
+
+        let deser_err = ExecutorError::execution(
+            crate::wasm_runtime::ContractError::from(RuntimeInnerError::DelegateExecError(
+                DelegateExecError::DelegateError(DelegateError::Deser("bad payload".into())),
+            )),
+            Some(InnerOpError::Delegate(key.clone())),
+        );
+        let (logs, guard) = crate::util::test_log_capture::install();
+        log_delegate_application_messages_error(&key_display, &deser_err);
+        drop(guard);
+        let captured = logs.lock().unwrap();
+        assert!(
+            captured
+                .iter()
+                .any(|l| l.starts_with("WARN") && l.contains("deser_failed")),
+            "DelegateError::Deser must log WARN with phase=deser_failed: {captured:?}"
+        );
+        assert!(
+            !captured.iter().any(|l| l.starts_with("ERROR")),
+            "DelegateError::Deser must not log ERROR: {captured:?}"
+        );
+
+        let other_err = ExecutorError::execution(
+            crate::wasm_runtime::ContractError::from(RuntimeInnerError::DelegateExecError(
+                DelegateExecError::DelegateError(DelegateError::Other("boom".into())),
+            )),
+            Some(InnerOpError::Delegate(key)),
+        );
+        let (logs, guard) = crate::util::test_log_capture::install();
+        log_delegate_application_messages_error(&key_display, &other_err);
+        drop(guard);
+        let captured = logs.lock().unwrap();
+        assert!(
+            captured
+                .iter()
+                .any(|l| l.starts_with("ERROR") && l.contains("execution_failed")),
+            "DelegateError::Other must log ERROR with phase=execution_failed: {captured:?}"
         );
     }
 }

@@ -1575,7 +1575,9 @@ enum DelegateRunOutcome {
 }
 
 /// What one delegate `process()` call answered, as the messages it emitted or
-/// the error the client gets, logged once at the level its cause deserves.
+/// the error the client gets. Executor-originated errors were already logged
+/// once at origin and are recorded here at DEBUG; only an unexpected `Ok`
+/// variant logs ERROR here.
 ///
 /// Shared by the contract loop's round-trip
 /// (`handle_delegate_with_contract_requests`) and the delegate lane
@@ -1625,9 +1627,9 @@ fn delegate_response_values(
             // to the client; `client_events` keeps it typed rather than
             // flattening it to an `OperationError` string.
             if err.is_missing_delegate() {
-                tracing::warn!(
+                tracing::debug!(
                     delegate_key = %delegate_key,
-                    "Delegate not found in store (expected for migration probes)"
+                    "Delegate not found in store (already warned by executor)"
                 );
                 return Err(err);
             }
@@ -1658,7 +1660,10 @@ fn delegate_response_values(
                 );
                 return Err(err);
             }
-            tracing::error!(
+            // Every `Err` producer (executor, delegate lane, runtime pool) has
+            // already logged this failure at its origin; keep this boundary at
+            // DEBUG to avoid duplicate ERROR lines per failed delegate call.
+            tracing::debug!(
                 delegate_key = %delegate_key,
                 error = %err,
                 phase = "execution_failed",
@@ -2007,7 +2012,7 @@ where
                     // the caller's run. The failed call's context is not
                     // persisted (the runtime keeps the context from before
                     // the call), but secrets it wrote before failing stay
-                    // written. `delegate_response_values` logged the error.
+                    // written. The executor already logged the error at origin.
                     Err(_) if is_reply => {
                         note_dropped_replies(
                             parking.as_mut(),
@@ -10062,6 +10067,56 @@ mod tests {
         assert!(
             serve.contains("respond(responder, id, Err(err))"),
             "the lane must answer a classified error with Err: {serve}"
+        );
+    }
+
+    #[test]
+    fn delegate_response_values_does_not_duplicate_executor_error_log() {
+        let key = DelegateKey::new(
+            [0x51; 32],
+            freenet_stdlib::prelude::CodeHash::new([0x52; 32]),
+        );
+        let (logs, guard) = crate::util::test_log_capture::install();
+        let err = ExecutorError::other(anyhow::anyhow!("delegate failed"));
+        let res = super::delegate_response_values(Err(err), &key);
+        drop(guard);
+        assert!(res.is_err());
+        {
+            let captured = logs.lock().unwrap();
+            assert!(
+                !captured.iter().any(|l| l.starts_with("ERROR")),
+                "delegate_response_values must not duplicate ERROR log on Err: {captured:?}"
+            );
+            assert!(
+                captured
+                    .iter()
+                    .any(|l| l.starts_with("DEBUG") && l.contains("execution_failed")),
+                "delegate_response_values must record Err at DEBUG with execution_failed: {captured:?}"
+            );
+        }
+
+        // Unexpected Ok variant is a real invariant violation and must still log ERROR.
+        let (logs, guard) = crate::util::test_log_capture::install();
+        let res_unexpected = super::delegate_response_values(
+            Ok(freenet_stdlib::client_api::HostResponse::ContractResponse(
+                freenet_stdlib::client_api::ContractResponse::UpdateResponse {
+                    key: ContractKey::from_id_and_code(
+                        ContractInstanceId::new([0x53; 32]),
+                        freenet_stdlib::prelude::CodeHash::new([0x54; 32]),
+                    ),
+                    summary: freenet_stdlib::prelude::StateSummary::from(vec![]),
+                },
+            )),
+            &key,
+        );
+        drop(guard);
+        assert!(res_unexpected.is_err());
+        let captured = logs.lock().unwrap();
+        assert!(
+            captured
+                .iter()
+                .any(|l| l.starts_with("ERROR") && l.contains("unexpected_response")),
+            "unexpected response variant must still log ERROR: {captured:?}"
         );
     }
 
