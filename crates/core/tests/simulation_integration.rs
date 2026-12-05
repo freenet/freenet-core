@@ -22807,7 +22807,7 @@ fn test_quic_data_path_cut_mid_transfer_falls_back_to_udp() {
     // DataEnabled to 9.341s on 000B so node 1's background CONNECT burst landed
     // at 49.33s (6.3s after the cut), exhausting all 15 QUIC stream credits
     // before the suspect window opened and causing the late PUT at 84s to hit
-    // NoCredit on UDP instead of timing out on the path.
+    // NoCredit on QUIC and fall back to UDP instead of timing out on the path.
     const SEED: u64 = 0x5940_E5B6_0009;
     const STATE_LEN: usize = 1024 * 1024;
     const CUT_AFTER_BYTES: u64 = 384 * 1024;
@@ -24545,7 +24545,7 @@ fn test_quic_native_gateway_join_without_admission_falls_back_to_udp() {
 fn test_quic_native_at_the_shipped_percent_decides_most_pairs_native() {
     // Re-seeded in #6625 from 0x0059_40A5_0010: releasing gateway pending
     // reservations on join_ring_request exit freed capacity on max_connections=10
-    // nodes so node [::1]:50577 accepted a 6th distinct joiner within the 12s
+    // nodes so node [::1]:50577 accepted a 6th distinct joiner within the 20s
     // NATIVE_CONNECT_WITHIN window on 0010, hitting acceptor_pending_setups_max(10)=5
     // (setup_refused: 1). On 0013 no single acceptor exceeds 5 concurrent setups.
     const SEED: u64 = 0x0059_40A5_0013;

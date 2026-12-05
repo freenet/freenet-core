@@ -24,14 +24,17 @@ locals. Drivers publish their own `HostResult` via `result_router_tx`
 and own routing/retry state in task locals. `OpManager` carries no
 per-op state DashMaps; the only `Transaction`-keyed registries are the
 RAII-guarded handoffs between a client retry loop and its own
-originator-loopback relay (`stream_progress_registry`, `attempt_hop_registry`),
-whose entries are removed by the loop's guard on every exit.
+originator-loopback relay (`stream_progress_registry`, `attempt_hop_registry`)
+and the RAII-guarded `outbound_target_peers` handoff (`register_target_peer` /
+`peek_target_peer` / `unregister_target_peer`) used by `ClientConnectKind::Bootstrap`
+so unconnected cached-peer fast-reconnects resolve their target key,
+whose entries are removed by the guard on every exit (and by `completed`).
 
 Driver entry points:
 
 | Op | Entry points |
 |----|--------------|
-| CONNECT | `connect/op_ctx_task.rs::start_client_connect`, `start_relay_connect` |
+| CONNECT | `connect/op_ctx_task.rs::start_client_connect` (`ClientConnectKind::{Standard, LatticeProbe, VersionProbe, Bootstrap}`), `start_client_connect_counted`, `start_relay_connect` |
 | GET | `get/op_ctx_task.rs::start_client_get`, `start_relay_get`, `start_sub_op_get`, `start_targeted_sub_op_get` |
 | PUT | `put/op_ctx_task.rs::start_client_put`, `start_relay_put`, `start_relay_put_streaming` |
 | UPDATE | `update/op_ctx_task.rs::start_client_update`, `start_relay_request_update`, `start_relay_broadcast_to`, `start_relay_request_update_streaming`, `start_relay_broadcast_to_streaming` |
