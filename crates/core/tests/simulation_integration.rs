@@ -22972,6 +22972,119 @@ fn test_quic_data_path_cut_mid_transfer_falls_back_to_udp() {
     assert_eq!(stored.as_ref(), state.as_slice());
 }
 
+/// #6592 (b): the originator's PUT stream to its first hop is given up by the
+/// transport, and the PUT must still be placed on another peer.
+///
+/// Every QUIC datagram between the originator and each other node is lost once
+/// the pair has moved `CUT_AFTER_BYTES`, while their UDP sessions carry on, so
+/// the payload stream to whichever peer the originator picks first is cut
+/// mid-transfer and the transport fails it. Before the fix the loopback relay
+/// never heard that: the attempt ended only on the 240 s stall watchdog, a
+/// stall is ambiguous, the streaming PUT had no advancement left, and it ended
+/// as a local success held by the originator alone. In the field (v0.2.172)
+/// that left a 5 MB contract on the writer and one far peer, and a GET from a
+/// fresh node returned NotFound.
+///
+/// With the fix the failed stream ends the attempt as undelivered, the client
+/// driver retries the next candidate (on UDP, since the dark path's sends go
+/// suspect), and a peer other than the originator stores the state, well
+/// before the stall watchdog could have ended the attempt.
+#[test_log::test]
+fn test_put_stream_failed_by_the_transport_is_retried_on_another_peer() {
+    use freenet::dev_tool::{NodeLabel, ScheduledOperation, SimOperation};
+    const NETWORK: &str = "put-stream-cut";
+    const SEED: u64 = 0x6592_B000_0001;
+    const STATE_LEN: usize = 1024 * 1024;
+    const CUT_AFTER_BYTES: u64 = 256 * 1024;
+    setup_deterministic_state(SEED);
+    let contract = SimOperation::create_test_contract(0x6B);
+    let key = contract.key();
+    let warm_up = SimOperation::create_test_contract(0x6C);
+    // Incompressible, so the stream stays larger than the cut on the wire.
+    let state = incompressible_bytes(SEED, STATE_LEN);
+
+    let originator = NodeLabel::node(NETWORK, 1);
+    let rt = create_runtime();
+    let (sim, labels) = rt.block_on(async {
+        let mut sim = SimNetwork::new(NETWORK, 1, 4, 7, 3, 10, 2, SEED).await;
+        sim.with_udp_connect();
+        sim.enable_gateway_ack_version();
+        sim.with_streaming_threshold(64 * 1024);
+        sim.with_controlled_op_interval(Duration::from_secs(40));
+        sim.wait_for_join_convergence_before_ops(1.0, Duration::from_secs(60));
+        let trace = sim.quic_upgrade_trace();
+        let labels: Vec<_> = sim.all_node_addresses().keys().cloned().collect();
+        for label in &labels {
+            sim.with_node_transport_quic(label, "prefer");
+            sim.with_node_quic_data_percent(label, 100);
+        }
+        run_as_first_negotiating_release(&trace);
+        sim.with_quic_idle_timeout(Duration::from_secs(60));
+        for label in labels.iter().filter(|l| **l != originator) {
+            sim.drop_quic_datagrams_between_after(
+                &originator,
+                label,
+                Duration::ZERO,
+                CUT_AFTER_BYTES,
+            );
+        }
+        (sim, labels)
+    });
+    drop(rt);
+    let operations = vec![
+        // Gives the paths time to come up and carry data before the cut.
+        ScheduledOperation::new(
+            originator.clone(),
+            SimOperation::Put {
+                contract: warm_up,
+                state: vec![1; 64],
+                subscribe: false,
+            },
+        ),
+        ScheduledOperation::new(
+            originator.clone(),
+            SimOperation::Put {
+                contract,
+                state: state.clone(),
+                subscribe: false,
+            },
+        ),
+    ];
+    // The large PUT starts at about 40 s. 150 s after it is well short of the
+    // 240 s stall watchdog, so a peer holding the state by the end was reached
+    // by a retry the transport's failure triggered, not by the watchdog.
+    let result = sim.run_controlled_simulation(
+        SEED,
+        operations,
+        Duration::from_secs(190),
+        Duration::from_secs(150),
+    );
+    assert!(
+        result.turmoil_result.is_ok(),
+        "simulation failed: {:?}",
+        result.turmoil_result.err()
+    );
+    let holders: Vec<&NodeLabel> = labels
+        .iter()
+        .filter(|label| {
+            result
+                .node_storages
+                .get(*label)
+                .and_then(|storage| storage.get_stored_state(&key))
+                .is_some_and(|stored| stored.as_ref() == state.as_slice())
+        })
+        .collect();
+    assert!(
+        holders.contains(&&originator),
+        "premise: the originator stored its own PUT; holders: {holders:?}"
+    );
+    assert!(
+        holders.iter().any(|label| **label != originator),
+        "the PUT whose first stream the transport gave up must be placed on \
+         another peer; holders: {holders:?}"
+    );
+}
+
 /// A gateway with a gating bug: it advertises its data bit but refuses data. The
 /// first data the node sends on the path is refused, the gateway closes the path
 /// with DOWNGRADE, the node falls back to UDP, and the operations still succeed:

@@ -286,6 +286,26 @@ fn exhausted_attempt_is_local_success(
     is_streaming && local_store_committed && !forward_undelivered
 }
 
+/// Whether the transport's answer for the originator-loopback payload stream
+/// means the first hop did not get the whole payload (#6592).
+///
+/// `Dropped` and `EgressAbandoned` end the attempt as undelivered. `Dropped`
+/// also covers a QUIC stream whose acknowledgement never came back, which the
+/// hop may in fact hold; that is the same position as a first hop whose
+/// connection drops before it replies, and it is treated the same way.
+/// `Delivered` leaves the attempt to its reply or its stall watchdog. A sender
+/// dropped without an answer says nothing about the hop, so it changes nothing
+/// either.
+fn loopback_stream_send_failed(
+    outcome: Result<crate::transport::StreamSendOutcome, tokio::sync::oneshot::error::RecvError>,
+) -> bool {
+    use crate::transport::StreamSendOutcome;
+    match outcome {
+        Ok(StreamSendOutcome::Dropped | StreamSendOutcome::EgressAbandoned) => true,
+        Ok(StreamSendOutcome::Delivered) | Err(_) => false,
+    }
+}
+
 /// Cause reported to the client when a PUT never left this node and no peer
 /// was left to try. It says the state IS stored locally, so a client that
 /// re-PUTs the same version is not surprised by "version must be higher" (#3465).
@@ -3799,6 +3819,13 @@ where
             // stream-inactivity timeout (#4001). `None` here (non-streaming
             // relay, no registered handle) degrades to the plain send.
             let progress = op_manager.stream_progress_registry().get(&incoming_tx);
+            // #6592: ask the transport how the transfer ends. Without this a
+            // transfer the transport gave up on (the first hop never got the
+            // whole payload) was invisible here: the attempt only ended on the
+            // 240 s stall watchdog, a stall is ambiguous (#5458), so the PUT
+            // finished as a local success held only by this node, far from its
+            // key, and GETs for it found nothing.
+            let (completion_tx, completion_rx) = tokio::sync::oneshot::channel();
             if let Err(err) = conn_manager
                 .send_stream_with_progress(
                     next_addr,
@@ -3806,6 +3833,7 @@ where
                     bytes::Bytes::from(payload_bytes),
                     None,
                     progress.clone(),
+                    Some(completion_tx),
                     crate::node::OutboundStreamKind::Put,
                 )
                 .await
@@ -3830,6 +3858,44 @@ where
                     true,
                 )
                 .await;
+            }
+            // Wait for the transport's verdict on the payload. This task is
+            // the loopback relay's own, not the event loop, so waiting here
+            // holds nothing else up; the transport answers or drops the sender
+            // when the transfer ends, whichever way it ends.
+            if loopback_stream_send_failed(completion_rx.await) {
+                // The hop did not get the whole payload (or the transport
+                // cannot say it did). End the attempt now as a lost
+                // connection to that hop, through the same channel the prune
+                // path uses (`TransactionOrphaned` -> `PeerDisconnected`):
+                // `drive_retry_loop` blames the hop, `PutRetryDriver` counts
+                // the attempt undelivered and excludes the hop, and the next
+                // candidate is tried within the streaming budget. The hop
+                // stays recorded so the attribution holds.
+                tracing::warn!(
+                    tx = %incoming_tx,
+                    contract = %key,
+                    target = %next_addr,
+                    %stream_id,
+                    phase = "relay_put_loopback_stream_failed",
+                    "PUT relay (loopback): the transport gave up the payload \
+                     stream to the first hop; ending the attempt as \
+                     undelivered so the client driver tries its next \
+                     candidate (#6592)"
+                );
+                if let Err(err) = op_manager
+                    .notify_node_event(crate::message::NodeEvent::TransactionOrphaned {
+                        tx: incoming_tx,
+                        peer: next_addr,
+                    })
+                    .await
+                {
+                    tracing::debug!(
+                        tx = %incoming_tx,
+                        error = %err,
+                        "PUT relay (loopback): failed to notify TransactionOrphaned"
+                    );
+                }
             }
         } else {
             let forward = NetMessage::from(PutMsg::Request {

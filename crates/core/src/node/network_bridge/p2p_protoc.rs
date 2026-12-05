@@ -501,6 +501,7 @@ impl NetworkBridge for P2pBridge {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn send_stream_with_progress(
         &self,
         target_addr: SocketAddr,
@@ -508,23 +509,25 @@ impl NetworkBridge for P2pBridge {
         data: bytes::Bytes,
         metadata: Option<bytes::Bytes>,
         progress: Option<crate::operations::stream_progress::StreamProgressHandle>,
+        completion_tx: Option<tokio::sync::oneshot::Sender<StreamSendOutcome>>,
         stream_kind: super::outbound_message_mix::OutboundStreamKind,
     ) -> super::ConnResult<()> {
         // Enqueues the streaming send carrying the #4001 progress handle so
-        // `outbound_stream::send_stream` records a tick per fragment.
+        // `outbound_stream::send_stream` records a tick per fragment, and the
+        // caller's `completion_tx`, which the transport answers when the
+        // transfer ends (#6592).
         // channel-safety: ok — sole caller is the originator-loopback PUT relay
         // (drive_relay_put), which runs on a spawned op task, not the event
         // loop; the StreamSend it enqueues is drained by the loop, so it cannot
         // self-stall it. Identical send path to the grandfathered `send_stream`
-        // above; completion_tx stays None (no broadcast-queue concurrency on
-        // the originator PUT path).
+        // above.
         self.ev_listener_tx
             .send(P2pBridgeEvent::StreamSend {
                 target_addr,
                 stream_id,
                 data,
                 metadata,
-                completion_tx: None,
+                completion_tx,
                 progress,
                 stream_kind,
             })
