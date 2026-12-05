@@ -1199,7 +1199,11 @@ fn classify_matching_key(reply: NetMessage) -> AttemptOutcome<Terminal> {
             result: GetMsgResult::Found { value, .. },
             ..
         })) => {
-            tracing::warn!(?value, "get: Response{{Found}} arrived without state");
+            tracing::warn!(
+                has_state = value.state.is_some(),
+                has_contract = value.contract.is_some(),
+                "get: Response{{Found}} arrived without state"
+            );
             AttemptOutcome::Unexpected
         }
         NetMessage::V1(NetMessageV1::Get(GetMsg::Response {
