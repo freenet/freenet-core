@@ -4285,6 +4285,10 @@ fn event_kind_to_json(kind: &EventKind) -> serde_json::Value {
                     serde_json::json!(snapshot.hosting_resident_overhead_evictions_total),
                 );
                 obj.insert(
+                    "hosting_resident_overhead_eviction_deferrals_total".to_string(),
+                    serde_json::json!(snapshot.hosting_resident_overhead_eviction_deferrals_total),
+                );
+                obj.insert(
                     "hosting_resident_overhead_evicted_charged_bytes_total".to_string(),
                     serde_json::json!(
                         snapshot.hosting_resident_overhead_evicted_charged_bytes_total
@@ -5379,6 +5383,7 @@ mod tests {
         info.hosting_resident_overhead_budget_bytes = Some(277);
         info.hosting_resident_overhead_bytes = Some(281);
         info.hosting_resident_overhead_evictions_total = Some(293);
+        info.hosting_resident_overhead_eviction_deferrals_total = Some(337);
         info.hosting_resident_overhead_evicted_charged_bytes_total = Some(307);
         info.interest_resident_bytes_total = Some(311);
         info.interest_summary_bound_trims_total = Some(313);
@@ -5389,6 +5394,7 @@ mod tests {
             ("hosting_resident_overhead_budget_bytes", 277),
             ("hosting_resident_overhead_bytes", 281),
             ("hosting_resident_overhead_evictions_total", 293),
+            ("hosting_resident_overhead_eviction_deferrals_total", 337),
             ("hosting_resident_overhead_evicted_charged_bytes_total", 307),
             ("interest_resident_bytes_total", 311),
             ("interest_summary_bound_trims_total", 313),

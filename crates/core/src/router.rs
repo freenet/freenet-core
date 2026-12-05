@@ -683,6 +683,11 @@ pub(crate) struct RouterSnapshotInfo {
     /// collector differences to get this axis's eviction rate; it may overlap
     /// with `hosting_budget_evictions_total`. `None` until the ring is built.
     ///
+    /// `hosting_resident_overhead_eviction_deferrals_total` is a monotonic count
+    /// of eviction passes the per-window rate cap stopped while the peer was
+    /// still over its resident-overhead budget (#6632). Zero in steady state;
+    /// climbing means a budget drop is being shed at the capped rate.
+    ///
     /// `hosting_resident_overhead_evicted_charged_bytes_total` is a monotonic
     /// sum of the bytes CHARGED to each contract this axis evicted, as of the
     /// sweep before its eviction (#5647). It is what the accounting stopped
@@ -713,6 +718,7 @@ pub(crate) struct RouterSnapshotInfo {
     pub hosting_resident_overhead_budget_bytes: Option<u64>,
     pub hosting_resident_overhead_bytes: Option<u64>,
     pub hosting_resident_overhead_evictions_total: Option<u64>,
+    pub hosting_resident_overhead_eviction_deferrals_total: Option<u64>,
     pub hosting_resident_overhead_evicted_charged_bytes_total: Option<u64>,
     pub interest_resident_bytes_total: Option<u64>,
     pub interest_summary_bound_trims_total: Option<u64>,
@@ -3662,6 +3668,7 @@ impl Router {
             hosting_resident_overhead_budget_bytes: None,
             hosting_resident_overhead_bytes: None,
             hosting_resident_overhead_evictions_total: None,
+            hosting_resident_overhead_eviction_deferrals_total: None,
             hosting_resident_overhead_evicted_charged_bytes_total: None,
             interest_resident_bytes_total: None,
             interest_summary_bound_trims_total: None,
