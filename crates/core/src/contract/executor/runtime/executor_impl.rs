@@ -3572,14 +3572,23 @@ where
                         if let Some(m) = exec_metrics {
                             m.record_delta_wasm_uncached();
                         }
-                        self.runtime
+                        match self
+                            .runtime
                             .get_state_delta(&key, params, new_state, summary)
-                            .map_err(|err| {
-                                tracing::error!("{err}");
-                                ExecutorError::execution(err, Some(InnerOpError::Upsert(key)))
-                            })?
-                            .to_owned()
-                            .into()
+                        {
+                            Ok(delta) => delta.to_owned().into(),
+                            Err(err) => {
+                                resync_clients.push(*peer_key);
+                                tracing::warn!(
+                                    client = %peer_key,
+                                    contract = %key,
+                                    error = %err,
+                                    "Failed to compute state delta for subscriber (shared storage); \
+                                     clearing cached summary and falling back to full state"
+                                );
+                                UpdateData::State(full_state.clone())
+                            }
+                        }
                     }
                     Some(_) => {
                         // Delta computation cap reached: send full state instead of
@@ -3754,14 +3763,23 @@ where
                         if let Some(m) = exec_metrics {
                             m.record_delta_wasm_uncached();
                         }
-                        self.runtime
+                        match self
+                            .runtime
                             .get_state_delta(&key, params, new_state, &*summary)
-                            .map_err(|err| {
-                                tracing::error!("{err}");
-                                ExecutorError::execution(err, Some(InnerOpError::Upsert(key)))
-                            })?
-                            .to_owned()
-                            .into()
+                        {
+                            Ok(delta) => delta.to_owned().into(),
+                            Err(err) => {
+                                resync_clients.push(*peer_key);
+                                tracing::warn!(
+                                    client = %peer_key,
+                                    contract = %key,
+                                    error = %err,
+                                    "Failed to compute state delta for subscriber; \
+                                     clearing cached summary and falling back to full state"
+                                );
+                                UpdateData::State(full_state.clone())
+                            }
+                        }
                     }
                     Some(_) => {
                         tracing::debug!(

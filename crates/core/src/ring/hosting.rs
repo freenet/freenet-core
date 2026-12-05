@@ -38,6 +38,8 @@ pub(crate) mod reconcile;
 
 use crate::util::backoff::{ExponentialBackoff, TrackedBackoff};
 use crate::util::time_source::{DynTimeSource, InstantTimeSrc, TimeSource};
+#[cfg(test)]
+pub(crate) use cache::BROADCAST_MESSAGES_PRESSURE_FLOOR_PER_SEC;
 /// Fixed per-entry resident charge; re-exported for the `Ring` wiring tests (#5647).
 #[cfg(test)]
 pub(crate) use cache::HOSTED_ENTRY_BYTES;
@@ -3264,6 +3266,14 @@ impl HostingManager {
     /// Check if a contract is in the hosting cache.
     pub fn is_hosting_contract(&self, key: &ContractKey) -> bool {
         self.hosting_cache.read().contains(key)
+    }
+
+    /// Whether `key` is currently quarantined from passive `TransitGet`
+    /// re-admission after a cost-pressure eviction.
+    pub fn is_cost_eviction_quarantined(&self, key: &ContractKey) -> bool {
+        self.hosting_cache
+            .read()
+            .is_cost_eviction_quarantined(key.id())
     }
 
     /// Whether this node has STORED STATE for `key` in the contract state

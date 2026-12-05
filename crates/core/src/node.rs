@@ -6597,6 +6597,25 @@ async fn handle_interest_sync_message(
                         "ResyncResponse state unchanged (already had this state)"
                     );
                 }
+                Ok(ContractHandlerEvent::UpdateResponse {
+                    new_value: Err(err),
+                    ..
+                }) if err.is_missing_contract_parameters() => {
+                    tracing::warn!(
+                        from = %source,
+                        contract = %key,
+                        event = "resync_missing_params",
+                        error = %err,
+                        "ResyncResponse failed due to missing contract parameters; triggering auto-fetch if still hosted"
+                    );
+                    if op_manager.ring.may_merge_relayed_update(&key) {
+                        op_manager.try_auto_fetch_contract(
+                            &key,
+                            source,
+                            crate::operations::update::AutoFetchReason::InboundRelay,
+                        );
+                    }
+                }
                 Ok(other) => {
                     // Display, not Debug, for `other` — `?other` Debug-prints
                     // the full UpdateResponse, expands the inner

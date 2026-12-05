@@ -783,6 +783,12 @@ pub(crate) fn reclaim_evicted_contract(
     // skips, so doing it here, before the bytes are (or are not) deleted, is
     // safe. See `crate::ring::applied_payloads`.
     op_manager.ring.applied_payloads.reset(&key);
+    if !op_manager.ring.may_merge_relayed_update(&key) {
+        op_manager
+            .ring
+            .outstanding_resync_requests
+            .remove_contract(*key.id());
+    }
 
     // Disk reclamation after hosting-cache eviction is what makes the hosting
     // budget a real disk bound, so it is NOT background-tier: `Background`

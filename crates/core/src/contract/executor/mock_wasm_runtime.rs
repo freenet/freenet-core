@@ -263,6 +263,10 @@ pub(crate) struct MockWasmRuntime {
     /// Per-contract update_state overrides for testing the
     /// `requires(missing)` fetch-and-retry path.
     pub(crate) update_overrides: HashMap<ContractInstanceId, UpdateOverride>,
+    /// Optional predicate on subscriber summary bytes: when it returns `true`,
+    /// `get_state_delta` returns a deserialization `ContractError` (modeling a
+    /// client whose cached summary fails CBOR decode, e.g. empty/truncated).
+    pub(crate) get_state_delta_error_when: Option<fn(&[u8]) -> bool>,
     /// Contracts that declare `__frnt__update_validates` (see
     /// `ContractRuntimeInterface::update_validates`).
     pub(crate) update_validates_ids: std::collections::HashSet<ContractInstanceId>,
@@ -924,8 +928,20 @@ impl ContractRuntimeInterface for MockWasmRuntime {
         _key: &ContractKey,
         _parameters: &Parameters<'_>,
         state: &WrappedState,
-        _summary: &StateSummary<'_>,
+        summary: &StateSummary<'_>,
     ) -> crate::wasm_runtime::RuntimeResult<StateDelta<'static>> {
+        if self
+            .get_state_delta_error_when
+            .is_some_and(|pred| pred(summary.as_ref()))
+        {
+            return Err(crate::wasm_runtime::ContractError::from(
+                crate::wasm_runtime::ContractExecError::ContractError(
+                    freenet_stdlib::prelude::ContractError::Deser(
+                        "cbor decode failed: Io(EndOfFile(()))".to_string(),
+                    ),
+                ),
+            ));
+        }
         // Pessimistic: always return the full state as the delta
         Ok(StateDelta::from(state.as_ref().to_vec()))
     }
@@ -1336,6 +1352,7 @@ impl Executor<MockWasmRuntime, MockStateStorage> {
             contract_store: contract_store.unwrap_or_default(),
             validate_overrides: HashMap::new(),
             update_overrides: HashMap::new(),
+            get_state_delta_error_when: None,
             update_validates_ids: Default::default(),
             delegate_script: DelegateScript::default(),
             delegate_calls: DelegateCallLog::default(),
@@ -1379,6 +1396,7 @@ impl Executor<MockWasmRuntime, MockStateStorage> {
             contract_store: InMemoryContractStore::default(),
             validate_overrides: HashMap::new(),
             update_overrides: HashMap::new(),
+            get_state_delta_error_when: None,
             update_validates_ids: Default::default(),
             delegate_script: DelegateScript::default(),
             delegate_calls: DelegateCallLog::default(),
@@ -1414,6 +1432,7 @@ impl Executor<MockWasmRuntime, MockStateStorage> {
             contract_store: InMemoryContractStore::default(),
             validate_overrides: HashMap::new(),
             update_overrides: HashMap::new(),
+            get_state_delta_error_when: None,
             update_validates_ids: Default::default(),
             delegate_script: DelegateScript::default(),
             delegate_calls: DelegateCallLog::default(),

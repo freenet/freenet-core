@@ -2463,6 +2463,23 @@ async fn cache_contract_locally(
         note_reply_not_for_request();
         return CacheOutcome::default();
     }
+    // Skip passive transit-GET local caching for contracts recently shed by
+    // cost-pressure eviction unless this node now has active demand for them.
+    // Prevents immediate re-admission churn of zero-subscriber storm contracts
+    // while still serving the upstream requester (who already received Found)
+    // and allowing ClientGet/SubOpGet/PUT/SUBSCRIBE to re-admit and clear
+    // quarantine immediately.
+    if !is_client_requester
+        && cause == crate::ring::HostingCause::TransitGet
+        && op_manager.ring.is_cost_eviction_quarantined(&key)
+        && !op_manager.ring.contract_in_use(&key)
+    {
+        tracing::debug!(
+            %key,
+            "get: skipping transit-GET local caching for cost-eviction quarantined contract"
+        );
+        return CacheOutcome::default();
+    }
     let reply_state_size = state.size() as u64;
 
     // (1) Idempotency short-circuit: re-query the local store FIRST.
@@ -2877,6 +2894,7 @@ async fn assemble_and_cache_stream(
             // classified from the `StreamError` variant.
             let fragments_received = Some(handle.received_fragments() as u32);
             let total_fragments = Some(handle.total_fragments() as u32);
+            handle.cancel();
             return Err(AssemblyFailure::from_failure(
                 &StreamFailure::Assembly(e),
                 fragments_received,
@@ -4683,6 +4701,7 @@ async fn fetch_remote_code_once_with_deadline(
                 Err(e) => {
                     let fragments_received = Some(handle.received_fragments() as u32);
                     let total_fragments = Some(handle.total_fragments() as u32);
+                    handle.cancel();
                     return Err(AssemblyFailure::from_failure(
                         &StreamFailure::Assembly(e),
                         fragments_received,
@@ -4913,6 +4932,7 @@ async fn assemble_code_hash_stream_payload_with_deadline(
         Err(e) => {
             let fragments_received = Some(handle.received_fragments() as u32);
             let total_fragments = Some(handle.total_fragments() as u32);
+            handle.cancel();
             return Err(AssemblyFailure::from_failure(
                 &StreamFailure::Assembly(e),
                 fragments_received,
@@ -6870,6 +6890,7 @@ where
                             }
                         },
                         Err(e) => {
+                            handle.cancel();
                             tracing::warn!(
                                 tx = %incoming_tx,
                                 %stream_id,
@@ -7027,6 +7048,7 @@ where
                         }
                     },
                     Err(e) => {
+                        handle.cancel();
                         tracing::warn!(
                             tx = %incoming_tx,
                             %stream_id,
@@ -18810,5 +18832,97 @@ mod code_hash_first_get_tests {
                 "relay-get-budget-edges",
             );
         }
+    }
+
+    /// Regression test: after a zero-subscriber contract is evicted by
+    /// `evict_cost_pressure`, a `TransitGet` passing through this node must
+    /// NOT immediately re-admit it to the hosting cache (which drove ~9x/hr
+    /// cost-eviction churn on production gateways). Local client demand
+    /// (`ClientGet`) must still bypass and clear the quarantine.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn cache_contract_locally_skips_transit_get_after_cost_eviction_but_allows_client_get() {
+        let (op_manager, _rx, _peers, _guards, _store) =
+            op_manager_with_peers_and_store("cost-evict-transit-quarantine", 1).await;
+        let (contract, key, _code) = clean_contract(91);
+        let state = WrappedState::new(vec![1u8, 2, 3, 4]);
+
+        // Host the contract, age past COST_RATE_MIN_WINDOW, and cost-evict it.
+        let _ = op_manager.ring.host_contract(
+            key,
+            state.size() as u64,
+            crate::ring::AccessType::Get,
+            crate::ring::HostingCause::TransitGet,
+        );
+        assert!(op_manager.ring.is_hosting_contract(&key));
+
+        tokio::time::advance(std::time::Duration::from_secs(310)).await;
+        let evicted = op_manager.ring.trigger_cost_eviction_for_test(&key);
+        assert_eq!(evicted, 1, "precondition: contract cost-evicted");
+        assert!(!op_manager.ring.is_hosting_contract(&key));
+
+        // 1. TransitGet must NOT re-host the cost-evicted contract during quarantine.
+        let transit_outcome = cache_contract_locally(
+            &op_manager,
+            key.id(),
+            key,
+            state.clone(),
+            Some(contract.clone()),
+            false,
+            crate::ring::HostingCause::TransitGet,
+        )
+        .await;
+        assert!(
+            !transit_outcome.local_copy,
+            "TransitGet must skip local caching for a cost-eviction quarantined contract"
+        );
+        assert!(
+            !op_manager.ring.is_hosting_contract(&key),
+            "cost-evicted contract must stay unhosted on TransitGet"
+        );
+
+        // 2. ClientGet (real local demand) MUST bypass and clear quarantine.
+        let client_outcome = cache_contract_locally(
+            &op_manager,
+            key.id(),
+            key,
+            state,
+            Some(contract),
+            true,
+            crate::ring::HostingCause::ClientGet,
+        )
+        .await;
+        assert!(
+            client_outcome.local_copy,
+            "ClientGet must bypass cost-eviction quarantine"
+        );
+        assert!(
+            op_manager.ring.is_hosting_contract(&key),
+            "ClientGet must re-host the contract and clear quarantine"
+        );
+    }
+
+    /// Regression test: when code-hash stream assembly fails (e.g., inactivity
+    /// timeout), `assemble_code_hash_stream_payload_with_deadline` must cancel
+    /// the stream handle so inbound transport buffers are released immediately.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn assemble_code_hash_stream_payload_cancels_handle_on_assembly_error() {
+        let (op_manager, _rx, peers, _guards, _store) =
+            op_manager_with_peers_and_store("code-hash-cancel-on-err", 1).await;
+        let peer_addr = peers[0].socket_addr().unwrap();
+        let (_c, key, _code) = clean_contract(92);
+
+        let sid = StreamId::next();
+        let handle = crate::transport::peer_connection::streaming::StreamHandle::new(sid, 4096);
+        op_manager
+            .orphan_stream_registry()
+            .register_test_orphan(peer_addr, sid, handle.clone());
+
+        let res =
+            assemble_code_hash_stream_payload(&op_manager, peer_addr, sid, key, key.id()).await;
+        assert!(res.is_err(), "inactivity timeout must return Err");
+        assert!(
+            handle.is_cancelled(),
+            "code-hash stream handle must be cancelled when assembly fails"
+        );
     }
 }

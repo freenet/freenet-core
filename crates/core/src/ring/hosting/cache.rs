@@ -67,7 +67,7 @@
 // in-flight eviction rewrite of this file). See .claude/rules/hosting-invariants.md
 // terminology + epic #4642.
 
-use freenet_stdlib::prelude::ContractKey;
+use freenet_stdlib::prelude::{ContractInstanceId, ContractKey};
 use std::time::Duration;
 use tokio::time::Instant;
 
@@ -1233,6 +1233,13 @@ pub struct HostingCache<T: TimeSource> {
     /// into hosting and nothing else. See
     /// [`HostingCacheStats::hosting_begins`].
     hosting_begins: [u64; HostingCause::COUNT],
+    /// Contracts recently evicted by [`Self::evict_cost_pressure`], mapped to
+    /// their eviction timestamp. Passive `TransitGet` caching checks this map
+    /// to avoid immediately re-admitting a zero-subscriber storm contract,
+    /// while genuine local demand (`ClientGet`, PUT, SUBSCRIBE) clears the
+    /// entry on insert. Bounded by [`MAX_COST_EVICTION_QUARANTINE_ENTRIES`] and
+    /// [`COST_EVICTION_QUARANTINE_TTL`].
+    cost_eviction_quarantine: crate::util::DecisionHashMap<ContractInstanceId, Instant>,
     /// Time source for testability
     time_source: T,
 }
@@ -1372,6 +1379,14 @@ pub(crate) const BROADCAST_MESSAGES_PRESSURE_FLOOR_PER_SEC: f64 = 10.0;
 /// clamp, so only load SUSTAINED across the window registers as pressure.
 /// See `RunningAverage::windowed_rate`.
 pub(crate) const COST_RATE_MIN_WINDOW: Duration = Duration::from_secs(300);
+
+/// How long a contract shed by [`HostingCache::evict_cost_pressure`] is
+/// quarantined against passive `TransitGet` re-admission. Direct client demand
+/// (`ClientGet`), PUTs, and active subscriptions bypass and clear the entry.
+pub(crate) const COST_EVICTION_QUARANTINE_TTL: Duration = Duration::from_secs(30 * 60);
+
+/// Hard upper bound on entries retained in `cost_eviction_quarantine`.
+pub(crate) const MAX_COST_EVICTION_QUARANTINE_ENTRIES: usize = 1024;
 
 /// Node-level attributed-cost snapshot for ONE cost axis, handed to the
 /// sweep by the caller (`Ring` reads the topology meter — see
@@ -1561,8 +1576,43 @@ impl<T: TimeSource> HostingCache<T> {
             eviction_victim_counts: [[0; STATE_SIZE_BUCKET_COUNT]; 3],
             eviction_victim_bytes: [[0; STATE_SIZE_BUCKET_COUNT]; 3],
             hosting_begins: [0; HostingCause::COUNT],
+            cost_eviction_quarantine: Default::default(),
             time_source,
         }
+    }
+
+    /// Record a cost-pressure eviction in the bounded quarantine map so passive
+    /// `TransitGet` relays do not immediately re-admit the shed contract.
+    fn record_cost_eviction_quarantine(&mut self, id: ContractInstanceId, now: Instant) {
+        if self.cost_eviction_quarantine.len() >= MAX_COST_EVICTION_QUARANTINE_ENTRIES
+            && !self.cost_eviction_quarantine.contains_key(&id)
+        {
+            self.cost_eviction_quarantine
+                .retain(|_, at| now.saturating_duration_since(*at) < COST_EVICTION_QUARANTINE_TTL);
+            if self.cost_eviction_quarantine.len() >= MAX_COST_EVICTION_QUARANTINE_ENTRIES {
+                if let Some(oldest) = self
+                    .cost_eviction_quarantine
+                    .iter()
+                    .min_by(|(a_id, a_at), (b_id, b_at)| {
+                        a_at.cmp(b_at)
+                            .then_with(|| a_id.as_bytes().cmp(b_id.as_bytes()))
+                    })
+                    .map(|(k, _)| *k)
+                {
+                    self.cost_eviction_quarantine.remove(&oldest);
+                }
+            }
+        }
+        self.cost_eviction_quarantine.insert(id, now);
+    }
+
+    /// Whether `id` was recently shed by [`Self::evict_cost_pressure`] and is
+    /// still within [`COST_EVICTION_QUARANTINE_TTL`].
+    pub fn is_cost_eviction_quarantined(&self, id: &ContractInstanceId) -> bool {
+        let now = self.time_source.now();
+        self.cost_eviction_quarantine
+            .get(id)
+            .is_some_and(|at| now.saturating_duration_since(*at) < COST_EVICTION_QUARANTINE_TTL)
     }
 
     /// Record that this peer BEGAN hosting a contract, attributed to `cause`.
@@ -2114,6 +2164,7 @@ impl<T: TimeSource> HostingCache<T> {
                 idle_quorum_first_seen: None,
             };
             self.contracts.insert(key, contract);
+            self.cost_eviction_quarantine.remove(key.id());
             self.current_bytes = self.current_bytes.saturating_add(size_bytes);
             // THIS is the branch that begins hosting — the same branch that sets
             // `is_new = true` below. Counting here rather than at a caller is the
@@ -2871,6 +2922,8 @@ impl<T: TimeSource> HostingCache<T> {
         G: Fn(&ContractKey) -> (usize, usize),
     {
         let now = self.time_source.now();
+        self.cost_eviction_quarantine
+            .retain(|_, at| now.saturating_duration_since(*at) < COST_EVICTION_QUARANTINE_TTL);
         let mut evicted = Vec::new();
         for axis in axes {
             // NaN-safe: a NaN/zero/sub-floor total never triggers the axis.
@@ -2945,6 +2998,7 @@ impl<T: TimeSource> HostingCache<T> {
                         .saturating_sub(entry.interest_bytes);
                     self.cost_evictions_total = self.cost_evictions_total.saturating_add(1);
                     self.record_eviction_victim(2, entry.size_bytes);
+                    self.record_cost_eviction_quarantine(*key.id(), now);
                     // Operator-facing: this is the storm diagnosis surfacing in
                     // the field. read_count is logged (not gated on) so the
                     // field can tell whether cost eviction is hitting contracts
@@ -7136,5 +7190,64 @@ mod tests {
         let evicted = cache.evict_idle_ttl(&|_| (0, 0), &|_| 2);
         assert_eq!(evicted.len(), 1);
         assert_eq!(evicted[0].key, k_live_local);
+    }
+
+    #[test]
+    fn cost_eviction_quarantine_ttl_clear_and_cap() {
+        let time = SharedMockTimeSource::new();
+        let mut cache = HostingCache::new(1024 * 1024, time.clone());
+        let k = make_key(77);
+
+        // Admit, age past COST_RATE_MIN_WINDOW, and cost-evict.
+        cache.record_access(k, 128, AccessType::Get, 0, |_| (0, 0));
+        time.advance_time(COST_RATE_MIN_WINDOW + Duration::from_secs(1));
+        let mut rates = std::collections::HashMap::new();
+        rates.insert(*k.id(), 20.0);
+        let axes = [CostAxisPressure {
+            axis: "broadcast_messages_per_sec",
+            total_rate: 22.0,
+            floor: BROADCAST_MESSAGES_PRESSURE_FLOOR_PER_SEC,
+            rates,
+        }];
+        let evicted = cache.evict_cost_pressure(&|_| (0, 0), &axes);
+        assert_eq!(evicted.len(), 1);
+        assert!(cache.is_cost_eviction_quarantined(k.id()));
+
+        // Re-admitting clears the quarantine immediately.
+        cache.record_access(k, 128, AccessType::Get, 0, |_| (0, 0));
+        assert!(!cache.is_cost_eviction_quarantined(k.id()));
+
+        // Evict again and verify TTL expiry.
+        time.advance_time(COST_RATE_MIN_WINDOW + Duration::from_secs(1));
+        let evicted = cache.evict_cost_pressure(&|_| (0, 0), &axes);
+        assert_eq!(evicted.len(), 1);
+        assert!(cache.is_cost_eviction_quarantined(k.id()));
+        time.advance_time(COST_EVICTION_QUARANTINE_TTL - Duration::from_secs(1));
+        assert!(cache.is_cost_eviction_quarantined(k.id()));
+        time.advance_time(Duration::from_secs(1));
+        assert!(!cache.is_cost_eviction_quarantined(k.id()));
+
+        // Cap bound: inserting > MAX_COST_EVICTION_QUARANTINE_ENTRIES stays bounded
+        // and deterministically evicts the oldest entry.
+        let mut first_id = None;
+        for i in 0..(MAX_COST_EVICTION_QUARANTINE_ENTRIES + 8) {
+            let mut bytes = [0u8; 32];
+            bytes[..4].copy_from_slice(&(i as u32).to_be_bytes());
+            let id = ContractInstanceId::new(bytes);
+            if i == 0 {
+                first_id = Some(id);
+            }
+            time.advance_time(Duration::from_millis(1));
+            let now = time.now();
+            cache.record_cost_eviction_quarantine(id, now);
+        }
+        assert_eq!(
+            cache.cost_eviction_quarantine.len(),
+            MAX_COST_EVICTION_QUARANTINE_ENTRIES
+        );
+        assert!(
+            !cache.is_cost_eviction_quarantined(&first_id.unwrap()),
+            "oldest quarantine entry must be displaced when cap is exceeded"
+        );
     }
 }
