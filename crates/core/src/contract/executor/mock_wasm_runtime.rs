@@ -491,6 +491,7 @@ mod versioned_merge_tests {
                 contract_store: InMemoryContractStore::default(),
                 validate_overrides: HashMap::new(),
                 update_overrides: HashMap::new(),
+                get_state_delta_error_when: None,
                 update_validates_ids: Default::default(),
                 delegate_script: DelegateScript::default(),
                 delegate_calls: DelegateCallLog::default(),
