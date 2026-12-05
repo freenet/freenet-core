@@ -295,7 +295,16 @@ fn exhausted_attempt_is_local_success(
 /// connected and `connected_peer` finds nothing. After a stream failure the
 /// connection is usually still up (the failure is scoped to the stream), and
 /// on a node whose only peer that is, asking it again is the only retry there
-/// is: without it the PUT failed after one stream. One re-ask per PUT.
+/// is: without it the PUT failed after one stream. One re-ask per PUT. A
+/// disconnect followed by a reconnect at the same address also finds the
+/// peer, which is harmless: it is a connected peer.
+///
+/// The returned peer becomes the driver's `current_target`, but nothing pins
+/// the loopback relay to it: the hop stays in the first-pick exclusions, and
+/// the relay ignores those only when they would exclude every candidate. So on
+/// a node whose every candidate was excluded this way the relay picks among
+/// all of them, and with one peer that is the hop asked again. The router
+/// labels by the hop the relay actually used, so attribution is unaffected.
 fn reask_live_hop(
     cap_allowed: bool,
     reasked: &mut bool,
@@ -307,6 +316,7 @@ fn reask_live_hop(
     }
     let peer = connected_peer(disconnected_hop?)?;
     *reasked = true;
+    crate::config::GlobalTestMetrics::record_put_live_hop_reask();
     Some(peer)
 }
 
@@ -3917,8 +3927,12 @@ where
             }
             // Wait for the transport's verdict on the payload. This task is
             // the loopback relay's own, not the event loop, so waiting here
-            // holds nothing else up; the transport answers or drops the sender
-            // when the transfer ends, whichever way it ends.
+            // holds nothing else up. Every transport path answers the sender
+            // or drops it, and each wait is bounded (QUIC send deadlines; the
+            // UDP egress and cwnd-wait timeouts, the latter answering
+            // `Dropped` since #6592). A sender dropped without an answer (a
+            // stream task torn down with its connection) says nothing about
+            // the hop, so the stall watchdog stays the backstop there.
             if loopback_stream_send_failed(completion_rx.await) {
                 // The hop did not get the whole payload (or the transport
                 // cannot say it did). End the attempt now as a lost
@@ -3927,7 +3941,10 @@ where
                 // `drive_retry_loop` blames the hop, `PutRetryDriver` counts
                 // the attempt undelivered and excludes the hop, and the next
                 // candidate is tried within the streaming budget. The hop
-                // stays recorded so the attribution holds.
+                // stays recorded so the attribution holds. `EgressAbandoned`
+                // is this node's own uplink deadline, so the hop is blamed for
+                // a local cause there; the retry is still right, and a router
+                // label is the only cost.
                 tracing::warn!(
                     tx = %incoming_tx,
                     contract = %key,
@@ -3946,10 +3963,14 @@ where
                     })
                     .await
                 {
-                    tracing::debug!(
+                    // Only when the event loop is gone or wedged; the attempt
+                    // then ends on its stall watchdog, as before #6592.
+                    tracing::warn!(
                         tx = %incoming_tx,
                         error = %err,
-                        "PUT relay (loopback): failed to notify TransactionOrphaned"
+                        "PUT relay (loopback): failed to notify TransactionOrphaned \
+                         for a failed payload stream; the attempt ends on its \
+                         stall watchdog"
                     );
                 }
             }

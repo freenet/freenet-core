@@ -316,7 +316,15 @@ an empty pick. A dropped connection counts as an undelivered attempt (the hop
 may have stored the PUT, but the originator cannot tell), as does a loopback
 dispatch failure (`PUT_FORWARD_UNDELIVERED_CAUSE`, reported instead of the old
 local success of #3465; the hop is cleared, so no peer is blamed or excluded
-for it). Each undelivered attempt raises the advancement cap by one, up to
+for it), as does a payload stream the transport gave up (#6592: the loopback
+streaming branch awaits the transport's `StreamSendOutcome`, and on `Dropped`
+or `EgressAbandoned` emits `TransactionOrphaned { tx, peer: hop }`, so it
+reaches the driver as a lost connection; the hop stays recorded, so it is
+blamed and excluded). When an attempt ended that way, no untried peer is
+left and the cap still allows one, the driver asks that hop once more if it
+is still connected (`reask_live_hop`, once per PUT): a stream failure usually
+leaves the connection up, and on a one-peer node that hop is the only retry.
+Each undelivered attempt raises the advancement cap by one, up to
 `MAX_PEER_ADVANCEMENTS_NON_STREAMING`, and a streaming PUT's retries share one
 `STREAMING_ATTEMPT_TIMEOUT_CAP` wall-clock budget. A timeout alone stays
 ambiguous and never raises the cap (#5458). A `Stored { hop_count: 0 }` or
@@ -631,7 +639,10 @@ at the dispatch site. Do NOT treat as an error.
 ### WHEN awaiting a reply on `pending_op_results[tx]` (#4313)
 
 When a connection is pruned, `handle_orphaned_transactions` wakes each
-parked driver. The cause travels **through the waiter channel itself**:
+parked driver. The PUT originator-loopback relay also emits
+`TransactionOrphaned` for a payload stream the transport gave up (#6592),
+with the connection usually still up, so `PeerDisconnected` does not prove
+the connection is gone. The cause travels **through the waiter channel itself**:
 the `TransactionOrphaned { tx, peer }` event-loop handler does
 `sender.try_send(WaiterReply::PeerDisconnected { peer })` and *then*
 drops the sender. tokio mpsc delivers a buffered item before the

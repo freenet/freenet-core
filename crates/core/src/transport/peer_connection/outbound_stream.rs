@@ -594,14 +594,16 @@ pub(super) async fn send_stream<S: super::super::Socket, T: TimeSource>(
                         congestion_controller.as_ref(),
                     );
                     //
-                    // NOTE: `completion_tx` is intentionally NOT signaled here — it
-                    // is dropped by this early return. broadcast_queue awaits it with
-                    // a timeout and treats the resulting oneshot RecvError as a
-                    // *drop, not a delivery* (broadcast_queue.rs: `Ok(Err(_))` arm,
-                    // #4235), releasing the permit immediately without refreshing
-                    // peer interest. Do NOT "fix" this by adding a blocking
-                    // `tx.send(..)` here — a blocking send in this stream task is the
-                    // backpressure pattern channel-safety.md warns against.
+                    // Say so on `completion_tx`. A oneshot send never blocks.
+                    // broadcast_queue reads `Dropped` exactly as it read the
+                    // dropped sender this path used to leave (a drop, not a
+                    // delivery, #4235; the same `wire_stream_failed` fate), but
+                    // the originator-loopback PUT relay acts only on an explicit
+                    // answer: a dropped sender tells it nothing, and the PUT
+                    // waited for its 240 s stall watchdog (#6592).
+                    if let Some(tx) = completion_tx {
+                        let _ignored = tx.send(crate::transport::StreamSendOutcome::Dropped);
+                    }
                     return Err(TransportError::OutboundStreamFailed(destination_addr));
                 }
 
@@ -2472,6 +2474,7 @@ mod tests {
 
         let sent_tracker = Arc::new(parking_lot::Mutex::new(SentPacketTracker::new()));
         let token_bucket = Arc::new(TokenBucket::new(1_000_000, 100_000_000));
+        let (completion_tx, completion_rx) = oneshot::channel();
 
         let send_task = GlobalExecutor::spawn(send_stream(
             StreamId::next_transport_internal(),
@@ -2485,7 +2488,7 @@ mod tests {
             congestion_controller,
             time_source,
             None,
-            None,
+            Some(completion_tx),
             None,
         ));
 
@@ -2493,6 +2496,17 @@ mod tests {
             .await
             .expect("join error")
             .expect_err("cwnd wait should time out");
+
+        // (0) The abort answers its completion with `Dropped` (#6592): the
+        // originator-loopback PUT relay acts only on an explicit answer, and a
+        // dropped sender left the PUT to its 240 s stall watchdog.
+        assert!(
+            matches!(
+                completion_rx.await,
+                Ok(crate::transport::StreamSendOutcome::Dropped)
+            ),
+            "a cwnd-wait abort must answer its completion with Dropped"
+        );
 
         // (1) The new stream-scoped variant, carrying the destination addr.
         assert!(
@@ -3132,8 +3146,8 @@ mod tests {
     /// The failure is induced by dropping the outbound socket receiver before the
     /// stream starts: `TestSocket::send_to` then returns `ConnectionAborted`, so
     /// the first `packet_sending` call errors and the error arm runs. A large
-    /// cwnd ensures the cwnd-wait early return (which drops the oneshot instead
-    /// of signaling) is NOT taken — we want the explicit `Dropped` send.
+    /// cwnd ensures the cwnd-wait early return is NOT taken, so this checks the
+    /// error arm's own `Dropped` send.
     #[tokio::test]
     async fn send_stream_failure_signals_dropped() -> Result<(), Box<dyn std::error::Error>> {
         let (outbound_sender, outbound_receiver) = mpsc::channel(1);
@@ -3154,7 +3168,7 @@ mod tests {
             SentPacketTracker::new_with_time_source(time_source.clone()),
         ));
         // Large cwnd so we reach packet_sending immediately rather than the
-        // cwnd-wait early return (which would drop the oneshot, not send Dropped).
+        // cwnd-wait early return.
         let congestion_controller = CongestionControlConfig::from_ledbat_config(LedbatConfig {
             initial_cwnd: 1_000_000,
             min_cwnd: 1_000_000,

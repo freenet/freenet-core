@@ -6953,6 +6953,7 @@ std::thread_local! {
     static GLOBAL_CLIENT_PUT_FAILURES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static GLOBAL_PUT_UNDELIVERED_ATTEMPTS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static GLOBAL_PUT_RETRY_ADVANCES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static GLOBAL_PUT_LIVE_HOP_REASKS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static GLOBAL_PUT_PROBE_NEW_CONTRACT_BYTES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     // Count + bytes for the existing-mesh case (holder found; only a
     // `StateDelta` ships via `ProbeReconcile`).
@@ -7064,6 +7065,7 @@ impl GlobalTestMetrics {
         GLOBAL_CLIENT_PUT_FAILURES.with(|c| c.set(0));
         GLOBAL_PUT_UNDELIVERED_ATTEMPTS.with(|c| c.set(0));
         GLOBAL_PUT_RETRY_ADVANCES.with(|c| c.set(0));
+        GLOBAL_PUT_LIVE_HOP_REASKS.with(|c| c.set(0));
         GLOBAL_PUT_PROBE_NEW_CONTRACT_BYTES.with(|c| c.set(0));
         GLOBAL_PUT_PROBE_EXISTING_MESH_DELTA_COUNT.with(|c| c.set(0));
         GLOBAL_PUT_PROBE_EXISTING_MESH_DELTA_BYTES.with(|c| c.set(0));
@@ -7533,6 +7535,17 @@ impl GlobalTestMetrics {
     /// Record a client PUT moving on to its next candidate peer after a failed attempt.
     pub fn record_put_retry_advance() {
         GLOBAL_PUT_RETRY_ADVANCES.with(|c| c.set(c.get() + 1));
+    }
+
+    /// Record a client PUT asking the still-connected hop of its failed
+    /// attempt once more, because no untried peer was left (#6592).
+    pub fn record_put_live_hop_reask() {
+        GLOBAL_PUT_LIVE_HOP_REASKS.with(|c| c.set(c.get() + 1));
+    }
+
+    /// Times a client PUT re-asked a still-connected hop since the last reset.
+    pub fn put_live_hop_reasks() -> u64 {
+        GLOBAL_PUT_LIVE_HOP_REASKS.with(|c| c.get())
     }
 
     /// Times a client PUT moved on to another candidate since the last reset.

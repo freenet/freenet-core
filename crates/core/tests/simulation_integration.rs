@@ -22820,6 +22820,7 @@ fn test_quic_data_path_cut_mid_transfer_falls_back_to_udp() {
     const STATE_LEN: usize = 1024 * 1024;
     const CUT_AFTER_BYTES: u64 = 384 * 1024;
     setup_deterministic_state(SEED);
+    GlobalTestMetrics::reset();
     let contract = SimOperation::create_test_contract(0x63);
     let key = contract.key();
     let warm_up = SimOperation::create_test_contract(0x64);
@@ -22935,8 +22936,12 @@ fn test_quic_data_path_cut_mid_transfer_falls_back_to_udp() {
             r.what == "path stall-closed: 1, first closed by this node with: Some(Downgrade)"
         });
         let idle_fallback = causes == ["Fallback(Idle)"] && closed_by_none;
-        let stall_fallback =
-            *address == gateway_addr && causes == ["Fallback(Reset)"] && stall_closed;
+        // The gateway's stall close comes from its answer to the retried PUT,
+        // so it is accepted only when that retry happened.
+        let stall_fallback = *address == gateway_addr
+            && causes == ["Fallback(Reset)"]
+            && stall_closed
+            && GlobalTestMetrics::put_live_hop_reasks() == 1;
         assert!(
             (idle_fallback || stall_fallback) && went_suspect,
             "{address} fell back once, on the idle timeout of the dark path (or, \
@@ -22991,6 +22996,17 @@ fn test_quic_data_path_cut_mid_transfer_falls_back_to_udp() {
         .and_then(|storage| storage.get_stored_state(&key))
         .expect("the gateway stored the state");
     assert_eq!(stored.as_ref(), state.as_slice());
+    // The node's only peer is the gateway, so its cut stream is retried by
+    // asking the gateway again, exactly once per PUT.
+    assert!(
+        GlobalTestMetrics::put_undelivered_attempts() >= 1,
+        "the cut payload stream must end its attempt as undelivered"
+    );
+    assert_eq!(
+        GlobalTestMetrics::put_live_hop_reasks(),
+        1,
+        "the node must ask its only peer again, once"
+    );
 }
 
 /// #6592 (b): the originator's PUT stream to its first hop is given up by the
@@ -23018,6 +23034,7 @@ fn test_put_stream_failed_by_the_transport_is_retried_on_another_peer() {
     const STATE_LEN: usize = 1024 * 1024;
     const CUT_AFTER_BYTES: u64 = 256 * 1024;
     setup_deterministic_state(SEED);
+    GlobalTestMetrics::reset();
     let contract = SimOperation::create_test_contract(0x6B);
     let key = contract.key();
     let warm_up = SimOperation::create_test_contract(0x6C);
@@ -23107,6 +23124,21 @@ fn test_put_stream_failed_by_the_transport_is_retried_on_another_peer() {
         holders.iter().any(|label| **label != originator),
         "the PUT whose first stream the transport gave up must be placed on \
          another peer; holders: {holders:?}"
+    );
+    // The failure path ran: without these the test would pass vacuously if
+    // routing ever picked the uncut gateway first.
+    assert!(
+        GlobalTestMetrics::put_undelivered_attempts() >= 1,
+        "a cut payload stream must end its attempt as undelivered"
+    );
+    assert!(
+        GlobalTestMetrics::put_retry_advances() >= 1,
+        "the PUT must move on to another candidate after the cut stream"
+    );
+    assert_eq!(
+        GlobalTestMetrics::client_put_failures(),
+        0,
+        "both PUTs must report success to the client"
     );
 }
 
