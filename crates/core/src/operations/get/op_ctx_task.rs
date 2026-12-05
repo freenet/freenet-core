@@ -1612,7 +1612,14 @@ impl AssemblyFailure {
         let (message, cause) = match failure {
             StreamFailure::Claim(e) => (
                 format!("claim_or_wait: {e}"),
-                StreamAbortCause::ClaimTimeout,
+                match e {
+                    OrphanStreamError::Disconnected | OrphanStreamError::Refused => {
+                        StreamAbortCause::Cancelled
+                    }
+                    OrphanStreamError::Timeout
+                    | OrphanStreamError::WaiterCancelled
+                    | OrphanStreamError::AlreadyClaimed => StreamAbortCause::ClaimTimeout,
+                },
             ),
             StreamFailure::Assembly(e) => (
                 format!("stream assembly: {e}"),
@@ -2875,11 +2882,12 @@ async fn assemble_and_cache_stream(
             return Ok(StreamProgress::default());
         }
         Err(e) => {
-            // No inbound stream was ever claimed — zero fragments observed.
-            // Recorded here (not at the transport `StreamHandle::assemble`
-            // site) because this failure is owned by the claim layer, which
-            // never reaches `assemble`.
-            crate::node::network_status::record_stream_recv_abort_claim_timeout();
+            // Only record claim-timeout when the claim actually timed out
+            // (matching the relay/code-fetch claim sites); fast-fail Refused
+            // and Disconnected aborts are not claim timeouts.
+            if matches!(e, OrphanStreamError::Timeout) {
+                crate::node::network_status::record_stream_recv_abort_claim_timeout();
+            }
             return Err(AssemblyFailure::from_failure(
                 &StreamFailure::Claim(e),
                 None,

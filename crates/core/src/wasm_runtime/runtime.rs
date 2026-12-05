@@ -70,91 +70,17 @@ fn wasm_code_hash(contract: &ContractContainer) -> RuntimeResult<CodeHash> {
     }
 }
 
-/// Warn, at most once per contract code hash per process, that a contract reads
-/// the host wall clock.
-///
-/// Returns whether this call emitted the warning, so the once-per-contract
-/// DECISION can be unit-tested cheaply, without a subscriber and without a
-/// compiled contract.
-///
-/// That return value is a convenience, not the guard. A return value cannot
-/// distinguish `warn!` from `debug!`, so on its own it leaves the whole
-/// operator-facing deliverable removable by one token with every test green.
-/// The emission itself is pinned behaviourally by
-/// `tests::host_clock::a_clock_reading_contract_warns_at_load`, which drives a
-/// real stdlib-built clock importer through `prepare_contract_call` and asserts
-/// a WARN line. Log capture is safe to do that with:
-/// [`crate::util::test_log_capture::install`] exists precisely to defuse the
-/// process-global callsite-`Interest` problem (#5314/#4927) that an earlier
-/// version of this comment cited as the reason to avoid it.
-///
-/// # Why the load path rather than the store path
-///
-/// `ContractStore::store_contract` is the obvious hook and is the wrong one for
-/// this warning. It returns early whenever the code blob is already cached or
-/// already on disk, so it fires once per code hash per node's DISK lifetime and
-/// never again — which means it would never fire for any of the deployed
-/// clock-reading contracts found by the #5465 census, because those are already
-/// in every affected node's store. An operator upgrading into the deprecation
-/// would see nothing. Warning where the module is COMPILED fires for a contract
-/// that was already stored before the upgrade, and only for contracts the node
-/// actually runs.
-///
-/// # Why it is not noisy
-///
-/// The call site is the module-cache MISS branch, so it is already bounded by
-/// Cranelift compiles rather than by operations — a hosted contract executes
-/// constantly and compiles approximately once. The `SEEN` set then makes it
-/// exactly once per code hash for the life of the process, so module-cache
-/// thrash (#4441) cannot turn a deprecation notice into a log flood.
-///
-/// # Why `SEEN` is capped
-///
-/// The key is remotely influenced: a PUT decides what code hash gets inserted.
-/// An earlier version of this comment justified leaving the set unbounded on the
-/// grounds that every entry requires a WASM blob in the node's own store, which
-/// is wrong twice. The store EVICTS and `SEEN` does not, so the set outlives
-/// what it was claimed to be bounded by; and the insert happens BEFORE
-/// `engine.compile()` at the call site while [`crate::conformance::imports_host_clock`] returns as
-/// soon as it sees the import pair, so roughly 70 bytes of otherwise-malformed
-/// WASM buys a permanent entry with no compile at all.
-///
-/// The practical severity is low — reaching ~100 MB of node RSS takes on the
-/// order of 2M entries and 0.5-2 GB of upload, so the amplification is under 1x
-/// and the same PUTs would surface as store writes long before memory did — but
-/// `.claude/rules/code-style.md` forbids unbounded per-key collections keyed on
-/// externally-influenced data, and the justification for the exception was
-/// false. So it is capped.
-///
-/// Past the cap the warning still fires; only the dedup stops. Be explicit about
-/// what that trades: a process holding 4096+ DISTINCT clock-importing code
-/// hashes re-warns for any further contract on every module-cache miss, so the
-/// log gets noisier. Three reasons that is the right side to fail on:
-///
-/// - the alternative — stop warning past the cap — would silently exempt every
-///   clock-reading contract after the 4096th from a deprecation notice, which is
-///   the one outcome this must not have. Noise is recoverable; silence is not;
-/// - the noise is bounded by COMPILES, not by requests. The call site is the
-///   module-cache miss branch, so a hosted contract that executes constantly
-///   still warns about once. Losing the dedup raises the rate from once-ever to
-///   once-per-compile, not to once-per-operation;
-/// - the census found dozens of such contracts network-wide (37, itself a
-///   floor), so no honest node comes within two orders of magnitude of the cap.
-///   Reaching it means either an attack, in which case the cap is doing its job
-///   and the extra log lines are the signal, or an assumption here has gone
-///   badly stale and the noise is how we find out.
-///
-/// Do NOT instead move the insert after `compile`: a module that fails to
-/// compile would then be re-warned on every retry.
-/// Ceiling on the `SEEN` dedup set in [`warn_on_host_clock_import`].
+/// Ceiling on the `SEEN` dedup set and persisted marker in
+/// [`warn_on_host_clock_import`].
 ///
 /// Enough for every clock-importing contract the network is known to carry,
-/// several orders over. See that function's "Why `SEEN` is capped".
+/// several orders over. See [`warn_on_host_clock_import`]'s "Why `SEEN` is
+/// capped" section.
 ///
 /// Module-level rather than function-local so a test can assert on it: as a
-/// local it was invisible to the test module, and `SEEN_CAP = usize::MAX` — the
+/// local it was invisible to the test module, and `SEEN_CAP = usize::MAX` (the
 /// mutation that restores the unbounded remotely-keyed collection this cap
-/// exists to prevent — left the whole suite green.
+/// exists to prevent) left the whole suite green.
 const SEEN_CAP: usize = 4096;
 
 /// Compile-time guard on the value above.
@@ -181,7 +107,7 @@ const _: () = assert!(
 /// `(CARGO_PKG_VERSION, code_hash)` pairs that have already emitted the
 /// deprecation WARN on this store. On restart of the same release, repeats
 /// downgrade to DEBUG while new contracts and new releases still WARN once.
-const HOST_CLOCK_WARNED_MARKER_FILE: &str = ".host_clock_warned";
+pub(super) const HOST_CLOCK_WARNED_MARKER_FILE: &str = ".host_clock_warned";
 
 static HOST_CLOCK_MARKER_IO_LOCK: Mutex<()> = Mutex::new(());
 static HOST_CLOCK_MARKER_TMP_SEQ: std::sync::atomic::AtomicU64 =
@@ -261,6 +187,46 @@ fn check_and_record_persisted_host_clock_warning(
     false
 }
 
+/// Warn, at most once per contract code hash per release per contract store,
+/// that a contract reads the host wall clock.
+///
+/// Returns whether this call emitted a `WARN`, so the once-per-contract
+/// decision can be unit-tested cheaply without a compiled contract. Within one
+/// process, `SEEN` deduplicates repeated module-cache misses; across restarts
+/// of the same release against the same store, [`HOST_CLOCK_WARNED_MARKER_FILE`]
+/// downgrades already-warned code hashes to `DEBUG` while still emitting `WARN`
+/// once for newly seen contracts or after upgrading to a new release version.
+///
+/// That return value is a convenience, not the guard. A return value cannot
+/// distinguish `warn!` from `debug!`, so on its own it leaves the whole
+/// operator-facing deliverable removable by one token with every test green.
+/// The emission itself is pinned behaviourally by
+/// `tests::host_clock::a_clock_reading_contract_warns_at_load`, which drives a
+/// real stdlib-built clock importer through `prepare_contract_call` and asserts
+/// a WARN line and the persisted marker file. Log capture is safe to do that
+/// with: [`crate::util::test_log_capture::install`] defuses the process-global
+/// callsite-`Interest` problem (#5314/#4927).
+///
+/// # Why the load path rather than the store path
+///
+/// `ContractStore::store_contract` returns early whenever the code blob is
+/// already cached or already on disk, so warning there would never fire for
+/// deployed clock-reading contracts already in an operator's store before
+/// upgrading. Warning where the module is compiled fires once per release for
+/// every clock-reading contract the node actually runs, and the persisted
+/// per-release marker prevents restart storms from re-emitting the same WARNs.
+///
+/// # Why `SEEN` is capped
+///
+/// The key is remotely influenced: a PUT decides what code hash gets inserted,
+/// and the insert happens before `engine.compile()` while
+/// [`crate::conformance::imports_host_clock`] returns as soon as it sees the
+/// import pair. Both the in-memory `SEEN` set and the persisted marker file are
+/// bounded by [`SEEN_CAP`] per `.claude/rules/code-style.md`. Past the cap,
+/// dedup stops and the warning still fires (bounded by compiles, not requests)
+/// so no clock-reading contract is silently exempted. Do NOT move the insert
+/// after `compile`: a module that fails to compile would then re-warn on every
+/// retry.
 fn warn_on_host_clock_import(
     key: &ContractKey,
     code_hash: &CodeHash,
@@ -2771,7 +2737,10 @@ mod host_clock_deprecation {
 
     /// Persisted marker downgrades repeat host-clock warnings across restarts
     /// of the same release to DEBUG, while new code hashes and new releases
-    /// still emit WARN, and the marker file stays bounded by `cap`.
+    /// still emit WARN, and the marker file stays bounded by `cap`. Also
+    /// verifies unwriteable `marker_dir` and malformed marker files degrade
+    /// safely without failing or suppressing WARN.
+    #[cfg(feature = "trace")]
     #[test]
     fn persisted_marker_downgrades_repeat_warning_across_restarts_and_warns_on_new_hash_or_version()
     {
@@ -2848,6 +2817,11 @@ mod host_clock_deprecation {
         drop(guard);
         let logs = messages.lock().unwrap().clone();
         assert!(
+            logs.iter()
+                .any(|l| l.starts_with("DEBUG") && l.contains(&key_a.to_string())),
+            "code_hash_a must emit DEBUG on restart of same version: {logs:#?}"
+        );
+        assert!(
             !logs
                 .iter()
                 .any(|l| l.starts_with("WARN") && l.contains(&key_a.to_string())),
@@ -2867,7 +2841,8 @@ mod host_clock_deprecation {
             "marker file must remain capped at cap=2 entries: {marker_contents:?}"
         );
 
-        // Boot 3 (simulated release upgrade): new version emits WARN again for code_hash_a.
+        // Boot 3 (simulated release upgrade): new version emits WARN again for
+        // code_hash_a and rewrites the marker file to the new release version.
         let boot3_seen = Mutex::new(std::collections::HashSet::new());
         let (messages, guard) = crate::util::test_log_capture::install();
         assert!(
@@ -2888,6 +2863,106 @@ mod host_clock_deprecation {
             logs.iter()
                 .any(|l| l.starts_with("WARN") && l.contains(&key_a.to_string())),
             "upgraded version must emit WARN for code_hash_a: {logs:#?}"
+        );
+        let rewritten_marker =
+            std::fs::read_to_string(dir.path().join(HOST_CLOCK_WARNED_MARKER_FILE)).unwrap();
+        assert_eq!(
+            rewritten_marker,
+            format!("version=0.3.0\n{}\n", hash_a.encode()),
+            "release upgrade must rewrite marker file to the new version and hash: {rewritten_marker:?}"
+        );
+
+        // Boot 4 (restart on upgraded 0.3.0): code_hash_a downgrades to DEBUG again.
+        let boot4_seen = Mutex::new(std::collections::HashSet::new());
+        let (messages, guard) = crate::util::test_log_capture::install();
+        assert!(
+            !warn_on_host_clock_import_with_marker(
+                &boot4_seen,
+                2,
+                &key_a,
+                &hash_a,
+                &code_a,
+                Some(dir.path()),
+                "0.3.0",
+            ),
+            "restart on upgraded version 0.3.0 must downgrade code_hash_a to DEBUG"
+        );
+        drop(guard);
+        let logs = messages.lock().unwrap().clone();
+        assert!(
+            logs.iter()
+                .any(|l| l.starts_with("DEBUG") && l.contains(&key_a.to_string())),
+            "Boot 4 must emit DEBUG for persisted code_hash_a: {logs:#?}"
+        );
+        assert!(
+            !logs
+                .iter()
+                .any(|l| l.starts_with("WARN") && l.contains(&key_a.to_string())),
+            "Boot 4 must not emit WARN for persisted code_hash_a: {logs:#?}"
+        );
+
+        // Edge case 1: unwriteable marker_dir (path points to a regular file)
+        // must be non-fatal and still emit WARN.
+        let regular_file = dir.path().join("not_a_directory");
+        std::fs::write(&regular_file, b"file").unwrap();
+        let unwriteable_seen = Mutex::new(std::collections::HashSet::new());
+        let (messages, guard) = crate::util::test_log_capture::install();
+        assert!(
+            warn_on_host_clock_import_with_marker(
+                &unwriteable_seen,
+                2,
+                &key_a,
+                &hash_a,
+                &code_a,
+                Some(&regular_file),
+                "0.3.0",
+            ),
+            "unwriteable marker_dir must be non-fatal and still emit WARN"
+        );
+        drop(guard);
+        let logs = messages.lock().unwrap().clone();
+        assert!(
+            logs.iter()
+                .any(|l| l.starts_with("WARN") && l.contains(&key_a.to_string())),
+            "unwriteable marker_dir must still emit WARN: {logs:#?}"
+        );
+
+        // Edge case 2: malformed / corrupted marker file is ignored safely,
+        // emits WARN, and is overwritten cleanly with valid version + hash.
+        let corrupt_dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            corrupt_dir.path().join(HOST_CLOCK_WARNED_MARKER_FILE),
+            b"corrupt header\n\xFF\xFE\nnot-a-hash\n",
+        )
+        .unwrap();
+        let corrupt_seen = Mutex::new(std::collections::HashSet::new());
+        let (messages, guard) = crate::util::test_log_capture::install();
+        assert!(
+            warn_on_host_clock_import_with_marker(
+                &corrupt_seen,
+                2,
+                &key_a,
+                &hash_a,
+                &code_a,
+                Some(corrupt_dir.path()),
+                "0.3.0",
+            ),
+            "malformed marker file must be ignored safely and emit WARN"
+        );
+        drop(guard);
+        let logs = messages.lock().unwrap().clone();
+        assert!(
+            logs.iter()
+                .any(|l| l.starts_with("WARN") && l.contains(&key_a.to_string())),
+            "malformed marker file must still emit WARN: {logs:#?}"
+        );
+        let healed_marker =
+            std::fs::read_to_string(corrupt_dir.path().join(HOST_CLOCK_WARNED_MARKER_FILE))
+                .unwrap();
+        assert_eq!(
+            healed_marker,
+            format!("version=0.3.0\n{}\n", hash_a.encode()),
+            "malformed marker file must be overwritten cleanly: {healed_marker:?}"
         );
     }
 

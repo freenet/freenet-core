@@ -3250,10 +3250,14 @@ impl<S: super::Socket, T: TimeSource> PeerConnection<S, T> {
             drop(budget);
             // Notify the orphan registry so any companion ShortMessage waiter
             // fails fast instead of waiting out STREAM_CLAIM_TIMEOUT. Skip
-            // `AlreadyCompleted`: that is a late retransmission of a stream
-            // that already finished and may already be claimed.
-            if !matches!(rejection, InboundStreamRejection::AlreadyCompleted)
-                && let Some(registry) = &self.dispatch.inbound_stream_registry
+            // `AlreadyCompleted` (late retransmission of a finished stream) and
+            // `PreviouslyRefused` (already notified on first refusal; avoids
+            // redundant registry work on trailing fragments).
+            if !matches!(
+                rejection,
+                InboundStreamRejection::AlreadyCompleted
+                    | InboundStreamRejection::PreviouslyRefused
+            ) && let Some(registry) = &self.dispatch.inbound_stream_registry
             {
                 registry.fail_inbound_stream(self.remote_conn.remote_addr, stream_id);
             }

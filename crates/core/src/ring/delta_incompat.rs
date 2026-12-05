@@ -55,14 +55,18 @@
 //!    executor), so it counts contract-wide with no corroboration
 //!    requirement.
 //!
-//! The memo arms for [`DELTA_INCOMPAT_TTL`] when the EFFECTIVE strike count
-//! — local strikes plus (resync strikes if corroborated by ≥2 distinct
-//! peers, else 0) — reaches [`INCOMPAT_TRIP_THRESHOLD`], with no intervening
-//! successful delta apply. Trip-at-1 would flip a healthy contract to
-//! full-state fan-out on a single benign stale-version rejection (the same
-//! rationale as `merge_backoff::INVALID_TRIP_THRESHOLD`); a delta-incapable
-//! contract fails every delta from every peer, so it trips within one or two
-//! broadcast rounds anyway.
+//! The memo arms when the EFFECTIVE strike count (local strikes plus resync
+//! strikes if corroborated by >=2 distinct peers, else 0) reaches
+//! [`INCOMPAT_TRIP_THRESHOLD`], with no intervening successful delta apply.
+//! Trip-at-1 would flip a healthy contract to full-state fan-out on a single
+//! benign stale-version rejection (the same rationale as
+//! `merge_backoff::INVALID_TRIP_THRESHOLD`); a delta-incapable contract fails
+//! every delta from every peer, so it trips within one or two broadcast rounds
+//! anyway. When armed, per-cycle strike and corroboration counters reset so
+//! each re-arm after expiry must re-prove [`INCOMPAT_TRIP_THRESHOLD`].
+//! Wire-ambiguous resync arms stay capped at [`DELTA_INCOMPAT_TTL`], while
+//! repeated locally-verified delta rejections escalate along
+//! [`DELTA_INCOMPAT_TTL_LADDER`] (`10m -> 30m -> 2h -> 12h`).
 //!
 //! While armed, [`DeltaIncompat::suppress_deltas`] tells the broadcast path
 //! (`broadcast_queue::broadcast_to_single_peer`) to skip delta computation
@@ -70,11 +74,13 @@
 //!
 //! ## Self-healing
 //!
-//! - A successful delta apply for the contract clears the memo AND the
-//!   failure counter ([`DeltaIncompat::record_delta_success`]) — proof the
-//!   contract does take deltas.
-//! - Otherwise the memo expires after [`DELTA_INCOMPAT_TTL`]; the next delta
-//!   either works (memo stays clear) or re-arms it.
+//! - A successful delta apply for the contract clears the memo, failure
+//!   counters, and escalation streak ([`DeltaIncompat::record_delta_success`]),
+//!   proving the contract takes deltas.
+//! - Otherwise the memo expires after its active TTL ([`DELTA_INCOMPAT_TTL`]
+//!   for wire-ambiguous resync arms, or the current step of
+//!   [`DELTA_INCOMPAT_TTL_LADDER`] for locally-verified arms); the next delta
+//!   either succeeds (clearing the entry) or re-proves the threshold to re-arm.
 //!
 //! ## Bounded growth
 //!
@@ -96,21 +102,25 @@ use tokio::time::Instant;
 
 use crate::util::time_source::TimeSource;
 
-/// How long a contract stays in full-state-only mode once the memo arms.
+/// Base duration a contract stays in full-state-only mode once the memo arms.
 ///
 /// Long enough to kill the resync loop's steady state (~1 cycle/min per peer
 /// in the HQk7 incident); short enough that a spuriously-armed healthy
 /// contract pays at most 10 min of full-state fan-out before deltas are
-/// retried. Matches `merge_backoff::FAILED_PAYLOAD_TTL`.
+/// retried. Wire-ambiguous resync arms are always capped at this duration;
+/// only locally-verified delta rejections escalate along
+/// [`DELTA_INCOMPAT_TTL_LADDER`]. Matches `merge_backoff::FAILED_PAYLOAD_TTL`.
 pub(crate) const DELTA_INCOMPAT_TTL: Duration = Duration::from_secs(10 * 60);
 
-/// Escalating TTL ladder applied when a contract re-arms without an intervening
+/// Escalating TTL ladder applied when a contract re-arms via locally-verified
+/// delta rejections (`note_delta_apply_failed`) without an intervening
 /// successful delta apply (`10m -> 30m -> 2h -> 12h` cap).
 ///
 /// Contract WASM is immutable under its `ContractKey`, so a delta-incapable
 /// contract will keep rejecting deltas after the initial 10-minute window
 /// expires. Escalating the suppression window eliminates recurring resync loops
-/// while still resetting immediately on any successful delta apply.
+/// while still resetting immediately on any successful delta apply. Wire-ambiguous
+/// `note_resync_request` arms never escalate past [`DELTA_INCOMPAT_TTL`].
 pub(crate) const DELTA_INCOMPAT_TTL_LADDER: [Duration; 4] = [
     DELTA_INCOMPAT_TTL,             // 10 min (1st arm)
     Duration::from_secs(30 * 60),   // 30 min (2nd arm)
@@ -143,8 +153,10 @@ pub(crate) const MAX_TRACKED_CONTRACTS: usize = 8_192;
 /// Hard cap on tracked `(contract, peer)` delta-send attributions.
 pub(crate) const MAX_TRACKED_DELTA_SENDS: usize = 16_384;
 
-/// Idle contract entries (no failure signal this long, memo expired) are
-/// swept. Spans the TTL so an armed entry is never dropped early.
+/// Idle grace age after which unarmed/expired contract entries are swept.
+/// Armed entries are always retained regardless of how long their active TTL is;
+/// once expired, an entry stays around for this grace window so a promptly
+/// re-failing delta-incapable contract preserves its escalation streak.
 const CONTRACT_CLEANUP_AGE: Duration = Duration::from_secs(20 * 60);
 
 struct ContractEntry {
@@ -167,9 +179,12 @@ struct ContractEntry {
     /// While `Some(t)` with `t > now`, deltas for this contract are
     /// suppressed in favor of full state.
     armed_until: Option<Instant>,
-    /// Number of consecutive times this contract has armed without an
-    /// intervening successful delta apply. Indexes [`DELTA_INCOMPAT_TTL_LADDER`].
-    arm_count: u32,
+    /// Number of consecutive times this contract has armed via locally-verified
+    /// delta rejections (`note_delta_apply_failed`) without an intervening
+    /// successful delta apply. Indexes [`DELTA_INCOMPAT_TTL_LADDER`].
+    /// Wire-ambiguous resync arms do not increment this counter and remain
+    /// capped at [`DELTA_INCOMPAT_TTL`].
+    local_arm_count: u32,
     /// Last failure signal, for idle cleanup.
     last_event: Instant,
 }
@@ -182,7 +197,7 @@ impl ContractEntry {
             first_resync_peer: None,
             multi_peer_resync: false,
             armed_until: None,
-            arm_count: 0,
+            local_arm_count: 0,
             last_event: now,
         }
     }
@@ -386,6 +401,13 @@ impl DeltaIncompat {
                     e.insert(ContractEntry::new(now))
                 }
             };
+            let was_armed = matches!(entry.armed_until, Some(until) if until > now);
+            if was_armed {
+                // Never slide an active suppression window or accumulate strikes
+                // while already armed; let the active window expire cleanly so
+                // re-arming must re-prove INCOMPAT_TRIP_THRESHOLD.
+                return;
+            }
             match resync_peer {
                 Some(peer) => {
                     entry.resync_strikes = entry.resync_strikes.saturating_add(1);
@@ -401,15 +423,25 @@ impl DeltaIncompat {
             }
             entry.last_event = now;
             if entry.effective_strikes() >= INCOMPAT_TRIP_THRESHOLD {
-                let was_armed = matches!(entry.armed_until, Some(until) if until > now);
-                if !was_armed {
-                    entry.arm_count = entry.arm_count.saturating_add(1);
-                }
-                let ttl = ContractEntry::ttl_for_arm_count(entry.arm_count);
+                // Restrict TTL escalation past DELTA_INCOMPAT_TTL strictly to
+                // locally-verified delta rejections so wire-ambiguous
+                // ResyncRequests (queue-full/rate-limit load) can never lock a
+                // healthy contract into multi-hour full-state fan-out.
+                let ttl = if entry.local_strikes >= INCOMPAT_TRIP_THRESHOLD {
+                    entry.local_arm_count = entry.local_arm_count.saturating_add(1);
+                    ContractEntry::ttl_for_arm_count(entry.local_arm_count)
+                } else {
+                    DELTA_INCOMPAT_TTL
+                };
                 entry.armed_until = Some(now + ttl);
-                if !was_armed {
-                    armed_info = Some((ttl, entry.arm_count));
-                }
+                // Reset per-cycle strike and corroboration counters so every
+                // re-arm after expiry must re-prove INCOMPAT_TRIP_THRESHOLD
+                // (and 2 distinct peers for wire-ambiguous resyncs).
+                entry.local_strikes = 0;
+                entry.resync_strikes = 0;
+                entry.first_resync_peer = None;
+                entry.multi_peer_resync = false;
+                armed_info = Some((ttl, entry.local_arm_count));
             }
         }
         if let Some((ttl, arm_count)) = armed_info {
@@ -482,11 +514,11 @@ impl DeltaIncompat {
         let mut removed_contracts = 0usize;
         self.contracts.retain(|_, e| {
             let armed = matches!(e.armed_until, Some(until) if until > now);
-            let within_cleanup_grace = match e.armed_until {
-                Some(until) => now.saturating_duration_since(until) <= CONTRACT_CLEANUP_AGE,
-                None => now.saturating_duration_since(e.last_event) <= CONTRACT_CLEANUP_AGE,
+            let idle_since = match e.armed_until {
+                Some(until) => until.max(e.last_event),
+                None => e.last_event,
             };
-            let keep = armed || within_cleanup_grace;
+            let keep = armed || now.saturating_duration_since(idle_since) <= CONTRACT_CLEANUP_AGE;
             if !keep {
                 removed_contracts += 1;
             }
@@ -700,8 +732,9 @@ mod tests {
         );
     }
 
-    /// A re-failure after expiry re-arms immediately (the counter is already
-    /// past the threshold — the contract is still broken).
+    /// Re-arming after expiry requires re-proving `INCOMPAT_TRIP_THRESHOLD`
+    /// fresh failures so a single transient rejection cannot immediately
+    /// re-suppress deltas.
     #[test]
     fn refailure_after_expiry_rearms() {
         let (ts, memo) = setup();
@@ -711,10 +744,17 @@ mod tests {
         }
         ts.advance_time(DELTA_INCOMPAT_TTL + Duration::from_secs(1));
         assert!(!memo.suppress_deltas(&c));
+        for _ in 0..(INCOMPAT_TRIP_THRESHOLD - 1) {
+            memo.note_delta_apply_failed(c);
+            assert!(
+                !memo.suppress_deltas(&c),
+                "fewer than INCOMPAT_TRIP_THRESHOLD failures after expiry must not re-arm"
+            );
+        }
         memo.note_delta_apply_failed(c);
         assert!(
             memo.suppress_deltas(&c),
-            "a failure after expiry must re-arm without re-counting from zero"
+            "reaching INCOMPAT_TRIP_THRESHOLD fresh failures after expiry must re-arm"
         );
         assert_eq!(memo.armed_total(), 2);
     }
@@ -854,10 +894,10 @@ mod tests {
         assert_eq!(memo.sends_size.load(Ordering::Relaxed), 0);
     }
 
-    /// Re-arming without an intervening `record_delta_success` escalates the
-    /// suppression window along `DELTA_INCOMPAT_TTL_LADDER` (10m -> 30m -> 2h
-    /// -> 12h cap), while extra strikes arriving while already armed do NOT
-    /// prematurely advance the ladder.
+    /// Re-arming via locally-verified delta rejections without an intervening
+    /// `record_delta_success` escalates along `DELTA_INCOMPAT_TTL_LADDER`
+    /// (10m -> 30m -> 2h -> 12h cap), while strikes arriving mid-window must
+    /// NOT slide `armed_until` or prematurely advance the ladder.
     #[test]
     fn exponential_ttl_escalation_and_cap() {
         let (ts, memo) = setup();
@@ -870,12 +910,15 @@ mod tests {
         assert!(memo.deltas_suppressed_peek(&c));
         assert_eq!(memo.armed_total(), 1);
 
-        // Additional strikes while already armed must NOT escalate arm_count.
+        // Advance halfway through the 1st TTL and send extra strikes: they must
+        // neither escalate arm_count nor slide armed_until past the original 10m.
+        let half = DELTA_INCOMPAT_TTL_LADDER[0] / 2;
+        ts.advance_time(half);
         for _ in 0..5 {
             memo.note_delta_apply_failed(c);
         }
         assert_eq!(memo.armed_total(), 1);
-        ts.advance_time(DELTA_INCOMPAT_TTL_LADDER[0] - Duration::from_secs(1));
+        ts.advance_time(half - Duration::from_secs(1));
         assert!(
             memo.deltas_suppressed_peek(&c),
             "must remain armed just before 1st TTL expires"
@@ -883,11 +926,12 @@ mod tests {
         ts.advance_time(Duration::from_secs(2));
         assert!(
             !memo.deltas_suppressed_peek(&c),
-            "strikes while already armed must not escalate past the 1st TTL"
+            "strikes arriving mid-window must not slide armed_until or escalate past the 1st TTL"
         );
 
         // Walk the remaining ladder steps: 2nd (30m), 3rd (2h), 4th (12h),
-        // and verify a 5th re-arm stays capped at 12h.
+        // and verify a 5th re-arm stays capped at 12h. Each cycle must
+        // re-prove INCOMPAT_TRIP_THRESHOLD fresh local failures.
         let expected_ttls = [
             DELTA_INCOMPAT_TTL_LADDER[1],
             DELTA_INCOMPAT_TTL_LADDER[2],
@@ -895,15 +939,27 @@ mod tests {
             DELTA_INCOMPAT_MAX_TTL,
         ];
         for (step, ttl) in expected_ttls.iter().enumerate() {
+            for _ in 0..(INCOMPAT_TRIP_THRESHOLD - 1) {
+                memo.note_delta_apply_failed(c);
+                assert!(
+                    !memo.deltas_suppressed_peek(&c),
+                    "step {} must require full threshold before re-arming",
+                    step + 2
+                );
+            }
             memo.note_delta_apply_failed(c);
             assert!(
                 memo.deltas_suppressed_peek(&c),
-                "re-arm step {} must arm immediately",
+                "re-arm step {} must arm once threshold is met",
                 step + 2
             );
             assert_eq!(memo.armed_total(), (step + 2) as u64);
 
-            ts.advance_time(*ttl - Duration::from_secs(1));
+            // Mid-window strikes must not slide the escalated window either.
+            let mid = *ttl / 2;
+            ts.advance_time(mid);
+            memo.note_delta_apply_failed(c);
+            ts.advance_time((*ttl - mid) - Duration::from_secs(1));
             assert!(
                 memo.deltas_suppressed_peek(&c),
                 "step {} must stay armed for full TTL {:?}",
@@ -913,11 +969,79 @@ mod tests {
             ts.advance_time(Duration::from_secs(2));
             assert!(
                 !memo.deltas_suppressed_peek(&c),
-                "step {} must expire after TTL {:?}",
+                "step {} must expire after original TTL {:?} without sliding",
                 step + 2,
                 ttl
             );
         }
+    }
+
+    /// Wire-ambiguous `note_resync_request` re-arms reset corroboration on
+    /// every arm and stay capped at the base 10-minute `DELTA_INCOMPAT_TTL`
+    /// so queue-full or rate-limit resyncs can never escalate a healthy
+    /// contract into multi-hour full-state fan-out.
+    #[test]
+    fn wire_ambiguous_resync_rearms_reset_corroboration_and_stay_at_base_ttl() {
+        let (ts, memo) = setup();
+        let c = contract(24);
+        let p1 = peer(8100);
+        let p2 = peer(8101);
+
+        // Repeat 3 full resync arm/expire cycles.
+        for cycle in 1..=3u64 {
+            // Single-peer resyncs must NEVER arm, even on cycles 2 and 3.
+            for _ in 0..(INCOMPAT_TRIP_THRESHOLD * 2) {
+                memo.record_delta_sent(c, p1);
+                assert!(memo.note_resync_request(c, p1));
+                assert!(
+                    !memo.deltas_suppressed_peek(&c),
+                    "cycle {cycle}: single-peer resyncs must not arm after corroboration reset"
+                );
+            }
+            // Second distinct peer corroborates and arms.
+            memo.record_delta_sent(c, p2);
+            assert!(memo.note_resync_request(c, p2));
+            assert!(
+                memo.deltas_suppressed_peek(&c),
+                "cycle {cycle}: second distinct peer must corroborate and arm"
+            );
+            assert_eq!(memo.armed_total(), cycle);
+
+            // Must expire after base DELTA_INCOMPAT_TTL (10m), NEVER escalating.
+            ts.advance_time(DELTA_INCOMPAT_TTL - Duration::from_secs(1));
+            assert!(memo.deltas_suppressed_peek(&c));
+            ts.advance_time(Duration::from_secs(2));
+            assert!(
+                !memo.deltas_suppressed_peek(&c),
+                "cycle {cycle}: wire-ambiguous resync arm must stay capped at base 10m TTL"
+            );
+        }
+
+        // Even after a contract has locally escalated (2 local arms -> 30m),
+        // a subsequent wire-ambiguous resync arm must still stay capped at 10m.
+        let c2 = contract(25);
+        for _ in 0..INCOMPAT_TRIP_THRESHOLD {
+            memo.note_delta_apply_failed(c2);
+        }
+        ts.advance_time(DELTA_INCOMPAT_TTL_LADDER[0] + Duration::from_secs(1));
+        for _ in 0..INCOMPAT_TRIP_THRESHOLD {
+            memo.note_delta_apply_failed(c2);
+        }
+        ts.advance_time(DELTA_INCOMPAT_TTL_LADDER[1] + Duration::from_secs(1));
+        assert!(!memo.deltas_suppressed_peek(&c2));
+
+        // Now arm via 2-peer resync requests instead of local rejections.
+        for i in 0..INCOMPAT_TRIP_THRESHOLD {
+            let p = if i == 0 { p1 } else { p2 };
+            memo.record_delta_sent(c2, p);
+            assert!(memo.note_resync_request(c2, p));
+        }
+        assert!(memo.deltas_suppressed_peek(&c2));
+        ts.advance_time(DELTA_INCOMPAT_TTL + Duration::from_secs(1));
+        assert!(
+            !memo.deltas_suppressed_peek(&c2),
+            "wire-ambiguous resync arm must stay at 10m even when prior local_arm_count > 1"
+        );
     }
 
     /// Periodic `cleanup()` keeps an escalated entry alive through its active
@@ -933,7 +1057,9 @@ mod tests {
             memo.note_delta_apply_failed(c);
         }
         ts.advance_time(DELTA_INCOMPAT_TTL_LADDER[0] + Duration::from_secs(1));
-        memo.note_delta_apply_failed(c);
+        for _ in 0..INCOMPAT_TRIP_THRESHOLD {
+            memo.note_delta_apply_failed(c);
+        }
 
         // Advance past CONTRACT_CLEANUP_AGE while still inside the 30m window.
         ts.advance_time(CONTRACT_CLEANUP_AGE + Duration::from_secs(1));
@@ -953,7 +1079,9 @@ mod tests {
         );
 
         // Re-arming inside grace advances to step 3 (2h).
-        memo.note_delta_apply_failed(c);
+        for _ in 0..INCOMPAT_TRIP_THRESHOLD {
+            memo.note_delta_apply_failed(c);
+        }
         ts.advance_time(DELTA_INCOMPAT_TTL_LADDER[1] + Duration::from_secs(1));
         assert!(
             memo.deltas_suppressed_peek(&c),
@@ -986,7 +1114,9 @@ mod tests {
             memo.note_delta_apply_failed(c);
         }
         ts.advance_time(DELTA_INCOMPAT_TTL_LADDER[0] + Duration::from_secs(1));
-        memo.note_delta_apply_failed(c);
+        for _ in 0..INCOMPAT_TRIP_THRESHOLD {
+            memo.note_delta_apply_failed(c);
+        }
         assert!(memo.deltas_suppressed_peek(&c));
 
         // Healthy delta apply clears memo and escalation streak.

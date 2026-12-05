@@ -122,6 +122,23 @@ async fn a_clock_reading_contract_warns_at_load() -> Result<(), Box<dyn std::err
     );
     drop(logs);
 
+    // Loading a clock-reading contract through `Runtime` must also persist the
+    // per-store `.host_clock_warned` marker containing the release version and
+    // contract code hash so restarts of the same release downgrade repeats.
+    let marker_path = temp_dir
+        .path()
+        .join("contract")
+        .join(super::super::runtime::HOST_CLOCK_WARNED_MARKER_FILE);
+    let marker = std::fs::read_to_string(&marker_path)
+        .expect("contract load must persist .host_clock_warned marker in contract store dir");
+    let expected_header = format!("version={}", env!("CARGO_PKG_VERSION"));
+    let expected_hash = ContractCode::from(code).hash().encode();
+    assert_eq!(
+        marker.lines().collect::<Vec<_>>(),
+        vec![expected_header.as_str(), expected_hash.as_str()],
+        "persisted marker must record current release version and contract code hash: {marker:?}"
+    );
+
     drop(temp_dir);
     Ok(())
 }

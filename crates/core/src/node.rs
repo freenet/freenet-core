@@ -2499,11 +2499,14 @@ where
                             // >= 2 distinct peers reach `INCOMPAT_TRIP_THRESHOLD`
                             // and force a perfectly delta-capable contract into
                             // full-state-only fan-out for `DELTA_INCOMPAT_TTL`
-                            // (10 min).
+                            // (10 min). Wire-ambiguous resync arms stay capped
+                            // at `DELTA_INCOMPAT_TTL` and never escalate along
+                            // `DELTA_INCOMPAT_TTL_LADDER` (which is restricted
+                            // to locally-verified delta-apply rejections).
                             //
                             // The pre-existing queue-full repair (#4857) has
                             // the identical attribution, so this is not a new
-                            // defect, and it self-heals on the TTL. Fixing it
+                            // defect, and it self-heals on the 10 min TTL. Fixing it
                             // needs a reason on the wire, which means a
                             // version-gated APPEND of a new variant (never a
                             // field added to an existing one — see the repo's
@@ -10920,12 +10923,18 @@ mod tests {
         );
     }
 
-    /// Regression test: when a solicited `ResyncResponse` fails `UpdateQuery`
-    /// with a contract exec rejection, it must NOT upsert the sender's summary
-    /// into `interest_manager` and MUST record the failure in `merge_backoff`.
+    /// Regression test: when a solicited `ResyncResponse` fails `UpdateQuery`,
+    /// it must NEVER upsert the sender's summary into `interest_manager`:
+    /// - `InvalidUpdate` exec rejection records `MergeFailureClass::Invalid` in `merge_backoff`
+    /// - `ContractQueueFull` and `SchedulerOverloaded` do NOT record `merge_backoff`
+    /// - WASM compute timeout records `MergeFailureClass::Timeout` (contract-wide `InBackoff` at 1)
+    /// - `missing_contract_parameters` does NOT upsert summary and does NOT record `merge_backoff`
     #[tokio::test]
     async fn resync_response_failed_apply_does_not_poison_summary_and_records_merge_backoff() {
-        use crate::contract::ContractHandlerEvent;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicU8, Ordering};
+
+        use crate::contract::{ContractHandlerEvent, ContractQueueFull, ExecutorError};
         use crate::ring::merge_backoff::{MergeDecision, merge_payload_hash};
 
         let config_args = crate::config::ConfigArgs {
@@ -10942,7 +10951,7 @@ mod tests {
         let connection_manager = crate::ring::ConnectionManager::new(&node_config);
         let (result_router_tx, _result_router_rx) = tokio::sync::mpsc::channel(100);
         let task_monitor = crate::node::background_task_monitor::BackgroundTaskMonitor::new();
-        let op_manager = std::sync::Arc::new(
+        let op_manager = Arc::new(
             crate::node::OpManager::new(
                 notification_tx,
                 ops_ch_channel,
@@ -10960,20 +10969,40 @@ mod tests {
             .connection_manager
             .set_own_addr_local_for_test("127.0.0.1:14312".parse().unwrap());
 
+        // Failure mode selector:
+        // 0 = InvalidUpdate, 1 = ContractQueueFull, 2 = SchedulerOverloaded,
+        // 3 = ComputeTimeout (WASM timeout), 4 = missing_contract_parameters
+        let failure_mode = Arc::new(AtomicU8::new(0));
+        let failure_mode_handler = Arc::clone(&failure_mode);
         let _handler = tokio::spawn(async move {
             while let Ok((id, ev, _priority)) = ch_channel.recv_from_sender().await {
                 if let ContractHandlerEvent::UpdateQuery { key, .. } = ev {
-                    let req: freenet_stdlib::client_api::RequestError =
-                        freenet_stdlib::client_api::ContractError::update_exec_error(
-                            key,
-                            "invalid contract update",
-                        )
-                        .into();
+                    let err: ExecutorError = match failure_mode_handler.load(Ordering::SeqCst) {
+                        0 => {
+                            let req: freenet_stdlib::client_api::RequestError =
+                                freenet_stdlib::client_api::ContractError::update_exec_error(
+                                    key,
+                                    "invalid contract update",
+                                )
+                                .into();
+                            req.into()
+                        }
+                        1 => ExecutorError::other(ContractQueueFull),
+                        2 => ExecutorError::test_host_scheduler_timeout(key),
+                        3 => ExecutorError::test_host_compute_timeout(key),
+                        4 => {
+                            ExecutorError::request(freenet_stdlib::client_api::ContractError::Put {
+                                key,
+                                cause: "missing contract parameters".into(),
+                            })
+                        }
+                        other => panic!("unexpected failure_mode {other}"),
+                    };
                     if ch_channel
                         .send_to_sender(
                             id,
                             ContractHandlerEvent::UpdateResponse {
-                                new_value: Err(req.into()),
+                                new_value: Err(err),
                                 state_changed: false,
                             },
                         )
@@ -10987,6 +11016,7 @@ mod tests {
         });
 
         let source: SocketAddr = "127.0.0.1:15312".parse().unwrap();
+        let other_peer: SocketAddr = "127.0.0.1:15399".parse().unwrap();
         let source_key = crate::transport::TransportKeypair::new();
         let peer_key = crate::ring::PeerKey::from(source_key.public().clone());
         assert!(op_manager.ring.connection_manager.add_connection(
@@ -10996,53 +11026,135 @@ mod tests {
             false,
         ));
 
-        let key = freenet_stdlib::prelude::ContractKey::from_id_and_code(
-            freenet_stdlib::prelude::ContractInstanceId::new([212u8; 32]),
-            freenet_stdlib::prelude::CodeHash::new([213u8; 32]),
-        );
-        let _ = op_manager.ring.host_contract(
-            key,
-            8,
-            crate::ring::AccessType::Get,
-            crate::ring::HostingCause::Other,
-        );
-        let state_bytes = vec![9u8, 8, 7, 6];
-        let summary_bytes = vec![0xAAu8, 0xBB];
-        assert!(
-            op_manager
-                .ring
-                .outstanding_resync_requests
-                .record(*key.id(), source)
-        );
-
-        let reply = handle_interest_sync_message(
-            &op_manager,
-            source,
-            crate::message::InterestMessage::ResyncResponse {
+        let make_hosted_key = |seed: u8| {
+            let key = freenet_stdlib::prelude::ContractKey::from_id_and_code(
+                freenet_stdlib::prelude::ContractInstanceId::new([seed; 32]),
+                freenet_stdlib::prelude::CodeHash::new([seed.wrapping_add(1); 32]),
+            );
+            let _ = op_manager.ring.host_contract(
                 key,
-                state_bytes: state_bytes.clone(),
-                summary_bytes,
-            },
-        )
-        .await;
-        assert!(reply.is_none());
+                8,
+                crate::ring::AccessType::Get,
+                crate::ring::HostingCause::Other,
+            );
+            key
+        };
 
-        assert!(
-            op_manager
-                .interest_manager
-                .get_peer_summary(&key, &peer_key)
-                .is_none(),
-            "failed ResyncResponse apply must NOT upsert sender summary into interest_manager"
+        let run_case = |mode: u8,
+                        key: freenet_stdlib::prelude::ContractKey,
+                        state_bytes: Vec<u8>| {
+            let op_manager = Arc::clone(&op_manager);
+            let failure_mode = Arc::clone(&failure_mode);
+            let peer_key = peer_key.clone();
+            async move {
+                failure_mode.store(mode, Ordering::SeqCst);
+                assert!(
+                    op_manager
+                        .ring
+                        .outstanding_resync_requests
+                        .record(*key.id(), source)
+                );
+                let reply = handle_interest_sync_message(
+                    &op_manager,
+                    source,
+                    crate::message::InterestMessage::ResyncResponse {
+                        key,
+                        state_bytes,
+                        summary_bytes: vec![0xAAu8, 0xBB],
+                    },
+                )
+                .await;
+                assert!(reply.is_none());
+                assert!(
+                    op_manager
+                        .interest_manager
+                        .get_peer_summary(&key, &peer_key)
+                        .is_none(),
+                    "mode {mode}: failed ResyncResponse apply must NOT upsert sender summary into interest_manager"
+                );
+            }
+        };
+
+        // Case 0: InvalidUpdate -> records MergeFailureClass::Invalid (exact payload memoized,
+        // fresh payload from another peer still Allowed).
+        let key_invalid = make_hosted_key(212);
+        let invalid_bytes = vec![9u8, 8, 7, 6];
+        run_case(0, key_invalid, invalid_bytes.clone()).await;
+        assert_eq!(
+            op_manager.ring.merge_backoff.check(
+                key_invalid.id(),
+                source,
+                merge_payload_hash(false, &invalid_bytes)
+            ),
+            MergeDecision::KnownFailedPayload,
+            "InvalidUpdate ResyncResponse must record failure in merge_backoff"
+        );
+        assert_eq!(
+            op_manager.ring.merge_backoff.check(
+                key_invalid.id(),
+                other_peer,
+                merge_payload_hash(false, &[1, 2, 3])
+            ),
+            MergeDecision::Allow,
+            "single InvalidUpdate ResyncResponse must not trigger contract-wide Timeout quarantine"
         );
 
-        let payload_hash = merge_payload_hash(false, &state_bytes);
+        // Case 1: ContractQueueFull -> must NOT record merge_backoff or upsert summary.
+        let key_qfull = make_hosted_key(214);
+        let qfull_bytes = vec![11u8, 12, 13, 14];
+        run_case(1, key_qfull, qfull_bytes.clone()).await;
         assert_eq!(
-            op_manager
-                .ring
-                .merge_backoff
-                .check(key.id(), source, payload_hash),
-            MergeDecision::KnownFailedPayload,
-            "failed ResyncResponse exec rejection must record failure in merge_backoff"
+            op_manager.ring.merge_backoff.check(
+                key_qfull.id(),
+                source,
+                merge_payload_hash(false, &qfull_bytes)
+            ),
+            MergeDecision::Allow,
+            "ContractQueueFull ResyncResponse must NOT record merge_backoff"
+        );
+
+        // Case 2: SchedulerOverloaded -> must NOT record merge_backoff or upsert summary.
+        let key_sched = make_hosted_key(216);
+        let sched_bytes = vec![21u8, 22, 23, 24];
+        run_case(2, key_sched, sched_bytes.clone()).await;
+        assert_eq!(
+            op_manager.ring.merge_backoff.check(
+                key_sched.id(),
+                source,
+                merge_payload_hash(false, &sched_bytes)
+            ),
+            MergeDecision::Allow,
+            "SchedulerOverloaded ResyncResponse must NOT record merge_backoff"
+        );
+
+        // Case 3: WASM compute timeout -> records MergeFailureClass::Timeout
+        // (contract-wide InBackoff at 1 failure, blocking even a fresh payload
+        // from a different peer).
+        let key_timeout = make_hosted_key(218);
+        let timeout_bytes = vec![31u8, 32, 33, 34];
+        run_case(3, key_timeout, timeout_bytes).await;
+        assert_eq!(
+            op_manager.ring.merge_backoff.check(
+                key_timeout.id(),
+                other_peer,
+                merge_payload_hash(false, &[99, 98, 97])
+            ),
+            MergeDecision::InBackoff,
+            "WASM compute timeout ResyncResponse must record MergeFailureClass::Timeout"
+        );
+
+        // Case 4: missing_contract_parameters -> must NOT upsert summary or record merge_backoff.
+        let key_missing = make_hosted_key(220);
+        let missing_bytes = vec![41u8, 42, 43, 44];
+        run_case(4, key_missing, missing_bytes.clone()).await;
+        assert_eq!(
+            op_manager.ring.merge_backoff.check(
+                key_missing.id(),
+                source,
+                merge_payload_hash(false, &missing_bytes)
+            ),
+            MergeDecision::Allow,
+            "missing_contract_parameters ResyncResponse must NOT record merge_backoff"
         );
     }
 

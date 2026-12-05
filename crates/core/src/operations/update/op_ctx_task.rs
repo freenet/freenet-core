@@ -2406,76 +2406,82 @@ async fn drive_relay_broadcast_to(
             result
         }
         Err(err) => {
+            // On benign stale-version rejection (not OOG/traps/validation
+            // failures; see `is_invalid_update_rejection`), check once under
+            // the per-contract summary throttle whether our local summary
+            // already matches the sender's non-empty summary. When it matches,
+            // send our summary back so the sender refreshes its peer-summary
+            // cache of us, and treat the rejection as benign: skip
+            // `merge_backoff`, `delta_incompat`, and `ResyncRequest`. When the
+            // throttle suppresses the check or summaries differ, this returns
+            // `false` and we fall through conservatively to normal failure
+            // handling so needed resyncs are never dropped.
+            let summary_already_matches = if err.is_invalid_update_rejection() {
+                super::send_summary_back_on_rejection_and_check_match(
+                    op_manager,
+                    &key,
+                    sender_addr,
+                    &sender_summary_bytes,
+                )
+                .await
+            } else {
+                false
+            };
+
             // Record the merge failure for the per-contract backoff (#4861),
             // but ONLY for genuine contract-exec failures (the merge ran and the
-            // contract rejected it or it timed out). `is_contract_exec_rejection`
-            // excludes queue-full (transient load) and missing-contract failures
-            // (healed by the auto-fetch below) — backing either off would be
-            // wrong. A timeout gets the longer Timeout-class cooldown.
+            // contract rejected it or it timed out) that are not benign
+            // summary-matched stale-version rejections.
+            // `is_contract_exec_rejection` excludes queue-full (transient load)
+            // and missing-contract failures (healed by the auto-fetch below).
+            // A timeout gets the longer Timeout-class cooldown.
             //
             // #4864 round-6: a SCHEDULER timeout (guest never ran, blocking-pool
             // saturation) IS an exec rejection by cause-prefix, but the guest
-            // never executed the delta, so it must NOT be quarantined — exclude
+            // never executed the delta, so it must NOT be quarantined: exclude
             // it here exactly like queue-full.
+            #[allow(clippy::collapsible_if)]
             if err.is_contract_exec_rejection() && !err.is_scheduler_timeout() {
-                let class = if err.is_wasm_timeout() {
-                    crate::ring::merge_backoff::MergeFailureClass::Timeout
-                } else {
-                    crate::ring::merge_backoff::MergeFailureClass::Invalid
-                };
-                op_manager.ring.merge_backoff.record_failure(
-                    key.id(),
-                    sender_addr,
-                    class,
-                    payload_hash,
-                );
-                // Delta-incompatibility signal (HQk7 resync loop): an
-                // `Invalid`-class DELTA rejection is the receiver-side form of
-                // "this contract can't take deltas". We fan the same contract
-                // out to our own downstreams, so count it toward the
-                // sender-side memo that switches our broadcasts to full state.
-                // Timeout-class failures are load, not incompatibility — and
-                // full-state merges say nothing about deltas — so both are
-                // excluded. See `crate::ring::delta_incompat`.
-                if is_delta && class == crate::ring::merge_backoff::MergeFailureClass::Invalid {
-                    op_manager
-                        .ring
-                        .delta_incompat
-                        .note_delta_apply_failed(*key.id());
+                if !summary_already_matches {
+                    let class = if err.is_wasm_timeout() {
+                        crate::ring::merge_backoff::MergeFailureClass::Timeout
+                    } else {
+                        crate::ring::merge_backoff::MergeFailureClass::Invalid
+                    };
+                    op_manager.ring.merge_backoff.record_failure(
+                        key.id(),
+                        sender_addr,
+                        class,
+                        payload_hash,
+                    );
+                    // Delta-incompatibility signal (HQk7 resync loop): an
+                    // `Invalid`-class DELTA rejection is the receiver-side form of
+                    // "this contract can't take deltas". We fan the same contract
+                    // out to our own downstreams, so count it toward the
+                    // sender-side memo that switches our broadcasts to full state.
+                    // Timeout-class failures are load, not incompatibility, and
+                    // full-state merges say nothing about deltas, so both are
+                    // excluded. See `crate::ring::delta_incompat`.
+                    if is_delta && class == crate::ring::merge_backoff::MergeFailureClass::Invalid {
+                        op_manager
+                            .ring
+                            .delta_incompat
+                            .note_delta_apply_failed(*key.id());
+                    }
                 }
             }
 
-            // On benign stale-version rejection (not OOG/traps/validation
-            // failures — see `is_invalid_update_rejection`), nudge the sender's
-            // peer-summary cache of us toward Some(our_summary). Helper gates
-            // internally on summary equality + per-contract throttle. Mirrors
-            // the matching sites in legacy `update.rs`.
-            if err.is_invalid_update_rejection() {
-                let op_mgr = op_manager.clone();
-                let contract_key = key;
-                let sender_summary = sender_summary_bytes.clone();
-                tokio::spawn(async move {
-                    super::send_summary_back_on_rejection(
-                        &op_mgr,
-                        &contract_key,
-                        sender_addr,
-                        sender_summary,
-                    )
-                    .await;
-                });
-            }
-
             // Issue #4251: on queue-full the merge never ran, so neither
-            // amplification branch below is correct — ResyncRequest asks the
+            // amplification branch below is correct: ResyncRequest asks the
             // sender to resend full state onto the same saturated queue, and
             // auto-fetch enqueues a GET right back onto it. Skip both; still
             // surface the error to the caller for telemetry.
             //
             // #4864 round-6: a scheduler timeout (guest never ran, blocking-pool
-            // saturation) is the SAME transient/load class — the delta was never
-            // applied and we still hold the contract — so it takes the identical
-            // heal path (resync, no auto-fetch). Keep the name `queue_full` so
-            // the downstream branch logic is untouched.
+            // saturation) is the SAME transient/load class (the delta was never
+            // applied and we still hold the contract), so it takes the identical
+            // heal path (no resync, no auto-fetch). Keep the name `queue_full`
+            // so the downstream branch logic is untouched.
             let queue_full = err.is_contract_queue_full() || err.is_scheduler_timeout();
 
             if err.is_missing_contract_parameters() && !queue_full {
@@ -2491,22 +2497,6 @@ async fn drive_relay_broadcast_to(
                     AutoFetchReason::InboundRelay,
                 );
             } else if is_delta && !queue_full && op_manager.ring.may_merge_relayed_update(&key) {
-                // If the contract rejected the delta as an invalid update and our
-                // local summary already matches the sender's non-empty summary, we
-                // already hold the same state (e.g. stale version / duplicate).
-                // `send_summary_back_on_rejection` above will refresh the sender's
-                // cached summary of us, so skip the futile ResyncRequest round-trip.
-                let summary_already_matches =
-                    if err.is_invalid_update_rejection() && !sender_summary_bytes.is_empty() {
-                        op_manager
-                            .interest_manager
-                            .get_contract_summary(op_manager, &key)
-                            .await
-                            .is_some_and(|ours| ours.as_ref() == sender_summary_bytes.as_slice())
-                    } else {
-                        false
-                    };
-
                 if summary_already_matches {
                     tracing::debug!(
                         tx = %incoming_tx,
@@ -3055,6 +3045,15 @@ async fn drive_relay_request_update_streaming(
             );
             return Ok(());
         }
+        Err(e @ OrphanStreamError::Disconnected) => {
+            tracing::warn!(
+                tx = %incoming_tx,
+                %stream_id,
+                error = %e,
+                "UPDATE relay (driver streaming): failed to claim stream from orphan registry (peer disconnected)"
+            );
+            return Err(OpError::OrphanStreamClaimFailed);
+        }
         Err(e) => {
             tracing::error!(
                 tx = %incoming_tx,
@@ -3332,6 +3331,16 @@ async fn drive_relay_broadcast_to_streaming(
                 "UPDATE relay (driver streaming): BroadcastToStreaming skipped (stream already claimed)"
             );
             return Ok(());
+        }
+        Err(e @ OrphanStreamError::Disconnected) => {
+            tracing::warn!(
+                tx = %incoming_tx,
+                %stream_id,
+                is_delta,
+                error = %e,
+                "UPDATE relay (driver streaming): failed to claim stream from orphan registry (broadcast, peer disconnected)"
+            );
+            return Err(OpError::OrphanStreamClaimFailed);
         }
         Err(e) => {
             tracing::error!(
@@ -10123,6 +10132,7 @@ mod relay_request_loop_tests {
         assert_eq!(op_manager.recent_relay_update_requests.returned_total(), 1);
     }
 
+    #[cfg(feature = "trace")]
     #[test]
     fn relay_and_client_update_log_severity_guards() {
         use crate::contract::ExecutorError;
@@ -10168,7 +10178,8 @@ mod relay_request_loop_tests {
             "InvalidUpdate must never emit WARN or ERROR: {logs:#?}"
         );
 
-        // 2. Queue-full and scheduler timeout must log at DEBUG (never WARN/ERROR).
+        // 2. Queue-full and scheduler timeout must log at DEBUG with their
+        // event tags (never WARN/ERROR).
         let (messages, guard) = test_log_capture::install();
         for transient in [&queue_full_err, &scheduler_timeout_err] {
             log_relay_update_driver_error(&tx, &key, transient, "relay_test", "relay msg");
@@ -10177,6 +10188,20 @@ mod relay_request_loop_tests {
         }
         drop(guard);
         let logs = messages.lock().unwrap().clone();
+        assert_eq!(
+            logs.iter()
+                .filter(|l| l.starts_with("DEBUG") && l.contains("queue_full"))
+                .count(),
+            3,
+            "all three update error loggers must emit DEBUG with event=queue_full: {logs:#?}"
+        );
+        assert_eq!(
+            logs.iter()
+                .filter(|l| l.starts_with("DEBUG") && l.contains("scheduler_overloaded"))
+                .count(),
+            3,
+            "all three update error loggers must emit DEBUG with event=scheduler_overloaded: {logs:#?}"
+        );
         assert!(
             !logs
                 .iter()
@@ -10204,6 +10229,8 @@ mod relay_request_loop_tests {
     #[tokio::test]
     async fn broadcast_to_skips_resync_when_invalid_update_summary_matches_and_emits_when_differs()
     {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
         use freenet_stdlib::client_api::{ContractError as StdContractError, RequestError};
 
         let config_args = crate::config::ConfigArgs {
@@ -10241,6 +10268,10 @@ mod relay_request_loop_tests {
 
         let local_summary = vec![0xAAu8, 0xBB, 0xCC, 0xDD];
         let summary_for_handler = local_summary.clone();
+        let summary_queries = Arc::new(AtomicUsize::new(0));
+        let summary_queries_handler = Arc::clone(&summary_queries);
+        let emit_oog = Arc::new(AtomicBool::new(false));
+        let emit_oog_handler = Arc::clone(&emit_oog);
         let _handler = tokio::spawn(async move {
             while let Ok((id, ev, _priority)) = ch_channel.recv_from_sender().await {
                 #[allow(clippy::wildcard_enum_match_arm)]
@@ -10253,15 +10284,20 @@ mod relay_request_loop_tests {
                         }),
                     },
                     ContractHandlerEvent::GetSummaryQuery { key } => {
+                        summary_queries_handler.fetch_add(1, Ordering::SeqCst);
                         ContractHandlerEvent::GetSummaryResponse {
                             key,
                             summary: Ok(StateSummary::from(summary_for_handler.clone())),
                         }
                     }
                     ContractHandlerEvent::UpdateQuery { key, .. } => {
+                        let cause = if emit_oog_handler.load(Ordering::SeqCst) {
+                            "out of gas"
+                        } else {
+                            "invalid contract update"
+                        };
                         let req: RequestError =
-                            StdContractError::update_exec_error(key, "invalid contract update")
-                                .into();
+                            StdContractError::update_exec_error(key, cause).into();
                         ContractHandlerEvent::UpdateResponse {
                             new_value: Err(req.into()),
                             state_changed: false,
@@ -10287,27 +10323,51 @@ mod relay_request_loop_tests {
         );
         let sender_addr: SocketAddr = "127.0.0.1:13510".parse().unwrap();
 
-        let drain_resyncs =
-            |rx: &mut crate::node::EventLoopNotificationsReceiver| -> Vec<SocketAddr> {
-                let mut out = Vec::new();
-                while let Ok(Either::Right(NodeEvent::SendInterestMessage {
-                    target,
-                    message: InterestMessage::ResyncRequest { key: k },
-                })) = rx.notifications_receiver.try_recv()
-                {
-                    if k == key {
-                        out.push(target);
+        let drain_interest =
+            |rx: &mut crate::node::EventLoopNotificationsReceiver| -> (Vec<SocketAddr>, Vec<SocketAddr>) {
+                let mut resyncs = Vec::new();
+                let mut summaries = Vec::new();
+                while let Ok(ev) = rx.notifications_receiver.try_recv() {
+                    if let Either::Right(NodeEvent::SendInterestMessage { target, message }) = ev {
+                        #[allow(clippy::wildcard_enum_match_arm)]
+                        match message {
+                            InterestMessage::ResyncRequest { key: k } if k == key => {
+                                resyncs.push(target);
+                            }
+                            InterestMessage::Summaries { .. } => {
+                                summaries.push(target);
+                            }
+                            _ => {}
+                        }
                     }
                 }
-                out
+                (resyncs, summaries)
             };
 
-        // 1. Same summary as sender -> InvalidUpdate must NOT emit ResyncRequest.
+        // Pre-seed delta_incompat one strike below threshold so a single
+        // spurious strike during case 1 would immediately arm suppression.
+        for _ in 0..(crate::ring::delta_incompat::INCOMPAT_TRIP_THRESHOLD - 1) {
+            op_manager
+                .ring
+                .delta_incompat
+                .note_delta_apply_failed(*key.id());
+        }
+        assert!(
+            !op_manager
+                .ring
+                .delta_incompat
+                .deltas_suppressed_peek(key.id())
+        );
+
+        // 1. Same summary as sender -> InvalidUpdate must send Summaries back
+        // via ONE GetSummaryQuery, skip ResyncRequest, and NOT strike
+        // merge_backoff or delta_incompat.
+        let matching_delta = vec![10, 20, 30];
         let res = drive_relay_broadcast_to(
             &op_manager,
             Transaction::new::<UpdateMsg>(),
             key,
-            DeltaOrFullState::Delta(vec![10, 20, 30]),
+            DeltaOrFullState::Delta(matching_delta.clone()),
             local_summary.clone(),
             sender_addr,
             crate::ring::broadcast_coverage::CoveredPeers::empty(),
@@ -10315,28 +10375,211 @@ mod relay_request_loop_tests {
         )
         .await;
         assert!(res.is_err());
+        let (resyncs, summaries) = drain_interest(&mut notification_rx);
         assert!(
-            drain_resyncs(&mut notification_rx).is_empty(),
+            resyncs.is_empty(),
             "when local summary already matches sender, InvalidUpdate delta must not emit ResyncRequest"
         );
+        assert_eq!(
+            summaries,
+            vec![sender_addr],
+            "when local summary matches sender, InvalidUpdate delta must still send Summaries back"
+        );
+        assert_eq!(
+            summary_queries.load(Ordering::SeqCst),
+            1,
+            "summary match + summary-back must share a single GetSummaryQuery"
+        );
+        assert!(
+            !op_manager
+                .ring
+                .delta_incompat
+                .deltas_suppressed_peek(key.id()),
+            "benign summary-matched InvalidUpdate must not strike delta_incompat"
+        );
+        let matching_hash = crate::ring::merge_backoff::merge_payload_hash(true, &matching_delta);
+        assert_eq!(
+            op_manager
+                .ring
+                .merge_backoff
+                .check(key.id(), sender_addr, matching_hash),
+            crate::ring::merge_backoff::MergeDecision::Allow,
+            "benign summary-matched InvalidUpdate must not strike merge_backoff"
+        );
 
-        // 2. Different summary from sender -> InvalidUpdate MUST emit ResyncRequest.
+        // 2. Different summary from sender -> InvalidUpdate MUST emit
+        // ResyncRequest, strike merge_backoff + delta_incompat, and log
+        // delta_apply_failed at INFO (never WARN). Use a fresh contract key so
+        // the per-contract summary throttle does not mask the real mismatch
+        // lookup.
+        let key_diff = ContractKey::from_id_and_code(
+            ContractInstanceId::new([199u8; 32]),
+            CodeHash::new([200u8; 32]),
+        );
+        let _ = op_manager.ring.host_contract(
+            key_diff,
+            8,
+            crate::ring::AccessType::Get,
+            crate::ring::HostingCause::Other,
+        );
+        for _ in 0..(crate::ring::delta_incompat::INCOMPAT_TRIP_THRESHOLD - 1) {
+            op_manager
+                .ring
+                .delta_incompat
+                .note_delta_apply_failed(*key_diff.id());
+        }
+        let diff_delta = vec![40, 50, 60];
+        let queries_before_diff = summary_queries.load(Ordering::SeqCst);
+        #[cfg(feature = "trace")]
+        let (diff_messages, diff_guard) = crate::util::test_log_capture::install();
         let res = drive_relay_broadcast_to(
             &op_manager,
             Transaction::new::<UpdateMsg>(),
-            key,
-            DeltaOrFullState::Delta(vec![40, 50, 60]),
+            key_diff,
+            DeltaOrFullState::Delta(diff_delta.clone()),
             vec![0x11u8, 0x22, 0x33, 0x44],
             sender_addr,
             crate::ring::broadcast_coverage::CoveredPeers::empty(),
             false,
         )
         .await;
+        #[cfg(feature = "trace")]
+        drop(diff_guard);
         assert!(res.is_err());
+        let mut diff_resyncs = Vec::new();
+        let mut diff_summaries = Vec::new();
+        while let Ok(ev) = notification_rx.notifications_receiver.try_recv() {
+            if let Either::Right(NodeEvent::SendInterestMessage { target, message }) = ev {
+                #[allow(clippy::wildcard_enum_match_arm)]
+                match message {
+                    InterestMessage::ResyncRequest { key: k } if k == key_diff => {
+                        diff_resyncs.push(target);
+                    }
+                    InterestMessage::Summaries { .. } => {
+                        diff_summaries.push(target);
+                    }
+                    _ => {}
+                }
+            }
+        }
         assert_eq!(
-            drain_resyncs(&mut notification_rx),
+            diff_resyncs,
             vec![sender_addr],
-            "when local summary differs from sender, InvalidUpdate delta must still emit ResyncRequest to converge"
+            "when local summary differs from sender, InvalidUpdate delta must emit ResyncRequest to converge"
         );
+        assert!(
+            diff_summaries.is_empty(),
+            "when local summary differs, summary-back must not fire"
+        );
+        assert_eq!(
+            summary_queries.load(Ordering::SeqCst),
+            queries_before_diff + 1,
+            "differing-summary case must perform exactly one GetSummaryQuery"
+        );
+        assert!(
+            op_manager
+                .ring
+                .delta_incompat
+                .deltas_suppressed_peek(key_diff.id()),
+            "real differing-summary InvalidUpdate delta must strike delta_incompat"
+        );
+        let diff_hash = crate::ring::merge_backoff::merge_payload_hash(true, &diff_delta);
+        assert_eq!(
+            op_manager
+                .ring
+                .merge_backoff
+                .check(key_diff.id(), sender_addr, diff_hash),
+            crate::ring::merge_backoff::MergeDecision::KnownFailedPayload,
+            "real differing-summary InvalidUpdate delta must strike merge_backoff"
+        );
+        #[cfg(feature = "trace")]
+        {
+            let logs = diff_messages.lock().unwrap().clone();
+            assert!(
+                logs.iter()
+                    .any(|l| l.starts_with("INFO") && l.contains("delta_apply_failed")),
+                "InvalidUpdate delta failure must log delta_apply_failed at INFO: {logs:#?}"
+            );
+            assert!(
+                !logs
+                    .iter()
+                    .any(|l| l.starts_with("WARN") && l.contains("delta_apply_failed")),
+                "InvalidUpdate delta failure must not log delta_apply_failed at WARN: {logs:#?}"
+            );
+        }
+
+        // 3. Non-InvalidUpdate exec rejection (out of gas) with matching
+        // summary -> must STILL strike merge_backoff, emit ResyncRequest, and
+        // log delta_apply_failed at WARN (using a fresh contract key so the
+        // resync emit limiter and summary throttle are clean).
+        emit_oog.store(true, Ordering::SeqCst);
+        let key_oog = ContractKey::from_id_and_code(
+            ContractInstanceId::new([197u8; 32]),
+            CodeHash::new([198u8; 32]),
+        );
+        let _ = op_manager.ring.host_contract(
+            key_oog,
+            8,
+            crate::ring::AccessType::Get,
+            crate::ring::HostingCause::Other,
+        );
+        let oog_delta = vec![70, 80, 90];
+        let queries_before_oog = summary_queries.load(Ordering::SeqCst);
+        #[cfg(feature = "trace")]
+        let (oog_messages, oog_guard) = crate::util::test_log_capture::install();
+        let res = drive_relay_broadcast_to(
+            &op_manager,
+            Transaction::new::<UpdateMsg>(),
+            key_oog,
+            DeltaOrFullState::Delta(oog_delta.clone()),
+            local_summary.clone(),
+            sender_addr,
+            crate::ring::broadcast_coverage::CoveredPeers::empty(),
+            false,
+        )
+        .await;
+        #[cfg(feature = "trace")]
+        drop(oog_guard);
+        assert!(res.is_err());
+        let mut oog_resyncs = Vec::new();
+        while let Ok(ev) = notification_rx.notifications_receiver.try_recv() {
+            if let Either::Right(NodeEvent::SendInterestMessage {
+                target,
+                message: InterestMessage::ResyncRequest { key: k },
+            }) = ev
+            {
+                if k == key_oog {
+                    oog_resyncs.push(target);
+                }
+            }
+        }
+        assert_eq!(
+            oog_resyncs,
+            vec![sender_addr],
+            "non-InvalidUpdate exec rejection (OOG) with matching summary must still emit ResyncRequest"
+        );
+        assert_eq!(
+            summary_queries.load(Ordering::SeqCst),
+            queries_before_oog,
+            "non-InvalidUpdate exec rejection must not invoke summary-back GetSummaryQuery"
+        );
+        let oog_hash = crate::ring::merge_backoff::merge_payload_hash(true, &oog_delta);
+        assert_eq!(
+            op_manager
+                .ring
+                .merge_backoff
+                .check(key_oog.id(), sender_addr, oog_hash),
+            crate::ring::merge_backoff::MergeDecision::KnownFailedPayload,
+            "non-InvalidUpdate exec rejection (OOG) with matching summary must still strike merge_backoff"
+        );
+        #[cfg(feature = "trace")]
+        {
+            let logs = oog_messages.lock().unwrap().clone();
+            assert!(
+                logs.iter()
+                    .any(|l| l.starts_with("WARN") && l.contains("delta_apply_failed")),
+                "non-InvalidUpdate delta failure must log delta_apply_failed at WARN: {logs:#?}"
+            );
+        }
     }
 }

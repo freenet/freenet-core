@@ -221,8 +221,8 @@ Handles race conditions when stream fragments arrive before their metadata messa
 type StreamKey = (SocketAddr, StreamId);
 
 enum Slot {
-    Orphan(StreamHandle, Instant),            // stream arrived first
-    Waiter(oneshot::Sender<StreamHandle>),    // metadata arrived first
+    Orphan(StreamHandle, Instant),                                    // stream arrived first
+    Waiter(oneshot::Sender<Result<StreamHandle, OrphanStreamError>>, u64), // metadata arrived first (with peer conn generation)
 }
 
 pub struct OrphanStreamRegistry {
@@ -230,13 +230,23 @@ pub struct OrphanStreamRegistry {
     slots: DashMap<StreamKey, Slot>,
     // Dedup of claims (embedded metadata in fragment #1 vs separate message)
     claimed_streams: DashMap<StreamKey, ()>,
+    // Bounded short-lived tombstones for transport-refused/cancelled streams
+    failed_streams: DashMap<StreamKey, (OrphanStreamError, Instant)>,
+    // Per-peer active connection count + generation counter for disconnect wakeups
+    peer_conns: DashMap<SocketAddr, PeerConnState>,
 }
 ```
 
 Both sides share one map, and each does its check-and-insert under the key's
 entry lock. With separate orphan and waiter maps, a concurrent claim and
 registration could each miss the other and strand the stream until
-`STREAM_CLAIM_TIMEOUT` (#5731).
+`STREAM_CLAIM_TIMEOUT` (#5731). Transport admission refusals and cancelled
+pre-announcement handles call `fail_stream()` so pending or immediately
+arriving waiters fail fast with `OrphanStreamError::Refused` (using a bounded
+tombstone map when the refusal arrives before metadata), and connection drops
+call `cancel_peer_waiters(addr, conn_gen)` so orphaned waiters fail fast with
+`OrphanStreamError::Disconnected` without cancelling waiters belonging to a
+coexisting or replacement connection on the same `SocketAddr`.
 
 **Key Constants:**
 - `ORPHAN_STREAM_TIMEOUT`: 60 seconds - unclaimed streams are garbage collected
@@ -244,8 +254,9 @@ registration could each miss the other and strand the stream until
 
 Both are 60s: on resource-constrained CI runners stream fragments can be delayed
 significantly (concurrent WASM compilation, transport-level rate limiting, Docker
-NAT overhead), so this provides headroom while still failing promptly on genuinely
-broken connections. `ORPHAN_STREAM_TIMEOUT` must be `>= STREAM_CLAIM_TIMEOUT` to
+NAT overhead), so this provides headroom while fail-fast refusal and disconnect
+notifications wake broken claims immediately instead of stalling for 60s.
+`ORPHAN_STREAM_TIMEOUT` must be `>= STREAM_CLAIM_TIMEOUT` to
 avoid a race where a waiter registers just as the orphan is being cleaned up.
 
 ### State Machine Extensions

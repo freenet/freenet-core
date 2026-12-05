@@ -2282,6 +2282,9 @@ async fn read_one<T: TimeSource>(
                 }
             };
             if let Err(failure) = reader.set_end((HEADER_LEN as u64).saturating_add(body)) {
+                if matches!(header.kind(), FrameKind::Stream | FrameKind::StreamZstd) {
+                    receiver.notify_stream_refused(header.stream_id());
+                }
                 receiver.fail(&mut reader, failure, Charged::No);
                 return;
             }
@@ -2467,8 +2470,15 @@ impl<T: TimeSource> Receiver<T> {
     /// was refused or failed before announcement so a companion metadata
     /// waiter fails fast instead of waiting out `STREAM_CLAIM_TIMEOUT`.
     fn notify_stream_refused(&self, stream_id: StreamId) {
-        if let Some((peer_addr, registry)) = self.refused_streams.read().as_ref() {
-            registry.fail_inbound_stream(*peer_addr, stream_id);
+        // Clone and drop the read guard BEFORE calling into the registry so we
+        // never nest `refused_streams` with `OrphanStreamRegistry`'s locks.
+        let target = self
+            .refused_streams
+            .read()
+            .as_ref()
+            .map(|(peer_addr, registry)| (*peer_addr, Arc::clone(registry)));
+        if let Some((peer_addr, registry)) = target {
+            registry.fail_inbound_stream(peer_addr, stream_id);
         }
     }
 

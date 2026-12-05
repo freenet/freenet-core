@@ -25,11 +25,15 @@
 //! let global = RateLimiter::with_defaults();           // 1000 ev/sec total
 //! let per_site = PerCallsiteRateLimiter::with_defaults(); // 30 ev/sec per callsite
 //!
-//! // IMPORTANT: use `DynFilterFn`, NOT `filter_fn`. The latter is
-//! // callsite-cacheable (only invoked once per callsite at registration),
-//! // which silently disables every stateful rate-limit filter. See the
-//! // comment in `init_tracer` for the full story.
-//! let filter = tracing_subscriber::filter::DynFilterFn::new(move |meta, _cx| {
+//! // IMPORTANT: use `DynFilterFn` composed AFTER `EnvFilter` via
+//! // `FilterExt::and` (NOT `filter_fn`, which caches `Interest::always` per
+//! // callsite, and NOT as a bare global `Layer` ahead of `EnvFilter`). Bypass
+//! // non-events (spans) so zero-output spans never consume tokens or lose
+//! // child event context. See `init_tracer` for the full story.
+//! let rate_filter = tracing_subscriber::filter::DynFilterFn::new(move |meta, _cx| {
+//!     if !meta.is_event() {
+//!         return true;
+//!     }
 //!     per_site.should_allow(meta) && global.should_allow()
 //! });
 //! ```
