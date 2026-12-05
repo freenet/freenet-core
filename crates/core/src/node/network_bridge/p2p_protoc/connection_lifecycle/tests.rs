@@ -8081,8 +8081,8 @@ join_liveness_test! {
 /// Every node gets the same transient budget, so the total is summed over
 /// every node; the most evictions of one joiner are read at the gateway. The
 /// premise that the shape is saturated is that it forms slower than
-/// `slower_than`, set against the same seed at max_connections 20 (the
-/// unsaturated tests above), where every seed joined in 10 s.
+/// `slower_than`, set against the same seed and join path at
+/// max_connections 20. Each variant gives its own measurements.
 ///
 /// The two builds that run this crate's tests (the CI unit job's features,
 /// and `simulation_tests,testing`) take different trajectories, so each
@@ -8167,15 +8167,20 @@ fn joiners_behind_one_address_recover_from_saturation_native() {
 /// most 1 of one joiner, in both builds (270 s, 11, 1 or 205 s, 9, 1 after
 /// #6576). Seed 1: 240 s, 16, 2 or 90 s, 8, 1; seed 3 before #6618: 70 s,
 /// 7, 1. The bounds are twice the slowest seed-2 measurement (after #6576)
-/// and twice the largest counts seen on it. The premise bound of 90 s is against
-/// 70 s for the same run at max_connections 16, in both builds.
+/// and twice the largest counts seen on it. The premise is weaker than the
+/// native one, because UDP gateway joins are slow even unsaturated: at
+/// max_connections 20 seed 2 joined in 70 s with 9 evictions, and at 16 in
+/// 65 s, in both builds (seeds 1 and 3: 65 to 70 s). The 95 s bound sits
+/// midway between that 70 s and the saturated 120 s, 25 s from each. Seed 1
+/// saturated (90 s in one build) is too close to the unsaturated shape to
+/// pin this way.
 #[test]
 fn joiners_behind_one_address_recover_from_saturation_on_udp_gateway_joins() {
     joiners_behind_one_address_recover_from_saturation(
         "one-address-saturated-udp-gw",
         2,
         true,
-        Duration::from_secs(90),
+        Duration::from_secs(95),
         Duration::from_secs(540),
         Some(22),
         2,

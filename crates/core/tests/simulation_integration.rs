@@ -25441,31 +25441,41 @@ fn test_quic_native_gateway_join_dead_before_a_frame_goes_legacy_next() {
 }
 
 /// One node whose native path is broken (every QUIC datagram to and from it
-/// dropped, UDP working) collects a rescue on every native setup UDP then
-/// rescues, and keeps deciding `Native` for every joiner the slice gives it:
-/// there is no demotion, and each such join costs the joiner one UDP
-/// fallback. The node offers nothing native as joiner
+/// dropped, UDP working) as acceptor: each native setup offered to it fails
+/// and UDP rescues the join, it collects a rescue for each, and every other
+/// pair keeps native. The node offers nothing native as joiner
 /// (`with_node_native_joiner_off`), standing in for a node that rarely joins
-/// (a gateway, a peer at its target). Every other pair keeps native.
+/// (a gateway, a peer at its target).
+///
+/// What this does NOT cover: that rescues never demote the node. A rescue
+/// needs a native decision by this node first, so three rescues already
+/// imply three native decisions, and no run reaches a decision after the
+/// third rescue (none of 384 swept, below): the mesh has settled by then.
+/// A returning "demote on the third rescue" rule would pass here. That
+/// behaviour is pinned at the state level by
+/// `rescues_in_either_role_never_turn_native_off` (connection lifecycle).
 ///
 /// Runs over several (seed, node) pairs because a broken node reaches three
 /// rescues on few of them, and which ones moves with main. Fails closed: at
-/// least one run must give the broken node three rescues, every such run
-/// must show it deciding native at least 3 times, and in every run other
-/// pairs must still form native connections.
+/// least one run must give the broken node three rescues, and in every run
+/// each in-slice UDP decision must be an admission refusal, other pairs must
+/// still form native connections, and every node must join.
 #[test_log::test]
-fn test_quic_native_broken_acceptor_keeps_deciding_native() {
+fn test_quic_native_broken_acceptor_is_rescued_and_others_stay_native() {
     use freenet::dev_tool::NodeLabel;
     const THRESHOLD: usize = 3;
     let name = "native-broken-acceptor";
-    // (seed, index of the broken node among the sorted labels). Swept at
-    // 0e421e211 (main 6c51f3ea5, after #6618) in the `simulation_tests,testing`
-    // build, seeds 0x...F1 to 0x...FC, every regular index (84 runs): rescues
-    // were 0 in 26, 1 in 37, 2 in 16 and 3 in 5, and these are the five with
-    // 3; none reached 4. After #6576 it was 15, 46, 19 and 4 of 96 runs, and
-    // F4 index 2 was the only pair in both sets. Native gateway joins spread
-    // the first CONNECTs over more acceptors than UDP joins did, so few
-    // pairs reach three (#6492).
+    // (seed, index of the broken node among the sorted labels; 0 and 1 are
+    // the gateways). Swept at 4133bef83 (main 6c51f3ea5, after #6618) in the
+    // `simulation_tests,testing` build, seeds 0x...F1 to 0x...120, every
+    // regular index 2 to 9 (384 runs): rescues were 0 in 109, 1 in 180, 2 in
+    // 73, 3 in 21 and 4 in 1, and no run had a decision by the broken node
+    // after its third rescue. These five reached 3 in that sweep and in an
+    // earlier one over 0x...F1 to 0x...FC that missed index 9. After #6576
+    // the counts over 0x...F1 to 0x...FC were 15, 46, 19 and 4 of 96 runs,
+    // and F4 index 2 was the only pair in both sets. Native gateway joins
+    // spread the first CONNECTs over more acceptors than UDP joins did, so
+    // few pairs reach three (#6492).
     const PAIRS: [(u64, usize); 5] = [
         (0x0059_40A5_00F4, 2),
         (0x0059_40A5_00F8, 8),
@@ -25498,14 +25508,6 @@ fn test_quic_native_broken_acceptor_keeps_deciding_native() {
         let broken = broken.expect("premise: the broken node was chosen");
         let t = &run.wire.trace;
         let decisions = t.decisions();
-        // The old rule demoted a node on its third rescue, so a run where the
-        // broken node made fewer shows nothing about demotion. Decisions AFTER
-        // the third rescue cannot be required here: in this harness (8 regular
-        // nodes; also tried 14 and 24) the mesh has settled before the rescues
-        // land, so no request reaches the node afterwards. That behaviour is
-        // pinned at the state level by `rescues_in_either_role_never_turn_native_off`
-        // (connection lifecycle), and every in-slice UDP decision must be an
-        // admission refusal.
         let rescues = t.rescues_of(broken).len();
         let natives = decisions
             .iter()
@@ -25514,11 +25516,6 @@ fn test_quic_native_broken_acceptor_keeps_deciding_native() {
         tracing::info!(seed, broken_index, %broken, rescues, natives, "broken acceptor run");
         if rescues >= THRESHOLD {
             exercised += 1;
-            assert!(
-                natives >= THRESHOLD,
-                "seed {seed:#x} index {broken_index}: the broken node made {rescues} rescues \
-                 but decided native only {natives} times"
-            );
         }
         assert_in_slice_udp_only_from_refused_setups(t, "broken acceptor");
         assert!(
@@ -25535,8 +25532,8 @@ fn test_quic_native_broken_acceptor_keeps_deciding_native() {
     }
     assert!(
         exercised > 0,
-        "premise: in no run did the broken node make {THRESHOLD} rescues, so none tests \
-         that rescues do not demote it; re-sweep the pairs"
+        "premise: in no run did the broken node make {THRESHOLD} rescues; re-sweep the \
+         pairs"
     );
 }
 
@@ -29202,9 +29199,7 @@ fn run_put_stop_sim_with(
         .await
     });
     // UDP gateway joins, main's configuration for these runs: they test the
-    // PUT stop rule, not the join path, and with native gateway joins the 24
-    // nodes at max 6 (below one slot per peer, #6599) shut a different late
-    // joiner out. Control run (no sparse nodes, no forced pick, 300 kB),
+    // PUT stop rule, not the join path. Control run (no sparse nodes, no forced pick, 300 kB),
     // seeds 0x6D570001 to 0x6D570011, the PUT reaching the nearest node:
     // after #6576, 15 of 17 unmarked and 11 of 17 marked; of the six marked
     // misses, the nearest node never joined in three, the stop was correct
@@ -29212,8 +29207,9 @@ fn run_put_stop_sim_with(
     // closest host had a strictly closer neighbour at the end of the run, as
     // did 0x6D570016 at 1.2 MB. Re-measured at 0e421e211 (main 6c51f3ea5,
     // after #6618, `simulation_tests,testing`): 11 of 17 unmarked and 12 of
-    // 17 marked, so the two no longer differ; 0x6D570016 at 1.2 MB reaches
-    // it both ways. The misses are tracked in #6603.
+    // 17 marked, so the join path no longer makes a difference here;
+    // 0x6D570016 at 1.2 MB reaches it both ways. The misses, and the fall
+    // from 15 to 11 unmarked, are tracked in #6603.
     sim.with_unmarked_gateways();
     sim.disable_placement_migration();
     sim.with_streaming_threshold(64 * 1024);

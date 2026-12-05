@@ -541,7 +541,14 @@ mod tests {
         for (from, key) in [(sender, other), (target, requested)] {
             let input = header(key);
             let out = seam::rewrite_embedded(Some(from), target, input.clone());
-            assert_eq!(out, input, "a copy no rule names must be sent unchanged");
+            // The same buffer, not an equal re-encoding: bincode is
+            // deterministic, so equal bytes alone would not show it was left alone.
+            assert_eq!(
+                out.as_ptr(),
+                input.as_ptr(),
+                "a copy no rule names must be sent as it was, not re-encoded"
+            );
+            assert_eq!(out, input);
         }
 
         // Bytes that are not a NetMessage come back unchanged and are counted.
