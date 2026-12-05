@@ -8993,6 +8993,53 @@ mod tests {
         );
     }
 
+    /// #6227: a failed outbound dial to an address that is already an
+    /// established ring connection must not remove that connection.
+    #[test]
+    fn test_prune_in_transit_keeps_established_connection() {
+        let cm = make_connection_manager(Some(make_addr(8000)), 5, 20, false);
+        let keypair = TransportKeypair::new();
+        let addr = make_addr(8001);
+        let loc = Location::new(0.1);
+        cm.add_connection(loc, addr, keypair.public().clone(), false);
+        assert!(cm.is_in_ring(addr));
+        assert_eq!(cm.connection_count(), 1);
+
+        assert_eq!(cm.prune_in_transit_connection(addr), None);
+
+        assert!(cm.is_in_ring(addr), "ring entry must survive");
+        assert_eq!(cm.connection_count(), 1);
+        assert_eq!(
+            cm.location_for_peer.read().get(&addr),
+            Some(&loc),
+            "location mapping must survive"
+        );
+    }
+
+    /// #6227: a genuinely in-transit failure still releases the reservation
+    /// and the location mapping, even with other established connections.
+    #[test]
+    fn test_prune_in_transit_still_releases_reservation() {
+        let cm = make_connection_manager(Some(make_addr(8000)), 5, 20, false);
+        let keypair = TransportKeypair::new();
+        cm.add_connection(
+            Location::new(0.1),
+            make_addr(8001),
+            keypair.public().clone(),
+            false,
+        );
+        let transit = make_addr(8002);
+        assert!(cm.should_accept(Location::new(0.5), transit));
+        assert!(cm.has_connection_or_pending(transit));
+
+        cm.prune_in_transit_connection(transit);
+
+        assert!(!cm.location_for_peer.read().contains_key(&transit));
+        assert!(!cm.has_connection_or_pending(transit));
+        assert!(cm.is_in_ring(make_addr(8001)), "other entries untouched");
+        assert_eq!(cm.connection_count(), 1);
+    }
+
     // ============ Readiness gating tests ============
 
     fn make_connection_manager_with_readiness(
