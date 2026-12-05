@@ -15125,7 +15125,8 @@ fn test_terminal_advertisement_consult_closes_get_dead_end() {
             .collect(),
         // The links are up within 5 s on seeds 0x..0005 to 0x..0009 (after
         // #6576); on this seed, after #6576, the host's link to node 3 took
-        // 90 s. The wait is logged below.
+        // 90 s, and at 6d68686eb (after #6618) all four were up in 5 s. The
+        // wait is logged below.
         Duration::from_secs(180),
     );
 
