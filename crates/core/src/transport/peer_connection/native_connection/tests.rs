@@ -1456,3 +1456,82 @@ fn stream_delivery_callback_reports_post_zstd_wire_bytes_on_success_and_skips_fa
         },
     );
 }
+
+/// Dropping a `NativePeerConnection` wakes its own parked waiter immediately
+/// with `Disconnected`, and when dropped while a coexisting older connection
+/// (`hold_native`) is still live it spares that surviving connection's waiter.
+#[test]
+fn native_connection_drop_wakes_own_waiter_and_spares_coexisting_live_connection() {
+    use crate::operations::orphan_streams::{OrphanStreamError, STREAM_CLAIM_TIMEOUT};
+
+    // 1. Sole NativePeerConnection drops -> wakes parked waiter immediately.
+    run(
+        "native-conn-drop-wakes-waiter",
+        QuicPathLimits::DEFAULT,
+        None,
+        |rig| async move {
+            let addr = rig.conn.remote_addr();
+            let sid = StreamId::next();
+            let reg = rig.registry.clone();
+            let waiter =
+                tokio::spawn(
+                    async move { reg.claim_or_wait(addr, sid, STREAM_CLAIM_TIMEOUT).await },
+                );
+            while rig.registry.waiter_count() != 1 {
+                tokio::task::yield_now().await;
+            }
+            drop(rig.conn);
+            let res = tokio::time::timeout(Duration::from_secs(1), waiter)
+                .await
+                .expect("dropping NativePeerConnection must wake its waiter")
+                .expect("join waiter");
+            assert!(matches!(res, Err(OrphanStreamError::Disconnected)));
+        },
+    );
+
+    // 2. Coexisting older connection (`hold_native`): an older connection is
+    //    live before the native connection attaches; dropping the native
+    //    connection first spares the older connection's waiter, and dropping
+    //    the older connection afterwards wakes it immediately.
+    run(
+        "native-conn-hold-native-coexist",
+        QuicPathLimits::DEFAULT,
+        None,
+        |rig| async move {
+            let addr = rig.conn.remote_addr();
+            // Simulate an older surviving connection that registered before
+            // the native connection (so its gen < native's gen).
+            let surviving_gen = rig.registry.register_connection(addr);
+            // Re-attach native conn so native gets a higher gen than surviving_gen.
+            let mut conn = rig.conn;
+            conn.set_inbound_stream_registry(rig.registry.clone());
+
+            let sid = StreamId::next();
+            let reg = rig.registry.clone();
+            let waiter =
+                tokio::spawn(
+                    async move { reg.claim_or_wait(addr, sid, STREAM_CLAIM_TIMEOUT).await },
+                );
+            while rig.registry.waiter_count() != 1 {
+                tokio::task::yield_now().await;
+            }
+
+            // Drop the newer native connection first: surviving older conn's waiter survives.
+            drop(conn);
+            tokio::task::yield_now().await;
+            assert_eq!(
+                rig.registry.waiter_count(),
+                1,
+                "dropping coexisting newer native conn must spare surviving older conn's waiter"
+            );
+
+            // Drop the surviving older connection: waiter now wakes with Disconnected.
+            rig.registry.cancel_peer_waiters(addr, surviving_gen);
+            let res = tokio::time::timeout(Duration::from_secs(1), waiter)
+                .await
+                .expect("dropping final surviving conn must wake waiter")
+                .expect("join waiter");
+            assert!(matches!(res, Err(OrphanStreamError::Disconnected)));
+        },
+    );
+}

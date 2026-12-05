@@ -528,6 +528,9 @@ pub struct PeerConnection<S = super::UdpSocket, T: TimeSource = RealTime> {
     /// arms are then never polled.
     quic_shorts: Option<mpsc::Receiver<super::quic::path::InboundShort>>,
     quic_streams: Option<mpsc::Receiver<super::quic::path::InboundStreamArrival>>,
+    /// Shared sink wired into the QUIC receive task so pre-announcement stream
+    /// refusals notify `inbound_stream_registry` immediately.
+    quic_refused_streams: Option<super::quic::path::SharedInboundStreamSink>,
     /// A route a test built around a path of its own, used in place of the
     /// session's.
     #[cfg(test)]
@@ -583,6 +586,9 @@ impl<S, T: TimeSource> Drop for PeerConnection<S, T> {
         // End the session first: its connection closes, and whatever a helper holds
         // of the path ends with it, before the walk below looks at what is live.
         drop(self.quic_path.take());
+        if let Some(sink) = &self.quic_refused_streams {
+            *sink.write() = None;
+        }
         // Unclaimed buffers this connection charged (complete ones it already
         // retired, too) would otherwise wait out the orphan timeout with
         // nothing accounting for them. Both paths' streams: a QUIC path's reader
@@ -596,6 +602,10 @@ impl<S, T: TimeSource> Drop for PeerConnection<S, T> {
                 &mut live
                     .into_iter()
                     .map(|(id, buffer)| (id, super::StreamIdentity::from_buffer(buffer))),
+            );
+            registry.cancel_peer_waiters(
+                self.remote_conn.remote_addr,
+                self.dispatch.conn_gen.unwrap_or(0),
             );
         }
         // Cancel all active streaming handles so that any operation blocked on
@@ -1164,8 +1174,13 @@ impl<S: super::Socket, T: TimeSource> PeerConnection<S, T> {
     }
 
     fn attach_quic_inbox(&mut self, inbox: super::quic::path::QuicDataInbox) {
+        if let Some(registry) = &self.dispatch.inbound_stream_registry {
+            *inbox.refused_streams.write() =
+                Some((self.remote_conn.remote_addr, Arc::clone(registry)));
+        }
         self.quic_shorts = Some(inbox.shorts);
         self.quic_streams = Some(inbox.streams);
+        self.quic_refused_streams = Some(inbox.refused_streams);
     }
 
     /// A Short from a QUIC path, as the UDP arm takes a `ShortMessage`, with its
@@ -1575,6 +1590,7 @@ impl<S: super::Socket, T: TimeSource> PeerConnection<S, T> {
             time_source,
             dispatch: inbound_dispatch::InboundDispatch {
                 inbound_stream_registry: None,
+                conn_gen: None,
                 dispatched_msg_hashes: lru::LruCache::sparse(DEDUP_CACHE_CAPACITY),
                 completed_inbound_streams: lru::LruCache::sparse(COMPLETED_STREAM_MEMORY),
             },
@@ -1588,6 +1604,7 @@ impl<S: super::Socket, T: TimeSource> PeerConnection<S, T> {
             quic_route_for_test: None,
             quic_shorts: None,
             quic_streams: None,
+            quic_refused_streams: None,
             decline_gate: Default::default(),
             pending_decline: None,
             #[cfg(any(test, feature = "testing"))]
@@ -1612,7 +1629,11 @@ impl<S: super::Socket, T: TimeSource> PeerConnection<S, T> {
         &mut self,
         registry: std::sync::Arc<dyn super::InboundStreamRegistry>,
     ) {
-        self.dispatch.inbound_stream_registry = Some(registry);
+        if let Some(sink) = &self.quic_refused_streams {
+            *sink.write() = Some((self.remote_conn.remote_addr, Arc::clone(&registry)));
+        }
+        self.dispatch
+            .set_registry(self.remote_conn.remote_addr, registry);
     }
 
     /// Sweep `streaming_handles` of entries that have not seen activity for
@@ -3227,6 +3248,19 @@ impl<S: super::Socket, T: TimeSource> PeerConnection<S, T> {
             self.admit_inbound_stream_locked(&mut budget, stream_id, total_length_bytes)
         {
             drop(budget);
+            // Notify the orphan registry so any companion ShortMessage waiter
+            // fails fast instead of waiting out STREAM_CLAIM_TIMEOUT. Skip
+            // `AlreadyCompleted` (late retransmission of a finished stream) and
+            // `PreviouslyRefused` (already notified on first refusal; avoids
+            // redundant registry work on trailing fragments).
+            if !matches!(
+                rejection,
+                InboundStreamRejection::AlreadyCompleted
+                    | InboundStreamRejection::PreviouslyRefused
+            ) && let Some(registry) = &self.dispatch.inbound_stream_registry
+            {
+                registry.fail_inbound_stream(self.remote_conn.remote_addr, stream_id);
+            }
             // The caller checks `closed_by_stream_refusals`.
             self.note_refused_stream(stream_id, total_length_bytes, rejection, now_nanos);
             return false;
@@ -3258,6 +3292,9 @@ impl<S: super::Socket, T: TimeSource> PeerConnection<S, T> {
                 self.inbound_budget
                     .lock()
                     .release_if_gone(InboundKey::Udp(stream_id));
+                if let Some(registry) = &self.dispatch.inbound_stream_registry {
+                    registry.fail_inbound_stream(self.remote_conn.remote_addr, stream_id);
+                }
                 return false;
             }
             Err(e) => {

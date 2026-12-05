@@ -655,3 +655,51 @@ fn a_connection_without_upgrades_has_no_inbox() {
     let e = single(CAPABLE);
     assert!(e.conn.quic_shorts.is_none() && e.conn.quic_streams.is_none());
 }
+
+/// A QUIC pre-announcement budget refusal (wired via `SharedInboundStreamSink`)
+/// must immediately wake a parked `OrphanStreamRegistry::claim_or_wait` waiter
+/// with `OrphanStreamError::Refused` instead of stalling for 60s.
+#[test]
+fn quic_pre_announcement_budget_refusal_wakes_claim_waiter_with_refused() {
+    use crate::operations::orphan_streams::OrphanStreamError;
+
+    run(
+        "quic-data-budget-refusal-wakes-waiter",
+        QuicPathLimits::DEFAULT,
+        |rig| async move {
+            let _held = fill_budget(&rig);
+            let sid = StreamId::next();
+            let registry = Arc::clone(&rig.registry);
+            let peer_addr = rig.peer_addr();
+            let waiter = tokio::spawn(async move {
+                registry
+                    .claim_or_wait(peer_addr, sid, Duration::from_secs(60))
+                    .await
+            });
+            while rig.registry.waiter_count() != 1 {
+                tokio::task::yield_now().await;
+            }
+
+            let _sent = rig
+                .path
+                .peer()
+                .send_stream_bounded(&rig.path.time, SEND_LIMIT, sid, None, bytes_of(4096), None)
+                .await;
+            rig.path.settle(Duration::from_secs(1)).await;
+
+            assert_eq!(
+                rig.path.ours().stats().count(Q::StreamRefusedBudget),
+                1,
+                "premise: QUIC path refused the stream on budget"
+            );
+            let res = tokio::time::timeout(Duration::from_secs(1), waiter)
+                .await
+                .expect("waiter must wake immediately on QUIC budget refusal, not stall 60s")
+                .expect("waiter task join");
+            assert!(
+                matches!(res, Err(OrphanStreamError::Refused)),
+                "QUIC pre-announcement budget refusal must wake waiter with Refused, got {res:?}"
+            );
+        },
+    );
+}

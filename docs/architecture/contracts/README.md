@@ -287,8 +287,11 @@ For the two shapes that show up in practice:
   a `host_clock_import` **code diagnostic** when the module imports the clock.
   It is a diagnostic, not a violation: it does not fail the command today, and
   it is never grounds for removing a contract from the network.
-- A node logs a warning naming the contract key the first time it loads a
-  clock-reading contract.
+- A node logs a `WARN` naming the contract key the first time it loads a
+  clock-reading contract on a given release and contract store (persisted via a
+  per-store `.host_clock_warned` marker; subsequent restarts of the same release
+  downgrade repeats to `DEBUG`, while new contracts and new releases still warn
+  once).
 
 Both answers come from the same detector
 (`freenet::conformance::host_clock::imports_host_clock`), so the

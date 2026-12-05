@@ -683,13 +683,22 @@ fn log_update_contract_failure(key: &ContractKey, err: &ExecutorError) {
         );
     } else if err.is_contract_queue_full() {
         // Issue #4251: transient backpressure, not operator-actionable. A
-        // hot contract fires this hundreds of times/sec — DEBUG keeps real
+        // hot contract fires this hundreds of times/sec; DEBUG keeps real
         // failures visible at ERROR.
         tracing::debug!(
             contract = %key,
             error = %err,
             event = "queue_full",
             "Update skipped: per-contract queue saturated"
+        );
+    } else if err.is_scheduler_timeout() {
+        // Execution pool saturated before guest ran (transient load);
+        // matches `log_broadcast_to_streaming_failure`.
+        tracing::debug!(
+            contract = %key,
+            error = %err,
+            event = "scheduler_overloaded",
+            "Update skipped: execution pool saturated, guest never ran (transient)"
         );
     } else {
         tracing::error!(
@@ -707,17 +716,18 @@ fn log_update_contract_failure(key: &ContractKey, err: &ExecutorError) {
 /// The two decisions (log severity, auto-fetch) use DIFFERENT predicates
 /// because they answer different questions:
 ///
-/// - Log severity uses `is_invalid_update_rejection` (narrow): only the
-///   contract WASM's typed "invalid contract update" rejection counts as
-///   benign. Out-of-gas, traps, timeouts stay at WARN even though the
-///   contract code is present. Issue #4251 adds a third level: queue-full
-///   logs at DEBUG (transient backpressure, not an operator-actionable
-///   fault).
+/// - Log severity separates benign rejections, transient overload, and real
+///   failures: `is_invalid_update_rejection` logs at INFO (stale rebroadcast),
+///   `is_contract_queue_full` and `is_scheduler_timeout` log at DEBUG
+///   (transient backpressure/pool saturation, not operator-actionable faults),
+///   other `is_contract_exec_rejection` failures (out-of-gas, traps, WASM
+///   timeouts) log at WARN as execution failures (without claiming the contract
+///   is missing), and non-exec failures log at WARN as not ready locally.
 ///
 /// - Auto-fetch uses `is_contract_exec_rejection` (broad) AND
 ///   `!is_contract_queue_full` (issue #4251): any time the contract code
 ///   DID execute (whether successfully rejecting a stale state or running
-///   out of gas), OR the contract's queue is just saturated, the code is
+///   out of gas), OR the contract's queue/scheduler is saturated, the code is
 ///   present locally and a self-heal GET would be wasted. Auto-fetch only
 ///   fires for failures where the contract is actually missing (e.g.,
 ///   missing parameters after restart, storage error).
@@ -768,6 +778,17 @@ pub(crate) fn log_broadcast_to_streaming_failure(
             error = %err,
             event = "scheduler_overloaded",
             "BroadcastToStreaming update skipped: execution pool saturated, guest never ran (transient)"
+        );
+    } else if err.is_contract_exec_rejection() {
+        // The contract IS ready locally and WASM ran, but execution failed
+        // (e.g. OOG, trap, timeout). Keep WARN without falsely claiming
+        // the contract is not ready locally.
+        tracing::warn!(
+            tx = %tx,
+            %key,
+            error = %err,
+            event = "contract_exec_failed",
+            "BroadcastToStreaming update failed during contract execution"
         );
     } else {
         tracing::warn!(
@@ -1644,6 +1665,82 @@ pub(crate) async fn send_summary_back_on_rejection(
             "Failed to send summary-back after broadcast rejection"
         );
     }
+}
+
+/// Variant of [`send_summary_back_on_rejection`] that performs a single
+/// throttled summary lookup, sends `InterestMessage::Summaries` when our local
+/// summary matches `sender_summary_bytes`, and returns whether the summaries
+/// matched.
+///
+/// Returns `false` when `sender_summary_bytes` is empty, when
+/// `should_send_summary_notification` throttles the lookup (preventing
+/// unthrottled rejection-triggered `summarize_state` floods), when no local
+/// summary is available, or when summaries differ. Callers that get `false`
+/// fall through conservatively to normal failure handling so needed resyncs
+/// are never dropped.
+pub(crate) async fn send_summary_back_on_rejection_and_check_match(
+    op_manager: &OpManager,
+    key: &ContractKey,
+    target_addr: SocketAddr,
+    sender_summary_bytes: &[u8],
+) -> bool {
+    use crate::message::{SummariesEmitter, SummaryEntry};
+    use crate::ring::interest::contract_hash;
+
+    if sender_summary_bytes.is_empty() {
+        return false;
+    }
+
+    if !op_manager
+        .interest_manager
+        .should_send_summary_notification(key)
+    {
+        return false;
+    }
+
+    let Some(our_summary) = op_manager
+        .interest_manager
+        .get_contract_summary(op_manager, key)
+        .await
+    else {
+        tracing::debug!(
+            contract = %key,
+            peer = %target_addr,
+            "Skipping summary-back on rejection: no local summary available"
+        );
+        return false;
+    };
+
+    if our_summary.as_ref() != sender_summary_bytes {
+        tracing::debug!(
+            contract = %key,
+            peer = %target_addr,
+            "Skipping summary-back on rejection: sender summary differs from ours (peer is out of sync; resync or heartbeat will converge)"
+        );
+        return false;
+    }
+
+    let hash = contract_hash(key);
+    let full_entry = SummaryEntry::from_summary(hash, Some(&our_summary));
+    let message =
+        crate::node::full_summaries_message(vec![full_entry], SummariesEmitter::Rejection);
+
+    if let Err(e) = op_manager
+        .notify_node_event(NodeEvent::SendInterestMessage {
+            target: target_addr,
+            message,
+        })
+        .await
+    {
+        tracing::info!(
+            contract = %key,
+            peer = %target_addr,
+            error = %e,
+            "Failed to send summary-back after broadcast rejection"
+        );
+    }
+
+    true
 }
 
 mod messages {
@@ -2704,6 +2801,45 @@ mod tests {
             assert!(
                 !needs_auto_fetch,
                 "out-of-gas must NOT trigger self-heal auto-fetch (contract code is present locally; the broader is_contract_exec_rejection predicate catches this case independently of log severity)"
+            );
+            assert!(
+                logger.contains("contract_exec_failed"),
+                "out-of-gas must emit event=contract_exec_failed, got: {:?}",
+                logger.logs()
+            );
+            assert!(
+                !logger
+                    .logs()
+                    .iter()
+                    .any(|l| l.contains("contract not ready locally")),
+                "out-of-gas must not falsely claim contract not ready locally, got: {:?}",
+                logger.logs()
+            );
+        }
+
+        #[cfg(feature = "trace")]
+        #[test]
+        fn update_contract_failure_logs_debug_for_scheduler_timeout() {
+            let (messages, guard) = crate::util::test_log_capture::install();
+
+            log_update_contract_failure(&make_contract_key(1), &scheduler_timeout_failure());
+            drop(guard);
+
+            let logs = messages.lock().unwrap().clone();
+            assert!(
+                logs.iter()
+                    .any(|l| l.starts_with("DEBUG") && l.contains("scheduler_overloaded")),
+                "scheduler timeout must emit DEBUG with event=scheduler_overloaded, got: {logs:#?}"
+            );
+            assert!(
+                !logs.iter().any(|l| l.starts_with("ERROR")),
+                "scheduler timeout must NOT log at ERROR, got: {logs:#?}"
+            );
+            assert!(
+                !logs
+                    .iter()
+                    .any(|l| l.contains("Failed to update contract value")),
+                "scheduler timeout must NOT emit the generic ERROR message, got: {logs:#?}"
             );
         }
     }

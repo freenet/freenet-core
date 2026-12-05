@@ -32,6 +32,11 @@ pub(super) struct InboundDispatch {
     /// Set by the node layer after connection establishment.
     pub(super) inbound_stream_registry:
         Option<std::sync::Arc<dyn crate::transport::InboundStreamRegistry>>,
+    /// Generation token returned by `InboundStreamRegistry::register_connection`
+    /// when `inbound_stream_registry` was attached. Passed back to
+    /// `cancel_peer_waiters` on drop so a dropped connection only wakes its own
+    /// waiters and never cancels waiters registered after a fast reconnect.
+    pub(super) conn_gen: Option<u64>,
     /// LRU cache of recently dispatched metadata hashes (capacity 1000), used to dedup
     /// embedded-metadata-in-fragment-#1 against the separate ShortMessage.
     ///
@@ -46,6 +51,22 @@ pub(super) struct InboundDispatch {
 }
 
 impl InboundDispatch {
+    /// Attach `registry` for `remote_addr`, registering this connection's
+    /// generation token (and releasing any previously attached registry first).
+    pub(super) fn set_registry(
+        &mut self,
+        remote_addr: SocketAddr,
+        registry: std::sync::Arc<dyn crate::transport::InboundStreamRegistry>,
+    ) {
+        if let Some(old_registry) = self.inbound_stream_registry.take() {
+            let old_gen = self.conn_gen.take().unwrap_or(0);
+            old_registry.cancel_peer_waiters(remote_addr, old_gen);
+        }
+        let conn_gen = registry.register_connection(remote_addr);
+        self.inbound_stream_registry = Some(registry);
+        self.conn_gen = Some(conn_gen);
+    }
+
     /// Compute a fast hash of the given bytes for dedup tracking.
     pub(super) fn msg_hash(bytes: &[u8]) -> u64 {
         use std::hash::{Hash, Hasher};
@@ -122,6 +143,9 @@ impl InboundDispatch {
         if handle.is_cancelled() {
             drop(handle);
             budget.lock().release_if_gone(InboundKey::Quic(stream_id));
+            if let Some(registry) = &self.inbound_stream_registry {
+                registry.fail_inbound_stream(remote_addr, stream_id);
+            }
             return TakenStream::Dropped;
         }
         let Some(registry) = &self.inbound_stream_registry else {
@@ -145,5 +169,104 @@ impl InboundDispatch {
             .map(|metadata| metadata.to_vec())
             .filter(|bytes| !self.is_duplicate_dispatch(bytes));
         TakenStream::Registered { stream_id, message }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::operations::orphan_streams::{
+        OrphanStreamError, OrphanStreamRegistry, STREAM_CLAIM_TIMEOUT,
+    };
+    use crate::transport::peer_connection::streaming::StreamHandle;
+    use std::num::NonZeroUsize;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    fn make_dispatch() -> InboundDispatch {
+        InboundDispatch {
+            inbound_stream_registry: None,
+            conn_gen: None,
+            dispatched_msg_hashes: lru::LruCache::sparse(NonZeroUsize::new(64).unwrap()),
+            completed_inbound_streams: lru::LruCache::sparse(NonZeroUsize::new(64).unwrap()),
+        }
+    }
+
+    #[tokio::test]
+    async fn take_stream_on_cancelled_handle_notifies_registry_fail_stream() {
+        let registry = Arc::new(OrphanStreamRegistry::new());
+        let addr: SocketAddr = "127.0.0.1:18100".parse().unwrap();
+        let mut dispatch = make_dispatch();
+        dispatch.set_registry(addr, registry.clone());
+
+        let stream_id = StreamId::next();
+        let reg_clone = registry.clone();
+        let waiter = tokio::spawn(async move {
+            reg_clone
+                .claim_or_wait(addr, stream_id, STREAM_CLAIM_TIMEOUT)
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while registry.waiter_count() != 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("waiter must register");
+
+        let handle = StreamHandle::new(stream_id, 256);
+        handle.cancel();
+        let budget = SharedInboundBudget::new(16, 1024 * 1024);
+        let outcome = dispatch.take_stream(
+            InboundStreamArrival {
+                stream_id,
+                metadata: None,
+                handle,
+            },
+            &budget,
+            addr,
+        );
+        assert!(matches!(outcome, TakenStream::Dropped));
+
+        let res = tokio::time::timeout(Duration::from_secs(1), waiter)
+            .await
+            .expect("cancelled handle in take_stream must wake parked waiter")
+            .expect("join waiter");
+        assert!(matches!(res, Err(OrphanStreamError::Refused)));
+    }
+
+    #[tokio::test]
+    async fn set_registry_replaces_old_registry_and_wakes_old_waiters() {
+        let old_reg = Arc::new(OrphanStreamRegistry::new());
+        let new_reg = Arc::new(OrphanStreamRegistry::new());
+        let addr: SocketAddr = "127.0.0.1:18101".parse().unwrap();
+        let mut dispatch = make_dispatch();
+        dispatch.set_registry(addr, old_reg.clone());
+        let first_gen = dispatch.conn_gen.expect("gen set");
+
+        let sid = StreamId::next();
+        let old_clone = old_reg.clone();
+        let old_waiter = tokio::spawn(async move {
+            old_clone
+                .claim_or_wait(addr, sid, STREAM_CLAIM_TIMEOUT)
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while old_reg.waiter_count() != 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("old waiter must register");
+
+        dispatch.set_registry(addr, new_reg.clone());
+        assert!(dispatch.conn_gen.is_some());
+        assert_eq!(first_gen, 1);
+
+        let res = tokio::time::timeout(Duration::from_secs(1), old_waiter)
+            .await
+            .expect("replacing registry must wake waiters on old registry")
+            .expect("join old waiter");
+        assert!(matches!(res, Err(OrphanStreamError::Disconnected)));
     }
 }

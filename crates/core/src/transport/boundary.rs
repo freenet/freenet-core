@@ -711,6 +711,17 @@ pub(crate) trait InboundStreamRegistry: Send + Sync {
         stream: IncomingStream,
     );
 
+    /// An inbound operations stream `stream_id` from `peer_addr` was refused or
+    /// failed before registration; fail any parked or late waiter immediately
+    /// instead of waiting out the claim timeout.
+    fn fail_inbound_stream(&self, peer_addr: SocketAddr, stream_id: StreamId);
+
+    /// Record a live connection attached to this registry for `peer_addr` and
+    /// return its monotonic generation token. Pass that token to
+    /// [`Self::cancel_peer_waiters`] when the connection drops so a dropped
+    /// connection never cancels waiters registered after a fast reconnect.
+    fn register_connection(&self, peer_addr: SocketAddr) -> u64;
+
     /// The connection from `peer_addr` is gone: cancel the streams among
     /// `streams` that nobody has claimed. Each stream is matched by its
     /// [`StreamIdentity`], so a stream with the same id from another
@@ -720,6 +731,12 @@ pub(crate) trait InboundStreamRegistry: Send + Sync {
         peer_addr: SocketAddr,
         streams: &mut dyn Iterator<Item = (StreamId, StreamIdentity)>,
     );
+
+    /// The connection identified by `conn_gen` from `peer_addr` has dropped:
+    /// wake parked waiters belonging to that connection with `Disconnected`
+    /// while sparing waiters registered for any newer connection on the same
+    /// address.
+    fn cancel_peer_waiters(&self, peer_addr: SocketAddr, conn_gen: u64);
 }
 
 /// When a connection last received an authenticated packet, on its UDP session

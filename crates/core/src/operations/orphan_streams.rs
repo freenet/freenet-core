@@ -30,6 +30,7 @@
 //! - Periodic GC task cleans up expired orphans via `gc_expired()`
 
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 use tokio::time::Instant;
 
@@ -73,8 +74,19 @@ enum Slot {
     /// The stream arrived before its metadata (RequestStreaming /
     /// ResponseStreaming): the handle and when it was registered.
     Orphan(IncomingStream, Instant),
-    /// The metadata arrived first: the claimant waiting for the stream.
-    Waiter(oneshot::Sender<IncomingStream>),
+    /// The metadata arrived first: the claimant waiting for the stream, paired
+    /// with the peer's connection generation at registration time so a dropped
+    /// older connection never cancels a waiter registered after reconnect.
+    Waiter(
+        oneshot::Sender<Result<IncomingStream, OrphanStreamError>>,
+        u64,
+    ),
+}
+
+/// Active connection tracking for one peer address.
+struct PeerConnState {
+    active_conns: usize,
+    latest_gen: u64,
 }
 
 pub struct OrphanStreamRegistry {
@@ -83,14 +95,14 @@ pub struct OrphanStreamRegistry {
     /// Both sides live in ONE map on purpose (#5731). `register_orphan`
     /// (transport task) and `claim_or_wait` (operations task) each
     /// check-then-insert under the key's entry lock, so they cannot both miss
-    /// each other. With two maps — orphans and waiters — the claim could see no
+    /// each other. With two maps (orphans and waiters) the claim could see no
     /// orphan and park a waiter while the transport saw no waiter and parked an
     /// orphan, stranding the stream until `STREAM_CLAIM_TIMEOUT`.
     slots: crate::util::DecisionDashMap<StreamKey, Slot>,
 
     /// Streams that have already been claimed. Used for deduplication when
     /// both the embedded metadata (in fragment #1) and the separate metadata
-    /// message arrive — only the first one should be processed.
+    /// message arrive (only the first one should be processed).
     claimed_streams: DashMap<StreamKey, ()>,
 
     /// Keys whose claimant gave up before the stream arrived
@@ -100,11 +112,35 @@ pub struct OrphanStreamRegistry {
     /// only hold its buffer until GC. A new claim of the key clears its mark.
     /// Bounded by [`MAX_ABANDONED_CLAIMS`] and expired by `gc_expired`.
     abandoned: DashMap<StreamKey, Instant>,
+
+    /// Short-lived tombstones for streams refused or failed by the transport
+    /// before registration ([`Self::fail_stream`]). A late companion
+    /// `ShortMessage` calling `claim_or_wait` observes the tombstone and fails
+    /// fast instead of parking for `STREAM_CLAIM_TIMEOUT`. Bounded by
+    /// [`MAX_FAILED_STREAMS`] (tracked via `failed_streams_size` to avoid
+    /// scanning all shards under a `slots` lock) and expired by `gc_expired`.
+    failed_streams: DashMap<StreamKey, (OrphanStreamError, Instant)>,
+    failed_streams_size: AtomicUsize,
+
+    /// Active connection generations per peer address, used by
+    /// [`Self::cancel_peer_waiters`] to wake waiters of a dropped connection
+    /// without cancelling waiters registered after a fast reconnect.
+    peer_conns: DashMap<SocketAddr, PeerConnState>,
+
+    /// Monotonic generator for connection generation tokens (starts at 1; 0
+    /// denotes no registered connection).
+    next_conn_gen: AtomicU64,
 }
 
 /// Most abandoned claims remembered at once. Past this an abandoned stream
 /// is parked and aged out by `gc_expired`, as before abandonment existed.
 const MAX_ABANDONED_CLAIMS: usize = 4096;
+
+/// Most failed-stream tombstones remembered at once. Entries age out via
+/// `gc_expired` and are never refreshed by ordinary use, so rejecting new
+/// tombstones at the cap bounds memory while degrading gracefully to the
+/// existing claim timeout.
+const MAX_FAILED_STREAMS: usize = 4096;
 
 impl OrphanStreamRegistry {
     /// Creates a new empty registry.
@@ -113,6 +149,165 @@ impl OrphanStreamRegistry {
             slots: crate::util::compact_decision_dashmap(),
             claimed_streams: crate::util::compact_dashmap(),
             abandoned: crate::util::compact_dashmap(),
+            failed_streams: crate::util::compact_dashmap(),
+            failed_streams_size: AtomicUsize::new(0),
+            peer_conns: crate::util::compact_dashmap(),
+            next_conn_gen: AtomicU64::new(0),
+        }
+    }
+
+    /// Record a bounded fail-fast tombstone ONLY if `key` is currently vacant.
+    ///
+    /// Never overwrites an existing tombstone so repeated refused fragments
+    /// cannot refresh its timestamp past `ORPHAN_STREAM_TIMEOUT`. Uses
+    /// `failed_streams_size` instead of `DashMap::len()` so callers holding a
+    /// `slots` shard lock never lock all `failed_streams` shards.
+    fn record_failed_tombstone(&self, key: StreamKey, reason: OrphanStreamError) {
+        use dashmap::mapref::entry::Entry;
+        match self.failed_streams.entry(key) {
+            Entry::Occupied(_) => {}
+            Entry::Vacant(vacant) => {
+                if self.failed_streams_size.load(Ordering::Relaxed) >= MAX_FAILED_STREAMS {
+                    return;
+                }
+                self.failed_streams_size.fetch_add(1, Ordering::Relaxed);
+                vacant.insert((reason, Instant::now()));
+            }
+        }
+    }
+
+    /// Remove and return a fail-fast tombstone for `key`, updating
+    /// `failed_streams_size` if an entry was removed.
+    fn take_failed_tombstone(&self, key: &StreamKey) -> Option<(OrphanStreamError, Instant)> {
+        let removed = self.failed_streams.remove(key).map(|(_, v)| v);
+        if removed.is_some() {
+            self.failed_streams_size.fetch_sub(1, Ordering::Relaxed);
+        }
+        removed
+    }
+
+    /// Record a live connection attached to this registry for `peer_addr` and
+    /// return its monotonic generation token.
+    pub fn register_connection(&self, peer_addr: SocketAddr) -> u64 {
+        let conn_gen = self.next_conn_gen.fetch_add(1, Ordering::Relaxed) + 1;
+        let mut entry = self.peer_conns.entry(peer_addr).or_insert(PeerConnState {
+            active_conns: 0,
+            latest_gen: conn_gen,
+        });
+        entry.active_conns = entry.active_conns.saturating_add(1);
+        entry.latest_gen = entry.latest_gen.max(conn_gen);
+        conn_gen
+    }
+
+    /// Notify the registry that inbound stream `(peer_addr, stream_id)` failed
+    /// or was refused by the transport before registration.
+    ///
+    /// If a live waiter is already parked at this key, it is woken immediately
+    /// with `reason`. Otherwise, a bounded short-lived tombstone is recorded so
+    /// a late companion `ShortMessage` calling `claim_or_wait` fails fast
+    /// instead of waiting out `STREAM_CLAIM_TIMEOUT`. An already-registered
+    /// `Slot::Orphan` is left intact (e.g. a duplicate stream id refused while
+    /// the original stream is already queued).
+    pub fn fail_stream(
+        &self,
+        peer_addr: SocketAddr,
+        stream_id: StreamId,
+        reason: OrphanStreamError,
+    ) {
+        use dashmap::mapref::entry::Entry;
+        let key = (peer_addr, stream_id);
+        match self.slots.entry(key) {
+            Entry::Occupied(occupied) if matches!(occupied.get(), Slot::Waiter(..)) => {
+                let is_closed = matches!(occupied.get(), Slot::Waiter(tx, _) if tx.is_closed());
+                if is_closed {
+                    self.record_failed_tombstone(key, reason);
+                    occupied.remove();
+                } else {
+                    let Slot::Waiter(tx, _) = occupied.remove() else {
+                        unreachable!("the match guard checked for a waiter");
+                    };
+                    drop(tx.send(Err(reason)));
+                }
+            }
+            Entry::Occupied(_) => {
+                // An orphan stream is already registered for this key; do not
+                // disturb it.
+            }
+            Entry::Vacant(vacant) => {
+                self.record_failed_tombstone(key, reason);
+                drop(vacant);
+            }
+        }
+    }
+
+    /// Wake parked waiters belonging to the dropped connection (`conn_gen`)
+    /// for `peer_addr` with [`OrphanStreamError::Disconnected`], while sparing
+    /// waiters belonging to any surviving connection on the same address.
+    ///
+    /// - When the last active connection for `peer_addr` drops
+    ///   (`remaining_active == 0`), wakes every waiter with
+    ///   `waiter_gen <= last_gen` (covering waiters tagged while a newer
+    ///   coexisting connection such as `hold_native` was briefly attached)
+    ///   while sparing any newer connection registered after removal.
+    /// - While another connection on `peer_addr` stays live
+    ///   (`remaining_active > 0`), only wakes waiters tagged with an older
+    ///   superseded generation (`waiter_gen == conn_gen && conn_gen < last_gen`).
+    ///   If the newest coexisting connection drops while an older connection
+    ///   survives (`conn_gen == last_gen`), live waiters are spared because
+    ///   waiters registered on the surviving older connection were also tagged
+    ///   with `last_gen`.
+    pub fn cancel_peer_waiters(&self, peer_addr: SocketAddr, conn_gen: u64) {
+        let (remaining_active, last_gen) = {
+            use dashmap::mapref::entry::Entry;
+            match self.peer_conns.entry(peer_addr) {
+                Entry::Occupied(mut occupied) => {
+                    let state = occupied.get_mut();
+                    let last = state.latest_gen;
+                    state.active_conns = state.active_conns.saturating_sub(1);
+                    let rem = state.active_conns;
+                    if rem == 0 {
+                        occupied.remove();
+                    }
+                    (rem, last)
+                }
+                Entry::Vacant(_) => (0, conn_gen),
+            }
+        };
+
+        let should_wake = |waiter_gen: u64| -> bool {
+            if remaining_active == 0 {
+                waiter_gen <= last_gen
+            } else {
+                conn_gen != 0 && waiter_gen == conn_gen && conn_gen < last_gen
+            }
+        };
+
+        // Snapshot matching keys first so we never send while holding a shard
+        // guard during iteration. Re-verify the predicate atomically inside
+        // `remove_if` so a concurrent `register_orphan` or newer waiter at the
+        // same key is never disturbed.
+        let matching_keys: Vec<StreamKey> = self
+            .slots
+            .iter()
+            .filter_map(|entry| {
+                let key = *entry.key();
+                if key.0 != peer_addr {
+                    return None;
+                }
+                match entry.value() {
+                    Slot::Waiter(_, waiter_gen) if should_wake(*waiter_gen) => Some(key),
+                    Slot::Orphan(..) | Slot::Waiter(..) => None,
+                }
+            })
+            .collect();
+
+        for key in matching_keys {
+            if let Some((_, Slot::Waiter(tx, _))) = self.slots.remove_if(
+                &key,
+                |_, slot| matches!(slot, Slot::Waiter(_, waiter_gen) if should_wake(*waiter_gen)),
+            ) {
+                drop(tx.send(Err(OrphanStreamError::Disconnected)));
+            }
         }
     }
 
@@ -142,7 +337,7 @@ impl OrphanStreamRegistry {
                 handle.cancel();
             }
             Entry::Occupied(occupied) => {
-                let Slot::Waiter(tx) = occupied.get() else {
+                let Slot::Waiter(tx, _) = occupied.get() else {
                     unreachable!("the arm above took every orphan");
                 };
                 if tx.is_closed() {
@@ -183,26 +378,27 @@ impl OrphanStreamRegistry {
         // `claim_or_wait` has either already parked the waiter we deliver to,
         // or will find our orphan (#5731).
         match self.slots.entry(key) {
-            Entry::Occupied(occupied) if matches!(occupied.get(), Slot::Waiter(_)) => {
+            Entry::Occupied(occupied) if matches!(occupied.get(), Slot::Waiter(..)) => {
+                // A real stream arrived for this key; clear any stale failure
+                // tombstone.
+                self.take_failed_tombstone(&key);
                 // A live waiter wants this stream, whatever an older abandoned
                 // claim of the same key left behind.
-                if matches!(occupied.get(), Slot::Waiter(tx) if !tx.is_closed()) {
+                if matches!(occupied.get(), Slot::Waiter(tx, _) if !tx.is_closed()) {
                     self.abandoned.remove(&key);
                 }
                 // `remove` consumes the entry, releasing the shard lock before
                 // the handle is sent.
-                let Slot::Waiter(waiter) = occupied.remove() else {
+                let Slot::Waiter(waiter, _) = occupied.remove() else {
                     unreachable!("the match guard checked for a waiter");
                 };
-                if let Err(handle) = waiter.send(handle) {
+                if let Err(Ok(handle)) = waiter.send(Ok(handle)) {
                     // The claimant closed its receiver between parking and now.
                     // In practice that is a claim timing out at this exact
                     // moment: it has released its `claimed_streams` entry, so a
                     // retried claim can pick the stream up. Go round again,
                     // which delivers to a newer waiter or parks the stream as
-                    // an orphan. (A claim future dropped mid-wait keeps its
-                    // `claimed_streams` entry, so there the orphan just ages
-                    // out via GC.) Each round removes one dead waiter, so this
+                    // an orphan. Each round removes one dead waiter, so this
                     // terminates.
                     tracing::debug!(
                         %peer_addr,
@@ -220,9 +416,11 @@ impl OrphanStreamRegistry {
             }
             // A duplicate registration replaces the earlier orphan, as before.
             Entry::Occupied(mut occupied) => {
+                self.take_failed_tombstone(&key);
                 occupied.insert(Slot::Orphan(handle, Instant::now()));
             }
             Entry::Vacant(vacant) => {
+                self.take_failed_tombstone(&key);
                 // Its claimant gave up (`abandon_claim`) and nobody has claimed
                 // the key since (a new claim clears the mark): cancel the
                 // stream rather than park an orphan nobody can claim.
@@ -257,10 +455,17 @@ impl OrphanStreamRegistry {
     ///
     /// # Errors
     ///
-    /// Returns `OrphanStreamError::AlreadyClaimed` if another caller already
-    /// claimed this stream (deduplication).
-    /// Returns `OrphanStreamError::Timeout` if the stream doesn't arrive within
-    /// the timeout period.
+    /// - `OrphanStreamError::AlreadyClaimed` if another caller already claimed
+    ///   this stream (deduplication).
+    /// - `OrphanStreamError::Timeout` if the stream does not arrive within the
+    ///   timeout period.
+    /// - `OrphanStreamError::Refused` if the transport refused or aborted the
+    ///   inbound stream before announcement.
+    /// - `OrphanStreamError::Disconnected` if the peer's connection dropped
+    ///   while waiting for the stream.
+    /// - `OrphanStreamError::WaiterCancelled` if the waiter channel closed
+    ///   locally.
+    ///
     /// `peer_addr` is the remote address of the peer that sent this stream,
     /// used to scope lookups and prevent StreamId collisions across peers.
     pub async fn claim_or_wait(
@@ -287,9 +492,18 @@ impl OrphanStreamRegistry {
             }
         }
 
-        // Take the orphan, or park a waiter, under the key's entry lock — the
-        // same lock `register_orphan` holds, so the two cannot miss each
-        // other (#5731).
+        // Snapshot the peer's current connection generation before taking the
+        // slot lock so a drop of an older connection does not cancel this
+        // waiter.
+        let peer_gen = self
+            .peer_conns
+            .get(&peer_addr)
+            .map(|state| state.latest_gen)
+            .unwrap_or(0);
+
+        // Take the orphan, observe a fail-fast tombstone, or park a waiter,
+        // under the key's entry lock (the same lock `register_orphan` and
+        // `fail_stream` hold, so the two cannot miss each other; #5731).
         let slot = self.slots.entry(key);
         // This claim wants the stream: a mark left by an earlier abandoned
         // claim of the same key no longer applies. Cleared under the entry
@@ -298,6 +512,7 @@ impl OrphanStreamRegistry {
         self.abandoned.remove(&key);
         let rx = match slot {
             Entry::Occupied(occupied) if matches!(occupied.get(), Slot::Orphan(..)) => {
+                self.take_failed_tombstone(&key);
                 let Slot::Orphan(handle, _) = occupied.remove() else {
                     unreachable!("the match guard checked for an orphan");
                 };
@@ -312,7 +527,7 @@ impl OrphanStreamRegistry {
             // `claimed_streams` dedup, which `gc_expired`'s wholesale clear of
             // that map makes possible. Never displace it: that claimant keeps
             // the stream, and this one is the duplicate.
-            Entry::Occupied(occupied) if matches!(occupied.get(), Slot::Waiter(tx) if !tx.is_closed()) =>
+            Entry::Occupied(occupied) if matches!(occupied.get(), Slot::Waiter(tx, _) if !tx.is_closed()) =>
             {
                 tracing::debug!(
                     %peer_addr,
@@ -322,15 +537,37 @@ impl OrphanStreamRegistry {
                 return Err(OrphanStreamError::AlreadyClaimed);
             }
             // A dead waiter, left by a claim whose future was dropped
-            // mid-wait: replace it.
+            // mid-wait: check for a fail-fast tombstone, else replace it.
             Entry::Occupied(mut occupied) => {
+                if let Some((err, _)) = self.take_failed_tombstone(&key) {
+                    occupied.remove();
+                    self.claimed_streams.remove(&key);
+                    tracing::debug!(
+                        %peer_addr,
+                        stream_id = %stream_id,
+                        error = %err,
+                        "Failing stream claim immediately from transport tombstone"
+                    );
+                    return Err(err);
+                }
                 let (tx, rx) = oneshot::channel();
-                occupied.insert(Slot::Waiter(tx));
+                occupied.insert(Slot::Waiter(tx, peer_gen));
                 rx
             }
             Entry::Vacant(vacant) => {
+                if let Some((err, _)) = self.take_failed_tombstone(&key) {
+                    drop(vacant);
+                    self.claimed_streams.remove(&key);
+                    tracing::debug!(
+                        %peer_addr,
+                        stream_id = %stream_id,
+                        error = %err,
+                        "Failing stream claim immediately from transport tombstone"
+                    );
+                    return Err(err);
+                }
                 let (tx, rx) = oneshot::channel();
-                vacant.insert(Slot::Waiter(tx));
+                vacant.insert(Slot::Waiter(tx, peer_gen));
                 rx
             }
         };
@@ -344,18 +581,28 @@ impl OrphanStreamRegistry {
 
         // Wait with timeout. `rx` is borrowed, not moved, so that on timeout
         // we can close it and pick up a handle `register_orphan` sent in the
-        // instant after the timer fired — otherwise that handle is dropped
-        // with the receiver and the stream is lost. Closing also makes our
-        // waiter read as closed, which `remove_waiter` relies on.
+        // instant after the timer fired; otherwise that handle is dropped with
+        // the receiver and the stream is lost. Closing also makes our waiter
+        // read as closed, which `remove_waiter` relies on.
         let mut rx = rx;
         match tokio::time::timeout(timeout, &mut rx).await {
-            Ok(Ok(handle)) => {
+            Ok(Ok(Ok(handle))) => {
                 tracing::debug!(
                     %peer_addr,
                     stream_id = %stream_id,
                     "Stream arrived while waiting"
                 );
                 Ok(handle)
+            }
+            Ok(Ok(Err(err))) => {
+                self.claimed_streams.remove(&key);
+                tracing::debug!(
+                    %peer_addr,
+                    stream_id = %stream_id,
+                    error = %err,
+                    "Stream claim failed fast while waiting"
+                );
+                Err(err)
             }
             Ok(Err(_)) => {
                 // Sender was dropped (shouldn't happen in normal operation)
@@ -372,13 +619,26 @@ impl OrphanStreamRegistry {
             Err(_) => {
                 // Timeout expired
                 rx.close();
-                if let Ok(handle) = rx.try_recv() {
-                    tracing::debug!(
-                        %peer_addr,
-                        stream_id = %stream_id,
-                        "Stream arrived as the claim timed out"
-                    );
-                    return Ok(handle);
+                match rx.try_recv() {
+                    Ok(Ok(handle)) => {
+                        tracing::debug!(
+                            %peer_addr,
+                            stream_id = %stream_id,
+                            "Stream arrived as the claim timed out"
+                        );
+                        return Ok(handle);
+                    }
+                    Ok(Err(err)) => {
+                        self.claimed_streams.remove(&key);
+                        tracing::debug!(
+                            %peer_addr,
+                            stream_id = %stream_id,
+                            error = %err,
+                            "Stream failed fast as the claim timed out"
+                        );
+                        return Err(err);
+                    }
+                    Err(_) => {}
                 }
                 self.remove_waiter(&key);
                 // Remove our claim so a retry is possible
@@ -403,7 +663,7 @@ impl OrphanStreamRegistry {
     fn remove_waiter(&self, key: &StreamKey) {
         self.slots.remove_if(
             key,
-            |_, slot| matches!(slot, Slot::Waiter(tx) if tx.is_closed()),
+            |_, slot| matches!(slot, Slot::Waiter(tx, _) if tx.is_closed()),
         );
     }
 
@@ -422,11 +682,12 @@ impl OrphanStreamRegistry {
     /// Cancel the unclaimed orphans among `streams` from `peer_addr` when the
     /// connection that received them is gone. Each is matched by buffer, so
     /// a stream with the same key from another connection is left alone, as
-    /// are claimed streams and waiters. A cancelled orphan stays in place
-    /// until the next `gc_expired` (within its 5 s interval), so a claim in
-    /// that window gets it already cancelled instead of parking a waiter
-    /// until the claim timeout; its buffer is held, uncharged, for that
-    /// window.
+    /// are claimed streams. Parked waiters belonging to the dropped connection
+    /// are woken separately by [`Self::cancel_peer_waiters`]. A cancelled
+    /// orphan stays in place until the next `gc_expired` (within its 5 s
+    /// interval), so a claim in that window gets it already cancelled instead
+    /// of parking a waiter until the claim timeout; its buffer is held,
+    /// uncharged, for that window.
     pub fn cancel_unclaimed(
         &self,
         peer_addr: SocketAddr,
@@ -474,7 +735,7 @@ impl OrphanStreamRegistry {
                 // A claim removes its own waiter when it times out or is
                 // cancelled, but not when its future is dropped mid-wait
                 // (task abort, shutdown). Collect those dead waiters here.
-                Slot::Waiter(tx) => !tx.is_closed(),
+                Slot::Waiter(tx, _) => !tx.is_closed(),
             });
 
         // Also prune claimed_streams to prevent unbounded growth.
@@ -489,6 +750,20 @@ impl OrphanStreamRegistry {
         // A stream not yet arrived for an abandoned claim is not coming.
         self.abandoned
             .retain(|_, at| now.duration_since(*at) <= ORPHAN_STREAM_TIMEOUT);
+
+        // Expire old fail-fast tombstones so the map stays bounded in age.
+        let mut removed_failed = 0usize;
+        self.failed_streams.retain(|_, (_, at)| {
+            let keep = now.duration_since(*at) <= ORPHAN_STREAM_TIMEOUT;
+            if !keep {
+                removed_failed += 1;
+            }
+            keep
+        });
+        if removed_failed > 0 {
+            self.failed_streams_size
+                .fetch_sub(removed_failed, Ordering::Relaxed);
+        }
 
         if expired_count > 0 {
             tracing::info!(
@@ -512,7 +787,7 @@ impl OrphanStreamRegistry {
     pub fn waiter_count(&self) -> usize {
         self.slots
             .iter()
-            .filter(|slot| matches!(slot.value(), Slot::Waiter(_)))
+            .filter(|slot| matches!(slot.value(), Slot::Waiter(..)))
             .count()
     }
 
@@ -522,7 +797,7 @@ impl OrphanStreamRegistry {
     #[cfg(test)]
     pub fn drop_waiters(&self) {
         self.slots
-            .retain(|_, slot| !matches!(slot, Slot::Waiter(_)));
+            .retain(|_, slot| !matches!(slot, Slot::Waiter(..)));
     }
 
     /// Start the background GC task for expired orphan streams.
@@ -567,12 +842,24 @@ impl crate::transport::InboundStreamRegistry for OrphanStreamRegistry {
         self.register_orphan(peer_addr, stream_id, stream);
     }
 
+    fn fail_inbound_stream(&self, peer_addr: SocketAddr, stream_id: StreamId) {
+        self.fail_stream(peer_addr, stream_id, OrphanStreamError::Refused);
+    }
+
+    fn register_connection(&self, peer_addr: SocketAddr) -> u64 {
+        OrphanStreamRegistry::register_connection(self, peer_addr)
+    }
+
     fn cancel_unclaimed_streams(
         &self,
         peer_addr: SocketAddr,
         streams: &mut dyn Iterator<Item = (StreamId, StreamIdentity)>,
     ) {
         self.cancel_unclaimed(peer_addr, streams);
+    }
+
+    fn cancel_peer_waiters(&self, peer_addr: SocketAddr, conn_gen: u64) {
+        OrphanStreamRegistry::cancel_peer_waiters(self, peer_addr, conn_gen);
     }
 }
 
@@ -591,6 +878,10 @@ pub enum OrphanStreamError {
     WaiterCancelled,
     /// Stream was already claimed by another caller (deduplication).
     AlreadyClaimed,
+    /// Inbound stream was refused or failed by the transport before registration.
+    Refused,
+    /// Peer connection closed before the expected stream arrived.
+    Disconnected,
 }
 
 impl std::fmt::Display for OrphanStreamError {
@@ -599,6 +890,8 @@ impl std::fmt::Display for OrphanStreamError {
             OrphanStreamError::Timeout => write!(f, "timeout waiting for stream"),
             OrphanStreamError::WaiterCancelled => write!(f, "stream waiter was cancelled"),
             OrphanStreamError::AlreadyClaimed => write!(f, "stream already claimed (duplicate)"),
+            OrphanStreamError::Refused => write!(f, "inbound stream was refused by transport"),
+            OrphanStreamError::Disconnected => write!(f, "peer disconnected before stream arrived"),
         }
     }
 }
@@ -1084,7 +1377,9 @@ mod tests {
 
         let (tx, rx) = oneshot::channel();
         drop(rx);
-        registry.slots.insert((addr, stream_id), Slot::Waiter(tx));
+        registry
+            .slots
+            .insert((addr, stream_id), Slot::Waiter(tx, 0));
 
         registry.register_test_orphan(addr, stream_id, make_test_handle(stream_id));
         assert_eq!(registry.waiter_count(), 0);
@@ -1117,13 +1412,13 @@ mod tests {
         drop(dead_rx);
         registry
             .slots
-            .insert((addr, dead_id), Slot::Waiter(dead_tx));
+            .insert((addr, dead_id), Slot::Waiter(dead_tx, 0));
 
         let live_id = StreamId::next();
         let (live_tx, _live_rx) = oneshot::channel();
         registry
             .slots
-            .insert((addr, live_id), Slot::Waiter(live_tx));
+            .insert((addr, live_id), Slot::Waiter(live_tx, 0));
 
         registry.remove_waiter(&(addr, live_id));
         assert_eq!(
@@ -1170,5 +1465,324 @@ mod tests {
         assert!(result_b.is_ok());
 
         assert_eq!(registry.orphan_count(), 0);
+    }
+
+    /// `fail_stream` wakes an already-parked waiter immediately with the typed
+    /// error AND tombstones a not-yet-claimed stream so a late companion
+    /// `ShortMessage` fails fast instead of waiting out `STREAM_CLAIM_TIMEOUT`,
+    /// while capping the tombstone table at `MAX_FAILED_STREAMS`.
+    #[tokio::test]
+    async fn fail_stream_wakes_parked_waiter_and_tombstones_late_claim_bounded() {
+        let registry = std::sync::Arc::new(OrphanStreamRegistry::new());
+        let addr = dummy_addr();
+
+        // 1. Parked waiter wakes immediately with Refused.
+        let parked_id = StreamId::next();
+        let reg_clone = registry.clone();
+        let waiter = tokio::spawn(async move {
+            reg_clone
+                .claim_or_wait(addr, parked_id, STREAM_CLAIM_TIMEOUT)
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while registry.waiter_count() != 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("waiter must register");
+
+        registry.fail_stream(addr, parked_id, OrphanStreamError::Refused);
+        let res = tokio::time::timeout(Duration::from_secs(1), waiter)
+            .await
+            .expect("fail_stream must wake parked waiter promptly")
+            .expect("join");
+        assert!(matches!(res, Err(OrphanStreamError::Refused)));
+        assert_eq!(registry.waiter_count(), 0);
+
+        // 2. Refusal arriving BEFORE metadata records a tombstone; subsequent
+        //    claim_or_wait fails immediately without parking.
+        let early_refused_id = StreamId::next();
+        registry.fail_stream(addr, early_refused_id, OrphanStreamError::Refused);
+        let res = tokio::time::timeout(
+            Duration::from_secs(1),
+            registry.claim_or_wait(addr, early_refused_id, STREAM_CLAIM_TIMEOUT),
+        )
+        .await
+        .expect("tombstone must fail late claim immediately");
+        assert!(matches!(res, Err(OrphanStreamError::Refused)));
+        assert_eq!(registry.waiter_count(), 0);
+
+        // 3. Existing orphan is NOT disturbed by a duplicate fail_stream.
+        let existing_id = StreamId::next();
+        let handle = make_test_handle(existing_id);
+        registry.register_test_orphan(addr, existing_id, handle.clone());
+        registry.fail_stream(addr, existing_id, OrphanStreamError::Refused);
+        assert!(
+            !handle.is_cancelled(),
+            "fail_stream must not cancel an already-registered orphan"
+        );
+        let claimed = registry
+            .claim_or_wait(addr, existing_id, Duration::from_secs(1))
+            .await;
+        assert!(claimed.is_ok());
+
+        // 4. Tombstone capacity is strictly bounded by MAX_FAILED_STREAMS.
+        let bounded_reg = OrphanStreamRegistry::new();
+        for _ in 0..(MAX_FAILED_STREAMS + 128) {
+            bounded_reg.fail_stream(addr, StreamId::next(), OrphanStreamError::Refused);
+        }
+        assert_eq!(
+            bounded_reg.failed_streams.len(),
+            MAX_FAILED_STREAMS,
+            "failed_streams tombstone map must stay capped at MAX_FAILED_STREAMS"
+        );
+    }
+
+    /// Dropping an old connection wakes waiters registered on that connection
+    /// with `Disconnected` immediately, WITHOUT cancelling waiters registered
+    /// after a fast reconnect on the same `SocketAddr`.
+    #[tokio::test]
+    async fn cancel_peer_waiters_wakes_dropped_conn_without_cancelling_reconnected_waiter() {
+        let registry = std::sync::Arc::new(OrphanStreamRegistry::new());
+        let addr = dummy_addr();
+
+        // Connection 1 attaches and registers a waiter.
+        let gen1 = registry.register_connection(addr);
+        let stream1 = StreamId::next();
+        let reg1 = registry.clone();
+        let waiter1 = tokio::spawn(async move {
+            reg1.claim_or_wait(addr, stream1, STREAM_CLAIM_TIMEOUT)
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while registry.waiter_count() != 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("waiter1 must register");
+
+        // Fast reconnect on the SAME SocketAddr before connection 1 drops.
+        let gen2 = registry.register_connection(addr);
+        assert!(gen2 > gen1);
+        let stream2 = StreamId::next();
+        let reg2 = registry.clone();
+        let waiter2 = tokio::spawn(async move {
+            reg2.claim_or_wait(addr, stream2, STREAM_CLAIM_TIMEOUT)
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while registry.waiter_count() != 2 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("waiter2 must register");
+
+        // Connection 1 drops: waiter1 must wake immediately with Disconnected,
+        // while waiter2 (from connection 2) MUST survive and receive its stream.
+        registry.cancel_peer_waiters(addr, gen1);
+        let res1 = tokio::time::timeout(Duration::from_secs(1), waiter1)
+            .await
+            .expect("old connection's waiter must wake promptly")
+            .expect("join waiter1");
+        assert!(matches!(res1, Err(OrphanStreamError::Disconnected)));
+        assert_eq!(
+            registry.waiter_count(),
+            1,
+            "reconnected connection's waiter must stay parked"
+        );
+
+        let handle2 = make_test_handle(stream2);
+        registry.register_test_orphan(addr, stream2, handle2);
+        let res2 = tokio::time::timeout(Duration::from_secs(1), waiter2)
+            .await
+            .expect("reconnected connection's waiter must receive its stream")
+            .expect("join waiter2");
+        assert!(res2.is_ok());
+
+        // Connection 2 drops with a new waiter parked -> wakes with Disconnected
+        // and cleans up peer_conns entry completely.
+        let stream3 = StreamId::next();
+        let reg3 = registry.clone();
+        let waiter3 = tokio::spawn(async move {
+            reg3.claim_or_wait(addr, stream3, STREAM_CLAIM_TIMEOUT)
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while registry.waiter_count() != 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("waiter3 must register");
+
+        registry.cancel_peer_waiters(addr, gen2);
+        let res3 = tokio::time::timeout(Duration::from_secs(1), waiter3)
+            .await
+            .expect("connection 2 waiter must wake promptly on drop")
+            .expect("join waiter3");
+        assert!(matches!(res3, Err(OrphanStreamError::Disconnected)));
+        assert!(
+            !registry.peer_conns.contains_key(&addr),
+            "peer_conns entry must be removed once active_conns reaches 0"
+        );
+    }
+
+    /// Out-of-order / `hold_native` coexistence: when C1 (gen=1) and C2 (gen=2)
+    /// coexist on the same `SocketAddr`, a waiter registered on C1 is tagged
+    /// with `latest_gen = 2`. Dropping C2 first must NOT falsely cancel C1's
+    /// live waiter, and dropping C1 later (when `remaining_active == 0`) MUST
+    /// wake that waiter immediately instead of hanging for 60s. Other peers'
+    /// waiters must never be affected.
+    #[tokio::test]
+    async fn cancel_peer_waiters_handles_hold_native_out_of_order_drop_and_isolates_peers() {
+        let registry = std::sync::Arc::new(OrphanStreamRegistry::new());
+        let addr = dummy_addr();
+        let other_addr = dummy_addr_2();
+
+        let gen_c1 = registry.register_connection(addr);
+        let gen_c2 = registry.register_connection(addr);
+        let gen_other = registry.register_connection(other_addr);
+        assert!(gen_c2 > gen_c1);
+
+        // Waiter on C1 arrives while C2 is held beside C1 (tagged with latest_gen=gen_c2).
+        let c1_stream = StreamId::next();
+        let reg1 = registry.clone();
+        let c1_waiter = tokio::spawn(async move {
+            reg1.claim_or_wait(addr, c1_stream, STREAM_CLAIM_TIMEOUT)
+                .await
+        });
+
+        // Unrelated peer's waiter must never be touched.
+        let other_stream = StreamId::next();
+        let reg_other = registry.clone();
+        let other_waiter = tokio::spawn(async move {
+            reg_other
+                .claim_or_wait(other_addr, other_stream, STREAM_CLAIM_TIMEOUT)
+                .await
+        });
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while registry.waiter_count() != 2 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("both waiters must register");
+
+        // C2 (newest coexisting conn) drops first while C1 is still alive:
+        // C1's waiter must survive!
+        registry.cancel_peer_waiters(addr, gen_c2);
+        tokio::task::yield_now().await;
+        assert_eq!(
+            registry.waiter_count(),
+            2,
+            "dropping newer coexisting C2 must not cancel C1's live waiter"
+        );
+
+        // Now C1 (last live connection for `addr`) drops: C1's waiter MUST wake
+        // immediately with Disconnected even though its tag was gen_c2 > gen_c1.
+        registry.cancel_peer_waiters(addr, gen_c1);
+        let res = tokio::time::timeout(Duration::from_secs(1), c1_waiter)
+            .await
+            .expect("dropping last connection C1 must wake waiters tagged under latest_gen")
+            .expect("join c1_waiter");
+        assert!(matches!(res, Err(OrphanStreamError::Disconnected)));
+        assert!(!registry.peer_conns.contains_key(&addr));
+
+        // Retry on the same key after Disconnected must be allowed (claimed_streams cleared).
+        let retry_handle = make_test_handle(c1_stream);
+        registry.register_test_orphan(addr, c1_stream, retry_handle);
+        assert!(
+            registry
+                .claim_or_wait(addr, c1_stream, Duration::from_secs(1))
+                .await
+                .is_ok(),
+            "claim_or_wait must clear claimed_streams on Disconnected so retries work"
+        );
+
+        // Other peer's waiter is still untouched and receives its stream.
+        assert_eq!(registry.waiter_count(), 1);
+        registry.register_test_orphan(other_addr, other_stream, make_test_handle(other_stream));
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), other_waiter)
+                .await
+                .expect("other peer waiter wakes")
+                .expect("join other_waiter")
+                .is_ok()
+        );
+        registry.cancel_peer_waiters(other_addr, gen_other);
+    }
+
+    /// Tombstone lifecycle: `fail_stream` does NOT refresh an existing
+    /// tombstone's timestamp, `gc_expired` sweeps expired tombstones and keeps
+    /// `failed_streams_size` accurate, `register_orphan` clears a stale
+    /// tombstone, dead waiters get replaced by a tombstone, and retries after
+    /// `Refused` succeed.
+    #[tokio::test(start_paused = true)]
+    async fn failed_stream_tombstone_gc_no_refresh_dead_waiter_and_retry() {
+        let registry = OrphanStreamRegistry::new();
+        let addr = dummy_addr();
+
+        // 1. Tombstone is NOT refreshed by duplicate fail_stream calls and expires via gc_expired.
+        let sid_expire = StreamId::next();
+        registry.fail_stream(addr, sid_expire, OrphanStreamError::Refused);
+        assert_eq!(registry.failed_streams_size.load(Ordering::Relaxed), 1);
+
+        tokio::time::advance(ORPHAN_STREAM_TIMEOUT / 2).await;
+        // Repeated refusal (e.g. duplicate fragment) must NOT extend TTL.
+        registry.fail_stream(addr, sid_expire, OrphanStreamError::Refused);
+        assert_eq!(registry.failed_streams_size.load(Ordering::Relaxed), 1);
+
+        tokio::time::advance(ORPHAN_STREAM_TIMEOUT / 2 + Duration::from_secs(1)).await;
+        registry.gc_expired();
+        assert!(
+            !registry.failed_streams.contains_key(&(addr, sid_expire)),
+            "tombstone must expire after original ORPHAN_STREAM_TIMEOUT without being refreshed"
+        );
+        assert_eq!(registry.failed_streams_size.load(Ordering::Relaxed), 0);
+
+        // 2. register_orphan clears a stale tombstone and decrements failed_streams_size.
+        let sid_clear = StreamId::next();
+        registry.fail_stream(addr, sid_clear, OrphanStreamError::Refused);
+        assert_eq!(registry.failed_streams_size.load(Ordering::Relaxed), 1);
+        registry.register_test_orphan(addr, sid_clear, make_test_handle(sid_clear));
+        assert_eq!(registry.failed_streams_size.load(Ordering::Relaxed), 0);
+        assert!(
+            registry
+                .claim_or_wait(addr, sid_clear, Duration::from_secs(1))
+                .await
+                .is_ok()
+        );
+
+        // 3. Dead waiter in slots is removed and replaced with a tombstone.
+        let sid_dead = StreamId::next();
+        let (dead_tx, dead_rx) = oneshot::channel();
+        drop(dead_rx);
+        registry
+            .slots
+            .insert((addr, sid_dead), Slot::Waiter(dead_tx, 0));
+        registry.fail_stream(addr, sid_dead, OrphanStreamError::Refused);
+        assert_eq!(registry.waiter_count(), 0);
+        assert_eq!(registry.failed_streams_size.load(Ordering::Relaxed), 1);
+        assert!(matches!(
+            registry
+                .claim_or_wait(addr, sid_dead, Duration::from_secs(1))
+                .await,
+            Err(OrphanStreamError::Refused)
+        ));
+        assert_eq!(registry.failed_streams_size.load(Ordering::Relaxed), 0);
+
+        // 4. Retry on sid_dead after Refused succeeds (claimed_streams was cleared).
+        registry.register_test_orphan(addr, sid_dead, make_test_handle(sid_dead));
+        assert!(
+            registry
+                .claim_or_wait(addr, sid_dead, Duration::from_secs(1))
+                .await
+                .is_ok(),
+            "claim_or_wait must clear claimed_streams on Refused so retries work"
+        );
     }
 }

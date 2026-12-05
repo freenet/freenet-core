@@ -670,6 +670,305 @@ where
         .and(LevelFilter::WARN)
 }
 
+thread_local! {
+    /// Per-event rate-limit decision shared across all sinks (`main`, `error`,
+    /// `console`) during one synchronous `Subscriber::event(&event)` dispatch.
+    ///
+    /// `None` means no accepting sink has evaluated the rate limiters for the
+    /// current event yet; `Some(bool)` caches the decision so sibling sinks
+    /// that also accept the same event share it without spending a second
+    /// token. Reset on exit from `EventScopeResetSubscriber::event` via a
+    /// panic-safe drop guard.
+    static EVENT_RATE_DECISION: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Drop guard that restores the previous `EVENT_RATE_DECISION` when a
+/// `Subscriber::event` call returns (or unwinds), supporting reentrant logging.
+struct EventRateDecisionGuard {
+    prev: Option<bool>,
+}
+
+impl EventRateDecisionGuard {
+    fn enter() -> Self {
+        let prev = EVENT_RATE_DECISION.with(|cell| cell.replace(None));
+        Self { prev }
+    }
+}
+
+impl Drop for EventRateDecisionGuard {
+    fn drop(&mut self) {
+        EVENT_RATE_DECISION.with(|cell| cell.set(self.prev));
+    }
+}
+
+/// Thin wrapper `Subscriber` that brackets every `Subscriber::event` dispatch
+/// with [`EventRateDecisionGuard`] so sibling [`RateLimitedSink`] layers share
+/// one rate-limit token per emitted event.
+struct EventScopeResetSubscriber<S> {
+    inner: S,
+}
+
+impl<S> EventScopeResetSubscriber<S> {
+    fn new(inner: S) -> Self {
+        Self { inner }
+    }
+}
+
+impl<S: tracing::Subscriber> tracing::Subscriber for EventScopeResetSubscriber<S> {
+    fn on_register_dispatch(&self, subscriber: &tracing::Dispatch) {
+        self.inner.on_register_dispatch(subscriber);
+    }
+
+    fn register_callsite(
+        &self,
+        metadata: &'static tracing::Metadata<'static>,
+    ) -> tracing::subscriber::Interest {
+        self.inner.register_callsite(metadata)
+    }
+
+    fn max_level_hint(&self) -> Option<LevelFilter> {
+        self.inner.max_level_hint()
+    }
+
+    fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+        self.inner.enabled(metadata)
+    }
+
+    fn new_span(&self, span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        self.inner.new_span(span)
+    }
+
+    fn record(&self, span: &tracing::span::Id, values: &tracing::span::Record<'_>) {
+        self.inner.record(span, values);
+    }
+
+    fn record_follows_from(&self, span: &tracing::span::Id, follows: &tracing::span::Id) {
+        self.inner.record_follows_from(span, follows);
+    }
+
+    fn event_enabled(&self, event: &tracing::Event<'_>) -> bool {
+        self.inner.event_enabled(event)
+    }
+
+    fn event(&self, event: &tracing::Event<'_>) {
+        let _guard = EventRateDecisionGuard::enter();
+        self.inner.event(event);
+    }
+
+    fn enter(&self, span: &tracing::span::Id) {
+        self.inner.enter(span);
+    }
+
+    fn exit(&self, span: &tracing::span::Id) {
+        self.inner.exit(span);
+    }
+
+    fn clone_span(&self, id: &tracing::span::Id) -> tracing::span::Id {
+        self.inner.clone_span(id)
+    }
+
+    fn drop_span(&self, id: tracing::span::Id) {
+        #[allow(deprecated)]
+        self.inner.drop_span(id);
+    }
+
+    fn try_close(&self, id: tracing::span::Id) -> bool {
+        self.inner.try_close(id)
+    }
+
+    fn current_span(&self) -> tracing_core::span::Current {
+        self.inner.current_span()
+    }
+
+    unsafe fn downcast_raw(&self, id: std::any::TypeId) -> Option<*const ()> {
+        // SAFETY: delegates directly to `self.inner.downcast_raw` with the same TypeId contract.
+        unsafe { self.inner.downcast_raw(id) }
+    }
+}
+
+/// Sink-layer wrapper that enforces shared per-callsite and global event rate
+/// limiting inside `on_event`, AFTER the layer's own per-layer `EnvFilter` has
+/// accepted the event.
+///
+/// Why rate-limit inside `on_event` behind each layer's per-layer `EnvFilter`:
+/// 1. Every `EnvFilter` stays directly attached to `Registry` (no detached
+///    filters, no nested `.with_filter(...)`, no global `Layer` ahead of PLFs),
+///    so span-scoped `RUST_LOG` directives (e.g. `off,[probe]=info`) work.
+/// 2. Statically disabled spans (`debug_span!`/`trace_span!`) and suppressed
+///    events (`moka=off` INFO) cache `Interest::never()` and never reach
+///    `on_new_span` or `on_event`.
+/// 3. Enabled spans (`on_new_span`) never touch either rate limiter, so
+///    high-frequency `info_span!` creation spends zero tokens and preserves
+///    span fields on child events.
+/// 4. Events that pass any sink's `EnvFilter` evaluate `per_callsite` and
+///    `rate_limiter` once per event via `EVENT_RATE_DECISION`, so a shared
+///    `WARN`/`ERROR` written to `main`, `error`, and `console` spends exactly
+///    one token and cannot be bypassed by `Interest::always()` callsite caching
+///    (#4251/#4273).
+struct RateLimitedSink<L> {
+    inner: L,
+    rate_limiter: crate::util::rate_limit_layer::RateLimiter,
+    per_callsite: Option<crate::util::rate_limit_layer::PerCallsiteRateLimiter>,
+}
+
+impl<L> RateLimitedSink<L> {
+    fn new(
+        inner: L,
+        rate_limiter: crate::util::rate_limit_layer::RateLimiter,
+        per_callsite: Option<crate::util::rate_limit_layer::PerCallsiteRateLimiter>,
+    ) -> Self {
+        Self {
+            inner,
+            rate_limiter,
+            per_callsite,
+        }
+    }
+
+    fn allow_event(&self, meta: &tracing::Metadata<'_>) -> bool {
+        EVENT_RATE_DECISION.with(|cell| {
+            if let Some(decision) = cell.get() {
+                return decision;
+            }
+            let allowed = self
+                .per_callsite
+                .as_ref()
+                .map(|pc| pc.should_allow(meta))
+                .unwrap_or(true)
+                && self.rate_limiter.should_allow();
+            cell.set(Some(allowed));
+            allowed
+        })
+    }
+}
+
+impl<S, L> tracing_subscriber::Layer<S> for RateLimitedSink<L>
+where
+    S: tracing::Subscriber,
+    L: tracing_subscriber::Layer<S>,
+{
+    fn on_register_dispatch(&self, subscriber: &tracing::Dispatch) {
+        self.inner.on_register_dispatch(subscriber);
+    }
+
+    fn on_layer(&mut self, subscriber: &mut S) {
+        self.inner.on_layer(subscriber);
+    }
+
+    fn register_callsite(
+        &self,
+        metadata: &'static tracing::Metadata<'static>,
+    ) -> tracing::subscriber::Interest {
+        self.inner.register_callsite(metadata)
+    }
+
+    fn enabled(
+        &self,
+        metadata: &tracing::Metadata<'_>,
+        ctx: tracing_subscriber::layer::Context<'_, S>,
+    ) -> bool {
+        self.inner.enabled(metadata, ctx)
+    }
+
+    fn on_new_span(
+        &self,
+        attrs: &tracing::span::Attributes<'_>,
+        id: &tracing::span::Id,
+        ctx: tracing_subscriber::layer::Context<'_, S>,
+    ) {
+        self.inner.on_new_span(attrs, id, ctx);
+    }
+
+    fn max_level_hint(&self) -> Option<LevelFilter> {
+        self.inner.max_level_hint()
+    }
+
+    fn on_record(
+        &self,
+        span: &tracing::span::Id,
+        values: &tracing::span::Record<'_>,
+        ctx: tracing_subscriber::layer::Context<'_, S>,
+    ) {
+        self.inner.on_record(span, values, ctx);
+    }
+
+    fn on_follows_from(
+        &self,
+        span: &tracing::span::Id,
+        follows: &tracing::span::Id,
+        ctx: tracing_subscriber::layer::Context<'_, S>,
+    ) {
+        self.inner.on_follows_from(span, follows, ctx);
+    }
+
+    fn event_enabled(
+        &self,
+        event: &tracing::Event<'_>,
+        ctx: tracing_subscriber::layer::Context<'_, S>,
+    ) -> bool {
+        self.inner.event_enabled(event, ctx)
+    }
+
+    fn on_event(&self, event: &tracing::Event<'_>, ctx: tracing_subscriber::layer::Context<'_, S>) {
+        if self.allow_event(event.metadata()) {
+            self.inner.on_event(event, ctx);
+        }
+    }
+
+    fn on_enter(&self, id: &tracing::span::Id, ctx: tracing_subscriber::layer::Context<'_, S>) {
+        self.inner.on_enter(id, ctx);
+    }
+
+    fn on_exit(&self, id: &tracing::span::Id, ctx: tracing_subscriber::layer::Context<'_, S>) {
+        self.inner.on_exit(id, ctx);
+    }
+
+    fn on_close(&self, id: tracing::span::Id, ctx: tracing_subscriber::layer::Context<'_, S>) {
+        self.inner.on_close(id, ctx);
+    }
+
+    fn on_id_change(
+        &self,
+        old: &tracing::span::Id,
+        new: &tracing::span::Id,
+        ctx: tracing_subscriber::layer::Context<'_, S>,
+    ) {
+        self.inner.on_id_change(old, new, ctx);
+    }
+
+    unsafe fn downcast_raw(&self, id: std::any::TypeId) -> Option<*const ()> {
+        // SAFETY: delegates directly to `self.inner.downcast_raw` with the same TypeId contract.
+        unsafe { self.inner.downcast_raw(id) }
+    }
+}
+
+/// Build the dynamic rate-limiting filter used by the single-layer stdout tracer.
+///
+/// Must be combined AFTER a single non-nested `EnvFilter` via `FilterExt::and`
+/// so statically disabled spans and suppressed events cache `Interest::never()`
+/// and never touch the rate limiters.
+///
+/// Non-events (spans such as `info_span!` and `#[instrument]`) always bypass
+/// rate limiting so zero-output spans never burn per-callsite or global event
+/// tokens and never strip span context from child WARN/ERROR events.
+fn build_rate_filter<S>(
+    rate_limiter: crate::util::rate_limit_layer::RateLimiter,
+    per_callsite: Option<crate::util::rate_limit_layer::PerCallsiteRateLimiter>,
+) -> tracing_subscriber::filter::DynFilterFn<
+    S,
+    impl Fn(&tracing::Metadata<'_>, &tracing_subscriber::layer::Context<'_, S>) -> bool,
+> {
+    tracing_subscriber::filter::DynFilterFn::new(move |meta, _cx| {
+        if !meta.is_event() {
+            return true;
+        }
+        per_callsite
+            .as_ref()
+            .map(|pc| pc.should_allow(meta))
+            .unwrap_or(true)
+            && rate_limiter.should_allow()
+    })
+}
+
 pub fn init_tracer(
     level: Option<LevelFilter>,
     _endpoint: Option<String>,
@@ -846,55 +1145,59 @@ pub fn init_tracer(
                 ));
             }
 
-            // Apply rate limiting as a global filter if enabled.
-            //
-            // We MUST use `DynFilterFn` here, NOT `filter_fn`. The latter
-            // assumes the closure is callsite-cacheable (no Context arg)
-            // and so calls `callsite_enabled` ONCE per callsite, caching
-            // the first result as `Interest::always`/`never`. That makes
-            // every stateful rate-limit filter a no-op for the second and
-            // subsequent events from the same macro — exactly the bug
-            // that let issue #4251 spam slip past the pre-existing global
-            // `RateLimiter`. `DynFilterFn` defaults to `Interest::sometimes`,
-            // so `enabled` is invoked per event. (Caught by codex review on
-            // PR #4273 — see the PR thread.)
+            // Apply rate limiting inside each sink (`RateLimitedSink`) behind
+            // its own per-layer `EnvFilter`, coordinated by
+            // `EventScopeResetSubscriber` so a shared WARN/ERROR event spends
+            // exactly one token across `main_layer`, `error_layer`, and
+            // `console_layer`. See `RateLimitedSink` docs for why this avoids
+            // detached `EnvFilter`s, global `Layer` span enablement, and
+            // nested `.with_filter(...)` issues.
             if let Some(rate_limiter) = rate_limiter.clone() {
                 let per_callsite = per_callsite_limiter.clone();
-                let rate_filter = tracing_subscriber::filter::DynFilterFn::new(move |meta, _cx| {
-                    per_callsite
-                        .as_ref()
-                        .map(|pc| pc.should_allow(meta))
-                        .unwrap_or(true)
-                        && rate_limiter.should_allow()
-                });
-                let base = Registry::default().with(rate_filter);
 
-                // Create layers for main and error logs (typed against rate-filtered registry)
-                let main_layer = tracing_subscriber::fmt::layer()
-                    .with_level(true)
-                    .with_ansi(false)
-                    .with_writer(main_writer.clone())
-                    .with_filter(filter_layer);
+                // Create layers for main and error logs
+                let main_layer = RateLimitedSink::new(
+                    tracing_subscriber::fmt::layer()
+                        .with_level(true)
+                        .with_ansi(false)
+                        .with_writer(main_writer.clone()),
+                    rate_limiter.clone(),
+                    per_callsite.clone(),
+                )
+                .with_filter(filter_layer);
 
-                let error_layer = tracing_subscriber::fmt::layer()
-                    .with_level(true)
-                    .with_ansi(false)
-                    .with_writer(error_writer.clone())
-                    .with_filter(build_error_filter(&error_log_directives()));
+                let error_layer = RateLimitedSink::new(
+                    tracing_subscriber::fmt::layer()
+                        .with_level(true)
+                        .with_ansi(false)
+                        .with_writer(error_writer.clone()),
+                    rate_limiter.clone(),
+                    per_callsite.clone(),
+                )
+                .with_filter(build_error_filter(&error_log_directives()));
 
                 // Add console layer if running interactively
                 if also_log_to_console {
                     let console_filter = build_filter(default_filter);
-                    let console_layer = tracing_subscriber::fmt::layer()
-                        .with_level(true)
-                        .pretty()
-                        .with_filter(console_filter);
+                    let console_layer = RateLimitedSink::new(
+                        tracing_subscriber::fmt::layer().with_level(true).pretty(),
+                        rate_limiter,
+                        per_callsite,
+                    )
+                    .with_filter(console_filter);
 
-                    let subscriber = base.with(main_layer).with(error_layer).with(console_layer);
+                    let subscriber = EventScopeResetSubscriber::new(
+                        Registry::default()
+                            .with(main_layer)
+                            .with(error_layer)
+                            .with(console_layer),
+                    );
                     tracing::subscriber::set_global_default(subscriber)
                         .expect("Error setting subscriber");
                 } else {
-                    let subscriber = base.with(main_layer).with(error_layer);
+                    let subscriber = EventScopeResetSubscriber::new(
+                        Registry::default().with(main_layer).with(error_layer),
+                    );
                     tracing::subscriber::set_global_default(subscriber)
                         .expect("Error setting subscriber");
                 }
@@ -1079,21 +1382,15 @@ fn init_stdout_tracer(
         }
     }
 
-    // Apply rate limiting as a global filter if enabled.
-    // See the equivalent block in `init_tracer` above for why this MUST
-    // use `DynFilterFn` rather than `filter_fn`.
+    // Apply rate limiting AFTER `filter_layer` so suppressed events never
+    // consume rate-limit tokens, and bypass non-events (spans) inside
+    // `build_rate_filter` so span creation never burns tokens or loses context.
     if let Some(rate_limiter) = rate_limiter {
+        use tracing_subscriber::filter::FilterExt;
         let per_callsite = per_callsite_limiter.clone();
-        let rate_filter = tracing_subscriber::filter::DynFilterFn::new(move |meta, _cx| {
-            per_callsite
-                .as_ref()
-                .map(|pc| pc.should_allow(meta))
-                .unwrap_or(true)
-                && rate_limiter.should_allow()
-        });
-        let base = Registry::default().with(rate_filter);
+        let rate_filter = build_rate_filter(rate_limiter, per_callsite);
         let layer = make_layer(to_stderr, use_json);
-        let subscriber = base.with(layer.with_filter(filter_layer));
+        let subscriber = Registry::default().with(layer.with_filter(filter_layer.and(rate_filter)));
         tracing::subscriber::set_global_default(subscriber).expect("Error setting subscriber");
     } else {
         let layer = make_layer(to_stderr, use_json);
@@ -2845,6 +3142,387 @@ mod cleanup_tests {
             ),
             "init_tracer must wire error_appender through build_non_blocking_writer with \
              ERROR_LOG_BUFFERED_LINES_LIMIT"
+        );
+    }
+
+    /// Regression test for the file-mode subscriber shape
+    /// `EventScopeResetSubscriber(Registry + RateLimitedSink(main) + RateLimitedSink(error))`:
+    /// - Statically disabled spans (`debug_span!`) return `Interest::never()`
+    ///   from `register_callsite` and never enter `on_new_span` on either sink.
+    /// - Suppressed DEBUG events and `moka=off` INFO events consume 0 tokens.
+    /// - `moka` WARN still reaches `error_layer` (and not `main_layer`).
+    /// - High-frequency `info_span!` creation (>30/s) consumes 0 global and
+    ///   per-callsite tokens and preserves span fields on child WARN events.
+    /// - Shared WARN events reaching both `main_layer` and `error_layer` spend
+    ///   exactly 1 token (not 2).
+    /// - Real INFO bursts are capped at the exact remaining budget (verified on
+    ///   both lower and upper bounds) and per-callsite caps isolate callsites.
+    #[tokio::test(start_paused = true)]
+    async fn rate_filter_bypasses_spans_and_suppressed_events_and_preserves_span_fields() {
+        use super::{
+            EventScopeResetSubscriber, RateLimitedSink, build_error_filter, build_rate_filter,
+        };
+        use crate::util::rate_limit_layer::{PerCallsiteRateLimiter, RateLimiter};
+        use std::io::Write;
+        use std::sync::{Arc, Mutex};
+        use tracing::Subscriber as _;
+        use tracing_subscriber::Layer as _;
+        use tracing_subscriber::Registry;
+        use tracing_subscriber::filter::FilterExt;
+        use tracing_subscriber::layer::SubscriberExt;
+
+        #[derive(Clone)]
+        struct CaptureWriter(Arc<Mutex<Vec<u8>>>);
+        impl Write for CaptureWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for CaptureWriter {
+            type Writer = CaptureWriter;
+            fn make_writer(&'a self) -> Self::Writer {
+                self.clone()
+            }
+        }
+
+        let main_sink = Arc::new(Mutex::new(Vec::new()));
+        let error_sink = Arc::new(Mutex::new(Vec::new()));
+        // Global cap = 5 events/sec, per-callsite cap = 5/sec:
+        //   1 token for `moka` WARN (error_layer only)
+        // + 1 token for `child_warn_must_survive_with_span_fields` (main + error, charged ONCE)
+        // = 3 tokens remaining for `rate_limited_info_event`.
+        let global_limiter = RateLimiter::new(5);
+        let per_callsite = PerCallsiteRateLimiter::new(5);
+        // Mirror production `init_tracer`: `build_filter` adds `moka=off` for
+        // `main_layer`, while `build_error_filter` takes raw `RUST_LOG` ("info")
+        // without `moka=off` so `moka` WARN+ still reaches `error_layer`.
+        let main_directives = "info,moka=off";
+        let error_directives = "info";
+
+        let main_layer = RateLimitedSink::new(
+            tracing_subscriber::fmt::layer()
+                .with_level(true)
+                .with_ansi(false)
+                .with_writer(CaptureWriter(main_sink.clone())),
+            global_limiter.clone(),
+            Some(per_callsite.clone()),
+        )
+        .with_filter(tracing_subscriber::EnvFilter::builder().parse_lossy(main_directives));
+        let error_layer = RateLimitedSink::new(
+            tracing_subscriber::fmt::layer()
+                .with_level(true)
+                .with_ansi(false)
+                .with_writer(CaptureWriter(error_sink.clone())),
+            global_limiter,
+            Some(per_callsite),
+        )
+        .with_filter(build_error_filter(error_directives));
+
+        let subscriber =
+            EventScopeResetSubscriber::new(Registry::default().with(main_layer).with(error_layer));
+
+        // Verify directly on the subscriber (immune to `test_log_capture`'s
+        // process-global `InterestKeeper`) that a DEBUG span callsite caches
+        // `Interest::never()`.
+        struct DebugSpanProbeCs;
+        impl tracing_core::Callsite for DebugSpanProbeCs {
+            fn set_interest(&self, _: tracing_core::Interest) {}
+            fn metadata(&self) -> &tracing::Metadata<'_> {
+                DEBUG_SPAN_PROBE_META
+            }
+        }
+        static DEBUG_SPAN_PROBE_CS: DebugSpanProbeCs = DebugSpanProbeCs;
+        static DEBUG_SPAN_PROBE_META: &tracing::Metadata<'static> = &tracing::Metadata::new(
+            "disabled_debug_span_probe",
+            "freenet::tracing::tracer",
+            tracing::Level::DEBUG,
+            None,
+            None,
+            None,
+            tracing_core::field::FieldSet::new(
+                &[],
+                tracing_core::identify_callsite!(&DEBUG_SPAN_PROBE_CS),
+            ),
+            tracing_core::metadata::Kind::SPAN,
+        );
+        assert!(
+            subscriber
+                .register_callsite(DEBUG_SPAN_PROBE_META)
+                .is_never(),
+            "debug_span! must register Interest::never() under info directives"
+        );
+
+        tracing::subscriber::with_default(subscriber, || {
+            // Even if entered while a process-global `InterestKeeper` is
+            // active, neither sink's `on_new_span` may record the DEBUG span.
+            {
+                let debug_span =
+                    tracing::debug_span!("disabled_debug_span_hidden", hidden_field = "never");
+                let _enter = debug_span.enter();
+                // 60 suppressed DEBUG events and 60 moka=off INFO events must burn 0 tokens.
+                for i in 0..60 {
+                    tracing::debug!(iter = i, "suppressed_debug_event");
+                    tracing::info!(target: "moka", iter = i, "suppressed_moka_info_event");
+                }
+                // moka WARN must bypass main_layer's moka=off via error_layer's
+                // filter (spending 1 token) and must NOT carry the DEBUG span.
+                tracing::warn!(target: "moka", "moka_warn_reaches_error_layer");
+            }
+
+            // 60 info_span! entries (>30/s per-callsite and >5/s global) must
+            // burn zero tokens and preserve span fields on the 60th span's WARN
+            // (spending 1 token shared across main + error).
+            for i in 0..60 {
+                let span = tracing::info_span!("hot_span_tracer_test", contract_tag = i);
+                let _enter = span.enter();
+                if i == 59 {
+                    tracing::warn!("child_warn_must_survive_with_span_fields");
+                }
+            }
+
+            // Real INFO events past the remaining 3-token budget must be capped.
+            for i in 0..20 {
+                tracing::info!(iter = i, "rate_limited_info_event");
+            }
+        });
+
+        let main_captured = String::from_utf8(main_sink.lock().unwrap().clone()).unwrap();
+        let error_captured = String::from_utf8(error_sink.lock().unwrap().clone()).unwrap();
+
+        assert!(
+            !main_captured.contains("disabled_debug_span_hidden")
+                && !error_captured.contains("disabled_debug_span_hidden"),
+            "disabled debug_span! must never enter on_new_span on either sink: main={main_captured} error={error_captured}"
+        );
+
+        assert!(
+            !main_captured.contains("suppressed_moka_info_event")
+                && !error_captured.contains("suppressed_moka_info_event"),
+            "moka=off INFO must be dropped by both layers"
+        );
+        assert!(
+            !main_captured.contains("moka_warn_reaches_error_layer"),
+            "moka=off WARN must stay suppressed on main_layer: {main_captured}"
+        );
+        assert!(
+            error_captured.contains("moka_warn_reaches_error_layer"),
+            "moka WARN must still reach error_layer via build_error_filter: {error_captured}"
+        );
+        assert!(
+            main_captured.contains("child_warn_must_survive_with_span_fields")
+                && error_captured.contains("child_warn_must_survive_with_span_fields"),
+            "child WARN after 60 spans and 120 suppressed events must reach both layers: main={main_captured} error={error_captured}"
+        );
+        assert!(
+            main_captured.contains("hot_span_tracer_test")
+                && main_captured.contains("contract_tag=59"),
+            "span name and fields must be preserved on main_layer: {main_captured}"
+        );
+        let info_count = main_captured.matches("rate_limited_info_event").count();
+        assert_eq!(
+            info_count, 3,
+            "expected exactly 3 INFO events from remaining budget (5 - 1 moka WARN - 1 shared WARN), got {info_count}: {main_captured}"
+        );
+
+        // Verify per-callsite isolation: 60 info_span! entries + 10 events on
+        // callsite A must cap A at 2 while leaving callsite B's budget of 2
+        // intact.
+        let iso_sink = Arc::new(Mutex::new(Vec::new()));
+        let iso_filter = tracing_subscriber::EnvFilter::builder()
+            .parse_lossy("info")
+            .and(build_rate_filter(
+                RateLimiter::new(100),
+                Some(PerCallsiteRateLimiter::new(2)),
+            ));
+        let iso_layer = tracing_subscriber::fmt::layer()
+            .with_level(true)
+            .with_ansi(false)
+            .with_writer(CaptureWriter(iso_sink.clone()))
+            .with_filter(iso_filter);
+        let iso_sub = Registry::default().with(iso_layer);
+        tracing::subscriber::with_default(iso_sub, || {
+            for i in 0..60 {
+                let span = tracing::info_span!("per_callsite_iso_span", iter = i);
+                let _enter = span.enter();
+            }
+            for i in 0..10 {
+                tracing::info!(iter = i, "per_callsite_burst_a");
+            }
+            for i in 0..10 {
+                tracing::info!(iter = i, "per_callsite_burst_b");
+            }
+        });
+        let iso_captured = String::from_utf8(iso_sink.lock().unwrap().clone()).unwrap();
+        assert_eq!(
+            iso_captured.matches("per_callsite_burst_a").count(),
+            2,
+            "callsite A must be capped at 2 by PerCallsiteRateLimiter: {iso_captured}"
+        );
+        assert_eq!(
+            iso_captured.matches("per_callsite_burst_b").count(),
+            2,
+            "callsite B must keep its own per-callsite budget of 2: {iso_captured}"
+        );
+    }
+
+    /// Regression test: span-scoped `RUST_LOG="off,[probe]=info"` works under
+    /// both the file-mode `EventScopeResetSubscriber` + `RateLimitedSink`
+    /// composition AND the stdout-mode `filter_layer.and(rate_filter)`
+    /// composition, without breaking span lifecycle callbacks or spending
+    /// tokens on events outside `[probe]`.
+    #[tokio::test(start_paused = true)]
+    async fn rate_filter_preserves_span_scoped_directives_in_file_and_stdout_shapes() {
+        use super::{
+            EventScopeResetSubscriber, RateLimitedSink, build_error_filter, build_rate_filter,
+        };
+        use crate::util::rate_limit_layer::{PerCallsiteRateLimiter, RateLimiter};
+        use std::io::Write;
+        use std::sync::{Arc, Mutex};
+        use tracing_subscriber::Layer as _;
+        use tracing_subscriber::Registry;
+        use tracing_subscriber::filter::FilterExt;
+        use tracing_subscriber::layer::SubscriberExt;
+
+        #[derive(Clone)]
+        struct CaptureWriter(Arc<Mutex<Vec<u8>>>);
+        impl Write for CaptureWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for CaptureWriter {
+            type Writer = CaptureWriter;
+            fn make_writer(&'a self) -> Self::Writer {
+                self.clone()
+            }
+        }
+
+        // 1. File-mode composition: EventScopeResetSubscriber(Registry + RateLimitedSink(main) + RateLimitedSink(error)).
+        let main_sink = Arc::new(Mutex::new(Vec::new()));
+        let error_sink = Arc::new(Mutex::new(Vec::new()));
+        let directives = "off,[probe]=info";
+        let global_limiter = RateLimiter::new(4);
+        let per_callsite = PerCallsiteRateLimiter::new(5);
+        let main_layer = RateLimitedSink::new(
+            tracing_subscriber::fmt::layer()
+                .with_level(true)
+                .with_ansi(false)
+                .with_writer(CaptureWriter(main_sink.clone())),
+            global_limiter.clone(),
+            Some(per_callsite.clone()),
+        )
+        .with_filter(tracing_subscriber::EnvFilter::builder().parse_lossy(directives));
+        let error_layer = RateLimitedSink::new(
+            tracing_subscriber::fmt::layer()
+                .with_level(true)
+                .with_ansi(false)
+                .with_writer(CaptureWriter(error_sink.clone())),
+            global_limiter,
+            Some(per_callsite),
+        )
+        .with_filter(build_error_filter(directives));
+        let file_sub =
+            EventScopeResetSubscriber::new(Registry::default().with(main_layer).with(error_layer));
+
+        tracing::subscriber::with_default(file_sub, || {
+            // Outside `[probe]`: suppressed and must spend 0 tokens.
+            for i in 0..20 {
+                tracing::info!(iter = i, "file_outside_probe_info");
+            }
+            // Inside `info_span!("probe")`: main_layer captures INFO (1 token);
+            // error_layer enforces LevelFilter::WARN so it stays quiet.
+            {
+                let info_span = tracing::info_span!("probe", tag = "file_info_span");
+                let _enter = info_span.enter();
+                tracing::info!("file_inside_info_probe");
+            }
+            // Inside `warn_span!("probe")`: both main_layer and error_layer
+            // enter the WARN-level span, so WARN reaches both layers (1 token
+            // shared), while remaining INFO bursts reach main_layer up to the
+            // remaining 2 tokens (4 cap - 1 info - 1 shared warn = 2).
+            let span = tracing::warn_span!("probe", tag = "file_mode");
+            let _enter = span.enter();
+            tracing::warn!("file_inside_probe_warn");
+            for i in 0..10 {
+                tracing::info!(iter = i, "file_inside_probe_info");
+            }
+        });
+
+        let main_out = String::from_utf8(main_sink.lock().unwrap().clone()).unwrap();
+        let error_out = String::from_utf8(error_sink.lock().unwrap().clone()).unwrap();
+        assert!(
+            !main_out.contains("file_outside_probe_info"),
+            "events outside [probe] must stay suppressed in file mode: {main_out}"
+        );
+        assert!(
+            main_out.contains("file_inside_info_probe")
+                && main_out.contains("tag=\"file_info_span\""),
+            "INFO inside info_span!(\"probe\") must reach main_layer with span fields: {main_out}"
+        );
+        assert!(
+            main_out.contains("file_inside_probe_warn")
+                && main_out.contains("tag=\"file_mode\"")
+                && error_out.contains("file_inside_probe_warn"),
+            "WARN inside warn_span!(\"probe\") must reach both main and error layers with span fields: main={main_out} error={error_out}"
+        );
+        assert_eq!(
+            main_out.matches("file_inside_probe_info").count(),
+            2,
+            "inside [probe], exactly 2 INFO events must pass (4 cap - 1 info - 1 shared WARN): {main_out}"
+        );
+        assert!(
+            !error_out.contains("file_inside_probe_info"),
+            "INFO inside [probe] must not leak to error_layer: {error_out}"
+        );
+
+        // 2. Stdout-mode composition: layer.with_filter(filter_layer.and(rate_filter))
+        let stdout_sink = Arc::new(Mutex::new(Vec::new()));
+        let stdout_directives = "off,[stdout_probe]=info";
+        let stdout_filter = tracing_subscriber::EnvFilter::builder()
+            .parse_lossy(stdout_directives)
+            .and(build_rate_filter(
+                RateLimiter::new(3),
+                Some(PerCallsiteRateLimiter::new(5)),
+            ));
+        let stdout_layer = tracing_subscriber::fmt::layer()
+            .with_level(true)
+            .with_ansi(false)
+            .with_writer(CaptureWriter(stdout_sink.clone()))
+            .with_filter(stdout_filter);
+        let stdout_sub = Registry::default().with(stdout_layer);
+
+        tracing::subscriber::with_default(stdout_sub, || {
+            for i in 0..20 {
+                tracing::info!(iter = i, "stdout_outside_probe_info");
+            }
+            let span = tracing::info_span!("stdout_probe", tag = "stdout_mode");
+            let _enter = span.enter();
+            for i in 0..10 {
+                tracing::info!(iter = i, "stdout_inside_probe_info");
+            }
+        });
+
+        let stdout_out = String::from_utf8(stdout_sink.lock().unwrap().clone()).unwrap();
+        assert!(
+            !stdout_out.contains("stdout_outside_probe_info"),
+            "events outside [stdout_probe] must stay suppressed in stdout mode: {stdout_out}"
+        );
+        assert!(
+            stdout_out.contains("tag=\"stdout_mode\""),
+            "span fields must be preserved in stdout mode: {stdout_out}"
+        );
+        assert_eq!(
+            stdout_out.matches("stdout_inside_probe_info").count(),
+            3,
+            "inside [stdout_probe], exactly 3 INFO events must pass (0 burned outside): {stdout_out}"
         );
     }
 }

@@ -77,8 +77,9 @@ WHEN adding or changing a site where a GET/PUT/SUBSCRIBE attempt resolves
   → A failed GET stream is labelled per `stream_failure_is_peer_caused`,
     used by the client (claim and assembly), the relay's claim arm and the
     test hook: every assembly failure (a cancellation does not record which
-    side ended it) and a claim timeout blame the hop; a claim waiter dropped
-    on this node does not. Exception on GET relays (#5829): GET relays bound
+    side ended it) and peer-caused claim failures (`Timeout`, `Refused`,
+    `Disconnected`) blame the hop; a claim waiter dropped on this node
+    (`WaiterCancelled`) or already claimed (`AlreadyClaimed`) does not. Exception on GET relays (#5829): GET relays bound
     their forward and post-header resolution by an HTL-scaled `relay_deadline`
     (`relay_get_round_trip_timeout`, 12 s..=57 s, 5 s per hop, 3 s below
     `OPERATION_TTL`, with `GET_RELAY_MIN_FORWARD_BUDGET = 5 s` and

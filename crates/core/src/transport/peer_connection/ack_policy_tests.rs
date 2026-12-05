@@ -2987,6 +2987,159 @@ async fn unclaimed_streams_go_with_the_connection() {
     assert_eq!(registry.orphan_count(), 0);
 }
 
+/// UDP admission refusal (invalid length / budget) notifies the registry once;
+/// trailing `PreviouslyRefused` fragments and late `AlreadyCompleted`
+/// retransmissions do NOT notify again.
+#[tokio::test(start_paused = true)]
+async fn udp_admission_refusal_notifies_once_and_skips_previously_refused_and_already_completed() {
+    use std::sync::Mutex;
+
+    struct RecordingRegistry {
+        failed: Mutex<Vec<(SocketAddr, StreamId)>>,
+    }
+    impl crate::transport::InboundStreamRegistry for RecordingRegistry {
+        fn register_inbound_stream(
+            &self,
+            _peer_addr: SocketAddr,
+            _stream_id: StreamId,
+            _stream: crate::transport::IncomingStream,
+        ) {
+        }
+        fn fail_inbound_stream(&self, peer_addr: SocketAddr, stream_id: StreamId) {
+            self.failed.lock().unwrap().push((peer_addr, stream_id));
+        }
+        fn register_connection(&self, _peer_addr: SocketAddr) -> u64 {
+            1
+        }
+        fn cancel_unclaimed_streams(
+            &self,
+            _peer_addr: SocketAddr,
+            _streams: &mut dyn Iterator<Item = (StreamId, crate::transport::StreamIdentity)>,
+        ) {
+        }
+        fn cancel_peer_waiters(&self, _peer_addr: SocketAddr, _conn_gen: u64) {}
+    }
+
+    let recorder = Arc::new(RecordingRegistry {
+        failed: Mutex::new(Vec::new()),
+    });
+    let mut e = single(CAPABLE);
+    e.conn.set_inbound_stream_registry(recorder.clone());
+
+    // 1. Invalid declared length (0 bytes) refuses and notifies ONCE.
+    let bad_id = StreamId::next();
+    feed(
+        &mut e,
+        fragment_with(bad_id, 0, 1, bytes::Bytes::from_static(b"x")),
+    )
+    .await;
+    assert_eq!(
+        recorder.failed.lock().unwrap().len(),
+        1,
+        "first UDP admission refusal must notify fail_inbound_stream"
+    );
+    assert_eq!(recorder.failed.lock().unwrap()[0].1, bad_id);
+
+    // 2. Trailing fragment for the same stream hits PreviouslyRefused -> MUST NOT notify again.
+    feed(
+        &mut e,
+        fragment_with(bad_id, 0, 2, bytes::Bytes::from_static(b"y")),
+    )
+    .await;
+    assert_eq!(
+        recorder.failed.lock().unwrap().len(),
+        1,
+        "PreviouslyRefused trailing fragment must NOT call fail_inbound_stream again"
+    );
+
+    // 3. Complete stream retired, then late retransmission hits AlreadyCompleted -> MUST NOT notify.
+    let done_id = StreamId::next();
+    let payload = bytes::Bytes::from_static(b"complete");
+    feed(
+        &mut e,
+        fragment_with(done_id, payload.len() as u64, 1, payload.clone()),
+    )
+    .await;
+    feed(
+        &mut e,
+        fragment_with(done_id, payload.len() as u64, 1, payload),
+    )
+    .await;
+    assert_eq!(
+        recorder.failed.lock().unwrap().len(),
+        1,
+        "AlreadyCompleted late retransmission must NOT call fail_inbound_stream"
+    );
+}
+
+/// `PeerConnection::drop` wakes its own parked waiter with `Disconnected`
+/// without cancelling a replacement connection's waiter on the same `SocketAddr`.
+#[tokio::test]
+async fn peer_connection_drop_wakes_own_waiter_and_spares_replacement_waiter() {
+    use crate::operations::orphan_streams::{
+        OrphanStreamError, OrphanStreamRegistry, STREAM_CLAIM_TIMEOUT,
+    };
+
+    let registry = Arc::new(OrphanStreamRegistry::new());
+    let mut old_conn = single(CAPABLE);
+    old_conn.conn.set_inbound_stream_registry(registry.clone());
+    let addr = old_conn.conn.remote_conn.remote_addr;
+
+    let old_sid = StreamId::next();
+    let reg1 = registry.clone();
+    let old_waiter = tokio::spawn(async move {
+        reg1.claim_or_wait(addr, old_sid, STREAM_CLAIM_TIMEOUT)
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while registry.waiter_count() != 1 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("old waiter must register");
+
+    // Replacement connection attaches for the same SocketAddr before old_conn drops.
+    let mut new_conn = single(CAPABLE);
+    new_conn.conn.set_inbound_stream_registry(registry.clone());
+    assert_eq!(new_conn.conn.remote_conn.remote_addr, addr);
+
+    let new_sid = StreamId::next();
+    let reg2 = registry.clone();
+    let new_waiter = tokio::spawn(async move {
+        reg2.claim_or_wait(addr, new_sid, STREAM_CLAIM_TIMEOUT)
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while registry.waiter_count() != 2 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("new waiter must register");
+
+    // Dropping old_conn wakes old_waiter immediately while sparing new_waiter.
+    drop(old_conn);
+    let old_res = tokio::time::timeout(Duration::from_secs(1), old_waiter)
+        .await
+        .expect("dropping old PeerConnection must wake its waiter")
+        .expect("join old_waiter");
+    assert!(matches!(old_res, Err(OrphanStreamError::Disconnected)));
+    assert_eq!(
+        registry.waiter_count(),
+        1,
+        "replacement connection's waiter must remain parked"
+    );
+
+    // Dropping new_conn wakes new_waiter immediately too.
+    drop(new_conn);
+    let new_res = tokio::time::timeout(Duration::from_secs(1), new_waiter)
+        .await
+        .expect("dropping replacement PeerConnection must wake its waiter")
+        .expect("join new_waiter");
+    assert!(matches!(new_res, Err(OrphanStreamError::Disconnected)));
+}
+
 /// A stream whose bytes all arrive except fragment #1 (using the extra
 /// fragment number) holds its full length but is not complete, so it is
 /// still evicted, on either path.
