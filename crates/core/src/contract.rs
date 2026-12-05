@@ -6612,17 +6612,12 @@ async fn dispatch_delegate_request<CH, P>(
                 );
             }
             delegate_park::QueueOutcome::Rejected(pending) => {
-                // A REFUSAL, and it must not render as a successful empty run.
-                //
-                // `DelegateResponse(Vec::new())` is what a delegate that ran and
-                // said nothing returns, so answering with it would report
-                // success for work `process()` never performed, and log as
-                // executed. Drop the responder instead — the client's oneshot
-                // closes and it surfaces an error, the same shape the fair
-                // queue's own rejection path produces. (code-style.md: "a
-                // refusal that is not counted renders as a clean zero".)
+                // A refusal must not render as a successful empty run, nor as a
+                // generic dropped-responder `NoEvHandlerResponse`. Return a
+                // typed `DelegateResponse(Err(...))` so the client receives an
+                // actionable error without triggering `ContractError` ERROR logs.
                 let delegate_park::PendingRun::Client { id, .. } = *pending else {
-                    // A notification never reaches this arm — `queue_pending`
+                    // A notification never reaches this arm: `queue_pending`
                     // only returns `Rejected` for what it was handed, and the
                     // notification path handles its own rejection.
                     tracing::error!(
@@ -6634,10 +6629,17 @@ async fn dispatch_delegate_request<CH, P>(
                 tracing::warn!(
                     delegate_key = %delegate_key,
                     "Refused a delegate request: the delegate is parked and its \
-                     pending queue is full. Dropping the responder so the client \
-                     sees an error rather than a successful empty response (#5544)"
+                     pending queue is full; returning typed refusal error (#5544)"
                 );
-                contract_handler.channel().drop_waiting_response(id);
+                send_delegate_response(
+                    contract_handler,
+                    id,
+                    &delegate_key,
+                    Err(ExecutorError::other(anyhow::anyhow!(
+                        "delegate parked pending queue full"
+                    ))),
+                )
+                .await;
             }
         }
         return;
@@ -8160,6 +8162,8 @@ pub(crate) enum ContractError {
     IOError(#[from] std::io::Error),
     #[error("no response received from handler")]
     NoEvHandlerResponse,
+    #[error("timed out waiting for handler response after {0:?}")]
+    HandlerTimeout(std::time::Duration),
     #[error("fatal executor error for contract {key}: {error}")]
     FatalExecutorError {
         key: ContractKey,
@@ -16385,18 +16389,20 @@ mod hol_4391_tests {
         handle.abort();
     }
 
-    /// B5: the request refused because the pending queue is full must surface an
-    /// ERROR, not a successful empty response.
+    /// B5: the request refused because the pending queue is full must surface a
+    /// typed `DelegateResponse(Err(...))`, not a successful empty response or
+    /// `NoEvHandlerResponse`.
     ///
-    /// `DelegateResponse(Vec::new())` is exactly what a delegate that ran and
-    /// said nothing returns, so answering a refusal with it reports success for
-    /// work `process()` never performed — the repo's "a refusal that is not
-    /// counted renders as a clean zero" pattern. Dropping the responder makes
-    /// the client's channel close, which surfaces as an error.
+    /// `DelegateResponse(Ok(Vec::new()))` is what a delegate that ran and said
+    /// nothing returns, so answering a refusal with it reports success for work
+    /// `process()` never performed. Answering with `DelegateResponse(Err(...))`
+    /// surfaces an error to the client without dropping the responder into
+    /// `ContractError::NoEvHandlerResponse`.
     ///
-    /// FALSIFY by restoring `send_delegate_response(.., Vec::new())` in
-    /// `dispatch_delegate_request`'s `Rejected` arm: the ninth request then
-    /// returns Ok and this fails.
+    /// FALSIFY by restoring `send_delegate_response(.., Ok(Vec::new()))` or
+    /// `drop_waiting_response(id)` in `dispatch_delegate_request`'s `Rejected`
+    /// arm: the over-cap request returns `Ok(DelegateResponse(Ok(_)))` or
+    /// `Err(NoEvHandlerResponse)` and this fails.
     #[tokio::test]
     async fn a_request_refused_behind_a_full_pending_queue_errors_not_succeeds() {
         let _guard = TEST_GUARD.lock().await;
@@ -16436,19 +16442,25 @@ mod hol_4391_tests {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
 
-        // One more than the cap: must be REFUSED with an error.
+        // One more than the cap: must be REFUSED with a typed DelegateResponse(Err).
         let over = tokio::time::timeout(
             Duration::from_secs(2),
             send.send_to_handler(delegate_event(&key_d)),
         )
         .await
         .expect("a refused request must be answered promptly, not left hanging");
-        assert!(
-            over.is_err(),
-            "over-cap request must surface an error, not a successful empty \
-             DelegateResponse that is indistinguishable from a delegate that \
-             ran and said nothing (#5544 B5); got {over:?}"
-        );
+        match over {
+            Ok(ContractHandlerEvent::DelegateResponse(Err(err))) => {
+                assert!(
+                    err.to_string().contains("parked pending queue full"),
+                    "expected parked-queue refusal message, got: {err}"
+                );
+            }
+            other => panic!(
+                "over-cap request must surface a typed DelegateResponse(Err), not \
+                 Ok(Vec::new()) or NoEvHandlerResponse (#5544 B5); got {other:?}"
+            ),
+        }
 
         gate.add_permits(1);
         let _ = tokio::time::timeout(Duration::from_secs(5), parked).await;

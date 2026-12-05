@@ -70,8 +70,8 @@ pub(super) enum LocalContractWait {
     Found(ContractKey),
     /// Contract is not present locally.
     Missing,
-    /// The contract handler refused or timed out on the query (`ContractQueueFull`
-    /// or `NoEvHandlerResponse` on the relay lane).
+    /// The contract handler refused or timed out on the query (`ContractQueueFull`,
+    /// `NoEvHandlerResponse`, or `HandlerTimeout` on the relay lane).
     HandlerOverloaded,
 }
 
@@ -93,7 +93,10 @@ pub(super) async fn has_contract_for_relay(
     };
     let event = match result {
         Ok(event) => event,
-        Err(crate::contract::ContractError::NoEvHandlerResponse) if !originator_loopback => {
+        Err(
+            crate::contract::ContractError::NoEvHandlerResponse
+            | crate::contract::ContractError::HandlerTimeout(_),
+        ) if !originator_loopback => {
             return Ok(LocalContractWait::HandlerOverloaded);
         }
         Err(err) => return Err(OpError::from(err)),

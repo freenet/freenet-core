@@ -30,11 +30,13 @@ type HostIncomingMsg = Result<OpenRequest<'static>, ClientError>;
 type ClientEventsFut =
     BoxFuture<'static, (usize, Receiver<HostIncomingMsg>, Option<HostIncomingMsg>)>;
 
+type DelegateResponseOrigin = Option<([u8; 32], bool)>;
+
 /// This type allows combining different sources of events into one and interoperation between them.
 pub struct ClientEventsCombinator<const N: usize> {
     pending_futs: FuturesUnordered<ClientEventsFut>,
     /// receiving end of the different client applications from the node
-    clients: [Sender<(ClientId, HostResult)>; N],
+    clients: [Sender<(ClientId, HostResult, DelegateResponseOrigin)>; N],
     /// a map of the individual protocols, external, sending client events ids to an internal list of ids
     external_clients: [HashMap<ClientId, ClientId>; N],
     /// a map of the external id to which protocol it belongs (represented by the index in the array)
@@ -213,9 +215,18 @@ impl<const N: usize> super::ClientEventsProxy for ClientEventsCombinator<N> {
         internal: ClientId,
         response: Result<HostResponse, ClientError>,
     ) -> BoxFuture<'_, Result<(), ClientError>> {
+        self.send_with_delegate_origin(internal, response, None)
+    }
+
+    fn send_with_delegate_origin(
+        &mut self,
+        internal: ClientId,
+        response: Result<HostResponse, ClientError>,
+        delegate_origin: Option<([u8; 32], bool)>,
+    ) -> BoxFuture<'_, Result<(), ClientError>> {
         async move {
             let Some((idx, external)) = self.internal_clients.get(&internal) else {
-                // Client disconnected between request and response — this is normal,
+                // Client disconnected between request and response - this is normal,
                 // not fatal. Log and silently drop the response.
                 tracing::debug!(
                     client_id = internal.0,
@@ -227,7 +238,7 @@ impl<const N: usize> super::ClientEventsProxy for ClientEventsCombinator<N> {
             let external = *external;
 
             if self.dead_clients[idx] {
-                // Client slot is already marked dead — drop the response silently.
+                // Client slot is already marked dead - drop the response silently.
                 tracing::debug!(
                     client_id = internal.0,
                     proxy_idx = idx,
@@ -238,12 +249,12 @@ impl<const N: usize> super::ClientEventsProxy for ClientEventsCombinator<N> {
 
             // Use try_send so the host event loop never blocks on sending to a slow client.
             // This prevents the channel(1) deadlock from #2915 while keeping memory bounded.
-            if let Err(e) = self.clients[idx].try_send((external, response)) {
+            if let Err(e) = self.clients[idx].try_send((external, response, delegate_origin)) {
                 if matches!(e, tokio::sync::mpsc::error::TrySendError::Full(_)) {
                     tracing::warn!(
                         client_id = internal.0,
                         capacity = CHANNEL_CAPACITY,
-                        "Response channel full — client not consuming fast enough, dropping response"
+                        "Response channel full - client not consuming fast enough, dropping response"
                     );
                 } else {
                     tracing::debug!(
@@ -251,7 +262,7 @@ impl<const N: usize> super::ClientEventsProxy for ClientEventsCombinator<N> {
                         "Client channel closed, dropping response"
                     );
                 }
-                // Don't propagate as error — a slow/dead client should not crash the node.
+                // Don't propagate as error - a slow/dead client should not crash the node.
             }
             Ok(())
         }
@@ -271,7 +282,7 @@ impl<const N: usize> super::ClientEventsProxy for ClientEventsCombinator<N> {
 /// so it always makes progress draining this channel. No circular wait = no deadlock.
 async fn client_fn(
     mut client: BoxedClient,
-    mut rx: Receiver<(ClientId, HostResult)>,
+    mut rx: Receiver<(ClientId, HostResult, DelegateResponseOrigin)>,
     tx_host: Sender<Result<OpenRequest<'static>, ClientError>>,
 ) {
     let mut consecutive_errors: usize = 0;
@@ -283,8 +294,12 @@ async fn client_fn(
             // Ensures responses are sent to client before handling disconnect
             msg = rx.recv() => {
                 match msg {
-                    Some((client_id, response)) => {
-                        if client.send(client_id, response).await.is_err() {
+                    Some((client_id, response, delegate_origin)) => {
+                        if client
+                            .send_with_delegate_origin(client_id, response, delegate_origin)
+                            .await
+                            .is_err()
+                        {
                             break;
                         }
                     }
@@ -924,5 +939,88 @@ mod test {
         .await
         .expect("recv timed out — combinator should continue with live slots");
         assert!(result.is_ok(), "dead slot should not kill combinator");
+    }
+
+    #[tokio::test]
+    async fn send_with_delegate_origin_forwards_metadata_to_inner_proxy() {
+        type RecordedResponse = (ClientId, HostResult, Option<([u8; 32], bool)>);
+
+        struct RecordingProxy {
+            req_rx: Receiver<OpenRequest<'static>>,
+            out_tx: Sender<RecordedResponse>,
+        }
+
+        impl ClientEventsProxy for RecordingProxy {
+            fn recv(&mut self) -> BoxFuture<'_, HostIncomingMsg> {
+                async move {
+                    match self.req_rx.recv().await {
+                        Some(req) => Ok(req),
+                        None => Err(ErrorKind::ChannelClosed.into()),
+                    }
+                }
+                .boxed()
+            }
+
+            fn send(
+                &mut self,
+                id: ClientId,
+                response: Result<HostResponse, ClientError>,
+            ) -> BoxFuture<'_, Result<(), ClientError>> {
+                self.send_with_delegate_origin(id, response, None)
+            }
+
+            fn send_with_delegate_origin(
+                &mut self,
+                id: ClientId,
+                response: Result<HostResponse, ClientError>,
+                delegate_origin: Option<([u8; 32], bool)>,
+            ) -> BoxFuture<'_, Result<(), ClientError>> {
+                async move {
+                    self.out_tx
+                        .send((id, response, delegate_origin))
+                        .await
+                        .expect("recording receiver alive");
+                    Ok(())
+                }
+                .boxed()
+            }
+        }
+
+        let (req_tx, req_rx) = channel(4);
+        let (out_tx, mut out_rx) = channel(4);
+        let proxy: BoxedClient = Box::new(RecordingProxy { req_rx, out_tx });
+        let mut combinator = ClientEventsCombinator::new([proxy]);
+
+        let ext_id = ClientId::next();
+        req_tx
+            .send(OpenRequest::new(ext_id, Box::new(ClientRequest::Close)))
+            .await
+            .unwrap();
+        let mapped = tokio::time::timeout(std::time::Duration::from_secs(5), combinator.recv())
+            .await
+            .expect("recv timed out")
+            .expect("recv request");
+
+        let origin = ([0xABu8; 32], true);
+        combinator
+            .send_with_delegate_origin(
+                mapped.client_id,
+                Err(ErrorKind::OperationError {
+                    cause: "register failed".into(),
+                }
+                .into()),
+                Some(origin),
+            )
+            .await
+            .unwrap();
+
+        let (got_id, got_res, got_origin) =
+            tokio::time::timeout(std::time::Duration::from_secs(5), out_rx.recv())
+                .await
+                .expect("forwarded send timed out")
+                .expect("forwarded send received");
+        assert_eq!(got_id, ext_id);
+        assert!(got_res.is_err());
+        assert_eq!(got_origin, Some(origin));
     }
 }

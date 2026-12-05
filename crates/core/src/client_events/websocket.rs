@@ -180,27 +180,38 @@ use super::WEBSOCKET_MAX_MESSAGE_SIZE;
 /// Tracking approach:
 /// - On outgoing requests: checks for existing backoff and rejects immediately
 ///   if in backoff (returns the remaining duration so the caller can send an
-///   error response without forwarding to the node or blocking the event loop)
-/// - On incoming responses: extracts the delegate key directly from the error
-///   or success response to record backoff state (no correlation needed)
+///   error response without forwarding to the node or blocking the event loop),
+///   deduplicating the rejection WARN to once per active backoff window.
+/// - On incoming responses: extracts the delegate key from typed DelegateError
+///   variants or from the originating `delegate_origin` metadata carried on
+///   `HostCallbackResult::Result` for flattened errors, and records successes
+///   from both `listeners.next()` (`ApplicationMessages`) and
+///   `process_host_response`.
 ///
-/// Two lanes (#5727). Registration failures (`RegisterError`) back off
-/// registrations; every other delegate error backs off the other delegate
-/// operations. Since #5727 a network-mode node answers a request to an
-/// unregistered delegate with `DelegateError::Missing`, which arms the
-/// operations lane for that key. The registration that fixes it must not be
-/// refused by that, while a registration that itself keeps failing must still
-/// be throttled.
+/// Two lanes (#5727). Registration failures (`RegisterError` or any failure on
+/// a `RegisterDelegate` request) back off registrations; every other delegate
+/// error backs off the other delegate operations. Since #5727 a network-mode
+/// node answers a request to an unregistered delegate with
+/// `DelegateError::Missing`, which arms the operations lane for that key. The
+/// registration that fixes it must not be refused by that, while a registration
+/// that itself keeps failing must still be throttled.
 struct DelegateRateLimiter {
-    /// Operations lane: armed by `Missing`, `MissingSecret`, and so on.
+    /// Operations lane: armed by `Missing`, `MissingSecret`, and any
+    /// non-registration delegate failure.
     backoff: TrackedBackoff<[u8; 32]>,
-    /// Registration lane: armed only by `RegisterError`.
+    /// Registration lane: armed by `RegisterError` and any failed
+    /// `RegisterDelegate` request.
     register_backoff: TrackedBackoff<[u8; 32]>,
+    /// Tracks `(lane, key)` pairs that have already emitted a `WARN` log during
+    /// the current active backoff window so repeated in-window rejections log
+    /// at `DEBUG`. Cleared on each new failure window, on success, and on
+    /// expiry cleanup.
+    warned_in_window: std::collections::HashSet<(BackoffLane, [u8; 32])>,
 }
 
 /// Which [`DelegateRateLimiter`] lane a request is checked against, or an error
 /// is recorded into.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum BackoffLane {
     Registration,
     Operations,
@@ -233,12 +244,26 @@ impl DelegateRateLimiter {
     fn new() -> Self {
         let config = ExponentialBackoff::new(
             Duration::from_millis(100), // base: 100ms after first failure
-            Duration::from_secs(5),     // max: 5s cap
+            Duration::from_secs(30),    // max: 30s cap
         );
         Self {
             backoff: TrackedBackoff::new(config.clone(), 64),
             register_backoff: TrackedBackoff::new(config, 64),
+            warned_in_window: std::collections::HashSet::new(),
         }
+    }
+
+    /// Opportunistically evict idle entries whose backoff and grace period have
+    /// elapsed, and drop stale in-window warning markers.
+    fn cleanup_expired(&mut self) {
+        self.backoff.cleanup_after_retry_grace();
+        self.register_backoff.cleanup_after_retry_grace();
+        let backoff = &self.backoff;
+        let register_backoff = &self.register_backoff;
+        self.warned_in_window.retain(|(lane, key)| match lane {
+            BackoffLane::Operations => backoff.is_in_backoff(key),
+            BackoffLane::Registration => register_backoff.is_in_backoff(key),
+        });
     }
 
     /// Check if a delegate key is currently in backoff on `lane`.
@@ -251,13 +276,55 @@ impl DelegateRateLimiter {
         }
     }
 
+    /// Returns `true` on the first rejection in the current active backoff
+    /// window for `(delegate_key, lane)` so callers emit `WARN` once per
+    /// window and `DEBUG` on subsequent in-window rejections.
+    fn should_warn_backoff_rejection(&mut self, delegate_key: &[u8], lane: BackoffLane) -> bool {
+        let Some(key) = to_key_array(delegate_key) else {
+            return true;
+        };
+        if self.warned_in_window.len() >= 128 {
+            self.cleanup_expired();
+        }
+        self.warned_in_window.insert((lane, key))
+    }
+
+    /// Emit `WARN` on the first rejection in the current active backoff window
+    /// for `(delegate_key, lane)` and `DEBUG` on subsequent in-window
+    /// rejections.
+    fn log_backoff_rejection(
+        &mut self,
+        client_id: ClientId,
+        delegate_key: &DelegateKey,
+        lane: BackoffLane,
+        remaining: Duration,
+    ) {
+        if self.should_warn_backoff_rejection(delegate_key.bytes(), lane) {
+            tracing::warn!(
+                %client_id,
+                %delegate_key,
+                backoff_ms = remaining.as_millis(),
+                "Rejecting delegate request due to repeated failures (retry after backoff)"
+            );
+        } else {
+            tracing::debug!(
+                %client_id,
+                %delegate_key,
+                backoff_ms = remaining.as_millis(),
+                "Rejecting delegate request due to repeated failures (repeated in backoff window)"
+            );
+        }
+    }
+
     /// Record a delegate error for a specific key on `lane`.
     fn record_error_in(&mut self, delegate_key: &[u8], lane: BackoffLane) {
+        self.cleanup_expired();
         if let Some(key) = to_key_array(delegate_key) {
             match lane {
                 BackoffLane::Registration => self.register_backoff.record_failure(key),
                 BackoffLane::Operations => self.backoff.record_failure(key),
             }
+            self.warned_in_window.remove(&(lane, key));
         }
     }
 
@@ -273,12 +340,29 @@ impl DelegateRateLimiter {
         self.record_error_in(delegate_key, BackoffLane::Operations);
     }
 
-    /// Record a successful delegate response. Clears both lanes for the key:
-    /// a delegate that answered is registered and executable.
+    #[cfg(test)]
+    fn failure_count_in(&self, delegate_key: &[u8], lane: BackoffLane) -> u32 {
+        let Some(key) = to_key_array(delegate_key) else {
+            return 0;
+        };
+        match lane {
+            BackoffLane::Registration => self.register_backoff.failure_count(&key),
+            BackoffLane::Operations => self.backoff.failure_count(&key),
+        }
+    }
+
+    /// Record a successful delegate response. Immediately clears active retry
+    /// windows on both lanes while decaying the failure count by half so an
+    /// intermittent-success client does not reset straight back to the base delay.
     fn record_success(&mut self, delegate_key: &[u8]) {
+        self.cleanup_expired();
         if let Some(key) = to_key_array(delegate_key) {
-            self.backoff.record_success(&key);
-            self.register_backoff.record_success(&key);
+            self.backoff.record_success_with_decay(&key);
+            self.register_backoff.record_success_with_decay(&key);
+            self.warned_in_window
+                .remove(&(BackoffLane::Operations, key));
+            self.warned_in_window
+                .remove(&(BackoffLane::Registration, key));
         }
     }
 }
@@ -1768,6 +1852,7 @@ async fn websocket_interface(
         encoding_protoc,
         reassembly: freenet_stdlib::client_api::streaming::ReassemblyBuffer::new(),
         next_stream_id: 0,
+        blocked_node_queries_logged: false,
     };
 
     // If a token was provided but is invalid (stale/expired), or could not be
@@ -1813,9 +1898,7 @@ async fn websocket_interface(
         // channel until exit, so the result is only propagated afterwards.
         let send_result: anyhow::Result<()> = async {
             let serialized_error = match encoding_protoc {
-                EncodingProtocol::Flatbuffers => error
-                    .into_fbs_bytes()
-                    .map_err(|e| anyhow::anyhow!("Failed to serialize error: {:?}", e))?,
+                EncodingProtocol::Flatbuffers => encode_client_error_fbs(&error),
                 EncodingProtocol::Native => {
                     bincode::serialize(&Err::<HostResponse, ClientError>(error))?
                 }
@@ -2002,6 +2085,13 @@ async fn websocket_interface(
             // branch for the current pass: a closed listener never ends the
             // connection.
             Some(response) = listeners.next(), if !listeners.is_empty() => {
+                // `ApplicationMessages` successes arrive via the per-app
+                // notification listener rather than `process_host_response`.
+                // Decay any prior backoff streak on success so recovered
+                // delegates do not remain penalized on long-lived connections.
+                if let Ok(HostResponse::DelegateResponse { key, .. }) = &response {
+                    delegate_rate_limiter.record_success(key.bytes());
+                }
                 match &response {
                     Ok(res) => tracing::debug!(response = %res, cli_id = %client_id, "sending notification"),
                     Err(err) => tracing::debug!(response = %err, cli_id = %client_id, "sending notification error"),
@@ -2016,13 +2106,7 @@ async fn websocket_interface(
                                 return Err(err.into());
                             }
                         },
-                        Err(err) => match err.into_fbs_bytes() {
-                            Ok(b) => b,
-                            Err(err) => {
-                                notify_disconnect(&request_sender, client_id, &auth_token, connection_scope, api_version).await;
-                                return Err(err.into());
-                            }
-                        },
+                        Err(err) => encode_client_error_fbs(&err),
                     },
                     EncodingProtocol::Native => match bincode::serialize(&response) {
                         Ok(b) => b,
@@ -2489,6 +2573,7 @@ struct ConnectionState {
     encoding_protoc: EncodingProtocol,
     reassembly: freenet_stdlib::client_api::streaming::ReassemblyBuffer,
     next_stream_id: u32,
+    blocked_node_queries_logged: bool,
 }
 
 /// Extract `StreamContent` metadata from a host response for `StreamHeader`.
@@ -2590,7 +2675,7 @@ fn rate_limited_target(req: &ClientRequest<'_>) -> Option<String> {
 /// Encode a [`ClientError`] as a Flatbuffers `HostResponse` tagged with
 /// `HostResponseType::Error` (discriminant `5`) and an `Error { msg }` table.
 ///
-/// `freenet-stdlib` 0.12.1's `ClientError::into_fbs_bytes()` tags the union
+/// `freenet-stdlib` 0.12.x's `ClientError::into_fbs_bytes()` tags the union
 /// with `HostResponseType::Ok` (`4`), causing Flatbuffers clients to ignore
 /// the frame instead of dispatching `onErr`.
 fn encode_client_error_fbs(error: &ClientError) -> Vec<u8> {
@@ -2739,15 +2824,9 @@ async fn process_client_request(
     // would stall pings, subscriptions, and other responses).
     if let ClientRequest::DelegateOp(ref delegate_req) = req {
         let key_bytes: &[u8] = delegate_req.key().bytes();
-        if let Some(remaining) =
-            rate_limiter.check_backoff_in(key_bytes, BackoffLane::for_request(delegate_req))
-        {
-            tracing::warn!(
-                %client_id,
-                delegate_key = %delegate_req.key(),
-                backoff_ms = remaining.as_millis(),
-                "Rejecting delegate request due to repeated failures (retry after backoff)"
-            );
+        let lane = BackoffLane::for_request(delegate_req);
+        if let Some(remaining) = rate_limiter.check_backoff_in(key_bytes, lane) {
+            rate_limiter.log_backoff_rejection(client_id, delegate_req.key(), lane, remaining);
             // NOT `DelegateError::Missing`, which this used to send.
             //
             // `Missing` is what the executor returns when a delegate genuinely
@@ -2782,9 +2861,7 @@ async fn process_client_request(
             ))
             .into();
             let serialized = match conn_state.encoding_protoc {
-                EncodingProtocol::Flatbuffers => error
-                    .into_fbs_bytes()
-                    .map_err(|e| Some(anyhow::anyhow!("serialize error: {:?}", e)))?,
+                EncodingProtocol::Flatbuffers => encode_client_error_fbs(&error),
                 EncodingProtocol::Native => {
                     bincode::serialize(&Err::<HostResponse, ClientError>(error))
                         .map_err(|e| Some(anyhow::anyhow!("serialize error: {:?}", e)))?
@@ -2849,9 +2926,7 @@ async fn process_client_request(
             }
             .into();
             let serialized = match conn_state.encoding_protoc {
-                EncodingProtocol::Flatbuffers => error
-                    .into_fbs_bytes()
-                    .map_err(|e| Some(anyhow::anyhow!("serialize error: {:?}", e)))?,
+                EncodingProtocol::Flatbuffers => encode_client_error_fbs(&error),
                 EncodingProtocol::Native => {
                     bincode::serialize(&Err::<HostResponse, ClientError>(error))
                         .map_err(|e| Some(anyhow::anyhow!("serialize error: {:?}", e)))?
@@ -2865,11 +2940,20 @@ async fn process_client_request(
     // This prevents malicious contracts from exfiltrating peer topology data.
     if origin_contract.is_some() {
         if let ClientRequest::NodeQueries(_) = &req {
-            tracing::warn!(
-                %client_id,
-                contract = ?origin_contract,
-                "Blocked NodeQueries from contract web app"
-            );
+            if !conn_state.blocked_node_queries_logged {
+                conn_state.blocked_node_queries_logged = true;
+                tracing::warn!(
+                    %client_id,
+                    contract = ?origin_contract,
+                    "Blocked NodeQueries from contract web app"
+                );
+            } else {
+                tracing::debug!(
+                    %client_id,
+                    contract = ?origin_contract,
+                    "Blocked NodeQueries from contract web app (repeated on connection)"
+                );
+            }
             let error: ClientError = ErrorKind::Unhandled {
                 cause: std::borrow::Cow::Borrowed(
                     "NodeQueries is not available to contract web applications",
@@ -2877,9 +2961,9 @@ async fn process_client_request(
             }
             .into();
             let serialized = match conn_state.encoding_protoc {
-                EncodingProtocol::Flatbuffers => error
-                    .into_fbs_bytes()
-                    .map_err(|e| Some(anyhow::anyhow!("serialize error: {:?}", e)))?,
+                // Defensive: `freenet-stdlib` 0.12.x does not decode Flatbuffers
+                // `NodeQueries` yet, so this keeps framing consistent once it does.
+                EncodingProtocol::Flatbuffers => encode_client_error_fbs(&error),
                 EncodingProtocol::Native => {
                     bincode::serialize(&Err::<HostResponse, ClientError>(error))
                         .map_err(|e| Some(anyhow::anyhow!("serialize error: {:?}", e)))?
@@ -2937,32 +3021,47 @@ where
 {
     let encoding_protoc = conn_state.encoding_protoc;
     match msg {
-        Some(HostCallbackResult::Result { id, result }) => {
+        Some(HostCallbackResult::Result {
+            id,
+            result,
+            delegate_origin,
+        }) => {
             debug_assert_eq!(id, client_id);
 
             // Update delegate rate limiter based on response (#3305).
-            // On success: clear backoff so the client can resume normal speed.
-            // On delegate error: extract the delegate key from the error and
-            // record the failure. We match only DelegateError (not ContractError,
-            // Disconnect, or Timeout) to avoid penalizing delegate keys for
-            // unrelated failures.
+            // On success: clear active backoff window and decay the failure streak.
+            // On error: extract the delegate key from typed DelegateError variants
+            // when available, and fall back to the request's originating
+            // `delegate_origin` so flattened OperationError / keyless
+            // ExecutionError failures also arm and escalate backoff.
             match &result {
                 Ok(HostResponse::DelegateResponse { key, .. }) => {
                     rate_limiter.record_success(key.bytes());
                 }
-                Err(err)
-                    if matches!(
-                        err.kind(),
-                        ErrorKind::RequestError(RequestError::DelegateError(_))
-                    ) =>
-                {
+                Err(err) if !matches!(err.kind(), ErrorKind::Disconnect) => {
                     if let ErrorKind::RequestError(RequestError::DelegateError(delegate_err)) =
                         err.kind()
                     {
                         if let Some(key_bytes) = delegate_error_key(delegate_err) {
                             rate_limiter
                                 .record_error_in(key_bytes, BackoffLane::for_error(delegate_err));
+                        } else if let Some(origin) = delegate_origin {
+                            let (key, is_register) = *origin;
+                            let lane = if is_register {
+                                BackoffLane::Registration
+                            } else {
+                                BackoffLane::Operations
+                            };
+                            rate_limiter.record_error_in(&key, lane);
                         }
+                    } else if let Some(origin) = delegate_origin {
+                        let (key, is_register) = *origin;
+                        let lane = if is_register {
+                            BackoffLane::Registration
+                        } else {
+                            BackoffLane::Operations
+                        };
+                        rate_limiter.record_error_in(&key, lane);
                     }
                 }
                 _ => {}
@@ -3048,7 +3147,7 @@ where
             let serialized_res = match encoding_protoc {
                 EncodingProtocol::Flatbuffers => match result {
                     Ok(res) => res.into_fbs_bytes()?,
-                    Err(err) => err.into_fbs_bytes()?,
+                    Err(err) => encode_client_error_fbs(&err),
                 },
                 EncodingProtocol::Native => bincode::serialize(&result)?,
             };
@@ -3111,7 +3210,7 @@ where
         None => {
             let error: ClientError = ErrorKind::NodeUnavailable.into();
             let result_error = match encoding_protoc {
-                EncodingProtocol::Flatbuffers => error.into_fbs_bytes()?,
+                EncodingProtocol::Flatbuffers => encode_client_error_fbs(&error),
                 EncodingProtocol::Native => {
                     bincode::serialize(&Err::<HostResponse, ClientError>(error))?
                 }
@@ -3172,6 +3271,15 @@ impl ClientEventsProxy for WebSocketProxy {
         id: ClientId,
         result: Result<HostResponse, ClientError>,
     ) -> BoxFuture<'_, Result<(), ClientError>> {
+        self.send_with_delegate_origin(id, result, None)
+    }
+
+    fn send_with_delegate_origin(
+        &mut self,
+        id: ClientId,
+        result: Result<HostResponse, ClientError>,
+        delegate_origin: Option<([u8; 32], bool)>,
+    ) -> BoxFuture<'_, Result<(), ClientError>> {
         async move {
             // Log UPDATE responses specifically
             match &result {
@@ -3230,7 +3338,11 @@ impl ClientEventsProxy for WebSocketProxy {
                     .err()
                     .unwrap_or(false);
 
-                let send_result = ch.tx.try_send(HostCallbackResult::Result { id, result });
+                let send_result = ch.tx.try_send(HostCallbackResult::Result {
+                    id,
+                    result,
+                    delegate_origin: delegate_origin.map(Box::new),
+                });
 
                 // Log UPDATE response send result
                 if let Some(key) = update_key {
@@ -4904,6 +5016,7 @@ mod tests {
             encoding_protoc: encoding,
             reassembly: ReassemblyBuffer::new(),
             next_stream_id: 0,
+            blocked_node_queries_logged: false,
         }
     }
 
@@ -5706,29 +5819,170 @@ mod tests {
         assert_eq!(delegate_error_key(&err), Some(key.bytes()));
     }
 
-    #[test]
-    fn test_rate_limiter_escalating_backoff() {
+    #[tokio::test(start_paused = true)]
+    async fn test_rate_limiter_escalating_backoff() {
         let mut limiter = DelegateRateLimiter::new();
         let key = [1u8; 32];
 
-        // First failure
+        // First failure: failure_count = 1, base 100ms +/-20% -> [80ms, 120ms].
         limiter.record_error(&key);
+        assert_eq!(limiter.failure_count_in(&key, BackoffLane::Operations), 1);
         let first_backoff = limiter.check_backoff(&key).unwrap();
+        assert!(
+            first_backoff >= Duration::from_millis(80)
+                && first_backoff <= Duration::from_millis(120),
+            "first backoff should be ~100ms (+/-20% jitter), got {first_backoff:?}"
+        );
 
-        // Record success then failure again to reset and measure independently
+        // Consecutive failures escalate monotonically across non-overlapping
+        // exponential rungs: failure 4 -> 800ms (+/-20% = [640ms, 960ms]).
+        limiter.record_error(&key);
+        limiter.record_error(&key);
+        limiter.record_error(&key);
+        assert_eq!(limiter.failure_count_in(&key, BackoffLane::Operations), 4);
+        let fourth_backoff = limiter.check_backoff(&key).unwrap();
+        assert!(
+            fourth_backoff >= Duration::from_millis(640)
+                && fourth_backoff <= Duration::from_millis(960),
+            "fourth backoff should be ~800ms (+/-20% jitter), got {fourth_backoff:?}"
+        );
+        assert!(
+            fourth_backoff > first_backoff,
+            "backoff must strictly increase across failure rungs: {first_backoff:?} vs {fourth_backoff:?}"
+        );
+
+        // Further failures reach the 30s ceiling (strictly above the old 5s cap):
+        // failure 10 -> 100ms * 2^9 = 51.2s, capped at 30s (+/-20% = [24s, 36s]).
+        for _ in 0..6 {
+            limiter.record_error(&key);
+        }
+        assert_eq!(limiter.failure_count_in(&key, BackoffLane::Operations), 10);
+        let capped_backoff = limiter.check_backoff(&key).unwrap();
+        assert!(
+            capped_backoff >= Duration::from_secs(24) && capped_backoff <= Duration::from_secs(36),
+            "10th failure should hit 30s ceiling (+/-20% jitter), got {capped_backoff:?}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_rate_limiter_success_decay_and_warn_dedup() {
+        let mut limiter = DelegateRateLimiter::new();
+        let key = [2u8; 32];
+
+        // Arm Operations backoff to failure_count = 6 and Registration to 4.
+        for _ in 0..6 {
+            limiter.record_error_in(&key, BackoffLane::Operations);
+        }
+        for _ in 0..4 {
+            limiter.record_error_in(&key, BackoffLane::Registration);
+        }
+        assert_eq!(limiter.failure_count_in(&key, BackoffLane::Operations), 6);
+        assert_eq!(limiter.failure_count_in(&key, BackoffLane::Registration), 4);
+
+        // In-window WARN dedup returns true once per active window, then false.
+        assert!(limiter.should_warn_backoff_rejection(&key, BackoffLane::Operations));
+        assert!(!limiter.should_warn_backoff_rejection(&key, BackoffLane::Operations));
+        assert!(limiter.should_warn_backoff_rejection(&key, BackoffLane::Registration));
+        assert!(!limiter.should_warn_backoff_rejection(&key, BackoffLane::Registration));
+
+        // A new failure window resets the WARN flag for that lane only.
+        limiter.record_error_in(&key, BackoffLane::Operations);
+        assert!(limiter.should_warn_backoff_rejection(&key, BackoffLane::Operations));
+        assert!(!limiter.should_warn_backoff_rejection(&key, BackoffLane::Registration));
+
+        // A single success immediately unblocks both lanes while halving
+        // consecutive_failures (7 -> 3 on Operations, 4 -> 2 on Registration).
         limiter.record_success(&key);
+        assert!(
+            limiter
+                .check_backoff_in(&key, BackoffLane::Operations)
+                .is_none(),
+            "record_success must immediately clear Operations retry window"
+        );
+        assert!(
+            limiter
+                .check_backoff_in(&key, BackoffLane::Registration)
+                .is_none(),
+            "record_success must immediately clear Registration retry window"
+        );
+        assert_eq!(limiter.failure_count_in(&key, BackoffLane::Operations), 3);
+        assert_eq!(limiter.failure_count_in(&key, BackoffLane::Registration), 2);
 
-        // Two consecutive failures should produce longer backoff
-        limiter.record_error(&key);
-        limiter.record_error(&key);
-        let second_backoff = limiter.check_backoff(&key).unwrap();
+        // An immediate follow-up failure advances from the decayed count (3 -> 4,
+        // ~800ms), NOT back to the 100ms base delay.
+        limiter.record_error_in(&key, BackoffLane::Operations);
+        assert_eq!(limiter.failure_count_in(&key, BackoffLane::Operations), 4);
+        let post_decay = limiter
+            .check_backoff_in(&key, BackoffLane::Operations)
+            .expect("failure after single success must re-arm backoff");
+        assert!(
+            post_decay >= Duration::from_millis(640),
+            "failure after single success during a streak must not reset to 100ms, got {post_decay:?}"
+        );
 
-        // Second backoff should be longer (accounting for jitter)
-        // With base=100ms: 1 failure ≈ 100ms, 2 failures ≈ 200ms
-        // Even with ±20% jitter, 200ms*0.8 > 100ms*1.2 doesn't always hold,
-        // but the underlying failure count should increase
-        assert!(second_backoff > Duration::ZERO);
-        assert!(first_backoff > Duration::ZERO);
+        // Repeated consecutive successes decay both lanes all the way to 0.
+        limiter.record_success(&key); // Ops 4 -> 2, Reg 2 -> 1
+        assert_eq!(limiter.failure_count_in(&key, BackoffLane::Operations), 2);
+        assert_eq!(limiter.failure_count_in(&key, BackoffLane::Registration), 1);
+        limiter.record_success(&key); // Ops 2 -> 1, Reg 1 -> 0
+        assert_eq!(limiter.failure_count_in(&key, BackoffLane::Operations), 1);
+        assert_eq!(limiter.failure_count_in(&key, BackoffLane::Registration), 0);
+        limiter.record_success(&key); // Ops 1 -> 0
+        assert_eq!(limiter.failure_count_in(&key, BackoffLane::Operations), 0);
+
+        // Idle failure streaks expire via opportunistic cleanup once past max_stale (30s).
+        limiter.record_error_in(&key, BackoffLane::Operations);
+        assert_eq!(limiter.failure_count_in(&key, BackoffLane::Operations), 1);
+        tokio::time::advance(Duration::from_secs(35)).await;
+        limiter.cleanup_expired();
+        assert_eq!(limiter.failure_count_in(&key, BackoffLane::Operations), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_rate_limiter_retains_ceiling_streak_across_retry_grace() {
+        let mut limiter = DelegateRateLimiter::new();
+        let key = [3u8; 32];
+
+        // Escalate Operations backoff all the way to the 30s ceiling (10 failures:
+        // 100ms * 2^9 = 51.2s clamped to 30s, +/-20% jitter -> [24s, 36s]).
+        for _ in 0..10 {
+            limiter.record_error_in(&key, BackoffLane::Operations);
+        }
+        assert_eq!(limiter.failure_count_in(&key, BackoffLane::Operations), 10);
+
+        // Advance past the full maximum jittered ceiling window (36s) so a probe
+        // runs and fails. `cleanup_after_retry_grace` must retain the ceiling
+        // streak across the retry boundary instead of resetting to 1 (100ms).
+        tokio::time::advance(Duration::from_secs(37)).await;
+        assert!(
+            limiter
+                .check_backoff_in(&key, BackoffLane::Operations)
+                .is_none(),
+            "probe must be allowed once ceiling window has elapsed"
+        );
+        limiter.record_error_in(&key, BackoffLane::Operations);
+        assert_eq!(
+            limiter.failure_count_in(&key, BackoffLane::Operations),
+            11,
+            "failing probe right after a 30s ceiling window must keep escalating, not reset to 1"
+        );
+        let next_window = limiter
+            .check_backoff_in(&key, BackoffLane::Operations)
+            .expect("11th failure must arm backoff");
+        assert!(
+            next_window >= Duration::from_secs(24) && next_window <= Duration::from_secs(36),
+            "11th failure must stay at 30s (+/-20%) ceiling, got {next_window:?}"
+        );
+
+        // Advancing past retry_after + 30s grace (max 36s + 30s + 1s = 67s)
+        // still evicts idle entries cleanly.
+        tokio::time::advance(Duration::from_secs(67)).await;
+        limiter.cleanup_expired();
+        assert_eq!(
+            limiter.failure_count_in(&key, BackoffLane::Operations),
+            0,
+            "idle entry past retry_after + max grace must be evicted"
+        );
     }
 
     #[test]
@@ -6493,8 +6747,8 @@ mod tests {
     }
 
     /// The Flatbuffers path (the default encoding, used by browser clients)
-    /// serializes the error through `into_fbs_bytes`; the longer, owned message
-    /// must come through it intact.
+    /// serializes `ClientError` through `encode_client_error_fbs`; the longer,
+    /// owned message must come through intact with `HostResponseType::Error` (5).
     #[test]
     fn rate_limit_rejection_text_survives_flatbuffers_encoding() {
         let key = ContractInstanceId::new([7u8; 32]).to_string();
@@ -6504,10 +6758,12 @@ mod tests {
             )),
         }
         .into();
-        let bytes = error.into_fbs_bytes().expect("fbs encoding");
+        let bytes = encode_client_error_fbs(&error);
+        let (resp_type, msg) = decode_fbs_host_error(&bytes);
+        assert_eq!(resp_type, 5, "must use HostResponseType::Error (5)");
         assert!(
-            bytes.windows(key.len()).any(|w| w == key.as_bytes()),
-            "the key must appear in the Flatbuffers frame"
+            msg.contains(&key),
+            "the key must appear in the Flatbuffers error message: {msg}"
         );
     }
 
@@ -7032,7 +7288,14 @@ mod tests {
     }
 
     async fn start_ws_harness() -> WsHarness {
-        use axum::{Extension, Router, response::IntoResponse, routing::get};
+        start_ws_harness_with(EncodingProtocol::Native, TokenCheck::Valid).await
+    }
+
+    async fn start_ws_harness_with(
+        encoding: EncodingProtocol,
+        token_check: TokenCheck,
+    ) -> WsHarness {
+        use axum::{Extension, Router, routing::get};
         use tokio::sync::oneshot;
 
         let (req_tx, mut req_rx) = mpsc::channel::<ClientConnection>(4);
@@ -7061,33 +7324,32 @@ mod tests {
             }
         });
 
-        async fn ws_handler(
-            ws: WebSocketUpgrade,
-            Extension(rs): Extension<WebSocketRequest>,
-        ) -> impl IntoResponse {
-            configure_upgrade(ws).on_upgrade(move |socket| async move {
-                // The interface's own return value is not under test.
-                drop(
-                    websocket_interface(
-                        rs,
-                        None,
-                        None,
-                        ConnectionScope::Local,
-                        None,
-                        None,
-                        TokenCheck::Valid,
-                        None,
-                        EncodingProtocol::Native,
-                        ApiVersion::V1,
-                        socket,
-                    )
-                    .await,
-                );
-            })
-        }
-
         let app = Router::new()
-            .route("/ws", get(ws_handler))
+            .route(
+                "/ws",
+                get(
+                    move |ws: WebSocketUpgrade, Extension(rs): Extension<WebSocketRequest>| async move {
+                        configure_upgrade(ws).on_upgrade(move |socket| async move {
+                            drop(
+                                websocket_interface(
+                                    rs,
+                                    None,
+                                    None,
+                                    ConnectionScope::Local,
+                                    None,
+                                    None,
+                                    token_check,
+                                    None,
+                                    encoding,
+                                    ApiVersion::V1,
+                                    socket,
+                                )
+                                .await,
+                            );
+                        })
+                    },
+                ),
+            )
             .layer(Extension(WebSocketRequest(req_tx)));
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
             .await
@@ -8442,6 +8704,7 @@ mod tests {
                 .try_send(HostCallbackResult::Result {
                     id,
                     result: Ok(HostResponse::Ok),
+                    delegate_origin: None,
                 })
                 .expect("buffer responses");
         }
@@ -8488,5 +8751,709 @@ mod tests {
         );
         evict2.cancel();
         drop(client2);
+    }
+
+    fn build_fbs_delegate_app_msg(key_bytes: [u8; 32]) -> Vec<u8> {
+        let mut fbb = flatbuffers::FlatBufferBuilder::new();
+        let key_vec = fbb.create_vector(&key_bytes);
+        let code_hash_vec = fbb.create_vector(&[0xABu8; 32]);
+        let dk_start = fbb.start_table();
+        fbb.push_slot_always::<flatbuffers::WIPOffset<_>>(4, key_vec); // DelegateKey::VT_KEY
+        fbb.push_slot_always::<flatbuffers::WIPOffset<_>>(6, code_hash_vec); // DelegateKey::VT_CODE_HASH
+        let dk = fbb.end_table(dk_start);
+
+        let params_vec = fbb.create_vector::<u8>(&[]);
+        let inbound_vec =
+            fbb.create_vector::<flatbuffers::WIPOffset<flatbuffers::UnionWIPOffset>>(&[]);
+        let app_start = fbb.start_table();
+        fbb.push_slot_always::<flatbuffers::WIPOffset<_>>(4, dk); // ApplicationMessages::VT_KEY
+        fbb.push_slot_always::<flatbuffers::WIPOffset<_>>(6, params_vec); // ApplicationMessages::VT_PARAMS
+        fbb.push_slot_always::<flatbuffers::WIPOffset<_>>(8, inbound_vec); // ApplicationMessages::VT_INBOUND
+        let app = fbb.end_table(app_start);
+
+        let dreq_start = fbb.start_table();
+        fbb.push_slot::<u8>(4, 1, 0); // DelegateRequestType::ApplicationMessages = 1
+        fbb.push_slot_always::<flatbuffers::WIPOffset<_>>(6, app); // DelegateRequest::VT_DELEGATE_REQUEST
+        let dreq = fbb.end_table(dreq_start);
+
+        let req_start = fbb.start_table();
+        fbb.push_slot::<u8>(4, 2, 0); // ClientRequestType::DelegateRequest = 2
+        fbb.push_slot_always::<flatbuffers::WIPOffset<_>>(6, dreq); // ClientRequest::VT_CLIENT_REQUEST
+        let req = fbb.end_table(req_start);
+        fbb.finish(req, None);
+        fbb.finished_data().to_vec()
+    }
+
+    #[cfg(feature = "trace")]
+    #[tokio::test(start_paused = true)]
+    async fn flatbuffers_client_errors_use_error_union_tag_and_dedup_blocked_node_queries() {
+        let key_bytes = [0x42u8; 32];
+        let fbs_delegate_raw = build_fbs_delegate_app_msg(key_bytes);
+        assert!(
+            matches!(
+                ClientRequest::try_decode_fbs(&fbs_delegate_raw),
+                Ok(ClientRequest::DelegateOp(
+                    freenet_stdlib::client_api::DelegateRequest::ApplicationMessages { .. }
+                ))
+            ),
+            "test fixture must decode as a Flatbuffers DelegateOp"
+        );
+
+        let (tx, mut rx) = mpsc::channel::<ClientConnection>(8);
+        let mut delegate_rl = DelegateRateLimiter::new();
+        let mut fbs_state = test_conn_state(EncodingProtocol::Flatbuffers);
+
+        // 1. Flatbuffers delegate backoff rejection must emit HostResponseType::Error (5),
+        // NOT slide failure_count during the active window, and WARN once per window.
+        let (backoff_logs, backoff_log_guard) = crate::util::test_log_capture::install();
+        delegate_rl.record_error_in(&key_bytes, BackoffLane::Operations);
+        assert_eq!(
+            delegate_rl.failure_count_in(&key_bytes, BackoffLane::Operations),
+            1
+        );
+        for _ in 0..3 {
+            let backoff_resp = process_client_request(
+                ClientId::next(),
+                Ok(Message::Binary(fbs_delegate_raw.clone().into())),
+                &tx,
+                None,
+                None,
+                ConnectionScope::Local,
+                None,
+                None,
+                None,
+                ApiVersion::V1,
+                &mut delegate_rl,
+                &mut fbs_state,
+            )
+            .await
+            .expect("backed-off request returns error frame")
+            .expect("backed-off request yields binary error frame");
+            let Message::Binary(backoff_bytes) = backoff_resp else {
+                panic!("expected binary frame for Flatbuffers backoff rejection");
+            };
+            let (resp_type, msg) = decode_fbs_host_error(&backoff_bytes);
+            assert_eq!(
+                resp_type, 5,
+                "Flatbuffers backoff rejection must use HostResponseType::Error (5), not Ok (4)"
+            );
+            assert!(
+                msg.contains("rate limited"),
+                "unexpected backoff error msg: {msg}"
+            );
+        }
+        drop(backoff_log_guard);
+        assert_eq!(
+            delegate_rl.failure_count_in(&key_bytes, BackoffLane::Operations),
+            1,
+            "in-window rejections must not slide/escalate failure_count before a probe runs"
+        );
+        {
+            let captured_backoff = backoff_logs.lock().unwrap();
+            let backoff_warns = captured_backoff
+                .iter()
+                .filter(|l| {
+                    l.starts_with("WARN ")
+                        && l.contains("Rejecting delegate request due to repeated failures")
+                })
+                .count();
+            let backoff_debugs = captured_backoff
+                .iter()
+                .filter(|l| {
+                    l.starts_with("DEBUG ")
+                        && l.contains("Rejecting delegate request due to repeated failures")
+                })
+                .count();
+            assert_eq!(backoff_warns, 1, "expected 1 WARN per backoff window");
+            assert_eq!(backoff_debugs, 2, "expected 2 DEBUG logs for repeats");
+        }
+        assert!(rx.try_recv().is_err());
+
+        // 2. Flatbuffers per-user op rate-limit rejection must emit HostResponseType::Error (5).
+        let user_ctx = test_user_context(b"fbs-rate-limit-user");
+        let op_limiter = UserOpRateLimiter::new(1, 1, 0);
+        assert!(op_limiter.try_acquire_op(user_ctx.user_id())); // exhaust burst
+        let mut fresh_rl = DelegateRateLimiter::new();
+        let rl_resp = process_client_request(
+            ClientId::next(),
+            Ok(Message::Binary(fbs_delegate_raw.into())),
+            &tx,
+            None,
+            None,
+            ConnectionScope::Local,
+            Some(&user_ctx),
+            Some(&op_limiter),
+            None,
+            ApiVersion::V1,
+            &mut fresh_rl,
+            &mut fbs_state,
+        )
+        .await
+        .expect("rate-limited request returns error frame")
+        .expect("rate-limited request yields binary error frame");
+        let Message::Binary(rl_bytes) = rl_resp else {
+            panic!("expected binary frame for Flatbuffers op rate-limit rejection");
+        };
+        let (rl_type, rl_msg) = decode_fbs_host_error(&rl_bytes);
+        assert_eq!(
+            rl_type, 5,
+            "Flatbuffers op rate-limit rejection must use HostResponseType::Error (5)"
+        );
+        assert!(
+            rl_msg.contains("operation rate limit exceeded"),
+            "unexpected rate-limit msg: {rl_msg}"
+        );
+
+        // 3. Flatbuffers process_host_response Err and channel-closed (None) both emit tag 5.
+        let mut sink = ReadySink { sent: Vec::new() };
+        let evicted = tokio_util::sync::CancellationToken::new();
+        let grant_revoked = tokio_util::sync::CancellationToken::new();
+        let cid = ClientId::next();
+        process_host_response(
+            Some(HostCallbackResult::Result {
+                id: cid,
+                result: Err(ErrorKind::OperationError {
+                    cause: "deser_failed".into(),
+                }
+                .into()),
+                delegate_origin: None,
+            }),
+            cid,
+            &mut sink,
+            &mut fresh_rl,
+            &mut fbs_state,
+            &evicted,
+            &grant_revoked,
+        )
+        .await
+        .expect("process_host_response Err must send frame");
+        let Message::Binary(err_frame) = sink.sent.pop().expect("error frame sent") else {
+            panic!("expected binary error frame");
+        };
+        let (err_type, err_msg) = decode_fbs_host_error(&err_frame);
+        assert_eq!(
+            err_type, 5,
+            "Flatbuffers host response Err must use HostResponseType::Error (5)"
+        );
+        assert!(
+            err_msg.contains("deser_failed"),
+            "unexpected msg: {err_msg}"
+        );
+
+        let closed_res = process_host_response(
+            None,
+            cid,
+            &mut sink,
+            &mut fresh_rl,
+            &mut fbs_state,
+            &evicted,
+            &grant_revoked,
+        )
+        .await;
+        assert!(closed_res.is_err(), "channel closure must return Err");
+        // First frame written by the None arm is the binary NodeUnavailable error frame
+        // (followed by a Close frame).
+        let Message::Binary(unavail_frame) = sink
+            .sent
+            .iter()
+            .find(|m| matches!(m, Message::Binary(_)))
+            .expect("NodeUnavailable binary frame sent")
+        else {
+            unreachable!();
+        };
+        let (unavail_type, _) = decode_fbs_host_error(unavail_frame);
+        assert_eq!(
+            unavail_type, 5,
+            "Flatbuffers NodeUnavailable frame must use HostResponseType::Error (5)"
+        );
+
+        // 4. encode_client_error_fbs produces HostResponseType::Error (5) for Blocked NodeQueries.
+        let blocked_err: ClientError = ErrorKind::Unhandled {
+            cause: std::borrow::Cow::Borrowed(
+                "NodeQueries is not available to contract web applications",
+            ),
+        }
+        .into();
+        let blocked_fbs = encode_client_error_fbs(&blocked_err);
+        let (blocked_type, blocked_msg) = decode_fbs_host_error(&blocked_fbs);
+        assert_eq!(blocked_type, 5);
+        assert!(blocked_msg.contains("NodeQueries is not available to contract web applications"));
+
+        // 5. Repeated blocked NodeQueries on one ConnectionState emit WARN once and DEBUG
+        // thereafter, while a second ConnectionState emits its own fresh WARN.
+        let (logs, log_guard) = crate::util::test_log_capture::install();
+        let mut native_state = test_conn_state(EncodingProtocol::Native);
+        let origin = Some(ContractInstanceId::new([9u8; 32]));
+        for _ in 0..3 {
+            let resp = process_client_request(
+                cid,
+                Ok(encoded_node_query()),
+                &tx,
+                None,
+                origin,
+                ConnectionScope::Local,
+                None,
+                None,
+                None,
+                ApiVersion::V1,
+                &mut fresh_rl,
+                &mut native_state,
+            )
+            .await
+            .expect("blocked NodeQueries returns error frame")
+            .expect("blocked NodeQueries yields binary error frame");
+            let Message::Binary(raw) = resp else {
+                panic!("expected binary error frame for blocked NodeQueries");
+            };
+            let err = bincode::deserialize::<Result<HostResponse, ClientError>>(&raw)
+                .expect("native error frame decodes")
+                .expect_err("blocked NodeQueries must be Err");
+            assert!(
+                err.to_string()
+                    .contains("NodeQueries is not available to contract web applications")
+            );
+        }
+        let mut second_conn_state = test_conn_state(EncodingProtocol::Native);
+        let _ = process_client_request(
+            ClientId::next(),
+            Ok(encoded_node_query()),
+            &tx,
+            None,
+            origin,
+            ConnectionScope::Local,
+            None,
+            None,
+            None,
+            ApiVersion::V1,
+            &mut fresh_rl,
+            &mut second_conn_state,
+        )
+        .await
+        .expect("blocked NodeQueries on 2nd connection returns error frame")
+        .expect("blocked NodeQueries on 2nd connection yields binary frame");
+        drop(log_guard);
+        let captured = logs.lock().unwrap();
+        let warn_count = captured
+            .iter()
+            .filter(|line| {
+                line.starts_with("WARN ")
+                    && line.contains("Blocked NodeQueries from contract web app")
+            })
+            .count();
+        let debug_count = captured
+            .iter()
+            .filter(|line| {
+                line.starts_with("DEBUG ")
+                    && line.contains("Blocked NodeQueries from contract web app")
+            })
+            .count();
+        assert_eq!(
+            warn_count, 2,
+            "expected 1 WARN per ConnectionState (2 total across 2 connections): {captured:?}"
+        );
+        assert_eq!(
+            debug_count, 2,
+            "subsequent blocked NodeQueries on the same connection must log at DEBUG: {captured:?}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn process_host_response_records_delegate_backoff_for_flattened_errors() {
+        let key_bytes = [0x77u8; 32];
+        let cid = ClientId::next();
+        let mut rl = DelegateRateLimiter::new();
+        let mut state = test_conn_state(EncodingProtocol::Flatbuffers);
+        let mut sink = ReadySink { sent: Vec::new() };
+        let evicted = tokio_util::sync::CancellationToken::new();
+        let grant_revoked = tokio_util::sync::CancellationToken::new();
+
+        // 1. Flattened OperationError (e.g. deser_failed / MissingSecret / queue-full)
+        // on a DelegateOp arms Operations backoff via delegate_origin.
+        process_host_response(
+            Some(HostCallbackResult::Result {
+                id: cid,
+                result: Err(ErrorKind::OperationError {
+                    cause: "deser_failed: invalid message".into(),
+                }
+                .into()),
+                delegate_origin: Some(Box::new((key_bytes, false))),
+            }),
+            cid,
+            &mut sink,
+            &mut rl,
+            &mut state,
+            &evicted,
+            &grant_revoked,
+        )
+        .await
+        .unwrap();
+        assert_eq!(rl.failure_count_in(&key_bytes, BackoffLane::Operations), 1);
+        assert!(
+            rl.check_backoff_in(&key_bytes, BackoffLane::Operations)
+                .is_some()
+        );
+        assert!(
+            rl.check_backoff_in(&key_bytes, BackoffLane::Registration)
+                .is_none(),
+            "Operations failure must not arm Registration lane"
+        );
+
+        // 2. Keyless DelegateError::ExecutionError also escalates Operations backoff.
+        process_host_response(
+            Some(HostCallbackResult::Result {
+                id: cid,
+                result: Err(ErrorKind::RequestError(RequestError::DelegateError(
+                    DelegateError::ExecutionError("delegate wasm trap".into()),
+                ))
+                .into()),
+                delegate_origin: Some(Box::new((key_bytes, false))),
+            }),
+            cid,
+            &mut sink,
+            &mut rl,
+            &mut state,
+            &evicted,
+            &grant_revoked,
+        )
+        .await
+        .unwrap();
+        assert_eq!(rl.failure_count_in(&key_bytes, BackoffLane::Operations), 2);
+
+        // 3. Flattened OperationError on RegisterDelegate arms Registration lane only.
+        process_host_response(
+            Some(HostCallbackResult::Result {
+                id: cid,
+                result: Err(ErrorKind::OperationError {
+                    cause: "delegate registration failed".into(),
+                }
+                .into()),
+                delegate_origin: Some(Box::new((key_bytes, true))),
+            }),
+            cid,
+            &mut sink,
+            &mut rl,
+            &mut state,
+            &evicted,
+            &grant_revoked,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            rl.failure_count_in(&key_bytes, BackoffLane::Registration),
+            1
+        );
+        assert_eq!(rl.failure_count_in(&key_bytes, BackoffLane::Operations), 2);
+
+        // 4. Non-delegate OperationError (delegate_origin == None) must NOT affect backoff.
+        process_host_response(
+            Some(HostCallbackResult::Result {
+                id: cid,
+                result: Err(ErrorKind::OperationError {
+                    cause: "contract get failed".into(),
+                }
+                .into()),
+                delegate_origin: None,
+            }),
+            cid,
+            &mut sink,
+            &mut rl,
+            &mut state,
+            &evicted,
+            &grant_revoked,
+        )
+        .await
+        .unwrap();
+        assert_eq!(rl.failure_count_in(&key_bytes, BackoffLane::Operations), 2);
+        assert_eq!(
+            rl.failure_count_in(&key_bytes, BackoffLane::Registration),
+            1
+        );
+
+        // 5. Keyless DelegateError::ExecutionError on a RegisterDelegate arms Registration lane.
+        process_host_response(
+            Some(HostCallbackResult::Result {
+                id: cid,
+                result: Err(ErrorKind::RequestError(RequestError::DelegateError(
+                    DelegateError::ExecutionError("register wasm trap".into()),
+                ))
+                .into()),
+                delegate_origin: Some(Box::new((key_bytes, true))),
+            }),
+            cid,
+            &mut sink,
+            &mut rl,
+            &mut state,
+            &evicted,
+            &grant_revoked,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            rl.failure_count_in(&key_bytes, BackoffLane::Registration),
+            2
+        );
+        assert_eq!(rl.failure_count_in(&key_bytes, BackoffLane::Operations), 2);
+
+        // 6. ErrorKind::Disconnect with delegate_origin must NOT arm backoff.
+        let other_key = [0x88u8; 32];
+        process_host_response(
+            Some(HostCallbackResult::Result {
+                id: cid,
+                result: Err(ErrorKind::Disconnect.into()),
+                delegate_origin: Some(Box::new((other_key, false))),
+            }),
+            cid,
+            &mut sink,
+            &mut rl,
+            &mut state,
+            &evicted,
+            &grant_revoked,
+        )
+        .await
+        .unwrap();
+        assert_eq!(rl.failure_count_in(&other_key, BackoffLane::Operations), 0);
+    }
+
+    #[tokio::test]
+    async fn flatbuffers_auth_token_rejection_and_subscription_error_use_error_tag() {
+        // 1. Auth token rejection in Flatbuffers mode emits HostResponseType::Error (5).
+        let mut bad_auth =
+            start_ws_harness_with(EncodingProtocol::Flatbuffers, TokenCheck::Invalid).await;
+        let auth_bytes = tokio::time::timeout(WS_STEP, async {
+            loop {
+                #[allow(clippy::wildcard_enum_match_arm)]
+                match bad_auth.client.next().await.expect("open").expect("frame") {
+                    tokio_tungstenite::tungstenite::Message::Binary(b) => return b,
+                    _ => continue,
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for auth error frame");
+        let (auth_type, auth_msg) = decode_fbs_host_error(&auth_bytes);
+        assert_eq!(
+            auth_type, 5,
+            "Flatbuffers auth rejection must use HostResponseType::Error (5)"
+        );
+        assert!(
+            auth_msg.contains(AUTH_TOKEN_INVALID_ERROR),
+            "unexpected auth rejection message: {auth_msg}"
+        );
+
+        // 2. Subscription notification Err in Flatbuffers mode emits HostResponseType::Error (5).
+        let mut h = start_ws_harness_with(EncodingProtocol::Flatbuffers, TokenCheck::Valid).await;
+        let sub = h.subscribe("fbs-err-sub");
+        sub.send(Err(ErrorKind::OperationError {
+            cause: "notification failed".into(),
+        }
+        .into()))
+            .await
+            .unwrap();
+        let sub_bytes = tokio::time::timeout(WS_STEP, async {
+            loop {
+                #[allow(clippy::wildcard_enum_match_arm)]
+                match h.client.next().await.expect("open").expect("frame") {
+                    tokio_tungstenite::tungstenite::Message::Binary(b) => return b,
+                    _ => continue,
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for subscription error frame");
+        let (sub_type, sub_msg) = decode_fbs_host_error(&sub_bytes);
+        assert_eq!(
+            sub_type, 5,
+            "Flatbuffers notification error must use HostResponseType::Error (5)"
+        );
+        assert!(
+            sub_msg.contains("notification failed"),
+            "unexpected notification error message: {sub_msg}"
+        );
+    }
+
+    #[tokio::test]
+    async fn listeners_delegate_response_success_clears_and_decays_backoff() {
+        let mut h = start_ws_harness().await;
+        let sub = h.subscribe("delegate-listener");
+        let key_bytes = [0x55u8; 32];
+        let key = DelegateKey::new(key_bytes, CodeHash::new([0x66u8; 32]));
+
+        // Arm Operations backoff to 8 failures (100ms * 2^7 = 12.8s, +/-20% ->
+        // 10.24s..15.36s window) so the window cannot expire naturally under CI load.
+        for _ in 0..8 {
+            h.callbacks
+                .try_send(HostCallbackResult::Result {
+                    id: h.client_id,
+                    result: Err(ErrorKind::OperationError {
+                        cause: "delegate error".into(),
+                    }
+                    .into()),
+                    delegate_origin: Some(Box::new((key_bytes, false))),
+                })
+                .expect("send delegate error");
+            // Drain the error frame on the client side so the WS task has processed it.
+            let _ = tokio::time::timeout(WS_STEP, h.client.next())
+                .await
+                .expect("receive error frame")
+                .expect("open")
+                .expect("frame");
+        }
+
+        // While backed off, a DelegateOp is rejected locally (not forwarded to node).
+        let delegate_req = ClientRequest::DelegateOp(
+            freenet_stdlib::client_api::DelegateRequest::ApplicationMessages {
+                key: key.clone(),
+                params: Parameters::from(vec![]),
+                inbound: vec![],
+            },
+        );
+        let raw_req = bincode::serialize(&delegate_req).unwrap();
+        h.client
+            .send(tokio_tungstenite::tungstenite::Message::Binary(
+                raw_req.clone().into(),
+            ))
+            .await
+            .unwrap();
+        let rejected = tokio::time::timeout(WS_STEP, h.client.next())
+            .await
+            .expect("receive backoff rejection")
+            .expect("open")
+            .expect("frame");
+        let tokio_tungstenite::tungstenite::Message::Binary(rej_bytes) = rejected else {
+            panic!("expected binary rejection frame");
+        };
+        let rej_err = bincode::deserialize::<HostResult>(&rej_bytes)
+            .unwrap()
+            .expect_err("backed-off request must be rejected");
+        assert!(rej_err.to_string().contains("rate limited"));
+        assert!(h.forwarded.try_recv().is_err());
+
+        // Deliver a successful DelegateResponse via the subscription listener
+        // (the exact path ApplicationMessages successes take in production).
+        sub.send(Ok(HostResponse::DelegateResponse {
+            key: key.clone(),
+            values: vec![],
+        }))
+        .await
+        .unwrap();
+        let ok_frame = tokio::time::timeout(WS_STEP, h.client.next())
+            .await
+            .expect("receive listener DelegateResponse")
+            .expect("open")
+            .expect("frame");
+        let tokio_tungstenite::tungstenite::Message::Binary(ok_bytes) = ok_frame else {
+            panic!("expected binary DelegateResponse frame");
+        };
+        assert!(matches!(
+            bincode::deserialize::<HostResult>(&ok_bytes).unwrap(),
+            Ok(HostResponse::DelegateResponse { .. })
+        ));
+
+        // Immediately send the same DelegateOp again: the listener success must
+        // have cleared the active backoff window so it forwards to the node.
+        h.client
+            .send(tokio_tungstenite::tungstenite::Message::Binary(
+                raw_req.into(),
+            ))
+            .await
+            .unwrap();
+        let forwarded = tokio::time::timeout(WS_STEP, h.forwarded.recv())
+            .await
+            .expect("post-success delegate op must forward immediately")
+            .expect("forwarded request");
+        assert!(matches!(forwarded, ClientRequest::DelegateOp(_)));
+    }
+
+    #[tokio::test]
+    async fn websocket_proxy_send_with_delegate_origin_forwards_metadata() {
+        let (_req_tx, req_rx) = mpsc::channel(4);
+        let mut proxy = WebSocketProxy {
+            proxy_server_request: req_rx,
+            response_channels: HashMap::new(),
+            server_aborts: None,
+        };
+        let client_id = ClientId::next();
+        let (tx, mut rx) = mpsc::channel(4);
+        proxy
+            .response_channels
+            .insert(client_id, ResponseChannel::new(tx, None));
+
+        let origin = ([0xCCu8; 32], true);
+        proxy
+            .send_with_delegate_origin(
+                client_id,
+                Err(ErrorKind::OperationError {
+                    cause: "register err".into(),
+                }
+                .into()),
+                Some(origin),
+            )
+            .await
+            .unwrap();
+
+        let delivered = rx.recv().await.expect("callback delivered");
+        match delivered {
+            HostCallbackResult::Result {
+                id,
+                result,
+                delegate_origin,
+            } => {
+                assert_eq!(id, client_id);
+                assert!(result.is_err());
+                assert_eq!(delegate_origin, Some(Box::new(origin)));
+            }
+            other @ (HostCallbackResult::NewId { .. }
+            | HostCallbackResult::SubscriptionChannel { .. }) => {
+                panic!("expected HostCallbackResult::Result, got {other:?}")
+            }
+        }
+    }
+
+    /// Source pin: no production `ClientError` send path in `websocket.rs` may
+    /// call `.into_fbs_bytes()` directly (stdlib 0.12.x tags `ClientError` with
+    /// `HostResponseType::Ok` instead of `Error`); every `ClientError` must go
+    /// through `encode_client_error_fbs`.
+    #[test]
+    fn no_production_client_error_uses_into_fbs_bytes_in_websocket() {
+        const SRC: &str = include_str!("websocket.rs");
+        let (prod, _) = SRC
+            .split_once("\n#[cfg(test)]\nmod tests {")
+            .or_else(|| SRC.split_once("\nmod tests {"))
+            .expect("websocket.rs must have a tests module");
+
+        // Strip `//` line comments so prose mentions do not trigger.
+        let code: Vec<&str> = prod
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .collect();
+
+        // Allowed production `.into_fbs_bytes()` sites in websocket.rs:
+        // - `HostResponse` (`res.into_fbs_bytes()`, `chunk.into_fbs_bytes()`)
+        // - `WsApiError` in `decode_client_request` (`err.into_fbs_bytes()`),
+        //   which stdlib already tags with `HostResponseType::Error` (5).
+        let mut into_fbs_hits = Vec::new();
+        for (idx, line) in code.iter().enumerate() {
+            if line.contains(".into_fbs_bytes()") {
+                let window_start = idx.saturating_sub(2);
+                let context = code[window_start..idx]
+                    .iter()
+                    .map(|l| l.trim())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let cur = line.trim();
+                let is_allowed = cur.contains("res.into_fbs_bytes()")
+                    || cur.contains("chunk.into_fbs_bytes()")
+                    || (cur.contains("err.into_fbs_bytes()")
+                        && context.contains("ClientRequest::try_decode_fbs"));
+                if !is_allowed {
+                    into_fbs_hits.push(format!("{context} | {cur}"));
+                }
+            }
+        }
+        assert!(
+            into_fbs_hits.is_empty(),
+            "unexpected production `.into_fbs_bytes()` call(s) in websocket.rs \
+             (use `encode_client_error_fbs` for ClientError): {into_fbs_hits:?}"
+        );
     }
 }

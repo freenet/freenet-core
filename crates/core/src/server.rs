@@ -38,7 +38,7 @@ use crate::{
     wasm_runtime::UserSecretContext,
 };
 
-pub use app_packaging::{MAX_XZ_DECODER_MEM_BYTES, WebApp};
+pub use app_packaging::{MAX_DECOMPRESSED_STREAM_BYTES, MAX_XZ_DECODER_MEM_BYTES, WebApp};
 
 // Export types needed for integration testing
 pub use client_api::{OriginContract, OriginContractMap};
@@ -115,6 +115,10 @@ pub(crate) enum ClientConnection {
     },
 }
 
+// `Result` is the dominant variant (>99% of messages on this channel), so
+// keeping `result` inline avoids a heap allocation on every response frame.
+// `delegate_origin` is boxed so non-delegate responses pay only 8 bytes.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug)]
 pub(crate) enum HostCallbackResult {
     NewId {
@@ -123,6 +127,11 @@ pub(crate) enum HostCallbackResult {
     Result {
         id: ClientId,
         result: Result<HostResponse, ClientError>,
+        /// Originating `(delegate_key_bytes, is_register)` when this response
+        /// answers a `ClientRequest::DelegateOp`, so the WebSocket layer can
+        /// arm and escalate `DelegateRateLimiter` even for errors flattened to
+        /// `OperationError` or keyless `DelegateError::ExecutionError`.
+        delegate_origin: Option<Box<([u8; 32], bool)>>,
     },
     SubscriptionChannel {
         id: ClientId,

@@ -735,6 +735,12 @@ impl Stream for ContractHandlerChannel<WaitingResolution> {
     }
 }
 
+enum DelegateLaneOffer {
+    Enqueued,
+    FallbackToLoop(Box<InternalCHEvent>),
+    Refused(Box<ContractHandlerEvent>),
+}
+
 impl ContractHandlerChannel<SenderHalve> {
     // TODO: the timeout should be derived from whatever is the worst
     // case we are willing to accept for waiting out for an event;
@@ -786,40 +792,53 @@ impl ContractHandlerChannel<SenderHalve> {
         };
         // Client delegate requests go to the delegate lane when one is
         // running, so they do not wait behind contract WASM on the loop.
-        if let Some(internal) = self.offer_to_delegate_lane(internal) {
-            match self.end.event_sender.try_send(internal).map_err(|err| *err) {
-                Ok(()) => {}
-                // A full lane refuses at once, with the response the fair
-                // queue gives a refused event (ANT-2026-K0YQ8CG4), so every
-                // caller handles it on the path it already has.
-                Err(mpsc::error::TrySendError::Full(refused)) => {
-                    record_lane_refusal(Lane::of(&refused.ev, refused.priority), &refused.ev);
-                    return super::queue_full_response_for(&refused.ev)
-                        .ok_or(ContractError::NoEvHandlerResponse);
-                }
-                Err(mpsc::error::TrySendError::Closed(refused)) => {
-                    return Err(ContractError::ChannelDropped(Box::new(refused.ev)));
+        match self.offer_to_delegate_lane(internal) {
+            DelegateLaneOffer::Enqueued => {}
+            DelegateLaneOffer::Refused(response) => return Ok(*response),
+            DelegateLaneOffer::FallbackToLoop(internal) => {
+                match self
+                    .end
+                    .event_sender
+                    .try_send(*internal)
+                    .map_err(|err| *err)
+                {
+                    Ok(()) => {}
+                    // A full lane refuses at once, with the response the fair
+                    // queue gives a refused event (ANT-2026-K0YQ8CG4), so every
+                    // caller handles it on the path it already has.
+                    Err(mpsc::error::TrySendError::Full(refused)) => {
+                        record_lane_refusal(Lane::of(&refused.ev, refused.priority), &refused.ev);
+                        return super::queue_full_response_for(&refused.ev)
+                            .ok_or(ContractError::NoEvHandlerResponse);
+                    }
+                    Err(mpsc::error::TrySendError::Closed(refused)) => {
+                        return Err(ContractError::ChannelDropped(Box::new(refused.ev)));
+                    }
                 }
             }
         }
         match tokio::time::timeout(timeout, result_receiver).await {
             Ok(Ok((_, res))) => Ok(res),
-            Ok(Err(_)) | Err(_) => Err(ContractError::NoEvHandlerResponse),
+            Ok(Err(_)) => Err(ContractError::NoEvHandlerResponse),
+            Err(_) => Err(ContractError::HandlerTimeout(timeout)),
         }
     }
 
-    /// Hand a `DelegateRequest` to the delegate lane. Returns the event back
-    /// when it is not a delegate request, when no lane is installed, or when
-    /// the lane has exited, so the caller sends it to the loop as before.
+    /// Hand a `DelegateRequest` to the delegate lane.
     ///
-    /// A FULL lane refuses the request: the responder is dropped, so the
-    /// client sees an error at once, the same shape the fair queue's own
-    /// refusal produces. Falling back to the loop instead would let a later
-    /// request for the same delegate overtake it on the lane.
-    fn offer_to_delegate_lane(&self, internal: InternalCHEvent) -> Option<InternalCHEvent> {
+    /// Returns [`DelegateLaneOffer::FallbackToLoop`] when the event is not a
+    /// delegate request, when no lane is installed, or when the lane has
+    /// exited, so the caller sends it to the loop as before.
+    ///
+    /// A FULL lane (or one at `LOCAL_INTAKE_RESERVE` for non-local clients)
+    /// returns [`DelegateLaneOffer::Refused`] carrying a typed
+    /// `DelegateResponse(Err(...))` rather than dropping the responder into
+    /// `ContractError::NoEvHandlerResponse`. Falling back to the loop instead
+    /// would let a later request for the same delegate overtake it on the lane.
+    fn offer_to_delegate_lane(&self, internal: InternalCHEvent) -> DelegateLaneOffer {
         use super::delegate_lane::LaneRequest;
         let Some(lane) = self.end.delegate_lane.get() else {
-            return Some(internal);
+            return DelegateLaneOffer::FallbackToLoop(Box::new(internal));
         };
         let InternalCHEvent {
             ev,
@@ -835,12 +854,12 @@ impl ContractHandlerChannel<SenderHalve> {
             lane_ticket: _,
         } = ev
         else {
-            return Some(InternalCHEvent {
+            return DelegateLaneOffer::FallbackToLoop(Box::new(InternalCHEvent {
                 ev,
                 id,
                 priority,
                 result,
-            });
+            }));
         };
         // The LOCAL reserve (`delegate_lane::LOCAL_INTAKE_RESERVE`): a
         // request that is not from the node's own local client may not take
@@ -860,8 +879,11 @@ impl ContractHandlerChannel<SenderHalve> {
                      of the running total"
                 );
             }
-            // `result` (the responder) drops here: the client sees an error.
-            return None;
+            return DelegateLaneOffer::Refused(Box::new(ContractHandlerEvent::DelegateResponse(
+                Err(ExecutorError::other(anyhow::anyhow!(
+                    "delegate lane intake full"
+                ))),
+            )));
         }
         let request = LaneRequest {
             id,
@@ -873,7 +895,7 @@ impl ContractHandlerChannel<SenderHalve> {
             priority,
         };
         match lane.tx.try_send(request) {
-            Ok(()) => None,
+            Ok(()) => DelegateLaneOffer::Enqueued,
             Err(mpsc::error::TrySendError::Full(request)) => {
                 let total = super::delegate_lane::record_refusal();
                 if super::delegate_lane::log_this_refusal(total) {
@@ -885,7 +907,9 @@ impl ContractHandlerChannel<SenderHalve> {
                          Logged at powers of two of the running total"
                     );
                 }
-                None
+                DelegateLaneOffer::Refused(Box::new(ContractHandlerEvent::DelegateResponse(Err(
+                    ExecutorError::other(anyhow::anyhow!("delegate lane intake full")),
+                ))))
             }
             Err(mpsc::error::TrySendError::Closed(request)) => {
                 // No lane (its task exited): the request goes to the loop.
@@ -895,7 +919,7 @@ impl ContractHandlerChannel<SenderHalve> {
                 // only tells the lane to forward, and no lane is left to
                 // check it.
                 super::delegate_lane::record_forward(super::delegate_lane::ForwardReason::LaneDown);
-                Some(InternalCHEvent {
+                DelegateLaneOffer::FallbackToLoop(Box::new(InternalCHEvent {
                     ev: ContractHandlerEvent::DelegateRequest {
                         req: request.req,
                         origin_contract: request.origin_contract,
@@ -906,7 +930,7 @@ impl ContractHandlerChannel<SenderHalve> {
                     id: request.id,
                     priority: request.priority,
                     result: request.responder,
-                })
+                }))
             }
         }
     }
@@ -1809,8 +1833,9 @@ pub mod test {
     /// an error) and does NOT fall back to the loop, which would let a later
     /// request for the same delegate overtake it on the lane.
     ///
-    /// FALSIFY: in `offer_to_delegate_lane`, return `Some(..)` (fall back) from
-    /// the `Full` arm; the request reaches the loop's channel.
+    /// FALSIFY: in `offer_to_delegate_lane`, return
+    /// `DelegateLaneOffer::FallbackToLoop(..)` from the `Full` arm; the
+    /// request reaches the loop's channel.
     #[tokio::test]
     async fn a_full_delegate_lane_refuses_without_falling_back() -> anyhow::Result<()> {
         let (send, mut rcv, _) = contract_handler_channel();
@@ -1822,10 +1847,17 @@ pub mod test {
             send.send_to_handler(lane_delegate_request()),
         )
         .await?;
-        assert!(
-            matches!(result, Err(super::ContractError::NoEvHandlerResponse)),
-            "a full lane refuses the request with an error, got {result:?}"
-        );
+        match result {
+            Ok(ContractHandlerEvent::DelegateResponse(Err(err))) => {
+                assert!(
+                    err.to_string().contains("delegate lane intake full"),
+                    "expected typed intake-full error, got: {err}"
+                );
+            }
+            other => {
+                panic!("a full lane must refuse with typed DelegateResponse(Err), got {other:?}")
+            }
+        }
         assert!(
             rcv.try_recv_from_sender()?.is_none(),
             "a refused request must not fall back to the loop"
@@ -1839,6 +1871,48 @@ pub mod test {
         Ok(())
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn send_to_handler_distinguishes_dropped_responder_from_timeout() {
+        // 1. Handler drops the responder without answering -> NoEvHandlerResponse.
+        let (send, mut rcv, _) = contract_handler_channel();
+        let req_task = tokio::spawn(async move {
+            send.send_to_handler_with_timeout(
+                lane_delegate_request(),
+                Duration::from_secs(5),
+                crate::contract::fair_queue::Priority::ClientLocal,
+            )
+            .await
+        });
+        let (id, _ev, _prio) = rcv.recv_from_sender().await.expect("receive event");
+        rcv.drop_waiting_response(id);
+        let dropped_res = req_task.await.expect("join");
+        assert!(
+            matches!(dropped_res, Err(super::ContractError::NoEvHandlerResponse)),
+            "dropped responder must return NoEvHandlerResponse, got {dropped_res:?}"
+        );
+
+        // 2. Handler keeps the responder open until the timeout elapses -> HandlerTimeout.
+        let (send2, mut rcv2, _) = contract_handler_channel();
+        let timeout = Duration::from_secs(5);
+        let req_task2 = tokio::spawn(async move {
+            send2
+                .send_to_handler_with_timeout(
+                    lane_delegate_request(),
+                    timeout,
+                    crate::contract::fair_queue::Priority::ClientLocal,
+                )
+                .await
+        });
+        let (_id2, _ev2, _prio2) = rcv2.recv_from_sender().await.expect("receive event");
+        // Keep `rcv2` (and its waiting_response entry) alive across the timeout.
+        tokio::time::advance(timeout + Duration::from_secs(1)).await;
+        let timeout_res = req_task2.await.expect("join");
+        assert!(
+            matches!(timeout_res, Err(super::ContractError::HandlerTimeout(d)) if d == timeout),
+            "elapsed timeout must return HandlerTimeout({timeout:?}), got {timeout_res:?}"
+        );
+    }
+
     /// A CLOSED lane (its task died) sends the request to the loop instead,
     /// with the same event id, the same priority and the client's own
     /// responder, so the loop's answer reaches the client.
@@ -1847,9 +1921,9 @@ pub mod test {
     /// does not read as no traffic. The counter is process-global and only
     /// increases, so the assertion is on a delta.
     ///
-    /// FALSIFY: refuse in the `Closed` arm (return `None`), or rebuild the
-    /// event with a fresh id/responder (the client is not answered); or drop
-    /// the `record_forward(LaneDown)` call (the count does not move).
+    /// FALSIFY: refuse in the `Closed` arm (return `DelegateLaneOffer::Refused(..)`),
+    /// or rebuild the event with a fresh id/responder (the client is not answered);
+    /// or drop the `record_forward(LaneDown)` call (the count does not move).
     #[tokio::test]
     async fn a_closed_delegate_lane_falls_back_to_the_loop() -> anyhow::Result<()> {
         use crate::contract::delegate_lane::{ForwardReason, routing_counts};
@@ -1931,7 +2005,13 @@ pub mod test {
                     lane_ticket: Default::default(),
                 };
                 tasks.push(GlobalExecutor::spawn(async move {
-                    if s.send_to_handler(ev).await.is_err() {
+                    if let Ok(ContractHandlerEvent::DelegateResponse(Err(err))) =
+                        s.send_to_handler(ev).await
+                    {
+                        assert!(
+                            err.to_string().contains("delegate lane intake full"),
+                            "expected typed intake-full refusal, got: {err}"
+                        );
                         r.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     }
                 }));
