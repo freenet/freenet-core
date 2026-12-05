@@ -107,8 +107,12 @@ impl Drop for RelayConnectInflightGuard {
 /// driver does with an acceptance.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ClientConnectKind {
-    /// Gateway join, ring acquisition.
+    /// Ring acquisition through existing ring neighbors (`Ring::acquire_new`).
     Standard,
+    /// Initial gateway join or cached-peer fast-reconnect (`join_ring_request`),
+    /// where the first hop may not be in `connection_manager` or
+    /// `configured_gateways` and must be registered for unconnected outbound dialing.
+    Bootstrap,
     /// Periodic gateway version probe (#3677). Never treated as a bootstrap
     /// join: it runs outside the bootstrap pacer (and is skipped while this
     /// peer has no connection), so a probe that hears nothing does not count
@@ -167,6 +171,7 @@ pub(crate) async fn start_client_connect(
         op_manager,
         own,
         desired_location,
+        None,
         overall_timeout,
         kind,
     )
@@ -174,16 +179,16 @@ pub(crate) async fn start_client_connect(
     .map(|_| ())
 }
 
-/// RAII guard for a self-initiated client CONNECT.
+/// RAII guard for a bootstrap/cached-peer client CONNECT target peer entry.
 ///
-/// Registers the target peer for unconnected outbound dialing and ensures that
-/// normal completion, early error return, timeout, or task cancellation always
-/// removes the target-peer entry and releases any pending reservation at
-/// `gateway_addr` without touching an established ring peer.
+/// Registers `(tx, gateway)` only for [`ClientConnectKind::Bootstrap`] so
+/// `Ring::acquire_new` cannot auto-dial and re-promote a just-pruned ring peer,
+/// and guarantees removal on normal exit, error return, timeout, or task
+/// cancellation. Pending reservation cleanup is owned by `join_ring_request_inner`
+/// via a monotonic reservation token so overlapping rounds never wipe each other.
 struct ClientConnectCleanupGuard<'a> {
     op_manager: &'a OpManager,
-    tx: Transaction,
-    gateway_addr: SocketAddr,
+    registered_tx: Option<Transaction>,
 }
 
 impl<'a> ClientConnectCleanupGuard<'a> {
@@ -191,24 +196,26 @@ impl<'a> ClientConnectCleanupGuard<'a> {
         op_manager: &'a OpManager,
         tx: Transaction,
         gateway: PeerKeyLocation,
-        gateway_addr: SocketAddr,
+        kind: ClientConnectKind,
     ) -> Self {
-        op_manager.register_target_peer(tx, gateway);
+        let registered_tx = if kind == ClientConnectKind::Bootstrap {
+            op_manager.register_target_peer(tx, gateway);
+            Some(tx)
+        } else {
+            None
+        };
         Self {
             op_manager,
-            tx,
-            gateway_addr,
+            registered_tx,
         }
     }
 }
 
 impl Drop for ClientConnectCleanupGuard<'_> {
     fn drop(&mut self) {
-        self.op_manager.unregister_target_peer(&self.tx);
-        self.op_manager
-            .ring
-            .connection_manager
-            .release_pending_reservation(self.gateway_addr);
+        if let Some(tx) = self.registered_tx {
+            self.op_manager.unregister_target_peer(&tx);
+        }
     }
 }
 
@@ -222,6 +229,7 @@ pub(crate) async fn start_client_connect_counted(
     op_manager: &OpManager,
     own: PeerKeyLocation,
     desired_location: Location,
+    round_cancel: Option<tokio_util::sync::CancellationToken>,
     overall_timeout: Option<std::time::Duration>,
     kind: ClientConnectKind,
 ) -> Result<usize, OpError> {
@@ -308,8 +316,7 @@ pub(crate) async fn start_client_connect_counted(
         "Initiating gateway connect"
     );
 
-    let _cleanup_guard =
-        ClientConnectCleanupGuard::new(op_manager, tx, gateway.clone(), gateway_addr);
+    let _cleanup_guard = ClientConnectCleanupGuard::new(op_manager, tx, gateway.clone(), kind);
     let mut ctx = op_manager.op_ctx(tx);
     let capacity = compute_reply_capacity(target_connections);
     let receiver = match ctx
@@ -324,8 +331,9 @@ pub(crate) async fn start_client_connect_counted(
         Err(e) => {
             // Slot was never inserted into pending_op_results on this failure
             // path (send_to_and_collect_replies fails before insertion).
-            // `_cleanup_guard` unregisters the target peer and releases any
-            // pending reservation on drop without touching an established peer.
+            // `_cleanup_guard` unregisters any Bootstrap target peer on drop,
+            // and `join_ring_request_inner`'s token guard releases its own
+            // pending reservation without touching an established ring peer.
             return Err(e);
         }
     };
@@ -339,6 +347,7 @@ pub(crate) async fn start_client_connect_counted(
         target_connections,
         started_without_address,
         receiver,
+        round_cancel,
         op_manager,
         kind,
         sent_offer,
@@ -437,6 +446,7 @@ async fn drive_client_connect(
     target_connections: usize,
     started_without_address: bool,
     mut receiver: mpsc::Receiver<WaiterReply>,
+    round_cancel: Option<tokio_util::sync::CancellationToken>,
     op_manager: &OpManager,
     kind: ClientConnectKind,
     sent_offer: Option<super::native::NativeOffer>,
@@ -476,12 +486,13 @@ async fn drive_client_connect(
     // this transaction. It collects replies to its TTL like any CONNECT (live
     // replies are often slow), but dials concurrently and checks that the
     // gateway is there.
-    let bootstrapping = kind == ClientConnectKind::Standard
-        && op_manager.ring.connection_manager.connection_count() == 0;
-    let round_cancel = if bootstrapping {
-        op_manager.bootstrap_pacer.lock().round_cancel_token()
-    } else {
-        tokio_util::sync::CancellationToken::new()
+    let bootstrapping = matches!(
+        kind,
+        ClientConnectKind::Standard | ClientConnectKind::Bootstrap
+    ) && op_manager.ring.connection_manager.connection_count() == 0;
+    let (has_round_cancel, round_cancel) = match round_cancel {
+        Some(token) => (true, token),
+        None => (false, tokio_util::sync::CancellationToken::new()),
     };
     // The gateway sends `ObservedAddress` as soon as it has the request, but
     // only while this peer's address is unknown; otherwise any reply shows
@@ -674,7 +685,7 @@ async fn drive_client_connect(
             crate::deterministic_select! {
                 reply = tokio::time::timeout(RECV_POLL_INTERVAL, receiver.recv()) => DriverEvent::Reply(reply),
                 dial = dials.next(), if !dials.is_empty() => DriverEvent::Dial(dial),
-                _ = round_cancel.cancelled(), if bootstrapping => DriverEvent::RoundCancelled,
+                _ = round_cancel.cancelled(), if has_round_cancel => DriverEvent::RoundCancelled,
             }
         };
         let reply = match event {
@@ -3073,6 +3084,7 @@ mod driver_timing_tests {
             target_connections,
             started_without_address,
             receiver,
+            None,
             op_manager,
             kind,
             Some(super::super::native::NativeOffer::capable(0)),
@@ -4428,6 +4440,7 @@ mod driver_timing_tests {
                 acceptors.len(),
                 false,
                 replies_rx,
+                None,
                 &op_manager,
                 ClientConnectKind::Standard,
                 Some(NativeOffer::capable(100)),
@@ -4946,6 +4959,7 @@ mod driver_timing_tests {
                 1,
                 false,
                 replies_rx,
+                None,
                 &joiner_om,
                 ClientConnectKind::Standard,
                 Some(NativeOffer::capable(100)),
@@ -5189,6 +5203,7 @@ mod driver_timing_tests {
                 op_manager.ring.connection_manager.min_connections,
                 false,
                 replies_rx,
+                None,
                 &op_manager,
                 ClientConnectKind::Standard,
                 sent_offer,
@@ -5430,6 +5445,7 @@ mod driver_timing_tests {
                 op_manager.ring.connection_manager.min_connections,
                 false,
                 replies_rx,
+                None,
                 &op_manager,
                 ClientConnectKind::Standard,
                 Some(super::super::native::NativeOffer::capable(0)),
@@ -6170,6 +6186,7 @@ mod driver_timing_tests {
                 &op_for_client,
                 own,
                 Location::new(0.11),
+                None,
                 Some(Duration::from_secs(30)),
                 ClientConnectKind::Standard,
             )
@@ -6308,14 +6325,13 @@ mod driver_timing_tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn start_client_connect_counted_cleans_target_peer_and_reservation_on_timeout_and_send_err()
-     {
+    async fn start_client_connect_counted_registers_only_bootstrap_and_preserves_reservations() {
         let (op_manager, _events, mut op_execution) =
             op_manager_with_channels("client-connect-raii-cleanup").await;
         let own = op_manager.ring.connection_manager.own_location();
 
-        // 1. Timeout path: target peer is registered while running, and both
-        // target peer and pending reservation are cleaned up on timeout exit.
+        // 1. Bootstrap kind registers target peer while in flight, unregisters on
+        // timeout exit, and does NOT wipe an unrelated pending reservation.
         let cached_peer = peer(25150);
         let cached_addr = cached_peer.socket_addr().unwrap();
         let cached_loc = Location::from_address(&cached_addr);
@@ -6324,12 +6340,6 @@ mod driver_timing_tests {
                 .ring
                 .connection_manager
                 .should_accept(cached_loc, cached_addr)
-        );
-        assert!(
-            op_manager
-                .ring
-                .connection_manager
-                .has_connection_or_pending(cached_addr)
         );
 
         let tx1 = Transaction::new::<ConnectMsg>();
@@ -6344,8 +6354,9 @@ mod driver_timing_tests {
                 &op_mgr_clone,
                 own_clone,
                 cached_loc,
+                None,
                 Some(Duration::from_millis(50)),
-                super::ClientConnectKind::Standard,
+                super::ClientConnectKind::Bootstrap,
             )
             .await
         });
@@ -6359,7 +6370,7 @@ mod driver_timing_tests {
         assert_eq!(
             op_manager.peek_target_peer(&tx1),
             Some(cached_peer.clone()),
-            "target peer must be peekable while CONNECT is in flight"
+            "Bootstrap CONNECT must register target peer while in flight"
         );
 
         let res = tokio::time::timeout(Duration::from_secs(1), join_handle)
@@ -6374,15 +6385,15 @@ mod driver_timing_tests {
             "target peer must be unregistered after exit"
         );
         assert!(
-            !op_manager
+            op_manager
                 .ring
                 .connection_manager
                 .has_connection_or_pending(cached_addr),
-            "pending reservation must be released after exit"
+            "start_client_connect_counted must NOT wipe unrelated pending reservations (token-owned by join_ring_request_inner)"
         );
 
-        // 2. Send error path on an established ring peer (Ring::acquire_new):
-        // must clean up target peer without pruning the established ring peer.
+        // 2. Standard kind (Ring::acquire_new) must NOT register target peer, and
+        // send error must never prune an established ring connection.
         let established_peer = peer(25151);
         let established_addr = established_peer.socket_addr().unwrap();
         let established_loc = Location::from_address(&established_addr);
@@ -6392,8 +6403,43 @@ mod driver_timing_tests {
             established_peer.pub_key().clone(),
             false,
         ));
-        drop(op_execution);
+        let tx_std = Transaction::new::<ConnectMsg>();
+        let op_mgr_std = op_manager.clone();
+        let peer_std = established_peer.clone();
+        let own_std = own.clone();
+        let std_handle = tokio::spawn(async move {
+            super::start_client_connect_counted(
+                tx_std,
+                peer_std,
+                established_addr,
+                &op_mgr_std,
+                own_std,
+                established_loc,
+                None,
+                Some(Duration::from_millis(50)),
+                super::ClientConnectKind::Standard,
+            )
+            .await
+        });
+        let (_std_reply_tx, _msg, target) =
+            tokio::time::timeout(Duration::from_secs(1), op_execution.recv())
+                .await
+                .expect("standard request sent")
+                .expect("channel open");
+        assert_eq!(target, Some(established_addr));
+        assert_eq!(
+            op_manager.peek_target_peer(&tx_std),
+            None,
+            "Standard CONNECT (Ring::acquire_new) must NOT register outbound_target_peers"
+        );
+        let std_res = tokio::time::timeout(Duration::from_secs(1), std_handle)
+            .await
+            .expect("standard connect exits")
+            .expect("standard connect did not panic")
+            .expect("standard connect timeout returns Ok(0)");
+        assert_eq!(std_res, 0);
 
+        drop(op_execution);
         let tx2 = Transaction::new::<ConnectMsg>();
         let err = super::start_client_connect_counted(
             tx2,
@@ -6402,16 +6448,13 @@ mod driver_timing_tests {
             &op_manager,
             own,
             established_loc,
+            None,
             Some(Duration::from_millis(50)),
             super::ClientConnectKind::Standard,
         )
         .await;
         assert!(err.is_err(), "closed op_execution channel must return Err");
-        assert_eq!(
-            op_manager.peek_target_peer(&tx2),
-            None,
-            "target peer must be unregistered on send error"
-        );
+        assert_eq!(op_manager.peek_target_peer(&tx2), None);
         assert!(
             op_manager
                 .ring
@@ -6429,12 +6472,14 @@ mod driver_timing_tests {
         let gw = peer(25152);
         let gw_addr = gw.socket_addr().unwrap();
         let gw_loc = Location::from_address(&gw_addr);
-        assert!(
-            op_manager
-                .ring
-                .connection_manager
-                .should_accept(gw_loc, gw_addr)
-        );
+
+        let mut round = super::super::bootstrap::BootstrapRoundGuard::try_begin(
+            &op_manager.bootstrap_pacer,
+            Instant::now(),
+        )
+        .expect("begin bootstrap round");
+        round.issue();
+        let round_cancel = round.cancel_token();
 
         let tx = Transaction::new::<ConnectMsg>();
         let op_mgr_clone = op_manager.clone();
@@ -6447,8 +6492,9 @@ mod driver_timing_tests {
                 &op_mgr_clone,
                 own,
                 gw_loc,
+                Some(round_cancel),
                 None,
-                super::ClientConnectKind::Standard,
+                super::ClientConnectKind::Bootstrap,
             )
             .await
         });
@@ -6460,25 +6506,20 @@ mod driver_timing_tests {
                 .expect("channel open");
         assert_eq!(target, Some(gw_addr));
 
-        // Cancel outstanding bootstrap rounds while reply channel is still open.
+        // Cancel round via force_reset_for_suspend while reply channel is still open.
         op_manager
             .bootstrap_pacer
             .lock()
-            .cancel_outstanding_rounds();
+            .force_reset_for_suspend(Instant::now());
 
         let res = tokio::time::timeout(Duration::from_secs(2), join_handle)
             .await
             .expect("cancelled bootstrap round must exit promptly without waiting for TTL")
             .expect("task did not panic")
             .expect("cancelled round exits cleanly");
+        drop(round);
         assert_eq!(res, 0);
         assert_eq!(op_manager.peek_target_peer(&tx), None);
-        assert!(
-            !op_manager
-                .ring
-                .connection_manager
-                .has_connection_or_pending(gw_addr)
-        );
         let mut saw_completed = false;
         while let Ok(ev) = events.try_recv() {
             if matches!(ev, Either::Right(NodeEvent::TransactionCompleted(done_tx)) if done_tx == tx)

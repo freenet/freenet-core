@@ -1273,6 +1273,7 @@ pub(crate) async fn handle_unsubscribe_inbound(
             ?source_addr,
             "Unsubscribe from transient connection: peer not in ring topology, ignoring"
         );
+        return;
     } else {
         tracing::warn!(
             tx = %tx,

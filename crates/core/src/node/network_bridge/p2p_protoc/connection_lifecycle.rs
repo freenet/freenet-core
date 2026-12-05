@@ -866,6 +866,7 @@ impl P2pConnManager {
         let mut peer_addr = peer
             .socket_addr()
             .unwrap_or_else(|| SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0));
+        let advertised_addr = peer_addr;
         #[cfg(any(test, feature = "testing"))]
         if transport == crate::operations::connect::native::DialTransport::Udp {
             crate::operations::connect::native_wire_trace::record_at(
@@ -938,11 +939,18 @@ impl P2pConnManager {
                         );
                     })
                     .ok();
-                self.bridge
-                    .op_manager
-                    .ring
-                    .connection_manager
-                    .release_pending_reservation(peer_addr);
+                let cm = &self.bridge.op_manager.ring.connection_manager;
+                if !state.awaiting_connection.contains_key(&peer_addr)
+                    && !state.native_pending.contains(&peer_addr)
+                {
+                    cm.release_pending_reservation(peer_addr);
+                }
+                if advertised_addr != peer_addr
+                    && !state.awaiting_connection.contains_key(&advertised_addr)
+                    && !state.native_pending.contains(&advertised_addr)
+                {
+                    cm.release_pending_reservation(advertised_addr);
+                }
                 return Ok(());
             }
             tracing::debug!(
@@ -1040,11 +1048,18 @@ impl P2pConnManager {
                     .await;
                     fail_awaiting_connection_callbacks(state, peer_addr).await;
                 }
-                self.bridge
-                    .op_manager
-                    .ring
-                    .connection_manager
-                    .release_pending_reservation(peer_addr);
+                let cm = &self.bridge.op_manager.ring.connection_manager;
+                if !state.awaiting_connection.contains_key(&peer_addr)
+                    && !state.native_pending.contains(&peer_addr)
+                {
+                    cm.release_pending_reservation(peer_addr);
+                }
+                if advertised_addr != peer_addr
+                    && !state.awaiting_connection.contains_key(&advertised_addr)
+                    && !state.native_pending.contains(&advertised_addr)
+                {
+                    cm.release_pending_reservation(advertised_addr);
+                }
                 return Ok(());
             }
 
@@ -1098,11 +1113,18 @@ impl P2pConnManager {
                     );
                 })
                 .ok();
-            self.bridge
-                .op_manager
-                .ring
-                .connection_manager
-                .release_pending_reservation(peer_addr);
+            let cm = &self.bridge.op_manager.ring.connection_manager;
+            if !state.awaiting_connection.contains_key(&peer_addr)
+                && !state.native_pending.contains(&peer_addr)
+            {
+                cm.release_pending_reservation(peer_addr);
+            }
+            if advertised_addr != peer_addr
+                && !state.awaiting_connection.contains_key(&advertised_addr)
+                && !state.native_pending.contains(&advertised_addr)
+            {
+                cm.release_pending_reservation(advertised_addr);
+            }
             return Ok(());
         }
 
@@ -1141,7 +1163,17 @@ impl P2pConnManager {
                         );
                     })
                     .ok();
-                connection_manager.release_pending_reservation(peer_addr);
+                if !state.awaiting_connection.contains_key(&peer_addr)
+                    && !state.native_pending.contains(&peer_addr)
+                {
+                    connection_manager.release_pending_reservation(peer_addr);
+                }
+                if advertised_addr != peer_addr
+                    && !state.awaiting_connection.contains_key(&advertised_addr)
+                    && !state.native_pending.contains(&advertised_addr)
+                {
+                    connection_manager.release_pending_reservation(advertised_addr);
+                }
                 return Ok(());
             }
         }
@@ -2947,14 +2979,11 @@ impl P2pConnManager {
                 crate::node::network_status::record_peer_connected(peer_addr, None, None);
             }
             if promote_to_ring {
-                // Only prune reservation when promoting a non-transient connection:
-                // transient connections don't go through should_accept() so they
-                // have no reservation to prune.
-                let pending_loc = if !is_transient {
-                    connection_manager.prune_in_transit_connection(peer_addr)
-                } else {
-                    None
-                };
+                // Consume any pending reservation silently before the cap check
+                // so a real reservation (including gateway-to-gateway bootstrap)
+                // is neither double-counted at cap nor leaked on cap rejection,
+                // while an unreserved transient connection incurs no warn noise.
+                let pending_loc = connection_manager.take_pending_reservation(peer_addr);
                 // Safe to unwrap: promote_to_ring is only true when peer_id.is_some()
                 let peer = peer_id
                     .as_ref()

@@ -8869,6 +8869,13 @@ mod relay_subscribe_admission_tests {
             "transient sender must NOT log unresolvable-sender WARN; captured: {captured:?}"
         );
         assert!(
+            !captured.iter().any(|line| {
+                line.contains("propagating unsubscribe upstream")
+                    && line.contains(&tx_transient.to_string())
+            }),
+            "transient sender must return early without running upstream collapse; captured: {captured:?}"
+        );
+        assert!(
             captured.iter().any(|line| {
                 line.starts_with("WARN ")
                     && line.contains("could not resolve sender peer, downstream entry not removed")

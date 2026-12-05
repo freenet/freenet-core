@@ -2249,13 +2249,49 @@ pub(crate) fn prepare_join_request(
     }
 }
 
+/// RAII guard that releases a pending reservation acquired by
+/// `join_ring_request_inner` only if the address still carries the exact
+/// monotonic reservation token we created. Prevents an exiting or timed-out
+/// round from wiping a fresher reservation made by an overlapping round.
+struct OwnedReservationGuard<'a> {
+    op_manager: &'a OpManager,
+    addr: SocketAddr,
+    token: Option<u64>,
+}
+
+impl<'a> OwnedReservationGuard<'a> {
+    fn capture(op_manager: &'a OpManager, addr: SocketAddr) -> Self {
+        let token = op_manager
+            .ring
+            .connection_manager
+            .pending_reservation_token(addr);
+        Self {
+            op_manager,
+            addr,
+            token,
+        }
+    }
+}
+
+impl Drop for OwnedReservationGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(token) = self.token {
+            self.op_manager
+                .ring
+                .connection_manager
+                .release_pending_reservation_if_token(self.addr, token);
+        }
+    }
+}
+
 #[tracing::instrument(fields(peer = %op_manager.ring.connection_manager.pub_key), skip_all)]
 pub(crate) async fn join_ring_request(
     gateway: &PeerKeyLocation,
     op_manager: &OpManager,
     overall_timeout: Option<std::time::Duration>,
+    round_cancel: Option<tokio_util::sync::CancellationToken>,
 ) -> Result<(), OpError> {
-    join_ring_request_inner(gateway, op_manager, overall_timeout, true)
+    join_ring_request_inner(gateway, op_manager, overall_timeout, true, round_cancel)
         .await
         .map(|_| ())
 }
@@ -2265,6 +2301,7 @@ async fn join_ring_request_inner(
     op_manager: &OpManager,
     overall_timeout: Option<std::time::Duration>,
     count_jitter_failure: bool,
+    round_cancel: Option<tokio_util::sync::CancellationToken>,
 ) -> Result<usize, OpError> {
     use crate::node::ConnectionError;
     let gateway_location = gateway.location().ok_or_else(|| {
@@ -2287,6 +2324,7 @@ async fn join_ring_request_inner(
     {
         return Err(OpError::ConnError(ConnectionError::UnwantedConnection));
     }
+    let _reservation_guard = OwnedReservationGuard::capture(op_manager, gateway_addr);
 
     let own = op_manager.ring.connection_manager.own_location();
     let base_location = own.location().unwrap_or_else(Location::random);
@@ -2452,8 +2490,9 @@ async fn join_ring_request_inner(
         op_manager,
         own,
         desired_location,
+        round_cancel,
         overall_timeout,
-        op_ctx_task::ClientConnectKind::Standard,
+        op_ctx_task::ClientConnectKind::Bootstrap,
     )
     .await;
     if count_jitter_failure
@@ -2651,15 +2690,11 @@ pub(crate) async fn initial_join_procedure(
                                 &op_mgr,
                                 Some(CACHED_PEER_TIMEOUT),
                                 false,
+                                None,
                             )
                             .await
                             {
-                                Ok(n)
-                                    if n > 0
-                                        || peer.socket_addr().is_some_and(|a| {
-                                            op_mgr.ring.connection_manager.is_in_ring(a)
-                                        }) =>
-                                {
+                                Ok(n) if n > 0 => {
                                     tracing::info!(
                                         peer = %peer,
                                         connected = n,
@@ -2929,6 +2964,7 @@ pub(crate) async fn initial_join_procedure(
                     number_of_parallel_connections.min(eligible_count),
                     unconnected_count - eligible_count
                 );
+                let round_cancel = bootstrap_round.as_ref().map(|r| r.cancel_token());
                 let select_all = FuturesUnordered::new();
                 for gateway in eligible_gateways
                     .into_iter()
@@ -2943,9 +2979,10 @@ pub(crate) async fn initial_join_procedure(
                     }
                     let gateway = gateway.clone();
                     let op_manager = op_manager.clone();
+                    let round_cancel = round_cancel.clone();
                     select_all.push(async move {
                         (
-                            join_ring_request(&gateway, &op_manager, None).await,
+                            join_ring_request(&gateway, &op_manager, None, round_cancel).await,
                             gateway,
                         )
                     });
@@ -3022,6 +3059,7 @@ pub(crate) async fn initial_join_procedure(
                         total_gateways = gateways.len(),
                         "Routing CONNECTs through connected gateways"
                     );
+                    let round_cancel = bootstrap_round.as_ref().map(|r| r.cancel_token());
                     let select_all = FuturesUnordered::new();
                     for gateway in eligible
                         .into_iter()
@@ -3030,9 +3068,10 @@ pub(crate) async fn initial_join_procedure(
                     {
                         let gateway = gateway.clone();
                         let op_manager = op_manager.clone();
+                        let round_cancel = round_cancel.clone();
                         select_all.push(async move {
                             (
-                                join_ring_request(&gateway, &op_manager, None).await,
+                                join_ring_request(&gateway, &op_manager, None, round_cancel).await,
                                 gateway,
                             )
                         });
@@ -3755,7 +3794,7 @@ mod tests {
     /// Short-timeout `join_ring_request`: the result is irrelevant (nothing
     /// answers), only whether the attempt was counted.
     async fn dial(gateway: &PeerKeyLocation, op_manager: &OpManager) {
-        join_ring_request(gateway, op_manager, Some(Duration::from_millis(100)))
+        join_ring_request(gateway, op_manager, Some(Duration::from_millis(100)), None)
             .await
             .ok();
     }
@@ -3774,8 +3813,12 @@ mod tests {
             tokio::time::pause();
             let cm = &op_manager.ring.connection_manager;
             let gateway = bootstrap_gateway(24871);
-            let attempt =
-                join_ring_request(&gateway, &op_manager, Some(Duration::from_millis(300)));
+            let attempt = join_ring_request(
+                &gateway,
+                &op_manager,
+                Some(Duration::from_millis(300)),
+                None,
+            );
             let during = async {
                 tokio::time::sleep(Duration::from_millis(50)).await;
                 cm.connect_jitter_failure_count()
@@ -3809,9 +3852,14 @@ mod tests {
                 ));
             }
             let gateway = bootstrap_gateway(24872);
-            join_ring_request(&gateway, &op_manager, Some(Duration::from_millis(300)))
-                .await
-                .ok();
+            join_ring_request(
+                &gateway,
+                &op_manager,
+                Some(Duration::from_millis(300)),
+                None,
+            )
+            .await
+            .ok();
             assert_eq!(cm.connect_jitter_failure_count(), 0);
         });
     }
@@ -3873,7 +3921,7 @@ mod tests {
                 false
             ));
             let refused =
-                join_ring_request(&gw_d, &op_manager, Some(Duration::from_millis(100))).await;
+                join_ring_request(&gw_d, &op_manager, Some(Duration::from_millis(100)), None).await;
             assert!(
                 matches!(
                     refused,
@@ -4421,7 +4469,7 @@ mod tests {
             std::mem::forget((ch_channel, result_router_rx, notifications_receiver));
 
             // 1. Direct unit check of join_ring_request_inner: count_jitter_failure=false
-            // leaves connect_jitter_failures at 0, while true increments it.
+            // leaves connect_jitter_failures at 0 and releases its own reservation on exit.
             let op_mgr_direct = op_manager.clone();
             let peer_direct = cached_peer.clone();
             let direct_task = tokio::spawn(async move {
@@ -4430,6 +4478,7 @@ mod tests {
                     &op_mgr_direct,
                     Some(Duration::from_millis(50)),
                     false,
+                    None,
                 )
                 .await
             });
@@ -4446,6 +4495,13 @@ mod tests {
                 .expect("timeout returns Ok(0)");
             drop(held_direct);
             assert_eq!(direct_connected, 0);
+            assert!(
+                !op_manager
+                    .ring
+                    .connection_manager
+                    .has_connection_or_pending(cached_addr),
+                "OwnedReservationGuard must release reservation on timeout exit"
+            );
             assert_eq!(
                 op_manager
                     .ring
@@ -4455,9 +4511,80 @@ mod tests {
                 "cached-peer attempt with count_jitter_failure=false must not increment jitter failures"
             );
 
+            // 1b. Contrast: count_jitter_failure=true increments connect_jitter_failures to 1,
+            // AND overlapping round's newer reservation is NOT wiped when the older round exits.
+            let gw_overlap = bootstrap_gateway(25909);
+            let gw_overlap_addr = gw_overlap.socket_addr().unwrap();
+            let op_mgr_r1 = op_manager.clone();
+            let peer_r1 = gw_overlap.clone();
+            let r1_task = tokio::spawn(async move {
+                join_ring_request_inner(
+                    &peer_r1,
+                    &op_mgr_r1,
+                    Some(Duration::from_millis(80)),
+                    true,
+                    None,
+                )
+                .await
+            });
+            let (held_r1, _msg, target) =
+                tokio::time::timeout(Duration::from_secs(1), op_execution_receiver.recv())
+                    .await
+                    .expect("round 1 request sent")
+                    .expect("channel open");
+            assert_eq!(target, Some(gw_overlap_addr));
+            // Simulate Round 2 clearing Round 1's reservation and inserting a fresher one.
+            op_manager
+                .ring
+                .connection_manager
+                .clear_pending_reservations_for(&[gw_overlap_addr]);
+            assert!(
+                op_manager
+                    .ring
+                    .connection_manager
+                    .should_accept(Location::from_address(&gw_overlap_addr), gw_overlap_addr)
+            );
+            let r2_token = op_manager
+                .ring
+                .connection_manager
+                .pending_reservation_token(gw_overlap_addr)
+                .expect("round 2 reservation token");
+            let r1_res = tokio::time::timeout(Duration::from_secs(1), r1_task)
+                .await
+                .expect("round 1 exits on timeout")
+                .expect("no panic")
+                .expect("timeout returns Ok(0)");
+            drop(held_r1);
+            assert_eq!(r1_res, 0);
+            assert_eq!(
+                op_manager
+                    .ring
+                    .connection_manager
+                    .pending_reservation_token(gw_overlap_addr),
+                Some(r2_token),
+                "round 1 exit must NOT wipe round 2's fresher reservation token"
+            );
+            assert_eq!(
+                op_manager
+                    .ring
+                    .connection_manager
+                    .connect_jitter_failures_at(Instant::now()),
+                1,
+                "count_jitter_failure=true must increment connect_jitter_failures"
+            );
+            op_manager
+                .ring
+                .connection_manager
+                .release_pending_reservation(gw_overlap_addr);
+            // Reset jitter failures so section 2 verifies cached-peer phase keeps it unchanged.
+            let jitter_before_cached = op_manager
+                .ring
+                .connection_manager
+                .connect_jitter_failures_at(Instant::now());
+
             // 2. Full initial_join_procedure cached-peer phase: timeout logs
             // successes=0, never logs "Reconnected to cached peer", and keeps
-            // connect_jitter_failures at 0.
+            // connect_jitter_failures unchanged.
             let gateways = vec![bootstrap_gateway(25902)];
             let (logs, guard) = crate::util::test_log_capture::install();
             let handle = initial_join_procedure(op_manager.clone(), &gateways)
@@ -4485,7 +4612,7 @@ mod tests {
                     .ring
                     .connection_manager
                     .connect_jitter_failures_at(Instant::now()),
-                0,
+                jitter_before_cached,
                 "cached-peer timeout in initial_join_procedure must not pollute connect_jitter_failures"
             );
             let captured = logs.lock().unwrap();
@@ -4599,6 +4726,7 @@ mod tests {
     #[test]
     fn isolated_non_owned_reservations_warn_once_and_route_as_gateway_round() {
         with_network_status_lock(async {
+            tokio::time::pause();
             let op_manager =
                 bootstrap_test_op_manager("isolated-non-owned-res", "127.0.0.1:14903").await;
             let gateways = vec![bootstrap_gateway(25920)];
@@ -4628,13 +4756,33 @@ mod tests {
                 "must NOT misclassify recovered round as ConnectIssuedRouted; got {totals:?}"
             );
             let captured = logs.lock().unwrap();
-            assert!(
-                captured.iter().any(|line| {
+            let warn_count = captured
+                .iter()
+                .filter(|line| {
                     line.starts_with("WARN ")
                         && line.contains("Fully isolated: cleared stale gateway reservations")
                         && line.contains("cleared=1")
-                }),
-                "clearing genuine non-owned stale reservation must emit WARN with cleared=1; captured: {captured:?}"
+                })
+                .count();
+            assert_eq!(
+                warn_count, 1,
+                "clearing genuine non-owned stale reservation must emit WARN exactly once with cleared=1; captured: {captured:?}"
+            );
+
+            // Contrast: clearing once removes any reservation from the newly
+            // spawned round, and a subsequent call with no reservation present
+            // returns 0 (the `if cleared > 0` guard suppresses any WARN).
+            let _ = op_manager
+                .ring
+                .connection_manager
+                .clear_pending_reservations_for(&[gw_addr]);
+            assert_eq!(
+                op_manager
+                    .ring
+                    .connection_manager
+                    .clear_pending_reservations_for(&[gw_addr]),
+                0,
+                "no reservation remaining must return cleared=0"
             );
         });
     }
