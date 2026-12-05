@@ -75,6 +75,7 @@ pub(crate) use cache::default_hosting_budget_bytes;
 pub(crate) use cache::hosting_memory_limit;
 #[cfg(test)]
 pub(crate) use cache::resident_overhead_budget_for;
+#[cfg(test)]
 pub(crate) use cache::total_ram_or_fallback;
 pub use cache::{AccessType, EvictedInUseTeardown, RecordAccessResult};
 /// Cost-pressure eviction inputs + day-one calibration constants (cost-aware

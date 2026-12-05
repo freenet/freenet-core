@@ -2442,22 +2442,6 @@ impl MemoryProfile {
         }
     }
 
-    /// `u64` counterpart of [`Self::effective_memory_limit`] for callers that
-    /// carry RAM sizes in `u64` (such as hosting resident-overhead budgets).
-    pub(crate) const fn effective_memory_limit_u64(self, host_ram: u64) -> u64 {
-        let cap = DESKTOP_MEMORY_LIMIT_BYTES as u64;
-        match self {
-            Self::Desktop => {
-                if host_ram < cap {
-                    host_ram
-                } else {
-                    cap
-                }
-            }
-            Self::Server => host_ram,
-        }
-    }
-
     /// Cap `host_ram` for QUIC endpoint buffer and connection-cap sizing under
     /// this profile. Never raises a smaller host or cgroup limit.
     pub(crate) const fn effective_quic_memory_limit(self, host_ram: usize) -> usize {
@@ -12821,19 +12805,6 @@ shutdown-drain-secs = 42
         assert_eq!(
             MemoryProfile::Desktop.effective_memory_limit(256 * MIB),
             256 * MIB
-        );
-        assert_eq!(MemoryProfile::Desktop.effective_memory_limit_u64(0), 0);
-        assert_eq!(
-            MemoryProfile::Desktop.effective_memory_limit_u64(DESKTOP_MEMORY_LIMIT_BYTES as u64),
-            DESKTOP_MEMORY_LIMIT_BYTES as u64
-        );
-        assert_eq!(
-            MemoryProfile::Desktop.effective_memory_limit_u64((64 * GIB) as u64),
-            (512 * MIB) as u64
-        );
-        assert_eq!(
-            MemoryProfile::Desktop.effective_memory_limit_u64((256 * MIB) as u64),
-            (256 * MIB) as u64
         );
         assert_eq!(MemoryProfile::Desktop.effective_quic_memory_limit(0), 0);
         assert_eq!(
