@@ -1919,9 +1919,10 @@ In SimNetwork: `with_transport_quic` / `with_node_transport_quic` set the
 config value per node (`prefer` at a 100% data share unless set, whatever the
 node default: the harness writes both into every node's config and pins native
 connect and native gateway join to the release's own percents
-(`QUIC_NATIVE_PERCENT`, `GATEWAY_NATIVE_JOIN_PERCENT`) with no gateway marked
-native, as in today's index (gateway joins over UDP); `with_marked_gateways`
-marks them, so joiners try native gateway joins,
+(`QUIC_NATIVE_PERCENT`, `GATEWAY_NATIVE_JOIN_PERCENT`) with every gateway
+marked native, the index once gateways are marked, so joiners try native
+gateway joins; `with_unmarked_gateways` runs today's index, which marks no
+gateway (gateway joins over UDP), for a test whose premise is a UDP join,
 `with_udp_connect` turns native connects off for a test of the UDP connect.
 The version ack (#5161) is on, as in production, so default simulations
 connect natively; `disable_gateway_ack_version()` turns it off for a test of

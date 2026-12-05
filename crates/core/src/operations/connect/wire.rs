@@ -291,6 +291,12 @@ pub mod sim_trace {
         /// decided, native, in the slice).
         decisions: parking_lot::Mutex<Vec<(SocketAddr, u64, bool, bool)>>,
         decision_causes: parking_lot::Mutex<std::collections::BTreeMap<&'static str, u64>>,
+        /// `setup_refused` decisions by refusal kind.
+        setup_refusals: parking_lot::Mutex<std::collections::BTreeMap<&'static str, u64>>,
+        /// Pairs `(lower, higher address)` of an acceptor and a joiner whose
+        /// request the acceptor decided `Native`.
+        native_decided_pairs:
+            parking_lot::Mutex<std::collections::BTreeSet<(SocketAddr, SocketAddr)>>,
         /// Rescues (a UDP dial that connected after a native path failure) as
         /// (node, `seq`), on the same order as `decisions`.
         rescues: parking_lot::Mutex<Vec<(SocketAddr, u64)>>,
@@ -343,6 +349,12 @@ pub mod sim_trace {
         survivor_swapped: AtomicU64,
         survivor_udp_dropped: AtomicU64,
         survivor_inbound_dropped: AtomicU64,
+        /// Each survivor-rule decision, as (node, peer, swapped, inbound).
+        survivors: parking_lot::Mutex<Vec<(SocketAddr, SocketAddr, bool, bool)>>,
+        /// (node, peer) of each native connection held, and of each held one
+        /// that expired.
+        held: parking_lot::Mutex<Vec<(SocketAddr, SocketAddr)>>,
+        held_expired: parking_lot::Mutex<Vec<(SocketAddr, SocketAddr)>>,
         /// Native connections kept beside a UDP entry until they carry a
         /// frame ([`NativeWireEvent::NativeHeld`]), and the ones dropped
         /// without one ([`NativeWireEvent::NativeHoldExpired`]).
@@ -411,6 +423,11 @@ pub mod sim_trace {
             /// UDP decision: `held`, `not_ready`, `setup_refused`,
             /// `offered_zero`, `outside_slice`), as `native::ArmCause` labels them.
             cause: &'static str,
+            /// For a `setup_refused` decision, the refusal's kind
+            /// (`native::SetupAdmissionRefusal::label`).
+            refusal: Option<&'static str>,
+            /// The joiner's address, when the acceptor knows it.
+            joiner: Option<SocketAddr>,
         },
         /// The node `own` failed a native setup with `peer` in `tx`; the
         /// connect op must dial UDP to that peer next.
@@ -455,10 +472,14 @@ pub mod sim_trace {
         /// native connection beside it: at that end the native connection is
         /// the first one, and it carries the node's ordinary traffic.
         UdpReplacedByNative { own: SocketAddr },
-        /// The survivor rule kept a native connection over a UDP one: swapped
-        /// it in for a UDP entry, or dropped the UDP connection, which
-        /// arrived `inbound` or was this node's dial.
-        Survivor { swapped: bool, inbound: bool },
+        /// The node `own`'s survivor rule kept a native connection over a
+        /// UDP one: swapped it in for a UDP entry, or dropped the UDP
+        /// connection, which arrived `inbound` or was this node's dial.
+        Survivor {
+            own: SocketAddr,
+            swapped: bool,
+            inbound: bool,
+        },
         /// The node `own`'s native setup with the peer at the recorded
         /// address in `tx` ended, with a connection or not.
         NativeSetupEnded {
@@ -466,13 +487,14 @@ pub mod sim_trace {
             own: SocketAddr,
             established: bool,
         },
-        /// A native connection is kept beside the UDP entry for the peer at
-        /// the recorded address, waiting for a frame from the peer.
-        NativeHeld,
-        /// A held native connection was dropped without having carried a
-        /// frame (window passed, or its UDP entry went), and the UDP entry
+        /// The node `own` keeps a native connection beside the UDP entry for
+        /// the peer at the recorded address, waiting for a frame from the
+        /// peer.
+        NativeHeld { own: SocketAddr },
+        /// The node `own` dropped a held native connection that had carried
+        /// no frame (window passed, or its UDP entry went), and the UDP entry
         /// stayed.
-        NativeHoldExpired,
+        NativeHoldExpired { own: SocketAddr },
         /// A joiner's native join to the gateway at the recorded address
         /// ended, with a connection or not (phase B).
         GatewayNativeJoin { established: bool },
@@ -565,8 +587,18 @@ pub mod sim_trace {
                 native,
                 in_slice,
                 cause,
+                refusal,
+                joiner,
             } => {
                 *c.decision_causes.lock().entry(cause).or_insert(0) += 1;
+                if let (true, Some(joiner)) = (native, joiner) {
+                    c.native_decided_pairs
+                        .lock()
+                        .insert((own.min(joiner), own.max(joiner)));
+                }
+                if let Some(kind) = refusal {
+                    *c.setup_refusals.lock().entry(kind).or_insert(0) += 1;
+                }
                 let seq = c.seq.fetch_add(1, Ordering::Relaxed);
                 c.decisions.lock().push((own, seq, native, in_slice));
                 return;
@@ -596,8 +628,14 @@ pub mod sim_trace {
                     .push((own, established, seq));
                 return;
             }
-            NativeWireEvent::NativeHeld => &c.native_held,
-            NativeWireEvent::NativeHoldExpired => &c.native_hold_expired,
+            NativeWireEvent::NativeHeld { own } => {
+                c.held.lock().push((own, addr));
+                &c.native_held
+            }
+            NativeWireEvent::NativeHoldExpired { own } => {
+                c.held_expired.lock().push((own, addr));
+                &c.native_hold_expired
+            }
             NativeWireEvent::GatewayNativeJoin { established: true } => {
                 &c.gateway_join_native_established
             }
@@ -628,15 +666,20 @@ pub mod sim_trace {
                 }
                 return;
             }
-            NativeWireEvent::Survivor { swapped: true, .. } => &c.survivor_swapped,
             NativeWireEvent::Survivor {
-                swapped: false,
+                own,
+                swapped,
                 inbound,
             } => {
-                if inbound {
-                    c.survivor_inbound_dropped.fetch_add(1, Ordering::Relaxed);
+                c.survivors.lock().push((own, addr, swapped, inbound));
+                if swapped {
+                    &c.survivor_swapped
+                } else {
+                    if inbound {
+                        c.survivor_inbound_dropped.fetch_add(1, Ordering::Relaxed);
+                    }
+                    &c.survivor_udp_dropped
                 }
-                &c.survivor_udp_dropped
             }
             NativeWireEvent::UdpDialFor { tx, own, peer } => {
                 if c.fallbacks_pending.lock().remove(&(tx, own, peer)) {
@@ -833,6 +876,11 @@ pub mod sim_trace {
         pub fn decision_causes(&self) -> std::collections::BTreeMap<&'static str, u64> {
             self.0.decision_causes.lock().clone()
         }
+        /// The `setup_refused` decisions counted by the acceptor's refusal
+        /// kind (`full`, `source_full`, `no_address`).
+        pub fn setup_refusal_kinds(&self) -> std::collections::BTreeMap<&'static str, u64> {
+            self.0.setup_refusals.lock().clone()
+        }
         /// Native failures followed by a UDP dial from the same node to the
         /// same peer in the same transaction.
         pub fn native_fallbacks_dialled(&self) -> u64 {
@@ -921,14 +969,41 @@ pub mod sim_trace {
         pub fn survivor_inbound_dropped(&self) -> u64 {
             Self::get(&self.0.survivor_inbound_dropped)
         }
+        /// Each survivor-rule decision, as (node, peer, swapped, inbound):
+        /// the counters above, by pair.
+        pub fn survivors(&self) -> Vec<(SocketAddr, SocketAddr, bool, bool)> {
+            self.0.survivors.lock().clone()
+        }
+        /// (node, peer) of each native connection held beside a UDP entry
+        /// ([`Self::native_held`], by pair).
+        pub fn held(&self) -> Vec<(SocketAddr, SocketAddr)> {
+            self.0.held.lock().clone()
+        }
+        /// (node, peer) of each held native connection that expired
+        /// ([`Self::native_hold_expired`], by pair).
+        pub fn held_expired(&self) -> Vec<(SocketAddr, SocketAddr)> {
+            self.0.held_expired.lock().clone()
+        }
         /// Native setups in one CONNECT whose two ends both ended, as (both
         /// ends, ends where exactly one side got a connection): the
         /// one-sided successes of 10.2 item 7.
         pub fn native_setup_pairs(&self) -> (usize, usize) {
+            self.native_setup_pairs_where(|_, _| true)
+        }
+        /// [`Self::native_setup_pairs`], counting only the pairs (lower
+        /// address, higher address) that `keep` accepts.
+        pub fn native_setup_pairs_where(
+            &self,
+            keep: impl Fn(SocketAddr, SocketAddr) -> bool,
+        ) -> (usize, usize) {
             let ends = self.0.native_setup_ends.lock();
             let mut both = 0;
             let mut one_sided = 0;
-            for sides in ends.values() {
+            for sides in ends
+                .iter()
+                .filter(|((_, lo, hi), _)| keep(*lo, *hi))
+                .map(|(_, sides)| sides)
+            {
                 let distinct: std::collections::BTreeMap<SocketAddr, bool> = sides
                     .iter()
                     .map(|(own, established, _)| (*own, *established))
@@ -941,6 +1016,27 @@ pub mod sim_trace {
                 }
             }
             (both, one_sided)
+        }
+        /// Native setups (one per CONNECT and pair, whichever ends recorded
+        /// an end) between an acceptor and a joiner whose request that
+        /// acceptor decided `Native`. A native gateway join is a setup too,
+        /// but follows no decision, so it is not counted unless the same
+        /// pair also had a native decision.
+        ///
+        /// Matched by address pair, not by transaction: a second setup in
+        /// another CONNECT for a pair decided `Native` once counts too. The
+        /// decision records the joiner's address as the request carries it
+        /// and the setup records the peer's address as the node sees it, so
+        /// the two match only when no NAT rewrites addresses on that path;
+        /// behind a NAT this undercounts.
+        pub fn native_setups_after_native_decision(&self) -> usize {
+            let decided = self.0.native_decided_pairs.lock();
+            self.0
+                .native_setup_ends
+                .lock()
+                .keys()
+                .filter(|(_, lo, hi)| decided.contains(&(*lo, *hi)))
+                .count()
         }
         /// Native setups in one CONNECT whose two ends both got a
         /// connection, as (lower address, higher address, when the later end

@@ -631,6 +631,18 @@ pub(crate) enum SetupAdmissionRefusal {
     NoAddress,
 }
 
+impl SetupAdmissionRefusal {
+    /// The label the simulation trace counts this refusal under.
+    #[cfg(any(test, feature = "testing"))]
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Full => "full",
+            Self::SourceFull => "source_full",
+            Self::NoAddress => "no_address",
+        }
+    }
+}
+
 /// The native setups this node decided as acceptor and has not yet seen end
 /// ([`NativeConnectState::admit_acceptor_setup`]), by joiner address: the
 /// unit the node's native setups, allow-set slots and dial coalescing all

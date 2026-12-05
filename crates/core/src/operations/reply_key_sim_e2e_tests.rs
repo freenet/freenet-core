@@ -577,6 +577,11 @@ fn get_streaming_header_for_another_key_advances_to_the_matching_candidate() {
         seam::replies_rewritten_as(requested.id(), seam::GET_STREAMING) >= 1,
         "precondition: a mismatching streaming GET header must have been sent"
     );
+    assert!(
+        seam::embedded_rewritten_as(requested.id(), seam::GET_STREAMING) >= 1,
+        "the header copy in the stream's first fragment must carry the same key as the \
+         header message"
+    );
     assert_get_recovered(&s, true);
     seam::clear(requested.id());
 }
@@ -743,6 +748,9 @@ fn put_reply_for_another_key_is_not_accepted() {
 /// gateway holds it. The requester must not be adjacent to the mismatching node,
 /// so a request that reaches it is forwarded by a correct relay, which must
 /// treat the mismatching reply as a failed attempt.
+///
+/// At max 3 with native gateway joins node 6 never joins the ring (#6599);
+/// the tests built on this shape do not use it.
 fn relay_topo(mismatch_node: usize) -> Topo {
     Topo {
         nodes: 6,
@@ -761,6 +769,7 @@ fn relay_subscribe_forwarding_to_a_mismatching_hop_does_not_subscribe_under_its_
     // Re-chosen when simulations began connecting natively by default: the
     // native mesh differs, and 0x0688_0000_2003 with node 6 put the requester
     // next to the mismatching node.
+    // Node 6 never joins at this max_connections (#6599); this test does not use it.
     let seed: u64 = 0x0688_0000_2005;
     let mismatch_node: usize = 3;
     let topo = relay_topo(mismatch_node);
@@ -808,8 +817,23 @@ fn relay_get_forwarding_to_a_mismatching_hop_is_a_failed_attempt() {
     // The seed and the mismatching node's index are chosen so that the request
     // reaches it through a relay (checked by the preconditions below).
     let seed: u64 = 0x6880_0002_0003;
-    let mismatch_node: usize = 4;
-    let topo = relay_topo(mismatch_node);
+    let mismatch_node: usize = 7;
+    // Ten nodes at max 7: room for every joiner (at 3 the last joiner never
+    // got in, #6599; the join barrier is asserted below) while the requester
+    // still has fewer neighbours than peers. One slot per peer (max 11) made
+    // the mesh complete after #6576, so the requester was adjacent to every
+    // node. Swept after #6618 (seeds 0x..0003 to 0x..000A, mismatching node 5
+    // to 10): every node joined in 46 of 48 runs at max 7 and 31 of 48 at 6,
+    // and 6 and 4 runs met every precondition. This pair passes at both. In
+    // most other runs the requester met the mismatching node directly or the
+    // GET found the gateway's copy first; NotFound runs had the gateway's
+    // copy, the only correct one, 5th to 10th nearest the key, off the
+    // greedy route.
+    let topo = Topo {
+        nodes: 10,
+        max_connections: 7,
+        ..relay_topo(mismatch_node)
+    };
     let (contract, claimed) = contract_pair(0xB2);
     let requested = contract.key();
     seam::clear(requested.id());
@@ -825,6 +849,15 @@ fn relay_get_forwarding_to_a_mismatching_hop_is_a_failed_attempt() {
         seam::replies_rewritten(requested.id()) > 0,
         "precondition: the mismatching node must have answered"
     );
+    let join = s
+        .result
+        .join_convergence
+        .as_ref()
+        .expect("join barrier set");
+    assert!(
+        join.reached,
+        "precondition: every node joined before the GET ({join:?})"
+    );
     s.assert_requester_is_not_adjacent_to_a_mismatch_node();
     assert_get_recovered(&s, false);
     seam::clear(requested.id());
@@ -837,6 +870,7 @@ fn relay_put_forwarding_to_a_mismatching_hop_is_answered_as_the_storer() {
     // Re-chosen when simulations began connecting natively by default: the
     // native mesh differs, and 0x0688_0000_2003 with node 6 put the requester
     // next to the mismatching node.
+    // Node 6 never joins at this max_connections (#6599); this test does not use it.
     let seed: u64 = 0x0688_0000_2004;
     let mismatch_node: usize = 3;
     let topo = relay_topo(mismatch_node);
@@ -887,6 +921,7 @@ fn relay_streaming_put_forwarding_to_a_mismatching_hop_is_answered_as_the_storer
     // Re-chosen when simulations began connecting natively by default: the
     // native mesh differs, and the earlier seeds either put the requester
     // next to the mismatching node or never routed the request through it.
+    // Node 6 never joins at this max_connections (#6599); this test does not use it.
     let seed: u64 = 0x0688_0000_2008;
     let mismatch_node: usize = 3;
     let topo = Topo {
@@ -1100,7 +1135,9 @@ fn relay_forwarding_a_probe_to_a_mismatching_holder_does_not_launder_its_claim()
         network: "reply-key-put-probe-relay",
         seed: 0x0688_0000_2003,
         nodes: 6,
-        max_connections: 3,
+        // One connection slot per peer, so no node can be full while another
+        // is unconnected (#6599: at 3 the holder, the last joiner, never got in).
+        max_connections: 7,
         holder: 6,
         // Only a gateway's probe passes the version gate in simulations (see
         // `probe_reconciles`), so the gateway is the prober.
