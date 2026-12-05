@@ -7310,3 +7310,590 @@ async fn try_send_to_connected_peer_sync_covers_all_outcomes() {
         "try_send_to_connected_peer_sync must never touch ev_listener_tx"
     );
 }
+
+#[tokio::test]
+async fn transient_gateway_with_pending_reservation_still_registers_transient() {
+    let mut h = Harness::with_non_gateway_ring("transient-with-pending-res").await;
+    let gw_addr: SocketAddr = "198.51.100.240:9410".parse().unwrap();
+    let gw_key = TransportKeypair::new().public().clone();
+    let cm = h.mgr.bridge.op_manager.ring.connection_manager.clone();
+
+    assert!(cm.should_accept(Location::from_address(&gw_addr), gw_addr));
+    assert!(cm.has_connection_or_pending(gw_addr));
+    assert!(!cm.is_in_ring(gw_addr));
+
+    let (logs, guard) = crate::util::test_log_capture::install();
+    h.establish(gw_addr, Some(PeerKeyLocation::new(gw_key, gw_addr)), true)
+        .await;
+    drop(guard);
+
+    assert!(
+        cm.is_transient(gw_addr),
+        "transient gateway connection with a pending reservation must still register as transient"
+    );
+    let captured = logs.lock().unwrap();
+    assert!(
+        captured.iter().any(|line| {
+            line.contains("Registered transient connection") && line.contains(&gw_addr.to_string())
+        }),
+        "pending reservation must still allow transient registration; captured: {captured:?}"
+    );
+    assert!(
+        !captured
+            .iter()
+            .any(|line| line.contains("Skipping transient registration")),
+        "pending reservation must NOT skip transient registration; captured: {captured:?}"
+    );
+}
+
+#[tokio::test]
+async fn handle_connect_peer_early_returns_release_pending_reservation() {
+    let blocked_addr: SocketAddr = "198.51.100.240:9411".parse().unwrap();
+    let backoff_addr: SocketAddr = "198.51.100.240:9412".parse().unwrap();
+    let cap_addr: SocketAddr = "198.51.100.240:9413".parse().unwrap();
+
+    let mut h = Harness::with_config("connect-peer-early-release", |cfg| {
+        cfg.blocked_addresses = Some(std::collections::HashSet::from([blocked_addr]));
+        cfg.max_number_conn = Some(1);
+    })
+    .await;
+    h.use_addr(blocked_addr);
+    h.use_addr(backoff_addr);
+    h.use_addr(cap_addr);
+
+    let cm = h.mgr.bridge.op_manager.ring.connection_manager.clone();
+
+    // 1. Blocked address early return releases pending reservation.
+    let blocked_peer = PeerKeyLocation::new(TransportKeypair::new().public().clone(), blocked_addr);
+    assert!(cm.should_accept(Location::from_address(&blocked_addr), blocked_addr));
+    assert!(cm.has_connection_or_pending(blocked_addr));
+    let (cb_tx, _cb_rx) = mpsc::channel(1);
+    h.mgr
+        .handle_connect_peer(
+            blocked_peer,
+            Box::new(cb_tx),
+            Transaction::new::<crate::operations::connect::ConnectMsg>(),
+            &h.handshake,
+            &mut h.state,
+            false,
+            crate::transport::NatAttemptOrigin::ConnectAcceptor,
+            crate::operations::connect::native::DialTransport::Udp,
+        )
+        .await
+        .expect("handle_connect_peer blocked");
+    assert!(
+        !cm.has_connection_or_pending(blocked_addr),
+        "blocked early return must release pending reservation"
+    );
+
+    // 2. Peer in backoff early return releases pending reservation.
+    let backoff_peer = PeerKeyLocation::new(TransportKeypair::new().public().clone(), backoff_addr);
+    assert!(cm.should_accept(Location::from_address(&backoff_addr), backoff_addr));
+    assert!(cm.has_connection_or_pending(backoff_addr));
+    h.state.peer_backoff.record_failure(backoff_addr);
+    let (cb_tx, _cb_rx) = mpsc::channel(1);
+    h.mgr
+        .handle_connect_peer(
+            backoff_peer,
+            Box::new(cb_tx),
+            Transaction::new::<crate::operations::connect::ConnectMsg>(),
+            &h.handshake,
+            &mut h.state,
+            false,
+            crate::transport::NatAttemptOrigin::ConnectAcceptor,
+            crate::operations::connect::native::DialTransport::Udp,
+        )
+        .await
+        .expect("handle_connect_peer backoff");
+    assert!(
+        !cm.has_connection_or_pending(backoff_addr),
+        "backoff early return must release pending reservation"
+    );
+
+    // 3. Pre-flight max_connections refusal releases pending reservation when no
+    //    dial is already in flight, and PRESERVES it when a dial IS in flight.
+    let cap_peer = PeerKeyLocation::new(TransportKeypair::new().public().clone(), cap_addr);
+    cm.inject_reservation(
+        cap_addr,
+        Location::from_address(&cap_addr),
+        tokio::time::Instant::now(),
+    );
+    assert!(cm.has_connection_or_pending(cap_addr));
+    for i in 0..8u16 {
+        let filler: SocketAddr = format!("198.51.100.241:{}", 9500 + i).parse().unwrap();
+        let _ = cm.add_connection(
+            Location::from_address(&filler),
+            filler,
+            TransportKeypair::new().public().clone(),
+            false,
+        );
+    }
+    assert!(
+        cm.refuses_connection_at_cap(Location::from_address(&cap_addr)),
+        "test setup: cap_addr must be refused at cap"
+    );
+    // 3a. With an in-flight dial (`awaiting_connection`), reservation must survive.
+    let (inflight_cb, _inflight_rx) = mpsc::channel(1);
+    h.state
+        .awaiting_connection
+        .insert(cap_addr, vec![Box::new(inflight_cb)]);
+    let (cb_tx, _cb_rx) = mpsc::channel(1);
+    h.mgr
+        .handle_connect_peer(
+            cap_peer.clone(),
+            Box::new(cb_tx),
+            Transaction::new::<crate::operations::connect::ConnectMsg>(),
+            &h.handshake,
+            &mut h.state,
+            false,
+            crate::transport::NatAttemptOrigin::ConnectAcceptor,
+            crate::operations::connect::native::DialTransport::Udp,
+        )
+        .await
+        .expect("handle_connect_peer at cap while dial in flight");
+    assert!(
+        cm.has_connection_or_pending(cap_addr),
+        "at-cap early return must NOT wipe reservation owned by an in-flight dial"
+    );
+    h.state.awaiting_connection.remove(&cap_addr);
+
+    // 3a-native. With a QUIC-native dial in flight (`native_pending`), reservation must survive.
+    h.state.native_pending.insert(cap_addr);
+    let (cb_tx, _cb_rx) = mpsc::channel(1);
+    h.mgr
+        .handle_connect_peer(
+            cap_peer.clone(),
+            Box::new(cb_tx),
+            Transaction::new::<crate::operations::connect::ConnectMsg>(),
+            &h.handshake,
+            &mut h.state,
+            false,
+            crate::transport::NatAttemptOrigin::ConnectAcceptor,
+            crate::operations::connect::native::DialTransport::Udp,
+        )
+        .await
+        .expect("handle_connect_peer at cap while native_pending");
+    assert!(
+        cm.has_connection_or_pending(cap_addr),
+        "at-cap early return must NOT wipe reservation owned by native_pending dial"
+    );
+    h.state.native_pending.remove(&cap_addr);
+
+    // 3a-udp-beside-native. With a UDP-beside-native dial in flight, reservation must survive.
+    let (beside_cb, _beside_rx) = mpsc::channel(1);
+    h.state.udp_beside_native.insert(
+        cap_addr,
+        vec![(
+            Transaction::new::<crate::operations::connect::ConnectMsg>(),
+            Box::new(beside_cb),
+        )],
+    );
+    let (cb_tx, _cb_rx) = mpsc::channel(1);
+    h.mgr
+        .handle_connect_peer(
+            cap_peer.clone(),
+            Box::new(cb_tx),
+            Transaction::new::<crate::operations::connect::ConnectMsg>(),
+            &h.handshake,
+            &mut h.state,
+            false,
+            crate::transport::NatAttemptOrigin::ConnectAcceptor,
+            crate::operations::connect::native::DialTransport::Udp,
+        )
+        .await
+        .expect("handle_connect_peer at cap while udp_beside_native");
+    assert!(
+        cm.has_connection_or_pending(cap_addr),
+        "at-cap early return must NOT wipe reservation owned by udp_beside_native dial"
+    );
+    h.state.udp_beside_native.remove(&cap_addr);
+
+    // 3b. With no in-flight dial, at-cap early return releases the reservation.
+    let (cb_tx, _cb_rx) = mpsc::channel(1);
+    h.mgr
+        .handle_connect_peer(
+            cap_peer,
+            Box::new(cb_tx),
+            Transaction::new::<crate::operations::connect::ConnectMsg>(),
+            &h.handshake,
+            &mut h.state,
+            false,
+            crate::transport::NatAttemptOrigin::ConnectAcceptor,
+            crate::operations::connect::native::DialTransport::Udp,
+        )
+        .await
+        .expect("handle_connect_peer at cap");
+    assert!(
+        !cm.has_connection_or_pending(cap_addr),
+        "at-cap early return must release pending reservation"
+    );
+
+    // 4. Existing-connection refusal (`refused == true`, identity mismatch) releases
+    //    `peer_addr` pending reservation.
+    let existing_addr: SocketAddr = "198.51.100.240:9417".parse().unwrap();
+    let real_key = TransportKeypair::new().public().clone();
+    let wrong_key = TransportKeypair::new().public().clone();
+    let mut h_mismatch = Harness::with_non_gateway_ring("connect-peer-mismatch-release").await;
+    h_mismatch
+        .establish(
+            existing_addr,
+            Some(PeerKeyLocation::new(real_key.clone(), existing_addr)),
+            true,
+        )
+        .await;
+    let cm_mismatch = h_mismatch
+        .mgr
+        .bridge
+        .op_manager
+        .ring
+        .connection_manager
+        .clone();
+    cm_mismatch.inject_reservation(
+        existing_addr,
+        Location::from_address(&existing_addr),
+        tokio::time::Instant::now(),
+    );
+    let (cb_tx, _cb_rx) = mpsc::channel(1);
+    h_mismatch
+        .mgr
+        .handle_connect_peer(
+            PeerKeyLocation::new(wrong_key, existing_addr),
+            Box::new(cb_tx),
+            Transaction::new::<crate::operations::connect::ConnectMsg>(),
+            &h_mismatch.handshake,
+            &mut h_mismatch.state,
+            false,
+            crate::transport::NatAttemptOrigin::ConnectAcceptor,
+            crate::operations::connect::native::DialTransport::Udp,
+        )
+        .await
+        .expect("handle_connect_peer identity mismatch");
+    assert!(
+        !cm_mismatch.has_connection_or_pending(existing_addr),
+        "refused existing-connection mismatch must release pending reservation"
+    );
+
+    // 4b. Remapped advertised_addr -> existing_addr blocked path releases advertised_addr.
+    let remap_existing: SocketAddr = "198.51.100.240:9419".parse().unwrap();
+    let remap_advertised: SocketAddr = "198.51.100.240:9420".parse().unwrap();
+    let mut h_remap = Harness::with_non_gateway_ring("connect-peer-remap-release").await;
+    h_remap.use_addr(remap_advertised);
+    h_remap
+        .establish(
+            remap_existing,
+            Some(PeerKeyLocation::new(real_key.clone(), remap_existing)),
+            true,
+        )
+        .await;
+    h_remap.mgr.blocked_addresses = Some(std::collections::HashSet::from([remap_existing]));
+    let cm_remap = h_remap
+        .mgr
+        .bridge
+        .op_manager
+        .ring
+        .connection_manager
+        .clone();
+    cm_remap.inject_reservation(
+        remap_advertised,
+        Location::from_address(&remap_advertised),
+        tokio::time::Instant::now(),
+    );
+    let (cb_tx, _cb_rx) = mpsc::channel(1);
+    h_remap
+        .mgr
+        .handle_connect_peer(
+            PeerKeyLocation::new(real_key, remap_advertised),
+            Box::new(cb_tx),
+            Transaction::new::<crate::operations::connect::ConnectMsg>(),
+            &h_remap.handshake,
+            &mut h_remap.state,
+            false,
+            crate::transport::NatAttemptOrigin::ConnectAcceptor,
+            crate::operations::connect::native::DialTransport::Udp,
+        )
+        .await
+        .expect("handle_connect_peer remapped blocked");
+    assert!(
+        !cm_remap.has_connection_or_pending(remap_advertised),
+        "remapped early return must also release advertised_addr pending reservation"
+    );
+}
+
+#[tokio::test]
+async fn handle_successful_connection_gateway_transient_promotion_consumes_reservation_without_warn()
+ {
+    let mut h = Harness::new("gw-transient-promotion-no-prune").await;
+    let unreserved_addr: SocketAddr = "198.51.100.240:9414".parse().unwrap();
+    let reserved_addr: SocketAddr = "198.51.100.240:9421".parse().unwrap();
+    let peer_key = TransportKeypair::new().public().clone();
+    let reserved_key = TransportKeypair::new().public().clone();
+    let cm = h.mgr.bridge.op_manager.ring.connection_manager.clone();
+    assert!(cm.is_gateway(), "test setup: harness ring must be gateway");
+
+    // 1. Unreserved inbound transient on gateway promotes cleanly with no prune/warn noise.
+    let (logs, guard) = crate::util::test_log_capture::install();
+    h.establish(
+        unreserved_addr,
+        Some(PeerKeyLocation::new(peer_key, unreserved_addr)),
+        true,
+    )
+    .await;
+    drop(guard);
+
+    assert!(
+        cm.is_in_ring(unreserved_addr),
+        "gateway must promote transient connection with known identity into ring"
+    );
+    {
+        let captured = logs.lock().unwrap();
+        assert!(
+            captured.iter().any(|line| {
+                line.contains("handle_successful_connection: promoting connection into ring")
+                    && line.contains(&unreserved_addr.to_string())
+            }),
+            "promotion log must fire; captured: {captured:?}"
+        );
+        assert!(
+            !captured.iter().any(|line| {
+                line.contains("Pruning connection from ring topology")
+                    && line.contains(&unreserved_addr.to_string())
+            }),
+            "gateway transient promotion must NOT call prune_in_transit_connection; captured: {captured:?}"
+        );
+    }
+
+    // 2. Reserved transient on gateway (e.g. gateway-to-gateway bootstrap) consumes
+    //    its pending reservation BEFORE refuses_connection_at_cap and uses the
+    //    reserved location instead of recomputing Location::from_address.
+    let reserved_loc = Location::new(0.42);
+    assert_ne!(
+        Location::from_address(&reserved_addr),
+        reserved_loc,
+        "test setup: reserved_loc must differ from address-derived location"
+    );
+    cm.inject_reservation(reserved_addr, reserved_loc, tokio::time::Instant::now());
+    assert_eq!(cm.get_reserved_connections(), 1);
+    h.establish(
+        reserved_addr,
+        Some(PeerKeyLocation::new(reserved_key, reserved_addr)),
+        true,
+    )
+    .await;
+    assert!(cm.is_in_ring(reserved_addr));
+    assert_eq!(
+        cm.get_configured_location_for_peer(reserved_addr),
+        Some(reserved_loc),
+        "gateway transient promotion must preserve the reserved location returned by take_pending_reservation"
+    );
+    assert_eq!(
+        cm.get_reserved_connections(),
+        0,
+        "gateway transient promotion must consume its pending reservation"
+    );
+
+    // 3. At-cap gateway refusal: transient connection with a pending reservation
+    //    is rejected by refuses_connection_at_cap (add_connection skipped), and
+    //    the reservation is still consumed without leaking.
+    let mut h_cap = Harness::with_config("gw-transient-at-cap-no-leak", |cfg| {
+        cfg.max_number_conn = Some(1);
+    })
+    .await;
+    let cm_cap = h_cap.mgr.bridge.op_manager.ring.connection_manager.clone();
+    assert!(cm_cap.is_gateway());
+    for i in 0..8u16 {
+        let filler: SocketAddr = format!("198.51.100.242:{}", 9600 + i).parse().unwrap();
+        let _ = cm_cap.add_connection(
+            Location::from_address(&filler),
+            filler,
+            TransportKeypair::new().public().clone(),
+            false,
+        );
+    }
+    let cap_rejected_addr: SocketAddr = "198.51.100.240:9422".parse().unwrap();
+    h_cap.use_addr(cap_rejected_addr);
+    assert!(
+        cm_cap.refuses_connection_at_cap(Location::from_address(&cap_rejected_addr)),
+        "test setup: cap_rejected_addr must be refused at cap"
+    );
+    cm_cap.inject_reservation(
+        cap_rejected_addr,
+        Location::from_address(&cap_rejected_addr),
+        tokio::time::Instant::now(),
+    );
+    assert_eq!(cm_cap.get_reserved_connections(), 1);
+    let cap_key = TransportKeypair::new().public().clone();
+    h_cap
+        .mgr
+        .handle_successful_connection(
+            Some(PeerKeyLocation::new(cap_key, cap_rejected_addr)),
+            Box::new(IdleConnection::new(cap_rejected_addr)),
+            &mut h_cap.state,
+            None,
+            true,
+            &h_cap.handshake,
+            IdentitySource::Dialled,
+        )
+        .await
+        .expect("handle_successful_connection at cap");
+    assert!(
+        !cm_cap.is_in_ring(cap_rejected_addr),
+        "at-cap gateway must refuse promotion into ring"
+    );
+    assert_eq!(
+        cm_cap.get_reserved_connections(),
+        0,
+        "at-cap gateway refusal must NOT leak the pending reservation"
+    );
+    assert!(
+        !cm_cap.has_connection_or_pending(cap_rejected_addr),
+        "at-cap gateway refusal must leave no pending reservation or location entry"
+    );
+}
+
+#[tokio::test]
+async fn cached_peer_transient_dial_keeps_non_gateway_origin_and_gateway_join_false() {
+    let mut h = Harness::with_non_gateway_ring("cached-peer-transient-origin").await;
+    let cached_addr: SocketAddr = "198.51.100.240:9423".parse().unwrap();
+    h.use_addr(cached_addr);
+    let cached_peer = PeerKeyLocation::new(TransportKeypair::new().public().clone(), cached_addr);
+    let tx = Transaction::new::<crate::operations::connect::ConnectMsg>();
+
+    // Cached-peer fast-reconnect dials as transient (`transient = true`) with
+    // `origin = unconnected_dial_origin(false) = RingPeerNoTransport` (NOT Gateway).
+    let (cb_tx, _cb_rx) = mpsc::channel(1);
+    h.mgr
+        .handle_connect_peer(
+            cached_peer,
+            Box::new(cb_tx),
+            tx,
+            &h.handshake,
+            &mut h.state,
+            true,
+            crate::transport::NatAttemptOrigin::RingPeerNoTransport,
+            crate::operations::connect::native::DialTransport::Udp,
+        )
+        .await
+        .expect("handle_connect_peer cached peer");
+
+    let cmd = tokio::time::timeout(std::time::Duration::from_secs(1), h.handshake_rx.recv())
+        .await
+        .expect("handshake command sent")
+        .expect("handshake channel open");
+    match cmd {
+        HandshakeCommand::Connect {
+            transient,
+            origin,
+            gateway_join,
+            ..
+        } => {
+            assert!(transient, "cached peer dial must be transient");
+            assert_eq!(
+                origin,
+                crate::transport::NatAttemptOrigin::RingPeerNoTransport,
+                "non-gateway cached peer must NOT be coerced to NatAttemptOrigin::Gateway"
+            );
+            assert!(
+                !gateway_join,
+                "non-gateway cached peer must NOT set gateway_join=true"
+            );
+        }
+        other @ (HandshakeCommand::ExpectInbound { .. }
+        | HandshakeCommand::DropConnection { .. }
+        | HandshakeCommand::Barrier(_)) => {
+            panic!("expected HandshakeCommand::Connect, got {other:?}")
+        }
+    }
+}
+
+#[tokio::test]
+async fn resolve_unconnected_outbound_target_uses_registered_peer_only_for_matching_addr() {
+    let h = Harness::with_non_gateway_ring("resolve-registered-target-peer").await;
+    let cached_addr: SocketAddr = "198.51.100.240:9415".parse().unwrap();
+    let other_addr: SocketAddr = "198.51.100.240:9416".parse().unwrap();
+    h.use_addr(cached_addr);
+    h.use_addr(other_addr);
+
+    let cached_peer = PeerKeyLocation::new(TransportKeypair::new().public().clone(), cached_addr);
+    let tx = Transaction::new::<crate::operations::connect::ConnectMsg>();
+    let connect_req = NetMessage::V1(NetMessageV1::Connect(
+        crate::operations::connect::ConnectMsg::Request {
+            id: tx,
+            payload: ConnectRequest {
+                desired_location: Location::from_address(&cached_addr),
+                joiner: h
+                    .mgr
+                    .bridge
+                    .op_manager
+                    .ring
+                    .connection_manager
+                    .own_location(),
+                ttl: 5,
+                visited: VisitedPeers::new(&tx),
+                uphill_budget: 0,
+                native_offer: None,
+            },
+        },
+    ));
+    let connect_rejected = NetMessage::V1(NetMessageV1::Connect(
+        crate::operations::connect::ConnectMsg::Rejected {
+            id: tx,
+            desired_location: Location::from_address(&cached_addr),
+        },
+    ));
+
+    h.mgr
+        .bridge
+        .op_manager
+        .register_target_peer(tx, cached_peer.clone());
+
+    let (logs, guard) = crate::util::test_log_capture::install();
+    let matched = h
+        .mgr
+        .resolve_unconnected_outbound_target(tx, cached_addr, &connect_req);
+    // Fire-and-forget ConnectMsg::Rejected to an unknown/mismatched addr must NOT
+    // call completed(tx) or wipe outbound_target_peers[tx] (#6512).
+    let rejected_mismatched =
+        h.mgr
+            .resolve_unconnected_outbound_target(tx, other_addr, &connect_rejected);
+    assert_eq!(
+        h.mgr.bridge.op_manager.peek_target_peer(&tx),
+        Some(cached_peer.clone()),
+        "fire-and-forget ConnectMsg::Rejected must NOT clear outbound_target_peers[tx]"
+    );
+    // An outbound ConnectMsg::Request to a mismatched unknown addr DOES fail & complete tx.
+    let req_mismatched = h
+        .mgr
+        .resolve_unconnected_outbound_target(tx, other_addr, &connect_req);
+    drop(guard);
+
+    assert_eq!(
+        matched,
+        Some(cached_peer),
+        "registered target peer must resolve when target_addr matches"
+    );
+    assert_eq!(rejected_mismatched, None);
+    assert_eq!(
+        req_mismatched, None,
+        "registered target peer must NOT resolve for a different target_addr"
+    );
+    let captured = logs.lock().unwrap();
+    assert!(
+        !captured.iter().any(|line| {
+            line.contains("Cannot establish connection") && line.contains(&cached_addr.to_string())
+        }),
+        "matching registered peer must not warn; captured: {captured:?}"
+    );
+    assert!(
+        captured.iter().any(|line| {
+            line.starts_with("WARN ")
+                && line.contains("Cannot establish connection")
+                && line.contains(&other_addr.to_string())
+        }),
+        "mismatched unknown target must still warn; captured: {captured:?}"
+    );
+    assert_eq!(
+        h.mgr.bridge.op_manager.peek_target_peer(&tx),
+        None,
+        "unresolvable outbound request calls completed(tx), clearing registered target peer"
+    );
+}

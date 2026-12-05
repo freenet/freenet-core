@@ -458,6 +458,12 @@ pub(crate) struct OpManager {
     /// as shutdown begins — any in-flight op already past the
     /// check at that moment is still covered by the drain wait.
     pub(crate) shutting_down: Arc<AtomicBool>,
+    /// Target peer info (including public key) for outbound self-initiated
+    /// CONNECT transactions that may need to dial an unconnected peer absent
+    /// from `connection_manager` and `configured_gateways` (such as cached
+    /// peer fast-reconnects). Registered before sending and removed via an
+    /// RAII guard on exit or in `completed()`.
+    outbound_target_peers: Arc<DashMap<Transaction, PeerKeyLocation>>,
     /// Per-node live upload bandwidth cap controller (#6375), populated when
     /// `P2pConnManager` builds and wired to the socket's `EgressCap` on bind.
     live_bandwidth: Arc<
@@ -525,6 +531,7 @@ impl Clone for OpManager {
             inflight_client_ops: self.inflight_client_ops.clone(),
             inflight_client_op_deadlines: self.inflight_client_op_deadlines.clone(),
             shutting_down: self.shutting_down.clone(),
+            outbound_target_peers: self.outbound_target_peers.clone(),
             live_bandwidth: self.live_bandwidth.clone(),
         }
     }
@@ -1044,6 +1051,7 @@ impl OpManager {
             ),
             request_router,
             delegate_capabilities: Arc::new(OnceLock::new()),
+            outbound_target_peers: Arc::new(crate::util::compact_dashmap()),
             live_bandwidth: Arc::new(parking_lot::RwLock::new(None)),
             orphan_stream_registry,
             stream_progress_registry: Arc::new(StreamProgressRegistry::new()),
@@ -2224,16 +2232,29 @@ impl OpManager {
         None
     }
 
+    /// Register the target peer (including public key) for an outbound
+    /// self-initiated CONNECT transaction so `p2p_protoc` can dial an
+    /// unconnected non-gateway peer (such as a cached peer).
+    pub(crate) fn register_target_peer(&self, id: Transaction, peer: PeerKeyLocation) {
+        self.outbound_target_peers.insert(id, peer);
+    }
+
+    /// Remove any registered target peer for `id`.
+    pub(crate) fn unregister_target_peer(&self, id: &Transaction) {
+        self.outbound_target_peers.remove(id);
+    }
+
     /// Peek at the full target peer (including public key) for an
     /// outbound initial request.
     ///
-    /// Always returns `None` — same rationale as
-    /// [`Self::peek_next_hop_addr`]. The caller in `p2p_protoc` falls
-    /// back to `connection_manager.get_peer_location_by_addr` and the
-    /// configured-gateway list to recover the public key needed for
-    /// the handshake.
-    pub fn peek_target_peer(&self, _id: &Transaction) -> Option<PeerKeyLocation> {
-        None
+    /// Returns the peer registered via [`Self::register_target_peer`], if any.
+    /// When absent, `p2p_protoc` falls back to
+    /// `connection_manager.get_peer_location_by_addr` and the configured
+    /// gateway list to recover the public key needed for the handshake.
+    pub fn peek_target_peer(&self, id: &Transaction) -> Option<PeerKeyLocation> {
+        self.outbound_target_peers
+            .get(id)
+            .map(|entry| entry.value().clone())
     }
 
     /// Emit a `NodeEvent::TransactionCompleted(tx)` to the event loop,
@@ -2292,6 +2313,7 @@ impl OpManager {
     pub fn completed(&self, id: Transaction) {
         self.ring.live_tx_tracker.remove_finished_transaction(id);
         self.ops.under_progress.remove(&id);
+        self.outbound_target_peers.remove(&id);
 
         // Clean up request router to prevent stale entries from blocking subsequent requests
         if let Some(router) = self.request_router.get() {
@@ -7252,6 +7274,54 @@ mod tests {
                 .await,
             LocalCodeLookup::Miss
         ));
+    }
+
+    #[tokio::test]
+    async fn outbound_target_peer_register_peek_unregister_and_completed() {
+        let config_args = crate::config::ConfigArgs {
+            id: Some("op-mgr-target-peer-test".to_string()),
+            mode: Some(crate::contract::OperationMode::Local),
+            ..Default::default()
+        };
+        let node_config = crate::node::NodeConfig::new(config_args.build().await.expect("Config"))
+            .await
+            .expect("NodeConfig");
+        let (_notification_rx, notification_tx) = crate::node::event_loop_notification_channel();
+        let (ops_ch_channel, _ch_channel, _wait_for_event) =
+            crate::contract::contract_handler_channel();
+        let connection_manager = crate::ring::ConnectionManager::new(&node_config);
+        let (result_router_tx, _result_router_rx) = mpsc::channel(16);
+        let task_monitor = crate::node::background_task_monitor::BackgroundTaskMonitor::new();
+        let op_manager = OpManager::new(
+            notification_tx,
+            ops_ch_channel,
+            &node_config,
+            crate::tracing::DynamicRegister::new(vec![]),
+            connection_manager,
+            result_router_tx,
+            &task_monitor,
+        )
+        .expect("OpManager");
+        let cloned = op_manager.clone();
+
+        let tx = Transaction::new::<crate::operations::connect::ConnectMsg>();
+        let addr: SocketAddr = "198.51.100.240:9420".parse().unwrap();
+        let peer = PeerKeyLocation::new(
+            crate::transport::TransportKeypair::new().public().clone(),
+            addr,
+        );
+
+        assert_eq!(op_manager.peek_target_peer(&tx), None);
+        op_manager.register_target_peer(tx, peer.clone());
+        assert_eq!(cloned.peek_target_peer(&tx), Some(peer.clone()));
+
+        cloned.unregister_target_peer(&tx);
+        assert_eq!(op_manager.peek_target_peer(&tx), None);
+
+        op_manager.register_target_peer(tx, peer.clone());
+        assert_eq!(op_manager.peek_target_peer(&tx), Some(peer));
+        op_manager.completed(tx);
+        assert_eq!(op_manager.peek_target_peer(&tx), None);
     }
 }
 

@@ -6642,6 +6642,7 @@ impl Ring {
             "Zero connections — attempting gateway bootstrap"
         );
         round.issue();
+        let round_cancel = round.cancel_token();
         for addr in eligible.iter().filter_map(|gw| gw.socket_addr()) {
             round.own_reservation(addr);
         }
@@ -6652,11 +6653,18 @@ impl Ring {
             // Move the guard in: it frees the round's slot when the joins end.
             let round = round;
             let op_manager = &op_manager;
+            let round_cancel = &round_cancel;
             let joins: futures::stream::FuturesUnordered<_> = eligible
                 .iter()
                 .map(|gw| async move {
                     (
-                        crate::operations::connect::join_ring_request(gw, op_manager, None).await,
+                        crate::operations::connect::join_ring_request(
+                            gw,
+                            op_manager,
+                            None,
+                            Some(round_cancel.clone()),
+                        )
+                        .await,
                         gw,
                     )
                 })
@@ -7016,14 +7024,20 @@ impl Ring {
                     suspend_jump_secs = suspend_jump.as_secs(),
                     "Detected suspend/resume (boot-time jump) — dropping all connections and clearing state"
                 );
-                reset_all_backoff();
+                self.reset_all_connection_backoff();
+                op_manager.gateway_backoff.lock().clear();
+                let gateway_addrs: Vec<_> = op_manager
+                    .configured_gateways
+                    .iter()
+                    .filter_map(|gw| gw.socket_addr())
+                    .collect();
+                self.connection_manager
+                    .clear_pending_reservations_for(&gateway_addrs);
                 // Clear recently-failed addresses since they may be reachable again.
                 self.connection_manager.cleanup_all_failed_addrs();
-                // Drop all connections (including transient gateway connections).
-                // After suspend, transport sockets are dead but connection entries
-                // persist as zombies — keepalive tasks exit on socket error but
-                // don't trigger connection cleanup. The bootstrap loop then sends
-                // CONNECT messages into dead sockets that never reach the gateway.
+                // Drop all connections (including transient gateway connections)
+                // before waking the bootstrap loop so freshly woken rounds dial
+                // new sockets instead of writing into pre-suspend zombie transports.
                 notifier
                     .notifications_sender
                     .send(Either::Right(crate::message::NodeEvent::DropAllConnections))
@@ -7032,6 +7046,11 @@ impl Ring {
                         tracing::debug!(?error, "Failed to send DropAllConnections");
                         error
                     })?;
+                op_manager
+                    .bootstrap_pacer
+                    .lock()
+                    .force_reset_for_suspend(tokio::time::Instant::now());
+                op_manager.gateway_backoff_cleared.notify_waiters();
                 zero_connections_since = None;
             }
 

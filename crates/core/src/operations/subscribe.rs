@@ -1265,6 +1265,15 @@ pub(crate) async fn handle_unsubscribe_inbound(
                 super::broadcast_change_interests(op_manager, vec![], vec![key]).await;
             }
         }
+    } else if source_addr.is_some_and(|addr| op_manager.ring.connection_manager.is_transient(addr))
+    {
+        tracing::debug!(
+            tx = %tx,
+            %instance_id,
+            ?source_addr,
+            "Unsubscribe from transient connection: peer not in ring topology, ignoring"
+        );
+        return;
     } else {
         tracing::warn!(
             tx = %tx,

@@ -866,6 +866,7 @@ impl P2pConnManager {
         let mut peer_addr = peer
             .socket_addr()
             .unwrap_or_else(|| SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0));
+        let advertised_addr = peer_addr;
         #[cfg(any(test, feature = "testing"))]
         if transport == crate::operations::connect::native::DialTransport::Udp {
             crate::operations::connect::native_wire_trace::record_at(
@@ -938,6 +939,13 @@ impl P2pConnManager {
                         );
                     })
                     .ok();
+                let cm = &self.bridge.op_manager.ring.connection_manager;
+                if !has_in_flight_dial(state, &peer_addr) {
+                    cm.release_pending_reservation(peer_addr);
+                }
+                if advertised_addr != peer_addr && !has_in_flight_dial(state, &advertised_addr) {
+                    cm.release_pending_reservation(advertised_addr);
+                }
                 return Ok(());
             }
             tracing::debug!(
@@ -1035,6 +1043,13 @@ impl P2pConnManager {
                     .await;
                     fail_awaiting_connection_callbacks(state, peer_addr).await;
                 }
+                let cm = &self.bridge.op_manager.ring.connection_manager;
+                if !has_in_flight_dial(state, &peer_addr) {
+                    cm.release_pending_reservation(peer_addr);
+                }
+                if advertised_addr != peer_addr && !has_in_flight_dial(state, &advertised_addr) {
+                    cm.release_pending_reservation(advertised_addr);
+                }
                 return Ok(());
             }
 
@@ -1088,6 +1103,13 @@ impl P2pConnManager {
                     );
                 })
                 .ok();
+            let cm = &self.bridge.op_manager.ring.connection_manager;
+            if !has_in_flight_dial(state, &peer_addr) {
+                cm.release_pending_reservation(peer_addr);
+            }
+            if advertised_addr != peer_addr && !has_in_flight_dial(state, &advertised_addr) {
+                cm.release_pending_reservation(advertised_addr);
+            }
             return Ok(());
         }
 
@@ -1126,6 +1148,12 @@ impl P2pConnManager {
                         );
                     })
                     .ok();
+                if !has_in_flight_dial(state, &peer_addr) {
+                    connection_manager.release_pending_reservation(peer_addr);
+                }
+                if advertised_addr != peer_addr && !has_in_flight_dial(state, &advertised_addr) {
+                    connection_manager.release_pending_reservation(advertised_addr);
+                }
                 return Ok(());
             }
         }
@@ -1155,7 +1183,7 @@ impl P2pConnManager {
                     .udp_beside_native
                     .insert(peer_addr, vec![(tx, callback)]);
                 state.expected_inbound.expect_incoming(peer_addr);
-                let origin = dial_origin(origin, transient, peer_addr, &self.gateways);
+                let origin = dial_origin(origin, peer_addr, &self.gateways);
                 if !handshake_commands.try_send(HandshakeCommand::Connect {
                     peer: peer.clone(),
                     transaction: tx,
@@ -1246,7 +1274,7 @@ impl P2pConnManager {
         // `dial_origin` widens it: a CONNECT acceptor's dial to a gateway's
         // address does not.
         let gateway_join = origin == crate::transport::NatAttemptOrigin::Gateway;
-        let origin = dial_origin(origin, transient, peer_addr, &self.gateways);
+        let origin = dial_origin(origin, peer_addr, &self.gateways);
         if !handshake_commands.try_send(HandshakeCommand::Connect {
             peer: peer.clone(),
             transaction: tx,
@@ -2931,9 +2959,11 @@ impl P2pConnManager {
                 crate::node::network_status::record_peer_connected(peer_addr, None, None);
             }
             if promote_to_ring {
-                // Only prune reservation when promoting to ring - transient connections
-                // don't go through should_accept() so they have no reservation to prune
-                let pending_loc = connection_manager.prune_in_transit_connection(peer_addr);
+                // Consume any pending reservation silently before the cap check
+                // so a real reservation (including gateway-to-gateway bootstrap)
+                // is neither double-counted at cap nor leaked on cap rejection,
+                // while an unreserved transient connection incurs no warn noise.
+                let pending_loc = connection_manager.take_pending_reservation(peer_addr);
                 // Safe to unwrap: promote_to_ring is only true when peer_id.is_some()
                 let peer = peer_id
                     .as_ref()
@@ -3071,9 +3101,10 @@ impl P2pConnManager {
                 // 4. We resume and would register as transient (re-inserting a dropped entry)
                 // 5. TTL timer fires and removes the connection from ring!
                 //
-                // By checking has_connection_or_pending, we skip transient registration if the
-                // connection was already promoted to ring during our await points.
-                if connection_manager.has_connection_or_pending(peer_addr) {
+                // By checking is_in_ring, we skip transient registration only if the
+                // connection was already promoted to ring during our await points
+                // (not merely because a pending reservation exists for the address).
+                if connection_manager.is_in_ring(peer_addr) {
                     tracing::debug!(
                         %peer_addr,
                         "Skipping transient registration - connection already in ring topology"
@@ -3131,7 +3162,7 @@ impl P2pConnManager {
                             // claim and promotes this connection into the
                             // ring (`release_identity`). Then it is not
                             // transient and must not take a slot.
-                            promoted_meanwhile = cm.has_connection_or_pending(peer_addr);
+                            promoted_meanwhile = cm.is_in_ring(peer_addr);
                             if !promoted_meanwhile {
                                 registered = cm.register_transient(peer_addr, Some(loc));
                             }
@@ -3676,20 +3707,29 @@ fn notify_connection_task(
     }
 }
 
-/// The origin a dial is reported under: `Gateway` for any dial to a
-/// configured gateway (or one the caller marked as a gateway dial), whichever
-/// path started it, otherwise the caller's `origin`. A CONNECT joiner whose
-/// acceptor is a gateway, for example, is still a gateway dial.
+/// Whether an outbound dial to `addr` is already in flight on the event loop
+/// (UDP, QUIC-native, or UDP-beside-native). Early returns in
+/// `handle_connect_peer` must not release a pending reservation owned by an
+/// in-flight dial.
+fn has_in_flight_dial(state: &EventListenerState, addr: &SocketAddr) -> bool {
+    state.awaiting_connection.contains_key(addr)
+        || state.native_pending.contains(addr)
+        || state.udp_beside_native.contains_key(addr)
+}
+
+/// The origin a dial is reported under: `Gateway` for any dial to a configured
+/// gateway, whichever path started it, otherwise the caller's `origin`. A
+/// CONNECT joiner whose acceptor is a gateway, for example, is still a gateway
+/// dial, whereas a transient dial to a non-gateway cached peer keeps its
+/// non-gateway `origin`.
 fn dial_origin(
     origin: crate::transport::NatAttemptOrigin,
-    is_gw: bool,
     peer_addr: SocketAddr,
     gateways: &[PeerKeyLocation],
 ) -> crate::transport::NatAttemptOrigin {
-    if is_gw
-        || gateways
-            .iter()
-            .any(|gw| gw.socket_addr() == Some(peer_addr))
+    if gateways
+        .iter()
+        .any(|gw| gw.socket_addr() == Some(peer_addr))
     {
         crate::transport::NatAttemptOrigin::Gateway
     } else {
@@ -3750,20 +3790,25 @@ mod dial_origin_tests {
         let addr = gw.socket_addr().unwrap();
         for origin in NatAttemptOrigin::ALL {
             assert_eq!(
-                dial_origin(origin, false, addr, std::slice::from_ref(&gw)),
+                dial_origin(origin, addr, std::slice::from_ref(&gw)),
                 NatAttemptOrigin::Gateway,
                 "{origin:?}"
             );
         }
     }
 
-    /// A dial the caller marked as a gateway dial is `Gateway` even before
-    /// the gateway list knows the address.
+    /// A transient dial to a non-gateway peer (such as a cached peer fast
+    /// reconnect) must keep its non-gateway `origin` and never be coerced to
+    /// `Gateway`, while an explicit `Gateway` origin stays `Gateway`.
     #[test]
-    fn a_marked_gateway_dial_is_a_gateway_dial() {
+    fn a_non_gateway_transient_dial_is_not_coerced_to_gateway() {
         let addr: SocketAddr = "198.51.100.4:9".parse().unwrap();
         assert_eq!(
-            dial_origin(NatAttemptOrigin::RingPeerNoTransport, true, addr, &[]),
+            dial_origin(NatAttemptOrigin::RingPeerNoTransport, addr, &[]),
+            NatAttemptOrigin::RingPeerNoTransport
+        );
+        assert_eq!(
+            dial_origin(NatAttemptOrigin::Gateway, addr, &[]),
             NatAttemptOrigin::Gateway
         );
     }
@@ -3803,7 +3848,7 @@ mod dial_origin_tests {
         assert!(end > open && end < tests_at, "unbalanced body slice");
         let code: String = SOURCE[open..end].split_whitespace().collect();
         let applied = code
-            .rfind("letorigin=dial_origin(origin,transient,peer_addr,&self.gateways);")
+            .rfind("letorigin=dial_origin(origin,peer_addr,&self.gateways);")
             .expect("handle_connect_peer must apply dial_origin");
         let sent = code
             .find("HandshakeCommand::Connect{peer:peer.clone(),transaction:tx,transient,origin,transport,gateway_join,}")
@@ -3837,7 +3882,7 @@ mod dial_origin_tests {
         let other_port: SocketAddr = "192.0.2.1:31338".parse().unwrap();
         for origin in NatAttemptOrigin::ALL {
             assert_eq!(
-                dial_origin(origin, false, other_port, std::slice::from_ref(&gw)),
+                dial_origin(origin, other_port, std::slice::from_ref(&gw)),
                 origin,
                 "{origin:?}"
             );

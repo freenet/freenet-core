@@ -1610,9 +1610,14 @@ impl P2pConnManager {
             return None;
         }
 
-        // Try to get full peer info from operation state (needed for handshake)
-        // Uses peek method to avoid pop/push overhead
-        let target_peer = self.bridge.op_manager.peek_target_peer(&tx);
+        // Try to get full peer info from operation state (needed for handshake).
+        // Filter by target_addr so a secondary hop in the same transaction
+        // cannot resolve to the initial peer's key.
+        let target_peer = self
+            .bridge
+            .op_manager
+            .peek_target_peer(&tx)
+            .filter(|p| p.socket_addr() == Some(target_addr));
 
         // If peek_target_peer returns None (e.g., for Put/Get operations which
         // only store addresses, not full peer info), try looking up the peer
@@ -1650,7 +1655,13 @@ impl P2pConnManager {
                 "Cannot establish connection - peer not found in connection_manager. \
                  Connection likely dropped before response could be routed."
             );
-            self.bridge.op_manager.completed(tx);
+            // Only mark the transaction completed when this message is an
+            // outbound request awaiting a reply from `target_addr`. Fire-and-forget
+            // responses or rejections (e.g. `ConnectMsg::Rejected` to a disconnected
+            // sibling branch) must NOT tear down a live driver sharing `tx` (#6512).
+            if is_outbound_request_awaiting_reply(msg) {
+                self.bridge.op_manager.completed(tx);
+            }
         }
 
         target_peer
@@ -2622,6 +2633,14 @@ impl P2pConnManager {
                                     let Some(target_peer) = ctx
                                         .resolve_unconnected_outbound_target(tx, target_addr, &msg)
                                     else {
+                                        if is_outbound_request_awaiting_reply(&msg) {
+                                            orphan_transaction(
+                                                &mut state,
+                                                &ctx.bridge.op_manager.ring.live_tx_tracker,
+                                                tx,
+                                                target_addr,
+                                            );
+                                        }
                                         continue;
                                     };
 
@@ -2640,12 +2659,21 @@ impl P2pConnManager {
                                     let bridge_sender = ctx.bridge.ev_listener_tx.clone();
                                     let gateways = ctx.gateways.clone();
 
-                                    // Mark gateway connections as transient to prevent
-                                    // premature ring promotion (should only happen via
-                                    // ConnectResponse).
-                                    let is_gw = gateways
+                                    // Mark configured gateway connections and our own outbound
+                                    // ConnectMsg::Request dials (including cached-peer fast
+                                    // reconnects) as transient to prevent premature ring
+                                    // promotion before the peer actually accepts via ConnectResponse.
+                                    let is_configured_gw = gateways
                                         .iter()
                                         .any(|gw| gw.socket_addr() == Some(target_addr));
+                                    let is_own_connect_request = unsent_message_notice(
+                                        &msg,
+                                        tx,
+                                        target_addr,
+                                        &ctx.bridge.op_manager.ring.connection_manager.pub_key,
+                                    )
+                                    .is_some();
+                                    let is_gw = is_configured_gw || is_own_connect_request;
 
                                     // Non-blocking enqueue to avoid self-deadlocking the
                                     // event loop (#4145). ev_listener_tx is drained by THIS
@@ -2672,7 +2700,7 @@ impl P2pConnManager {
                                             tx,
                                             callback,
                                             is_gw,
-                                            origin: unconnected_dial_origin(is_gw),
+                                            origin: unconnected_dial_origin(is_configured_gw),
                                             transport: crate::operations::connect::native::DialTransport::Udp,
                                         }),
                                     ) {
@@ -3860,13 +3888,69 @@ fn orphan_transaction(
     live_tx_tracker.remove_finished_transaction(tx);
 }
 
+/// Whether an outbound message is a request expecting a reply from its target
+/// peer (as opposed to a fire-and-forget response, rejection, ack, or control
+/// message). Only unresolvable outbound requests should complete or orphan the
+/// transaction; failing to send a secondary-hop `ConnectMsg::Rejected` or
+/// `SubscribeMsg::Response` must never kill a live driver sharing `tx` (#6512).
+fn is_outbound_request_awaiting_reply(msg: &NetMessage) -> bool {
+    use crate::operations::{
+        connect::ConnectMsg, get::GetMsg, put::PutMsg, subscribe::SubscribeMsg,
+    };
+    let NetMessage::V1(v1) = msg;
+    match v1 {
+        NetMessageV1::Connect(c) => match c {
+            ConnectMsg::Request { .. } => true,
+            ConnectMsg::Response { .. }
+            | ConnectMsg::ObservedAddress { .. }
+            | ConnectMsg::Rejected { .. }
+            | ConnectMsg::ConnectFailed { .. } => false,
+        },
+        NetMessageV1::Get(g) => match g {
+            GetMsg::Request { .. } | GetMsg::FetchCode { .. } => true,
+            GetMsg::Response { .. }
+            | GetMsg::ResponseStreaming { .. }
+            | GetMsg::ResponseStreamingAck { .. }
+            | GetMsg::ForwardingAck { .. }
+            | GetMsg::ResponseCodeHash { .. }
+            | GetMsg::ResponseCodeHashStreaming { .. }
+            | GetMsg::CodeResponse { .. }
+            | GetMsg::CodeResponseStreaming { .. } => false,
+        },
+        NetMessageV1::Put(p) => match p {
+            PutMsg::Request { .. }
+            | PutMsg::RequestStreaming { .. }
+            | PutMsg::ProbeRequest { .. }
+            | PutMsg::RequestCodeHash { .. } => true,
+            PutMsg::Response { .. }
+            | PutMsg::ResponseStreaming { .. }
+            | PutMsg::ForwardingAck { .. }
+            | PutMsg::Error { .. }
+            | PutMsg::ProbeResponse { .. }
+            | PutMsg::ProbeReconcile { .. }
+            | PutMsg::NeedCode { .. } => false,
+        },
+        NetMessageV1::Subscribe(s) => match s {
+            SubscribeMsg::Request { .. } => true,
+            SubscribeMsg::Response { .. }
+            | SubscribeMsg::Unsubscribe { .. }
+            | SubscribeMsg::ForwardingAck { .. } => false,
+        },
+        NetMessageV1::Update(_)
+        | NetMessageV1::Aborted(_)
+        | NetMessageV1::NeighborHosting { .. }
+        | NetMessageV1::InterestSync { .. }
+        | NetMessageV1::ReadyState { .. }
+        | NetMessageV1::SubscribeHint(_) => false,
+    }
+}
+
 /// The origin of the event loop's dial for a message to a peer it has no
-/// transport to. The target is a configured gateway or a peer the ring still
-/// lists (`peek_target_peer` always returns `None` since #4110, so nothing
-/// else reaches the dial), so a non-gateway target is a ring peer whose
-/// transport was lost. The message may be from any op: a relayed request, a
-/// reply, or our own CONNECT request routed through that peer (for example
-/// by `acquire_new`). Cached-peer joins never reach this dial (#5954).
+/// transport to. The target is a configured gateway, a peer registered via
+/// `register_target_peer` (such as a cached peer fast-reconnect), or a ring
+/// peer whose transport was lost. The message may be from any op: a relayed
+/// request, a reply, or our own CONNECT request routed through that peer (for
+/// example by `acquire_new`).
 fn unconnected_dial_origin(is_gw: bool) -> crate::transport::NatAttemptOrigin {
     if is_gw {
         crate::transport::NatAttemptOrigin::Gateway
@@ -6232,10 +6316,177 @@ pub(crate) mod tests {
             .expect("the unconnected-dial ConnectPeer");
         assert!(
             code[dispatch..].starts_with(
-                "P2pBridgeEvent::NodeAction(NodeEvent::ConnectPeer{peer:target_peer.clone(),tx,callback,is_gw,origin:unconnected_dial_origin(is_gw),transport:crate::operations::connect::native::DialTransport::Udp,}),"
+                "P2pBridgeEvent::NodeAction(NodeEvent::ConnectPeer{peer:target_peer.clone(),tx,callback,is_gw,origin:unconnected_dial_origin(is_configured_gw),transport:crate::operations::connect::native::DialTransport::Udp,}),"
             ),
-            "the dial's origin must come from unconnected_dial_origin"
+            "the dial's origin must come from unconnected_dial_origin(is_configured_gw)"
         );
+    }
+
+    #[test]
+    fn unresolvable_outbound_target_orphans_non_gossip_transaction() {
+        let code = event_loop_code();
+        let needle = "letSome(target_peer)=ctx.resolve_unconnected_outbound_target(tx,target_addr,&msg)else{ifis_outbound_request_awaiting_reply(&msg){orphan_transaction(&mutstate,&ctx.bridge.op_manager.ring.live_tx_tracker,tx,target_addr,);}continue;};";
+        assert!(
+            code.contains(needle),
+            "OutboundMessageWithTarget None fallback must orphan unresolvable outbound requests so waiters wake immediately without killing live drivers on fire-and-forget replies"
+        );
+    }
+
+    #[test]
+    fn is_outbound_request_awaiting_reply_matches_only_reply_waiting_requests() {
+        use std::net::SocketAddr;
+
+        use crate::message::{NetMessage, NetMessageV1, Transaction};
+        use crate::operations::{
+            connect::ConnectMsg, get::GetMsg, put::PutMsg, subscribe::SubscribeMsg,
+            update::UpdateMsg,
+        };
+        use crate::ring::{Location, PeerKeyLocation};
+        use freenet_stdlib::prelude::{
+            CodeHash, ContractCode, ContractContainer, ContractInstanceId, ContractKey,
+            ContractWasmAPIVersion, Parameters, RelatedContracts, StateDelta, StateSummary,
+            WrappedContract, WrappedState,
+        };
+        use std::sync::Arc;
+
+        let tx = Transaction::new::<ConnectMsg>();
+        let key = crate::transport::TransportKeypair::new().public().clone();
+        let addr: SocketAddr = "198.51.100.240:9430".parse().unwrap();
+        let req = NetMessage::V1(NetMessageV1::Connect(ConnectMsg::Request {
+            id: tx,
+            payload: crate::operations::connect::ConnectRequest {
+                desired_location: Location::from_address(&addr),
+                joiner: PeerKeyLocation::new(key, addr),
+                ttl: 4,
+                visited: crate::operations::VisitedPeers::new(&tx),
+                uphill_budget: 0,
+                native_offer: None,
+            },
+        }));
+        let rejected = NetMessage::V1(NetMessageV1::Connect(ConnectMsg::Rejected {
+            id: tx,
+            desired_location: Location::from_address(&addr),
+        }));
+        let sub_tx = Transaction::new::<SubscribeMsg>();
+        let instance_id = ContractInstanceId::new([7u8; 32]);
+        let code_hash = CodeHash::new([8u8; 32]);
+        let contract_key = ContractKey::from_id_and_code(instance_id, code_hash);
+        let get_tx = Transaction::new::<GetMsg>();
+        let get_req = NetMessage::V1(NetMessageV1::Get(GetMsg::Request {
+            id: get_tx,
+            instance_id,
+            fetch_contract: true,
+            htl: 3,
+            visited: crate::operations::VisitedPeers::new(&get_tx),
+            subscribe: false,
+        }));
+        let get_fetch_code = NetMessage::V1(NetMessageV1::Get(GetMsg::FetchCode {
+            id: get_tx,
+            code_hash,
+        }));
+        let sub_req = NetMessage::V1(NetMessageV1::Subscribe(SubscribeMsg::Request {
+            id: sub_tx,
+            instance_id,
+            htl: 3,
+            visited: crate::operations::VisitedPeers::new(&sub_tx),
+            is_renewal: false,
+        }));
+        let sub_resp = NetMessage::V1(NetMessageV1::Subscribe(SubscribeMsg::Response {
+            id: sub_tx,
+            instance_id,
+            result: crate::operations::subscribe::SubscribeMsgResult::NotFound,
+            hop_count: 1,
+        }));
+        let put_tx = Transaction::new::<PutMsg>();
+        let dummy_contract =
+            ContractContainer::Wasm(ContractWasmAPIVersion::V1(WrappedContract::new(
+                Arc::new(ContractCode::from(vec![1u8])),
+                Parameters::from(vec![]),
+            )));
+        let put_req = NetMessage::V1(NetMessageV1::Put(PutMsg::Request {
+            id: put_tx,
+            contract: dummy_contract,
+            related_contracts: RelatedContracts::default(),
+            value: WrappedState::new(vec![1u8; 4]),
+            htl: 2,
+            skip_list: std::collections::HashSet::new(),
+        }));
+        let put_req_streaming = NetMessage::V1(NetMessageV1::Put(PutMsg::RequestStreaming {
+            id: put_tx,
+            stream_id: crate::transport::StreamId::next(),
+            contract_key,
+            total_size: 1024,
+            htl: 2,
+            skip_list: std::collections::HashSet::new(),
+            subscribe: false,
+        }));
+        let put_probe_req = NetMessage::V1(NetMessageV1::Put(PutMsg::ProbeRequest {
+            id: put_tx,
+            contract_key,
+            summary: StateSummary::from(vec![1, 2, 3]),
+            htl: 2,
+            skip_list: std::collections::HashSet::new(),
+        }));
+        let put_req_code_hash = NetMessage::V1(NetMessageV1::Put(PutMsg::RequestCodeHash {
+            id: put_tx,
+            key: contract_key,
+            params: Parameters::from(vec![]),
+            related_contracts: RelatedContracts::default(),
+            value: WrappedState::new(vec![1u8; 4]),
+            htl: 2,
+            skip_list: std::collections::HashSet::new(),
+        }));
+        let probe_reconcile = NetMessage::V1(NetMessageV1::Put(PutMsg::ProbeReconcile {
+            id: put_tx,
+            key: contract_key,
+            delta: StateDelta::from(vec![4, 5, 6]),
+            htl: 2,
+            skip_list: std::collections::HashSet::new(),
+        }));
+        let upd_tx = Transaction::new::<UpdateMsg>();
+        let offer_state = NetMessage::V1(NetMessageV1::Update(UpdateMsg::OfferState {
+            id: upd_tx,
+            key: contract_key,
+            state_hash: [9u8; 32],
+            total_size: 1024,
+        }));
+        let req_update = NetMessage::V1(NetMessageV1::Update(UpdateMsg::RequestUpdate {
+            id: upd_tx,
+            key: contract_key,
+            related_contracts: RelatedContracts::default(),
+            value: WrappedState::new(vec![1u8; 8]),
+        }));
+        let req_update_streaming =
+            NetMessage::V1(NetMessageV1::Update(UpdateMsg::RequestUpdateStreaming {
+                id: upd_tx,
+                stream_id: crate::transport::StreamId::next(),
+                key: contract_key,
+                total_size: 1024,
+            }));
+
+        assert!(super::is_outbound_request_awaiting_reply(&req));
+        assert!(super::is_outbound_request_awaiting_reply(&get_req));
+        assert!(super::is_outbound_request_awaiting_reply(&get_fetch_code));
+        assert!(super::is_outbound_request_awaiting_reply(&put_req));
+        assert!(super::is_outbound_request_awaiting_reply(
+            &put_req_streaming
+        ));
+        assert!(super::is_outbound_request_awaiting_reply(&put_probe_req));
+        assert!(super::is_outbound_request_awaiting_reply(
+            &put_req_code_hash
+        ));
+        assert!(super::is_outbound_request_awaiting_reply(&sub_req));
+        assert!(!super::is_outbound_request_awaiting_reply(&rejected));
+        assert!(!super::is_outbound_request_awaiting_reply(&sub_resp));
+        assert!(!super::is_outbound_request_awaiting_reply(&probe_reconcile));
+        assert!(!super::is_outbound_request_awaiting_reply(&offer_state));
+        assert!(!super::is_outbound_request_awaiting_reply(&req_update));
+        assert!(!super::is_outbound_request_awaiting_reply(
+            &req_update_streaming
+        ));
+        assert!(!super::is_outbound_request_awaiting_reply(&NetMessage::V1(
+            NetMessageV1::Aborted(tx)
+        )));
     }
 
     /// A fake [`super::ContractPresenceOracle`] for testing

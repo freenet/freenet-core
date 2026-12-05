@@ -5,7 +5,9 @@
 //! TTL before sending the next, so a joiner whose first CONNECTs went nowhere
 //! sat idle for a full TTL. Live replies are too slow to cut a CONNECT short
 //! instead (first reply p50 3.5 s but p95 41 s; 37% of CONNECTs that are
-//! answered at all are answered after 6 s), so nothing here abandons one:
+//! answered at all are answered after 6 s), so active rounds normally run to
+//! completion unless cancelled on host suspend/resume or saturated isolation
+//! recovery (where only the oldest round is cancelled):
 //!
 //! - [`BootstrapPacer`]: rounds overlap. The join loop and the maintenance
 //!   loop share one pacer; a round may start once the backoff since the last
@@ -34,8 +36,8 @@
 //! Paced rounds put at most [`MAX_OUTSTANDING_BOOTSTRAP_ROUNDS`] of this
 //! peer's bootstrap CONNECTs on a gateway at once; a join-loop round started
 //! while the peer still had a connection is unpaced and can add one more. The
-//! cost in a healthy mass join is up to three times the relayed CONNECT state
-//! at gateways, and three times the acceptor reservations, per joiner while it
+//! cost in a healthy mass join is up to four times the relayed CONNECT state
+//! at gateways, and four times the acceptor reservations, per joiner while it
 //! has no connection.
 
 use std::collections::{HashMap, VecDeque};
@@ -45,6 +47,7 @@ use std::time::Duration;
 
 use parking_lot::Mutex;
 use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
 
 use crate::config::GlobalRng;
 use crate::util::backoff::ExponentialBackoff;
@@ -63,12 +66,11 @@ pub(crate) const MAX_CONCURRENT_ACCEPTOR_DIALS: usize = 4;
 ///
 /// A round sends one CONNECT per gateway, so this is also the most of this
 /// peer's paced bootstrap CONNECTs any one gateway sees at a time (an unpaced
-/// round started while the peer still had a connection can add one). Three
-/// lets the
-/// joiner retry twice while its first CONNECTs are still in the slow tail of
-/// live replies (p90 27 s), and stops it there: more rounds into gateways that
-/// have not answered three only multiply the load on them.
-pub(crate) const MAX_OUTSTANDING_BOOTSTRAP_ROUNDS: usize = 3;
+/// round started while the peer still had a connection can add one). Four lets
+/// the joiner retry three times while earlier CONNECTs are still in the slow
+/// tail of live replies (p90 27 s), and stops it there: more rounds into
+/// gateways that have not answered four only multiply the load on them.
+pub(crate) const MAX_OUTSTANDING_BOOTSTRAP_ROUNDS: usize = 4;
 
 /// Consecutive bootstrapping CONNECTs through one gateway that must miss its
 /// `ObservedAddress` deadline before the link is treated as dead and
@@ -202,6 +204,14 @@ struct GatewayLiveness {
     backed_off: Option<Instant>,
 }
 
+/// An in-flight bootstrap round tracked by [`BootstrapPacer`].
+#[derive(Debug)]
+struct ActiveRound {
+    id: u64,
+    started_at: Instant,
+    cancel: CancellationToken,
+}
+
 /// Spacing of bootstrap rounds, shared by `initial_join_procedure` and the
 /// maintenance loop's zero-connection bootstrap.
 ///
@@ -239,6 +249,11 @@ pub(crate) struct BootstrapPacer {
     /// [`CONNECTION_PERSISTS`]: it answers "how many rounds in a row have
     /// brought nothing", which the update check on handshake failure reads.
     rounds_without_connection: u32,
+    /// Monotonic id allocator for active bootstrap rounds.
+    next_round_id: u64,
+    /// Per-round cancellation tokens for currently running bootstrap rounds,
+    /// allocated under the pacer mutex in `try_begin` and removed on guard drop.
+    active_rounds: Vec<ActiveRound>,
 }
 
 impl BootstrapPacer {
@@ -257,6 +272,34 @@ impl BootstrapPacer {
             connected_since: None,
             last_issued: None,
             rounds_without_connection: 0,
+            next_round_id: 1,
+            active_rounds: Vec::with_capacity(MAX_OUTSTANDING_BOOTSTRAP_ROUNDS),
+        }
+    }
+
+    /// Cancel all active rounds older than `OPERATION_TTL`, or the single
+    /// oldest uncancelled round if none are that old yet. Keeps younger rounds
+    /// inside the slow reply tail alive while freeing at least one saturated
+    /// slot.
+    fn cancel_oldest_rounds(&mut self, now: Instant) {
+        let mut cancelled_any = false;
+        for round in &self.active_rounds {
+            if now.saturating_duration_since(round.started_at) >= crate::config::OPERATION_TTL
+                && !round.cancel.is_cancelled()
+            {
+                round.cancel.cancel();
+                cancelled_any = true;
+            }
+        }
+        if !cancelled_any {
+            if let Some(oldest) = self
+                .active_rounds
+                .iter()
+                .filter(|r| !r.cancel.is_cancelled())
+                .min_by_key(|r| (r.started_at, r.id))
+            {
+                oldest.cancel.cancel();
+            }
         }
     }
 
@@ -378,6 +421,22 @@ impl BootstrapPacer {
         if recent {
             return;
         }
+        if self.outstanding >= MAX_OUTSTANDING_BOOTSTRAP_ROUNDS {
+            self.cancel_oldest_rounds(now);
+        }
+        let jitter: f64 = GlobalRng::random_range(0.0_f64..=1.0_f64);
+        self.next_allowed = Some(now + BOOTSTRAP_RETRY_BASE.mul_f64(jitter));
+    }
+
+    /// Unconditionally reset bootstrap pacing after host suspend/resume.
+    ///
+    /// Ignores `last_issued` (monotonic clocks pause during host suspend, so a
+    /// pre-suspend round still appears recent on wake) and cancels all
+    /// outstanding bootstrap rounds whose transports are dead.
+    pub(crate) fn force_reset_for_suspend(&mut self, now: Instant) {
+        for round in &self.active_rounds {
+            round.cancel.cancel();
+        }
         let jitter: f64 = GlobalRng::random_range(0.0_f64..=1.0_f64);
         self.next_allowed = Some(now + BOOTSTRAP_RETRY_BASE.mul_f64(jitter));
     }
@@ -393,16 +452,24 @@ impl BootstrapPacer {
         self.outstanding
     }
 
-    fn try_begin(&mut self, now: Instant) -> bool {
+    fn try_begin(&mut self, now: Instant) -> Option<(u64, CancellationToken)> {
         if self.issuing
             || self.outstanding >= MAX_OUTSTANDING_BOOTSTRAP_ROUNDS
             || self.wait_until(now).is_some()
         {
-            return false;
+            return None;
         }
         self.issuing = true;
         self.outstanding += 1;
-        true
+        let id = self.next_round_id;
+        self.next_round_id = self.next_round_id.saturating_add(1);
+        let cancel = CancellationToken::new();
+        self.active_rounds.push(ActiveRound {
+            id,
+            started_at: now,
+            cancel: cancel.clone(),
+        });
+        Some((id, cancel))
     }
 
     fn issue(&mut self, now: Instant) {
@@ -415,12 +482,13 @@ impl BootstrapPacer {
         self.next_allowed = Some(now + delay.mul_f64(jitter));
     }
 
-    fn end(&mut self, issued: bool) {
+    fn end(&mut self, id: u64, issued: bool) {
         if !issued {
             // Nothing was sent (e.g. every gateway in backoff): not a round,
             // so it does not grow the backoff.
             self.issuing = false;
         }
+        self.active_rounds.retain(|r| r.id != id);
         self.outstanding = self.outstanding.saturating_sub(1);
     }
 }
@@ -432,6 +500,8 @@ impl BootstrapPacer {
 #[derive(Debug)]
 pub(crate) struct BootstrapRoundGuard {
     pacer: Arc<Mutex<BootstrapPacer>>,
+    id: u64,
+    cancel: CancellationToken,
     issued: bool,
 }
 
@@ -439,10 +509,17 @@ impl BootstrapRoundGuard {
     /// Takes a round if no other path is taking one, the backoff has passed,
     /// and fewer than [`MAX_OUTSTANDING_BOOTSTRAP_ROUNDS`] are outstanding.
     pub(crate) fn try_begin(pacer: &Arc<Mutex<BootstrapPacer>>, now: Instant) -> Option<Self> {
-        pacer.lock().try_begin(now).then(|| Self {
+        pacer.lock().try_begin(now).map(|(id, cancel)| Self {
             pacer: pacer.clone(),
+            id,
+            cancel,
             issued: false,
         })
+    }
+
+    /// Per-round cancellation token allocated when this round began.
+    pub(crate) fn cancel_token(&self) -> CancellationToken {
+        self.cancel.clone()
     }
 
     /// The round is sending its CONNECTs: start the backoff to the next one.
@@ -465,7 +542,7 @@ impl BootstrapRoundGuard {
 
 impl Drop for BootstrapRoundGuard {
     fn drop(&mut self) {
-        self.pacer.lock().end(self.issued);
+        self.pacer.lock().end(self.id, self.issued);
     }
 }
 
@@ -591,7 +668,7 @@ mod tests {
             assert_eq!(p.rounds_without_connection(), n);
         }
         // A round that issued nothing is not a failed round.
-        p.end(false);
+        p.end(0, false);
         assert_eq!(p.rounds_without_connection(), 4);
         // A connection too brief to reset `failures` still restarts the run.
         p.observe_connections(t0, true);
@@ -635,12 +712,12 @@ mod tests {
         for _ in 0..8 {
             pacer.next_allowed = None;
             pacer.outstanding = 0;
-            assert!(pacer.try_begin(now));
+            let (id, _) = pacer.try_begin(now).expect("round begins");
             pacer.issue(now);
-            pacer.end(true);
+            pacer.end(id, true);
             let wait = pacer.wait_until(now).expect("an issued round backs off") - now;
             assert!(
-                !pacer.try_begin(now),
+                pacer.try_begin(now).is_none(),
                 "the next round waits for the backoff"
             );
             waits.push(wait);
@@ -831,9 +908,9 @@ mod tests {
             let mut p = pacer.lock();
             p.next_allowed = None;
             p.outstanding = 0;
-            assert!(p.try_begin(at));
+            let (id, _) = p.try_begin(at).expect("round begins");
             p.issue(at);
-            p.end(true);
+            p.end(id, true);
         }
     }
 
@@ -910,9 +987,9 @@ mod tests {
         for _ in 0..10 {
             pacer.next_allowed = None;
             pacer.outstanding = 0;
-            assert!(pacer.try_begin(now));
+            let (id, _) = pacer.try_begin(now).expect("round begins");
             pacer.issue(now);
-            pacer.end(true);
+            pacer.end(id, true);
         }
         let wait = pacer.wait_until(now).unwrap() - now;
         assert!(
@@ -928,9 +1005,9 @@ mod tests {
         for _ in 0..4 {
             pacer.next_allowed = None;
             pacer.outstanding = 0;
-            assert!(pacer.try_begin(t0));
+            let (id, _) = pacer.try_begin(t0).expect("round begins");
             pacer.issue(t0);
-            pacer.end(true);
+            pacer.end(id, true);
         }
         // A connection gained by any path: not the pacer's own round.
         pacer.observe_connections(t0, true);
@@ -948,5 +1025,195 @@ mod tests {
         pacer.observe_connections(later, true);
         assert_eq!(pacer.failures, 0);
         assert_eq!(pacer.wait_until(later), None);
+    }
+
+    #[test]
+    fn backoff_reset_cancels_oldest_round_when_saturated_and_keeps_young_and_unsaturated() {
+        let unsat = pacer(600);
+        let t0 = Instant::now();
+
+        // 1. Unsaturated + stale: shortens next_allowed WITHOUT cancelling active round.
+        let mut single = BootstrapRoundGuard::try_begin(&unsat, t0).unwrap();
+        let single_tok = single.cancel_token();
+        {
+            let mut p = unsat.lock();
+            p.issue(t0);
+            // Force a long backoff well beyond BOOTSTRAP_RETRY_CAP_FLOOR.
+            p.next_allowed = Some(t0 + Duration::from_secs(300));
+            single.issued = true;
+        }
+        let stale_unsat = t0 + BOOTSTRAP_RETRY_CAP_FLOOR + Duration::from_secs(1);
+        unsat.lock().backoff_reset(stale_unsat);
+        assert!(
+            !single_tok.is_cancelled(),
+            "unsaturated stale backoff_reset must NOT cancel active round"
+        );
+        let wait_unsat = unsat.lock().wait_until(stale_unsat);
+        assert!(
+            wait_unsat.is_none_or(|t| t <= stale_unsat + BOOTSTRAP_RETRY_BASE),
+            "unsaturated stale backoff_reset must shorten next_allowed: {wait_unsat:?}"
+        );
+        drop(single);
+
+        // 2. Saturated: rounds started at staggered times (oldest at t0, youngest at t0 + 20s).
+        let sat = pacer(600);
+        let mut rounds = Vec::new();
+        let mut tokens = Vec::new();
+        let start_offsets = [0u64, 5, 10, 20];
+        for (idx, &offset) in start_offsets.iter().enumerate() {
+            let started = t0 + Duration::from_secs(offset);
+            sat.lock().next_allowed = None;
+            let mut round = BootstrapRoundGuard::try_begin(&sat, started).unwrap();
+            tokens.push(round.cancel_token());
+            {
+                let mut p = sat.lock();
+                p.issue(started);
+                if idx + 1 == MAX_OUTSTANDING_BOOTSTRAP_ROUNDS {
+                    p.next_allowed = Some(started + Duration::from_secs(300));
+                }
+            }
+            round.issued = true;
+            rounds.push(round);
+        }
+        let youngest_start = t0 + Duration::from_secs(20);
+        let wait_before = sat.lock().wait_until(youngest_start);
+        assert!(wait_before.is_some());
+
+        // Recent reset keeps both the wait and all rounds uncancelled.
+        sat.lock()
+            .backoff_reset(youngest_start + Duration::from_secs(1));
+        assert_eq!(
+            sat.lock().wait_until(youngest_start),
+            wait_before,
+            "recent guard must keep the backoff wait intact"
+        );
+        assert!(
+            tokens.iter().all(|tok| !tok.is_cancelled()),
+            "recent backoff_reset must not abort freshly issued rounds"
+        );
+
+        // Stale reset past BOOTSTRAP_RETRY_CAP_FLOOR (t0 + 51s): oldest round (51s old)
+        // is cancelled while the youngest round (31s old, inside the 41s p95 tail) stays alive.
+        let stale_at = youngest_start + BOOTSTRAP_RETRY_CAP_FLOOR + Duration::from_secs(1);
+        sat.lock().backoff_reset(stale_at);
+
+        assert!(
+            tokens[0].is_cancelled(),
+            "saturated stale backoff_reset must cancel the oldest round"
+        );
+        assert!(
+            !tokens[MAX_OUTSTANDING_BOOTSTRAP_ROUNDS - 1].is_cancelled(),
+            "saturated stale backoff_reset must keep the youngest round alive"
+        );
+        let wait_after = sat.lock().wait_until(stale_at);
+        assert!(
+            wait_after.is_none_or(|t| t <= stale_at + BOOTSTRAP_RETRY_BASE),
+            "stale backoff_reset must shorten next_allowed: {wait_after:?}"
+        );
+        drop(rounds);
+    }
+
+    #[test]
+    fn backoff_reset_cancels_all_ttl_expired_rounds_at_and_above_boundary_and_keeps_younger() {
+        let sat = pacer(600);
+        let t0 = Instant::now();
+        let ttl = crate::config::OPERATION_TTL;
+        let reset_at = t0 + ttl + Duration::from_secs(10);
+
+        // Saturate MAX_OUTSTANDING_BOOTSTRAP_ROUNDS (4):
+        // - round 0: age = ttl + 10s (> OPERATION_TTL) -> cancelled
+        // - round 1: age = ttl (exact == OPERATION_TTL boundary) -> cancelled
+        // - round 2: age = ttl - 1s (just below OPERATION_TTL) -> kept
+        // - round 3: age = BOOTSTRAP_RETRY_CAP_FLOOR (so last_issued is not recent) -> kept
+        let starts = [
+            t0,
+            reset_at - ttl,
+            reset_at - ttl + Duration::from_secs(1),
+            reset_at - BOOTSTRAP_RETRY_CAP_FLOOR,
+        ];
+        assert_eq!(starts.len(), MAX_OUTSTANDING_BOOTSTRAP_ROUNDS);
+        assert!(
+            starts.windows(2).all(|w| w[0] < w[1]),
+            "test setup: round starts must be strictly increasing"
+        );
+
+        let mut rounds = Vec::new();
+        let mut tokens = Vec::new();
+        for (idx, &started) in starts.iter().enumerate() {
+            sat.lock().next_allowed = None;
+            let mut round = BootstrapRoundGuard::try_begin(&sat, started).unwrap();
+            tokens.push(round.cancel_token());
+            {
+                let mut p = sat.lock();
+                p.issue(started);
+                if idx + 1 == MAX_OUTSTANDING_BOOTSTRAP_ROUNDS {
+                    p.next_allowed = Some(started + Duration::from_secs(300));
+                }
+            }
+            round.issued = true;
+            rounds.push(round);
+        }
+
+        sat.lock().backoff_reset(reset_at);
+
+        assert!(
+            tokens[0].is_cancelled(),
+            "round older than OPERATION_TTL must be cancelled"
+        );
+        assert!(
+            tokens[1].is_cancelled(),
+            "round at exact OPERATION_TTL (>= boundary) must be cancelled"
+        );
+        assert!(
+            !tokens[2].is_cancelled(),
+            "round 1s younger than OPERATION_TTL must stay alive"
+        );
+        assert!(!tokens[3].is_cancelled(), "youngest round must stay alive");
+        let wait_after = sat.lock().wait_until(reset_at);
+        assert!(
+            wait_after.is_none_or(|t| t <= reset_at + BOOTSTRAP_RETRY_BASE),
+            "stale backoff_reset must shorten next_allowed: {wait_after:?}"
+        );
+        drop(rounds);
+    }
+
+    #[test]
+    fn force_reset_for_suspend_ignores_recent_round_and_cancels_all_outstanding() {
+        let pacer = pacer(600);
+        let now = Instant::now();
+        issue_rounds(&pacer, 8, now);
+        let mut rounds = Vec::new();
+        let mut tokens = Vec::new();
+        for _ in 0..2 {
+            pacer.lock().next_allowed = None;
+            let mut round = BootstrapRoundGuard::try_begin(&pacer, now).unwrap();
+            tokens.push(round.cancel_token());
+            round.issue();
+            rounds.push(round);
+        }
+        let wait_before = pacer.lock().wait_until(now).expect("long backoff");
+        assert!(wait_before > now + BOOTSTRAP_RETRY_BASE);
+
+        let resume_at = now + Duration::from_secs(1);
+        pacer.lock().force_reset_for_suspend(resume_at);
+
+        assert!(
+            tokens.iter().all(|tok| tok.is_cancelled()),
+            "suspend resume must cancel ALL pre-suspend rounds"
+        );
+        let wait_after = pacer.lock().wait_until(resume_at);
+        assert!(
+            wait_after.is_none_or(|t| t <= resume_at + BOOTSTRAP_RETRY_BASE),
+            "suspend resume must reset next_allowed even when last_issued looks recent: {wait_after:?}"
+        );
+        drop(rounds);
+
+        // New round after suspend gets a fresh uncancelled token.
+        pacer.lock().next_allowed = None;
+        let fresh = BootstrapRoundGuard::try_begin(&pacer, resume_at).expect("fresh round");
+        assert!(
+            !fresh.cancel_token().is_cancelled(),
+            "post-suspend round must receive a fresh uncancelled token"
+        );
     }
 }
