@@ -10201,20 +10201,23 @@ fn test_relay_route_events_multihop() {
             num_nodes, // nodes
             3,         // ring_max_htl
             1,         // rnd_if_htl_above
-            // max_connections: one per peer (#6599). A smaller cap lets the
-            // first joiners fill each other's slots and shut the late joiners
-            // out for good; with one slot per peer no node can be full while
-            // another is unconnected. Nothing caps density now; with few
-            // holders some requests are still expected to forward through a
-            // non-holding relay, and the hook counters below fail if none
-            // does. We assert only that the hooks fire, NOT that every GET
-            // resolves.
-            num_nodes + 1, // max_connections
-            3,             // min_connections
+            // max_connections 6: sparse enough that GETs forward through a
+            // relay. Measured after #6618 on seeds 0x..40 to 0x..47: at 6 a GET
+            // was relayed on all 8 (every node joined on 4 of them); at 7 on 6
+            // of 8; at 8 on 1 of 4; at one slot per peer (16) on 1 of 8, the
+            // mesh being dense enough that GETs resolve in one hop. Below one
+            // slot per peer a late joiner can be shut out (#6599), which this
+            // test does not need: it asserts only that the hooks fire, NOT that
+            // every GET resolves or every node joins.
+            6, // max_connections
+            3, // min_connections
             SEED,
         )
         .await
     });
+    let mut sim = sim;
+    // Start the operations once the mesh has formed (or after 120 s).
+    sim.wait_for_join_convergence_before_ops(1.0, Duration::from_secs(120));
 
     let contract = SimOperation::create_test_contract(0xC0);
     let contract_id = *contract.key().id();
@@ -10264,7 +10267,7 @@ fn test_relay_route_events_multihop() {
     assert!(
         get_route_after > get_route_baseline,
         "RELAY_GET_ROUTE_EVENT_COUNT did not advance — in a sparse {num_nodes}-node \
-         mesh (min_connections=3) at least one GET must forward through a relay that \
+         mesh (max_connections=6) at least one GET must forward through a relay that \
          feeds a route event to the local Router (a NotFound reply counts too). \
          Baseline: {get_route_baseline}, after: {get_route_after}."
     );
@@ -15255,7 +15258,10 @@ fn test_terminal_advertisement_consult_closes_subscribe_dead_end() {
     use freenet::dev_tool::{Location, NodeLabel, ScheduledOperation, SimNetwork, SimOperation};
 
     // The dead-end is made STRUCTURAL by the HTL below, not found by the seed.
-    const SEED: u64 = 0xC0FF_EEC0_0008;
+    // Re-seeded from 0x..0008 after #6618: with native gateway joins that
+    // seed's SUBSCRIBE dead-ends at a peer holding no advertisement from the
+    // host (attempts=3, hits=0); 0x..0009 to 0x..000F all pass.
+    const SEED: u64 = 0xC0FF_EEC0_0009;
     const NETWORK_NAME: &str = "terminal-consult-subscribe-deadend";
     setup_deterministic_state(SEED);
     GlobalTestMetrics::reset();

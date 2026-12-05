@@ -811,19 +811,22 @@ fn relay_subscribe_forwarding_to_a_mismatching_hop_does_not_subscribe_under_its_
 fn relay_get_forwarding_to_a_mismatching_hop_is_a_failed_attempt() {
     // The seed and the mismatching node's index are chosen so that the request
     // reaches it through a relay (checked by the preconditions below).
-    let seed: u64 = 0x6880_0002_0004;
+    let seed: u64 = 0x6880_0002_0003;
     let mismatch_node: usize = 7;
-    // Ten nodes at max 6: room for every joiner (at 3 the last joiner never
+    // Ten nodes at max 7: room for every joiner (at 3 the last joiner never
     // got in, #6599; the join barrier is asserted below) while the requester
     // still has fewer neighbours than peers. One slot per peer (max 11) made
     // the mesh complete after #6576, so the requester was adjacent to every
-    // node. Swept at max 6 (seeds 0x..0003 to 0x..0006, mismatching node 5 to
-    // 10): this pair and node 6 on the same seed meet every precondition; in
-    // most other runs the GET found a correct copy without meeting the
-    // mismatching node through a relay, or ended NotFound.
+    // node. Swept after #6618 (seeds 0x..0003 to 0x..000A, mismatching node 5
+    // to 10): every node joined in 46 of 48 runs at max 7 and 31 of 48 at 6,
+    // and 6 and 4 runs met every precondition. This pair passes at both. In
+    // most other runs the requester met the mismatching node directly or the
+    // GET found the gateway's copy first; NotFound runs had the gateway's
+    // copy, the only correct one, 5th to 10th nearest the key, off the
+    // greedy route.
     let topo = Topo {
         nodes: 10,
-        max_connections: 6,
+        max_connections: 7,
         ..relay_topo(mismatch_node)
     };
     let (contract, claimed) = contract_pair(0xB2);
