@@ -26119,12 +26119,16 @@ fn check_native_survivor_run(
     let mut one_ended_native = Vec::new();
     let mut both = 0;
     let mut held_both = 0;
+    let mut native_held_both = 0;
     for (&(own, peer), &native) in &transports {
         match transports.get(&(peer, own)) {
             Some(&other) if own < peer => {
                 both += 1;
                 if premise_pair(&run.gateways, own, peer) {
                     held_both += 1;
+                    if native && other {
+                        native_held_both += 1;
+                    }
                 }
                 if other != native {
                     mismatched.push((own, peer, native, other));
@@ -26210,6 +26214,15 @@ fn check_native_survivor_run(
         "{name}: premise: native setups ended at both ends"
     );
     assert!(held_both > 0, "{name}: premise: pairs held at both ends");
+    // Without this a run in which no pair between peers got native would
+    // pass every check above on UDP alone.
+    println!(
+        "{name}: pairs holding native at both ends, counted for the premise: {native_held_both}"
+    );
+    assert!(
+        native_held_both > 0,
+        "{name}: premise: pairs hold native at both ends"
+    );
 }
 
 /// Gate 18, one `#[test]` per run so each has its own time budget and the runs
@@ -26238,8 +26251,9 @@ fn check_native_survivor_run(
 /// Gateways are marked native in these runs, and a native gateway join gives
 /// the gateway pairs native connections, held connections and survivor
 /// decisions of its own. So every premise (the forced decision, pairs with
-/// native at both ends, setups ended at both ends, pairs held at both ends)
-/// counts pairs between regular nodes only, except in the inbound run, which
+/// native at both ends, setups ended at both ends, pairs held at both ends,
+/// pairs holding native at both ends) counts pairs between regular nodes
+/// only, except in the inbound run, which
 /// needs a gateway acceptor and so runs on UDP gateway joins. The assertions
 /// themselves still cover every pair.
 #[test_log::test]
