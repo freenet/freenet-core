@@ -8559,6 +8559,34 @@ use crate::contract::OperationMode;
 mod tests {
     use super::*;
 
+    /// `LinkWait::assert_formed` passes when every link formed and, when any
+    /// did not, panics naming each missing link and the time waited.
+    #[test]
+    fn link_wait_assert_formed_names_every_missing_link() {
+        LinkWait {
+            waited: Duration::from_secs(3),
+            missing: Vec::new(),
+        }
+        .assert_formed();
+
+        let a = NodeLabel::node("lw", 1);
+        let b = NodeLabel::node("lw", 2);
+        let gw = NodeLabel::gateway("lw", 0);
+        let wait = LinkWait {
+            waited: Duration::from_secs(7),
+            missing: vec![(a.clone(), b.clone()), (gw.clone(), a.clone())],
+        };
+        let panic = std::panic::catch_unwind(|| wait.assert_formed())
+            .expect_err("missing links must panic");
+        let message = panic.downcast_ref::<String>().cloned().unwrap_or_default();
+        for expected in [format!("{a} <-> {b}"), format!("{gw} <-> {a}"), "7s".into()] {
+            assert!(
+                message.contains(&expected),
+                "the panic names {expected}: {message}"
+            );
+        }
+    }
+
     /// A label's role is the segment before its id, whatever the network is
     /// called: a network name containing "-gateway-" or "-node-" makes no
     /// node a gateway, or the reverse.

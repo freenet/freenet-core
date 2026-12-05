@@ -8071,6 +8071,34 @@ join_liveness_test! {
     every_node_joins_the_ring_with_one_slot_per_peer_seed_2: 2,
 }
 
+/// How long `nodes` joiners behind one address need to all get into a ring
+/// whose gateway holds `budget` transient connections, on the production
+/// connect-failure backoff, when an eviction is silent (UDP gateway joins).
+///
+/// A round seats at most `budget` joiners, so at least `ceil(nodes / budget)`
+/// rounds are needed. Each joiner that is evicted before it is promoted
+/// records a failure against the gateway and waits the backoff for its next
+/// failure before it retries, so a round it loses costs it
+/// `delay_for_failures(k)` for its k-th failure. The bound allows one lost
+/// round for every round needed (`2 * rounds - 1`) and adds the 3 s the
+/// controlled-event client waits before it starts: 363 s for 24 and 8.
+///
+/// This is a bound read off the retry schedule and checked against the seeds
+/// of the UDP saturation test, not a proof: nothing stops a joiner being
+/// evicted a third time.
+fn join_time_budget(nodes: usize, budget: usize) -> Duration {
+    use crate::ring::PeerConnectionBackoff;
+    use crate::util::backoff::ExponentialBackoff;
+    let schedule = ExponentialBackoff::new(
+        PeerConnectionBackoff::DEFAULT_BASE_INTERVAL,
+        PeerConnectionBackoff::DEFAULT_MAX_BACKOFF,
+    );
+    let rounds = nodes.div_ceil(budget);
+    let failures = u32::try_from(2 * rounds - 1).expect("a few rounds");
+    let waits: Duration = (1..=failures).map(|k| schedule.delay_for_failures(k)).sum();
+    Duration::from_secs(3) + waits
+}
+
 /// The saturated shape `joiners_behind_one_address_test!` moved away from
 /// (#6599): the same 24 joiners at max_connections 10, where relays refuse
 /// late joiners' CONNECTs and the gateway's transient budget of 8 fills. Runs
@@ -8084,11 +8112,10 @@ join_liveness_test! {
 /// changed with every recent change to the join path (#6576, #6618, #6625),
 /// and a single seed chosen to meet a premise stopped meeting it each time.
 ///
-/// Main bounded the join time with `join_time_budget`, derived from the
-/// production backoff schedule (363 s for 24 joiners and a budget of 8). The
-/// fixed windows and eviction caps the callers pass stand in for it until
-/// #6626 (an evicted native joiner re-dials and evicts the next) is fixed;
-/// after that the native variant should get a derived bound and a total
+/// The UDP variant bounds the join time with [`join_time_budget`], as main
+/// did. The native variant's fixed window and missing total eviction bound
+/// stand in for it until #6626 (an evicted native joiner re-dials and evicts
+/// the next) is fixed; after that it should get the derived bound and a total
 /// eviction bound again.
 ///
 /// Every node gets the same transient budget, so the total is summed over
@@ -8207,8 +8234,10 @@ saturation_native_test! {
 /// eviction is silent, so evictions stay few: 6 to 8 per run and at most 1 of
 /// one joiner in the CI build, 6 to 15 and at most 2 in the other. The bounds
 /// per run (30 and 4) are twice the most seen in either build. Seeds 1 to 5
-/// joined in 100, 70, 85, 65 and 90 s, or 225, 220, 85, 100 and 90 s; the
-/// 540 s window is more than twice the slowest.
+/// joined in 100, 70, 85, 65 and 90 s, or 225, 220, 85, 100 and 90 s, inside
+/// [`join_time_budget`] (363 s for 24 joiners and a budget of 8), which bounds
+/// the join as on main: over UDP an eviction is silent, so #6626 does not
+/// apply.
 ///
 /// Saturation does not always slow a UDP-joined ring: unsaturated, at
 /// max_connections 20, these seeds join in 60 to 70 s in both builds, because
@@ -8216,14 +8245,17 @@ saturation_native_test! {
 /// and 65 s in the CI build. So the premise is over the set: at least two
 /// seeds must take longer than 75 s. No unsaturated run does (70 s at most);
 /// in the CI build three saturated seeds do, the second slowest at 90 s, and
-/// in the other build all five.
+/// in the other build all five. Join times move in 5 s steps, so this premise
+/// is one step from the unsaturated side and does not by itself tell a
+/// saturated run from an unsaturated one; what keeps a run from being
+/// vacuous is that every seed must evict (`evicted > 0`, checked per run).
 #[test]
 fn joiners_behind_one_address_recover_from_saturation_on_udp_gateway_joins() {
     let joined = joiners_behind_one_address_recover_from_saturation(
         "one-address-saturated-udp-gw",
         &[1, 2, 3, 4, 5],
         true,
-        Duration::from_secs(540),
+        join_time_budget(24, 8),
         Some(30),
         4,
     );

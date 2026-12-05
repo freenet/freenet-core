@@ -1423,6 +1423,7 @@ impl P2pConnManager {
                     crate::operations::connect::native_wire_trace::record_at(
                         remote_addr,
                         crate::operations::connect::native_wire_trace::NativeWireEvent::Survivor {
+                            own: self.trace_own_addr(),
                             swapped: false,
                             inbound: true,
                         },
@@ -1535,6 +1536,7 @@ impl P2pConnManager {
                             crate::operations::connect::native_wire_trace::record_at(
                                 peer_addr,
                                 crate::operations::connect::native_wire_trace::NativeWireEvent::Survivor {
+                                    own: self.trace_own_addr(),
                                     swapped: false,
                                     inbound: false,
                                 },
@@ -2250,7 +2252,9 @@ impl P2pConnManager {
         #[cfg(any(test, feature = "testing"))]
         crate::operations::connect::native_wire_trace::record_at(
             peer_addr,
-            crate::operations::connect::native_wire_trace::NativeWireEvent::NativeHeld,
+            crate::operations::connect::native_wire_trace::NativeWireEvent::NativeHeld {
+                own: self.trace_own_addr(),
+            },
         );
         self.spawn_peer_connection_listener(
             rx,
@@ -2315,7 +2319,9 @@ impl P2pConnManager {
         {
             crate::operations::connect::native_wire_trace::record_at(
                 peer_addr,
-                crate::operations::connect::native_wire_trace::NativeWireEvent::NativeHeld,
+                crate::operations::connect::native_wire_trace::NativeWireEvent::NativeHeld {
+                    own: self.trace_own_addr(),
+                },
             );
             self.trace_transport(peer_addr, Some(false));
         }
@@ -2371,6 +2377,7 @@ impl P2pConnManager {
             crate::operations::connect::native_wire_trace::record_at(
                 peer_addr,
                 crate::operations::connect::native_wire_trace::NativeWireEvent::Survivor {
+                    own: self.trace_own_addr(),
                     swapped: true,
                     inbound: false,
                 },
@@ -2414,6 +2421,8 @@ impl P2pConnManager {
         if self.held_native.is_empty() {
             return;
         }
+        #[cfg(any(test, feature = "testing"))]
+        let own = self.trace_own_addr();
         let connections = &self.connections;
         self.held_native.retain(|addr, held| {
             let alive = connections
@@ -2433,7 +2442,7 @@ impl P2pConnManager {
             #[cfg(any(test, feature = "testing"))]
             crate::operations::connect::native_wire_trace::record_at(
                 *addr,
-                crate::operations::connect::native_wire_trace::NativeWireEvent::NativeHoldExpired,
+                crate::operations::connect::native_wire_trace::NativeWireEvent::NativeHoldExpired { own },
             );
             false
         });
@@ -2498,18 +2507,24 @@ impl P2pConnManager {
         );
     }
 
+    /// This node's address as the native wire trace records it: its own
+    /// address once known, else the listening address.
+    #[cfg(any(test, feature = "testing"))]
+    pub(super) fn trace_own_addr(&self) -> SocketAddr {
+        self.bridge
+            .op_manager
+            .ring
+            .connection_manager
+            .get_own_addr()
+            .unwrap_or_else(|| SocketAddr::new(self.listening_ip, self.listening_port))
+    }
+
     /// Records, in the simulation's native wire trace, which transport this
     /// node now holds for `peer_addr` (`None`: none), so a test can compare
     /// the two ends of each pair.
     #[cfg(any(test, feature = "testing"))]
     pub(super) fn trace_transport(&self, peer_addr: SocketAddr, native: Option<bool>) {
-        let own = self
-            .bridge
-            .op_manager
-            .ring
-            .connection_manager
-            .get_own_addr()
-            .unwrap_or_else(|| SocketAddr::new(self.listening_ip, self.listening_port));
+        let own = self.trace_own_addr();
         crate::operations::connect::native_wire_trace::record_at(
             peer_addr,
             crate::operations::connect::native_wire_trace::NativeWireEvent::Transport {

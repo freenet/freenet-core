@@ -7573,6 +7573,78 @@ fn test_late_joiner_receives_current_state() {
     );
 }
 
+/// The link barrier's failure path (`wait_for_links_before_ops`): when a
+/// listed link does not form within `max_wait`, the barrier ends at the
+/// bound, names that link in `link_wait.missing`, fires NO scheduled
+/// operation, and `assert_formed` panics naming it. The link asked for here
+/// is a node to itself, which never forms: the barrier matches a link by the
+/// peer's public key among the holder's ring connections, and a node never
+/// holds itself. The one scheduled operation is a PUT from that node, which
+/// stores the contract at the node first, so the contract in its store at
+/// the end would mean an operation ran.
+#[test_log::test]
+fn test_link_barrier_that_times_out_runs_no_operation_and_names_the_link() {
+    use freenet::dev_tool::{NodeLabel, ScheduledOperation, SimOperation};
+
+    const SEED: u64 = 0x11AC_0000_0001;
+    const NETWORK_NAME: &str = "link-barrier-timeout";
+    const MAX_WAIT: Duration = Duration::from_secs(5);
+
+    setup_deterministic_state(SEED);
+    let rt = create_runtime();
+    let mut sim = rt.block_on(SimNetwork::new(NETWORK_NAME, 1, 3, 7, 3, 10, 2, SEED));
+    let node = NodeLabel::node(NETWORK_NAME, 1);
+    sim.wait_for_links_before_ops(vec![(node.clone(), node.clone())], MAX_WAIT);
+
+    let contract = SimOperation::create_test_contract(0x1A);
+    let key = contract.key();
+    let operations = vec![ScheduledOperation::new(
+        node.clone(),
+        SimOperation::Put {
+            contract,
+            state: SimOperation::create_test_state(0x1A),
+            subscribe: false,
+        },
+    )];
+    let result = sim.run_controlled_simulation(
+        SEED,
+        operations,
+        Duration::from_secs(60),
+        Duration::from_secs(10),
+    );
+    assert!(
+        result.turmoil_result.is_ok(),
+        "simulation failed: {:?}",
+        result.turmoil_result.err()
+    );
+
+    let link_wait = result
+        .link_wait
+        .as_ref()
+        .expect("the run asked for a link barrier");
+    assert_eq!(
+        link_wait.missing,
+        vec![(node.clone(), node.clone())],
+        "the link that cannot form is the one reported missing"
+    );
+    assert_eq!(link_wait.waited, MAX_WAIT, "the barrier ended at its bound");
+    let store = result
+        .node_storages
+        .get(&node)
+        .expect("the node has a storage handle");
+    assert!(
+        store.get_stored_state(&key).is_none(),
+        "a scheduled operation ran although the barrier timed out"
+    );
+    let panic = std::panic::catch_unwind(|| link_wait.assert_formed())
+        .expect_err("assert_formed must panic when a link is missing");
+    let message = panic.downcast_ref::<String>().cloned().unwrap_or_default();
+    assert!(
+        message.contains(&format!("{node} <-> {node}")),
+        "assert_formed names the missing link: {message}"
+    );
+}
+
 /// A contract whose validation needs another contract's state, PUT from a node
 /// that does not hold the related contract: the node's own sub-operation GET
 /// fetches it over the network (stored before it answers), validation uses the
@@ -13541,7 +13613,10 @@ fn test_get_reaches_single_host_after_it_goes_silent_on_native_connects() {
 /// today, which is not necessarily the behaviour wanted: the GET issued in
 /// the silence ends NotFound, the requester's link to the host drops between
 /// the two GETs and is back before the second, and a GET from the same
-/// requester after the host recovers succeeds (#6637).
+/// requester after the host recovers succeeds (#6637). If #6637 is fixed so
+/// that the GET in the silence reaches the host once it returns, this test
+/// goes red on the NotFound; that is the fix showing, not a regression, and
+/// the test should then assert the GET succeeds.
 #[test_log::test]
 fn test_get_after_a_long_native_silence_is_not_found_then_succeeds_once_relinked() {
     run_get_retry_single_host("get-single-host-native-long", SingleHostSilence::NativeLong);
@@ -25015,6 +25090,10 @@ fn native_peer_shorts_sent(
     upgrades: &freenet::dev_tool::QuicUpgradeTrace,
     gateways: &std::collections::BTreeSet<SocketAddr>,
 ) -> usize {
+    assert!(
+        !gateways.is_empty(),
+        "premise: the gateway set is known; an empty one counts gateway paths as peer paths"
+    );
     upgrades
         .records()
         .iter()
@@ -25037,6 +25116,10 @@ fn native_peer_links(
     gateways: &std::collections::BTreeSet<SocketAddr>,
     skip: Option<SocketAddr>,
 ) -> usize {
+    assert!(
+        !gateways.is_empty(),
+        "premise: the gateway set is known; an empty one counts gateway links as peer links"
+    );
     t.transports()
         .into_iter()
         .filter(|((own, peer), native)| {
@@ -25206,12 +25289,18 @@ fn test_quic_native_at_the_shipped_percent_decides_most_pairs_native() {
         t.native_established() + t.native_failed()
     );
     assert!(decided >= 20, "premise: enough decisions to read a share");
-    // Each joiner joins every gateway once (8 regular nodes, 2 gateways).
-    // Pinned so that a change to how gateway joins are made shows here, now
-    // that the share no longer reads them.
+    // Each joiner joins every gateway once (8 regular nodes, 2 gateways: 16
+    // measured). The counter counts every established native gateway join,
+    // so a joiner that loses its gateway link and joins again counts twice;
+    // the bound allows one re-join per joiner and gateway. Pinned so that a
+    // change to how gateway joins are made shows here, now that the share no
+    // longer reads them.
+    let joiners = (run.wire.nodes - run.gateways.len()) as u64;
+    let most_joins = 2 * joiners * run.gateways.len() as u64;
     assert!(
-        gateway_joins > 0 && gateway_joins <= 16,
-        "premise: native gateway joins, at most one per joiner and gateway: {gateway_joins}"
+        gateway_joins > 0 && gateway_joins <= most_joins,
+        "premise: native gateway joins, at most two per joiner and gateway \
+         ({most_joins}): {gateway_joins}"
     );
     // Every acceptor decision has a cause, produced where the arm is chosen
     // (`native::acceptor_verdict`). At 100 percent the slice is the whole
@@ -25529,10 +25618,17 @@ fn test_quic_native_gateway_join_dead_before_a_frame_goes_legacy_next() {
 /// (`with_node_native_joiner_off`), standing in for a node that rarely joins (a
 /// gateway, a peer at its target). Each (seed, regular node index) in `runs`
 /// is one run, and every run must show: each in-slice UDP decision is an
-/// admission refusal, the broken node made at least as many native decisions
-/// as it collected rescues, native connections formed between other peers,
-/// and every node joined. Returns, over the runs, how many gave two rescues,
-/// how many gave three, and how many had a native decision after the second.
+/// admission refusal, native connections formed between other peers, and
+/// every node joined. It also checks the broken node made at least as many
+/// native decisions as it collected rescues; that is rescue accounting (a
+/// rescue at the broken node follows a native decision by it), not a check
+/// against demotion, which only a native decision after a rescue shows.
+/// Returns, per run, how many rescues the broken node collected and how many
+/// native decisions it made after its second.
+///
+/// `name` is the network name, which feeds the trajectory, so each caller
+/// passes its own: two tests sharing one name share a trace and a fault
+/// injector when `cargo test` runs them in one process.
 ///
 /// How many rescues a broken node collects depends on where the seed's joiners
 /// send their CONNECTs, which every change to the join path moves, so both
@@ -25546,12 +25642,12 @@ fn test_quic_native_gateway_join_dead_before_a_frame_goes_legacy_next() {
 /// came in 13 runs, after its second in 3, after its third in none. Before
 /// #6625 a pinned set of five (seed, node) pairs that each made three rescues
 /// made none.
-fn broken_acceptor_runs(runs: impl IntoIterator<Item = (u64, usize)>) -> (usize, usize, usize) {
+fn broken_acceptor_runs(
+    name: &str,
+    runs: impl IntoIterator<Item = (u64, usize)>,
+) -> Vec<BrokenAcceptorRun> {
     use freenet::dev_tool::NodeLabel;
-    let name = "native-broken-acceptor";
-    let mut two_rescues = 0;
-    let mut three_rescues = 0;
-    let mut native_after_second = 0;
+    let mut out = Vec::new();
     for (seed, broken_index) in runs {
         let mut broken = None;
         let run = run_native_connect_sim(name, seed, 200, |sim| {
@@ -25594,14 +25690,12 @@ fn broken_acceptor_runs(runs: impl IntoIterator<Item = (u64, usize)>) -> (usize,
             after_second,
             "broken acceptor run"
         );
-        two_rescues += usize::from(rescues.len() >= 2);
-        three_rescues += usize::from(rescues.len() >= 3);
-        native_after_second += usize::from(after_second > 0);
         assert_in_slice_udp_only_from_refused_setups(t, "broken acceptor");
         assert!(
             natives.len() >= rescues.len(),
-            "seed {seed:#x} node {broken_index}: the broken node kept deciding native: \
-             {} native decisions for {} rescues",
+            "seed {seed:#x} node {broken_index}: rescue accounting: each rescue at the broken \
+             node follows a native decision by it, but it made {} native decisions for {} \
+             rescues",
             natives.len(),
             rescues.len()
         );
@@ -25617,8 +25711,20 @@ fn broken_acceptor_runs(runs: impl IntoIterator<Item = (u64, usize)>) -> (usize,
             "seed {seed:#x}: every node joined"
         );
         assert!(connected);
+        out.push(BrokenAcceptorRun {
+            rescues: rescues.len(),
+            native_after_second: after_second,
+        });
     }
-    (two_rescues, three_rescues, native_after_second)
+    out
+}
+
+/// One run of [`broken_acceptor_runs`].
+struct BrokenAcceptorRun {
+    /// Rescues the broken node collected.
+    rescues: usize,
+    /// Native decisions it made after its second rescue.
+    native_after_second: usize,
 }
 
 /// One broken acceptor (see [`broken_acceptor_runs`]) is rescued and every
@@ -25628,13 +25734,14 @@ fn broken_acceptor_runs(runs: impl IntoIterator<Item = (u64, usize)>) -> (usize,
 #[test_log::test]
 fn test_quic_native_broken_acceptor_is_rescued_and_others_stay_native() {
     const SEEDS: [u64; 2] = [0x0059_40A5_00F1, 0x0059_40A5_00F2];
-    let (two_rescues, _, _) = broken_acceptor_runs(
+    let runs = broken_acceptor_runs(
+        "native-broken-acceptor",
         SEEDS
             .iter()
             .flat_map(|&seed| (2..=9usize).map(move |index| (seed, index))),
     );
     assert!(
-        two_rescues > 0,
+        runs.iter().any(|r| r.rescues >= 2),
         "premise: in no run did the broken node make two rescues; re-sweep the seeds"
     );
 }
@@ -25663,15 +25770,23 @@ fn test_quic_native_broken_acceptor_keeps_deciding_native() {
         (0x0059_40A5_0107, 3),
         (0x0059_40A5_0108, 2),
     ];
-    let (_, three_rescues, native_after_second) = broken_acceptor_runs(PINNED);
+    let runs = broken_acceptor_runs("native-broken-acceptor-pinned", PINNED);
+    let rescues: Vec<usize> = runs.iter().map(|r| r.rescues).collect();
+    // The demotion check comes first: a rule that demotes a node on its
+    // second rescue also stops the third rescue (a rescue needs a native
+    // decision), so checking the premise first would report a demotion as
+    // moved seeds.
     assert!(
-        three_rescues > 0,
-        "premise: in no run did the broken node make three rescues; re-sweep for PINNED"
+        runs.iter().any(|r| r.native_after_second > 0),
+        "no broken node decided native after its second rescue (rescues per run: \
+         {rescues:?}). Either a rule now demotes a node on repeated rescues, which is the \
+         regression this test exists for, or the pinned runs moved; rule out the first \
+         before re-sweeping for PINNED"
     );
     assert!(
-        native_after_second > 0,
-        "no broken node decided native after its second rescue (demoted?), or the pinned \
-         runs moved; re-sweep for PINNED"
+        runs.iter().any(|r| r.rescues >= 3),
+        "premise: in no run did the broken node make three rescues (rescues per run: \
+         {rescues:?}); re-sweep for PINNED"
     );
 }
 
@@ -25910,16 +26025,36 @@ fn check_native_survivor_run(
 ) {
     use freenet::dev_tool::{NatFiltering, NodeLabel, SimNat};
     let name = format!("native-survivor-{run_id}");
+    // The inbound order needs a gateway acceptor (only a gateway takes
+    // unsolicited inbound UDP behind these NATs), so that run keeps main's
+    // UDP gateway joins: a native gateway pair in it then comes from a
+    // CONNECT. Every other run's premises count pairs between regular nodes
+    // only, since with marked gateways a native gateway join gives the
+    // gateway pairs native connections, held connections and survivor
+    // decisions of its own.
+    let unmarked = matches!(order, Some(SurvivorOrder::NativeFirstInbound));
+    let premise_pair =
+        |gateways: &std::collections::BTreeSet<SocketAddr>, a: SocketAddr, b: SocketAddr| {
+            unmarked || (!gateways.contains(&a) && !gateways.contains(&b))
+        };
     // The decision a run must produce depends on event order, which any
     // change to connection setup shifts. Search a bounded range of fixed
     // seeds, starting at the listed one, for the first that yields it;
     // the search is deterministic and fails closed below.
-    let decided_by = |t: &freenet::dev_tool::NativeWireTrace, order: SurvivorOrder| -> u64 {
-        match order {
-            SurvivorOrder::UdpFirst => t.survivor_swapped(),
-            SurvivorOrder::NativeFirst => t.survivor_udp_dropped(),
-            SurvivorOrder::NativeFirstInbound => t.survivor_inbound_dropped(),
-        }
+    let decided_by = |run: &NativeConnectRun, order: SurvivorOrder| -> usize {
+        run.wire
+            .trace
+            .survivors()
+            .into_iter()
+            .filter(|&(own, peer, swapped, inbound)| {
+                premise_pair(&run.gateways, own, peer)
+                    && match order {
+                        SurvivorOrder::UdpFirst => swapped,
+                        SurvivorOrder::NativeFirst => !swapped,
+                        SurvivorOrder::NativeFirstInbound => !swapped && inbound,
+                    }
+            })
+            .count()
     };
     let seed_range = if order.is_some() {
         SURVIVOR_SEED_SEARCH
@@ -25931,6 +26066,9 @@ fn check_native_survivor_run(
         let seed = seed + offset;
         let nat = SimNat::all(NatFiltering::PortRestricted);
         let run = run_native_connect_sim_with(&name, seed, 200, Some(nat), |sim| {
+            if unmarked {
+                sim.with_unmarked_gateways();
+            }
             sim.with_native_connect(100);
             if let Some(ms) = quic_delay {
                 sim.delay_quic_datagrams(Duration::from_millis(ms));
@@ -25956,7 +26094,7 @@ fn check_native_survivor_run(
                 }
             }
         });
-        let chose = order.is_none_or(|o| decided_by(&run.wire.trace, o) > 0);
+        let chose = order.is_none_or(|o| decided_by(&run, o) > 0);
         if chose {
             println!("{name}: seed {seed:#x} (offset {offset})");
             assert!(
@@ -25980,10 +26118,14 @@ fn check_native_survivor_run(
     let mut mismatched = Vec::new();
     let mut one_ended_native = Vec::new();
     let mut both = 0;
+    let mut held_both = 0;
     for (&(own, peer), &native) in &transports {
         match transports.get(&(peer, own)) {
             Some(&other) if own < peer => {
                 both += 1;
+                if premise_pair(&run.gateways, own, peer) {
+                    held_both += 1;
+                }
                 if other != native {
                     mismatched.push((own, peer, native, other));
                 }
@@ -26025,9 +26167,8 @@ fn check_native_survivor_run(
         "{name}: pairs whose ends keep different transports (own, peer, own native, \
              peer native): {mismatched:?}"
     );
-    let held_both = both;
     if let Some(order) = order {
-        let decided = decided_by(t, order);
+        let decided = decided_by(&run, order);
         assert!(decided > 0, "{name}: premise: the rule chose {order:?}");
         // Keep-first instead of native-wins shows as a pair that holds
         // UDP at both ends although a native setup completed at both
@@ -26040,7 +26181,9 @@ fn check_native_survivor_run(
             let (Some(x), Some(y)) = (seqs.get(&(a, b)), seqs.get(&(b, a))) else {
                 continue;
             };
-            checked += 1;
+            if premise_pair(&run.gateways, a, b) {
+                checked += 1;
+            }
             let udp_at_both =
                 transports.get(&(a, b)) == Some(&false) && transports.get(&(b, a)) == Some(&false);
             if udp_at_both && native_at > *x.max(y) {
@@ -26056,13 +26199,17 @@ fn check_native_survivor_run(
     }
     let (pairs, one_sided) = t.native_setup_pairs();
     println!("{name}: native setups with both ends ended: {pairs}, one-sided: {one_sided}");
-    let setups = (pairs, one_sided);
+    let setups = t.native_setup_pairs_where(|a, b| premise_pair(&run.gateways, a, b));
     println!(
-        "one-sided native setups (10.2 item 20): {} of {} with both ends ended",
+        "one-sided native setups (10.2 item 20) counted for the premise: {} of {} with \
+         both ends ended; pairs held at both ends: {held_both}",
         setups.1, setups.0
     );
-    assert!(setups.0 > 0, "premise: native setups ended at both ends");
-    assert!(held_both > 0, "premise: pairs held at both ends");
+    assert!(
+        setups.0 > 0,
+        "{name}: premise: native setups ended at both ends"
+    );
+    assert!(held_both > 0, "{name}: premise: pairs held at both ends");
 }
 
 /// Gate 18, one `#[test]` per run so each has its own time budget and the runs
@@ -26087,6 +26234,14 @@ fn check_native_survivor_run(
 ///
 /// In every run, every pair held at both ends when the run ends holds the
 /// same transport at both.
+///
+/// Gateways are marked native in these runs, and a native gateway join gives
+/// the gateway pairs native connections, held connections and survivor
+/// decisions of its own. So every premise (the forced decision, pairs with
+/// native at both ends, setups ended at both ends, pairs held at both ends)
+/// counts pairs between regular nodes only, except in the inbound run, which
+/// needs a gateway acceptor and so runs on UDP gateway joins. The assertions
+/// themselves still cover every pair.
 #[test_log::test]
 fn test_quic_native_both_ends_keep_the_same_transport_plain() {
     check_native_survivor_run(0u8, 0x0059_40A5_00D1u64, None, None, None, false);
@@ -26250,13 +26405,25 @@ fn test_quic_native_without_frames_keeps_udp() {
         let run = run_native_no_frames_sim(&name, seed, quic_delay, intro_delay, false);
         let t = &run.wire.trace;
         let transports = t.transports();
+        // The premises count pairs between regular nodes: a native gateway
+        // join is held beside UDP too, so the totals say nothing about peers.
+        let between_peers =
+            |a: &SocketAddr, b: &SocketAddr| !run.gateways.contains(a) && !run.gateways.contains(b);
+        let held = t.held().iter().filter(|(a, b)| between_peers(a, b)).count();
+        let expired = t
+            .held_expired()
+            .iter()
+            .filter(|(a, b)| between_peers(a, b))
+            .count();
         let mut mismatched = Vec::new();
         let mut both = 0;
         let mut native_at_both = 0;
         for (&(own, peer), &native) in &transports {
             if let Some(&other) = transports.get(&(peer, own)) {
-                if own < peer {
+                if own < peer && between_peers(&own, &peer) {
                     both += 1;
+                }
+                if own < peer {
                     if other != native {
                         mismatched.push((own, peer, native, other));
                     }
@@ -26267,7 +26434,8 @@ fn test_quic_native_without_frames_keeps_udp() {
             }
         }
         println!(
-            "{name}: held={} expired={} swapped={} udp_dropped={} held_at_both_ends={both} \
+            "{name}: held={} expired={} swapped={} udp_dropped={} held_between_peers={held} \
+             expired_between_peers={expired} held_at_both_ends_between_peers={both} \
              native_at_both_ends={native_at_both}",
             t.native_held(),
             t.native_hold_expired(),
@@ -26275,8 +26443,8 @@ fn test_quic_native_without_frames_keeps_udp() {
             t.survivor_udp_dropped(),
         );
         assert!(
-            t.native_held() > 0,
-            "{name}: premise: native connections were held beside UDP"
+            held > 0,
+            "{name}: premise: native connections between peers were held beside UDP"
         );
         let native_first = t.udp_replaced_by_native();
         assert!(
@@ -26287,8 +26455,8 @@ fn test_quic_native_without_frames_keeps_udp() {
              re-choose the seed: {native_first:?}"
         );
         assert!(
-            t.native_hold_expired() > 0,
-            "{name}: the held native connections expired"
+            expired > 0,
+            "{name}: the held native connections between peers expired"
         );
         assert_eq!(t.survivor_swapped(), 0, "{name}: nothing carried a frame");
         assert_eq!(
@@ -26301,7 +26469,10 @@ fn test_quic_native_without_frames_keeps_udp() {
             "{name}: pairs whose ends keep different transports (own, peer, own native, \
              peer native): {mismatched:?}"
         );
-        assert!(both > 0, "{name}: premise: pairs held at both ends");
+        assert!(
+            both > 0,
+            "{name}: premise: pairs between peers held at both ends"
+        );
     }
 }
 
