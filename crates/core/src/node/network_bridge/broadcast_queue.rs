@@ -928,8 +928,28 @@ mod queue {
     /// Large payloads (full state) are rate-limited to avoid uplink saturation.
     pub(super) const DEFAULT_LARGE_PAYLOAD_CONCURRENCY: usize = 2;
 
-    /// Maximum entries in the queue before oldest are dropped.
+    /// Minimum (and regular-node default) queue depth before oldest entries are dropped.
     const DEFAULT_MAX_QUEUE_DEPTH: usize = 256;
+
+    /// Upper bound on connection-scaled queue depth so an unusually large
+    /// `max_connections` configuration cannot grow the queue unboundedly.
+    const MAX_SCALED_QUEUE_DEPTH: usize = 2048;
+
+    /// Derive queue depth from `max_connections`: four full-neighborhood
+    /// fan-outs fit without capacity eviction (`64 * 4 = 256` for regular
+    /// peers, `200 * 4 = 800` for default gateways), floored at
+    /// [`DEFAULT_MAX_QUEUE_DEPTH`] (256) and capped at
+    /// [`MAX_SCALED_QUEUE_DEPTH`] (2048).
+    pub(crate) const fn max_queue_depth_for_connections(max_connections: usize) -> usize {
+        let scaled = max_connections.saturating_mul(4);
+        if scaled < DEFAULT_MAX_QUEUE_DEPTH {
+            DEFAULT_MAX_QUEUE_DEPTH
+        } else if scaled > MAX_SCALED_QUEUE_DEPTH {
+            MAX_SCALED_QUEUE_DEPTH
+        } else {
+            scaled
+        }
+    }
 
     /// Key for deduplicating broadcast entries: (contract, peer identity).
     type DedupeKey = (ContractKey, PeerKeyLocation);
@@ -1724,14 +1744,19 @@ mod queue {
             )
         }
 
-        /// The same queue holding at most `depth` entries, for tests that
-        /// need capacity eviction without filling the default depth.
-        #[cfg(test)]
+        /// Configure the maximum number of entries held in the queue before
+        /// oldest entries are evicted. Production nodes derive this from
+        /// `max_connections` via [`max_queue_depth_for_connections`].
         pub(crate) fn with_max_queue_depth(self, depth: usize) -> Self {
             Self {
                 max_queue_depth: depth,
                 ..self
             }
+        }
+
+        #[cfg(test)]
+        pub(crate) fn max_queue_depth(&self) -> usize {
+            self.max_queue_depth
         }
 
         /// Whether a leg for (`key`, `peer`) is queued, waiting for a permit or
@@ -4962,6 +4987,79 @@ mod queue {
             assert_eq!(q.small_queued, 0, "and the small-lane count follows it");
         }
 
+        #[test]
+        fn max_queue_depth_scales_proportionally_and_clamps() {
+            assert_eq!(max_queue_depth_for_connections(0), DEFAULT_MAX_QUEUE_DEPTH);
+            assert_eq!(max_queue_depth_for_connections(16), DEFAULT_MAX_QUEUE_DEPTH);
+            assert_eq!(max_queue_depth_for_connections(64), DEFAULT_MAX_QUEUE_DEPTH);
+            assert_eq!(max_queue_depth_for_connections(200), 800);
+            assert_eq!(max_queue_depth_for_connections(512), MAX_SCALED_QUEUE_DEPTH);
+            assert_eq!(
+                max_queue_depth_for_connections(10_000),
+                MAX_SCALED_QUEUE_DEPTH
+            );
+            assert_eq!(
+                max_queue_depth_for_connections(usize::MAX),
+                MAX_SCALED_QUEUE_DEPTH
+            );
+        }
+
+        #[tokio::test]
+        #[serial_test::serial(broadcast_queue_depth_gauge)]
+        async fn gateway_scaled_queue_holds_multi_contract_fanout_without_eviction() {
+            let queue =
+                BroadcastQueue::new().with_max_queue_depth(max_queue_depth_for_connections(200));
+            let mut total_evicted = 0usize;
+            for i in 0..300u16 {
+                let mut id = [0u8; 32];
+                id[..2].copy_from_slice(&i.to_le_bytes());
+                let key = ContractKey::from_id_and_code(
+                    ContractInstanceId::new(id),
+                    freenet_stdlib::prelude::CodeHash::new([1u8; 32]),
+                );
+                let outcome = queue
+                    .enqueue_in_lane(
+                        QueuedPayloadClass::Small,
+                        key,
+                        PeerKeyLocation::random(),
+                        state(16),
+                        crate::node::network_bridge::broadcast_queue::no_fanout(),
+                    )
+                    .await;
+                total_evicted += outcome.evicted.len();
+            }
+            assert_eq!(
+                total_evicted, 0,
+                "gateway-scaled queue (depth 800) must hold 300 entries with zero evictions"
+            );
+            assert_eq!(queue.queue.lock().await.entries.len(), 300);
+
+            // Enqueue past the 800 cap and confirm capacity eviction enforces 800.
+            for i in 300..805u16 {
+                let mut id = [0u8; 32];
+                id[..2].copy_from_slice(&i.to_le_bytes());
+                let key = ContractKey::from_id_and_code(
+                    ContractInstanceId::new(id),
+                    freenet_stdlib::prelude::CodeHash::new([1u8; 32]),
+                );
+                let outcome = queue
+                    .enqueue_in_lane(
+                        QueuedPayloadClass::Small,
+                        key,
+                        PeerKeyLocation::random(),
+                        state(16),
+                        crate::node::network_bridge::broadcast_queue::no_fanout(),
+                    )
+                    .await;
+                total_evicted += outcome.evicted.len();
+            }
+            assert_eq!(
+                total_evicted, 5,
+                "enqueuing 805 distinct entries into an 800-deep gateway queue must evict 5"
+            );
+            assert_eq!(queue.queue.lock().await.entries.len(), 800);
+        }
+
         /// Each lane has its OWN `Notify`. With one shared `Notify` and
         /// `notify_one`, an enqueue can wake the idle lane and leave its own
         /// entry sitting until something else happens to wake the right worker.
@@ -5608,7 +5706,7 @@ mod queue {
 } // end `mod queue` (cfg-gated)
 
 #[cfg(not(feature = "simulation_tests"))]
-pub(crate) use queue::BroadcastQueue;
+pub(crate) use queue::{BroadcastQueue, max_queue_depth_for_connections};
 
 /// The large lane's permit count, for the fan-out memory test in
 /// `p2p_protoc`, which derives its bound from it.

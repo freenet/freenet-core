@@ -7,8 +7,9 @@
 //! carries another key. The envelope instance id is unchanged, so the reply
 //! is routed like any other.
 //!
-//! The rewrite runs in the `OutboundMessageWithTarget` handler in
-//! `p2p_protoc.rs`, which covers op-driver sends and bridge sends.
+//! The rewrite runs through `apply_outbound_rewrite` in `p2p_protoc.rs`,
+//! which covers `OutboundMessageWithTarget` (op-driver/bridge sends) and
+//! direct on-loop sends (`try_send_to_connected_peer_inner`).
 //!
 //! Process-wide and keyed by contract: simulation tests run in parallel in
 //! one process, so each test uses its own contract.

@@ -22802,7 +22802,12 @@ fn incompressible_bytes(seed: u64, len: usize) -> Vec<u8> {
 fn test_quic_data_path_cut_mid_transfer_falls_back_to_udp() {
     use freenet::dev_tool::{NodeLabel, ScheduledOperation, SimOperation};
     const NETWORK: &str = "quic-data-cut";
-    const SEED: u64 = 0x5940_E5B6_0004;
+    // Re-seeded in #6618 from 0x5940_E5B6_0004 (000B passes on both main and
+    // #6618): direct on-loop dispatch in `on_ring_connection_established`
+    // shifted node 1's background CONNECT cycle ~1s earlier on 0004 so a
+    // 10-CONNECT burst landed at 58.73s inside the pre-dark STALLED_SENDS_LIMIT
+    // window instead of exhausting stream credits at 43.4s.
+    const SEED: u64 = 0x5940_E5B6_000B;
     const STATE_LEN: usize = 1024 * 1024;
     const CUT_AFTER_BYTES: u64 = 384 * 1024;
     setup_deterministic_state(SEED);
@@ -23884,7 +23889,10 @@ fn quic_mesh_peers(
 /// nor sent a single upgrade message.
 #[test_log::test]
 fn test_quic_mixed_modes_form_paths_only_between_shadow_nodes() {
-    const SEED: u64 = 0x5940_E5C0_1003;
+    // Re-seeded in #6618 from 0x5940_E5C0_1003: direct on-loop dispatch for
+    // on_ring_connection_established shifts the seeded connection trajectory so
+    // the below-floor peer no longer promotes with a shadow initiator on 0x..1003.
+    const SEED: u64 = 0x5940_E5C0_1005;
     const ANSWER_FLOOR: (u8, u8, u16) = (0, 2, 149);
     let baseline = run_quic_shadow_sim("quic-mixed-off", SEED, (2, 4), 8, |_, _, _| {});
     let mixed = run_quic_shadow_sim("quic-mixed", SEED, (2, 4), 8, |sim, trace, labels| {
@@ -25366,10 +25374,10 @@ fn test_quic_native_both_ends_keep_the_same_transport_native_first() {
 fn test_quic_native_both_ends_keep_the_same_transport_native_first_inbound() {
     check_native_survivor_run(
         6,
-        // Re-seeded from 0x0059_40A5_00EB: the direct runner's convergence poll
-        // now reads node stores, so it no longer polls an extra 60 s round on
-        // the #5172 phantom divergence that the old seed's decision fell in.
-        0x0059_40A5_0107,
+        // Re-seeded in #6618 from 0x0059_40A5_0107 (previously 0x0059_40A5_00EB):
+        // direct on-loop dispatch for on_ring_connection_established shifts the
+        // seeded trajectory so the gateway pair connects natively on this seed.
+        0x0059_40A5_0181,
         None,
         Some(600),
         Some(SurvivorOrder::NativeFirstInbound),
@@ -25408,14 +25416,16 @@ fn run_native_no_frames_sim(
 /// that end's still-transient UDP entry in place (the native-first order), so
 /// the trace must record it. The network name feeds the trajectory, so the
 /// sibling's failing seed 0x0059_40A5_00F1 does not take this order under this
-/// test's name; 0x0059_40A5_00F9 and 0x0059_40A5_010D are the 2 of 80 seeds
-/// (0x..F1 to 0x..140) that do. A deleted or broken recording would let the
+/// test's name; the pinned seed below does. A deleted or broken recording would let the
 /// premise check pass on every seed; this fails instead. The native
 /// connection then carries traffic, so the other end swaps it in.
 #[test_log::test]
 fn test_quic_native_without_frames_premise_check_sees_native_first() {
     let name = "native-no-frames-premise";
-    let run = run_native_no_frames_sim(name, 0x0059_40A5_00F9, Some(600), None);
+    // Re-seeded in #6618 from 0x0059_40A5_00F9: direct on-loop dispatch for
+    // on_ring_connection_established shifts the seeded trajectory so this seed
+    // takes the native-first order at one end.
+    let run = run_native_no_frames_sim(name, 0x0059_40A5_0120, Some(600), None);
     let t = &run.wire.trace;
     let native_first = t.udp_replaced_by_native();
     assert!(
@@ -25538,7 +25548,9 @@ fn test_quic_native_symmetric_nat_pairs_fail_and_nodes_still_join() {
     // (the heal send moving off the event loop did) moves this run to another
     // trajectory, so the seed is one for which it holds on both sides of that
     // change.
-    const SEED: u64 = 4;
+    // Re-seeded in #6618 from 4: event-loop scheduling changes shifted the
+    // seeded trajectory off the UDP-fallback-after-native-failure premise.
+    const SEED: u64 = 5;
     let name = "native-nat-symmetric";
     let nat = SimNat {
         classes: vec![NatFiltering::Symmetric, NatFiltering::PortRestricted],
