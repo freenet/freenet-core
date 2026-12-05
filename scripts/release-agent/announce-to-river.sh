@@ -21,17 +21,26 @@ if [[ -f /etc/freenet-release-agent/announce.env ]]; then
     source /etc/freenet-release-agent/announce.env
 fi
 
-# riverctl is built from a DEDICATED detached worktree of the River repo that
-# is refreshed to RIVER_REF on every run (see prepare_river_src). It must not
-# build from RIVER_REPO's own checkout: that is a working copy humans and agents
-# leave on arbitrary branches. On 2026-12-05 it sat on a Nov 20 publish branch,
-# 415 commits behind, and its riverctl refused to write ("River's room contract
-# is NEWER than this riverctl"), so the 0.2.172 announcement failed. The source
-# build (not the installed binary) is deliberate: the embedded
-# room_contract.wasm must match the deployed room (see post_message).
-RIVER_REPO="${RIVER_REPO:-$HOME/code/freenet/river/main}"
-RIVER_DIR="${RIVER_DIR:-$HOME/.cache/river-announce-src}"
+# riverctl is built from a DEDICATED detached worktree (RIVER_SRC_DIR) of the
+# River repo, refreshed to RIVER_REF on every run (see prepare_river_src). It
+# must not build from the repo's own checkout: that is a working copy humans and
+# agents leave on arbitrary branches. At the v0.2.172 rollout it sat on a Nov 20
+# publish branch, 415 commits behind, and its riverctl refused to write
+# ("River's room contract is NEWER than this riverctl"), so the announcement
+# failed. The source build (not the installed binary) is deliberate: see
+# post_message.
+#
+#   RIVER_REPO     the git repo to fetch through and add the worktree to. Legacy
+#                  RIVER_DIR (nova's announce.env sets it to the river checkout)
+#                  is read as this; RIVER_REPO wins if both are set.
+#   RIVER_SRC_DIR  the build worktree. Created and owned by this script.
+#   RIVER_REF      what to build (default origin/main).
+RIVER_REPO="${RIVER_REPO:-${RIVER_DIR:-$HOME/code/freenet/river/main}}"
+RIVER_SRC_DIR="${RIVER_SRC_DIR:-$HOME/.cache/river-announce-src}"
 RIVER_REF="${RIVER_REF:-origin/main}"
+RIVER_LOCK_WAIT="${RIVER_LOCK_WAIT:-1800}"
+RIVER_BUILD_TIMEOUT="${RIVER_BUILD_TIMEOUT:-1800}"
+RIVER_FETCH_TIMEOUT="${RIVER_FETCH_TIMEOUT:-120}"
 ROOM_OWNER_VK="${ROOM_OWNER_VK:-4uNUKFzZQCnzo4K2ecZ16cMsYEEfoaRS35z6exEsbvm4}"
 SIGNING_KEY_FILE="${SIGNING_KEY_FILE:-$HOME/.config/freenet-river-official/room_owner_signing_key.bin}"
 ROOMS_JSON="${ROOMS_JSON:-$HOME/.local/share/river/rooms.json}"
@@ -158,44 +167,71 @@ EOF
     exit 1
 }
 
-# Make RIVER_DIR a detached worktree of RIVER_REPO at the latest RIVER_REF.
-# RIVER_REPO's own checkout and branch are never touched. A fetch failure is
-# logged and the existing worktree is used as-is (an old riverctl fails safe by
-# refusing to write; a missing announcement is worse than a slightly old tree).
-# Refuses to move a RIVER_DIR that is on a branch, so pointing RIVER_DIR at a
-# human's checkout cannot switch its branch.
+# Serialise whole announce runs on RIVER_SRC_DIR: two concurrent runs would
+# fight over the same worktree and cargo target dir (one rewriting sources under
+# the other's running cargo). The lock fd stays open for the life of the script.
+acquire_announce_lock() {
+    mkdir -p "$(dirname "$RIVER_SRC_DIR")" || return 1
+    exec 9>"$RIVER_SRC_DIR.lock" || return 1
+    if ! flock -w "$RIVER_LOCK_WAIT" 9; then
+        log "ERROR: another announce holds $RIVER_SRC_DIR.lock; gave up after ${RIVER_LOCK_WAIT}s"
+        return 1
+    fi
+}
+
+# Make RIVER_SRC_DIR a detached worktree of RIVER_REPO at the latest RIVER_REF.
+# RIVER_REPO's own checkout and branch are never touched. This function only
+# ever force-checks-out a directory it created: creation writes a marker file,
+# and any existing RIVER_SRC_DIR without the marker (a human's checkout, a
+# detached one included) is refused rather than clobbered.
+#
+# A fetch failure is logged at ERROR and the last fetched ref is used (an old
+# riverctl fails safe by refusing to write; a missing announcement is worse than
+# a slightly old tree). The fetch is non-interactive and time-bounded.
+RIVER_SRC_MARKER=".river-announce-worktree"
 prepare_river_src() {
     if [[ -z "$RIVER_REPO" || ! -d "$RIVER_REPO" ]]; then
         log "ERROR: river repo not found at $RIVER_REPO (set RIVER_REPO)"
         return 1
     fi
-    local remote="${RIVER_REF%%/*}" branch="${RIVER_REF#*/}"
-    if [[ "$RIVER_REF" != */* ]]; then
-        remote=""
-    fi
-    if [[ -n "$remote" ]]; then
-        if ! timeout 120 git -C "$RIVER_REPO" fetch --quiet "$remote" "$branch"; then
-            log "WARN: git fetch $remote $branch failed in $RIVER_REPO; using the last fetched $RIVER_REF"
+    # Fetch through the remote named by RIVER_REF (origin/main -> remote origin).
+    # A ref that does not start with a configured remote (tag, sha) needs none.
+    local remote="${RIVER_REF%%/*}" branch="${RIVER_REF#*/}" remotes
+    remotes=$(git -C "$RIVER_REPO" remote 2>/dev/null || true)
+    if [[ "$RIVER_REF" == */* ]] && grep -qxF "$remote" <<<"$remotes"; then
+        if ! GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND="ssh -o BatchMode=yes -o ConnectTimeout=20" \
+            timeout "$RIVER_FETCH_TIMEOUT" git -C "$RIVER_REPO" fetch --quiet "$remote" "$branch"; then
+            log "ERROR: git fetch $remote $branch failed in $RIVER_REPO; building the last fetched $RIVER_REF, which may be stale"
         fi
     fi
-    if ! git -C "$RIVER_REPO" rev-parse --verify --quiet "$RIVER_REF^{commit}" >/dev/null; then
+    local sha
+    if ! sha=$(git -C "$RIVER_REPO" rev-parse --verify --quiet "$RIVER_REF^{commit}"); then
         log "ERROR: $RIVER_REF does not resolve in $RIVER_REPO"
         return 1
     fi
-    if [[ -e "$RIVER_DIR/.git" ]]; then
-        if git -C "$RIVER_DIR" symbolic-ref -q HEAD >/dev/null; then
-            log "ERROR: $RIVER_DIR is on a branch; refusing to move it (RIVER_DIR must be a detached announce worktree)"
+    if [[ -e "$RIVER_SRC_DIR/.git" ]]; then
+        if [[ ! -f "$RIVER_SRC_DIR/$RIVER_SRC_MARKER" ]]; then
+            log "ERROR: $RIVER_SRC_DIR exists but was not created by this script (no $RIVER_SRC_MARKER); refusing to touch it. Point RIVER_SRC_DIR elsewhere."
             return 1
         fi
-        git -C "$RIVER_DIR" checkout --quiet --force --detach "$(git -C "$RIVER_REPO" rev-parse "$RIVER_REF^{commit}")" \
-            || { log "ERROR: could not check out $RIVER_REF in $RIVER_DIR"; return 1; }
+        git -C "$RIVER_SRC_DIR" checkout --quiet --force --detach "$sha" \
+            || { log "ERROR: could not check out $RIVER_REF in $RIVER_SRC_DIR"; return 1; }
     else
-        mkdir -p "$(dirname "$RIVER_DIR")"
+        if [[ -e "$RIVER_SRC_DIR" ]]; then
+            if [[ -f "$RIVER_SRC_DIR/$RIVER_SRC_MARKER" ]]; then
+                rm -rf "$RIVER_SRC_DIR"   # ours, but its worktree link was lost
+            elif [[ -n "$(ls -A "$RIVER_SRC_DIR" 2>/dev/null)" ]]; then
+                log "ERROR: $RIVER_SRC_DIR exists, is not empty and was not created by this script; refusing to use it"
+                return 1
+            fi
+        fi
+        mkdir -p "$(dirname "$RIVER_SRC_DIR")"
         git -C "$RIVER_REPO" worktree prune
-        git -C "$RIVER_REPO" worktree add --quiet --detach "$RIVER_DIR" "$RIVER_REF" \
-            || { log "ERROR: could not create worktree $RIVER_DIR from $RIVER_REF"; return 1; }
+        git -C "$RIVER_REPO" worktree add --quiet --detach "$RIVER_SRC_DIR" "$sha" \
+            || { log "ERROR: could not create worktree $RIVER_SRC_DIR from $RIVER_REF"; return 1; }
+        : > "$RIVER_SRC_DIR/$RIVER_SRC_MARKER"
     fi
-    log "riverctl source: $RIVER_DIR at $(git -C "$RIVER_DIR" rev-parse --short HEAD) ($RIVER_REF)"
+    log "riverctl source: $RIVER_SRC_DIR at $(git -C "$RIVER_SRC_DIR" rev-parse --short HEAD) ($RIVER_REF, committed $(git -C "$RIVER_SRC_DIR" log -1 --format=%cs))"
 }
 
 # Build riverctl ONCE, before the wait loop, so every subsequent
@@ -215,9 +251,9 @@ prepare_river_src() {
 # toggles between this build and the later runs; the build-once optimization
 # still holds.
 build_riverctl() {
-    cd "$RIVER_DIR" || return 1
+    cd "$RIVER_SRC_DIR" || return 1
     log "building riverctl once before the readiness probe"
-    RIVER_SKIP_CONTRACT_CHECK=1 cargo build --quiet -p riverctl
+    RIVER_SKIP_CONTRACT_CHECK=1 timeout "$RIVER_BUILD_TIMEOUT" cargo build --quiet -p riverctl
 }
 
 # Read room state via riverctl (the same owner-signed `message list` GET that
@@ -225,7 +261,7 @@ build_riverctl() {
 # actually retrieved from the local node. stdout/stderr is discarded — callers
 # only care about reachability, not the message list.
 read_room_state() {
-    cd "$RIVER_DIR" || return 1
+    cd "$RIVER_SRC_DIR" || return 1
     RIVER_SKIP_CONTRACT_CHECK=1 timeout "$READ_PROBE_TIMEOUT" \
         cargo run --quiet -p riverctl -- \
             --signing-key-file "$SIGNING_KEY_FILE" \
@@ -237,7 +273,7 @@ read_room_state() {
 # discarded; a riverctl failure yields empty output, which verify_converged
 # treats as "not converged".
 read_room_messages() {
-    cd "$RIVER_DIR" || return 1
+    cd "$RIVER_SRC_DIR" || return 1
     RIVER_SKIP_CONTRACT_CHECK=1 timeout "$READ_PROBE_TIMEOUT" \
         cargo run --quiet -p riverctl -- \
             --signing-key-file "$SIGNING_KEY_FILE" \
@@ -454,7 +490,7 @@ wait_for_room() {
 # the embedded room_contract.wasm — and thus the derived contract key —
 # matches the currently-deployed room.
 post_message() {
-    cd "$RIVER_DIR" || return 1
+    cd "$RIVER_SRC_DIR" || return 1
     RIVER_SKIP_CONTRACT_CHECK=1 timeout 180 \
         cargo run --quiet -p riverctl -- \
             --signing-key-file "$SIGNING_KEY_FILE" \
@@ -537,7 +573,9 @@ if [[ ${#MESSAGE} -gt 4096 ]]; then
     exit 1
 fi
 
-# Must precede every riverctl use: the later steps all `cd "$RIVER_DIR"`.
+# Must precede every riverctl use: the later steps all `cd "$RIVER_SRC_DIR"`.
+# (announce-to-river_test.sh pins this call site and its order.)
+acquire_announce_lock || exit 1
 prepare_river_src || exit 1
 if [[ ! -f "$SIGNING_KEY_FILE" ]]; then
     log "ERROR: signing key not found at $SIGNING_KEY_FILE"
@@ -552,7 +590,7 @@ fi
 # re-pay the cold-compile cost (see build_riverctl above). A build failure is
 # fatal — riverctl is required for everything below.
 if ! build_riverctl; then
-    log "ERROR: failed to build riverctl in $RIVER_DIR"
+    log "ERROR: failed to build riverctl in $RIVER_SRC_DIR"
     exit 1
 fi
 

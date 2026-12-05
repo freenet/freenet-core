@@ -354,7 +354,7 @@ read_room_state() {
 # after the subcommand) fails these assertions.
 eval "$(awk '/^post_message\(\) \{/,/^}/' "$ANNOUNCE_SH")"
 
-RIVER_DIR="$TMP"
+RIVER_SRC_DIR="$TMP"
 SIGNING_KEY_FILE="$TMP/owner_key.bin"
 ROOM_OWNER_VK="OWNERVK111"
 MESSAGE="Freenet vX.Y.Z released"
@@ -585,12 +585,15 @@ check "parse_args: unexpected extra positional exits via usage" "$rc" "42"
 
 # ── prepare_river_src() ──────────────────────────────────────────────
 #
-# 2026-12-05: the announcer built riverctl from river/main, which a human had
-# left on a stale branch 415 commits behind, so riverctl refused to write.
-# prepare_river_src must build from a detached worktree at origin/main and
-# never touch the human's checkout.
+# At the v0.2.172 rollout the announcer built riverctl from river/main, which a
+# human had left on a stale branch 415 commits behind, so riverctl refused to
+# write. prepare_river_src must build from a detached worktree at origin/main
+# that THIS SCRIPT created, and never touch anyone else's checkout.
 eval "$(awk '/^prepare_river_src\(\) \{/,/^}/' "$ANNOUNCE_SH")"
-log() { :; }
+eval "$(awk '/^acquire_announce_lock\(\) \{/,/^}/' "$ANNOUNCE_SH")"
+eval "$(grep -E '^RIVER_SRC_MARKER=' "$ANNOUNCE_SH")"
+LOGF="$TMP/log"; : > "$LOGF"
+log() { echo "$*" >> "$LOGF"; }
 PR="$TMP/prep"; mkdir -p "$PR"
 git init -q -b main "$PR/origin" && git -C "$PR/origin" -c user.email=t@t -c user.name=t commit -q --allow-empty -m one
 git clone -q "$PR/origin" "$PR/repo"
@@ -598,12 +601,14 @@ git -C "$PR/repo" checkout -q -b stale-human-branch
 git -C "$PR/origin" -c user.email=t@t -c user.name=t commit -q --allow-empty -m two
 new_head="$(git -C "$PR/origin" rev-parse HEAD)"
 human_head="$(git -C "$PR/repo" rev-parse HEAD)"
-RIVER_REPO="$PR/repo"; RIVER_DIR="$PR/src"; RIVER_REF="origin/main"
-timeout() { shift; "$@"; }
+RIVER_REPO="$PR/repo"; RIVER_SRC_DIR="$PR/src"; RIVER_REF="origin/main"
+RIVER_FETCH_TIMEOUT=30
+GIT_TERMINAL_PROMPT=1   # the function must override this for its own fetch
 
 prepare_river_src
 check "prepare_river_src: creates a worktree at the latest origin/main" \
-    "$(git -C "$RIVER_DIR" rev-parse HEAD)" "$new_head"
+    "$(git -C "$RIVER_SRC_DIR" rev-parse HEAD)" "$new_head"
+check "prepare_river_src: writes the ownership marker" "$([[ -f "$RIVER_SRC_DIR/$RIVER_SRC_MARKER" ]] && echo yes)" "yes"
 check "prepare_river_src: leaves the human's checkout on its branch and commit" \
     "$(git -C "$RIVER_REPO" rev-parse --abbrev-ref HEAD) $(git -C "$RIVER_REPO" rev-parse HEAD)" "stale-human-branch $human_head"
 
@@ -611,15 +616,95 @@ git -C "$PR/origin" -c user.email=t@t -c user.name=t commit -q --allow-empty -m 
 new_head="$(git -C "$PR/origin" rev-parse HEAD)"
 prepare_river_src
 check "prepare_river_src: second run refreshes the existing worktree" \
-    "$(git -C "$RIVER_DIR" rev-parse HEAD)" "$new_head"
+    "$(git -C "$RIVER_SRC_DIR" rev-parse HEAD)" "$new_head"
 
-rc=0; RIVER_DIR="$RIVER_REPO" prepare_river_src >/dev/null 2>&1 || rc=$?
-check "prepare_river_src: refuses to move a RIVER_DIR that is on a branch" "$rc" "1"
+# Never clobber a directory this script did not create: a human's checkout on a
+# branch, a human's DETACHED checkout, and a non-empty plain directory.
+rc=0; ( RIVER_SRC_DIR="$RIVER_REPO"; prepare_river_src ) >/dev/null 2>&1 || rc=$?
+check "prepare_river_src: refuses a branch checkout it did not create" "$rc" "1"
 check "prepare_river_src: refusal leaves the branch commit untouched" \
     "$(git -C "$RIVER_REPO" rev-parse HEAD)" "$human_head"
+git -C "$PR/repo" worktree add -q --detach "$PR/human-detached" "$human_head"
+echo "uncommitted human work" > "$PR/human-detached/notes.txt"
+git -C "$PR/human-detached" add notes.txt
+rc=0; ( RIVER_SRC_DIR="$PR/human-detached"; prepare_river_src ) >/dev/null 2>&1 || rc=$?
+check "prepare_river_src: refuses a human's DETACHED checkout (no marker)" "$rc" "1"
+check "prepare_river_src: the detached checkout's staged work survives" \
+    "$(git -C "$PR/human-detached" status --short)" "A  notes.txt"
+mkdir -p "$PR/plain"; echo x > "$PR/plain/file"
+rc=0; ( RIVER_SRC_DIR="$PR/plain"; prepare_river_src ) >/dev/null 2>&1 || rc=$?
+check "prepare_river_src: refuses a non-empty directory it did not create" "$rc" "1"
 
-rc=0; RIVER_REF="origin/no-such-branch" prepare_river_src >/dev/null 2>&1 || rc=$?
+rc=0; ( RIVER_REF="origin/no-such-branch"; prepare_river_src ) >/dev/null 2>&1 || rc=$?
 check "prepare_river_src: unresolvable ref fails" "$rc" "1"
+
+# Fetch failure: logged at ERROR, the last fetched ref is still built, rc 0.
+git -C "$PR/origin" -c user.email=t@t -c user.name=t commit -q --allow-empty -m four
+before="$(git -C "$RIVER_SRC_DIR" rev-parse HEAD)"
+: > "$LOGF"
+rc=0; ( timeout() { return 1; }; prepare_river_src ) >/dev/null 2>&1 || rc=$?
+check "prepare_river_src: a failed fetch still succeeds (uses the last fetched ref)" "$rc" "0"
+check "prepare_river_src: a failed fetch leaves the worktree on the old commit" \
+    "$(git -C "$RIVER_SRC_DIR" rev-parse HEAD)" "$before"
+check "prepare_river_src: a failed fetch is logged at ERROR" "$(grep -c '^ERROR: git fetch' "$LOGF")" "1"
+
+# The fetch must be non-interactive (GIT_TERMINAL_PROMPT=0, ssh BatchMode) and
+# time-bounded: record what timeout's child sees.
+seen="$TMP/fetch-env"
+( timeout() { echo "$1 prompt=$GIT_TERMINAL_PROMPT ssh=$GIT_SSH_COMMAND" > "$seen"; shift; "$@"; }; prepare_river_src ) >/dev/null 2>&1
+check "prepare_river_src: fetch runs under timeout, no terminal prompt, ssh BatchMode" \
+    "$(grep -c '^30 prompt=0 ssh=ssh -o BatchMode=yes' "$seen")" "1"
+
+# ── announce.env compatibility ───────────────────────────────────────
+# nova's /etc/freenet-release-agent/announce.env sets RIVER_DIR to the river
+# checkout (on a branch). A legacy RIVER_DIR must be read as the REPO, and the
+# build worktree must come from RIVER_SRC_DIR, so that value keeps working.
+eval_defaults() { # prints "REPO SRC" under the given environment
+    ( unset RIVER_REPO RIVER_SRC_DIR RIVER_DIR; eval "$1"
+      eval "$(grep -E '^(RIVER_REPO|RIVER_SRC_DIR|RIVER_REF)=' "$ANNOUNCE_SH")"
+      echo "$RIVER_REPO $RIVER_SRC_DIR" )
+}
+legacy="/home/ian/code/freenet/river/main"
+check "compat: legacy RIVER_DIR (announce.env) is the repo" \
+    "$(HOME=/h eval_defaults "RIVER_DIR=$legacy")" "$legacy /h/.cache/river-announce-src"
+check "compat: RIVER_REPO wins over a legacy RIVER_DIR" \
+    "$(HOME=/h eval_defaults "RIVER_DIR=$legacy; RIVER_REPO=/r")" "/r /h/.cache/river-announce-src"
+check "compat: defaults with neither set" \
+    "$(HOME=/h eval_defaults ":")" "/h/code/freenet/river/main /h/.cache/river-announce-src"
+# End to end: the legacy value, a checkout on a BRANCH, builds from a fresh worktree.
+rm -rf "$PR/src"
+rc=0; ( RIVER_REPO="$PR/repo"; unset RIVER_DIR; prepare_river_src ) >/dev/null 2>&1 || rc=$?
+check "compat: a branch-checked-out repo given as the legacy RIVER_DIR still announces" "$rc" "0"
+
+# ── concurrency: one announce at a time ──────────────────────────────
+( exec 9>"$PR/src.lock"; flock 9; sleep 3 ) &
+holder=$!
+sleep 0.5
+rc=0; ( RIVER_LOCK_WAIT=1; acquire_announce_lock ) >/dev/null 2>&1 || rc=$?
+check "acquire_announce_lock: a second announce times out while the first holds the lock" "$rc" "1"
+wait "$holder" 2>/dev/null || true
+rc=0; ( RIVER_LOCK_WAIT=1; acquire_announce_lock ) >/dev/null 2>&1 || rc=$?
+check "acquire_announce_lock: succeeds once the lock is free" "$rc" "0"
+
+# ── call-site pin ────────────────────────────────────────────────────
+# The function tests above call prepare_river_src directly, so they stay green
+# if the script stops calling it. Pin the call: it must appear at statement
+# position (column 0, not commented out, not stubbed to `true`), before the
+# first build, with the lock taken first.
+call_line=$(grep -nE '^prepare_river_src( \|\| exit 1)?$' "$ANNOUNCE_SH" | head -1 | cut -d: -f1 || true)
+lock_line=$(grep -nE '^acquire_announce_lock( \|\| exit 1)?$' "$ANNOUNCE_SH" | head -1 | cut -d: -f1 || true)
+build_line=$(grep -nE '^if ! build_riverctl' "$ANNOUNCE_SH" | head -1 | cut -d: -f1 || true)
+check "call site: prepare_river_src is called at statement position" "$([[ -n "$call_line" ]] && echo yes)" "yes"
+check "call site: prepare_river_src exits the script on failure" \
+    "$(sed -n "${call_line:-0}p" "$ANNOUNCE_SH")" "prepare_river_src || exit 1"
+check "call site: prepare_river_src runs before the first build" \
+    "$([[ -n "$call_line" && -n "$build_line" && "$call_line" -lt "$build_line" ]] && echo yes)" "yes"
+check "call site: the lock is taken before prepare_river_src" \
+    "$([[ -n "$lock_line" && -n "$call_line" && "$lock_line" -lt "$call_line" ]] && echo yes)" "yes"
+# No top-level (column 0) cd into the source dir may precede the call.
+first_cd=$(awk '/^cd .*RIVER_SRC_DIR/ {print NR; exit}' "$ANNOUNCE_SH" || true)
+check "call site: no top-level cd into the source dir before the call" \
+    "$([[ -z "$first_cd" || "$first_cd" -gt "${call_line:-0}" ]] && echo yes)" "yes"
 
 # ── result ───────────────────────────────────────────────────────────
 

@@ -74,8 +74,25 @@ sudo -n -u ian /usr/local/bin/announce-to-river.sh "<message>"
         │  (sudoers: `freenet-update ALL=(ian) NOPASSWD: ...`)
         ▼
 cargo run -p riverctl message send <ROOM_VK> "<message>"
+   (built from the dedicated worktree RIVER_SRC_DIR, refreshed to origin/main)
    via local Freenet node at http://127.0.0.1:7509/
 ```
+
+`announce-to-river.sh` never builds riverctl from a human's River checkout. On
+each run it takes a lock, fetches, and checks out RIVER_REF in a detached
+worktree it owns (a marker file records ownership; it refuses any other
+directory). Settings, via the unit's `Environment=` or
+`/etc/freenet-release-agent/announce.env`:
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `RIVER_REPO` | `$HOME/code/freenet/river/main` | River git repo to fetch through and add the worktree to. Its checkout and branch are never touched. A legacy `RIVER_DIR` is read as this when `RIVER_REPO` is unset. |
+| `RIVER_SRC_DIR` | `$HOME/.cache/river-announce-src` | The build worktree. Created and owned by the script; the first run does a cold riverctl build (about 3 minutes, `RIVER_BUILD_TIMEOUT` 1800s) and keeps a cargo `target/` here. |
+| `RIVER_REF` | `origin/main` | What to build. A failed fetch is logged at ERROR and the last fetched ref is used. |
+
+The release agent does not time the announce script out after its first second
+(it only checks for an early failed exit), so the cold build does not hit an
+agent-side limit.
 
 This endpoint is **opt-in via config** (`river_announce_command` and
 `river_announce_user` in `config.toml`). Gateways without a local
