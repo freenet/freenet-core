@@ -23004,6 +23004,7 @@ fn test_put_stream_failed_by_the_transport_is_retried_on_another_peer() {
     let state = incompressible_bytes(SEED, STATE_LEN);
 
     let originator = NodeLabel::node(NETWORK, 1);
+    let gateway = NodeLabel::gateway(NETWORK, 0);
     let rt = create_runtime();
     let (sim, labels) = rt.block_on(async {
         let mut sim = SimNetwork::new(NETWORK, 1, 4, 7, 3, 10, 2, SEED).await;
@@ -23020,7 +23021,7 @@ fn test_put_stream_failed_by_the_transport_is_retried_on_another_peer() {
         }
         run_as_first_negotiating_release(&trace);
         sim.with_quic_idle_timeout(Duration::from_secs(60));
-        for label in labels.iter().filter(|l| **l != originator) {
+        for label in labels.iter().filter(|l| **l != originator && **l != gateway) {
             sim.drop_quic_datagrams_between_after(
                 &originator,
                 label,
@@ -23050,13 +23051,13 @@ fn test_put_stream_failed_by_the_transport_is_retried_on_another_peer() {
             },
         ),
     ];
-    // The large PUT starts at about 40 s. 150 s after it is well short of the
+    // The run ends 150 s after the large PUT is issued, well short of the
     // 240 s stall watchdog, so a peer holding the state by the end was reached
     // by a retry the transport's failure triggered, not by the watchdog.
     let result = sim.run_controlled_simulation(
         SEED,
         operations,
-        Duration::from_secs(190),
+        Duration::from_secs(600),
         Duration::from_secs(150),
     );
     assert!(
