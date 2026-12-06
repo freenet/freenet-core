@@ -2554,12 +2554,12 @@ async fn cache_contract_locally(
     // matches or we lack the contract code (issue #2306), skip the
     // PutQuery; step (3) decides what hosting side effects still run.
     let pre_write_gen = op_manager.ring.state_generation(&key);
-    let put_persisted = if state_matches {
+    let (put_persisted, put_state_changed) = if state_matches {
         tracing::debug!(
             %key,
             "get: local state matches, skipping redundant PutQuery"
         );
-        false
+        (false, false)
     } else if let Some(contract_code) = contract {
         match op_manager
             .notify_contract_handler(ContractHandlerEvent::PutQuery {
@@ -2572,8 +2572,9 @@ async fn cache_contract_locally(
             .await
         {
             Ok(ContractHandlerEvent::PutResponse {
-                new_value: Ok(_), ..
-            }) => true,
+                new_value: Ok(_),
+                state_changed,
+            }) => (true, state_changed),
             Ok(ContractHandlerEvent::PutResponse {
                 new_value: Err(err),
                 ..
@@ -2583,7 +2584,7 @@ async fn cache_contract_locally(
                     %err,
                     "get: PutQuery rejected by executor"
                 );
-                false
+                (false, false)
             }
             Ok(other) => {
                 tracing::warn!(
@@ -2591,7 +2592,7 @@ async fn cache_contract_locally(
                     ?other,
                     "get: PutQuery returned unexpected event"
                 );
-                false
+                (false, false)
             }
             Err(err) => {
                 tracing::warn!(
@@ -2599,7 +2600,7 @@ async fn cache_contract_locally(
                     %err,
                     "get: PutQuery failed"
                 );
-                false
+                (false, false)
             }
         }
     } else {
@@ -2609,7 +2610,7 @@ async fn cache_contract_locally(
             %key,
             "get: skipping local cache — contract code missing"
         );
-        false
+        (false, false)
     };
 
     // (3) A contract this node does not hold only starts hosting if the reply
@@ -2670,11 +2671,12 @@ async fn cache_contract_locally(
     )
     .await;
     if !admit.admitted {
-        // Concurrent race after `would_admit_offer`: if we persisted bytes for
-        // an offer that was then declined, reclaim only the generation this
-        // PutQuery wrote (`pre_write_gen + 1`) so a concurrent accepted write
-        // is never deleted.
-        if put_persisted {
+        // Concurrent race after `would_admit_offer`: only reclaim when this
+        // PutQuery actually mutated state (`put_state_changed`), targeting
+        // `pre_write_gen + 1`. If `state_changed` was false, `state_generation`
+        // did not advance, so reclaiming `pre_write_gen + 1` could delete a
+        // concurrent writer's fresh state.
+        if put_persisted && put_state_changed {
             let expected_gen = pre_write_gen.saturating_add(1);
             crate::operations::reclaim_evicted_contract(op_manager, key, expected_gen);
         }

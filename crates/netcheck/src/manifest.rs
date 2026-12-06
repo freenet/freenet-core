@@ -48,6 +48,11 @@ pub struct ContractRecord {
     /// (never at 0h or earlier windows).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub untouched_window: Option<String>,
+    /// True once this untouched durability cohort contract has been scheduled
+    /// for its one-shot retention fetch, so overlapping runs inside the same
+    /// retention window never fetch it a second time and warm its replicas.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub untouched_consumed: bool,
 }
 
 impl Manifest {
@@ -88,6 +93,33 @@ impl Manifest {
             }
         }
         out
+    }
+
+    /// Mark untouched durability contracts scheduled in this run as consumed
+    /// so overlapping runs within the same retention window never re-fetch them.
+    /// Returns `true` if any manifest record changed.
+    pub fn mark_untouched_consumed(&mut self, consumed: &[(String, ContractInstanceId)]) -> bool {
+        if consumed.is_empty() {
+            return false;
+        }
+        let mut changed = false;
+        for (run_id, contract_id) in consumed {
+            for run in &mut self.runs {
+                if run.run_id != *run_id {
+                    continue;
+                }
+                for rec in &mut run.contracts {
+                    if rec.id == *contract_id
+                        && rec.untouched_window.is_some()
+                        && !rec.untouched_consumed
+                    {
+                        rec.untouched_consumed = true;
+                        changed = true;
+                    }
+                }
+            }
+        }
+        changed
     }
 
     /// Append this run and prune anything past the keep horizon.
@@ -255,6 +287,7 @@ mod tests {
         let legacy: ContractRecord =
             serde_json::from_value(legacy_json).expect("legacy manifest record must deserialize");
         assert_eq!(legacy.untouched_window, None);
+        assert!(!legacy.untouched_consumed);
 
         let untouched = ContractRecord {
             id,
@@ -262,9 +295,22 @@ mod tests {
             size: 128,
             state_hash: "abc".to_string(),
             untouched_window: Some("7d".to_string()),
+            untouched_consumed: false,
         };
         let encoded = serde_json::to_string(&untouched).expect("serialize");
         let decoded: ContractRecord = serde_json::from_str(&encoded).expect("deserialize");
         assert_eq!(decoded.untouched_window.as_deref(), Some("7d"));
+        assert!(!decoded.untouched_consumed);
+
+        let mut manifest = Manifest {
+            runs: vec![RunRecord {
+                run_id: "r1".to_string(),
+                timestamp: NOW - 7 * 24 * HOUR,
+                contracts: vec![decoded],
+            }],
+        };
+        assert!(manifest.mark_untouched_consumed(&[("r1".to_string(), id)]));
+        assert!(manifest.runs[0].contracts[0].untouched_consumed);
+        assert!(!manifest.mark_untouched_consumed(&[("r1".to_string(), id)]));
     }
 }

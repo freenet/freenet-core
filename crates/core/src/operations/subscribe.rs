@@ -1146,7 +1146,7 @@ pub(super) async fn finalize_host_subscribe(
     // free a concurrent LOCAL renewal/re-root's dedup slot early and overwrite
     // its retry state → duplicate renewals / masked failures. It is correct only
     // in `finalize_originator_subscribe`, where the originator DID claim the slot.
-    ensure_subscribed_contract_hosted(op_manager, key, true).await;
+    ensure_subscribed_contract_hosted(op_manager, key, !originator_loopback).await;
     // Announce backstop, gated on have_body. `fetch_contract_if_missing`'s own
     // cache path already announces on a first-time store; `announce_contract_hosted`
     // is one-shot (dedup via `neighbor_hosting.rs`'s `my_contracts` DashSet), so a

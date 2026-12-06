@@ -89,17 +89,30 @@ struct PutOutcome {
     /// This run's successful PUTs, for the manifest. None when nothing was
     /// stored, so later runs never chase contracts that do not exist.
     record: Option<RunRecord>,
+    /// Historical untouched durability cohort contracts scheduled for their
+    /// one-shot fetch in this run, to be marked consumed in the manifest.
+    consumed_untouched: Vec<(String, ContractInstanceId)>,
     now: u64,
 }
 
 impl PutOutcome {
-    /// Record this run's PUTs in the manifest. On failure the error is noted
-    /// in the handoff and returned, for the caller to persist and report.
+    /// Record this run's PUTs and mark scheduled untouched cohort targets as
+    /// consumed in the manifest. On failure the error is noted in the handoff
+    /// and returned, for the caller to persist and report.
     fn record(&mut self, path: &Path) -> Result<()> {
-        let Some(record) = self.record.take() else {
-            return Ok(());
+        let consumed_changed = self
+            .manifest
+            .mark_untouched_consumed(&self.consumed_untouched);
+        self.consumed_untouched.clear();
+        let record_added = if let Some(record) = self.record.take() {
+            self.manifest.record_run(record, self.now);
+            true
+        } else {
+            false
         };
-        self.manifest.record_run(record, self.now);
+        if !consumed_changed && !record_added {
+            return Ok(());
+        }
         if let Err(e) = self.manifest.save(path) {
             let e = e.context(format!("recording this run in {}", path.display()));
             eprintln!("WARNING: {e:#}");
@@ -345,7 +358,7 @@ async fn put_phase(
     client::disconnect(&mut gw).await;
     eprintln!("{}/{} PUTs ok", put_ok.len(), run_contracts.len());
 
-    let targets = get_targets(&put_ok, &retention);
+    let (targets, consumed_untouched) = get_targets_and_consumed(&put_ok, &retention);
     let handoff = handoff_from(
         run_id.clone(),
         args.gateway_ws.clone(),
@@ -356,6 +369,7 @@ async fn put_phase(
     );
     Ok(PutOutcome {
         record: run_record(run_id, now, &put_ok),
+        consumed_untouched,
         handoff,
         manifest,
         now,
@@ -386,12 +400,15 @@ fn handoff_from(
 
 /// This run's own contracts (excluding untouched durability cohorts, which
 /// must have zero reads before their assigned retention window), then each
-/// retention window's contracts, in build order.
-fn get_targets(
+/// retention window's contracts, in build order. Also returns the
+/// `(run_id, ContractInstanceId)` pairs for untouched targets scheduled so the
+/// manifest marks them consumed and overlapping runs never re-fetch them.
+fn get_targets_and_consumed(
     put_ok: &[&contracts::RunContract],
     retention: &[(&'static str, &RunRecord)],
-) -> Vec<GetTarget> {
+) -> (Vec<GetTarget>, Vec<(String, ContractInstanceId)>) {
     let mut targets = Vec::new();
+    let mut consumed_untouched = Vec::new();
     for c in put_ok {
         if c.untouched_window.is_some() {
             continue;
@@ -408,7 +425,10 @@ fn get_targets(
         for rec in &run.contracts {
             let age = match rec.untouched_window.as_deref() {
                 None => (*window).to_string(),
-                Some(assigned) if assigned == *window => format!("{window}-untouched"),
+                Some(assigned) if assigned == *window && !rec.untouched_consumed => {
+                    consumed_untouched.push((run.run_id.clone(), rec.id));
+                    format!("{window}-untouched")
+                }
                 Some(_) => continue,
             };
             targets.push(GetTarget {
@@ -420,7 +440,15 @@ fn get_targets(
             });
         }
     }
-    targets
+    (targets, consumed_untouched)
+}
+
+#[cfg(test)]
+fn get_targets(
+    put_ok: &[&contracts::RunContract],
+    retention: &[(&'static str, &RunRecord)],
+) -> Vec<GetTarget> {
+    get_targets_and_consumed(put_ok, retention).0
 }
 
 /// Boot the ephemeral getter, wait for it to join the ring, and GET every
@@ -586,6 +614,7 @@ fn run_record(run_id: String, now: u64, put_ok: &[&contracts::RunContract]) -> O
                 size: c.state.as_ref().len(),
                 state_hash: blake3::hash(c.state.as_ref()).to_hex().to_string(),
                 untouched_window: c.untouched_window.clone(),
+                untouched_consumed: false,
             })
             .collect(),
     })
@@ -1035,6 +1064,7 @@ mod tests {
                     size: c.state.as_ref().len(),
                     state_hash: blake3::hash(c.state.as_ref()).to_hex().to_string(),
                     untouched_window: None,
+                    untouched_consumed: false,
                 })
                 .collect(),
         }
@@ -1088,7 +1118,7 @@ mod tests {
         let put_ok: Vec<&contracts::RunContract> = own.iter().collect();
         let rec = run_record("20261019-040000".to_string(), 0, &put_ok).expect("run record");
 
-        let targets = get_targets(&put_ok, &[("24h", &rec), ("7d", &rec)]);
+        let (targets, consumed) = get_targets_and_consumed(&put_ok, &[("24h", &rec), ("7d", &rec)]);
         let got: Vec<(&str, &str)> = targets
             .iter()
             .map(|t| (t.age.as_str(), t.label.as_str()))
@@ -1106,6 +1136,23 @@ mod tests {
                 ("7d-untouched", "20261019-040000/untouched-7d"),
             ],
             "untouched cohorts must never be read at 0h or at any window other than their own"
+        );
+        assert_eq!(consumed.len(), 2);
+
+        // Once marked consumed in the manifest, a second run in the same window
+        // must NOT schedule those untouched cohorts again.
+        let mut manifest = Manifest { runs: vec![rec] };
+        assert!(manifest.mark_untouched_consumed(&consumed));
+        let (second_targets, second_consumed) = get_targets_and_consumed(
+            &put_ok,
+            &[("24h", &manifest.runs[0]), ("7d", &manifest.runs[0])],
+        );
+        assert!(second_consumed.is_empty());
+        assert!(
+            second_targets
+                .iter()
+                .all(|t| !t.age.ends_with("-untouched")),
+            "consumed untouched targets must not be re-fetched on overlapping runs: {second_targets:?}"
         );
     }
 
@@ -1309,6 +1356,7 @@ mod tests {
             ),
             manifest: Manifest::default(),
             record: run_record("20261026-040000".to_string(), 1_800_000_000, &put_ok),
+            consumed_untouched: Vec::new(),
             now: 1_800_000_000,
         };
         let dir = tempfile::tempdir().expect("tempdir");

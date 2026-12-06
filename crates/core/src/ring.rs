@@ -2916,6 +2916,12 @@ impl Ring {
                 .iter()
                 .map(|b| b.total())
                 .sum();
+            let forwarded_get_not_hosted_by_bucket: String = hosting_obs
+                .unhosted_forwarded_get_buckets
+                .iter()
+                .map(|b| format!("{}/{}", b.found, b.total()))
+                .collect::<Vec<_>>()
+                .join(",");
             tracing::info!(
                 failure_events = snapshot.failure_events,
                 success_events = snapshot.success_events,
@@ -2972,6 +2978,8 @@ impl Ring {
                 hosting_eviction_observations_total = eviction_observations_total,
                 hosting_forwarded_get_not_hosted_found = forwarded_get_not_hosted_found,
                 hosting_forwarded_get_not_hosted_total = forwarded_get_not_hosted_total,
+                hosting_forwarded_get_not_hosted_by_bucket =
+                    %forwarded_get_not_hosted_by_bucket,
                 "router_snapshot"
             );
 

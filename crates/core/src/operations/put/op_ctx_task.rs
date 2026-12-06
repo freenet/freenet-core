@@ -3544,6 +3544,29 @@ where
                 (hop.upstream_loc, hop.own_loc, hop.next_hop_loc);
             let peer = hop.peer;
             if hop.terminate {
+                // Ring drift between Step 0 (offer declined) and Step 2 (became
+                // terminus): store unconditionally BEFORE replication so we
+                // validate and merge locally before replicating onward and
+                // never report local success without holding the copy.
+                let (merged_value, store_skipped, terminus) = if offer_declined {
+                    let (v, _, skipped, t) = relay_put_store_or_skip(
+                        op_manager,
+                        incoming_tx,
+                        key,
+                        &value,
+                        &contract,
+                        related_contracts.clone(),
+                        htl,
+                        originator_loopback,
+                        upstream_addr,
+                        entered,
+                        crate::ring::AdmissionPolicy::Unconditional,
+                    )
+                    .await?;
+                    (v, skipped, t)
+                } else {
+                    (merged_value, store_skipped, terminus)
+                };
                 // Finalize the operation at this closest-seen node (#4363
                 // placement) but STILL replicate the contract one hop onward so
                 // the UPDATE broadcast tree stays connected (#4509 convergence).
@@ -3579,28 +3602,6 @@ where
                     replicate_to,
                     replicate_sent,
                 );
-                // Ring drift between Step 0 (offer declined) and Step 2 (became
-                // terminus): store unconditionally now so a terminus never
-                // reports local success without holding the copy.
-                let (merged_value, store_skipped, terminus) = if offer_declined {
-                    let (v, _, skipped, t) = relay_put_store_or_skip(
-                        op_manager,
-                        incoming_tx,
-                        key,
-                        &value,
-                        &contract,
-                        related_contracts.clone(),
-                        htl,
-                        originator_loopback,
-                        upstream_addr,
-                        entered,
-                        crate::ring::AdmissionPolicy::Unconditional,
-                    )
-                    .await?;
-                    (v, skipped, t)
-                } else {
-                    (merged_value, store_skipped, terminus)
-                };
                 // A hop that skipped its store holds no copy: it replicated
                 // above, and reports the skip upstream rather than success.
                 let merged_value = terminus.finish(merged_value, store_skipped).await?;
@@ -5263,7 +5264,7 @@ async fn relay_put_store_locally(
     // this write's generation (`pre_write_gen + 1`) and can never delete a
     // concurrent writer's state (#6636).
     let pre_write_gen = op_manager.ring.state_generation(&key);
-    let (merged_value, _state_changed) = match super::put_contract(
+    let (merged_value, state_changed) = match super::put_contract(
         op_manager,
         key,
         value.clone(),
@@ -5354,11 +5355,15 @@ async fn relay_put_store_locally(
     )
     .await;
     if !admit.admitted {
-        // Concurrent race after `would_admit_offer`: reclaim only this write's
-        // generation (`pre_write_gen + 1`) so a concurrent writer's state is
-        // never deleted.
-        let expected_gen = pre_write_gen.saturating_add(1);
-        crate::operations::reclaim_evicted_contract(op_manager, key, expected_gen);
+        // Concurrent race after `would_admit_offer`: only reclaim when this
+        // `put_contract` actually mutated state (`state_changed`), targeting
+        // `pre_write_gen + 1`. When `state_changed` is false, `state_generation`
+        // did not advance, so reclaiming `pre_write_gen + 1` could delete a
+        // concurrent writer's state.
+        if state_changed {
+            let expected_gen = pre_write_gen.saturating_add(1);
+            crate::operations::reclaim_evicted_contract(op_manager, key, expected_gen);
+        }
         return Ok((merged_value, false));
     }
 

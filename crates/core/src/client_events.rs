@@ -4278,7 +4278,7 @@ mod pre_join_and_logging_tests {
     /// NOT touch hosting (`client_read_count` stays 0 and `local_client_access`
     /// stays false), while a locally served hit increments `client_read_count`
     /// by 1 and marks `local_client_access`.
-    #[tokio::test(flavor = "current_thread")]
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn local_get_miss_does_not_touch_hosting_while_local_hit_does() {
         let contract = test_contract();
         let key = contract.key();
@@ -4312,8 +4312,13 @@ mod pre_join_and_logging_tests {
                 blocking_subscribe: false,
             })),
         );
-        let _miss_fut = process_open_request(req_miss, miss_op.clone(), None).await;
-        drop(_miss_fut);
+        let miss_res = process_open_request(req_miss, miss_op.clone(), None)
+            .await
+            .await;
+        assert!(
+            !matches!(miss_res, Ok(Some(_))),
+            "connected node without local interest must not serve locally, got {miss_res:?}"
+        );
         let miss_entry = miss_op
             .ring
             .hosted_entry_for_test(&key)
