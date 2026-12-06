@@ -102,6 +102,7 @@ fn bump(i: usize) {
 }
 
 const MAX_ROUNDS: usize = 256;
+const MAX_ROUND_SAMPLES: usize = 512;
 const SENDS_KEPT: usize = 8192;
 const MIN_ROUND_WIDTH: Duration = Duration::from_millis(10);
 
@@ -111,7 +112,8 @@ struct Round {
     width: Duration,
     sent: u32,
     acked: u32,
-    low: u32,
+    /// RTT samples of this round in microseconds (first `MAX_ROUND_SAMPLES`).
+    rtts: Vec<u32>,
     lost: u32,
     excused: u32,
     judged: bool,
@@ -129,6 +131,8 @@ pub(crate) struct FloorGate {
     srtt: Option<Duration>,
     /// 1 s chunks of the minimum RTT, oldest first.
     min_chunks: VecDeque<(Instant, Duration)>,
+    /// `(judged at, median RTT in microseconds)` of recent rounds.
+    medians: VecDeque<(Instant, u32)>,
     rounds: VecDeque<Round>,
     /// Exponentially forgotten packets sent and lost over empty rounds.
     e_sent: f64,
@@ -147,6 +151,7 @@ impl FloorGate {
             mtu,
             srtt: None,
             min_chunks: VecDeque::new(),
+            medians: VecDeque::new(),
             rounds: VecDeque::new(),
             e_sent: 0.0,
             e_lost: 0.0,
@@ -219,7 +224,14 @@ impl FloorGate {
         let lag = srtt * knob(&FINAL_LAG_RTTS).max(1) as u32;
         let decay = knob(&DECAY_PERMILLE).min(1000) as f64 / 1000.0;
         let min_samples = knob(&MIN_ROUND_SAMPLES) as u32;
-        let frac = knob(&EMPTY_FRAC_PERMILLE);
+        let min_rtt_thr = self
+            .min_chunks
+            .iter()
+            .map(|(_, m)| *m)
+            .min()
+            .map_or(Duration::from_micros(knob(&THR_MIN_US)), |m| {
+                self.threshold(m)
+            });
         let mut folded_empty = false;
         for r in self.rounds.iter_mut() {
             if r.judged {
@@ -229,19 +241,36 @@ impl FloorGate {
                 break;
             }
             r.judged = true;
+            let enough = r.acked >= min_samples && !r.rtts.is_empty();
+            let median = if enough {
+                let mid = r.rtts.len() / 2;
+                *r.rtts.select_nth_unstable(mid).1
+            } else {
+                0
+            };
+            // The reference is the lowest round median over the window, this
+            // round included, so a steady jitter floor moves it with the
+            // round's own median and cancels.
+            let window = Duration::from_secs(knob(&WINDOW_S).max(1));
+            while self
+                .medians
+                .front()
+                .is_some_and(|(t, _)| now.saturating_duration_since(*t) > window)
+            {
+                self.medians.pop_front();
+            }
+            if enough {
+                self.medians.push_back((now, median));
+            }
+            let ref_median = self.medians.iter().map(|(_, m)| *m).min().unwrap_or(median);
+            let thr = min_rtt_thr.as_micros() as u32;
             if knob(&DEBUG) == 1 {
                 eprintln!(
-                    "FGDBG t={:?} sent={} acked={} low={} lost={} min={:?}",
-                    now.saturating_duration_since(r.start),
-                    r.sent,
-                    r.acked,
-                    r.low,
-                    r.lost,
-                    self.min_chunks.iter().map(|c| c.1).min()
+                    "FGDBG sent={} acked={} med={} ref={} lost={}",
+                    r.sent, r.acked, median, ref_median, r.lost
                 );
             }
-            let empty =
-                r.acked >= min_samples && u64::from(r.low) * 1000 >= frac * u64::from(r.acked);
+            let empty = enough && median <= ref_median.saturating_add(thr);
             if empty {
                 self.e_sent = self.e_sent * decay + f64::from(r.sent);
                 self.e_lost = self.e_lost * decay + f64::from(r.lost);
@@ -312,7 +341,7 @@ impl Controller for FloorGate {
                 width,
                 sent: 1,
                 acked: 0,
-                low: 0,
+                rtts: Vec::new(),
                 lost: 0,
                 excused: 0,
                 judged: false,
@@ -338,11 +367,13 @@ impl Controller for FloorGate {
         self.srtt = Some(rtt.get());
         let sample = now.saturating_duration_since(sent);
         self.note_rtt(now, sample);
-        if let (Some(min), Some(i)) = (self.min_rtt(), self.round_index(sent)) {
-            let low = sample <= min + self.threshold(min);
+        if let Some(i) = self.round_index(sent) {
             let r = &mut self.rounds[i];
             r.acked += 1;
-            r.low += u32::from(low);
+            if r.rtts.len() < MAX_ROUND_SAMPLES {
+                r.rtts
+                    .push(sample.as_micros().min(u128::from(u32::MAX)) as u32);
+            }
         }
         self.sample(sent, false);
         self.inner.on_ack(now, sent, bytes, app_limited, rtt);
@@ -435,6 +466,7 @@ impl Controller for FloorGate {
             mtu: self.mtu,
             srtt: self.srtt,
             min_chunks: self.min_chunks.clone(),
+            medians: self.medians.clone(),
             rounds: self.rounds.clone(),
             e_sent: self.e_sent,
             e_lost: self.e_lost,

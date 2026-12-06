@@ -27,6 +27,14 @@ policer)
   for c in floor gatepr cubic; do
     run policer_${c} quic_lab_cold LAB_CONTROLLER=$c LAB_AQM=policer LAB_POLICER_KBPS=10000 LAB_POLICER_BURST=65536 LAB_DELAYS_MS=25 LAB_SIZES_KIB=8192 LAB_REPS=$REPS LAB_LIMIT_S=${LIMIT:-120}
   done;;
+jitter)
+  for loss in 0.02 0.05; do for c in floor gatepr cubic; do
+    run jitter_${c}_l${loss} quic_lab_cold LAB_CONTROLLER=$c LAB_JITTER_MS=10 LAB_LOSS=$loss LAB_DELAYS_MS=25 LAB_SIZES_KIB=8192 LAB_REPS=$REPS LAB_LIMIT_S=${LIMIT:-120}
+  done; done
+  for c in floor gatepr cubic; do
+    run jitter_policer_${c} quic_lab_cold LAB_CONTROLLER=$c LAB_JITTER_MS=10 LAB_AQM=policer LAB_POLICER_KBPS=10000 LAB_POLICER_BURST=65536 LAB_DELAYS_MS=25 LAB_SIZES_KIB=8192 LAB_REPS=$REPS LAB_LIMIT_S=${LIMIT:-120}
+    run jitter_codel_${c} quic_lab_burst LAB_CONTROLLER=$c LAB_JITTER_MS=10 LAB_AQM=codel LAB_RATE_MBIT=5 LAB_DELAY_MS=62 LAB_QUEUE_KIB=256 LAB_CONNS=1 LAB_STREAM_KIB=8192 LAB_REPS=$REPS
+  done;;
 clean)
   for d in 25 75; do for c in floor gatepr cubic; do
     run clean_${c}_d${d} quic_lab_cold LAB_CONTROLLER=$c LAB_DELAYS_MS=$d LAB_SIZES_KIB=1024,8192 LAB_REPS=$REPS
