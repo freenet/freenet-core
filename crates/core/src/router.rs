@@ -2670,7 +2670,7 @@ impl Router {
                 );
                 let unit = response_time
                     .filter(|t| t.is_finite() && *t > 0.0)
-                    .unwrap_or_else(|| loss.rtt.as_secs_f64())
+                    .unwrap_or(loss.rtt.as_secs_f64())
                     .max(LOSS_COST_MIN_RESPONSE_TIME_SECS);
                 extra / unit
             }

@@ -1019,7 +1019,7 @@ impl TopologyManager {
 
             let key = (!self.is_lossy(&c.peer), effective_value);
             if let Some((_, worst_key)) = worst {
-                if key.0 < worst_key.0 || (key.0 == worst_key.0 && key.1 < worst_key.1) {
+                if key.0.cmp(&worst_key.0).then(key.1.total_cmp(&worst_key.1)) == Ordering::Less {
                     worst = Some((c.peer.clone(), key));
                 }
             } else {
@@ -3347,7 +3347,9 @@ mod tests {
                     "the replacement targets the same location"
                 );
             }
-            other => panic!("expected a loss swap, got {other:?}"),
+            other @ (TopologyAdjustment::AddConnections(_)
+            | TopologyAdjustment::RemoveConnections(_)
+            | TopologyAdjustment::NoChange) => panic!("expected a loss swap, got {other:?}"),
         }
         assert_eq!(loss_swaps(&quality), 1);
         assert_eq!(
