@@ -3413,20 +3413,29 @@ where
         Vec::new()
     };
     let hop_ctx = PutHopCtx::new(op_manager, &key, upstream_addr);
-    let will_finalize_locally = probe_put_will_finalize_locally(
+    // Only run the pre-store terminus probe on transit relays whose hosting
+    // cache is currently full of subscribed incumbents (`!would_admit_offer`).
+    // Originators and in-use contracts always admit unconditionally; normal
+    // unsaturated relays pass `Offer` without touching the router twice (avoiding
+    // double-counting router selection stats or shifting RNG streams), and any
+    // concurrent race where a terminus declines an offer is caught by the
+    // `if offer_declined` unconditional store fallback in Step 2.
+    let admission_policy = if originator_loopback || op_manager.ring.contract_in_use(&key) {
+        crate::ring::AdmissionPolicy::Unconditional
+    } else if op_manager.ring.would_admit_offer(&key, value.size() as u64) {
+        crate::ring::AdmissionPolicy::Offer
+    } else if probe_put_will_finalize_locally(
         op_manager,
         &key,
         htl,
         &new_skip_list,
         &first_hop_exclusions,
         &hop_ctx,
-    );
-    let admission_policy =
-        if originator_loopback || will_finalize_locally || op_manager.ring.contract_in_use(&key) {
-            crate::ring::AdmissionPolicy::Unconditional
-        } else {
-            crate::ring::AdmissionPolicy::Offer
-        };
+    ) {
+        crate::ring::AdmissionPolicy::Unconditional
+    } else {
+        crate::ring::AdmissionPolicy::Offer
+    };
 
     // ── Step 1: Store contract locally (subject to admission policy) ────────
     // Originator-loopback (a local client's own PUT, signaled explicitly by
