@@ -2461,9 +2461,11 @@ impl Router {
             // Additive for now: transfer rate is the same unbounded multiplicative-scale
             // quantity as response time and is a strong candidate for multiplicative too,
             // but current telemetry lacks the per-distance payload data to validate it.
-            transfer_rate_estimator: IsotonicEstimator::new(
+            // Holds its edge values beyond the sampled distances: a linear
+            // extrapolation reaches zero and prices the peer unroutable (#6643).
+            transfer_rate_estimator: IsotonicEstimator::new_holding_edges(
                 transfer_rates,
-                EstimatorType::Negative,
+                AdjustmentMode::Additive,
             ),
             mean_transfer_size,
             consider_n_closest_peers: DEFAULT_CONSIDER_N_CLOSEST_PEERS,
@@ -2499,9 +2501,8 @@ impl Router {
                 .map(|(k, v)| {
                     (
                         k,
-                        IsotonicEstimator::new_fit_on_read(
+                        IsotonicEstimator::new_fit_on_read_holding_edges(
                             v,
-                            EstimatorType::Negative,
                             AdjustmentMode::Additive,
                         ),
                     )
@@ -2726,9 +2727,8 @@ impl Router {
                         self.per_op_transfer_rate
                             .entry(ot)
                             .or_insert_with(|| {
-                                IsotonicEstimator::new_fit_on_read(
+                                IsotonicEstimator::new_fit_on_read_holding_edges(
                                     std::iter::empty(),
-                                    EstimatorType::Negative,
                                     AdjustmentMode::Additive,
                                 )
                             })
@@ -2823,6 +2823,17 @@ impl Router {
     #[cfg(test)]
     pub(crate) fn failure_window_for_test(&self) -> Vec<(Option<std::net::SocketAddr>, f64)> {
         self.failure_estimator
+            .raw_events_for_test()
+            .map(|e| (e.peer.socket_addr(), e.result))
+            .collect()
+    }
+
+    /// `(peer address, bytes per second)` for every sample in the transfer-rate
+    /// estimator's window. Test-only: lets a driver test assert WHICH peer a
+    /// timed transfer was credited to, and at what rate.
+    #[cfg(test)]
+    pub(crate) fn transfer_samples_for_test(&self) -> Vec<(Option<std::net::SocketAddr>, f64)> {
+        self.transfer_rate_estimator
             .raw_events_for_test()
             .map(|e| (e.peer.socket_addr(), e.result))
             .collect()
@@ -6090,10 +6101,14 @@ mod tests {
         // Since #6643 a transfer-speed fit holds its edge value beyond the
         // sampled range, so this scenario no longer reaches a zero raw
         // estimate by extrapolation (it used to, for every candidate beyond the
-        // farthest sampled transfer). The floor itself is still pinned by
-        // `a_degenerate_isotonic_transfer_speed_is_floored` and the isotonic
-        // fallback test above; here the point is that candidates are priced
-        // from a positive estimate, and that there were some.
+        // farthest sampled transfer). The floor itself is still exercised on
+        // the routing path by `a_floored_transfer_speed_never_ranks_a_slower_peer_above_a_faster_one`
+        // and `a_floored_transfer_speed_ranks_monotonically_across_distances`
+        // (a per-peer adjustment drives the raw estimate to zero), by the
+        // isotonic fallback test above, and by
+        // `a_degenerate_isotonic_transfer_speed_is_floored`; here the point is
+        // that candidates are priced from a positive estimate, and that there
+        // were some.
         assert!(
             estimated > 0,
             "the cold stage must have transfer estimates, or this proves nothing"

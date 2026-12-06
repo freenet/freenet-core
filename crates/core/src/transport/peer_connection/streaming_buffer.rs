@@ -1639,6 +1639,23 @@ mod tests {
         assert_eq!(buffer.arrival_span(), Some(Duration::from_millis(750)));
     }
 
+    /// Fragments may land in any order: the span still ends at the insert that
+    /// completes the bytes, not at the highest-numbered fragment.
+    #[test]
+    fn arrival_span_with_out_of_order_fragments() {
+        let clock = VirtualTime::new();
+        let data = Bytes::from(vec![7u8; 3000]);
+        let buffer = LockFreeStreamBuffer::new_with_time_source(3000, clock.clone());
+        clock.advance(Duration::from_millis(10));
+        buffer.insert(3, data.slice(2000..3000)).unwrap();
+        clock.advance(Duration::from_millis(100));
+        buffer.insert(1, data.slice(0..1000)).unwrap();
+        assert_eq!(buffer.arrival_span(), None);
+        clock.advance(Duration::from_millis(200));
+        buffer.insert(2, data.slice(1000..2000)).unwrap();
+        assert_eq!(buffer.arrival_span(), Some(Duration::from_millis(300)));
+    }
+
     // ==================== Progressive Reclamation Tests ====================
 
     #[test]

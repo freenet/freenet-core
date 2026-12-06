@@ -35,12 +35,19 @@
 //! them moved; no time-to-response or transfer-speed estimate changed.
 //!
 //! `production_like.txt` was regenerated once more, for #6643: a descending
-//! (transfer-speed) isotonic fit now holds its edge value beyond the sampled
-//! distance range instead of extrapolating to zero. Decisions before 440 are
-//! unchanged. From 440 on (after the transfer-speed estimate first answers) the
-//! hash changes, since it covers the speed and cost bits, and in decisions 504,
-//! 512, 528, 544 and 576 the top-5 order changes. The other four scenario files
-//! are byte-identical.
+//! (transfer-speed) isotonic fit now holds its value past its last point
+//! instead of extrapolating to zero, and the peer adjustments are trained
+//! against that same curve. Decisions before 440 are unchanged. From 440 on
+//! (after the transfer-speed estimate first answers) the hash changes, since it
+//! covers the speed and cost bits, but the top-5 order in every compared
+//! decision is unchanged; the other four scenario files are byte-identical.
+//! Compared with the build before the change (`FREENET_ROUTER_GOLDEN_TRACE`),
+//! the full ranking differs in 127 of this scenario's 368 prediction-based
+//! decisions and the top 5 in five of them, all in the uncompared window. In
+//! each of those five the peer that moved down is one whose own speed estimate
+//! fell, while the peer that moved up kept its estimate and has the lower
+//! failure probability; costs differ by 1-2%. They are not a promotion of
+//! faster peers.
 //!
 //! Each line compared covers the full ranked candidate list: which peer sits
 //! at each position, its distance, and the bits of every estimate the router
