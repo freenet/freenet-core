@@ -537,6 +537,13 @@ impl IncomingStream {
         self.0.assemble().await
     }
 
+    /// How long the stream took to arrive, first piece to last, once it has
+    /// fully arrived; `None` before that. Measured by the transport as the
+    /// pieces land, so it does not depend on when a consumer attached.
+    pub fn arrival_span(&self) -> Option<std::time::Duration> {
+        self.0.arrival_span()
+    }
+
     /// An independent reader of the same stream, e.g. to pipe it onward while
     /// also assembling it locally.
     pub fn fork(&self) -> Self {

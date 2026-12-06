@@ -5704,6 +5704,30 @@ async fn resolve_relay_code_hash_outcome(
     }
 }
 
+/// The route outcome a relay records for the downstream peer that served a
+/// streamed GET reply it piped upstream.
+///
+/// A stream that assembled in full yields a timed `Success`, so relays feed the
+/// transfer-speed model the way the originator does; without it 97% of nodes had
+/// no speed sample and ranked next hops by failure rate alone (#6643). An empty
+/// payload or a zero interval has no rate, and keeps the untimed credit.
+fn relay_stream_route_outcome(
+    stream_assembled: bool,
+    time_to_response_start: std::time::Duration,
+    total_size: u64,
+    transfer_time: std::time::Duration,
+) -> crate::router::RouteOutcome {
+    if stream_assembled && total_size > 0 && !transfer_time.is_zero() {
+        crate::router::RouteOutcome::Success {
+            time_to_response_start,
+            payload_size: total_size as usize,
+            payload_transfer_time: transfer_time,
+        }
+    } else {
+        crate::router::RouteOutcome::SuccessUntimed
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn drive_relay_get_inner<CB>(
     op_manager: &Arc<OpManager>,
@@ -6509,8 +6533,18 @@ where
         // Telemetry only (`downstream_wait_ms`): not read by any decision, so
         // not simulation-visible.
         let wait_started = tokio::time::Instant::now();
+        // The node's time source (virtual in simulation), for the route
+        // sample: tokio's clock does not advance with simulated wire time.
+        let attempt_sent_at = op_manager.ring.time_source.now();
         let round_trip =
             tokio::time::timeout(attempt_timeout, ctx.send_to_and_await(peer_addr, request)).await;
+        // Request sent to reply received, for the timed route sample a
+        // streamed reply may yield below, read as the reply arrives.
+        let reply_latency = op_manager
+            .ring
+            .time_source
+            .now()
+            .saturating_duration_since(attempt_sent_at);
         downstream_wait_ms =
             downstream_wait_ms.saturating_add(wait_started.elapsed().as_millis() as u64);
 
@@ -6990,7 +7024,15 @@ where
                 //    and continue — the pipe already succeeded. The returned
                 //    bool (state-present-after) gates Step 7's registration.
                 let mut payload_for_another_key = false;
-                let state_present = match handle.assemble().await {
+                let assembly_result = handle.assemble().await;
+                // First fragment to last, as the stream's own buffer recorded
+                // them. Not claim-to-assembled: the header can be handled after
+                // the fragments have arrived (the claim then finds a finished
+                // stream and measures 0), and the cache work below is not
+                // transfer time.
+                let transfer_time = handle.arrival_span().unwrap_or_default();
+                let stream_assembled = assembly_result.is_ok();
+                let state_present = match assembly_result {
                     Ok(bytes) => match bincode::deserialize::<GetStreamingPayload>(&bytes) {
                         Ok(payload) if !reply_key_matches_request(&instance_id, &payload.key) => {
                             tracing::warn!(
@@ -7070,11 +7112,23 @@ where
                 if payload_for_another_key {
                     recorder.record_attempt(Some(&peer), AttemptFailure::WrongReply, true);
                 } else {
+                    // A fully assembled stream is a transfer-speed sample for
+                    // the downstream peer: `total_size` bytes in `transfer_time`
+                    // as measured here. A stream that did not assemble keeps
+                    // the untimed credit it always had (no measurement to
+                    // record; the failure paths above are unchanged).
+                    let outcome = relay_stream_route_outcome(
+                        stream_assembled,
+                        reply_latency,
+                        total_size,
+                        transfer_time,
+                    );
+                    eprintln!();
                     crate::operations::record_relay_route_event(
                         op_manager,
                         peer.clone(),
                         crate::ring::Location::from(&instance_id),
-                        crate::router::RouteOutcome::SuccessUntimed,
+                        outcome,
                         crate::node::network_status::OpType::Get,
                     );
                 }
@@ -7584,9 +7638,62 @@ mod tests {
             .expect("the streaming credit is decided by the payload comparison");
         assert!(
             relay[stream_credit..].contains("AttemptFailure::WrongReply")
-                && relay[stream_credit..].contains("RouteOutcome::SuccessUntimed"),
-            "a mismatching payload is labelled WrongReply, a matching one credited"
+                && relay[stream_credit..].contains("relay_stream_route_outcome("),
+            "a mismatching payload is labelled WrongReply, a matching one credited \
+             through the shared timed-outcome helper (#6643)"
         );
+        // The helper is what records the speed sample: timed only for a fully
+        // assembled stream, untimed otherwise. Measured at the relay, not
+        // re-derived from the originator's figures.
+        let helper = strip_comments(extract_fn_body(src, "fn relay_stream_route_outcome("));
+        assert!(
+            helper.contains("stream_assembled")
+                && helper.contains("RouteOutcome::Success {")
+                && helper.contains("RouteOutcome::SuccessUntimed"),
+            "relay_stream_route_outcome must time only an assembled stream"
+        );
+        assert!(
+            relay.contains("handle.arrival_span()")
+                && relay.contains(".saturating_duration_since(attempt_sent_at);"),
+            "the relay must time the stream from its own arrival span (#6643)"
+        );
+    }
+
+    /// #6643: a relay credits a fully assembled stream with a timed `Success`
+    /// carrying the bytes and the transfer time it measured, and anything else
+    /// with the untimed credit it always had.
+    #[test]
+    fn relay_stream_outcome_is_timed_only_for_an_assembled_stream() {
+        use std::time::Duration;
+        let latency = Duration::from_millis(80);
+        let took = Duration::from_secs(2);
+        match relay_stream_route_outcome(true, latency, 1_000_000, took) {
+            RouteOutcome::Success {
+                time_to_response_start,
+                payload_size,
+                payload_transfer_time,
+            } => {
+                assert_eq!(time_to_response_start, latency);
+                assert_eq!(payload_size, 1_000_000);
+                assert_eq!(payload_transfer_time, took);
+            }
+            other @ (RouteOutcome::SuccessUntimed | RouteOutcome::Failure) => {
+                panic!("expected a timed Success, got {other:?}")
+            }
+        }
+        for (assembled, size, time) in [
+            (false, 1_000_000, took),
+            (true, 0, took),
+            (true, 1_000_000, Duration::ZERO),
+        ] {
+            assert!(
+                matches!(
+                    relay_stream_route_outcome(assembled, latency, size, time),
+                    RouteOutcome::SuccessUntimed
+                ),
+                "assembled={assembled} size={size} time={time:?} must stay untimed"
+            );
+        }
     }
 
     #[test]

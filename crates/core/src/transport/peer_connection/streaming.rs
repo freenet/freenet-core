@@ -493,6 +493,12 @@ impl StreamHandle {
         self.total_bytes
     }
 
+    /// How long the stream took to arrive, first fragment to last, once it
+    /// has fully arrived (see [`LockFreeStreamBuffer::arrival_span`]).
+    pub fn arrival_span(&self) -> Option<std::time::Duration> {
+        self.buffer.arrival_span()
+    }
+
     /// Returns true if all fragments have been received.
     pub fn is_complete(&self) -> bool {
         self.buffer.is_complete()
