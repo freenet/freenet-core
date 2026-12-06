@@ -1555,29 +1555,11 @@ impl Ring {
         }
     }
 
-    /// Periodic heartbeat: send `Interests { hashes }` to each connected peer.
-    ///
-    /// This prevents the death spiral where interest entries expire because no
-    /// broadcasts are flowing, which in turn prevents broadcasts from ever
-    /// flowing again. By periodically re-sending the full interest set, we
-    /// Periodic governance reaper loop. Ticks every
-    /// `GOVERNANCE_TICK_INTERVAL` and:
-    ///
-    ///   1. Calls `governance_tick(interval)` which snapshots live
-    ///      benefit, applies cost decay, and runs the MAD detector
-    ///      over the per-contract distribution.
-    ///   2. Logs each `ReaperDecision` at INFO level with the from→to
-    ///      state and reason. In `DryRun` mode (the default) this is
-    ///      the only effect; in `Enforce` mode the caller would also
-    ///      emit `EvictContract` events here. Enforce-mode wiring
-    ///      lands in a subsequent commit.
-    ///   3. Logs the network-norms summary (median, MAD, threshold,
-    ///      sample size) at DEBUG so a busy node doesn't spam INFO.
+    /// Periodic maintenance loop sweeping bounded ring maps on a 60s cadence.
     ///
     /// **Cancellation safety:** the loop's only `.await` points are the
     /// shutdown-raced `tokio::time::sleep` / `interval.tick()` (via
-    /// [`sleep_or_shutdown`]). No channel sends, no long-running operations —
-    /// Periodic maintenance loop sweeping bounded ring maps on a 60s cadence.
+    /// [`sleep_or_shutdown`]).
     async fn periodic_ring_cleanup_loop(ring: Arc<Self>) {
         // Initial delay derived from own ring location (not GlobalRng) so
         // deterministic simulation RNG streams are unaffected.
@@ -2123,13 +2105,29 @@ impl Ring {
             snapshot.hosting_evicted_unread_total = Some(hosting.evicted_unread_total);
             snapshot.hosting_evicted_unread_age_secs_sum =
                 Some(hosting.evicted_unread_age_secs_sum);
-            // Retired legacy eviction fields on `RouterSnapshotInfo`
-            // (`hosting_oom_valve_evictions_total`, `hosting_cost_evictions_total`,
+            // Mirror per-axis unified eviction counts onto the existing
+            // `RouterSnapshotInfo` fields so fleet-wide central telemetry sees
+            // resident-memory and ongoing-cost evictions alongside
+            // `hosting_budget_evictions_total` without breaking positional
+            // bincode compatibility (#6636). Retired legacy fields
+            // (`hosting_oom_valve_evictions_total`,
             // `hosting_idle_ttl_evictions_total`,
-            // `hosting_resident_overhead_evictions_total`,
             // `hosting_resident_overhead_eviction_deferrals_total`,
             // `hosting_resident_overhead_evicted_charged_bytes_total`) remain
-            // `None` for 1-release positional bincode wire compatibility (#6636).
+            // `None` for 1-release wire compatibility.
+            snapshot.hosting_resident_overhead_evictions_total =
+                Some(hosting.evictions_by_axis[hosting::ResourceAxis::ResidentMemBytes.index()]);
+            snapshot.hosting_cost_evictions_total = Some(
+                hosting.evictions_by_axis[hosting::ResourceAxis::UpdateCpuMicrosPerSec.index()]
+                    .saturating_add(
+                        hosting.evictions_by_axis
+                            [hosting::ResourceAxis::FanoutBandwidthBytesPerSec.index()],
+                    )
+                    .saturating_add(
+                        hosting.evictions_by_axis
+                            [hosting::ResourceAxis::UpdateMsgRatePerSec.index()],
+                    ),
+            );
             snapshot.hosting_subscribed_evictions_total = Some(hosting.subscribed_evictions_total);
             snapshot.hosting_resident_overhead_budget_bytes =
                 Some(hosting.resident_overhead_budget_bytes);
@@ -4116,6 +4114,11 @@ impl Ring {
         self.hosting_manager.unified_diagnostics()
     }
 
+    /// O(1) monotonic count of declined passive transit offers (no ring-buffer clones).
+    pub(crate) fn hosting_offer_declined_total(&self) -> u64 {
+        self.hosting_manager.offer_declined_total()
+    }
+
     #[cfg(test)]
     pub(crate) fn trigger_cost_eviction_for_test(&self, key: &ContractKey) -> usize {
         let mut snap = hosting::ContractCostSnapshot {
@@ -5557,7 +5560,7 @@ impl Ring {
         let disk_total_bytes = disk.map(|d| d.total_bytes);
         let raw_disk_budget = self.hosting_manager.disk_budget_bytes();
         let disk_budget_bytes = (raw_disk_budget != u64::MAX).then_some(raw_disk_budget);
-        let obs = self.hosting_manager.observation_snapshot();
+        let offer_declined_total = self.hosting_manager.offer_declined_total();
 
         ns::HostingSnapshot {
             budget_bytes: stats.budget_bytes,
@@ -5577,7 +5580,7 @@ impl Ring {
             resident_overhead_bytes: stats.resident_overhead_bytes,
             evictions_by_axis: stats.evictions_by_axis,
             shadow_prices: diag.shadow_prices,
-            offer_declined_total: obs.offer_declined_total,
+            offer_declined_total,
             alt_retrievability_samples: diag.alt_retrievability_samples,
             alt_retrievability_skill: diag.alt_retrievability_skill,
         }
@@ -8579,17 +8582,13 @@ mod k_closest_source_tests {
             "this test needs a host (or cgroup) with more than 512 MiB of memory to tell \
              capped from uncapped hosting sizing; found {host_ram} bytes"
         );
-        assert!(
-            expected_default
-                > crate::ring::hosting::resident_overhead_budget_for(
-                    desktop_cap,
-                    crate::ring::hosting::DEFAULT_RESIDENT_OVERHEAD_MEM_SHARE,
-                ),
-            "host-RAM hosting budget must exceed the desktop-capped value"
+        let desktop_capped_budget = crate::ring::hosting::resident_overhead_budget_for(
+            desktop_cap,
+            crate::ring::hosting::DEFAULT_RESIDENT_OVERHEAD_MEM_SHARE,
         );
         assert!(
-            ring.hosting_manager.resident_overhead_budget_bytes() > desktop_cap / 2,
-            "a desktop peer's hosting budget is still capped by the 512 MiB desktop profile"
+            ring.hosting_manager.resident_overhead_budget_bytes() > desktop_capped_budget,
+            "a desktop peer's hosting budget must not be capped by the 512 MiB desktop profile"
         );
         ring.trigger_shutdown();
     }
@@ -11780,6 +11779,11 @@ mod cost_pressure_seam_tests {
             ring_clone.update_live_bandwidth_limit(cap);
         }));
 
+        let initial_upstream = ring
+            .connection_manager
+            .topology_manager
+            .read()
+            .max_upstream_bandwidth_per_sec();
         let bw_axis = crate::ring::hosting::ResourceAxis::FanoutBandwidthBytesPerSec.index();
         assert_eq!(
             ring.unified_hosting_diagnostics().capacities[bw_axis],
@@ -11803,18 +11807,19 @@ mod cost_pressure_seam_tests {
             cap_2mib as f64
         );
 
-        // Clear the cap -> restores the 10 MiB/s default fan-out ceiling.
+        // Clear the cap -> restores the 10 MiB/s default fan-out ceiling and
+        // `TopologyManager`'s initial configured upstream default (not infinite).
         bw_control.set_limit(None).expect("clear cap");
         assert_eq!(
             ring.unified_hosting_diagnostics().capacities[bw_axis],
             crate::ring::hosting::DEFAULT_FANOUT_BANDWIDTH_CEILING_BYTES_PER_SEC
         );
-        assert!(
+        assert_eq!(
             ring.connection_manager
                 .topology_manager
                 .read()
-                .max_upstream_bandwidth_per_sec()
-                .is_infinite()
+                .max_upstream_bandwidth_per_sec(),
+            initial_upstream
         );
     }
 

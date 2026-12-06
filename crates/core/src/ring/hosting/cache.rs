@@ -29,12 +29,10 @@ use tokio::time::Instant;
 use super::decision::{
     DecisionItem, PostEvictionCostHistory, RESOURCE_AXIS_COUNT, ResourceAxis, ResourceVec,
     SubscriptionTier, evaluate_offer, item_net_score, plan_evictions, sanitize_resource_vec,
+    within_capacities,
 };
 use super::estimators::{AltRetrievabilityEstimator, ReadRatePriors, ReadRateState};
-use super::observation::{
-    DISTANCE_BUCKET_COUNT, DistanceBucketStats, EvictionObservation, EvictionObservationReason,
-    ForwardedGetOutcome,
-};
+use super::observation::{EvictionObservation, EvictionObservationReason};
 use crate::ring::Location;
 use crate::ring::interest::PeerKey;
 use crate::tracing::event_kind::{STATE_SIZE_BUCKET_COUNT, state_size_bucket};
@@ -67,6 +65,14 @@ pub const DEFAULT_HOSTING_DISK_PCT: f64 = 0.5;
 /// Default hard upper clamp for the aggregate disk budget (#4683): 32 GiB.
 /// Operator-overridable via `--max-hosting-disk`.
 pub const DEFAULT_MAX_HOSTING_DISK_BYTES: u64 = 32 * 1024 * 1024 * 1024;
+
+/// Minimum state-byte floor retained by `recompute_effective_budget` when
+/// non-state disk usage (`wasm_bytes + compile_cache_bytes`) alone approaches
+/// or exceeds `disk_budget`: 16 MiB (capped by `disk_budget` itself). Prevents
+/// a tight disk full of WASM/compile cache from collapsing the hard `DiskBytes`
+/// ceiling to `0` and wiping locally-subscribed Tier 2 contracts while still
+/// shedding bulk unsubscribed state aggressively.
+pub(crate) const MIN_STATE_DISK_FLOOR_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Default hosting state-storage ceiling before disk-tracker seeding (#6636).
 ///
@@ -612,6 +618,10 @@ pub struct HostingCache<T: TimeSource> {
     interest_bytes_provider: Option<InterestBytesProvider>,
     /// Ongoing resource-rate ceilings `[cpu_us/s, fanout_bw_B/s, update_msgs/s]`.
     cost_capacities: [f64; 3],
+    /// Incrementally maintained sum of `entry.last_cost_rates` across hosted
+    /// entries so slack admissions and sweeps return in O(1) without scanning
+    /// the full cache. Recomputed exactly on every `sweep_unified`.
+    tracked_cost_totals: [f64; 3],
     /// Latest aggregate ongoing cost usage `[cpu_us/s, fanout_bw_B/s, update_msgs/s]`.
     last_cost_usage: [f64; 3],
     /// Latest Lagrangian dual shadow prices across the 5 axes.
@@ -654,6 +664,7 @@ impl<T: TimeSource> HostingCache<T> {
                 DEFAULT_FANOUT_BANDWIDTH_CEILING_BYTES_PER_SEC,
                 DEFAULT_UPDATE_MSG_RATE_CEILING_PER_SEC,
             ],
+            tracked_cost_totals: [0.0; 3],
             last_cost_usage: [0.0; 3],
             last_shadow_prices: [0.0; RESOURCE_AXIS_COUNT],
             evictions_by_axis: [0; RESOURCE_AXIS_COUNT],
@@ -740,16 +751,11 @@ impl<T: TimeSource> HostingCache<T> {
         }
     }
 
-    /// Feed an unbiased `!was_hosted` forwarded-GET outcome into the monotone
-    /// PAV alternative-retrievability estimator `P_alt(d)`.
-    pub(crate) fn record_unhosted_forwarded_get(
-        &mut self,
-        distance: f64,
-        outcome: ForwardedGetOutcome,
-        buckets: &[DistanceBucketStats; DISTANCE_BUCKET_COUNT],
-    ) {
-        self.alt_retrievability
-            .observe_unhosted_and_refit(distance, outcome, buckets);
+    /// Replace the cached `AltRetrievabilityEstimator` snapshot (synced from
+    /// `HostingManager`'s independent lock on sweeps and tight offers so
+    /// forwarded GETs never contend on `hosting_cache.write()`).
+    pub(crate) fn set_alt_retrievability(&mut self, estimator: AltRetrievabilityEstimator) {
+        self.alt_retrievability = estimator;
     }
 
     /// Snapshot unified solver diagnostics (shadow prices, ceilings, skill, priors).
@@ -804,7 +810,8 @@ impl<T: TimeSource> HostingCache<T> {
             items.push(DecisionItem {
                 key: *key,
                 tier,
-                sub_count: local.saturating_add(downstream),
+                local_sub_count: local,
+                downstream_sub_count: downstream,
                 benefit,
                 costs,
                 protected: is_protected,
@@ -812,6 +819,21 @@ impl<T: TimeSource> HostingCache<T> {
             });
         }
         (items, sub_snapshot)
+    }
+
+    /// O(1) check whether every finite capacity ceiling currently has headroom
+    /// (allowing `run_unified_eviction` to skip building `DecisionItem`s and
+    /// scanning the hosted set in the common slack case).
+    #[inline]
+    fn aggregate_within_capacities(&self, capacities: &ResourceVec) -> bool {
+        let usage = [
+            self.current_bytes as f64,
+            self.resident_overhead_bytes() as f64,
+            self.tracked_cost_totals[0],
+            self.tracked_cost_totals[1],
+            self.tracked_cost_totals[2],
+        ];
+        within_capacities(&usage, capacities)
     }
 
     /// Run the single unified 5-axis eviction solver and execute selected evictions.
@@ -825,8 +847,12 @@ impl<T: TimeSource> HostingCache<T> {
     where
         G: Fn(&ContractKey) -> (usize, usize),
     {
-        let now = self.time_source.now();
         let capacities = self.capacities_vec();
+        if self.aggregate_within_capacities(&capacities) {
+            self.last_shadow_prices = [0.0; RESOURCE_AXIS_COUNT];
+            return Vec::new();
+        }
+        let now = self.time_source.now();
         let (items, sub_snapshot) = self.build_decision_items(
             now,
             own_location,
@@ -868,6 +894,13 @@ impl<T: TimeSource> HostingCache<T> {
             self.interest_bytes_total = self
                 .interest_bytes_total
                 .saturating_sub(entry.interest_bytes);
+            for (tot, &rate) in self
+                .tracked_cost_totals
+                .iter_mut()
+                .zip(&entry.last_cost_rates)
+            {
+                *tot = (*tot - rate.max(0.0)).max(0.0);
+            }
 
             // Remember ongoing cost rates in bounded post-eviction history so a
             // high-cost storm contract re-offered on transit is priced honestly.
@@ -954,8 +987,11 @@ impl<T: TimeSource> HostingCache<T> {
 
     /// Pre-check whether a passive transit [`AdmissionPolicy::Offer`] for
     /// `(key, size_bytes)` should be admitted under the unified 5-axis solver
-    /// without displacing any subscribed incumbent or strictly higher-value
+    /// without displacing any subscribed incumbent or equal-or-higher-value
     /// Tier 0 incumbent (#4735, #6636).
+    ///
+    /// Uses an O(1) single-item ceiling guard and an O(1) aggregate slack fast
+    /// path so normal slack admissions never scan the hosted map or allocate.
     pub fn would_admit_offer<G>(
         &self,
         key: &ContractKey,
@@ -971,25 +1007,53 @@ impl<T: TimeSource> HostingCache<T> {
         }
         let now = self.time_source.now();
         let capacities = self.capacities_vec();
+        let (prev_cpu, prev_bw, prev_msgs) = self.post_eviction_costs.lookup_decayed(key.id(), now);
+        let cand_costs = sanitize_resource_vec([
+            size_bytes as f64,
+            HOSTED_ENTRY_BYTES as f64,
+            prev_cpu,
+            prev_bw,
+            prev_msgs,
+        ]);
+
+        // O(1) §5.4 single-item feasibility guard.
+        for (&cap, &cost) in capacities.iter().zip(&cand_costs) {
+            if cap.is_finite() && cap >= 0.0 && cost > cap {
+                return false;
+            }
+        }
+
+        // O(1) slack fast path: if aggregate usage + candidate fits on all hard
+        // axes and every soft axis where `candidate` has positive cost, admit
+        // immediately without allocating or scanning the hosted set.
+        let disk_ok = !capacities[0].is_finite()
+            || capacities[0] < 0.0
+            || (self.current_bytes as f64 + cand_costs[0]) <= capacities[0];
+        let mem_ok = !capacities[1].is_finite()
+            || capacities[1] < 0.0
+            || (self.resident_overhead_bytes() as f64 + cand_costs[1]) <= capacities[1];
+        let soft_ok = (0..3).all(|i| {
+            let c = cand_costs[i + 2];
+            let cap = capacities[i + 2];
+            c <= 0.0 || !cap.is_finite() || cap < 0.0 || (self.tracked_cost_totals[i] + c) <= cap
+        });
+        if disk_ok && mem_ok && soft_ok {
+            return true;
+        }
+
         let (incumbents, _) =
             self.build_decision_items(now, own_location, subscriber_counts, None, false);
 
         let dist = Self::ring_distance(own_location, key);
         let cold_lambda = ReadRateState::cold_start_rate_per_sec(&self.read_rate_priors);
         let benefit = cold_lambda * self.alt_retrievability.loss_weight(dist);
-        let (prev_cpu, prev_bw, prev_msgs) = self.post_eviction_costs.lookup_decayed(key.id(), now);
         let candidate = DecisionItem {
             key: *key,
             tier: SubscriptionTier::Unsubscribed,
-            sub_count: 0,
+            local_sub_count: 0,
+            downstream_sub_count: 0,
             benefit,
-            costs: sanitize_resource_vec([
-                size_bytes as f64,
-                HOSTED_ENTRY_BYTES as f64,
-                prev_cpu,
-                prev_bw,
-                prev_msgs,
-            ]),
+            costs: cand_costs,
             protected: false,
             tiebreak_recency_seq: self.access_seq.saturating_add(1),
         };
@@ -1130,12 +1194,20 @@ impl<T: TimeSource> HostingCache<T> {
                 };
             }
 
+            // Preserve decayed remembered ongoing costs from PostEvictionCostHistory
+            // so `run_unified_eviction` sees the same resource vector that
+            // `would_admit_offer` priced and enforces any needed displacement
+            // immediately instead of waiting for the next 60s sweep.
+            let (prev_cpu, prev_bw, prev_msgs) =
+                self.post_eviction_costs.lookup_decayed(key.id(), now);
+            let initial_cost_rates = [prev_cpu, prev_bw, prev_msgs];
+
             let mut read_rate = ReadRateState::new();
             read_rate.observe(Duration::ZERO, is_client_read, is_transit_read);
             let contract = HostedContract {
                 size_bytes,
                 interest_bytes: 0,
-                last_cost_rates: [0.0; 3],
+                last_cost_rates: initial_cost_rates,
                 read_rate,
                 read_rate_updated_at: now,
                 last_accessed: now,
@@ -1159,6 +1231,9 @@ impl<T: TimeSource> HostingCache<T> {
             self.contracts.insert(key, contract);
             self.post_eviction_costs.remove(key.id());
             self.current_bytes = self.current_bytes.saturating_add(size_bytes);
+            for (tot, &rate) in self.tracked_cost_totals.iter_mut().zip(&initial_cost_rates) {
+                *tot += rate.max(0.0);
+            }
             self.note_hosting_begin(cause);
 
             let allow_evict_subscribed = matches!(policy, AdmissionPolicy::Unconditional);
@@ -1214,9 +1289,15 @@ impl<T: TimeSource> HostingCache<T> {
             cost_snapshot.total_update_msgs_per_sec.max(0.0),
         ];
 
+        let mut exact_cost_totals = [0.0; 3];
         for (key, entry) in self.contracts.iter_mut() {
-            entry.last_cost_rates = cost_snapshot.rates_for(key.id());
+            let rates = cost_snapshot.rates_for(key.id());
+            entry.last_cost_rates = rates;
+            for (tot, &r) in exact_cost_totals.iter_mut().zip(&rates) {
+                *tot += r;
+            }
         }
+        self.tracked_cost_totals = exact_cost_totals;
 
         self.read_rate_priors = ReadRatePriors::fit_online_mom(self.contracts.values().map(|e| {
             let dt = now.saturating_duration_since(e.read_rate_updated_at);
@@ -2177,5 +2258,311 @@ mod tests {
 
         cache.touch(&k);
         assert!(cache.get(&k).unwrap().abandoned_at.is_none());
+    }
+
+    /// `#5779` regression: eviction subtracts the entry's cached charged
+    /// `interest_bytes` rather than re-reading a live provider whose value may
+    /// have changed between sweeps.
+    #[test]
+    fn eviction_subtracts_charged_bytes_not_the_current_provider_value() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let (mut cache, _) = make_cache(1000);
+        let live_summary = std::sync::Arc::new(AtomicU64::new(5_000));
+        let reader = std::sync::Arc::clone(&live_summary);
+        cache.set_interest_bytes_provider(std::sync::Arc::new(move |_| {
+            reader.load(Ordering::Relaxed)
+        }));
+
+        let k1 = make_key(1);
+        let k2 = make_key(2);
+        cache.record_access(k1, 400, AccessType::Put, 1, |_| (0, 0));
+        cache.record_access(k2, 400, AccessType::Get, 1, |_| (0, 0));
+        let _ = cache.sweep_unified(|_| (0, 0), &ContractCostSnapshot::default(), None);
+        assert_eq!(
+            cache.resident_overhead_bytes(),
+            2 * (HOSTED_ENTRY_BYTES + 5_000)
+        );
+
+        // Provider value drops to 0 before eviction; eviction must subtract the
+        // 5_000 that was charged to k1, keeping total exact for k2.
+        live_summary.store(0, Ordering::Relaxed);
+        cache.set_budget_for_test(500);
+        let evicted = cache.sweep_unified(|_| (0, 0), &ContractCostSnapshot::default(), None);
+        assert_eq!(evicted.len(), 1);
+        assert_eq!(evicted[0].key, k1);
+        assert_eq!(cache.resident_overhead_bytes(), HOSTED_ENTRY_BYTES);
+    }
+
+    #[test]
+    fn interest_bytes_drive_resident_eviction_and_stop_at_budget() {
+        let (mut cache, _) = make_cache(10_000_000);
+        cache.set_resident_overhead_budget_bytes(3 * (HOSTED_ENTRY_BYTES + 10_000));
+        cache.set_interest_bytes_provider(std::sync::Arc::new(|_| 10_000));
+
+        for i in 1..=5u8 {
+            cache.record_access(make_key(i), 100, AccessType::Put, 1, |_| (0, 0));
+        }
+        let evicted = cache.sweep_unified(|_| (0, 0), &ContractCostSnapshot::default(), None);
+        assert_eq!(evicted.len(), 2);
+        assert_eq!(cache.len(), 3);
+        assert!(cache.resident_overhead_bytes() <= cache.resident_overhead_budget_bytes());
+    }
+
+    #[test]
+    fn op_scoped_backstop_never_evicts_the_just_inserted_entry() {
+        let (mut cache, _) = make_cache(500);
+        let existing = make_key(1);
+        let oversized = make_key(2);
+        cache.record_access(existing, 200, AccessType::Put, 1, |_| (0, 0));
+
+        // Insert a 1000-byte entry into a 500-byte cache: `existing` is shed,
+        // but `oversized` is protected during its own op.
+        let res = cache.record_access(oversized, 1000, AccessType::Put, 42, |_| (0, 0));
+        assert!(res.admitted);
+        assert!(cache.contains(&oversized));
+        assert!(!cache.contains(&existing));
+        assert_eq!(res.evicted, vec![(existing, 1)]);
+    }
+
+    #[test]
+    fn write_generation_and_size_changes_propagate_through_refresh_and_eviction() {
+        let (mut cache, _) = make_cache(1000);
+        let k1 = make_key(1);
+        let k2 = make_key(2);
+        cache.record_access(k1, 400, AccessType::Put, 10, |_| (0, 0));
+        cache.record_access(k1, 600, AccessType::Put, 17, |_| (0, 0));
+        assert_eq!(cache.current_bytes(), 600);
+        assert_eq!(cache.get(&k1).unwrap().write_generation, 17);
+
+        // Shrink back to 500.
+        cache.record_access(k1, 500, AccessType::Put, 18, |_| (0, 0));
+        assert_eq!(cache.current_bytes(), 500);
+
+        // Evict k1 by inserting k2 (600 bytes) into 1000-byte cache -> generation 18 returned.
+        let res = cache.record_access(k2, 600, AccessType::Put, 1, |_| (0, 0));
+        assert_eq!(res.evicted, vec![(k1, 18)]);
+        assert_eq!(cache.current_bytes(), 600);
+    }
+
+    #[test]
+    fn local_client_access_age_gate_expiry_boundary() {
+        let (mut cache, time) = make_cache(10_000);
+        let k = make_key(1);
+        cache.record_access(k, 100, AccessType::Get, 1, |_| (0, 0));
+        assert!(!cache.has_recent_local_client_access(&k, Duration::from_secs(60)));
+
+        cache.mark_local_client_access(&k);
+        assert!(cache.has_local_client_access(&k));
+        assert!(cache.has_recent_local_client_access(&k, Duration::from_secs(60)));
+
+        time.advance_time(Duration::from_secs(59));
+        assert!(cache.has_recent_local_client_access(&k, Duration::from_secs(60)));
+
+        time.advance_time(Duration::from_secs(1));
+        assert!(!cache.has_recent_local_client_access(&k, Duration::from_secs(60)));
+    }
+
+    #[test]
+    fn demand_signal_gauges_eviction_counters_and_ordered_scores_track_live_state() {
+        let (mut cache, time) = make_cache(1000);
+        let unread_seed = make_key(1);
+        let read_twice = make_key(2);
+        let reloaded = make_key(3);
+
+        cache.record_access_with_cause(
+            unread_seed,
+            300,
+            AccessType::Put,
+            1,
+            HostingCause::TransitPut,
+            |_| (0, 0),
+        );
+        cache.record_access_with_cause(
+            read_twice,
+            300,
+            AccessType::Get,
+            1,
+            HostingCause::ClientGet,
+            |_| (0, 0),
+        );
+        cache.touch(&read_twice);
+        cache.load_persisted_entry(
+            reloaded,
+            300,
+            AccessType::Put,
+            Duration::from_secs(600),
+            false,
+        );
+
+        time.advance_time(Duration::from_secs(120));
+        let stats_before = cache.stats();
+        assert_eq!(stats_before.contract_count, 3);
+        assert_eq!(
+            stats_before.hosting_begins[HostingCause::TransitPut.index()],
+            1
+        );
+        assert_eq!(
+            stats_before.hosting_begins[HostingCause::ClientGet.index()],
+            1
+        );
+        assert!(stats_before.read_count_hist[0] >= 2);
+        assert_eq!(stats_before.read_count_hist[2], 1);
+
+        // Shrink budget to force eviction of unread_seed + reloaded first (both read_count == 0).
+        cache.set_budget_for_test(350);
+        let evicted = cache.sweep_unified(|_| (0, 0), &ContractCostSnapshot::default(), None);
+        assert_eq!(evicted.len(), 2);
+        let stats_after = cache.stats();
+        assert_eq!(
+            stats_after.evicted_unread_total, 1,
+            "only seeded_this_run unread counts"
+        );
+        assert!(stats_after.evicted_unread_age_secs_sum >= 120);
+        assert_eq!(stats_after.evictions_of_recently_read_total, 0);
+        assert!(cache.contains(&read_twice));
+
+        // Now shrink budget to 100 to evict `read_twice` (subscribed=1 -> subscribed_evictions_total).
+        cache.set_budget_for_test(100);
+        let evicted2 = cache.sweep_unified(|_| (1, 0), &ContractCostSnapshot::default(), None);
+        assert_eq!(evicted2.len(), 1);
+        let stats_final = cache.stats();
+        assert_eq!(stats_final.subscribed_evictions_total, 1);
+        assert_eq!(stats_final.evictions_of_recently_read_total, 1);
+        assert!(stats_final.eviction_victim_counts[1].iter().sum::<u64>() >= 1);
+
+        // Verify `eviction_ordered_scores` sorts lowest unified net score first.
+        cache.set_budget_for_test(10_000);
+        let low = make_key(10);
+        let high = make_key(11);
+        cache.record_access(low, 200, AccessType::Put, 1, |_| (0, 0));
+        cache.record_access(high, 200, AccessType::Get, 1, |_| (0, 0));
+        cache.touch(&high);
+        let scores = cache.eviction_ordered_scores(None);
+        assert_eq!(scores.len(), 2);
+        assert_eq!(scores[0].key, low);
+        assert_eq!(scores[1].key, high);
+    }
+
+    /// `#6646` regression: `AdmissionPolicy::Offer` checks resident overhead,
+    /// rejects oversized single offers, refreshes already-hosted entries, and
+    /// `RepairSubOp` preserves `abandoned_at`.
+    #[test]
+    fn offer_admission_respects_resident_overhead_oversized_refresh_and_repair_abandonment() {
+        let (mut cache, _) = make_cache(100_000);
+        cache.set_resident_overhead_budget_bytes(HOSTED_ENTRY_BYTES);
+
+        let sub = make_key(1);
+        let offer = make_key(2);
+        cache.record_access(sub, 100, AccessType::Get, 1, |k| ((*k == sub) as usize, 0));
+
+        // Resident memory is full with subscribed `sub`: passive Offer declines.
+        assert!(!cache.would_admit_offer(&offer, 100, None, &|k| ((*k == sub) as usize, 0)));
+        // Oversized single offer (> disk budget) declines even with ample RAM.
+        cache.set_resident_overhead_budget_bytes(100 * HOSTED_ENTRY_BYTES);
+        assert!(!cache.would_admit_offer(&offer, 200_000, None, &|_| (0, 0)));
+        // Refreshing an already-hosted key via Offer is always admitted.
+        let refresh = cache.record_access_with_policy(
+            sub,
+            100,
+            AccessType::Get,
+            2,
+            HostingCause::TransitGet,
+            DemandOrigin::TransitGet,
+            AdmissionPolicy::Offer,
+            None,
+            |_| (1, 0),
+        );
+        assert!(refresh.admitted && !refresh.is_new);
+
+        // RepairSubOp must NOT clear `abandoned_at`.
+        cache.record_abandonment(&sub);
+        assert!(cache.get(&sub).unwrap().abandoned_at.is_some());
+        cache.record_access_with_policy(
+            sub,
+            100,
+            AccessType::Get,
+            3,
+            HostingCause::SubOpGet,
+            DemandOrigin::RepairSubOp,
+            AdmissionPolicy::Unconditional,
+            None,
+            |_| (0, 0),
+        );
+        assert!(
+            cache.get(&sub).unwrap().abandoned_at.is_some(),
+            "RepairSubOp must preserve abandoned_at"
+        );
+    }
+
+    /// Codex P2 regression: when a recently cost-evicted contract is re-admitted
+    /// while its decayed post-eviction cost is still positive (below single-item
+    /// ceiling), its entry starts with that decayed cost so `run_unified_eviction`
+    /// enforces cost-axis displacement immediately instead of waiting 60s.
+    #[test]
+    fn re_admitted_offer_preserves_remembered_cost_for_immediate_eviction() {
+        let (mut cache, time) = make_cache(10_000);
+        let a = make_key(1);
+        let b = make_key(2);
+        cache.record_access(a, 100, AccessType::Put, 1, |_| (0, 0));
+        // Evict `a` at 40 msgs/s (> 25 ceiling) so PostEvictionCostHistory records 40 msgs/s.
+        let mut snap = ContractCostSnapshot {
+            total_update_msgs_per_sec: 40.0,
+            ..Default::default()
+        };
+        snap.per_contract_update_msgs.insert(*a.id(), 40.0);
+        let evicted = cache.sweep_unified(|_| (0, 0), &snap, None);
+        assert_eq!(evicted.len(), 1);
+        assert_eq!(evicted[0].key, a);
+
+        // Advance 2 half-lives (8 days): `a`'s remembered cost decays to 10 msgs/s (<= 25).
+        time.advance_time(Duration::from_secs(8 * 24 * 3600));
+        // Host `b` with 20 msgs/s (within 25 ceiling alone).
+        cache.record_access(b, 100, AccessType::Put, 1, |_| (0, 0));
+        let mut snap_b = ContractCostSnapshot {
+            total_update_msgs_per_sec: 20.0,
+            ..Default::default()
+        };
+        snap_b.per_contract_update_msgs.insert(*b.id(), 20.0);
+        let _ = cache.sweep_unified(|_| (0, 0), &snap_b, None);
+        assert!(cache.contains(&b));
+
+        // Re-admit `a` unconditionally: its initial `last_cost_rates[2]` must be
+        // ~10 msgs/s (not 0.0), so `10 + 20 = 30 > 25` immediately sheds `b`!
+        let res = cache.record_access_with_policy(
+            a,
+            100,
+            AccessType::Get,
+            2,
+            HostingCause::ClientGet,
+            DemandOrigin::ClientGet,
+            AdmissionPolicy::Unconditional,
+            None,
+            |_| (0, 0),
+        );
+        assert!(res.admitted);
+        assert!(
+            res.evicted.iter().any(|(k, _)| *k == b),
+            "preserving remembered cost (10 msgs/s) alongside b (20 msgs/s) must shed b immediately"
+        );
+        assert!(cache.get(&a).unwrap().last_cost_rates[2] > 9.0);
+    }
+
+    #[test]
+    fn decayed_post_eviction_cost_allows_transit_re_offer_after_half_lives() {
+        let (mut cache, time) = make_cache(10_000);
+        let storm = make_key(1);
+        cache.record_access(storm, 100, AccessType::Put, 1, |_| (0, 0));
+        let mut snap = ContractCostSnapshot {
+            total_update_msgs_per_sec: 40.0,
+            ..Default::default()
+        };
+        snap.per_contract_update_msgs.insert(*storm.id(), 40.0);
+        let _ = cache.sweep_unified(|_| (0, 0), &snap, None);
+        assert!(!cache.contains(&storm));
+        assert!(!cache.would_admit_offer(&storm, 100, None, &|_| (0, 0)));
+
+        // After 1 half-life (4 days), 40 -> 20 msgs/s <= 25 ceiling: re-offer admitted under slack.
+        time.advance_time(Duration::from_secs(4 * 24 * 3600));
+        assert!(cache.would_admit_offer(&storm, 100, None, &|_| (0, 0)));
     }
 }

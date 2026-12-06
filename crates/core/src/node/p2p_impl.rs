@@ -601,11 +601,11 @@ impl NodeP2P {
         let unified_ring = self.op_manager.ring.clone();
         super::network_status::set_unified_hosting_provider(std::sync::Arc::new(move || {
             let diag = unified_ring.unified_hosting_diagnostics();
-            let obs = unified_ring.hosting_observation_snapshot();
+            let offer_declined_total = unified_ring.hosting_offer_declined_total();
             super::network_status::OtelUnifiedHostingSnapshot {
                 shadow_prices: diag.shadow_prices,
                 evictions_by_axis: diag.evictions_by_axis,
-                offer_declined_total: obs.offer_declined_total,
+                offer_declined_total,
                 alt_retrievability_samples: diag.alt_retrievability_samples,
                 alt_retrievability_skill: diag.alt_retrievability_skill,
             }

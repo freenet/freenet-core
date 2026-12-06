@@ -299,11 +299,13 @@ impl Meter {
     /// Unfiltered multi-axis contract cost-rate read for the unified hosting
     /// decision (#6636).
     ///
-    /// Unlike [`Self::contract_cost_rates_multi`] (which suppressed contracts
-    /// with `activity_span < min_window / 2` for the legacy `#4861` share
-    /// trigger), this reports every contract with a positive windowed rate so
-    /// the unified solver sees accurate per-contract resource consumption while
-    /// still amortizing single bursts over `min_window`.
+    /// Reports every contract with positive windowed work so the unified solver
+    /// sees accurate per-contract ongoing costs while preventing burst
+    /// amplification: when `activity_span >= min_window / 2` (a genuinely
+    /// sustained continuous run, even at fast cadence that saturates the
+    /// 100-sample ring buffer), uses `windowed.rate`; for shorter bursts,
+    /// amortizes `windowed.recent_sum / min_window` so a 2-second 100-sample
+    /// catch-up burst is not amplified 150x.
     pub(crate) fn contract_cost_rates_unfiltered_multi(
         &self,
         resources: &[ResourceType],
@@ -317,6 +319,8 @@ impl Meter {
         if resources.is_empty() {
             return results;
         }
+        let sustained_min_span = min_window / 2;
+        let min_window_secs = min_window.as_secs_f64().max(1.0);
         for entry in self.attribution_meters.iter() {
             let AttributionSource::Contract(id) = entry.key() else {
                 continue;
@@ -329,7 +333,11 @@ impl Meter {
                 let Some(windowed) = avg.windowed_rate(at_time, min_window) else {
                     continue;
                 };
-                let per_second = windowed.rate.per_second();
+                let per_second = if windowed.activity_span >= sustained_min_span {
+                    windowed.rate.per_second()
+                } else {
+                    windowed.recent_sum / min_window_secs
+                };
                 if per_second.is_finite() && per_second > 0.0 {
                     results[i].0 += per_second;
                     results[i].1.insert(*id, per_second);

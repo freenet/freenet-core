@@ -888,6 +888,12 @@ pub(crate) struct HostingManager {
     /// Bounded in-memory collector for per-contract eviction observations and
     /// forwarded-GET outcome observations (#6636).
     observations: parking_lot::Mutex<HostingObservations>,
+
+    /// Independent lock for the monotone PAV `P_alt(d)` estimator (#6636).
+    /// Keeping `alt_retrievability` separate from `hosting_cache` avoids taking
+    /// `hosting_cache.write()` on every unhosted forwarded GET and prevents
+    /// stale-snapshot overwrites across concurrent GET relays.
+    alt_retrievability: RwLock<estimators::AltRetrievabilityEstimator>,
 }
 
 impl HostingManager {
@@ -951,6 +957,7 @@ impl HostingManager {
             max_hosting_disk_bytes: AtomicU64::new(DEFAULT_MAX_HOSTING_DISK_BYTES),
             disk_budget_bytes: AtomicU64::new(u64::MAX),
             observations: parking_lot::Mutex::new(HostingObservations::new()),
+            alt_retrievability: RwLock::new(estimators::AltRetrievabilityEstimator::new()),
         }
     }
 
@@ -1197,7 +1204,12 @@ impl HostingManager {
         let disk_budget =
             disk_budget_for_clamped(used, available, pct, MIN_DEFAULT_HOSTING_BUDGET_BYTES, cap);
         self.disk_budget_bytes.store(disk_budget, Ordering::Relaxed);
-        let state_disk_ceiling = disk_budget.saturating_sub(non_state_disk);
+        // Retain a minimum 16 MiB floor (capped by `disk_budget`) so a tight disk
+        // full of WASM/compile cache never collapses the hard `DiskBytes` ceiling
+        // to `0` and wipes locally-subscribed Tier 2 contracts while still
+        // eliminating the `#5652` dead-band on all normal disks.
+        let floor = cache::MIN_STATE_DISK_FLOOR_BYTES.min(disk_budget);
+        let state_disk_ceiling = disk_budget.saturating_sub(non_state_disk).max(floor);
         let effective = configured_state_cap.min(state_disk_ceiling);
         self.hosting_cache.write().set_budget_bytes(effective);
         Some(effective)
@@ -1253,7 +1265,19 @@ impl HostingManager {
 
     /// Snapshot unified solver diagnostics (shadow prices, ceilings, skill, priors).
     pub(crate) fn unified_diagnostics(&self) -> UnifiedHostingDiagnostics {
-        self.hosting_cache.read().unified_diagnostics()
+        let (alt_samples, alt_skill) = {
+            let est = self.alt_retrievability.read();
+            (est.sample_count(), est.brier_skill())
+        };
+        let mut diag = self.hosting_cache.read().unified_diagnostics();
+        diag.alt_retrievability_samples = alt_samples;
+        diag.alt_retrievability_skill = alt_skill;
+        diag
+    }
+
+    /// O(1) monotonic count of declined passive transit offers (no ring-buffer clones).
+    pub(crate) fn offer_declined_total(&self) -> u64 {
+        self.observations.lock().offer_declined_total()
     }
 
     /// Pre-write admission gate for a state write (#4683, live since #4702): reject the write
@@ -2894,8 +2918,8 @@ impl HostingManager {
     }
 
     /// Record a forwarded GET outcome observed at the GET relay boundary (#6636)
-    /// and update the online monotone PAV `P_alt(d)` estimator for `!was_hosted`
-    /// forwards.
+    /// and atomically update the online monotone PAV `P_alt(d)` estimator for
+    /// `!was_hosted` forwards without contending on `hosting_cache.write()`.
     pub(crate) fn record_forwarded_get_outcome(
         &self,
         ring_distance: f64,
@@ -2907,21 +2931,18 @@ impl HostingManager {
         } else {
             0.5
         };
-        let unhosted_buckets = {
+        {
             let mut obs = self.observations.lock();
             obs.record_forwarded_get(ForwardedGetObservation {
                 ring_distance: clamped_distance,
                 was_hosted,
                 outcome,
             });
-            (!was_hosted).then(|| obs.unhosted_buckets())
-        };
-        if let Some(buckets) = unhosted_buckets {
-            self.hosting_cache.write().record_unhosted_forwarded_get(
-                clamped_distance,
-                outcome,
-                &buckets,
-            );
+        }
+        if !was_hosted {
+            self.alt_retrievability
+                .write()
+                .observe_unhosted(clamped_distance, outcome);
         }
     }
 
@@ -3514,8 +3535,12 @@ impl HostingManager {
         cost_snapshot: &ContractCostSnapshot,
         own_location: Option<super::Location>,
     ) -> HostingSweepResult {
+        // Sync the latest `P_alt(d)` snapshot before taking `hosting_cache.write()`
+        // so the two locks are never nested.
+        let alt_snapshot = self.alt_retrievability.read().clone();
         let evicted = {
             let mut cache_guard = self.hosting_cache.write();
+            cache_guard.set_alt_retrievability(alt_snapshot);
             let evicted = cache_guard.sweep_unified(
                 |key| self.local_and_downstream_counts(key),
                 cost_snapshot,
@@ -8925,7 +8950,8 @@ mod tests {
             disk_budget.saturating_sub(non_state),
             "effective state budget must equal disk_budget - (wasm_bytes + compile_cache_bytes)"
         );
-        // Any state total <= eff must pass admit_state_write against disk_budget.
+        // Any state total <= eff must pass admit_state_write against disk_budget,
+        // while headroom + 1 rejects (exact zero dead-band boundary).
         let headroom = eff.saturating_sub(stats.state_bytes);
         assert!(
             manager
@@ -8933,6 +8959,125 @@ mod tests {
                 .is_ok(),
             "a write that fits within effective state budget must not be rejected by admit_state_write"
         );
+        assert!(
+            manager
+                .admit_state_write(&make_contract_key(2), headroom + 1)
+                .is_err(),
+            "headroom + 1 must cross disk_budget, confirming zero dead-band"
+        );
+
+        // Explicit `--max-hosting-storage` smaller than `disk_budget - non_state` still caps `eff`.
+        let capped_mgr = HostingManager::new(100 * MIB);
+        capped_mgr.configure_disk_budget(0.5, DEFAULT_MAX_HOSTING_DISK_BYTES);
+        capped_mgr.seed_disk_tracker_for_test([(make_contract_key(3), 50 * MIB)]);
+        assert_eq!(capped_mgr.recompute_effective_budget(GIB), Some(100 * MIB));
+
+        // Pathological `non_state >= disk_budget` retains MIN_STATE_DISK_FLOOR_BYTES
+        // rather than collapsing `DiskBytes` ceiling to 0 and wiping Tier 2 local subs.
+        let tiny_tmp = tempfile::tempdir().expect("tiny tempdir");
+        let c_dir = tiny_tmp.path().join("contracts");
+        let w_dir = tiny_tmp.path().join("cache");
+        std::fs::create_dir_all(&c_dir).unwrap();
+        std::fs::create_dir_all(&w_dir).unwrap();
+        std::fs::write(c_dir.join("big.wasm"), vec![0u8; 130 * MIB as usize]).unwrap();
+        let tight = HostingManager::new(DEFAULT_MAX_HOSTING_DISK_BYTES);
+        tight.configure_disk_budget(0.5, MIN_DEFAULT_HOSTING_BUDGET_BYTES);
+        tight.configure_disk_tracker(HostingDiskPaths {
+            contracts_dir: c_dir,
+            wasmtime_cache_dir: w_dir,
+            db_dir: tiny_tmp.path().join("db"),
+            webapp_cache_dir: tiny_tmp.path().join("webapp"),
+        });
+        tight.seed_configured_disk_tracker_for_test(std::iter::empty());
+        let tight_eff = tight.recompute_effective_budget(0).expect("seeded");
+        assert_eq!(
+            tight_eff,
+            cache::MIN_STATE_DISK_FLOOR_BYTES,
+            "excess non-state disk must floor state ceiling at MIN_STATE_DISK_FLOOR_BYTES instead of 0"
+        );
+    }
+
+    /// `#6636`: `record_forwarded_get_outcome` feeds `!was_hosted` outcomes into
+    /// `AltRetrievabilityEstimator` (`P_alt(d)`) atomically without touching
+    /// `hosting_cache.write()`, while `was_hosted == true` does not.
+    #[test]
+    fn record_forwarded_get_outcome_feeds_alt_retrievability_only_when_unhosted() {
+        let manager = HostingManager::new(DEFAULT_HOSTING_BUDGET_BYTES);
+        for _ in 0..10 {
+            manager.record_forwarded_get_outcome(0.05, true, ForwardedGetOutcome::Found);
+        }
+        assert_eq!(
+            manager.unified_diagnostics().alt_retrievability_samples,
+            0,
+            "hosted forwarded GETs must not feed P_alt(d)"
+        );
+
+        for i in 0..60u64 {
+            let (d, outcome) = if i % 2 == 0 {
+                (0.003, ForwardedGetOutcome::NotFound)
+            } else {
+                (0.45, ForwardedGetOutcome::Found)
+            };
+            manager.record_forwarded_get_outcome(d, false, outcome);
+        }
+        let diag = manager.unified_diagnostics();
+        assert_eq!(diag.alt_retrievability_samples, 60);
+        assert!(
+            diag.alt_retrievability_skill.is_some_and(|s| s > 0.2),
+            "P_alt(d) skill should be positive after 60 separable unhosted forwards: {:?}",
+            diag.alt_retrievability_skill
+        );
+    }
+
+    /// `#6636` / `#4903` burst protection: a dense 2-second burst of 100
+    /// dispatches saturates the 100-sample `RunningAverage` buffer, but
+    /// `contract_cost_rates_unfiltered_multi` amortizes short bursts
+    /// (`activity_span < min_window / 2`) over `COST_RATE_MIN_WINDOW` (300s),
+    /// so the contract is NOT falsely evicted or poisoned into `PostEvictionCostHistory`.
+    #[tokio::test]
+    async fn short_100_sample_burst_is_amortized_not_evicted_through_real_meter() {
+        use crate::topology::meter::{AttributionSource, Meter, ResourceType};
+
+        let meter = Meter::new_with_window_size(100);
+        let t0 = Instant::now();
+        let burster = make_contract_key(77);
+        for i in 0..100u64 {
+            meter.report(
+                &AttributionSource::Contract(*burster.id()),
+                ResourceType::BroadcastMessagesSent,
+                1.0,
+                t0 + Duration::from_millis(20 * i),
+            );
+        }
+        let now = t0 + Duration::from_secs(2);
+        let rates = meter.contract_cost_rates_unfiltered_multi(
+            &[
+                ResourceType::ExecCpuMicros,
+                ResourceType::BroadcastFanoutCost,
+                ResourceType::BroadcastMessagesSent,
+            ],
+            now,
+            cache::COST_RATE_MIN_WINDOW,
+        );
+        let [cpu, fanout, msgs]: [_; 3] = rates.try_into().expect("3 axes");
+        let msg_rate = msgs.1.get(burster.id()).copied().unwrap_or(0.0);
+        assert!(
+            msg_rate < 1.0,
+            "100 msgs in 2s must be amortized over 300s (~0.33 msgs/s), got {msg_rate}/s"
+        );
+        let snapshot = ContractCostSnapshot {
+            total_cpu_us_per_sec: cpu.0,
+            total_fanout_bw_bytes_per_sec: fanout.0,
+            total_update_msgs_per_sec: msgs.0,
+            per_contract_cpu: cpu.1,
+            per_contract_fanout_bw: fanout.1,
+            per_contract_update_msgs: msgs.1,
+        };
+        let manager = HostingManager::new(DEFAULT_HOSTING_BUDGET_BYTES);
+        manager.record_contract_access(burster, 121, AccessType::Put, HostingCause::Other);
+        let swept = manager.sweep_expired_hosting_unified(&snapshot, None);
+        assert!(swept.expired.is_empty(), "short burst must not be evicted");
+        assert!(manager.is_hosting_contract(&burster));
     }
 
     /// End-to-end wiring for the resident-overhead budget (#5333, #5647, #6636):
@@ -8979,16 +9124,28 @@ mod tests {
 
         let kept = (installed / cache::HOSTED_ENTRY_BYTES) as u32;
         assert_eq!(kept, 32_768);
-        for i in 0..kept + 40 {
-            manager.record_contract_access(
-                make_key_u32(i),
-                1,
-                AccessType::Put,
-                HostingCause::Other,
-            );
+        // Bulk-load `kept + 40` entries without triggering inline admission eviction
+        // so the test decisively verifies that `sweep_expired_hosting()` sheds
+        // all 40 excess entries in a single pass (no debounce or rate cap).
+        {
+            let mut cache = manager.hosting_cache.write();
+            for i in 0..kept + 40 {
+                cache.load_persisted_entry(
+                    make_key_u32(i),
+                    1,
+                    AccessType::Put,
+                    Duration::from_secs(60),
+                    false,
+                );
+            }
         }
-        // Unified sweep brings resident memory back within ceiling in one pass.
-        let _ = manager.sweep_expired_hosting();
+        assert_eq!(
+            manager.hosting_contracts_count(),
+            kept as usize + 40,
+            "precondition: all kept + 40 entries must be resident before the sweep runs"
+        );
+        let swept = manager.sweep_expired_hosting();
+        assert_eq!(swept.expired.len(), 40);
         assert_eq!(manager.hosting_contracts_count(), kept as usize);
     }
 

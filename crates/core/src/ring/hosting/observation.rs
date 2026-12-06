@@ -261,10 +261,10 @@ impl HostingObservations {
         self.offer_declined_total = self.offer_declined_total.saturating_add(1);
     }
 
-    /// Snapshot the current `!was_hosted` distance-bucket aggregates.
+    /// Current monotonic count of declined transit hosting offers (O(1), no clones).
     #[inline]
-    pub fn unhosted_buckets(&self) -> [DistanceBucketStats; DISTANCE_BUCKET_COUNT] {
-        self.unhosted_forwarded_get_buckets
+    pub fn offer_declined_total(&self) -> u64 {
+        self.offer_declined_total
     }
 
     /// Snapshot current aggregates and bounded recent event buffers.

@@ -4,9 +4,8 @@
 //!
 //! 1. **Discounted Gamma-Poisson read-rate estimator** ([`ReadRateState`],
 //!    [`ReadRatePriors`]): tracks exponentially discounted client/delegate and
-//!    transit read rates with half-life `H = 4 days` (validated in deterministic
-//!    simulation to achieve 99.1%-99.7% of the exact fractional LP upper bound
-//!    while avoiding 7d-untouched durability collapse). Online negative-binomial
+//!    transit read rates with half-life `H = 4 days` (balancing multi-day
+//!    untouched durability against churn adaptation). Online negative-binomial
 //!    method-of-moments (MoM) estimates empirical-Bayes prior strength from the
 //!    hosted set, shrinking smoothly toward shipped cold-start priors when sample
 //!    size is small or variance is degenerate.
@@ -21,7 +20,7 @@
 use std::time::Duration;
 
 use crate::ring::hosting::observation::{
-    DISTANCE_BUCKET_COUNT, DISTANCE_BUCKET_UPPER_BOUNDS, DistanceBucketStats, ForwardedGetOutcome,
+    DISTANCE_BUCKET_COUNT, DISTANCE_BUCKET_UPPER_BOUNDS, ForwardedGetOutcome,
 };
 use crate::router::{PavBlock, PavCurve, SkillTracker};
 
@@ -178,7 +177,11 @@ fn fit_single_channel_mom(obs: &[(f64, f64)], default_alpha: f64, default_beta: 
     for &(y, t) in obs {
         let expected = mu_hat * t;
         let diff = y - expected;
-        excess_var_num += diff * diff - expected;
+        // For an exponentially discounted Poisson sum with half-life H,
+        // Var(Y | lambda) = lambda * (1 - exp(-2*d*T)) / (2*d) <= E[Y | lambda],
+        // with variance factor `1 - 0.5 * d * t` (exact in terms of `t = (1 - e^{-dT})/d`).
+        let var_factor = (1.0 - 0.5 * READ_RATE_DECAY_PER_SEC * t).clamp(0.5, 1.0);
+        excess_var_num += diff * diff - expected * var_factor;
     }
     let var_lambda = excess_var_num / sum_t2;
     let raw_alpha = if var_lambda > 1e-18 {
@@ -302,15 +305,25 @@ pub fn cold_start_alt_retrievability(distance: f64) -> f64 {
     (0.15 + 0.70 * frac).clamp(MIN_ALT_RETRIEVABILITY_PROB, MAX_ALT_RETRIEVABILITY_PROB)
 }
 
+/// Exponential forgetting factor applied to bucket aggregates on each new
+/// unhosted forwarded-GET sample (~1,000-sample effective window) so long-lived
+/// gateways adapt smoothly to topology or churn regime changes.
+pub const ALT_BUCKET_FORGETTING_FACTOR: f64 = 0.999;
+
 /// Monotone non-decreasing PAV estimator for `P_alt(d) = P(GET succeeds | !hosted, d)`
 /// with prequential Brier skill tracking via `crate::router::SkillTracker`.
+///
+/// Owns its own 8 exponentially decaying `(found_weight, total_weight)` distance
+/// buckets so updates are atomic without external snapshot races.
 #[derive(Debug, Clone)]
 pub struct AltRetrievabilityEstimator {
+    /// Decaying `(found_weight, total_weight)` aggregates per distance bucket.
+    buckets: [(f64, f64); DISTANCE_BUCKET_COUNT],
     /// Latest monotone PAV curve fitted from distance-bucket aggregates.
     curve: Option<PavCurve>,
     /// Total `!was_hosted` observations seen.
     sample_count: u64,
-    /// Prequential Brier skill tracker (updated BEFORE each observation folds in).
+    /// Prequential Brier skill tracker (updated once PAV is active).
     skill: SkillTracker,
 }
 
@@ -324,10 +337,20 @@ impl AltRetrievabilityEstimator {
     /// Construct a cold-start estimator with no empirical curve yet.
     pub fn new() -> Self {
         Self {
+            buckets: [(0.0, 0.0); DISTANCE_BUCKET_COUNT],
             curve: None,
             sample_count: 0,
             skill: SkillTracker::new(),
         }
+    }
+
+    /// Raw PAV curve prediction (before any negative-skill shrinkage toward
+    /// the cold-start prior), clamped to `[0.02, 0.98]`.
+    fn predict_pav_raw(&self, d: f64) -> Option<f64> {
+        self.curve
+            .as_ref()
+            .and_then(|c| c.value(d))
+            .map(|v| v.clamp(MIN_ALT_RETRIEVABILITY_PROB, MAX_ALT_RETRIEVABILITY_PROB))
     }
 
     /// Predict `P_alt(d) = P(GET succeeds | !hosted locally, ring_distance = d)`
@@ -342,14 +365,14 @@ impl AltRetrievabilityEstimator {
         if self.sample_count < MIN_ALT_RETRIEVABILITY_SAMPLES {
             return prior;
         }
-        // If prequential skill is strictly negative after enough observations,
+        // If prequential skill is strictly negative once PAV is active,
         // shrink halfway back to the monotone cold-start prior rather than
         // trusting a miscalibrated curve.
         let blend = match self.skill.skill() {
             Some(s) if s < 0.0 => 0.5,
             _ => 1.0,
         };
-        match self.curve.as_ref().and_then(|c| c.value(d)) {
+        match self.predict_pav_raw(d) {
             Some(val) => ((1.0 - blend) * prior + blend * val)
                 .clamp(MIN_ALT_RETRIEVABILITY_PROB, MAX_ALT_RETRIEVABILITY_PROB),
             None => prior,
@@ -365,41 +388,54 @@ impl AltRetrievabilityEstimator {
         )
     }
 
-    /// Record one `!was_hosted` forwarded-GET outcome prequentially (scoring
-    /// the current prediction against `actual` BEFORE refitting on `buckets`).
-    pub fn observe_unhosted_and_refit(
-        &mut self,
-        distance: f64,
-        outcome: ForwardedGetOutcome,
-        buckets: &[DistanceBucketStats; DISTANCE_BUCKET_COUNT],
-    ) {
-        let predicted = self.predict(distance);
+    /// Record one `!was_hosted` forwarded-GET outcome atomically: scores the
+    /// active PAV curve prequentially once warm (`sample_count >=
+    /// MIN_ALT_RETRIEVABILITY_SAMPLES`), updates the exponentially decaying
+    /// distance bucket weights, and refits the monotone PAV curve.
+    pub fn observe_unhosted(&mut self, distance: f64, outcome: ForwardedGetOutcome) {
+        let d = if distance.is_finite() {
+            distance.clamp(0.0, 0.5)
+        } else {
+            0.5
+        };
         let actual = if matches!(outcome, ForwardedGetOutcome::Found) {
             1.0
         } else {
             0.0
         };
-        self.skill.record(predicted, actual);
-        self.refit_from_buckets(buckets);
+        // Score the active PAV curve only after warmup so cold-start prior
+        // errors cannot contaminate PAV's prequential skill tracker.
+        if self.sample_count >= MIN_ALT_RETRIEVABILITY_SAMPLES
+            && let Some(pred) = self.predict_pav_raw(d)
+        {
+            self.skill.record(pred, actual);
+        }
+        for (found, total) in &mut self.buckets {
+            *found *= ALT_BUCKET_FORGETTING_FACTOR;
+            *total *= ALT_BUCKET_FORGETTING_FACTOR;
+        }
+        let idx = DISTANCE_BUCKET_UPPER_BOUNDS
+            .iter()
+            .position(|&ub| d <= ub)
+            .unwrap_or(DISTANCE_BUCKET_COUNT - 1);
+        self.buckets[idx].1 += 1.0;
+        if matches!(outcome, ForwardedGetOutcome::Found) {
+            self.buckets[idx].0 += 1.0;
+        }
+        self.sample_count = self.sample_count.saturating_add(1);
+        self.refit_internal();
     }
 
-    /// Refit the monotone non-decreasing PAV curve from the 8 fixed
-    /// `!was_hosted` distance-bucket aggregates, anchored with a prior
-    /// pseudo-count per bucket so empty or tiny buckets stay smooth.
-    pub fn refit_from_buckets(&mut self, buckets: &[DistanceBucketStats; DISTANCE_BUCKET_COUNT]) {
-        let mut total_obs = 0u64;
+    fn refit_internal(&mut self) {
         let mut blocks = Vec::with_capacity(DISTANCE_BUCKET_COUNT);
-        for (idx, stats) in buckets.iter().enumerate() {
-            let n = stats.total();
-            total_obs = total_obs.saturating_add(n);
+        for (idx, &(found, total)) in self.buckets.iter().enumerate() {
             let x = DISTANCE_BUCKET_MIDPOINTS[idx];
             let prior_p = cold_start_alt_retrievability(x);
             let prior_w = ALT_PRIOR_PSEUDO_COUNT_PER_BUCKET;
-            let w = prior_w + n as f64;
-            let y = (prior_w * prior_p + stats.found as f64) / w;
+            let w = prior_w + total;
+            let y = (prior_w * prior_p + found) / w;
             blocks.push(PavBlock { x, y, w });
         }
-        self.sample_count = total_obs;
         // Midpoints are strictly ascending, so no equal-x tie ordering is needed.
         debug_assert!(DISTANCE_BUCKET_UPPER_BOUNDS.windows(2).all(|w| w[0] < w[1]));
         self.curve = PavCurve::pav(blocks.into_iter(), true).map(|c| c.with_flat_ends(true));
@@ -465,29 +501,62 @@ mod tests {
     #[test]
     fn alt_retrievability_pav_is_monotone_and_tracks_prequential_skill() {
         let mut est = AltRetrievabilityEstimator::new();
-        let mut buckets = [DistanceBucketStats::default(); DISTANCE_BUCKET_COUNT];
 
-        // Cold-start curve is monotone increasing in distance.
+        // Cold-start curve is monotone increasing in distance and sanitizes extremes.
         assert!(est.predict(0.002) < est.predict(0.45));
         assert!(est.loss_weight(0.002) > est.loss_weight(0.45));
+        assert!(
+            (MIN_ALT_RETRIEVABILITY_PROB..=MAX_ALT_RETRIEVABILITY_PROB)
+                .contains(&cold_start_alt_retrievability(f64::NAN))
+        );
+        assert!(
+            (MIN_ALT_RETRIEVABILITY_PROB..=MAX_ALT_RETRIEVABILITY_PROB)
+                .contains(&cold_start_alt_retrievability(-1.0))
+        );
+        assert!(
+            (MIN_ALT_RETRIEVABILITY_PROB..=MAX_ALT_RETRIEVABILITY_PROB)
+                .contains(&cold_start_alt_retrievability(1.0))
+        );
 
-        // Feed 80 observations with true P_alt increasing with distance (0.10 near, 0.90 far).
-        for step in 0..80u64 {
-            let (idx, d, found) = if step % 2 == 0 {
-                (0usize, 0.003, step % 20 == 0)
+        // Warmup cutoff: first 23 samples stay on exact cold-start prior and
+        // MUST NOT contaminate SkillTracker (`brier_skill()` stays `None`).
+        for step in 0..(MIN_ALT_RETRIEVABILITY_SAMPLES - 1) {
+            let (d, found) = if step % 2 == 0 {
+                (0.003, false)
             } else {
-                (7usize, 0.45, step % 20 != 1)
+                (0.45, true)
             };
             let outcome = if found {
                 ForwardedGetOutcome::Found
             } else {
                 ForwardedGetOutcome::NotFound
             };
-            buckets[idx].record(outcome);
-            est.observe_unhosted_and_refit(d, outcome, &buckets);
+            est.observe_unhosted(d, outcome);
+        }
+        assert_eq!(est.sample_count(), MIN_ALT_RETRIEVABILITY_SAMPLES - 1);
+        assert_eq!(est.predict(0.003), cold_start_alt_retrievability(0.003));
+        assert_eq!(
+            est.brier_skill(),
+            None,
+            "cold-start warmup samples must not record into SkillTracker"
+        );
+
+        // Feed through 100 observations with true P_alt increasing with distance (0.05 near, 0.95 far).
+        for step in (MIN_ALT_RETRIEVABILITY_SAMPLES - 1)..100u64 {
+            let (d, found) = if step % 2 == 0 {
+                (0.003, step % 20 == 0)
+            } else {
+                (0.45, step % 20 != 1)
+            };
+            let outcome = if found {
+                ForwardedGetOutcome::Found
+            } else {
+                ForwardedGetOutcome::NotFound
+            };
+            est.observe_unhosted(d, outcome);
         }
 
-        assert_eq!(est.sample_count(), 80);
+        assert_eq!(est.sample_count(), 100);
         // Curve must remain monotone non-decreasing across the full [0, 0.5] domain.
         let mut prev = 0.0;
         for step in 0..=50 {
@@ -507,5 +576,77 @@ mod tests {
             "prequential Brier skill should be strongly positive on separable data: {:?}",
             est.brier_skill()
         );
+    }
+
+    #[test]
+    fn alt_retrievability_negative_skill_blends_toward_prior() {
+        let mut est = AltRetrievabilityEstimator::new();
+        // Warm up with strongly separated buckets: near=0.0, far=1.0.
+        for i in 0..MIN_ALT_RETRIEVABILITY_SAMPLES {
+            let (d, outcome) = if i % 2 == 0 {
+                (0.003, ForwardedGetOutcome::NotFound)
+            } else {
+                (0.45, ForwardedGetOutcome::Found)
+            };
+            est.observe_unhosted(d, outcome);
+        }
+        // Now invert outcomes abruptly to drive prequential Brier skill < 0.
+        for i in 0..30u64 {
+            let (d, outcome) = if i % 2 == 0 {
+                (0.003, ForwardedGetOutcome::Found)
+            } else {
+                (0.45, ForwardedGetOutcome::NotFound)
+            };
+            est.observe_unhosted(d, outcome);
+        }
+        assert!(
+            est.brier_skill().is_some_and(|s| s < 0.0),
+            "inverted regime must produce negative skill: {:?}",
+            est.brier_skill()
+        );
+        let raw = est.predict_pav_raw(0.003).expect("curve present");
+        let prior = cold_start_alt_retrievability(0.003);
+        let expected_blend = (0.5 * prior + 0.5 * raw)
+            .clamp(MIN_ALT_RETRIEVABILITY_PROB, MAX_ALT_RETRIEVABILITY_PROB);
+        assert!(
+            (est.predict(0.003) - expected_blend).abs() < 1e-12,
+            "negative skill must blend 50/50 toward cold-start prior"
+        );
+    }
+
+    #[test]
+    fn read_rate_from_restored_and_mom_prior_boundaries() {
+        // Restored state with 0 reads vs nonzero reads at age=0 and multi-day age.
+        let r0 = ReadRateState::from_restored(0, Duration::from_secs(3600));
+        assert_eq!(r0.discounted_client_reads, 0.0);
+        assert!(r0.discounted_exposure_secs > 0.0);
+        assert!(r0.discounted_exposure_secs <= READ_RATE_EFFECTIVE_HORIZON_SECS);
+
+        let r_hot_fresh = ReadRateState::from_restored(4, Duration::ZERO);
+        let r_hot_old = ReadRateState::from_restored(4, Duration::from_secs(4 * 24 * 3600));
+        // Midpoint discount `decay.sqrt()` over 1 half-life yields `sqrt(0.5) ≈ 0.7071`.
+        assert!(
+            (r_hot_old.discounted_client_reads
+                - r_hot_fresh.discounted_client_reads * 0.5_f64.sqrt())
+            .abs()
+                < 1e-9
+        );
+
+        // MoM prior boundaries: n = 15 returns exact defaults; n = 16 engages adaptation.
+        let defaults = ReadRatePriors::default();
+        let fifteen = (0..15).map(|i| ((i as f64) * 2.0, 0.0, 3600.0));
+        assert_eq!(ReadRatePriors::fit_online_mom(fifteen), defaults);
+
+        // All-zero reads and NaN/short-exposure entries fall back cleanly to defaults.
+        let zeros = (0..30).map(|_| (0.0, 0.0, 3600.0));
+        assert_eq!(ReadRatePriors::fit_online_mom(zeros), defaults);
+        let garbage = (0..30).map(|_| (f64::NAN, -1.0, 0.5));
+        assert_eq!(ReadRatePriors::fit_online_mom(garbage), defaults);
+
+        // Underdispersed constant-rate sample stays finite and within bounds.
+        let constant = (0..32).map(|_| (5.0, 5.0, 3600.0));
+        let fitted_const = ReadRatePriors::fit_online_mom(constant);
+        assert!(fitted_const.client_alpha.is_finite());
+        assert!(fitted_const.client_beta_secs.is_finite());
     }
 }

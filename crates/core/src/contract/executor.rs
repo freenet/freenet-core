@@ -3210,6 +3210,10 @@ mod tests {
                 "clamp inside the hosting state-byte budget, on the consumer side",
             ),
             (
+                "MIN_STATE_DISK_FLOOR_BYTES",
+                "minimum on-disk state floor when non-state disk usage exceeds disk_budget (#6636), not RAM",
+            ),
+            (
                 "LEGACY_FLAT_HOSTING_BUDGET_BYTES",
                 "migration sentinel for a pre-A2 pinned hosting budget (#4565), not a \
                  budget this node declares",

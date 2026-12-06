@@ -251,6 +251,7 @@ impl RunningAverage {
         };
         Some(WindowedRate {
             rate: Rate::new(scan.recent_sum, divisor),
+            recent_sum: scan.recent_sum,
             activity_span,
         })
     }
@@ -332,7 +333,10 @@ pub(crate) struct WindowedRate {
     /// high-frequency storms (fast cadence ⇒ short buffer span ⇒ never
     /// "sustained" ⇒ the worst storms were permanently exempted from
     /// candidacy).
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// Sum of sample values within the last `min_window`, letting callers
+    /// amortize short bursts (`activity_span < min_window / 2`) over the full
+    /// `min_window` even when a dense burst temporarily saturates `max_samples`.
+    pub recent_sum: f64,
     pub activity_span: Duration,
 }
 

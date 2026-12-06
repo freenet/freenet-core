@@ -118,7 +118,7 @@ pub fn contract_detail_html_from(
         key_enc = key_enc,
         instance_row = subscribed
             .map(|c| format!(
-                r#"<div class="info-label" title="The 32-byte content-hash portion of the key. Governance scores are keyed by this, not by the full key — which is why the two tables could not be cross-referenced by eye.">Instance id</div><div class="info-value"><code class="key-wrap">{}</code></div>"#,
+                r#"<div class="info-label" title="The 32-byte content-hash portion of the contract key.">Instance id</div><div class="info-value"><code class="key-wrap">{}</code></div>"#,
                 html_escape(&c.instance_id)
             ))
             .unwrap_or_default(),

@@ -1553,26 +1553,11 @@ pub fn build_hosting_card(snap: &Option<network_status::NetworkStatusSnapshot>) 
     let axis_utilisation = |used: u64, budget: u64| -> Option<f64> {
         (budget > 0).then(|| used as f64 / budget as f64)
     };
-    // Each axis carries a note saying what CROSSING it actually does, because
-    // the three are not the same kind of ceiling and "closest limit" alone
-    // would imply they are:
-    //
-    //   - contract state: the sweep's own condition (`current_bytes >
-    //     budget_bytes`), so crossing fires it directly.
-    //   - contract memory: also a sweep condition, but only once the breach has
-    //     been SUSTAINED (`resident_overhead_over_budget` requires half of
-    //     RESIDENT_OVERHEAD_SUSTAINED_WINDOW, ~2.5 min). A transient spike to
-    //     99% here self-resolves without evicting anything, so the strip must
-    //     not read as though eviction is imminent.
-    //   - disk: not a sweep condition at all. Its direct consequence is
-    //     ADMISSION: `admit_state_write` / `admit_state_update` /
-    //     `admit_wasm_write` (disk_usage.rs) reject new growth once the
-    //     projected total exceeds the budget. It can additionally tighten the
-    //     contract-state limit via `effective = ram.min(disk_budget)`, but
-    //     only when the disk budget is the SMALLER of the two — on a typical
-    //     node it is not (measured: 1.0 GB RAM budget against 32.0 GB disk),
-    //     so saying "filling disk tightens the state limit" would be wrong in
-    //     the ordinary case and wrong precisely when writes start failing.
+    // Each axis carries a note saying what CROSSING it actually does:
+    //   - contract state: crossing triggers unified eviction on the DiskBytes axis.
+    //   - contract memory: crossing triggers unified eviction on the ResidentMemBytes axis.
+    //   - disk: bounds total on-disk usage (state + WASM + compile cache) via write
+    //     admission gates and sets the live state ceiling (`disk_budget - wasm - compile_cache`).
     let mut axes: Vec<LimitAxis> = Vec::new();
     if let Some(u) = axis_utilisation(h.used_bytes, h.budget_bytes) {
         axes.push(LimitAxis {
@@ -1598,10 +1583,8 @@ pub fn build_hosting_card(snap: &Option<network_status::NetworkStatusSnapshot>) 
                 detail: format!("{} of {}", format_bytes(used), format_bytes(disk_budget)),
                 tooltip: "Filling this rejects new writes — the disk admission gates refuse \
                  state and WASM growth once the projected total would exceed the \
-                 budget. It does not by itself trigger an eviction sweep. It can \
-                 also tighten the contract-state limit, but only when the disk \
-                 budget is the smaller of the two, since that limit is \
-                 min(RAM budget, disk budget).",
+                 budget. The live contract-state eviction ceiling tracks disk budget \
+                 minus WASM and compile-cache bytes.",
                 over_note: "At its limit, so new writes are being refused.",
             });
         }
@@ -1617,10 +1600,11 @@ pub fn build_hosting_card(snap: &Option<network_status::NetworkStatusSnapshot>) 
                 format_bytes(h.resident_overhead_budget_bytes)
             ),
             tooltip: "Memory hosted contracts hold to stay up to date (neighbours' \
-             summaries). Crossing this triggers a sweep only if it stays over for a \
-             few minutes, so a brief spike here resolves on its own.",
-            over_note: "A little over is normal while summaries arrive. If it stays \
-             over for a few minutes the node evicts its least-demanded contracts.",
+             summaries plus per-entry metadata). Crossing this triggers unified \
+             eviction on the resident-memory axis.",
+            over_note: "A little over is normal while summaries arrive; the unified \
+             solver sheds the lowest-value unsubscribed contracts on sweep to get \
+             back under.",
         });
     }
     // Cost pressure (#4861) is deliberately absent: it is a sustained-rate
@@ -1731,7 +1715,7 @@ pub fn build_hosting_card(snap: &Option<network_status::NetworkStatusSnapshot>) 
     let shown = (h.contracts.len()).min(MAX_ROWS);
     let footer = if (h.contract_count as usize) > shown {
         format!(
-            r#"<p class="empty" style="margin: 0.4rem 0.9rem 0.6rem; font-size: 0.78rem; color: var(--text-muted, #888);">Showing {shown} of {total} hosted contracts, lowest eviction-recency first. That clock is set by a real GET or PUT and also when a contract loses its last subscriber, so it is not purely a last-read time. Contracts with a local client or downstream subscriber outrank recency and are evicted last, but those counts aren't available here — so this is the eviction order only among contracts with no subscribers.</p>"#,
+            r#"<p class="empty" style="margin: 0.4rem 0.9rem 0.6rem; font-size: 0.78rem; color: var(--text-muted, #888);">Showing {shown} of {total} hosted contracts, lowest unified net score first (recency tiebreak shown). That recency clock is set by a real GET or PUT and also when a contract loses its last subscriber. Contracts with a local client or downstream subscriber sit in higher priority tiers and are evicted last, so this table reflects the eviction order only among contracts with no subscribers.</p>"#,
             shown = shown,
             total = h.contract_count,
         )
@@ -1793,24 +1777,9 @@ pub fn build_hosting_card(snap: &Option<network_status::NetworkStatusSnapshot>) 
 
     // The state-byte tile was labelled "RAM used" until 2026-09. It is not RAM:
     // `used_bytes` is `HostingCacheStats::current_bytes`, the tracked contract
-    // STATE bytes, and `budget_bytes` is a ceiling on that STATE — most of which
-    // lives on disk. Reading it as resident memory produced a real support
-    // thread: an operator saw a 4 GB node "near full" while the process used
-    // well under 1 GB, and the node's home page was the reason. The node's
-    // actual RSS is the `memory_rss_bytes` / `memory_limit_bytes` pair from
-    // `node::resource_metrics`, which is exported to telemetry and is NOT
-    // rendered anywhere on this page — so the tooltip must not send an operator
-    // looking for it here. Do NOT re-label this as memory: it is on-disk state.
-    // (The contract-memory tile below IS memory, and says so, because since
-    // #5647 its figure is counted bytes held in RAM.)
-    //
-    // The ceiling is NOT simply "RAM/8". `budget_bytes` is documented as "the
-    // RAM-scaled default, OR THE OPERATOR OVERRIDE" (`HostingCacheStats`), and
-    // `HostingManager::recompute_effective_budget` installs `ram.min(disk_budget)`
-    // on every 60s recompute. Stating the default as though it were the only path
-    // contradicts the disk tooltip on this very card, which already says
-    // `min(RAM budget, disk budget)` — and a confidently wrong explanation inside
-    // the fix for a wrong label is the same defect one layer out.
+    // STATE bytes on disk, bounded by `disk_budget - wasm_bytes - compile_cache_bytes`
+    // (or an explicit `--max-hosting-storage` cap). Resident memory overhead is
+    // tracked independently in the Contract memory row below.
     let state_tooltip = format!(
         "Contract STATE bytes, not the node's resident memory. The node tracks {used} \
          of stored contract state against a {budget} ceiling bounded by the disk budget \

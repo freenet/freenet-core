@@ -19432,9 +19432,24 @@ mod code_hash_first_get_tests {
         .await;
         assert!(sub_op_outcome.local_copy);
         assert!(op_manager.ring.is_hosting_contract(&key));
+        assert_eq!(
+            op_manager
+                .ring
+                .unified_hosting_diagnostics()
+                .post_eviction_cost_entries,
+            0,
+            "unconditional SubOpGet re-admission must consume the post-eviction cost entry"
+        );
 
         // 3. Re-evict and verify subscribe=true TransitGet admits unconditionally.
         assert_eq!(op_manager.ring.trigger_cost_eviction_for_test(&key), 1);
+        assert_eq!(
+            op_manager
+                .ring
+                .unified_hosting_diagnostics()
+                .post_eviction_cost_entries,
+            1
+        );
         let sub_transit_outcome = cache_contract_locally(
             &op_manager,
             key.id(),
@@ -19449,9 +19464,23 @@ mod code_hash_first_get_tests {
         .await;
         assert!(sub_transit_outcome.local_copy);
         assert!(op_manager.ring.is_hosting_contract(&key));
+        assert_eq!(
+            op_manager
+                .ring
+                .unified_hosting_diagnostics()
+                .post_eviction_cost_entries,
+            0
+        );
 
         // 4. Re-evict, mark contract_in_use, and verify TransitGet admits unconditionally.
         assert_eq!(op_manager.ring.trigger_cost_eviction_for_test(&key), 1);
+        assert_eq!(
+            op_manager
+                .ring
+                .unified_hosting_diagnostics()
+                .post_eviction_cost_entries,
+            1
+        );
         let sub_client = crate::client_events::ClientId::next();
         op_manager
             .ring
@@ -19469,12 +19498,26 @@ mod code_hash_first_get_tests {
         )
         .await;
         assert!(in_use_outcome.local_copy);
+        assert_eq!(
+            op_manager
+                .ring
+                .unified_hosting_diagnostics()
+                .post_eviction_cost_entries,
+            0
+        );
         op_manager
             .ring
             .remove_client_from_all_subscriptions(sub_client);
 
         // 5. Re-evict and verify ClientGet admits unconditionally.
         assert_eq!(op_manager.ring.trigger_cost_eviction_for_test(&key), 1);
+        assert_eq!(
+            op_manager
+                .ring
+                .unified_hosting_diagnostics()
+                .post_eviction_cost_entries,
+            1
+        );
         let client_outcome = cache_contract_locally(
             &op_manager,
             key.id(),
@@ -19489,6 +19532,13 @@ mod code_hash_first_get_tests {
         .await;
         assert!(client_outcome.local_copy);
         assert!(op_manager.ring.is_hosting_contract(&key));
+        assert_eq!(
+            op_manager
+                .ring
+                .unified_hosting_diagnostics()
+                .post_eviction_cost_entries,
+            0
+        );
     }
 
     /// Regression test: when `assemble_and_cache_stream` fails assembly

@@ -22,8 +22,8 @@ Hosting retention and transit offer admission are governed by one unified multi-
 - **Disk-sized default state budget.** Contract state lives on disk, not in RAM. When no explicit `--max-hosting-storage` cap is set, the state budget tracks available disk capacity (`hosting_disk_pct` of reachable disk up to `max_hosting_disk`, minus WASM and compile-cache usage), while in-RAM hosting overhead is bounded independently by the resident memory axis.
 
 ## Telemetry
-- Per-node aggregate gauges on `RouterSnapshotInfo` (retired legacy eviction counters remain `Option<u64>` `None` for 1-release positional bincode wire compatibility).
-- OTel provider-closure observable gauges (`freenet.hosting.shadow_price`, `freenet.hosting.evictions`, `freenet.hosting.offer_declined`, `freenet.hosting.alt_retrievability.skill`).
+- Per-node aggregate gauges on `RouterSnapshotInfo` (mirroring unified total, resident-memory, and ongoing-cost evictions onto existing fields; retired legacy counters remain `Option<u64>` `None` for 1-release positional bincode wire compatibility).
+- OTel provider-closure observable gauges (`freenet.hosting.shadow_price`, `freenet.hosting.evictions`, `freenet.hosting.offer_declined`, `freenet.hosting.alt_retrievability.skill`, `freenet.hosting.alt_retrievability.samples`).
 - Bounded in-memory eviction and forwarded-GET observation buffers (`ring/hosting/observation.rs`).
 
 ## Validation

@@ -134,6 +134,7 @@ use request_density_tracker::DensityMapError;
 /// targeting or acceptance.
 pub(crate) struct TopologyManager {
     limits: Limits,
+    default_max_upstream_bandwidth: Rate,
     meter: Meter,
     source_creation_times: BTreeMap<AttributionSource, Instant>,
     slow_connection_evaluator: ConnectionEvaluator,
@@ -148,9 +149,11 @@ pub(crate) struct TopologyManager {
 impl TopologyManager {
     /// Create a new TopologyManager specifying the peer's own Location
     pub(crate) fn new(limits: Limits) -> Self {
+        let default_max_upstream_bandwidth = limits.max_upstream_bandwidth;
         TopologyManager {
             meter: Meter::new_with_window_size(100),
             limits,
+            default_max_upstream_bandwidth,
             source_creation_times: BTreeMap::new(),
             slow_connection_evaluator: ConnectionEvaluator::new(
                 SLOW_CONNECTION_EVALUATOR_WINDOW_DURATION,
@@ -485,7 +488,7 @@ impl TopologyManager {
     pub(crate) fn update_upstream_bandwidth_limit(&mut self, bytes_per_sec: Option<u64>) {
         let rate = match bytes_per_sec {
             Some(bytes) if bytes > 0 => Rate::new_per_second(bytes as f64),
-            _ => Rate::new_per_second(f64::INFINITY),
+            _ => self.default_max_upstream_bandwidth,
         };
         self.limits.max_upstream_bandwidth = rate;
     }
