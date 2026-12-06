@@ -695,8 +695,7 @@ impl IsotonicEstimator {
         let peer_location = peer.location().ok_or(EstimationError::InsufficientData)?;
         let distance: f64 = contract_location.distance(peer_location).as_f64();
 
-        let global_estimate = fit
-            .interpolate(distance)
+        let global_estimate = interpolate_held_at_edges(&fit, self.estimator_type, distance)
             .ok_or(EstimationError::InsufficientData)?;
 
         // Regression can sometimes produce negative estimates. Floor the base
@@ -753,7 +752,11 @@ impl IsotonicEstimator {
         (0..=samples)
             .filter_map(|index| {
                 let distance = 0.5 * index as f64 / samples as f64;
-                let base = self.adjustment_mode.floor_base(fit.interpolate(distance)?);
+                let base = self.adjustment_mode.floor_base(interpolate_held_at_edges(
+                    &fit,
+                    self.estimator_type,
+                    distance,
+                )?);
                 let value = adjustment.map_or(base, |adjustment| {
                     self.adjustment_mode.apply(base, adjustment)
                 });
@@ -889,8 +892,7 @@ impl IsotonicEstimator {
         }
         let peer_location = peer.location().ok_or(EstimationError::InsufficientData)?;
         let distance: f64 = contract_location.distance(peer_location).as_f64();
-        let global_estimate = fit
-            .interpolate(distance)
+        let global_estimate = interpolate_held_at_edges(&fit, self.estimator_type, distance)
             .ok_or(EstimationError::InsufficientData)?;
         Ok(self.adjustment_mode.floor_base(global_estimate).max(0.0))
     }
@@ -926,7 +928,13 @@ impl IsotonicEstimator {
         if num_samples < 2 {
             return Vec::new();
         }
-        Self::sample_fit(&self.current_fit(), y_clamp_min, y_clamp_max, num_samples)
+        Self::sample_fit(
+            &self.current_fit(),
+            self.estimator_type,
+            y_clamp_min,
+            y_clamp_max,
+            num_samples,
+        )
     }
 
     /// [`Self::sampled_curve`] and [`Self::data_x_range`] from ONE fit.
@@ -943,13 +951,20 @@ impl IsotonicEstimator {
     ) -> (Vec<(f64, f64)>, (f64, f64)) {
         let fit = self.current_fit();
         (
-            Self::sample_fit(&fit, y_clamp_min, y_clamp_max, num_samples),
+            Self::sample_fit(
+                &fit,
+                self.estimator_type,
+                y_clamp_min,
+                y_clamp_max,
+                num_samples,
+            ),
             Self::fit_x_range(&fit),
         )
     }
 
     fn sample_fit(
         fit: &IsotonicRegression<f64>,
+        estimator_type: EstimatorType,
         y_clamp_min: f64,
         y_clamp_max: f64,
         num_samples: usize,
@@ -960,7 +975,7 @@ impl IsotonicEstimator {
         (0..num_samples)
             .filter_map(|i| {
                 let x = (i as f64 / (num_samples - 1) as f64) * 0.5;
-                fit.interpolate(x)
+                interpolate_held_at_edges(fit, estimator_type, x)
                     .map(|y| (x, y.clamp(y_clamp_min, y_clamp_max)))
             })
             .collect()
@@ -1097,6 +1112,32 @@ impl SortedWindow {
 }
 
 /// `(x, y)` with each `-0.0` replaced by `+0.0`. See [`SortedWindow`].
+/// Interpolate `fit` at `x`, holding a descending fit at its edge values
+/// beyond the sampled x-range instead of extrapolating.
+///
+/// The library extrapolates linearly through the centroid. For an ascending fit
+/// (failure probability, response time: farther is worse) that keeps growing
+/// with distance, which is a sound pessimistic reading, so it is left alone. For
+/// a descending fit (transfer rate: farther is slower) the same line crosses
+/// zero a little past the data, and a rate of 0 is priced as an unusable peer
+/// (the speed floor is 1e-6 B/s), so every candidate farther from the key than
+/// the farthest sampled transfer sorted last whatever its real speed (#6643).
+/// Holding the edge value says "no worse than the farthest peer measured",
+/// which is the most the data supports.
+fn interpolate_held_at_edges(
+    fit: &IsotonicRegression<f64>,
+    estimator_type: EstimatorType,
+    x: f64,
+) -> Option<f64> {
+    if estimator_type == EstimatorType::Negative {
+        let (lo, hi) = IsotonicEstimator::fit_x_range(fit);
+        if lo <= hi && !fit.get_points().is_empty() {
+            return fit.interpolate(x.clamp(lo, hi));
+        }
+    }
+    fit.interpolate(x)
+}
+
 fn canonical_point(x: f64, y: f64) -> Point<f64> {
     // IEEE 754: -0.0 + 0.0 == +0.0 under round-to-nearest; every other value,
     // NaN included, is unchanged.
@@ -2642,6 +2683,47 @@ mod tests {
         contract_location: Location,
     ) -> IsotonicEvent {
         simulate_request(peer, contract_location, |d| (100.0 - d).powf(0.5))
+    }
+
+    /// A transfer-rate curve (descending: farther is slower) fitted on distances
+    /// 0.025-0.19 and queried beyond them must not read ~0. The library
+    /// extrapolates linearly through the centroid, which for a descending fit
+    /// crosses zero; routing floors the result at 1e-6 B/s and then prices the
+    /// peer at ~7e11 s, so every candidate beyond the sampled range sorted last
+    /// (#6643).
+    #[test]
+    fn descending_fit_does_not_extrapolate_to_zero_beyond_sampled_range() {
+        let peer = PeerKeyLocation::random();
+        let distances = [0.025, 0.05, 0.08, 0.12, 0.16, 0.19];
+        let rates = [
+            900_000.0, 400_000.0, 200_000.0, 120_000.0, 70_000.0, 47_000.0,
+        ];
+        let events: Vec<IsotonicEvent> = distances
+            .iter()
+            .zip(rates)
+            .map(|(d, r)| event_at_distance(&peer, *d, r))
+            .collect();
+        let estimator = IsotonicEstimator::new(events, EstimatorType::Negative);
+        let far = event_at_distance(&peer, 0.3, 0.0).contract_location;
+        let edge = event_at_distance(&peer, 0.19, 0.0).contract_location;
+        let at_edge = estimator.estimate_retrieval_time(&peer, edge).unwrap();
+        let beyond = estimator.estimate_retrieval_time(&peer, far).unwrap();
+        assert!(at_edge > 10_000.0, "edge estimate {at_edge}");
+        assert!(
+            (beyond - at_edge).abs() < 1e-6 * at_edge,
+            "beyond the sampled range the estimate must hold the edge value \
+             {at_edge}, got {beyond}"
+        );
+        let global = estimator.estimate_global(&peer, far).unwrap();
+        assert!(
+            global > 10_000.0,
+            "global estimate beyond range was {global}"
+        );
+        for (x, y) in estimator.sampled_curve(0.0, f64::INFINITY, 51) {
+            if x > 0.19 {
+                assert!(y > 10_000.0, "sampled curve is {y} at {x}");
+            }
+        }
     }
 
     #[test]

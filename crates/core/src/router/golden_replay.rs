@@ -34,6 +34,14 @@
 //! the compared decisions only failure probabilities and the costs built from
 //! them moved; no time-to-response or transfer-speed estimate changed.
 //!
+//! `production_like.txt` was regenerated once more, for #6643: a descending
+//! (transfer-speed) isotonic fit now holds its edge value beyond the sampled
+//! distance range instead of extrapolating to zero. Decisions before 440 are
+//! unchanged. From 440 on (after the transfer-speed estimate first answers) the
+//! hash changes, since it covers the speed and cost bits, and in decisions 504,
+//! 512, 528, 544 and 576 the top-5 order changes. The other four scenario files
+//! are byte-identical.
+//!
 //! Each line compared covers the full ranked candidate list: which peer sits
 //! at each position, its distance, and the bits of every estimate the router
 //! acted on (failure probability, time to response start, transfer speed and

@@ -6022,10 +6022,14 @@ mod tests {
         );
     }
 
-    /// Whether any candidate in a replayed decision prices its transfer as
-    /// unroutable, and how many candidates had a degenerate raw estimate.
-    fn unroutable_transfers(scenario: &str, only_cold_transfer_stage: bool) -> (usize, usize) {
-        let (mut unroutable, mut degenerate) = (0usize, 0usize);
+    /// How many candidates in a replayed decision price their transfer as
+    /// unroutable, how many had a degenerate raw estimate, and how many had a
+    /// transfer estimate at all.
+    fn unroutable_transfers(
+        scenario: &str,
+        only_cold_transfer_stage: bool,
+    ) -> (usize, usize, usize) {
+        let (mut unroutable, mut degenerate, mut estimated) = (0usize, 0usize, 0usize);
         golden_replay::visit_decisions(scenario, &mut |router, candidates, target| {
             if only_cold_transfer_stage && router.hierarchical.diagnostics()[2].active {
                 return;
@@ -6037,6 +6041,9 @@ mod tests {
                     .estimate_retrieval_time(peer, target);
                 if matches!(raw, Ok(speed) if speed <= 0.0) {
                     degenerate += 1;
+                }
+                if raw.is_ok() {
+                    estimated += 1;
                 }
                 let Ok(prediction) = router.predict_routing_outcome_at(peer, target, now) else {
                     continue;
@@ -6050,7 +6057,7 @@ mod tests {
                 }
             }
         });
-        (unroutable, degenerate)
+        (unroutable, degenerate, estimated)
     }
 
     /// With `FREENET_ROUTING_FALLBACK_ISOTONIC` on, every stage routes on the
@@ -6061,7 +6068,7 @@ mod tests {
         let _on = force_isotonic_fallback(true);
         let mut degenerate_seen = 0;
         for scenario in ["mixed_traffic", "production_like", "drift"] {
-            let (unroutable, degenerate) = unroutable_transfers(scenario, false);
+            let (unroutable, degenerate, _) = unroutable_transfers(scenario, false);
             assert_eq!(
                 unroutable, 0,
                 "{scenario}: {unroutable} unroutable transfers"
@@ -6078,11 +6085,22 @@ mod tests {
     /// the default configuration: the case the soaked build got wrong.
     #[test]
     fn a_cold_transfer_stage_never_prices_a_transfer_as_unroutable() {
-        let (unroutable, degenerate) = unroutable_transfers("production_like", true);
+        let (unroutable, degenerate, estimated) = unroutable_transfers("production_like", true);
         assert_eq!(unroutable, 0, "{unroutable} unroutable transfers");
+        // Since #6643 a transfer-speed fit holds its edge value beyond the
+        // sampled range, so this scenario no longer reaches a zero raw
+        // estimate by extrapolation (it used to, for every candidate beyond the
+        // farthest sampled transfer). The floor itself is still pinned by
+        // `a_degenerate_isotonic_transfer_speed_is_floored` and the isotonic
+        // fallback test above; here the point is that candidates are priced
+        // from a positive estimate, and that there were some.
         assert!(
-            degenerate > 0,
-            "the cold stage must reach degenerate raw estimates, or this proves nothing"
+            estimated > 0,
+            "the cold stage must have transfer estimates, or this proves nothing"
+        );
+        assert_eq!(
+            degenerate, 0,
+            "{degenerate} candidates extrapolated to a zero transfer speed"
         );
     }
 
