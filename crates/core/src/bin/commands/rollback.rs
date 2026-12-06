@@ -20,14 +20,7 @@
 //!   * signal deaths — SIGSEGV (139), SIGKILL / OOM-kill (137), SIGABRT (134),
 //!     which systemd surfaces as numeric codes or signal *names*
 //!     (`SEGV`/`KILL`/`ABRT`), both of which classify as a crash,
-//!   * the fast-crash watchdog exit 45 (sub-60s fatal listener exit, #4551),
-//!   * a panic in the update-check task. The node then exits 1 (#5974; it
-//!     used to exit 0, which launchd and the Windows wrapper read as a
-//!     deliberate stop), and that is a crash like any other exit 1. Three
-//!     inside the probation window roll the release back. That is right when
-//!     the new release's own update code panics. A panic caused by the
-//!     environment would also pin a good release as bad; the window is narrow,
-//!     because most of the task runs after the 0-60 s startup jitter.
+//!   * the fast-crash watchdog exit 45 (sub-60s fatal listener exit, #4551).
 //!
 //! DEPLOY WATCH (accepted tradeoff): an OOM-kill (SIGKILL/137) of the
 //! probationary version during the probation window counts toward rollback.
@@ -42,6 +35,16 @@
 //!
 //! It deliberately does NOT count as a crash:
 //!   * exit 0 (graceful shutdown), 43 (another instance already running),
+//!   * exit 46 (`EXIT_CODE_UPDATE_TASK_ENDED`): the update-check task
+//!     panicked (#5974). A panic there can be caused by the environment, such
+//!     as a malformed GitHub response or a corrupt state file read before the
+//!     startup jitter. It then recurs on every start whatever the release, so
+//!     counting it would roll back and pin a good release on every node that
+//!     sees that environment. Every supervisor still restarts the node with
+//!     its usual backoff and runs `freenet update`, so a release that fixes
+//!     the panic still installs. The cost: a release whose OWN update code
+//!     panics is not rolled back by this mechanism; its update path is then
+//!     the post-stop `freenet update`, a separate process.
 //!   * exit 42. Under a systemd unit or the macOS launchd CLI wrapper (both set
 //!     [`SYSTEMD_FAST_CRASH_ENV_VAR`]) a real sub-60s crash uses 45, so a 42 is
 //!     the node *voluntarily* stepping forward to a newer release: counting it
@@ -1746,6 +1749,13 @@ pub(crate) fn classify_stop(status: &str) -> StopClass {
         // 42 is ambiguous and we choose not-a-crash to avoid a spurious
         // backward rollback (see module docs).
         "42" => StopClass::NotCrash,
+        // 46 = EXIT_CODE_UPDATE_TASK_ENDED: the update-check task panicked
+        // (#5974). Not a crash: such a panic can come from the environment (a
+        // malformed GitHub response, a corrupt state file) and would then recur
+        // on every start of a good release, so counting it could roll back and
+        // pin that release. Supervisors still restart the node with backoff, and
+        // the post-stop `freenet update` runs the ordinary update flow.
+        "46" => StopClass::NotCrash,
         // 45 (fast crash), 1, 101, 134/137/139, signal names (SEGV/ABRT/KILL),
         // or any other/unrecognized status -> a crash.
         _ => StopClass::Crash,
@@ -2039,9 +2049,28 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn an_update_task_end_is_not_a_crash() {
+        // #5974: the node exits this code when its update-check task panics.
+        // A panic caused by the environment recurs on every start, so counting
+        // it would roll back and pin a good release.
+        let code = super::super::auto_update::EXIT_CODE_UPDATE_TASK_ENDED;
+        assert_eq!(code, 46);
+        assert_eq!(
+            classify_stop(&code.to_string()),
+            StopClass::NotCrash,
+            "exit {code}"
+        );
+        // It must stay distinct from every other node and updater code, so
+        // no supervisor branch meant for one of those catches it.
+        for taken in [0, 1, 2, 42, 43, 44, 45, 101] {
+            assert_ne!(code, taken);
+        }
+    }
+
+    #[test]
     fn classify_stop_crash_vs_not() {
         // Clean / voluntary-update / already-running: never a crash.
-        for s in ["0", "2", "42", "43", "44", " 42 ", "0\n"] {
+        for s in ["0", "2", "42", "43", "44", "46", " 42 ", "0\n"] {
             assert_eq!(classify_stop(s), StopClass::NotCrash, "status {s:?}");
         }
         // Fast crash, panics, signals (numeric and name), early errors, unknown.

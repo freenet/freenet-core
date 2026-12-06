@@ -2031,33 +2031,41 @@ fn with_no_udp_a_bind_failure_under_a_fast_crash_unit_exits_45() -> anyhow::Resu
     Ok(())
 }
 
-/// #5974: when the update-check task panics, the PROCESS exits 1: not 0 (a
-/// deliberate stop to launchd and the Windows wrapper, which would leave the
-/// node down), and not 42 or 43. The panic payload is logged, the graceful
-/// shutdown runs, and the QUIC breaker's marker is cleared: the fault is the
-/// update task's, not QUIC's, so the next start must not run without QUIC.
+/// #5974: when the update-check task panics, the PROCESS exits 46
+/// (`EXIT_CODE_UPDATE_TASK_ENDED`, a bin-crate constant this test cannot
+/// import): not 0 (a deliberate stop to launchd and the Windows wrapper, which
+/// would leave the node down), not 1 (which the post-update rollback counts as
+/// a crash, so an environment-caused panic could roll back and pin a good
+/// release), and not 42, 43 or 45. The test observes the exit code, the logged
+/// panic payload and error line, and the QUIC breaker's marker being cleared:
+/// the fault is the update task's, not QUIC's, so the next start must not run
+/// without QUIC. It does not observe the graceful shutdown; the source pin
+/// `a_dropped_update_sender_exits_non_zero` in `bin/freenet.rs` requires the
+/// arm to call it.
 ///
 /// FALSIFY: return `Ok(())` from the `update_rx` arm's error case in
-/// `run_network_node_with_signals` (exit 0, fails the code assertion), or drop
-/// `UpdateTaskEndedError` from `quic_breaker_exit_is_clean` (the marker stays
-/// armed and the marker assertion fails).
+/// `run_network_node_with_signals` (exit 0), or drop the
+/// `UpdateTaskEndedError` branch from `main` (exit 1); either fails the code
+/// assertion. Drop `UpdateTaskEndedError` from `quic_breaker_exit_is_clean`
+/// and the marker stays armed, failing the marker assertion.
 #[cfg(feature = "testing")]
 #[test]
-fn a_panicking_update_task_exits_one_and_leaves_the_breaker_marker_clean() -> anyhow::Result<()> {
+fn a_panicking_update_task_exits_46_and_leaves_the_breaker_marker_clean() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
-    // The panic comes 10 s in: the marker is armed by then, so clearing it is
-    // observable.
+    // The panic comes 20 s in: the marker is armed by then, so clearing it is
+    // observable, with room for a node whose startup threads are starved on a
+    // loaded machine.
     let mut node = spawn_quic_node_full(
         dir.path(),
         &dir.path().join("logs-1"),
         &[],
         None,
-        &[("FREENET_TEST_UPDATE_TASK_PANICS", "10")],
+        &[("FREENET_TEST_UPDATE_TASK_PANICS", "20")],
     )?;
     wait_for_armed_marker(dir.path(), &node)?;
     let status = node.wait_for_exit(Duration::from_secs(90))?;
     let logs = node.logs();
-    assert_eq!(status.code(), Some(1), "Logs:\n{logs}");
+    assert_eq!(status.code(), Some(46), "Logs:\n{logs}");
     assert!(
         logs.contains("Auto-update task panicked")
             && logs.contains("test fault: the update-check task panics"),

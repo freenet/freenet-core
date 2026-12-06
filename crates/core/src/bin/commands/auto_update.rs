@@ -29,6 +29,33 @@ pub use freenet::transport::{
 /// The service wrapper catches this and runs `freenet update` before restarting.
 pub const EXIT_CODE_UPDATE_NEEDED: i32 = 42;
 
+/// Exit code when the node's update-check task ended without asking for an
+/// update, which means it panicked (#5974).
+///
+/// The other node and updater codes: 0 clean stop, 1 any other error, 2
+/// `EXIT_CODE_ALREADY_UP_TO_DATE` (updater), 42 [`EXIT_CODE_UPDATE_NEEDED`]
+/// (also the fatal-listener and QUIC-restart exit), 43
+/// `EXIT_CODE_ALREADY_RUNNING`, 44 `EXIT_CODE_BUNDLE_UPDATE_STAGED` (updater),
+/// 45 the fast-crash code (`p2p_impl`).
+///
+/// It has its own code for two reasons:
+/// - It must restart the node under every supervisor. Exit 0 did not: launchd
+///   and the Windows wrapper read 0 as a deliberate stop and left the node
+///   down. None of the systemd unit, the macOS wrapper script, the in-process
+///   wrapper, the Docker or the nix wrapper gives 46 a branch of its own, so it
+///   takes their generic failure path: restart with backoff, after running
+///   `freenet update`.
+/// - It must not count as a crash for the post-update rollback
+///   (`rollback::classify_stop` lists it as not a crash). A panic here can come
+///   from the environment, such as a malformed GitHub response or a corrupt
+///   state file, and would then recur on every start of a good release, so
+///   counting it could roll back and pin that release on every affected node.
+///
+/// Not in the systemd unit's `SuccessExitStatus`, so the journal shows a
+/// failure; that list does not change the start limit, which counts every
+/// start.
+pub const EXIT_CODE_UPDATE_TASK_ENDED: i32 = 46;
+
 /// Environment variable set by every Freenet supervisor (systemd unit, macOS
 /// launchd wrapper script, and the Windows/Linux in-process `service
 /// run-wrapper` loop) on the `freenet network` child it spawns. Its presence is
