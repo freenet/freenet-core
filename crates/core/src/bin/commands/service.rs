@@ -4104,11 +4104,15 @@ echo "RC=$?"
         );
     }
 
-    /// #5974: during probation, an exit 46 runs `freenet update` (the ordinary
-    /// update flow for it), bounded like a crash-loop attempt, and a staged
-    /// macOS bundle exits the wrapper for the updater instead of relaunching,
-    /// which would make the updater time out and delete the bundle. Pinned
-    /// from the source with comments stripped, since the loop spawns processes.
+    /// #5974: during probation, an exit 46 is logged as not a crash and runs
+    /// `freenet update` (the ordinary update flow for it) through the shared
+    /// bounded update, with the tray told it is updating and the time taken
+    /// off the backoff. An installed binary re-execs the wrapper (and, if the
+    /// re-exec fails, relaunches the child instead of falling into the
+    /// backoff), and a staged macOS bundle exits the wrapper for the updater
+    /// instead of relaunching, which would make the updater time out and
+    /// delete the bundle. Pinned from the source with comments stripped,
+    /// since the loop spawns processes.
     #[test]
     fn a_probation_update_task_end_runs_a_bounded_update_and_honours_a_staged_bundle() {
         let flat: String = include_str!("service/wrapper.rs")
@@ -4131,15 +4135,42 @@ echo "RC=$?"
                 .find(needle)
                 .unwrap_or_else(|| panic!("the exit-46 probation branch is missing `{needle}`"))
         };
-        let call = at("matchprobation_update_after_task_end(&exe_path,log_dir,exit_code){");
+        let log = at("log_wrapper_event(log_dir,&probation_stop_log_line(exit_code));");
+        let call = at("letrun=probation_update_after_task_end(&exe_path,log_dir,exit_code,||{");
+        let updating = at("status_tx.send(WrapperStatus::Updating).ok();");
+        let took = at("probation_update_took=run.took;");
+        let decide = at("matchrun.next{");
         let restart = at("CrashLoopUpdateNext::RestartWrapper=>{");
         let bundle = at("CrashLoopUpdateNext::ExitForBundleUpdater=>{");
         let relaunch = at("CrashLoopUpdateNext::Relaunch=>{}");
-        assert!(call < restart && restart < bundle && bundle < relaunch);
+        assert!(
+            log < call
+                && call < updating
+                && updating < took
+                && took < decide
+                && decide < restart
+                && restart < bundle
+                && bundle < relaunch
+        );
+        let restart_arm = &branch[restart..bundle];
+        assert!(
+            restart_arm.contains("ifspawn_new_wrapper(&exe_path,log_dir){returnOk(());}")
+                && restart_arm.ends_with("continue;}"),
+            "an installed update re-execs the wrapper, and a failed re-exec \
+             relaunches the child: {restart_arm}"
+        );
         assert!(
             branch[bundle..relaunch].ends_with("returnOk(());}"),
             "a staged bundle exits the wrapper: {}",
             &branch[bundle..relaunch]
+        );
+        let backoff = flat
+            .find("WrapperAction::BackoffAndRelaunch{secs}=>{")
+            .expect("the backoff arm");
+        assert!(
+            flat[backoff..]
+                .contains("letmutsecs=secs.saturating_sub(probation_update_took.as_secs());"),
+            "the backoff is shortened by the probation update's time"
         );
 
         let f = flat
@@ -4148,16 +4179,12 @@ echo "RC=$?"
         let f = &flat[f..];
         let end = f.find("fnnext_wrapper_action(").expect("the next function");
         let f = &f[..end];
-        for needle in [
-            "spawn_update_command_bounded(exe_path,log_dir,Some(exit_code),CRASH_UPDATE_TIMEOUT,)",
-            "update_counter_action(outcome)",
-            "letnext=crash_loop_update_next(Some(outcome));",
-        ] {
-            assert!(
-                f.contains(needle),
-                "probation_update_after_task_end is missing `{needle}`"
-            );
-        }
+        assert!(
+            f.contains(
+                "run_bounded_update(exe_path,log_dir,exit_code,\"theupdatetaskended\",updating,)"
+            ),
+            "probation_update_after_task_end must use the shared bounded update: {f}"
+        );
     }
 
     /// The crash-loop update is wired into the backoff branch: after the
@@ -4188,18 +4215,23 @@ echo "RC=$?"
         let gate = at(
             "ifcrash_update_wanted(exit_code,is_port_conflict,probation_crash,state.consecutive_failures,){",
         );
-        let call =
-            at("matchcrash_loop_update(&exe_path,log_dir,exit_code,state.consecutive_failures,){");
+        let call = at(
+            "letrun=crash_loop_update(&exe_path,log_dir,exit_code,state.consecutive_failures,||{",
+        );
+        let updating = at("status_tx.send(WrapperStatus::Updating).ok();");
+        let decide = at("matchrun.next{");
         let restart = at("CrashLoopUpdateNext::RestartWrapper=>{");
         let respawn = at("ifspawn_new_wrapper(&exe_path,log_dir){returnOk(());}");
         let bundle = at("CrashLoopUpdateNext::ExitForBundleUpdater=>{");
         let relaunch = at("CrashLoopUpdateNext::Relaunch=>{}");
-        let shorten = at("secs=secs.saturating_sub(attempt_clock.now().as_secs());");
+        let shorten = at("secs=secs.saturating_sub(run.took.as_secs());");
         let sleep = at("sleep_with_jitter_interruptible(secs");
         assert!(
             give_up < gate
                 && gate < call
-                && call < restart
+                && call < updating
+                && updating < decide
+                && decide < restart
                 && restart < respawn
                 && respawn < bundle
                 && bundle < relaunch
@@ -4212,28 +4244,51 @@ echo "RC=$?"
             "a staged bundle exits the wrapper: {bundle_arm}"
         );
 
-        let f = flat
-            .find("fncrash_loop_update(")
-            .expect("crash_loop_update");
-        let f = &flat[f..];
+        // A function's text, up to the next item at the top level.
+        let body_of = |name: &str| {
+            let f = flat
+                .find(&format!("fn{name}("))
+                .unwrap_or_else(|| panic!("fn {name}"));
+            let rest = &flat[f..];
+            let end = ["}fn", "}pub(super)fn", "}pub(super)struct", "}#["]
+                .iter()
+                .filter_map(|item| rest.find(item))
+                .min()
+                .unwrap_or(rest.len());
+            &rest[..=end.min(rest.len() - 1)]
+        };
+        let f = body_of("crash_loop_update");
+        let claim = f
+            .find("auto_update::claim_update_attempt()")
+            .expect("crash_loop_update claims the attempt");
+        let run = f
+            .find("run_bounded_update(exe_path,log_dir,exit_code,\"acrashloop\",updating)")
+            .expect("crash_loop_update uses the shared bounded update");
+        assert!(claim < run, "the claim comes before the update");
+
+        let f = body_of("run_bounded_update");
+        let updating = f.find("updating();").expect("tells the tray first");
+        let clock = f.find("letclock=RealTime::new();").expect("times the run");
+        let next = f
+            .find("bounded_update_next(exe_path,log_dir,exit_code,after)")
+            .expect("runs the update");
+        let took = f.find("took:clock.now(),").expect("returns the time taken");
+        assert!(updating < clock && clock < next && next < took);
+
+        let f = body_of("bounded_update_next");
         let at = |needle: &str| {
             f.find(needle)
-                .unwrap_or_else(|| panic!("crash_loop_update is missing `{needle}`"))
+                .unwrap_or_else(|| panic!("bounded_update_next is missing `{needle}`"))
         };
-        let claim = at("auto_update::claim_update_attempt()");
         let spawn = at(
             "spawn_update_command_bounded(exe_path,log_dir,Some(exit_code),CRASH_UPDATE_TIMEOUT,)",
         );
-        let counter = at("update_counter_action(outcome)");
         let stopped = at("BoundedUpdate::Stopped{replaced}=>{");
         let after_stop = at("returncrash_loop_update_after_stop(replaced);");
+        let counter = at("update_counter_action(outcome)");
         let decide = at("letnext=crash_loop_update_next(Some(outcome));");
         assert!(
-            claim < spawn
-                && spawn < stopped
-                && stopped < after_stop
-                && after_stop < counter
-                && counter < decide
+            spawn < stopped && stopped < after_stop && after_stop < counter && counter < decide
         );
     }
 
@@ -5306,23 +5361,28 @@ echo "RC=$?"
         // The crash-loop update (#6152) is post-stop too: it runs because the
         // node crashed, so it passes the crash's exit code (which also keeps
         // `freenet update`'s supervised download budget). It is bounded in
-        // time, so it uses its own spawner. So does the probation update after
-        // an exit 46 (#5974), which forwards 46 so `freenet update` reads it
-        // as not a crash.
+        // time, so it uses its own spawner, through `run_bounded_update`, which
+        // the probation update after an exit 46 (#5974) shares; that forwards
+        // 46 so `freenet update` reads it as not a crash.
         let flat: String = src.split_whitespace().collect();
         assert_eq!(
             flat.matches(
                 "spawn_update_command_bounded(exe_path,log_dir,Some(exit_code),CRASH_UPDATE_TIMEOUT,)"
             )
             .count(),
-            2,
-            "the crash-loop update and the exit-46 probation update must pass \
-             Some(exit_code) (#6152, #5974)"
+            1,
+            "the shared bounded update must pass Some(exit_code) (#6152, #5974)"
         );
         assert_eq!(
             src.matches("spawn_update_command_bounded(").count(),
+            1 + 1,
+            "the bounded spawner has one call site (plus the definition)"
+        );
+        assert_eq!(
+            flat.matches("run_bounded_update(").count(),
             2 + 1,
-            "the bounded spawner has two call sites (plus the definition)"
+            "the crash-loop and exit-46 probation updates both go through \
+             run_bounded_update (plus the definition)"
         );
         assert!(
             src.contains("POST_STOP_EXIT_CODE_ENV_VAR"),

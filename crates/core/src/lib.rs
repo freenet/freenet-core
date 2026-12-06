@@ -35,6 +35,9 @@ pub use node::{
 };
 #[doc(hidden)]
 pub use transport::connection_handler::QUIC_RESTORE_MIN_UPTIME;
+#[cfg(feature = "testing")]
+#[doc(hidden)]
+pub use transport::quic::breaker::quic_breaker_armed;
 #[doc(hidden)]
 pub use transport::quic::breaker::{
     ENDPOINT_DOWN_EXITS_TO_TRIP, GATEWAY_QUIC_BREAKER_COOLDOWN, PEER_SHORT_RUNS_TO_TRIP_WITH_UDP,

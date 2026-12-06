@@ -606,13 +606,20 @@ async fn run_network_node_with_signals(
 
         // Test builds only: end the task by a panic, so a real-process test
         // can drive the exit taken when it dies without sending (#5974). The
-        // value is the delay in seconds before the panic, so the node can finish
-        // starting (and arm the QUIC breaker's marker) first.
+        // panic waits for the QUIC breaker's marker to be armed, so the test
+        // can observe the clean exit clearing it however slowly the node
+        // starts; the value is a further delay in seconds after arming. The
+        // wait is bounded so a node whose marker never arms still ends; the
+        // test's own marker wait reports that case first.
         #[cfg(feature = "testing")]
         if let Some(delay) = std::env::var("FREENET_TEST_UPDATE_TASK_PANICS")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
         {
+            let give_up = tokio::time::Instant::now() + std::time::Duration::from_secs(120);
+            while !freenet::quic_breaker_armed() && tokio::time::Instant::now() < give_up {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
             tokio::time::sleep(std::time::Duration::from_secs(delay)).await;
             panic!("test fault: the update-check task panics");
         }

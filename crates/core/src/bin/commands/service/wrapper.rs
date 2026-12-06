@@ -343,24 +343,74 @@ pub(super) fn crash_loop_update_next(
 /// the crash's exit code for at most [`CRASH_UPDATE_TIMEOUT`], and drive the
 /// failure counter as every other wrapper update path does. A failed, skipped
 /// or stopped attempt changes nothing else: the wrapper goes on with its
-/// backoff and relaunch.
+/// backoff and relaunch. `updating` runs just before the update starts (the
+/// tray's "updating" status); a skipped attempt does not call it.
 fn crash_loop_update(
     exe_path: &Path,
     log_dir: &Path,
     exit_code: i32,
     failures: u32,
-) -> CrashLoopUpdateNext {
+    updating: impl FnOnce(),
+) -> BoundedUpdateRun {
     if let Err(reason) = super::super::auto_update::claim_update_attempt() {
         log_wrapper_event(
             log_dir,
             &format!("{failures} consecutive failures; update check skipped: {reason}"),
         );
-        return crash_loop_update_next(None);
+        return BoundedUpdateRun {
+            next: crash_loop_update_next(None),
+            took: std::time::Duration::ZERO,
+        };
     }
     log_wrapper_event(
         log_dir,
         &format!("{failures} consecutive failures; checking for an update before relaunching..."),
     );
+    run_bounded_update(exe_path, log_dir, exit_code, "a crash loop", updating)
+}
+
+/// What a wrapper update run decided, and how long it took, which the caller
+/// takes off its next backoff wait so the update does not lengthen it.
+pub(super) struct BoundedUpdateRun {
+    pub(super) next: CrashLoopUpdateNext,
+    pub(super) took: std::time::Duration,
+}
+
+/// Run `freenet update` with the node's exit code forwarded, for at most
+/// [`CRASH_UPDATE_TIMEOUT`], drive the failure counter as every other wrapper
+/// update path does, and say what the wrapper does next. Shared by the
+/// crash-loop attempt ([`crash_loop_update`]) and the exit-46 probation update
+/// ([`probation_update_after_task_end`]) so the two cannot drift. `after`
+/// names the path in the log ("a crash loop", "the update task ended").
+///
+/// `updating` runs first (the tray's "updating" status). The time the run
+/// took is returned for the caller to take off its backoff wait.
+fn run_bounded_update(
+    exe_path: &Path,
+    log_dir: &Path,
+    exit_code: i32,
+    after: &str,
+    updating: impl FnOnce(),
+) -> BoundedUpdateRun {
+    updating();
+    let clock = RealTime::new();
+    let next = bounded_update_next(exe_path, log_dir, exit_code, after);
+    BoundedUpdateRun {
+        next,
+        took: clock.now(),
+    }
+}
+
+/// The body of [`run_bounded_update`]: the bounded `freenet update`, the
+/// failure counter, and the decision. A run stopped at the limit goes through
+/// [`crash_loop_update_after_stop`], so an install that finished before the
+/// stop still re-execs the wrapper.
+fn bounded_update_next(
+    exe_path: &Path,
+    log_dir: &Path,
+    exit_code: i32,
+    after: &str,
+) -> CrashLoopUpdateNext {
     let result = match spawn_update_command_bounded(
         exe_path,
         log_dir,
@@ -397,14 +447,16 @@ fn crash_loop_update(
     let next = crash_loop_update_next(Some(outcome));
     log_wrapper_event(
         log_dir,
-        match next {
+        &match next {
             CrashLoopUpdateNext::RestartWrapper => {
-                "Update installed after a crash loop, restarting wrapper..."
+                format!("Update installed after {after}, restarting wrapper...")
             }
             CrashLoopUpdateNext::ExitForBundleUpdater => {
-                "Bundle update staged after a crash loop; exiting for updater"
+                format!("Bundle update staged after {after}; exiting for updater")
             }
-            CrashLoopUpdateNext::Relaunch => "No update installed; continuing the backoff",
+            CrashLoopUpdateNext::Relaunch => {
+                "No update installed; continuing the backoff".to_string()
+            }
         },
     );
     next
@@ -425,63 +477,33 @@ pub(super) fn probation_stop_log_line(exit_code: i32) -> String {
 }
 
 /// The update run for exit 46 during probation: `freenet update` with the
-/// exit code forwarded, which takes the ordinary update flow for it. Bounded
-/// by [`CRASH_UPDATE_TIMEOUT`] like a crash-loop attempt, since unlike a crash
-/// it can download a release, and it drives the failure counter as every
-/// other wrapper update path does. It does not claim the daily retry: the
-/// probation update path never has, and probation lasts at most an hour.
+/// exit code forwarded, which takes the ordinary update flow for it, through
+/// [`run_bounded_update`] like a crash-loop attempt (bounded, since unlike a
+/// crash it can download a release). It does not claim the daily retry: the
+/// probation update path never has.
+///
+/// It runs after every exit 46 while a probation marker exists. The wrapper's
+/// gate checks only that a marker exists, not its age or version, and a 46
+/// never reaches the stale-marker cleanup in `rollback::handle_post_stop_at`
+/// (that runs only for a crash). So a release that exits 46 before it commits
+/// keeps its marker, and this repeats on every restart until the wrapper
+/// gives up (never, if each run lasts 300 s or more, since that resets the
+/// failure count), not for at most an hour. What bounds the GitHub and download
+/// cost is the updater's own limits: the install poll bucket, the daily
+/// download budget (#5799) and the install cooldown.
 fn probation_update_after_task_end(
     exe_path: &Path,
     log_dir: &Path,
     exit_code: i32,
-) -> CrashLoopUpdateNext {
-    let result = match spawn_update_command_bounded(
+    updating: impl FnOnce(),
+) -> BoundedUpdateRun {
+    run_bounded_update(
         exe_path,
         log_dir,
-        Some(exit_code),
-        CRASH_UPDATE_TIMEOUT,
-    ) {
-        BoundedUpdate::Finished(result) => result,
-        BoundedUpdate::Stopped { replaced } => {
-            log_wrapper_event(
-                log_dir,
-                &format!(
-                    "Update did not finish within {}s; stopped it. {}",
-                    CRASH_UPDATE_TIMEOUT.as_secs(),
-                    if replaced {
-                        "The binary had already been replaced, restarting wrapper..."
-                    } else {
-                        "Nothing installed, continuing the backoff"
-                    }
-                ),
-            );
-            return crash_loop_update_after_stop(replaced);
-        }
-    };
-    let outcome = super::super::update::classify_update_subprocess(&result);
-    match super::super::update::update_counter_action(outcome) {
-        super::super::update::UpdateCounterAction::Clear => {
-            super::super::auto_update::clear_update_failures();
-        }
-        super::super::update::UpdateCounterAction::Record => {
-            super::super::auto_update::record_update_failure();
-        }
-        super::super::update::UpdateCounterAction::NoChange => {}
-    }
-    let next = crash_loop_update_next(Some(outcome));
-    log_wrapper_event(
-        log_dir,
-        match next {
-            CrashLoopUpdateNext::RestartWrapper => {
-                "Update installed after the update task ended, restarting wrapper..."
-            }
-            CrashLoopUpdateNext::ExitForBundleUpdater => {
-                "Bundle update staged after the update task ended; exiting for updater"
-            }
-            CrashLoopUpdateNext::Relaunch => "No update installed; continuing the backoff",
-        },
-    );
-    next
+        exit_code,
+        "the update task ended",
+        updating,
+    )
 }
 
 /// Pure function: given current state and exit info, determine the next action
@@ -1677,9 +1699,19 @@ fn run_wrapper_loop(
         // runs for a 46 outside its crash-loop attempts, so it is kept, and
         // handled like those attempts: bounded, and a staged bundle exits the
         // wrapper for the updater.
+        // Time a probation update for exit 46 took, taken off the backoff
+        // below as the crash-loop update does with its own.
+        let mut probation_update_took = std::time::Duration::ZERO;
         if probation_crash && exit_code == super::super::auto_update::EXIT_CODE_UPDATE_TASK_ENDED {
             log_wrapper_event(log_dir, &probation_stop_log_line(exit_code));
-            match probation_update_after_task_end(&exe_path, log_dir, exit_code) {
+            let run = probation_update_after_task_end(&exe_path, log_dir, exit_code, || {
+                #[cfg(any(target_os = "windows", target_os = "macos"))]
+                if let Some((_, status_tx)) = tray {
+                    status_tx.send(WrapperStatus::Updating).ok();
+                }
+            });
+            probation_update_took = run.took;
+            match run.next {
                 CrashLoopUpdateNext::RestartWrapper => {
                     #[cfg(any(target_os = "windows", target_os = "macos"))]
                     if let Some((_, status_tx)) = tray {
@@ -1895,24 +1927,26 @@ fn run_wrapper_loop(
                 // (`crash_update_due`) the wrapper tries `freenet update`
                 // itself, inside the backoff wait it was going to sleep
                 // anyway (`crash_update_wanted` says when not to).
-                let mut secs = secs;
+                let mut secs = secs.saturating_sub(probation_update_took.as_secs());
                 if crash_update_wanted(
                     exit_code,
                     is_port_conflict,
                     probation_crash,
                     state.consecutive_failures,
                 ) {
-                    #[cfg(any(target_os = "windows", target_os = "macos"))]
-                    if let Some((_, status_tx)) = tray {
-                        status_tx.send(WrapperStatus::Updating).ok();
-                    }
-                    let attempt_clock = RealTime::new();
-                    match crash_loop_update(
+                    let run = crash_loop_update(
                         &exe_path,
                         log_dir,
                         exit_code,
                         state.consecutive_failures,
-                    ) {
+                        || {
+                            #[cfg(any(target_os = "windows", target_os = "macos"))]
+                            if let Some((_, status_tx)) = tray {
+                                status_tx.send(WrapperStatus::Updating).ok();
+                            }
+                        },
+                    );
+                    match run.next {
                         CrashLoopUpdateNext::RestartWrapper => {
                             #[cfg(any(target_os = "windows", target_os = "macos"))]
                             if let Some((_, status_tx)) = tray {
@@ -1931,7 +1965,7 @@ fn run_wrapper_loop(
                         }
                         CrashLoopUpdateNext::Relaunch => {}
                     }
-                    secs = secs.saturating_sub(attempt_clock.now().as_secs());
+                    secs = secs.saturating_sub(run.took.as_secs());
                 }
 
                 #[cfg(any(target_os = "windows", target_os = "macos"))]

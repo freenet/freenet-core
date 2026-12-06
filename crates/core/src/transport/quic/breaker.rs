@@ -501,6 +501,15 @@ pub(crate) async fn wait_out_crash_loop_backoff(shutting_down: &AtomicBool) -> b
 /// Returns whether it had to wait. The caller starts its window again when it
 /// did, and calls this only after a first window, by when the breaker (which
 /// runs early in the node's build) has decided.
+/// Test builds only: whether this process has written its QUIC breaker marker
+/// ([`ARMED`]). The binary's injected update-task panic (#5974) waits on it,
+/// so its real-process test does not race the node's start.
+#[cfg(feature = "testing")]
+#[doc(hidden)]
+pub fn quic_breaker_armed() -> bool {
+    ARMED.get().is_some()
+}
+
 pub async fn wait_for_transport_open() -> bool {
     BACKOFF.wait_for_transport_open().await
 }

@@ -50,7 +50,9 @@
 //!     this mechanism. With no newer release to install, the in-process
 //!     wrapper restarts it about 50 times with backoff (roughly 4 hours) and
 //!     then gives up, where exit 1 would have rolled it back (if the crashes
-//!     fell inside probation). See
+//!     fell inside probation). A panic that comes only after 300 s or more of
+//!     runtime resets the wrapper's failure count on every run, so it never
+//!     gives up and runs `freenet update` for a 46 only during probation. See
 //!     `commands::auto_update::EXIT_CODE_UPDATE_TASK_ENDED`.
 //!   * exit 42. Under a systemd unit or the macOS launchd CLI wrapper (both set
 //!     [`SYSTEMD_FAST_CRASH_ENV_VAR`]) a real sub-60s crash uses 45, so a 42 is
