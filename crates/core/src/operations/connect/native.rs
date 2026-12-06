@@ -2029,7 +2029,12 @@ mod tests {
         let start = SOURCE
             .find("fn remove_connection(&mut self, addr: SocketAddr)")
             .expect("remove_connection renamed");
-        let body = &SOURCE[start..start + 900];
+        // The whole function: from its signature to the first line that
+        // closes a method body at this indentation.
+        let len = SOURCE[start..]
+            .find("\n    }\n")
+            .expect("remove_connection has an end");
+        let body = &SOURCE[start..start + len];
         let body: String = body.split_whitespace().collect();
         assert!(
             body.contains(
