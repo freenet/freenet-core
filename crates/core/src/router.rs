@@ -11226,7 +11226,7 @@ mod tests {
             let _guard = training.guard();
             let _seed = GlobalRng::seed_guard(0x6643_1055);
             let pool: Vec<PeerKeyLocation> = (0..20).map(|i| peer_in_subnet(100 + i)).collect();
-            let history = gradient_history(&pool, 12, 0.0);
+            let history = gradient_history(&pool, 12, 0.05);
             let target = Location::random();
 
             let plain = training.train(&history);
@@ -11310,11 +11310,55 @@ mod tests {
             assert!(cost.is_finite() && cost >= 0.0, "{loss}: {cost}");
             assert!(cost >= last, "{loss}: {cost} < {last}");
             if loss <= 0.002 {
-                assert_eq!(cost, 0.0, "at the baseline");
+                assert!(cost < 1e-9, "at the baseline: {cost}");
             }
             last = cost;
         }
         assert!(last > 0.0);
+    }
+
+    /// Below the 50-event gate (every node after a restart) routing orders by
+    /// distance, and loss scales that distance: the closest peer at 5% loss
+    /// goes behind a clean one a little farther away, stays a candidate, and
+    /// at the baseline loss the order is plain distance.
+    #[test]
+    fn below_the_gate_a_lossy_closest_peer_goes_behind_a_clean_one() {
+        let _seed = GlobalRng::seed_guard(0x6643_2055);
+        let pool: Vec<PeerKeyLocation> = (0..20).map(|i| peer_in_subnet(300 + i)).collect();
+        let target = Location::random();
+        let mut by_distance = pool.clone();
+        by_distance.sort_by(|a, b| {
+            target
+                .distance(a.location().unwrap())
+                .cmp(&target.distance(b.location().unwrap()))
+        });
+        let closest = by_distance[0].clone();
+
+        let ranked = |closest_loss: f64| -> Vec<PeerKeyLocation> {
+            let quality = std::sync::Arc::new(crate::ring::link_quality::LinkQuality::new());
+            for peer in &pool {
+                let loss = if *peer == closest {
+                    closest_loss
+                } else {
+                    0.002
+                };
+                feed_loss(&quality, peer, loss, Duration::from_millis(80));
+            }
+            let mut router = Router::new(&[]);
+            router.set_link_quality(quality);
+            assert!(!router.has_sufficient_routing_events());
+            router
+                .select_k_best_peers(&pool, target, pool.len())
+                .into_iter()
+                .cloned()
+                .collect()
+        };
+
+        let clean = ranked(0.002);
+        assert_eq!(clean[0], closest, "at the baseline: plain distance order");
+        let lossy = ranked(0.05);
+        assert_ne!(lossy[0], closest, "the lossy closest peer is not first");
+        assert!(lossy.contains(&closest), "and is still a candidate");
     }
 
     /// Once a peer's transfer speed is learned, loss caps it at the

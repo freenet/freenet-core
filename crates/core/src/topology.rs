@@ -3408,12 +3408,13 @@ mod tests {
     fn the_fallback_drop_prefers_a_lossy_peer_but_not_a_protected_one() {
         let my_loc = Location::new(0.5);
         let nb = ring_of_ten(my_loc);
-        let (far_peer, far) = peer_at(&nb, at(my_loc, -0.41));
         let clean = select_fallback_peer_to_drop(true, &nb, &Some(my_loc), &[]).expect("a victim");
-        assert_ne!(
-            clean, far_peer,
-            "precondition: the clean choice is another peer"
-        );
+        // A long link that the clean choice did not pick.
+        let (far_peer, far) = [-0.41, 0.3]
+            .into_iter()
+            .map(|offset| peer_at(&nb, at(my_loc, offset)))
+            .find(|(peer, _)| *peer != clean)
+            .expect("two candidates, one clean choice");
         let lossy =
             select_fallback_peer_to_drop(true, &nb, &Some(my_loc), &[far]).expect("a victim");
         assert_eq!(lossy, far_peer);

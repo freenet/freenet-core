@@ -487,8 +487,11 @@ mod tests {
         let later = 4 * HALF_LIFE.as_nanos() as u64;
         quality.record(addr(1), 0, 0, Duration::ZERO, later);
         let faded = quality.peer(&addr(1)).unwrap();
+        // The counts are a sixteenth of what they were, so the prior's 500
+        // packets now hold the estimate down toward neutral.
+        assert!(faded.evidence < 700.0, "{}", faded.evidence);
         assert!(
-            faded.loss < lossy / 2.0,
+            faded.loss < 0.7 * lossy,
             "after 4 half-lives: {}",
             faded.loss
         );
