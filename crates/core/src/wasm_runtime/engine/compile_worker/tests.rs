@@ -1376,12 +1376,25 @@ mod process {
 
     /// The bundled River chat delegate under a data cap far below its need: the
     /// real compile runs out of memory and is classified as such, not as a crash.
+    ///
+    /// The private memory this compile needs depends on how many of the
+    /// worker's compile threads are working at once, which the scheduler
+    /// decides. Measured on a 16-core host: about 70 MiB when all four pool
+    /// threads run, 40 to 44 MiB with one. A cap between the two is refused
+    /// on an idle host and accepted on a loaded one (64 MiB was: 5 of 96
+    /// compiles accepted at load 41). The cap here is below the one-thread
+    /// figure, so no schedule fits the compile under it.
     #[test]
     fn the_bundled_chat_delegate_under_a_tight_data_cap_is_over_memory_not_a_crash() {
+        const CAP: u64 = 24 * MIB;
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("tests/data/compile_worker/chat_delegate.wasm");
         let code = std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-        let (r, v) = run(None, caps(60_000, 64 * MIB, 60_000), &code);
+        // The worker itself starts and compiles a small module under the same
+        // cap, so the refusal below is the delegate's compile running out.
+        let (r, v) = run(None, caps(60_000, CAP, 60_000), &valid());
+        assert!(matches!(v, Verdict::Accepted { .. }), "{v:?} {r:?}");
+        let (r, v) = run(None, caps(60_000, CAP, 60_000), &code);
         assert_eq!(v, Verdict::Refused(CompileRefusal::OverMemory), "{r:?}");
         assert_parent_healthy();
     }
