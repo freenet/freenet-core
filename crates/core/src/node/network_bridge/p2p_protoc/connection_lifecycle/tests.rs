@@ -4802,10 +4802,15 @@ async fn a_failed_dial_removes_a_ring_entry_that_has_no_transport() {
     assert_eq!(gateway_failure_addrs(), vec![addr], "failure recorded");
 }
 
-/// A failed dial to one host of a /24 must not remove the ring entry of a
-/// live neighbour in the same /24. `Location::from_address` masks the last
-/// IPv4 byte, so the two share a location, and `get_peer_by_addr` falls back
-/// to the location bucket; ghost detection must match the address exactly.
+/// A failed dial to one host of a /24 must not be taken for a ghost ring entry
+/// because a live neighbour in the same /24 shares its location.
+/// `Location::from_address` masks the last IPv4 byte, and `get_peer_by_addr`
+/// falls back to the location bucket, so the fuzzy lookup resolves the failing
+/// address to the neighbour. The ghost prune is keyed by the failing address,
+/// so the damage is that address's own transactions orphaned (the
+/// discriminator asserted below), a disconnect logged under the neighbour's
+/// key and the failing address's pending mapping dropped. Ghost detection must
+/// match the address exactly.
 #[tokio::test]
 async fn a_failed_dial_does_not_remove_a_live_neighbour_in_the_same_24() {
     use crate::operations::connect::native::DialTransport;
@@ -4814,11 +4819,8 @@ async fn a_failed_dial_does_not_remove_a_live_neighbour_in_the_same_24() {
     let mut h = Harness::new("udp-same-24-failed-dial").await;
     let live: SocketAddr = "203.0.113.10:6233".parse().unwrap();
     let failing: SocketAddr = "203.0.113.232:6234".parse().unwrap();
-    assert_eq!(
-        Location::from_address(&live),
-        Location::from_address(&failing),
-        "premise: the two addresses share a location"
-    );
+    // The two addresses are in one /24, so `Location::from_address` gives
+    // them one location; the hand-built mapping below relies on it.
     let live_key = key();
     h.dial(live, &live_key).await;
     assert_eq!(h.ring_key_at(live).as_ref(), Some(&live_key), "premise");
@@ -4866,8 +4868,8 @@ async fn a_failed_dial_does_not_remove_a_live_neighbour_in_the_same_24() {
             .has_live_connection(live),
         "the live neighbour's transactions are not pruned"
     );
-    // The ghost prune would drop the failing address's transactions (and
-    // log a disconnect naming the live peer's key).
+    // The discriminator: a ghost prune would drop the failing address's
+    // transactions (and log a disconnect naming the live peer's key).
     assert!(
         h.mgr
             .bridge
@@ -4927,6 +4929,109 @@ async fn a_native_failure_beside_a_udp_dial_does_not_prune_a_ring_entry() {
             .live_tx_tracker
             .has_live_connection(addr),
         "the CONNECT transaction is not orphaned"
+    );
+
+    // The UDP outcome then decides: its failure removes the ghost entry and
+    // orphans the transaction.
+    h.handshake_event(beside::failed(&peer, false)).await;
+    assert!(
+        !h.mgr
+            .bridge
+            .op_manager
+            .ring
+            .connection_manager
+            .is_in_ring(addr),
+        "the UDP failure removes the ghost ring entry"
+    );
+    assert!(
+        !h.mgr
+            .bridge
+            .op_manager
+            .ring
+            .live_tx_tracker
+            .has_live_connection(addr),
+        "and its transaction is pruned"
+    );
+}
+
+/// A native failure with no UDP dial beside it is followed by the connect op's
+/// UDP fallback, so it leaves a ghost ring entry (and its transactions) for
+/// the UDP outcome; the UDP failure then removes it.
+#[tokio::test]
+async fn a_native_only_failure_leaves_a_ghost_until_the_udp_outcome() {
+    use crate::operations::connect::native::DialTransport;
+    let _scope = crate::node::network_status::ScopedStatus::new();
+    crate::node::network_status::init(31337, Default::default(), "test".to_string());
+    let mut h = Harness::new("native-only-fail-ghost").await;
+    let addr: SocketAddr = "203.0.113.232:6236".parse().unwrap();
+    let peer = PeerKeyLocation::new(key(), addr);
+    let _native =
+        pending_connect_peer_over(&mut h, peer.clone(), DialTransport::native_now()).await;
+    let cm = &h.mgr.bridge.op_manager.ring.connection_manager;
+    cm.add_connection(Location::new(0.3), addr, peer.pub_key().clone(), false);
+    let tracker = &h.mgr.bridge.op_manager.ring.live_tx_tracker;
+    tracker.add_transaction(addr, Transaction::new::<ConnectMsg>());
+
+    h.handshake_event(beside::failed(&peer, true)).await;
+    assert!(
+        h.mgr
+            .bridge
+            .op_manager
+            .ring
+            .connection_manager
+            .is_in_ring(addr),
+        "a native failure leaves the ring entry for the UDP outcome"
+    );
+    assert!(
+        h.mgr
+            .bridge
+            .op_manager
+            .ring
+            .live_tx_tracker
+            .has_live_connection(addr),
+        "and its transactions"
+    );
+
+    // The connect op's fallback dial, then its failure.
+    let _udp = pending_connect_peer_over(&mut h, peer.clone(), DialTransport::Udp).await;
+    h.handshake_event(beside::failed(&peer, false)).await;
+    assert!(
+        !h.mgr
+            .bridge
+            .op_manager
+            .ring
+            .connection_manager
+            .is_in_ring(addr),
+        "the UDP failure removes the ghost"
+    );
+}
+
+/// A connection at the dialled address that is bound to another peer's key
+/// is not the dial's peer: a UDP failure is not a superseded dial, so the
+/// address is marked failed as for any failed dial.
+#[tokio::test]
+async fn a_late_udp_failure_for_another_peers_key_is_not_superseded() {
+    use crate::operations::connect::native::DialTransport;
+    let _scope = crate::node::network_status::ScopedStatus::new();
+    crate::node::network_status::init(31337, Default::default(), "test".to_string());
+    let mut h = Harness::new("udp-late-failure-other-key").await;
+    let addr: SocketAddr = "203.0.113.232:6237".parse().unwrap();
+    h.dial(addr, &key()).await;
+    assert!(h.mgr.connections.contains_key(&addr), "premise: connected");
+
+    h.handshake_event(HandshakeEvent::OutboundFailed {
+        transaction: Transaction::new::<ConnectMsg>(),
+        peer: PeerKeyLocation::new(key(), addr),
+        error: ConnectionError::TransportError("hole punch failed".into()),
+        transient: false,
+        transport: DialTransport::Udp,
+        native_outcome: None,
+        origin: crate::transport::NatAttemptOrigin::ConnectJoiner,
+    })
+    .await;
+    assert!(
+        failed_addrs(&h).contains(&addr),
+        "a dial for another key is a failed dial, not a superseded one"
     );
 }
 

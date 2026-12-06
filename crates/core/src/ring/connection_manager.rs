@@ -2942,7 +2942,10 @@ impl ConnectionManager {
     /// Releases the in-transit state (location mapping and pending
     /// reservation) for `addr` after a failed or abandoned outbound dial.
     /// Never removes an established ring entry for `addr` (#6227); use
-    /// [`Self::prune_alive_connection`] to drop a live connection.
+    /// [`Self::prune_alive_connection`] to drop a live connection. A ring
+    /// entry left without a transport by another caller (for example a full
+    /// handshake channel) stays until the next failed UDP dial to that
+    /// address clears it (`connection_lifecycle.rs`, ghost check).
     pub fn prune_in_transit_connection(&self, addr: SocketAddr) -> Option<Location> {
         self.prune_connection(addr, false)
     }

@@ -1867,7 +1867,14 @@ impl P2pConnManager {
                 // callbacks are still skipped. A path failure here is a rescue
                 // when that connection is UDP, struck above; nothing else to
                 // do.
-                if native && self.connections.contains_key(&peer_addr) {
+                // The connection at the address is this dial's peer only if it
+                // is bound to the dialled key (as the success path requires);
+                // another peer's connection at the address is not superseded.
+                let live_same_peer = self
+                    .connections
+                    .get(&peer_addr)
+                    .is_some_and(|entry| entry.pub_key() == Some(peer.pub_key()));
+                if native && live_same_peer {
                     tracing::debug!(
                         remote = %peer_addr,
                         transaction = %transaction,
@@ -1898,22 +1905,30 @@ impl P2pConnManager {
                 // beside a native one is. (A success drains the waiting
                 // callbacks, so normally none is left here; this keeps the
                 // answer consistent if one is.)
-                let superseded = !native && self.connections.contains_key(&peer_addr);
+                let superseded = !native && live_same_peer;
 
                 // A UDP dial beside this native one still holds the in-transit
-                // slot; it releases it when it ends. Its outcome, not this
-                // failure, decides what becomes of the address, so neither the
-                // in-transit prune nor the ghost prune below runs yet.
+                // slot; it releases it when it ends, so the in-transit prune
+                // waits for it.
                 let udp_beside = native && state.udp_beside_native.contains_key(&peer_addr);
 
                 // A ring entry with no transport behind it cannot be a live
                 // connection. The in-transit prune no longer removes ring
-                // entries, so drop such a ghost here. Only an entry at exactly
-                // this address is a ghost: `get_peer_by_addr` also falls back
-                // to any peer sharing the address's location, and the location
-                // masks the last IPv4 byte, so a failed dial to one host of a
-                // /24 would otherwise remove a live neighbour's ring entry.
-                let ghost_peer = if udp_beside || self.connections.contains_key(&peer_addr) {
+                // entries, so drop such a ghost here, but only on a UDP
+                // failure. A native failure is not the end of the attempt: the
+                // connect op dials UDP to the same address next
+                // (`op_ctx_task.rs`, "QUIC-native setup failed; dialling UDP"),
+                // and a ghost prune now would wake the transactions tracked at
+                // the address as disconnected before that dial is issued. The
+                // UDP outcome runs this check. Only an entry at exactly this
+                // address is a ghost: `get_peer_by_addr` also falls back to any
+                // peer sharing the address's location, and the location masks
+                // the last IPv4 byte, so a failed dial to one host of a /24
+                // would resolve to a live neighbour and the prune, keyed by the
+                // failing address, would orphan that address's transactions,
+                // log a disconnect under the neighbour's key and drop the
+                // failing address's pending location mapping.
+                let ghost_peer = if native || self.connections.contains_key(&peer_addr) {
                     None
                 } else {
                     self.bridge
