@@ -1798,9 +1798,10 @@ impl TransferTransport {
 /// includes waiting for stream credit and any retry); the receiver's when
 /// its reader admitted the stream, after the header arrived. A stream that
 /// fails before admission (refused, or ended before its header) emits no
-/// receive event at all. A QUIC send that falls back to UDP emits
-/// `transfer_failed` with its detail, then the UDP send reports itself
-/// under the same `stream_id`.
+/// receive event at all. A large QUIC send that falls back to UDP emits
+/// `transfer_failed` with its detail and `fell_back_to_udp` set, then the
+/// UDP send reports itself under the same `stream_id`; count that event as
+/// a failed QUIC attempt, not a failed transfer.
 ///
 /// **UDP-only fields.** On a QUIC event the UDP controller's fields
 /// (`peak_cwnd_bytes`, `slowdowns_triggered`, `final_ssthresh_bytes`,
@@ -1935,7 +1936,11 @@ pub struct QuicReceiveDetail {
     /// and not across the stream's own announce waits: the peer, the path or
     /// the peer's flow control held it. When `throttled`, our own bandwidth
     /// throttle may also have held it, so this is an upper bound on the
-    /// peer's and path's share. `None` before a second read. Transfer.
+    /// peer's and path's share. The first gap runs from the watch (the
+    /// header read) to the first body bytes. A failed receive also counts the
+    /// gap still open when it ended, so the stall that ended it is in it.
+    /// `None` only on a completed receive with no read after the watch.
+    /// Transfer.
     pub longest_gap_ms: Option<u64>,
     /// Our connection's bandwidth throttle was in force during at least one
     /// of the gaps between reads. Transfer.
@@ -2064,6 +2069,12 @@ pub enum TransferEvent {
         lost_packets: Option<u64>,
         #[serde(default)]
         sent_packets: Option<u64>,
+        /// The QUIC attempt failed and the message went on UDP, which
+        /// reports itself under the same `stream_id`: the transfer may well
+        /// have succeeded, so count this as a failed QUIC attempt, not a
+        /// failed transfer.
+        #[serde(default)]
+        fell_back_to_udp: bool,
         /// A large QUIC transfer's detail, as on `Completed`, up to the
         /// failure. `None` on UDP and below [`QuicTransferDetail::MIN_BYTES`].
         quic: Option<Box<QuicTransferDetail>>,

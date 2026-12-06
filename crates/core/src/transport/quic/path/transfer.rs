@@ -457,6 +457,7 @@ pub(crate) fn emit_failed(
     elapsed: Duration,
     at_start: Option<PathFigures>,
     at_end: Option<PathFigures>,
+    fell_back_to_udp: bool,
     detail: Option<Box<QuicTransferDetail>>,
     direction: TransferDirection,
 ) {
@@ -481,6 +482,7 @@ pub(crate) fn emit_failed(
         crate::tracing::TransferTransport::Quic,
         packets.map(|(lost, _)| lost),
         packets.map(|(_, sent)| sent),
+        fell_back_to_udp,
         detail,
     );
 }

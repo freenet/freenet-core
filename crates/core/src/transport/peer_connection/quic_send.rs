@@ -269,7 +269,7 @@ impl<T: TimeSource> PathTransfer<T> {
         source_wait: Option<Duration>,
     ) -> OutboundStreamResult {
         let remote_addr = self.remote_addr;
-        self.report_failed(outcome, at_end, source_wait, "");
+        self.report_failed(outcome, at_end, source_wait, false);
         Err(TransportError::OutboundStreamFailed(remote_addr))
     }
 
@@ -287,7 +287,7 @@ impl<T: TimeSource> PathTransfer<T> {
         source_wait: Option<Duration>,
     ) {
         if self.watch.is_some() {
-            self.report_failed(outcome, at_end(), source_wait, ", falling back to UDP");
+            self.report_failed(outcome, at_end(), source_wait, true);
         }
     }
 
@@ -296,7 +296,7 @@ impl<T: TimeSource> PathTransfer<T> {
         outcome: &BoundedSend,
         at_end: Option<PathFigures>,
         source_wait: Option<Duration>,
-        note: &str,
+        fell_back_to_udp: bool,
     ) {
         let elapsed = self.elapsed();
         let detail = self
@@ -306,10 +306,11 @@ impl<T: TimeSource> PathTransfer<T> {
             self.stream_id.0 as u64,
             self.remote_addr,
             bytes_written(outcome, self.bytes),
-            format!("QUIC send: {outcome:?}{note}"),
+            format!("QUIC send: {outcome:?}"),
             elapsed,
             self.at_start,
             at_end,
+            fell_back_to_udp,
             detail,
             TransferDirection::Send,
         );

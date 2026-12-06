@@ -944,7 +944,8 @@ struct BodyReader<T: TimeSource> {
     /// uncharged message.
     age: Option<StreamAge>,
     /// The longest time between two reads that returned bytes, in
-    /// nanoseconds, while the transfer is watched; `None` before the second.
+    /// nanoseconds, while the transfer is watched, counted from the watch;
+    /// `None` before the first read after it.
     longest_gap: Option<u64>,
     /// Where the current gap began: the watch's start, the last read that
     /// returned bytes, or the end of an announce wait (a wait of this
@@ -1124,18 +1125,8 @@ impl<T: TimeSource> BodyReader<T> {
         match read {
             Ok(Some(chunk)) => {
                 let now = self.time.now_nanos();
-                if let Some(since) = self.gap_since {
-                    let gap = now.saturating_sub(since);
-                    self.longest_gap =
-                        Some(self.longest_gap.map_or(gap, |longest| longest.max(gap)));
-                    if !self.throttled
-                        && self
-                            .meter
-                            .as_ref()
-                            .is_some_and(|meter| meter.throttled_after(since))
-                    {
-                        self.throttled = true;
-                    }
+                self.close_gap(now);
+                if self.gap_since.is_some() {
                     self.gap_since = Some(now);
                 }
                 self.last_progress = now;
@@ -1514,6 +1505,24 @@ impl<T: TimeSource> BodyReader<T> {
         self.report = report;
     }
 
+    /// The gap open since `gap_since` ends at `now`: count it, and whether
+    /// our throttle overlapped it. Nothing while not watched.
+    fn close_gap(&mut self, now: u64) {
+        let Some(since) = self.gap_since else {
+            return;
+        };
+        let gap = now.saturating_sub(since);
+        self.longest_gap = Some(self.longest_gap.map_or(gap, |longest| longest.max(gap)));
+        if !self.throttled
+            && self
+                .meter
+                .as_ref()
+                .is_some_and(|meter| meter.throttled_after(since))
+        {
+            self.throttled = true;
+        }
+    }
+
     fn observations(&self, announce_wait: u64) -> super::transfer::EndObservations {
         super::transfer::EndObservations::Receive {
             longest_gap: self.longest_gap.map(Duration::from_nanos),
@@ -1555,6 +1564,8 @@ impl<T: TimeSource> BodyReader<T> {
         if std::thread::panicking() {
             return;
         }
+        // The stall that ended the stream is the gap still open: count it.
+        self.close_gap(self.time.now_nanos());
         let at_end = report.figures.figures();
         let elapsed = Duration::from_nanos(self.time.now_nanos().saturating_sub(report.started));
         let received = self.ranges.prefix().saturating_sub(report.body_start);
@@ -1571,6 +1582,7 @@ impl<T: TimeSource> BodyReader<T> {
             elapsed,
             None,
             None,
+            false,
             detail,
             crate::tracing::TransferDirection::Receive,
         );

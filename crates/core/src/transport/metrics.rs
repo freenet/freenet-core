@@ -5927,6 +5927,7 @@ pub fn emit_transfer_failed(
         transport,
         None,
         None,
+        false,
         None,
     );
 }
@@ -5939,6 +5940,7 @@ pub(crate) struct FailedReport {
     pub(crate) reason: String,
     pub(crate) lost_packets: Option<u64>,
     pub(crate) sent_packets: Option<u64>,
+    pub(crate) fell_back_to_udp: bool,
     pub(crate) quic: Option<Box<crate::tracing::QuicTransferDetail>>,
     pub(crate) direction: TransferDirection,
 }
@@ -5976,6 +5978,7 @@ pub fn emit_transfer_failed_with_detail(
     transport: TransferTransport,
     lost_packets: Option<u64>,
     sent_packets: Option<u64>,
+    fell_back_to_udp: bool,
     quic: Option<Box<crate::tracing::QuicTransferDetail>>,
 ) {
     #[cfg(test)]
@@ -5989,6 +5992,7 @@ pub fn emit_transfer_failed_with_detail(
                 reason: reason.clone(),
                 lost_packets,
                 sent_packets,
+                fell_back_to_udp,
                 quic: quic.clone(),
                 direction,
             },
@@ -6006,6 +6010,7 @@ pub fn emit_transfer_failed_with_detail(
             transport,
             lost_packets,
             sent_packets,
+            fell_back_to_udp,
             quic,
             timestamp: crate::tracing::telemetry::current_timestamp_ms(),
         };

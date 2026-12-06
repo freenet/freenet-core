@@ -3536,7 +3536,10 @@ QUIC send route (#5940 e5b-6, quic/upgrade/data_route.rs,
   at BOTH ends (`direction` Send and Receive) with a `QuicTransferDetail`
   (`path/transfer.rs`): as `transfer_completed_large` when it completes (the
   collector samples only `transfer_completed`), and on `transfer_failed`
-  (never sampled) when it fails. Both ends give the tx id from the stream
+  (never sampled) when it fails. A large send the path gives up on
+  reports `transfer_failed` with its detail and `fell_back_to_udp: true`
+  before the UDP send, which reports itself under the same stream id; a
+  failed send also carries `lost_packets` / `sent_packets`. Both ends give the tx id from the stream
   metadata (on a receive, the peer's claim), the far end's proven key,
   smoothed and minimum RTT, and `concurrent_peak` (other watched transfers in
   the same direction on the connection). The sender adds its controller,

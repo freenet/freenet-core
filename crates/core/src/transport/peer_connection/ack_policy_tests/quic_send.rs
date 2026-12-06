@@ -2099,7 +2099,7 @@ fn a_large_fallback_reports_its_quic_attempt_first() {
             assert_eq!(failed.len(), 1, "{failed:?}");
             let report = &failed[0];
             assert_eq!(report.direction, TransferDirection::Send);
-            assert!(report.reason.ends_with("falling back to UDP"), "{report:?}");
+            assert!(report.fell_back_to_udp, "{report:?}");
             assert!(report.sent_packets.is_some() && report.lost_packets.is_some());
             assert!(matches!(
                 report.quic.as_ref().expect("a detail").side,
@@ -2592,6 +2592,7 @@ fn a_failed_large_transfer_is_reported_at_both_ends_with_its_detail() {
                     .unwrap_or_else(|| panic!("{direction:?}: {reports:?}"))
             };
             let send = report(TransferDirection::Send);
+            assert!(!send.fell_back_to_udp, "{send:?}");
             let QuicTransferSide::Send(sent) = &send.quic.as_ref().expect("detail").side else {
                 panic!("send side: {send:?}");
             };

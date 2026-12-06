@@ -3067,6 +3067,7 @@ fn event_kind_to_json(kind: &EventKind) -> serde_json::Value {
                     transport,
                     lost_packets,
                     sent_packets,
+                    fell_back_to_udp,
                     quic,
                     timestamp,
                 } => {
@@ -3079,6 +3080,7 @@ fn event_kind_to_json(kind: &EventKind) -> serde_json::Value {
                         "elapsed_ms": elapsed_ms,
                         "lost_packets": lost_packets,
                         "sent_packets": sent_packets,
+                        "fell_back_to_udp": fell_back_to_udp,
                         "direction": format!("{:?}", direction),
                         "transport": transport.label(),
                         "timestamp": timestamp,
@@ -7010,6 +7012,7 @@ mod tests {
             transport: crate::tracing::TransferTransport::Udp,
             lost_packets: None,
             sent_packets: None,
+            fell_back_to_udp: false,
             quic: None,
             timestamp: 1_700_000_000_000,
         });
@@ -7302,6 +7305,7 @@ mod tests {
             transport: TransferTransport::Quic,
             lost_packets: Some(4),
             sent_packets: Some(90),
+            fell_back_to_udp: true,
             quic: Some(Box::new(detail)),
             timestamp: 0,
         });
@@ -7316,6 +7320,7 @@ mod tests {
         assert_eq!(json["reason"], "QUIC receive: Idle");
         assert_eq!(json["lost_packets"], 4);
         assert_eq!(json["sent_packets"], 90);
+        assert_eq!(json["fell_back_to_udp"], true);
         assert_eq!(json["controller"], serde_json::Value::Null);
     }
 
@@ -7392,6 +7397,7 @@ mod tests {
                 transport,
                 lost_packets: None,
                 sent_packets: None,
+                fell_back_to_udp: false,
                 quic: None,
                 timestamp: 0,
             }));
@@ -10089,6 +10095,7 @@ mod tests {
                 transport: TransferTransport::Udp,
                 lost_packets: None,
                 sent_packets: None,
+                fell_back_to_udp: false,
                 quic: None,
                 timestamp: 101,
             })
