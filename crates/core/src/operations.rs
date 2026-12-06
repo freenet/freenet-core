@@ -292,29 +292,6 @@ pub(crate) fn reject_if_contract_banned_on(
     Ok(())
 }
 
-/// Side effects of a contract becoming hosted with its state held locally
-/// (#5780): advertise it to neighbours (so it receives live UPDATE fan-out),
-/// nudge placement, register local hosting (so it joins anti-entropy,
-/// hosting-invariants invariant 1), and send one interest change carrying it
-/// together with any `removed` contracts from the same event.
-///
-/// One helper so every path that forms a host runs the whole sequence: the GET
-/// cache path and the PUT relay store both call it. A path that registered
-/// without announcing left a re-hosted copy unadvertised after its eviction had
-/// retracted the advertisement; one that announced without checking the
-/// contract was still hosted left an advertisement and a hosting flag for a
-/// contract it no longer held.
-///
-/// Callers check `is_hosting_contract` first, and the helper checks again after
-/// the announce, which can wait up to 30s: if the contract was evicted in that
-/// window nothing is registered, so no local-hosting flag or `added` interest
-/// outlives the eviction. The retraction issued then is often a no-op, since
-/// the eviction already removed the advertisement entry; like every hosting
-/// retraction it is best-effort, and a dropped one is healed when a co-host
-/// re-requests our hosted set on the interest heartbeat (~5 min). Neither check
-/// is atomic with eviction: a flag set just before an eviction is cleared and
-/// retracted by the hosting sweep's reconciliation, within
-/// `RECONCILE_MIN_UNUSED_AGE` plus one sweep interval.
 /// Whether a `GetQuery { return_contract_code: true }` reply proves that both
 /// state and contract code are on disk under the exact requested `ContractKey`
 /// (matching both instance ID and code hash, #5782).
@@ -446,6 +423,29 @@ pub(crate) async fn admit_hosted_contract(
     }
 }
 
+/// Side effects of a contract becoming hosted with its state held locally
+/// (#5780): advertise it to neighbours (so it receives live UPDATE fan-out),
+/// nudge placement, register local hosting (so it joins anti-entropy,
+/// hosting-invariants invariant 1), and send one interest change carrying it
+/// together with any `removed` contracts from the same event.
+///
+/// One helper so every path that forms a host runs the whole sequence: the GET
+/// cache path and the PUT relay store both call it. A path that registered
+/// without announcing left a re-hosted copy unadvertised after its eviction had
+/// retracted the advertisement; one that announced without checking the
+/// contract was still hosted left an advertisement and a hosting flag for a
+/// contract it no longer held.
+///
+/// Callers check `is_hosting_contract` first, and the helper checks again after
+/// the announce, which can wait up to 30s: if the contract was evicted in that
+/// window nothing is registered, so no local-hosting flag or `added` interest
+/// outlives the eviction. The retraction issued then is often a no-op, since
+/// the eviction already removed the advertisement entry; like every hosting
+/// retraction it is best-effort, and a dropped one is healed when a co-host
+/// re-requests our hosted set on the interest heartbeat (~5 min). Neither check
+/// is atomic with eviction: a flag set just before an eviction is cleared and
+/// retracted by the hosting sweep's reconciliation, within
+/// `RECONCILE_MIN_UNUSED_AGE` plus one sweep interval.
 pub(crate) async fn complete_host_formation(
     op_manager: &OpManager,
     key: ContractKey,

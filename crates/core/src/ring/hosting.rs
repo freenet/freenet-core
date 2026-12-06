@@ -3074,25 +3074,6 @@ impl HostingManager {
         self.local_get_forwards.load(Ordering::Relaxed)
     }
 
-    /// Record a contract access in the hosting cache.
-    ///
-    /// This is the main entry point for adding contracts to the hosting cache.
-    /// Cached contracts are retained for durability (stale fallback) but only
-    /// those with active interest (client subscriptions or downstream subscribers)
-    /// will have their subscriptions renewed.
-    ///
-    /// Returns a `RecordAccessResult` containing:
-    /// - `is_new`: Whether this contract was newly added (vs. refreshed existing)
-    /// - `evicted`: `(ContractKey, write_generation)` pairs for contracts
-    ///   evicted to make room — the generation snapshot is carried through
-    ///   `EvictContract` and re-checked at deletion time.
-    ///
-    /// Automatically persists hosting metadata for the accessed contract and
-    /// removes persisted metadata for evicted contracts.
-    ///
-    /// `cause` is the hosting ATTRIBUTION (see [`HostingCause`]); it is passed
-    /// straight through to the cache, which counts it only if this access
-    /// actually begins hosting. It influences nothing else.
     /// Pre-check whether a transit [`AdmissionPolicy::Offer`] for `(key, size_bytes)`
     /// can be admitted without displacing any subscribed incumbent (#4735, #6636).
     pub fn would_admit_offer(&self, key: &ContractKey, size_bytes: u64) -> bool {
@@ -3138,8 +3119,12 @@ impl HostingManager {
         self.hosting_cache.read().get(key).cloned()
     }
 
-    /// Record an access to a contract with explicit [`HostingCause`] attribution
-    /// under [`AdmissionPolicy::Unconditional`].
+    /// Record a contract access in the hosting cache under
+    /// [`AdmissionPolicy::Unconditional`].
+    ///
+    /// This is the test wrapper over [`Self::record_contract_access_with_policy`],
+    /// deriving `DemandOrigin` from `(cause, access_type)` and passing `None`
+    /// for `own_location`.
     #[cfg(test)]
     pub fn record_contract_access(
         &self,
@@ -3160,9 +3145,20 @@ impl HostingManager {
         )
     }
 
-    /// Record an access to a contract with explicit [`HostingCause`],
-    /// [`DemandOrigin`], [`AdmissionPolicy`], and optional own ring location
-    /// for eviction-distance telemetry (#4735, #6636).
+    /// Record a contract access in the hosting cache with explicit
+    /// [`HostingCause`], [`DemandOrigin`], [`AdmissionPolicy`], and optional
+    /// own ring location for eviction-distance telemetry (#4735, #6636).
+    ///
+    /// Returns a `RecordAccessResult` containing `admitted`, `is_new`, and
+    /// `(ContractKey, write_generation)` pairs for contracts evicted to make
+    /// room (the generation snapshot is carried through `EvictContract` and
+    /// re-checked at deletion time). Automatically persists hosting metadata
+    /// for the accessed contract and removes persisted metadata for evicted
+    /// contracts.
+    ///
+    /// `cause` is the hosting attribution (see [`HostingCause`]); it is passed
+    /// straight through to the cache, which counts it only if this access
+    /// actually begins hosting.
     #[allow(clippy::too_many_arguments)]
     pub fn record_contract_access_with_policy(
         &self,

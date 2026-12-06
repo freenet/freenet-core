@@ -346,7 +346,12 @@ The chain's end answers the same way (`PUT_RELATED_UNAVAILABLE_CAUSE`, handled
 everywhere `PUT_RELAY_OVERLOADED_CAUSE` is, via `is_retryable_put_cause`) when
 the contract needs related state it could not fetch before the driver's
 absolute deadline (taken at driver entry, 40 s): a plain error there would end
-the client's PUT while other hops hold copies.
+the client's PUT while other hops hold copies. Non-terminus transit relays may
+also decline local storage under `AdmissionPolicy::Offer` when the hosting cache
+is full of subscribed incumbents (#4735, #6636); if such an unstored transit
+relay hits a transient downstream forward fault, it answers with the retryable
+`PUT_FORWARD_FAILED_NO_LOCAL_COPY_CAUSE` (also matched by
+`is_retryable_put_cause`) rather than fabricating local success.
 The node's own PUT whose client-lane store is refused fails at once with
 `ContractQueueFull`. No path reports success without a stored copy.
 

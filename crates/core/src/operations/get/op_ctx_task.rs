@@ -19423,6 +19423,7 @@ mod code_hash_first_get_tests {
                     key.id(),
                     false,
                     crate::ring::HostingCause::ClientGet,
+                    crate::ring::DemandOrigin::ClientGet,
                 )
                 .await
                 .map(|_| ())
@@ -19934,5 +19935,120 @@ mod code_hash_first_get_tests {
             "was_hosted=true NotFound must not pollute unhosted_forwarded_get_buckets"
         );
         assert_eq!(total_unhosted_send_fail, 1);
+    }
+
+    /// #6636: concurrent post-write offer decline in `cache_contract_locally`
+    /// reclaims `pre_write_gen + 1` ONLY when `PutResponse.state_changed` is
+    /// `true`, and queues no `EvictContract` when `state_changed` is `false`.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn concurrent_get_offer_decline_reclaims_only_when_state_changed() {
+        use crate::operations::route_attempt::driver_test_support::{
+            recorded_evict_contracts, set_put_state_changed, slow_stores,
+        };
+        use std::time::Duration;
+
+        // Case 1: state_changed == true -> reclaims `pre_write_gen + 1`.
+        let node_changed = "get-concurrent-decline-changed";
+        let (op_changed, _rx1, _peers1, _guards1, _store1) =
+            op_manager_with_peers_and_store(node_changed, 1).await;
+        op_changed.ring.set_hosting_budget_for_test(32);
+        slow_stores(node_changed, Duration::from_secs(1));
+        set_put_state_changed(node_changed, true);
+
+        let (_sub_c, sub_key, _) = clean_contract(103);
+        let (offer_c, offer_key, _) = clean_contract(104);
+        let pre_gen = op_changed.ring.state_generation(&offer_key);
+
+        let op_clone = op_changed.clone();
+        let offer_task = tokio::spawn(async move {
+            cache_contract_locally(
+                &op_clone,
+                offer_key.id(),
+                offer_key,
+                WrappedState::new(vec![1u8; 32]),
+                Some(offer_c),
+                false,
+                crate::ring::HostingCause::TransitGet,
+                false,
+                crate::ring::DemandOrigin::TransitGet,
+            )
+            .await
+        });
+        // Let the offer pass `would_admit_offer` and enter the delayed PutQuery.
+        tokio::task::yield_now().await;
+        tokio::task::yield_now().await;
+
+        // Fill the cache with a subscribed incumbent while PutQuery is in flight.
+        let client_id = crate::client_events::ClientId::next();
+        op_changed
+            .ring
+            .add_client_subscription(sub_key.id(), client_id);
+        let _ = op_changed.ring.host_contract(
+            sub_key,
+            32,
+            crate::ring::AccessType::Get,
+            crate::ring::HostingCause::ClientGet,
+        );
+
+        tokio::time::advance(Duration::from_secs(2)).await;
+        let outcome = offer_task.await.unwrap();
+        assert!(!outcome.local_copy);
+        assert!(op_changed.ring.is_hosting_contract(&sub_key));
+        assert!(!op_changed.ring.is_hosting_contract(&offer_key));
+        tokio::task::yield_now().await;
+        assert_eq!(
+            recorded_evict_contracts(node_changed),
+            vec![(offer_key, pre_gen.saturating_add(1))],
+            "state_changed=true post-write decline must reclaim pre_write_gen + 1"
+        );
+
+        // Case 2: state_changed == false -> must NOT queue EvictContract.
+        let node_unchanged = "get-concurrent-decline-unchanged";
+        let (op_unchanged, _rx2, _peers2, _guards2, _store2) =
+            op_manager_with_peers_and_store(node_unchanged, 1).await;
+        op_unchanged.ring.set_hosting_budget_for_test(32);
+        slow_stores(node_unchanged, Duration::from_secs(1));
+        set_put_state_changed(node_unchanged, false);
+
+        let (_sub_c2, sub_key2, _) = clean_contract(105);
+        let (offer_c2, offer_key2, _) = clean_contract(106);
+
+        let op_clone2 = op_unchanged.clone();
+        let offer_task2 = tokio::spawn(async move {
+            cache_contract_locally(
+                &op_clone2,
+                offer_key2.id(),
+                offer_key2,
+                WrappedState::new(vec![2u8; 32]),
+                Some(offer_c2),
+                false,
+                crate::ring::HostingCause::TransitGet,
+                false,
+                crate::ring::DemandOrigin::TransitGet,
+            )
+            .await
+        });
+        tokio::task::yield_now().await;
+        tokio::task::yield_now().await;
+
+        let client_id2 = crate::client_events::ClientId::next();
+        op_unchanged
+            .ring
+            .add_client_subscription(sub_key2.id(), client_id2);
+        let _ = op_unchanged.ring.host_contract(
+            sub_key2,
+            32,
+            crate::ring::AccessType::Get,
+            crate::ring::HostingCause::ClientGet,
+        );
+
+        tokio::time::advance(Duration::from_secs(2)).await;
+        let outcome2 = offer_task2.await.unwrap();
+        assert!(!outcome2.local_copy);
+        tokio::task::yield_now().await;
+        assert!(
+            recorded_evict_contracts(node_unchanged).is_empty(),
+            "state_changed=false post-write decline must not queue EvictContract"
+        );
     }
 }

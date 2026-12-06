@@ -791,6 +791,37 @@ pub(crate) mod driver_test_support {
         CONTRACTS.get_or_init(dashmap::DashMap::new)
     }
 
+    fn evict_contract_logs()
+    -> &'static dashmap::DashMap<String, Vec<(freenet_stdlib::prelude::ContractKey, u64)>> {
+        static EVICTS: std::sync::OnceLock<
+            dashmap::DashMap<String, Vec<(freenet_stdlib::prelude::ContractKey, u64)>>,
+        > = std::sync::OnceLock::new();
+        EVICTS.get_or_init(dashmap::DashMap::new)
+    }
+
+    /// Return every `(key, expected_generation)` received via `EvictContract`
+    /// by the stub contract handler of node `id`.
+    pub(crate) fn recorded_evict_contracts(
+        id: &str,
+    ) -> Vec<(freenet_stdlib::prelude::ContractKey, u64)> {
+        evict_contract_logs()
+            .get(id)
+            .map(|v| v.clone())
+            .unwrap_or_default()
+    }
+
+    fn put_state_changed_overrides() -> &'static dashmap::DashMap<String, bool> {
+        static OVERRIDES: std::sync::OnceLock<dashmap::DashMap<String, bool>> =
+            std::sync::OnceLock::new();
+        OVERRIDES.get_or_init(dashmap::DashMap::new)
+    }
+
+    /// Override `PutResponse.state_changed` returned by the stub contract
+    /// handler of node `id` on successful `PutQuery` stores.
+    pub(crate) fn set_put_state_changed(id: &str, state_changed: bool) {
+        put_state_changed_overrides().insert(id.to_string(), state_changed);
+    }
+
     /// Configure the contract code returned by the stub handler of node `id`
     /// when a `GetQuery` requests `return_contract_code: true` and the stored
     /// key matches.
@@ -1230,11 +1261,28 @@ pub(crate) mod driver_test_support {
                             *handler_store.lock() = Some((key, state.clone()));
                             Ok(state)
                         };
+                        let state_changed = if refused {
+                            false
+                        } else {
+                            put_state_changed_overrides()
+                                .get(&node_id)
+                                .map(|v| *v)
+                                .unwrap_or(true)
+                        };
                         let response = ContractHandlerEvent::PutResponse {
                             new_value,
-                            state_changed: !refused,
+                            state_changed,
                         };
                         let _answered = ch_channel.send_to_sender(id, response).await;
+                    }
+                    ContractHandlerEvent::EvictContract {
+                        key,
+                        expected_generation,
+                    } => {
+                        evict_contract_logs()
+                            .entry(node_id.clone())
+                            .or_default()
+                            .push((key, expected_generation));
                     }
                     ContractHandlerEvent::GetSummaryQuery { key }
                         if summary_answerers().contains(&node_id) =>

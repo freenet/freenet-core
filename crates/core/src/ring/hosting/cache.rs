@@ -804,13 +804,21 @@ pub enum AdmissionPolicy {
 /// delegate reads from transit reads and non-read internal/subscribe fetches (#6636).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DemandOrigin {
+    /// Interactive GET requested by a local client on this node.
     ClientGet,
+    /// GET requested on behalf of a local delegate on this node.
     DelegateGet,
+    /// Forwarded GET passing through this node as a relay.
     TransitGet,
+    /// PUT originated by a local client on this node.
     ClientPut,
+    /// Forwarded PUT passing through this node as a relay.
     TransitPut,
+    /// Hosting admission triggered by subscription setup or renewal.
     Subscribe,
+    /// Internal repair or sub-operation fetch (not user read demand).
     RepairSubOp,
+    /// Fallback for unattributed or test-only accesses.
     Other,
 }
 
@@ -818,13 +826,36 @@ impl DemandOrigin {
     /// Derive a default `DemandOrigin` from the legacy `(HostingCause, AccessType)` pair.
     pub const fn from_cause_and_access(cause: HostingCause, access_type: AccessType) -> Self {
         match (access_type, cause) {
-            (AccessType::Subscribe, _) => Self::Subscribe,
+            (
+                AccessType::Subscribe,
+                HostingCause::ClientGet
+                | HostingCause::TransitGet
+                | HostingCause::SubOpGet
+                | HostingCause::ClientPut
+                | HostingCause::TransitPut
+                | HostingCause::StartupRestore
+                | HostingCause::Other,
+            ) => Self::Subscribe,
             (AccessType::Get, HostingCause::ClientGet) => Self::ClientGet,
             (AccessType::Get, HostingCause::TransitGet) => Self::TransitGet,
             (AccessType::Get, HostingCause::SubOpGet) => Self::RepairSubOp,
+            (
+                AccessType::Get,
+                HostingCause::ClientPut
+                | HostingCause::TransitPut
+                | HostingCause::StartupRestore
+                | HostingCause::Other,
+            ) => Self::Other,
             (AccessType::Put, HostingCause::ClientPut) => Self::ClientPut,
             (AccessType::Put, HostingCause::TransitPut) => Self::TransitPut,
-            _ => Self::Other,
+            (
+                AccessType::Put,
+                HostingCause::ClientGet
+                | HostingCause::TransitGet
+                | HostingCause::SubOpGet
+                | HostingCause::StartupRestore
+                | HostingCause::Other,
+            ) => Self::Other,
         }
     }
 

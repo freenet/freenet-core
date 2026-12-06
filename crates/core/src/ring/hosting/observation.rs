@@ -19,10 +19,12 @@ use std::collections::VecDeque;
 
 use freenet_stdlib::prelude::ContractKey;
 
-/// Maximum per-contract eviction records retained in memory.
+/// Maximum per-contract eviction records retained in memory (~12 KiB bound,
+/// enough to cover several eviction bursts between 5-minute snapshot logs).
 pub const MAX_EVICTION_OBSERVATIONS: usize = 256;
 
-/// Maximum forwarded-GET outcome records retained in memory.
+/// Maximum forwarded-GET outcome records retained in memory (~12 KiB bound,
+/// retaining a dense local window alongside the lifetime per-bucket counters).
 pub const MAX_FORWARDED_GET_OBSERVATIONS: usize = 512;
 
 /// Number of fixed ring-distance buckets for forwarded-GET outcome summaries.
@@ -51,11 +53,17 @@ pub fn distance_bucket(distance: f64) -> usize {
 /// Reason a hosted contract was evicted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EvictionObservationReason {
+    /// Evicted because state bytes exceeded the state budget.
     StateBudget,
+    /// Evicted because resident overhead exceeded the resident memory budget.
     ResidentBudget,
+    /// Evicted while both state and resident budgets were simultaneously exceeded.
     BothBudgets,
+    /// Evicted by the `#4861` sustained cost-pressure sweep.
     CostPressure,
+    /// Evicted by the idle-TTL sweep after closer-co-host quorum confirmation.
     IdleTtl,
+    /// Evicted under `MemoryPressure::Overflow` (OOM valve).
     OomValve,
 }
 
@@ -153,10 +161,15 @@ pub struct ForwardedGetObservation {
 /// the empirical ratio `found / total` directly estimates `P(success | !hosted, d)`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct DistanceBucketStats {
+    /// Forwards that returned valid contract state.
     pub found: u64,
+    /// Forwards that returned `NotFound` or exhausted downstream peers.
     pub not_found: u64,
+    /// Forwards that timed out waiting for a downstream reply or stream claim.
     pub timeout: u64,
+    /// Forwards that failed due to transport, disconnect, or stream assembly error.
     pub send_failure: u64,
+    /// Forwards that returned a mismatched key or malformed/stateless reply.
     pub wrong_reply: u64,
 }
 
