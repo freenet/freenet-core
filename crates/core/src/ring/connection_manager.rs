@@ -8951,9 +8951,14 @@ mod tests {
         assert!(cm.is_in_ring(addr));
         assert_eq!(cm.connection_count(), 1);
 
+        assert!(cm.get_connection_duration_ms(addr).is_some(), "premise");
         assert_eq!(cm.prune_in_transit_connection(addr), None);
 
         assert!(cm.is_in_ring(addr), "ring entry must survive");
+        assert!(
+            cm.get_connection_duration_ms(addr).is_some(),
+            "connected_since must survive"
+        );
         assert_eq!(cm.connection_count(), 1);
         assert_eq!(
             cm.location_for_peer.read().get(&addr),

@@ -2399,8 +2399,13 @@ Fallback: a failed native setup is followed by today's UDP dial to the same
   address that is already connected is only reported (it has no
   waiting requester, and its failure must not be recorded against the
   live peer). A UDP failure for a connected address likewise skips the
-  failed-address mark and the backoff; the ring entry survives either
-  way, since the in-transit prune never removes an established entry.
+  failed-address mark, the gateway-failure record and the backoff, and
+  answers any requester still waiting with that connection; the ring entry
+  survives either way, since the in-transit prune never removes an
+  established entry. The same handler removes a ring entry that has no
+  transport (a ghost), through the full prune (transient slot, tracked
+  transactions, disconnect record, orphaned-transaction retry, unready
+  broadcast), and logs a warning when it does.
 Success: the connection's key is bound as IdentitySource::Proven; a
   gateway records a JoinTransport::Native join.
 Rescues, and no demotion: a RESCUE is a native setup that failed on the path

@@ -4661,6 +4661,8 @@ async fn a_late_native_failure_keeps_the_connection_made_meanwhile() {
 #[tokio::test]
 async fn a_late_udp_dial_failure_keeps_the_connection_and_does_not_mark_it_failed() {
     use crate::operations::connect::native::DialTransport;
+    let _scope = crate::node::network_status::ScopedStatus::new();
+    crate::node::network_status::init(31337, Default::default(), "test".to_string());
     let mut h = Harness::new("udp-late-failure").await;
     let addr: SocketAddr = "203.0.113.232:6231".parse().unwrap();
     let peer = key();
@@ -4685,6 +4687,61 @@ async fn a_late_udp_dial_failure_keeps_the_connection_and_does_not_mark_it_faile
         !h.state.peer_backoff.is_in_backoff(addr),
         "no backoff for a live neighbour"
     );
+    assert!(
+        gateway_failure_addrs().is_empty(),
+        "no gateway-failure record for a live neighbour"
+    );
+}
+
+/// Addresses in the status tracker's gateway-failure list (the test's own
+/// tracker when it opened a `ScopedStatus`).
+fn gateway_failure_addrs() -> Vec<SocketAddr> {
+    crate::node::network_status::get_snapshot()
+        .expect("status initialised")
+        .failures
+        .iter()
+        .map(|f| f.address)
+        .collect()
+}
+
+/// #6227: a requester still waiting on a UDP dial that ends after the pair
+/// connected another way is answered with that connection, as a requester of
+/// a UDP dial beside a native one is, and the connection survives. (A
+/// success drains the waiting callbacks, so the harness registers the
+/// callback after the connection exists.)
+#[tokio::test]
+async fn a_waiting_requester_of_a_superseded_udp_dial_gets_the_connection() {
+    use crate::operations::connect::native::DialTransport;
+    let mut h = Harness::new("udp-late-failure-requester").await;
+    let addr: SocketAddr = "203.0.113.232:6233".parse().unwrap();
+    let peer = key();
+    h.dial(addr, &peer).await;
+    let (callback, mut result_rx) = mpsc::channel(1);
+    let tx = Transaction::new::<ConnectMsg>();
+    h.state
+        .awaiting_connection
+        .entry(addr)
+        .or_default()
+        .push(Box::new(callback));
+    h.state
+        .awaiting_connection_txs
+        .entry(addr)
+        .or_default()
+        .push(tx);
+
+    h.handshake_event(HandshakeEvent::OutboundFailed {
+        transaction: tx,
+        peer: PeerKeyLocation::new(peer.clone(), addr),
+        error: ConnectionError::TransportError("hole punch failed".into()),
+        transient: false,
+        transport: DialTransport::Udp,
+        native_outcome: None,
+        origin: crate::transport::NatAttemptOrigin::ConnectJoiner,
+    })
+    .await;
+    assert_eq!(result_rx.try_recv(), Ok(Ok((addr, None))));
+    assert!(h.mgr.connections.contains_key(&addr), "transport kept");
+    assert_eq!(h.ring_key_at(addr).as_ref(), Some(&peer), "ring entry kept");
 }
 
 /// #6227 hardening: a ring entry with no transport behind it (it cannot be
@@ -4693,6 +4750,8 @@ async fn a_late_udp_dial_failure_keeps_the_connection_and_does_not_mark_it_faile
 #[tokio::test]
 async fn a_failed_dial_removes_a_ring_entry_that_has_no_transport() {
     use crate::operations::connect::native::DialTransport;
+    let _scope = crate::node::network_status::ScopedStatus::new();
+    crate::node::network_status::init(31337, Default::default(), "test".to_string());
     let mut h = Harness::new("udp-ghost-ring-entry").await;
     let addr: SocketAddr = "203.0.113.232:6232".parse().unwrap();
     let peer = key();
@@ -4703,6 +4762,9 @@ async fn a_failed_dial_removes_a_ring_entry_that_has_no_transport() {
         !h.mgr.connections.contains_key(&addr),
         "premise: no transport"
     );
+    let tracker = &h.mgr.bridge.op_manager.ring.live_tx_tracker;
+    tracker.add_transaction(addr, Transaction::new::<ConnectMsg>());
+    assert!(tracker.has_live_connection(addr), "premise: tracked tx");
 
     h.handshake_event(HandshakeEvent::OutboundFailed {
         transaction: Transaction::new::<ConnectMsg>(),
@@ -4723,6 +4785,21 @@ async fn a_failed_dial_removes_a_ring_entry_that_has_no_transport() {
             .is_in_ring(addr),
         "ghost removed"
     );
+    // The full prune ran, not only the map removal: the peer's tracked
+    // transactions are dropped.
+    assert!(
+        !h.mgr
+            .bridge
+            .op_manager
+            .ring
+            .live_tx_tracker
+            .has_live_connection(addr),
+        "transactions from the ghost are pruned"
+    );
+    // A ghost has no live connection, so the failure is recorded as usual.
+    assert!(failed_addrs(&h).contains(&addr), "marked failed");
+    assert!(h.state.peer_backoff.is_in_backoff(addr), "backed off");
+    assert_eq!(gateway_failure_addrs(), vec![addr], "failure recorded");
 }
 
 /// How a connection reaches the handler, for the survivor-rule tests.

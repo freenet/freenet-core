@@ -506,6 +506,30 @@ impl P2pConnManager {
         true
     }
 
+    /// Remove `peer` from the ring through the full shared cleanup: ring and
+    /// transient-slot release, tracked-transaction pruning, disconnect
+    /// telemetry, then retry of orphaned transactions and the unready
+    /// broadcast. For a ring entry that has no transport entry to drop.
+    async fn prune_ring_connection(
+        &mut self,
+        peer: PeerId,
+        reason: crate::tracing::DisconnectReason,
+    ) {
+        let peer_addr = peer.socket_addr();
+        let prune_result = self
+            .bridge
+            .op_manager
+            .ring
+            .prune_connection(peer, reason)
+            .await;
+        self.bridge
+            .handle_orphaned_transactions(prune_result.orphaned_transactions, peer_addr)
+            .await;
+        if prune_result.became_unready {
+            self.handle_broadcast_ready_state(false).await;
+        }
+    }
+
     /// Drop a zombie transport connection using non-blocking sends to the handshake
     /// driver. This prevents a deadlock where the event loop blocks sending
     /// DropConnection commands while the handshake driver blocks sending
@@ -1864,25 +1888,45 @@ impl P2pConnManager {
 
                 // A UDP dial to an address that is connected already ended
                 // after the pair connected another way (#6227). The connection
-                // is live: neither the failed-address mark nor the backoff
-                // below may be taken for it, or CONNECT would avoid a working
-                // neighbour. Requesters still waiting on this dial are failed
-                // as below.
+                // is live: neither the failed-address mark, the gateway-failure
+                // record nor the backoff below may be taken for it, or CONNECT
+                // would avoid a working neighbour. Requesters still waiting on
+                // this dial are answered with that connection, as a UDP dial
+                // beside a native one is. (A success drains the waiting
+                // callbacks, so normally none is left here; this keeps the
+                // answer consistent if one is.)
                 let superseded = !native && self.connections.contains_key(&peer_addr);
 
                 // A ring entry with no transport behind it cannot be a live
                 // connection. The in-transit prune no longer removes ring
                 // entries, so drop such a ghost here.
-                let connection_manager = &self.bridge.op_manager.ring.connection_manager;
-                if !self.connections.contains_key(&peer_addr)
-                    && connection_manager.is_in_ring(peer_addr)
-                {
+                let ghost_peer = if self.connections.contains_key(&peer_addr) {
+                    None
+                } else {
+                    self.bridge
+                        .op_manager
+                        .ring
+                        .connection_manager
+                        .get_peer_by_addr(peer_addr)
+                };
+                if let Some(ghost) = ghost_peer {
                     tracing::warn!(
                         remote = %peer_addr,
                         transaction = %transaction,
                         "Outbound dial failed for an address in the ring with no transport; removing the ring entry"
                     );
-                    connection_manager.prune_alive_connection(peer_addr);
+                    // The full removal every other ring-removal site runs, not
+                    // a bare map removal: it also frees the transient slot,
+                    // drops the peer's tracked transactions (retrying the
+                    // orphaned ones), logs the disconnect and broadcasts an
+                    // unready state.
+                    self.prune_ring_connection(
+                        PeerId::new(ghost.pub_key().clone(), peer_addr),
+                        crate::tracing::DisconnectReason::Explicit(
+                            "failed_dial_no_transport".into(),
+                        ),
+                    )
+                    .await;
                 }
 
                 // A UDP dial beside this native one still holds the in-transit
@@ -1989,9 +2033,14 @@ impl P2pConnManager {
                     // local refusal (the rescue definition, 10.2 item 16);
                     // a UDP dial's carry nothing.
                     let failure = if native { native_outcome } else { None };
+                    let result: crate::message::ConnectResult = if superseded {
+                        Ok((peer_addr, None))
+                    } else {
+                        Err(failure)
+                    };
                     let mut callbacks = callbacks.into_iter();
                     if let Some(mut cb) = callbacks.next() {
-                        cb.send_result(Err(failure))
+                        cb.send_result(result)
                             .await
                             .inspect_err(|err| {
                                 tracing::debug!(
@@ -2003,7 +2052,7 @@ impl P2pConnManager {
                             .ok();
                     }
                     for mut cb in callbacks {
-                        cb.send_result(Err(failure))
+                        cb.send_result(result)
                             .await
                             .inspect_err(|err| {
                                 tracing::debug!(
