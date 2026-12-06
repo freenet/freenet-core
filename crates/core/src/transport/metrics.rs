@@ -127,8 +127,9 @@ labelled_counters! {
     /// most once and keeps its key until it closes. Exported per period as
     /// `conn_identity_<label>`, each key only when its count is non-zero.
     /// Each `set_*`, `same_*` and `changed_*` kind is one per decision on its
-    /// path; `connect_request_known_addr`, `own_key` and `duplicate_key` are
-    /// counted in addition to the kind of the decision they qualify.
+    /// path; `own_key` and `duplicate_key` are counted in addition to the
+    /// kind of the decision they qualify. `connect_request_known_addr` is not
+    /// a decision about the connection's key and is counted on its own.
     ///
     /// An outbound connection is bound to the key it was dialled with
     /// (`set_dialed`). An inbound connection that matched an expected-inbound
@@ -173,9 +174,12 @@ labelled_counters! {
         /// bound to or waiting for. The connection keeps its key: the request
         /// is dropped and the connection closed.
         ChangedConnectRequest => "changed_connect_request",
-        /// A ConnectRequest on an open connection gave the joiner a known
-        /// address equal to the connection's remote address, rather than an
-        /// unknown one, whatever the binding outcome.
+        /// A ConnectRequest gave the joiner a known address equal to the
+        /// connection's remote address, or an unspecified one, rather than an
+        /// unknown one. It is not an identity claim: nothing is bound. The
+        /// request is passed on only if the address is the connection's own and
+        /// it names the key the connection is bound to; otherwise it is dropped
+        /// and the connection kept.
         ConnectRequestKnownAddr => "connect_request_known_addr",
         /// A ConnectPeer for an existing connection gave the key of a
         /// connection that had none.

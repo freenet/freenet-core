@@ -696,10 +696,9 @@ async fn connect_request_naming_another_key_closes_the_connection() {
     assert!(!h.mgr.addr_by_pub_key.contains_key(&first));
 }
 
-/// A ConnectRequest that carries the connection's own address next to another
-/// key is what a relay forwards for a joiner whose address it recorded as its
-/// own. It is not the peer naming itself: the request is dropped, and the
-/// connection keeps its key and stays open.
+/// A ConnectRequest that carries the connection's own address, or an
+/// unspecified one, next to another key is not the peer naming itself: the
+/// request is dropped, and the connection keeps its key and stays open.
 #[tokio::test]
 async fn relayed_connect_request_carrying_the_relays_address_keeps_the_connection() {
     let mut h = Harness::new("conn-identity-relayed-own-addr").await;
@@ -725,12 +724,16 @@ async fn relayed_connect_request_carrying_the_relays_address_keeps_the_connectio
     assert!(!h.mgr.addr_by_pub_key.contains_key(&other));
 }
 
-/// A peer naming itself with its own known address and the key already bound
-/// to the connection is accepted as before.
+/// A ConnectRequest with the connection's own address naming the key already
+/// bound to the connection is passed on, and the connection keeps that key. An
+/// unspecified address is dropped even with the bound key, and on an unbound
+/// connection both forms are dropped and bind nothing.
 #[tokio::test]
-async fn known_addr_connect_request_with_the_bound_key_is_passed_on() {
+async fn own_addr_connect_request_passes_only_with_the_bound_key() {
     let mut h = Harness::new("conn-identity-known-addr-same-key").await;
     let remote: SocketAddr = "203.0.113.143:4412".parse().unwrap();
+    let unbound: SocketAddr = "203.0.113.143:4413".parse().unwrap();
+    let unspecified: SocketAddr = "0.0.0.0:1".parse().unwrap();
     let peer = key();
 
     h.accept(remote).await;
@@ -738,7 +741,19 @@ async fn known_addr_connect_request_with_the_bound_key_is_passed_on() {
         .await;
     h.connect_request(remote, PeerKeyLocation::new(peer.clone(), remote))
         .await;
-    assert!(h.mgr.connections.contains_key(&remote));
+    h.refused_connect_request(remote, PeerKeyLocation::new(peer.clone(), unspecified))
+        .await;
+    assert_eq!(h.mgr.connections[&remote].pub_key(), Some(&peer));
+
+    let other = key();
+    h.accept(unbound).await;
+    h.refused_connect_request(unbound, PeerKeyLocation::new(other.clone(), unspecified))
+        .await;
+    h.refused_connect_request(unbound, PeerKeyLocation::new(other.clone(), unbound))
+        .await;
+    assert!(h.mgr.connections.contains_key(&unbound), "kept");
+    assert_eq!(h.mgr.connections[&unbound].pub_key(), None, "nothing bound");
+    assert!(!h.mgr.addr_by_pub_key.contains_key(&other));
 }
 
 /// A ConnectRequest whose joiner address is given as the connection's own
@@ -6780,7 +6795,7 @@ async fn a_native_join_swapped_back_in_after_promotion_is_given_its_key() {
 }
 
 /// A native join's ConnectRequest naming its proven key is passed on; one
-/// in which it names any other key closes the connection.
+/// naming any other key closes the connection.
 #[tokio::test]
 async fn a_native_joins_connect_request_must_name_its_proven_key() {
     let mut h = Harness::new("native-join-request").await;

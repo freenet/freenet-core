@@ -3291,7 +3291,7 @@ impl P2pConnManager {
 
                 if let Some(remote_addr) = inbound.remote_addr {
                     if let Some(sender_peer) = extract_sender_from_message(&inbound.msg) {
-                        // Try to get known address, fall back to remote_addr if unknown
+                        // The joiner's address, if known.
                         let sender_addr = KnownPeerKeyLocation::try_from(&sender_peer)
                             .ok()
                             .map(|k| k.socket_addr());
@@ -3301,26 +3301,28 @@ impl P2pConnManager {
                         // forwarding. A known address that equals this
                         // connection's, or is unspecified, came from further
                         // back, so it neither binds nor closes the connection.
-                        let forwarded_self_addr = sender_addr
+                        // An unspecified address is never valid here and is
+                        // dropped; one equal to this connection's is passed on
+                        // only if it names the key the connection has.
+                        let own_or_unspecified_addr = sender_addr
                             .is_some_and(|a| a == remote_addr || a.ip().is_unspecified());
-                        if forwarded_self_addr {
-                            if sender_addr == Some(remote_addr) {
-                                TRANSPORT_METRICS.record_conn_identity(
-                                    remote_addr,
-                                    ConnIdentity::ConnectRequestKnownAddr,
-                                );
-                            }
-                            let names_bound_key =
-                                self.connections.get(&remote_addr).is_some_and(|entry| {
+                        if own_or_unspecified_addr {
+                            TRANSPORT_METRICS.record_conn_identity(
+                                remote_addr,
+                                ConnIdentity::ConnectRequestKnownAddr,
+                            );
+                            let passes = sender_addr == Some(remote_addr)
+                                && self.connections.get(&remote_addr).is_some_and(|entry| {
                                     entry.pub_key() == Some(sender_peer.pub_key())
                                 });
-                            if !names_bound_key {
+                            if !passes {
                                 tracing::debug!(
                                     remote = %remote_addr,
                                     named = %sender_peer.pub_key(),
                                     %tx,
                                     "ConnectRequest gives this connection's address \
-                                     for another key; dropping the request"
+                                     for another key, or an unspecified address; \
+                                     dropping the request"
                                 );
                                 return Ok(EventResult::Continue);
                             }
