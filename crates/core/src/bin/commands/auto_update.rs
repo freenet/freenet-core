@@ -129,7 +129,10 @@ const UPDATE_LOCKOUT_COOLDOWN: Duration = Duration::from_secs(24 * 3600);
 /// When a locked-out node last spent its retry, as Unix seconds. Written by the
 /// NODE, before it asks GitHub, so the spacing does not depend on the updater
 /// managing to record its failure. Older binaries ignore it.
-const LOCKOUT_RETRY_FILE: &str = "update_lockout_retry";
+pub(crate) const LOCKOUT_RETRY_FILE: &str = "update_lockout_retry";
+
+/// The install-failure lockout counter (#3934).
+pub(crate) const UPDATE_FAILURES_FILE: &str = "update_failures";
 
 /// Non-API "latest release" URL (#5102).
 ///
@@ -1468,9 +1471,17 @@ fn next_failure_count(existing: std::io::Result<String>) -> Option<u32> {
 
 pub(crate) fn record_update_failure_at(dir: &std::path::Path) {
     let _mkdir = fs::create_dir_all(dir);
-    let path = dir.join("update_failures");
+    let path = dir.join(UPDATE_FAILURES_FILE);
     if let Some(count) = next_failure_count(fs::read_to_string(&path)) {
-        let _write = fs::write(&path, count.to_string());
+        let raw = count.to_string();
+        // Replaced through a temporary and a rename, so a read-only or
+        // foreign-owned counter in a writable directory still counts (#5763).
+        // If that fails, the in-place write is still tried: it is all that
+        // was tried before, so this never records less than it used to.
+        let _written =
+            super::rollback::atomic_write_record(&dir.join(UPDATE_FAILURES_FILE), raw.as_bytes())
+                .is_ok()
+                || fs::write(&path, &raw).is_ok();
     }
 }
 
@@ -2185,12 +2196,16 @@ fn record_lockout_retry(
     let Ok(since_epoch) = now.duration_since(SystemTime::UNIX_EPOCH) else {
         return Err(ClaimRefused::NotRecordable);
     };
-    if fs::write(
-        dir.join(LOCKOUT_RETRY_FILE),
-        since_epoch.as_secs().to_string(),
-    )
-    .is_err()
-    {
+    // Replaced through a temporary and a rename, as the counter is: an old
+    // stamp that cannot be overwritten in place (read-only, or owned by
+    // another user) would otherwise refuse every claim and strand a
+    // locked-out node for good (#5763). The in-place write stays as the
+    // fallback, so this never refuses a claim the old code allowed.
+    let raw = since_epoch.as_secs().to_string();
+    let recorded =
+        super::rollback::atomic_write_record(&dir.join(LOCKOUT_RETRY_FILE), raw.as_bytes()).is_ok()
+            || fs::write(dir.join(LOCKOUT_RETRY_FILE), &raw).is_ok();
+    if !recorded {
         return Err(ClaimRefused::NotRecordable);
     }
     tracing::warn!(
@@ -3161,6 +3176,64 @@ mod tests {
         assert_eq!(
             claim_update_attempt_at(tmp.path(), stamp + UPDATE_LOCKOUT_COOLDOWN).unwrap_err(),
             ClaimRefused::NotRecordable
+        );
+    }
+
+    /// Make `path` a read-only file holding `contents` in a writable
+    /// directory: the shape a foreign-owned or `chmod`ed file leaves (#5763).
+    /// `false` when the file can still be written in place (running as root),
+    /// so the caller can skip rather than pass without exercising anything.
+    #[cfg(unix)]
+    fn read_only_file(path: &std::path::Path, contents: &str) -> bool {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(path, contents).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o444)).unwrap();
+        let refused = std::fs::OpenOptions::new().write(true).open(path).is_err();
+        if !refused {
+            eprintln!("skipped: {} is still writable (root?)", path.display());
+        }
+        refused
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_read_only_failure_counter_in_a_writable_dir_still_counts() {
+        // #5763: before, an in-place write into a read-only counter failed
+        // silently, so the count never reached MAX_UPDATE_FAILURES and the
+        // node never locked out. The directory is writable, so the counter
+        // is replaced instead.
+        let tmp = tempfile::tempdir().unwrap();
+        let counter = tmp.path().join("update_failures");
+        if !read_only_file(&counter, "1") {
+            return;
+        }
+        record_update_failure_at(tmp.path());
+        assert_eq!(std::fs::read_to_string(&counter).unwrap(), "2");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_read_only_retry_stamp_does_not_strand_a_locked_out_node() {
+        // #5763: a locked-out node may only retry after recording the retry.
+        // If an old stamp file could not be overwritten in place, every claim
+        // was refused as NotRecordable and the node never updated again.
+        let tmp = tempfile::tempdir().unwrap();
+        let stamp = lock_out(tmp.path());
+        let retry = tmp.path().join(LOCKOUT_RETRY_FILE);
+        if !read_only_file(&retry, "0") {
+            return;
+        }
+        let now = stamp + UPDATE_LOCKOUT_COOLDOWN;
+        assert!(claim_update_attempt_at(tmp.path(), now).is_ok());
+        let secs = now
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        assert_eq!(std::fs::read_to_string(&retry).unwrap(), secs.to_string());
+        // The recorded retry is spent: the next claim waits a cooldown.
+        assert_eq!(
+            claim_update_attempt_at(tmp.path(), now).unwrap_err(),
+            ClaimRefused::CoolingDown
         );
     }
 

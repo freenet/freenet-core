@@ -298,7 +298,7 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
 /// its own temporary name, so one never renames another's half-written bytes
 /// into place. The crash-loop rollback files keep [`atomic_write`]'s fixed
 /// name, which their writers never share.
-fn atomic_write_record(path: &Path, bytes: &[u8]) -> Result<()> {
+pub(crate) fn atomic_write_record(path: &Path, bytes: &[u8]) -> Result<()> {
     use std::io::Write;
     atomic_write_record_with(path, bytes, |file, bytes| file.write_all(bytes))
 }
@@ -340,8 +340,14 @@ fn atomic_write_record_with(
 
 /// Every file [`atomic_write_record`] writes in the state directory. Only
 /// their temporaries are swept; `record_writes_name_only_swept_files` keeps
-/// this list complete.
-const RECORD_FILES: [&str; 2] = [UPDATE_COOLDOWN_FILE, DOWNLOAD_BUDGET_FILE];
+/// this list complete. The last two are the #3934 lockout files, written from
+/// `auto_update` (#5763).
+const RECORD_FILES: [&str; 4] = [
+    UPDATE_COOLDOWN_FILE,
+    DOWNLOAD_BUDGET_FILE,
+    super::auto_update::UPDATE_FAILURES_FILE,
+    super::auto_update::LOCKOUT_RETRY_FILE,
+];
 /// How old a temporary must be before the sweep removes it: far longer than
 /// any write takes, so a write in progress in another process is never hit.
 const STALE_TEMP_AGE: std::time::Duration = std::time::Duration::from_secs(3600);
@@ -3940,7 +3946,34 @@ pub(crate) mod tests {
         let mut records = written(concat!("atomic_write", "_record"));
         records.sort();
         assert_eq!(records, ["DOWNLOAD_BUDGET_FILE", "UPDATE_COOLDOWN_FILE"]);
-        assert_eq!(RECORD_FILES, [UPDATE_COOLDOWN_FILE, DOWNLOAD_BUDGET_FILE]);
+        // auto_update.rs writes the lockout files through the same writer
+        // (#5763); their temporaries must be swept too.
+        let au = include_str!("auto_update.rs").replace("\r\n", "\n");
+        let au_production: String = au
+            .split_once(concat!("#[cfg(test)]\n", "mod tests {"))
+            .unwrap()
+            .0
+            .split_whitespace()
+            .collect();
+        let needle = concat!("atomic_write", "_record(&dir.join(");
+        let mut au_records: Vec<String> = au_production
+            .match_indices(needle)
+            .map(|(at, _)| {
+                let name = &au_production[at + needle.len()..];
+                name[..name.find(')').unwrap()].to_string()
+            })
+            .collect();
+        au_records.sort();
+        assert_eq!(au_records, ["LOCKOUT_RETRY_FILE", "UPDATE_FAILURES_FILE"]);
+        assert_eq!(
+            RECORD_FILES,
+            [
+                UPDATE_COOLDOWN_FILE,
+                DOWNLOAD_BUDGET_FILE,
+                super::super::auto_update::UPDATE_FAILURES_FILE,
+                super::super::auto_update::LOCKOUT_RETRY_FILE,
+            ]
+        );
         let mut rollback_files = written(concat!("atomic", "_write"));
         rollback_files.sort();
         assert_eq!(
