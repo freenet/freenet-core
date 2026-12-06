@@ -181,7 +181,7 @@ pub(crate) struct LossDecisionCounters {
 
 /// The per-node table of per-peer loss estimates. One per node, shared by the
 /// transport (writer) and the ring (readers).
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct LinkQuality {
     peers: DashMap<SocketAddr, Entry>,
     pub(crate) decisions: LossDecisionCounters,
@@ -189,7 +189,10 @@ pub(crate) struct LinkQuality {
 
 impl LinkQuality {
     pub(crate) fn new() -> Self {
-        Self::default()
+        Self {
+            peers: crate::util::compact_dashmap::compact_dashmap(),
+            decisions: LossDecisionCounters::default(),
+        }
     }
 
     /// Record one tick of a path to `remote`: `sent` and `lost` packets since

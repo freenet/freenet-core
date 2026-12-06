@@ -429,11 +429,11 @@ pub(super) async fn bind_udp_listener<S: Socket>(
             hello_version: config
                 .advertised_version_override
                 .map(version_cmp::encode_version),
+            link_quality: config.link_quality.clone(),
             rate_limit: super::quic::config::QuicRateLimit::new(
                 config.bandwidth_limit,
                 config.global_bandwidth.clone(),
             ),
-            link_quality: config.link_quality.clone(),
             ..settings
         });
     let quic_endpoint = quic_settings.as_ref().and_then(|settings| {
