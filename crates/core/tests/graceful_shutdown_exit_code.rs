@@ -15,7 +15,7 @@
 //! `Err(EventLoopExitReason::GracefulShutdown)` — a typed sentinel, not a real
 //! error — and `main` handed it to the `eprintln!("Error: …")` +
 //! `std::process::exit(1)` fallback. `rollback::classify_stop` treats any status
-//! outside {0, 2, 42, 43, 44} as a crash, so three clean stops of a freshly
+//! outside {0, 2, 42, 43, 44, 46} as a crash, so three clean stops of a freshly
 //! updated node inside its probation window were enough to auto-roll-back a
 //! perfectly healthy release (#4073).
 //!
@@ -2062,7 +2062,39 @@ fn a_panicking_update_task_exits_46_and_leaves_the_breaker_marker_clean() -> any
         None,
         &[("FREENET_TEST_UPDATE_TASK_PANICS", "20")],
     )?;
-    wait_for_armed_marker(dir.path(), &node)?;
+    // The panic's 20 s count starts when the update task is spawned, which is
+    // BEFORE the transport is up, and the marker is armed only once it is. So
+    // on a starved runner the panic can come first: the node then exits with
+    // no marker ever armed. Say so instead of waiting out the generic 30 s
+    // marker wait against a dead process, whose message would point at the
+    // breaker rather than at the timing.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let marker = read_quic_marker(dir.path())?;
+        let armed_by = marker.as_ref().and_then(|m| {
+            (m.get("state")?.as_str()? == "armed").then_some(m.get("pid")?.as_i64()?)
+        });
+        if armed_by == Some(i64::from(node.pid())) {
+            break;
+        }
+        if let Some(status) = node.child.try_wait()? {
+            anyhow::bail!(
+                "the node exited ({status}) before arming the QUIC breaker marker. The \
+                 injected panic fires 20 s after the update task starts, and the marker is \
+                 armed only once the transport is up, so this is the runner being too slow \
+                 to bring the transport up in 20 s, not the behaviour under test. Logs:\n{}",
+                node.logs()
+            );
+        }
+        if Instant::now() >= deadline {
+            anyhow::bail!(
+                "the marker was not armed by pid {} within 30 s; it is {marker:?}. Logs:\n{}",
+                node.pid(),
+                node.logs()
+            );
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
     let status = node.wait_for_exit(Duration::from_secs(90))?;
     let logs = node.logs();
     assert_eq!(status.code(), Some(46), "Logs:\n{logs}");

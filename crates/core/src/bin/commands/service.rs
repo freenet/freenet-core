@@ -4087,6 +4087,79 @@ echo "RC=$?"
         }
     }
 
+    /// #5974: exit 46 (the update-check task died) is not a crash for the
+    /// rollback, so the probation log line must not call it one.
+    #[test]
+    fn a_probation_update_task_end_is_not_logged_as_a_crash() {
+        let code = crate::commands::auto_update::EXIT_CODE_UPDATE_TASK_ENDED;
+        let line = probation_stop_log_line(code);
+        assert!(line.contains("exit 46"), "{line}");
+        assert!(line.contains("not a crash"), "{line}");
+        assert!(!line.contains("Crash"), "{line}");
+        assert!(!line.contains("rollback"), "{line}");
+        let crash = probation_stop_log_line(101);
+        assert!(
+            crash.starts_with("Crash (exit 101) during update probation"),
+            "{crash}"
+        );
+    }
+
+    /// #5974: during probation, an exit 46 runs `freenet update` (the ordinary
+    /// update flow for it), bounded like a crash-loop attempt, and a staged
+    /// macOS bundle exits the wrapper for the updater instead of relaunching,
+    /// which would make the updater time out and delete the bundle. Pinned
+    /// from the source with comments stripped, since the loop spawns processes.
+    #[test]
+    fn a_probation_update_task_end_runs_a_bounded_update_and_honours_a_staged_bundle() {
+        let flat: String = include_str!("service/wrapper.rs")
+            .lines()
+            .map(|line| line.split_once("//").map_or(line, |(code, _)| code))
+            .collect::<String>()
+            .split_whitespace()
+            .collect();
+        let start = flat
+            .find(
+                "ifprobation_crash&&exit_code==super::super::auto_update::EXIT_CODE_UPDATE_TASK_ENDED{",
+            )
+            .expect("the probation branch for exit 46");
+        let len = flat[start..]
+            .find("}elseifprobation_crash{")
+            .expect("the crash branch after it");
+        let branch = &flat[start..start + len];
+        let at = |needle: &str| {
+            branch
+                .find(needle)
+                .unwrap_or_else(|| panic!("the exit-46 probation branch is missing `{needle}`"))
+        };
+        let call = at("matchprobation_update_after_task_end(&exe_path,log_dir,exit_code){");
+        let restart = at("CrashLoopUpdateNext::RestartWrapper=>{");
+        let bundle = at("CrashLoopUpdateNext::ExitForBundleUpdater=>{");
+        let relaunch = at("CrashLoopUpdateNext::Relaunch=>{}");
+        assert!(call < restart && restart < bundle && bundle < relaunch);
+        assert!(
+            branch[bundle..relaunch].ends_with("returnOk(());}"),
+            "a staged bundle exits the wrapper: {}",
+            &branch[bundle..relaunch]
+        );
+
+        let f = flat
+            .find("fnprobation_update_after_task_end(")
+            .expect("probation_update_after_task_end");
+        let f = &flat[f..];
+        let end = f.find("fnnext_wrapper_action(").expect("the next function");
+        let f = &f[..end];
+        for needle in [
+            "spawn_update_command_bounded(exe_path,log_dir,Some(exit_code),CRASH_UPDATE_TIMEOUT,)",
+            "update_counter_action(outcome)",
+            "letnext=crash_loop_update_next(Some(outcome));",
+        ] {
+            assert!(
+                f.contains(needle),
+                "probation_update_after_task_end is missing `{needle}`"
+            );
+        }
+    }
+
     /// The crash-loop update is wired into the backoff branch: after the
     /// give-up check, gated by `crash_update_wanted` with the real port-conflict
     /// and probation flags, a replaced binary re-execs the wrapper and a staged
@@ -5233,20 +5306,23 @@ echo "RC=$?"
         // The crash-loop update (#6152) is post-stop too: it runs because the
         // node crashed, so it passes the crash's exit code (which also keeps
         // `freenet update`'s supervised download budget). It is bounded in
-        // time, so it uses its own spawner.
+        // time, so it uses its own spawner. So does the probation update after
+        // an exit 46 (#5974), which forwards 46 so `freenet update` reads it
+        // as not a crash.
         let flat: String = src.split_whitespace().collect();
         assert_eq!(
             flat.matches(
                 "spawn_update_command_bounded(exe_path,log_dir,Some(exit_code),CRASH_UPDATE_TIMEOUT,)"
             )
             .count(),
-            1,
-            "the crash-loop update must pass Some(exit_code) (#6152)"
+            2,
+            "the crash-loop update and the exit-46 probation update must pass \
+             Some(exit_code) (#6152, #5974)"
         );
         assert_eq!(
             src.matches("spawn_update_command_bounded(").count(),
-            1 + 1,
-            "the bounded spawner has one call site (plus the definition)"
+            2 + 1,
+            "the bounded spawner has two call sites (plus the definition)"
         );
         assert!(
             src.contains("POST_STOP_EXIT_CODE_ENV_VAR"),

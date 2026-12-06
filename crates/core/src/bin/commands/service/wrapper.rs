@@ -410,6 +410,80 @@ fn crash_loop_update(
     next
 }
 
+/// The wrapper-log line for a non-graceful exit during update probation.
+/// Exit 46 (the update-check task died, #5974) is not a crash for the
+/// rollback, so it is not logged as one.
+pub(super) fn probation_stop_log_line(exit_code: i32) -> String {
+    if exit_code == super::super::auto_update::EXIT_CODE_UPDATE_TASK_ENDED {
+        format!(
+            "Update task ended (exit {exit_code}) during update probation; not a crash, \
+             checking for an update..."
+        )
+    } else {
+        format!("Crash (exit {exit_code}) during update probation; checking crash-loop rollback...")
+    }
+}
+
+/// The update run for exit 46 during probation: `freenet update` with the
+/// exit code forwarded, which takes the ordinary update flow for it. Bounded
+/// by [`CRASH_UPDATE_TIMEOUT`] like a crash-loop attempt, since unlike a crash
+/// it can download a release, and it drives the failure counter as every
+/// other wrapper update path does. It does not claim the daily retry: the
+/// probation update path never has, and probation lasts at most an hour.
+fn probation_update_after_task_end(
+    exe_path: &Path,
+    log_dir: &Path,
+    exit_code: i32,
+) -> CrashLoopUpdateNext {
+    let result = match spawn_update_command_bounded(
+        exe_path,
+        log_dir,
+        Some(exit_code),
+        CRASH_UPDATE_TIMEOUT,
+    ) {
+        BoundedUpdate::Finished(result) => result,
+        BoundedUpdate::Stopped { replaced } => {
+            log_wrapper_event(
+                log_dir,
+                &format!(
+                    "Update did not finish within {}s; stopped it. {}",
+                    CRASH_UPDATE_TIMEOUT.as_secs(),
+                    if replaced {
+                        "The binary had already been replaced, restarting wrapper..."
+                    } else {
+                        "Nothing installed, continuing the backoff"
+                    }
+                ),
+            );
+            return crash_loop_update_after_stop(replaced);
+        }
+    };
+    let outcome = super::super::update::classify_update_subprocess(&result);
+    match super::super::update::update_counter_action(outcome) {
+        super::super::update::UpdateCounterAction::Clear => {
+            super::super::auto_update::clear_update_failures();
+        }
+        super::super::update::UpdateCounterAction::Record => {
+            super::super::auto_update::record_update_failure();
+        }
+        super::super::update::UpdateCounterAction::NoChange => {}
+    }
+    let next = crash_loop_update_next(Some(outcome));
+    log_wrapper_event(
+        log_dir,
+        match next {
+            CrashLoopUpdateNext::RestartWrapper => {
+                "Update installed after the update task ended, restarting wrapper..."
+            }
+            CrashLoopUpdateNext::ExitForBundleUpdater => {
+                "Bundle update staged after the update task ended; exiting for updater"
+            }
+            CrashLoopUpdateNext::Relaunch => "No update installed; continuing the backoff",
+        },
+    );
+    next
+}
+
 /// Pure function: given current state and exit info, determine the next action
 /// and update the state. Testable without spawning processes.
 pub(super) fn next_wrapper_action(
@@ -1595,13 +1669,41 @@ fn run_wrapper_loop(
             && exit_code != WRAPPER_EXIT_UPDATE_NEEDED
             && !is_port_conflict
             && super::super::rollback::read_probation().is_some();
-        if probation_crash {
-            log_wrapper_event(
-                log_dir,
-                &format!(
-                    "Crash (exit {exit_code}) during update probation; checking crash-loop rollback..."
-                ),
-            );
+        //
+        // Exit 46 (the update-check task died, #5974) also reaches this block,
+        // but `freenet update` does not count it as a crash: it takes the
+        // ordinary update flow, which can install a newer release or, in the
+        // macOS app, stage a bundle. That is the only update this wrapper
+        // runs for a 46 outside its crash-loop attempts, so it is kept, and
+        // handled like those attempts: bounded, and a staged bundle exits the
+        // wrapper for the updater.
+        if probation_crash && exit_code == super::super::auto_update::EXIT_CODE_UPDATE_TASK_ENDED {
+            log_wrapper_event(log_dir, &probation_stop_log_line(exit_code));
+            match probation_update_after_task_end(&exe_path, log_dir, exit_code) {
+                CrashLoopUpdateNext::RestartWrapper => {
+                    #[cfg(any(target_os = "windows", target_os = "macos"))]
+                    if let Some((_, status_tx)) = tray {
+                        status_tx.send(WrapperStatus::UpdatedRestarting).ok();
+                    }
+                    if spawn_new_wrapper(&exe_path, log_dir) {
+                        return Ok(());
+                    }
+                    // Re-exec failed: relaunch the child with the new
+                    // on-disk binary rather than leaving no node running.
+                    continue;
+                }
+                CrashLoopUpdateNext::ExitForBundleUpdater => {
+                    #[cfg(any(target_os = "windows", target_os = "macos"))]
+                    if let Some((_, status_tx)) = tray {
+                        status_tx.send(WrapperStatus::UpdatedRestarting).ok();
+                    }
+                    return Ok(());
+                }
+                // Nothing installed: the normal backoff below.
+                CrashLoopUpdateNext::Relaunch => {}
+            }
+        } else if probation_crash {
+            log_wrapper_event(log_dir, &probation_stop_log_line(exit_code));
             let result = spawn_update_command(&exe_path, log_dir, Some(exit_code));
             if matches!(
                 super::super::update::classify_update_subprocess(&result),

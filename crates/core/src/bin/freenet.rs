@@ -4144,6 +4144,27 @@ mod tests {
                 .unwrap_or_else(|| panic!("the update_rx arm must call {needed}: {arm}"));
             assert!(at < ret, "{needed} must come before the arm returns: {arm}");
         }
+        // The cause is logged in the dropped-sender branch of the match, not
+        // in the `Ok(version)` branch (where it would await a task that is
+        // still running) and not after the match (where it would also run on
+        // the update path).
+        let ok_branch = arm
+            .find("Ok(version)=>{")
+            .expect("the arm matches Ok(version)");
+        let err_branch = arm.find("Err(_)=>{").expect("the arm matches Err(_)");
+        let shutdown = arm
+            .find("shutdown_handle.shutdown().await")
+            .expect("checked above");
+        assert!(ok_branch < err_branch && err_branch < shutdown, "{arm}");
+        let logs: Vec<usize> = arm
+            .match_indices("log_update_task_end(")
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(logs.len(), 1, "one log_update_task_end call: {arm}");
+        assert!(
+            err_branch < logs[0] && logs[0] < shutdown,
+            "log_update_task_end must sit in the Err(_) branch: {arm}"
+        );
     }
 
     /// #5974: the classification `log_update_task_end` logs, for each way the

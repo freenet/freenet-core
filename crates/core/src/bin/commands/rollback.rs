@@ -41,10 +41,17 @@
 //!     startup jitter. It then recurs on every start whatever the release, so
 //!     counting it would roll back and pin a good release on every node that
 //!     sees that environment. Every supervisor still restarts the node with
-//!     its usual backoff and runs `freenet update`, so a release that fixes
-//!     the panic still installs. The cost: a release whose OWN update code
-//!     panics is not rolled back by this mechanism; its update path is then
-//!     the post-stop `freenet update`, a separate process.
+//!     its usual backoff. The systemd unit, the macOS wrapper script, the nix
+//!     wrapper and (unless auto-update is disabled there) the Docker wrapper
+//!     also run `freenet update` after every 46, so a release that fixes the
+//!     panic installs. The in-process wrapper (Windows, the macOS app) runs it
+//!     only during probation or at 3, 6, 12, 24 and 48 consecutive failures.
+//!     The cost: a release whose OWN update code panics is not rolled back by
+//!     this mechanism. With no newer release to install, the in-process
+//!     wrapper restarts it about 50 times with backoff (roughly 4 hours) and
+//!     then gives up, where exit 1 would have rolled it back (if the crashes
+//!     fell inside probation). See
+//!     `commands::auto_update::EXIT_CODE_UPDATE_TASK_ENDED`.
 //!   * exit 42. Under a systemd unit or the macOS launchd CLI wrapper (both set
 //!     [`SYSTEMD_FAST_CRASH_ENV_VAR`]) a real sub-60s crash uses 45, so a 42 is
 //!     the node *voluntarily* stepping forward to a newer release: counting it
@@ -1753,8 +1760,10 @@ pub(crate) fn classify_stop(status: &str) -> StopClass {
         // (#5974). Not a crash: such a panic can come from the environment (a
         // malformed GitHub response, a corrupt state file) and would then recur
         // on every start of a good release, so counting it could roll back and
-        // pin that release. Supervisors still restart the node with backoff, and
-        // the post-stop `freenet update` runs the ordinary update flow.
+        // pin that release. Supervisors still restart the node with backoff;
+        // where a post-stop `freenet update` runs for it (not after every exit
+        // under the in-process wrapper, see the module docs), it takes the
+        // ordinary update flow.
         "46" => StopClass::NotCrash,
         // 45 (fast crash), 1, 101, 134/137/139, signal names (SEGV/ABRT/KILL),
         // or any other/unrecognized status -> a crash.

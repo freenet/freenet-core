@@ -43,13 +43,28 @@ pub const EXIT_CODE_UPDATE_NEEDED: i32 = 42;
 ///   and the Windows wrapper read 0 as a deliberate stop and left the node
 ///   down. None of the systemd unit, the macOS wrapper script, the in-process
 ///   wrapper, the Docker or the nix wrapper gives 46 a branch of its own, so it
-///   takes their generic failure path: restart with backoff, after running
-///   `freenet update`.
+///   takes their generic failure path: restart with backoff. Whether
+///   `freenet update` runs first depends on the supervisor. The systemd unit's
+///   `ExecStopPost`, the macOS wrapper script and the nix wrapper run it after
+///   every 46, and the Docker wrapper does unless auto-update is disabled
+///   there. The in-process wrapper (Windows, the macOS app) runs it only while
+///   the release is on post-update probation, or at 3, 6, 12, 24 and 48
+///   consecutive failures (`service::wrapper::crash_update_due`); a run of
+///   300 s or more resets that count.
 /// - It must not count as a crash for the post-update rollback
 ///   (`rollback::classify_stop` lists it as not a crash). A panic here can come
 ///   from the environment, such as a malformed GitHub response or a corrupt
 ///   state file, and would then recur on every start of a good release, so
 ///   counting it could roll back and pin that release on every affected node.
+///
+/// The cost of the second point falls on the in-process wrapper. A release
+/// whose OWN update code panics at every start, with no newer release to
+/// install, is restarted there with backoff (10 s doubling to 300 s) about 50
+/// times, roughly 4 hours, and then the wrapper gives up and the node stays
+/// down. Before #5974 such a node went down at once (exit 0); with exit 1 the
+/// rollback would have restored the previous release if the three crashes fell
+/// inside probation. Under the other supervisors the node keeps restarting and
+/// runs `freenet update` each time, within their own crash-loop limits.
 ///
 /// Not in the systemd unit's `SuccessExitStatus`, so the journal shows a
 /// failure; that list does not change the start limit, which counts every
