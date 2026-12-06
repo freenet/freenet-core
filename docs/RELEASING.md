@@ -1507,6 +1507,14 @@ otherwise. Releases before the version-floor bridge (0.2.156 and earlier)
 cannot read format 2: they reject such a peer and take the update path, so a
 cross-series floor only becomes safe once the bridge release is on the fleet.
 
+Before cutting a new major version, check that the latest run of
+`.github/workflows/next-major-rehearsal.yml` on `main` is green (dispatch it by
+hand if it is stale). It applies the next major version with the floor left in
+the current series and runs the freenet, fdev and version-sensitive simulation
+tests at that version. Nothing else tests that tree before the cut's own
+`release/vX.0.0` push. After a major release it fails early if the floor has
+fallen more than one major behind the next version.
+
 Raise it only when required by compatibility or network health: either to cut
 off versions that cannot rejoin by themselves (such as 0.2.120 and 0.2.121,
 which cannot detect updates, #5221) or to establish a protocol-bridge floor once
