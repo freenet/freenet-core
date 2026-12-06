@@ -1678,10 +1678,11 @@ pub(crate) struct Router {
     events_by_fallback_switch: [u64; 2],
     /// Test-only: every recorded op-routing decision (`routes`, see
     /// [`Self::select_k_best_peers_capturing`]), in either routing branch, as
-    /// it was made: the candidates' addresses, the first pick, and whether
-    /// loss pricing was on on the deciding thread. Router state, so a
-    /// simulation can measure how often a lossy peer was picked when it was
-    /// eligible, and that its loss-pricing override reached the nodes
+    /// it was made: each candidate's address, distance, routing-history flag
+    /// and measured loss cost, the first pick, the branch, and whether loss
+    /// pricing was on on the deciding thread. Router state, so a simulation
+    /// can measure how often a lossy peer was picked where pricing could
+    /// change the pick, and that its loss-pricing override reached the nodes
     /// (`loss_sim_e2e_tests`).
     #[cfg(test)]
     #[serde(skip)]
@@ -1692,12 +1693,32 @@ pub(crate) struct Router {
 #[cfg(test)]
 #[derive(Debug, Clone)]
 pub(crate) struct RoutingDecisionForTest {
-    /// Addresses of every candidate offered.
-    pub eligible: Vec<std::net::SocketAddr>,
+    /// Every candidate offered, as the decision saw it.
+    pub candidates: Vec<RoutingCandidateForTest>,
     /// The first pick's address.
     pub chosen: Option<std::net::SocketAddr>,
     /// `ring::link_quality::loss_pricing_enabled()` on the deciding thread.
     pub loss_pricing: bool,
+    /// Whether the router was past the 50-event gate (prediction branch)
+    /// rather than ordering by distance.
+    pub gated: bool,
+}
+
+/// One candidate of a [`RoutingDecisionForTest`].
+#[cfg(test)]
+#[derive(Debug, Clone)]
+pub(crate) struct RoutingCandidateForTest {
+    pub addr: Option<std::net::SocketAddr>,
+    /// Ring distance to the target.
+    pub distance: Option<f64>,
+    /// The distance-branch loss cost (`loss_cost` with no response time)
+    /// the measured loss gives this peer, computed whether or not loss
+    /// pricing is switched on, so both arms of an A/B can be classified the
+    /// same way.
+    pub loss_cost: f64,
+    /// Whether the peer has routing history (`peer_adjustments`): below the
+    /// gate, untried peers sort before tried ones whatever their cost.
+    pub tried: bool,
 }
 
 /// Cumulative success / failure counts of the route events this router has
@@ -2675,6 +2696,17 @@ impl Router {
         if !crate::ring::link_quality::loss_pricing_enabled() {
             return 0.0;
         }
+        self.measured_loss_cost(peer, response_time, transfer_speed)
+    }
+
+    /// [`Self::loss_cost`] whatever the test switch says: what the measured
+    /// loss would add, priced or not.
+    fn measured_loss_cost(
+        &self,
+        peer: &PeerKeyLocation,
+        response_time: Option<f64>,
+        transfer_speed: Option<f64>,
+    ) -> f64 {
         let (Some(quality), Some(addr)) = (&self.link_quality, peer.socket_addr()) else {
             return 0.0;
         };
@@ -3541,8 +3573,19 @@ impl Router {
         #[cfg(test)]
         let peers: Vec<&'a PeerKeyLocation> = peers.into_iter().collect();
         #[cfg(test)]
-        let eligible: Vec<std::net::SocketAddr> =
-            peers.iter().filter_map(|peer| peer.socket_addr()).collect();
+        let candidates: Vec<RoutingCandidateForTest> = peers
+            .iter()
+            .map(|peer| RoutingCandidateForTest {
+                addr: peer.socket_addr(),
+                distance: peer
+                    .location()
+                    .map(|loc| target_location.distance(loc).as_f64()),
+                loss_cost: self.measured_loss_cost(peer, None, None),
+                tried: self.failure_estimator.peer_adjustments.contains_key(*peer),
+            })
+            .collect();
+        #[cfg(test)]
+        let gated = self.has_sufficient_routing_events();
         let result = self.select_k_best_peers_ranked(
             peers,
             target_location,
@@ -3558,7 +3601,8 @@ impl Router {
             // above what any simulation here makes.
             if decisions.len() < 1_000_000 {
                 decisions.push(RoutingDecisionForTest {
-                    eligible,
+                    candidates,
+                    gated,
                     chosen: result.0.first().and_then(|peer| peer.socket_addr()),
                     loss_pricing: crate::ring::link_quality::loss_pricing_enabled(),
                 });
