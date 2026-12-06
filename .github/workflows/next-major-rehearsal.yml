@@ -80,16 +80,20 @@ jobs:
           echo "Handshake floor unchanged: $floor"
           git diff --stat
 
-      - name: Library tests
-        run: cargo nextest run -p freenet --lib --profile ci --no-fail-fast
+      # `simulation_tests` is required: the simulation harness (and its
+      # advertised-version assertion, which the audit found panicking at a
+      # major bump) is compiled out without it, in both the lib and
+      # tests/simulation_integration.rs.
+      - name: Library tests (including in-crate simulations)
+        run: cargo nextest run -p freenet --lib --features simulation_tests,testing --profile ci --no-fail-fast
 
-      # The integration tests that exercise the advertised version, the floor
-      # and native (version-gated) joins, plus the binaries that check the
-      # crate version directly.
+      # The simulations that exercise the advertised version, the floor and
+      # native (version-gated) joins, plus the binaries that check the crate
+      # version directly.
       - name: Version-sensitive integration tests
         if: ${{ !cancelled() }}
         run: |
-          cargo nextest run -p freenet --profile ci --no-fail-fast \
+          cargo nextest run -p freenet --features simulation_tests,testing --profile ci --no-fail-fast \
             --test simulation_integration --test post_update_probation_commit \
             --test compile_worker_binary --test binstall_metadata \
-            -E 'binary(post_update_probation_commit) | binary(compile_worker_binary) | binary(binstall_metadata) | test(/version|advertis|floor|native|quic_shadow/)'
+            -E 'binary(post_update_probation_commit) | binary(compile_worker_binary) | binary(binstall_metadata) | binary(simulation_integration) & test(/version|advertis|floor|native|quic_shadow/)'
