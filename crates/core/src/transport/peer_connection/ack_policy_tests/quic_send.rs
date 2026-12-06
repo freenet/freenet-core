@@ -2069,6 +2069,55 @@ fn messages_the_pacer_refuses_go_on_udp_and_are_charged_to_it() {
     );
 }
 
+/// A large stream the path gives up on reports its QUIC attempt as
+/// `transfer_failed` with its detail before going on UDP, so the time spent
+/// failing on QUIC is not lost; the UDP send then completes under the same
+/// id. A small one that falls back reports no failure.
+#[test]
+fn a_large_fallback_reports_its_quic_attempt_first() {
+    run(
+        "quic-send-large-fallback",
+        QuicPathLimits::DEFAULT,
+        |mut rig| async move {
+            use crate::tracing::{QuicTransferDetail, QuicTransferSide, TransferDirection};
+            rig.route
+                .path()
+                .pace_with(Arc::new(RefusingPacer::default()));
+            let (large, small) = (StreamId::next(), StreamId::next());
+            for (id, len) in [
+                (large, QuicTransferDetail::MIN_BYTES as usize),
+                (small, 3000),
+            ] {
+                rig.e
+                    .conn
+                    .outbound_stream_with_id(id, bytes_of(len), None, None, None)
+                    .await;
+            }
+            rig.path.settle(Duration::from_secs(5)).await;
+            rig.collect_tasks().await;
+            let failed = crate::transport::metrics::failed_reports_of(large.0 as u64);
+            assert_eq!(failed.len(), 1, "{failed:?}");
+            let report = &failed[0];
+            assert_eq!(report.direction, TransferDirection::Send);
+            assert!(report.fell_back_to_udp, "{report:?}");
+            assert!(report.sent_packets.is_some() && report.lost_packets.is_some());
+            assert!(matches!(
+                report.quic.as_ref().expect("a detail").side,
+                QuicTransferSide::Send(_)
+            ));
+            assert_eq!(
+                rig.udp_data().stream_bytes.len(),
+                QuicTransferDetail::MIN_BYTES as usize + 3000,
+                "both went on UDP"
+            );
+            assert!(
+                crate::transport::metrics::failed_reports_of(small.0 as u64).is_empty(),
+                "a small fallback reports no failure"
+            );
+        },
+    );
+}
+
 /// A Short past one packet that the pacer refuses after its stream opened is
 /// reset and goes on UDP whole, and the whole message is charged to the
 /// pacer: UDP put all of it on the wire, on top of what the QUIC writes before
@@ -2263,6 +2312,425 @@ fn pipe_ends_are_counted_by_source_and_cause() {
             },
         );
     }
+}
+
+/// A stream sent on the path reports the path's congestion figures in its
+/// `transfer_completed`: quinn's smoothed RTT, minimum RTT and window, and the
+/// packets the path sent and lost while the transfer ran (#6183: these were
+/// all null on QUIC).
+#[test]
+fn a_completed_quic_transfer_reports_the_paths_figures() {
+    run(
+        "quic-send-completed-figures",
+        QuicPathLimits::DEFAULT,
+        |mut rig| async move {
+            let sid = StreamId::next();
+            let total = 3 * FRAGMENT_PAYLOAD_SIZE;
+            rig.e
+                .conn
+                .outbound_stream_with_id(sid, bytes_of(total), None, None, None)
+                .await;
+            rig.path.settle(Duration::from_secs(1)).await;
+            rig.collect_tasks().await;
+            let figures = crate::transport::metrics::completed_figures_of(sid.0 as u64);
+            let [figures] = figures.as_slice() else {
+                panic!("one completed event, got {figures:?}");
+            };
+            let stats = rig.route.path().figures().expect("quinn is sound");
+            assert!(figures.final_srtt_ms.is_some(), "{figures:?}");
+            assert!(
+                figures.final_cwnd_bytes.is_some_and(|w| w > 0),
+                "{figures:?}"
+            );
+            let min = figures.min_rtt_ms.expect("quinn has a minimum RTT");
+            assert!(
+                u128::from(min) <= stats.srtt.as_millis() + 1,
+                "{figures:?} {stats:?}"
+            );
+            let sent = figures.sent_packets.expect("sent while it ran");
+            assert!(sent >= 3, "at least one packet a fragment: {figures:?}");
+            assert_eq!(figures.lost_packets, Some(0), "a clean link loses nothing");
+        },
+    );
+}
+
+/// A large stream (at least `QuicTransferDetail::MIN_BYTES`, here exactly
+/// that) is reported at BOTH ends of the hop with the detail that says why it
+/// took the time it did: the operation it carries (from its metadata) and the
+/// far end's key at both; the controller and the connection's
+/// acknowledgement and window figures at the sender only; the receiver's own
+/// gaps at the receiver only. A stream one byte smaller gets no detail and
+/// no receive-side event, so the event volume of small transfers does not
+/// change.
+#[test]
+fn a_large_quic_transfer_is_reported_at_both_ends_with_its_detail() {
+    run(
+        "quic-send-large-detail",
+        QuicPathLimits::DEFAULT,
+        |mut rig| async move {
+            use crate::message::{NetMessage, NetMessageV1, Transaction};
+            use crate::tracing::{QuicTransferDetail, QuicTransferSide, TransferDirection};
+            let tx = Transaction::new::<crate::operations::get::GetMsg>();
+            let metadata = Bytes::from(
+                bincode::serialize(&NetMessage::V1(NetMessageV1::Aborted(tx))).expect("serializes"),
+            );
+            let large = StreamId::next();
+            let total = QuicTransferDetail::MIN_BYTES as usize;
+            rig.e
+                .conn
+                .outbound_stream_with_id(large, bytes_of(total), Some(metadata), None, None)
+                .await;
+            let small = StreamId::next();
+            rig.e
+                .conn
+                .outbound_stream_with_id(small, bytes_of(total - 1), None, None, None)
+                .await;
+            rig.path.settle(Duration::from_secs(5)).await;
+            rig.collect_tasks().await;
+
+            let events = crate::transport::metrics::completed_figures_of(large.0 as u64);
+            let send = events
+                .iter()
+                .find(|e| e.direction == TransferDirection::Send)
+                .unwrap_or_else(|| panic!("a send event: {events:?}"));
+            let receive = events
+                .iter()
+                .find(|e| e.direction == TransferDirection::Receive)
+                .unwrap_or_else(|| panic!("a receive event: {events:?}"));
+            assert_eq!(events.len(), 2, "{events:?}");
+            for event in [send, receive] {
+                let detail = event.quic.as_ref().expect("a large transfer has a detail");
+                assert_eq!(detail.tx_id, Some(tx), "the operation from the metadata");
+                assert!(detail.peer_key.is_some(), "{detail:?}");
+                assert_eq!(detail.concurrent_peak, 0, "alone: {detail:?}");
+            }
+            let detail = send.quic.as_ref().expect("detail");
+            let QuicTransferSide::Send(sent) = &detail.side else {
+                panic!("the sender reports its own direction: {detail:?}");
+            };
+            assert_eq!(sent.controller, "cubic_gate", "{sent:?}");
+            assert_eq!(sent.gate_verdicts.len(), 6, "every verdict: {sent:?}");
+            assert!(sent.cwnd_end > 0, "{sent:?}");
+            assert!(sent.source_wait_ms.is_none(), "not a pipe: {sent:?}");
+            assert!(send.final_cwnd_bytes.is_some() && send.sent_packets.is_some());
+            let detail = receive.quic.as_ref().expect("detail");
+            let QuicTransferSide::Receive(received) = &detail.side else {
+                panic!("the receiver reports its own direction: {detail:?}");
+            };
+            assert!(
+                received.longest_gap_ms.is_some(),
+                "a multi-read stream has a gap: {received:?}"
+            );
+            assert_eq!(
+                (
+                    receive.final_cwnd_bytes,
+                    receive.lost_packets,
+                    receive.sent_packets
+                ),
+                (None, None, None),
+                "a receive reports none of our sending figures"
+            );
+            assert!(
+                sent.ack_batches > 0 && sent.acked_packets >= 4,
+                "the sender heard acknowledgements while it sent: {sent:?}"
+            );
+            let (low, mean) = (
+                sent.cwnd_min.expect("a batch came"),
+                sent.cwnd_mean.expect("mean"),
+            );
+            assert!(low <= mean, "{sent:?}");
+            assert!(
+                sent.congestion_limited_batches <= sent.ack_batches,
+                "{sent:?}"
+            );
+
+            let small = crate::transport::metrics::completed_figures_of(small.0 as u64);
+            let [only] = small.as_slice() else {
+                panic!("a small stream emits only its send event: {small:?}");
+            };
+            assert_eq!(only.direction, TransferDirection::Send);
+            assert!(
+                only.quic.is_none(),
+                "no detail below the threshold: {only:?}"
+            );
+        },
+    );
+}
+
+fn receive_packets(
+    reports: &[crate::transport::metrics::FailedReport],
+) -> (Option<u64>, Option<u64>) {
+    let receive = reports
+        .iter()
+        .find(|r| r.direction == crate::tracing::TransferDirection::Receive)
+        .expect("a receive report");
+    (receive.lost_packets, receive.sent_packets)
+}
+
+/// Push fragments `from..` of a QUIC-fed handle of `total` bytes: every
+/// fragment full but the last.
+fn push_fragments_from(handle: &StreamHandle, total: u64, from: u32) {
+    let size = FRAGMENT_PAYLOAD_SIZE as u64;
+    let count = total.div_ceil(size) as u32;
+    for number in from..=count {
+        let start = u64::from(number - 1) * size;
+        let len = (total - start).min(size) as usize;
+        handle.push_fragment(number, bytes_of(len)).unwrap();
+    }
+}
+
+/// A large relay pipe whose inbound stream pauses for two seconds reports
+/// that wait at both ends of the outbound hop: as `source_wait_ms` on the
+/// sender's event, and as `longest_gap_ms` on the receiver's, which saw no
+/// bytes for that long. The sender's transfer slot and window watch are
+/// released when it ends.
+#[test]
+fn a_large_pipe_reports_its_source_wait_at_both_ends() {
+    run(
+        "quic-send-large-pipe-wait",
+        QuicPathLimits::DEFAULT,
+        |mut rig| async move {
+            use crate::tracing::{QuicTransferDetail, QuicTransferSide, TransferDirection};
+            let total = QuicTransferDetail::MIN_BYTES;
+            // Only the first fragment now; the rest after the pause.
+            let handle = StreamHandle::new_quic(StreamId::next(), total);
+            handle
+                .push_fragment(1, bytes_of(FRAGMENT_PAYLOAD_SIZE))
+                .unwrap();
+            let piped = StreamId::next();
+            // Timed on the path's virtual clock (the rig's connection runs
+            // on real time, which `settle` does not move), and with no UDP
+            // fallback, as on a native path.
+            let pipe = tokio::spawn(super::super::quic_send::pipe_stream_with(
+                rig.route.clone(),
+                piped,
+                crate::transport::IncomingStream::from(handle.clone()),
+                None,
+                None,
+                None,
+                "192.0.2.1:31337".parse().unwrap(),
+                rig.path.time.clone(),
+                None,
+            ));
+            rig.path.settle(Duration::from_secs(2)).await;
+            push_fragments_from(&handle, total, 2);
+            rig.path.settle(Duration::from_secs(3)).await;
+            assert!(pipe.await.expect("pipe task").is_ok());
+            rig.collect_tasks().await;
+
+            let events = crate::transport::metrics::completed_figures_of(piped.0 as u64);
+            assert_eq!(events.len(), 2, "{events:?}");
+            let side = |direction| {
+                let event = events
+                    .iter()
+                    .find(|e| e.direction == direction)
+                    .unwrap_or_else(|| panic!("{direction:?}: {events:?}"));
+                event.quic.as_ref().expect("a detail").side.clone()
+            };
+            let QuicTransferSide::Send(sent) = side(TransferDirection::Send) else {
+                panic!("send side");
+            };
+            let wait = sent.source_wait_ms.expect("a pipe reports its source wait");
+            assert!(wait >= 1_500, "waited about 2 s on its source: {sent:?}");
+            let QuicTransferSide::Receive(received) = side(TransferDirection::Receive) else {
+                panic!("receive side");
+            };
+            let gap = received.longest_gap_ms.expect("a gap");
+            assert!(gap >= 1_500, "no bytes for about 2 s: {received:?}");
+            let figures = rig.route.path().figures_source();
+            assert_eq!(figures.live_transfers(), 0);
+            assert_eq!(figures.window_watchers(), Some(0));
+        },
+    );
+}
+
+/// A large pipe whose inbound stream stops past the gap fails, and BOTH
+/// ends report it with the detail up to the failure: the sender its source
+/// wait, the receiver (whose stream the sender reset) the bytes it got and
+/// why it ended. The sender's slot and window watch are released.
+#[test]
+fn a_failed_large_transfer_is_reported_at_both_ends_with_its_detail() {
+    run(
+        "quic-send-large-pipe-fail",
+        QuicPathLimits::DEFAULT,
+        |mut rig| async move {
+            use crate::tracing::{QuicTransferDetail, QuicTransferSide, TransferDirection};
+            let total = QuicTransferDetail::MIN_BYTES;
+            let handle = StreamHandle::new_quic(StreamId::next(), total);
+            handle
+                .push_fragment(1, bytes_of(FRAGMENT_PAYLOAD_SIZE))
+                .unwrap();
+            let piped = StreamId::next();
+            // Timed on the path's virtual clock (the rig's connection runs
+            // on real time, which `settle` does not move), and with no UDP
+            // fallback, as on a native path.
+            let pipe = tokio::spawn(super::super::quic_send::pipe_stream_with(
+                rig.route.clone(),
+                piped,
+                crate::transport::IncomingStream::from(handle.clone()),
+                None,
+                None,
+                None,
+                "192.0.2.1:31337".parse().unwrap(),
+                rig.path.time.clone(),
+                None,
+            ));
+            rig.path.settle(Duration::from_secs(8)).await;
+            assert!(pipe.await.expect("pipe task").is_err(), "the pipe failed");
+            rig.collect_tasks().await;
+
+            assert!(
+                crate::transport::metrics::completed_figures_of(piped.0 as u64).is_empty(),
+                "nothing completed"
+            );
+            let reports = crate::transport::metrics::failed_reports_of(piped.0 as u64);
+            assert_eq!(reports.len(), 2, "{reports:?}");
+            let report = |direction| {
+                reports
+                    .iter()
+                    .find(|r| r.direction == direction)
+                    .unwrap_or_else(|| panic!("{direction:?}: {reports:?}"))
+            };
+            let send = report(TransferDirection::Send);
+            assert!(!send.fell_back_to_udp, "{send:?}");
+            let QuicTransferSide::Send(sent) = &send.quic.as_ref().expect("detail").side else {
+                panic!("send side: {send:?}");
+            };
+            assert!(
+                sent.source_wait_ms.is_some_and(|wait| wait >= 4_000),
+                "stalled on its source: {sent:?}"
+            );
+            assert!(
+                send.sent_packets.is_some_and(|sent| sent > 0) && send.lost_packets.is_some(),
+                "a send failure carries its packets: {send:?}"
+            );
+            assert_eq!(
+                receive_packets(&reports),
+                (None, None),
+                "a receive carries none"
+            );
+            let receive = report(TransferDirection::Receive);
+            let QuicTransferSide::Receive(_) = &receive.quic.as_ref().expect("detail").side else {
+                panic!("receive side: {receive:?}");
+            };
+            assert!(
+                receive.bytes_transferred > 0 && receive.bytes_transferred < total,
+                "{receive:?}"
+            );
+            assert!(receive.reason.starts_with("QUIC receive: "), "{receive:?}");
+            let figures = rig.route.path().figures_source();
+            assert_eq!(figures.live_transfers(), 0);
+            assert_eq!(figures.window_watchers(), Some(0));
+        },
+    );
+}
+
+/// A large compressed stream (`StreamZstd`, at least `MIN_BYTES` on the wire)
+/// is reported by its receiver too: the zstd reader emits the same event as
+/// the plain one.
+#[test]
+fn a_large_zstd_stream_is_reported_at_both_ends() {
+    run(
+        "quic-send-large-zstd",
+        QuicPathLimits::DEFAULT,
+        |rig| async move {
+            use crate::tracing::{QuicTransferSide, TransferDirection};
+            // Four bits of noise a byte: zstd roughly halves it, so 640 KiB
+            // stays well above 256 KiB on the wire.
+            let mut state = 0x2545_f491_u32;
+            let raw: Bytes = (0..640 * 1024)
+                .map(|_| {
+                    state ^= state << 13;
+                    state ^= state >> 17;
+                    state ^= state << 5;
+                    (state & 0x0f) as u8
+                })
+                .collect::<Vec<u8>>()
+                .into();
+            let before = crate::transport::wire_compression::wire_zstd_stats();
+            let sid = StreamId::next();
+            let udp = rig.e.conn.udp_stream_sender();
+            let task = tokio::spawn(super::super::quic_send::send_stream_on_path(
+                rig.route.clone(),
+                sid,
+                raw,
+                None,
+                None,
+                None,
+                udp,
+                true,
+                None,
+            ));
+            rig.path.settle(Duration::from_secs(5)).await;
+            assert!(task.await.expect("send task").is_ok());
+            let after = crate::transport::wire_compression::wire_zstd_stats();
+            assert!(
+                after.frames_compressed > before.frames_compressed,
+                "sent zstd"
+            );
+            let events = crate::transport::metrics::completed_figures_of(sid.0 as u64);
+            let receive = events
+                .iter()
+                .find(|e| e.direction == TransferDirection::Receive)
+                .unwrap_or_else(|| panic!("a receive event: {events:?}"));
+            let detail = receive.quic.as_ref().expect("a large stream has a detail");
+            assert!(
+                matches!(detail.side, QuicTransferSide::Receive(_)),
+                "{detail:?}"
+            );
+        },
+    );
+}
+
+/// Over a link that gains 40 ms each way after the handshake, the detail's
+/// smoothed RTT at the end is the link's (about 80 ms, not the zero a
+/// delay-free rig reads), while its minimum RTT stays the connection's
+/// lifetime minimum, from before the delay: quinn never forgets it.
+#[test]
+fn a_large_transfer_over_a_delayed_link_reports_its_rtt() {
+    use crate::transport::in_memory_socket::{
+        PacketDeliveryDecision, set_packet_delivery_callback,
+    };
+    const NETWORK: &str = "quic-send-large-delay";
+    run(NETWORK, QuicPathLimits::DEFAULT, |mut rig| async move {
+        use crate::tracing::{QuicTransferDetail, TransferDirection};
+        set_packet_delivery_callback(
+            NETWORK,
+            Some(Arc::new(|_: &str, _, _, _: &[u8]| {
+                PacketDeliveryDecision::DelayedDelivery(Duration::from_millis(40))
+            })),
+        );
+        let sid = StreamId::next();
+        rig.e
+            .conn
+            .outbound_stream_with_id(
+                sid,
+                bytes_of(QuicTransferDetail::MIN_BYTES as usize),
+                None,
+                None,
+                None,
+            )
+            .await;
+        rig.path.settle(Duration::from_secs(10)).await;
+        rig.collect_tasks().await;
+        set_packet_delivery_callback(NETWORK, None);
+        let events = crate::transport::metrics::completed_figures_of(sid.0 as u64);
+        let send = events
+            .iter()
+            .find(|e| e.direction == TransferDirection::Send)
+            .unwrap_or_else(|| panic!("a send event: {events:?}"));
+        let detail = send.quic.as_ref().expect("detail");
+        assert_eq!(detail.srtt_start_ms, 0, "before the delay: {detail:?}");
+        assert!(
+            (70..=200).contains(&detail.srtt_end_ms),
+            "smoothed RTT about 80 ms: {detail:?}"
+        );
+        assert_eq!(
+            (detail.min_rtt_start_ms, detail.min_rtt_end_ms),
+            (0, 0),
+            "the lifetime minimum, from before the delay: {detail:?}"
+        );
+    });
 }
 
 #[test]

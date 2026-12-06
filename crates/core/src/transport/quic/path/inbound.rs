@@ -226,6 +226,9 @@ pub(in crate::transport::quic) struct Receiver<T> {
     /// The peer's uni-stream limit, lowered while one-packet Shorts wait for
     /// room ([`StreamLimit`]).
     stream_limit: Arc<StreamLimit>,
+    /// Reads the connection's figures for a large stream's
+    /// `transfer_completed` ([`super::transfer`]); `None` until set.
+    figures: Option<super::transfer::FiguresSource>,
     /// The connection's round trip, for the consumers of the streams it
     /// fills (`StreamHandle::fragment_gap_limit`): set at each stream
     /// admitted and at each tick of the path's acknowledgement watch.
@@ -333,6 +336,51 @@ impl<T: TimeSource> Receiver<T> {
         }
     }
 
+    /// Read the connection's figures from `figures` for large streams'
+    /// `transfer_completed` events. Before any stream is read.
+    pub(in crate::transport::quic) fn set_figures(
+        &mut self,
+        figures: super::transfer::FiguresSource,
+    ) {
+        self.figures = Some(figures);
+    }
+
+    /// Start watching a data stream of `bytes` (wire bytes) for its
+    /// receive-side event; `None` below `QuicTransferDetail::MIN_BYTES`, so
+    /// small streams emit no receive event. `TransferWatch::start` enforces
+    /// that threshold itself; the early return here only saves a small
+    /// stream reading the connection's figures. `started` is when its reader
+    /// began; `header` gives the stream's id and where its body starts.
+    fn watch_transfer(
+        &self,
+        bytes: u64,
+        metadata: Option<&[u8]>,
+        header: &FrameHeader,
+        started: u64,
+    ) -> Option<ReceiveReport> {
+        if bytes < crate::tracing::QuicTransferDetail::MIN_BYTES {
+            return None;
+        }
+        let figures = self.figures.as_ref()?;
+        let watch = super::transfer::TransferWatch::start(
+            figures,
+            figures.figures(),
+            bytes,
+            metadata,
+            crate::tracing::TransferDirection::Receive,
+        )?;
+        Some(ReceiveReport {
+            watch,
+            figures: figures.clone(),
+            stream_id: header.stream_id(),
+            bytes,
+            started,
+            body_start: (HEADER_LEN as u64) + u64::from(header.metadata_len()),
+            announce_wait: 0,
+            reason: None,
+        })
+    }
+
     /// Tell `meter` of every read from now on. Before any stream is read.
     pub(in crate::transport::quic) fn set_meter(&mut self, meter: Arc<ConnMeter>) {
         self.meter = Some(meter);
@@ -395,6 +443,7 @@ impl<T: TimeSource> Receiver<T> {
             meter: None,
             staging: Arc::new(ConnStaging::new(staging_cap, node)),
             stream_limit: Arc::new(StreamLimit::new(None, 0, 0)),
+            figures: None,
             #[cfg(test)]
             panic_on_stream: false,
             #[cfg(test)]
@@ -894,6 +943,39 @@ struct BodyReader<T: TimeSource> {
     /// ([`Self::set_stream_age`]); `None` before admission and for an
     /// uncharged message.
     age: Option<StreamAge>,
+    /// The longest time between two reads that returned bytes, in
+    /// nanoseconds, while the transfer is watched, counted from the watch;
+    /// `None` before the first read after it.
+    longest_gap: Option<u64>,
+    /// Where the current gap began: the watch's start, the last read that
+    /// returned bytes, or the end of an announce wait (a wait of this
+    /// stream's own is not the peer's). `None` while not watched.
+    gap_since: Option<u64>,
+    /// Our throttle was in force during one of the gaps.
+    throttled: bool,
+    /// A watched (large) data stream's report: emitted as completed by
+    /// [`Self::report_completed`], else as failed when the reader drops.
+    report: Option<ReceiveReport>,
+}
+
+/// A watched data stream's receive-side event, held by its reader so that
+/// every way the read ends (completion, a failure, a stop, a refusal, a
+/// dropped task) reports it once.
+struct ReceiveReport {
+    watch: super::transfer::TransferWatch,
+    figures: super::transfer::FiguresSource,
+    stream_id: StreamId,
+    /// Wire bytes declared (`total_len`).
+    bytes: u64,
+    /// When the reader began.
+    started: u64,
+    /// The stream offset where the counted bytes begin (after the header and
+    /// metadata).
+    body_start: u64,
+    /// Nanoseconds spent waiting for room to announce the stream.
+    announce_wait: u64,
+    /// Why the read failed, from the first failure or stop recorded.
+    reason: Option<String>,
 }
 
 /// An admitted stream's age ([`BodyReader::set_stream_age`]).
@@ -945,6 +1027,10 @@ impl<T: TimeSource> BodyReader<T> {
             progressed: false,
             ticket: None,
             age: None,
+            longest_gap: None,
+            gap_since: None,
+            throttled: false,
+            report: None,
         }
     }
 
@@ -1039,6 +1125,10 @@ impl<T: TimeSource> BodyReader<T> {
         match read {
             Ok(Some(chunk)) => {
                 let now = self.time.now_nanos();
+                self.close_gap(now);
+                if self.gap_since.is_some() {
+                    self.gap_since = Some(now);
+                }
                 self.last_progress = now;
                 self.last_byte = now;
                 self.paused = false;
@@ -1382,6 +1472,7 @@ impl<T: TimeSource> BodyReader<T> {
     /// Stop the stream (STOP_SENDING) with `code`. Harmless if it already
     /// ended. Nothing more is read from it.
     fn stop(&mut self, code: u32) {
+        self.note_failure(|| format!("QUIC receive: stopped with code {code}"));
         self.recv.stop(code.into()).ok();
         if let Some(ticket) = &mut self.ticket {
             ticket.idle();
@@ -1389,9 +1480,120 @@ impl<T: TimeSource> BodyReader<T> {
     }
 }
 
+impl<T: TimeSource> BodyReader<T> {
+    /// Record why a watched stream failed, unless a reason is recorded.
+    fn note_failure(&mut self, reason: impl FnOnce() -> String) {
+        if let Some(report) = &mut self.report
+            && report.reason.is_none()
+        {
+            report.reason = Some(reason());
+        }
+    }
+
+    /// Add `nanos` of waiting for room to announce the stream.
+    fn note_announce_wait(&mut self, nanos: u64) {
+        if let Some(report) = &mut self.report {
+            report.announce_wait = report.announce_wait.saturating_add(nanos);
+            self.gap_since = Some(self.time.now_nanos());
+        }
+    }
+
+    /// Watch this stream (`report` is `Some` for a large one): its gaps are
+    /// counted from now.
+    fn watch(&mut self, report: Option<ReceiveReport>) {
+        self.gap_since = report.as_ref().map(|_| self.time.now_nanos());
+        self.report = report;
+    }
+
+    /// The gap open since `gap_since` ends at `now`: count it, and whether
+    /// our throttle overlapped it. Nothing while not watched.
+    fn close_gap(&mut self, now: u64) {
+        let Some(since) = self.gap_since else {
+            return;
+        };
+        let gap = now.saturating_sub(since);
+        self.longest_gap = Some(self.longest_gap.map_or(gap, |longest| longest.max(gap)));
+        if !self.throttled
+            && self
+                .meter
+                .as_ref()
+                .is_some_and(|meter| meter.throttled_after(since))
+        {
+            self.throttled = true;
+        }
+    }
+
+    fn observations(&self, announce_wait: u64) -> super::transfer::EndObservations {
+        super::transfer::EndObservations::Receive {
+            longest_gap: self.longest_gap.map(Duration::from_nanos),
+            announce_wait: Duration::from_nanos(announce_wait),
+            throttled: self.throttled,
+        }
+    }
+
+    /// The watched stream was read whole: emit its `transfer_completed`.
+    fn report_completed(&mut self) {
+        let Some(report) = self.report.take() else {
+            return;
+        };
+        let at_start = report.watch.at_start();
+        let at_end = report.figures.figures();
+        let elapsed = Duration::from_nanos(self.time.now_nanos().saturating_sub(report.started));
+        let detail = report
+            .watch
+            .finish(at_end, self.observations(report.announce_wait));
+        super::transfer::emit_completed(
+            report.stream_id.0 as u64,
+            report.figures.remote_addr(),
+            report.bytes,
+            elapsed,
+            Some(at_start),
+            at_end,
+            detail,
+            crate::tracing::TransferDirection::Receive,
+        );
+    }
+
+    /// The watched stream ended without being read whole: emit its
+    /// `transfer_failed`. Not during an unwind, since reading the figures
+    /// calls quinn, and nothing run during an unwind may.
+    fn report_failed(&mut self) {
+        let Some(report) = self.report.take() else {
+            return;
+        };
+        if std::thread::panicking() {
+            return;
+        }
+        // The stall that ended the stream is the gap still open: count it.
+        self.close_gap(self.time.now_nanos());
+        let at_end = report.figures.figures();
+        let elapsed = Duration::from_nanos(self.time.now_nanos().saturating_sub(report.started));
+        let received = self.ranges.prefix().saturating_sub(report.body_start);
+        let detail = report
+            .watch
+            .finish(at_end, self.observations(report.announce_wait));
+        super::transfer::emit_failed(
+            report.stream_id.0 as u64,
+            report.figures.remote_addr(),
+            received,
+            report
+                .reason
+                .unwrap_or_else(|| "QUIC receive: ended before it was read whole".into()),
+            elapsed,
+            None,
+            None,
+            false,
+            detail,
+            crate::tracing::TransferDirection::Receive,
+        );
+    }
+}
+
 impl<T: TimeSource> Drop for BodyReader<T> {
     fn drop(&mut self) {
+        self.report_failed();
         let gaps = self.ranges.gaps();
+
         if self.finished || self.reset {
             self.conn_ranges.remove(gaps);
         } else {
@@ -2341,6 +2543,7 @@ impl<T: TimeSource> Receiver<T> {
     /// Count a failed read and stop the stream where that tells the sender
     /// something.
     fn fail(&self, reader: &mut BodyReader<T>, failure: ReadFailure, charged: Charged) {
+        reader.note_failure(|| format!("QUIC receive: {failure:?}"));
         if let Some(source) = &reader.source {
             source.end(match failure {
                 ReadFailure::Idle | ReadFailure::ThrottledIdle => QuicSourceEnd::Idle,
@@ -2631,6 +2834,7 @@ impl<T: TimeSource> Receiver<T> {
     }
 
     async fn read_stream(&self, mut reader: BodyReader<T>, header: FrameHeader) {
+        let started = self.time.now_nanos();
         let stream_id = header.stream_id();
         let total = header.total_len();
         let handle = {
@@ -2743,6 +2947,7 @@ impl<T: TimeSource> Receiver<T> {
                 }
             }
         };
+        reader.watch(self.watch_transfer(total, metadata.as_deref(), &header, started));
         let arrival = InboundStreamArrival {
             stream_id,
             metadata,
@@ -2778,6 +2983,7 @@ impl<T: TimeSource> Receiver<T> {
         let permit = match self.streams.try_reserve() {
             Ok(permit) => permit,
             Err(mpsc::error::TrySendError::Full(())) => {
+                let wait_began = self.time.now_nanos();
                 let waiting =
                     WaitingGuard::new(&self.stats, QuicInboundOutcome::StreamAbandonedWaiting);
                 let mut reserve = std::pin::pin!(self.streams.reserve());
@@ -2830,6 +3036,7 @@ impl<T: TimeSource> Receiver<T> {
                     }
                 };
                 waiting.disarm();
+                reader.note_announce_wait(self.time.now_nanos().saturating_sub(wait_began));
                 match waited {
                     Ok(Ok(permit)) => permit,
                     // The node's consumer of new streams is gone.
@@ -2892,6 +3099,7 @@ impl<T: TimeSource> Receiver<T> {
         guard.complete = true;
         self.stats.record(QuicInboundOutcome::CompletedStream);
         self.completed(&mut reader);
+        reader.report_completed();
     }
 
     async fn read_stream_zstd(&self, mut reader: BodyReader<T>, header: FrameHeader) {
@@ -2903,6 +3111,7 @@ impl<T: TimeSource> Receiver<T> {
             ZstdStreamDecompressor, ZstdStreamError,
         };
 
+        let started = self.time.now_nanos();
         let stream_id = header.stream_id();
         let meta_len = header.metadata_len() as usize;
         let prefix_len = meta_len + STREAM_ZSTD_LEN_PREFIX_BYTES;
@@ -3031,6 +3240,13 @@ impl<T: TimeSource> Receiver<T> {
             + u64::from(header.metadata_len())
             + (STREAM_ZSTD_LEN_PREFIX_BYTES as u64);
         let mut rechunker = Rechunker::new(uncompressed_len);
+        // Wire bytes, as the sender's event counts a compressed stream.
+        reader.watch(self.watch_transfer(
+            header.total_len(),
+            metadata.as_deref(),
+            &header,
+            started,
+        ));
         let arrival = InboundStreamArrival {
             stream_id,
             metadata,
@@ -3086,6 +3302,7 @@ impl<T: TimeSource> Receiver<T> {
         let permit = match self.streams.try_reserve() {
             Ok(permit) => permit,
             Err(mpsc::error::TrySendError::Full(())) => {
+                let wait_began = self.time.now_nanos();
                 let waiting =
                     WaitingGuard::new(&self.stats, QuicInboundOutcome::StreamAbandonedWaiting);
                 let mut reserve = std::pin::pin!(self.streams.reserve());
@@ -3135,6 +3352,7 @@ impl<T: TimeSource> Receiver<T> {
                     }
                 };
                 waiting.disarm();
+                reader.note_announce_wait(self.time.now_nanos().saturating_sub(wait_began));
                 match waited {
                     Ok(Ok(permit)) => permit,
                     Ok(Err(_)) => {
@@ -3225,6 +3443,7 @@ impl<T: TimeSource> Receiver<T> {
         guard.complete = true;
         self.stats.record(QuicInboundOutcome::CompletedStream);
         self.completed(&mut reader);
+        reader.report_completed();
     }
 
     #[allow(clippy::too_many_arguments)]

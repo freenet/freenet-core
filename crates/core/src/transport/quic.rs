@@ -1673,6 +1673,11 @@ impl QuicConnection {
         self.closer.close(code);
     }
 
+    /// The key the peer proved in the handshake.
+    pub(crate) fn peer(&self) -> &PeerKey {
+        &self.peer
+    }
+
     /// This connection's record of the QUIC transmits the egress cap holds.
     pub(crate) fn cap_holds(&self) -> Arc<socket::CapHolds> {
         self.cap_holds.clone()

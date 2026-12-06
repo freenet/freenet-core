@@ -1022,17 +1022,27 @@ impl Stack {
 
     /// Every call reached `inner` exactly as it reached the `CappedCubic`.
     /// `clone_box` is not compared: the `CappedCubic` clones its inner too.
+    /// Nor is the order of `window` reads: the `CappedCubic` also reads its
+    /// inner's window itself (the window at each batch, for transfer
+    /// telemetry), so the inner sees at least every `window` the outer got.
     fn assert_forwarded(&self) {
         let calls = |log: &Arc<Mutex<Vec<Call>>>| -> Vec<Call> {
             log.lock()
                 .iter()
-                .filter(|call| **call != Call::CloneBox)
+                .filter(|call| **call != Call::CloneBox && **call != Call::Window)
                 .cloned()
                 .collect()
+        };
+        let windows = |log: &Arc<Mutex<Vec<Call>>>| {
+            log.lock()
+                .iter()
+                .filter(|call| **call == Call::Window)
+                .count()
         };
         let outer = calls(&self.outer_log);
         assert!(!outer.is_empty());
         assert_eq!(outer, calls(&self.inner_log));
+        assert!(windows(&self.inner_log) >= windows(&self.outer_log));
     }
 }
 
@@ -1084,6 +1094,8 @@ fn ack_counting_forwards_every_call_unchanged() {
             in_flight_after_acks: 2400,
             lost_since_acks: 1200,
             last_batch_app_limited: true,
+            // The window at the batch, before the congestion event lowered it.
+            window_sum: initial,
             ..AckState::default()
         }
     );
@@ -2248,4 +2260,57 @@ fn stall_close_message_distinguishes_native_and_udp_fallback() {
         udp_msg.contains("UDP") && udp_msg.contains("falling back"),
         "UDP-backed stall close message must mention UDP fallback: {udp_msg}"
     );
+}
+
+/// A transfer's window watch sees the lowest window at any batch of
+/// acknowledgements while it is held, a dropped watch frees its slot, and
+/// past `WINDOW_WATCHERS` concurrent watches a new one gets none rather than
+/// displacing another transfer's. The running counts a transfer takes deltas
+/// of move with each batch.
+#[test]
+fn window_watches_track_the_lowest_window_and_free_their_slots() {
+    let now = Instant::now();
+    let cubic = Arc::new(quinn::congestion::CubicConfig::default()).build(now, 1200);
+    let mut capped = CappedCubic::new(cubic, QuicRateLimit::default(), 1200);
+    let progress = capped.ack_progress();
+    let start = capped.window();
+    let watch = progress.watch_window(start).expect("a free slot");
+    assert_eq!(watch.low(), start);
+    let before = progress.counts();
+    capped.on_congestion_event(now, now, false, 1200);
+    let lowered = capped.window();
+    assert!(lowered < start, "a congestion event lowers Cubic's window");
+    capped.on_end_acks(now, 0, false, Some(1));
+    assert_eq!(watch.low(), lowered);
+    let after = progress.counts();
+    assert_eq!(after.batches - before.batches, 1);
+    assert_eq!(
+        after.congestion_limited_batches - before.congestion_limited_batches,
+        1
+    );
+    assert_eq!(after.window_sum - before.window_sum, lowered);
+    capped.on_end_acks(now, 0, true, Some(2));
+    assert_eq!(
+        progress.counts().congestion_limited_batches,
+        after.congestion_limited_batches
+    );
+
+    let mut held: Vec<_> = (1..WINDOW_WATCHERS)
+        .map(|_| progress.watch_window(start).expect("a free slot"))
+        .collect();
+    assert!(
+        progress.watch_window(start).is_none(),
+        "every slot is taken"
+    );
+    drop(watch);
+    let reused = progress
+        .watch_window(start)
+        .expect("the dropped watch's slot");
+    assert_eq!(
+        reused.low(),
+        start,
+        "a reused slot starts from its own window"
+    );
+    held.clear();
+    assert!(progress.watch_window(start).is_some());
 }

@@ -961,6 +961,12 @@ impl ConnMeter {
             .then(|| self.throttle_began.load(Ordering::Relaxed))
     }
 
+    /// Whether a throttle was in force at some moment after `since`: the
+    /// latest one ended after it (a throttle begins no later than now).
+    pub(crate) fn throttled_after(&self, since: u64) -> bool {
+        since < self.throttled_until.load(Ordering::Relaxed)
+    }
+
     /// Count the connection as throttled from `began` until `until`. Tests
     /// only, for the readers' side of a throttle.
     #[cfg(test)]

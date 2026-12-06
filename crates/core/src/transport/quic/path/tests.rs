@@ -11424,6 +11424,118 @@ fn leaked_counters() -> &'static crate::transport::metrics::QuicDataCounters {
     Box::leak(Box::new(crate::transport::metrics::QuicDataCounters::new()))
 }
 
+/// A large stream's receive detail times its gaps from when it was watched,
+/// and says when our throttle was in force during one: the gap is then an
+/// upper bound on the peer's share. A pause with no throttle is reported
+/// with `throttled` false.
+#[test]
+fn a_large_receive_reports_its_gap_and_whether_we_throttled() {
+    for throttle in [false, true] {
+        bounded(move || async move {
+            let _seed = GlobalRng::seed_guard(SEED);
+            let windows = Windows {
+                a: Some(test_budget(64 << 20, leaked_counters())),
+                b: Some(test_budget(64 << 20, leaked_counters())),
+            };
+            let p = paths_metered("quic-large-receive-gap", windows).await;
+            let meter = p.b.meter().expect("b reads data under a budget").clone();
+            let total = crate::tracing::QuicTransferDetail::MIN_BYTES;
+            let (raw, time) = (p.a_raw(), p.time());
+            let id = StreamId::next().0;
+            drive(&p.pair.time, Duration::from_secs(30), async move {
+                let mut bytes = header(1, 1, id, total, 0);
+                bytes.extend_from_slice(&payload(64 * 1024));
+                let mut send = raw.open_uni().await.unwrap();
+                send.write_all(&bytes).await.unwrap();
+                time.sleep(Duration::from_millis(100)).await;
+                if throttle {
+                    let now = time.now_nanos();
+                    meter
+                        .throttle_for_test(now, now + Duration::from_millis(300).as_nanos() as u64);
+                }
+                time.sleep(Duration::from_millis(1500)).await;
+                send.write_all(&payload(total as usize - 64 * 1024))
+                    .await
+                    .unwrap();
+                send.finish().unwrap();
+                time.sleep(Duration::from_secs(2)).await;
+            })
+            .await;
+            let events = crate::transport::metrics::completed_figures_of(u64::from(id));
+            let receive = events
+                .iter()
+                .find(|e| e.direction == crate::tracing::TransferDirection::Receive)
+                .unwrap_or_else(|| panic!("a receive event: {events:?}"));
+            let crate::tracing::QuicTransferSide::Receive(detail) =
+                &receive.quic.as_ref().expect("detail").side
+            else {
+                panic!("receive side");
+            };
+            let gap = detail.longest_gap_ms.expect("a gap");
+            assert!((1_400..3_000).contains(&gap), "the pause: {detail:?}");
+            assert_eq!(detail.throttled, throttle, "{detail:?}");
+        });
+    }
+}
+
+/// A large stream that stalls and fails idle reports the stall in its
+/// `longest_gap_ms`: the gap still open when it ended is counted, since that
+/// stall is why it failed. With our throttle in force through the stall it
+/// also says `throttled` (and ends at the throttled idle limit).
+#[test]
+fn a_large_receive_that_stalls_reports_the_stall_as_its_gap() {
+    for throttle in [false, true] {
+        bounded(move || async move {
+            let _seed = GlobalRng::seed_guard(SEED);
+            let windows = Windows {
+                a: Some(test_budget(64 << 20, leaked_counters())),
+                b: Some(test_budget(64 << 20, leaked_counters())),
+            };
+            let p = paths_metered("quic-large-receive-stall", windows).await;
+            let meter = p.b.meter().expect("b reads data under a budget").clone();
+            let idle = streaming_handle_idle_timeout();
+            let total = crate::tracing::QuicTransferDetail::MIN_BYTES;
+            let age = max_inbound_stream_age(total);
+            let (raw, time) = (p.a_raw(), p.time());
+            let id = StreamId::next().0;
+            drive(&p.pair.time, age + LIMIT, async move {
+                let mut bytes = header(1, 1, id, total, 0);
+                bytes.extend_from_slice(&payload(64 * 1024));
+                let mut send = raw.open_uni().await.unwrap();
+                send.write_all(&bytes).await.unwrap();
+                time.sleep(Duration::from_millis(100)).await;
+                if throttle {
+                    let now = time.now_nanos();
+                    meter.throttle_for_test(now, now + 2 * age.as_nanos() as u64);
+                }
+                send.stopped().await.unwrap().map(|code| code.into_inner())
+            })
+            .await;
+            let reports = crate::transport::metrics::failed_reports_of(u64::from(id));
+            let receive = reports
+                .iter()
+                .find(|r| r.direction == crate::tracing::TransferDirection::Receive)
+                .unwrap_or_else(|| panic!("a receive failure: {reports:?}"));
+            let crate::tracing::QuicTransferSide::Receive(detail) =
+                &receive.quic.as_ref().expect("detail").side
+            else {
+                panic!("receive side");
+            };
+            let stalled = if throttle {
+                idle * super::inbound::THROTTLED_IDLE_PERIODS
+            } else {
+                idle
+            };
+            let gap = Duration::from_millis(detail.longest_gap_ms.expect("the stall"));
+            assert!(
+                gap >= stalled - Duration::from_millis(200),
+                "the gap covers the {stalled:?} stall: {detail:?}"
+            );
+            assert_eq!(detail.throttled, throttle, "{detail:?}");
+        });
+    }
+}
+
 /// While the buffer budget throttles a connection, a stream that was making
 /// progress when the throttle began does not go idle: its idle timer is
 /// paused, since the slowdown is this node's decision. The stream here is

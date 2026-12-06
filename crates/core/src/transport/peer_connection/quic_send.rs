@@ -30,11 +30,11 @@ use super::{OutboundStreamResult, StreamId};
 use crate::simulation::TimeSource;
 use crate::tracing::{TransferDirection, TransferTransport};
 use crate::transport::congestion_control::CongestionController;
-use crate::transport::metrics::{
-    PipeDropCause, emit_transfer_completed, emit_transfer_failed, emit_transfer_started,
-};
+use crate::transport::metrics::{PipeDropCause, emit_transfer_started};
+use crate::transport::quic::path::transfer::{self, EndObservations, FiguresSource, TransferWatch};
 use crate::transport::quic::path::{
-    BoundedSend, NextStep, NotOpened, QuicSendError, SendDeadlines, SendFailure, SendKind,
+    BoundedSend, NextStep, NotOpened, PathFigures, QuicSendError, SendDeadlines, SendFailure,
+    SendKind,
 };
 use crate::transport::quic::upgrade::data_route::DataRoute;
 use crate::transport::sent_packet_tracker::SentPacketTracker;
@@ -177,10 +177,21 @@ struct PathTransfer<T> {
     bytes: u64,
     time_source: T,
     started: Duration,
+    /// The path's figures when the transfer started, for its loss.
+    at_start: Option<PathFigures>,
+    /// A large transfer's watch, for its detail ([`TransferWatch`]).
+    watch: Option<TransferWatch>,
 }
 
 impl<T: TimeSource> PathTransfer<T> {
-    fn start(stream_id: StreamId, remote_addr: SocketAddr, bytes: u64, time_source: T) -> Self {
+    fn start(
+        stream_id: StreamId,
+        remote_addr: SocketAddr,
+        bytes: u64,
+        time_source: T,
+        figures: &FiguresSource,
+        metadata: Option<&[u8]>,
+    ) -> Self {
         emit_transfer_started(
             stream_id.0 as u64,
             remote_addr,
@@ -189,12 +200,17 @@ impl<T: TimeSource> PathTransfer<T> {
             TransferTransport::Quic,
         );
         let started = time_source.now();
+        let at_start = figures.figures();
+        let watch =
+            TransferWatch::start(figures, at_start, bytes, metadata, TransferDirection::Send);
         Self {
             stream_id,
             remote_addr,
             bytes,
             time_source,
             started,
+            at_start,
+            watch,
         }
     }
 
@@ -202,26 +218,28 @@ impl<T: TimeSource> PathTransfer<T> {
         self.time_source.now().saturating_sub(self.started)
     }
 
-    fn completed(self) -> OutboundStreamResult {
+    /// The transfer ended sent, with the path's figures `at_end`; a pipe gives
+    /// the time it waited on its inbound stream as `source_wait`
+    /// ([`transfer::emit_completed`]).
+    fn completed(
+        self,
+        at_end: Option<PathFigures>,
+        source_wait: Option<Duration>,
+    ) -> OutboundStreamResult {
         let elapsed = self.elapsed();
         let stream_id = self.stream_id.0 as u64;
-        emit_transfer_completed(
+        let detail = self
+            .watch
+            .and_then(|watch| watch.finish(at_end, EndObservations::Send { source_wait }));
+        transfer::emit_completed(
             stream_id,
             self.remote_addr,
             self.bytes,
-            elapsed.as_millis() as u64,
-            self.bytes * 1000 / elapsed.as_millis().max(1) as u64,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
+            elapsed,
+            self.at_start,
+            at_end,
+            detail,
             TransferDirection::Send,
-            TransferTransport::Quic,
         );
         Ok(TransferStats {
             stream_id,
@@ -242,17 +260,71 @@ impl<T: TimeSource> PathTransfer<T> {
 
     /// The transfer is gone: stream-scoped, like a UDP stream that failed. The
     /// connection stays up, and the operation layer retries with a fresh id.
-    fn failed(self, outcome: &BoundedSend) -> OutboundStreamResult {
-        emit_transfer_failed(
+    /// A large transfer's event carries its detail up to the failure, from
+    /// the path's figures `at_end` (and a pipe's `source_wait`).
+    fn failed(
+        self,
+        outcome: &BoundedSend,
+        at_end: Option<PathFigures>,
+        source_wait: Option<Duration>,
+    ) -> OutboundStreamResult {
+        let remote_addr = self.remote_addr;
+        self.report_failed(outcome, at_end, source_wait, false);
+        Err(TransportError::OutboundStreamFailed(remote_addr))
+    }
+
+    /// The path gave up and the message goes on UDP: report a large
+    /// transfer's QUIC attempt as failed first, with its detail, so a hop
+    /// that spent its time failing on QUIC and then went through on UDP
+    /// shows why. The UDP send reports itself, under the same stream id. A
+    /// small one reports nothing here, as before: it has no detail, and
+    /// `transfer_failed` is not sampled, so every small fallback would add
+    /// an event. `at_end` is read only for a large one.
+    fn fell_back(
+        self,
+        outcome: &BoundedSend,
+        at_end: impl FnOnce() -> Option<PathFigures>,
+        source_wait: Option<Duration>,
+    ) {
+        if self.watch.is_some() {
+            self.report_failed(outcome, at_end(), source_wait, true);
+        }
+    }
+
+    fn report_failed(
+        self,
+        outcome: &BoundedSend,
+        at_end: Option<PathFigures>,
+        source_wait: Option<Duration>,
+        fell_back_to_udp: bool,
+    ) {
+        let elapsed = self.elapsed();
+        let detail = self
+            .watch
+            .and_then(|watch| watch.finish(at_end, EndObservations::Send { source_wait }));
+        transfer::emit_failed(
             self.stream_id.0 as u64,
             self.remote_addr,
-            0,
+            bytes_written(outcome, self.bytes),
             format!("QUIC send: {outcome:?}"),
-            self.elapsed().as_millis() as u64,
+            elapsed,
+            self.at_start,
+            at_end,
+            fell_back_to_udp,
+            detail,
             TransferDirection::Send,
-            TransferTransport::Quic,
         );
-        Err(TransportError::OutboundStreamFailed(self.remote_addr))
+    }
+}
+
+/// The bytes a failed send is known to have written: all of them when the
+/// whole message was written ([`BoundedSend::MaybeDelivered`]), none when no
+/// stream was opened. Otherwise the send stopped part way and the path does
+/// not count how far, so it reports 0 (the reason says which case).
+fn bytes_written(outcome: &BoundedSend, bytes: u64) -> u64 {
+    match outcome {
+        BoundedSend::Sent | BoundedSend::MaybeDelivered(_) => bytes,
+        BoundedSend::Failed(_) => 0,
     }
 }
 
@@ -310,7 +382,14 @@ pub(super) async fn send_large_short_with<T: TimeSource>(
     time_source: T,
 ) -> OutboundStreamResult {
     let bytes = data.len() as u64;
-    let transfer = PathTransfer::start(stream_id, remote_addr, bytes, time_source);
+    let transfer = PathTransfer::start(
+        stream_id,
+        remote_addr,
+        bytes,
+        time_source,
+        route.path().figures_source(),
+        None,
+    );
     let mut attempt = 0;
     let outcome = loop {
         let outcome = route
@@ -330,16 +409,17 @@ pub(super) async fn send_large_short_with<T: TimeSource>(
         false,
         route.clock().now_nanos(),
     ) {
-        NextStep::Done => transfer.completed(),
+        NextStep::Done => transfer.completed(route.path().figures(), None),
         NextStep::SendOnUdp => match udp {
             Some(udp) => {
+                transfer.fell_back(&outcome, || route.path().figures(), None);
                 let sent = udp.send_stream(stream_id, data, None, None, None).await;
                 charge_fallback_if_sent(&route, &outcome, bytes, &sent);
                 sent
             }
-            None => transfer.failed(&outcome),
+            None => transfer.failed(&outcome, route.path().figures(), None),
         },
-        NextStep::GiveUp => transfer.failed(&outcome),
+        NextStep::GiveUp => transfer.failed(&outcome, route.path().figures(), None),
     }
 }
 
@@ -398,7 +478,14 @@ pub(super) async fn send_stream_with<T: TimeSource>(
     let wire_bytes = compressed_wire
         .as_ref()
         .map_or(bytes, |buf| buf.len() as u64);
-    let transfer = PathTransfer::start(stream_id, remote_addr, wire_bytes, time_source);
+    let transfer = PathTransfer::start(
+        stream_id,
+        remote_addr,
+        wire_bytes,
+        time_source,
+        route.path().figures_source(),
+        metadata.as_deref(),
+    );
     let mut attempt = 0;
     let outcome = loop {
         let outcome = if let Some(ref zstd_payload) = compressed_wire {
@@ -439,7 +526,7 @@ pub(super) async fn send_stream_with<T: TimeSource>(
     {
         NextStep::Done => {
             complete(completion_tx, stream_send_outcome(&outcome));
-            let result = transfer.completed();
+            let result = transfer.completed(route.path().figures(), None);
             // Only invoke the delivery callback when the peer acknowledged the
             // full stream (`BoundedSend::Sent`), matching `StreamSendOutcome::Delivered`
             // and excluding `MaybeDelivered` where quinn may still have held bytes unsent.
@@ -452,6 +539,7 @@ pub(super) async fn send_stream_with<T: TimeSource>(
         }
         NextStep::SendOnUdp => match udp {
             Some(udp) => {
+                transfer.fell_back(&outcome, || route.path().figures(), None);
                 let sent = udp
                     .send_stream(stream_id, data, metadata, completion_tx, progress)
                     .await;
@@ -463,12 +551,12 @@ pub(super) async fn send_stream_with<T: TimeSource>(
             }
             None => {
                 complete(completion_tx, StreamSendOutcome::Dropped);
-                transfer.failed(&outcome)
+                transfer.failed(&outcome, route.path().figures(), None)
             }
         },
         NextStep::GiveUp => {
             complete(completion_tx, StreamSendOutcome::Dropped);
-            transfer.failed(&outcome)
+            transfer.failed(&outcome, route.path().figures(), None)
         }
     }
 }
@@ -516,7 +604,14 @@ pub(super) async fn pipe_stream_with<T: TimeSource>(
 ) -> OutboundStreamResult {
     let bytes = inbound_handle.total_bytes();
     let quic_fed = inbound_handle.is_quic_fed();
-    let transfer = PathTransfer::start(stream_id, remote_addr, bytes, time_source);
+    let transfer = PathTransfer::start(
+        stream_id,
+        remote_addr,
+        bytes,
+        time_source.clone(),
+        route.path().figures_source(),
+        metadata.as_deref(),
+    );
     // Before chunk #1 opens the outbound QUIC stream, the downstream receiver
     // is not running its inter-fragment gap timer, so wait up to the source's
     // own `fragment_gap_limit` (`first_chunk_gap`). Once opened, clamp the
@@ -528,13 +623,15 @@ pub(super) async fn pipe_stream_with<T: TimeSource>(
     let first_chunk_gap = inbound_handle.fragment_gap_limit();
     let source_gap = first_chunk_gap.min(route.path().receiver_gap());
     let mut attempt = 0;
+    // Time the pipe waited for its inbound stream, over every attempt.
+    let mut source_wait = Duration::ZERO;
     let (outcome, stalled) = loop {
         // Fresh reader per attempt: `send_stream_chunks_bounded` consumes
         // chunk #1 before `open()`, so reusing `source` after
         // `NotOpened(NoCredit)` would drop chunk #1 and truncate the stream.
         // `inbound_handle.chunks()` always starts fresh from fragment #1
         // without reclaiming fragments.
-        let mut source = WatchedSource::new(inbound_handle.chunks());
+        let mut source = WatchedSource::new(inbound_handle.chunks(), time_source.clone());
         let deadlines = route
             .path()
             .stream_deadlines(bytes)
@@ -553,6 +650,7 @@ pub(super) async fn pipe_stream_with<T: TimeSource>(
             )
             .await;
         route.note(|| format!("sent a pipe on the path: {outcome:?}"));
+        source_wait += source.waited();
         if !route.path().retry_not_opened(&outcome, attempt) {
             break (outcome, source.stalled());
         }
@@ -565,7 +663,7 @@ pub(super) async fn pipe_stream_with<T: TimeSource>(
     record_pipe_end(&route, quic_fed, &outcome, stalled, step);
     match step {
         NextStep::Done => {
-            let result = transfer.completed();
+            let result = transfer.completed(route.path().figures(), Some(source_wait));
             // Only invoke the delivery callback when the peer acknowledged the
             // piped stream (`BoundedSend::Sent`), matching `PipeEnd::Sent` and
             // excluding `MaybeDelivered`.
@@ -578,6 +676,7 @@ pub(super) async fn pipe_stream_with<T: TimeSource>(
         }
         NextStep::SendOnUdp => match udp {
             Some(udp) => {
+                transfer.fell_back(&outcome, || route.path().figures(), Some(source_wait));
                 let sent = udp
                     .pipe_stream(stream_id, inbound_handle, metadata, progress)
                     .await;
@@ -587,9 +686,9 @@ pub(super) async fn pipe_stream_with<T: TimeSource>(
                 }
                 sent
             }
-            None => transfer.failed(&outcome),
+            None => transfer.failed(&outcome, route.path().figures(), Some(source_wait)),
         },
-        NextStep::GiveUp => transfer.failed(&outcome),
+        NextStep::GiveUp => transfer.failed(&outcome, route.path().figures(), Some(source_wait)),
     }
 }
 
@@ -680,19 +779,36 @@ fn charge_fallback_if_sent(
 struct WatchedSource<St> {
     inner: St,
     waiting: AtomicBool,
+    /// The send's clock, for the time spent waiting.
+    now: Box<dyn Fn() -> Duration + Send>,
+    /// When the current wait for the source began, if it is waiting.
+    wait_began: Option<Duration>,
+    /// Waits for the source that have ended.
+    waited: Duration,
 }
 
 impl<St> WatchedSource<St> {
-    fn new(inner: St) -> Self {
+    fn new<T: TimeSource>(inner: St, time_source: T) -> Self {
         Self {
             inner,
             waiting: AtomicBool::new(false),
+            now: Box::new(move || time_source.now()),
+            wait_began: None,
+            waited: Duration::ZERO,
         }
     }
 
     /// Whether the last read of the source found nothing yet.
     fn stalled(&self) -> bool {
         self.waiting.load(Ordering::Relaxed)
+    }
+
+    /// Time spent waiting for the source so far, a wait in progress included.
+    fn waited(&self) -> Duration {
+        let current = self
+            .wait_began
+            .map_or(Duration::ZERO, |began| (self.now)().saturating_sub(began));
+        self.waited + current
     }
 }
 
@@ -705,7 +821,16 @@ where
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let this = self.get_mut();
         let polled = Pin::new(&mut this.inner).poll_next(cx);
-        this.waiting.store(polled.is_pending(), Ordering::Relaxed);
+        let pending = polled.is_pending();
+        this.waiting.store(pending, Ordering::Relaxed);
+        match (pending, this.wait_began) {
+            (true, None) => this.wait_began = Some((this.now)()),
+            (false, Some(began)) => {
+                this.waited += (this.now)().saturating_sub(began);
+                this.wait_began = None;
+            }
+            (true, Some(_)) | (false, None) => {}
+        }
         polled
     }
 }
@@ -714,6 +839,43 @@ where
 mod tests {
     use super::*;
     use crate::transport::quic::path::MaybeDelivered;
+
+    /// A pipe's `source_wait_ms` is the time its reads of the inbound stream
+    /// found nothing: each wait from the first `Pending` to the next `Ready`,
+    /// summed, plus a wait still in progress. Time the source was ready
+    /// (here, while the clock moved with an item waiting) is not counted.
+    #[test]
+    fn a_watched_source_counts_only_the_time_it_waited() {
+        let time = crate::simulation::VirtualTime::new();
+        let (feed, inbound) = futures::channel::mpsc::unbounded::<Result<Bytes, StreamError>>();
+        let mut source = WatchedSource::new(inbound, time.clone());
+        let waker = futures::task::noop_waker();
+        let mut cx = Context::from_waker(&waker);
+        let mut poll = |source: &mut WatchedSource<_>| Pin::new(source).poll_next(&mut cx);
+
+        assert!(poll(&mut source).is_pending());
+        time.advance(Duration::from_millis(300));
+        assert!(poll(&mut source).is_pending(), "still waiting");
+        time.advance(Duration::from_millis(200));
+        feed.unbounded_send(Ok(Bytes::from_static(b"x"))).unwrap();
+        assert!(poll(&mut source).is_ready());
+        assert_eq!(source.waited(), Duration::from_millis(500));
+        assert!(!source.stalled());
+
+        feed.unbounded_send(Ok(Bytes::from_static(b"y"))).unwrap();
+        time.advance(Duration::from_millis(700));
+        assert!(poll(&mut source).is_ready(), "ready at once: no wait");
+        assert_eq!(source.waited(), Duration::from_millis(500));
+
+        assert!(poll(&mut source).is_pending());
+        time.advance(Duration::from_millis(40));
+        assert!(source.stalled());
+        assert_eq!(
+            source.waited(),
+            Duration::from_millis(540),
+            "a wait in progress counts"
+        );
+    }
 
     /// A pipe is counted in `quic_pipe_source_*` exactly when
     /// `QuicPath::settle` counts it `sent` or `dropped`: one that went on UDP

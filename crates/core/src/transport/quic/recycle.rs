@@ -507,7 +507,22 @@ pub(crate) struct AckState {
     /// !congestion_blocked`), so it had nothing left to send but what the
     /// peer's flow control held.
     last_batch_app_limited: bool,
+    /// Acknowledgements that came while the cap's window was below the
+    /// wrapped controller's (`on_ack`'s `capped`).
+    capped_acks: u64,
+    /// The window (after the cap) at each batch, summed: with `batches`, the
+    /// batch-weighted mean window over any span.
+    window_sum: u64,
+    /// The lowest window seen at a batch by each watching transfer
+    /// ([`AckProgress::watch_window`]), in the slots `window_slots` marks
+    /// taken.
+    window_lows: [u64; WINDOW_WATCHERS],
+    window_slots: u8,
 }
+
+/// How many transfers on one connection may watch its lowest window at once
+/// ([`AckProgress::watch_window`]); one more gets no low.
+const WINDOW_WATCHERS: usize = 8;
 
 impl AckState {
     /// Bytes still outstanding of those in flight at the latest batch of
@@ -516,6 +531,37 @@ impl AckState {
         self.in_flight_after_acks
             .saturating_sub(self.lost_since_acks)
     }
+}
+
+/// A transfer's watch of its connection's lowest window
+/// ([`AckProgress::watch_window`]). Dropping it frees its slot.
+pub(crate) struct WindowWatch {
+    record: Arc<Mutex<AckState>>,
+    slot: usize,
+}
+
+impl WindowWatch {
+    /// The lowest window seen at a batch since the watch began, or the
+    /// window it began with.
+    pub(crate) fn low(&self) -> u64 {
+        self.record.lock().window_lows[self.slot]
+    }
+}
+
+impl Drop for WindowWatch {
+    fn drop(&mut self) {
+        self.record.lock().window_slots &= !(1 << self.slot);
+    }
+}
+
+/// [`AckState`]'s running counts at one moment ([`AckProgress::counts`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct AckCounts {
+    pub(crate) acked: u64,
+    pub(crate) batches: u64,
+    pub(crate) congestion_limited_batches: u64,
+    pub(crate) capped_acks: u64,
+    pub(crate) window_sum: u64,
 }
 
 /// The count of packets a connection's peer newly acknowledged, read without
@@ -550,6 +596,38 @@ impl AckProgress {
     pub(crate) fn batches_app_limited(&self) -> (u64, bool) {
         let state = self.0.lock();
         (state.batches, state.last_batch_app_limited)
+    }
+
+    /// The counts a transfer's telemetry takes deltas of ([`AckCounts`]).
+    pub(crate) fn counts(&self) -> AckCounts {
+        let state = self.0.lock();
+        AckCounts {
+            acked: state.acked,
+            batches: state.batches,
+            congestion_limited_batches: state.congestion_limited_batches,
+            capped_acks: state.capped_acks,
+            window_sum: state.window_sum,
+        }
+    }
+
+    /// Watch the lowest window seen at a batch of acknowledgements from now
+    /// on, starting at `start`, until the watch is dropped. `None` while
+    /// [`WINDOW_WATCHERS`] transfers on the connection already watch.
+    pub(crate) fn watch_window(&self, start: u64) -> Option<WindowWatch> {
+        let mut state = self.0.lock();
+        let slot = (0..WINDOW_WATCHERS).find(|slot| state.window_slots & (1 << slot) == 0)?;
+        state.window_slots |= 1 << slot;
+        state.window_lows[slot] = start;
+        Some(WindowWatch {
+            record: self.0.clone(),
+            slot,
+        })
+    }
+
+    /// The window watches live now. Tests only.
+    #[cfg(test)]
+    pub(crate) fn window_watchers(&self) -> u32 {
+        self.0.lock().window_slots.count_ones()
     }
 
     /// A record of no connection, moved by [`Self::ack`]. Tests only.
@@ -616,13 +694,31 @@ impl CappedCubic {
     }
 
     /// The loss gate's verdict counts, if the wrapped controller is a gate.
-    fn gate_verdicts(&self) -> Option<Arc<GateVerdicts>> {
+    pub(crate) fn gate_verdicts(&self) -> Option<Arc<GateVerdicts>> {
         self.inner
             .clone_box()
             .into_any()
             .downcast::<LossGate>()
             .ok()
             .map(|gate| gate.verdicts())
+    }
+
+    /// The record of acknowledgements every clone shares.
+    pub(crate) fn ack_progress(&self) -> AckProgress {
+        AckProgress(self.state.clone())
+    }
+
+    /// The wrapped controller's name for telemetry: `cubic_gate` for the
+    /// loss gate, `cubic` for plain Cubic, `other` otherwise.
+    pub(crate) fn controller_name(&self) -> &'static str {
+        let inner = self.inner.clone_box().into_any();
+        if inner.is::<LossGate>() {
+            "cubic_gate"
+        } else if inner.is::<quinn::congestion::Cubic>() {
+            "cubic"
+        } else {
+            "other"
+        }
     }
 
     /// The loss gate inside, if the wrapped controller is one.
@@ -649,11 +745,6 @@ impl Controller for CappedCubic {
         app_limited: bool,
         rtt: &quinn_proto::RttEstimator,
     ) {
-        {
-            let mut state = self.state.lock();
-            state.acked += 1;
-            state.acked_bytes = state.acked_bytes.saturating_add(bytes);
-        }
         // quinn updates `rtt` only after this call for the ACK frame, so this
         // is the estimate from before it: the initial 333 ms on the first
         // frames, and possibly still when the first data goes out after the
@@ -668,6 +759,14 @@ impl Controller for CappedCubic {
             Some(rate) => rate_window(rate, rtt.get(), self.mtu) < self.inner.window(),
             None => false,
         };
+        {
+            let mut state = self.state.lock();
+            state.acked += 1;
+            state.acked_bytes = state.acked_bytes.saturating_add(bytes);
+            if capped {
+                state.capped_acks += 1;
+            }
+        }
         self.inner
             .on_ack(now, sent, bytes, app_limited || capped, rtt);
     }
@@ -679,8 +778,17 @@ impl Controller for CappedCubic {
         app_limited: bool,
         largest_packet_num_acked: Option<u64>,
     ) {
+        let window = self.window();
         {
             let mut state = self.state.lock();
+            state.window_sum = state.window_sum.saturating_add(window);
+            if state.window_slots != 0 {
+                for slot in 0..WINDOW_WATCHERS {
+                    if state.window_slots & (1 << slot) != 0 {
+                        state.window_lows[slot] = state.window_lows[slot].min(window);
+                    }
+                }
+            }
             state.batches += 1;
             if !app_limited {
                 state.congestion_limited_batches += 1;

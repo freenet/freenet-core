@@ -5785,6 +5785,38 @@ thread_local! {
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
+/// Test-only: the path figures a completed transfer reported.
+#[cfg(test)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CompletedFigures {
+    pub(crate) final_cwnd_bytes: Option<u32>,
+    pub(crate) final_srtt_ms: Option<u32>,
+    pub(crate) min_rtt_ms: Option<u32>,
+    pub(crate) lost_packets: Option<u64>,
+    pub(crate) sent_packets: Option<u64>,
+    pub(crate) quic: Option<Box<crate::tracing::QuicTransferDetail>>,
+    pub(crate) direction: TransferDirection,
+}
+
+#[cfg(test)]
+thread_local! {
+    static COMPLETED_TEST_LOG: std::cell::RefCell<Vec<(u64, CompletedFigures)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Test-only: the figures of `stream_id`'s completed transfer events emitted
+/// on this thread, in order.
+#[cfg(test)]
+pub(crate) fn completed_figures_of(stream_id: u64) -> Vec<CompletedFigures> {
+    COMPLETED_TEST_LOG.with(|log| {
+        log.borrow()
+            .iter()
+            .filter(|(id, _)| *id == stream_id)
+            .map(|(_, figures)| figures.clone())
+            .collect()
+    })
+}
+
 #[cfg(test)]
 fn note_transfer_event(stream_id: u64, event: &'static str, transport: TransferTransport) {
     TRANSFER_TEST_LOG.with(|log| log.borrow_mut().push((stream_id, event, transport)));
@@ -5821,11 +5853,29 @@ pub fn emit_transfer_completed(
     total_timeouts: Option<u32>,
     min_rtt_ms: Option<u32>,
     peak_flightsize_bytes: Option<u32>,
+    lost_packets: Option<u64>,
+    sent_packets: Option<u64>,
+    quic: Option<Box<crate::tracing::QuicTransferDetail>>,
     direction: TransferDirection,
     transport: TransferTransport,
 ) {
     #[cfg(test)]
     note_transfer_event(stream_id, "transfer_completed", transport);
+    #[cfg(test)]
+    COMPLETED_TEST_LOG.with(|log| {
+        log.borrow_mut().push((
+            stream_id,
+            CompletedFigures {
+                final_cwnd_bytes,
+                final_srtt_ms,
+                min_rtt_ms,
+                lost_packets,
+                sent_packets,
+                quic: quic.clone(),
+                direction,
+            },
+        ))
+    });
     let sender_guard = TRANSFER_EVENT_SENDER.read();
     if let Some(sender) = sender_guard.as_ref() {
         let event = TransferEvent::Completed {
@@ -5843,6 +5893,9 @@ pub fn emit_transfer_completed(
             total_timeouts,
             min_rtt_ms,
             peak_flightsize_bytes,
+            lost_packets,
+            sent_packets,
+            quic,
             direction,
             transport,
             timestamp: crate::tracing::telemetry::current_timestamp_ms(),
@@ -5864,8 +5917,87 @@ pub fn emit_transfer_failed(
     direction: TransferDirection,
     transport: TransferTransport,
 ) {
+    emit_transfer_failed_with_detail(
+        stream_id,
+        peer_addr,
+        bytes_transferred,
+        reason,
+        elapsed_ms,
+        direction,
+        transport,
+        None,
+        None,
+        false,
+        None,
+    );
+}
+
+/// Test-only: what a failed transfer reported.
+#[cfg(test)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct FailedReport {
+    pub(crate) bytes_transferred: u64,
+    pub(crate) reason: String,
+    pub(crate) lost_packets: Option<u64>,
+    pub(crate) sent_packets: Option<u64>,
+    pub(crate) fell_back_to_udp: bool,
+    pub(crate) quic: Option<Box<crate::tracing::QuicTransferDetail>>,
+    pub(crate) direction: TransferDirection,
+}
+
+#[cfg(test)]
+thread_local! {
+    static FAILED_TEST_LOG: std::cell::RefCell<Vec<(u64, FailedReport)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Test-only: the failed transfer events of `stream_id` emitted on this
+/// thread, in order.
+#[cfg(test)]
+pub(crate) fn failed_reports_of(stream_id: u64) -> Vec<FailedReport> {
+    FAILED_TEST_LOG.with(|log| {
+        log.borrow()
+            .iter()
+            .filter(|(id, _)| *id == stream_id)
+            .map(|(_, report)| report.clone())
+            .collect()
+    })
+}
+
+/// [`emit_transfer_failed`] for a QUIC transfer: a send's packets lost and
+/// sent over the transfer, and the detail of one at or above
+/// `QuicTransferDetail::MIN_BYTES` (`quic`).
+#[allow(clippy::too_many_arguments)]
+pub fn emit_transfer_failed_with_detail(
+    stream_id: u64,
+    peer_addr: SocketAddr,
+    bytes_transferred: u64,
+    reason: String,
+    elapsed_ms: u64,
+    direction: TransferDirection,
+    transport: TransferTransport,
+    lost_packets: Option<u64>,
+    sent_packets: Option<u64>,
+    fell_back_to_udp: bool,
+    quic: Option<Box<crate::tracing::QuicTransferDetail>>,
+) {
     #[cfg(test)]
     note_transfer_event(stream_id, "transfer_failed", transport);
+    #[cfg(test)]
+    FAILED_TEST_LOG.with(|log| {
+        log.borrow_mut().push((
+            stream_id,
+            FailedReport {
+                bytes_transferred,
+                reason: reason.clone(),
+                lost_packets,
+                sent_packets,
+                fell_back_to_udp,
+                quic: quic.clone(),
+                direction,
+            },
+        ))
+    });
     let sender_guard = TRANSFER_EVENT_SENDER.read();
     if let Some(sender) = sender_guard.as_ref() {
         let event = TransferEvent::Failed {
@@ -5876,6 +6008,10 @@ pub fn emit_transfer_failed(
             elapsed_ms,
             direction,
             transport,
+            lost_packets,
+            sent_packets,
+            fell_back_to_udp,
+            quic,
             timestamp: crate::tracing::telemetry::current_timestamp_ms(),
         };
         // Fire-and-forget: try_send avoids blocking the transport layer; channel full means telemetry drops
