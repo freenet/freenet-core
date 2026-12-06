@@ -3186,7 +3186,7 @@ mod tests {
         for _ in 0..3 {
             au::record_update_failure_at(state_dir);
         }
-        let stamp = fs::metadata(state_dir.join("update_failures"))
+        let stamp = fs::metadata(state_dir.join(au::UPDATE_FAILURES_FILE))
             .unwrap()
             .modified()
             .unwrap();

@@ -293,22 +293,48 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-/// [`atomic_write`] for the update records (#5799), which the node, the
-/// updater and a tray "Check for Updates" can write at once: each write uses
+/// [`atomic_write`] for the records in [`RECORD_FILES`]: the update records
+/// (#5799), which the node, the updater and a tray "Check for Updates" can
+/// write at once, and the #3934 lockout files (`UPDATE_FAILURES_FILE`,
+/// `LOCKOUT_RETRY_FILE`) written from `auto_update` (#5763). Each write uses
 /// its own temporary name, so one never renames another's half-written bytes
 /// into place. The crash-loop rollback files keep [`atomic_write`]'s fixed
 /// name, which their writers never share.
-fn atomic_write_record(path: &Path, bytes: &[u8]) -> Result<()> {
+///
+/// The record is left mode 0644 so whoever read the old one can read the new
+/// one. The chmod is best-effort: a filesystem that refuses it (vfat, exfat,
+/// some NFS/FUSE mounts) still gets the record, with whatever mode it gives.
+pub(crate) fn atomic_write_record(path: &Path, bytes: &[u8]) -> Result<()> {
     use std::io::Write;
-    atomic_write_record_with(path, bytes, |file, bytes| file.write_all(bytes))
+    atomic_write_record_with(
+        path,
+        bytes,
+        |file, bytes| file.write_all(bytes),
+        set_record_mode,
+    )
 }
 
-/// [`atomic_write_record`] with the write injected, so the cleanup is
-/// testable.
+/// Mode 0644 on a record temporary (a no-op off unix).
+fn set_record_mode(file: &std::fs::File) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(std::fs::Permissions::from_mode(0o644))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = file;
+        Ok(())
+    }
+}
+
+/// [`atomic_write_record`] with the write and the chmod injected, so the
+/// cleanup and the chmod's best-effort handling are testable.
 fn atomic_write_record_with(
     path: &Path,
     bytes: &[u8],
     write: impl FnOnce(&mut std::fs::File, &[u8]) -> std::io::Result<()>,
+    chmod: impl FnOnce(&std::fs::File) -> std::io::Result<()>,
 ) -> Result<()> {
     let dir = path.parent().context("path has no parent directory")?;
     std::fs::create_dir_all(dir).ok();
@@ -322,6 +348,27 @@ fn atomic_write_record_with(
     let written = std::fs::File::create(&tmp)
         .context("create temp for atomic write")
         .and_then(|mut f| {
+            // The temporary replaces the record, so it must be readable by
+            // whoever read the old one. `File::create` gives `0666 & ~umask`
+            // and the writer's uid: under `sudo -E freenet update` with a
+            // 077 umask that would turn the user's record into a root-owned
+            // 0600 file their node cannot read, and an unreadable failure
+            // counter reads as a lockout (#4196 does the same for the
+            // service file). Ownership is not changed: a root writer in a
+            // directory owned by someone else still leaves a root-owned,
+            // world-readable record.
+            //
+            // Best-effort: a filesystem that refuses chmod must not fail
+            // every record write. The cooldown and download budget have no
+            // fallback, and a failed cooldown write exits the node each
+            // check with no backoff.
+            if let Err(e) = chmod(&f) {
+                tracing::debug!(
+                    path = %tmp.display(),
+                    error = %e,
+                    "could not set mode of record temp; keeping the default"
+                );
+            }
             write(&mut f, bytes).context("write temp for atomic write")?;
             f.sync_all().context("fsync temp for atomic write")
         });
@@ -340,8 +387,14 @@ fn atomic_write_record_with(
 
 /// Every file [`atomic_write_record`] writes in the state directory. Only
 /// their temporaries are swept; `record_writes_name_only_swept_files` keeps
-/// this list complete.
-const RECORD_FILES: [&str; 2] = [UPDATE_COOLDOWN_FILE, DOWNLOAD_BUDGET_FILE];
+/// this list complete. The last two are the #3934 lockout files, written from
+/// `auto_update` (#5763).
+const RECORD_FILES: [&str; 4] = [
+    UPDATE_COOLDOWN_FILE,
+    DOWNLOAD_BUDGET_FILE,
+    super::auto_update::UPDATE_FAILURES_FILE,
+    super::auto_update::LOCKOUT_RETRY_FILE,
+];
 /// How old a temporary must be before the sweep removes it: far longer than
 /// any write takes, so a write in progress in another process is never hit.
 const STALE_TEMP_AGE: std::time::Duration = std::time::Duration::from_secs(3600);
@@ -3032,9 +3085,12 @@ pub(crate) mod tests {
     fn a_failed_atomic_write_leaves_no_temp_file() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path();
-        let failed = atomic_write_record_with(&dir.join(UPDATE_COOLDOWN_FILE), b"x", |_, _| {
-            Err(std::io::Error::other("disk full"))
-        });
+        let failed = atomic_write_record_with(
+            &dir.join(UPDATE_COOLDOWN_FILE),
+            b"x",
+            |_, _| Err(std::io::Error::other("disk full")),
+            set_record_mode,
+        );
         assert!(failed.is_err());
         assert_eq!(temp_files(dir), Vec::<String>::new());
         // A failed rename (onto a non-empty directory) too.
@@ -3045,6 +3101,25 @@ pub(crate) mod tests {
         assert_eq!(temp_files(dir), Vec::<String>::new());
         assert!(atomic_write(&target, b"x").is_err());
         assert_eq!(temp_files(dir), Vec::<String>::new());
+    }
+
+    /// A filesystem that refuses chmod (vfat, exfat, some NFS/FUSE) must not
+    /// fail the record write: the cooldown and download budget have no
+    /// fallback.
+    #[test]
+    fn a_refused_chmod_does_not_fail_the_record_write() {
+        use std::io::Write;
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join(UPDATE_COOLDOWN_FILE);
+        atomic_write_record_with(
+            &path,
+            b"123",
+            |f, b| f.write_all(b),
+            |_| Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied)),
+        )
+        .expect("a refused chmod must not fail the write");
+        assert_eq!(std::fs::read(&path).unwrap(), b"123");
+        assert_eq!(temp_files(tmp.path()), Vec::<String>::new());
     }
 
     /// Concurrent writers (the node, the updater, a tray "Check for Updates")
@@ -3882,6 +3957,11 @@ pub(crate) mod tests {
         let swept = [
             format!(".{UPDATE_COOLDOWN_FILE}.123.0.tmp"),
             format!(".{DOWNLOAD_BUDGET_FILE}.9.41.tmp"),
+            format!(
+                ".{}.5.7.tmp",
+                super::super::auto_update::UPDATE_FAILURES_FILE
+            ),
+            format!(".{}.5.8.tmp", super::super::auto_update::LOCKOUT_RETRY_FILE),
         ];
         let kept = [
             ".unrelated.json.123.0.tmp".to_string(),
@@ -3916,6 +3996,55 @@ pub(crate) mod tests {
         assert_eq!(left, expected);
     }
 
+    /// The file-name constants `writer(..)` is called with in `flat` (source
+    /// with all whitespace removed). The first argument is either
+    /// `&dir.join(NAME)` or a variable bound earlier by
+    /// `let var = ...join(NAME)`. A call whose argument cannot be resolved
+    /// panics, so a new call shape fails the test instead of being skipped.
+    fn files_written_by(flat: &str, writer: &str) -> Vec<String> {
+        let needle = format!("{writer}(");
+        let mut out = Vec::new();
+        for (at, _) in flat.match_indices(&needle) {
+            // Skip the definition (`fn writer(`).
+            if flat[..at].ends_with("fn") {
+                continue;
+            }
+            let rest = &flat[at + needle.len()..];
+            let mut depth = 0i32;
+            let mut end = rest.len();
+            for (i, c) in rest.char_indices() {
+                match c {
+                    '(' | '[' | '{' => depth += 1,
+                    ')' | ']' | '}' if depth == 0 => {
+                        end = i;
+                        break;
+                    }
+                    ')' | ']' | '}' => depth -= 1,
+                    ',' if depth == 0 => {
+                        end = i;
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            let arg = rest[..end].trim_start_matches('&');
+            let join_name = |expr: &str| -> Option<String> {
+                let i = expr.find(".join(")?;
+                let name = &expr[i + ".join(".len()..];
+                Some(name[..name.find(')')?].to_string())
+            };
+            let name = join_name(arg).or_else(|| {
+                // A variable: find its binding before the call.
+                let binding = format!("let{arg}=");
+                let bound = flat[..at].rfind(&binding)?;
+                let expr = &flat[bound + binding.len()..at];
+                join_name(&expr[..expr.find(';')?])
+            });
+            out.push(name.unwrap_or_else(|| panic!("unresolved argument `{arg}` to {writer}")));
+        }
+        out
+    }
+
     /// Which writer each file uses is discovered from the source, not
     /// trusted: the update records go through `atomic_write_record`, whose
     /// temporaries the sweep knows, and the crash-loop rollback files through
@@ -3928,19 +4057,31 @@ pub(crate) mod tests {
             .unwrap()
             .0;
         let flat: String = production.split_whitespace().collect();
-        let written = |writer: &str| -> Vec<String> {
-            let needle = format!("{writer}(&dir.join(");
-            flat.match_indices(&needle)
-                .map(|(at, _)| {
-                    let name = &flat[at + needle.len()..];
-                    name[..name.find(')').unwrap()].to_string()
-                })
-                .collect()
-        };
+        let written = |writer: &str| -> Vec<String> { files_written_by(&flat, writer) };
         let mut records = written(concat!("atomic_write", "_record"));
         records.sort();
         assert_eq!(records, ["DOWNLOAD_BUDGET_FILE", "UPDATE_COOLDOWN_FILE"]);
-        assert_eq!(RECORD_FILES, [UPDATE_COOLDOWN_FILE, DOWNLOAD_BUDGET_FILE]);
+        // auto_update.rs writes the lockout files through the same writer
+        // (#5763); their temporaries must be swept too.
+        let au = include_str!("auto_update.rs").replace("\r\n", "\n");
+        let au_production: String = au
+            .split_once(concat!("#[cfg(test)]\n", "mod tests {"))
+            .unwrap()
+            .0
+            .split_whitespace()
+            .collect();
+        let mut au_records = files_written_by(&au_production, concat!("atomic_write", "_record"));
+        au_records.sort();
+        assert_eq!(au_records, ["LOCKOUT_RETRY_FILE", "UPDATE_FAILURES_FILE"]);
+        assert_eq!(
+            RECORD_FILES,
+            [
+                UPDATE_COOLDOWN_FILE,
+                DOWNLOAD_BUDGET_FILE,
+                super::super::auto_update::UPDATE_FAILURES_FILE,
+                super::super::auto_update::LOCKOUT_RETRY_FILE,
+            ]
+        );
         let mut rollback_files = written(concat!("atomic", "_write"));
         rollback_files.sort();
         assert_eq!(

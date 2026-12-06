@@ -129,7 +129,10 @@ const UPDATE_LOCKOUT_COOLDOWN: Duration = Duration::from_secs(24 * 3600);
 /// When a locked-out node last spent its retry, as Unix seconds. Written by the
 /// NODE, before it asks GitHub, so the spacing does not depend on the updater
 /// managing to record its failure. Older binaries ignore it.
-const LOCKOUT_RETRY_FILE: &str = "update_lockout_retry";
+pub(crate) const LOCKOUT_RETRY_FILE: &str = "update_lockout_retry";
+
+/// The install-failure lockout counter (#3934).
+pub(crate) const UPDATE_FAILURES_FILE: &str = "update_failures";
 
 /// Non-API "latest release" URL (#5102).
 ///
@@ -1321,9 +1324,10 @@ pub(crate) fn get_update_failure_count() -> u32 {
 ///
 /// * Reading MAX keeps the gate shut while the file is damaged, and heals by
 ///   itself because the gate re-reads every time.
-/// * Writing `1` bounds the damage. `fs::write` is not atomic, so a power cut
-///   during [`record_update_failure_at`] can leave a truncated — hence
-///   unparseable — counter. Persisting `MAX + 1` for that would turn one
+/// * Writing `1` bounds the damage. The counter used to be written in place
+///   (`fs::write`, not atomic), so a power cut during an older binary's
+///   record could leave a truncated, hence unparseable, counter, and a manual
+///   edit can still produce one. Persisting `MAX + 1` for that would turn one
 ///   ill-timed crash into a PERMANENT auto-update lockout needing manual file
 ///   deletion, which is the failure this whole subsystem exists to avoid.
 ///   Rewriting it as `1` costs at most two extra attempts before the gate
@@ -1336,7 +1340,7 @@ pub(crate) fn get_update_failure_count() -> u32 {
 /// does not need any of this — it writes `0`. Corruption alone only ever shuts
 /// the gate.
 pub(crate) fn get_update_failure_count_at(dir: &std::path::Path) -> u32 {
-    match fs::read_to_string(dir.join("update_failures")) {
+    match fs::read_to_string(dir.join(UPDATE_FAILURES_FILE)) {
         Ok(s) => s.trim().parse().unwrap_or(MAX_UPDATE_FAILURES),
         // Genuinely absent: no failures yet.
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
@@ -1468,9 +1472,28 @@ fn next_failure_count(existing: std::io::Result<String>) -> Option<u32> {
 
 pub(crate) fn record_update_failure_at(dir: &std::path::Path) {
     let _mkdir = fs::create_dir_all(dir);
-    let path = dir.join("update_failures");
+    let path = dir.join(UPDATE_FAILURES_FILE);
     if let Some(count) = next_failure_count(fs::read_to_string(&path)) {
-        let _write = fs::write(&path, count.to_string());
+        let raw = count.to_string();
+        // Replaced through a temporary and a rename, so a read-only or
+        // foreign-owned counter in a writable directory still counts (#5763).
+        // If that fails, the in-place write is still tried: it is all that
+        // was tried before, so this never records less than it used to.
+        //
+        // The in-place fallback serves a directory the temporary cannot be
+        // created in (read-only or not ours) that still holds a counter this
+        // process may write, which is all the old code could record. A
+        // foreign-owned counter in a sticky directory (for example /tmp) is
+        // still not recordable: the rename is refused and so is the write.
+        let recorded = super::rollback::atomic_write_record(&path, raw.as_bytes()).is_ok()
+            || fs::write(&path, &raw).is_ok();
+        if !recorded {
+            tracing::warn!(
+                path = %path.display(),
+                "Could not record the update failure count: the lockout cannot \
+                 engage until the counter file is writable"
+            );
+        }
     }
 }
 
@@ -1487,7 +1510,7 @@ pub fn clear_update_failures() {
 /// Testable variant of [`clear_update_failures`] that operates on an
 /// explicit directory.
 pub(crate) fn clear_update_failures_at(dir: &std::path::Path) {
-    let _rm = fs::remove_file(dir.join("update_failures"));
+    let _rm = fs::remove_file(dir.join(UPDATE_FAILURES_FILE));
     let _rm = fs::remove_file(dir.join(LOCKOUT_RETRY_FILE));
 }
 
@@ -1894,7 +1917,7 @@ fn should_attempt_update_at_time(dir: &std::path::Path, now: SystemTime) -> bool
 /// When the lockout was last touched: the counter's mtime (the last recorded
 /// failure) and the last claimed retry, whichever exist.
 fn lockout_events(dir: &std::path::Path) -> Vec<SystemTime> {
-    let counter = dir.join("update_failures");
+    let counter = dir.join(UPDATE_FAILURES_FILE);
     let mut events = Vec::new();
     if fs::read_to_string(&counter).is_ok() {
         if let Ok(mtime) = fs::metadata(&counter).and_then(|m| m.modified()) {
@@ -2137,7 +2160,7 @@ fn lockout_claim_decision_at(
     dir: &std::path::Path,
     now: SystemTime,
 ) -> Result<ClaimNeeds, ClaimRefused> {
-    match fs::read_to_string(dir.join("update_failures")) {
+    match fs::read_to_string(dir.join(UPDATE_FAILURES_FILE)) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
             return Err(ClaimRefused::CounterUnreadable);
         }
@@ -2185,12 +2208,24 @@ fn record_lockout_retry(
     let Ok(since_epoch) = now.duration_since(SystemTime::UNIX_EPOCH) else {
         return Err(ClaimRefused::NotRecordable);
     };
-    if fs::write(
-        dir.join(LOCKOUT_RETRY_FILE),
-        since_epoch.as_secs().to_string(),
-    )
-    .is_err()
-    {
+    // Replaced through a temporary and a rename, as the counter is: an old
+    // stamp that cannot be overwritten in place (read-only, or owned by
+    // another user) would otherwise refuse every claim and strand a
+    // locked-out node for good (#5763). The in-place write stays as the
+    // fallback, so this never refuses a claim the old code allowed.
+    //
+    // The in-place fallback serves a directory the temporary cannot be
+    // created in that still holds a stamp this process may write. A
+    // foreign-owned stamp in a sticky directory is still not recordable.
+    let raw = since_epoch.as_secs().to_string();
+    let path = dir.join(LOCKOUT_RETRY_FILE);
+    let recorded = super::rollback::atomic_write_record(&path, raw.as_bytes()).is_ok()
+        || fs::write(&path, &raw).is_ok();
+    if !recorded {
+        tracing::warn!(
+            path = %path.display(),
+            "Could not record the lockout retry, so this attempt is refused"
+        );
         return Err(ClaimRefused::NotRecordable);
     }
     tracing::warn!(
@@ -2585,7 +2620,7 @@ mod tests {
     #[test]
     fn an_unreadable_failure_counter_does_not_reset_the_lockout() {
         let dir = tempfile::tempdir().unwrap();
-        std::fs::create_dir(dir.path().join("update_failures")).unwrap();
+        std::fs::create_dir(dir.path().join(UPDATE_FAILURES_FILE)).unwrap();
 
         assert_eq!(
             super::get_update_failure_count_at(dir.path()),
@@ -2619,14 +2654,15 @@ mod tests {
     /// put the lockout back. Without that, "resets to 1" really would be a way
     /// to get unlimited attempts out of a corrupted file.
     ///
-    /// `fs::write` is not atomic, so the truncated counter this covers is
-    /// reachable from an ordinary power cut mid-write, not only from tampering
+    /// The counter used to be written in place (`fs::write`, not atomic), so
+    /// the truncated counter this covers is still reachable from an older
+    /// binary's power cut mid-write or a manual edit, not only from tampering
     /// — which is why persisting `MAX + 1` here would be the worse choice: it
     /// would turn one ill-timed crash into a permanent lockout.
     #[test]
     fn a_corrupt_counter_shuts_the_gate_and_reopens_it_only_boundedly() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("update_failures");
+        let path = dir.path().join(UPDATE_FAILURES_FILE);
 
         // A truncated write is the realistic corruption; an empty file does
         // not parse as a u32.
@@ -3052,7 +3088,7 @@ mod tests {
             assert_eq!(probation.new_version, "0.2.200");
             record_update_failure();
             assert_eq!(get_update_failure_count(), 1);
-            assert!(expected.join("update_failures").is_file());
+            assert!(expected.join(UPDATE_FAILURES_FILE).is_file());
             return;
         }
 
@@ -3085,7 +3121,7 @@ mod tests {
             stdout.contains("1 passed"),
             "the child must actually have run {CHILD_TEST}.\nstdout:\n{stdout}\nstderr:\n{stderr}"
         );
-        assert!(systemd.join("update_failures").is_file());
+        assert!(systemd.join(UPDATE_FAILURES_FILE).is_file());
     }
 
     /// Lock `dir` out and return the counter file's own mtime, the instant the
@@ -3094,7 +3130,7 @@ mod tests {
         for _ in 0..MAX_UPDATE_FAILURES {
             record_update_failure_at(dir);
         }
-        std::fs::metadata(dir.join("update_failures"))
+        std::fs::metadata(dir.join(UPDATE_FAILURES_FILE))
             .unwrap()
             .modified()
             .unwrap()
@@ -3164,6 +3200,219 @@ mod tests {
         );
     }
 
+    /// Make `path` a read-only file holding `contents` in a writable
+    /// directory: the shape a foreign-owned or `chmod`ed file leaves (#5763).
+    /// `false` when the file can still be written in place (running as root),
+    /// so the caller can skip rather than pass without exercising anything.
+    /// Under `CI` a skip panics instead, so a root runner cannot make these
+    /// tests vacuous.
+    #[cfg(unix)]
+    fn read_only_file(path: &std::path::Path, contents: &str) -> bool {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(path, contents).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o444)).unwrap();
+        can_refuse_writes(path)
+    }
+
+    /// Whether this process is subject to file permissions (not root).
+    #[cfg(unix)]
+    fn can_refuse_writes(path: &std::path::Path) -> bool {
+        let refused = std::fs::OpenOptions::new().write(true).open(path).is_err();
+        if !refused {
+            assert!(
+                std::env::var_os("CI").is_none(),
+                "{} is still writable (running as root?): this test would pass without \
+                 exercising anything, which CI must not allow",
+                path.display()
+            );
+            eprintln!("skipped: {} is still writable (root?)", path.display());
+        }
+        refused
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_read_only_failure_counter_in_a_writable_dir_still_counts() {
+        // #5763: before, an in-place write into a read-only counter failed
+        // silently, so the count never reached MAX_UPDATE_FAILURES and the
+        // node never locked out. The directory is writable, so the counter
+        // is replaced instead.
+        let tmp = tempfile::tempdir().unwrap();
+        let counter = tmp.path().join(UPDATE_FAILURES_FILE);
+        if !read_only_file(&counter, "1") {
+            return;
+        }
+        record_update_failure_at(tmp.path());
+        assert_eq!(std::fs::read_to_string(&counter).unwrap(), "2");
+    }
+
+    /// A directory that cannot hold a temporary, around a counter that can
+    /// still be written in place. Restores the mode so the tempdir can go.
+    #[cfg(unix)]
+    struct ReadOnlyDir<'a>(&'a std::path::Path);
+
+    #[cfg(unix)]
+    impl<'a> ReadOnlyDir<'a> {
+        fn new(dir: &'a std::path::Path) -> Option<Self> {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+            let guard = Self(dir);
+            let probe = dir.join("probe");
+            if std::fs::File::create(&probe).is_ok() {
+                let _rm = std::fs::remove_file(&probe);
+                drop(guard);
+                assert!(
+                    std::env::var_os("CI").is_none(),
+                    "a 0555 directory is still writable (running as root?)"
+                );
+                eprintln!("skipped: {} is still writable (root?)", dir.display());
+                return None;
+            }
+            Some(guard)
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for ReadOnlyDir<'_> {
+        fn drop(&mut self) {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(self.0, std::fs::Permissions::from_mode(0o755)).ok();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_in_place_fallback_still_counts_when_no_temp_can_be_made() {
+        // The fallback is the old behaviour: a directory the temporary cannot
+        // be created in, around a counter this process can still write.
+        let tmp = tempfile::tempdir().unwrap();
+        let counter = tmp.path().join(UPDATE_FAILURES_FILE);
+        std::fs::write(&counter, "1").unwrap();
+        let Some(_ro) = ReadOnlyDir::new(tmp.path()) else {
+            return;
+        };
+        record_update_failure_at(tmp.path());
+        assert_eq!(std::fs::read_to_string(&counter).unwrap(), "2");
+    }
+
+    /// Both writes refused: a read-only counter in a read-only directory.
+    /// A no-panic smoke test: recording must not panic and must leave the
+    /// counter as it was. (No temporary can be created in a read-only
+    /// directory, so the listing check below cannot catch a leaked one;
+    /// `a_failed_atomic_write_leaves_no_temp_file` covers that.)
+    #[cfg(unix)]
+    #[test]
+    fn an_unwritable_counter_in_an_unwritable_dir_is_left_alone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let counter = tmp.path().join(UPDATE_FAILURES_FILE);
+        if !read_only_file(&counter, "1") {
+            return;
+        }
+        let Some(_ro) = ReadOnlyDir::new(tmp.path()) else {
+            return;
+        };
+        record_update_failure_at(tmp.path());
+        assert_eq!(std::fs::read_to_string(&counter).unwrap(), "1");
+        assert_eq!(
+            dir_names(tmp.path()),
+            vec![UPDATE_FAILURES_FILE.to_string()]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unwritable_retry_stamp_in_an_unwritable_dir_is_not_recordable() {
+        let tmp = tempfile::tempdir().unwrap();
+        let stamp = lock_out(tmp.path());
+        let retry = tmp.path().join(LOCKOUT_RETRY_FILE);
+        if !read_only_file(&retry, "0") {
+            return;
+        }
+        let Some(_ro) = ReadOnlyDir::new(tmp.path()) else {
+            return;
+        };
+        assert_eq!(
+            claim_update_attempt_at(tmp.path(), stamp + UPDATE_LOCKOUT_COOLDOWN).unwrap_err(),
+            ClaimRefused::NotRecordable
+        );
+        assert_eq!(std::fs::read_to_string(&retry).unwrap(), "0");
+        assert!(
+            dir_names(tmp.path()).iter().all(|n| !n.ends_with(".tmp")),
+            "a temporary was left behind"
+        );
+    }
+
+    #[cfg(unix)]
+    fn dir_names(dir: &std::path::Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_in_place_fallback_still_records_the_retry_stamp() {
+        let tmp = tempfile::tempdir().unwrap();
+        let stamp = lock_out(tmp.path());
+        let retry = tmp.path().join(LOCKOUT_RETRY_FILE);
+        std::fs::write(&retry, "0").unwrap();
+        let Some(_ro) = ReadOnlyDir::new(tmp.path()) else {
+            return;
+        };
+        let now = stamp + UPDATE_LOCKOUT_COOLDOWN;
+        assert!(claim_update_attempt_at(tmp.path(), now).is_ok());
+        let secs = now
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        assert_eq!(std::fs::read_to_string(&retry).unwrap(), secs.to_string());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_replaced_failure_counter_stays_readable_under_a_private_umask() {
+        // `sudo -E freenet update` with umask 077 must not leave the user's
+        // node a counter it cannot read: an unreadable counter is a lockout.
+        use std::os::unix::fs::PermissionsExt;
+        let _umask = crate::tests::ScopedUmask::new(0o077);
+        let tmp = tempfile::tempdir().unwrap();
+        record_update_failure_at(tmp.path());
+        let mode = std::fs::metadata(tmp.path().join(UPDATE_FAILURES_FILE))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o644);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_read_only_retry_stamp_does_not_strand_a_locked_out_node() {
+        // #5763: a locked-out node may only retry after recording the retry.
+        // If an old stamp file could not be overwritten in place, every claim
+        // was refused as NotRecordable and the node never updated again.
+        let tmp = tempfile::tempdir().unwrap();
+        let stamp = lock_out(tmp.path());
+        let retry = tmp.path().join(LOCKOUT_RETRY_FILE);
+        if !read_only_file(&retry, "0") {
+            return;
+        }
+        let now = stamp + UPDATE_LOCKOUT_COOLDOWN;
+        assert!(claim_update_attempt_at(tmp.path(), now).is_ok());
+        let secs = now
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        assert_eq!(std::fs::read_to_string(&retry).unwrap(), secs.to_string());
+        // The recorded retry is spent: the next claim waits a cooldown.
+        assert_eq!(
+            claim_update_attempt_at(tmp.path(), now).unwrap_err(),
+            ClaimRefused::CoolingDown
+        );
+    }
+
     #[test]
     fn claiming_writes_nothing_for_a_node_that_is_not_locked_out() {
         let tmp = tempfile::tempdir().unwrap();
@@ -3178,7 +3427,7 @@ mod tests {
         let stamp = lock_out(tmp.path());
         assert!(claim_update_attempt_at(tmp.path(), stamp + UPDATE_LOCKOUT_COOLDOWN).is_ok());
         clear_update_failures_at(tmp.path());
-        assert!(!tmp.path().join("update_failures").exists());
+        assert!(!tmp.path().join(UPDATE_FAILURES_FILE).exists());
         assert!(!tmp.path().join(LOCKOUT_RETRY_FILE).exists());
     }
 
@@ -3187,7 +3436,7 @@ mod tests {
         // A directory in place of the counter reads as fully failed, and its
         // timestamps are not evidence of anything.
         let tmp = tempfile::tempdir().unwrap();
-        std::fs::create_dir(tmp.path().join("update_failures")).unwrap();
+        std::fs::create_dir(tmp.path().join(UPDATE_FAILURES_FILE)).unwrap();
         let far_future = SystemTime::now() + UPDATE_LOCKOUT_COOLDOWN * 30;
         assert!(!should_attempt_update_at_time(tmp.path(), far_future));
         assert_eq!(
@@ -3325,7 +3574,7 @@ mod tests {
             .as_secs();
         std::fs::File::options()
             .write(true)
-            .open(state.path().join("update_failures"))
+            .open(state.path().join(UPDATE_FAILURES_FILE))
             .unwrap()
             .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(stamp))
             .unwrap();
@@ -3517,7 +3766,7 @@ mod tests {
         record_update_failure_at(dir);
         record_update_failure_at(dir);
 
-        let on_disk = std::fs::read_to_string(dir.join("update_failures"))
+        let on_disk = std::fs::read_to_string(dir.join(UPDATE_FAILURES_FILE))
             .expect("failure counter file should exist after recording");
         assert_eq!(on_disk.trim(), "2");
     }
@@ -3534,17 +3783,17 @@ mod tests {
         let dir = tmp.path();
 
         // Non-numeric content: simulates corruption.
-        std::fs::write(dir.join("update_failures"), "garbage").unwrap();
+        std::fs::write(dir.join(UPDATE_FAILURES_FILE), "garbage").unwrap();
         assert_eq!(get_update_failure_count_at(dir), MAX_UPDATE_FAILURES);
         assert!(!should_attempt_update_at(dir));
 
         // Empty content: simulates truncated write.
-        std::fs::write(dir.join("update_failures"), "").unwrap();
+        std::fs::write(dir.join(UPDATE_FAILURES_FILE), "").unwrap();
         assert_eq!(get_update_failure_count_at(dir), MAX_UPDATE_FAILURES);
         assert!(!should_attempt_update_at(dir));
 
         // Negative/overflow: parse failure → MAX.
-        std::fs::write(dir.join("update_failures"), "-1").unwrap();
+        std::fs::write(dir.join(UPDATE_FAILURES_FILE), "-1").unwrap();
         assert_eq!(get_update_failure_count_at(dir), MAX_UPDATE_FAILURES);
 
         // Deleting the file is the explicit user recovery path.
