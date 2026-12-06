@@ -1,0 +1,95 @@
+name: Next Major Version Rehearsal
+
+# Builds and tests freenet at the NEXT MAJOR version (0.2.x -> 1.0.0 today)
+# with the handshake floor left in the current series, which is exactly the
+# tree a major release cuts. Nothing else runs the test suite at that version
+# before the live cut: release.yml's dry run only compiles it
+# (`cargo publish --dry-run`), and the first full test run would be the
+# release/v1.0.0 push during the cut itself.
+#
+# Why it matters: a cross-series build advertises its floor in wire format 2
+# (build/version_floor.rs), and several tests and harness assertions compare
+# against the package version, so a bump that only changes the number can turn
+# CI red (the 2026-11-27 pre-1.0 audit, finding 1, fixed in #6483 / #6505).
+# This workflow keeps that fixed by running the bump on a schedule.
+#
+# Runs weekly on main, on demand, and on pull requests that touch the version
+# floor, the version comparison, the simulation harness's advertised-version
+# override or the bump script. It reports no required status context, so a
+# path-filtered skip blocks nothing.
+
+on:
+  schedule:
+    # Mondays 07:10 UTC, after cargo-deny (06:23).
+    - cron: "10 7 * * 1"
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - crates/core/build.rs
+      - crates/core/build/**
+      - crates/core/Cargo.toml
+      - crates/core/src/transport/connection_handler/version_cmp.rs
+      - crates/core/src/node/testing_impl.rs
+      - scripts/apply_version_bump.sh
+      - .github/workflows/next-major-rehearsal.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  rehearse:
+    name: Test at the next major version
+    # A free runner: this is a weekly rehearsal, not a merge gate.
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.95.0
+
+      - name: Install nextest
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+
+      - name: Bump to the next major version
+        run: |
+          set -euo pipefail
+          package_version() {
+            awk '/^\[package\]/ {p = 1; next} /^\[/ {p = 0}
+                 p && /^version *=/ {gsub(/.*= *"|".*/, ""); print; exit}' "$1"
+          }
+          current=$(package_version crates/core/Cargo.toml)
+          fdev=$(package_version crates/fdev/Cargo.toml)
+          major=${current%%.*}
+          next="$((major + 1)).0.0"
+          echo "freenet $current -> $next (fdev stays $fdev)"
+          bash scripts/apply_version_bump.sh "$next" "$fdev"
+          cargo update --workspace
+          floor=$(grep -E '^min-compatible-version *=' crates/core/Cargo.toml)
+          echo "Handshake floor unchanged: $floor"
+          git diff --stat
+
+      - name: Library tests
+        run: cargo nextest run -p freenet --lib --profile ci --no-fail-fast
+
+      # The integration tests that exercise the advertised version, the floor
+      # and native (version-gated) joins, plus the binaries that check the
+      # crate version directly.
+      - name: Version-sensitive integration tests
+        if: ${{ !cancelled() }}
+        run: |
+          cargo nextest run -p freenet --profile ci --no-fail-fast \
+            --test simulation_integration --test post_update_probation_commit \
+            --test compile_worker_binary --test binstall_metadata \
+            -E 'binary(post_update_probation_commit) | binary(compile_worker_binary) | binary(binstall_metadata) | test(/version|advertis|floor|native|quic_shadow/)'
