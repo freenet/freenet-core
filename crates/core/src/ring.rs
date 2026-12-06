@@ -119,6 +119,7 @@ pub(crate) use broken_invariants::{
 /// budget is refused before any bytes land.
 pub(crate) use hosting::DiskBudgetExceeded;
 pub(crate) use hosting::EvictedInUseTeardown;
+pub(crate) use hosting::ForwardedGetOutcome;
 /// Hosting-BEGIN attribution: WHY this peer started hosting a contract. Every
 /// production caller of [`Ring::host_contract`] names one.
 pub(crate) use hosting::HostingCause;
@@ -163,6 +164,7 @@ pub(crate) use hosting::hosting_budget_for_ram;
 /// build inputs and run the shadow compare (keystone step-2, #4642).
 pub(crate) use hosting::reconcile;
 pub use hosting::{AccessType, RecordAccessResult};
+pub use hosting::{AdmissionPolicy, DemandOrigin};
 /// Aggregate disk-budget defaults (#4683). `config` resolves the persisted
 /// `hosting-disk-pct` / `max-hosting-disk` defaults from these so the operator-
 /// facing defaults and the in-code sizing math share one source of truth.
@@ -2902,6 +2904,18 @@ impl Ring {
                 });
             }
 
+            let hosting_obs = ring.hosting_observation_snapshot();
+            let eviction_observations_total: u64 = hosting_obs.evictions_by_reason.iter().sum();
+            let forwarded_get_not_hosted_found: u64 = hosting_obs
+                .unhosted_forwarded_get_buckets
+                .iter()
+                .map(|b| b.found)
+                .sum();
+            let forwarded_get_not_hosted_total: u64 = hosting_obs
+                .unhosted_forwarded_get_buckets
+                .iter()
+                .map(|b| b.total())
+                .sum();
             tracing::info!(
                 failure_events = snapshot.failure_events,
                 success_events = snapshot.success_events,
@@ -2954,6 +2968,10 @@ impl Ring {
                     ?snapshot.upstream_computed_vs_stored_comparisons,
                 upstream_computed_vs_stored_divergences =
                     ?snapshot.upstream_computed_vs_stored_divergences,
+                hosting_offer_declined_total = hosting_obs.offer_declined_total,
+                hosting_eviction_observations_total = eviction_observations_total,
+                hosting_forwarded_get_not_hosted_found = forwarded_get_not_hosted_found,
+                hosting_forwarded_get_not_hosted_total = forwarded_get_not_hosted_total,
                 "router_snapshot"
             );
 
@@ -4128,14 +4146,80 @@ impl Ring {
         access_type: AccessType,
         cause: HostingCause,
     ) -> RecordAccessResult {
-        self.hosting_manager
-            .record_contract_access(key, size_bytes, access_type, cause)
+        let origin = DemandOrigin::from_cause_and_access(cause, access_type);
+        self.admit_contract(
+            key,
+            size_bytes,
+            access_type,
+            cause,
+            origin,
+            AdmissionPolicy::Unconditional,
+        )
+    }
+
+    /// Pre-check whether a transit [`AdmissionPolicy::Offer`] for `(key, size_bytes)`
+    /// can be admitted without displacing any subscribed incumbent (#4735, #6636).
+    pub fn would_admit_offer(&self, key: &ContractKey, size_bytes: u64) -> bool {
+        self.hosting_manager.would_admit_offer(key, size_bytes)
+    }
+
+    /// Unified hosting admission chokepoint (#4735, #6636): admits or declines
+    /// a contract according to `policy` and records separate local/transit
+    /// demand origin plus bounded per-contract eviction observations.
+    pub fn admit_contract(
+        &self,
+        key: ContractKey,
+        size_bytes: u64,
+        access_type: AccessType,
+        cause: HostingCause,
+        origin: DemandOrigin,
+        policy: AdmissionPolicy,
+    ) -> RecordAccessResult {
+        let own_loc = self.connection_manager.own_location().location();
+        self.hosting_manager.record_contract_access_with_policy(
+            key,
+            size_bytes,
+            access_type,
+            cause,
+            origin,
+            policy,
+            own_loc,
+        )
+    }
+
+    /// Record a transit hosting offer declined before local storage (#6636).
+    pub(crate) fn record_offer_declined(&self) {
+        self.hosting_manager.record_offer_declined();
+    }
+
+    /// Record a forwarded GET outcome observed at the GET relay boundary (#6636).
+    ///
+    /// Computes this node's ring distance to `instance_id` when own location is
+    /// known; silently skips when own location is not yet established so we
+    /// never fabricate a distance.
+    pub(crate) fn record_forwarded_get_outcome(
+        &self,
+        instance_id: &ContractInstanceId,
+        was_hosted: bool,
+        outcome: ForwardedGetOutcome,
+    ) {
+        if let Some(my_loc) = self.connection_manager.own_location().location() {
+            let dist = my_loc.distance(Location::from(instance_id));
+            self.hosting_manager
+                .record_forwarded_get_outcome(dist.as_f64(), was_hosted, outcome);
+        }
+    }
+
+    /// Snapshot bounded hosting eviction and forwarding observations (#6636).
+    pub(crate) fn hosting_observation_snapshot(&self) -> hosting::HostingObservationSnapshot {
+        self.hosting_manager.observation_snapshot()
     }
 
     /// Record a GET access to a contract in the hosting cache.
     ///
     /// Returns a `RecordAccessResult` indicating whether this was a new addition
     /// and which contracts were evicted (if any).
+    #[cfg(test)]
     pub fn record_get_access(
         &self,
         key: ContractKey,
@@ -5213,6 +5297,20 @@ impl Ring {
         I: IntoIterator<Item = (ContractKey, u64)>,
     {
         self.hosting_manager.seed_disk_tracker_for_test(rows);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_hosting_budget_for_test(&self, budget_bytes: u64) {
+        self.hosting_manager
+            .set_hosting_budget_for_test(budget_bytes);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn hosted_entry_for_test(
+        &self,
+        key: &ContractKey,
+    ) -> Option<hosting::HostedContract> {
+        self.hosting_manager.hosted_entry_for_test(key)
     }
 
     #[cfg(test)]

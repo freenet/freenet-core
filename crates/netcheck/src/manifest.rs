@@ -43,6 +43,11 @@ pub struct ContractRecord {
     pub size: usize,
     /// blake3 of the PUT state; retention GETs verify against this.
     pub state_hash: String,
+    /// When `Some(window)`, this contract is part of an untouched durability
+    /// cohort (#6636) and must only be fetched once when `window` matches
+    /// (never at 0h or earlier windows).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub untouched_window: Option<String>,
 }
 
 impl Manifest {
@@ -236,5 +241,30 @@ mod tests {
             vec![(widest_label, "edge".to_string())],
             "run at widest window upper bound must survive pruning AND remain selectable"
         );
+    }
+
+    #[test]
+    fn manifest_contract_record_untouched_window_defaults_to_none_for_old_manifests() {
+        let id = ContractInstanceId::new([0x42; 32]);
+        let legacy_json = serde_json::json!({
+            "id": id,
+            "label": "small-0",
+            "size": 128,
+            "state_hash": "abc"
+        });
+        let legacy: ContractRecord =
+            serde_json::from_value(legacy_json).expect("legacy manifest record must deserialize");
+        assert_eq!(legacy.untouched_window, None);
+
+        let untouched = ContractRecord {
+            id,
+            label: "untouched-7d".to_string(),
+            size: 128,
+            state_hash: "abc".to_string(),
+            untouched_window: Some("7d".to_string()),
+        };
+        let encoded = serde_json::to_string(&untouched).expect("serialize");
+        let decoded: ContractRecord = serde_json::from_str(&encoded).expect("deserialize");
+        assert_eq!(decoded.untouched_window.as_deref(), Some("7d"));
     }
 }

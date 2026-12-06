@@ -847,6 +847,7 @@ pub(super) async fn finalize_originator_subscribe(
         };
 
     if have_body {
+        ensure_subscribed_contract_hosted(op_manager, key).await;
         super::announce_contract_hosted(op_manager, &key).await;
     }
 
@@ -1145,12 +1146,53 @@ pub(super) async fn finalize_host_subscribe(
     // free a concurrent LOCAL renewal/re-root's dedup slot early and overwrite
     // its retry state → duplicate renewals / masked failures. It is correct only
     // in `finalize_originator_subscribe`, where the originator DID claim the slot.
+    ensure_subscribed_contract_hosted(op_manager, key).await;
     // Announce backstop, gated on have_body. `fetch_contract_if_missing`'s own
     // cache path already announces on a first-time store; `announce_contract_hosted`
     // is one-shot (dedup via `neighbor_hosting.rs`'s `my_contracts` DashSet), so a
-    // duplicate is a no-op — this just guarantees the advert fires even when the
-    // body was already present locally (nothing to trigger the cache-path announce).
+    // duplicate is a no-op; this guarantees the advert fires even when the
+    // body was already present locally.
     super::announce_contract_hosted(op_manager, &key).await;
+}
+
+/// Admit a subscribed contract whose state is already on disk into `HostingCache`
+/// via the shared admission chokepoint (#6636).
+///
+/// Uses `AccessType::Subscribe` / `DemandOrigin::Subscribe` and
+/// `AdmissionPolicy::Unconditional` so subscribe-chain hosts are tracked in
+/// `HostingCache` without fabricating a genuine GET read (`client_read_count`,
+/// `transit_read_count`, `recency_seq`, `last_genuine_access` are untouched).
+async fn ensure_subscribed_contract_hosted(op_manager: &OpManager, key: ContractKey) {
+    if op_manager.ring.is_hosting_contract(&key) {
+        return;
+    }
+    let lookup = op_manager
+        .notify_contract_handler(crate::contract::ContractHandlerEvent::GetQuery {
+            instance_id: *key.id(),
+            return_contract_code: false,
+        })
+        .await;
+    if let Ok(crate::contract::ContractHandlerEvent::GetResponse {
+        response: Ok(crate::contract::StoreResponse {
+            state: Some(state), ..
+        }),
+        ..
+    }) = lookup
+    {
+        crate::operations::admit_hosted_contract(
+            op_manager,
+            key,
+            state.size() as u64,
+            crate::ring::AccessType::Subscribe,
+            crate::ring::HostingCause::SubOpGet,
+            crate::ring::DemandOrigin::Subscribe,
+            crate::ring::AdmissionPolicy::Unconditional,
+            false,
+            false,
+            true,
+        )
+        .await;
+    }
 }
 
 /// Handle a fresh inbound `SubscribeMsg::Unsubscribe` from a peer.
@@ -1542,5 +1584,41 @@ mod messages {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod pr6636_subscribe_admission_tests {
+    use super::*;
+    use crate::operations::route_attempt::driver_test_support::op_manager_with_peers_and_store;
+
+    /// #6636: `ensure_subscribed_contract_hosted` admits an already-on-disk
+    /// subscribed contract into `HostingCache` via `admit_hosted_contract`
+    /// without fabricating GET read demand (`client_read_count == 0`,
+    /// `transit_read_count == 0`, `last_genuine_access == None`).
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn ensure_subscribed_contract_hosted_admits_on_disk_contract_without_fabricating_read_demand()
+     {
+        let (op_manager, _rx, _peers, _guards, store) =
+            op_manager_with_peers_and_store("sub-admit-on-disk", 1).await;
+        let contract = crate::operations::test_utils::make_test_contract(b"sub-on-disk-state");
+        let key = contract.key();
+        *store.lock() = Some((key, WrappedState::new(vec![42u8; 64])));
+        assert!(!op_manager.ring.is_hosting_contract(&key));
+
+        ensure_subscribed_contract_hosted(&op_manager, key).await;
+
+        assert!(
+            op_manager.ring.is_hosting_contract(&key),
+            "subscribed contract with state on disk must be admitted to HostingCache"
+        );
+        let entry = op_manager
+            .ring
+            .hosted_entry_for_test(&key)
+            .expect("entry present in HostingCache");
+        assert_eq!(entry.size_bytes, 64);
+        assert_eq!(entry.client_read_count, 0);
+        assert_eq!(entry.transit_read_count, 0);
+        assert_eq!(entry.last_genuine_access, None);
     }
 }

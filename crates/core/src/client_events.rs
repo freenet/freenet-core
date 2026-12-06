@@ -1463,19 +1463,11 @@ async fn process_open_request(
                             .map(|k| op_manager.ring.is_receiving_updates(k))
                             .unwrap_or(false);
 
-                        // Mark as locally accessed (#3769) and refresh hosting TTL.
-                        if let Some(ref fk) = full_key {
-                            op_manager.ring.mark_local_client_access(fk);
-                            if op_manager.ring.is_hosting_contract(fk) {
-                                op_manager.ring.touch_hosting(fk);
-                            }
-                        }
-
                         // serve-DURING (#4642 R3 piece C): serve immediately when
-                        // this node HAS LOCAL INTEREST in the contract — i.e. it is
-                        // a fresh in-mesh host. `has_local_interest` is true for a
+                        // this node HAS LOCAL INTEREST in the contract (i.e. it is
+                        // a fresh in-mesh host). `has_local_interest` is true for a
                         // demandless every-hop copy (registers `hosting = true`,
-                        // joins anti-entropy — #4744 piece B), a locally-subscribed
+                        // joins anti-entropy, #4744 piece B), a locally-subscribed
                         // copy, or one with a downstream subscriber. This is the
                         // SAME predicate the TERMINUS serve gate uses
                         // (`check_local_with_interest_gate`), replacing the old
@@ -1498,6 +1490,15 @@ async fn process_open_request(
                         ) {
                             let full_key = full_key.unwrap();
                             let state = state.unwrap();
+
+                            // Mark local client access and touch hosting ONLY on
+                            // actual local serve (#6636): calling this before
+                            // `should_serve_local_copy` double-counted `read_count`
+                            // when a local miss fell through to `start_client_get`.
+                            op_manager.ring.mark_local_client_access(&full_key);
+                            if op_manager.ring.is_hosting_contract(&full_key) {
+                                op_manager.ring.touch_hosting(&full_key);
+                            }
 
                             tracing::info!(
                                 client_id = %client_id,

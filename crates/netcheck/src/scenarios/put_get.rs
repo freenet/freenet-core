@@ -278,7 +278,16 @@ async fn put_phase(
 
     eprintln!("netcheck put: run {run_id}");
     let wasm = contracts::compile_contract_wasm(&args.contract_dir)?;
-    let run_contracts = contracts::build_run_contracts(&wasm, &run_id, args.small_contracts)?;
+    let untouched_windows: Vec<&str> = crate::manifest::WINDOWS
+        .iter()
+        .map(|(w, _, _)| *w)
+        .collect();
+    let run_contracts = contracts::build_run_contracts_with_untouched(
+        &wasm,
+        &run_id,
+        args.small_contracts,
+        &untouched_windows,
+    )?;
     let manifest = Manifest::load(&args.manifest)?;
     let retention: Vec<(&'static str, &RunRecord)> = manifest.retention_targets(now);
     eprintln!(
@@ -375,13 +384,18 @@ fn handoff_from(
     }
 }
 
-/// This run's own contracts, then each retention window's, in build order.
+/// This run's own contracts (excluding untouched durability cohorts, which
+/// must have zero reads before their assigned retention window), then each
+/// retention window's contracts, in build order.
 fn get_targets(
     put_ok: &[&contracts::RunContract],
     retention: &[(&'static str, &RunRecord)],
 ) -> Vec<GetTarget> {
     let mut targets = Vec::new();
     for c in put_ok {
+        if c.untouched_window.is_some() {
+            continue;
+        }
         targets.push(GetTarget {
             age: "0h".to_string(),
             label: c.label.clone(),
@@ -392,8 +406,13 @@ fn get_targets(
     }
     for (window, run) in retention {
         for rec in &run.contracts {
+            let age = match rec.untouched_window.as_deref() {
+                None => (*window).to_string(),
+                Some(assigned) if assigned == *window => format!("{window}-untouched"),
+                Some(_) => continue,
+            };
             targets.push(GetTarget {
-                age: window.to_string(),
+                age,
                 label: format!("{}/{}", run.run_id, rec.label),
                 id: rec.id,
                 size: rec.size,
@@ -566,6 +585,7 @@ fn run_record(run_id: String, now: u64, put_ok: &[&contracts::RunContract]) -> O
                 label: c.label.clone(),
                 size: c.state.as_ref().len(),
                 state_hash: blake3::hash(c.state.as_ref()).to_hex().to_string(),
+                untouched_window: c.untouched_window.clone(),
             })
             .collect(),
     })
@@ -1014,6 +1034,7 @@ mod tests {
                     label: label.to_string(),
                     size: c.state.as_ref().len(),
                     state_hash: blake3::hash(c.state.as_ref()).to_hex().to_string(),
+                    untouched_window: None,
                 })
                 .collect(),
         }
@@ -1052,6 +1073,40 @@ mod tests {
             "a 0h target must carry the hash of the state that was PUT"
         );
         assert_eq!(targets[4].state_hash, d7.contracts[0].state_hash);
+    }
+
+    #[test]
+    fn untouched_cohorts_skip_0h_and_non_matching_windows() {
+        let windows = ["24h", "48h", "7d", "15d"];
+        let own = contracts::build_run_contracts_with_untouched(
+            b"not wasm, only hashed",
+            "20261026-040000",
+            1,
+            &windows,
+        )
+        .expect("contracts");
+        let put_ok: Vec<&contracts::RunContract> = own.iter().collect();
+        let rec = run_record("20261019-040000".to_string(), 0, &put_ok).expect("run record");
+
+        let targets = get_targets(&put_ok, &[("24h", &rec), ("7d", &rec)]);
+        let got: Vec<(&str, &str)> = targets
+            .iter()
+            .map(|t| (t.age.as_str(), t.label.as_str()))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                ("0h", "small-0"),
+                ("0h", "large-1MB"),
+                ("24h", "20261019-040000/small-0"),
+                ("24h", "20261019-040000/large-1MB"),
+                ("24h-untouched", "20261019-040000/untouched-24h"),
+                ("7d", "20261019-040000/small-0"),
+                ("7d", "20261019-040000/large-1MB"),
+                ("7d-untouched", "20261019-040000/untouched-7d"),
+            ],
+            "untouched cohorts must never be read at 0h or at any window other than their own"
+        );
     }
 
     #[test]

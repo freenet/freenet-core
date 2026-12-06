@@ -1381,7 +1381,7 @@ async fn run_contract_op_off_loop(
     use delegate_park::{ContractOpKind, ContractOpOutcome};
     match pending.kind {
         ContractOpKind::Get => {
-            let (_tx, rx) = crate::operations::get::op_ctx_task::start_sub_op_get(
+            let (_tx, rx) = crate::operations::get::op_ctx_task::start_delegate_sub_op_get(
                 &op_manager,
                 pending.contract_id,
                 /* return_contract_code */ true,
