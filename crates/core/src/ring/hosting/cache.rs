@@ -1,7 +1,7 @@
 //! Unified hosting cache for contract state caching.
 //!
-//! This module implements a byte-budget aware, **demand-ordered** ("fuel
-//! gauge") cache with TTL protection for hosted contracts. It unifies the
+//! This module implements a byte-budget aware, subscriber-primary hosting cache
+//! for hosted contracts. It unifies the
 //! previously separate `SeedingCache` (now called hosting cache) and
 //! `GetSubscriptionCache` into a single source of truth for which contracts a
 //! peer is hosting.
@@ -41,22 +41,6 @@
 //!    A real GET or PUT (genuine client access) resets `recency_seq`; SUBSCRIBE
 //!    and automatic subscription-renewal traffic do NOT, so renewal cannot keep a
 //!    contract artificially fresh (invariant 3, decision 2026-07-08).
-//!
-//! ## Demoted (telemetry-only) demand machinery
-//!
-//! `keep_score`, `eviction_floor`, `predicted_demand` and `record_abandonment`
-//! (the Greedy-Dual + proximity-prior demand estimator, pieces A3/#4650/#4688)
-//! are **retained but no longer drive eviction**. `predicted_demand` is still
-//! TRAINED, but as of #4830 it is no longer DISPLAYED: the dashboard rendered
-//! it as an eviction ranking it never governed, so it and `keep_score` were
-//! dropped from the dashboard-facing projections. They survive on
-//! `HostedContract` only, driving the `eviction_floor` ratchet, and are
-//! scheduled for deletion in a follow-up once the subscriber-primary policy is
-//! field-validated. Eviction reads NONE of them; it orders by subscriber count and
-//! real GET/PUT recency (see principle 2). `predicted_demand` is still supplied by
-//! the caller (`HostingManager`, which owns the proximity-prior estimator and
-//! the peer's own ring location — see [`super::demand`]) purely so the
-//! estimator keeps training and the dashboard column stays populated.
 
 // NAMING LANDMINE: "cache" throughout this module means HOSTING, not a lesser
 // cache tier. A peer stores a contract because a GET or PUT routed through it, and
@@ -71,7 +55,6 @@ use freenet_stdlib::prelude::{ContractInstanceId, ContractKey};
 use std::time::Duration;
 use tokio::time::Instant;
 
-use super::demand::NEUTRAL_DEMAND;
 use crate::ring::interest::PeerKey;
 use crate::tracing::event_kind::{STATE_SIZE_BUCKET_COUNT, state_size_bucket};
 use crate::util::time_source::TimeSource;
@@ -539,31 +522,19 @@ pub(crate) struct HostingCacheStats {
     pub genuine_access_recency: [u64; GENUINE_ACCESS_RECENCY_BUCKETS],
 }
 
-/// Per-contract Greedy-Dual priority row for the local-peer dashboard.
+/// Per-contract eviction-order row for the local-peer dashboard.
 ///
 /// A dashboard/telemetry row for one hosted contract. Collected under a
 /// single cache read lock by [`HostingCache::eviction_ordered_scores`].
 ///
-/// **`keep_score` and `predicted_demand` do NOT govern retention.** They are
-/// the demoted, telemetry-only Greedy-Dual estimator (see the "Demoted
-/// (telemetry-only) demand machinery" section in this module's docs); eviction
-/// reads neither. Real eviction ordering is [`victim_order`], ascending
+/// Real eviction ordering is [`victim_order`], ascending
 /// `(local_subscription_count, downstream_subscriber_count, recency_seq,
-/// key_bytes)` — of which only `recency_seq` is carried here, because the
+/// key_bytes)`, of which only `recency_seq` is carried here because the
 /// subscriber counts are computed transiently during the sweep and the cache
-/// cannot see them. Present the row accordingly: `recency_seq` is the field
-/// that actually explains this row's position.
+/// cannot see them.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct HostingContractScore {
     pub key: ContractKey,
-    //
-    // `keep_score` / `predicted_demand` deliberately absent from this
-    // projection. `HostedContract` still carries them — they drive the
-    // Greedy-Dual `eviction_floor` ratchet — but nothing consumed the copies
-    // on this row once the dashboard stopped rendering them as an eviction
-    // ranking they never governed (#4830). Re-add only alongside a consumer
-    // that presents them as telemetry.
-    //
     /// Per-contract memory cost (state bytes).
     pub size_bytes: u64,
     /// Read accesses (GET/SUBSCRIBE) observed over this entry's residency.
@@ -643,9 +614,9 @@ pub(crate) struct ReasonRow<'a> {
 /// before this enum nothing recorded it: `EventKind` had no hosting variant and
 /// `network_status` had only a `hosted_contracts` gauge.
 ///
-/// Counted ONLY at the branch that actually begins hosting — the insert arm of
-/// [`HostingCache::record_access_with_demand`] and the insert in
-/// [`HostingCache::load_persisted_entry_with_demand`] — never re-derived by a
+/// Counted ONLY at the branch that actually begins hosting (the insert arm of
+/// [`HostingCache::record_access_with_cause`] and the insert in
+/// [`HostingCache::load_persisted_entry`]), never re-derived by a
 /// caller from `is_new` or from cache-size arithmetic (the
 /// `.claude/rules/bug-prevention-patterns.md` "metric describing a decision"
 /// rule; three wrong counts in a row came from re-derivation).
@@ -849,13 +820,6 @@ pub struct RecordAccessResult {
     /// entry survives to mis-target UPDATE broadcasts or inflate upstream
     /// interest counts (PR #4734 Fix 1).
     pub evicted_in_use_teardown: Vec<EvictedInUseTeardown>,
-    /// Observed read-rate training sample (reads/second) for the accessed
-    /// contract, or `None` when no meaningful rate is available (a seed/PUT, a
-    /// brand-new entry, or a read with zero residency). `HostingManager` pairs
-    /// this with the contract's ring distance and feeds it to the proximity
-    /// prior (`super::demand::ProximityPrior`). Purely a training signal — it
-    /// never affects THIS access's `keep_score`.
-    pub observed_read_rate: Option<f64>,
 }
 
 /// The subscription state `HostingManager::teardown_evicted_in_use_contract`
@@ -917,29 +881,16 @@ pub struct HostedContract {
     /// after it was hosted (#5647). Evicting the entry subtracts exactly this
     /// from the cached total, so the total never drifts from what was charged.
     pub interest_bytes: u64,
-    /// Last time this contract was accessed (via GET/PUT/SUBSCRIBE). Used as the
-    /// restart-reload recency tiebreak (`finalize_loading`) and to age-gate local-
-    /// client renewal; it no longer gates eviction eligibility (the `min_ttl` floor
-    /// was dropped 2026-07-08 — see [`Self::recency_seq`]).
+    /// Last time this contract was accessed (via GET/PUT/SUBSCRIBE). Used to
+    /// age-gate local-client renewal and compute idle age.
     pub last_accessed: Instant,
-    /// Monotonic access sequence number stamped on every access (insert / read /
-    /// seed / touch).
-    ///
-    /// UNUSED, pending deletion: it was the old eviction tiebreak, which the
-    /// subscriber-primary rework (#4642) replaced with [`Self::recency_seq`]
-    /// (real-GET recency). No production reader remains (only a `#[cfg(test)]`
-    /// assertion via the `get()` accessor keeps it from tripping dead-code). It
-    /// is still maintained here to avoid churning the write sites in this PR;
-    /// slated for removal with the rest of the demoted machinery once
-    /// subscriber-primary is field-validated. Do NOT add new readers.
-    pub last_access_seq: u64,
     /// Monotonic access sequence at this entry's most recent **real GET or PUT
     /// access** (genuine client access) — the eviction recency tiebreak among
     /// equal-`(local, downstream)`-subscriber candidates (subscriber-primary
     /// rework, #4642; GET-or-PUT extension 2026-07-08).
     ///
     /// Stamped (to the shared `access_seq` value) by an `AccessType::Get` or
-    /// `AccessType::Put` access, by `touch_with_demand` (a local-cache GET serve),
+    /// `AccessType::Put` access, by `touch` (a local-cache GET serve),
     /// and — reset to the current frontier — at subscription TERMINATION
     /// (`record_abandonment`, so a formerly-subscribed contract is not instantly
     /// evicted for an old last-read accrued while it sat in the subscription tier).
@@ -961,7 +912,7 @@ pub struct HostedContract {
     /// eviction, #4861) can ask "was this contract genuinely read or written
     /// within the cost window?" (`recency_seq` is an ordering, not a clock,
     /// so it cannot answer that). Stamped by GET/PUT in `record_access*`, by
-    /// `touch_with_demand` (local-serve GET), and at subscription TERMINATION
+    /// `touch` (local-serve GET), and at subscription TERMINATION
     /// (`record_abandonment` — the recency clock starts there, invariant 3),
     /// mirroring `recency_seq` exactly. NOT stamped by SUBSCRIBE, renewal, or
     /// UPDATE traffic — a storm contract whose only activity is its own
@@ -970,42 +921,17 @@ pub struct HostedContract {
     /// protects) is not a cost candidate. `None` = never genuinely accessed
     /// this run (SUBSCRIBE-only seeds, restart reloads).
     pub last_genuine_access: Option<Instant>,
-    /// Demand-ordered (Greedy-Dual) priority: `eviction_floor + predicted_demand` captured at the
-    /// last read-demand refresh (or at insert). The over-budget walk evicts the
-    /// entry with the lowest `keep_score` (ties broken by `last_accessed`). A
-    /// read (GET/SUBSCRIBE) recomputes this against the CURRENT `eviction_floor`,
-    /// so recently-requested contracts sit at the frontier while never-requested
-    /// ones fall behind as the floor ratchets up. See the module docs.
-    pub keep_score: f64,
-    /// Per-contract read-demand estimate (reads/second) from the proximity-prior
-    /// estimator, supplied by the caller at insert / read-refresh. Stored so a
-    /// `touch` (which has no estimator access) can recompute `keep_score` from
-    /// the current floor without recomputing the prior. For A3 this is the
-    /// proximity prior only; A4 blends it toward the contract's own observed
-    /// read rate.
-    pub predicted_demand: f64,
     /// Number of read accesses (GET/SUBSCRIBE, including `touch`) observed over
     /// this entry's residency. A PUT is a SEED, not a read, so it does not
-    /// increment this. Drives (a) the observed-rate training sample fed back to
-    /// the proximity prior (`read_count / residency`) and (b) the
-    /// `evictions_of_recently_read` miscalibration counter (`>= 2` = genuine
-    /// repeat demand).
-    ///
-    /// Note: a single client GET of a hosted-but-stale contract can bump this
-    /// twice — once via `touch` (the pre-decision TTL refresh in the client GET
-    /// handler) and once via the network refetch's `record_access(Get)`. This is
-    /// a bounded (2x) over-count on the stale-refetch path only; it slightly
-    /// inflates the trained rate and can make `evictions_of_recently_read` fire
-    /// for a contract read just once. Both are soft, directional signals, so the
-    /// inaccuracy is accepted rather than deduplicated (which would require
-    /// threading GET-request identity through both paths).
+    /// increment this. Drives the `evictions_of_recently_read` miscalibration
+    /// counter (`>= 2` = genuine repeat demand).
     pub read_count: u32,
-    /// When this entry was first inserted. Used with `read_count` to derive an
-    /// observed read-rate training sample for the proximity prior.
+    /// When this entry was first inserted. Used to measure unread age on
+    /// eviction (`evicted_unread_age_secs_sum`).
     pub inserted_at: Instant,
     /// Whether this entry was inserted fresh during THIS process run (a live
     /// `record_access`), as opposed to reloaded from persisted state at startup
-    /// (`load_persisted_entry_with_demand`).
+    /// (`load_persisted_entry`).
     ///
     /// Sole purpose: keep the PUT-durability `evicted_unread_total` falsifier
     /// honest across restarts. A reload resets `read_count` to 0 and
@@ -1042,23 +968,6 @@ pub struct HostedContract {
     /// means the entry is now a recently-abandoned eviction candidate;
     /// `None` means the entry has never been abandoned, or has been
     /// re-accessed since its last abandonment.
-    ///
-    /// The abandonment hook drops the entry's `keep_score` to the current
-    /// `eviction_floor` (stripping its demand credit) so that under budget
-    /// pressure it is evicted before still-active entries, whose `keep_score` is
-    /// `floor + demand`. The proximity prior (`predict`) is strictly positive, so
-    /// an active entry sorts strictly above an abandoned one at the floor; a
-    /// zero-demand tie is unreachable through the estimator (it could only arise
-    /// from an explicit zero handed in by a caller). Once past TTL,
-    /// `evict_over_budget` picks the lowest `keep_score` first. Refreshing the
-    /// entry via a read (`record_access` / `touch`) clears this field and
-    /// restores its `keep_score` to `floor + predicted_demand`.
-    ///
-    /// Idle contracts with no subscribers but recent demand are NOT
-    /// affected: they keep their earned `keep_score`. Only entries that
-    /// were actively in use and then lost all in-use signals get their
-    /// demand credit stripped, since their recency would otherwise keep
-    /// them ahead despite no longer mattering.
     ///
     /// Read by [`Self::idle_age`] so an abandoned contract gets a full
     /// [`IDLE_CONTRACT_TTL`] grace window after its last subscriber leaves,
@@ -1140,18 +1049,10 @@ pub struct HostingCache<T: TimeSource> {
     /// entry's subscriber counts + `recency_seq` (via [`victim_order`]), not from
     /// a separate LRU list, so there is no second structure to keep in sync.
     contracts: crate::util::DecisionHashMap<ContractKey, HostedContract>,
-    /// Monotonic access counter. Incremented on every access (insert / read /
-    /// seed / touch) and stamped onto the entry's `last_access_seq`, giving an
-    /// exact least-recently-accessed tiebreak for eviction that is independent
-    /// of mock-clock granularity.
+    /// Monotonic access counter. Incremented on genuine GET/PUT accesses and
+    /// subscription termination (`recency_seq`), giving a clock-independent
+    /// recency ordering.
     access_seq: u64,
-    /// Greedy-Dual aging value. Monotonically non-decreasing:
-    /// each over-budget eviction ratchets it up to the evicted contract's
-    /// `keep_score`. A read refreshes the read contract's `keep_score` to
-    /// `eviction_floor + predicted_demand`, so the floor is the moving frontier
-    /// that separates still-wanted contracts from stale ones. Measured in
-    /// cache-contention units, not wall-clock.
-    eviction_floor: f64,
     /// Monotonic count of contracts evicted because the cache was over
     /// budget on EITHER axis: the state-byte budget (`current_bytes >
     /// budget_bytes`) or, since #5325, the counted resident-overhead bytes
@@ -1642,7 +1543,6 @@ impl<T: TimeSource> HostingCache<T> {
             current_bytes: 0,
             contracts: Default::default(),
             access_seq: 0,
-            eviction_floor: 0.0,
             budget_evictions_total: 0,
             evictions_of_recently_read_total: 0,
             evicted_unread_total: 0,
@@ -2062,15 +1962,6 @@ impl<T: TimeSource> HostingCache<T> {
                     self.evicted_unread_age_secs_sum =
                         self.evicted_unread_age_secs_sum.saturating_add(age_secs);
                 }
-                // Greedy-Dual aging: ratchet the demoted `eviction_floor`
-                // telemetry up to the victim's `keep_score` (never down). This is
-                // retained for telemetry continuity only — eviction no longer
-                // orders by keep_score/floor (see the module + evict_over_budget
-                // docs); it is scheduled for deletion with the rest of the demand
-                // machinery once subscriber-primary is field-validated (#4642).
-                if entry.keep_score > self.eviction_floor {
-                    self.eviction_floor = entry.keep_score;
-                }
                 evicted.push(EvictedContract {
                     key,
                     write_generation: entry.write_generation,
@@ -2170,60 +2061,23 @@ impl<T: TimeSource> HostingCache<T> {
     where
         G: Fn(&ContractKey) -> (usize, usize),
     {
-        // Neutral demand: the demoted proximity-prior term (telemetry only). The
-        // eviction order is subscriber-primary + real-GET recency regardless.
-        // This wrapper is used by callers that have no demand estimate (and by
-        // the cache's own unit tests); `HostingManager` uses
-        // `record_access_with_demand` to supply the proximity-prior estimate.
-        self.record_access_with_demand(
+        self.record_access_with_cause(
             key,
             size_bytes,
             access_type,
             write_generation,
-            NEUTRAL_DEMAND,
             HostingCause::Other,
             subscriber_counts,
         )
     }
 
-    /// Like [`record_access`](Self::record_access) but with an explicit
-    /// `predicted_demand` for the demoted (telemetry-only) demand estimate.
-    ///
-    /// Semantics by access kind:
-    /// - **New entry (any kind):** inserted with the caller's `predicted_demand`
-    ///   (telemetry). A GET/SUBSCRIBE counts as one read (`read_count = 1`); a
-    ///   PUT is a SEED (`read_count = 0`). A GET or PUT (genuine client access)
-    ///   stamps `recency_seq`; a SUBSCRIBE-only seed leaves it at 0.
-    /// - **Existing entry, GET (real read):** stamp `recency_seq` to the
-    ///   current frontier (this is the eviction recency refresh), bump
-    ///   `read_count`, clear any abandonment, refresh the telemetry
-    ///   `keep_score`. Returns an `observed_read_rate` training sample.
-    /// - **Existing entry, SUBSCRIBE:** counts as a read for `read_count` /
-    ///   telemetry, but does NOT stamp `recency_seq` — a subscription is not a
-    ///   GET/PUT, so it must not refresh eviction recency (renewal traffic would
-    ///   otherwise keep every subscribed contract equally fresh).
-    /// - **Existing entry, PUT (seed only):** refresh recency-of-access/size/
-    ///   generation, the stored `predicted_demand`, AND `recency_seq` (a PUT is
-    ///   genuine client access — invariant 3, decision 2026-07-08), but no read
-    ///   count and no `keep_score` refresh (a PUT is a write, not a read).
-    ///
-    /// `cause` is the hosting ATTRIBUTION (see [`HostingCause`]) and is consumed
-    /// on the not-cached branch only, where it counts a hosting BEGIN. It has no
-    /// effect on eviction, retention, or any returned value: this is
-    /// observability, never policy.
-    // 8 parameters: this is the single hosting-record chokepoint, and each
-    // argument is an independent input the cache cannot derive (identity, size,
-    // access kind, write generation, demand prior, attribution, subscriber
-    // lookup). Bundling them into a struct would only move the same fields
-    // behind one more name at every call site.
-    #[allow(clippy::too_many_arguments)]
-    pub fn record_access_with_demand<G>(
+    /// Record an access to a contract with explicit [`HostingCause`] attribution.
+    pub fn record_access_with_cause<G>(
         &mut self,
         key: ContractKey,
         size_bytes: u64,
         access_type: AccessType,
         write_generation: u64,
-        predicted_demand: f64,
         cause: HostingCause,
         subscriber_counts: G,
     ) -> RecordAccessResult
@@ -2252,15 +2106,11 @@ impl<T: TimeSource> HostingCache<T> {
             existing.persisted_idle_overflow = Duration::ZERO;
             existing.last_persisted_access = Some(now);
             existing.idle_quorum_first_seen = None;
-            existing.last_access_seq = seq;
             existing.access_type = access_type;
             // Refresh the generation snapshot: a re-access is a fresh
             // "I'm hosting this state" assertion, so its captured generation
             // should track the current state-write generation.
             existing.write_generation = write_generation;
-            // Keep the stored demand estimate current so a later `touch`
-            // (which has no estimator access) refreshes against the latest prior.
-            existing.predicted_demand = predicted_demand;
 
             // A real GET or PUT refreshes the eviction recency key (a PUT is
             // genuine client access; SUBSCRIBE/renewal does not). The
@@ -2271,19 +2121,10 @@ impl<T: TimeSource> HostingCache<T> {
                 existing.last_genuine_access = Some(now);
             }
 
-            let observed_read_rate = if is_read {
-                // Read (GET/SUBSCRIBE): count it, clear any abandoned marker,
-                // and refresh the demoted telemetry keep_score.
+            if is_read {
                 existing.read_count = existing.read_count.saturating_add(1);
                 existing.abandoned_at = None;
-                existing.keep_score = self.eviction_floor + predicted_demand;
-                Self::rate_sample(existing.read_count, now, existing.inserted_at)
-            } else {
-                // Seed (PUT) on an existing entry: recency already refreshed above
-                // (genuine client access), but no read count and no telemetry
-                // keep_score refresh (a PUT is a write, not a read).
-                None
-            };
+            }
 
             RecordAccessResult {
                 is_new: false,
@@ -2292,27 +2133,22 @@ impl<T: TimeSource> HostingCache<T> {
                 // Filled by `HostingManager::record_contract_access` after the
                 // teardown loop; empty here (refresh path evicts nothing).
                 evicted_in_use_teardown: Vec::new(),
-                observed_read_rate,
             }
         } else {
             // Not cached - insert the new entry first, then evict over-budget
             // entries. The new entry is passed to `evict_over_budget` as the
             // op-scoped `protected` key, so it is never evicted by this call
-            // (under AtCapacity, which a fresh insert always uses) — the backstop
-            // that replaces the old `min_ttl` age-0 guarantee.
+            // (under AtCapacity, which a fresh insert always uses).
             let contract = HostedContract {
                 size_bytes,
                 interest_bytes: 0,
                 last_accessed: now,
-                last_access_seq: seq,
                 // A real GET or PUT (genuine client access) seeds the eviction
                 // recency key at the current frontier; a SUBSCRIBE-only seed starts
                 // at 0 (never client-accessed), so it sorts to evict first among
                 // zero-subscriber entries.
                 recency_seq: if resets_recency { seq } else { 0 },
                 last_genuine_access: resets_recency.then_some(now),
-                keep_score: self.eviction_floor + predicted_demand,
-                predicted_demand,
                 read_count: if is_read { 1 } else { 0 },
                 inserted_at: now,
                 // Fresh insert this run: a genuine live PUT/GET seed, so it is
@@ -2353,11 +2189,6 @@ impl<T: TimeSource> HostingCache<T> {
             let evicted =
                 self.evict_over_budget(&subscriber_counts, MemoryPressure::AtCapacity, Some(&key));
 
-            // Split into the (key, generation) reclaim list (unchanged external
-            // contract) and the in-use subset the manager must tear down. Under
-            // the subscriber-primary ordering a fresh insert CAN now shed a
-            // subscribed contract as a last resort, so `evicted_in_use` is no
-            // longer always empty here.
             let evicted_in_use: Vec<ContractKey> = evicted
                 .iter()
                 .filter(|e| e.was_in_use)
@@ -2376,23 +2207,8 @@ impl<T: TimeSource> HostingCache<T> {
                 // teardown loop (this layer knows WHICH keys are in-use but not
                 // the peer identities / client counts the manager tears down).
                 evicted_in_use_teardown: Vec::new(),
-                observed_read_rate: None,
             }
         }
-    }
-
-    /// Derive an observed read-rate (reads/second) sample from a contract's
-    /// read count and residency. `None` when residency is non-positive (no
-    /// elapsed time to divide by). Residency is floored at one second so a burst
-    /// of quick reads can't produce an unbounded spike that would dominate the
-    /// proximity-prior fit.
-    fn rate_sample(read_count: u32, now: Instant, inserted_at: Instant) -> Option<f64> {
-        let residency = now.saturating_duration_since(inserted_at);
-        if residency.is_zero() {
-            return None;
-        }
-        let residency_secs = residency.as_secs_f64().max(1.0);
-        Some(read_count as f64 / residency_secs)
     }
 
     /// Mark a contract as accessed by a local client (HTTP/WebSocket).
@@ -2484,69 +2300,21 @@ impl<T: TimeSource> HostingCache<T> {
             .unwrap_or(false)
     }
 
-    /// Touch/refresh a contract's demand without adding it if missing, using an
-    /// explicit freshly-derived `predicted_demand` (the proximity-prior estimate
-    /// for this contract's ring distance).
+    /// Touch/refresh a contract's recency without adding it if missing.
     ///
-    /// Called when a user GET serves a hosted contract from local cache — the
-    /// dominant read path for hot contracts. This is read-demand: it refreshes
-    /// the TTL clock, updates the stored demand estimate to `predicted_demand`,
-    /// floats the contract's `keep_score` back to the frontier
-    /// (`eviction_floor + predicted_demand`), counts the read, and clears any
-    /// abandonment — so actively requested contracts stay in the cache.
-    ///
-    /// Refreshing the stored estimate (rather than reusing the old one) is what
-    /// lets a **restart-loaded entry** — inserted at `NEUTRAL_DEMAND` by
-    /// `load_persisted_entry` because this peer's location was unknown at load —
-    /// pick up the distance prior on its first local-serve read, exactly as
-    /// `record_access_with_demand` already does for the network-refetch path.
-    /// Without this, a persisted entry served only from local cache would sit at
-    /// neutral demand indefinitely and the cold-start distance prior would never
-    /// reach it (the restart-drift this fix closes).
-    ///
-    /// Returns the observed read-rate training sample (`read_count / residency`)
-    /// the same way `record_access_with_demand` does, so the caller
-    /// (`HostingManager::touch_hosting`) can feed the proximity prior from the
-    /// local-serve path too — otherwise the prior would train only on network
-    /// refetches and stay blind to the reads A3 is meant to model. `None` when
-    /// the contract is absent or residency is zero.
-    pub fn touch_with_demand(&mut self, key: &ContractKey, predicted_demand: f64) -> Option<f64> {
-        let floor = self.eviction_floor;
+    /// Called when a user GET serves a hosted contract from local cache.
+    pub fn touch(&mut self, key: &ContractKey) {
         let seq = self.next_seq();
         let now = self.time_source.now();
         if let Some(existing) = self.contracts.get_mut(key) {
             existing.last_accessed = now;
             existing.persisted_idle_overflow = Duration::ZERO;
             existing.idle_quorum_first_seen = None;
-            existing.last_access_seq = seq;
-            // A touch is a local-cache GET serve — a real GET read, so it
-            // refreshes the eviction recency key (unlike SUBSCRIBE/renewal)
-            // and the wall-clock cost-eviction recency guard (#4861).
             existing.recency_seq = seq;
             existing.last_genuine_access = Some(now);
             existing.read_count = existing.read_count.saturating_add(1);
-            // A fresh touch is evidence of demand — clear any abandoned marker,
-            // refresh the stored demand estimate to the caller's freshly-derived
-            // prior, and float the demoted telemetry keep_score to the frontier.
             existing.abandoned_at = None;
-            existing.predicted_demand = predicted_demand;
-            existing.keep_score = floor + predicted_demand;
-            Self::rate_sample(existing.read_count, now, existing.inserted_at)
-        } else {
-            None
         }
-    }
-
-    /// Neutral-path convenience wrapper over
-    /// [`touch_with_demand`](Self::touch_with_demand) that reuses the entry's
-    /// STORED demand estimate (no fresh prior). Production goes through
-    /// `touch_with_demand` (the `HostingManager` supplies the proximity-prior
-    /// estimate); this wrapper serves the cache's own unit tests and any caller
-    /// that has no estimator handy.
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub fn touch(&mut self, key: &ContractKey) -> Option<f64> {
-        let stored = self.contracts.get(key)?.predicted_demand;
-        self.touch_with_demand(key, stored)
     }
 
     /// Mark `key` as recently abandoned and **reset its recency clock** as the
@@ -2571,10 +2339,6 @@ impl<T: TimeSource> HostingCache<T> {
     /// zero-subscriber copies rather than being punished for an old last-read it
     /// accrued while parked in the subscription tier.
     ///
-    /// The demoted telemetry `keep_score` is also dropped to the current
-    /// `eviction_floor`; that field no longer drives eviction (see the module
-    /// docs) and is retained only for the dashboard.
-    ///
     /// No-op when `key` is absent (already evicted). Idempotent: only the FIRST
     /// abandonment (the actual termination) resets recency / marks the timestamp;
     /// a repeat call on an already-abandoned entry leaves it intact. A later
@@ -2585,7 +2349,6 @@ impl<T: TimeSource> HostingCache<T> {
     /// **not** evict the contract immediately; it resets recency and starts the
     /// post-abandonment [`IDLE_CONTRACT_TTL`] grace window.
     pub fn record_abandonment(&mut self, key: &ContractKey) {
-        let floor = self.eviction_floor;
         // Only the first abandonment (the termination transition) acts. Decide
         // before taking the &mut borrow so we can allocate a fresh recency seq.
         let is_termination = self
@@ -2601,17 +2364,12 @@ impl<T: TimeSource> HostingCache<T> {
             existing.abandoned_at = Some(now);
             existing.persisted_idle_overflow = Duration::ZERO;
             existing.idle_quorum_first_seen = None;
-            // Reset the recency clock at termination (see the doc above) so the
-            // formerly-subscribed contract is not instantly evicted for an old
-            // last-read accrued while it sat in the subscription tier. The
-            // wall-clock twin gives the same grace against COST eviction
-            // (#4861): a just-unsubscribed contract gets one cost window
-            // before its update-work cost can make it a candidate.
+            // Reset the recency clock at termination so the formerly-subscribed
+            // contract is not instantly evicted for an old last-read accrued
+            // while it sat in the subscription tier. The wall-clock twin gives
+            // the same grace against COST eviction (#4861).
             existing.recency_seq = seq;
             existing.last_genuine_access = Some(now);
-            // Strip demand credit (demoted telemetry only): drop keep_score to
-            // the frontier.
-            existing.keep_score = floor;
         }
     }
 
@@ -2999,13 +2757,6 @@ impl<T: TimeSource> HostingCache<T> {
         entries.into_iter().map(|(k, _)| k).collect()
     }
 
-    /// The current Greedy-Dual aging value (the eviction floor). Test-only
-    /// introspection for the eviction-floor ratchet.
-    #[cfg(test)]
-    pub fn eviction_floor(&self) -> f64 {
-        self.eviction_floor
-    }
-
     /// Iterate over all hosted contract keys.
     pub fn iter(&self) -> impl Iterator<Item = ContractKey> + '_ {
         self.contracts.keys().cloned()
@@ -3373,21 +3124,10 @@ impl<T: TimeSource> HostingCache<T> {
         self.evict_idle_ttl_confirmed(subscriber_counts, &quorum_met)
     }
 
-    /// Load a contract entry from persisted data during startup, using an
-    /// explicit cold `predicted_demand`.
+    /// Load a contract entry from persisted data during startup.
     ///
-    /// Unlike `record_access`, this uses a pre-computed last_accessed time
-    /// and doesn't evict other contracts (we may be over budget after loading).
-    ///
-    /// A restart-loaded entry has no per-contract read evidence for this run, so
-    /// the **distance prior is its correct cold estimate** — the same estimate a
-    /// fresh contract at that ring distance would receive. The caller
-    /// (`HostingManager`) passes `predict(distance)` when this peer's own location
-    /// is already known at load, and `NEUTRAL_DEMAND` otherwise. At a cold
-    /// restart the location is typically not yet known, so this resolves to
-    /// neutral and the prior is applied lazily on the entry's first read
-    /// (`touch_with_demand` / `record_access_with_demand`); once the location is
-    /// known it seeds the prior at load directly.
+    /// Unlike `record_access`, this uses a pre-computed `last_access_age`
+    /// and does not evict other contracts (we may be over budget after loading).
     ///
     /// # Arguments
     /// * `key` - The contract key
@@ -3395,16 +3135,13 @@ impl<T: TimeSource> HostingCache<T> {
     /// * `access_type` - How the contract was last accessed (GET/PUT/SUBSCRIBE)
     /// * `last_access_age` - How long ago the contract was last accessed
     /// * `local_client_access` - Whether a local client accessed it pre-restart
-    /// * `predicted_demand` - Cold demand estimate (the distance prior, or
-    ///   `NEUTRAL_DEMAND` when this peer's location is unknown at load)
-    pub fn load_persisted_entry_with_demand(
+    pub fn load_persisted_entry(
         &mut self,
         key: ContractKey,
         size_bytes: u64,
         access_type: AccessType,
         last_access_age: Duration,
         local_client_access: bool,
-        predicted_demand: f64,
     ) {
         // Skip if already loaded (shouldn't happen, but defensive)
         if self.contracts.contains_key(&key) {
@@ -3429,63 +3166,24 @@ impl<T: TimeSource> HostingCache<T> {
             size_bytes,
             interest_bytes: 0,
             last_accessed,
-            // Assigned a proper order by `finalize_loading` once all entries are
-            // loaded (sorted by persisted recency). Temporary 0 until then.
-            last_access_seq: 0,
-            // `recency_seq` is a per-run monotonic SEQUENCE number, not a
-            // timestamp, so there is no meaningful pre-restart value to restore:
-            // reloaded entries stay at 0 ("never GET-read since restart") and are
-            // NOT re-stamped by `finalize_loading`. `last_accessed` (from the
-            // persisted age) carries the recency ordering instead; a live GET
-            // after restart re-stamps `recency_seq` to a true value. See
-            // `finalize_loading`.
+            // `recency_seq` is a per-run monotonic sequence number; reloaded
+            // entries stay at 0 ("never GET-read since restart").
             recency_seq: 0,
-            // Restore the genuine-access recency across restart for the
-            // cost-eviction guard (#4903 review round-3 Fix 5, narrowed by the
-            // round-3-final review). `last_genuine_access` is a TIMESTAMP and the
-            // persisted row records the last ACCESS TYPE, so a contract GET-read
-            // within `COST_RATE_MIN_WINDOW` before restart keeps its
-            // cost-eviction protection (invariant 3: a real GET resets recency)
-            // instead of being immediately cost-evictable.
-            //
-            // ONLY `AccessType::Get` is restored, NOT `Put`. On sqlite builds
-            // `StateStorage::store` stamps `access_type = Put` on every state
-            // write (and even on redb, an initial PUT seed is stored with Put
-            // before any read). Keeping Put un-restored preserves invariant 3
-            // against pure-UPDATE storm contracts across restarts; `Get` (0) is
-            // only written by genuine read paths (`record_contract_access` and
-            // `touch_hosting`). SUBSCRIBE is not genuine access either -> None.
+            // Restore genuine-access recency across restart for GET only, NOT Put
+            // (sqlite stamps Put on every state write including UPDATE churn).
             last_genuine_access: match access_type {
                 AccessType::Get => Some(last_accessed),
                 AccessType::Put | AccessType::Subscribe => None,
             },
-            // Loaded entries start at the caller-supplied cold demand (the
-            // distance prior when this peer's location is known at load, else
-            // neutral). The first live read re-scores against the current prior.
-            // `last_accessed` (from the persisted age) is the tiebreak, so among
-            // equal scores the oldest evicts first — the same recency ordering
-            // the old LRU load path produced.
-            keep_score: self.eviction_floor + predicted_demand,
-            predicted_demand,
-            // Reads observed this run start at zero; the persisted access_type
-            // reflects the last pre-restart access, not this run's read count.
+            // Reads observed this run start at zero.
             read_count: 0,
             inserted_at: now,
-            // Reloaded from persistence, NOT seeded this run: excluded from the
-            // unread-seed falsifier so a restart's reset read_count/inserted_at
-            // cannot masquerade as fresh unread seeds dying young.
+            // Reloaded from persistence, NOT seeded this run.
             seeded_this_run: false,
             access_type,
             local_client_access,
             local_client_last_access,
-            // Generation 0 = "no observed writes since restart". The
-            // executor will bump on the next state write, so a re-PUT
-            // after restart will cleanly close the race window against
-            // any concurrent eviction.
             write_generation: 0,
-            // Persisted entries start un-abandoned; an abandonment
-            // transition would be re-observed by the running node if
-            // subscribers fail to re-attach after restart.
             abandoned_at: None,
             persisted_idle_overflow,
             last_persisted_access: None,
@@ -3496,74 +3194,8 @@ impl<T: TimeSource> HostingCache<T> {
         self.cost_eviction_quarantine.remove(key.id());
         self.current_bytes = self.current_bytes.saturating_add(size_bytes);
         // Counted HERE, past the `contains_key` early-return above, so a
-        // duplicate load is not counted as a second begin. The four
-        // `HostingManager` call sites cannot make that distinction — the
-        // early-return is invisible to them — which is precisely why the
-        // increment does not live there.
+        // duplicate load is not counted as a second begin.
         self.note_hosting_begin(HostingCause::StartupRestore);
-    }
-
-    /// Neutral-demand convenience wrapper over
-    /// [`load_persisted_entry_with_demand`](Self::load_persisted_entry_with_demand).
-    /// Production goes through the `_with_demand` form (the `HostingManager`
-    /// supplies the distance prior when its own location is known at load); this
-    /// wrapper serves callers/tests that have no demand estimate.
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub fn load_persisted_entry(
-        &mut self,
-        key: ContractKey,
-        size_bytes: u64,
-        access_type: AccessType,
-        last_access_age: Duration,
-        local_client_access: bool,
-    ) {
-        self.load_persisted_entry_with_demand(
-            key,
-            size_bytes,
-            access_type,
-            last_access_age,
-            local_client_access,
-            NEUTRAL_DEMAND,
-        )
-    }
-
-    /// Finalize bulk loading: assign each loaded entry a general access sequence
-    /// (`last_access_seq`) in persisted-recency order, advancing the running
-    /// access counter past the assigned range so subsequent live accesses keep
-    /// sorting after loaded entries.
-    ///
-    /// It deliberately does NOT stamp `recency_seq` (the eviction recency key):
-    /// persistence records only a generic LAST-ACCESS time, which does not
-    /// distinguish a real GET from a PUT/SUBSCRIBE, so stamping `recency_seq`
-    /// from it would FABRICATE real-GET recency — a never-GET-read PUT seed
-    /// persisted just before restart would then out-survive an entry that had
-    /// genuine GET demand. Instead every reloaded entry keeps `recency_seq == 0`
-    /// (treated as "never GET-read since restart"); a live GET after restart
-    /// re-stamps it to a real value. Reloaded entries therefore tie at the front
-    /// of the eviction order (0), broken by key bytes, until a real GET lifts
-    /// them out — the conservative, non-fabricating choice.
-    ///
-    /// Call this after `load_persisted_entry` calls are complete.
-    pub fn finalize_loading(&mut self) {
-        let now = self.time_source.now();
-        let mut entries: Vec<_> = self
-            .contracts
-            .iter()
-            .map(|(k, v)| (*k, v.idle_age(now)))
-            .collect();
-        // Largest idle_age (oldest) first so `last_access_seq` preserves true
-        // persisted recency even when `checked_sub` underflowed at reload.
-        entries.sort_by(|a, b| {
-            b.1.cmp(&a.1)
-                .then_with(|| a.0.as_bytes().cmp(b.0.as_bytes()))
-        });
-
-        for (key, _) in entries {
-            let seq = self.next_seq();
-            if let Some(entry) = self.contracts.get_mut(&key) {
-                entry.last_access_seq = seq;
-            }
-        }
     }
 }
 
@@ -3654,9 +3286,9 @@ mod tests {
             sites.len(),
             2,
             "expected exactly two `self.contracts.insert(` sites (the \
-             record_access_with_demand insert arm and the \
-             load_persisted_entry_with_demand insert); found {}. A new insert \
-             begins hosting, so it must also call note_hosting_begin — update \
+             record_access_with_cause insert arm and the \
+             load_persisted_entry insert); found {}. A new insert \
+             begins hosting, so it must also call note_hosting_begin: update \
              this pin deliberately once it does.",
             sites.len(),
         );
@@ -3697,12 +3329,11 @@ mod tests {
         let relayed = make_key(1);
         let client = make_key(2);
 
-        cache.record_access_with_demand(
+        cache.record_access_with_cause(
             relayed,
             100,
             AccessType::Put,
             0,
-            NEUTRAL_DEMAND,
             HostingCause::TransitPut,
             |_| (0, 0),
         );
@@ -3710,23 +3341,21 @@ mod tests {
 
         // Same contract again: a REFRESH, not a new hosting decision. The whole
         // point of the counter is that this does not move it.
-        cache.record_access_with_demand(
+        cache.record_access_with_cause(
             relayed,
             100,
             AccessType::Put,
             0,
-            NEUTRAL_DEMAND,
             HostingCause::TransitPut,
             |_| (0, 0),
         );
         // ... and again through a DIFFERENT cause, which must not open a second
         // row for a contract that is already hosted.
-        cache.record_access_with_demand(
+        cache.record_access_with_cause(
             relayed,
             100,
             AccessType::Get,
             0,
-            NEUTRAL_DEMAND,
             HostingCause::ClientGet,
             |_| (0, 0),
         );
@@ -3744,12 +3373,11 @@ mod tests {
         );
 
         // A genuinely new contract, attributed to the cause its caller named.
-        cache.record_access_with_demand(
+        cache.record_access_with_cause(
             client,
             100,
             AccessType::Get,
             0,
-            NEUTRAL_DEMAND,
             HostingCause::ClientGet,
             |_| (0, 0),
         );
@@ -3809,23 +3437,21 @@ mod tests {
 
         // never read, and (after the advance below) genuinely accessed long ago
         let seeded = make_key(1);
-        cache.record_access_with_demand(
+        cache.record_access_with_cause(
             seeded,
             100,
             AccessType::Put,
             0,
-            NEUTRAL_DEMAND,
             HostingCause::TransitPut,
             |_| (0, 0),
         );
         // A SUBSCRIBE-only entry never stamps `last_genuine_access` at all.
         let subscribed_only = make_key(2);
-        cache.record_access_with_demand(
+        cache.record_access_with_cause(
             subscribed_only,
             100,
             AccessType::Subscribe,
             0,
-            NEUTRAL_DEMAND,
             HostingCause::SubOpGet,
             |_| (0, 0),
         );
@@ -3836,12 +3462,11 @@ mod tests {
         // inside the cost window (bucket 0).
         let hot = make_key(3);
         for _ in 0..4 {
-            cache.record_access_with_demand(
+            cache.record_access_with_cause(
                 hot,
                 100,
                 AccessType::Get,
                 0,
-                NEUTRAL_DEMAND,
                 HostingCause::ClientGet,
                 |_| (0, 0),
             );
@@ -3885,22 +3510,20 @@ mod tests {
         let first = make_key(1);
         let second = make_key(2);
 
-        cache.record_access_with_demand(
+        cache.record_access_with_cause(
             first,
             100,
             AccessType::Get,
             0,
-            NEUTRAL_DEMAND,
             HostingCause::ClientGet,
             |_| (0, 0),
         );
         // Budget is exactly one contract wide, so this insert sheds `first`.
-        let result = cache.record_access_with_demand(
+        let result = cache.record_access_with_cause(
             second,
             100,
             AccessType::Get,
             0,
-            NEUTRAL_DEMAND,
             HostingCause::TransitGet,
             |_| (0, 0),
         );
@@ -4219,7 +3842,6 @@ mod tests {
             Duration::from_secs(3600),
             false,
         );
-        cache.finalize_loading();
 
         let axes = [cost_axis(
             100_000.0,
@@ -4277,7 +3899,6 @@ mod tests {
             Duration::from_secs(60),
             false,
         );
-        cache.finalize_loading();
 
         let axes = [cost_axis(
             100_000.0,
@@ -4339,7 +3960,6 @@ mod tests {
             Duration::from_secs(1),
             false,
         );
-        cache.finalize_loading();
 
         let axes = [cost_axis(
             100_000.0,
@@ -4848,7 +4468,6 @@ mod tests {
         let after = cache.get(&key).unwrap();
         assert_eq!(after.size_bytes, 400);
         assert_eq!(after.recency_seq, before.recency_seq);
-        assert_eq!(after.last_access_seq, before.last_access_seq);
         assert_eq!(after.last_accessed, before.last_accessed);
         assert_eq!(after.last_genuine_access, before.last_genuine_access);
         assert_eq!(after.access_type, before.access_type);
@@ -5074,45 +4693,6 @@ mod tests {
     // Dashboard eviction-eligibility is now "not in use" only; that half is
     // covered by `HostingManager::is_eviction_eligible` tests in hosting.rs.
 
-    // --- Recently-abandoned priority (demand-credit strip) ---
-
-    // Superseded by subscriber-primary eviction rework (#4642, PR-1): eviction
-    // now orders by (subscriber_count, real-GET recency); demand/distance/
-    // abandonment no longer drive eviction order. Retained as historical
-    // documentation of the demoted demand machinery.
-    #[ignore]
-    #[test]
-    fn test_record_abandonment_moves_entry_to_eviction_front() {
-        let (mut cache, _) = make_cache(1000);
-        let key1 = make_key(1);
-        let key2 = make_key(2);
-        let key3 = make_key(3);
-
-        // Equal (neutral) demand -> equal keep_score; eviction order is by
-        // access sequence: key1, key2, key3.
-        cache.record_access(key1, 100, AccessType::Get, 0, |_| (0, 0));
-        cache.record_access(key2, 100, AccessType::Get, 0, |_| (0, 0));
-        cache.record_access(key3, 100, AccessType::Get, 0, |_| (0, 0));
-        assert_eq!(cache.keys_eviction_order(), vec![key1, key2, key3]);
-
-        // Abandon key3 — the most recently used — and its keep_score drops to
-        // the floor (below the still-credited key1/key2), so it jumps to the
-        // FRONT of the eviction order so budget pressure sees it first.
-        cache.record_abandonment(&key3);
-        assert_eq!(cache.keys_eviction_order(), vec![key3, key1, key2]);
-
-        let info = cache.get(&key3).unwrap();
-        assert!(
-            info.abandoned_at.is_some(),
-            "Abandonment must record a timestamp"
-        );
-        assert_eq!(
-            info.keep_score,
-            cache.eviction_floor(),
-            "abandonment must strip demand credit to the floor"
-        );
-    }
-
     /// Decision 3 (invariant 3, 2026-07-08): the recency clock starts at
     /// subscription TERMINATION. `record_abandonment` (the termination hook) resets
     /// the contract's `recency_seq` to the current frontier, so a formerly-
@@ -5213,47 +4793,6 @@ mod tests {
             cache.get(&key).unwrap().abandoned_at.is_none(),
             "touch must clear abandoned_at"
         );
-    }
-
-    // Superseded by subscriber-primary eviction rework (#4642, PR-1): eviction
-    // now orders by (subscriber_count, real-GET recency); demand/distance/
-    // abandonment no longer drive eviction order. Retained as historical
-    // documentation of the demoted demand machinery.
-    #[ignore]
-    #[test]
-    fn test_abandoned_entry_evicted_before_active_under_pressure() {
-        // Two entries, 100 bytes each, budget 200. Adding a third
-        // pushes the cache 100 bytes over budget. Both existing entries
-        // are past TTL. Without the abandonment bump key1 (oldest)
-        // evicts; with the bump key2 (abandoned-and-bumped) evicts
-        // even though key1 is older.
-        let (mut cache, time) = make_cache(200);
-        let key1 = make_key(1);
-        let key2 = make_key(2);
-        let key3 = make_key(3);
-
-        cache.record_access(key1, 100, AccessType::Get, 0, |_| (0, 0));
-        cache.record_access(key2, 100, AccessType::Get, 0, |_| (0, 0));
-
-        // key2 is abandoned (latest in use, just lost its subscribers).
-        cache.record_abandonment(&key2);
-
-        // Both past TTL.
-        time.advance_time(Duration::from_secs(61));
-
-        // Insert key3: now over budget, must evict one. The abandoned
-        // bucket means key2 goes first, even though key1 is the older
-        // entry by `last_accessed`.
-        let result = cache.record_access(key3, 100, AccessType::Get, 0, |_| (0, 0));
-        assert!(result.is_new);
-        assert_eq!(
-            result.evicted,
-            vec![(key2, 0)],
-            "abandoned entry must evict first"
-        );
-        assert!(cache.contains(&key1));
-        assert!(!cache.contains(&key2));
-        assert!(cache.contains(&key3));
     }
 
     #[test]
@@ -6100,7 +5639,6 @@ mod tests {
             let key = make_key_u32(i);
             cache.load_persisted_entry(key, 10, AccessType::Get, Duration::from_secs(0), false);
         }
-        cache.finalize_loading();
         assert_eq!(
             cache.stats().contract_count,
             20,
@@ -6153,7 +5691,6 @@ mod tests {
             let key = make_key_u32(i);
             cache.load_persisted_entry(key, 10, AccessType::Get, Duration::from_secs(0), false);
         }
-        cache.finalize_loading();
         assert_eq!(cache.stats().contract_count, 1057);
 
         // The dangerous instant: the very first sweep immediately after
@@ -6202,7 +5739,6 @@ mod tests {
             let key = make_key_u32(i);
             cache.load_persisted_entry(key, 10, AccessType::Get, Duration::from_secs(0), false);
         }
-        cache.finalize_loading();
         assert_eq!(cache.stats().contract_count, 8);
 
         // Sweep 1: byte pressure has NO sustained gate, so it acts
@@ -6484,7 +6020,6 @@ mod tests {
         // cannot key on access_type instead of the explicit marker.) A reloaded
         // entry has recency_seq 0, so it is the first eviction candidate.
         cache.load_persisted_entry(key1, 100, AccessType::Put, Duration::from_secs(1), false);
-        cache.finalize_loading();
         assert!(cache.contains(&key1));
         assert_eq!(cache.stats().evicted_unread_total, 0);
 
@@ -6537,7 +6072,6 @@ mod tests {
             Duration::from_secs(10),
             false,
         );
-        cache.finalize_loading();
 
         assert_eq!(
             cache.get(&put_seed).unwrap().recency_seq,
@@ -6559,418 +6093,24 @@ mod tests {
         );
     }
 
-    // --- Demand-ordered (Greedy-Dual) eviction (A3) ---
-
-    /// `keep_score` is `eviction_floor + predicted_demand` on insert, and a read
-    /// refreshes it to the CURRENT floor + demand. Since the floor only rises,
-    /// a repeatedly-read contract's keep_score climbs while an untouched one's
-    /// stays put.
+    /// A PUT is a SEED, not a read: on an existing entry it must NOT bump `read_count`.
     #[test]
-    fn fuel_gauge_keep_score_set_on_insert_and_refreshed_on_read() {
+    fn put_seeds_but_earns_no_read_count() {
         let (mut cache, _) = make_cache(10_000);
         let key = make_key(1);
 
-        // Insert at floor 0 with demand 3.0 -> keep_score 3.0.
-        cache.record_access_with_demand(
-            key,
-            100,
-            AccessType::Get,
-            0,
-            3.0,
-            HostingCause::Other,
-            |_| (0, 0),
-        );
-        assert_eq!(cache.get(&key).unwrap().keep_score, 3.0);
-        assert_eq!(cache.get(&key).unwrap().predicted_demand, 3.0);
-        assert_eq!(cache.get(&key).unwrap().read_count, 1);
-
-        // A read with a new demand estimate refreshes keep_score = floor + demand.
-        cache.record_access_with_demand(
-            key,
-            100,
-            AccessType::Get,
-            0,
-            5.0,
-            HostingCause::Other,
-            |_| (0, 0),
-        );
-        assert_eq!(cache.get(&key).unwrap().keep_score, 5.0);
-        assert_eq!(cache.get(&key).unwrap().read_count, 2);
-    }
-
-    /// Pure demand-ordering: a higher-demand contract survives even when a
-    /// lower-demand one was inserted MORE recently — demand beats recency.
-    // Superseded by subscriber-primary eviction rework (#4642, PR-1): eviction
-    // now orders by (subscriber_count, real-GET recency); demand/distance/
-    // abandonment no longer drive eviction order. Retained as historical
-    // documentation of the demoted demand machinery.
-    #[ignore]
-    #[test]
-    fn fuel_gauge_evicts_lowest_demand_not_lru() {
-        let (mut cache, time) = make_cache(200);
-        let high = make_key(1);
-        let low = make_key(2);
-        let trigger = make_key(3);
-
-        // `high` inserted first (older) with strong demand; `low` inserted after
-        // with weak demand. A recency-only (LRU) policy would evict `high`.
-        cache.record_access_with_demand(
-            high,
-            100,
-            AccessType::Get,
-            0,
-            10.0,
-            HostingCause::Other,
-            |_| (0, 0),
-        );
-        cache.record_access_with_demand(
-            low,
-            100,
-            AccessType::Get,
-            0,
-            1.0,
-            HostingCause::Other,
-            |_| (0, 0),
-        );
-        assert_eq!(cache.current_bytes(), 200);
-
-        time.advance_time(Duration::from_secs(61));
-
-        // Over-budget insert must evict the LOWEST keep_score (`low`), not the
-        // oldest (`high`).
-        let result = cache.record_access_with_demand(
-            trigger,
-            100,
-            AccessType::Get,
-            0,
-            1.0,
-            HostingCause::Other,
-            |_| (0, 0),
-        );
-        assert_eq!(
-            result.evicted,
-            vec![(low, 0)],
-            "lowest-demand contract must evict, not the least-recently-used one"
-        );
-        assert!(cache.contains(&high), "high-demand contract must survive");
-        assert!(!cache.contains(&low));
-    }
-
-    /// Cold-start ordering: with ZERO observed samples, two contracts at
-    /// different ring distances are separated purely by the analytic distance
-    /// prior, so under budget pressure the NEAR-key contract out-survives the
-    /// FAR-key one. This pins the intended cold-start eviction ordering that the
-    /// distance prior exists to produce (the restart-drift / under-retention fix)
-    /// AND documents the accepted demand-blind tradeoff behaviorally: because
-    /// neither contract has any per-contract read evidence yet (A4 is deferred),
-    /// a FAR-but-GET-hot contract could likewise be out-scored by an unread NEAR
-    /// one once past `min_ttl` — bounded by `min_ttl`, resolved when A4 lands.
-    // Superseded by subscriber-primary eviction rework (#4642, PR-1): eviction
-    // now orders by (subscriber_count, real-GET recency); demand/distance/
-    // abandonment no longer drive eviction order. Retained as historical
-    // documentation of the demoted demand machinery.
-    #[ignore]
-    #[test]
-    fn fuel_gauge_cold_start_keeps_near_key_over_far_key() {
-        // The demand values come straight from the cold estimator (no samples),
-        // so this exercises the real distance prior rather than hand-picked
-        // magic numbers.
-        let prior = super::super::demand::ProximityPrior::new();
-        assert_eq!(prior.len(), 0, "cold estimator has no samples");
-        let near_demand = prior.predict(0.02); // near this peer's key
-        let far_demand = prior.predict(0.45); // far from the key
-        assert!(
-            near_demand > far_demand,
-            "cold distance prior must slope down: near={near_demand}, far={far_demand}"
-        );
-
-        // Budget for exactly two 100-byte contracts.
-        let (mut cache, time) = make_cache(200);
-        let near = make_key(1);
-        let far = make_key(2);
-        let trigger = make_key(3);
-
-        // Insert both cold (zero samples), scored only by the distance prior.
-        cache.record_access_with_demand(
-            near,
-            100,
-            AccessType::Get,
-            0,
-            near_demand,
-            HostingCause::Other,
-            |_| (0, 0),
-        );
-        cache.record_access_with_demand(
-            far,
-            100,
-            AccessType::Get,
-            0,
-            far_demand,
-            HostingCause::Other,
-            |_| (0, 0),
-        );
-        assert_eq!(cache.current_bytes(), 200);
-        assert!(
-            cache.get(&near).unwrap().keep_score > cache.get(&far).unwrap().keep_score,
-            "near-key contract must carry more cold demand credit than far-key"
-        );
-
-        // Age both past min_ttl so they are eviction-eligible; the trigger is
-        // age-0 and cannot be evicted by its own insert.
-        time.advance_time(Duration::from_secs(61));
-
-        let result = cache.record_access_with_demand(
-            trigger,
-            100,
-            AccessType::Get,
-            0,
-            NEUTRAL_DEMAND,
-            HostingCause::Other,
-            |_| (0, 0),
-        );
-        assert_eq!(
-            result.evicted,
-            vec![(far, 0)],
-            "cold start must evict the FAR-key contract (lower distance prior) first"
-        );
-        assert!(
-            cache.contains(&near),
-            "the NEAR-key contract out-survives the FAR-key one at cold start"
-        );
-        assert!(!cache.contains(&far));
-    }
-
-    /// The #4338 check at the cache level, written to actually DISCRIMINATE
-    /// demand-ordering from recency: a repeatedly-read HIGH-demand contract (a
-    /// River room) survives eviction against a NEWER low-demand junk contract
-    /// even though the room is past TTL and is the *least-recently-accessed* of
-    /// the two. Byte-LRU-with-TTL evicts the oldest past-TTL entry, so it would
-    /// evict the room here — this test fails under that policy and passes only
-    /// because eviction is ordered by `keep_score` (demand), not recency.
-    ///
-    /// Note the discrimination comes from NON-UNIFORM demand, not the floor
-    /// alone: with uniform demand `keep_score = eviction_floor_at_last_refresh +
-    /// constant` is monotone in refresh time (the floor only rises), i.e.
-    /// identical to LRU ordering. The Greedy-Dual floor supplies aging, but the
-    /// demand term is what lets an older contract outrank a newer one.
-    // Superseded by subscriber-primary eviction rework (#4642, PR-1): eviction
-    // now orders by (subscriber_count, real-GET recency); demand/distance/
-    // abandonment no longer drive eviction order. Retained as historical
-    // documentation of the demoted demand machinery.
-    //
-    // Specifically, the #4338 "a repeatedly-read contract survives junk" guard
-    // is INTENTIONALLY removed, not accidentally dropped (Ian, 2026-07):
-    // frequency protection for UNSUBSCRIBED contracts is gone — the tiebreak is
-    // RECENCY-ONLY (time since the last real GET), with no per-contract
-    // read-frequency signal. In the demand-driven model, real demand is
-    // expressed by SUBSCRIBING, which pins the contract; a "heavily-read but
-    // never-subscribed" contract is transient-by-design cruft, so it is not
-    // protected against eviction by re-reads alone. See
-    // docs/design/demand-driven-hosting.md §9 (Piece A).
-    #[ignore]
-    #[test]
-    fn fuel_gauge_keeps_repeatedly_read_contract_over_junk() {
-        // Budget for two 100-byte contracts.
-        let (mut cache, time) = make_cache(200);
-        let room = make_key(1); // the "River room": repeatedly read, high demand
-        let junk = make_key(2); // never re-read, low demand, inserted LATER
-        let trigger = make_key(3);
-
-        // Seed the room with strong demand, then read it repeatedly (simulating
-        // recurring GETs). These reads are the room's LAST accesses.
-        cache.record_access_with_demand(
-            room,
-            100,
-            AccessType::Get,
-            0,
-            10.0,
-            HostingCause::Other,
-            |_| (0, 0),
-        );
-        for _ in 0..3 {
-            time.advance_time(Duration::from_secs(5));
-            cache.touch(&room);
-        }
-
-        // Junk arrives AFTER the room's last read, so junk is the more-recently-
-        // accessed entry — and carries weak demand.
-        time.advance_time(Duration::from_secs(5));
-        cache.record_access_with_demand(
-            junk,
-            100,
-            AccessType::Get,
-            0,
-            1.0,
-            HostingCause::Other,
-            |_| (0, 0),
-        );
-
-        // Advance so BOTH are past TTL and eviction-eligible; the room, last read
-        // 5s before junk, is the least-recently-accessed of the two.
-        time.advance_time(Duration::from_secs(61));
-
-        // Make the discrimination explicit and checked, not just asserted in
-        // prose: the room is LRU-older yet carries more demand credit.
-        let room_entry = cache.get(&room).expect("room hosted");
-        let junk_entry = cache.get(&junk).expect("junk hosted");
-        assert!(
-            room_entry.last_access_seq < junk_entry.last_access_seq,
-            "room must be the least-recently-accessed of the two, so recency \
-             alone (byte-LRU) would evict it first"
-        );
-        assert!(
-            room_entry.keep_score > junk_entry.keep_score,
-            "room must carry more demand credit than junk ({} vs {})",
-            room_entry.keep_score,
-            junk_entry.keep_score,
-        );
-
-        // Over-budget insert: the fuel gauge evicts the lowest keep_score (junk).
-        // Byte-LRU-with-TTL would instead evict the room (the oldest past-TTL
-        // entry) — so this assertion is what fails under a recency-only policy.
-        let result = cache.record_access_with_demand(
-            trigger,
-            100,
-            AccessType::Get,
-            0,
-            1.0,
-            HostingCause::Other,
-            |_| (0, 0),
-        );
-        assert_eq!(
-            result.evicted,
-            vec![(junk, 0)],
-            "low-demand junk must evict, NOT the older-but-high-demand room"
-        );
-        assert!(
-            cache.contains(&room),
-            "the repeatedly-read high-demand room survives even though it is the \
-             least-recently-accessed past-TTL entry (byte-LRU would have evicted it)"
-        );
-        assert!(!cache.contains(&junk));
-        // The room (read_count >= 2) was never a victim, so no repeat-demand
-        // eviction is recorded (junk, read once, does not count).
-        assert_eq!(
-            cache.stats().evictions_of_recently_read_total,
-            0,
-            "a repeatedly-read contract must never be evicted (no miscalibration)"
-        );
-    }
-
-    /// The `eviction_floor` ratchets up to each evicted contract's `keep_score`
-    /// and never decreases (Greedy-Dual aging).
-    #[test]
-    fn eviction_floor_ratchets_up_on_eviction() {
-        let (mut cache, time) = make_cache(100);
-        assert_eq!(cache.eviction_floor(), 0.0);
-
-        // Insert a demand-7 contract, let it age, then evict it via an
-        // over-budget insert; the floor must climb to 7.
-        let a = make_key(1);
-        cache.record_access_with_demand(
-            a,
-            100,
-            AccessType::Get,
-            0,
-            7.0,
-            HostingCause::Other,
-            |_| (0, 0),
-        );
-        time.advance_time(Duration::from_secs(61));
-        let b = make_key(2);
-        let r = cache.record_access_with_demand(
-            b,
-            100,
-            AccessType::Get,
-            0,
-            2.0,
-            HostingCause::Other,
-            |_| (0, 0),
-        );
-        assert_eq!(r.evicted, vec![(a, 0)]);
-        assert_eq!(
-            cache.eviction_floor(),
-            7.0,
-            "floor ratchets to evicted score"
-        );
-
-        // b's keep_score was floor(0)+2 = 2 at insert; a later eviction of a
-        // lower-scored victim must not drop the floor below 7.
-        time.advance_time(Duration::from_secs(61));
-        let c = make_key(3);
-        let r = cache.record_access_with_demand(
-            c,
-            100,
-            AccessType::Get,
-            0,
-            1.0,
-            HostingCause::Other,
-            |_| (0, 0),
-        );
-        assert_eq!(r.evicted, vec![(b, 0)], "b (keep_score 2) evicts");
-        assert_eq!(
-            cache.eviction_floor(),
-            7.0,
-            "floor must not drop below its high-water mark"
-        );
-    }
-
-    /// A PUT is a SEED, not read-demand: on an existing entry it must NOT bump
-    /// `read_count` or refresh `keep_score` to the frontier, so a repeatedly-PUT
-    /// contract cannot outrank a repeatedly-GET one.
-    #[test]
-    fn put_seeds_but_earns_no_read_demand_credit() {
-        let (mut cache, _) = make_cache(10_000);
-        let key = make_key(1);
-
-        // Seed via PUT: keep_score = floor(0) + demand, read_count 0.
-        cache.record_access_with_demand(
-            key,
-            100,
-            AccessType::Put,
-            0,
-            2.0,
-            HostingCause::Other,
-            |_| (0, 0),
-        );
+        cache.record_access(key, 100, AccessType::Put, 0, |_| (0, 0));
         assert_eq!(cache.get(&key).unwrap().read_count, 0, "PUT is not a read");
-        let seed_score = cache.get(&key).unwrap().keep_score;
-        assert_eq!(seed_score, 2.0);
 
-        // Manually raise the floor by evicting something else would be indirect;
-        // instead assert that a re-PUT does NOT refresh keep_score or read_count.
-        cache.record_access_with_demand(
-            key,
-            100,
-            AccessType::Put,
-            0,
-            9.0,
-            HostingCause::Other,
-            |_| (0, 0),
-        );
+        cache.record_access(key, 100, AccessType::Put, 0, |_| (0, 0));
         assert_eq!(
             cache.get(&key).unwrap().read_count,
             0,
             "re-PUT must not count as a read"
         );
-        assert_eq!(
-            cache.get(&key).unwrap().keep_score,
-            seed_score,
-            "re-PUT (seed) must not refresh keep_score to the frontier"
-        );
 
-        // A GET, by contrast, IS read-demand and refreshes both.
-        cache.record_access_with_demand(
-            key,
-            100,
-            AccessType::Get,
-            0,
-            9.0,
-            HostingCause::Other,
-            |_| (0, 0),
-        );
+        cache.record_access(key, 100, AccessType::Get, 0, |_| (0, 0));
         assert_eq!(cache.get(&key).unwrap().read_count, 1);
-        assert_eq!(cache.get(&key).unwrap().keep_score, 9.0);
     }
 
     /// The recently-read eviction counter fires only for victims with genuine
@@ -6984,17 +6124,8 @@ mod tests {
         cache.record_access(read_twice, 100, AccessType::Get, 0, |_| (0, 0));
         cache.touch(&read_twice); // second read -> read_count 2
         time.advance_time(Duration::from_secs(61));
-        // Evict it by inserting a higher-demand junk (so read_twice is the victim).
         let junk = make_key(2);
-        let r = cache.record_access_with_demand(
-            junk,
-            100,
-            AccessType::Get,
-            0,
-            5.0,
-            HostingCause::Other,
-            |_| (0, 0),
-        );
+        let r = cache.record_access(junk, 100, AccessType::Get, 0, |_| (0, 0));
         assert_eq!(r.evicted, vec![(read_twice, 0)]);
         assert_eq!(
             cache.stats().evictions_of_recently_read_total,
@@ -7005,16 +6136,7 @@ mod tests {
         // Now evict the junk seed (read_count 1) -> must NOT increment.
         time.advance_time(Duration::from_secs(61));
         let seed = make_key(3);
-        // junk currently has demand 5 (>seed's), so make the new one higher.
-        let r = cache.record_access_with_demand(
-            seed,
-            100,
-            AccessType::Get,
-            0,
-            9.0,
-            HostingCause::Other,
-            |_| (0, 0),
-        );
+        let r = cache.record_access(seed, 100, AccessType::Get, 0, |_| (0, 0));
         assert_eq!(r.evicted, vec![(junk, 0)], "junk (read once) evicts");
         assert_eq!(
             cache.stats().evictions_of_recently_read_total,
@@ -7025,49 +6147,21 @@ mod tests {
 
     /// A subscribed contract is ordered LAST, so when only ONE eviction is needed
     /// to get back under budget a zero-subscriber contract is shed and the
-    /// subscribed one survives — even though its `keep_score` is the lowest and it
-    /// is past TTL. (Subscriber-primary ordering dominates demand ordering; the
-    /// subscribed contract is NOT hard-pinned — see
-    /// `evict_all_subscribed_sheds_fewest_as_last_resort` for the last-resort shed.)
+    /// subscribed one survives.
     #[test]
     fn subscribed_contract_ordered_last_survives_while_zero_sub_evicted() {
         let (mut cache, time) = make_cache(200);
-        let subscribed = make_key(1); // lowest demand, but subscribed
+        let subscribed = make_key(1);
         let other = make_key(2);
         let trigger = make_key(3);
 
-        cache.record_access_with_demand(
-            subscribed,
-            100,
-            AccessType::Get,
-            0,
-            0.1,
-            HostingCause::Other,
-            |_| (0, 0),
-        );
-        cache.record_access_with_demand(
-            other,
-            100,
-            AccessType::Get,
-            0,
-            5.0,
-            HostingCause::Other,
-            |_| (0, 0),
-        );
+        cache.record_access(subscribed, 100, AccessType::Get, 0, |_| (0, 0));
+        cache.record_access(other, 100, AccessType::Get, 0, |_| (0, 0));
         time.advance_time(Duration::from_secs(61));
 
-        // Over budget by one entry: `subscribed` has the lowest keep_score and a
-        // naive demand order would evict it first, but it is downstream-subscribed
-        // so it sorts LAST — the zero-subscriber `other` is shed instead.
-        let result = cache.record_access_with_demand(
-            trigger,
-            100,
-            AccessType::Get,
-            0,
-            5.0,
-            HostingCause::Other,
-            |k| (0, (*k == subscribed) as usize),
-        );
+        let result = cache.record_access(trigger, 100, AccessType::Get, 0, |k| {
+            (0, (*k == subscribed) as usize)
+        });
         assert_eq!(
             result.evicted,
             vec![(other, 0)],
@@ -7431,13 +6525,12 @@ mod tests {
         let (mut cache, time) = make_cache(10_000);
         let key = make_key(2);
         // Persisted contract already past IDLE_CONTRACT_TTL when loaded at startup (t=0).
-        cache.load_persisted_entry_with_demand(
+        cache.load_persisted_entry(
             key,
             256,
             AccessType::Put,
             IDLE_CONTRACT_TTL + Duration::from_secs(24 * 3600),
             false,
-            NEUTRAL_DEMAND,
         );
 
         // Before IDLE_EVICTION_STARTUP_GRACE: zero evictions and quorum not armed.
@@ -7507,13 +6600,12 @@ mod tests {
             k_abandoned,
             k_idle,
         ] {
-            cache.load_persisted_entry_with_demand(
+            cache.load_persisted_entry(
                 k,
                 100,
                 AccessType::Put,
                 IDLE_CONTRACT_TTL + Duration::from_secs(24 * 3600),
                 false,
-                NEUTRAL_DEMAND,
             );
         }
 
@@ -7607,13 +6699,12 @@ mod tests {
 
         // 1. Partial overflow (< IDLE_CONTRACT_TTL) accumulates with live time.
         let k_partial = make_key(24);
-        cache.load_persisted_entry_with_demand(
+        cache.load_persisted_entry(
             k_partial,
             128,
             AccessType::Put,
             IDLE_CONTRACT_TTL - Duration::from_secs(3600),
             false,
-            NEUTRAL_DEMAND,
         );
         time.advance_time(Duration::from_secs(3599));
         assert!(cache.evict_idle_ttl(&|_| (0, 0), &|_| 2).is_empty());
@@ -7634,13 +6725,12 @@ mod tests {
         //    is protected for SUBSCRIPTION_LEASE_DURATION (8m) and eligible once
         //    the 8m lease expires (proving lines checking local_client_last_access).
         let k_reloaded_local = make_key(25);
-        cache.load_persisted_entry_with_demand(
+        cache.load_persisted_entry(
             k_reloaded_local,
             128,
             AccessType::Get,
             IDLE_CONTRACT_TTL + Duration::from_secs(6 * 3600),
             true,
-            NEUTRAL_DEMAND,
         );
         time.advance_time(
             crate::ring::hosting::SUBSCRIPTION_LEASE_DURATION - Duration::from_secs(1),
@@ -7675,13 +6765,12 @@ mod tests {
         //    advance clock past IDLE_CONTRACT_TTL + 6h uptime first so `checked_sub` succeeds.
         time.advance_time(IDLE_CONTRACT_TTL + Duration::from_secs(6 * 3600));
         let k_no_overflow = make_key(26);
-        cache.load_persisted_entry_with_demand(
+        cache.load_persisted_entry(
             k_no_overflow,
             128,
             AccessType::Put,
             IDLE_CONTRACT_TTL + Duration::from_secs(3600),
             false,
-            NEUTRAL_DEMAND,
         );
         assert_eq!(
             cache.get(&k_no_overflow).unwrap().persisted_idle_overflow,
@@ -7696,13 +6785,12 @@ mod tests {
         // 4. Live `mark_local_client_access` protects for full IDLE_CONTRACT_TTL
         //    and evicts once IDLE_CONTRACT_TTL + confirmation window elapses.
         let k_live_local = make_key(27);
-        cache.load_persisted_entry_with_demand(
+        cache.load_persisted_entry(
             k_live_local,
             128,
             AccessType::Get,
             IDLE_CONTRACT_TTL + Duration::from_secs(6 * 3600),
             true,
-            NEUTRAL_DEMAND,
         );
         cache.mark_local_client_access(&k_live_local);
         time.advance_time(IDLE_CONTRACT_TTL - Duration::from_secs(1));

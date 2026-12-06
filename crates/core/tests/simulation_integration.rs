@@ -4353,7 +4353,7 @@ fn test_cohost_mesh_update_fanout_stays_delta_dominated() {
 /// cover the same failure mode (silent subscribers + unbounded backlog).
 #[cfg(feature = "simulation_tests")]
 fn run_fanout_liveness_scenario(network_name: &str, seed: u64, subscribers: usize) {
-    run_fanout_liveness_scenario_inner(network_name, seed, subscribers, false, false);
+    run_fanout_liveness_scenario_inner(network_name, seed, subscribers, false);
 }
 
 /// Configurable driver behind [`run_fanout_liveness_scenario`].
@@ -4364,20 +4364,12 @@ fn run_fanout_liveness_scenario(network_name: &str, seed: u64, subscribers: usiz
 ///   - `true`: inject the direct star via [`SimNetwork::preseed_direct_star`],
 ///     bypassing the CONNECT handshake so N=40/60/80 (the production-incident
 ///     width) can be reached. This is the #4233 topology-preseed primitive.
-///
-/// `enable_migration` selects the placement-migration (`SubscribeHint`) cascade
-/// floor:
-///   - `false`: migration OFF (sim default) — the baseline fan-out.
-///   - `true`: migration ON via [`SimNetwork::enable_placement_migration`] —
-///     the closest sim reproduction of the v0.2.73 incident, in which the
-///     migration AMPLIFIES broadcast load.
 #[cfg(feature = "simulation_tests")]
 fn run_fanout_liveness_scenario_inner(
     network_name: &str,
     seed: u64,
     subscribers: usize,
     preseed: bool,
-    enable_migration: bool,
 ) {
     use freenet::dev_tool::{NodeLabel, ScheduledOperation, SimOperation, register_crdt_contract};
 
@@ -4409,31 +4401,6 @@ fn run_fanout_liveness_scenario_inner(
             seed,
         )
         .await;
-        if enable_migration {
-            // Closest sim reproduction of the v0.2.73 incident: the migration
-            // cascade amplifies the broadcast/summarize load under fan-out.
-            sim.enable_placement_migration();
-        } else {
-            // Pin the placement-migration (`SubscribeHint`) cascade OFF for the
-            // baseline direct-star scenario.
-            //
-            // This is NOT a no-op: the cascade gates on the build version being
-            // `>= SUBSCRIBE_HINT_MIN_VERSION` (0.2.80), and this crate is already
-            // past that floor, so #4404 migration is ON by default in sim now.
-            // Left on, the host's UPDATE broadcasts nudge closer subscribers to
-            // re-host the contract and those nudges cascade among subscribers,
-            // fragmenting the intended *direct* star into a shifting multi-level
-            // tree: hosting migrates off the gateway, the host's direct-interest
-            // set no longer covers every subscriber, and a subscriber can end up
-            // hosting a different replica subset than the host — so the converged
-            // replica set is no longer deterministically `host + all subscribers`
-            // and the (e) full-participation invariant cannot hold. The
-            // `migration=false` scenario's premise is a STABLE direct star where
-            // every subscriber holds the same contract the host broadcasts, so it
-            // pins the cascade off at any build version (the migration-ON variant
-            // covers the cascade explicitly). See `disable_placement_migration`.
-            sim.disable_placement_migration();
-        }
         if preseed {
             // #4233 topology preseed: wire the gateway directly to every
             // subscriber so the production-incident-width star (N=40-80) exists
@@ -4676,20 +4643,12 @@ fn run_fanout_liveness_scenario_inner(
     // closes that gap by requiring the converged contract's replica set to be
     // exactly the host plus EVERY subscriber.
     //
-    // Scoped to `preseed && !enable_migration`, because exact participation is a
-    // structural invariant ONLY there: `preseed_direct_star` wires every
-    // subscriber directly to the host at t=0, so every subscriber's GET+subscribe
-    // must reach the host and join the broadcast set (a shortfall means a real
-    // loss — e.g. a `ConnectionManager` cap-rejected preseed connection, or a
+    // Scoped to `preseed`, because exact participation is a structural
+    // invariant only there: `preseed_direct_star` wires every subscriber
+    // directly to the host at t=0, so every subscriber's GET+subscribe must
+    // reach the host and join the broadcast set (a shortfall means a real loss,
+    // such as a `ConnectionManager` cap-rejected preseed connection or a
     // subscribe that never reached the host).
-    //
-    // Excluded from the migration-ON variant for the same reason the baseline
-    // pins the cascade OFF (see the `disable_placement_migration` rationale
-    // above): with the `SubscribeHint` cascade live, hosting migrates off the
-    // gateway and the converged replica set is no longer deterministically
-    // `host + all subscribers`, so this exact-count invariant cannot hold — a
-    // failure there would be benign migration churn, not a liveness loss. The
-    // migration-ON incident-scale test is gated by (a)–(d) instead.
     //
     // Excluded from the organic N=8/16 variants (preseed=false) because they form
     // the star via ring-routed CONNECT, which is best-effort at this harness's
@@ -4698,7 +4657,7 @@ fn run_fanout_liveness_scenario_inner(
     // primitive exists to bypass), so requiring all N there would assert an
     // invariant organic formation does not provide. Those variants are gated by
     // (a)–(d) (no stale peers, bounded backlog, convergence), which hold.
-    if preseed && !enable_migration {
+    if preseed {
         let expected_replicas = subscribers + 1; // 1 gateway host + N subscribers
         assert!(
             !convergence.converged.is_empty(),
@@ -4776,56 +4735,31 @@ fn test_fanout_liveness_16_subscribers() {
 //     test_fanout_liveness_incident_scale
 // =============================================================================
 
-/// #4233 incident-scale fan-out liveness, migration OFF.
+/// #4233 incident-scale fan-out liveness.
 ///
-/// Preseeded direct star at N=40/60/80, sustained UPDATE fan-out, migration OFF.
+/// Preseeded direct star at N=40/60/80, sustained UPDATE fan-out.
 /// Asserts the same liveness gates as the organic tests (no stale peers,
 /// bounded event-loop backlog, convergence) at the production-incident width.
 #[test_log::test]
 #[cfg(feature = "simulation_tests")]
 #[ignore = "#4233 incident-scale diagnostic (preseeded N=40/60/80, 40 UPDATEs each); too heavy for default CI. Run with --ignored. Always-on gate is test_fanout_liveness_8/16_subscribers."]
-fn test_fanout_liveness_incident_scale_migration_off() {
+fn test_fanout_liveness_incident_scale() {
     for (n, seed) in [
         (40usize, 0x4233_4001_0001u64),
         (60, 0x4233_6001_0001),
         (80, 0x4233_8001_0001),
     ] {
-        let name = format!("i4233-fanout-preseed-off-{n}");
-        run_fanout_liveness_scenario_inner(
-            &name, seed, n, /*preseed=*/ true, /*migration=*/ false,
-        );
+        let name = format!("i4233-fanout-preseed-{n}");
+        run_fanout_liveness_scenario_inner(&name, seed, n, /*preseed=*/ true);
     }
 }
 
-/// #4233 incident-scale fan-out liveness, migration ON.
-///
-/// Preseeded direct star at N=40/60/80, sustained UPDATE fan-out, with the
-/// placement-migration (`SubscribeHint`) cascade ENABLED. This is the closest
-/// sim reproduction of the actual v0.2.73 incident, where the migration
-/// amplifies broadcast load. The headline question #4233 poses: does the event
-/// loop wedge at incident scale with the migration on?
-#[test_log::test]
-#[cfg(feature = "simulation_tests")]
-#[ignore = "#4233 incident-scale diagnostic (preseeded N=40/60/80, 40 UPDATEs each, migration ON); too heavy for default CI. Run with --ignored. Always-on gate is test_fanout_liveness_8/16_subscribers."]
-fn test_fanout_liveness_incident_scale_migration_on() {
-    for (n, seed) in [
-        (40usize, 0x4233_4001_0002u64),
-        (60, 0x4233_6001_0002),
-        (80, 0x4233_8001_0002),
-    ] {
-        let name = format!("i4233-fanout-preseed-on-{n}");
-        run_fanout_liveness_scenario_inner(
-            &name, seed, n, /*preseed=*/ true, /*migration=*/ true,
-        );
-    }
-}
-
-/// #4233 topology-preseed sanity at modest width (N=24), migration OFF.
+/// #4233 topology-preseed sanity at modest width (N=24).
 ///
 /// N=24 is the smallest width the organic CONNECT path CANNOT bootstrap in this
 /// harness (see the bootstrap-ceiling note on `run_fanout_liveness_scenario`).
 /// This test forms it via the preseed primitive instead, proving the primitive
-/// reaches widths organic formation cannot — and runs fast enough to stay in the
+/// reaches widths organic formation cannot, and runs fast enough to stay in the
 /// default suite as an always-on guard that the preseed path itself works.
 #[test_log::test]
 #[cfg(feature = "simulation_tests")]
@@ -4835,7 +4769,6 @@ fn test_fanout_liveness_preseed_24_subscribers() {
         0x4233_2401_0001,
         24,
         /*preseed=*/ true,
-        /*migration=*/ false,
     );
 }
 
@@ -13378,57 +13311,6 @@ fn test_hop_count_populated_on_terminal_get_events() {
     );
 }
 
-/// Verifies the contract-placement migration (#4404): a contract held only by a
-/// peer FAR from its key migrates onto the cluster of peers CLOSEST to the key,
-/// which is what resolves the GET dead-end.
-///
-/// Setup (`run_close_cluster_placement`): a dense cluster of peers sits right
-/// on the contract's key location, and exactly one peer, far from the key,
-/// hosts the contract (seeded into its store AND Ring hosting manager, with no
-/// network propagation). GET is single-path greedy (k=1), so a key-routed GET
-/// lands on the cluster; without migration the cluster lacks the state and that
-/// attempt dead-ends with NotFound, the placement gap #4404 describes. The
-/// migration nudges the contract toward the key: each hosting peer, on gaining
-/// a connected neighbor strictly closer to the key, sends a `SubscribeHint` so
-/// that neighbor directed-subscribes through the holder and begins hosting.
-///
-/// No client GET is issued. Since #5660 a GET's retries skip the peers that
-/// answered NotFound and reach the far host, and the return path caches the
-/// contract at the cluster peers it crosses, so a GET in this run could put the
-/// contract on the cluster with no migration at all and the assertion would not
-/// isolate the cascade. The paired control,
-/// `test_contract_stays_off_close_cluster_without_migration`, runs the same
-/// helper, seed and topology with ONLY the migration flag flipped.
-#[test_log::test]
-fn test_contract_migrates_to_close_cluster_without_any_get() {
-    const NETWORK_NAME: &str = "get-placement-deadend";
-    let (result, contract_key) = run_close_cluster_placement(NETWORK_NAME, true, false);
-
-    // The far host still hosts the seeded contract (it remains a source).
-    assert!(
-        result.is_node_hosting(
-            &freenet::dev_tool::NodeLabel::node(NETWORK_NAME, 7),
-            &contract_key
-        ),
-        "host should still host the seeded contract after the simulation"
-    );
-
-    // CORE OF THE FIX: with nobody asking for it, the contract still reached
-    // the peers a key-routed GET actually lands on (node_no 1..=6).
-    let migrated = close_cluster_hosts(&result, NETWORK_NAME, &contract_key);
-    assert!(
-        !migrated.is_empty(),
-        "placement migration FAILED: no close-cluster peer (node_no 1..=6) hosts the \
-         contract after the simulation. The contract never migrated from the far host \
-         toward the key, so a key-routed GET's first attempt would still dead-end."
-    );
-
-    tracing::info!(
-        migrated_cluster_nodes = ?migrated,
-        "placement migration converged onto the close cluster"
-    );
-}
-
 /// serve-DURING e2e falsifier (#4642 R3 piece C): a CONNECTED node holding a
 /// DEMANDLESS every-hop copy answers a client GET from its LOCAL copy instead of
 /// routing the whole request through the network ("never dark on a read it could
@@ -13690,7 +13572,6 @@ fn run_get_retry_single_host(network_name: &str, silence: SingleHostSilence) {
         )
         .await
     });
-    sim.disable_placement_migration();
     let native_trace = sim.native_wire_trace();
     let logs_handle = sim.event_logs_handle();
     let gateway_addr = sim
@@ -14037,19 +13918,12 @@ type CloseClusterRun = (
     freenet_stdlib::prelude::ContractKey,
 );
 
-/// Close-cluster placement scenario shared by the migration and retry tests:
+/// Close-cluster dead-end placement scenario for the retry-diversity test:
 /// six peers tightly around the contract's key, one far host (node 7, seeded)
-/// and one far requester (node 8), which GETs the contract when `client_get`.
-/// Same seed and ring locations in every caller. `migration` changes nothing
-/// else; `client_get` also makes the GET's dead-end structural (HTL 3,
-/// `min_connections` 4, the requester partitioned from cluster nodes 3..=6, and
-/// a wait for join convergence before the operations), so the two client-GET
-/// settings are not the same network.
-fn run_close_cluster_placement(
-    network_name: &'static str,
-    migration: bool,
-    client_get: bool,
-) -> CloseClusterRun {
+/// and one far requester (node 8), which GETs the contract. The dead-end is
+/// structural (HTL 3, `min_connections` 4, the requester partitioned from
+/// cluster nodes 3..=6, and a wait for join convergence before the operations).
+fn run_close_cluster_placement(network_name: &'static str) -> CloseClusterRun {
     use freenet::dev_tool::{Location, NodeLabel, ScheduledOperation, SimNetwork, SimOperation};
 
     const SEED: u64 = 0xDEAD_F00D_0001;
@@ -14078,15 +13952,15 @@ fn run_close_cluster_placement(
             network_name,
             1,
             num_nodes,
-            // The client-GET run makes its dead-end structural (#5806): at HTL
-            // 3 a GET entering the cluster exhausts there and comes back
-            // NotFound, instead of a wide walk finding the host on some seeds.
-            if client_get { 3 } else { 10 },
-            if client_get { 3 } else { 7 },
+            // Structural dead-end (#5806): at HTL 3 a GET entering the cluster
+            // exhausts there and comes back NotFound, instead of a wide walk
+            // finding the host on some seeds.
+            3,
+            3,
             8,
-            // ... and with min_connections 4 the requester links every peer it
-            // can reach (see the partition below).
-            if client_get { 4 } else { 3 },
+            // With min_connections 4 the requester links every peer it can
+            // reach (see the partition below).
+            4,
             SEED,
             &node_locations,
         )
@@ -14111,14 +13985,6 @@ fn run_close_cluster_placement(
          (cluster_min={cluster_min}, host_dist={host_dist})"
     );
 
-    // Pin migration explicitly either way: "off by default" only holds on a
-    // build below the production SUBSCRIBE_HINT_MIN_VERSION floor.
-    if migration {
-        sim.enable_placement_migration();
-    } else {
-        sim.disable_placement_migration();
-    }
-
     let host_label = NodeLabel::node(network_name, 7);
     let requester_label = NodeLabel::node(network_name, 8);
     let mut operations = vec![ScheduledOperation::new(
@@ -14128,67 +13994,60 @@ fn run_close_cluster_placement(
             state: vec![10, 20, 30, 40],
         },
     )];
-    if client_get {
-        // Structural dead-end (#5806): the requester can reach only cluster
-        // nodes 1 and 2, the host and the gateway, so its ring neighbours are
-        // exactly those four. Its GET's first hops by distance to the key are
-        // the two cluster peers, which dead-end (HTL 3) with NotFound, and the
-        // retry budget (4 attempts, one per distinct first hop) is enough to
-        // reach the host whatever order the gateway takes. Before, the
-        // requester linked up to six cluster peers, so the outcome depended
-        // on how many of them the seed's topology put ahead of the host.
-        use freenet::simulation::{FaultConfig, Partition};
-        let requester_addr = sim
-            .node_address(&requester_label)
-            .expect("requester address");
-        let unreachable: HashSet<SocketAddr> = (3..=6)
-            .map(|n| {
-                sim.node_address(&NodeLabel::node(network_name, n))
-                    .expect("cluster address")
-            })
-            .collect();
-        sim.with_fault_injection(
-            FaultConfig::builder()
-                .partition(
-                    Partition::new([requester_addr].into_iter().collect(), unreachable)
-                        .permanent(0),
-                )
-                .build(),
-        );
-        // Every peer joined and the requester's links settled before it asks.
-        sim.wait_for_join_convergence_before_ops(1.0, Duration::from_secs(120));
-        // The native restart ramp (#6460) admits the requester in a later wave,
-        // so its links can still be forming when every peer has one (#6492).
-        let gateway_label = NodeLabel::gateway(network_name, 0);
-        sim.wait_for_links_before_ops(
-            [1, 2, 7]
-                .into_iter()
-                .map(|n| NodeLabel::node(network_name, n))
-                .chain(std::iter::once(gateway_label))
-                .map(|to| (requester_label.clone(), to))
-                .collect(),
-            Duration::from_secs(60),
-        );
-        sim.with_controlled_op_interval(Duration::from_secs(60));
-        operations.push(ScheduledOperation::new(
-            requester_label,
-            SimOperation::Get {
-                contract_id,
-                return_contract_code: true,
-                subscribe: false,
-            },
-        ));
-    }
+    // Structural dead-end (#5806): the requester can reach only cluster
+    // nodes 1 and 2, the host and the gateway, so its ring neighbours are
+    // exactly those four. Its GET's first hops by distance to the key are
+    // the two cluster peers, which dead-end (HTL 3) with NotFound, and the
+    // retry budget (4 attempts, one per distinct first hop) is enough to
+    // reach the host whatever order the gateway takes. Before, the
+    // requester linked up to six cluster peers, so the outcome depended
+    // on how many of them the seed's topology put ahead of the host.
+    use freenet::simulation::{FaultConfig, Partition};
+    let requester_addr = sim
+        .node_address(&requester_label)
+        .expect("requester address");
+    let unreachable: HashSet<SocketAddr> = (3..=6)
+        .map(|n| {
+            sim.node_address(&NodeLabel::node(network_name, n))
+                .expect("cluster address")
+        })
+        .collect();
+    sim.with_fault_injection(
+        FaultConfig::builder()
+            .partition(
+                Partition::new([requester_addr].into_iter().collect(), unreachable).permanent(0),
+            )
+            .build(),
+    );
+    // Every peer joined and the requester's links settled before it asks.
+    sim.wait_for_join_convergence_before_ops(1.0, Duration::from_secs(120));
+    // The native restart ramp (#6460) admits the requester in a later wave,
+    // so its links can still be forming when every peer has one (#6492).
+    let gateway_label = NodeLabel::gateway(network_name, 0);
+    sim.wait_for_links_before_ops(
+        [1, 2, 7]
+            .into_iter()
+            .map(|n| NodeLabel::node(network_name, n))
+            .chain(std::iter::once(gateway_label))
+            .map(|to| (requester_label.clone(), to))
+            .collect(),
+        Duration::from_secs(60),
+    );
+    sim.with_controlled_op_interval(Duration::from_secs(60));
+    operations.push(ScheduledOperation::new(
+        requester_label,
+        SimOperation::Get {
+            contract_id,
+            return_contract_code: true,
+            subscribe: false,
+        },
+    ));
 
     // Room for both barriers at their bounds (120 s join, 60 s links), two
     // operations 60 s apart, the 60 s post-wait and start-up, so a barrier
     // that runs to its bound fails on its own assertion, not on the
     // simulation running out of time.
-    let run_for = if client_get {
-        3 + 120 + 60 + 2 * 60 + 60 + 60
-    } else {
-        240
-    };
+    let run_for = 3 + 120 + 60 + 2 * 60 + 60 + 60;
     let result = sim.run_controlled_simulation(
         SEED,
         operations,
@@ -14200,76 +14059,21 @@ fn run_close_cluster_placement(
         "simulation failed: {:?}",
         result.turmoil_result.err()
     );
-    if client_get {
-        result
-            .link_wait
-            .as_ref()
-            .expect("the client-GET run waits for the requester's links")
-            .assert_formed();
-    }
+    result
+        .link_wait
+        .as_ref()
+        .expect("the client-GET run waits for the requester's links")
+        .assert_formed();
     (result, contract_key)
-}
-
-/// Close-cluster peers (node 1..=6) hosting the contract at the end of a run.
-fn close_cluster_hosts(
-    result: &freenet::dev_tool::ControlledSimulationResult,
-    network_name: &str,
-    contract_key: &freenet_stdlib::prelude::ContractKey,
-) -> Vec<usize> {
-    (1..=6usize)
-        .filter(|n| {
-            result.is_node_hosting(
-                &freenet::dev_tool::NodeLabel::node(network_name, *n),
-                contract_key,
-            )
-        })
-        .collect()
-}
-
-/// Negative control for `test_contract_migrates_to_close_cluster_without_any_get`.
-///
-/// The same `run_close_cluster_placement` call as the positive test, same seed
-/// and topology, no client GET in either, and ONLY the migration flag flipped.
-/// The positive test asserts that run places the contract on the close
-/// cluster; this one asserts it does not without migration, so the pair shows
-/// migration is what places it, and this assertion is not vacuous.
-///
-/// Why there is no client GET (#5660): this control used to issue the
-/// requester's GET and assert it dead-ends at the non-hosting cluster, a
-/// premise that held only while every retry re-asked the same first hop. With
-/// retry diversity the GET resolves without migration, so that scenario now
-/// lives, under its original network name, in
-/// `test_get_retries_resolve_close_cluster_dead_end_without_migration`.
-#[test_log::test]
-fn test_contract_stays_off_close_cluster_without_migration() {
-    const NETWORK_NAME: &str = "get-placement-migration-control";
-    let (result, contract_key) = run_close_cluster_placement(NETWORK_NAME, false, false);
-
-    assert!(
-        result.is_node_hosting(
-            &freenet::dev_tool::NodeLabel::node(NETWORK_NAME, 7),
-            &contract_key
-        ),
-        "host should hold the seeded contract"
-    );
-    let placed = close_cluster_hosts(&result, NETWORK_NAME, &contract_key);
-    assert!(
-        placed.is_empty(),
-        "without migration and without any GET, no close-cluster peer may host the \
-         contract, but these do: {placed:?} (cascade leaked into a migration-disabled sim?)"
-    );
 }
 
 /// Retry diversity (#5660) resolves the close-cluster dead-end on its own.
 ///
-/// Descended from the original negative-control scenario and kept under its
-/// network name, but no longer the same run: the client-GET settings of
-/// `run_close_cluster_placement` (#5806) changed its HTL, connections and
-/// reachability. Migration is pinned OFF: a far requester GETs a contract held
-/// only by a far host (node 7), and the peers closest to the key do not hold
-/// it. Before retry diversity every retry re-picked the same first
-/// hop and the GET dead-ended at the cluster. Now each retry starts from a
-/// first hop that has not answered NotFound, and the requester gets the state.
+/// A far requester GETs a contract held only by a far host (node 7), and the
+/// peers closest to the key do not hold it. Before retry diversity every retry
+/// re-picked the same first hop and the GET dead-ended at the cluster. Now each
+/// retry starts from a first hop that has not answered NotFound, and the
+/// requester gets the state.
 ///
 /// Mechanism: the requester's router labels each peer that answered NotFound at
 /// most once per operation, so two or more NotFound labels means two or more
@@ -14284,7 +14088,7 @@ fn test_contract_stays_off_close_cluster_without_migration() {
 #[test_log::test]
 fn test_get_retries_resolve_close_cluster_dead_end_without_migration() {
     const NETWORK_NAME: &str = "get-placement-deadend-control";
-    let (result, contract_key) = run_close_cluster_placement(NETWORK_NAME, false, true);
+    let (result, contract_key) = run_close_cluster_placement(NETWORK_NAME);
     let requester = freenet::dev_tool::NodeLabel::node(NETWORK_NAME, 8);
     let node = |n| freenet::dev_tool::NodeLabel::node(NETWORK_NAME, n);
     let links: Vec<usize> = (1..=7)
@@ -14425,7 +14229,6 @@ fn run_stranded_holder(
         )
         .await
     });
-    sim.disable_placement_migration();
     // Sims run with streaming off unless asked; a large state should travel
     // the way production sends it (production's threshold is 64 KiB).
     if state_len > 64 * 1024 {
@@ -14869,7 +14672,6 @@ fn run_sparse_stranded_holder(
     // peer, as production gateways have, always leaves the holder a place
     // to join; the peers keep the sparse cap that strands it.
     sim.with_gateway_max_connections(NUM_NODES + 2);
-    sim.disable_placement_migration();
     sim.enable_seeded_host_advertisements();
     // The gateway admits about one candidate per evaluator window (60 s)
     // while several retry at once, best score first, so the holder can wait
@@ -15221,9 +15023,6 @@ fn test_terminal_advertisement_consult_closes_get_dead_end() {
         )
         .await
     });
-    // Migration OFF: isolate the consult as the ONLY mechanism that can carry
-    // state to the requester (mirrors the negative control above).
-    sim.disable_placement_migration();
     // Opt into advertising the seeded host so the consult can find it (OFF by
     // default; existing dead-end controls keep a seeded host un-advertised).
     sim.enable_seeded_host_advertisements();
@@ -15444,7 +15243,6 @@ fn test_terminal_advertisement_consult_closes_subscribe_dead_end() {
         )
         .await
     });
-    sim.disable_placement_migration();
     sim.enable_seeded_host_advertisements();
 
     let host_label = NodeLabel::node(NETWORK_NAME, 7);
@@ -15596,7 +15394,7 @@ fn test_subscription_root_renewal_does_not_storm() {
         let num_nodes = node_locations.len();
 
         let rt = create_runtime();
-        let mut sim = rt.block_on(async {
+        let sim = rt.block_on(async {
             SimNetwork::new_with_node_locations(
                 network_name,
                 1,         // 1 gateway
@@ -15610,8 +15408,6 @@ fn test_subscription_root_renewal_does_not_storm() {
             )
             .await
         });
-        // Match the production condition the storm appears under: migration ON.
-        sim.enable_placement_migration();
 
         let root_label = NodeLabel::node(network_name, 1); // AT the key
 
@@ -15885,7 +15681,7 @@ fn test_no_interest_subscription_root_lease_lapses() {
     let num_nodes = node_locations.len();
 
     let rt = create_runtime();
-    let mut sim = rt.block_on(async {
+    let sim = rt.block_on(async {
         SimNetwork::new_with_node_locations(
             network_name,
             1,
@@ -15899,7 +15695,6 @@ fn test_no_interest_subscription_root_lease_lapses() {
         )
         .await
     });
-    sim.enable_placement_migration();
 
     let root_label = NodeLabel::node(network_name, 1);
     let root_addr = sim
@@ -15973,48 +15768,29 @@ fn test_no_interest_subscription_root_lease_lapses() {
     );
 }
 
-/// Opt-in migration-at-scale regression guard (#4601).
-///
-/// ## What this is the home for
-///
-/// The placement-migration (`SubscribeHint`) cascade is OFF by default in every
-/// simulation since #4601 (the per-node version floor defaults to an unreachable
-/// value — see `SimNetwork::SIM_MIGRATION_DISABLED_FLOOR`), so the general
-/// throughput nightlies no longer carry migration load. This test is the
-/// DEDICATED place that turns migration ON (`enable_placement_migration`) and
-/// proves its load is BOUNDED at scale — not merely that the sim completes.
-///
-/// ## The bound it asserts
+/// Subscription-renewal rate-cap regression guard (#4601).
 ///
 /// The production subscription-renewal driver
 /// (`Ring::recover_orphaned_subscriptions`) hard-caps the number of renewal
 /// tasks it spawns per 30s recovery cycle at
 /// `Ring::MAX_RECOVERY_ATTEMPTS_PER_INTERVAL` (10), regardless of how many
-/// contracts are eligible. That per-node rate cap is the reason the renewal path
-/// is load-safe in production (prod telemetry shows real peers well under it).
-/// This test exercises the cap by hosting MANY (`NUM_CONTRACTS` = 20) contracts
-/// on one node, all of which enter the 2-minute renewal window simultaneously
-/// (they share an ~8-minute lease set at startup) so a single cycle has far more
-/// eligible contracts than the cap. It then asserts, via the per-node
-/// `max_cycle_batch` metric (the largest `attempted` count any cycle reached):
+/// contracts are eligible. That per-node rate cap keeps the renewal path
+/// load-safe in production. This test exercises the cap by hosting MANY
+/// (`NUM_CONTRACTS` = 20) contracts on one node, all of which enter the
+/// 2-minute renewal window simultaneously (they share an ~8-minute lease set
+/// at startup) so a single cycle has far more eligible contracts than the cap.
+/// It then asserts, via the per-node `max_cycle_batch` metric (the largest
+/// `attempted` count any cycle reached):
 ///
 ///   * (cap holds, EVERY node) `max_cycle_batch <= MAX_RECOVERY_ATTEMPTS_PER_INTERVAL`.
 ///     This is the regression guard: if the spawn cap were removed, the loaded
 ///     node would record `max_cycle_batch == NUM_CONTRACTS` (20) and FAIL.
 ///   * (cap engaged, loaded node) `max_cycle_batch == MAX_RECOVERY_ATTEMPTS_PER_INTERVAL`.
-///     Proves demand exceeded the cap and the cap actually clipped — without
-///     this the bound above could pass vacuously on a node that never had >10
-///     eligible contracts at once.
-///
-/// ## Why migration must be ON for this to be meaningful
-///
-/// With migration ON the loaded node also nudges its closer-to-the-key neighbors
-/// to host its contracts (directed subscribes), so the run carries the real
-/// migration traffic the #4601 regression piled onto unrelated sims. The test
-/// additionally asserts at least one contract migrated onto another node, so the
-/// cascade is genuinely exercised (not silently inert).
+///     Proves demand exceeded the cap and the cap actually clipped, so the
+///     bound above cannot pass vacuously on a node that never had >10 eligible
+///     contracts at once.
 #[test_log::test]
-fn test_placement_migration_at_scale_renewal_load_stays_bounded() {
+fn test_subscription_renewal_load_stays_bounded() {
     use freenet::dev_tool::{NodeLabel, ScheduledOperation, SimNetwork, SimOperation};
 
     // Mirrors `ring::Ring::MAX_RECOVERY_ATTEMPTS_PER_INTERVAL` (private to the
@@ -16024,7 +15800,7 @@ fn test_placement_migration_at_scale_renewal_load_stays_bounded() {
     const MAX_RECOVERY_ATTEMPTS_PER_INTERVAL: u64 = 10;
     // Hosted-on-the-loaded-node contract count. Chosen well above the cap so a
     // single renewal-window cycle has many more eligible contracts than the cap
-    // can spawn — that is what makes the cap regression detectable.
+    // can spawn.
     const NUM_CONTRACTS: usize = 20;
 
     // Metastable load behavior: assert across several seeds, not just one.
@@ -16032,7 +15808,7 @@ fn test_placement_migration_at_scale_renewal_load_stays_bounded() {
     // below); each iteration records the loaded node's peak batch here.
     let mut per_seed_loaded_max_batch: Vec<u64> = Vec::new();
     for seed in [0x4601_0001u64, 0x4601_0002, 0x4601_0003] {
-        let network_name = format!("migration-scale-{seed:x}");
+        let network_name = format!("renewal-scale-{seed:x}");
         // Leak to obtain the &'static str SimNetwork::new requires; one small
         // allocation per seed in a test is fine (same pattern as the storm test).
         let network_name: &'static str = Box::leak(network_name.into_boxed_str());
@@ -16040,8 +15816,8 @@ fn test_placement_migration_at_scale_renewal_load_stays_bounded() {
 
         // 1 gateway + 8 regular nodes spread around the ring. The loaded node
         // (node 1) sits at 0.5; the others are scattered so that for most of the
-        // hosted contracts SOME peer is strictly closer to the key than the
-        // loaded node — giving the migration cascade real targets to nudge.
+        // hosted contracts some peer is strictly closer to the key than the
+        // loaded node, requiring wire renewal attempts.
         let loaded_loc = 0.5;
         let node_locations = vec![
             loaded_loc, // node 1 = the loaded node
@@ -16050,7 +15826,7 @@ fn test_placement_migration_at_scale_renewal_load_stays_bounded() {
         let num_nodes = node_locations.len();
 
         let rt = create_runtime();
-        let mut sim = rt.block_on(async {
+        let sim = rt.block_on(async {
             SimNetwork::new_with_node_locations(
                 network_name,
                 1,         // 1 gateway
@@ -16064,8 +15840,6 @@ fn test_placement_migration_at_scale_renewal_load_stays_bounded() {
             )
             .await
         });
-        // OPT IN to placement migration — the whole point of this test.
-        sim.enable_placement_migration();
 
         let loaded_label = NodeLabel::node(network_name, 1);
         let loaded_addr = sim
@@ -16074,14 +15848,13 @@ fn test_placement_migration_at_scale_renewal_load_stays_bounded() {
 
         // Build NUM_CONTRACTS distinct contracts and host them all on the loaded
         // node (seeded as genuinely hosted + actively subscribed at startup, so
-        // their leases all start together → they all enter the renewal window in
+        // their leases all start together -> they all enter the renewal window in
         // the same cycle). A client Subscribe per contract keeps them
         // renewal-eligible past lease expiry (path 2) so the high-demand window
         // spans several cycles.
         let contracts: Vec<_> = (0..NUM_CONTRACTS)
             .map(|i| SimOperation::create_test_contract(i as u8))
             .collect();
-        let contract_keys: Vec<_> = contracts.iter().map(|c| c.key()).collect();
 
         let mut operations = Vec::with_capacity(NUM_CONTRACTS * 2);
         for contract in &contracts {
@@ -16102,7 +15875,7 @@ fn test_placement_migration_at_scale_renewal_load_stays_bounded() {
             ));
         }
 
-        // Run past the 6-minute renewal-window opening (8-min lease − 2-min
+        // Run past the 6-minute renewal-window opening (8-min lease - 2-min
         // window) and several 30s cycles into it. 540s post-op wait gives the
         // window-burst cycles where all NUM_CONTRACTS are eligible at once.
         let result = sim.run_controlled_simulation(
@@ -16126,60 +15899,25 @@ fn test_placement_migration_at_scale_renewal_load_stays_bounded() {
             loaded_terminus = loaded_metrics.terminus_satisfied,
             agg_max_cycle_batch = totals.max_cycle_batch,
             agg_wire_attempts = totals.wire_attempts,
-            "migration-at-scale renewal load"
+            "renewal-at-scale load"
         );
 
-        // (A) CAP HOLDS for EVERY node — the regression guard. If the per-cycle
+        // (A) CAP HOLDS for EVERY node (the regression guard). If the per-cycle
         // spawn cap were removed, the loaded node (with NUM_CONTRACTS eligible at
         // once) would record max_cycle_batch == NUM_CONTRACTS > the cap.
         for (addr, m) in &result.renewal_metrics {
             assert!(
                 m.max_cycle_batch <= MAX_RECOVERY_ATTEMPTS_PER_INTERVAL,
-                "node {addr} spawned {} renewal tasks in a single 30s cycle (seed {seed:x}) — \
-                 exceeds the production cap MAX_RECOVERY_ATTEMPTS_PER_INTERVAL={}. The renewal \
+                "node {addr} spawned {} renewal tasks in a single 30s cycle (seed {seed:x}), \
+                 exceeding MAX_RECOVERY_ATTEMPTS_PER_INTERVAL={}. The renewal \
                  rate cap in recover_orphaned_subscriptions has regressed (#4601).",
                 m.max_cycle_batch,
                 MAX_RECOVERY_ATTEMPTS_PER_INTERVAL,
             );
         }
 
-        // (B) CAP ENGAGED on the loaded node — non-vacuous. Recorded here and
-        // asserted ACROSS seeds after the loop (see below). Whether the burst
-        // clips a cycle to *exactly* the cap on any GIVEN seed is sensitive to
-        // the turmoil runner's residual (~1%) non-determinism, so a per-seed
-        // `== cap` was flaky; the across-seeds form keeps the guarantee without
-        // the brittleness.
+        // (B) CAP ENGAGED on the loaded node (non-vacuous), asserted across seeds below.
         per_seed_loaded_max_batch.push(loaded_metrics.max_cycle_batch);
-
-        // (C) MIGRATION genuinely ran — at least one hosted contract migrated
-        // onto another node via the directed-subscribe cascade. Without this the
-        // test could pass with migration silently inert (which would defeat its
-        // purpose as migration's scale home).
-        let mut migrated: Vec<(usize, usize)> = Vec::new();
-        for (ci, key) in contract_keys.iter().enumerate() {
-            // Non-loaded regular nodes are node_no 2..=num_nodes (node 1 is the
-            // loaded host; the loaded node hosting its own seeded contract is not
-            // a migration).
-            for n in 2..=num_nodes {
-                if result.is_node_hosting(&NodeLabel::node(network_name, n), key) {
-                    migrated.push((ci, n));
-                }
-            }
-        }
-        assert!(
-            !migrated.is_empty(),
-            "placement migration was enabled but NO contract migrated off the loaded node to a \
-             closer neighbor (seed {seed:x}). Either the cascade is inert (gate regression) or \
-             the topology never let a neighbor become a migration target — the test is not \
-             exercising migration. (contract_idx, node_no) hosting pairs: {migrated:?}",
-        );
-
-        tracing::info!(
-            seed = format!("{seed:x}"),
-            migrated_pairs = migrated.len(),
-            loaded_max_cycle_batch = loaded_metrics.max_cycle_batch,
-            "migration-at-scale: cap held, migration ran"
-        );
     }
 
     // (B) CAP ENGAGED — non-vacuous, asserted ACROSS seeds. With NUM_CONTRACTS
@@ -29578,7 +29316,6 @@ fn run_put_stop_sim_with(
     // 7b1df67b0 (main fcdc9788d, after #6633 and #6634). The misses are
     // tracked in #6603.
     sim.with_unmarked_gateways();
-    sim.disable_placement_migration();
     sim.with_streaming_threshold(64 * 1024);
     sim.with_controlled_op_interval(Duration::from_secs(5));
     if sparse {

@@ -7210,7 +7210,18 @@ async fn direct_on_loop_send_skips_disconnected_and_full_peer_without_recording_
     h.use_addr(disconnected_addr);
     let mut full_peer_rx = insert_synthetic_connection(&mut h, full_peer_addr, 1);
 
-    // 1. Disconnected peer: neither `ev_listener_tx` nor `live_tx_tracker` is touched.
+    // 1. Disconnected peer: returns `NotConnected` and touches neither
+    //    `ev_listener_tx` nor `live_tx_tracker`.
+    let disconnected_outcome = h
+        .mgr
+        .try_send_to_connected_peer(
+            disconnected_addr,
+            NetMessage::V1(NetMessageV1::Aborted(Transaction::new::<
+                crate::operations::get::GetMsg,
+            >())),
+        )
+        .await;
+    assert_eq!(disconnected_outcome, super::DirectSendOutcome::NotConnected);
     h.mgr
         .handle_send_interest_message(
             disconnected_addr,
@@ -7299,62 +7310,6 @@ async fn direct_on_loop_send_skips_disconnected_and_full_peer_without_recording_
             .live_tx_tracker
             .has_live_connection(full_peer_addr),
         "ChannelClosed direct send must not record sending_transaction"
-    );
-}
-
-/// Coverage for `try_send_to_connected_peer_sync` across all four
-/// `DirectSendOutcome` states (`Sent`, `NotConnected`, `ChannelFull`,
-/// `ChannelClosed`).
-#[tokio::test]
-async fn try_send_to_connected_peer_sync_covers_all_outcomes() {
-    let mut h = Harness::new("direct-send-sync-outcomes").await;
-    let missing_addr: SocketAddr = "192.0.2.17:9108".parse().unwrap();
-    let peer_addr: SocketAddr = "192.0.2.18:9109".parse().unwrap();
-    h.use_addr(missing_addr);
-    let mut peer_rx = insert_synthetic_connection(&mut h, peer_addr, 1);
-
-    let hint = || {
-        NetMessage::V1(NetMessageV1::SubscribeHint(
-            crate::message::SubscribeHintMsg {
-                key: freenet_stdlib::prelude::ContractKey::from_id_and_code(
-                    freenet_stdlib::prelude::ContractInstanceId::new([3u8; 32]),
-                    freenet_stdlib::prelude::CodeHash::new([4u8; 32]),
-                ),
-                holder: h
-                    .mgr
-                    .bridge
-                    .op_manager
-                    .ring
-                    .connection_manager
-                    .own_location(),
-            },
-        ))
-    };
-
-    assert_eq!(
-        h.mgr.try_send_to_connected_peer_sync(missing_addr, hint()),
-        super::DirectSendOutcome::NotConnected
-    );
-    assert_eq!(
-        h.mgr.try_send_to_connected_peer_sync(peer_addr, hint()),
-        super::DirectSendOutcome::Sent
-    );
-    assert_eq!(
-        h.mgr.try_send_to_connected_peer_sync(peer_addr, hint()),
-        super::DirectSendOutcome::ChannelFull
-    );
-    assert!(matches!(
-        peer_rx.try_recv(),
-        Ok(Either::Left(NetMessage::V1(NetMessageV1::SubscribeHint(_))))
-    ));
-    drop(peer_rx);
-    assert_eq!(
-        h.mgr.try_send_to_connected_peer_sync(peer_addr, hint()),
-        super::DirectSendOutcome::ChannelClosed
-    );
-    assert!(
-        h.mgr.conn_bridge_rx.try_recv().is_err(),
-        "try_send_to_connected_peer_sync must never touch ev_listener_tx"
     );
 }
 

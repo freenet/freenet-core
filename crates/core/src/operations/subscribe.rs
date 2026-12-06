@@ -846,26 +846,6 @@ pub(super) async fn finalize_originator_subscribe(
             }
         };
 
-    // Reconcile-controller SHADOW comparison (keystone step-2, #4642),
-    // HOST-FORMATION site (subscribe originator). About to (conditionally)
-    // announce hosting; does the controller agree? Focused on `Announce`. Actual
-    // = `{Announce}` iff production announces a NOT-yet-advertised host this event
-    // (`have_body` AND not already advertised — `announce_contract_hosted` is
-    // idempotent), else `{}`. Built BEFORE the announce so `is_advertised`
-    // reflects the pre-announce state. DRIVES NOTHING.
-    op_manager.record_reconcile_shadow_event(
-        crate::node::network_status::ReconcileShadowSite::HostFormation,
-        &key,
-        &[crate::ring::reconcile::Action::Announce],
-        |inputs| {
-            if have_body && !inputs.is_advertised {
-                vec![crate::ring::reconcile::Action::Announce]
-            } else {
-                Vec::new()
-            }
-        },
-    );
-
     if have_body {
         super::announce_contract_hosted(op_manager, &key).await;
     }
@@ -1423,7 +1403,7 @@ pub(crate) mod op_ctx_task;
 
 pub(crate) use op_ctx_task::{
     RenewalOutcome, run_client_subscribe, run_executor_subscribe, run_renewal_subscribe,
-    start_client_subscribe, start_directed_subscribe,
+    start_client_subscribe,
 };
 
 mod messages {

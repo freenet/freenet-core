@@ -338,15 +338,6 @@ pub(crate) async fn complete_host_formation(
         }
         return;
     }
-    // Directed-subscribe placement (#4404): best-effort nudge the node to
-    // consider migrating this freshly-hosted contract toward a closer
-    // neighbor. Dropped silently if the event channel is full; the next
-    // hosting/peer event re-triggers consideration.
-    if let Err(err) = op_manager
-        .try_notify_node_event(crate::message::NodeEvent::ConsiderContractMigration { key })
-    {
-        tracing::debug!(%key, %err, "ConsiderContractMigration emit dropped");
-    }
     let added = if op_manager.interest_manager.register_local_hosting(&key) {
         vec![key]
     } else {

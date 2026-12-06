@@ -1787,16 +1787,6 @@ pub struct SimNetwork {
     /// Pair with `use_mock_wasm = true` so the production cost-reporting
     /// path actually feeds the detector. See #4301.
     governance_config_override: Option<crate::contract::governance::GovernanceConfig>,
-    /// Per-node placement-migration version-floor override (see
-    /// [`SimNetwork::enable_placement_migration`]). Defaults to
-    /// `Some(SIM_MIGRATION_DISABLED_FLOOR)` (an unreachable floor) so the
-    /// `SubscribeHint` cascade is FAIL-CLOSED — OFF — in every sim regardless of
-    /// build version, and only a test that explicitly calls
-    /// `enable_placement_migration` gets the cascade. This keeps migration from
-    /// perturbing unrelated simulations now that the crate version is past the
-    /// real production floor (#4601). Production is untouched: `NodeConfig::new`
-    /// sets this to `None`, which resolves to the real `SUBSCRIBE_HINT_MIN_VERSION`.
-    subscribe_hint_floor_override: Option<(u8, u8, u16)>,
     /// Per-node summary-first PUT probe version-floor override (see
     /// [`SimNetwork::enable_summary_first_put`]). Mirrors
     /// `subscribe_hint_floor_override` exactly: defaults to
@@ -1926,17 +1916,15 @@ impl SimNetwork {
     /// Default seed for deterministic simulation
     pub const DEFAULT_SEED: u64 = 0xDEADBEEF_CAFEBABE;
 
-    /// Placement-migration version floor that pins the `SubscribeHint` cascade
-    /// OFF for a simulation: an unreachable value above any real or simulated
-    /// crate version, so `version_supports_subscribe_hint` always returns false.
-    /// This is the per-node default for every `SimNetwork` (see `new_inner`),
-    /// making migration genuinely OPT-IN in sims; `enable_placement_migration`
-    /// lowers it to [`Self::SIM_MIGRATION_ENABLED_FLOOR`]. See #4601.
+    /// Sentinel version floor that pins an opt-in wire feature OFF in a
+    /// simulation: an unreachable value above any real or simulated crate
+    /// version. Used as the default floor for opt-in sim features (e.g.
+    /// `summary_first_put`, `hash_first_summaries`).
     pub(crate) const SIM_MIGRATION_DISABLED_FLOOR: (u8, u8, u16) = (255, 255, 65535);
 
-    /// Placement-migration version floor that forces the `SubscribeHint` cascade
-    /// ON for a simulation regardless of build version (every peer's version is
-    /// `>= (0,0,0)`). Set by [`Self::enable_placement_migration`].
+    /// Sentinel version floor that forces an opt-in wire feature ON in a
+    /// simulation regardless of build version (every peer's version is
+    /// `>= (0,0,0)`).
     pub(crate) const SIM_MIGRATION_ENABLED_FLOOR: (u8, u8, u16) = (0, 0, 0);
 
     #[allow(clippy::too_many_arguments)]
@@ -2069,19 +2057,8 @@ impl SimNetwork {
             wait_for_links_before_ops: None,
             controlled_op_interval: None,
             governance_config_override: None,
-            // Fail-closed by default: pin the placement-migration (`SubscribeHint`)
-            // cascade OFF for every simulation unless a test explicitly opts in
-            // via `enable_placement_migration`. The cascade gates on the build
-            // version being `>= SUBSCRIBE_HINT_MIN_VERSION` (0.2.80); since this
-            // crate is now past that floor, a `None` override (real floor) would
-            // run migration in EVERY sim and pile directed-subscribe + renewal
-            // load onto unrelated simulations — the #4601 regression that turned
-            // the 500-node nightly red. Defaulting to an unreachable floor keeps
-            // migration genuinely opt-in, as the docs have always claimed.
-            subscribe_hint_floor_override: Some(Self::SIM_MIGRATION_DISABLED_FLOOR),
-            // Fail-closed by default, same rationale as
-            // `subscribe_hint_floor_override` above: summary-first PUT is
-            // genuinely opt-in per sim via `enable_summary_first_put`.
+            // Fail-closed by default: summary-first PUT is genuinely opt-in per
+            // sim via `enable_summary_first_put`.
             summary_first_put_floor_override: Some(Self::SIM_MIGRATION_DISABLED_FLOOR),
             // Fail-OPEN by default, deliberately unlike the two above (#4965).
             // See the field's rustdoc: hash-first is an encoding change, not a
@@ -3256,18 +3233,6 @@ impl SimNetwork {
         self
     }
 
-    /// Enable the placement-migration (`SubscribeHint`) cascade for this
-    /// simulation by lowering the version floor to
-    /// [`Self::SIM_MIGRATION_ENABLED_FLOOR`] (`(0,0,0)`) on every node.
-    ///
-    /// Migration is OFF by default in every `SimNetwork` (the per-node floor
-    /// defaults to the unreachable [`Self::SIM_MIGRATION_DISABLED_FLOOR`], so the
-    /// `SubscribeHint` gate never fires — see `new_inner` and #4601). This makes
-    /// the cascade genuinely opt-in: only a test that specifically exercises
-    /// migration calls this to force it ON regardless of build version; every
-    /// other sim is left untouched and cannot be perturbed by migration load.
-    /// Like `with_governance_config`, this patches the already-built node/gateway
-    /// configs (config_* ran during construction with the disabled default).
     /// Make `Self::run_controlled_simulation` wait
     /// for the ring to form before firing any scheduled operation: the
     /// controlled-event client blocks until at least `min_fraction` of this
@@ -3327,19 +3292,6 @@ impl SimNetwork {
         self
     }
 
-    #[allow(dead_code)]
-    pub fn enable_placement_migration(&mut self) -> &mut Self {
-        let floor = Some(Self::SIM_MIGRATION_ENABLED_FLOOR);
-        self.subscribe_hint_floor_override = floor;
-        for (builder, _) in self.gateways.iter_mut() {
-            builder.config.subscribe_hint_floor_override = floor;
-        }
-        for (builder, _) in self.nodes.iter_mut() {
-            builder.config.subscribe_hint_floor_override = floor;
-        }
-        self
-    }
-
     /// Opt this simulation into advertising startup-hosted contracts
     /// (`SeedHostedContract`) through the neighbor-hosting mesh, so the
     /// terminal advertisement consult (hosting redesign piece C, invariant 5)
@@ -3351,8 +3303,7 @@ impl SimNetwork {
     /// historical behavior), so a key-routed GET to a non-hosting region still
     /// dead-ends — which the migration dead-end controls rely on. A test that
     /// exercises the consult opts in here. Patches the already-built
-    /// node/gateway configs, mirroring
-    /// [`enable_placement_migration`](Self::enable_placement_migration).
+    /// node/gateway configs.
     #[allow(dead_code)]
     pub fn enable_seeded_host_advertisements(&mut self) -> &mut Self {
         for (builder, _) in self.gateways.iter_mut() {
@@ -3360,33 +3311,6 @@ impl SimNetwork {
         }
         for (builder, _) in self.nodes.iter_mut() {
             builder.config.advertise_seeded_hosts = true;
-        }
-        self
-    }
-
-    /// Force the placement-migration (`SubscribeHint`) cascade OFF for this
-    /// simulation by pinning the per-node version floor to the unreachable
-    /// [`Self::SIM_MIGRATION_DISABLED_FLOOR`].
-    ///
-    /// The mirror of [`enable_placement_migration`](Self::enable_placement_migration).
-    /// Since #4601 the cascade is already OFF by default in every sim (the
-    /// per-node floor defaults to this same unreachable value), so this is now
-    /// belt-and-suspenders: it makes a test's "migration must stay off" premise
-    /// explicit at the call site. Calling it is harmless and recommended for
-    /// tests whose correctness depends on migration NOT running. Like
-    /// `enable_placement_migration`, this patches the already-built node/gateway
-    /// configs.
-    #[allow(dead_code)]
-    pub fn disable_placement_migration(&mut self) -> &mut Self {
-        // Unreachable floor: no real or simulated peer version reaches it, so
-        // `version_supports_subscribe_hint` always returns false → cascade off.
-        let floor = Some(Self::SIM_MIGRATION_DISABLED_FLOOR);
-        self.subscribe_hint_floor_override = floor;
-        for (builder, _) in self.gateways.iter_mut() {
-            builder.config.subscribe_hint_floor_override = floor;
-        }
-        for (builder, _) in self.nodes.iter_mut() {
-            builder.config.subscribe_hint_floor_override = floor;
         }
         self
     }
@@ -3400,10 +3324,8 @@ impl SimNetwork {
     /// [`Self::SIM_MIGRATION_DISABLED_FLOOR`] — see `new_inner`), so this
     /// makes the probe/dispatch cascade genuinely opt-in: only a test that
     /// specifically exercises it calls this to force it ON regardless of
-    /// build version; every other sim is left untouched. Mirrors
-    /// [`enable_placement_migration`](Self::enable_placement_migration) —
-    /// same sentinel floors, same patch-already-built-configs shape, distinct
-    /// override field (`summary_first_put_floor_override`).
+    /// build version; every other sim is left untouched. Patches already-built
+    /// configs via `summary_first_put_floor_override`.
     #[allow(dead_code)]
     pub fn enable_summary_first_put(&mut self) -> &mut Self {
         let floor = Some(Self::SIM_MIGRATION_ENABLED_FLOOR);
@@ -3580,11 +3502,9 @@ impl SimNetwork {
     /// per-node probe version floor to the unreachable
     /// [`Self::SIM_MIGRATION_DISABLED_FLOOR`].
     ///
-    /// The mirror of [`enable_summary_first_put`](Self::enable_summary_first_put),
-    /// following [`disable_placement_migration`](Self::disable_placement_migration)'s
-    /// belt-and-suspenders rationale: the cascade is already OFF by default in
-    /// every sim, so this just makes a test's "summary-first PUT must stay
-    /// off" premise explicit at the call site.
+    /// The mirror of [`enable_summary_first_put`](Self::enable_summary_first_put):
+    /// the cascade is already OFF by default in every sim, so this just makes a
+    /// test's "summary-first PUT must stay off" premise explicit at the call site.
     #[allow(dead_code)]
     pub fn disable_summary_first_put(&mut self) -> &mut Self {
         let floor = Some(Self::SIM_MIGRATION_DISABLED_FLOOR);
@@ -4264,7 +4184,6 @@ impl SimNetwork {
                 .await
                 .unwrap();
             config.governance_config_override = self.governance_config_override.clone();
-            config.subscribe_hint_floor_override = self.subscribe_hint_floor_override;
             config.summary_first_put_floor_override = self.summary_first_put_floor_override;
             config.hash_first_summaries_floor_override = self.hash_first_summaries_floor_override;
             config.ack_version_floor_override = self.ack_version_floor_override;
@@ -4392,7 +4311,6 @@ impl SimNetwork {
                 .await
                 .unwrap();
             config.governance_config_override = self.governance_config_override.clone();
-            config.subscribe_hint_floor_override = self.subscribe_hint_floor_override;
             config.summary_first_put_floor_override = self.summary_first_put_floor_override;
             config.hash_first_summaries_floor_override = self.hash_first_summaries_floor_override;
             config.ack_version_floor_override = self.ack_version_floor_override;
