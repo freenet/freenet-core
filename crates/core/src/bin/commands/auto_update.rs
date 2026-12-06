@@ -1655,6 +1655,21 @@ fn write_github_poll_bucket_at(
 /// Returns `true` if a poll is permitted (token spent), `false` if rate-limited.
 pub(crate) fn try_consume_github_poll_at(dir: &std::path::Path, file: &str, now_unix: u64) -> bool {
     let prev = match read_github_poll_bucket_at(dir, file) {
+        // A stamp more than one refill interval ahead is not a clock that is
+        // a little off: refilling from it could take years (#5974). Treat it
+        // as absent, which grants nothing deleting the file would not. The
+        // cooldown and budget records treat future times the same way.
+        BucketRead::Present(s)
+            if s.updated_unix > now_unix.saturating_add(GITHUB_POLL_REFILL_SECS as u64) =>
+        {
+            tracing::info!(
+                file,
+                stored_unix = s.updated_unix,
+                now_unix,
+                "GitHub-poll bucket is dated in the future; starting it afresh"
+            );
+            None
+        }
         BucketRead::Present(s) => Some(s),
         BucketRead::Missing => None,
         BucketRead::Corrupt => {
@@ -3927,6 +3942,61 @@ mod tests {
             NODE_POLL_BUCKET_FILE,
             t + GITHUB_POLL_REFILL_SECS as u64
         ));
+    }
+
+    #[test]
+    fn a_poll_bucket_dated_far_in_the_future_reads_as_absent() {
+        // #5974: a bucket stamped more than one refill interval ahead (a clock
+        // that was wrong when it was written, or stepped back since) used to
+        // refill nothing until the wall clock caught up, which could be years.
+        // It now reads as absent, i.e. full, which is what deleting it gives.
+        // Both buckets go through the same code; check both.
+        let refill = GITHUB_POLL_REFILL_SECS as u64;
+        for file in [NODE_POLL_BUCKET_FILE, INSTALL_POLL_BUCKET_FILE] {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path();
+            let now = 20_000_000u64;
+            write_github_poll_bucket_at(
+                dir,
+                file,
+                &GithubPollBucket {
+                    tokens: 0.0,
+                    updated_unix: now + refill * 1000,
+                },
+            )
+            .unwrap();
+            assert!(
+                try_consume_github_poll_at(dir, file, now),
+                "{file}: a far-future bucket must not block polling"
+            );
+            // The replacement is dated now, so the limit applies again from
+            // here: a full bucket's worth, then denied.
+            for _ in 1..GITHUB_POLL_BUCKET_CAPACITY as u64 {
+                assert!(try_consume_github_poll_at(dir, file, now));
+            }
+            assert!(!try_consume_github_poll_at(dir, file, now), "{file}");
+        }
+    }
+
+    #[test]
+    fn a_poll_bucket_at_most_one_refill_ahead_is_still_trusted() {
+        // The boundary: a stamp exactly one refill interval ahead is a clock
+        // that is a little off, not a bogus one. It is kept, and an empty
+        // bucket stays empty, so a small backwards step grants nothing.
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let now = 30_000_000u64;
+        let refill = GITHUB_POLL_REFILL_SECS as u64;
+        write_github_poll_bucket_at(
+            dir,
+            NODE_POLL_BUCKET_FILE,
+            &GithubPollBucket {
+                tokens: 0.0,
+                updated_unix: now + refill,
+            },
+        )
+        .unwrap();
+        assert!(!try_consume_github_poll_at(dir, NODE_POLL_BUCKET_FILE, now));
     }
 
     #[test]

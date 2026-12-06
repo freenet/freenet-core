@@ -1365,8 +1365,17 @@ async fn run_network_node_with_signals(
                     Err(UpdateNeededError { new_version: version }.into())
                 }
                 Err(_) => {
-                    // Channel closed without sending, shouldn't happen
-                    Ok(())
+                    // The update task dropped its sender without sending. Every
+                    // return in it follows a send and the disabled path pends
+                    // forever, so this is a panic. Exit 1, not 0: launchd and the
+                    // Windows wrapper treat 0 as a deliberate stop and would leave
+                    // the node down with no update path (#5974). 1 is restarted
+                    // with backoff everywhere; it is not 42 (update) or 45.
+                    tracing::error!(
+                        "Auto-update task ended unexpectedly; exiting so the supervisor \
+                         restarts the node"
+                    );
+                    Err(update_task_ended())
                 }
             }
         }
@@ -1690,6 +1699,17 @@ const EXIT_CODE_ALREADY_RUNNING: i32 = 43;
 #[derive(Debug, thiserror::Error)]
 #[error("another freenet instance is already running")]
 struct AlreadyRunningError;
+
+/// The update-check task ended without asking for an update (#5974).
+#[derive(Debug, thiserror::Error)]
+#[error("the auto-update task ended unexpectedly")]
+struct UpdateTaskEndedError;
+
+/// The error the node exits with when the update-check task ends without
+/// sending. `main` turns it into exit 1, which every supervisor restarts.
+fn update_task_ended() -> anyhow::Error {
+    UpdateTaskEndedError.into()
+}
 
 /// How many times to probe the WS API port before concluding it is genuinely
 /// held by a live process.
@@ -3976,6 +3996,54 @@ mod tests {
             true
         ));
         assert!(!clean(Err(anyhow::anyhow!("boom")), true));
+    }
+
+    /// #5974: when the update task ends without sending (it panicked), the
+    /// node must exit non-zero. An exit 0 is a deliberate stop to launchd and
+    /// to the Windows wrapper, so neither restarted the node and it stayed down
+    /// with no update path. The arm must return the error, not `Ok(())`.
+    #[test]
+    fn a_dropped_update_sender_exits_non_zero() {
+        let src = strip_line_comments(include_str!("freenet.rs"));
+        let body = fn_body(&src, "async fn run_network_node_with_signals(");
+        let (_, arm) = body
+            .split_once("new_version = &mut update_rx => {")
+            .expect("update_rx select arm not found");
+        let (arm, _) = arm
+            .split_once("\n    };\n")
+            .expect("end of the select! not found");
+        let (_, closed) = arm
+            .split_once("Err(_) =>")
+            .expect("closed-channel arm not found");
+        let closed: String = closed.split_whitespace().collect();
+        assert!(
+            closed.starts_with("{") && closed.contains("Err(update_task_ended())"),
+            "the closed-channel arm must return update_task_ended(): {closed}"
+        );
+        assert!(
+            !closed.contains("Ok(())"),
+            "the closed-channel arm must not exit 0: {closed}"
+        );
+    }
+
+    /// #5974: the error the closed-channel arm returns reaches `main`'s
+    /// generic exit 1: it is neither the update exit (42) nor the
+    /// already-running exit (43), a stop request does not turn it into
+    /// success, and it does not count as a clean exit for the QUIC breaker.
+    #[test]
+    fn update_task_ended_is_a_plain_failure() {
+        use super::commands::auto_update::UpdateNeededError;
+        use super::{
+            AlreadyRunningError, finish_run, quic_breaker_exit_is_clean, update_task_ended,
+        };
+        let err = update_task_ended();
+        assert!(err.downcast_ref::<UpdateNeededError>().is_none());
+        assert!(err.downcast_ref::<AlreadyRunningError>().is_none());
+        for requested in [false, true] {
+            let result = finish_run(Err(update_task_ended()), requested);
+            assert!(result.is_err(), "requested={requested}");
+            assert!(!quic_breaker_exit_is_clean(&result));
+        }
     }
 
     /// #5940: the clean-exit call runs right after the run is classified and
