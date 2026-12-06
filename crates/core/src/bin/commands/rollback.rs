@@ -322,6 +322,21 @@ fn atomic_write_record_with(
     let written = std::fs::File::create(&tmp)
         .context("create temp for atomic write")
         .and_then(|mut f| {
+            // The temporary replaces the record, so it must be readable by
+            // whoever read the old one. `File::create` gives `0666 & ~umask`
+            // and the writer's uid: under `sudo -E freenet update` with a
+            // 077 umask that would turn the user's record into a root-owned
+            // 0600 file their node cannot read, and an unreadable failure
+            // counter reads as a lockout (#4196 does the same for the
+            // service file). Ownership is not changed: a root writer in a
+            // directory owned by someone else still leaves a root-owned,
+            // world-readable record.
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                f.set_permissions(std::fs::Permissions::from_mode(0o644))
+                    .context("set mode of temp for atomic write")?;
+            }
             write(&mut f, bytes).context("write temp for atomic write")?;
             f.sync_all().context("fsync temp for atomic write")
         });
@@ -3922,6 +3937,55 @@ pub(crate) mod tests {
         assert_eq!(left, expected);
     }
 
+    /// The file-name constants `writer(..)` is called with in `flat` (source
+    /// with all whitespace removed). The first argument is either
+    /// `&dir.join(NAME)` or a variable bound earlier by
+    /// `let var = ...join(NAME)`. A call whose argument cannot be resolved
+    /// panics, so a new call shape fails the test instead of being skipped.
+    fn files_written_by(flat: &str, writer: &str) -> Vec<String> {
+        let needle = format!("{writer}(");
+        let mut out = Vec::new();
+        for (at, _) in flat.match_indices(&needle) {
+            // Skip the definition (`fn writer(`).
+            if flat[..at].ends_with("fn") {
+                continue;
+            }
+            let rest = &flat[at + needle.len()..];
+            let mut depth = 0i32;
+            let mut end = rest.len();
+            for (i, c) in rest.char_indices() {
+                match c {
+                    '(' | '[' | '{' => depth += 1,
+                    ')' | ']' | '}' if depth == 0 => {
+                        end = i;
+                        break;
+                    }
+                    ')' | ']' | '}' => depth -= 1,
+                    ',' if depth == 0 => {
+                        end = i;
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            let arg = rest[..end].trim_start_matches('&');
+            let join_name = |expr: &str| -> Option<String> {
+                let i = expr.find(".join(")?;
+                let name = &expr[i + ".join(".len()..];
+                Some(name[..name.find(')')?].to_string())
+            };
+            let name = join_name(arg).or_else(|| {
+                // A variable: find its binding before the call.
+                let binding = format!("let{arg}=");
+                let bound = flat[..at].rfind(&binding)?;
+                let expr = &flat[bound + binding.len()..at];
+                join_name(&expr[..expr.find(';')?])
+            });
+            out.push(name.unwrap_or_else(|| panic!("unresolved argument `{arg}` to {writer}")));
+        }
+        out
+    }
+
     /// Which writer each file uses is discovered from the source, not
     /// trusted: the update records go through `atomic_write_record`, whose
     /// temporaries the sweep knows, and the crash-loop rollback files through
@@ -3934,15 +3998,7 @@ pub(crate) mod tests {
             .unwrap()
             .0;
         let flat: String = production.split_whitespace().collect();
-        let written = |writer: &str| -> Vec<String> {
-            let needle = format!("{writer}(&dir.join(");
-            flat.match_indices(&needle)
-                .map(|(at, _)| {
-                    let name = &flat[at + needle.len()..];
-                    name[..name.find(')').unwrap()].to_string()
-                })
-                .collect()
-        };
+        let written = |writer: &str| -> Vec<String> { files_written_by(&flat, writer) };
         let mut records = written(concat!("atomic_write", "_record"));
         records.sort();
         assert_eq!(records, ["DOWNLOAD_BUDGET_FILE", "UPDATE_COOLDOWN_FILE"]);
@@ -3955,14 +4011,7 @@ pub(crate) mod tests {
             .0
             .split_whitespace()
             .collect();
-        let needle = concat!("atomic_write", "_record(&dir.join(");
-        let mut au_records: Vec<String> = au_production
-            .match_indices(needle)
-            .map(|(at, _)| {
-                let name = &au_production[at + needle.len()..];
-                name[..name.find(')').unwrap()].to_string()
-            })
-            .collect();
+        let mut au_records = files_written_by(&au_production, concat!("atomic_write", "_record"));
         au_records.sort();
         assert_eq!(au_records, ["LOCKOUT_RETRY_FILE", "UPDATE_FAILURES_FILE"]);
         assert_eq!(
