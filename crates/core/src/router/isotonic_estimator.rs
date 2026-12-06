@@ -160,7 +160,7 @@ pub(crate) struct IsotonicEstimator {
     /// edge-holding [`FitPolicy::EveryEvent`] estimator; an `OnRead` one
     /// builds its fit when read and computes them from it.
     #[serde(skip)]
-    far_edge: Option<f64>,
+    far_edge: Option<FitEdge>,
     /// Events added via [`Self::add_event`] since the last refit. Drives the
     /// staleness trigger; see [`Self::refit_if_stale`].
     #[serde(skip)]
@@ -853,6 +853,19 @@ impl IsotonicEstimator {
         }
     }
 
+    /// The far edge `fit` is held to, when this estimator holds its edges:
+    /// cached for an every-event fit, scanned from the fit read for an
+    /// on-read one.
+    fn far_edge_for(&self, fit: &IsotonicRegression<f64>) -> Option<FitEdge> {
+        if !self.hold_edges {
+            return None;
+        }
+        match self.fit_policy {
+            FitPolicy::EveryEvent => self.far_edge,
+            FitPolicy::OnRead => far_edge_of(fit),
+        }
+    }
+
     /// The global fit over the current window.
     ///
     /// Under [`FitPolicy::EveryEvent`] that is the fit `add_event` keeps current,
@@ -864,19 +877,6 @@ impl IsotonicEstimator {
     /// Named `current_fit`, not `fit`: until #5662 `fit` was the refit that
     /// rebuilt the peer adjustments, and an old reference to that should not
     /// silently resolve to this.
-    /// The far edge `fit` is held to, when this estimator holds its edges:
-    /// cached for an every-event fit, scanned from the fit read for an
-    /// on-read one.
-    fn far_edge_for(&self, fit: &IsotonicRegression<f64>) -> Option<f64> {
-        if !self.hold_edges {
-            return None;
-        }
-        match self.fit_policy {
-            FitPolicy::EveryEvent => self.far_edge,
-            FitPolicy::OnRead => far_edge_of(fit),
-        }
-    }
-
     fn current_fit(&self) -> Cow<'_, IsotonicRegression<f64>> {
         match self.fit_policy {
             FitPolicy::EveryEvent => Cow::Borrowed(&self.global_regression),
@@ -1056,7 +1056,7 @@ impl IsotonicEstimator {
 
     fn sample_fit(
         fit: &IsotonicRegression<f64>,
-        bounds: Option<f64>,
+        bounds: Option<FitEdge>,
         y_clamp_min: f64,
         y_clamp_max: f64,
         num_samples: usize,
@@ -1202,17 +1202,25 @@ impl SortedWindow {
     }
 }
 
-/// Largest x among a fit's own points (pooled blocks included), or `None` for
-/// an empty fit. A scan of the stored points: no clone, no sort.
-fn far_edge_of(fit: &IsotonicRegression<f64>) -> Option<f64> {
-    fit.get_points()
-        .iter()
-        .map(|point| *point.x())
-        .fold(None, |max, x| Some(max.map_or(x, |m: f64| m.max(x))))
+/// What an edge-holding fit is held to: its largest x (the farthest sampled
+/// distance, after pooling) and its largest y (the fastest speed it holds).
+type FitEdge = (f64, f64);
+
+/// The [`FitEdge`] of a fit's own points (pooled blocks included), or `None`
+/// for an empty fit. A scan of the stored points: no clone, no sort.
+fn far_edge_of(fit: &IsotonicRegression<f64>) -> Option<FitEdge> {
+    fit.get_points().iter().fold(None, |edge, point| {
+        let (x, y) = (*point.x(), *point.y());
+        Some(match edge {
+            None => (x, y),
+            Some((max_x, max_y)) => (max_x.max(x), max_y.max(y)),
+        })
+    })
 }
 
-/// Interpolate `fit` at `x`; with `far_edge`, an `x` beyond it is read at it, so
-/// the fit holds its value past its last point instead of extrapolating.
+/// Interpolate `fit` at `x`; with an `edge`, the fit is held to it instead of
+/// extrapolating: an `x` beyond `edge.0` is read at it, and the value is never
+/// above `edge.1`.
 ///
 /// Used for the transfer-speed estimators only (see
 /// [`IsotonicEstimator::new_holding_edges`]). The library extrapolates linearly
@@ -1223,14 +1231,17 @@ fn far_edge_of(fit: &IsotonicRegression<f64>) -> Option<f64> {
 /// last whatever its real speed (#6643). Holding the far edge says "no worse
 /// than the farthest peer measured", which is all the data supports.
 ///
-/// Only the far side is held. Nearer than the nearest sample the library's
-/// line rises, which is the old behaviour and not a failure; changing it would
-/// flatten every near candidate to one speed and is outside this fix. The edge
-/// is that of the fit's own points, which after pooling can be nearer than the
-/// farthest sampled distance.
-fn interpolate_within(fit: &IsotonicRegression<f64>, far_edge: Option<f64>, x: f64) -> Option<f64> {
-    match far_edge {
-        Some(hi) => fit.interpolate(x.min(hi)),
+/// Nearer than the nearest sample the line rises, with a slope that grows
+/// without bound when the samples cluster, so a near peer could be predicted
+/// faster than any speed ever measured (and peer adjustments train against
+/// that). It is therefore capped at the fit's largest y, the fastest speed
+/// the fit holds, rather than held flat: ordering among near candidates that
+/// the line separates below that cap is kept. The edge is that of the fit's
+/// own points, which after pooling can be nearer than the farthest sampled
+/// distance.
+fn interpolate_within(fit: &IsotonicRegression<f64>, edge: Option<FitEdge>, x: f64) -> Option<f64> {
+    match edge {
+        Some((max_x, max_y)) => fit.interpolate(x.min(max_x)).map(|y| y.min(max_y)),
         None => fit.interpolate(x),
     }
 }
@@ -2860,7 +2871,7 @@ mod tests {
         }
 
         let fit = estimator.current_fit().into_owned();
-        let hi = far_edge_of(&fit).expect("a fit has points");
+        let (hi, _) = far_edge_of(&fit).expect("a fit has points");
         assert!(
             hi < 0.20 - 1e-9,
             "the last two distances must pool: hi={hi}"
@@ -2888,6 +2899,46 @@ mod tests {
             expected.value(),
             unclamped.value()
         );
+    }
+
+    /// Below the nearest sample the library's line rises through the centroid,
+    /// with a slope that grows when samples cluster. A held fit never reads
+    /// above the fastest speed it holds, so a near peer cannot be predicted
+    /// faster than anything measured (#6643 review); the plain fit does.
+    #[test]
+    fn a_held_fit_is_capped_at_its_fastest_sample_near_the_key() {
+        let peer = PeerKeyLocation::random();
+        // Clustered, steeply falling samples far from zero distance: the
+        // centroid-through-nearest-point line is steep.
+        let shape = [
+            (0.150, 400_000.0),
+            (0.155, 300_000.0),
+            (0.160, 200_000.0),
+            (0.165, 100_000.0),
+            (0.170, 50_000.0),
+            (0.175, 40_000.0),
+        ];
+        let events: Vec<IsotonicEvent> = shape
+            .iter()
+            .map(|(d, r)| event_at_distance(&peer, *d, *r))
+            .collect();
+        let plain = IsotonicEstimator::new(events.clone(), EstimatorType::Negative);
+        let held = IsotonicEstimator::new_holding_edges(events, AdjustmentMode::Additive);
+        let at_key = event_at_distance(&peer, 0.0, 0.0).contract_location;
+        let fastest = 400_000.0;
+        assert!(
+            plain.estimate_retrieval_time(&peer, at_key).unwrap() > 2.0 * fastest,
+            "the plain fit must extrapolate far above the fastest sample, or this proves nothing"
+        );
+        let capped = held.estimate_retrieval_time(&peer, at_key).unwrap();
+        assert!(
+            capped <= fastest + 1e-6,
+            "held fit read {capped} at distance 0, above the fastest sample {fastest}"
+        );
+        assert!(capped > 0.9 * fastest, "and it should reach it: {capped}");
+        for (x, y) in held.sampled_curve(0.0, f64::INFINITY, 51) {
+            assert!(y <= fastest + 1e-6, "sampled curve is {y} at {x}");
+        }
     }
 
     /// Edge holding belongs to the transfer-speed estimator alone. The CONNECT

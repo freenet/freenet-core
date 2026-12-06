@@ -5704,20 +5704,22 @@ async fn resolve_relay_code_hash_outcome(
     }
 }
 
-/// Fewest pieces a streamed reply must have arrived in, and fewest bytes it
-/// must carry, before a relay trusts its arrival time as a transfer-speed
-/// sample (#6643). A reply smaller than this is a burst whose duration says
-/// little about the link.
-const RELAY_SAMPLE_MIN_FRAGMENTS: usize = 16;
+/// Fewest bytes a streamed reply must carry before a relay trusts its arrival
+/// time as a transfer-speed sample (#6643). (A piece count adds nothing: it is
+/// derived from the declared size, which this already bounds.)
 const RELAY_SAMPLE_MIN_PAYLOAD: u64 = 64 * 1024;
 /// Shortest first-to-last arrival span that counts as a measurement. A stream
 /// that lands within this is one burst, and `size / span` would report a rate
 /// far above anything the link sustains.
 const RELAY_SAMPLE_MIN_SPAN: std::time::Duration = std::time::Duration::from_millis(20);
-/// Highest rate one relay sample may report, in bytes per second. A single
-/// sample cannot claim more, so one fast burst cannot dominate a peer's
-/// adjustment; a faster stream is recorded at this rate.
-const RELAY_SAMPLE_MAX_RATE: u64 = 100 * 1024 * 1024;
+/// Highest rate one relay sample may report, in bytes per second. Field GET
+/// rates are around 0.1-1 MB/s, and a peer's adjustment moves by a tenth of
+/// each sample's distance from its curve, so one sample at 100 MiB/s would lift
+/// a peer by about 10 MB/s, an order of magnitude above anything measured, and
+/// a peer that answered with a small payload at burst speed could attract
+/// routes that way. At 20 MiB/s one sample moves it by about 2 MB/s; a faster
+/// stream is recorded at this rate.
+const RELAY_SAMPLE_MAX_RATE: u64 = 20 * 1024 * 1024;
 
 /// The route outcome a relay records for the downstream peer that served a
 /// streamed GET reply it piped upstream.
@@ -5725,7 +5727,7 @@ const RELAY_SAMPLE_MAX_RATE: u64 = 100 * 1024 * 1024;
 /// A stream that assembled in full yields a timed `Success`, so relays feed the
 /// transfer-speed model the way the originator does; without it 97% of nodes had
 /// no speed sample and ranked next hops by failure rate alone (#6643). A stream
-/// too small, too few pieces or too brief to time (see the `RELAY_SAMPLE_*`
+/// too small or too brief to time (see the `RELAY_SAMPLE_*`
 /// constants) keeps the untimed credit, and a very fast one is recorded at the
 /// rate cap.
 ///
@@ -5739,12 +5741,10 @@ fn relay_stream_route_outcome(
     stream_assembled: bool,
     time_to_response_start: std::time::Duration,
     total_size: u64,
-    fragments: usize,
     transfer_time: std::time::Duration,
 ) -> crate::router::RouteOutcome {
     if stream_assembled
         && total_size >= RELAY_SAMPLE_MIN_PAYLOAD
-        && fragments >= RELAY_SAMPLE_MIN_FRAGMENTS
         && transfer_time >= RELAY_SAMPLE_MIN_SPAN
     {
         let fastest =
@@ -7063,7 +7063,6 @@ where
                 // transfer time.
                 let transfer_time = handle.arrival_span().unwrap_or_default();
                 let stream_assembled = assembly_result.is_ok();
-                let stream_fragments = handle.total_fragments();
                 let state_present = match assembly_result {
                     Ok(bytes) => match bincode::deserialize::<GetStreamingPayload>(&bytes) {
                         Ok(payload) if !reply_key_matches_request(&instance_id, &payload.key) => {
@@ -7153,7 +7152,6 @@ where
                         stream_assembled,
                         reply_latency,
                         total_size,
-                        stream_fragments,
                         transfer_time,
                     );
                     crate::operations::record_relay_route_event(
@@ -7692,16 +7690,16 @@ mod tests {
     }
 
     /// #6643: a relay credits a stream that assembled in full, with enough
-    /// pieces, bytes and time to measure, with a timed `Success` carrying the
-    /// bytes and the transfer time; anything else keeps the untimed credit, and
-    /// a burst faster than the rate cap is recorded at the cap.
+    /// bytes and time to measure, with a timed `Success` carrying the bytes and
+    /// the transfer time; anything else keeps the untimed credit, and a burst
+    /// faster than the rate cap is recorded at the cap.
     #[test]
     fn relay_stream_outcome_is_timed_only_for_a_measurable_assembled_stream() {
         use std::time::Duration;
         let latency = Duration::from_millis(80);
         let took = Duration::from_secs(2);
-        let (size, pieces) = (1_000_000, 700);
-        match relay_stream_route_outcome(true, latency, size, pieces, took) {
+        let size = 1_000_000;
+        match relay_stream_route_outcome(true, latency, size, took) {
             RouteOutcome::Success {
                 time_to_response_start,
                 payload_size,
@@ -7715,48 +7713,35 @@ mod tests {
                 panic!("expected a timed Success, got {other:?}")
             }
         }
-        for (what, assembled, size, pieces, time) in [
-            ("not assembled", false, size, pieces, took),
-            ("empty", true, 0, pieces, took),
-            (
-                "too small",
-                true,
-                RELAY_SAMPLE_MIN_PAYLOAD - 1,
-                pieces,
-                took,
-            ),
-            ("too few pieces", true, size, 1, took),
-            ("zero span", true, size, pieces, Duration::ZERO),
-            ("one burst", true, size, pieces, RELAY_SAMPLE_MIN_SPAN / 2),
+        for (what, assembled, size, time) in [
+            ("not assembled", false, size, took),
+            ("empty", true, 0, took),
+            ("too small", true, RELAY_SAMPLE_MIN_PAYLOAD - 1, took),
+            ("zero span", true, size, Duration::ZERO),
+            ("one burst", true, size, RELAY_SAMPLE_MIN_SPAN / 2),
         ] {
             assert!(
                 matches!(
-                    relay_stream_route_outcome(assembled, latency, size, pieces, time),
+                    relay_stream_route_outcome(assembled, latency, size, time),
                     RouteOutcome::SuccessUntimed
                 ),
                 "{what} must stay untimed"
             );
         }
-        // Just over the minimum span, 50 MB in 20 ms would be 2.5 GB/s: it is
+        // Just over the minimum span, 50 MiB in 20 ms would be 2.5 GB/s: it is
         // recorded at the cap, not at that rate.
         let RouteOutcome::Success {
             payload_transfer_time,
             payload_size,
             ..
-        } = relay_stream_route_outcome(
-            true,
-            latency,
-            50 * 1024 * 1024,
-            40_000,
-            RELAY_SAMPLE_MIN_SPAN,
-        )
+        } = relay_stream_route_outcome(true, latency, 50 * 1024 * 1024, RELAY_SAMPLE_MIN_SPAN)
         else {
             panic!("a fast but long enough stream is still timed");
         };
         let rate = payload_size as f64 / payload_transfer_time.as_secs_f64();
         assert!(
-            rate <= RELAY_SAMPLE_MAX_RATE as f64 * 1.0001,
-            "rate {rate} exceeds the cap"
+            (rate - RELAY_SAMPLE_MAX_RATE as f64).abs() < 1e-3 * RELAY_SAMPLE_MAX_RATE as f64,
+            "rate {rate} must be recorded at the cap"
         );
     }
 
