@@ -693,6 +693,16 @@ PeerDisconnected routes to the generic advance arm in
 Pins (source-scrape, fail the build on regression):
 - `transaction_orphaned_handler_sends_cause_before_dropping_sender` (p2p_protoc.rs)
 - `handle_orphaned_transactions_wakes_parked_drivers` (p2p_protoc.rs)
+
+A message for a waiting transaction reaches the waiter only if it comes from
+a peer this node sent a request awaiting a reply for that transaction to
+(`dispatch::waiter_for_message`, `EventListenerState::reply_sources`). The
+peers are recorded in the `OutboundMessageWithTarget` arm, which every
+outbound message passes, and kept per transaction rather than per waiter, so a
+retry that reuses the transaction for another peer still accepts a late reply
+from an earlier one. A request sent by any path that bypasses that arm would
+have its reply refused: route op requests through `OpCtx` or `P2pBridge::send`.
+Pinned by `event_loop_checks_records_and_sweeps_reply_sources`.
 - behavioural: `parked_driver_always_observes_peer_disconnected_under_churn`,
   `recv_waiter_reply_*` (op_ctx.rs) and
   `orphaned_transaction_wakes_parked_waiter_with_peer_disconnected` (op_state_manager.rs)

@@ -2250,6 +2250,7 @@ impl P2pConnManager {
                     state
                         .pending_op_results
                         .retain(|_tx, sender| !sender.is_closed());
+                    dispatch::sweep_reply_sources(&mut state, Instant::now());
                     let removed = before - state.pending_op_results.len();
                     if removed > 0 {
                         for _ in 0..removed {
@@ -2330,6 +2331,14 @@ impl P2pConnManager {
                             // op-driver sends alike) passes here. Identity in
                             // release builds.
                             let msg = ctx.apply_outbound_rewrite(target_addr, msg);
+                            // A reply to a waiting transaction is passed on
+                            // only from a peer a request for it was sent to.
+                            dispatch::record_request_target(
+                                &mut state,
+                                &msg,
+                                target_addr,
+                                Instant::now(),
+                            );
                             // This variant uses an explicit target address from P2pBridge::send(),
                             // which is critical for NAT scenarios where the address in the message
                             // differs from the actual transport address we should send to.
@@ -2992,6 +3001,7 @@ impl P2pConnManager {
                                             crate::config::GlobalTestMetrics::record_pending_op_remove();
                                         }
                                         state.pending_op_results.clear();
+                                        state.reply_sources.clear();
                                     }
 
                                     tracing::info!(
@@ -3889,6 +3899,9 @@ struct EventListenerState {
     /// native dial ends.
     beside_udp_connected: HashSet<SocketAddr>,
     pending_op_results: HashMap<Transaction, Sender<WaiterReply>>,
+    /// For each transaction a driver is waiting on, the peers this node sent
+    /// a request awaiting a reply to. See [`ReplySources`].
+    reply_sources: HashMap<Transaction, ReplySources>,
     /// Last time pending_op_results was scanned for closed senders.
     last_pending_op_cleanup: Instant,
     /// Per-peer backoff tracking for failed connection attempts.
@@ -3896,6 +3909,46 @@ struct EventListenerState {
     peer_backoff: PeerConnectionBackoff,
     /// Last time peer_backoff was cleaned up.
     last_backoff_cleanup: Instant,
+}
+
+/// The peers this node sent a request for a transaction to while a driver was
+/// waiting on the transaction. A reply from a remote peer is passed to the
+/// waiting driver only if it is one of them (`dispatch::waiter_for_message`).
+///
+/// Kept apart from the waiter so a retry that reuses the transaction for
+/// another peer still accepts a late reply from an earlier one. An entry is
+/// kept while a waiter for its transaction is registered, and for
+/// [`REPLY_SOURCES_IDLE`] after the last request otherwise
+/// (`dispatch::sweep_reply_sources`).
+pub(super) struct ReplySources {
+    peers: HashSet<SocketAddr>,
+    last_sent: Instant,
+}
+
+/// How long a transaction's reply sources are kept once no driver is waiting
+/// on it: longer than a driver takes to re-register between retries.
+pub(super) const REPLY_SOURCES_IDLE: Duration = Duration::from_secs(120);
+
+impl ReplySources {
+    pub(super) fn new(now: Instant) -> Self {
+        Self {
+            peers: HashSet::new(),
+            last_sent: now,
+        }
+    }
+
+    pub(super) fn record(&mut self, peer: SocketAddr, now: Instant) {
+        self.peers.insert(peer);
+        self.last_sent = now;
+    }
+
+    pub(super) fn contains(&self, peer: &SocketAddr) -> bool {
+        self.peers.contains(peer)
+    }
+
+    pub(super) fn idle_since(&self) -> Instant {
+        self.last_sent
+    }
 }
 
 impl EventListenerState {
@@ -3907,6 +3960,7 @@ impl EventListenerState {
             client_waiting_transaction: Vec::new(),
             awaiting_connection: Default::default(),
             pending_op_results: HashMap::new(),
+            reply_sources: HashMap::new(),
             last_pending_op_cleanup: Instant::now(),
             awaiting_connection_txs: HashMap::new(),
             native_pending: HashSet::new(),
@@ -8915,6 +8969,230 @@ pub(crate) mod tests {
              just its call site. Block:\n{body}"
         );
     }
+    /// A CONNECT request for `tx` and an upstream `Rejected` for it: one
+    /// awaits a reply, the other does not.
+    fn connect_request_and_rejection(
+        tx: crate::message::Transaction,
+    ) -> (crate::message::NetMessage, crate::message::NetMessage) {
+        use crate::message::{NetMessage, NetMessageV1};
+        use crate::operations::connect::{ConnectMsg, ConnectRequest};
+        use crate::ring::{Location, PeerKeyLocation};
+        let joiner: std::net::SocketAddr = "198.51.100.241:9431".parse().unwrap();
+        let request = NetMessage::V1(NetMessageV1::Connect(ConnectMsg::Request {
+            id: tx,
+            payload: ConnectRequest {
+                desired_location: Location::from_address(&joiner),
+                joiner: PeerKeyLocation::new(
+                    crate::transport::TransportKeypair::new().public().clone(),
+                    joiner,
+                ),
+                ttl: 4,
+                visited: crate::operations::VisitedPeers::new(&tx),
+                uphill_budget: 0,
+                native_offer: None,
+            },
+        }));
+        let rejected = NetMessage::V1(NetMessageV1::Connect(ConnectMsg::Rejected {
+            id: tx,
+            desired_location: Location::from_address(&joiner),
+        }));
+        (request, rejected)
+    }
+
+    /// A waiting driver is given a message for its transaction from a remote
+    /// peer only if this node sent a request awaiting a reply for the
+    /// transaction to that peer. A reply sent upstream does not make its
+    /// recipient a reply source. A message with no source is local and passes.
+    #[tokio::test]
+    async fn a_waiter_takes_replies_only_from_peers_a_request_went_to() {
+        use super::dispatch::{
+            install_pending_op_callback, record_request_target, waiter_for_message,
+        };
+        use crate::transport::ExpectedInboundTracker;
+        use std::net::SocketAddr;
+
+        let mut state =
+            super::EventListenerState::new(Arc::new(ExpectedInboundTracker::empty_for_test()));
+        let tx = crate::dev_tool::Transaction::new::<crate::operations::connect::ConnectMsg>();
+        let (request, rejected) = connect_request_and_rejection(tx);
+        let downstream: SocketAddr = "203.0.113.50:5001".parse().unwrap();
+        let upstream: SocketAddr = "203.0.113.50:5002".parse().unwrap();
+        let other: SocketAddr = "203.0.113.50:5003".parse().unwrap();
+        let now = Instant::now();
+
+        let (sender, mut rx) = mpsc::channel::<crate::node::WaiterReply>(1);
+        install_pending_op_callback(&mut state, tx, sender);
+        record_request_target(&mut state, &request, downstream, now);
+        record_request_target(&mut state, &rejected, upstream, now);
+
+        for source in [upstream, other] {
+            let cb = waiter_for_message(&state, &rejected, Some(source));
+            assert!(cb.is_none(), "{source}: no request went there");
+            assert!(!crate::node::try_forward_driver_reply(
+                cb.as_ref(),
+                rejected.clone(),
+                "connect"
+            ));
+        }
+        assert!(rx.try_recv().is_err(), "nothing reached the waiter");
+        assert!(
+            waiter_for_message(&state, &rejected, None).is_some(),
+            "local"
+        );
+
+        let cb = waiter_for_message(&state, &rejected, Some(downstream));
+        assert!(crate::node::try_forward_driver_reply(
+            cb.as_ref(),
+            rejected.clone(),
+            "connect"
+        ));
+        assert!(
+            matches!(rx.try_recv(), Ok(crate::node::WaiterReply::Reply(_))),
+            "the reply from the peer the request went to reached the waiter"
+        );
+
+        // A joiner reports a failed acceptor upstream, from the side the
+        // request came from, so it is passed on from a peer no request went to.
+        let failed = crate::message::NetMessage::V1(crate::message::NetMessageV1::Connect(
+            crate::operations::connect::ConnectMsg::ConnectFailed {
+                id: tx,
+                failed_acceptor_addr: other,
+            },
+        ));
+        assert!(waiter_for_message(&state, &failed, Some(upstream)).is_some());
+    }
+
+    /// A retry that reuses the transaction for another peer, after the first
+    /// attempt's waiter was released, still accepts a late reply from the
+    /// first peer. A request sent while no driver waits records nothing.
+    #[tokio::test]
+    async fn reply_sources_outlive_a_released_waiter() {
+        use super::dispatch::{
+            install_pending_op_callback, record_request_target, waiter_for_message,
+        };
+        use crate::transport::ExpectedInboundTracker;
+        use std::net::SocketAddr;
+
+        let mut state =
+            super::EventListenerState::new(Arc::new(ExpectedInboundTracker::empty_for_test()));
+        let tx = crate::dev_tool::Transaction::new::<crate::operations::connect::ConnectMsg>();
+        let (request, rejected) = connect_request_and_rejection(tx);
+        let first: SocketAddr = "203.0.113.51:5001".parse().unwrap();
+        let second: SocketAddr = "203.0.113.51:5002".parse().unwrap();
+        let other: SocketAddr = "203.0.113.51:5003".parse().unwrap();
+        let now = Instant::now();
+
+        record_request_target(&mut state, &request, other, now);
+        assert!(state.reply_sources.is_empty(), "no driver was waiting");
+
+        let (sender, _rx) = mpsc::channel::<crate::node::WaiterReply>(1);
+        install_pending_op_callback(&mut state, tx, sender);
+        record_request_target(&mut state, &request, first, now);
+        state.pending_op_results.remove(&tx);
+
+        let (sender, _rx2) = mpsc::channel::<crate::node::WaiterReply>(1);
+        install_pending_op_callback(&mut state, tx, sender);
+        record_request_target(&mut state, &request, second, now);
+        assert!(waiter_for_message(&state, &rejected, Some(first)).is_some());
+        assert!(waiter_for_message(&state, &rejected, Some(second)).is_some());
+        assert!(waiter_for_message(&state, &rejected, Some(other)).is_none());
+    }
+
+    /// Reply sources are kept while a driver waits on the transaction, and
+    /// dropped once none does and no request went out for REPLY_SOURCES_IDLE.
+    #[tokio::test]
+    async fn reply_sources_are_swept_once_idle_without_a_waiter() {
+        use super::dispatch::{
+            install_pending_op_callback, record_request_target, sweep_reply_sources,
+        };
+        use crate::transport::ExpectedInboundTracker;
+        use std::net::SocketAddr;
+
+        let mut state =
+            super::EventListenerState::new(Arc::new(ExpectedInboundTracker::empty_for_test()));
+        let peer: SocketAddr = "203.0.113.52:5001".parse().unwrap();
+        let now = Instant::now();
+        let waiting = crate::dev_tool::Transaction::new::<crate::operations::connect::ConnectMsg>();
+        let idle = crate::dev_tool::Transaction::new::<crate::operations::connect::ConnectMsg>();
+        let mut receivers = Vec::new();
+        for tx in [waiting, idle] {
+            let (sender, rx) = mpsc::channel::<crate::node::WaiterReply>(1);
+            receivers.push(rx);
+            install_pending_op_callback(&mut state, tx, sender);
+            record_request_target(&mut state, &connect_request_and_rejection(tx).0, peer, now);
+        }
+        state.pending_op_results.remove(&idle);
+
+        let just_inside = now + super::REPLY_SOURCES_IDLE - Duration::from_secs(1);
+        sweep_reply_sources(&mut state, just_inside);
+        assert!(state.reply_sources.contains_key(&idle));
+
+        let later = now + super::REPLY_SOURCES_IDLE + Duration::from_secs(3600);
+        sweep_reply_sources(&mut state, later);
+        assert!(!state.reply_sources.contains_key(&idle), "idle, no waiter");
+        assert!(state.reply_sources.contains_key(&waiting), "a driver waits");
+    }
+
+    /// The event loop uses the functions the tests above exercise: inbound
+    /// dispatch picks the waiter with `waiter_for_message`, every outbound
+    /// message is offered to `record_request_target` before it is sent, and
+    /// the periodic cleanup sweeps reply sources. Comment lines are ignored.
+    #[test]
+    fn event_loop_checks_records_and_sweeps_reply_sources() {
+        // Production code only: everything before the first test module
+        // (so an anchor can never land on this test's own literals), with
+        // `//` comments removed.
+        fn code(src: &str) -> String {
+            let first_test_mod = ["\n#[cfg(test)]\nmod ", "\n#[cfg(test)]\npub(crate) mod "]
+                .iter()
+                .filter_map(|m| src.find(m))
+                .min()
+                .expect("a test module");
+            let production = &src[..first_test_mod];
+            production
+                .lines()
+                .map(|l| l.split("//").next().unwrap_or(""))
+                .collect::<Vec<_>>()
+                .join("\n")
+        }
+        let event_loop = code(include_str!("p2p_protoc.rs"));
+        let dispatch = code(include_str!("p2p_protoc/dispatch.rs"));
+
+        let start = dispatch
+            .find("async fn process_message(")
+            .expect("process_message renamed");
+        let end = start + dispatch[start..].find("\n    }\n").expect("end");
+        let body = &dispatch[start..end];
+        assert!(body.contains("waiter_for_message(state, &msg, source_addr)"));
+        assert!(!body.contains("pending_op_results.get("));
+
+        let start = event_loop
+            .find("ConnEvent::OutboundMessageWithTarget { target_addr, msg } => {")
+            .expect("outbound arm moved");
+        let end = start
+            + event_loop[start..]
+                .find("\n                        }\n")
+                .expect("end");
+        let body = &event_loop[start..end];
+        let record = body
+            .find("dispatch::record_request_target(")
+            .expect("the outbound arm records request targets");
+        let send = body.find(".send(").expect("the outbound arm sends");
+        assert!(record < send, "recorded before the message is sent");
+
+        let start = event_loop
+            .find("if state.last_pending_op_cleanup.elapsed() > PENDING_OP_CLEANUP_INTERVAL {")
+            .expect("cleanup moved");
+        let end = start
+            + event_loop[start..]
+                .find("\n                }\n")
+                .expect("end");
+        assert!(
+            event_loop[start..end].contains("dispatch::sweep_reply_sources(&mut state"),
+            "the periodic cleanup sweeps reply sources"
+        );
+    }
+
     /// Deterministic reproduction of the "failed notifying, channel closed"
     /// leak on originator-loopback PUT (the #4111 forbidden marker,
     /// v0.2.118 field reports).

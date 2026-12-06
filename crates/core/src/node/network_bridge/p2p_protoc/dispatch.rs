@@ -144,7 +144,7 @@ impl P2pConnManager {
             tx_type = %msg.id().transaction_type()
         );
 
-        let pending_op_result = state.pending_op_results.get(msg.id()).cloned();
+        let pending_op_result = waiter_for_message(state, &msg, source_addr);
 
         GlobalExecutor::spawn(
             process_message_decoupled(
@@ -439,6 +439,86 @@ impl P2pConnManager {
         state.pending_from_executor.insert(id);
         EventResult::Continue
     }
+}
+
+/// The waiting driver `msg` from `source` is passed to, if any.
+///
+/// A reply from a remote peer reaches the driver only if this node sent a
+/// request for the transaction to that peer ([`ReplySources`]). Anything else
+/// for the transaction is handled as if no driver were waiting. A message with
+/// no source was produced by this node; a transaction no request was recorded
+/// for is not checked; nor is a message that does not answer a request this
+/// node sent (see [`answers_a_sent_request`]).
+pub(super) fn waiter_for_message(
+    state: &EventListenerState,
+    msg: &NetMessage,
+    source: Option<SocketAddr>,
+) -> Option<Sender<WaiterReply>> {
+    let tx = msg.id();
+    let sender = state.pending_op_results.get(tx)?;
+    if !answers_a_sent_request(msg) {
+        return Some(sender.clone());
+    }
+    if let (Some(source), Some(sources)) = (source, state.reply_sources.get(tx)) {
+        if !sources.contains(&source) {
+            tracing::debug!(
+                %tx,
+                %source,
+                "Message for a waiting transaction from a peer no request for it \
+                 was sent to; not passed to the waiting driver"
+            );
+            return None;
+        }
+    }
+    Some(sender.clone())
+}
+
+/// Whether `msg` comes back from a peer this node sent a request to. A
+/// `ConnectMsg::ConnectFailed` does not: a joiner sends it upstream, along the
+/// path its request came, to report an acceptor it could not reach, so it
+/// reaches a relay's waiter from the peer that sent the relay the request.
+fn answers_a_sent_request(msg: &NetMessage) -> bool {
+    !matches!(
+        msg,
+        NetMessage::V1(NetMessageV1::Connect(
+            crate::operations::connect::ConnectMsg::ConnectFailed { .. }
+        ))
+    )
+}
+
+/// Records `target` as a peer a reply to `msg`'s transaction may come from,
+/// when `msg` is a request that awaits a reply and a driver is waiting on the
+/// transaction. Replies and other messages sent for the transaction (for
+/// example an answer sent upstream) record nothing.
+pub(super) fn record_request_target(
+    state: &mut EventListenerState,
+    msg: &NetMessage,
+    target: SocketAddr,
+    now: Instant,
+) {
+    let tx = *msg.id();
+    if !is_outbound_request_awaiting_reply(msg) || !state.pending_op_results.contains_key(&tx) {
+        return;
+    }
+    state
+        .reply_sources
+        .entry(tx)
+        .or_insert_with(|| ReplySources::new(now))
+        .record(target, now);
+}
+
+/// Drops the reply sources of transactions no driver is waiting on and no
+/// request was sent for in the last [`REPLY_SOURCES_IDLE`].
+pub(super) fn sweep_reply_sources(state: &mut EventListenerState, now: Instant) {
+    let EventListenerState {
+        pending_op_results,
+        reply_sources,
+        ..
+    } = state;
+    reply_sources.retain(|tx, sources| {
+        pending_op_results.contains_key(tx)
+            || now.saturating_duration_since(sources.idle_since()) < REPLY_SOURCES_IDLE
+    });
 }
 
 /// Decide whether an `OpExecutionPayload`'s reply callback gets installed
