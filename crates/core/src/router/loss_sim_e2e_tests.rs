@@ -99,7 +99,7 @@ const LOSS_RATE: f64 = 0.06;
 
 /// Contract state size: large enough that a GET streams over QUIC (the
 /// streaming threshold is 64 KiB), so data paths carry real packet counts.
-const STATE_BYTES: usize = 128 * 1024;
+const CONTRACT_STATE_SIZE: usize = 128 * 1024;
 
 /// One seed per test, so each stays well under the CI profile's per-test cap
 /// (see `sim_e2e_tests::run_seed` for the reasoning).
@@ -165,7 +165,7 @@ fn reset_simulation_state(seed: u64) {
 }
 
 fn state(seed: u8) -> Vec<u8> {
-    (0..STATE_BYTES)
+    (0..CONTRACT_STATE_SIZE)
         .map(|i| seed.wrapping_add((i % 251) as u8))
         .collect()
 }

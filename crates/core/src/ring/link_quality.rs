@@ -8,7 +8,8 @@
 //! candidate by transfer speed only once timed transfers have taught it, and
 //! most nodes have no such samples (#6643). The path's own loss counters exist
 //! from its first packets, so this module turns them into a per-peer estimate
-//! the router can price ([`Self::transfer_time_penalty`]) and the topology
+//! the router can price (`Router::loss_cost`, via [`excess_transfer_time`]
+//! and [`loss_limited_throughput`]) and the topology
 //! manager can prefer as a drop victim ([`LinkQuality::persistently_lossy`]).
 //!
 //! # Source
