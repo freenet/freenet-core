@@ -19,11 +19,8 @@ use tokio::time::Instant;
 /// minute, so 60 s of cost-stream silence means the storm has paused.
 pub(crate) const SUSTAINED_ACTIVITY_MAX_GAP: Duration = Duration::from_secs(60);
 
-/// Above-floor sustained-run configuration for a contract COST axis (#4861
-/// Codex round-3). Present only on the three cost-pressure axes; every other
-/// [`RunningAverage`] leaves it absent and keeps the sample-continuity
-/// (`activity_start`) sustained signal untouched.
-#[cfg_attr(not(test), allow(dead_code))]
+/// Above-floor sustained-run configuration for legacy `#4861` unit tests.
+#[cfg(test)]
 #[derive(Clone, Copy, Debug)]
 struct CostSustainedConfig {
     /// Axis floor (units/sec). A run counts as "above floor" for as long as
@@ -143,10 +140,10 @@ pub(crate) struct RunningAverage {
     /// burst amplification (#6636).
     time_buckets: Option<Box<TimeBucketWindow>>,
     /// Above-floor sustained-run config for legacy `#4861` unit tests.
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     cost_sustained: Option<CostSustainedConfig>,
     /// Start of the current continuous ABOVE-FLOOR run (used in legacy tests).
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     above_floor_start: Option<Instant>,
 }
 
@@ -159,16 +156,23 @@ impl RunningAverage {
             total_sample_count: 0,
             activity_start: None,
             time_buckets: None,
+            #[cfg(test)]
             cost_sustained: None,
+            #[cfg(test)]
             above_floor_start: None,
         }
     }
 
     /// Construct a `RunningAverage` configured for a contract cost axis with
     /// an O(1) fixed-width [`TimeBucketWindow`] accumulator (#6636).
-    pub(crate) fn new_cost_sustained(max_samples: usize, floor: f64, window: Duration) -> Self {
+    pub(crate) fn new_cost_sustained(
+        max_samples: usize,
+        #[allow(unused_variables)] floor: f64,
+        #[allow(unused_variables)] window: Duration,
+    ) -> Self {
         RunningAverage {
             time_buckets: Some(Box::new(TimeBucketWindow::new())),
+            #[cfg(test)]
             cost_sustained: Some(CostSustainedConfig { floor, window }),
             ..Self::new(max_samples)
         }
@@ -320,11 +324,14 @@ impl RunningAverage {
         // candidacy after one gap of silence (well before its samples fully
         // age out of `min_window` and its rate decays to zero), rather than
         // lingering as a candidate on the strength of a run that has ended.
+        #[cfg(test)]
         let run_start = if self.cost_sustained.is_some() {
             self.above_floor_start
         } else {
             self.activity_start
         };
+        #[cfg(not(test))]
+        let run_start = self.activity_start;
         let currently_active =
             now.saturating_duration_since(scan.newest) <= SUSTAINED_ACTIVITY_MAX_GAP;
         let activity_span = match run_start {
@@ -355,7 +362,10 @@ impl RunningAverage {
                 .map(|w| w.recent_sum / min_window.as_secs_f64().max(1.0))
                 .unwrap_or(0.0);
         };
-        let sum = buckets.sum_within(now, min_window);
+        let bucket_horizon = Duration::from_secs(TIME_BUCKET_COUNT as u64 * TIME_BUCKET_SECS);
+        let effective_window =
+            min_window.clamp(Duration::from_secs(TIME_BUCKET_SECS), bucket_horizon);
+        let sum = buckets.sum_within(now, effective_window);
         if !sum.is_finite() || sum <= 0.0 {
             return 0.0;
         }
@@ -368,19 +378,19 @@ impl RunningAverage {
             }
             _ => Duration::ZERO,
         };
-        let half_window = min_window / 2;
+        let half_window = effective_window / 2;
         let divisor_secs = if active_span >= half_window {
             let elapsed_since_anchor = buckets
                 .anchor
                 .map(|anchor| now.saturating_duration_since(anchor))
-                .unwrap_or(min_window);
+                .unwrap_or(effective_window);
             elapsed_since_anchor
-                .min(min_window)
+                .min(effective_window)
                 .max(half_window)
                 .as_secs_f64()
                 .max(1.0)
         } else {
-            min_window.as_secs_f64().max(1.0)
+            effective_window.as_secs_f64().max(1.0)
         };
         sum / divisor_secs
     }

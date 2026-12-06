@@ -1184,14 +1184,11 @@ impl ConfigArgs {
                 self.network_api.location.get_or_insert(loc);
             }
             self.log_level.get_or_insert(cfg.log_level);
-            // #4565 upgrade migration: a pre-A2 release auto-persisted the OLD
-            // flat 1 GiB default as `max-hosting-storage = 1073741824`. Treat
-            // that exact historical sentinel as auto-derived (NOT an explicit
-            // Skip merging `cfg.max_hosting_storage` when it matches the legacy
-            // 1 GiB flat sentinel, the 32 GiB default, or `cfg.max_hosting_disk`,
-            // so upgrading or raising `--max-hosting-disk` on an existing node is
-            // never silently pinned to the previous cap (#6636). Explicit operator
-            // overrides smaller than `max_hosting_disk` still persist across
+            // #4565 / #6636 upgrade migration: skip merging `cfg.max_hosting_storage`
+            // when it matches the legacy 1 GiB flat sentinel, the 32 GiB default, or
+            // `cfg.max_hosting_disk`, so upgrading or raising `--max-hosting-disk` on
+            // an existing node is never silently pinned to the previous cap. Explicit
+            // operator overrides smaller than `max_hosting_disk` still persist across
             // flagless restarts.
             if cfg.max_hosting_storage != crate::ring::LEGACY_FLAT_HOSTING_BUDGET_BYTES
                 && cfg.max_hosting_storage != default_max_hosting_storage()

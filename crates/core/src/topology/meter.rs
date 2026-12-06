@@ -57,9 +57,9 @@ pub(crate) const ATTRIBUTION_SOURCE_TTL: Duration = Duration::from_secs(15 * 60)
 
 // Legacy per-axis floors retained for `RunningAverage::new_cost_sustained`
 // unit tests in `meter.rs`. The unified hosting solver (#6636) reads
-// `contract_cost_rates_unfiltered_multi`, which gates on floor-independent
-// `WindowedRate::sampling_span` so sustained sub-floor multi-contract traffic
-// is never under-counted.
+// `contract_cost_rates_unfiltered_multi`, which uses the O(1) 60x5s
+// `TimeBucketWindow` so sustained sub-floor multi-contract traffic is never
+// under-counted and short bursts are never amplified.
 const EXEC_CPU_COST_FLOOR_MICROS_PER_SEC: f64 = 50_000.0;
 const BROADCAST_FANOUT_COST_FLOOR_BYTES_PER_SEC: f64 = 128.0 * 1024.0;
 const BROADCAST_MESSAGES_COST_FLOOR_PER_SEC: f64 = 10.0;
@@ -67,11 +67,9 @@ const BROADCAST_MESSAGES_COST_FLOOR_PER_SEC: f64 = 10.0;
 pub(crate) const COST_SUSTAINED_WINDOW: Duration = Duration::from_secs(300);
 
 /// Construct the [`RunningAverage`] for one `(source, resource)` cell.
-/// Contract cost axes ([`ResourceType::cost_pressure_floor`] is `Some`) get
-/// insert-time ABOVE-FLOOR sustained-run tracking (#4861 Codex round-3) so
-/// their eviction-candidacy gate keys on sustained above-FLOOR cost rather
-/// than mere sample continuity; every other axis keeps the plain running
-/// average, behaviorally unchanged.
+/// Contract cost axes ([`ResourceType::cost_pressure_floor`] is `Some`) attach
+/// a fixed-width `TimeBucketWindow` (60 x 5s = 300s) for exact unified cost
+/// rate reads (#6636); every other axis keeps the plain running average.
 fn new_running_average(window_size: usize, resource: ResourceType) -> RunningAverage {
     match resource.cost_pressure_floor() {
         Some(floor) => {

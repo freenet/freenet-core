@@ -400,7 +400,7 @@ pub fn plan_evictions(items: &[DecisionItem], capacities: &ResourceVec) -> Evict
         }
         let r = axis.index();
         let cap = capacities[r];
-        !cap.is_finite() || cap < 0.0 || total_use[r] - tier0_use[r] <= cap
+        !cap.is_finite() || cap < 0.0 || pinned_use[r] <= cap
     });
     let shadow_prices = if tier0_can_resolve_hard {
         solve_dual_prices(&tier0_items, &tier0_caps)
@@ -1262,5 +1262,47 @@ mod tests {
             plan.shadow_prices[ResourceAxis::UpdateMsgRatePerSec.index()],
             0.0
         );
+    }
+
+    #[test]
+    fn hard_overflow_among_subscribed_items_is_not_distorted_by_tier0_memory_usage() {
+        let caps = [100.0, 100.0, f64::INFINITY, f64::INFINITY, f64::INFINITY];
+        // Tier 0 uses huge ResidentMem (1000 > 100), while the two Tier 1 items
+        // fit ResidentMem (5 + 50 = 55 <= 100) and only overflow Disk (60 + 50 = 110 > 100).
+        // Because Tier 0 is shed unconditionally before Tier 1, its memory usage must
+        // not inflate `shadow_prices[ResidentMemBytes]` and distort Tier 1 Disk ranking:
+        // item A has lower benefit/Disk (10/60) than item B (10/50), so A must be shed.
+        let tier0_mem_hog = item(
+            1,
+            SubscriptionTier::Unsubscribed,
+            1000.0,
+            [1.0, 1000.0, 0.0, 0.0, 0.0],
+        );
+        let tier1_a = item(
+            2,
+            SubscriptionTier::DownstreamSubscribed,
+            10.0,
+            [60.0, 5.0, 0.0, 0.0, 0.0],
+        );
+        let tier1_b = item(
+            3,
+            SubscriptionTier::DownstreamSubscribed,
+            10.0,
+            [50.0, 50.0, 0.0, 0.0, 0.0],
+        );
+        let plan = plan_evictions(&[tier0_mem_hog, tier1_a, tier1_b], &caps);
+        assert_eq!(
+            plan.shadow_prices[ResourceAxis::ResidentMemBytes.index()],
+            0.0,
+            "Tier 0 memory usage must not inflate shadow price for subscribed items"
+        );
+        assert_eq!(plan.victims.len(), 2);
+        assert_eq!(plan.victims[0].0, key(1));
+        assert_eq!(
+            plan.victims[1].0,
+            key(2),
+            "among Tier 1 items under Disk-only overflow, lower benefit/Disk (key 2) must be shed"
+        );
+        assert_eq!(plan.victims[1].1, ResourceAxis::DiskBytes);
     }
 }

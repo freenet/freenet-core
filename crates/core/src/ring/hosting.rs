@@ -9043,7 +9043,7 @@ mod tests {
         let cold_burster = make_contract_key(77);
         let trickle_burster = make_contract_key(78);
 
-        // Trickle: 1 msg every 20s for 180s (9 msgs total -> sampling_span = 180s >= 150s),
+        // Trickle: 1 msg every 20s for 180s (9 msgs total -> active_span = 180s >= 150s),
         // followed by a 2s 100-msg catch-up burst (total 109 msgs over 182s = ~0.60 msgs/s).
         for step in 0..9u64 {
             meter.report(
@@ -9083,11 +9083,11 @@ mod tests {
         let cold_rate = msgs.1.get(cold_burster.id()).copied().unwrap_or(0.0);
         let trickle_rate = msgs.1.get(trickle_burster.id()).copied().unwrap_or(0.0);
         assert!(
-            cold_rate < 1.0,
+            (0.25..1.0).contains(&cold_rate),
             "cold 100-msg 2s burst must read ~0.33 msgs/s, got {cold_rate}/s"
         );
         assert!(
-            trickle_rate < 1.0,
+            (0.50..1.0).contains(&trickle_rate),
             "trickle-then-burst (109 msgs over 182s) must read ~0.60 msgs/s (not 50 msgs/s!), got {trickle_rate}/s"
         );
         let snapshot = ContractCostSnapshot {
@@ -9113,8 +9113,7 @@ mod tests {
     /// `#6636` Codex P2 regression: six unsubscribed contracts steadily sending
     /// 5 msgs/s each (each below the legacy `#4861` 10 msgs/s single-contract
     /// floor, totaling 30 msgs/s > 25 msgs/s ceiling) must be measured at their
-    /// true ~5 msgs/s each via floor-independent `sampling_span` and shed down
-    /// to <= 25 msgs/s.
+    /// true ~5 msgs/s each via `TimeBucketWindow` and shed down to <= 25 msgs/s.
     #[tokio::test]
     async fn sustained_sub_floor_multi_contract_traffic_exceeding_ceiling_is_shed() {
         use crate::topology::meter::{AttributionSource, Meter, ResourceType};
