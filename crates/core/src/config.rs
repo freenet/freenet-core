@@ -1196,7 +1196,15 @@ impl ConfigArgs {
             // wins; only a FILE value equal to the sentinel is re-derived. On a
             // >=8 GiB box the re-derivation yields 1 GiB anyway; on a smaller box
             // reducing it is the whole point.
-            if cfg.max_hosting_storage != crate::ring::LEGACY_FLAT_HOSTING_BUDGET_BYTES {
+            // Skip merging `cfg.max_hosting_storage` when it matches a default
+            // or equals `cfg.max_hosting_disk`, so raising `--max-hosting-disk`
+            // on an existing node is never silently pinned to the previous cap
+            // (#6636). Explicit operator overrides smaller than `max_hosting_disk`
+            // still persist across flagless restarts.
+            if cfg.max_hosting_storage != crate::ring::LEGACY_FLAT_HOSTING_BUDGET_BYTES
+                && cfg.max_hosting_storage != default_max_hosting_storage()
+                && cfg.max_hosting_storage != cfg.max_hosting_disk
+            {
                 self.max_hosting_storage
                     .get_or_insert(cfg.max_hosting_storage);
             }
@@ -2102,24 +2110,16 @@ pub struct Config {
         alias = "max-blocking-threads"
     )]
     pub max_blocking_threads: usize,
-    /// Budget in bytes for hosted contract *state*. Once exceeded, contracts
-    /// are evicted (least-valuable-first) and their on-disk state reclaimed.
-    /// This bounds tracked contract state only — WASM code blobs and ReDb/
-    /// SQLite database overhead are additional and not counted against it.
+    /// Optional cap in bytes for hosted contract *state*. Once exceeded, the
+    /// unified hosting solver sheds the lowest-value unsubscribed contracts
+    /// and reclaims their on-disk state. WASM code blobs and database overhead
+    /// are tracked separately.
     ///
-    /// The default is capability-relative (RAM-scaled): `clamp(total_ram / 8,
-    /// 128 MiB, 1 GiB)`, so a memory-constrained host gets a proportionally
-    /// smaller budget instead of the old flat 1 GiB (#4642 A2 / #4565). Set an
-    /// explicit value to override the RAM-scaled default.
-    ///
-    /// `skip_serializing_if` drops this field from `config.toml` when it holds
-    /// the auto-derived default, so the budget RE-DERIVES from live RAM on every
-    /// boot instead of being pinned at first boot. Without this, a node that
-    /// first-booted on a large box would bake the large budget into `config.toml`
-    /// and keep it after moving to a smaller box / tighter cgroup — defeating the
-    /// #4565 OOM protection. An explicit operator value differs from the derived
-    /// default, so it is persisted and survives restarts. See
-    /// [`is_default_hosting_budget`].
+    /// Defaults to `max_hosting_disk` (32 GiB by default, `#6636`), and
+    /// `recompute_effective_budget` tracks `disk_budget - wasm_bytes -
+    /// compile_cache_bytes` up to this cap. `skip_serializing_if` omits the
+    /// default so restarts follow `--max-hosting-disk` unless the operator sets
+    /// an explicit smaller cap.
     #[serde(
         default = "default_max_hosting_storage",
         rename = "max-hosting-storage",
@@ -2648,15 +2648,11 @@ fn default_max_blocking_threads() -> usize {
     )
 }
 
-/// Default operator-facing budget for hosted contract state (RAM-scaled).
+/// Default operator-facing cap for hosted contract state (disk-sized, 32 GiB, #6636).
 ///
-/// Resolves to [`crate::ring::default_hosting_budget_bytes`], the single source
-/// of truth for this value — the RAM-scaled in-code default used by the hosting
-/// cache and its tests. This indirection keeps the operator-facing default and
-/// the in-code default from ever drifting apart. The default is capability-
-/// relative (`clamp(total_ram / 8, 128 MiB, 1 GiB)`, #4642 A2) rather than a
-/// flat constant, so a memory-constrained host gets a proportionally smaller
-/// budget (addresses #4565); an explicit value always overrides it.
+/// Resolves to [`crate::ring::default_hosting_budget_bytes`]. When `--max-hosting-disk`
+/// is raised without an explicit `--max-hosting-storage`, `ConfigArgs::build` defaults
+/// `max_hosting_storage` to `max_hosting_disk`.
 fn default_max_hosting_storage() -> u64 {
     crate::ring::default_hosting_budget_bytes()
 }
@@ -2683,15 +2679,8 @@ fn default_hosting_mem_share() -> f64 {
 }
 
 /// `skip_serializing_if` predicate for [`Config::max_hosting_storage`]: true
-/// when the resolved value equals the auto-derived RAM-scaled default, so it is
-/// omitted from `config.toml` and re-derived from live RAM on the next boot
-/// (#4565 first-boot-pinning fix — see the field docs).
-///
-/// Because the derived default is always clamped to `[128 MiB, 1 GiB]`, an
-/// explicit operator value OUTSIDE that range can never match and is always
-/// persisted. The one ambiguous case — an explicit value that happens to equal
-/// the current derived default — re-derives on a RAM change, which is the safe
-/// direction (toward the smaller, capability-relative budget) anyway.
+/// when the resolved value equals the default 32 GiB cap so it is omitted from
+/// `config.toml`.
 fn is_default_hosting_budget(v: &u64) -> bool {
     *v == default_max_hosting_storage()
 }
@@ -10671,8 +10660,89 @@ shutdown-drain-secs = 42
         assert_eq!(
             rebuilt.max_hosting_storage,
             crate::ring::default_hosting_budget_bytes(),
-            "a config.toml without the key must re-derive the budget from live RAM"
+            "a config.toml without the key must re-derive the budget from live disk default"
         );
+    }
+
+    /// `#6636`: raising `--max-hosting-disk` on an existing node with a persisted
+    /// `config.toml` (both default 32 GiB and previously raised 64 GiB -> 100 GiB)
+    /// must raise `max_hosting_storage` automatically, while an explicit smaller
+    /// `--max-hosting-storage` still persists across restarts.
+    #[tokio::test]
+    async fn raising_max_hosting_disk_is_not_pinned_by_persisted_config() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let temp_dir = tempfile::tempdir().unwrap();
+        let paths = || ConfigPathsArgs {
+            config_dir: Some(temp_dir.path().to_path_buf()),
+            data_dir: Some(temp_dir.path().to_path_buf()),
+            log_dir: Some(temp_dir.path().to_path_buf()),
+        };
+
+        // Boot 0: default config writes config.toml without max-hosting-storage.
+        let boot0 = ConfigArgs {
+            mode: Some(OperationMode::Local),
+            config_paths: paths(),
+            ..Default::default()
+        }
+        .build()
+        .await
+        .unwrap();
+        assert_eq!(boot0.max_hosting_storage, 32 * GIB);
+
+        // Boot 1: raise --max-hosting-disk to 64 GiB on the existing config.toml.
+        let boot1 = ConfigArgs {
+            mode: Some(OperationMode::Local),
+            config_paths: paths(),
+            max_hosting_disk: Some(64 * GIB),
+            ..Default::default()
+        }
+        .build()
+        .await
+        .unwrap();
+        assert_eq!(boot1.max_hosting_disk, 64 * GIB);
+        assert_eq!(
+            boot1.max_hosting_storage,
+            64 * GIB,
+            "raising --max-hosting-disk on an existing config.toml must not pin state storage at 32 GiB"
+        );
+
+        // Boot 2: raise --max-hosting-disk again to 100 GiB -> must not stay pinned at 64 GiB.
+        let boot2 = ConfigArgs {
+            mode: Some(OperationMode::Local),
+            config_paths: paths(),
+            max_hosting_disk: Some(100 * GIB),
+            ..Default::default()
+        }
+        .build()
+        .await
+        .unwrap();
+        assert_eq!(boot2.max_hosting_disk, 100 * GIB);
+        assert_eq!(
+            boot2.max_hosting_storage,
+            100 * GIB,
+            "raising --max-hosting-disk a second time must not stay pinned at 64 GiB"
+        );
+
+        // Boot 3: explicit smaller --max-hosting-storage (20 GiB) persists on Boot 4.
+        let boot3 = ConfigArgs {
+            mode: Some(OperationMode::Local),
+            config_paths: paths(),
+            max_hosting_storage: Some(20 * GIB),
+            ..Default::default()
+        }
+        .build()
+        .await
+        .unwrap();
+        assert_eq!(boot3.max_hosting_storage, 20 * GIB);
+        let boot4 = ConfigArgs {
+            mode: Some(OperationMode::Local),
+            config_paths: paths(),
+            ..Default::default()
+        }
+        .build()
+        .await
+        .unwrap();
+        assert_eq!(boot4.max_hosting_storage, 20 * GIB);
     }
     /// The telemetry endpoint is PERSISTED into config.toml by `build()`, so
     /// changing `DEFAULT_TELEMETRY_ENDPOINT` alone reaches FRESH INSTALLS ONLY —

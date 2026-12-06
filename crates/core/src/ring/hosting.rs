@@ -9080,6 +9080,67 @@ mod tests {
         assert!(manager.is_hosting_contract(&burster));
     }
 
+    /// `#6636` Codex P2 regression: six unsubscribed contracts steadily sending
+    /// 5 msgs/s each (each below the legacy `#4861` 10 msgs/s single-contract
+    /// floor, totaling 30 msgs/s > 25 msgs/s ceiling) must be measured at their
+    /// true ~5 msgs/s each via floor-independent `sampling_span` and shed down
+    /// to <= 25 msgs/s.
+    #[tokio::test]
+    async fn sustained_sub_floor_multi_contract_traffic_exceeding_ceiling_is_shed() {
+        use crate::topology::meter::{AttributionSource, Meter, ResourceType};
+
+        let meter = Meter::new_with_window_size(100);
+        let t0 = Instant::now();
+        let manager = HostingManager::new(DEFAULT_HOSTING_BUDGET_BYTES);
+        let keys: Vec<ContractKey> = (1..=6u8).map(make_contract_key).collect();
+        for &k in &keys {
+            manager.record_contract_access(k, 121, AccessType::Put, HostingCause::Other);
+        }
+
+        // 200 seconds of steady 5 msgs/s per contract (1 msg every 200ms = 1000 samples).
+        for step in 0..1000u64 {
+            let at = t0 + Duration::from_millis(200 * step);
+            for &k in &keys {
+                meter.report(
+                    &AttributionSource::Contract(*k.id()),
+                    ResourceType::BroadcastMessagesSent,
+                    1.0,
+                    at,
+                );
+            }
+        }
+        let now = t0 + Duration::from_secs(200);
+        let rates = meter.contract_cost_rates_unfiltered_multi(
+            &[
+                ResourceType::ExecCpuMicros,
+                ResourceType::BroadcastFanoutCost,
+                ResourceType::BroadcastMessagesSent,
+            ],
+            now,
+            cache::COST_RATE_MIN_WINDOW,
+        );
+        let [cpu, fanout, msgs]: [_; 3] = rates.try_into().expect("3 axes");
+        assert!(
+            msgs.0 > cache::DEFAULT_UPDATE_MSG_RATE_CEILING_PER_SEC,
+            "six sustained 5 msgs/s contracts must total ~30 msgs/s > 25, got {}",
+            msgs.0
+        );
+        let snapshot = ContractCostSnapshot {
+            total_cpu_us_per_sec: cpu.0,
+            total_fanout_bw_bytes_per_sec: fanout.0,
+            total_update_msgs_per_sec: msgs.0,
+            per_contract_cpu: cpu.1,
+            per_contract_fanout_bw: fanout.1,
+            per_contract_update_msgs: msgs.1,
+        };
+        let swept = manager.sweep_expired_hosting_unified(&snapshot, None);
+        assert_eq!(
+            swept.expired.len(),
+            1,
+            "shedding 1 of 6 five-msg/s contracts brings total to ~25 msgs/s"
+        );
+    }
+
     /// End-to-end wiring for the resident-overhead budget (#5333, #5647, #6636):
     /// `--hosting-mem-share` is now a deprecated no-op (retained for 2 releases);
     /// `recompute_resident_overhead_budget` always installs

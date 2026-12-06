@@ -249,10 +249,15 @@ impl RunningAverage {
             Some(start) if currently_active => scan.newest.saturating_duration_since(start),
             _ => Duration::ZERO,
         };
+        let sampling_span = match self.activity_start {
+            Some(start) if currently_active => scan.newest.saturating_duration_since(start),
+            _ => Duration::ZERO,
+        };
         Some(WindowedRate {
             rate: Rate::new(scan.recent_sum, divisor),
             recent_sum: scan.recent_sum,
             activity_span,
+            sampling_span,
         })
     }
 
@@ -334,10 +339,15 @@ pub(crate) struct WindowedRate {
     /// "sustained" ⇒ the worst storms were permanently exempted from
     /// candidacy).
     /// Sum of sample values within the last `min_window`, letting callers
-    /// amortize short bursts (`activity_span < min_window / 2`) over the full
+    /// amortize short bursts (`sampling_span < min_window / 2`) over the full
     /// `min_window` even when a dense burst temporarily saturates `max_samples`.
     pub recent_sum: f64,
+    #[cfg_attr(not(test), allow(dead_code))]
     pub activity_span: Duration,
+    /// Continuous sampling run length (`activity_start` -> `newest`) independent
+    /// of any per-contract floor so sustained multi-contract sub-floor traffic
+    /// is never under-counted by the count-bounded sample buffer (#6636).
+    pub sampling_span: Duration,
 }
 
 #[cfg(test)]

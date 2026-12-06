@@ -752,8 +752,8 @@ impl<T: TimeSource> HostingCache<T> {
     }
 
     /// Replace the cached `AltRetrievabilityEstimator` snapshot (synced from
-    /// `HostingManager`'s independent lock on sweeps and tight offers so
-    /// forwarded GETs never contend on `hosting_cache.write()`).
+    /// `HostingManager`'s independent lock on sweeps so forwarded GETs never
+    /// contend on `hosting_cache.write()`).
     pub(crate) fn set_alt_retrievability(&mut self, estimator: AltRetrievabilityEstimator) {
         self.alt_retrievability = estimator;
     }

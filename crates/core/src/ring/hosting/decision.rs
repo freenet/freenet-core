@@ -405,7 +405,17 @@ pub fn plan_evictions(items: &[DecisionItem], capacities: &ResourceVec) -> Evict
     let shadow_prices = if tier0_can_resolve_hard {
         solve_dual_prices(&tier0_items, &tier0_caps)
     } else {
-        solve_dual_prices(items, capacities)
+        // Hard-capacity overflow involving subscribed Tier 1/2 items: price ONLY
+        // the hard physical axes so soft ongoing cost axes (from which Tier 1/2
+        // are exempt) never distort hard-axis ranking among subscribed contracts.
+        let hard_only_caps = [
+            capacities[ResourceAxis::DiskBytes.index()],
+            capacities[ResourceAxis::ResidentMemBytes.index()],
+            f64::INFINITY,
+            f64::INFINITY,
+            f64::INFINITY,
+        ];
+        solve_dual_prices(items, &hard_only_caps)
     };
 
     // Rank all non-protected candidates deterministically.
@@ -1214,5 +1224,38 @@ mod tests {
         hist.record(id, t0, 10.0, 0.0, 0.0);
         hist.remove(&id);
         assert!(hist.is_empty());
+    }
+
+    #[test]
+    fn hard_overflow_among_subscribed_items_is_not_distorted_by_soft_cost_axes() {
+        let caps = [100.0, 1000.0, 250_000.0, 10_000_000.0, 25.0];
+        // Both items are Tier 1 (DownstreamSubscribed) and together exceed Disk (10 + 95 > 100).
+        // `high_val_busy` has huge benefit (100), tiny Disk (10), and high soft msg rate (40 > 25).
+        // `low_val_big` has tiny benefit (1), huge Disk (95), and 0 msg rate.
+        // Because Tier 1/2 are exempt from soft axes, hard-axis pricing must shed `low_val_big`.
+        let high_val_busy = item(
+            1,
+            SubscriptionTier::DownstreamSubscribed,
+            100.0,
+            [10.0, 10.0, 0.0, 0.0, 40.0],
+        );
+        let low_val_big = item(
+            2,
+            SubscriptionTier::DownstreamSubscribed,
+            1.0,
+            [95.0, 10.0, 0.0, 0.0, 0.0],
+        );
+        let plan = plan_evictions(&[high_val_busy, low_val_big], &caps);
+        assert_eq!(plan.victims.len(), 1);
+        assert_eq!(
+            plan.victims[0].0,
+            key(2),
+            "soft msg rate must not distort hard Disk ranking among subscribed items"
+        );
+        assert_eq!(plan.victims[0].1, ResourceAxis::DiskBytes);
+        assert_eq!(
+            plan.shadow_prices[ResourceAxis::UpdateMsgRatePerSec.index()],
+            0.0
+        );
     }
 }

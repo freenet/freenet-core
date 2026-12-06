@@ -55,33 +55,15 @@ pub(crate) const MAX_ATTRIBUTION_SOURCES: usize = 4096;
 /// the same schedule.
 pub(crate) const ATTRIBUTION_SOURCE_TTL: Duration = Duration::from_secs(15 * 60);
 
-// ---------------------------------------------------------------------------
-// Cost-pressure per-axis floors + sustained window (#4861 Codex round-3).
-//
-// These MIRROR the authoritative constants in `ring/hosting/cache.rs`
-// (`EXEC_CPU_PRESSURE_FLOOR_MICROS_PER_SEC`, `BROADCAST_FANOUT_PRESSURE_FLOOR_
-// BYTES_PER_SEC`, `BROADCAST_MESSAGES_PRESSURE_FLOOR_PER_SEC`,
-// `COST_RATE_MIN_WINDOW`). They cannot be imported: the `cache` module is
-// private to `hosting`, which is itself private to `ring`, so the constants
-// are not nameable from `topology::meter`. The insert-time above-floor
-// sustained-run detection (`RunningAverage::new_cost_sustained`) needs the
-// floor + window at sample time, on this side of that privacy boundary.
-//
-// The drift risk is closed by the guard test
-// `ring::cost_pressure_seam_tests::meter_cost_floors_mirror_cache_source_of_truth`,
-// which reads the authoritative cache.rs values (through `build_cost_axes`
-// and the re-exported `COST_RATE_MIN_WINDOW`, both reachable from `ring`) and
-// asserts they equal these mirrors — so CI fails if the two ever diverge.
-// ---------------------------------------------------------------------------
-
-/// Mirror of `cache::EXEC_CPU_PRESSURE_FLOOR_MICROS_PER_SEC`.
+// Legacy per-axis floors retained for `RunningAverage::new_cost_sustained`
+// unit tests in `meter.rs`. The unified hosting solver (#6636) reads
+// `contract_cost_rates_unfiltered_multi`, which gates on floor-independent
+// `WindowedRate::sampling_span` so sustained sub-floor multi-contract traffic
+// is never under-counted.
 const EXEC_CPU_COST_FLOOR_MICROS_PER_SEC: f64 = 50_000.0;
-/// Mirror of `cache::BROADCAST_FANOUT_PRESSURE_FLOOR_BYTES_PER_SEC`.
 const BROADCAST_FANOUT_COST_FLOOR_BYTES_PER_SEC: f64 = 128.0 * 1024.0;
-/// Mirror of `cache::BROADCAST_MESSAGES_PRESSURE_FLOOR_PER_SEC`.
 const BROADCAST_MESSAGES_COST_FLOOR_PER_SEC: f64 = 10.0;
-/// Mirror of `cache::COST_RATE_MIN_WINDOW`. `pub(crate)` so the `ring` guard
-/// test can assert it equals the authoritative value.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) const COST_SUSTAINED_WINDOW: Duration = Duration::from_secs(300);
 
 /// Construct the [`RunningAverage`] for one `(source, resource)` cell.
@@ -301,9 +283,9 @@ impl Meter {
     ///
     /// Reports every contract with positive windowed work so the unified solver
     /// sees accurate per-contract ongoing costs while preventing burst
-    /// amplification: when `activity_span >= min_window / 2` (a genuinely
-    /// sustained continuous run, even at fast cadence that saturates the
-    /// 100-sample ring buffer), uses `windowed.rate`; for shorter bursts,
+    /// amplification: when `sampling_span >= min_window / 2` (a genuinely
+    /// sustained continuous sampling run at ANY rate, including sub-floor
+    /// multi-contract traffic), uses `windowed.rate`; for shorter bursts,
     /// amortizes `windowed.recent_sum / min_window` so a 2-second 100-sample
     /// catch-up burst is not amplified 150x.
     pub(crate) fn contract_cost_rates_unfiltered_multi(
@@ -333,7 +315,7 @@ impl Meter {
                 let Some(windowed) = avg.windowed_rate(at_time, min_window) else {
                     continue;
                 };
-                let per_second = if windowed.activity_span >= sustained_min_span {
+                let per_second = if windowed.sampling_span >= sustained_min_span {
                     windowed.rate.per_second()
                 } else {
                     windowed.recent_sum / min_window_secs
