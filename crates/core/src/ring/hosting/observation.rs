@@ -345,4 +345,20 @@ mod tests {
             (MAX_FORWARDED_GET_OBSERVATIONS + 10) as u64
         );
     }
+
+    #[test]
+    fn distance_bucket_handles_boundaries_and_non_finite_values() {
+        assert_eq!(distance_bucket(0.0), 0);
+        assert_eq!(distance_bucket(0.005), 0);
+        assert_eq!(distance_bucket(0.005_000_1), 1);
+        assert_eq!(distance_bucket(0.5), DISTANCE_BUCKET_COUNT - 1);
+        assert_eq!(distance_bucket(-0.1), 0);
+        assert_eq!(distance_bucket(0.9), DISTANCE_BUCKET_COUNT - 1);
+        assert_eq!(distance_bucket(f64::NAN), DISTANCE_BUCKET_COUNT - 1);
+        assert_eq!(distance_bucket(f64::INFINITY), DISTANCE_BUCKET_COUNT - 1);
+        assert_eq!(
+            distance_bucket(f64::NEG_INFINITY),
+            DISTANCE_BUCKET_COUNT - 1
+        );
+    }
 }

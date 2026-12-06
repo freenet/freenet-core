@@ -974,19 +974,14 @@ pub struct HostedContract {
     /// (dropped 2026-07-08).
     pub recency_seq: u64,
     /// Wall-clock instant of this entry's most recent **genuine GET/PUT
-    /// access** — the same events that stamp [`Self::recency_seq`], recorded
-    /// as a TIME so the cost-pressure eviction candidacy (cost-aware
-    /// eviction, #4861) can ask "was this contract genuinely read or written
-    /// within the cost window?" (`recency_seq` is an ordering, not a clock,
-    /// so it cannot answer that). Stamped by GET/PUT in `record_access*`, by
-    /// `touch` (local-serve GET), and at subscription TERMINATION
-    /// (`record_abandonment` — the recency clock starts there, invariant 3),
-    /// mirroring `recency_seq` exactly. NOT stamped by SUBSCRIBE, renewal, or
-    /// UPDATE traffic — a storm contract whose only activity is its own
-    /// update churn stays cost-evictable, while a genuinely-read zero-
-    /// subscriber contract (the River UI-container class invariant 3
-    /// protects) is not a cost candidate. `None` = never genuinely accessed
-    /// this run (SUBSCRIBE-only seeds, restart reloads).
+    /// access** (not stamped by `record_abandonment`, which tracks the post-
+    /// abandonment grace window separately via [`Self::abandoned_at`], #6636).
+    /// Stamped by genuine GET/PUT in `record_access*` and by `touch`
+    /// (local-serve GET). NOT stamped by SUBSCRIBE, renewal, internal repair
+    /// fetches, or UPDATE traffic — a storm contract whose only activity is its
+    /// own update churn stays cost-evictable, while a genuinely-read zero-
+    /// subscriber contract is not a cost candidate. `None` = never genuinely
+    /// accessed this run (SUBSCRIBE-only seeds, restart reloads).
     pub last_genuine_access: Option<Instant>,
     /// Number of read accesses (GET/SUBSCRIBE, including `touch`) observed over
     /// this entry's residency. A PUT is a SEED, not a read, so it does not
@@ -1085,9 +1080,10 @@ impl HostedContract {
             .saturating_add(self.persisted_idle_overflow)
     }
 
-    /// Time elapsed since this contract's most recent genuine GET/PUT access
-    /// (or subscription abandonment), preserving any pre-restart
-    /// `persisted_idle_overflow` when `checked_sub` underflowed at reload.
+    /// Time elapsed since this contract's most recent genuine GET/PUT access,
+    /// preserving any pre-restart `persisted_idle_overflow` when `checked_sub`
+    /// underflowed at reload. Post-abandonment grace is tracked separately via
+    /// [`Self::abandoned_at`].
     pub(crate) fn genuine_access_age(&self, now: Instant) -> Option<Duration> {
         self.last_genuine_access.map(|at| {
             now.saturating_duration_since(at)
@@ -1870,20 +1866,10 @@ impl<T: TimeSource> HostingCache<T> {
             .filter_map(|(key, entry)| {
                 let eligible = match pressure {
                     // Op-scoped backstop: never evict the contract whose in-flight
-                    // access triggered this sweep. Only trips on an already-broken
-                    // peer because `protected` also has the highest recency_seq.
-                    //
-                    // KNOWN invariant-3 divergence (tracked in #4735, deferred): in
-                    // the corner where the cache is at budget and EVERY incumbent is
-                    // subscribed, excluding a zero-subscriber `protected` newcomer
-                    // from the candidate set forces the victim to be a subscribed
-                    // incumbent — the INVERSE of invariant 3's emergent refusal,
-                    // which says the fewest-subscriber contract (the newcomer) is the
-                    // one that should be refused, never displacing a 2+-subscriber
-                    // incumbent. The correct fix needs `host_contract` to signal
-                    // "served but not retained" so a zero-subscriber op doesn't have
-                    // to be protected here; until then this is left as-is (comment
-                    // only, no behavior change) — see #4735.
+                    // access triggered this sweep. Passive transit offers use
+                    // `AdmissionPolicy::Offer` (`allow_evict_subscribed = false`
+                    // + pre-check `would_admit_offer`), so they decline cleanly
+                    // rather than displacing subscribed incumbents (#4735, #6636).
                     MemoryPressure::AtCapacity => protected != Some(key),
                     MemoryPressure::Overflow => true,
                 };
@@ -2267,7 +2253,8 @@ impl<T: TimeSource> HostingCache<T> {
     {
         let now = self.time_source.now();
         let seq = self.next_seq();
-        let is_read = matches!(access_type, AccessType::Get | AccessType::Subscribe);
+        let is_read = matches!(access_type, AccessType::Get | AccessType::Subscribe)
+            && !matches!(origin, DemandOrigin::RepairSubOp);
         let resets_recency = origin.is_genuine_access(access_type);
         let is_client_read = origin.is_client_read();
         let is_transit_read = origin.is_transit_read();
@@ -7354,5 +7341,127 @@ mod tests {
         let obs = res.eviction_observations[0];
         assert_eq!(obs.client_read_count, 3);
         assert_eq!(obs.transit_read_count, 1);
+    }
+
+    /// #4735 / #6636: `would_admit_offer` and `AdmissionPolicy::Offer` enforce
+    /// the resident-overhead budget axis, reject oversized single offers, and
+    /// always admit refreshes of already-hosted keys without displacing
+    /// subscribed incumbents.
+    #[test]
+    fn offer_admission_respects_resident_overhead_oversized_and_refresh() {
+        let (mut cache, _time) = make_cache(10_000_000);
+        // Tight resident-overhead budget: room for exactly 2 hosted entries.
+        cache.set_resident_overhead_budget_bytes(2 * HOSTED_ENTRY_BYTES);
+
+        let sub1 = make_key(30);
+        let sub2 = make_key(31);
+        let offer = make_key(32);
+        let subs = |k: &ContractKey| {
+            if *k == sub1 || *k == sub2 {
+                (1, 0)
+            } else {
+                (0, 0)
+            }
+        };
+
+        cache.record_access(sub1, 100, AccessType::Get, 1, subs);
+        cache.record_access(sub2, 100, AccessType::Get, 1, subs);
+        assert_eq!(cache.len(), 2);
+
+        // Resident-overhead budget is full of subscribed incumbents: offer must decline.
+        assert!(!cache.would_admit_offer(&offer, 100, &subs));
+        let declined = cache.record_access_with_policy(
+            offer,
+            100,
+            AccessType::Put,
+            1,
+            HostingCause::TransitPut,
+            DemandOrigin::TransitPut,
+            AdmissionPolicy::Offer,
+            subs,
+        );
+        assert!(!declined.admitted);
+        assert!(cache.contains(&sub1));
+        assert!(cache.contains(&sub2));
+        assert!(!cache.contains(&offer));
+
+        // Refreshing an already-hosted key under Offer is always admitted.
+        assert!(cache.would_admit_offer(&sub1, 100, &subs));
+        let refreshed = cache.record_access_with_policy(
+            sub1,
+            100,
+            AccessType::Get,
+            1,
+            HostingCause::TransitGet,
+            DemandOrigin::TransitGet,
+            AdmissionPolicy::Offer,
+            subs,
+        );
+        assert!(refreshed.admitted);
+        assert!(!refreshed.is_new);
+
+        // Oversized single offer (> memory budget) declines without evicting.
+        let (mut tiny, _) = make_cache(100);
+        let incumbent = make_key(33);
+        let huge = make_key(34);
+        let no_subs = |_: &ContractKey| (0, 0);
+        tiny.record_access(incumbent, 50, AccessType::Get, 1, no_subs);
+        assert!(!tiny.would_admit_offer(&huge, 150, &no_subs));
+        let huge_res = tiny.record_access_with_policy(
+            huge,
+            150,
+            AccessType::Put,
+            1,
+            HostingCause::TransitPut,
+            DemandOrigin::TransitPut,
+            AdmissionPolicy::Offer,
+            no_subs,
+        );
+        assert!(!huge_res.admitted);
+        assert!(tiny.contains(&incumbent));
+        assert!(!tiny.contains(&huge));
+    }
+
+    /// #6636: `DemandOrigin::RepairSubOp` must not increment legacy `read_count`
+    /// or clear `abandoned_at` (internal repair fetches are not user demand).
+    #[test]
+    fn repair_sub_op_does_not_inflate_read_count_or_clear_abandoned_at() {
+        let (mut cache, time) = make_cache(10_000);
+        let key = make_key(40);
+        let no_subs = |_: &ContractKey| (0, 0);
+
+        cache.record_access_with_policy(
+            key,
+            100,
+            AccessType::Put,
+            1,
+            HostingCause::ClientPut,
+            DemandOrigin::ClientPut,
+            AdmissionPolicy::Unconditional,
+            no_subs,
+        );
+        time.advance_time(Duration::from_secs(60));
+        cache.record_abandonment(&key);
+        let abandoned_ts = cache.get(&key).unwrap().abandoned_at;
+        assert!(abandoned_ts.is_some());
+
+        cache.record_access_with_policy(
+            key,
+            100,
+            AccessType::Get,
+            1,
+            HostingCause::SubOpGet,
+            DemandOrigin::RepairSubOp,
+            AdmissionPolicy::Unconditional,
+            no_subs,
+        );
+        let e = cache.get(&key).unwrap();
+        assert_eq!(e.read_count, 0, "RepairSubOp must not increment read_count");
+        assert_eq!(e.client_read_count, 0);
+        assert_eq!(e.transit_read_count, 0);
+        assert_eq!(
+            e.abandoned_at, abandoned_ts,
+            "RepairSubOp must not clear abandoned_at"
+        );
     }
 }

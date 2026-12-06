@@ -6481,7 +6481,7 @@ impl Ring {
         let own_loc = self.connection_manager.own_location().location();
         let own_pub_key = self.connection_manager.pub_key.clone();
         self.hosting_manager
-            .sweep_expired_hosting_with_cost_and_idle(&cost_axes, |candidates| {
+            .sweep_expired_hosting_with_cost_and_idle(&cost_axes, own_loc, |candidates| {
                 let Some(my_loc) = own_loc else {
                     return std::collections::HashSet::new();
                 };

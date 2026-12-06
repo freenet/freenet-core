@@ -3215,17 +3215,21 @@ impl HostingManager {
         }
 
         if !result.eviction_observations.is_empty() {
-            let mut obs_guard = self.observations.lock();
-            for ((evicted_key, _), obs) in result
-                .evicted
-                .iter()
-                .zip(result.eviction_observations.iter_mut())
             {
-                if let Some(my_loc) = own_location {
-                    obs.ring_distance =
-                        Some(my_loc.distance(super::Location::from(evicted_key)).as_f64());
+                let mut obs_guard = self.observations.lock();
+                for ((evicted_key, _), obs) in result
+                    .evicted
+                    .iter()
+                    .zip(result.eviction_observations.iter_mut())
+                {
+                    if let Some(my_loc) = own_location {
+                        obs.ring_distance =
+                            Some(my_loc.distance(super::Location::from(evicted_key)).as_f64());
+                    }
+                    obs_guard.record_eviction(*obs);
                 }
-                obs_guard.record_eviction(*obs);
+            }
+            for obs in &result.eviction_observations {
                 emit_eviction_observation(obs);
             }
         }
@@ -3718,7 +3722,7 @@ impl HostingManager {
         &self,
         cost_axes: &[cache::CostAxisPressure],
     ) -> HostingSweepResult {
-        self.sweep_expired_hosting_with_cost_and_idle(cost_axes, |_| HashSet::new())
+        self.sweep_expired_hosting_with_cost_and_idle(cost_axes, None, |_| HashSet::new())
     }
 
     /// Full periodic hosting sweep:
@@ -3731,6 +3735,7 @@ impl HostingManager {
     pub fn sweep_expired_hosting_with_cost_and_idle<F>(
         &self,
         cost_axes: &[cache::CostAxisPressure],
+        own_location: Option<super::Location>,
         filter_closer_quorum: F,
     ) -> HostingSweepResult
     where
@@ -3788,10 +3793,21 @@ impl HostingManager {
         // `InterestManager` (which lives on `OpManager`, not here).
         let mut evicted_in_use_teardown = Vec::new();
         if !evicted.is_empty() {
-            let mut obs_guard = self.observations.lock();
-            for e in &evicted {
-                obs_guard.record_eviction(e.observation);
-                emit_eviction_observation(&e.observation);
+            let mut sweep_obs = Vec::with_capacity(evicted.len());
+            {
+                let mut obs_guard = self.observations.lock();
+                for e in &evicted {
+                    let mut obs = e.observation;
+                    if let Some(my_loc) = own_location {
+                        obs.ring_distance =
+                            Some(my_loc.distance(super::Location::from(&e.key)).as_f64());
+                    }
+                    obs_guard.record_eviction(obs);
+                    sweep_obs.push(obs);
+                }
+            }
+            for obs in &sweep_obs {
+                emit_eviction_observation(obs);
             }
         }
         let expired: Vec<(ContractKey, u64)> = evicted
@@ -7837,7 +7853,7 @@ mod tests {
         // Push over budget via state write growth so sweep_expired_hosting_with_cost_and_idle evicts victim.
         manager.refresh_cache_after_write(&survivor, 1, 150);
 
-        let swept = manager.sweep_expired_hosting_with_cost_and_idle(&[], |_| HashSet::new());
+        let swept = manager.sweep_expired_hosting_with_cost_and_idle(&[], None, |_| HashSet::new());
         assert!(
             swept.expired.iter().any(|(k, _)| *k == victim),
             "sweep must evict zero-subscriber victim, got {:?}",
@@ -7941,7 +7957,7 @@ mod tests {
         manager.subscribe(rehosted);
         assert!(manager.is_hosting_contract(&rehosted));
         assert!(!manager.contract_in_use(&rehosted));
-        let swept = manager.sweep_expired_hosting_with_cost_and_idle(&[], |_| HashSet::new());
+        let swept = manager.sweep_expired_hosting_with_cost_and_idle(&[], None, |_| HashSet::new());
         assert!(swept.expired.is_empty());
         assert!(
             manager.is_hosting_contract(&rehosted) && manager.is_subscribed(&rehosted),
@@ -10324,5 +10340,108 @@ mod restore_code_hash_repair_tests {
         assert_eq!(snap2.recent_evictions.len(), 1);
         assert_eq!(snap2.recent_evictions[0].key_prefix, [0xA1; 4]);
         assert!(snap2.recent_evictions[0].ring_distance.is_some());
+    }
+
+    /// #6636: periodic sweeps (`IdleTtl`, `CostPressure`, and over-budget
+    /// `MemoryBudget` sweeps) all record bounded eviction observations with
+    /// populated `ring_distance` when `own_location` is supplied.
+    #[test]
+    fn sweep_evictions_record_observations_with_ring_distance() {
+        use crate::ring::{AccessType, AdmissionPolicy, DemandOrigin, HostingCause, Location};
+        use std::time::Duration;
+
+        let time = crate::util::time_source::SharedMockTimeSource::new();
+        let manager =
+            HostingManager::with_time_source(1_000_000, std::sync::Arc::new(time.clone()));
+        let own_loc = Location::new(0.25);
+
+        let idle_key = ContractKey::from_id_and_code(
+            ContractInstanceId::new([0xC1; 32]),
+            CodeHash::new([0xD1; 32]),
+        );
+        let cost_key = ContractKey::from_id_and_code(
+            ContractInstanceId::new([0xC2; 32]),
+            CodeHash::new([0xD2; 32]),
+        );
+        let budget_key = ContractKey::from_id_and_code(
+            ContractInstanceId::new([0xC3; 32]),
+            CodeHash::new([0xD3; 32]),
+        );
+
+        for (k, size) in [(idle_key, 100u64), (cost_key, 100u64), (budget_key, 100u64)] {
+            manager.record_contract_access_with_policy(
+                k,
+                size,
+                AccessType::Put,
+                HostingCause::TransitPut,
+                DemandOrigin::TransitPut,
+                AdmissionPolicy::Unconditional,
+                Some(own_loc),
+            );
+        }
+
+        // 1. Advance past IDLE_CONTRACT_TTL + IDLE_EVICTION_STARTUP_GRACE +
+        //    COST_RATE_MIN_WINDOW. First sweep evicts `cost_key` via
+        //    CostPressure and seeds `idle_quorum_first_seen` for `idle_key`;
+        //    second sweep after IDLE_QUORUM_CONFIRMATION_WINDOW evicts `idle_key`.
+        time.advance_time(
+            super::cache::IDLE_CONTRACT_TTL
+                + super::cache::IDLE_EVICTION_STARTUP_GRACE
+                + super::cache::COST_RATE_MIN_WINDOW
+                + Duration::from_secs(60),
+        );
+        let mut cost_by_key = std::collections::HashMap::new();
+        cost_by_key.insert(*cost_key.id(), 80_000.0);
+        let cost_axes = [super::cache::CostAxisPressure {
+            axis: "update_cpu",
+            total_rate: 100_000.0,
+            floor: 50_000.0,
+            rates: cost_by_key,
+        }];
+        let mut quorum_only_idle = std::collections::HashSet::new();
+        quorum_only_idle.insert(idle_key);
+        let sweep1 =
+            manager.sweep_expired_hosting_with_cost_and_idle(&cost_axes, Some(own_loc), |_| {
+                quorum_only_idle.clone()
+            });
+        assert!(sweep1.expired.iter().any(|(k, _)| *k == cost_key));
+
+        time.advance_time(super::cache::IDLE_QUORUM_CONFIRMATION_WINDOW + Duration::from_secs(1));
+        let sweep_idle =
+            manager
+                .sweep_expired_hosting_with_cost_and_idle(&[], Some(own_loc), |_| quorum_only_idle);
+        assert!(sweep_idle.expired.iter().any(|(k, _)| *k == idle_key));
+
+        // 2. Shrink memory budget below `budget_key`'s size so the periodic
+        //    budget sweep evicts `budget_key` with reason `StateBudget`.
+        manager.set_hosting_budget_for_test(50);
+        let sweep2 = manager.sweep_expired_hosting_with_cost_and_idle(&[], Some(own_loc), |_| {
+            std::collections::HashSet::new()
+        });
+        assert!(sweep2.expired.iter().any(|(k, _)| *k == budget_key));
+
+        let snap = manager.observation_snapshot();
+        assert_eq!(snap.recent_evictions.len(), 3);
+        for obs in &snap.recent_evictions {
+            assert!(
+                obs.ring_distance.is_some(),
+                "sweep eviction observation must carry ring_distance when own_location is known: {obs:?}"
+            );
+        }
+        assert_eq!(
+            snap.evictions_by_reason
+                [super::observation::EvictionObservationReason::IdleTtl.index()],
+            1
+        );
+        assert_eq!(
+            snap.evictions_by_reason
+                [super::observation::EvictionObservationReason::CostPressure.index()],
+            1
+        );
+        assert_eq!(
+            snap.evictions_by_reason
+                [super::observation::EvictionObservationReason::StateBudget.index()],
+            1
+        );
     }
 }

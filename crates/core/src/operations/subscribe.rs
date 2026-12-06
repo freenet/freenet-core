@@ -847,7 +847,7 @@ pub(super) async fn finalize_originator_subscribe(
         };
 
     if have_body {
-        ensure_subscribed_contract_hosted(op_manager, key).await;
+        ensure_subscribed_contract_hosted(op_manager, key, false).await;
         super::announce_contract_hosted(op_manager, &key).await;
     }
 
@@ -1146,7 +1146,7 @@ pub(super) async fn finalize_host_subscribe(
     // free a concurrent LOCAL renewal/re-root's dedup slot early and overwrite
     // its retry state → duplicate renewals / masked failures. It is correct only
     // in `finalize_originator_subscribe`, where the originator DID claim the slot.
-    ensure_subscribed_contract_hosted(op_manager, key).await;
+    ensure_subscribed_contract_hosted(op_manager, key, true).await;
     // Announce backstop, gated on have_body. `fetch_contract_if_missing`'s own
     // cache path already announces on a first-time store; `announce_contract_hosted`
     // is one-shot (dedup via `neighbor_hosting.rs`'s `my_contracts` DashSet), so a
@@ -1155,23 +1155,42 @@ pub(super) async fn finalize_host_subscribe(
     super::announce_contract_hosted(op_manager, &key).await;
 }
 
-/// Admit a subscribed contract whose state is already on disk into `HostingCache`
-/// via the shared admission chokepoint (#6636).
+/// Admit a subscribed contract whose state and code are already on disk into
+/// `HostingCache` via the shared admission chokepoint (#6636).
+///
+/// Uses a single `GetQuery { return_contract_code: true }` (bounded with
+/// `notify_contract_handler_relay` on relay paths and `Priority::ClientLocal`
+/// on originator paths) and verifies `stored_state_and_code_match` BEFORE
+/// admitting into `HostingCache`, so missing code or mismatched code hashes
+/// never evict incumbents or leave code-less entries hosted (#5782).
 ///
 /// Uses `AccessType::Subscribe` / `DemandOrigin::Subscribe` and
 /// `AdmissionPolicy::Unconditional` so subscribe-chain hosts are tracked in
-/// `HostingCache` without fabricating a genuine GET read (`client_read_count`,
-/// `transit_read_count`, `recency_seq`, `last_genuine_access` are untouched).
-async fn ensure_subscribed_contract_hosted(op_manager: &OpManager, key: ContractKey) {
+/// `HostingCache` without incrementing `client_read_count`, `transit_read_count`,
+/// `recency_seq`, or `last_genuine_access` (legacy `read_count` keeps its
+/// existing `AccessType::Subscribe` behavior for backward-compatible gauges).
+async fn ensure_subscribed_contract_hosted(
+    op_manager: &OpManager,
+    key: ContractKey,
+    is_relay: bool,
+) {
     if op_manager.ring.is_hosting_contract(&key) {
         return;
     }
-    let lookup = op_manager
-        .notify_contract_handler(crate::contract::ContractHandlerEvent::GetQuery {
-            instance_id: *key.id(),
-            return_contract_code: false,
-        })
-        .await;
+    let query = crate::contract::ContractHandlerEvent::GetQuery {
+        instance_id: *key.id(),
+        return_contract_code: true,
+    };
+    let lookup = if is_relay {
+        op_manager.notify_contract_handler_relay(query).await
+    } else {
+        op_manager
+            .notify_contract_handler_prioritized(query, crate::contract::Priority::ClientLocal)
+            .await
+    };
+    if !crate::operations::stored_state_and_code_match(&lookup, &key) {
+        return;
+    }
     if let Ok(crate::contract::ContractHandlerEvent::GetResponse {
         response: Ok(crate::contract::StoreResponse {
             state: Some(state), ..
@@ -1188,8 +1207,9 @@ async fn ensure_subscribed_contract_hosted(op_manager: &OpManager, key: Contract
             crate::ring::DemandOrigin::Subscribe,
             crate::ring::AdmissionPolicy::Unconditional,
             false,
-            false,
             true,
+            false,
+            is_relay,
         )
         .await;
     }
@@ -1593,24 +1613,30 @@ mod pr6636_subscribe_admission_tests {
     use crate::operations::route_attempt::driver_test_support::op_manager_with_peers_and_store;
 
     /// #6636: `ensure_subscribed_contract_hosted` admits an already-on-disk
-    /// subscribed contract into `HostingCache` via `admit_hosted_contract`
-    /// without fabricating GET read demand (`client_read_count == 0`,
-    /// `transit_read_count == 0`, `last_genuine_access == None`).
+    /// subscribed contract (with both state and code present) into
+    /// `HostingCache` via `admit_hosted_contract` without fabricating GET read
+    /// demand (`client_read_count == 0`, `transit_read_count == 0`,
+    /// `last_genuine_access == None`).
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn ensure_subscribed_contract_hosted_admits_on_disk_contract_without_fabricating_read_demand()
      {
+        let node_id = "sub-admit-on-disk";
         let (op_manager, _rx, _peers, _guards, store) =
-            op_manager_with_peers_and_store("sub-admit-on-disk", 1).await;
+            op_manager_with_peers_and_store(node_id, 1).await;
         let contract = crate::operations::test_utils::make_test_contract(b"sub-on-disk-state");
         let key = contract.key();
         *store.lock() = Some((key, WrappedState::new(vec![42u8; 64])));
+        crate::operations::route_attempt::driver_test_support::set_stored_contract(
+            node_id,
+            Some(contract),
+        );
         assert!(!op_manager.ring.is_hosting_contract(&key));
 
-        ensure_subscribed_contract_hosted(&op_manager, key).await;
+        ensure_subscribed_contract_hosted(&op_manager, key, false).await;
 
         assert!(
             op_manager.ring.is_hosting_contract(&key),
-            "subscribed contract with state on disk must be admitted to HostingCache"
+            "subscribed contract with state and code on disk must be admitted to HostingCache"
         );
         let entry = op_manager
             .ring
@@ -1620,5 +1646,27 @@ mod pr6636_subscribe_admission_tests {
         assert_eq!(entry.client_read_count, 0);
         assert_eq!(entry.transit_read_count, 0);
         assert_eq!(entry.last_genuine_access, None);
+    }
+
+    /// #5782 / #6636: `ensure_subscribed_contract_hosted` refuses to admit a
+    /// contract into `HostingCache` when its code is missing from disk, so it
+    /// neither leaves a code-less entry hosted nor evicts incumbents.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn ensure_subscribed_contract_hosted_skips_when_code_missing() {
+        let node_id = "sub-admit-missing-code";
+        let (op_manager, _rx, _peers, _guards, store) =
+            op_manager_with_peers_and_store(node_id, 1).await;
+        let contract = crate::operations::test_utils::make_test_contract(b"sub-missing-code");
+        let key = contract.key();
+        *store.lock() = Some((key, WrappedState::new(vec![7u8; 64])));
+        // No stored contract code registered for `node_id`.
+        assert!(!op_manager.ring.is_hosting_contract(&key));
+
+        ensure_subscribed_contract_hosted(&op_manager, key, true).await;
+
+        assert!(
+            !op_manager.ring.is_hosting_contract(&key),
+            "code-less subscribed contract must not be admitted to HostingCache"
+        );
     }
 }

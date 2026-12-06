@@ -2784,6 +2784,19 @@ fn relay_put_error_cause(err: &OpError) -> String {
         // get the related state. Nodes upstream may hold the contract, and
         // another peer may be able to fetch it, so this is retryable.
         crate::operations::relay_admission::PUT_RELATED_UNAVAILABLE_CAUSE.to_string()
+    } else if matches!(
+        err,
+        OpError::PeerDisconnected { .. }
+            | OpError::UnexpectedOpState
+            | OpError::NotificationChannelError(_)
+            | OpError::NotificationError
+    ) {
+        // A transit relay that declined local storage (`AdmissionPolicy::Offer`)
+        // hit a transient downstream forward failure (disconnect, timeout, send
+        // error, wrong-key, or unexpected reply). Report a retryable cause so
+        // an upstream storer finalizes locally or the originator tries another
+        // peer instead of aborting the PUT with zero retries (#6636).
+        crate::operations::relay_admission::PUT_FORWARD_FAILED_NO_LOCAL_COPY_CAUSE.to_string()
     } else {
         bound_cause(err.to_string())
     }
@@ -3291,6 +3304,48 @@ fn put_forward_failure_finalizes_locally(
         }
 }
 
+/// Unlogged pre-store terminus probe for `drive_relay_put` (#4735, #6636).
+///
+/// Determines whether this hop is expected to finalize locally (so it must use
+/// `AdmissionPolicy::Unconditional`) or forward downstream (so a transit relay
+/// may use `AdmissionPolicy::Offer`) without emitting a `DecisionLog::Joinable`
+/// dataset row before `relay_put_store_or_skip().await?` can fail.
+fn probe_put_will_finalize_locally(
+    op_manager: &OpManager,
+    key: &ContractKey,
+    htl: usize,
+    new_skip_list: &HashSet<SocketAddr>,
+    first_hop_exclusions: &[SocketAddr],
+    hop_ctx: &PutHopCtx,
+) -> bool {
+    let probe_pick = |skip: &HashSet<SocketAddr>| {
+        op_manager.ring.descended_closest_potentially_hosting(
+            crate::router::dataset::DecisionLog::Unlogged,
+            key,
+            skip,
+            hop_ctx.descended_own,
+        )
+    };
+    let probe_next_hop = if htl > 0 {
+        let excluding = if first_hop_exclusions.is_empty() {
+            None
+        } else {
+            let mut skip = new_skip_list.clone();
+            skip.extend(first_hop_exclusions.iter().copied());
+            probe_pick(&skip)
+        };
+        excluding.or_else(|| probe_pick(new_skip_list))
+    } else {
+        None
+    };
+    match probe_next_hop.map(|peer| hop_ctx.resolve(peer)) {
+        Some(hop) => hop.terminate || hop.peer.socket_addr().is_none(),
+        None => {
+            bootstrap_gateway_target(op_manager, |addr| new_skip_list.contains(&addr)).is_none()
+        }
+    }
+}
+
 // NAMING LANDMINE: "relay" is a fossil of the hollow-relay firefight (#3763).
 // Forwarding a PUT does NOT make a peer a hollow relay; a routed PUT is demand, so
 // the peer HOSTS the contract (routing and hosting co-occur; there is no
@@ -3333,11 +3388,11 @@ where
         "PUT relay: processing Request"
     );
 
-    // ── Step 0: Resolve next hop synchronously so we know whether this hop
-    // will finalize locally (terminus) or forward onward as a transit relay.
-    // Non-terminus transit relays use `AdmissionPolicy::Offer` (#4735, #6636)
-    // so they never displace subscribed incumbents when offering to cache a
-    // routed PUT; originators and termini store `Unconditional`.
+    // ── Step 0: Unlogged terminus probe so we know whether this hop will
+    // finalize locally (terminus -> `Unconditional`) or forward onward as a
+    // transit relay (`Offer`, #4735, #6636). Uses `DecisionLog::Unlogged` so a
+    // failed local store never emits an unjoined router decision; the joinable
+    // pick runs in Step 2 after local storage succeeds.
     let mut new_skip_list = skip_list;
     new_skip_list.insert(upstream_addr);
     if let Some(own_addr) = op_manager.ring.connection_manager.get_own_addr() {
@@ -3358,36 +3413,14 @@ where
         Vec::new()
     };
     let hop_ctx = PutHopCtx::new(op_manager, &key, upstream_addr);
-    let pick = |skip: &HashSet<SocketAddr>| {
-        op_manager.ring.descended_closest_potentially_hosting(
-            crate::router::dataset::DecisionLog::Joinable(crate::node::network_status::OpType::Put),
-            &key,
-            skip,
-            hop_ctx.descended_own,
-        )
-    };
-    let next_hop = if htl > 0 {
-        let excluding = if first_hop_exclusions.is_empty() {
-            None
-        } else {
-            let mut skip = new_skip_list.clone();
-            skip.extend(first_hop_exclusions.iter().copied());
-            pick(&skip)
-        };
-        excluding.or_else(|| pick(&new_skip_list))
-    } else {
-        None
-    };
-    let resolved_hop = next_hop.map(|peer| hop_ctx.resolve(peer));
-    let bootstrap_target = if resolved_hop.is_none() {
-        bootstrap_gateway_target(op_manager, |addr| new_skip_list.contains(&addr))
-    } else {
-        None
-    };
-    let will_finalize_locally = match &resolved_hop {
-        Some(hop) => hop.terminate || hop.peer.socket_addr().is_none(),
-        None => bootstrap_target.is_none(),
-    };
+    let will_finalize_locally = probe_put_will_finalize_locally(
+        op_manager,
+        &key,
+        htl,
+        &new_skip_list,
+        &first_hop_exclusions,
+        &hop_ctx,
+    );
     let admission_policy =
         if originator_loopback || will_finalize_locally || op_manager.ring.contract_in_use(&key) {
             crate::ring::AdmissionPolicy::Unconditional
@@ -3424,6 +3457,9 @@ where
     // `RelayPutTerminusStore::fetch_and_store` re-acquires a guard if this hop
     // later retries as terminus.
     drop(inflight_put_guard);
+    let offer_declined = !stored_here
+        && store_skipped.is_none()
+        && admission_policy == crate::ring::AdmissionPolicy::Offer;
     // `stored_here` is the store's own outcome: false when a non-terminus
     // transit offer was declined (#4735), when the experiment-only
     // scatter-disabled path returned Ok without storing a copy, or when the
@@ -3456,10 +3492,31 @@ where
         progress.mark_local_store_committed();
     }
 
-    // ── Step 2: Apply resolved next-hop / terminus decision ────────────────
+    // ── Step 2: Select next hop (joinable router log) + terminus guard ──────
+    let pick = |skip: &HashSet<SocketAddr>| {
+        op_manager.ring.descended_closest_potentially_hosting(
+            crate::router::dataset::DecisionLog::Joinable(crate::node::network_status::OpType::Put),
+            &key,
+            skip,
+            hop_ctx.descended_own,
+        )
+    };
+    let next_hop = if htl > 0 {
+        let excluding = if first_hop_exclusions.is_empty() {
+            None
+        } else {
+            let mut skip = new_skip_list.clone();
+            skip.extend(first_hop_exclusions.iter().copied());
+            pick(&skip)
+        };
+        excluding.or_else(|| pick(&new_skip_list))
+    } else {
+        None
+    };
+
     let mut hop_source = super::path_log::HopSource::Router;
-    let (next_peer, next_addr, hop_overridden) = match resolved_hop {
-        Some(hop) => {
+    let (next_peer, next_addr, hop_overridden) = match next_hop {
+        Some(peer) => {
             // An under-connected relay never enters the `if hop.terminate`
             // block below (`hop.terminate` is false for it; see
             // `put_routing_should_terminate`).
@@ -3473,6 +3530,7 @@ where
             // loopback) would strand the contract far from the target; see
             // `put_routing_should_terminate`.
             let target = hop_ctx.target;
+            let hop = hop_ctx.resolve(peer);
             // A hop forwarded past a stop (the override, or an under-connected
             // relay whose stop was suppressed) keeps the old rule's success
             // when the forward fails with a non-overload error: see
@@ -3521,6 +3579,28 @@ where
                     replicate_to,
                     replicate_sent,
                 );
+                // Ring drift between Step 0 (offer declined) and Step 2 (became
+                // terminus): store unconditionally now so a terminus never
+                // reports local success without holding the copy.
+                let (merged_value, store_skipped, terminus) = if offer_declined {
+                    let (v, _, skipped, t) = relay_put_store_or_skip(
+                        op_manager,
+                        incoming_tx,
+                        key,
+                        &value,
+                        &contract,
+                        related_contracts.clone(),
+                        htl,
+                        originator_loopback,
+                        upstream_addr,
+                        entered,
+                        crate::ring::AdmissionPolicy::Unconditional,
+                    )
+                    .await?;
+                    (v, skipped, t)
+                } else {
+                    (merged_value, store_skipped, terminus)
+                };
                 // A hop that skipped its store holds no copy: it replicated
                 // above, and reports the skip upstream rather than success.
                 let merged_value = terminus.finish(merged_value, store_skipped).await?;
@@ -3575,6 +3655,25 @@ where
                         target_pub_key = %peer.pub_key(),
                         "PUT relay: next hop has no socket address"
                     );
+                    let (merged_value, store_skipped, terminus) = if offer_declined {
+                        let (v, _, skipped, t) = relay_put_store_or_skip(
+                            op_manager,
+                            incoming_tx,
+                            key,
+                            &value,
+                            &contract,
+                            related_contracts.clone(),
+                            htl,
+                            originator_loopback,
+                            upstream_addr,
+                            entered,
+                            crate::ring::AdmissionPolicy::Unconditional,
+                        )
+                        .await?;
+                        (v, skipped, t)
+                    } else {
+                        (merged_value, store_skipped, terminus)
+                    };
                     // No next hop. A hop that skipped its store holds no copy and
                     // reports the skip upstream rather than success.
                     let merged_value = terminus.finish(merged_value, store_skipped).await?;
@@ -3659,7 +3758,7 @@ where
             // than this empty-ring node). The originator loopback always
             // starts at max_htl so it never hits htl 0 here. Do not
             // "harmonize" the two paths — there is no correctness gain.
-            match bootstrap_target {
+            match bootstrap_gateway_target(op_manager, |addr| new_skip_list.contains(&addr)) {
                 Some((gateway, gateway_addr)) => {
                     // The forward below logs this hop (hop_source =
                     // bootstrap_gateway), so no separate line here.
@@ -3692,6 +3791,25 @@ where
                         None,
                         false,
                     );
+                    let (merged_value, store_skipped, terminus) = if offer_declined {
+                        let (v, _, skipped, t) = relay_put_store_or_skip(
+                            op_manager,
+                            incoming_tx,
+                            key,
+                            &value,
+                            &contract,
+                            related_contracts.clone(),
+                            htl,
+                            originator_loopback,
+                            upstream_addr,
+                            entered,
+                            crate::ring::AdmissionPolicy::Unconditional,
+                        )
+                        .await?;
+                        (v, skipped, t)
+                    } else {
+                        (merged_value, store_skipped, terminus)
+                    };
                     // Same arm as above: no copy if the store was skipped.
                     let merged_value = terminus.finish(merged_value, store_skipped).await?;
                     // Same arm as above: this node IS the storer.
@@ -4381,9 +4499,9 @@ where
             // Streaming response arrived from downstream. Slice A does
             // not relay-forward streaming payloads, so log and
             // synthesize a non-streaming Response upstream. This
-            // preserves correctness — the contract IS stored at this
-            // node (step 1, or `terminus.finish` if that store was
-            // skipped) — at the cost of the upstream not getting
+            // preserves correctness — downstream stored the contract (and
+            // this node also stored it unless a non-terminus transit offer was
+            // declined or skipped) — at the cost of the upstream not getting
             // the streamed payload. Slice B handles stream pass-through.
             tracing::warn!(
                 tx = %incoming_tx,
@@ -4522,8 +4640,10 @@ where
     }
 }
 
-/// Store a relayed PUT's contract locally: `put_contract` + `host_contract`
-/// (unconditional, so EVERY genuine PUT refreshes hosting recency —
+/// Store a relayed PUT's contract locally: `put_contract` + `admit_hosted_contract`
+/// (subject to `admission_policy`: originators, termini, and in-use contracts
+/// admit unconditionally; non-terminus transit relays use `AdmissionPolicy::Offer`
+/// so they decline instead of displacing subscribed incumbents, #4735 / #6636).
 /// invariant 3 / #4903 review Fix 1) + (on first host, gated on the atomic
 /// `host_contract` `is_new` result) eviction teardown, then host formation
 /// through `operations::complete_host_formation` (announce, interest register,
@@ -5082,12 +5202,13 @@ async fn relay_put_store_or_skip(
     Ok((merged_value, stored_here, store_skipped, terminus))
 }
 
-// NAMING LANDMINE: "store" (and the "relay_" prefix) here means HOSTING, not a
-// lesser cache tier or a hollow relay. A peer stores a contract because a PUT routed
-// through it, and a routed PUT is a demand signal, so the peer HOSTS the contract
-// (WASM+state, kept fresh in the update mesh) until LRU eviction. There is no cache
-// tier and no forward-without-hosting. Slated to be renamed hosting-* AFTER 0.2.94.
-// See .claude/rules/hosting-invariants.md terminology + epic #4642.
+// NAMING LANDMINE: "store" (and the "relay_" prefix) here means HOSTING when
+// admitted, not a lesser cache tier. Originators, termini, and in-use contracts
+// always admit unconditionally; non-terminus transit relays evaluate
+// `AdmissionPolicy::Offer` (#4735, #6636) and decline (forwarding onward without
+// a local copy) rather than displacing subscribed incumbents. Admitted copies
+// are full hosts (WASM+state, kept fresh in the update mesh). See
+// .claude/rules/hosting-invariants.md terminology + epic #4642.
 #[allow(clippy::too_many_arguments)]
 async fn relay_put_store_locally(
     op_manager: &Arc<OpManager>,
@@ -5137,6 +5258,11 @@ async fn relay_put_store_locally(
         );
         return Ok((value, false));
     }
+    // Capture state generation BEFORE `put_contract` so if a concurrent race
+    // declines an offer after `put_contract` commits, reclamation targets only
+    // this write's generation (`pre_write_gen + 1`) and can never delete a
+    // concurrent writer's state (#6636).
+    let pre_write_gen = op_manager.ring.state_generation(&key);
     let (merged_value, _state_changed) = match super::put_contract(
         op_manager,
         key,
@@ -5212,6 +5338,7 @@ async fn relay_put_store_locally(
     // unconditionally on repeat PUTs so write-only publishers refresh recency.
     let demand_origin =
         crate::ring::DemandOrigin::from_cause_and_access(cause, crate::ring::AccessType::Put);
+    let is_relay = matches!(cause, crate::ring::HostingCause::TransitPut);
     let admit = crate::operations::admit_hosted_contract(
         op_manager,
         key,
@@ -5223,13 +5350,15 @@ async fn relay_put_store_locally(
         false,
         true,
         false,
+        is_relay,
     )
     .await;
     if !admit.admitted {
-        // Concurrent race after `would_admit_offer`: reclaim bytes written by
-        // `put_contract` so the node holds no untracked state.
-        let state_gen = op_manager.ring.state_generation(&key);
-        crate::operations::reclaim_evicted_contract(op_manager, key, state_gen);
+        // Concurrent race after `would_admit_offer`: reclaim only this write's
+        // generation (`pre_write_gen + 1`) so a concurrent writer's state is
+        // never deleted.
+        let expected_gen = pre_write_gen.saturating_add(1);
+        crate::operations::reclaim_evicted_contract(op_manager, key, expected_gen);
         return Ok((merged_value, false));
     }
 
@@ -5969,6 +6098,16 @@ async fn run_relay_put_streaming<CB>(
             // The chain's end could not get the related state: the same
             // retryable cause `run_relay_put` answers (`relay_put_error_cause`).
             crate::operations::relay_admission::PUT_RELATED_UNAVAILABLE_CAUSE.to_string()
+        } else if !originator_loopback
+            && matches!(
+                err,
+                OpError::PeerDisconnected { .. }
+                    | OpError::UnexpectedOpState
+                    | OpError::NotificationChannelError(_)
+                    | OpError::NotificationError
+            )
+        {
+            crate::operations::relay_admission::PUT_FORWARD_FAILED_NO_LOCAL_COPY_CAUSE.to_string()
         } else {
             bound_cause(format!("streaming PUT relay failed: {err}"))
         };
@@ -6453,6 +6592,7 @@ where
     // `handle_pure_network_message_v1` before the waiter installs —
     // `try_forward_driver_reply` would drop the reply as
     // OpNotPresent and the driver would hang until `OPERATION_TTL`.
+    let mut downstream_piped = false;
     let downstream_reply_rx: Option<(SocketAddr, tokio::sync::mpsc::Receiver<WaiterReply>)> =
         if let Some((next_addr, metadata_net, outbound_sid, forked_handle, embedded_metadata)) =
             piping
@@ -6494,6 +6634,8 @@ where
                     // Waiter is already installed; the downstream may still
                     // reply to the metadata alone (legacy would also try).
                     // Keep the receiver so the reply can be consumed.
+                } else {
+                    downstream_piped = true;
                 }
             }
             rx_opt.map(|rx| (next_addr, rx))
@@ -6568,16 +6710,15 @@ where
     let replicate_payload =
         terminus_replicate_to.map(|addr| (addr, contract.clone(), related_contracts.clone()));
     // Non-terminus streaming transit relays use `AdmissionPolicy::Offer` (#4735,
-    // #6636) so they never displace subscribed incumbents; originators and
-    // termini (no downstream waiter) store unconditionally.
-    let admission_policy = if originator_loopback
-        || downstream_reply_rx.is_none()
-        || op_manager.ring.contract_in_use(&key)
-    {
-        crate::ring::AdmissionPolicy::Unconditional
-    } else {
-        crate::ring::AdmissionPolicy::Offer
-    };
+    // #6636) so they never displace subscribed incumbents; originators, termini
+    // (no downstream waiter), and hops whose `pipe_stream` failed store
+    // unconditionally.
+    let admission_policy =
+        if originator_loopback || !downstream_piped || op_manager.ring.contract_in_use(&key) {
+            crate::ring::AdmissionPolicy::Unconditional
+        } else {
+            crate::ring::AdmissionPolicy::Offer
+        };
     // Originator-loopback client PUT -> ClientLocal reserved lane (#4534), and
     // the same explicit provenance names the hosting cause.
     let (merged_value, stored_here, store_skipped, terminus) = relay_put_store_or_skip(
@@ -19068,5 +19209,154 @@ mod relay_probe_admission_tests {
             op_manager.has_inflight_put(&client_id),
             "start_client_put must track inflight_puts before spawn"
         );
+    }
+
+    /// #4735 / #6636: a non-terminus transit PUT (`originator_loopback=false`,
+    /// `htl > 0`) declines when the cache is filled by subscribed incumbents,
+    /// preserves the incumbent, forwards the PUT downstream, and on downstream
+    /// failure replies upstream with retryable `PUT_FORWARD_FAILED_NO_LOCAL_COPY_CAUSE`
+    /// instead of fabricating `PutMsg::Response`. At a terminus (`htl == 0`),
+    /// the PUT stores unconditionally.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn non_streaming_transit_put_offer_declines_forwards_and_reports_retryable_on_fault() {
+        use crate::operations::route_attempt::driver_test_support::op_manager_with_peers_and_store;
+        use crate::operations::test_utils::{MockNetworkBridge, make_test_contract};
+
+        let (op_manager, mut rx, peers, _guards, store) =
+            op_manager_with_peers_and_store("transit-put-offer-decline", 2).await;
+        op_manager.ring.set_hosting_budget_for_test(32);
+
+        let sub_c = make_test_contract(b"put-offer-sub-incumbent");
+        let sub_key = sub_c.key();
+        let offer_c = make_test_contract(b"put-offer-newcomer");
+        let offer_key = offer_c.key();
+        let term_c = make_test_contract(b"put-terminus-newcomer");
+        let term_key = term_c.key();
+
+        let client_id = crate::client_events::ClientId::next();
+        op_manager
+            .ring
+            .add_client_subscription(sub_key.id(), client_id);
+        let _ = op_manager.ring.host_contract(
+            sub_key,
+            32,
+            crate::ring::AccessType::Get,
+            crate::ring::HostingCause::ClientGet,
+        );
+
+        let upstream = peers[0].socket_addr().unwrap();
+        let tx = Transaction::new::<PutMsg>();
+
+        // 1. Non-terminus transit PUT (htl=3): must decline offer, preserve
+        //    `sub_key`, forward downstream, and when downstream disconnects
+        //    send retryable `PutMsg::Error` upstream (never `PutMsg::Response`).
+        let responder = tokio::spawn(async move {
+            let mut saw_forward = false;
+            let mut upstream_reply = None;
+            while let Ok(Some((cb, msg, target))) =
+                tokio::time::timeout(Duration::from_secs(5), rx.recv()).await
+            {
+                if target == Some(upstream) {
+                    upstream_reply = Some(msg);
+                    break;
+                }
+                if matches!(
+                    msg,
+                    NetMessage::V1(NetMessageV1::Put(PutMsg::Request { .. }))
+                ) {
+                    saw_forward = true;
+                    let _sent = cb
+                        .send(crate::node::WaiterReply::PeerDisconnected {
+                            peer: target.unwrap(),
+                        })
+                        .await;
+                }
+            }
+            (saw_forward, upstream_reply, rx)
+        });
+
+        start_relay_put(
+            op_manager.clone(),
+            MockNetworkBridge::new(),
+            tx,
+            offer_c,
+            RelatedContracts::new(),
+            WrappedState::new(vec![9u8; 32]),
+            3,
+            HashSet::new(),
+            upstream,
+            false,
+        )
+        .await
+        .expect("start_relay_put spawned");
+
+        let (saw_forward, upstream_reply, mut rx) = responder.await.unwrap();
+        assert!(
+            saw_forward,
+            "declined non-terminus transit PUT must still forward downstream"
+        );
+        match upstream_reply.expect("upstream must receive PutMsg::Error") {
+            NetMessage::V1(NetMessageV1::Put(PutMsg::Error { cause, .. })) => {
+                assert_eq!(
+                    cause,
+                    crate::operations::relay_admission::PUT_FORWARD_FAILED_NO_LOCAL_COPY_CAUSE,
+                    "unstored transit PUT hitting downstream disconnect must answer with retryable cause"
+                );
+                assert!(
+                    crate::operations::relay_admission::is_retryable_put_cause(&cause),
+                    "cause must be retryable by the PUT originator"
+                );
+            }
+            other => panic!("expected retryable PutMsg::Error upstream, got {other:?}"),
+        }
+        assert!(
+            op_manager.ring.is_hosting_contract(&sub_key),
+            "subscribed incumbent must survive declined transit PUT offer"
+        );
+        assert!(!op_manager.ring.is_hosting_contract(&offer_key));
+        assert!(
+            store.lock().is_none(),
+            "declined transit PUT offer must short-circuit before PutQuery writes to disk"
+        );
+        assert_eq!(
+            op_manager
+                .ring
+                .hosting_observation_snapshot()
+                .offer_declined_total,
+            1
+        );
+
+        // 2. Terminus PUT (htl=0): must store unconditionally even when cache
+        //    is full of subscribed incumbents, and reply `PutMsg::Response`.
+        let tx_term = Transaction::new::<PutMsg>();
+        start_relay_put(
+            op_manager.clone(),
+            MockNetworkBridge::new(),
+            tx_term,
+            term_c,
+            RelatedContracts::new(),
+            WrappedState::new(vec![4u8; 32]),
+            0,
+            HashSet::new(),
+            upstream,
+            false,
+        )
+        .await
+        .expect("terminus start_relay_put spawned");
+
+        let (_cb, term_reply, term_target) =
+            tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                .await
+                .expect("terminus reply")
+                .expect("channel open");
+        assert_eq!(term_target, Some(upstream));
+        assert!(
+            matches!(
+                term_reply,
+                NetMessage::V1(NetMessageV1::Put(PutMsg::Response { key, .. })) if key == term_key
+            ),
+            "terminus PUT must store unconditionally and reply PutMsg::Response, got {term_reply:?}"
+        );
+        assert!(op_manager.ring.is_hosting_contract(&term_key));
     }
 }

@@ -783,6 +783,31 @@ pub(crate) mod driver_test_support {
         store_rejections().contains(id)
     }
 
+    fn stored_contracts()
+    -> &'static dashmap::DashMap<String, freenet_stdlib::prelude::ContractContainer> {
+        static CONTRACTS: std::sync::OnceLock<
+            dashmap::DashMap<String, freenet_stdlib::prelude::ContractContainer>,
+        > = std::sync::OnceLock::new();
+        CONTRACTS.get_or_init(dashmap::DashMap::new)
+    }
+
+    /// Configure the contract code returned by the stub handler of node `id`
+    /// when a `GetQuery` requests `return_contract_code: true` and the stored
+    /// key matches.
+    pub(crate) fn set_stored_contract(
+        id: &str,
+        contract: Option<freenet_stdlib::prelude::ContractContainer>,
+    ) {
+        match contract {
+            Some(c) => {
+                stored_contracts().insert(id.to_string(), c);
+            }
+            None => {
+                stored_contracts().remove(id);
+            }
+        }
+    }
+
     fn missing_related_set() -> &'static dashmap::DashSet<String> {
         static MISSING: std::sync::OnceLock<dashmap::DashSet<String>> = std::sync::OnceLock::new();
         MISSING.get_or_init(dashmap::DashSet::new)
@@ -1141,7 +1166,11 @@ pub(crate) mod driver_test_support {
                             )
                             .await;
                     }
-                    ContractHandlerEvent::GetQuery { instance_id, .. } => {
+                    ContractHandlerEvent::GetQuery {
+                        instance_id,
+                        return_contract_code,
+                        ..
+                    } => {
                         let delay = get_delays().get(&node_id).map(|d| *d);
                         if let Some(delay) = delay {
                             tokio::time::sleep(delay).await;
@@ -1150,11 +1179,21 @@ pub(crate) mod driver_test_support {
                             .lock()
                             .clone()
                             .filter(|(key, _)| *key.id() == instance_id);
+                        let stored_contract = if return_contract_code {
+                            stored.as_ref().and_then(|(key, _)| {
+                                stored_contracts()
+                                    .get(&node_id)
+                                    .map(|c| c.clone())
+                                    .filter(|c| c.key() == *key)
+                            })
+                        } else {
+                            None
+                        };
                         let response = ContractHandlerEvent::GetResponse {
                             key: stored.as_ref().map(|(key, _)| *key),
                             response: Ok(StoreResponse {
                                 state: stored.map(|(_, state)| state),
-                                contract: None,
+                                contract: stored_contract,
                             }),
                         };
                         let _answered = ch_channel.send_to_sender(id, response).await;

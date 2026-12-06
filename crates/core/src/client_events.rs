@@ -4272,4 +4272,100 @@ mod pre_join_and_logging_tests {
             "network GET subscribe=true with no subscription_listener must log at DEBUG: {captured:?}"
         );
     }
+
+    /// #6636: a local GET miss (contract bytes on disk, connected peer, neither
+    /// subscribed nor in-mesh local interest -> falls through to network) must
+    /// NOT touch hosting (`client_read_count` stays 0 and `local_client_access`
+    /// stays false), while a locally served hit increments `client_read_count`
+    /// by 1 and marks `local_client_access`.
+    #[tokio::test(flavor = "current_thread")]
+    async fn local_get_miss_does_not_touch_hosting_while_local_hit_does() {
+        let contract = test_contract();
+        let key = contract.key();
+
+        // 1. Connected node with unsubscribed, non-interest hosted contract:
+        //    `should_serve_local_copy` is false -> must NOT touch hosting.
+        let (miss_op, _guards_miss) =
+            build_test_node("local-get-miss-no-touch", true, true, Ok(Vec::new())).await;
+        let peer_addr: std::net::SocketAddr = "127.0.0.1:41999".parse().unwrap();
+        let peer_pk = crate::transport::TransportPublicKey::from_bytes([0x55; 32]);
+        let _ = miss_op.ring.connection_manager.add_connection(
+            crate::ring::Location::new(0.4),
+            peer_addr,
+            peer_pk,
+            false,
+        );
+        miss_op.ring.admit_contract(
+            key,
+            64,
+            crate::ring::AccessType::Put,
+            crate::ring::HostingCause::TransitPut,
+            crate::ring::DemandOrigin::TransitPut,
+            crate::ring::AdmissionPolicy::Unconditional,
+        );
+        let req_miss = OpenRequest::new(
+            ClientId::next(),
+            Box::new(ClientRequest::ContractOp(ContractRequest::Get {
+                key: *key.id(),
+                return_contract_code: false,
+                subscribe: false,
+                blocking_subscribe: false,
+            })),
+        );
+        let _miss_fut = process_open_request(req_miss, miss_op.clone(), None).await;
+        drop(_miss_fut);
+        let miss_entry = miss_op
+            .ring
+            .hosted_entry_for_test(&key)
+            .expect("hosted entry present");
+        assert_eq!(
+            miss_entry.client_read_count, 0,
+            "local GET miss falling through to network must not increment client_read_count"
+        );
+        assert!(
+            !miss_entry.local_client_access,
+            "local GET miss falling through to network must not mark local_client_access"
+        );
+
+        // 2. Isolated node (0 connections) with hosted contract:
+        //    `should_serve_local_copy` is true -> touches hosting exactly once.
+        let (hit_op, _guards_hit) =
+            build_test_node("local-get-hit-touches", true, true, Ok(Vec::new())).await;
+        hit_op.ring.admit_contract(
+            key,
+            64,
+            crate::ring::AccessType::Put,
+            crate::ring::HostingCause::TransitPut,
+            crate::ring::DemandOrigin::TransitPut,
+            crate::ring::AdmissionPolicy::Unconditional,
+        );
+        let req_hit = OpenRequest::new(
+            ClientId::next(),
+            Box::new(ClientRequest::ContractOp(ContractRequest::Get {
+                key: *key.id(),
+                return_contract_code: false,
+                subscribe: false,
+                blocking_subscribe: false,
+            })),
+        );
+        let hit_res = process_open_request(req_hit, hit_op.clone(), None)
+            .await
+            .await;
+        assert!(
+            matches!(hit_res, Ok(Some(_))),
+            "isolated node with local state must serve locally, got {hit_res:?}"
+        );
+        let hit_entry = hit_op
+            .ring
+            .hosted_entry_for_test(&key)
+            .expect("hosted entry present");
+        assert_eq!(
+            hit_entry.client_read_count, 1,
+            "locally served client GET hit must increment client_read_count by 1"
+        );
+        assert!(
+            hit_entry.local_client_access,
+            "locally served client GET hit must mark local_client_access"
+        );
+    }
 }
