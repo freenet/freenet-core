@@ -1,6 +1,9 @@
 use std::time::{Duration, Instant};
 
-use super::{GateState, LOSS_SHARE_CEILING, QUEUE_FLOOR, SEND_BUCKETS, Verdict, queue_threshold};
+use super::{
+    GateState, LOSS_SHARE_CEILING, MIN_RTT_WINDOW, QUEUE_FLOOR, SEND_BUCKETS, Verdict,
+    queue_threshold,
+};
 
 const MS: Duration = Duration::from_millis(1);
 
@@ -371,4 +374,343 @@ fn a_longer_route_falls_back_to_passing_losses() {
     let (now, _) = steady(&mut gate, Instant::now(), 50 * MS, Duration::ZERO, 3, 40);
     let (now, last) = steady(&mut gate, now, 80 * MS, Duration::ZERO, 3, 40);
     assert_eq!(gate.on_loss(now, last, 1200, false), Verdict::Queue);
+}
+
+// ---------------------------------------------------------------------------
+// Field cases from #6183. A model of a quinn connection around the gate: the
+// receiver acknowledges at once when a second ack-eliciting packet is
+// pending or one arrives out of order, otherwise when its 25 ms
+// `max_ack_delay` timer fires; the sender declares a packet lost three
+// packets behind an acknowledged one or 9/8 of an RTT after it was sent, and
+// passes quinn's smoothed RTT (the acknowledgement delay taken out) to the
+// gate. The model drives `GateState` only, not the controller, so it counts
+// verdicts, as the standalone harness in the issue did.
+// ---------------------------------------------------------------------------
+
+/// A deterministic generator (xorshift64).
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> f64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 >> 11) as f64 / (1u64 << 53) as f64
+    }
+
+    fn exp(&mut self, mean: f64) -> f64 {
+        -mean * (1.0 - self.next()).ln()
+    }
+}
+
+/// One packet of a scenario, times in milliseconds.
+#[derive(Clone, Copy)]
+struct Pkt {
+    sent: f64,
+    lost: bool,
+    /// One-way delay to the receiver.
+    fwd: f64,
+}
+
+/// Verdict counts of a run: (queue, ignored, other).
+#[derive(Debug, Default, Clone, Copy)]
+struct Counts {
+    queue: u64,
+    ignored: u64,
+    other: u64,
+}
+
+impl Counts {
+    fn queue_share(&self) -> f64 {
+        let total = (self.queue + self.ignored + self.other).max(1);
+        self.queue as f64 / total as f64
+    }
+}
+
+/// Run `pkts` through the model with a reverse delay of `rev` ms, counting
+/// the verdicts on losses whose packet was sent at or after `count_from` ms.
+fn run(pkts: &[Pkt], rev: f64, count_from: f64) -> Counts {
+    const ACK_DELAY: f64 = 25.0;
+    let base = Instant::now();
+    let at = |ms: f64| base + Duration::from_micros((ms * 1000.0) as u64);
+    // Arrivals in order (a FIFO link: no reordering).
+    let mut arrivals: Vec<(f64, usize)> = pkts
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| !p.lost)
+        .map(|(i, p)| (p.sent + p.fwd, i))
+        .collect();
+    let mut last = 0.0f64;
+    for a in arrivals.iter_mut() {
+        a.0 = a.0.max(last);
+        last = a.0;
+    }
+    // The receiver: (time the ACK reaches the sender, last arrival covered,
+    // time the receiver held the largest before acknowledging).
+    let mut acks: Vec<(f64, usize, f64)> = Vec::new();
+    let mut pending: Option<(f64, usize)> = None; // first unacked arrival
+    let mut largest_seen: Option<usize> = None;
+    for (n, &(t, i)) in arrivals.iter().enumerate() {
+        if let Some((first, _)) = pending {
+            if t > first + ACK_DELAY {
+                // The timer fired before this packet arrived.
+                let prev = arrivals[n - 1].0;
+                acks.push((first + ACK_DELAY + rev, n - 1, first + ACK_DELAY - prev));
+                pending = None;
+            }
+        }
+        let out_of_order = largest_seen.is_some_and(|l| i != l + 1);
+        largest_seen = Some(i);
+        if pending.is_some() || out_of_order {
+            acks.push((t + rev, n, 0.0));
+            pending = None;
+        } else {
+            pending = Some((t, n));
+        }
+    }
+    if let Some((first, n)) = pending {
+        let prev = arrivals[n].0;
+        acks.push((
+            first + ACK_DELAY + rev,
+            arrivals.len() - 1,
+            first + ACK_DELAY - prev,
+        ));
+    }
+    // The sender.
+    let mut gate = GateState::default();
+    let mut counts = Counts::default();
+    let mut acked = vec![false; pkts.len()];
+    let mut declared = vec![false; pkts.len()];
+    let mut fed = vec![false; pkts.len()];
+    let mut srtt: Option<f64> = None;
+    let mut next_arr = 0usize;
+    let mut lowest = 0usize;
+    for &(tack, upto, hold) in &acks {
+        let mut largest = 0usize;
+        let mut latest = 0.0;
+        while next_arr <= upto {
+            let (_, i) = arrivals[next_arr];
+            next_arr += 1;
+            acked[i] = true;
+            largest = i;
+            latest = tack - pkts[i].sent;
+        }
+        // quinn's estimator: one sample per ACK, from the largest, less the
+        // reported delay.
+        let adjusted = (latest - hold).max(1.0);
+        srtt = Some(srtt.map_or(adjusted, |s| 0.875 * s + 0.125 * adjusted));
+        let srtt_ms = srtt.unwrap_or(adjusted);
+        let srtt_now = Duration::from_micros((srtt_ms * 1000.0) as u64);
+        for i in lowest..=largest {
+            if acked[i] && !fed[i] {
+                fed[i] = true;
+                gate.on_ack(at(tack), at(pkts[i].sent), 1200, srtt_now);
+            }
+        }
+        let threshold = 1.125 * srtt_ms.max(latest);
+        let mut last_lost: Option<usize> = None;
+        let mut bytes = 0;
+        for i in lowest..largest {
+            if acked[i] || declared[i] {
+                continue;
+            }
+            if i + 3 <= largest || pkts[i].sent <= tack - threshold {
+                declared[i] = true;
+                last_lost = Some(i);
+                bytes += 1200;
+            }
+        }
+        while lowest < largest && (acked[lowest] || declared[lowest]) {
+            lowest += 1;
+        }
+        if let Some(i) = last_lost {
+            let verdict = gate.on_loss(at(tack), at(pkts[i].sent), bytes, false);
+            if pkts[i].sent >= count_from {
+                match verdict {
+                    Verdict::Queue => counts.queue += 1,
+                    Verdict::Ignored => counts.ignored += 1,
+                    _ => counts.other += 1,
+                }
+            }
+        }
+    }
+    counts
+}
+
+/// Build a scenario: groups of `burst` packets 0.2 ms apart, the groups
+/// `gap` ms apart, until `n` packets; each packet's extra forward delay and
+/// loss from `link(rng, send time)`.
+fn scenario(
+    rng: &mut Rng,
+    n: usize,
+    owd: f64,
+    gap: &mut dyn FnMut(&mut Rng) -> f64,
+    burst: &mut dyn FnMut(&mut Rng) -> usize,
+    link: &mut dyn FnMut(&mut Rng, f64) -> (f64, bool),
+) -> Vec<Pkt> {
+    let mut t = 0.0;
+    let mut pkts = Vec::with_capacity(n);
+    while pkts.len() < n {
+        t += gap(rng);
+        for k in 0..burst(rng) {
+            let sent = t + k as f64 * 0.2;
+            let (extra, lost) = link(rng, sent);
+            pkts.push(Pkt {
+                sent,
+                lost,
+                fwd: owd + extra,
+            });
+        }
+    }
+    pkts
+}
+
+fn random_loss(p: f64) -> impl FnMut(&mut Rng, f64) -> (f64, bool) {
+    move |rng: &mut Rng, _| (0.0, rng.next() < p)
+}
+
+/// #6183 case A: one lone packet a second, 80 ms RTT, no jitter, 1.5% random
+/// loss. Every lone packet's acknowledgement waits out the peer's 25 ms
+/// timer, more than the 8 ms threshold, so the gate read 96% of these losses
+/// as a queue.
+#[test]
+fn sparse_lone_packets_delayed_acks_are_not_a_queue() {
+    let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+    let pkts = scenario(
+        &mut rng,
+        60_000,
+        40.0,
+        &mut |r| r.exp(1000.0),
+        &mut |_| 1,
+        &mut random_loss(0.015),
+    );
+    let counts = run(&pkts, 40.0, 0.0);
+    assert!(counts.ignored > 500, "{counts:?}");
+    assert!(counts.queue_share() < 0.02, "{counts:?}");
+}
+
+/// #6183 case J: 70% lone packets, 30% three-packet messages, about one a
+/// second (the gate read 22% as a queue).
+#[test]
+fn a_sparse_mix_of_lone_packets_and_messages_is_not_a_queue() {
+    let mut rng = Rng(0x2545_F491_4F6C_DD1D);
+    let pkts = scenario(
+        &mut rng,
+        60_000,
+        40.0,
+        &mut |r| r.exp(1000.0),
+        &mut |r| if r.next() < 0.3 { 3 } else { 1 },
+        &mut random_loss(0.015),
+    );
+    let counts = run(&pkts, 40.0, 0.0);
+    assert!(counts.ignored > 500, "{counts:?}");
+    assert!(counts.queue_share() < 0.02, "{counts:?}");
+}
+
+/// #6183 case I: bulk at 70 packets a second, 2% random loss, and the path's
+/// base RTT rises from 126 to 140 ms after the first minute. With the
+/// minimum kept for the connection's life every later loss read as a queue
+/// (99%). Once the window has passed, the new base is the minimum.
+#[test]
+fn a_risen_base_rtt_is_the_minimum_once_the_window_passes() {
+    let mut rng = Rng(0xD1B5_4A32_D192_ED03);
+    let rise_at = 60_000.0;
+    let pkts = scenario(
+        &mut rng,
+        60_000,
+        63.0,
+        &mut |_| 14.3,
+        &mut |_| 1,
+        &mut |r, t| (if t > rise_at { 14.0 } else { 0.0 }, r.next() < 0.02),
+    );
+    let settled = rise_at + 140.0 + MIN_RTT_WINDOW.as_secs_f64() * 1000.0;
+    let counts = run(&pkts, 63.0, settled);
+    assert!(counts.ignored > 500, "{counts:?}");
+    assert!(counts.queue_share() < 0.02, "{counts:?}");
+}
+
+/// #6183 cases D and E: bulk at 70 packets a second, 140 ms RTT, 2% random
+/// loss with no jitter or 3 ms of mean jitter: ignored, as before.
+#[test]
+fn independent_loss_with_small_jitter_stays_ignored() {
+    for (seed, mean_jitter) in [(0xA076_1D64_78BD_642F, 0.0), (0xE703_7ED1_A0B4_28DB, 3.0)] {
+        let mut rng = Rng(seed);
+        let pkts = scenario(
+            &mut rng,
+            60_000,
+            70.0,
+            &mut |_| 14.3,
+            &mut |_| 1,
+            &mut |r, _| {
+                let extra = if mean_jitter > 0.0 {
+                    r.exp(mean_jitter)
+                } else {
+                    0.0
+                };
+                (extra, r.next() < 0.02)
+            },
+        );
+        let counts = run(&pkts, 70.0, 0.0);
+        assert!(counts.ignored > 500, "{mean_jitter}: {counts:?}");
+        assert!(counts.queue_share() < 0.01, "{mean_jitter}: {counts:?}");
+    }
+}
+
+/// #6183 case H: loss that comes with delay (bad spells of about 150 ms
+/// every 2 s that add 30 ms and drop 30%), not from a queue the flow built.
+/// Delay magnitude cannot tell this from an overflow, so most of these losses
+/// still pass; the delay-independent signal in #6183 is for this case. Pinned
+/// so a change in it is seen.
+#[test]
+fn loss_that_comes_with_delay_still_reads_as_a_queue() {
+    let mut rng = Rng(0x8EBC_6AF0_9C88_C6E3);
+    let (mut bad_until, mut next_bad) = (-1.0f64, 500.0f64);
+    let pkts = scenario(
+        &mut rng,
+        60_000,
+        70.0,
+        &mut |_| 14.3,
+        &mut |_| 1,
+        &mut |r, t| {
+            if t >= next_bad {
+                bad_until = t + r.exp(150.0);
+                next_bad = bad_until + r.exp(2000.0);
+            }
+            if t < bad_until {
+                (30.0, r.next() < 0.30)
+            } else {
+                (0.0, false)
+            }
+        },
+    );
+    let counts = run(&pkts, 70.0, 0.0);
+    assert!(counts.queue_share() > 0.5, "{counts:?}");
+}
+
+/// A queue the flow builds still counts: bulk at 600 packets a second, a
+/// queue rising 0 to 40 ms over 2 s and dropping the packets sent at its top
+/// (an overflow), then draining.
+#[test]
+fn overflow_at_the_top_of_a_queue_counts() {
+    let mut rng = Rng(0x94D0_49BB_1331_11EB);
+    let pkts = scenario(
+        &mut rng,
+        60_000,
+        50.0,
+        &mut |_| 1.67,
+        &mut |_| 1,
+        &mut |r, t| {
+            let phase = t % 4000.0;
+            let queue = if phase < 2000.0 {
+                40.0 * phase / 2000.0
+            } else {
+                40.0 * (4000.0 - phase) / 2000.0
+            };
+            let overflow = (1950.0..2000.0).contains(&phase) && r.next() < 0.2;
+            (queue, overflow)
+        },
+    );
+    let counts = run(&pkts, 50.0, 0.0);
+    assert!(counts.queue > 50, "{counts:?}");
+    assert!(counts.queue_share() > 0.9, "{counts:?}");
 }
