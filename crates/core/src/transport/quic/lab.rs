@@ -84,6 +84,10 @@ pub fn set_rank(samples: u64, min_lost: u64, z_milli: u64, ceiling_milli: u64) {
     r::RANK_MIN_LOST.store(min_lost, Ordering::Relaxed);
     r::RANK_Z_MILLI.store(z_milli, Ordering::Relaxed);
     r::RANK_LOSS_CEILING.store(ceiling_milli, Ordering::Relaxed);
+    r::RANK_NO_EVIDENCE_EXCUSE.store(
+        u64::from(std::env::var("LAB_RANK_NO_EVIDENCE").as_deref() == Ok("excuse")),
+        Ordering::Relaxed,
+    );
 }
 
 /// Choose the controller for connections built from now on.

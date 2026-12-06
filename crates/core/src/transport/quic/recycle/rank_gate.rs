@@ -34,6 +34,9 @@ pub static RANK_MIN_LOST: AtomicU64 = AtomicU64::new(4);
 pub static RANK_Z_MILLI: AtomicU64 = AtomicU64::new(1645);
 /// A loss share among the samples above this many thousandths always passes.
 pub static RANK_LOSS_CEILING: AtomicU64 = AtomicU64::new(250);
+/// With too little evidence: 0 passes the loss to Cubic, 1 excuses it unless
+/// the loss share is over the ceiling (a slow-start overshoot loses a burst).
+pub static RANK_NO_EVIDENCE_EXCUSE: AtomicU64 = AtomicU64::new(0);
 
 /// Send events kept for the window lookup.
 const SENDS_KEPT: usize = 8192;
@@ -98,11 +101,15 @@ impl RankGate {
         }
         let lost = self.samples.iter().filter(|s| s.lost).count();
         let delivered = self.samples.len() - lost;
+        let over_ceiling = lost as u64 * 1000
+            > RANK_LOSS_CEILING.load(Ordering::Relaxed) * self.samples.len().max(1) as u64;
         if lost < RANK_MIN_LOST.load(Ordering::Relaxed) as usize || delivered < MIN_DELIVERED {
+            if RANK_NO_EVIDENCE_EXCUSE.load(Ordering::Relaxed) == 1 && !over_ceiling {
+                return RankVerdict::Excused;
+            }
             return RankVerdict::NoEvidence;
         }
-        if lost as u64 * 1000 > RANK_LOSS_CEILING.load(Ordering::Relaxed) * self.samples.len() as u64
-        {
+        if over_ceiling {
             return RankVerdict::NoEvidence;
         }
         let z = mann_whitney_z(self.samples.iter().map(|s| (s.window, s.lost)));
