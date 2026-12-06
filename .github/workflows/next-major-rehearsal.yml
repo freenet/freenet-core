@@ -13,9 +13,10 @@ name: Next Major Version Rehearsal
 # changes the number can turn CI red (the 2026-11-27 pre-1.0 audit, finding 1,
 # fixed in #6483 / #6505). This workflow keeps that fixed.
 #
-# Every step runs in a configuration main's CI already gates, with that job's
-# features and env, so a red run means the bump broke something rather than
-# an ungated configuration:
+# The freenet steps run in configurations main's CI already gates, with that
+# job's features and env, so a red run means the bump broke something rather
+# than an ungated configuration. (fdev runs on its own here with its default
+# features; ci.yml builds it in one workspace invocation with freenet's.)
 #   1. ci.yml Unit & Integration: ALL freenet lib tests (this is where the
 #      version_cmp, floor, advertised-version and wire-format tests run), the
 #      freenet binary's tests (the auto-updater lives there) and the
@@ -41,9 +42,9 @@ name: Next Major Version Rehearsal
 # hit the same build.rs refusal, so that red is the right signal.
 #
 # Runs daily on main (until 1.0 ships the version-gated code changes almost
-# daily), on demand, and on pull requests that touch the floor, the version
-# comparison code or the bump script; the daily run covers changes elsewhere
-# within a day. It reports no required status context, so a path-filtered
+# daily), on demand, and on pull requests that touch the floor, code that
+# compares the crate version, the tests that pin it, or the bump script; the
+# daily run covers changes elsewhere within a day. It reports no required status context, so a path-filtered
 # skip blocks nothing. A scheduled failure or timeout is posted to the
 # private dev room; a skip is not (it would post daily until the floor is
 # raised), which is why a release check must dispatch it by hand.
@@ -60,8 +61,17 @@ on:
       - crates/fdev/Cargo.toml
       - crates/core/build.rs
       - crates/core/build/**
-      - crates/core/src/transport/connection_handler/version_cmp.rs
+      # Code that compares the crate version (the handshake, QUIC
+      # negotiation and the auto-updater) and the tests that pin it.
+      - crates/core/src/transport/connection_handler/**
+      - crates/core/src/transport/connection_handler.rs
       - crates/core/src/transport/join_versions.rs
+      - crates/core/src/transport/symmetric_message.rs
+      - crates/core/src/transport/wire_compression.rs
+      - crates/core/src/bin/commands/auto_update.rs
+      - crates/core/src/bin/commands/update.rs
+      - crates/core/tests/post_update_probation_commit.rs
+      - crates/fdev/tests/binstall_metadata.rs
       - crates/core/src/node/testing_impl.rs
       - scripts/apply_version_bump.sh
       - .github/workflows/next-major-rehearsal.yml
@@ -80,8 +90,10 @@ jobs:
     # its real-time lib tests (e.g. the native QUIC setup matrix), which can
     # outrun nextest's 240 s cap on a 4-vCPU free runner, and a timeout here
     # must mean the bump broke something, not that the runner was small.
+    # Three builds (two freenet feature sets and fdev) plus the tests; ci.yml
+    # allows 45 minutes for one build and its tests.
     runs-on: ubicloud-standard-16
-    timeout-minutes: 180
+    timeout-minutes: 120
     env:
       CARGO_TERM_COLOR: always
       RUST_MIN_STACK: 268435456
@@ -145,12 +157,9 @@ jobs:
           toolchain: 1.95.0
           targets: wasm32-unknown-unknown
 
-      # Dependencies only: the bump changes every workspace crate's version,
-      # so those rebuild regardless. Saved from main's scheduled runs.
-      - uses: Swatinem/rust-cache@v2
-        if: ${{ steps.plan.outputs.run == 'true' }}
-        with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+      # No rust-cache: a daily non-required job would add multi-GB entries to
+      # the Ubicloud cache pool the required jobs restore from, whose eviction
+      # is undocumented (ci-cache-warm.yml).
 
       - name: Install mold linker
         if: ${{ steps.plan.outputs.run == 'true' }}

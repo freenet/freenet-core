@@ -1540,16 +1540,19 @@ Before raising it:
 ### Rehearsing a major version bump
 
 Before cutting a new major version, dispatch
-`.github/workflows/next-major-rehearsal.yml` on `main` by hand
-(`gh workflow run next-major-rehearsal.yml --ref main`) and wait for it to pass
-on the commit you will ship. It applies the next major version with the floor
-left in the current series and runs the freenet library, binary and
-version-checking integration tests, fdev's tests, and the version-sensitive
-simulations at that version. Nothing else tests that tree before the cut's own
-`release/vX.0.0` push. A scheduled run that finds the floor more than one major
-behind the next version (which `build.rs` refuses) skips with a warning and
-still shows green, so do not rely on the latest scheduled run; a manual
-dispatch fails in that case.
+`.github/workflows/next-major-rehearsal.yml` by hand on the commit you will
+ship and wait for it to pass. `workflow_dispatch` takes a branch or tag, not a
+SHA: if `main` is at the ship commit, use
+`gh workflow run next-major-rehearsal.yml --ref main`; otherwise push a branch
+at the ship commit and pass that. Confirm the run tested the right commit with
+`gh run list --workflow next-major-rehearsal.yml --event workflow_dispatch --json headSha,conclusion`.
+It applies the next major version with the floor left in the current series
+and runs the freenet library, binary and version-checking integration tests,
+fdev's tests, and the version-sensitive simulations at that version. Nothing
+else tests that tree before the cut's own `release/vX.0.0` push. A scheduled
+run that finds the floor more than one major behind the next version (which
+`build.rs` refuses) skips with a warning and still shows green, so do not rely
+on the latest scheduled run; a manual dispatch fails in that case.
 
 ## Rollback
 
