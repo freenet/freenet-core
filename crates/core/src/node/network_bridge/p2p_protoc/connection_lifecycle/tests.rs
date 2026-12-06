@@ -760,7 +760,8 @@ async fn own_addr_connect_request_passes_only_with_the_bound_key() {
 /// remote address counts `connect_request_known_addr` and is not an identity
 /// claim: a joiner never knows its own address, so it came from a relay. It
 /// binds nothing and, naming a key the connection does not have, is dropped.
-/// One whose joiner address is another known address counts nothing.
+/// An unspecified joiner address counts the same and is dropped. One whose
+/// joiner address is another known address counts nothing.
 #[tokio::test]
 async fn connect_request_with_known_addr_counts_known_addr() {
     let mut h = Harness::new("conn-identity-known-addr").await;
@@ -779,6 +780,18 @@ async fn connect_request_with_known_addr_counts_known_addr() {
     h.refused_connect_request(remote, PeerKeyLocation::new(key(), remote))
         .await;
     assert_eq!(seen(remote), vec![ConnIdentity::ConnectRequestKnownAddr]);
+    assert_eq!(h.mgr.connections[&remote].pub_key(), None, "nothing bound");
+
+    let unspecified: SocketAddr = "0.0.0.0:1".parse().unwrap();
+    h.refused_connect_request(remote, PeerKeyLocation::new(key(), unspecified))
+        .await;
+    assert_eq!(
+        seen(remote),
+        vec![
+            ConnIdentity::ConnectRequestKnownAddr,
+            ConnIdentity::ConnectRequestKnownAddr
+        ]
+    );
     assert_eq!(h.mgr.connections[&remote].pub_key(), None, "nothing bound");
 }
 
