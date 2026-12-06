@@ -753,6 +753,11 @@ impl WebappCache {
     }
 
     #[cfg(test)]
+    pub(crate) fn node_key_for_test(&self) -> Option<crate::util::get_progress::NodeKey> {
+        self.node_key.get().copied()
+    }
+
+    #[cfg(test)]
     fn set_node_key_for_test(&self, key: crate::util::get_progress::NodeKey) {
         self.node_key.set(key).expect("set once per test cache");
     }
@@ -1907,7 +1912,7 @@ pub(super) async fn ensure_contract_cached_holding(
             // with `ChannelClosed`, and the runtime dropping it at shutdown
             // drops the same handles.
             crate::config::GlobalExecutor::spawn(async move {
-                let _slot = speculative_slot;
+                let slot = speculative_slot;
                 let run = tokio::time::timeout(
                     LEADER_BOUND,
                     run_contract_fetch(instance_id, &sender, None, &cache),
@@ -1935,6 +1940,8 @@ pub(super) async fn ensure_contract_cached_holding(
                     .then(|| terminal_absence_of(&outcome))
                     .flatten();
                 let _no_waiters_left = done.send(Some(outcome));
+                // The GET is over: free the lane before the bounded cleanup below.
+                drop(slot);
                 if let Some(kind) = absence {
                     note_cold_failure(instance_id, kind).await;
                 }
@@ -1952,7 +1959,16 @@ pub(super) async fn ensure_contract_cached_holding(
         }
         FetchRole::Unshared => {
             let _slot = speculative_slot;
-            fetch_contract_once(instance_id, request_sender, assigned_token, cache).await
+            // Held to the request's deadline like the shared paths; the fetch
+            // is this request's own, so it ends with the wait.
+            tokio::time::timeout_at(
+                deadline,
+                fetch_contract_once(instance_id, request_sender, assigned_token, cache),
+            )
+            .await
+            .unwrap_or(Err(WebSocketApiError::AxumError {
+                error: ErrorKind::RequestError(RequestError::Timeout),
+            }))
         }
     }
 }
@@ -2257,7 +2273,7 @@ async fn run_contract_fetch(
     let registration = match cache.node_key.get() {
         Some(node) => crate::util::get_progress::ProgressRegistration::register(*node, client_id),
         None => {
-            tracing::warn!(
+            tracing::debug!(
                 "gateway fetch: the node has not wired its identity into the server; \
                  this fetch's wait will not follow its GET's progress"
             );
@@ -12488,7 +12504,8 @@ mod shared_fetch_tests {
     use tokio::sync::mpsc::{Receiver, Sender};
 
     fn fresh_cache() -> (WebappCache, tempfile::TempDir) {
-        static NEXT_NODE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
+        static NEXT_NODE: std::sync::atomic::AtomicUsize =
+            std::sync::atomic::AtomicUsize::new(1 << 20);
         let dir = tempfile::tempdir().expect("cache root");
         let cache = WebappCache::with_root(dir.path().to_path_buf());
         // Each test is its own node: the progress map is process-wide.

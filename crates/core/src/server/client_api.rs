@@ -322,6 +322,10 @@ pub struct HttpClientApi {
     /// gateway's fetches and the node's GET driver name the same node when they
     /// share a progress cell (`util::get_progress`).
     webapp_node_key: Arc<std::sync::OnceLock<crate::util::get_progress::NodeKey>>,
+    /// The cache the router's handlers use, for the test that checks the node
+    /// and the gateway name the same node.
+    #[cfg(test)]
+    webapp_cache: path_handlers::WebappCache,
 }
 
 /// Set `HostedMode(false)` on a request that has no `HostedMode`; keep one set
@@ -390,6 +394,8 @@ impl HttpClientApi {
 
         let config = Config::new(localhost, webapp_cache_dir);
         let webapp_node_key = config.webapp_cache.node_key_handle();
+        #[cfg(test)]
+        let webapp_cache_for_test = config.webapp_cache.clone();
 
         // Per-node route to the executor for the hosted-mode export endpoint.
         // The SAME handle is injected as a request `Extension` (read by the
@@ -489,6 +495,8 @@ impl HttpClientApi {
                 export_op_manager,
                 app_grants,
                 webapp_node_key,
+                #[cfg(test)]
+                webapp_cache: webapp_cache_for_test,
             },
             router,
         )
@@ -1565,8 +1573,10 @@ mod tests {
             )
             .await;
         api.set_op_manager(&op_manager);
+        // The key the router's own cache registers fetches under is the one
+        // `start_client_get` scopes the driver with (`NodeKey::of(&op_manager)`).
         assert_eq!(
-            api.webapp_node_key.get().copied(),
+            api.webapp_cache.node_key_for_test(),
             Some(NodeKey::of(&op_manager))
         );
     }
