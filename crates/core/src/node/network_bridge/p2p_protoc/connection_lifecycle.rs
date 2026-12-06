@@ -509,7 +509,10 @@ impl P2pConnManager {
     /// Remove `peer` from the ring through the full shared cleanup: ring and
     /// transient-slot release, tracked-transaction pruning, disconnect
     /// telemetry, then retry of orphaned transactions and the unready
-    /// broadcast. For a ring entry that has no transport entry to drop.
+    /// broadcast. Only for a ring entry that has no transport entry: it
+    /// deliberately does not run `release_identity` or `remove_connection`,
+    /// on the assumption that the transport teardown already did (or that
+    /// there never was one).
     async fn prune_ring_connection(
         &mut self,
         peer: PeerId,
@@ -1897,10 +1900,20 @@ impl P2pConnManager {
                 // answer consistent if one is.)
                 let superseded = !native && self.connections.contains_key(&peer_addr);
 
+                // A UDP dial beside this native one still holds the in-transit
+                // slot; it releases it when it ends. Its outcome, not this
+                // failure, decides what becomes of the address, so neither the
+                // in-transit prune nor the ghost prune below runs yet.
+                let udp_beside = native && state.udp_beside_native.contains_key(&peer_addr);
+
                 // A ring entry with no transport behind it cannot be a live
                 // connection. The in-transit prune no longer removes ring
-                // entries, so drop such a ghost here.
-                let ghost_peer = if self.connections.contains_key(&peer_addr) {
+                // entries, so drop such a ghost here. Only an entry at exactly
+                // this address is a ghost: `get_peer_by_addr` also falls back
+                // to any peer sharing the address's location, and the location
+                // masks the last IPv4 byte, so a failed dial to one host of a
+                // /24 would otherwise remove a live neighbour's ring entry.
+                let ghost_peer = if udp_beside || self.connections.contains_key(&peer_addr) {
                     None
                 } else {
                     self.bridge
@@ -1908,6 +1921,7 @@ impl P2pConnManager {
                         .ring
                         .connection_manager
                         .get_peer_by_addr(peer_addr)
+                        .filter(|p| p.socket_addr() == Some(peer_addr))
                 };
                 if let Some(ghost) = ghost_peer {
                     tracing::warn!(
@@ -1929,9 +1943,7 @@ impl P2pConnManager {
                     .await;
                 }
 
-                // A UDP dial beside this native one still holds the in-transit
-                // slot; it releases it when it ends.
-                if !(native && state.udp_beside_native.contains_key(&peer_addr)) {
+                if !udp_beside {
                     self.bridge
                         .op_manager
                         .ring
@@ -2034,6 +2046,10 @@ impl P2pConnManager {
                     // a UDP dial's carry nothing.
                     let failure = if native { native_outcome } else { None };
                     let result: crate::message::ConnectResult = if superseded {
+                        // Unlike connect_peer's reuse path this does not re-run
+                        // the identity check / promotion, consistent with
+                        // answer_beside. Normally unreachable: a success
+                        // drains the callbacks.
                         Ok((peer_addr, None))
                     } else {
                         Err(failure)

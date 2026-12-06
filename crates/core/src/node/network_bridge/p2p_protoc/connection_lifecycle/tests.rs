@@ -4802,6 +4802,134 @@ async fn a_failed_dial_removes_a_ring_entry_that_has_no_transport() {
     assert_eq!(gateway_failure_addrs(), vec![addr], "failure recorded");
 }
 
+/// A failed dial to one host of a /24 must not remove the ring entry of a
+/// live neighbour in the same /24. `Location::from_address` masks the last
+/// IPv4 byte, so the two share a location, and `get_peer_by_addr` falls back
+/// to the location bucket; ghost detection must match the address exactly.
+#[tokio::test]
+async fn a_failed_dial_does_not_remove_a_live_neighbour_in_the_same_24() {
+    use crate::operations::connect::native::DialTransport;
+    let _scope = crate::node::network_status::ScopedStatus::new();
+    crate::node::network_status::init(31337, Default::default(), "test".to_string());
+    let mut h = Harness::new("udp-same-24-failed-dial").await;
+    let live: SocketAddr = "203.0.113.10:6233".parse().unwrap();
+    let failing: SocketAddr = "203.0.113.232:6234".parse().unwrap();
+    assert_eq!(
+        Location::from_address(&live),
+        Location::from_address(&failing),
+        "premise: the two addresses share a location"
+    );
+    let live_key = key();
+    h.dial(live, &live_key).await;
+    assert_eq!(h.ring_key_at(live).as_ref(), Some(&live_key), "premise");
+    let cm = &h.mgr.bridge.op_manager.ring.connection_manager;
+    // The in-transit dial shares the live peer's ring bucket, so the
+    // location fallback of `get_peer_by_addr` would resolve it to the live
+    // peer (the premise this test guards against).
+    let live_loc = cm
+        .get_configured_location_for_peer(live)
+        .expect("premise: the live peer has a location");
+    cm.record_pending_location(failing, live_loc);
+    assert_eq!(
+        cm.get_peer_by_addr(failing).and_then(|p| p.socket_addr()),
+        Some(live),
+        "premise: the fuzzy lookup resolves the failing address to the live peer"
+    );
+    let tracker = &h.mgr.bridge.op_manager.ring.live_tx_tracker;
+    tracker.add_transaction(live, Transaction::new::<ConnectMsg>());
+    tracker.add_transaction(failing, Transaction::new::<ConnectMsg>());
+    assert!(tracker.has_live_connection(live), "premise: tracked tx");
+    assert!(tracker.has_live_connection(failing), "premise: dial's tx");
+
+    h.handshake_event(HandshakeEvent::OutboundFailed {
+        transaction: Transaction::new::<ConnectMsg>(),
+        peer: PeerKeyLocation::new(key(), failing),
+        error: ConnectionError::TransportError("hole punch failed".into()),
+        transient: false,
+        transport: DialTransport::Udp,
+        native_outcome: None,
+        origin: crate::transport::NatAttemptOrigin::ConnectJoiner,
+    })
+    .await;
+    assert!(h.mgr.connections.contains_key(&live), "transport kept");
+    assert_eq!(
+        h.ring_key_at(live).as_ref(),
+        Some(&live_key),
+        "the live neighbour's ring entry is kept"
+    );
+    assert!(
+        h.mgr
+            .bridge
+            .op_manager
+            .ring
+            .live_tx_tracker
+            .has_live_connection(live),
+        "the live neighbour's transactions are not pruned"
+    );
+    // The ghost prune would drop the failing address's transactions (and
+    // log a disconnect naming the live peer's key).
+    assert!(
+        h.mgr
+            .bridge
+            .op_manager
+            .ring
+            .live_tx_tracker
+            .has_live_connection(failing),
+        "the failed dial's own transaction is not pruned as a ghost"
+    );
+    assert!(
+        failed_addrs(&h).contains(&failing),
+        "the dial is marked failed"
+    );
+    assert!(!failed_addrs(&h).contains(&live));
+    assert!(h.state.peer_backoff.is_in_backoff(failing), "backed off");
+}
+
+/// A native dial fails while a UDP dial beside it for the same address is
+/// still in flight: the UDP outcome decides the address, so the ghost prune
+/// (which would orphan the CONNECT transaction) does not run yet.
+#[tokio::test]
+async fn a_native_failure_beside_a_udp_dial_does_not_prune_a_ring_entry() {
+    let _scope = crate::node::network_status::ScopedStatus::new();
+    crate::node::network_status::init(31337, Default::default(), "test".to_string());
+    let mut h = Harness::new("native-fail-beside-udp-ghost").await;
+    let addr: SocketAddr = "203.0.113.232:6235".parse().unwrap();
+    let (peer, _native, _udp) = beside::dials(&mut h, addr).await;
+    let cm = &h.mgr.bridge.op_manager.ring.connection_manager;
+    cm.add_connection(Location::new(0.3), addr, peer.pub_key().clone(), false);
+    assert!(cm.is_in_ring(addr), "premise: ring entry");
+    assert!(
+        !h.mgr.connections.contains_key(&addr),
+        "premise: no transport"
+    );
+    let tracker = &h.mgr.bridge.op_manager.ring.live_tx_tracker;
+    tracker.add_transaction(addr, Transaction::new::<ConnectMsg>());
+
+    h.handshake_event(beside::failed(&peer, true)).await;
+    assert!(
+        h.state.udp_beside_native.contains_key(&addr),
+        "the UDP dial is still pending"
+    );
+    assert!(
+        h.mgr
+            .bridge
+            .op_manager
+            .ring
+            .connection_manager
+            .is_in_ring(addr),
+        "the ring entry is kept until the UDP outcome"
+    );
+    assert!(
+        h.mgr
+            .bridge
+            .op_manager
+            .ring
+            .live_tx_tracker
+            .has_live_connection(addr),
+        "the CONNECT transaction is not orphaned"
+    );
+}
+
 /// How a connection reaches the handler, for the survivor-rule tests.
 #[derive(Debug, Clone, Copy)]
 enum Arrival {
