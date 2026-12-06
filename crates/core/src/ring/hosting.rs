@@ -9030,26 +9030,46 @@ mod tests {
     }
 
     /// `#6636` / `#4903` burst protection: a dense 2-second burst of 100
-    /// dispatches saturates the 100-sample `RunningAverage` buffer, but
-    /// `contract_cost_rates_unfiltered_multi` amortizes short bursts
-    /// (`activity_span < min_window / 2`) over `COST_RATE_MIN_WINDOW` (300s),
-    /// so the contract is NOT falsely evicted or poisoned into `PostEvictionCostHistory`.
+    /// dispatches (both cold and after a 3-minute keep-alive trickle) is
+    /// measured via the 60 x 5s `TimeBucketWindow` over >= 150s with zero
+    /// burst amplification, so the contract is NOT falsely evicted or poisoned
+    /// into `PostEvictionCostHistory`.
     #[tokio::test]
     async fn short_100_sample_burst_is_amortized_not_evicted_through_real_meter() {
         use crate::topology::meter::{AttributionSource, Meter, ResourceType};
 
         let meter = Meter::new_with_window_size(100);
         let t0 = Instant::now();
-        let burster = make_contract_key(77);
-        for i in 0..100u64 {
+        let cold_burster = make_contract_key(77);
+        let trickle_burster = make_contract_key(78);
+
+        // Trickle: 1 msg every 20s for 180s (9 msgs total -> sampling_span = 180s >= 150s),
+        // followed by a 2s 100-msg catch-up burst (total 109 msgs over 182s = ~0.60 msgs/s).
+        for step in 0..9u64 {
             meter.report(
-                &AttributionSource::Contract(*burster.id()),
+                &AttributionSource::Contract(*trickle_burster.id()),
                 ResourceType::BroadcastMessagesSent,
                 1.0,
-                t0 + Duration::from_millis(20 * i),
+                t0 + Duration::from_secs(20 * step),
             );
         }
-        let now = t0 + Duration::from_secs(2);
+        let burst_start = t0 + Duration::from_secs(180);
+        for i in 0..100u64 {
+            let at = burst_start + Duration::from_millis(20 * i);
+            meter.report(
+                &AttributionSource::Contract(*cold_burster.id()),
+                ResourceType::BroadcastMessagesSent,
+                1.0,
+                at,
+            );
+            meter.report(
+                &AttributionSource::Contract(*trickle_burster.id()),
+                ResourceType::BroadcastMessagesSent,
+                1.0,
+                at,
+            );
+        }
+        let now = burst_start + Duration::from_secs(2);
         let rates = meter.contract_cost_rates_unfiltered_multi(
             &[
                 ResourceType::ExecCpuMicros,
@@ -9060,10 +9080,15 @@ mod tests {
             cache::COST_RATE_MIN_WINDOW,
         );
         let [cpu, fanout, msgs]: [_; 3] = rates.try_into().expect("3 axes");
-        let msg_rate = msgs.1.get(burster.id()).copied().unwrap_or(0.0);
+        let cold_rate = msgs.1.get(cold_burster.id()).copied().unwrap_or(0.0);
+        let trickle_rate = msgs.1.get(trickle_burster.id()).copied().unwrap_or(0.0);
         assert!(
-            msg_rate < 1.0,
-            "100 msgs in 2s must be amortized over 300s (~0.33 msgs/s), got {msg_rate}/s"
+            cold_rate < 1.0,
+            "cold 100-msg 2s burst must read ~0.33 msgs/s, got {cold_rate}/s"
+        );
+        assert!(
+            trickle_rate < 1.0,
+            "trickle-then-burst (109 msgs over 182s) must read ~0.60 msgs/s (not 50 msgs/s!), got {trickle_rate}/s"
         );
         let snapshot = ContractCostSnapshot {
             total_cpu_us_per_sec: cpu.0,
@@ -9074,10 +9099,15 @@ mod tests {
             per_contract_update_msgs: msgs.1,
         };
         let manager = HostingManager::new(DEFAULT_HOSTING_BUDGET_BYTES);
-        manager.record_contract_access(burster, 121, AccessType::Put, HostingCause::Other);
+        manager.record_contract_access(cold_burster, 121, AccessType::Put, HostingCause::Other);
+        manager.record_contract_access(trickle_burster, 121, AccessType::Put, HostingCause::Other);
         let swept = manager.sweep_expired_hosting_unified(&snapshot, None);
-        assert!(swept.expired.is_empty(), "short burst must not be evicted");
-        assert!(manager.is_hosting_contract(&burster));
+        assert!(
+            swept.expired.is_empty(),
+            "neither cold burst nor trickle-then-burst may be evicted"
+        );
+        assert!(manager.is_hosting_contract(&cold_burster));
+        assert!(manager.is_hosting_contract(&trickle_burster));
     }
 
     /// `#6636` Codex P2 regression: six unsubscribed contracts steadily sending

@@ -406,16 +406,21 @@ pub fn plan_evictions(items: &[DecisionItem], capacities: &ResourceVec) -> Evict
         solve_dual_prices(&tier0_items, &tier0_caps)
     } else {
         // Hard-capacity overflow involving subscribed Tier 1/2 items: price ONLY
-        // the hard physical axes so soft ongoing cost axes (from which Tier 1/2
-        // are exempt) never distort hard-axis ranking among subscribed contracts.
-        let hard_only_caps = [
-            capacities[ResourceAxis::DiskBytes.index()],
-            capacities[ResourceAxis::ResidentMemBytes.index()],
-            f64::INFINITY,
-            f64::INFINITY,
-            f64::INFINITY,
-        ];
-        solve_dual_prices(items, &hard_only_caps)
+        // the hard physical axes over the non-Tier-0 items (Tier 0 items are
+        // shed unconditionally before Tier 1/2, and Tier 1/2 are exempt from
+        // soft ongoing cost axes).
+        let mut hard_only_caps = [f64::INFINITY; RESOURCE_AXIS_COUNT];
+        for axis in ResourceAxis::ALL {
+            if axis.is_hard_capacity() {
+                hard_only_caps[axis.index()] = capacities[axis.index()];
+            }
+        }
+        let non_tier0_items: Vec<DecisionItem> = items
+            .iter()
+            .filter(|i| i.tier != SubscriptionTier::Unsubscribed || i.protected)
+            .cloned()
+            .collect();
+        solve_dual_prices(&non_tier0_items, &hard_only_caps)
     };
 
     // Rank all non-protected candidates deterministically.

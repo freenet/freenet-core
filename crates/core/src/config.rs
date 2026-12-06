@@ -1187,20 +1187,12 @@ impl ConfigArgs {
             // #4565 upgrade migration: a pre-A2 release auto-persisted the OLD
             // flat 1 GiB default as `max-hosting-storage = 1073741824`. Treat
             // that exact historical sentinel as auto-derived (NOT an explicit
-            // operator choice) so it RE-DERIVES from live RAM on upgrade —
-            // otherwise a small box that upgraded would keep the 1 GiB budget and
-            // stay on the #4565 OOM path. `skip_serializing_if` alone only stops
-            // NEW configs from pinning; it can't unpin the historical value.
-            // CLI/env explicit values are parsed into `self` BEFORE this file
-            // merge, so `--max-hosting-storage 1073741824` / the env var still
-            // wins; only a FILE value equal to the sentinel is re-derived. On a
-            // >=8 GiB box the re-derivation yields 1 GiB anyway; on a smaller box
-            // reducing it is the whole point.
-            // Skip merging `cfg.max_hosting_storage` when it matches a default
-            // or equals `cfg.max_hosting_disk`, so raising `--max-hosting-disk`
-            // on an existing node is never silently pinned to the previous cap
-            // (#6636). Explicit operator overrides smaller than `max_hosting_disk`
-            // still persist across flagless restarts.
+            // Skip merging `cfg.max_hosting_storage` when it matches the legacy
+            // 1 GiB flat sentinel, the 32 GiB default, or `cfg.max_hosting_disk`,
+            // so upgrading or raising `--max-hosting-disk` on an existing node is
+            // never silently pinned to the previous cap (#6636). Explicit operator
+            // overrides smaller than `max_hosting_disk` still persist across
+            // flagless restarts.
             if cfg.max_hosting_storage != crate::ring::LEGACY_FLAT_HOSTING_BUDGET_BYTES
                 && cfg.max_hosting_storage != default_max_hosting_storage()
                 && cfg.max_hosting_storage != cfg.max_hosting_disk
