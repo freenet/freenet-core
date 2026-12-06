@@ -20,7 +20,14 @@
 //!   * signal deaths — SIGSEGV (139), SIGKILL / OOM-kill (137), SIGABRT (134),
 //!     which systemd surfaces as numeric codes or signal *names*
 //!     (`SEGV`/`KILL`/`ABRT`), both of which classify as a crash,
-//!   * the fast-crash watchdog exit 45 (sub-60s fatal listener exit, #4551).
+//!   * the fast-crash watchdog exit 45 (sub-60s fatal listener exit, #4551),
+//!   * a panic in the update-check task. The node then exits 1 (#5974; it
+//!     used to exit 0, which launchd and the Windows wrapper read as a
+//!     deliberate stop), and that is a crash like any other exit 1. Three
+//!     inside the probation window roll the release back. That is right when
+//!     the new release's own update code panics. A panic caused by the
+//!     environment would also pin a good release as bad; the window is narrow,
+//!     because most of the task runs after the 0-60 s startup jitter.
 //!
 //! DEPLOY WATCH (accepted tradeoff): an OOM-kill (SIGKILL/137) of the
 //! probationary version during the probation window counts toward rollback.

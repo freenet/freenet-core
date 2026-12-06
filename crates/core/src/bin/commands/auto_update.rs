@@ -1594,7 +1594,9 @@ fn github_poll_bucket_step(
     // `try_consume_github_poll_at` drops a stamp more than 600 s ahead of `now`
     // before this step runs (#5974), so a clock more than 600 s behind the
     // stored stamp (including a reboot that comes up that far behind) gets a
-    // fresh full bucket.
+    // fresh full bucket. So the bound "at most capacity at the step plus
+    // capacity on return" holds per backward step of more than 600 s; a clock
+    // that oscillates repeatedly gets a fresh bucket on each backward step.
     let stored_unix = match prev {
         Some(s) => now_unix.max(s.updated_unix),
         None => now_unix,
@@ -4017,8 +4019,9 @@ mod tests {
         // Documents the allowance #5974 adds: a backwards step of more than 600 s
         // resets the bucket (up to capacity polls at the dip), and the return to
         // the original time adds at most the refill for the dip's width, capped
-        // at capacity. Never more than 2 * capacity in total, and the limit
-        // holds again right after.
+        // at capacity. Never more than 2 * capacity in total for this one
+        // backward step (each further step of more than 600 s grants a fresh
+        // bucket), and the limit holds again right after.
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path();
         let t = 40_000_000u64;

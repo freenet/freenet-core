@@ -229,6 +229,7 @@ impl NodeProcess {
             .env_remove("FREENET_TEST_FATAL_EXIT_CHECK_PANICS")
             .env_remove("FREENET_TEST_FATAL_EXIT_CHECK_TIMEOUT_SECS")
             .env_remove("FREENET_TEST_STARTUP_UPDATE_JITTER_SECS")
+            .env_remove("FREENET_TEST_UPDATE_TASK_PANICS")
             .env_remove("FREENET_SYSTEMD_FAST_CRASH")
             .env_remove("XDG_STATE_HOME");
         command.envs(env.iter().copied());
@@ -2027,5 +2028,53 @@ fn with_no_udp_a_bind_failure_under_a_fast_crash_unit_exits_45() -> anyhow::Resu
     let status = node.wait_for_exit(Duration::from_secs(60))?;
     let logs = node.logs();
     assert_eq!(status.code(), Some(45), "Logs:\n{logs}");
+    Ok(())
+}
+
+/// #5974: when the update-check task panics, the PROCESS exits 1: not 0 (a
+/// deliberate stop to launchd and the Windows wrapper, which would leave the
+/// node down), and not 42 or 43. The panic payload is logged, the graceful
+/// shutdown runs, and the QUIC breaker's marker is cleared: the fault is the
+/// update task's, not QUIC's, so the next start must not run without QUIC.
+///
+/// FALSIFY: return `Ok(())` from the `update_rx` arm's error case in
+/// `run_network_node_with_signals` (exit 0, fails the code assertion), or drop
+/// `UpdateTaskEndedError` from `quic_breaker_exit_is_clean` (the marker stays
+/// armed and the marker assertion fails).
+#[cfg(feature = "testing")]
+#[test]
+fn a_panicking_update_task_exits_one_and_leaves_the_breaker_marker_clean() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    // The panic comes 10 s in: the marker is armed by then, so clearing it is
+    // observable.
+    let mut node = spawn_quic_node_full(
+        dir.path(),
+        &dir.path().join("logs-1"),
+        &[],
+        None,
+        &[("FREENET_TEST_UPDATE_TASK_PANICS", "10")],
+    )?;
+    wait_for_armed_marker(dir.path(), &node)?;
+    let status = node.wait_for_exit(Duration::from_secs(90))?;
+    let logs = node.logs();
+    assert_eq!(status.code(), Some(1), "Logs:\n{logs}");
+    assert!(
+        logs.contains("Auto-update task panicked")
+            && logs.contains("test fault: the update-check task panics"),
+        "the panic payload must be logged. Logs:\n{logs}"
+    );
+    assert!(
+        logs.contains("Auto-update task ended unexpectedly"),
+        "Logs:\n{logs}"
+    );
+    assert!(
+        !logs.contains(SHUTDOWN_MARKER),
+        "this is not the update or signal path. Logs:\n{logs}"
+    );
+    assert_eq!(
+        read_quic_marker(dir.path())?,
+        None,
+        "an update-task panic must not leave the QUIC breaker armed"
+    );
     Ok(())
 }

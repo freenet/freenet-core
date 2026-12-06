@@ -604,6 +604,19 @@ async fn run_network_node_with_signals(
         // since each write uses a new name (#5799).
         commands::rollback::sweep_stale_atomic_temps();
 
+        // Test builds only: end the task by a panic, so a real-process test
+        // can drive the exit taken when it dies without sending (#5974). The
+        // value is the delay in seconds before the panic, so the node can finish
+        // starting (and arm the QUIC breaker's marker) first.
+        #[cfg(feature = "testing")]
+        if let Some(delay) = std::env::var("FREENET_TEST_UPDATE_TASK_PANICS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+        {
+            tokio::time::sleep(std::time::Duration::from_secs(delay)).await;
+            panic!("test fault: the update-check task panics");
+        }
+
         if auto_update_disabled {
             // Loud, operator-visible (issue #4580): this node never even checks
             // for updates, so it will stay on its current version indefinitely
@@ -1728,12 +1741,29 @@ fn update_signal_to_error(
     }
 }
 
-/// Log why the update-check task ended (panic payload if it panicked). The
-/// task has already dropped its sender, so this normally returns at once; the
-/// timeout bounds it if the handle has not resolved yet.
-async fn log_update_task_end(task: &mut tokio::task::JoinHandle<()>) {
-    match tokio::time::timeout(std::time::Duration::from_secs(2), task).await {
-        Ok(Ok(())) => tracing::error!("Auto-update task returned without requesting an update"),
+/// How the update-check task ended, as far as its handle says.
+#[derive(Debug, PartialEq, Eq)]
+enum UpdateTaskEnd {
+    /// It returned without asking for an update.
+    Returned,
+    /// It panicked; the payload as text.
+    Panicked(String),
+    /// Its handle reported a failure that is not a panic (a cancellation).
+    Failed(String),
+    /// Its handle did not resolve within the bound.
+    Unresolved,
+}
+
+/// How long [`log_update_task_end`] waits for the handle to resolve.
+const UPDATE_TASK_END_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Classify how the update-check task ended. The task has already dropped its
+/// sender, so this normally returns at once; the timeout bounds it if the
+/// handle has not resolved yet. Separate from the logging so a test can assert
+/// on the classification without a tracing capture.
+async fn update_task_end(task: &mut tokio::task::JoinHandle<()>) -> UpdateTaskEnd {
+    match tokio::time::timeout(UPDATE_TASK_END_WAIT, task).await {
+        Ok(Ok(())) => UpdateTaskEnd::Returned,
         Ok(Err(e)) if e.is_panic() => {
             let payload = e.into_panic();
             let msg = payload
@@ -1741,10 +1771,28 @@ async fn log_update_task_end(task: &mut tokio::task::JoinHandle<()>) {
                 .map(|s| (*s).to_string())
                 .or_else(|| payload.downcast_ref::<String>().cloned())
                 .unwrap_or_else(|| "non-string panic payload".to_string());
+            UpdateTaskEnd::Panicked(msg)
+        }
+        Ok(Err(e)) => UpdateTaskEnd::Failed(e.to_string()),
+        Err(_) => UpdateTaskEnd::Unresolved,
+    }
+}
+
+/// Log why the update-check task ended (panic payload if it panicked).
+async fn log_update_task_end(task: &mut tokio::task::JoinHandle<()>) {
+    match update_task_end(task).await {
+        UpdateTaskEnd::Returned => {
+            tracing::error!("Auto-update task returned without requesting an update");
+        }
+        UpdateTaskEnd::Panicked(msg) => {
             tracing::error!(panic = %msg, "Auto-update task panicked");
         }
-        Ok(Err(e)) => tracing::error!(error = %e, "Auto-update task failed"),
-        Err(_) => tracing::error!("Auto-update task has not finished; cause unknown"),
+        UpdateTaskEnd::Failed(error) => {
+            tracing::error!(error = %error, "Auto-update task failed");
+        }
+        UpdateTaskEnd::Unresolved => {
+            tracing::error!("Auto-update task has not finished; cause unknown");
+        }
     }
 }
 
@@ -4056,6 +4104,69 @@ mod tests {
             "the update_rx arm must return update_signal_to_error(..): {arm}"
         );
         assert!(!arm.contains("Ok(())"), "the arm must not exit 0: {arm}");
+        // The arm logs the task's cause and runs the graceful shutdown, both
+        // before it returns the error.
+        let ret = arm
+            .find("Err(update_signal_to_error(")
+            .expect("checked above");
+        for needed in ["log_update_task_end(", "shutdown_handle.shutdown().await"] {
+            let at = arm
+                .find(needed)
+                .unwrap_or_else(|| panic!("the update_rx arm must call {needed}: {arm}"));
+            assert!(at < ret, "{needed} must come before the arm returns: {arm}");
+        }
+    }
+
+    /// #5974: the classification `log_update_task_end` logs, for each way the
+    /// task can end. Asserted on the classification, not on captured tracing
+    /// events: the bin has no capture helper, and a per-callsite `Interest`
+    /// race (#5314) would make a capture here flaky. The real-process test
+    /// `a_panicking_update_task_exits_one_and_leaves_the_breaker_marker_clean`
+    /// asserts the logged line for the panic case.
+    #[tokio::test]
+    async fn the_update_task_end_is_classified_by_how_it_ended() {
+        use super::{UpdateTaskEnd, update_task_end};
+
+        let mut t = tokio::spawn(async { panic!("a literal") });
+        assert_eq!(
+            update_task_end(&mut t).await,
+            UpdateTaskEnd::Panicked("a literal".to_string())
+        );
+
+        let n = 7;
+        let mut t = tokio::spawn(async move { panic!("formatted {n}") });
+        assert_eq!(
+            update_task_end(&mut t).await,
+            UpdateTaskEnd::Panicked("formatted 7".to_string())
+        );
+
+        let mut t = tokio::spawn(async { std::panic::panic_any(42u32) });
+        assert_eq!(
+            update_task_end(&mut t).await,
+            UpdateTaskEnd::Panicked("non-string panic payload".to_string())
+        );
+
+        let mut t = tokio::spawn(async {});
+        assert_eq!(update_task_end(&mut t).await, UpdateTaskEnd::Returned);
+
+        let mut t = tokio::spawn(std::future::pending::<()>());
+        t.abort();
+        assert!(matches!(
+            update_task_end(&mut t).await,
+            UpdateTaskEnd::Failed(_)
+        ));
+    }
+
+    /// #5974: a task that has not finished is given 2 s, then reported as
+    /// unresolved; the node does not wait on it forever.
+    #[tokio::test(start_paused = true)]
+    async fn an_unfinished_update_task_is_reported_after_the_bound() {
+        use super::{UPDATE_TASK_END_WAIT, UpdateTaskEnd, update_task_end};
+        let mut t = tokio::spawn(std::future::pending::<()>());
+        let start = tokio::time::Instant::now();
+        assert_eq!(update_task_end(&mut t).await, UpdateTaskEnd::Unresolved);
+        assert_eq!(start.elapsed(), UPDATE_TASK_END_WAIT);
+        t.abort();
     }
 
     /// #5974: the behaviour behind that arm: a dropped sender is an
