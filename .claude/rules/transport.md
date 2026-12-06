@@ -469,7 +469,9 @@ QuicSocket / config
 - `accept` never awaits the handshake (`QuicIncoming::establish`); QUIC integration tests use the `bounded` watchdog.
 
 QUIC loss gate (`quic/recycle/loss_gate.rs`)
-- Min RTT is NEVER forgotten (a windowed minimum makes the gate's own queue the baseline). Do NOT raise the queue threshold, add a cap or a windowed min RTT without lab cells for jitter, AQM and shallow queues (#6185, #6183): each was tried and broke one.
+- Min RTT is a windowed minimum over `MIN_RTT_WINDOW` (30 s, #6183). Do NOT shorten it below a Cubic epoch (a cut must drain the queue inside the window, or the gate's own sawtooth becomes the baseline: `cubics_own_sawtooth_is_not_absorbed`). A queue standing longer than the window IS absorbed; the loss-share ceiling and persistent congestion bound that case (`a_standing_queue_longer_than_the_window_is_bounded_by_the_share`). After an idle spell longer than the window the old minimum judges the first window (`an_idle_connection_keeps_its_minimum`).
+- A sample with no pair near it (no two packets sent within `PAIR_GAP`) may hold the peer's delayed ACK, so `MAX_ACK_DELAY` is taken off before it is read as queue. `MAX_ACK_DELAY` must match the `max_ack_delay` every peer sends (quinn's default; `quic::config` sets none): raise one, raise the other.
+- Do NOT raise the queue threshold or add a cap without lab cells for jitter, AQM and shallow queues (#6185, #6183): each was tried and broke one. Any change to the window or the pair rule reruns those cells.
 
 QUIC memory (`quic/config.rs`, `quic::memory_tests`)
 - Keep initial windows small (quinn cannot take a grant back). Windows grow only on CONTIGUOUS delivery (`RangeMirror::prefix`), at most doubling, within `budget::MAX_WINDOW_BYTES` and `MAX_INBOUND_STREAM_BYTES_PER_CONNECTION` (`windows_never_exceed_the_reassembly_allowance`); room comes from others' debt, NEVER by taking credit back.

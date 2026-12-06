@@ -7141,6 +7141,16 @@ fn the_loss_gates_verdicts_reach_the_node_counters() {
             keys["quic_gate_loss_ignored"] * 2 > verdicts,
             "random loss with no queue is mostly ignored: {keys:?}"
         );
+        // Each `queue` and `ignored` verdict reaches the node with the bucket
+        // of the queue estimate behind it (#6183), and only those.
+        let judged = keys["quic_gate_loss_ignored"] + keys.get("quic_gate_loss_queue").unwrap_or(&0);
+        let buckets: u64 = snap.gate_estimate[..6].iter().sum();
+        assert_eq!(buckets, judged, "{keys:?}");
+        assert_eq!(
+            snap.gate_estimate[3..6].iter().sum::<u64>(),
+            *keys.get("quic_gate_loss_queue").unwrap_or(&0),
+            "{keys:?}"
+        );
         // When the path ends, `a`'s report counts it in the bucket of its
         // share passed as a queue (`b` sent too little to have 20 verdicts).
         assert!(verdicts >= 20, "{verdicts} verdicts");

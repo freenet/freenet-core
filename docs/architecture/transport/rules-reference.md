@@ -1405,10 +1405,14 @@ snapshot except the two gauges.
   node starts with (the floor, per direction), set when the endpoint is built,
   0 without one; a state, not reset and not activity. A data path's windows
   then move within the buffer budget (`quic_window_*`, `quic_budget_*`).
-  Not built: the `transport=legacy|quic` attribute on connection, transfer and
-  disconnect events; quinn's RTT, min RTT and lost bytes on a QUIC transfer's
-  events (those fields are None today); the per-peer byte counters and the
-  dashboard for QUIC traffic; a per-path memory estimate.
+  A QUIC `transfer_completed` carries the path's figures at its end
+  (`QuicPath::figures`): quinn's smoothed RTT (`final_srtt_ms`) and window
+  (`final_cwnd_bytes`), the loss gate's windowed minimum RTT (`min_rtt_ms`),
+  and the packets the path sent and lost while it ran (`sent_packets`,
+  `lost_packets`; per path, so concurrent transfers on one path count the same
+  packets). The other congestion fields stay None on QUIC (#6183).
+  Not built: the per-peer byte counters and the dashboard for QUIC traffic; a
+  per-path memory estimate.
 
 QUIC data telemetry (#5940 e5b-8, `transport/metrics/quic_data.rs`): node-wide
 counts of what paths' data sends and receives did, in one nested
@@ -1552,6 +1556,13 @@ a test passes its own; tests read their own, never the global).
   share passed as a queue). A path whose losses mostly read as a queue runs as
   plain Cubic, from a real queue or from jitter; with the path's loss rate this
   sizes how often jitter defeats the gate in the field.
+  quic_gate_est_<lt_0_25x|lt_0_5x|lt_1x|lt_2x|lt_4x|ge_4x|sparse|round>: the
+  queue estimate behind each `queue` and `ignored` verdict as a multiple of
+  its threshold (one bucket per verdict, so the six buckets sum to those two
+  verdicts and lt_2x to ge_4x are the `queue` ones), plus `sparse` (judged
+  with the peer's 25 ms acknowledgement delay taken off, no pair near the
+  loss) and `round` (judged by the round minimum, no span near the loss),
+  each a subset of the buckets' total. Reported with the verdicts (#6183).
   A family is the keys of one label list under one prefix
   (`QuicDataSnapshot::keys_by_family`). No other key starts with a family's
   prefix or with the prefix sibling families share (`quic_data_` for the send,
@@ -1724,9 +1735,27 @@ QUEUE_FLOOR); or the smoothed per-round loss share is at least 0.25
 (LOSS_SHARE_CEILING). Otherwise the loss is ignored (quinn still retransmits,
 the window stays). Limits, all known and measured in the e5b-9 lab (tables in
 #6185 and #6183, which tracks the follow-up):
-- min RTT is never forgotten (deliberately: a windowed minimum would let the
-  gate's own standing queue become the baseline). A route that grows longer
-  reads the extra delay as a queue and the path runs as plain Cubic.
+- min RTT is the minimum over the last 30 s (MIN_RTT_WINDOW, kept in 5 s
+  slots; #6183). Before #6183 it was never forgotten, and a route that grew
+  longer read the extra delay as a queue for the connection's life (field
+  data in #6183: the gate passed about 60% of losses). The window is longer
+  than a Cubic epoch at Freenet windows (under about 10 s), so each cut drains
+  the queue (30% of the window against a 10% threshold) inside it and the
+  gate's own sawtooth is not absorbed. A queue another sender holds for
+  longer than the window is absorbed: losses into it then read as random, and
+  the 0.25 share ceiling and persistent congestion are what bound the flow.
+  After an idle spell longer than the window the old minimum judges the first
+  window of samples, so a base that rose meanwhile reads as a queue there
+  (the safe side).
+- A peer holds the acknowledgement of a lone packet up to its max_ack_delay
+  (25 ms, quinn's default, which every peer runs), and quinn's own RTT sample
+  takes that delay out but the gate's (now minus sent) cannot. Of two
+  packets delivered within 25 ms of each other the second is acknowledged at
+  once, so a neighbourhood holding two packets sent within 20 ms (PAIR_GAP)
+  is read as measured; one without is read with 25 ms (MAX_ACK_DELAY) taken
+  off, a lower bound on its queue. Sparse traffic no longer reads delayed
+  ACKs as queue (field harness: 96% to 0% on one packet a second), and a
+  queue over 25 ms plus the threshold still shows through it.
 - On a drop-tail queue deeper than the threshold, with no random loss, it is
   exactly Cubic. On a queue shallower than the threshold (or an AQM such as
   CoDel/PIE whose target is below it, the common case for 100-250 ms node
@@ -1738,9 +1767,11 @@ the window stays). Limits, all known and measured in the e5b-9 lab (tables in
   losses and the path behaves as Cubic (30 ms of jitter on a 100 ms path;
   10 ms of jitter there is still absorbed).
 Verdicts are exported as quic_gate_loss_<verdict> and
-quic_gate_ended_queue_<bucket> (see the telemetry keys above). Do not raise
-the threshold, add a threshold cap or a windowed min RTT without lab cells
-for jitter, AQM and shallow queues: each was tried and broke one of them.
+quic_gate_ended_queue_<bucket>, with the estimate behind each in
+quic_gate_est_<bucket> (see the telemetry keys above). Do not raise the
+threshold or add a threshold cap without lab cells for jitter, AQM and
+shallow queues: each was tried and broke one of them. A change to the
+window or the pair rule reruns the same cells.
 
 QUIC memory: every connection starts with a 16 KiB receive window and 4 uni
 streams (`config::INITIAL_RECEIVE_WINDOW_BYTES`, `INITIAL_UNI_STREAMS`): quinn
