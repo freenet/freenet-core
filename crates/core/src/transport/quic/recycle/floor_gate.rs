@@ -1,0 +1,456 @@
+//! Lab candidate (#6641): a loss filter in front of Cubic that subtracts a
+//! measured random-loss floor, with the rank test as a veto for policers.
+//!
+//! Built on the freenet-quinn API alone: per-packet sends and acknowledgements
+//! plus quinn's per-event `(newest lost send time, lost bytes)`.
+//!
+//! # Mechanism
+//!
+//! 1. **Windowed minimum RTT** over [`WINDOW_S`] seconds (1 s chunks), never
+//!    an all-time minimum.
+//! 2. **Rounds**: sends are bucketed by send time into rounds one smoothed RTT
+//!    wide. Each acknowledgement adds an RTT sample to the round its packet
+//!    was sent in, and each loss event adds lost packets to the round of its
+//!    newest lost packet. A round is judged once it is [`FINAL_LAG_RTTS`]
+//!    smoothed RTTs old, so its losses have been detected.
+//! 3. **Empty-queue round**: at least [`EMPTY_FRAC_PERMILLE`] of its RTT
+//!    samples are within `min_rtt + thr` of the windowed minimum, where
+//!    `thr = clamp(min_rtt * THR_FRAC, THR_MIN, THR_MAX)`. The cap sits below
+//!    CoDel's 5 ms target so a CoDel queue at target reads as a queue; the
+//!    floor sits above the receiver's ack-delay noise on a busy flow and
+//!    small jitter. Using a fraction of samples rather than the round minimum
+//!    keeps one lucky sample from declaring a standing queue empty.
+//! 4. **`p0`**: the loss rate over empty-queue rounds only, an exponentially
+//!    forgotten ratio of lost to sent packets ([`DECAY_PERMILLE`] per empty
+//!    round). Zero until [`MIN_PKTS`] effective packets have been seen,
+//!    capped at [`CEIL_PERMILLE`], and zero when no empty round has been
+//!    judged for [`STALE_S`] seconds.
+//! 5. **Budget**: per round, a loss event is excused up to
+//!    `p0 * sent + z * sqrt(p0 * sent)` packets; the rest goes to Cubic as a
+//!    congestion event with the excess bytes.
+//! 6. **Policer veto**: the rank test (Mann-Whitney, lost against delivered
+//!    packets by the window they were sent at). A significant result
+//!    (z >= [`VETO_Z_MILLI`]) sets `p0` to 0 and holds it there for
+//!    [`VETO_HOLD_S`] seconds, discarding the accumulated rounds.
+//!
+//! The worst case is Cubic on a path with `p0 * sent + margin` less loss.
+
+use std::any::Any;
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use quinn::congestion::{Controller, ControllerMetrics};
+
+use super::rank_gate::mann_whitney_z;
+
+pub static WINDOW_S: AtomicU64 = AtomicU64::new(10);
+pub static THR_MIN_US: AtomicU64 = AtomicU64::new(2000);
+pub static THR_MAX_US: AtomicU64 = AtomicU64::new(4000);
+pub static THR_FRAC_PERMILLE: AtomicU64 = AtomicU64::new(50);
+pub static EMPTY_FRAC_PERMILLE: AtomicU64 = AtomicU64::new(250);
+pub static MIN_ROUND_SAMPLES: AtomicU64 = AtomicU64::new(4);
+pub static DECAY_PERMILLE: AtomicU64 = AtomicU64::new(970);
+pub static MIN_PKTS: AtomicU64 = AtomicU64::new(300);
+pub static CEIL_PERMILLE: AtomicU64 = AtomicU64::new(60);
+pub static Z_MILLI: AtomicU64 = AtomicU64::new(1500);
+pub static STALE_S: AtomicU64 = AtomicU64::new(10);
+pub static FINAL_LAG_RTTS: AtomicU64 = AtomicU64::new(2);
+pub static VETO_Z_MILLI: AtomicU64 = AtomicU64::new(3500);
+pub static VETO_HOLD_S: AtomicU64 = AtomicU64::new(20);
+pub static VETO_MIN_LOST: AtomicU64 = AtomicU64::new(8);
+pub static VETO_SAMPLES: AtomicU64 = AtomicU64::new(384);
+/// 1 disables the veto (lab ablation).
+pub static VETO_OFF: AtomicU64 = AtomicU64::new(0);
+/// 1 prints each judged round to stderr (lab diagnosis).
+pub static DEBUG: AtomicU64 = AtomicU64::new(0);
+
+/// Knobs by name, for `LAB_FG_<NAME>` in the lab.
+pub static KNOBS: [(&str, &AtomicU64); 18] = [
+    ("DEBUG", &DEBUG),
+    ("WINDOW_S", &WINDOW_S),
+    ("THR_MIN_US", &THR_MIN_US),
+    ("THR_MAX_US", &THR_MAX_US),
+    ("THR_FRAC_PERMILLE", &THR_FRAC_PERMILLE),
+    ("EMPTY_FRAC_PERMILLE", &EMPTY_FRAC_PERMILLE),
+    ("MIN_ROUND_SAMPLES", &MIN_ROUND_SAMPLES),
+    ("DECAY_PERMILLE", &DECAY_PERMILLE),
+    ("MIN_PKTS", &MIN_PKTS),
+    ("CEIL_PERMILLE", &CEIL_PERMILLE),
+    ("Z_MILLI", &Z_MILLI),
+    ("STALE_S", &STALE_S),
+    ("FINAL_LAG_RTTS", &FINAL_LAG_RTTS),
+    ("VETO_Z_MILLI", &VETO_Z_MILLI),
+    ("VETO_HOLD_S", &VETO_HOLD_S),
+    ("VETO_MIN_LOST", &VETO_MIN_LOST),
+    ("VETO_SAMPLES", &VETO_SAMPLES),
+    ("VETO_OFF", &VETO_OFF),
+];
+
+/// Decision counts: 0 passed (persistent, ECN, unknown round), 1 excused in
+/// full, 2 partly excused (excess passed), 3 passed with no budget, 4 veto
+/// triggers, 5 empty rounds judged, 6 busy rounds judged, 7 `p0` in parts
+/// per million at the last event (a gauge, not a count).
+pub static FG_COUNTS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+
+fn knob(k: &AtomicU64) -> u64 {
+    k.load(Ordering::Relaxed)
+}
+
+fn bump(i: usize) {
+    FG_COUNTS[i].fetch_add(1, Ordering::Relaxed);
+}
+
+const MAX_ROUNDS: usize = 256;
+const SENDS_KEPT: usize = 8192;
+const MIN_ROUND_WIDTH: Duration = Duration::from_millis(10);
+
+#[derive(Clone, Debug)]
+struct Round {
+    start: Instant,
+    width: Duration,
+    sent: u32,
+    acked: u32,
+    low: u32,
+    lost: u32,
+    excused: u32,
+    judged: bool,
+}
+
+#[derive(Clone, Copy)]
+struct Sample {
+    window: u64,
+    lost: bool,
+}
+
+pub(crate) struct FloorGate {
+    inner: Box<dyn Controller>,
+    mtu: u16,
+    srtt: Option<Duration>,
+    /// 1 s chunks of the minimum RTT, oldest first.
+    min_chunks: VecDeque<(Instant, Duration)>,
+    rounds: VecDeque<Round>,
+    /// Exponentially forgotten packets sent and lost over empty rounds.
+    e_sent: f64,
+    e_lost: f64,
+    last_empty: Option<Instant>,
+    veto_until: Option<Instant>,
+    avg_pkt: f64,
+    sends: VecDeque<(Instant, u64)>,
+    samples: VecDeque<Sample>,
+}
+
+impl FloorGate {
+    pub(crate) fn new(inner: Box<dyn Controller>, mtu: u16) -> Self {
+        Self {
+            inner,
+            mtu,
+            srtt: None,
+            min_chunks: VecDeque::new(),
+            rounds: VecDeque::new(),
+            e_sent: 0.0,
+            e_lost: 0.0,
+            last_empty: None,
+            veto_until: None,
+            avg_pkt: f64::from(mtu),
+            sends: VecDeque::new(),
+            samples: VecDeque::new(),
+        }
+    }
+
+    fn min_rtt(&self) -> Option<Duration> {
+        self.min_chunks.iter().map(|(_, m)| *m).min()
+    }
+
+    fn note_rtt(&mut self, now: Instant, sample: Duration) {
+        let window = Duration::from_secs(knob(&WINDOW_S).max(1));
+        while self
+            .min_chunks
+            .front()
+            .is_some_and(|(t, _)| now.saturating_duration_since(*t) > window)
+        {
+            self.min_chunks.pop_front();
+        }
+        match self.min_chunks.back_mut() {
+            Some((t, m)) if now.saturating_duration_since(*t) < Duration::from_secs(1) => {
+                *m = (*m).min(sample);
+            }
+            _ => self.min_chunks.push_back((now, sample)),
+        }
+    }
+
+    fn threshold(&self, min_rtt: Duration) -> Duration {
+        let frac = min_rtt * knob(&THR_FRAC_PERMILLE) as u32 / 1000;
+        frac.clamp(
+            Duration::from_micros(knob(&THR_MIN_US)),
+            Duration::from_micros(knob(&THR_MAX_US)),
+        )
+    }
+
+    fn round_index(&self, sent: Instant) -> Option<usize> {
+        let i = self.rounds.partition_point(|r| r.start <= sent);
+        let i = i.checked_sub(1)?;
+        let r = &self.rounds[i];
+        (sent < r.start + r.width).then_some(i)
+    }
+
+    fn window_at(&self, sent: Instant) -> Option<u64> {
+        let i = self.sends.partition_point(|(t, _)| *t < sent);
+        match self.sends.get(i) {
+            Some((t, w)) if *t == sent => Some(*w),
+            _ => None,
+        }
+    }
+
+    fn sample(&mut self, sent: Instant, lost: bool) {
+        let Some(window) = self.window_at(sent) else {
+            return;
+        };
+        self.samples.push_back(Sample { window, lost });
+        let cap = knob(&VETO_SAMPLES).max(32) as usize;
+        while self.samples.len() > cap {
+            self.samples.pop_front();
+        }
+    }
+
+    /// Judge every round old enough that its losses have been reported.
+    fn judge_rounds(&mut self, now: Instant) {
+        let Some(srtt) = self.srtt else { return };
+        let lag = srtt * knob(&FINAL_LAG_RTTS).max(1) as u32;
+        let decay = knob(&DECAY_PERMILLE).min(1000) as f64 / 1000.0;
+        let min_samples = knob(&MIN_ROUND_SAMPLES) as u32;
+        let frac = knob(&EMPTY_FRAC_PERMILLE);
+        let mut folded_empty = false;
+        for r in self.rounds.iter_mut() {
+            if r.judged {
+                continue;
+            }
+            if now < r.start + r.width + lag {
+                break;
+            }
+            r.judged = true;
+            if knob(&DEBUG) == 1 {
+                eprintln!(
+                    "FGDBG t={:?} sent={} acked={} low={} lost={} min={:?}",
+                    now.saturating_duration_since(r.start),
+                    r.sent,
+                    r.acked,
+                    r.low,
+                    r.lost,
+                    self.min_chunks.iter().map(|c| c.1).min()
+                );
+            }
+            let empty =
+                r.acked >= min_samples && u64::from(r.low) * 1000 >= frac * u64::from(r.acked);
+            if empty {
+                self.e_sent = self.e_sent * decay + f64::from(r.sent);
+                self.e_lost = self.e_lost * decay + f64::from(r.lost);
+                folded_empty = true;
+                bump(5);
+            } else {
+                bump(6);
+            }
+        }
+        if folded_empty {
+            self.last_empty = Some(now);
+        }
+        while self.rounds.len() > MAX_ROUNDS && self.rounds.front().is_some_and(|r| r.judged) {
+            self.rounds.pop_front();
+        }
+    }
+
+    /// The random-loss floor, 0 when unknown, vetoed or stale.
+    fn p0(&self, now: Instant) -> f64 {
+        if self.veto_until.is_some_and(|t| now < t) {
+            return 0.0;
+        }
+        let fresh = self.last_empty.is_some_and(|t| {
+            now.saturating_duration_since(t) <= Duration::from_secs(knob(&STALE_S))
+        });
+        if !fresh || self.e_sent < knob(&MIN_PKTS) as f64 {
+            return 0.0;
+        }
+        (self.e_lost / self.e_sent).min(knob(&CEIL_PERMILLE) as f64 / 1000.0)
+    }
+
+    /// Run the rank test over the recent samples; on a significant result
+    /// hold `p0` at zero.
+    fn check_veto(&mut self, now: Instant) {
+        if knob(&VETO_OFF) == 1 {
+            return;
+        }
+        let lost = self.samples.iter().filter(|s| s.lost).count();
+        let delivered = self.samples.len() - lost;
+        if (lost as u64) < knob(&VETO_MIN_LOST) || delivered < 16 {
+            return;
+        }
+        let z = mann_whitney_z(self.samples.iter().map(|s| (s.window, s.lost)));
+        if z * 1000.0 >= knob(&VETO_Z_MILLI) as f64 {
+            let fresh = !self.veto_until.is_some_and(|t| now < t);
+            self.veto_until = Some(now + Duration::from_secs(knob(&VETO_HOLD_S)));
+            self.e_sent = 0.0;
+            self.e_lost = 0.0;
+            self.last_empty = None;
+            if fresh {
+                bump(4);
+            }
+        }
+    }
+}
+
+impl Controller for FloorGate {
+    fn on_sent(&mut self, now: Instant, bytes: u64, last_packet_number: u64) {
+        self.avg_pkt += (bytes as f64 - self.avg_pkt) / 32.0;
+        let width = self
+            .srtt
+            .unwrap_or(Duration::from_millis(100))
+            .max(MIN_ROUND_WIDTH);
+        match self.rounds.back_mut() {
+            Some(r) if now < r.start + r.width => r.sent += 1,
+            _ => self.rounds.push_back(Round {
+                start: now,
+                width,
+                sent: 1,
+                acked: 0,
+                low: 0,
+                lost: 0,
+                excused: 0,
+                judged: false,
+            }),
+        }
+        if self.sends.back().is_none_or(|(t, _)| *t < now) {
+            self.sends.push_back((now, self.inner.window()));
+            if self.sends.len() > SENDS_KEPT {
+                self.sends.pop_front();
+            }
+        }
+        self.inner.on_sent(now, bytes, last_packet_number);
+    }
+
+    fn on_ack(
+        &mut self,
+        now: Instant,
+        sent: Instant,
+        bytes: u64,
+        app_limited: bool,
+        rtt: &quinn_proto::RttEstimator,
+    ) {
+        self.srtt = Some(rtt.get());
+        let sample = now.saturating_duration_since(sent);
+        self.note_rtt(now, sample);
+        if let (Some(min), Some(i)) = (self.min_rtt(), self.round_index(sent)) {
+            let low = sample <= min + self.threshold(min);
+            let r = &mut self.rounds[i];
+            r.acked += 1;
+            r.low += u32::from(low);
+        }
+        self.sample(sent, false);
+        self.inner.on_ack(now, sent, bytes, app_limited, rtt);
+    }
+
+    fn on_end_acks(
+        &mut self,
+        now: Instant,
+        in_flight: u64,
+        app_limited: bool,
+        largest_packet_num_acked: Option<u64>,
+    ) {
+        self.judge_rounds(now);
+        self.inner
+            .on_end_acks(now, in_flight, app_limited, largest_packet_num_acked);
+    }
+
+    fn on_congestion_event(
+        &mut self,
+        now: Instant,
+        sent: Instant,
+        is_persistent_congestion: bool,
+        lost_bytes: u64,
+    ) {
+        self.judge_rounds(now);
+        let pass = |this: &mut Self, bytes: u64| {
+            this.inner
+                .on_congestion_event(now, sent, is_persistent_congestion, bytes);
+        };
+        let Some(i) = self.round_index(sent).filter(|_| lost_bytes > 0) else {
+            bump(0);
+            return pass(self, lost_bytes);
+        };
+        let lost = ((lost_bytes as f64 / self.avg_pkt.max(1.0)).round() as u32).max(1);
+        self.rounds[i].lost += lost;
+        for _ in 0..lost {
+            self.sample(sent, true);
+        }
+        self.check_veto(now);
+        let p0 = self.p0(now);
+        FG_COUNTS[7].store((p0 * 1e6) as u64, Ordering::Relaxed);
+        if is_persistent_congestion {
+            bump(0);
+            return pass(self, lost_bytes);
+        }
+        let r = &mut self.rounds[i];
+        let mean = p0 * f64::from(r.sent);
+        let allowance = if p0 > 0.0 {
+            mean + (knob(&Z_MILLI) as f64 / 1000.0) * mean.sqrt()
+        } else {
+            0.0
+        };
+        let remaining = (allowance - f64::from(r.excused)).max(0.0).floor() as u32;
+        let excuse = remaining.min(lost);
+        r.excused += excuse;
+        let excess = lost - excuse;
+        if knob(&DEBUG) == 2 {
+            eprintln!(
+                "FGEV lost={lost} p0={p0:.4} rsent={} allowance={allowance:.2} excuse={excuse} cwnd={} esent={:.0}",
+                r.sent,
+                self.inner.window(),
+                self.e_sent
+            );
+        }
+        if excess == 0 {
+            bump(1);
+            return;
+        }
+        bump(if excuse > 0 { 2 } else { 3 });
+        let bytes = (f64::from(excess) * self.avg_pkt) as u64;
+        pass(self, bytes.max(1));
+    }
+
+    fn on_mtu_update(&mut self, new_mtu: u16) {
+        self.mtu = new_mtu;
+        self.inner.on_mtu_update(new_mtu);
+    }
+
+    fn window(&self) -> u64 {
+        self.inner.window()
+    }
+
+    fn metrics(&self) -> ControllerMetrics {
+        self.inner.metrics()
+    }
+
+    fn clone_box(&self) -> Box<dyn Controller> {
+        Box::new(Self {
+            inner: self.inner.clone_box(),
+            mtu: self.mtu,
+            srtt: self.srtt,
+            min_chunks: self.min_chunks.clone(),
+            rounds: self.rounds.clone(),
+            e_sent: self.e_sent,
+            e_lost: self.e_lost,
+            last_empty: self.last_empty,
+            veto_until: self.veto_until,
+            avg_pkt: self.avg_pkt,
+            sends: self.sends.clone(),
+            samples: self.samples.clone(),
+        })
+    }
+
+    fn initial_window(&self) -> u64 {
+        self.inner.initial_window()
+    }
+
+    fn into_any(self: Box<Self>) -> Box<dyn Any> {
+        self
+    }
+}

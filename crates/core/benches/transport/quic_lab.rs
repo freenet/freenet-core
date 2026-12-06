@@ -330,8 +330,18 @@ fn apply_start_knobs() -> String {
     let aqm_kind = match aqm.as_str() {
         "codel" => 1,
         "pie" => 2,
+        "policer" => 3,
         _ => 0,
     };
+    freenet::transport::quic_lab::POLICER_KBPS.store(
+        env_or("LAB_POLICER_KBPS", 0),
+        std::sync::atomic::Ordering::Relaxed,
+    );
+    freenet::transport::quic_lab::POLICER_BURST.store(
+        env_or("LAB_POLICER_BURST", 65536),
+        std::sync::atomic::Ordering::Relaxed,
+    );
+    freenet::transport::quic_lab::set_floor_knobs();
     let aqm_target: u64 = env_or("LAB_AQM_TARGET_US", 0);
     let bg_kbps: u64 = env_or("LAB_BG_KBPS", 0);
     let standing: u64 = env_or("LAB_GATE_STANDING_US", 0);
@@ -690,6 +700,7 @@ fn quic_lab_loss() {
         "model" => LabController::Model,
         "gatepr" => LabController::GatePr,
         "rank" => LabController::Rank,
+        "floor" => LabController::Floor,
         other => panic!("unknown controller {other}"),
     });
     freenet::transport::quic_lab::set_rank(
@@ -1025,6 +1036,7 @@ fn quic_lab_many() {
         "model" => LabController::Model,
         "gatepr" => LabController::GatePr,
         "rank" => LabController::Rank,
+        "floor" => LabController::Floor,
         other => panic!("unknown controller {other}"),
     });
     freenet::transport::quic_lab::set_rank(
@@ -1270,6 +1282,7 @@ fn quic_lab_mix() {
         "model" => LabController::Model,
         "gatepr" => LabController::GatePr,
         "rank" => LabController::Rank,
+        "floor" => LabController::Floor,
         other => panic!("unknown controller {other}"),
     });
     freenet::transport::quic_lab::set_rank(
@@ -1473,6 +1486,7 @@ fn quic_lab_cold() {
         "model" => LabController::Model,
         "gatepr" => LabController::GatePr,
         "rank" => LabController::Rank,
+        "floor" => LabController::Floor,
         other => panic!("unknown controller {other}"),
     });
     freenet::transport::quic_lab::set_rank(
@@ -1528,15 +1542,17 @@ fn quic_lab_cold() {
                             let result = pair.transfer_timed(bytes, limit).await;
                             let cpu = process_cpu() - cpu0;
                             let gate = freenet::transport::quic_lab::take_gate_counts();
+                            let fg = freenet::transport::quic_lab::take_floor_counts();
                             let (src, queue) = ingress_drops();
                             let drops = format!(
                                 "ingress_source_full={src} ingress_queue_full={queue} \
                                  gate_persist={} gate_share={} gate_queue={} gate_ignored={} \
-                                 cpu_ns_per_byte={:.1}",
+                                 fg={:?} cpu_ns_per_byte={:.1}",
                                 gate[0],
                                 gate[1],
                                 gate[2],
                                 gate[3],
+                                fg,
                                 cpu.as_nanos() as f64 / bytes as f64
                             );
                             let link = pair.sender_port().and_then(link_report).unwrap_or_default();
@@ -1660,6 +1676,7 @@ fn quic_lab_burst() {
         "model" => LabController::Model,
         "gatepr" => LabController::GatePr,
         "rank" => LabController::Rank,
+        "floor" => LabController::Floor,
         other => panic!("unknown controller {other}"),
     });
     freenet::transport::quic_lab::set_rank(
@@ -1766,6 +1783,7 @@ fn quic_lab_burst() {
             let ((delivered, done), (during, c_off, c_lost, c_q90, h_off, h_drop)) =
                 tokio::join!(burst, watch);
             let gate = freenet::transport::quic_lab::take_gate_counts();
+            let fg = freenet::transport::quic_lab::take_floor_counts();
             // Datagrams from the burst's own connections, and those of them
             // the queue dropped, in the measured window.
             let own_off = h_off.saturating_sub(c_off);
@@ -1783,7 +1801,7 @@ fn quic_lab_burst() {
                  comp_base_kBps={:.0} comp_during_kBps={:.0} comp_share={:.2} \
                  comp_loss_during={:.3} comp_queue_p90_ms_during={c_q90:.0} \
                  burst_datagrams={own_off} burst_dropped~={own_drop} \
-                 gate_persist={} gate_share={} gate_queue={} gate_ignored={}",
+                 gate_persist={} gate_share={} gate_queue={} gate_ignored={} fg={:?}",
                 pick(0.5),
                 pick(1.0),
                 (base1 - base0) as f64 / secs / 1000.0,
@@ -1794,6 +1812,7 @@ fn quic_lab_burst() {
                 gate[1],
                 gate[2],
                 gate[3],
+                fg,
             )
         });
         rt.shutdown_timeout(Duration::from_secs(1));

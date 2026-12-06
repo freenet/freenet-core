@@ -75,10 +75,18 @@ pub enum Aqm {
     /// CoDel (RFC 8289), judged on each packet's sojourn at the time it
     /// would start serializing (the queue is FIFO, so that order is the
     /// dequeue order).
-    Codel { target: Duration, interval: Duration },
+    Codel {
+        target: Duration,
+        interval: Duration,
+    },
     /// PIE (RFC 8033), dropping at enqueue with a probability updated every
     /// `tupdate` from the queueing delay.
     Pie { target: Duration, tupdate: Duration },
+    /// Token-bucket policer (lab only): a packet that finds fewer tokens
+    /// than its length is dropped at once, with no queue. Tokens refill at
+    /// `rate_bps` up to `burst_bytes`. Runs before the drop-tail queue, so
+    /// the link rate should be at or above the policed rate.
+    Policer { rate_bps: u64, burst_bytes: u64 },
 }
 
 #[derive(Default)]
@@ -95,6 +103,10 @@ struct AqmState {
     last_update: u64,
     burst_allowance: f64,
     pie_started: bool,
+    // Policer
+    tokens: f64,
+    tokens_at: u64,
+    policer_started: bool,
 }
 
 /// One host's access link. Everything the host sends goes through it.
@@ -298,6 +310,28 @@ impl LinkModel {
             return Vec::new();
         }
 
+        if let Aqm::Policer {
+            rate_bps,
+            burst_bytes,
+        } = *aqm
+        {
+            let st = &mut host.aqm;
+            if !st.policer_started {
+                st.policer_started = true;
+                st.tokens = burst_bytes as f64;
+                st.tokens_at = now_nanos;
+            }
+            let dt = now_nanos.saturating_sub(st.tokens_at) as f64 / 1e9;
+            st.tokens_at = now_nanos.max(st.tokens_at);
+            st.tokens = (st.tokens + dt * rate_bps as f64 / 8.0).min(burst_bytes as f64);
+            if st.tokens < packet.len() as f64 {
+                host.stats.dropped_queue_full += 1;
+                host.stats.dropped_aqm += 1;
+                return Vec::new();
+            }
+            st.tokens -= packet.len() as f64;
+        }
+
         // Bottleneck: the uplink serializes one packet at a time. The bytes
         // still waiting are what the busy period represents at this rate.
         let len = packet.len();
@@ -311,7 +345,14 @@ impl LinkModel {
                 host.stats.dropped_queue_full += 1;
                 return Vec::new();
             }
-            if aqm_drops(*aqm, &mut host.aqm, rng, start, waited, backlog_bytes as u64) {
+            if aqm_drops(
+                *aqm,
+                &mut host.aqm,
+                rng,
+                start,
+                waited,
+                backlog_bytes as u64,
+            ) {
                 host.stats.dropped_queue_full += 1;
                 host.stats.dropped_aqm += 1;
                 return Vec::new();
@@ -651,7 +692,7 @@ fn aqm_drops(
 ) -> bool {
     const MTU: u64 = 1500;
     match aqm {
-        Aqm::None => false,
+        Aqm::None | Aqm::Policer { .. } => false,
         Aqm::Codel { target, interval } => {
             let (target, interval) = (target.as_nanos() as u64, interval.as_nanos() as u64);
             let control_law =

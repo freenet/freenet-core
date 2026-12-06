@@ -65,11 +65,13 @@ pub(crate) struct RankGate {
     /// `(send time, window at that send)`, ascending by time.
     sends: VecDeque<(Instant, u64)>,
     samples: VecDeque<Sample>,
+    mtu: u16,
 }
 
 impl RankGate {
-    pub(crate) fn new(inner: Box<dyn Controller>) -> Self {
+    pub(crate) fn new(inner: Box<dyn Controller>, mtu: u16) -> Self {
         Self {
+            mtu,
             inner,
             sends: VecDeque::new(),
             samples: VecDeque::new(),
@@ -194,11 +196,6 @@ impl Controller for RankGate {
             .on_end_acks(now, in_flight, app_limited, largest_packet_num_acked);
     }
 
-    fn on_packet_lost(&mut self, now: Instant, sent: Instant, bytes: u64) {
-        self.sample(sent, true);
-        self.inner.on_packet_lost(now, sent, bytes);
-    }
-
     fn on_congestion_event(
         &mut self,
         now: Instant,
@@ -206,6 +203,11 @@ impl Controller for RankGate {
         is_persistent_congestion: bool,
         lost_bytes: u64,
     ) {
+        // API-only approximation of per-packet loss: `lost_bytes / mtu`
+        // lost samples at the window the newest lost packet was sent at.
+        for _ in 0..lost_bytes.div_ceil(u64::from(self.mtu.max(1))).max(1) {
+            self.sample(sent, true);
+        }
         let verdict = self.judge(is_persistent_congestion);
         super::lab::GATE_COUNTS[verdict as usize].fetch_add(1, Ordering::Relaxed);
         if verdict != RankVerdict::Excused {
@@ -215,6 +217,7 @@ impl Controller for RankGate {
     }
 
     fn on_mtu_update(&mut self, new_mtu: u16) {
+        self.mtu = new_mtu;
         self.inner.on_mtu_update(new_mtu);
     }
 
@@ -231,6 +234,7 @@ impl Controller for RankGate {
             inner: self.inner.clone_box(),
             sends: self.sends.clone(),
             samples: self.samples.clone(),
+            mtu: self.mtu,
         })
     }
 
@@ -260,6 +264,11 @@ mod tests {
         assert!(mann_whitney_z(low) < -3.0);
         // Degenerate inputs.
         assert_eq!(mann_whitney_z((0..10u64).map(|w| (w, false))), 0.0);
-        assert_eq!(mann_whitney_z(std::iter::repeat_n((5u64, true), 3).chain(std::iter::repeat_n((5u64, false), 3))), 0.0);
+        assert_eq!(
+            mann_whitney_z(
+                std::iter::repeat_n((5u64, true), 3).chain(std::iter::repeat_n((5u64, false), 3))
+            ),
+            0.0
+        );
     }
 }

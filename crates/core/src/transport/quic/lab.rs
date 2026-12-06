@@ -74,6 +74,8 @@ pub enum LabController {
     GatePr,
     /// The rank-test classifier (`recycle::rank_gate::RankGate`, #6641).
     Rank,
+    /// The floor-subtraction gate (`recycle::floor_gate::FloorGate`, #6641).
+    Floor,
 }
 
 /// The rank classifier's knobs: samples kept, lost samples needed, critical
@@ -90,6 +92,23 @@ pub fn set_rank(samples: u64, min_lost: u64, z_milli: u64, ceiling_milli: u64) {
     );
 }
 
+/// FloorGate knobs from the environment (`LAB_FG_*`), see `floor_gate`.
+pub fn set_floor_knobs() {
+    use super::recycle::floor_gate as f;
+    for (name, knob) in f::KNOBS {
+        if let Ok(v) = std::env::var(format!("LAB_FG_{name}")) {
+            knob.store(v.parse().expect("a number"), Ordering::Relaxed);
+        }
+    }
+}
+
+/// FloorGate's decision counts since the last call, reset (see
+/// `floor_gate::FG_COUNTS`).
+pub fn take_floor_counts() -> [u64; 8] {
+    let counts = &super::recycle::floor_gate::FG_COUNTS;
+    std::array::from_fn(|i| counts[i].swap(0, Ordering::Relaxed))
+}
+
 /// Choose the controller for connections built from now on.
 pub fn set_controller(controller: LabController) {
     use super::recycle::lab;
@@ -102,6 +121,7 @@ pub fn set_controller(controller: LabController) {
         LabController::Model => lab::MODEL,
         LabController::GatePr => lab::GATE_PR,
         LabController::Rank => lab::RANK,
+        LabController::Floor => lab::FLOOR,
     };
     lab::INNER_CONTROLLER.store(value, Ordering::Relaxed);
 }
@@ -271,6 +291,10 @@ pub static AQM_KIND: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64
 /// PIE 15 ms).
 pub static AQM_TARGET_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Policer (`AQM_KIND` 3): rate in kbit/s and burst in bytes.
+pub static POLICER_KBPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static POLICER_BURST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(65536);
+
 fn lab_aqm() -> crate::transport::link_model::Aqm {
     use crate::transport::link_model::Aqm;
     let target = AQM_TARGET_US.load(Ordering::Relaxed);
@@ -283,6 +307,10 @@ fn lab_aqm() -> crate::transport::link_model::Aqm {
         2 => Aqm::Pie {
             target: us(15_000),
             tupdate: Duration::from_millis(15),
+        },
+        3 => Aqm::Policer {
+            rate_bps: POLICER_KBPS.load(Ordering::Relaxed) * 1000,
+            burst_bytes: POLICER_BURST.load(Ordering::Relaxed),
         },
         _ => Aqm::None,
     }

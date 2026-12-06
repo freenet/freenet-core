@@ -282,5 +282,3 @@ opt-level = 3
 # panic = "abort"
 
 [patch.crates-io]
-# Lab only (#6641 rank classifier): quinn-proto 0.11.19 with on_packet_lost.
-quinn-proto = { path = "/home/ian/code/scratch/c9561104/lossgate/qp/quinn-proto-0.11.19" }
