@@ -1507,14 +1507,6 @@ otherwise. Releases before the version-floor bridge (0.2.156 and earlier)
 cannot read format 2: they reject such a peer and take the update path, so a
 cross-series floor only becomes safe once the bridge release is on the fleet.
 
-Before cutting a new major version, check that the latest run of
-`.github/workflows/next-major-rehearsal.yml` on `main` is green (dispatch it by
-hand if it is stale). It applies the next major version with the floor left in
-the current series and runs the freenet, fdev and version-sensitive simulation
-tests at that version. Nothing else tests that tree before the cut's own
-`release/vX.0.0` push. After a major release it fails early if the floor has
-fallen more than one major behind the next version.
-
 Raise it only when required by compatibility or network health: either to cut
 off versions that cannot rejoin by themselves (such as 0.2.120 and 0.2.121,
 which cannot detect updates, #5221) or to establish a protocol-bridge floor once
@@ -1541,6 +1533,17 @@ Before raising it:
   the repaired bloom indices (confirmed via `REPAIRED_CHECK_FLOOR_CONFIRMED =
   true` when `min-compatible-version` was raised to `0.2.157`; enforced by
   `visited_peers::tests::repaired_check_is_a_decision_not_a_side_effect`).
+
+### Rehearsing a major version bump
+
+Before cutting a new major version, check that the latest run of
+`.github/workflows/next-major-rehearsal.yml` on `main` is green (dispatch it by
+hand if it is stale). It applies the next major version with the floor left in
+the current series and runs the freenet library, binary and version-checking
+integration tests, fdev's tests, and the version-sensitive simulations at that
+version. Nothing else tests that tree before the cut's own `release/vX.0.0`
+push. Once the floor is more than one major behind the next version, which
+`build.rs` refuses, the workflow skips with a warning until the floor is raised.
 
 ## Rollback
 

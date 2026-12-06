@@ -1,11 +1,11 @@
 name: Next Major Version Rehearsal
 
-# Builds and tests freenet at the NEXT MAJOR version (0.2.x -> 1.0.0 today,
-# 1.x -> 2.0.0 later) with the handshake floor left in the current series,
-# which is the tree a major release cuts. Nothing else runs the tests at that
-# version before the live cut: release.yml's dry run only compiles it
-# (`cargo publish --dry-run`), and the first full test run would be the
-# release/vX.0.0 push during the cut itself.
+# Builds and tests freenet at the NEXT MAJOR version (0.2.x -> 1.0.0 today)
+# with the handshake floor left in the current series, which is the tree a
+# major release cuts. Nothing else runs the tests at that version before the
+# live cut: release.yml's dry run only compiles it (`cargo publish
+# --dry-run`), and the first full test run would be the release/vX.0.0 push
+# during the cut itself.
 #
 # Why it matters: a cross-series build advertises its floor in wire format 2
 # (build/version_floor.rs), and tests, the simulation harness and the
@@ -13,27 +13,35 @@ name: Next Major Version Rehearsal
 # changes the number can turn CI red (the 2026-11-27 pre-1.0 audit, finding 1,
 # fixed in #6483 / #6505). This workflow keeps that fixed.
 #
-# What it runs, in the two configurations main's CI already gates, so a red
-# run means the bump broke something rather than an ungated configuration:
-#   1. Unit & Integration's configuration (no simulation_tests): the freenet
-#      lib and `freenet` binary tests (the auto-updater lives in the binary),
-#      fdev's tests (the bump rewrites fdev's manifest), and the integration
-#      binaries that check the crate version directly.
-#   2. The Simulation job's configuration (simulation_tests,testing): its lib
-#      filter plus every lib or simulation_integration test whose name
-#      mentions the version, the floor, advertising or native joins. This is a
-#      name heuristic: a version-sensitive simulation named otherwise is not
-#      rehearsed here. Cross-version interop against real 0.2.x binaries is
-#      mixed-version.yml's job, not this one.
+# What it runs, in the configurations main's CI already gates, so a red run
+# means the bump broke something rather than an ungated configuration:
+#   1. ci.yml Unit & Integration's features: the freenet lib and binary tests
+#      (the auto-updater lives in the binary) and the integration binaries
+#      that check the crate version directly; then all of fdev's tests (the
+#      bump rewrites fdev's manifest, pinned by fdev's binstall_metadata).
+#   2. The Simulation job's features (simulation_tests,testing): its lib
+#      filter, every lib test whose name mentions the version, the floor or
+#      advertising, and the simulation_integration tests that also cover
+#      native joins and the QUIC shadow.
+# Not run: the real-node integration binaries (connectivity, operations, ...),
+# which the in-process connection_handler and simulation tests stand in for,
+# and version-sensitive simulations named otherwise (a name heuristic).
+# Cross-version interop against real 0.2.x binaries is mixed-version.yml's job.
+#
+# After a major release the floor can fall more than one major behind the
+# next version, which build/version_floor.rs refuses. The rehearsal then
+# skips with a warning instead of failing daily: raising the floor is a
+# network-compatibility decision, not something this workflow should page on.
 #
 # Runs daily on main, on demand, and on pull requests that touch the version
-# floor, version-checking code or the bump script. It reports no required
-# status context, so a path-filtered skip blocks nothing. A scheduled failure
-# is posted to the private dev room.
+# floor, version-checking code or the bump script (the daily run covers the
+# rest). It reports no required status context, so a path-filtered skip
+# blocks nothing. A scheduled failure or timeout is posted to the private dev
+# room.
 
 on:
   schedule:
-    # Daily 07:10 UTC, after cargo-deny's weekly run (Mondays 06:23).
+    # Daily 07:10 UTC, offset from the other scheduled workflows.
     - cron: "10 7 * * *"
   workflow_dispatch:
   pull_request:
@@ -48,6 +56,7 @@ on:
       - crates/core/src/node/testing_impl.rs
       - crates/core/tests/simulation_integration.rs
       - crates/core/tests/post_update_probation_commit.rs
+      - crates/fdev/tests/binstall_metadata.rs
       - scripts/apply_version_bump.sh
       - .github/workflows/next-major-rehearsal.yml
 
@@ -61,14 +70,19 @@ concurrency:
 jobs:
   rehearse:
     name: Test at the next major version
-    # A free runner: this is a rehearsal, not a merge gate.
-    runs-on: ubuntu-latest
+    # The runner ci.yml's Unit & Integration job uses. Configuration 1 runs
+    # its real-time lib tests (e.g. the native QUIC setup matrix), which can
+    # outrun nextest's 240 s cap on a 4-vCPU free runner, and a timeout here
+    # must mean the bump broke something, not that the runner was small.
+    # About 15-25 minutes a run.
+    runs-on: ubicloud-standard-16
     timeout-minutes: 180
     env:
       CARGO_TERM_COLOR: always
       RUST_LOG: error
       # The same values as ci.yml's Unit & Integration job.
       RUST_MIN_STACK: 268435456
+      FREENET_BACKOFF_BASE_SECS: "5"
       # Use mold linker to avoid rust-lld crashes (see issue #2519)
       CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
       CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C link-arg=-fuse-ld=mold
@@ -80,6 +94,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: 1.95.0
+          targets: wasm32-unknown-unknown
 
       - name: Install mold linker
         run: |
@@ -106,60 +121,78 @@ jobs:
           current=$(package_version crates/core/Cargo.toml)
           fdev=$(package_version crates/fdev/Cargo.toml)
           floor=$(sed -nE 's/^min-compatible-version *= *"([^"]+)".*/\1/p' crates/core/Cargo.toml)
+          for pair in "freenet version:$current" "fdev version:$fdev" "min-compatible-version:$floor"; do
+            if [[ ! "${pair##*:}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              echo "::error::Could not read ${pair%%:*} as X.Y.Z (got '${pair##*:}')."
+              exit 1
+            fi
+          done
           major=${current%%.*}
           next_major=$((major + 1))
           next="${next_major}.0.0"
           floor_major=${floor%%.*}
           echo "freenet $current -> $next (fdev stays $fdev, floor stays $floor)"
-          # build/version_floor.rs accepts a cross-series floor at most one
-          # major below the package. After a major release the floor can lag
-          # two majors behind the NEXT one; then this rehearsal cannot build,
-          # and the fix is to raise min-compatible-version, not this workflow.
-          if [ "$floor_major" -lt $((next_major - 1)) ]; then
-            echo "::error::min-compatible-version $floor is more than one major below $next; build.rs would refuse the bump. Raise the floor before rehearsing a $next cut."
-            exit 1
-          fi
           if [ "$floor_major" -ge "$next_major" ]; then
             echo "::error::min-compatible-version $floor is already in the $next_major series, so this is not a cross-series rehearsal."
             exit 1
           fi
+          # build/version_floor.rs accepts a cross-series floor at most one
+          # major below the package. See the header for why this skips.
+          if [ "$floor_major" -lt $((next_major - 1)) ]; then
+            echo "::warning::min-compatible-version $floor is more than one major below $next, which build.rs refuses. Skipping the rehearsal; raise the floor before cutting $next."
+            echo "run=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           bash scripts/apply_version_bump.sh "$next" "$fdev"
           cargo update --workspace
           git diff --stat
+          echo "run=true" >> "$GITHUB_OUTPUT"
 
-      # Configuration 1: ci.yml's Unit & Integration (no simulation_tests).
-      - name: freenet lib and binary tests, fdev tests
-        if: ${{ !cancelled() && steps.bump.outcome == 'success' }}
-        run: cargo nextest run --profile ci --no-fail-fast -p freenet --lib --bin freenet -p fdev
-
-      - name: Integration binaries that check the crate version
-        if: ${{ !cancelled() && steps.bump.outcome == 'success' }}
+      # Configuration 1: ci.yml Unit & Integration's features.
+      - name: freenet lib, binary and version-checking integration tests
+        if: ${{ !cancelled() && steps.bump.outputs.run == 'true' }}
         run: |
           cargo nextest run --profile ci --no-fail-fast -p freenet \
+            --no-default-features \
+            --features trace,websocket,redb,wasmtime-backend,testing,quic-panic-injection \
+            --lib --bin freenet \
             --test post_update_probation_commit --test compile_worker_binary --test binstall_metadata
 
-      # Configuration 2: the Simulation job's features. `--test` and `--lib`
+      - name: fdev tests
+        if: ${{ !cancelled() && steps.bump.outputs.run == 'true' }}
+        run: cargo nextest run --profile ci --no-fail-fast -p fdev
+
+      # Configuration 2: the Simulation job's features. `--lib` and `--test`
       # choose what is built; `-E` chooses what runs.
       - name: Version-sensitive simulations
-        if: ${{ !cancelled() && steps.bump.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.bump.outputs.run == 'true' }}
         run: |
           cargo nextest run --profile ci --no-fail-fast -p freenet \
             --features simulation_tests,testing --lib --test simulation_integration \
             -E '(binary_id(freenet) & (test(sim_e2e_tests) | test(decision_hasher) | test(/version|advertis|floor/))) | (binary(simulation_integration) & test(/version|advertis|floor|native|quic_shadow/))'
 
-  # Tell the private freenet-dev room when a scheduled or manual run fails. A
-  # pull request's failure is already visible on the pull request.
+      - name: Disk usage
+        if: ${{ always() }}
+        run: |
+          df -h /
+          du -sh target 2>/dev/null || true
+
+  # Tell the private freenet-dev room when a scheduled run fails or times out
+  # (a timed-out job concludes `cancelled`, which `failure()` misses). Manual
+  # and pull-request runs are already being watched by whoever started them.
   notify-dev-room-failure:
     name: Notify dev room on Failure
     runs-on: ubuntu-latest
     needs: [rehearse]
-    if: failure() && needs.rehearse.result == 'failure' && github.event_name != 'pull_request'
+    if: ${{ always() && github.event_name == 'schedule' && contains(fromJSON('["failure","cancelled"]'), needs.rehearse.result) }}
     continue-on-error: true
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: ./.github/actions/river-dev-notify
         with:
-          message: "Next-major version rehearsal failed - ${{ github.repository }} - branch ${{ github.ref_name }} - commit ${{ github.sha }} - ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+          message: "Next-major version rehearsal ${{ needs.rehearse.result }} - ${{ github.repository }} - branch ${{ github.ref_name }} - commit ${{ github.sha }} - ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
           bot-config: ${{ secrets.RIVER_DEV_BOT_CONFIG }}
           room-id: ${{ secrets.RIVER_DEV_ROOM_ID }}
           gateway-url: ${{ secrets.RIVER_GATEWAY_URL }}
