@@ -11489,6 +11489,75 @@ mod tests {
         assert!(lossy.contains(&closest), "and is still a candidate");
     }
 
+    /// The test switch that turns loss pricing off zeroes the loss cost and
+    /// restores the loss-blind order, while the decision record still carries
+    /// each candidate's measured cost and says pricing was off; with pricing
+    /// on (the default) the record says so and the lossy closest peer is not
+    /// picked first. Only op-routing decisions (`routes`) are recorded.
+    #[test]
+    fn the_loss_pricing_switch_restores_the_loss_blind_order_and_is_recorded() {
+        let _seed = GlobalRng::seed_guard(0x6643_3055);
+        let pool: Vec<PeerKeyLocation> = (0..8).map(|i| peer_in_subnet(500 + i)).collect();
+        let target = Location::random();
+        let closest = pool
+            .iter()
+            .min_by(|a, b| {
+                target
+                    .distance(a.location().unwrap())
+                    .cmp(&target.distance(b.location().unwrap()))
+            })
+            .unwrap()
+            .clone();
+        let quality = std::sync::Arc::new(crate::ring::link_quality::LinkQuality::new());
+        for peer in &pool {
+            let loss = if *peer == closest { 0.05 } else { 0.002 };
+            feed_loss(&quality, peer, loss, Duration::from_millis(80));
+        }
+        let mut router = Router::new(&[]);
+        router.set_link_quality(quality);
+        assert!(!router.has_sufficient_routing_events());
+
+        let pick = |router: &Router| {
+            router
+                .select_k_best_peers_capturing(pool.iter(), target, 1, false, true)
+                .0[0]
+                .clone()
+        };
+        assert_ne!(
+            pick(&router),
+            closest,
+            "priced: the lossy peer is not first"
+        );
+        let priced_cost = router.loss_cost(&closest, None, None);
+        assert!(priced_cost > 0.0);
+        {
+            let _off = crate::ring::link_quality::disable_loss_pricing();
+            assert_eq!(router.loss_cost(&closest, None, None), 0.0);
+            assert_eq!(pick(&router), closest, "unpriced: plain distance order");
+        }
+        assert_ne!(pick(&router), closest, "the guard restores pricing");
+        // An unrecorded selection is not a routing decision.
+        router.select_k_best_peers_unrecorded(pool.iter(), target, 1);
+
+        let decisions = router.routing_decisions_for_test();
+        let pricing: Vec<bool> = decisions.iter().map(|d| d.loss_pricing).collect();
+        assert_eq!(pricing, vec![true, false, true]);
+        for decision in &decisions {
+            assert!(!decision.gated);
+            assert_eq!(decision.candidates.len(), pool.len());
+            let lossy = decision
+                .candidates
+                .iter()
+                .find(|c| c.addr == closest.socket_addr())
+                .expect("the lossy peer is a candidate");
+            // Recorded whatever the switch says.
+            assert!((lossy.loss_cost - priced_cost).abs() < 1e-12);
+            assert!(lossy.distance.is_some() && !lossy.tried);
+        }
+        assert_eq!(decisions[1].chosen, closest.socket_addr());
+        assert_ne!(decisions[0].chosen, closest.socket_addr());
+    }
+
     /// Once a peer's transfer speed is learned, loss caps it at the
     /// loss-limited throughput and adds only the difference: a learned speed
     /// already below that limit (the loss is in it) is not charged again.
