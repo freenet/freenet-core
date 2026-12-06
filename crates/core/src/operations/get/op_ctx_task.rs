@@ -577,6 +577,7 @@ async fn drive_client_get_inner(
         &mut driver,
         /* emit_route_failure_on_retry */ true,
         crate::ring::HostingCause::ClientGet,
+        crate::ring::DemandOrigin::ClientGet,
     )
     .await;
 
@@ -645,6 +646,7 @@ async fn drive_client_get_inner(
                         true, // client driver: this node initiated the GET
                         crate::ring::HostingCause::ClientGet,
                         false,
+                        crate::ring::DemandOrigin::ClientGet,
                     )
                     .await;
                     driver.note_stored_state(key, state_stored.accepted_remote);
@@ -1722,6 +1724,7 @@ async fn resolve_originator_code_hash(
     attempt_tx: &mut Transaction,
     emit_route_failure_on_retry: bool,
     cause: crate::ring::HostingCause,
+    demand_origin: crate::ring::DemandOrigin,
     terminal: CodeHashTerminal,
 ) -> CodeHashOriginatorStep {
     let (key, fallback_stream_id, fallback_total_size) = match &terminal {
@@ -1815,6 +1818,7 @@ async fn resolve_originator_code_hash(
                     is_client_requester,
                     cause,
                     false,
+                    demand_origin,
                 )
                 .await;
                 progress.state_stored = cached.accepted_remote;
@@ -1940,6 +1944,7 @@ async fn drive_get_with_assembly_retry(
     // itself. It also decides the store's `is_client_requester`: only
     // `ClientGet` marks local client access (#5846).
     cause: crate::ring::HostingCause,
+    demand_origin: crate::ring::DemandOrigin,
 ) -> (RetryLoopOutcome<Terminal>, AssemblyOutcome) {
     let mut attempt_tx = first_tx;
     let mut assembly = AssemblyOutcome::default();
@@ -1976,6 +1981,7 @@ async fn drive_get_with_assembly_retry(
                 &mut attempt_tx,
                 emit_route_failure_on_retry,
                 cause,
+                demand_origin,
                 CodeHashTerminal::Inline {
                     key,
                     state,
@@ -2001,6 +2007,7 @@ async fn drive_get_with_assembly_retry(
                 &mut attempt_tx,
                 emit_route_failure_on_retry,
                 cause,
+                demand_origin,
                 CodeHashTerminal::Streaming {
                     key,
                     stream_id,
@@ -2109,6 +2116,7 @@ async fn drive_get_with_assembly_retry(
             &driver.instance_id,
             includes_contract,
             cause,
+            demand_origin,
         )
         .await
         {
@@ -2350,26 +2358,6 @@ fn synthetic_key(instance_id: &ContractInstanceId) -> ContractKey {
     ContractKey::from_id_and_code(*instance_id, CodeHash::new([0u8; 32]))
 }
 
-/// Whether a local `GetQuery` reply holds both state and code for `key`,
-/// stored under the same full key (#5782). `ContractKey` equality ignores the
-/// code hash, so the stored key's code hash is compared explicitly: a reply
-/// with the right instance and a different code hash does not count.
-fn stored_state_and_code_match(
-    stored: &Result<ContractHandlerEvent, crate::contract::ContractError>,
-    key: &ContractKey,
-) -> bool {
-    matches!(
-        stored,
-        Ok(ContractHandlerEvent::GetResponse {
-            key: Some(stored_key),
-            response: Ok(StoreResponse {
-                state: Some(_),
-                contract: Some(_),
-            }),
-        }) if stored_key.code_hash() == key.code_hash()
-    )
-}
-
 /// What `cache_contract_locally` established. Two facts that must not be
 /// merged into one boolean: whether this node accepted STATE FROM THE REPLY
 /// (the only thing that says anything about a remote peer), and whether this
@@ -2460,6 +2448,7 @@ async fn cache_contract_locally(
     is_client_requester: bool,
     cause: crate::ring::HostingCause,
     for_subscription: bool,
+    demand_origin: crate::ring::DemandOrigin,
 ) -> CacheOutcome {
     // EXPERIMENT-ONLY (findability_probe): suppress RELAY-path GET-return caching
     // so the seeded copy cannot self-scatter along successful GET return paths
@@ -2530,15 +2519,47 @@ async fn cache_contract_locally(
         }) if local.as_ref() == state.as_ref(),
     );
 
+    let admission_policy = if is_client_requester
+        || for_subscription
+        || matches!(cause, crate::ring::HostingCause::SubOpGet)
+        || op_manager.ring.contract_in_use(&key)
+    {
+        crate::ring::AdmissionPolicy::Unconditional
+    } else {
+        crate::ring::AdmissionPolicy::Offer
+    };
+
+    // For passive transit-GET offers, decline before running PutQuery when the
+    // hosting cache cannot admit without displacing subscribed incumbents
+    // (#4735, #6636). Avoids wasted WASM validation and disk writes; the
+    // upstream requester was already served. Gate on `contract.is_some()` so a
+    // code-less reply (which cannot be cached anyway, #2306) does not inflate
+    // `offer_declined_total`.
+    if admission_policy == crate::ring::AdmissionPolicy::Offer
+        && !state_matches
+        && contract.is_some()
+        && !op_manager.ring.is_hosting_contract(&key)
+        && !op_manager.ring.would_admit_offer(&key, reply_state_size)
+    {
+        op_manager.ring.record_offer_declined();
+        tracing::debug!(
+            %key,
+            size_bytes = reply_state_size,
+            "get: declining passive transit-GET hosting offer (insufficient unsubscribed headroom)"
+        );
+        return CacheOutcome::default();
+    }
+
     // (2) Decide whether PutQuery must run. If local state already
     // matches or we lack the contract code (issue #2306), skip the
     // PutQuery; step (3) decides what hosting side effects still run.
-    let put_persisted = if state_matches {
+    let pre_write_gen = op_manager.ring.state_generation(&key);
+    let (put_persisted, put_state_changed) = if state_matches {
         tracing::debug!(
             %key,
             "get: local state matches, skipping redundant PutQuery"
         );
-        false
+        (false, false)
     } else if let Some(contract_code) = contract {
         match op_manager
             .notify_contract_handler(ContractHandlerEvent::PutQuery {
@@ -2551,8 +2572,9 @@ async fn cache_contract_locally(
             .await
         {
             Ok(ContractHandlerEvent::PutResponse {
-                new_value: Ok(_), ..
-            }) => true,
+                new_value: Ok(_),
+                state_changed,
+            }) => (true, state_changed),
             Ok(ContractHandlerEvent::PutResponse {
                 new_value: Err(err),
                 ..
@@ -2562,7 +2584,7 @@ async fn cache_contract_locally(
                     %err,
                     "get: PutQuery rejected by executor"
                 );
-                false
+                (false, false)
             }
             Ok(other) => {
                 tracing::warn!(
@@ -2570,7 +2592,7 @@ async fn cache_contract_locally(
                     ?other,
                     "get: PutQuery returned unexpected event"
                 );
-                false
+                (false, false)
             }
             Err(err) => {
                 tracing::warn!(
@@ -2578,7 +2600,7 @@ async fn cache_contract_locally(
                     %err,
                     "get: PutQuery failed"
                 );
-                false
+                (false, false)
             }
         }
     } else {
@@ -2588,7 +2610,7 @@ async fn cache_contract_locally(
             %key,
             "get: skipping local cache — contract code missing"
         );
-        false
+        (false, false)
     };
 
     // (3) A contract this node does not hold only starts hosting if the reply
@@ -2634,81 +2656,34 @@ async fn cache_contract_locally(
         (None, Some(stored_key)) if state_matches => (stored_key, reply_state_size),
         _ => (key, reply_state_size),
     };
-    let access_result = op_manager.ring.record_get_access(key, state_size, cause);
-    // Sticky flag gating subscription renewal; only the client-originating
-    // node sets it. Relays that pass through a Found MUST NOT taint their
-    // own hosting cache with another node's client access. Legacy mirror:
-    // get.rs:2260-2262 / :2353-2355 / :3056-3058 all guard on
-    // `is_original_requester = upstream_addr.is_none()`.
-    if is_client_requester {
-        op_manager.ring.mark_local_client_access(&key);
-    }
-
-    // Sync the InterestManager for any subscribed contract the subscriber-primary
-    // eviction shed + tore down (#4642 invariant 3). Run BEFORE the
-    // `unregister_local_hosting` loop below so that call observes the now-zeroed
-    // subscriber counts and reports full interest loss (→ retraction via
-    // `removed_contracts`). Without this, ghost `interested_peers` /
-    // `peer_contracts` / `local_client_count` entries survive and mis-target
-    // UPDATE broadcasts / inflate upstream interest counts (PR #4734 Fix 1).
-    for teardown in &access_result.evicted_in_use_teardown {
-        crate::operations::sync_interest_for_evicted_in_use(op_manager, teardown);
-    }
-
-    let mut removed_contracts = Vec::new();
-    for (evicted_key, expected_generation) in &access_result.evicted {
-        // Skip if re-hosted since the eviction decision (#5780): the
-        // re-host registered it, and unregistering here would take a
-        // hosted contract out of anti-entropy.
-        if !op_manager.ring.is_hosting_contract(evicted_key)
-            && op_manager
-                .interest_manager
-                .unregister_local_hosting(evicted_key)
-        {
-            removed_contracts.push(*evicted_key);
+    let admit = crate::operations::admit_hosted_contract(
+        op_manager,
+        key,
+        state_size,
+        crate::ring::AccessType::Get,
+        cause,
+        demand_origin,
+        admission_policy,
+        is_client_requester,
+        put_persisted,
+        state_matches,
+        matches!(cause, crate::ring::HostingCause::TransitGet),
+    )
+    .await;
+    if !admit.admitted {
+        // Concurrent race after `would_admit_offer`: only reclaim when this
+        // PutQuery actually mutated state (`put_state_changed`), targeting
+        // `pre_write_gen + 1`. If `state_changed` was false, `state_generation`
+        // did not advance, so reclaiming `pre_write_gen + 1` could delete a
+        // concurrent writer's fresh state.
+        if put_persisted && put_state_changed {
+            let expected_gen = pre_write_gen.saturating_add(1);
+            crate::operations::reclaim_evicted_contract(op_manager, key, expected_gen);
         }
-        // Reclaim on-disk storage for the evicted contract so the hosting
-        // budget is a real disk bound (subscription- and generation-gated
-        // inside the helper).
-        crate::operations::reclaim_evicted_contract(op_manager, *evicted_key, *expected_generation);
-    }
-
-    // A re-host from state already on disk forms a host only if the contract
-    // code is on disk too: a partial reclamation can delete the code and leave
-    // the state, and `state_matches` reads the state alone (#5782). Checked
-    // only on this branch, and only while still hosted, since it loads the
-    // WASM. It reads the code on disk and ignores code carried by the GET:
-    // restoring missing code from the GET is #5784. The stored key's code
-    // hash must match the key being hosted: `ContractKey` equality ignores
-    // the code hash, so a reply with the right instance and a wrong code hash
-    // would otherwise be registered and advertised under a malformed key.
-    let rehost_has_code =
-        if access_result.is_new && state_matches && op_manager.ring.is_hosting_contract(&key) {
-            let stored = op_manager
-                .notify_contract_handler(ContractHandlerEvent::GetQuery {
-                    instance_id: *key.id(),
-                    return_contract_code: true,
-                })
-                .await;
-            stored_state_and_code_match(&stored, &key)
-        } else {
-            false
+        return CacheOutcome {
+            accepted_remote: accepted,
+            local_copy: false,
         };
-    let forms_host = access_result.is_new
-        && (put_persisted || rehost_has_code)
-        && op_manager.ring.is_hosting_contract(&key);
-
-    // (4) A fresh host whose state is held locally, either persisted now or
-    // already on disk (`state_matches`, e.g. re-hosted after an eviction that
-    // kept the state), runs the full host-formation sequence: announce,
-    // register, interest change (#5780). Skipped if the contract is no
-    // longer hosted by the time this runs (a concurrent sweep eviction, or
-    // this access evicting the newcomer itself), so a contract being
-    // reclaimed is never re-announced.
-    if forms_host {
-        crate::operations::complete_host_formation(op_manager, key, removed_contracts).await;
-    } else if !removed_contracts.is_empty() {
-        crate::operations::broadcast_change_interests(op_manager, vec![], removed_contracts).await;
     }
 
     // D-CACHE-RET: current state is held locally iff it already matched, we
@@ -2809,6 +2784,7 @@ async fn assemble_noting_progress<T, E>(
 /// outbound `stream_id` per hop (#4307), so the originator always claims
 /// the stream keyed by its `current_target` (the immediate next hop),
 /// regardless of how many relays the response traversed. See #3883.
+#[allow(clippy::too_many_arguments)]
 async fn assemble_and_cache_stream(
     op_manager: &OpManager,
     peer_addr: std::net::SocketAddr,
@@ -2821,6 +2797,7 @@ async fn assemble_and_cache_stream(
     includes_contract: bool,
     // Hosting attribution for the store below; see `cache_contract_locally`.
     cause: crate::ring::HostingCause,
+    demand_origin: crate::ring::DemandOrigin,
 ) -> Result<StreamProgress, AssemblyFailure> {
     if expected_key.id() != requested {
         note_reply_not_for_request();
@@ -2995,6 +2972,7 @@ async fn assemble_and_cache_stream(
         is_client_requester,
         cause,
         false,
+        demand_origin,
     )
     .await;
     Ok(StreamProgress {
@@ -3301,6 +3279,41 @@ pub(crate) fn start_sub_op_get(
         return_contract_code,
         None,
         Some(out_tx),
+        crate::ring::DemandOrigin::RepairSubOp,
+    ));
+
+    (tx, out_rx)
+}
+
+/// Spawn a delegate-initiated sub-operation GET (#6636).
+///
+/// Distinct from internal repair/auto-fetch sub-op GETs so the hosting demand
+/// estimator counts delegate reads as local client demand rather than repair
+/// traffic.
+pub(crate) fn start_delegate_sub_op_get(
+    op_manager: &OpManager,
+    instance_id: ContractInstanceId,
+    return_contract_code: bool,
+) -> (Transaction, tokio::sync::oneshot::Receiver<SubOpGetOutcome>) {
+    let op_manager = Arc::new(op_manager.clone());
+
+    let tx = Transaction::new::<GetMsg>();
+    let (out_tx, out_rx) = tokio::sync::oneshot::channel();
+
+    tracing::debug!(
+        %tx,
+        contract = %instance_id,
+        "get: spawning delegate sub-op task"
+    );
+
+    GlobalExecutor::spawn(run_sub_op_get(
+        op_manager,
+        tx,
+        instance_id,
+        return_contract_code,
+        None,
+        Some(out_tx),
+        crate::ring::DemandOrigin::DelegateGet,
     ));
 
     (tx, out_rx)
@@ -3344,6 +3357,7 @@ pub(crate) fn start_targeted_sub_op_get(
         true, // auto-fetch always wants the contract code
         Some(target),
         None,
+        crate::ring::DemandOrigin::RepairSubOp,
     ));
 
     tx
@@ -3387,7 +3401,15 @@ pub(crate) fn start_pinned_sub_op_get<G: Send + 'static>(
         };
         let outcome = match tokio::time::timeout(
             deadline,
-            drive_sub_op_get(&op_manager, tx, instance_id, true, Some(target), true),
+            drive_sub_op_get(
+                &op_manager,
+                tx,
+                instance_id,
+                true,
+                Some(target),
+                true,
+                crate::ring::DemandOrigin::RepairSubOp,
+            ),
         )
         .await
         {
@@ -3409,6 +3431,7 @@ async fn run_sub_op_get(
     return_contract_code: bool,
     initial_target: Option<PeerKeyLocation>,
     out_tx: Option<tokio::sync::oneshot::Sender<SubOpGetOutcome>>,
+    demand_origin: crate::ring::DemandOrigin,
 ) {
     // RAII guard: same loopback-cleanup as ClientGetCompletionGuard (#4066).
     let _completion_guard = SubOpGetCompletionGuard {
@@ -3423,6 +3446,7 @@ async fn run_sub_op_get(
         return_contract_code,
         initial_target,
         false,
+        demand_origin,
     )
     .await;
 
@@ -3580,6 +3604,7 @@ async fn drive_sub_op_get(
     return_contract_code: bool,
     initial_target: Option<PeerKeyLocation>,
     pinned_only: bool,
+    demand_origin: crate::ring::DemandOrigin,
 ) -> SubOpGetOutcome {
     // Anchor monotonic local start time on `tx` before per-attempt wire txs are
     // minted so sub-op `GetEvent::ClientTerminal.elapsed_ms` is accurate (#6514).
@@ -3596,6 +3621,7 @@ async fn drive_sub_op_get(
         /* emit_route_failure_on_retry */
         false,
         crate::ring::HostingCause::SubOpGet,
+        demand_origin,
     )
     .await;
 
@@ -3621,6 +3647,7 @@ async fn drive_sub_op_get(
                         false, // sub-op: not a client-originating GET
                         crate::ring::HostingCause::SubOpGet,
                         false,
+                        demand_origin,
                     )
                     .await;
                 }
@@ -5775,6 +5802,15 @@ where
     // `relay_get_hosting_cause` for why loopback is not transit; `start_relay_get`
     // applies the identical gate to `record_relayed_get`.
     let hosting_cause = relay_get_hosting_cause(originator_loopback);
+    let demand_origin = if originator_loopback {
+        // Originator loopback is paired with `drive_client_get_inner`, which
+        // already credits the genuine client read once. Tagging loopback as
+        // `RepairSubOp` prevents double-counting `client_read_count` or
+        // inflating `read_count`.
+        crate::ring::DemandOrigin::RepairSubOp
+    } else {
+        crate::ring::DemandOrigin::TransitGet
+    };
 
     // ── Update visited set: mark this peer and the upstream ─────────────
     let mut new_visited = visited.with_transaction(&incoming_tx);
@@ -5959,17 +5995,20 @@ where
             crate::node::OutboundStreamKind::GetServe,
         )
         .await;
-        cache_contract_locally(
-            op_manager,
-            &instance_id,
-            key,
-            state,
-            contract,
-            false,
-            hosting_cause,
-            subscribe,
-        )
-        .await;
+        if !originator_loopback {
+            cache_contract_locally(
+                op_manager,
+                &instance_id,
+                key,
+                state,
+                contract,
+                false,
+                hosting_cause,
+                subscribe,
+                demand_origin,
+            )
+            .await;
+        }
         send_result?;
         return Ok(());
     }
@@ -6026,17 +6065,20 @@ where
                 crate::node::OutboundStreamKind::GetServe,
             )
             .await;
-            cache_contract_locally(
-                op_manager,
-                &instance_id,
-                key,
-                state,
-                contract,
-                false,
-                hosting_cause,
-                subscribe,
-            )
-            .await;
+            if !originator_loopback {
+                cache_contract_locally(
+                    op_manager,
+                    &instance_id,
+                    key,
+                    state,
+                    contract,
+                    false,
+                    hosting_cause,
+                    subscribe,
+                    demand_origin,
+                )
+                .await;
+            }
             send_result?;
             return Ok(());
         }
@@ -6122,6 +6164,20 @@ where
     // Lazily built the first time location routing is exhausted; each entry
     // is an advertised host to forward to (off the direct routing path).
     let mut local_fallback = local_fallback;
+    // Whether this node hosted `instance_id` before forwarding downstream.
+    // Used to feed unbiased `!hosted` forwarded-GET outcomes into the
+    // alternative-retrievability observation ring (#6636). Check both
+    // `local_fallback` and `HostingCache` by instance_id directly so an
+    // already-hosted contract whose local lookup was skipped or overloaded
+    // is never misclassified as `!hosted`.
+    let was_hosted_before_forward = local_fallback
+        .as_ref()
+        .is_some_and(|(k, _, _)| op_manager.ring.is_hosting_contract(k))
+        || op_manager
+            .ring
+            .is_hosting_contract(&synthetic_key(&instance_id));
+    let mut last_forward_outcome = crate::ring::ForwardedGetOutcome::NotFound;
+    let mut did_send_forward = false;
     let mut consult_targets: Option<std::vec::IntoIter<(PeerKeyLocation, SocketAddr)>> = None;
     // True while the current attempt targets a consulted advertised host (so
     // its Found reply is attributed to the consult telemetry, not routing).
@@ -6215,17 +6271,20 @@ where
                         crate::node::OutboundStreamKind::GetServe,
                     )
                     .await;
-                    cache_contract_locally(
-                        op_manager,
-                        &instance_id,
-                        key,
-                        state,
-                        contract,
-                        false,
-                        hosting_cause,
-                        subscribe,
-                    )
-                    .await;
+                    if !originator_loopback {
+                        cache_contract_locally(
+                            op_manager,
+                            &instance_id,
+                            key,
+                            state,
+                            contract,
+                            false,
+                            hosting_cause,
+                            subscribe,
+                            demand_origin,
+                        )
+                        .await;
+                    }
                     send_result?;
                     return Ok(());
                 }
@@ -6378,6 +6437,13 @@ where
                             .ring
                             .register_events(either::Either::Left(event))
                             .await;
+                    }
+                    if did_send_forward && !originator_loopback {
+                        op_manager.ring.record_forwarded_get_outcome(
+                            &instance_id,
+                            was_hosted_before_forward,
+                            last_forward_outcome,
+                        );
                     }
                     relay_send_not_found(
                         op_manager,
@@ -6543,6 +6609,7 @@ where
         }
         // Telemetry only (`downstream_wait_ms`): not read by any decision, so
         // not simulation-visible.
+        did_send_forward = true;
         let wait_started = tokio::time::Instant::now();
         let round_trip =
             tokio::time::timeout(attempt_timeout, ctx.send_to_and_await(peer_addr, request)).await;
@@ -6577,6 +6644,7 @@ where
                     AttemptFailure::SendFailure,
                     own_hop_disconnected,
                 );
+                last_forward_outcome = crate::ring::ForwardedGetOutcome::SendFailure;
                 // No reply received — the awaited peer may reply late on the
                 // reused tx, so do NOT consult after this (Codex P2).
                 last_forward_failed = true;
@@ -6594,6 +6662,7 @@ where
                 );
                 downstream_timeout_attempts = downstream_timeout_attempts.saturating_add(1);
                 recorder.record_attempt(Some(&peer), AttemptFailure::Timeout, true);
+                last_forward_outcome = crate::ring::ForwardedGetOutcome::Timeout;
                 // Timed out with no reply — the peer may reply late on the
                 // reused tx, so do NOT consult after this (Codex P2).
                 last_forward_failed = true;
@@ -6637,6 +6706,7 @@ where
             Ok(outcome) => outcome,
             Err(err) => {
                 recorder.record_attempt(Some(&peer), AttemptFailure::SendFailure, err.peer_caused);
+                last_forward_outcome = crate::ring::ForwardedGetOutcome::SendFailure;
                 new_visited.mark_visited(peer_addr);
                 continue;
             }
@@ -6715,17 +6785,29 @@ where
                 // state held locally (`forms_host`), so first-time hosting at
                 // a relay is still broadcast (matches legacy `get.rs:2370`,
                 // which announces on any first-time relay cache).
-                let cached = cache_contract_locally(
-                    op_manager,
-                    &instance_id,
-                    key,
-                    state,
-                    contract,
-                    false,
-                    hosting_cause,
-                    subscribe,
-                )
-                .await;
+                let cached = if !originator_loopback {
+                    cache_contract_locally(
+                        op_manager,
+                        &instance_id,
+                        key,
+                        state,
+                        contract,
+                        false,
+                        hosting_cause,
+                        subscribe,
+                        demand_origin,
+                    )
+                    .await
+                } else {
+                    CacheOutcome::default()
+                };
+                if !originator_loopback {
+                    op_manager.ring.record_forwarded_get_outcome(
+                        &instance_id,
+                        was_hosted_before_forward,
+                        crate::ring::ForwardedGetOutcome::Found,
+                    );
+                }
                 let state_present = cached.local_copy;
                 // Existence proof (#5657) requires state from THIS reply that
                 // this node accepted; an older local copy proves nothing about
@@ -6805,6 +6887,7 @@ where
                         target = %peer,
                         "GET relay: relay budget exhausted before stream claim; advancing"
                     );
+                    last_forward_outcome = crate::ring::ForwardedGetOutcome::Timeout;
                     new_visited.mark_visited(peer_addr);
                     continue;
                 }
@@ -6849,6 +6932,11 @@ where
                         let blame = stream_failure_is_peer_caused(&StreamFailure::Claim(e))
                             && !(is_timeout && claim_timeout < GET_RELAY_MIN_FORWARD_BUDGET);
                         recorder.record_attempt(Some(&peer), AttemptFailure::SendFailure, blame);
+                        last_forward_outcome = if is_timeout {
+                            crate::ring::ForwardedGetOutcome::Timeout
+                        } else {
+                            crate::ring::ForwardedGetOutcome::SendFailure
+                        };
                         // Treat as a failed attempt — try another peer.
                         new_visited.mark_visited(peer_addr);
                         continue;
@@ -6891,6 +6979,7 @@ where
                                         false,
                                         hosting_cause,
                                         subscribe,
+                                        demand_origin,
                                     )
                                     .await
                                     .accepted_remote;
@@ -7025,6 +7114,7 @@ where
                 //    and continue — the pipe already succeeded. The returned
                 //    bool (state-present-after) gates Step 7's registration.
                 let mut payload_for_another_key = false;
+                let mut stream_forward_outcome = crate::ring::ForwardedGetOutcome::Found;
                 let state_present = match handle.assemble().await {
                     Ok(bytes) => match bincode::deserialize::<GetStreamingPayload>(&bytes) {
                         Ok(payload) if !reply_key_matches_request(&instance_id, &payload.key) => {
@@ -7036,6 +7126,7 @@ where
                                  key; not caching it and not crediting the peer"
                             );
                             payload_for_another_key = true;
+                            stream_forward_outcome = crate::ring::ForwardedGetOutcome::WrongReply;
                             false
                         }
                         Ok(payload) => {
@@ -7054,6 +7145,7 @@ where
                                     false,
                                     hosting_cause,
                                     subscribe,
+                                    demand_origin,
                                 )
                                 .await;
                                 // Existence proof (#5657) requires state from
@@ -7074,6 +7166,8 @@ where
                                     %stream_id,
                                     "GET relay: streamed payload has no state; skipping local cache"
                                 );
+                                stream_forward_outcome =
+                                    crate::ring::ForwardedGetOutcome::WrongReply;
                                 false
                             }
                         }
@@ -7084,6 +7178,7 @@ where
                                 error = %e,
                                 "GET relay: failed to deserialize streamed payload for local cache"
                             );
+                            stream_forward_outcome = crate::ring::ForwardedGetOutcome::WrongReply;
                             false
                         }
                     },
@@ -7095,6 +7190,7 @@ where
                             error = %e,
                             "GET relay: stream assembly failed for local cache (pipe already sent)"
                         );
+                        stream_forward_outcome = crate::ring::ForwardedGetOutcome::SendFailure;
                         false
                     }
                 };
@@ -7113,6 +7209,11 @@ where
                         crate::node::network_status::OpType::Get,
                     );
                 }
+                op_manager.ring.record_forwarded_get_outcome(
+                    &instance_id,
+                    was_hosted_before_forward,
+                    stream_forward_outcome,
+                );
 
                 // ── Step 7: Subscriber-forwarding parity (subscribe only).
                 //    register-after-state (step 10 §1a): moved AFTER the Step 6
@@ -7186,6 +7287,11 @@ where
                     },
                     true,
                 );
+                last_forward_outcome = if reply_for_another_key {
+                    crate::ring::ForwardedGetOutcome::WrongReply
+                } else {
+                    crate::ring::ForwardedGetOutcome::NotFound
+                };
                 // Mark the failed peer so future iterations don't re-select it.
                 new_visited.mark_visited(peer_addr);
                 // Loop iterates to next peer.
@@ -7201,6 +7307,7 @@ where
                     target = %peer,
                     "GET relay: unexpected reply variant; advancing to next peer"
                 );
+                last_forward_outcome = crate::ring::ForwardedGetOutcome::WrongReply;
                 new_visited.mark_visited(peer_addr);
                 continue;
             }
@@ -7213,6 +7320,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::operations::stored_state_and_code_match;
 
     fn stored_reply(
         stored_key: Option<ContractKey>,
@@ -8573,11 +8681,11 @@ mod tests {
             .find("if !accepted && held.is_none()")
             .expect("the held-or-accepted gate must exist");
         let side_effect = body
-            .find("record_get_access")
-            .expect("record_get_access must be called");
+            .find("admit_hosted_contract(")
+            .expect("admit_hosted_contract must be called");
         assert!(
             err_arm < gate && gate < side_effect,
-            "record_get_access must run after the PutResponse match and after \
+            "admit_hosted_contract must run after the PutResponse match and after \
              the held-or-accepted gate"
         );
     }
@@ -8664,14 +8772,20 @@ mod tests {
     #[test]
     fn cache_contract_locally_syncs_interest_on_subscribed_eviction() {
         let src = production_source();
-        let body = extract_fn_body(src, "async fn cache_contract_locally(");
+        let get_body = extract_fn_body(src, "async fn cache_contract_locally(");
         assert!(
-            body.contains("evicted_in_use_teardown"),
-            "GET eviction handler must consume access_result.evicted_in_use_teardown"
+            get_body.contains("crate::operations::admit_hosted_contract("),
+            "GET cache path must route admission through operations::admit_hosted_contract"
+        );
+        const OPS: &str = include_str!("../../operations.rs");
+        let admit_body = extract_fn_body(OPS, "pub(crate) async fn admit_hosted_contract(");
+        assert!(
+            admit_body.contains("evicted_in_use_teardown"),
+            "shared admission chokepoint must consume access_result.evicted_in_use_teardown"
         );
         assert!(
-            body.contains("operations::sync_interest_for_evicted_in_use("),
-            "GET eviction handler must call operations::sync_interest_for_evicted_in_use \
+            admit_body.contains("sync_interest_for_evicted_in_use("),
+            "shared admission chokepoint must call sync_interest_for_evicted_in_use \
              to sync the InterestManager (and release delegate demand) after a \
              subscribed eviction"
         );
@@ -8694,12 +8808,21 @@ mod tests {
     /// hosted (a concurrent eviction can remove it before this runs).
     #[test]
     fn cache_contract_locally_forms_a_host_whenever_state_is_held() {
-        let body = code_only(extract_fn_body(
+        let get_body = code_only(extract_fn_body(
             production_source(),
             "async fn cache_contract_locally(",
         ));
+        assert!(
+            get_body.contains("crate::operations::admit_hosted_contract("),
+            "cache_contract_locally must delegate admission to operations::admit_hosted_contract"
+        );
+        const OPS: &str = include_str!("../../operations.rs");
+        let body = code_only(extract_fn_body(
+            OPS,
+            "pub(crate) async fn admit_hosted_contract(",
+        ));
         let gate = concat!(
-            "letforms_host=access_result.is_new&&(put_persisted||rehost_has_code)",
+            "letforms_host=access_result.is_new&&(state_persisted_now||rehost_has_code)",
             "&&op_manager.ring.is_hosting_contract(&key);"
         );
         // A state-only re-host must also find the code on disk: the query
@@ -8713,9 +8836,9 @@ mod tests {
             .0;
         assert!(
             check.starts_with(concat!(
-                "ifaccess_result.is_new&&state_matches&&op_manager.ring.is_hosting_contract(&key)",
-                "{letstored=op_manager.notify_contract_handler(ContractHandlerEvent::GetQuery{",
-                "instance_id:*key.id(),return_contract_code:true,})"
+                "ifaccess_result.is_new&&verify_code_on_rehost&&!state_persisted_now&&op_manager.ring.is_hosting_contract(&key)",
+                "{letquery=crate::contract::ContractHandlerEvent::GetQuery{",
+                "instance_id:*key.id(),return_contract_code:true,};"
             )) && check.contains("stored_state_and_code_match(&stored,&key)"),
             "a state-only re-host must check the contract code is present, under the same key"
         );
@@ -8723,10 +8846,7 @@ mod tests {
             body.contains(gate),
             "forms_host must require is_new, held state and still hosted"
         );
-        let call = concat!(
-            "ifforms_host{crate::operations::",
-            "complete_host_formation("
-        );
+        let call = concat!("ifforms_host{", "complete_host_formation(");
         assert!(
             body.contains(call),
             "a forming host must run the shared host-formation helper"
@@ -8789,10 +8909,10 @@ mod tests {
     fn relay_put_store_forms_a_host_only_while_still_hosted() {
         const PUT: &str = include_str!("../put/op_ctx_task.rs");
         let put = code_only(extract_fn_body(PUT, "async fn relay_put_store_locally("));
-        assert!(put.contains(concat!(
-            "ifop_manager.ring.is_hosting_contract(&key){crate::operations::",
-            "complete_host_formation(op_manager,key,removed_contracts).await;}"
-        )));
+        assert!(
+            put.contains("crate::operations::admit_hosted_contract("),
+            "PUT must route admission and host formation through operations::admit_hosted_contract"
+        );
         for inlined in [
             concat!("announce_contract_", "hosted("),
             concat!("interest_manager.", "register_local_hosting("),
@@ -8801,26 +8921,28 @@ mod tests {
         }
     }
 
-    /// #5780: the GET and PUT eviction loops must not unregister a contract
-    /// that has been re-hosted since the eviction decision.
+    /// #5780: the shared admission eviction loop must not unregister a contract
+    /// that has been re-hosted since the eviction decision, and both GET and
+    /// PUT must route through it.
     #[test]
     fn eviction_loops_skip_unregister_for_a_rehosted_contract() {
         let get = code_only(extract_fn_body(
             production_source(),
             "async fn cache_contract_locally(",
         ));
-        // The guard, and the retraction push gated on its result.
-        assert!(get.contains(concat!(
+        assert!(get.contains("crate::operations::admit_hosted_contract("));
+        const PUT: &str = include_str!("../put/op_ctx_task.rs");
+        let put = code_only(extract_fn_body(PUT, "async fn relay_put_store_locally("));
+        assert!(put.contains("crate::operations::admit_hosted_contract("));
+        const OPS: &str = include_str!("../../operations.rs");
+        let admit = code_only(extract_fn_body(
+            OPS,
+            "pub(crate) async fn admit_hosted_contract(",
+        ));
+        assert!(admit.contains(concat!(
             "if!op_manager.ring.is_hosting_contract(evicted_key)&&op_manager",
             ".interest_manager.unregister_local_hosting(evicted_key){",
             "removed_contracts.push(*evicted_key);"
-        )));
-        const PUT: &str = include_str!("../put/op_ctx_task.rs");
-        let put = code_only(extract_fn_body(PUT, "async fn relay_put_store_locally("));
-        assert!(put.contains(concat!(
-            "if!op_manager.ring.is_hosting_contract(&evicted_key)&&op_manager",
-            ".interest_manager.unregister_local_hosting(&evicted_key){",
-            "removed_contracts.push(evicted_key);"
         )));
     }
 
@@ -10847,28 +10969,26 @@ mod tests {
              so relay callsites can opt out of the sticky local_client_access \
              flag. Sig window: {sig_window}"
         );
-        // Body must gate `mark_local_client_access` on the flag.
+        // Body must thread `is_client_requester` into `admit_hosted_contract`,
+        // which gates `mark_local_client_access` on it.
         let body = extract_fn_body(src, "async fn cache_contract_locally(");
-        let gate_pos = body
-            .find("if is_client_requester {")
-            .expect("mark_local_client_access must be gated on is_client_requester");
-        let mark_pos = body
-            .find("mark_local_client_access")
-            .expect("mark_local_client_access must still be called under the gate");
         assert!(
-            gate_pos < mark_pos,
-            "`if is_client_requester {{` must precede the \
-             `mark_local_client_access` call; otherwise the gate is \
-             structurally useless."
+            body.contains("crate::operations::admit_hosted_contract(")
+                && body.contains("is_client_requester,"),
+            "cache_contract_locally must pass is_client_requester to admit_hosted_contract"
         );
-        // Negative check: there must be NO unconditional (unguarded) call.
-        let guarded_snippet =
-            "if is_client_requester {\n        op_manager.ring.mark_local_client_access";
         assert!(
-            body.contains(guarded_snippet),
-            "The `mark_local_client_access` call must be directly inside the \
-             `if is_client_requester {{ ... }}` block. Current body structure \
-             may have split the guard from the call.\n{body}"
+            !body.contains("mark_local_client_access("),
+            "cache_contract_locally must not call mark_local_client_access directly"
+        );
+        const OPS: &str = include_str!("../../operations.rs");
+        let admit_body = extract_fn_body(OPS, "pub(crate) async fn admit_hosted_contract(");
+        let guarded_snippet =
+            "if mark_local_client {\n        op_manager.ring.mark_local_client_access";
+        assert!(
+            admit_body.contains(guarded_snippet),
+            "admit_hosted_contract must gate mark_local_client_access inside \
+             `if mark_local_client {{ ... }}`.\n{admit_body}"
         );
     }
 
@@ -10958,10 +11078,10 @@ mod tests {
             }
             assert_eq!(
                 args.len(),
-                8,
-                "relay callsite #{idx} should pass eight arguments (op_manager, \
+                9,
+                "relay callsite #{idx} should pass nine arguments (op_manager, \
                  requested, key, state, contract, is_client_requester, cause, \
-                 for_subscription). Call text: {call}"
+                 for_subscription, demand_origin). Call text: {call}"
             );
             assert_eq!(
                 args[1], "&instance_id",
@@ -11791,6 +11911,7 @@ mod route_attempt_driver_tests {
             driver,
             true,
             crate::ring::HostingCause::ClientGet,
+            crate::ring::DemandOrigin::ClientGet,
         )
         .await
     }
@@ -12280,6 +12401,7 @@ mod route_attempt_driver_tests {
             false,
             Some(peers[0].clone()),
             false,
+            crate::ring::DemandOrigin::RepairSubOp,
         )
         .await;
         assert!(
@@ -12399,6 +12521,80 @@ mod route_attempt_driver_tests {
         assert_eq!(
             consults[0]["selected"],
             serde_json::json!([crate::router::dataset::peer_hash(&host)])
+        );
+    }
+
+    /// #6636: `drive_relay_get_inner` records `!was_hosted` forwarded GET
+    /// outcomes (Found and NotFound) into the bounded observation buckets so
+    /// the alternative-retrievability estimator `P_alt(d)` can learn from real
+    /// forwarded GET outcomes.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn drive_relay_get_records_forwarded_get_observations_for_unhosted_contracts() {
+        let (op_manager, rx, peers, _guards) = op_manager_with_peers("get-relay-fwd-obs", 3).await;
+        let upstream = peers[0].clone();
+        let found_id = ContractInstanceId::new([0x51; 32]);
+        let missing_id = ContractInstanceId::new([0x52; 32]);
+
+        serve_attempts(
+            op_manager.clone(),
+            rx,
+            crate::message::TransactionType::Get,
+            move |_, msg, _target| {
+                if !is_request(msg) {
+                    return Step {
+                        hop: None,
+                        answer: Answer::DropWaiter,
+                    };
+                }
+                let answer = match msg {
+                    NetMessage::V1(NetMessageV1::Get(GetMsg::Request { instance_id, .. }))
+                        if *instance_id == found_id =>
+                    {
+                        Answer::Reply(found_with_code(msg, found_id))
+                    }
+                    NetMessage::V1(NetMessageV1::Get(GetMsg::Request { instance_id, .. })) => {
+                        Answer::Reply(not_found(msg, *instance_id))
+                    }
+                    _ => Answer::DropWaiter,
+                };
+                Step { hop: None, answer }
+            },
+        );
+
+        let conn_manager = crate::operations::test_utils::MockNetworkBridge::new();
+        for id in [found_id, missing_id] {
+            let incoming_tx = tx_without_bloom_false_positive(&op_manager, addr(&upstream));
+            let res = drive_relay_get_inner(
+                &op_manager,
+                &conn_manager,
+                incoming_tx,
+                id,
+                3,
+                addr(&upstream),
+                false,
+                VisitedPeers::new(&incoming_tx),
+                false,
+                false,
+            )
+            .await;
+            assert!(res.is_ok(), "{res:?}");
+        }
+
+        let snap = op_manager.ring.hosting_observation_snapshot();
+        let total_found: u64 = snap
+            .unhosted_forwarded_get_buckets
+            .iter()
+            .map(|b| b.found)
+            .sum();
+        let total_not_found: u64 = snap
+            .unhosted_forwarded_get_buckets
+            .iter()
+            .map(|b| b.not_found)
+            .sum();
+        assert_eq!(total_found, 1, "one forwarded Found must be recorded");
+        assert_eq!(
+            total_not_found, 1,
+            "one forwarded NotFound must be recorded"
         );
     }
 
@@ -16308,6 +16504,7 @@ mod reply_hosting_gate_tests {
             client,
             crate::ring::HostingCause::Other,
             false,
+            crate::ring::DemandOrigin::Other,
         )
         .await;
         let hosted_count = op_manager.ring.hosting_contracts_count();
@@ -16465,6 +16662,7 @@ mod reply_hosting_gate_tests {
             false,
             crate::ring::HostingCause::Other,
             false,
+            crate::ring::DemandOrigin::Other,
         )
         .await;
         assert!(outcome.accepted_remote && outcome.local_copy);
@@ -16522,6 +16720,7 @@ mod reply_hosting_gate_tests {
             false,
             crate::ring::HostingCause::Other,
             false,
+            crate::ring::DemandOrigin::Other,
         )
         .await;
         assert!(held.local_copy && !held.accepted_remote);
@@ -16548,6 +16747,7 @@ mod reply_hosting_gate_tests {
             asked.id(),
             false,
             crate::ring::HostingCause::ClientGet,
+            crate::ring::DemandOrigin::ClientGet,
         )
         .await
         .expect_err("a header for another contract must be refused");
@@ -17418,6 +17618,7 @@ mod code_hash_first_get_tests {
             &mut attempt_tx,
             false,
             crate::ring::HostingCause::ClientGet,
+            crate::ring::DemandOrigin::ClientGet,
             CodeHashTerminal::Streaming {
                 key,
                 stream_id: sid_orig,
@@ -17445,6 +17646,7 @@ mod code_hash_first_get_tests {
             &mut attempt_tx,
             false,
             crate::ring::HostingCause::ClientGet,
+            crate::ring::DemandOrigin::ClientGet,
             CodeHashTerminal::Inline {
                 key,
                 state: state.clone(),
@@ -17467,6 +17669,7 @@ mod code_hash_first_get_tests {
             &mut attempt_tx,
             false,
             crate::ring::HostingCause::ClientGet,
+            crate::ring::DemandOrigin::ClientGet,
             CodeHashTerminal::Inline {
                 key,
                 state,
@@ -18939,6 +19142,7 @@ mod code_hash_first_get_tests {
             false,
             crate::ring::HostingCause::TransitGet,
             false,
+            crate::ring::DemandOrigin::TransitGet,
         )
         .await;
         assert!(
@@ -18966,6 +19170,7 @@ mod code_hash_first_get_tests {
             false,
             crate::ring::HostingCause::SubOpGet,
             false,
+            crate::ring::DemandOrigin::RepairSubOp,
         )
         .await;
         assert!(
@@ -18992,6 +19197,7 @@ mod code_hash_first_get_tests {
             false,
             crate::ring::HostingCause::TransitGet,
             true,
+            crate::ring::DemandOrigin::TransitGet,
         )
         .await;
         assert!(
@@ -19016,6 +19222,7 @@ mod code_hash_first_get_tests {
             false,
             crate::ring::HostingCause::TransitGet,
             false,
+            crate::ring::DemandOrigin::TransitGet,
         )
         .await;
         assert!(
@@ -19039,6 +19246,7 @@ mod code_hash_first_get_tests {
             true,
             crate::ring::HostingCause::ClientGet,
             false,
+            crate::ring::DemandOrigin::ClientGet,
         )
         .await;
         assert!(
@@ -19076,6 +19284,7 @@ mod code_hash_first_get_tests {
             key.id(),
             false,
             crate::ring::HostingCause::ClientGet,
+            crate::ring::DemandOrigin::ClientGet,
         )
         .await;
         assert!(res.is_err(), "inactivity timeout must return Err");
@@ -19214,6 +19423,7 @@ mod code_hash_first_get_tests {
                     key.id(),
                     false,
                     crate::ring::HostingCause::ClientGet,
+                    crate::ring::DemandOrigin::ClientGet,
                 )
                 .await
                 .map(|_| ())
@@ -19349,6 +19559,496 @@ mod code_hash_first_get_tests {
         assert!(
             handle.is_cancelled(),
             "code-hash stream handle must be cancelled when assembly fails"
+        );
+    }
+
+    /// #4735 / #6636: a passive transit GET offer (`is_client_requester=false`,
+    /// `for_subscription=false`, `!contract_in_use`) must decline BEFORE
+    /// running `PutQuery` when the cache is filled by subscribed incumbents,
+    /// preserving the subscribed incumbent and recording `offer_declined_total`.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn passive_transit_get_offer_declines_without_evicting_subscribed_incumbent() {
+        let (op_manager, _rx, _peers, _guards, store) =
+            op_manager_with_peers_and_store("transit-get-offer-decline", 1).await;
+        op_manager.ring.set_hosting_budget_for_test(16);
+
+        let (_sub_c, sub_key, _sub_code) = clean_contract(94);
+        let (offer_c, offer_key, _offer_code) = clean_contract(95);
+
+        let client_id = crate::client_events::ClientId::next();
+        op_manager
+            .ring
+            .add_client_subscription(sub_key.id(), client_id);
+        let _ = op_manager.ring.host_contract(
+            sub_key,
+            16,
+            crate::ring::AccessType::Get,
+            crate::ring::HostingCause::ClientGet,
+        );
+        assert!(op_manager.ring.is_hosting_contract(&sub_key));
+
+        let outcome = cache_contract_locally(
+            &op_manager,
+            offer_key.id(),
+            offer_key,
+            WrappedState::new(vec![7u8; 16]),
+            Some(offer_c),
+            false,
+            crate::ring::HostingCause::TransitGet,
+            false,
+            crate::ring::DemandOrigin::TransitGet,
+        )
+        .await;
+        assert_eq!(
+            outcome,
+            CacheOutcome::default(),
+            "declined passive transit GET offer must return CacheOutcome::default()"
+        );
+        assert!(
+            op_manager.ring.is_hosting_contract(&sub_key),
+            "subscribed incumbent must NOT be evicted by a passive transit GET offer"
+        );
+        assert!(
+            !op_manager.ring.is_hosting_contract(&offer_key),
+            "declined offer must not enter HostingCache"
+        );
+        assert!(
+            store.lock().is_none(),
+            "declined offer must short-circuit BEFORE PutQuery writes to disk"
+        );
+        assert_eq!(
+            op_manager
+                .ring
+                .hosting_observation_snapshot()
+                .offer_declined_total,
+            1
+        );
+    }
+
+    /// #6636: a code-less passive transit GET (`contract: None`) cannot be
+    /// cached regardless of budget (#2306), so it must NOT inflate
+    /// `offer_declined_total`.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn codeless_passive_transit_get_does_not_inflate_offer_declined() {
+        let (op_manager, _rx, _peers, _guards, _store) =
+            op_manager_with_peers_and_store("transit-get-codeless-no-decline", 1).await;
+        op_manager.ring.set_hosting_budget_for_test(16);
+
+        let (_sub_c, sub_key, _sub_code) = clean_contract(96);
+        let (_offer_c, offer_key, _offer_code) = clean_contract(97);
+
+        let client_id = crate::client_events::ClientId::next();
+        op_manager
+            .ring
+            .add_client_subscription(sub_key.id(), client_id);
+        let _ = op_manager.ring.host_contract(
+            sub_key,
+            16,
+            crate::ring::AccessType::Get,
+            crate::ring::HostingCause::ClientGet,
+        );
+
+        let outcome = cache_contract_locally(
+            &op_manager,
+            offer_key.id(),
+            offer_key,
+            WrappedState::new(vec![7u8; 16]),
+            None,
+            false,
+            crate::ring::HostingCause::TransitGet,
+            false,
+            crate::ring::DemandOrigin::TransitGet,
+        )
+        .await;
+        assert_eq!(outcome, CacheOutcome::default());
+        assert_eq!(
+            op_manager
+                .ring
+                .hosting_observation_snapshot()
+                .offer_declined_total,
+            0,
+            "code-less transit GET must not inflate offer_declined_total"
+        );
+    }
+
+    /// #6636: `drive_sub_op_get` credits `client_read_count` for `DelegateGet`
+    /// but keeps `RepairSubOp` out of `client_read_count` and `read_count`.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn sub_op_get_distinguishes_delegate_get_from_repair_sub_op() {
+        use crate::operations::route_attempt::driver_test_support::{Answer, Step, serve_attempts};
+
+        let (op_manager, rx, peers, _guards, _store) =
+            op_manager_with_peers_and_store("subop-demand-origin-split", 2).await;
+        let (delegate_c, delegate_key, _code1) = clean_contract(98);
+        let (repair_c, repair_key, _code2) = clean_contract(99);
+        let del_id = *delegate_key.id();
+        let rep_id = *repair_key.id();
+        let del_c_clone = delegate_c.clone();
+        let rep_c_clone = repair_c.clone();
+        let hops = peers.clone();
+
+        serve_attempts(
+            op_manager.clone(),
+            rx,
+            crate::message::TransactionType::Get,
+            move |_, msg, _| {
+                if let NetMessage::V1(NetMessageV1::Get(GetMsg::Request {
+                    id, instance_id, ..
+                })) = msg
+                {
+                    let (key, contract) = if instance_id == &del_id {
+                        (delegate_key, del_c_clone.clone())
+                    } else if instance_id == &rep_id {
+                        (repair_key, rep_c_clone.clone())
+                    } else {
+                        return Step {
+                            hop: Some(hops[0].clone()),
+                            answer: Answer::DropWaiter,
+                        };
+                    };
+                    return Step {
+                        hop: Some(hops[0].clone()),
+                        answer: Answer::Reply(NetMessage::from(GetMsg::Response {
+                            id: *id,
+                            instance_id: *key.id(),
+                            result: GetMsgResult::Found {
+                                key,
+                                value: StoreResponse {
+                                    state: Some(WrappedState::new(vec![5u8; 32])),
+                                    contract: Some(contract),
+                                },
+                            },
+                            hop_count: 1,
+                        })),
+                    };
+                }
+                Step {
+                    hop: None,
+                    answer: Answer::DropWaiter,
+                }
+            },
+        );
+
+        let _ = drive_sub_op_get(
+            &op_manager,
+            Transaction::new::<GetMsg>(),
+            del_id,
+            true,
+            Some(peers[0].clone()),
+            false,
+            crate::ring::DemandOrigin::DelegateGet,
+        )
+        .await;
+        let _ = drive_sub_op_get(
+            &op_manager,
+            Transaction::new::<GetMsg>(),
+            rep_id,
+            true,
+            Some(peers[0].clone()),
+            false,
+            crate::ring::DemandOrigin::RepairSubOp,
+        )
+        .await;
+
+        let del_entry = op_manager
+            .ring
+            .hosted_entry_for_test(&delegate_key)
+            .expect("delegate-fetched contract hosted");
+        assert_eq!(del_entry.client_read_count, 1);
+        assert_eq!(del_entry.transit_read_count, 0);
+
+        let rep_entry = op_manager
+            .ring
+            .hosted_entry_for_test(&repair_key)
+            .expect("repair-fetched contract hosted");
+        assert_eq!(rep_entry.client_read_count, 0);
+        assert_eq!(rep_entry.transit_read_count, 0);
+        assert_eq!(rep_entry.read_count, 0);
+    }
+
+    /// #6636: forwarded-GET observations exclude unforwarded exhaustions
+    /// (`did_send_forward == false`), mark already-hosted contracts with
+    /// `was_hosted == true` (excluding them from `unhosted_forwarded_get_buckets`),
+    /// and classify streaming assembly failure as `SendFailure` (not `Found`).
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn forwarded_get_observations_exclude_unforwarded_hosted_and_stream_errors() {
+        use crate::operations::route_attempt::driver_test_support::{Answer, Step, serve_attempts};
+
+        // 1. Zero peers: no downstream forward is sent -> 0 observations.
+        let (iso_op, _iso_rx, _iso_peers, _iso_guards, _iso_store) =
+            op_manager_with_peers_and_store("fwd-get-zero-peers", 0).await;
+        let (_c0, key0, _) = clean_contract(100);
+        let upstream_addr: SocketAddr = "127.0.0.1:42100".parse().unwrap();
+        let tx0 = Transaction::new::<GetMsg>();
+        let _iso_res = drive_relay_get_inner(
+            &iso_op,
+            &crate::operations::test_utils::MockNetworkBridge::new(),
+            tx0,
+            *key0.id(),
+            3,
+            upstream_addr,
+            false,
+            VisitedPeers::new(&tx0),
+            false,
+            false,
+        )
+        .await;
+        assert!(
+            iso_op
+                .ring
+                .hosting_observation_snapshot()
+                .recent_forwarded_gets
+                .is_empty(),
+            "zero-peer exhaustion with no forward sent must record 0 forwarded-GET observations"
+        );
+
+        // 2. Hosted contract forwarded downstream (e.g. Hosted in cache without
+        //    local store bytes): recorded with `was_hosted == true` and excluded
+        //    from `unhosted_forwarded_get_buckets`.
+        // 3. Unhosted contract whose downstream sends `ResponseStreaming` that
+        //    fails assembly: recorded as `SendFailure`, NOT `Found`.
+        let (op_manager, rx, peers, _guards, _store) =
+            op_manager_with_peers_and_store("fwd-get-hosted-and-stream", 2).await;
+        let (_c1, hosted_key, _) = clean_contract(101);
+        let (_c2, stream_key, _) = clean_contract(102);
+        let hosted_id = *hosted_key.id();
+        let stream_id_key = *stream_key.id();
+
+        op_manager.ring.admit_contract(
+            hosted_key,
+            64,
+            crate::ring::AccessType::Put,
+            crate::ring::HostingCause::ClientPut,
+            crate::ring::DemandOrigin::ClientPut,
+            crate::ring::AdmissionPolicy::Unconditional,
+        );
+
+        let upstream = peers[0].socket_addr().unwrap();
+        let downstream = peers[1].socket_addr().unwrap();
+        let sid = StreamId::next();
+        // Register a stream handle that will fail assembly via inactivity timeout.
+        let bad_handle = crate::transport::peer_connection::streaming::StreamHandle::new(sid, 4096);
+        op_manager
+            .orphan_stream_registry()
+            .register_test_orphan(downstream, sid, bad_handle);
+
+        serve_attempts(
+            op_manager.clone(),
+            rx,
+            crate::message::TransactionType::Get,
+            move |_, msg, _| {
+                if let NetMessage::V1(NetMessageV1::Get(GetMsg::Request {
+                    id, instance_id, ..
+                })) = msg
+                {
+                    if instance_id == &hosted_id {
+                        return Step {
+                            hop: None,
+                            answer: Answer::Reply(NetMessage::from(GetMsg::Response {
+                                id: *id,
+                                instance_id: hosted_id,
+                                result: GetMsgResult::NotFound,
+                                hop_count: 1,
+                            })),
+                        };
+                    }
+                    if instance_id == &stream_id_key {
+                        return Step {
+                            hop: None,
+                            answer: Answer::Reply(NetMessage::from(GetMsg::ResponseStreaming {
+                                id: *id,
+                                instance_id: stream_id_key,
+                                stream_id: sid,
+                                key: stream_key,
+                                total_size: 4096,
+                                includes_contract: false,
+                            })),
+                        };
+                    }
+                }
+                Step {
+                    hop: None,
+                    answer: Answer::DropWaiter,
+                }
+            },
+        );
+
+        let tx1 = Transaction::new::<GetMsg>();
+        let _hosted_res = drive_relay_get_inner(
+            &op_manager,
+            &crate::operations::test_utils::MockNetworkBridge::new(),
+            tx1,
+            hosted_id,
+            3,
+            upstream,
+            false,
+            VisitedPeers::new(&tx1),
+            false,
+            false,
+        )
+        .await;
+        let tx2 = Transaction::new::<GetMsg>();
+        let _stream_res = drive_relay_get_inner(
+            &op_manager,
+            &crate::operations::test_utils::MockNetworkBridge::new(),
+            tx2,
+            stream_id_key,
+            3,
+            upstream,
+            false,
+            VisitedPeers::new(&tx2),
+            false,
+            false,
+        )
+        .await;
+
+        let snap = op_manager.ring.hosting_observation_snapshot();
+        assert_eq!(snap.recent_forwarded_gets.len(), 2);
+        assert!(
+            snap.recent_forwarded_gets[0].was_hosted,
+            "already-hosted contract must be marked was_hosted=true even when local store lookup missed"
+        );
+        assert!(!snap.recent_forwarded_gets[1].was_hosted);
+        assert_eq!(
+            snap.recent_forwarded_gets[1].outcome,
+            crate::ring::ForwardedGetOutcome::SendFailure,
+            "failed stream assembly must be recorded as SendFailure, not Found"
+        );
+        let total_unhosted_found: u64 = snap
+            .unhosted_forwarded_get_buckets
+            .iter()
+            .map(|b| b.found)
+            .sum();
+        let total_unhosted_not_found: u64 = snap
+            .unhosted_forwarded_get_buckets
+            .iter()
+            .map(|b| b.not_found)
+            .sum();
+        let total_unhosted_send_fail: u64 = snap
+            .unhosted_forwarded_get_buckets
+            .iter()
+            .map(|b| b.send_failure)
+            .sum();
+        assert_eq!(total_unhosted_found, 0);
+        assert_eq!(
+            total_unhosted_not_found, 0,
+            "was_hosted=true NotFound must not pollute unhosted_forwarded_get_buckets"
+        );
+        assert_eq!(total_unhosted_send_fail, 1);
+    }
+
+    /// #6636: concurrent post-write offer decline in `cache_contract_locally`
+    /// reclaims `pre_write_gen + 1` ONLY when `PutResponse.state_changed` is
+    /// `true`, and queues no `EvictContract` when `state_changed` is `false`.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn concurrent_get_offer_decline_reclaims_only_when_state_changed() {
+        use crate::operations::route_attempt::driver_test_support::{
+            recorded_evict_contracts, set_put_state_changed, slow_stores,
+        };
+        use std::time::Duration;
+
+        // Case 1: state_changed == true -> reclaims `pre_write_gen + 1`.
+        let node_changed = "get-concurrent-decline-changed";
+        let (op_changed, _rx1, _peers1, _guards1, _store1) =
+            op_manager_with_peers_and_store(node_changed, 1).await;
+        op_changed.ring.set_hosting_budget_for_test(32);
+        slow_stores(node_changed, Duration::from_secs(1));
+        set_put_state_changed(node_changed, true);
+
+        let (_sub_c, sub_key, _) = clean_contract(103);
+        let (offer_c, offer_key, _) = clean_contract(104);
+        let pre_gen = op_changed.ring.state_generation(&offer_key);
+
+        let op_clone = op_changed.clone();
+        let offer_task = tokio::spawn(async move {
+            cache_contract_locally(
+                &op_clone,
+                offer_key.id(),
+                offer_key,
+                WrappedState::new(vec![1u8; 32]),
+                Some(offer_c),
+                false,
+                crate::ring::HostingCause::TransitGet,
+                false,
+                crate::ring::DemandOrigin::TransitGet,
+            )
+            .await
+        });
+        // Let the offer pass `would_admit_offer` and enter the delayed PutQuery.
+        tokio::task::yield_now().await;
+        tokio::task::yield_now().await;
+
+        // Fill the cache with a subscribed incumbent while PutQuery is in flight.
+        let client_id = crate::client_events::ClientId::next();
+        op_changed
+            .ring
+            .add_client_subscription(sub_key.id(), client_id);
+        let _ = op_changed.ring.host_contract(
+            sub_key,
+            32,
+            crate::ring::AccessType::Get,
+            crate::ring::HostingCause::ClientGet,
+        );
+
+        tokio::time::advance(Duration::from_secs(2)).await;
+        let outcome = offer_task.await.unwrap();
+        assert!(!outcome.local_copy);
+        assert!(op_changed.ring.is_hosting_contract(&sub_key));
+        assert!(!op_changed.ring.is_hosting_contract(&offer_key));
+        tokio::task::yield_now().await;
+        assert_eq!(
+            recorded_evict_contracts(node_changed),
+            vec![(offer_key, pre_gen.saturating_add(1))],
+            "state_changed=true post-write decline must reclaim pre_write_gen + 1"
+        );
+
+        // Case 2: state_changed == false -> must NOT queue EvictContract.
+        let node_unchanged = "get-concurrent-decline-unchanged";
+        let (op_unchanged, _rx2, _peers2, _guards2, _store2) =
+            op_manager_with_peers_and_store(node_unchanged, 1).await;
+        op_unchanged.ring.set_hosting_budget_for_test(32);
+        slow_stores(node_unchanged, Duration::from_secs(1));
+        set_put_state_changed(node_unchanged, false);
+
+        let (_sub_c2, sub_key2, _) = clean_contract(105);
+        let (offer_c2, offer_key2, _) = clean_contract(106);
+
+        let op_clone2 = op_unchanged.clone();
+        let offer_task2 = tokio::spawn(async move {
+            cache_contract_locally(
+                &op_clone2,
+                offer_key2.id(),
+                offer_key2,
+                WrappedState::new(vec![2u8; 32]),
+                Some(offer_c2),
+                false,
+                crate::ring::HostingCause::TransitGet,
+                false,
+                crate::ring::DemandOrigin::TransitGet,
+            )
+            .await
+        });
+        tokio::task::yield_now().await;
+        tokio::task::yield_now().await;
+
+        let client_id2 = crate::client_events::ClientId::next();
+        op_unchanged
+            .ring
+            .add_client_subscription(sub_key2.id(), client_id2);
+        let _ = op_unchanged.ring.host_contract(
+            sub_key2,
+            32,
+            crate::ring::AccessType::Get,
+            crate::ring::HostingCause::ClientGet,
+        );
+
+        tokio::time::advance(Duration::from_secs(2)).await;
+        let outcome2 = offer_task2.await.unwrap();
+        assert!(!outcome2.local_copy);
+        tokio::task::yield_now().await;
+        assert!(
+            recorded_evict_contracts(node_unchanged).is_empty(),
+            "state_changed=false post-write decline must not queue EvictContract"
         );
     }
 }

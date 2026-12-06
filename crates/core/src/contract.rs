@@ -1104,14 +1104,14 @@ pub(crate) fn record_delegate_demand(
 /// `operations.rs`: a banned contract can neither receive new state via this
 /// node nor transmit new state via it.
 ///
-/// The delegate paths call the INTERNAL drivers — `start_sub_op_get` and
-/// `run_executor_subscribe` — rather than those client entry points, so they
+/// The delegate paths call the INTERNAL drivers — `start_delegate_sub_op_get`
+/// and `run_executor_subscribe` — rather than those client entry points, so they
 /// sat underneath the gate entirely. A delegate could originate GET, SUBSCRIBE
 /// and the UPDATE self-heal fetch for a contract this node has banned, which
 /// defeats the egress half of the invariant on a path the ban list cannot see.
 ///
-/// Applied at ADMISSION rather than inside the drivers: putting it in
-/// `start_sub_op_get` would reshape all of its callers, including the
+/// Applied at ADMISSION rather than inside the drivers: putting it in the
+/// sub-op GET driver would reshape repair callers, including the
 /// phantom-repair path that restores a hosting invariant, which this PR
 /// deliberately declines to do. Refusing at admission also means the delegate
 /// gets the ordinary refusal it already understands rather than a driver-level
@@ -1327,10 +1327,10 @@ where
 /// Both entry points are the node-internal ones that already exist and already
 /// take a bare `ContractInstanceId`, which is all a delegate has:
 ///
-/// * GET -> `start_sub_op_get(.., return_contract_code: true)`. The code is
-///   requested so the contract arrives complete and the full `ContractKey` can
-///   be formed locally, which is what makes the delegate's next operation on
-///   that contract an ordinary local hit.
+/// * GET -> `start_delegate_sub_op_get(.., return_contract_code: true)` (#6636).
+///   The code is requested so the contract arrives complete and the full
+///   `ContractKey` can be formed locally, which is what makes the delegate's
+///   next operation on that contract an ordinary local hit.
 /// * SUBSCRIBE -> `run_executor_subscribe`, which bootstraps the body,
 ///   registers demand and establishes the network subscription. NOT the client
 ///   `Get { subscribe: true }` path: that one needs a subscription listener
@@ -1381,7 +1381,7 @@ async fn run_contract_op_off_loop(
     use delegate_park::{ContractOpKind, ContractOpOutcome};
     match pending.kind {
         ContractOpKind::Get => {
-            let (_tx, rx) = crate::operations::get::op_ctx_task::start_sub_op_get(
+            let (_tx, rx) = crate::operations::get::op_ctx_task::start_delegate_sub_op_get(
                 &op_manager,
                 pending.contract_id,
                 /* return_contract_code */ true,
@@ -2328,7 +2328,17 @@ where
                             .fetch_contract(full_key, false)
                             .await
                         {
-                            Ok((state, _)) => state,
+                            Ok((Some(state), _)) => {
+                                // Local delegate read hit: count as genuine local
+                                // client demand in HostingCache (#6636).
+                                if let Some(op_manager) =
+                                    contract_handler.executor().op_manager_handle()
+                                {
+                                    op_manager.ring.touch_hosting(&full_key);
+                                }
+                                Some(state)
+                            }
+                            Ok((None, _)) => None,
                             Err(err) => {
                                 tracing::warn!(
                                     contract = %contract_id,
