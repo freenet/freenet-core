@@ -2265,6 +2265,46 @@ fn pipe_ends_are_counted_by_source_and_cause() {
     }
 }
 
+/// A stream sent on the path reports the path's congestion figures in its
+/// `transfer_completed`: quinn's smoothed RTT and window, the loss gate's
+/// windowed minimum RTT, and the packets the path sent and lost while the
+/// transfer ran (#6183: these were all null on QUIC).
+#[test]
+fn a_completed_quic_transfer_reports_the_paths_figures() {
+    run(
+        "quic-send-completed-figures",
+        QuicPathLimits::DEFAULT,
+        |mut rig| async move {
+            let sid = StreamId::next();
+            let total = 3 * FRAGMENT_PAYLOAD_SIZE;
+            rig.e
+                .conn
+                .outbound_stream_with_id(sid, bytes_of(total), None, None, None)
+                .await;
+            rig.path.settle(Duration::from_secs(1)).await;
+            rig.collect_tasks().await;
+            let figures = crate::transport::metrics::completed_figures_of(sid.0 as u64);
+            let [figures] = figures.as_slice() else {
+                panic!("one completed event, got {figures:?}");
+            };
+            let stats = rig.route.path().figures().expect("quinn is sound");
+            assert!(figures.final_srtt_ms.is_some(), "{figures:?}");
+            assert!(
+                figures.final_cwnd_bytes.is_some_and(|w| w > 0),
+                "{figures:?}"
+            );
+            let min = figures.min_rtt_ms.expect("the path's controller is a gate");
+            assert!(
+                u128::from(min) <= stats.srtt.as_millis() + 1,
+                "{figures:?} {stats:?}"
+            );
+            let sent = figures.sent_packets.expect("sent while it ran");
+            assert!(sent >= 3, "at least one packet a fragment: {figures:?}");
+            assert_eq!(figures.lost_packets, Some(0), "a clean link loses nothing");
+        },
+    );
+}
+
 #[test]
 fn stream_zstd_delivers_on_quic_and_falls_back_uncompressed_to_udp() {
     // 1. Live QUIC path with allow_zstd = true delivers compressed payload cleanly.

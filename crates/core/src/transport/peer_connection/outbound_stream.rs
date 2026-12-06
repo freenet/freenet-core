@@ -861,6 +861,8 @@ pub(super) async fn send_stream<S: super::super::Socket, T: TimeSource>(
         Some(end.rto_expiries),
         end.min_rtt_ms,
         Some(peak_flightsize.min(u32::MAX as usize) as u32),
+        None,
+        None,
         TransferDirection::Send,
         TransferTransport::Udp,
     );
@@ -1541,6 +1543,8 @@ where
         Some(end.rto_expiries),
         end.min_rtt_ms,
         Some(peak_flightsize.min(u32::MAX as usize) as u32),
+        None,
+        None,
         TransferDirection::Send,
         TransferTransport::Udp,
     );

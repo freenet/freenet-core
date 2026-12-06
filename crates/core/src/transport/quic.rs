@@ -1662,6 +1662,12 @@ impl QuicConnection {
     pub(crate) fn inner(&self) -> &quinn::Connection {
         &self.connection
     }
+
+    /// Whether quinn may be poisoned for this connection
+    /// ([`QuicCloser::quinn_may_be_poisoned`]): then nothing may call it.
+    pub(crate) fn quinn_may_be_poisoned(&self) -> bool {
+        self.closer.quinn_may_be_poisoned()
+    }
 }
 
 impl QuicConnection {

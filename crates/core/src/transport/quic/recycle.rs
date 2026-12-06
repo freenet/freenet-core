@@ -625,6 +625,17 @@ impl CappedCubic {
             .map(|gate| gate.verdicts())
     }
 
+    /// The loss gate's minimum RTT (its windowed minimum, the base it judges
+    /// queues against), if the wrapped controller is a gate with a sample.
+    pub(crate) fn gate_min_rtt(&self) -> Option<std::time::Duration> {
+        self.inner
+            .clone_box()
+            .into_any()
+            .downcast::<LossGate>()
+            .ok()
+            .and_then(|gate| gate.state.min_rtt())
+    }
+
     /// The loss gate inside, if the wrapped controller is one.
     #[cfg(test)]
     pub(crate) fn gate(&self) -> Option<Box<LossGate>> {

@@ -5785,6 +5785,36 @@ thread_local! {
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
+/// Test-only: the path figures a completed transfer reported.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CompletedFigures {
+    pub(crate) final_cwnd_bytes: Option<u32>,
+    pub(crate) final_srtt_ms: Option<u32>,
+    pub(crate) min_rtt_ms: Option<u32>,
+    pub(crate) lost_packets: Option<u64>,
+    pub(crate) sent_packets: Option<u64>,
+}
+
+#[cfg(test)]
+thread_local! {
+    static COMPLETED_TEST_LOG: std::cell::RefCell<Vec<(u64, CompletedFigures)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Test-only: the figures of `stream_id`'s completed transfer events emitted
+/// on this thread, in order.
+#[cfg(test)]
+pub(crate) fn completed_figures_of(stream_id: u64) -> Vec<CompletedFigures> {
+    COMPLETED_TEST_LOG.with(|log| {
+        log.borrow()
+            .iter()
+            .filter(|(id, _)| *id == stream_id)
+            .map(|(_, figures)| *figures)
+            .collect()
+    })
+}
+
 #[cfg(test)]
 fn note_transfer_event(stream_id: u64, event: &'static str, transport: TransferTransport) {
     TRANSFER_TEST_LOG.with(|log| log.borrow_mut().push((stream_id, event, transport)));
@@ -5821,11 +5851,26 @@ pub fn emit_transfer_completed(
     total_timeouts: Option<u32>,
     min_rtt_ms: Option<u32>,
     peak_flightsize_bytes: Option<u32>,
+    lost_packets: Option<u64>,
+    sent_packets: Option<u64>,
     direction: TransferDirection,
     transport: TransferTransport,
 ) {
     #[cfg(test)]
     note_transfer_event(stream_id, "transfer_completed", transport);
+    #[cfg(test)]
+    COMPLETED_TEST_LOG.with(|log| {
+        log.borrow_mut().push((
+            stream_id,
+            CompletedFigures {
+                final_cwnd_bytes,
+                final_srtt_ms,
+                min_rtt_ms,
+                lost_packets,
+                sent_packets,
+            },
+        ))
+    });
     let sender_guard = TRANSFER_EVENT_SENDER.read();
     if let Some(sender) = sender_guard.as_ref() {
         let event = TransferEvent::Completed {
@@ -5843,6 +5888,8 @@ pub fn emit_transfer_completed(
             total_timeouts,
             min_rtt_ms,
             peak_flightsize_bytes,
+            lost_packets,
+            sent_packets,
             direction,
             transport,
             timestamp: crate::tracing::telemetry::current_timestamp_ms(),

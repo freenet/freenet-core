@@ -34,7 +34,8 @@ use crate::transport::metrics::{
     PipeDropCause, emit_transfer_completed, emit_transfer_failed, emit_transfer_started,
 };
 use crate::transport::quic::path::{
-    BoundedSend, NextStep, NotOpened, QuicSendError, SendDeadlines, SendFailure, SendKind,
+    BoundedSend, NextStep, NotOpened, PathFigures, QuicSendError, SendDeadlines, SendFailure,
+    SendKind,
 };
 use crate::transport::quic::upgrade::data_route::DataRoute;
 use crate::transport::sent_packet_tracker::SentPacketTracker;
@@ -177,10 +178,18 @@ struct PathTransfer<T> {
     bytes: u64,
     time_source: T,
     started: Duration,
+    /// The path's figures when the transfer started, for its loss.
+    at_start: Option<PathFigures>,
 }
 
 impl<T: TimeSource> PathTransfer<T> {
-    fn start(stream_id: StreamId, remote_addr: SocketAddr, bytes: u64, time_source: T) -> Self {
+    fn start(
+        stream_id: StreamId,
+        remote_addr: SocketAddr,
+        bytes: u64,
+        time_source: T,
+        at_start: Option<PathFigures>,
+    ) -> Self {
         emit_transfer_started(
             stream_id.0 as u64,
             remote_addr,
@@ -195,6 +204,7 @@ impl<T: TimeSource> PathTransfer<T> {
             bytes,
             time_source,
             started,
+            at_start,
         }
     }
 
@@ -202,9 +212,20 @@ impl<T: TimeSource> PathTransfer<T> {
         self.time_source.now().saturating_sub(self.started)
     }
 
-    fn completed(self) -> OutboundStreamResult {
+    /// The transfer ended sent, with the path's figures `at_end`. Its event
+    /// carries the path's smoothed and minimum RTT and window at the end, and
+    /// the packets the path sent and lost while it ran (the path's, so
+    /// concurrent transfers on one path count the same packets).
+    fn completed(self, at_end: Option<PathFigures>) -> OutboundStreamResult {
         let elapsed = self.elapsed();
         let stream_id = self.stream_id.0 as u64;
+        let ms = |d: Duration| u32::try_from(d.as_millis()).unwrap_or(u32::MAX);
+        let during = self.at_start.zip(at_end).map(|(start, end)| {
+            (
+                end.sent_packets.saturating_sub(start.sent_packets),
+                end.lost_packets.saturating_sub(start.lost_packets),
+            )
+        });
         emit_transfer_completed(
             stream_id,
             self.remote_addr,
@@ -212,14 +233,16 @@ impl<T: TimeSource> PathTransfer<T> {
             elapsed.as_millis() as u64,
             self.bytes * 1000 / elapsed.as_millis().max(1) as u64,
             None,
+            at_end.map(|f| u32::try_from(f.cwnd).unwrap_or(u32::MAX)),
+            None,
+            at_end.map(|f| ms(f.srtt)),
             None,
             None,
             None,
+            at_end.and_then(|f| f.min_rtt).map(ms),
             None,
-            None,
-            None,
-            None,
-            None,
+            during.map(|(_, lost)| lost),
+            during.map(|(sent, _)| sent),
             TransferDirection::Send,
             TransferTransport::Quic,
         );
@@ -310,7 +333,13 @@ pub(super) async fn send_large_short_with<T: TimeSource>(
     time_source: T,
 ) -> OutboundStreamResult {
     let bytes = data.len() as u64;
-    let transfer = PathTransfer::start(stream_id, remote_addr, bytes, time_source);
+    let transfer = PathTransfer::start(
+        stream_id,
+        remote_addr,
+        bytes,
+        time_source,
+        route.path().figures(),
+    );
     let mut attempt = 0;
     let outcome = loop {
         let outcome = route
@@ -330,7 +359,7 @@ pub(super) async fn send_large_short_with<T: TimeSource>(
         false,
         route.clock().now_nanos(),
     ) {
-        NextStep::Done => transfer.completed(),
+        NextStep::Done => transfer.completed(route.path().figures()),
         NextStep::SendOnUdp => match udp {
             Some(udp) => {
                 let sent = udp.send_stream(stream_id, data, None, None, None).await;
@@ -398,7 +427,13 @@ pub(super) async fn send_stream_with<T: TimeSource>(
     let wire_bytes = compressed_wire
         .as_ref()
         .map_or(bytes, |buf| buf.len() as u64);
-    let transfer = PathTransfer::start(stream_id, remote_addr, wire_bytes, time_source);
+    let transfer = PathTransfer::start(
+        stream_id,
+        remote_addr,
+        wire_bytes,
+        time_source,
+        route.path().figures(),
+    );
     let mut attempt = 0;
     let outcome = loop {
         let outcome = if let Some(ref zstd_payload) = compressed_wire {
@@ -439,7 +474,7 @@ pub(super) async fn send_stream_with<T: TimeSource>(
     {
         NextStep::Done => {
             complete(completion_tx, stream_send_outcome(&outcome));
-            let result = transfer.completed();
+            let result = transfer.completed(route.path().figures());
             // Only invoke the delivery callback when the peer acknowledged the
             // full stream (`BoundedSend::Sent`), matching `StreamSendOutcome::Delivered`
             // and excluding `MaybeDelivered` where quinn may still have held bytes unsent.
@@ -516,7 +551,13 @@ pub(super) async fn pipe_stream_with<T: TimeSource>(
 ) -> OutboundStreamResult {
     let bytes = inbound_handle.total_bytes();
     let quic_fed = inbound_handle.is_quic_fed();
-    let transfer = PathTransfer::start(stream_id, remote_addr, bytes, time_source);
+    let transfer = PathTransfer::start(
+        stream_id,
+        remote_addr,
+        bytes,
+        time_source,
+        route.path().figures(),
+    );
     // Before chunk #1 opens the outbound QUIC stream, the downstream receiver
     // is not running its inter-fragment gap timer, so wait up to the source's
     // own `fragment_gap_limit` (`first_chunk_gap`). Once opened, clamp the
@@ -565,7 +606,7 @@ pub(super) async fn pipe_stream_with<T: TimeSource>(
     record_pipe_end(&route, quic_fed, &outcome, stalled, step);
     match step {
         NextStep::Done => {
-            let result = transfer.completed();
+            let result = transfer.completed(route.path().figures());
             // Only invoke the delivery callback when the peer acknowledged the
             // piped stream (`BoundedSend::Sent`), matching `PipeEnd::Sent` and
             // excluding `MaybeDelivered`.

@@ -1855,6 +1855,13 @@ pub enum TransferEvent {
         /// Largest bytes in flight on the connection when this stream
         /// admitted a fragment.
         peak_flightsize_bytes: Option<u32>,
+        /// Packets the connection lost while the transfer ran (QUIC: the
+        /// path's quinn `lost_packets` delta; concurrent transfers on one
+        /// path count the same packets). `None` on UDP.
+        lost_packets: Option<u64>,
+        /// Packets the connection sent while the transfer ran, the
+        /// denominator of `lost_packets`. `None` on UDP.
+        sent_packets: Option<u64>,
         /// Whether we were sending or receiving.
         direction: TransferDirection,
         /// Which transport carried it.

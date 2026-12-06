@@ -966,6 +966,16 @@ impl Drop for QuicPath {
     }
 }
 
+/// A path's congestion figures at one moment ([`QuicPath::figures`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PathFigures {
+    pub(crate) srtt: Duration,
+    pub(crate) min_rtt: Option<Duration>,
+    pub(crate) cwnd: u64,
+    pub(crate) sent_packets: u64,
+    pub(crate) lost_packets: u64,
+}
+
 impl QuicPath {
     /// A path over `connection` with the default limits and a budget of its
     /// own. Tests only; nodes must use [`Self::with_budget`]. `time` drives
@@ -1373,6 +1383,32 @@ impl QuicPath {
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn peer_key(&self) -> &PeerKey {
         self.connection.peer_key()
+    }
+
+    /// The path's congestion figures now, for a transfer's telemetry
+    /// (`peer_connection::quic_send`): quinn's smoothed RTT, window and
+    /// packet counts, and the loss gate's windowed minimum RTT (`None` when
+    /// the controller has no gate). `None` once quinn may be poisoned (a
+    /// panic in its driver), when nothing more may call it.
+    pub(crate) fn figures(&self) -> Option<PathFigures> {
+        if self.connection.quinn_may_be_poisoned() {
+            return None;
+        }
+        let connection = self.connection.inner();
+        let path = connection.stats().path;
+        let min_rtt = connection
+            .congestion_state()
+            .into_any()
+            .downcast::<recycle::CappedCubic>()
+            .ok()
+            .and_then(|capped| capped.gate_min_rtt());
+        Some(PathFigures {
+            srtt: path.rtt,
+            min_rtt,
+            cwnd: path.cwnd,
+            sent_packets: path.sent_packets,
+            lost_packets: path.lost_packets,
+        })
     }
 
     /// The receive side's counters.

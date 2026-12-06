@@ -484,6 +484,7 @@ impl GateState {
 
     /// A loss of `lost_bytes`, the last of them sent at `sent`; returns
     /// whether it counts as congestion.
+    #[cfg(test)]
     pub(crate) fn on_loss(
         &mut self,
         now: Instant,
@@ -522,6 +523,7 @@ impl GateState {
     /// The queue the path shows: the smallest RTT sample over this round and
     /// the last, without the peer's acknowledgement delay, less the minimum
     /// RTT.
+    #[cfg(test)]
     pub(crate) fn queue(&self) -> Option<Duration> {
         Some(
             self.near_round()?
@@ -540,6 +542,7 @@ impl GateState {
     /// The queue around `sent`: the smallest RTT of the packets sent near it
     /// (see the module docs), without the peer's acknowledgement delay, less
     /// the minimum RTT. `None` when no span near it is kept.
+    #[cfg(test)]
     pub(crate) fn queue_at(&self, sent: Instant) -> Option<Duration> {
         Some(
             self.near_at(sent)?

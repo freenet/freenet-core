@@ -916,7 +916,7 @@ fn the_estimate_is_counted_for_queue_and_ignored_verdicts() {
     let rtt = 100 * MS;
     let (now, last) = steady(&mut gate, start, rtt, Duration::ZERO, 4, 40);
     let counts = GateVerdicts::default();
-    let mut record = |judged: (Verdict, Option<Estimate>)| counts.record(judged.0, judged.1);
+    let record = |judged: (Verdict, Option<Estimate>)| counts.record(judged.0, judged.1);
     let ignored = gate.on_loss_judged(now, last, 1200, false);
     assert_eq!(ignored.0, Verdict::Ignored);
     let estimate = ignored.1.expect("judged by the queue");
