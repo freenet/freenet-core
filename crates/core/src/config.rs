@@ -233,19 +233,10 @@ pub struct ConfigArgs {
     #[arg(long, env = "MAX_HOSTING_DISK")]
     pub max_hosting_disk: Option<u64>,
 
-    /// Fraction (0.0 to 1.0) of this node's memory limit that hosted contracts
-    /// may hold in RAM (mainly the summaries neighbours send so the node can
-    /// keep each hosted contract up to date). The limit is physical RAM (or a
-    /// smaller cgroup / systemd `MemoryMax` limit) on every node, desktop peers
-    /// included. The budget is never below 64 MiB. Past it, the node stops
-    /// hosting its least-demanded contracts. A separate axis from
-    /// `--max-hosting-storage`, which bounds state bytes on disk. Default:
-    /// 0.125.
-    // Internal (#5647): before #5647 this was a share of LIVE spare memory added
-    // to current RSS, applied to a count-based estimate; a persisted
-    // non-default value now means a share of the whole limit. The 1/8 default
-    // matches this codebase's other RAM-scaled budgets.
-    #[arg(long, env = "HOSTING_MEM_SHARE")]
+    /// Deprecated no-op retained for 2 releases while `--hosting-mem-share` is
+    /// retired (#6636). Ignored when set; resident hosting memory is sized
+    /// automatically at 1/8 of the host/cgroup memory limit.
+    #[arg(long, env = "HOSTING_MEM_SHARE", hide = true)]
     pub hosting_mem_share: Option<f64>,
 
     /// Per-user secret-storage quota in bytes, for hosted mode. Limits the total
@@ -10281,16 +10272,16 @@ shutdown-drain-secs = 42
         // Reference the constants rather than hardcoded byte values so this test
         // never drifts from the clamp.
         let min = crate::ring::MIN_DEFAULT_HOSTING_BUDGET_BYTES;
-        let max = crate::ring::MAX_DEFAULT_HOSTING_BUDGET_BYTES;
+        let max = crate::ring::DEFAULT_MAX_HOSTING_DISK_BYTES;
         assert_eq!(
             cfg.max_hosting_storage,
             crate::ring::default_hosting_budget_bytes(),
             "default max_hosting_storage should resolve to the hosting cache's \
-             single-source-of-truth RAM-scaled default budget"
+             single-source-of-truth disk-sized default budget"
         );
         assert!(
             (min..=max).contains(&cfg.max_hosting_storage),
-            "default budget {} must be within the [{min}, {max}] clamp",
+            "default budget {} must be within the [{min}, {max}] range",
             cfg.max_hosting_storage
         );
     }

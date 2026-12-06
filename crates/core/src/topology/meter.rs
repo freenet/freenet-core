@@ -257,6 +257,7 @@ impl Meter {
     /// attribution-meter map three times under the topology read lock (#4903
     /// review perf). One pass amortizes the scan; the per-source windowing and
     /// the SUSTAINED continuous-run gate are identical to the single-axis form.
+    #[cfg(test)]
     pub(crate) fn contract_cost_rates_multi(
         &self,
         resources: &[ResourceType],
@@ -289,6 +290,49 @@ impl Meter {
                     if windowed.activity_span >= sustained_min_span {
                         results[i].1.insert(*id, per_second);
                     }
+                }
+            }
+        }
+        results
+    }
+
+    /// Unfiltered multi-axis contract cost-rate read for the unified hosting
+    /// decision (#6636).
+    ///
+    /// Unlike [`Self::contract_cost_rates_multi`] (which suppressed contracts
+    /// with `activity_span < min_window / 2` for the legacy `#4861` share
+    /// trigger), this reports every contract with a positive windowed rate so
+    /// the unified solver sees accurate per-contract resource consumption while
+    /// still amortizing single bursts over `min_window`.
+    pub(crate) fn contract_cost_rates_unfiltered_multi(
+        &self,
+        resources: &[ResourceType],
+        at_time: Instant,
+        min_window: Duration,
+    ) -> Vec<(f64, std::collections::HashMap<ContractInstanceId, f64>)> {
+        let mut results: Vec<(f64, std::collections::HashMap<ContractInstanceId, f64>)> = resources
+            .iter()
+            .map(|_| (0.0_f64, std::collections::HashMap::new()))
+            .collect();
+        if resources.is_empty() {
+            return results;
+        }
+        for entry in self.attribution_meters.iter() {
+            let AttributionSource::Contract(id) = entry.key() else {
+                continue;
+            };
+            let source_map = &entry.value().map;
+            for (i, resource) in resources.iter().enumerate() {
+                let Some(avg) = source_map.get(resource) else {
+                    continue;
+                };
+                let Some(windowed) = avg.windowed_rate(at_time, min_window) else {
+                    continue;
+                };
+                let per_second = windowed.rate.per_second();
+                if per_second.is_finite() && per_second > 0.0 {
+                    results[i].0 += per_second;
+                    results[i].1.insert(*id, per_second);
                 }
             }
         }

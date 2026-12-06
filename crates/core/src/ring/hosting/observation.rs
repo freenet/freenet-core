@@ -50,47 +50,56 @@ pub fn distance_bucket(distance: f64) -> usize {
     DISTANCE_BUCKET_COUNT - 1
 }
 
-/// Reason a hosted contract was evicted.
+use super::decision::ResourceAxis;
+
+/// Primary binding resource axis that drove a unified hosting eviction (#6636).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EvictionObservationReason {
-    /// Evicted because state bytes exceeded the state budget.
-    StateBudget,
-    /// Evicted because resident overhead exceeded the resident memory budget.
-    ResidentBudget,
-    /// Evicted while both state and resident budgets were simultaneously exceeded.
-    BothBudgets,
-    /// Evicted by the `#4861` sustained cost-pressure sweep.
-    CostPressure,
-    /// Evicted by the idle-TTL sweep after closer-co-host quorum confirmation.
-    IdleTtl,
-    /// Evicted under `MemoryPressure::Overflow` (OOM valve).
-    OomValve,
+    /// Evicted while disk/state bytes was the dominant overloaded resource axis.
+    DiskBytes,
+    /// Evicted while resident memory overhead was the dominant overloaded axis.
+    ResidentMemBytes,
+    /// Evicted while update execution CPU rate was the dominant overloaded axis.
+    UpdateCpuMicrosPerSec,
+    /// Evicted while broadcast fan-out bandwidth rate was the dominant overloaded axis.
+    FanoutBandwidthBytesPerSec,
+    /// Evicted while broadcast update message rate was the dominant overloaded axis.
+    UpdateMsgRatePerSec,
 }
 
 impl EvictionObservationReason {
-    pub const COUNT: usize = 6;
+    pub const COUNT: usize = 5;
+
+    #[inline]
+    pub const fn from_axis(axis: ResourceAxis) -> Self {
+        match axis {
+            ResourceAxis::DiskBytes => Self::DiskBytes,
+            ResourceAxis::ResidentMemBytes => Self::ResidentMemBytes,
+            ResourceAxis::UpdateCpuMicrosPerSec => Self::UpdateCpuMicrosPerSec,
+            ResourceAxis::FanoutBandwidthBytesPerSec => Self::FanoutBandwidthBytesPerSec,
+            ResourceAxis::UpdateMsgRatePerSec => Self::UpdateMsgRatePerSec,
+        }
+    }
 
     #[inline]
     pub const fn index(self) -> usize {
         match self {
-            Self::StateBudget => 0,
-            Self::ResidentBudget => 1,
-            Self::BothBudgets => 2,
-            Self::CostPressure => 3,
-            Self::IdleTtl => 4,
-            Self::OomValve => 5,
+            Self::DiskBytes => 0,
+            Self::ResidentMemBytes => 1,
+            Self::UpdateCpuMicrosPerSec => 2,
+            Self::FanoutBandwidthBytesPerSec => 3,
+            Self::UpdateMsgRatePerSec => 4,
         }
     }
 
     #[inline]
     pub const fn as_str(self) -> &'static str {
         match self {
-            Self::StateBudget => "state_budget",
-            Self::ResidentBudget => "resident_budget",
-            Self::BothBudgets => "both_budgets",
-            Self::CostPressure => "cost_pressure",
-            Self::IdleTtl => "idle_ttl",
-            Self::OomValve => "oom_valve",
+            Self::DiskBytes => "disk_bytes",
+            Self::ResidentMemBytes => "resident_mem_bytes",
+            Self::UpdateCpuMicrosPerSec => "update_cpu_us_s",
+            Self::FanoutBandwidthBytesPerSec => "fanout_bw_bytes_s",
+            Self::UpdateMsgRatePerSec => "update_msgs_s",
         }
     }
 }
@@ -252,6 +261,12 @@ impl HostingObservations {
         self.offer_declined_total = self.offer_declined_total.saturating_add(1);
     }
 
+    /// Snapshot the current `!was_hosted` distance-bucket aggregates.
+    #[inline]
+    pub fn unhosted_buckets(&self) -> [DistanceBucketStats; DISTANCE_BUCKET_COUNT] {
+        self.unhosted_forwarded_get_buckets
+    }
+
     /// Snapshot current aggregates and bounded recent event buffers.
     pub fn snapshot(&self) -> HostingObservationSnapshot {
         HostingObservationSnapshot {
@@ -275,7 +290,7 @@ mod tests {
             obs.record_eviction(EvictionObservation {
                 key_prefix: [(i & 0xff) as u8, 0, 0, 0],
                 ring_distance: Some(0.05),
-                reason: EvictionObservationReason::StateBudget,
+                reason: EvictionObservationReason::DiskBytes,
                 size_bytes: 1024,
                 age_secs: i as u64,
                 read_count: 1,
@@ -293,7 +308,7 @@ mod tests {
             "oldest entries beyond cap must be dropped FIFO"
         );
         assert_eq!(
-            snap.evictions_by_reason[EvictionObservationReason::StateBudget.index()],
+            snap.evictions_by_reason[EvictionObservationReason::DiskBytes.index()],
             (MAX_EVICTION_OBSERVATIONS + 25) as u64
         );
     }

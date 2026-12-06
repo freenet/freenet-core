@@ -598,11 +598,17 @@ impl NodeP2P {
             let ring = ring.clone();
             move || ring.dashboard_subscription_snapshot()
         }));
-        // Same pattern for the per-contract governance snapshot —
-        // dashboard reads live state from the GovernanceManager
-        // populated by the meter and HostingManager wiring.
-        super::network_status::set_governance_provider(std::sync::Arc::new(move || {
-            ring.dashboard_governance_snapshot()
+        let unified_ring = self.op_manager.ring.clone();
+        super::network_status::set_unified_hosting_provider(std::sync::Arc::new(move || {
+            let diag = unified_ring.unified_hosting_diagnostics();
+            let obs = unified_ring.hosting_observation_snapshot();
+            super::network_status::OtelUnifiedHostingSnapshot {
+                shadow_prices: diag.shadow_prices,
+                evictions_by_axis: diag.evictions_by_axis,
+                offer_declined_total: obs.offer_declined_total,
+                alt_retrievability_samples: diag.alt_retrievability_samples,
+                alt_retrievability_skill: diag.alt_retrievability_skill,
+            }
         }));
         // Same pattern for the contract ban list (#4302) — dashboard
         // reads the canonical `Ring::contract_ban_list` so the count

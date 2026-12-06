@@ -3210,10 +3210,6 @@ mod tests {
                 "clamp inside the hosting state-byte budget, on the consumer side",
             ),
             (
-                "MAX_DEFAULT_HOSTING_BUDGET_BYTES",
-                "clamp inside the hosting state-byte budget, on the consumer side",
-            ),
-            (
                 "LEGACY_FLAT_HOSTING_BUDGET_BYTES",
                 "migration sentinel for a pre-A2 pinned hosting budget (#4565), not a \
                  budget this node declares",

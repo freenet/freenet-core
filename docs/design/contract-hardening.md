@@ -1,5 +1,7 @@
 # Freenet Contract Hardening Plan
 
+> **Historical note (#6636):** The dormant MAD-based per-contract governance reaper (`GovernanceManager` / `contract/governance.rs` / `governance.rs`) described below was removed once the unified 5-axis hosting decision (`docs/design/hosting-eviction.md`) superseded it for CPU, fan-out bandwidth, and message-rate shedding. Front-line hardening mechanisms (`UpdateRateLimiter`, `ContractMergeBudget`, `MergeFailureBackoff`, `ResyncRateLimiter`, `ContractBanList` for operator bans) remain active.
+
 > Draft for review · 2026-05-25 · context: tonight's `4PjqN5…` incident PRs (#4253, #4231, #4252, #4212)
 
 ## Design principle: dashboard reflects back-end, not the other way around

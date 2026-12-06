@@ -415,18 +415,6 @@ pub struct NodeConfig {
     /// Default: `Some(3)` in production.
     #[serde(default)]
     pub(crate) relay_ready_connections: Option<usize>,
-    /// Test-only override for the governance manager's configuration.
-    /// Lets simulation tests compress the production minute-to-hour
-    /// timescales and lower `min_samples` so the rate-limit → MAD →
-    /// evict → ban chain can be exercised within a paused-time sim.
-    /// `None` in production (and never serialized — `#[serde(skip)]`),
-    /// where `GovernanceConfig::default()` is used. See issue #4301.
-    ///
-    /// Not cfg-gated: `node::testing_impl` (which sets this) is compiled
-    /// unconditionally, so the field must exist in every build. The
-    /// `Option` is simply always `None` outside tests.
-    #[serde(skip)]
-    pub(crate) governance_config_override: Option<crate::contract::governance::GovernanceConfig>,
     /// Test-only override for the summary-first PUT probe version floor
     /// (`SUMMARY_FIRST_PUT_MIN_VERSION`). Threaded exactly like
     /// `subscribe_hint_floor_override` above: consulted as
@@ -1012,7 +1000,6 @@ impl NodeConfig {
             } else {
                 Some(3) // Production: require 3 relay-ready upstream peers
             },
-            governance_config_override: None,
             summary_first_put_floor_override: None,
             hash_first_summaries_floor_override: None,
             ack_version_floor_override: None,

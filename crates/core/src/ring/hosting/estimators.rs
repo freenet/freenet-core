@@ -1,0 +1,511 @@
+//! Online statistical estimators for the unified hosting decision (#6636).
+//!
+//! Two components derive a contract's expected retrievability loss if evicted:
+//!
+//! 1. **Discounted Gamma-Poisson read-rate estimator** ([`ReadRateState`],
+//!    [`ReadRatePriors`]): tracks exponentially discounted client/delegate and
+//!    transit read rates with half-life `H = 4 days` (validated in deterministic
+//!    simulation to achieve 99.1%-99.7% of the exact fractional LP upper bound
+//!    while avoiding 7d-untouched durability collapse). Online negative-binomial
+//!    method-of-moments (MoM) estimates empirical-Bayes prior strength from the
+//!    hosted set, shrinking smoothly toward shipped cold-start priors when sample
+//!    size is small or variance is degenerate.
+//!
+//! 2. **Monotone PAV alternative-retrievability estimator**
+//!    ([`AltRetrievabilityEstimator`]): fits a monotone non-decreasing curve
+//!    `P_alt(d) = P(GET succeeds | !hosted locally, ring_distance = d)` from
+//!    unbiased `!was_hosted` forwarded-GET observations using the shared
+//!    linear-time weighted PAV solver (`crate::router::PavCurve`) and evaluates
+//!    prequential Brier skill via `crate::router::SkillTracker`.
+
+use std::time::Duration;
+
+use crate::ring::hosting::observation::{
+    DISTANCE_BUCKET_COUNT, DISTANCE_BUCKET_UPPER_BOUNDS, DistanceBucketStats, ForwardedGetOutcome,
+};
+use crate::router::{PavBlock, PavCurve, SkillTracker};
+
+/// Exponential discount half-life for read-rate estimation (4 days in seconds).
+pub const READ_RATE_HALF_LIFE_SECS: f64 = 4.0 * 24.0 * 3600.0;
+
+/// Exponential decay constant `ln(2) / H` in `1 / seconds`.
+pub const READ_RATE_DECAY_PER_SEC: f64 = std::f64::consts::LN_2 / READ_RATE_HALF_LIFE_SECS;
+
+/// Discounted effective horizon `1 / decay = H / ln(2)` (~5.77 days) in seconds.
+pub const READ_RATE_EFFECTIVE_HORIZON_SECS: f64 = 1.0 / READ_RATE_DECAY_PER_SEC;
+
+/// Shipped cold-start Gamma prior shape for local client+delegate reads.
+pub const DEFAULT_CLIENT_PRIOR_ALPHA: f64 = 0.25;
+/// Shipped cold-start Gamma prior exposure (4 days in seconds) for local client+delegate reads.
+pub const DEFAULT_CLIENT_PRIOR_BETA_SECS: f64 = 4.0 * 24.0 * 3600.0;
+
+/// Shipped cold-start Gamma prior shape for forwarded transit reads.
+pub const DEFAULT_TRANSIT_PRIOR_ALPHA: f64 = 0.35;
+/// Shipped cold-start Gamma prior exposure (3 days in seconds) for forwarded transit reads.
+pub const DEFAULT_TRANSIT_PRIOR_BETA_SECS: f64 = 3.0 * 24.0 * 3600.0;
+
+/// Minimum hosted-set contracts before online MoM prior adaptation blends in.
+const MIN_CONTRACTS_FOR_MOM_PRIOR: usize = 16;
+
+/// Prior pseudo-count weight (in contracts) anchoring online MoM prior estimates
+/// to the shipped cold-start priors so small or sparse caches remain stable.
+const MOM_PRIOR_SHRINKAGE_CONTRACTS: f64 = 32.0;
+
+/// Bounds on online-adapted Gamma prior shape `alpha_0`.
+const MIN_PRIOR_ALPHA: f64 = 0.05;
+const MAX_PRIOR_ALPHA: f64 = 4.0;
+
+/// Bounds on online-adapted Gamma prior exposure `beta_0` (1 hour to 30 days).
+const MIN_PRIOR_BETA_SECS: f64 = 3600.0;
+const MAX_PRIOR_BETA_SECS: f64 = 30.0 * 24.0 * 3600.0;
+
+/// Minimum `!was_hosted` forwarded-GET samples before PAV overrides cold-start prior.
+pub const MIN_ALT_RETRIEVABILITY_SAMPLES: u64 = 24;
+
+/// Prior pseudo-count per distance bucket anchoring `P_alt(d)` to the monotone
+/// cold-start curve when empirical observations in a bucket are sparse.
+const ALT_PRIOR_PSEUDO_COUNT_PER_BUCKET: f64 = 6.0;
+
+/// Lower/upper probability clamps so `1 - P_alt(d)` never vanishes or explodes.
+const MIN_ALT_RETRIEVABILITY_PROB: f64 = 0.02;
+const MAX_ALT_RETRIEVABILITY_PROB: f64 = 0.98;
+
+/// Midpoints of the 8 fixed ring-distance buckets (`DISTANCE_BUCKET_UPPER_BOUNDS`).
+const DISTANCE_BUCKET_MIDPOINTS: [f64; DISTANCE_BUCKET_COUNT] = [
+    0.0025, // (0.000, 0.005]
+    0.0100, // (0.005, 0.015]
+    0.0225, // (0.015, 0.030]
+    0.0450, // (0.030, 0.060]
+    0.0800, // (0.060, 0.100]
+    0.1500, // (0.100, 0.200]
+    0.2750, // (0.200, 0.350]
+    0.4250, // (0.350, 0.500]
+];
+
+/// Empirical-Bayes Gamma(`alpha`, `beta`) priors for client and transit read rates
+/// (rates in reads per second, exposure `beta` in seconds).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ReadRatePriors {
+    /// Gamma shape parameter for client + delegate reads.
+    pub client_alpha: f64,
+    /// Gamma rate (exposure in seconds) parameter for client + delegate reads.
+    pub client_beta_secs: f64,
+    /// Gamma shape parameter for forwarded transit reads.
+    pub transit_alpha: f64,
+    /// Gamma rate (exposure in seconds) parameter for forwarded transit reads.
+    pub transit_beta_secs: f64,
+}
+
+impl Default for ReadRatePriors {
+    fn default() -> Self {
+        Self {
+            client_alpha: DEFAULT_CLIENT_PRIOR_ALPHA,
+            client_beta_secs: DEFAULT_CLIENT_PRIOR_BETA_SECS,
+            transit_alpha: DEFAULT_TRANSIT_PRIOR_ALPHA,
+            transit_beta_secs: DEFAULT_TRANSIT_PRIOR_BETA_SECS,
+        }
+    }
+}
+
+impl ReadRatePriors {
+    /// Fit online Negative-Binomial method-of-moments (MoM) Gamma priors across
+    /// the current hosted set, shrinking smoothly toward [`Self::default`].
+    ///
+    /// Each observation is `(discounted_client_reads, discounted_transit_reads,
+    /// discounted_exposure_secs)` from a hosted contract.
+    pub fn fit_online_mom(samples: impl Iterator<Item = (f64, f64, f64)>) -> Self {
+        let mut client_obs: Vec<(f64, f64)> = Vec::new();
+        let mut transit_obs: Vec<(f64, f64)> = Vec::new();
+        for (c_reads, t_reads, exposure) in samples {
+            if exposure.is_finite() && exposure > 1.0 {
+                if c_reads.is_finite() && c_reads >= 0.0 {
+                    client_obs.push((c_reads, exposure));
+                }
+                if t_reads.is_finite() && t_reads >= 0.0 {
+                    transit_obs.push((t_reads, exposure));
+                }
+            }
+        }
+        let defaults = Self::default();
+        let (client_alpha, client_beta_secs) = fit_single_channel_mom(
+            &client_obs,
+            defaults.client_alpha,
+            defaults.client_beta_secs,
+        );
+        let (transit_alpha, transit_beta_secs) = fit_single_channel_mom(
+            &transit_obs,
+            defaults.transit_alpha,
+            defaults.transit_beta_secs,
+        );
+        Self {
+            client_alpha,
+            client_beta_secs,
+            transit_alpha,
+            transit_beta_secs,
+        }
+    }
+}
+
+/// Method-of-moments estimator for a Gamma-Poisson (Negative Binomial) mixture
+/// with heterogeneous exposures `t_i`, shrunk toward `(default_alpha, default_beta)`.
+///
+/// For `Y_i | lambda_i ~ Poisson(lambda_i * t_i)` and `lambda_i ~ Gamma(alpha, beta)`:
+/// - `E[Y_i] = mu * t_i` where `mu = alpha / beta`
+/// - `Var(Y_i) = mu * t_i + (mu^2 / alpha) * t_i^2`
+///
+/// Hence `mu_hat = sum(Y_i) / sum(t_i)` and
+/// `overdisp = sum((Y_i - mu_hat * t_i)^2 - mu_hat * t_i) / sum(t_i^2)` estimates
+/// `Var(lambda) = mu^2 / alpha`, yielding `alpha_hat = mu_hat^2 / overdisp` and
+/// `beta_hat = alpha_hat / mu_hat`.
+fn fit_single_channel_mom(obs: &[(f64, f64)], default_alpha: f64, default_beta: f64) -> (f64, f64) {
+    let n = obs.len();
+    if n < MIN_CONTRACTS_FOR_MOM_PRIOR {
+        return (default_alpha, default_beta);
+    }
+    let mut sum_y = 0.0;
+    let mut sum_t = 0.0;
+    let mut sum_t2 = 0.0;
+    for &(y, t) in obs {
+        sum_y += y;
+        sum_t += t;
+        sum_t2 += t * t;
+    }
+    if sum_t <= 0.0 || sum_t2 <= 0.0 || sum_y <= 0.0 {
+        return (default_alpha, default_beta);
+    }
+    let mu_hat = sum_y / sum_t;
+    let mut excess_var_num = 0.0;
+    for &(y, t) in obs {
+        let expected = mu_hat * t;
+        let diff = y - expected;
+        excess_var_num += diff * diff - expected;
+    }
+    let var_lambda = excess_var_num / sum_t2;
+    let raw_alpha = if var_lambda > 1e-18 {
+        (mu_hat * mu_hat / var_lambda).clamp(MIN_PRIOR_ALPHA, MAX_PRIOR_ALPHA)
+    } else {
+        default_alpha
+    };
+    let raw_beta = (raw_alpha / mu_hat).clamp(MIN_PRIOR_BETA_SECS, MAX_PRIOR_BETA_SECS);
+
+    let w = (n as f64) / (n as f64 + MOM_PRIOR_SHRINKAGE_CONTRACTS);
+    let alpha = ((1.0 - w) * default_alpha + w * raw_alpha).clamp(MIN_PRIOR_ALPHA, MAX_PRIOR_ALPHA);
+    let beta =
+        ((1.0 - w) * default_beta + w * raw_beta).clamp(MIN_PRIOR_BETA_SECS, MAX_PRIOR_BETA_SECS);
+    (alpha, beta)
+}
+
+/// Per-contract discounted Gamma-Poisson read-rate sufficient statistics.
+///
+/// Tracks exponentially decayed client+delegate read counts, transit read
+/// counts, and effective exposure time (in seconds) with half-life `H = 4d`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ReadRateState {
+    /// Discounted count of local client + delegate reads.
+    pub discounted_client_reads: f64,
+    /// Discounted count of forwarded transit reads.
+    pub discounted_transit_reads: f64,
+    /// Discounted exposure window in seconds (bounded by `1 / decay`).
+    pub discounted_exposure_secs: f64,
+}
+
+impl Default for ReadRateState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ReadRateState {
+    /// Fresh contract with zero discounted reads and zero exposure.
+    pub const fn new() -> Self {
+        Self {
+            discounted_client_reads: 0.0,
+            discounted_transit_reads: 0.0,
+            discounted_exposure_secs: 0.0,
+        }
+    }
+
+    /// Seed from persisted startup metadata `(read_count, age)` conservatively.
+    pub fn from_restored(read_count: u32, age: Duration) -> Self {
+        let dt = age.as_secs_f64().max(0.0);
+        let decay = (-READ_RATE_DECAY_PER_SEC * dt).exp();
+        let exposure = (1.0 - decay) * READ_RATE_EFFECTIVE_HORIZON_SECS;
+        // Persisted metadata does not distinguish client vs transit reads; split
+        // evenly after discounting by age.
+        let decayed_reads = (read_count as f64) * decay.sqrt();
+        Self {
+            discounted_client_reads: 0.5 * decayed_reads,
+            discounted_transit_reads: 0.5 * decayed_reads,
+            discounted_exposure_secs: exposure,
+        }
+    }
+
+    /// Advance the discounted statistics by elapsed time `dt` without mutating `self`.
+    pub fn decayed(&self, dt: Duration) -> Self {
+        let dt_secs = dt.as_secs_f64();
+        if !dt_secs.is_finite() || dt_secs <= 0.0 {
+            return *self;
+        }
+        let w = (-READ_RATE_DECAY_PER_SEC * dt_secs).exp();
+        let gained_exposure = (1.0 - w) * READ_RATE_EFFECTIVE_HORIZON_SECS;
+        Self {
+            discounted_client_reads: self.discounted_client_reads * w,
+            discounted_transit_reads: self.discounted_transit_reads * w,
+            discounted_exposure_secs: (self.discounted_exposure_secs * w + gained_exposure)
+                .min(READ_RATE_EFFECTIVE_HORIZON_SECS),
+        }
+    }
+
+    /// Decay in place by `dt` and optionally add one client or transit read.
+    pub fn observe(&mut self, dt: Duration, client_read: bool, transit_read: bool) {
+        *self = self.decayed(dt);
+        if client_read {
+            self.discounted_client_reads += 1.0;
+        }
+        if transit_read {
+            self.discounted_transit_reads += 1.0;
+        }
+    }
+
+    /// Posterior mean total read rate `E[lambda_client + lambda_transit]` (reads/sec)
+    /// evaluated after `dt` elapsed since last update.
+    pub fn expected_read_rate_per_sec(&self, dt: Duration, priors: &ReadRatePriors) -> f64 {
+        let s = self.decayed(dt);
+        let client_rate = (priors.client_alpha + s.discounted_client_reads)
+            / (priors.client_beta_secs + s.discounted_exposure_secs);
+        let transit_rate = (priors.transit_alpha + s.discounted_transit_reads)
+            / (priors.transit_beta_secs + s.discounted_exposure_secs);
+        (client_rate + transit_rate).max(0.0)
+    }
+
+    /// Posterior mean read rate for a brand-new contract offered before any reads.
+    pub fn cold_start_rate_per_sec(priors: &ReadRatePriors) -> f64 {
+        (priors.client_alpha / priors.client_beta_secs)
+            + (priors.transit_alpha / priors.transit_beta_secs)
+    }
+}
+
+/// Monotone cold-start prior `P_prior(d)` for alternative retrievability.
+///
+/// Smoothly increases from `0.15` at `d = 0.0` (this node is right on the key,
+/// so evicting hurts most) to `0.85` at `d = 0.5` (far from key; closer home
+/// nodes hold the contract).
+#[inline]
+pub fn cold_start_alt_retrievability(distance: f64) -> f64 {
+    let d = if distance.is_finite() {
+        distance.clamp(0.0, 0.5)
+    } else {
+        0.5
+    };
+    // Concave ramp: rises rapidly once outside the local neighborhood (d > 0.05).
+    let frac = (d / 0.5).sqrt();
+    (0.15 + 0.70 * frac).clamp(MIN_ALT_RETRIEVABILITY_PROB, MAX_ALT_RETRIEVABILITY_PROB)
+}
+
+/// Monotone non-decreasing PAV estimator for `P_alt(d) = P(GET succeeds | !hosted, d)`
+/// with prequential Brier skill tracking via `crate::router::SkillTracker`.
+#[derive(Debug, Clone)]
+pub struct AltRetrievabilityEstimator {
+    /// Latest monotone PAV curve fitted from distance-bucket aggregates.
+    curve: Option<PavCurve>,
+    /// Total `!was_hosted` observations seen.
+    sample_count: u64,
+    /// Prequential Brier skill tracker (updated BEFORE each observation folds in).
+    skill: SkillTracker,
+}
+
+impl Default for AltRetrievabilityEstimator {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl AltRetrievabilityEstimator {
+    /// Construct a cold-start estimator with no empirical curve yet.
+    pub fn new() -> Self {
+        Self {
+            curve: None,
+            sample_count: 0,
+            skill: SkillTracker::new(),
+        }
+    }
+
+    /// Predict `P_alt(d) = P(GET succeeds | !hosted locally, ring_distance = d)`
+    /// clamped to `[0.02, 0.98]`.
+    pub fn predict(&self, distance: f64) -> f64 {
+        let d = if distance.is_finite() {
+            distance.clamp(0.0, 0.5)
+        } else {
+            0.5
+        };
+        let prior = cold_start_alt_retrievability(d);
+        if self.sample_count < MIN_ALT_RETRIEVABILITY_SAMPLES {
+            return prior;
+        }
+        // If prequential skill is strictly negative after enough observations,
+        // shrink halfway back to the monotone cold-start prior rather than
+        // trusting a miscalibrated curve.
+        let blend = match self.skill.skill() {
+            Some(s) if s < 0.0 => 0.5,
+            _ => 1.0,
+        };
+        match self.curve.as_ref().and_then(|c| c.value(d)) {
+            Some(val) => ((1.0 - blend) * prior + blend * val)
+                .clamp(MIN_ALT_RETRIEVABILITY_PROB, MAX_ALT_RETRIEVABILITY_PROB),
+            None => prior,
+        }
+    }
+
+    /// Expected retrievability loss `1 - P_alt(d)` if this node drops the contract.
+    #[inline]
+    pub fn loss_weight(&self, distance: f64) -> f64 {
+        (1.0 - self.predict(distance)).clamp(
+            1.0 - MAX_ALT_RETRIEVABILITY_PROB,
+            1.0 - MIN_ALT_RETRIEVABILITY_PROB,
+        )
+    }
+
+    /// Record one `!was_hosted` forwarded-GET outcome prequentially (scoring
+    /// the current prediction against `actual` BEFORE refitting on `buckets`).
+    pub fn observe_unhosted_and_refit(
+        &mut self,
+        distance: f64,
+        outcome: ForwardedGetOutcome,
+        buckets: &[DistanceBucketStats; DISTANCE_BUCKET_COUNT],
+    ) {
+        let predicted = self.predict(distance);
+        let actual = if matches!(outcome, ForwardedGetOutcome::Found) {
+            1.0
+        } else {
+            0.0
+        };
+        self.skill.record(predicted, actual);
+        self.refit_from_buckets(buckets);
+    }
+
+    /// Refit the monotone non-decreasing PAV curve from the 8 fixed
+    /// `!was_hosted` distance-bucket aggregates, anchored with a prior
+    /// pseudo-count per bucket so empty or tiny buckets stay smooth.
+    pub fn refit_from_buckets(&mut self, buckets: &[DistanceBucketStats; DISTANCE_BUCKET_COUNT]) {
+        let mut total_obs = 0u64;
+        let mut blocks = Vec::with_capacity(DISTANCE_BUCKET_COUNT);
+        for (idx, stats) in buckets.iter().enumerate() {
+            let n = stats.total();
+            total_obs = total_obs.saturating_add(n);
+            let x = DISTANCE_BUCKET_MIDPOINTS[idx];
+            let prior_p = cold_start_alt_retrievability(x);
+            let prior_w = ALT_PRIOR_PSEUDO_COUNT_PER_BUCKET;
+            let w = prior_w + n as f64;
+            let y = (prior_w * prior_p + stats.found as f64) / w;
+            blocks.push(PavBlock { x, y, w });
+        }
+        self.sample_count = total_obs;
+        // Midpoints are strictly ascending, so no equal-x tie ordering is needed.
+        debug_assert!(DISTANCE_BUCKET_UPPER_BOUNDS.windows(2).all(|w| w[0] < w[1]));
+        self.curve = PavCurve::pav(blocks.into_iter(), true).map(|c| c.with_flat_ends(true));
+    }
+
+    /// Number of `!was_hosted` observations folded into the current curve.
+    pub fn sample_count(&self) -> u64 {
+        self.sample_count
+    }
+
+    /// Prequential Brier skill score (`1 - Brier / climatology`), if defined.
+    pub fn brier_skill(&self) -> Option<f64> {
+        self.skill.skill()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn discounted_read_rate_decays_with_4_day_half_life() {
+        let priors = ReadRatePriors::default();
+        let mut state = ReadRateState::new();
+        state.observe(Duration::ZERO, true, false);
+        assert!((state.discounted_client_reads - 1.0).abs() < 1e-12);
+
+        let after_half_life = state.decayed(Duration::from_secs(4 * 24 * 3600));
+        assert!(
+            (after_half_life.discounted_client_reads - 0.5).abs() < 1e-6,
+            "client reads must halve after 4 days: {}",
+            after_half_life.discounted_client_reads
+        );
+        assert!(after_half_life.discounted_exposure_secs > 0.0);
+
+        let r_now = state.expected_read_rate_per_sec(Duration::ZERO, &priors);
+        let r_later = state.expected_read_rate_per_sec(Duration::from_secs(4 * 24 * 3600), &priors);
+        assert!(r_now > r_later, "rate must decrease after 4 idle days");
+    }
+
+    #[test]
+    fn online_mom_prior_falls_back_on_small_sets_and_adapts_on_large_sets() {
+        let defaults = ReadRatePriors::default();
+        let small = ReadRatePriors::fit_online_mom([(1.0, 0.0, 3600.0)].into_iter());
+        assert_eq!(small, defaults);
+
+        // Overdispersed large sample: 40 contracts with mixed rates.
+        let mut samples = Vec::new();
+        for i in 0..40 {
+            let c = if i % 4 == 0 { 20.0 } else { 0.0 };
+            let t = if i % 5 == 0 { 10.0 } else { 1.0 };
+            samples.push((c, t, 86_400.0));
+        }
+        let fitted = ReadRatePriors::fit_online_mom(samples.into_iter());
+        assert!(fitted.client_alpha >= MIN_PRIOR_ALPHA && fitted.client_alpha <= MAX_PRIOR_ALPHA);
+        assert!(
+            fitted.client_beta_secs >= MIN_PRIOR_BETA_SECS
+                && fitted.client_beta_secs <= MAX_PRIOR_BETA_SECS
+        );
+        assert!(fitted != defaults, "large sample must adapt priors online");
+    }
+
+    #[test]
+    fn alt_retrievability_pav_is_monotone_and_tracks_prequential_skill() {
+        let mut est = AltRetrievabilityEstimator::new();
+        let mut buckets = [DistanceBucketStats::default(); DISTANCE_BUCKET_COUNT];
+
+        // Cold-start curve is monotone increasing in distance.
+        assert!(est.predict(0.002) < est.predict(0.45));
+        assert!(est.loss_weight(0.002) > est.loss_weight(0.45));
+
+        // Feed 80 observations with true P_alt increasing with distance (0.10 near, 0.90 far).
+        for step in 0..80u64 {
+            let (idx, d, found) = if step % 2 == 0 {
+                (0usize, 0.003, step % 20 == 0)
+            } else {
+                (7usize, 0.45, step % 20 != 1)
+            };
+            let outcome = if found {
+                ForwardedGetOutcome::Found
+            } else {
+                ForwardedGetOutcome::NotFound
+            };
+            buckets[idx].record(outcome);
+            est.observe_unhosted_and_refit(d, outcome, &buckets);
+        }
+
+        assert_eq!(est.sample_count(), 80);
+        // Curve must remain monotone non-decreasing across the full [0, 0.5] domain.
+        let mut prev = 0.0;
+        for step in 0..=50 {
+            let d = (step as f64) * 0.01;
+            let p = est.predict(d);
+            assert!(
+                p >= prev - 1e-12,
+                "P_alt({d}) = {p} dropped below previous {prev}"
+            );
+            assert!((MIN_ALT_RETRIEVABILITY_PROB..=MAX_ALT_RETRIEVABILITY_PROB).contains(&p));
+            prev = p;
+        }
+        assert!(est.predict(0.003) < 0.35);
+        assert!(est.predict(0.45) > 0.70);
+        assert!(
+            est.brier_skill().is_some_and(|s| s > 0.2),
+            "prequential Brier skill should be strongly positive on separable data: {:?}",
+            est.brier_skill()
+        );
+    }
+}

@@ -44,6 +44,9 @@ pub(crate) enum LiveBandwidthError {
     PersistFailed(String),
 }
 
+/// Callback notified when the live upload bandwidth cap changes.
+pub(crate) type BandwidthLimitListener = Arc<dyn Fn(Option<u64>) + Send + Sync>;
+
 /// Per-node controller for reading and updating the upload bandwidth cap live.
 pub(crate) struct LiveBandwidthControl {
     global_bandwidth: Arc<GlobalBandwidthManager>,
@@ -52,6 +55,10 @@ pub(crate) struct LiveBandwidthControl {
     /// `set_limit`, so `attach_egress_cap` on an async startup task never
     /// blocks on `config.toml` fsync.
     egress_cap: Mutex<Option<Arc<EgressCap>>>,
+    /// Optional listener notified with the normalized live upload cap
+    /// (`Some(bytes_per_sec)` or `None` for unlimited) so `TopologyManager`
+    /// and the unified hosting solver stay in sync with live cap changes (#6636).
+    limit_listener: Mutex<Option<BandwidthLimitListener>>,
     config_path: Option<PathBuf>,
     max_connections: usize,
     min_per_connection: usize,
@@ -70,11 +77,25 @@ impl LiveBandwidthControl {
         Self {
             global_bandwidth,
             egress_cap: Mutex::new(None),
+            limit_listener: Mutex::new(None),
             config_path,
             max_connections,
             min_per_connection,
             persist_lock: Mutex::new(()),
         }
+    }
+
+    /// Attach a callback notified whenever the live upload bandwidth cap is
+    /// updated, and immediately invoke it with the current effective limit so
+    /// downstream controllers (`TopologyManager`, unified hosting solver)
+    /// start in sync (#6636).
+    pub(crate) fn attach_limit_listener(&self, listener: BandwidthLimitListener) {
+        let current = self
+            .global_bandwidth
+            .effective_total_limit()
+            .map(|v| v as u64);
+        *self.limit_listener.lock() = Some(Arc::clone(&listener));
+        listener(current);
     }
 
     /// Attach the socket's shared `EgressCap` once the UDP listener binds,
@@ -143,6 +164,10 @@ impl LiveBandwidthControl {
         };
         if let Some(cap) = cap {
             cap.set_rate(raw_u64);
+        }
+        let listener = self.limit_listener.lock().clone();
+        if let Some(listener) = listener {
+            listener(normalized);
         }
 
         if raw_usize == 0 {

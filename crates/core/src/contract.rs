@@ -24,7 +24,6 @@ pub(crate) use fair_queue::Priority;
 /// than widening `fair_queue` itself, which is otherwise private to this
 /// module.
 pub(crate) use fair_queue::{FairQueueStats, global_stats as fair_queue_stats};
-pub(crate) mod governance;
 mod handler;
 pub(crate) mod related_fetch;
 mod state_size_metrics;

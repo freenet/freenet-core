@@ -332,6 +332,7 @@ pub(crate) struct WindowedRate {
     /// high-frequency storms (fast cadence ⇒ short buffer span ⇒ never
     /// "sustained" ⇒ the worst storms were permanently exempted from
     /// candidacy).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub activity_span: Duration,
 }
 

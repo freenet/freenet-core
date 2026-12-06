@@ -1382,6 +1382,7 @@ neither: a complete stream its consumer still holds past the age limit",
 struct RingSources {
     ring_stats: fn() -> Option<crate::node::network_status::RingStatsSnapshot>,
     hosting_reasons: fn() -> Option<crate::ring::HostingReasonStats>,
+    unified_hosting: fn() -> Option<crate::node::network_status::OtelUnifiedHostingSnapshot>,
     status_scalars: fn() -> Option<crate::node::network_status::OtelStatusScalars>,
 }
 
@@ -1389,11 +1390,12 @@ impl RingSources {
     /// What production reads: the live provider-backed accessors.
     fn live() -> Self {
         use crate::node::network_status::{
-            otel_hosting_reasons, otel_ring_stats, otel_status_scalars,
+            otel_hosting_reasons, otel_ring_stats, otel_status_scalars, otel_unified_hosting,
         };
         Self {
             ring_stats: otel_ring_stats,
             hosting_reasons: otel_hosting_reasons,
+            unified_hosting: otel_unified_hosting,
             status_scalars: otel_status_scalars,
         }
     }
@@ -1449,6 +1451,68 @@ fn register_ring_metrics(meter: &opentelemetry::metrics::Meter, sources: RingSou
                         &[KeyValue::new("reason", reason.as_str())],
                     );
                 }
+            }
+        })
+        .build();
+
+    let _hosting_shadow_price = meter
+        .f64_observable_gauge("freenet.hosting.shadow_price")
+        .with_description("Latest Lagrangian dual shadow price per resource axis")
+        .with_callback(move |observer| {
+            if let Some(u) = (sources.unified_hosting)() {
+                for axis in crate::ring::ResourceAxis::ALL {
+                    observer.observe(
+                        u.shadow_prices[axis.index()],
+                        &[KeyValue::new("axis", axis.as_str())],
+                    );
+                }
+            }
+        })
+        .build();
+
+    let _hosting_evictions = meter
+        .u64_observable_counter("freenet.hosting.evictions")
+        .with_description("Unified hosting evictions partitioned by dominant binding resource axis")
+        .with_callback(move |observer| {
+            if let Some(u) = (sources.unified_hosting)() {
+                for axis in crate::ring::ResourceAxis::ALL {
+                    observer.observe(
+                        u.evictions_by_axis[axis.index()],
+                        &[KeyValue::new("axis", axis.as_str())],
+                    );
+                }
+            }
+        })
+        .build();
+
+    let _hosting_offer_declined = meter
+        .u64_observable_counter("freenet.hosting.offer_declined")
+        .with_description("Passive transit hosting offers declined without displacing incumbents")
+        .with_callback(move |observer| {
+            if let Some(u) = (sources.unified_hosting)() {
+                observer.observe(u.offer_declined_total, &[]);
+            }
+        })
+        .build();
+
+    let _hosting_alt_skill = meter
+        .f64_observable_gauge("freenet.hosting.alt_retrievability.skill")
+        .with_description("Prequential Brier skill score of the P_alt(d) estimator")
+        .with_callback(move |observer| {
+            if let Some(u) = (sources.unified_hosting)() {
+                if let Some(skill) = u.alt_retrievability_skill {
+                    observer.observe(skill, &[]);
+                }
+            }
+        })
+        .build();
+
+    let _hosting_alt_samples = meter
+        .u64_observable_gauge("freenet.hosting.alt_retrievability.samples")
+        .with_description("Total !was_hosted forwarded-GET observations folded into P_alt(d)")
+        .with_callback(move |observer| {
+            if let Some(u) = (sources.unified_hosting)() {
+                observer.observe(u.alt_retrievability_samples, &[]);
             }
         })
         .build();
@@ -2072,9 +2136,19 @@ mod tests {
                 ..Default::default()
             })
         }
+        fn unified() -> Option<crate::node::network_status::OtelUnifiedHostingSnapshot> {
+            Some(crate::node::network_status::OtelUnifiedHostingSnapshot {
+                shadow_prices: [0.0, 0.0, 0.0, 0.0, 0.0],
+                evictions_by_axis: [1, 0, 0, 0, 0],
+                offer_declined_total: 2,
+                alt_retrievability_samples: 30,
+                alt_retrievability_skill: Some(0.15),
+            })
+        }
         RingSources {
             ring_stats: ring,
             hosting_reasons: reasons,
+            unified_hosting: unified,
             status_scalars: scalars,
         }
     }
@@ -3076,6 +3150,11 @@ mod tests {
             "freenet.ring.connections",
             "freenet.node.contracts.hosted",
             "freenet.node.contracts.hosted.bytes",
+            "freenet.hosting.shadow_price",
+            "freenet.hosting.evictions",
+            "freenet.hosting.offer_declined",
+            "freenet.hosting.alt_retrievability.skill",
+            "freenet.hosting.alt_retrievability.samples",
             "freenet.connect.gateway_failures",
             "freenet.operation.results",
             "freenet.ring.lattice.neighbor",

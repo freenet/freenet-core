@@ -1758,6 +1758,10 @@ impl P2pConnManager {
                             max_connections,
                             min_per_connection,
                         ));
+                    let ring_for_bw = Arc::clone(&live_bw_op_manager.ring);
+                    control.attach_limit_listener(Arc::new(move |cap| {
+                        ring_for_bw.update_live_bandwidth_limit(cap);
+                    }));
                     live_bw_op_manager.set_live_bandwidth(control);
                     live_bw_op_manager
                         .broadcast_budget

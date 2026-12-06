@@ -22,8 +22,8 @@ pub(super) use std::fmt::Write;
 
 use assets::{CSS, JS};
 use cards::{
-    build_ban_list_card, build_contracts_card, build_governance_card, build_hosting_card,
-    build_ops_card, build_peers_card, build_status_card,
+    build_ban_list_card, build_contracts_card, build_hosting_card, build_ops_card,
+    build_peers_card, build_status_card,
 };
 use contract_detail::contract_detail_html;
 use favicon::{build_dashboard_title, build_favicon_data_uri};
@@ -239,7 +239,6 @@ fn homepage_html_for(snap: Option<network_status::NetworkStatusSnapshot>, hosted
     let status_card = build_status_card(&snap);
     let peers_card = build_peers_card(&snap);
     let hosting_card = build_hosting_card(&snap);
-    let governance_card = build_governance_card(&snap);
     let ban_list_card = build_ban_list_card(&snap);
     let contracts_card = build_contracts_card(&snap);
     let ops_card = build_ops_card(&snap);
@@ -298,7 +297,6 @@ fn homepage_html_for(snap: Option<network_status::NetworkStatusSnapshot>, hosted
         peers_card = peers_card,
         transfer_card = transfer_card,
         hosting_card = hosting_card,
-        governance_card = governance_card,
         ban_list_card = ban_list_card,
         contracts_card = contracts_card,
         ops_card = ops_card,
@@ -398,9 +396,8 @@ mod tests {
     // Explicit imports from submodules (not re-exported from root).
     use super::assets::JS;
     use super::cards::{
-        build_ban_list_card, build_contracts_card, build_governance_card, build_ops_card,
-        build_peers_card, build_ring_svg, build_status_card, build_transfer_card, format_bytes,
-        format_last_evaluated,
+        build_ban_list_card, build_contracts_card, build_ops_card, build_peers_card,
+        build_ring_svg, build_status_card, build_transfer_card, format_bytes,
     };
     use super::contract_detail::contract_detail_html_from;
     use super::estimator::{
@@ -469,7 +466,6 @@ mod tests {
             ring_stats: RingStatsSnapshot::default(),
             fair_queue: Default::default(),
             transport_snapshot: TransportSnapshot::default(),
-            governance: Default::default(),
             ban_list: Default::default(),
             hosting: Default::default(),
             compile_isolation_degraded: false,
@@ -709,17 +705,6 @@ mod tests {
         let snap = base_snapshot();
         let uri = build_favicon_data_uri(&Some(snap));
         assert!(uri.contains("%23fbbf24"), "expected amber color");
-    }
-
-    #[test]
-    fn last_evaluated_footer_has_single_ago() {
-        // Regression: format_ago already appends " ago", so the footer
-        // template must not add a second one. Previously rendered
-        // "Last evaluated 18s ago ago".
-        assert_eq!(format_last_evaluated(18), "Last evaluated 18s ago");
-        assert!(!format_last_evaluated(18).contains("ago ago"));
-        // Under 5s, format_ago returns "just now" (no "ago" suffix at all).
-        assert_eq!(format_last_evaluated(2), "Last evaluated just now");
     }
 
     #[test]
@@ -2023,7 +2008,7 @@ mod tests {
     #[test]
     fn ring_svg_dots_link_to_peer_pages() {
         let peers = vec![sample_peer("127.0.0.1:31337", 0.25)];
-        let svg = build_ring_svg(Some(0.5), &peers, None, &[]);
+        let svg = build_ring_svg(Some(0.5), &peers, &[]);
         assert!(
             svg.contains("<a href=\"/peer/127.0.0.1:31337\""),
             "ring peer dot must be wrapped in a link to /peer/{{addr}}, got: {svg}"
@@ -2139,7 +2124,7 @@ mod tests {
         // The local node has no /peer/{addr} page, so the self circle
         // must NOT be wrapped in an <a>, but it should still expose a
         // <title> for parity with the peer dots.
-        let svg = build_ring_svg(Some(0.42), &[], None, &[]);
+        let svg = build_ring_svg(Some(0.42), &[], &[]);
         assert!(svg.contains("<svg"), "ring SVG should still render");
         assert!(
             !svg.contains("<a "),
@@ -2171,7 +2156,7 @@ mod tests {
             bytes_received: 0,
         };
         let peer = sample_peer("10.0.0.2:31338", 0.90);
-        let svg = build_ring_svg(Some(0.5), &[gw, peer], None, &[]);
+        let svg = build_ring_svg(Some(0.5), &[gw, peer], &[]);
         assert!(
             svg.contains("<title>Gateway 10.0.0.1:31337"),
             "gateway dot title must say 'Gateway', got: {svg}"
@@ -2200,8 +2185,8 @@ mod tests {
             bytes_sent: 0,
             bytes_received: 0,
         };
-        assert!(build_ring_svg(None, &[no_loc_peer], None, &[]).is_empty());
-        assert!(build_ring_svg(None, &[], None, &[]).is_empty());
+        assert!(build_ring_svg(None, &[no_loc_peer], &[]).is_empty());
+        assert!(build_ring_svg(None, &[], &[]).is_empty());
     }
 
     /// Pin: build_ring_svg renders hosted contracts as faint dots
@@ -2217,10 +2202,7 @@ mod tests {
     /// not a duplicate hosted dot).
     #[test]
     fn ring_svg_renders_hosted_contracts_on_inner_ring() {
-        use crate::node::network_status::{
-            ContractGovernanceEntry, ContractSnapshot, GovernanceSnapshot, GovernanceStateSnapshot,
-            NetworkNorms,
-        };
+        use crate::node::network_status::ContractSnapshot;
 
         let hosted = vec![
             ContractSnapshot {
@@ -2241,66 +2223,19 @@ mod tests {
                 is_receiving_updates: true,
                 in_use: true,
             },
-            // This one is ALSO flagged — should be skipped in the
-            // hosted dim-dot loop to avoid a duplicate marker.
-            ContractSnapshot {
-                key_short: "FLAG1...".to_string(),
-                key_full: "FLAG1_with_params".to_string(),
-                instance_id: "FLAG1".to_string(),
-                subscribed_secs: 60,
-                last_updated_secs: Some(5),
-                is_receiving_updates: true,
-                in_use: true,
-            },
         ];
 
-        let governance = GovernanceSnapshot {
-            mode: crate::node::network_status::GovernanceModeSnapshot::DryRun,
-            contracts: vec![ContractGovernanceEntry {
-                instance_id: "FLAG1".to_string(),
-                instance_id_short: "FLAG1".to_string(),
-                state: GovernanceStateSnapshot::WouldEvict,
-                cost_used: 1.0,
-                benefit_score: 1.0,
-                log_ratio: Some(0.0),
-                age_secs: 100,
-                last_transition_secs_ago: 1,
-                history: Vec::new(),
-            }],
-            observed_count: 3,
-            min_samples: 30,
-            norms: NetworkNorms::default(),
-            last_tick_at: None,
-            state_by_id: std::collections::HashMap::new(),
-        };
-
-        let svg = build_ring_svg(Some(0.5), &[], Some(&governance), &hosted);
-
-        // The faint hosted-contract dot is styled by the `ring-hosted`
-        // class (colour and opacity live in style.css so they follow the
-        // theme). Count the dots so we know flagged-skipping worked.
+        let svg = build_ring_svg(Some(0.5), &[], &hosted);
         let hosted_dot_count = svg.matches("class=\"ring-hosted\"").count();
         assert_eq!(
             hosted_dot_count, 2,
-            "expected exactly 2 hosted-contract dim dots (HOST1, HOST2). \
-             FLAG1 should be skipped because it's already in the flagged set. \
-             Got {hosted_dot_count} hosted dots in SVG:\n{svg}"
-        );
-
-        // FLAG1 must still appear, just via the flagged-dot rendering
-        // (the WouldEvict state class).
-        assert!(
-            svg.contains("ring-gov-dot ring-gov-wouldevict"),
-            "FLAG1 should render with its WouldEvict color regardless of being in hosted set"
+            "expected exactly 2 hosted-contract dim dots (HOST1, HOST2), got {hosted_dot_count}"
         );
     }
 
-    /// Pin: when the hosted-contracts slice is empty, the inner ring
-    /// emits no hosted-dot circles. Sanity check that the
-    /// `&[] → no rendering` path still works as before.
     #[test]
     fn ring_svg_no_hosted_contracts_means_no_dim_dots() {
-        let svg = build_ring_svg(Some(0.5), &[], None, &[]);
+        let svg = build_ring_svg(Some(0.5), &[], &[]);
         assert!(
             !svg.contains("ring-hosted"),
             "empty hosted slice must produce no hosted-contract dots, got:\n{svg}"
@@ -2631,255 +2566,6 @@ mod tests {
         );
     }
 
-    // ─── Governance card (Phase 4.5) ───────────────────────────────
-
-    use crate::node::network_status::{
-        ContractGovernanceEntry, GovernanceModeSnapshot, GovernanceSnapshot,
-        GovernanceStateSnapshot, NetworkNorms,
-    };
-
-    fn mk_entry(state: GovernanceStateSnapshot, instance_id: &str) -> ContractGovernanceEntry {
-        ContractGovernanceEntry {
-            instance_id: instance_id.to_string(),
-            instance_id_short: instance_id.chars().take(12).collect::<String>(),
-            state,
-            cost_used: 12.5,
-            benefit_score: 1.0,
-            log_ratio: Some(1.1),
-            age_secs: 3600,
-            last_transition_secs_ago: 60,
-            history: Vec::new(),
-        }
-    }
-
-    #[test]
-    fn governance_card_empty_state_when_no_contracts() {
-        // Empty state = "no FLAGGED contracts." Post-polish slice 2 the
-        // card still renders structural skeleton (mode pill, 5-tile
-        // mini-strip with em-dashes, observed/needed progress) so an
-        // operator can see what fields will appear once data arrives.
-        // Pin: the skeleton tiles + mode pill are visible.
-        let snap = base_snapshot();
-        let html = build_governance_card(&Some(snap));
-        assert!(
-            html.contains(r#"g-mode g-mode-dry-run">dry-run<"#),
-            "empty state must show the mode pill — got:\n{html}"
-        );
-        assert!(
-            html.contains("Eviction threshold"),
-            "empty state must render the 5-tile skeleton — got:\n{html}"
-        );
-        assert!(
-            html.contains("—"),
-            "empty state should use em-dashes for missing tile values"
-        );
-        assert!(
-            !html.contains("verdict-alert"),
-            "empty state must not render the alert verdict block"
-        );
-    }
-
-    #[test]
-    fn governance_card_empty_state_shows_observed_progress() {
-        // Pin: the empty state surfaces "N / min_samples" + the
-        // remaining count, using the exact phrases the user sees —
-        // not just digit substrings (Codex review nit).
-        let mut snap = base_snapshot();
-        snap.governance = GovernanceSnapshot {
-            mode: GovernanceModeSnapshot::DryRun,
-            contracts: Vec::new(), // none flagged
-            norms: NetworkNorms::default(),
-            observed_count: 12,
-            min_samples: 30,
-            last_tick_at: None,
-            state_by_id: std::collections::HashMap::new(),
-        };
-        let html = build_governance_card(&Some(snap));
-        assert!(
-            html.contains("Observed 12 / 30 contracts needed"),
-            "empty state should pin the 'Observed X / Y contracts needed' phrase — got:\n{html}"
-        );
-        assert!(
-            html.contains("once 18 more contracts accumulate"),
-            "empty state should name the remaining count by name — got:\n{html}"
-        );
-    }
-
-    #[test]
-    fn governance_card_empty_state_pluralizes_singular_count() {
-        // Pin: when remaining == 1, the message uses "1 more contract"
-        // not "1 more contracts". Codex review nit on pluralization.
-        let mut snap = base_snapshot();
-        snap.governance = GovernanceSnapshot {
-            mode: GovernanceModeSnapshot::DryRun,
-            contracts: Vec::new(),
-            norms: NetworkNorms::default(),
-            observed_count: 29,
-            min_samples: 30,
-            last_tick_at: None,
-            state_by_id: std::collections::HashMap::new(),
-        };
-        let html = build_governance_card(&Some(snap));
-        assert!(
-            html.contains("once 1 more contract accumulates"),
-            "with remaining=1 message must use singular 'contract accumulates' — got:\n{html}"
-        );
-    }
-
-    #[test]
-    fn governance_card_hidden_when_off() {
-        // The MAD governance detector is default-Off and is being replaced by
-        // demand-driven eviction (#4296, #4642). On a default (Off) node the
-        // dashboard must NOT render the dormant, superseded governance card at
-        // all — it only ever said "Governance is off" and misled operators.
-        // The demand-driven eviction card surfaces live retention instead.
-        let mut snap = base_snapshot();
-        snap.governance = GovernanceSnapshot {
-            mode: GovernanceModeSnapshot::Off,
-            contracts: Vec::new(),
-            norms: NetworkNorms::default(),
-            observed_count: 0,
-            min_samples: 30,
-            last_tick_at: None,
-            state_by_id: std::collections::HashMap::new(),
-        };
-        let html = build_governance_card(&Some(snap));
-        assert!(
-            html.is_empty(),
-            "Off-mode governance card must be hidden entirely — got:\n{html}"
-        );
-    }
-
-    #[test]
-    fn governance_card_empty_state_healthy_when_enough_samples() {
-        // Pin: once observed_count >= min_samples but nothing is
-        // flagged, the empty state should read "all N within normal
-        // range" — the healthy-steady-state message — not the
-        // ramp-up-progress one.
-        let mut snap = base_snapshot();
-        snap.governance = GovernanceSnapshot {
-            mode: GovernanceModeSnapshot::DryRun,
-            contracts: Vec::new(),
-            norms: NetworkNorms::default(),
-            observed_count: 50,
-            min_samples: 30,
-            last_tick_at: None,
-            state_by_id: std::collections::HashMap::new(),
-        };
-        let html = build_governance_card(&Some(snap));
-        assert!(
-            html.contains("All 50 tracked contracts within normal range")
-                || html.contains("50 contracts within normal range"),
-            "healthy-steady-state empty card should declare 'normal range' — got:\n{html}"
-        );
-    }
-
-    #[test]
-    fn governance_card_verdict_ok_when_all_normal() {
-        let mut snap = base_snapshot();
-        snap.governance = GovernanceSnapshot {
-            mode: GovernanceModeSnapshot::DryRun,
-            contracts: (0..5)
-                .map(|i| mk_entry(GovernanceStateSnapshot::Normal, &format!("aaa{i}")))
-                .collect(),
-            norms: NetworkNorms::default(),
-            observed_count: 0,
-            min_samples: 30,
-            last_tick_at: None,
-            state_by_id: std::collections::HashMap::new(),
-        };
-        let html = build_governance_card(&Some(snap));
-        assert!(
-            html.contains("verdict-ok"),
-            "5 normal contracts should produce verdict-ok styling — got:\n{html}"
-        );
-        assert!(
-            html.contains("All 5 contracts within normal range"),
-            "verdict should name the total — got:\n{html}"
-        );
-    }
-
-    #[test]
-    fn governance_card_verdict_alert_with_breakdown_when_flagged() {
-        let mut snap = base_snapshot();
-        snap.governance = GovernanceSnapshot {
-            mode: GovernanceModeSnapshot::DryRun,
-            contracts: vec![
-                mk_entry(GovernanceStateSnapshot::WouldEvict, "abuser1"),
-                mk_entry(GovernanceStateSnapshot::Borderline, "warn1"),
-                mk_entry(GovernanceStateSnapshot::Borderline, "warn2"),
-                mk_entry(GovernanceStateSnapshot::Normal, "ok1"),
-            ],
-            norms: NetworkNorms::default(),
-            observed_count: 0,
-            min_samples: 30,
-            last_tick_at: None,
-            state_by_id: std::collections::HashMap::new(),
-        };
-        let html = build_governance_card(&Some(snap));
-        assert!(html.contains("verdict-alert"));
-        // Total flagged = 1 + 2 = 3
-        assert!(
-            html.contains(">3<"),
-            "verdict number should be the flagged count — got:\n{html}"
-        );
-        assert!(html.contains("1 would be evicted"));
-        assert!(html.contains("2 borderline"));
-        // Table renders the flagged ones, not the normal one.
-        assert!(html.contains("abuser1"));
-        assert!(html.contains("warn1"));
-        assert!(!html.contains(r#"<code>ok1</code>"#));
-    }
-
-    #[test]
-    fn governance_card_mode_pill_reflects_snapshot_mode() {
-        // Off is hidden entirely (see governance_card_hidden_when_off); only
-        // the explicitly-enabled modes render, and when they do the pill must
-        // reflect the mode.
-        for (mode, label) in [
-            (GovernanceModeSnapshot::DryRun, "dry-run"),
-            (GovernanceModeSnapshot::Enforce, "enforce"),
-        ] {
-            let mut snap = base_snapshot();
-            snap.governance = GovernanceSnapshot {
-                mode,
-                contracts: vec![mk_entry(GovernanceStateSnapshot::Normal, "ok")],
-                norms: NetworkNorms::default(),
-                observed_count: 0,
-                min_samples: 30,
-                last_tick_at: None,
-                state_by_id: std::collections::HashMap::new(),
-            };
-            let html = build_governance_card(&Some(snap));
-            assert!(
-                html.contains(&format!(r#"g-mode g-mode-{label}">{label}<"#)),
-                "mode pill should reflect {label} — got:\n{html}"
-            );
-        }
-
-        // And the Off mode renders nothing at all.
-        let mut off = base_snapshot();
-        off.governance = GovernanceSnapshot {
-            mode: GovernanceModeSnapshot::Off,
-            contracts: vec![mk_entry(GovernanceStateSnapshot::Normal, "ok")],
-            norms: NetworkNorms::default(),
-            observed_count: 0,
-            min_samples: 30,
-            last_tick_at: None,
-            state_by_id: std::collections::HashMap::new(),
-        };
-        assert!(
-            build_governance_card(&Some(off)).is_empty(),
-            "Off mode must render no governance card"
-        );
-    }
-
-    #[test]
-    fn governance_card_omits_when_snap_is_none() {
-        let html = build_governance_card(&None);
-        assert!(html.is_empty());
-    }
-
     // ─── Demand-driven eviction card (piece A, #4642) ───────────────
 
     #[test]
@@ -2924,7 +2610,7 @@ mod tests {
         };
         let html = build_hosting_card(&Some(snap));
         assert!(
-            html.contains("Demand-driven eviction"),
+            html.contains("Unified hosting decision"),
             "card title — got:\n{html}"
         );
         assert!(
@@ -3262,7 +2948,7 @@ mod tests {
         };
         let html = build_hosting_card(&Some(snap));
         assert!(
-            html.contains("Demand-driven eviction"),
+            html.contains("Unified hosting decision"),
             "card still renders (hosting > 0) — got:\n{html}"
         );
         assert!(
@@ -3455,8 +3141,10 @@ mod tests {
             contracts: vec![mk_hosted_entry("A", false)],
             resident_overhead_budget_bytes: 100 * 1024 * 1024,
             resident_overhead_bytes: 30 * 1024 * 1024,
-            resident_overhead_evictions_total: 7,
-            idle_ttl_evictions_total: 13,
+            evictions_by_axis: [0, 7, 3, 2, 1],
+            offer_declined_total: 5,
+            alt_retrievability_samples: 40,
+            alt_retrievability_skill: Some(0.18),
             ..Default::default()
         };
         let html = build_hosting_card(&Some(snap));
@@ -3470,21 +3158,25 @@ mod tests {
         );
         assert!(
             html.contains(
-                r#"<div class="g-norm-label">Memory-pressure evictions</div><div class="g-norm-value">7</div>"#
+                r#"<div class="g-norm-label">Memory-axis evictions</div><div class="g-norm-value">7</div>"#
             ),
-            "memory-pressure eviction counter must bind to its tile value; got:\n{html}"
+            "memory-axis eviction counter must bind to its tile value; got:\n{html}"
         );
         assert!(
             html.contains(
-                r#"<div class="g-norm-label">Idle-TTL evictions</div><div class="g-norm-value">13</div>"#
+                r#"<div class="g-norm-label">Cost-axis evictions</div><div class="g-norm-value">6</div>"#
             ),
-            "idle-TTL eviction counter must bind to its tile value; got:\n{html}"
+            "cost-axis eviction counter must sum CPU+BW+msgs axes; got:\n{html}"
         );
         assert!(
             html.contains(
-                r#"for at least 7 days that are confirmed hosted by at least 2 strictly closer neighbors continuously connected for at least 6 hours. Independent of budget/memory pressure; disjoint from budget evictions."><div class="g-norm-label">Idle-TTL evictions</div>"#
+                r#"<div class="g-norm-label">Offers declined</div><div class="g-norm-value">5</div>"#
             ),
-            "idle-TTL tile tooltip must document the 7-day TTL and 6-hour co-host stability floor; got:\n{html}"
+            "offers declined counter must bind to its tile value; got:\n{html}"
+        );
+        assert!(
+            html.contains("+0.18 (40 obs)"),
+            "P_alt(d) prequential skill tile must display skill and sample count; got:\n{html}"
         );
         assert!(
             !html.contains("Contract slots used") && !html.contains("Slots free"),
@@ -4619,194 +4311,6 @@ mod tests {
         assert!(
             fresh.contains("fresh-ok") && !stale.contains("fresh-ok"),
             "the freshness pill must differ between the two states"
-        );
-    }
-
-    /// The abbreviating branch, which nothing else reaches.
-    ///
-    /// `abbreviate()` only runs when a contract has neither a subscription nor
-    /// a hosting record but DOES have a governance one — an Evicted, Banned or
-    /// WouldEvict contract this node no longer holds. That is a real and
-    /// expected state, and every other test supplies a short `key_short` from
-    /// a subscription or hosting entry instead, so the truncation arithmetic
-    /// was never executed.
-    ///
-    /// The multi-byte case is the reason the function uses `.chars()` rather
-    /// than byte slicing: a `&key[..12]` regression would panic on a
-    /// non-ASCII boundary rather than fail politely. Contract keys are base58
-    /// today, so this is defensive — which is exactly why it needs a test
-    /// rather than a reader's confidence.
-    #[test]
-    fn contract_detail_abbreviates_a_long_governance_only_key() {
-        use crate::node::network_status::{ContractGovernanceEntry, GovernanceStateSnapshot};
-
-        let gov_only = |key: &str| {
-            let mut snap = base_snapshot();
-            snap.open_connections = 2;
-            snap.governance.contracts = vec![ContractGovernanceEntry {
-                instance_id: key.to_string(),
-                instance_id_short: key.to_string(),
-                state: GovernanceStateSnapshot::Banned,
-                cost_used: 9.0,
-                benefit_score: 0.1,
-                log_ratio: Some(-2.0),
-                age_secs: 120,
-                last_transition_secs_ago: 30,
-                history: Vec::new(),
-            }];
-            contract_detail_html_from(&Some(snap), key, false, None)
-        };
-
-        // 44 base58 characters, the real shape of a contract key.
-        let long = "7WSdxLxjPvKgGZBqDpRuPMuoprnQBmXtnkHkDpTPTdcJ";
-        let html = gov_only(long);
-        assert!(
-            html.contains("7WSdxLxjPvKg…"),
-            "a governance-only contract has no short form to borrow, so the \
-             page must abbreviate the key itself — got:\n{html}"
-        );
-        assert!(
-            html.contains(long),
-            "and must still show the full key, which is what the copy button \
-             and the filter search on — got:\n{html}"
-        );
-
-        // Exactly at the boundary: 12 chars must NOT be truncated.
-        let twelve = "123456789012";
-        let at_boundary = gov_only(twelve);
-        assert!(
-            !at_boundary.contains("123456789012…"),
-            "a key exactly at the cap is not longer than the cap, so it must \
-             not gain an ellipsis — got:\n{at_boundary}"
-        );
-
-        // Multi-byte, to pin that truncation counts CHARACTERS not bytes. A
-        // byte-slicing regression panics here rather than returning something
-        // wrong, which is the failure mode worth catching early.
-        let wide = "ααααααααααααααα";
-        let multibyte = gov_only(wide);
-        let expected: String = "α".repeat(12);
-        assert!(
-            multibyte.contains(&format!("{expected}…")),
-            "a multi-byte key must abbreviate to 12 CHARACTERS, not 12 bytes. \
-             The first version of this assertion was `contains(\"…\")` behind \
-             an `||`, which is true either way — byte slicing yields 6 of \
-             these 2-byte chars and sailed through it. Counting the characters \
-             is what distinguishes the two — got:\n{multibyte}"
-        );
-    }
-
-    /// A hosted-only contract CAN be cross-referenced against governance,
-    /// and this pins the non-obvious reason why.
-    ///
-    /// `HostedContractEntry` carries no `instance_id` field, and governance is
-    /// keyed by `ContractInstanceId`, so the join looks impossible. It is not:
-    /// `impl Display for ContractKey` delegates to `self.instance` and
-    /// `ContractKey::id()` returns `&self.instance`, so `key.to_string()` and
-    /// `key.id().to_string()` are THE SAME STRING. The requested key is always
-    /// a valid governance lookup value.
-    ///
-    /// This needs a test because the rustdoc on `ContractSnapshot::instance_id`
-    /// asserts the opposite — "Distinct from `key_full` which carries the full
-    /// ContractKey encoding" — which is wrong, and reading it caused a wrong
-    /// turn on this page: a "cannot be cross-referenced" branch was added for
-    /// a case that does not exist. If the stdlib ever makes the two encodings
-    /// genuinely differ, this fails and says where to look.
-    #[test]
-    fn hosted_only_contract_still_joins_to_governance() {
-        use crate::node::network_status::{ContractGovernanceEntry, GovernanceStateSnapshot};
-
-        let key = "HOSTEDONLYKEY";
-        let mut snap = base_snapshot();
-        snap.open_connections = 2;
-        // Hosted, with NO subscription entry to supply an instance id.
-        snap.hosting.contracts = vec![crate::node::network_status::HostedContractEntry {
-            key_full: key.to_string(),
-            key_short: key.to_string(),
-            size_bytes: 1024,
-            read_count: 0,
-            recency_seq: 0,
-            eviction_eligible: true,
-        }];
-        // Governance knows it under the same string, because that string IS
-        // the instance id.
-        snap.governance.contracts = vec![ContractGovernanceEntry {
-            instance_id: key.to_string(),
-            instance_id_short: key.to_string(),
-            state: GovernanceStateSnapshot::Borderline,
-            cost_used: 3.0,
-            benefit_score: 1.0,
-            log_ratio: Some(-0.4),
-            age_secs: 600,
-            last_transition_secs_ago: 60,
-            history: Vec::new(),
-        }];
-
-        let html = contract_detail_html_from(&Some(snap), key, false, None);
-        assert!(
-            html.contains("Borderline"),
-            "a hosted-only contract must still show its governance state — \
-             the requested key is a valid instance id. got:\n{html}"
-        );
-        assert!(
-            !html.contains("Not flagged by the governance manager"),
-            "and must not report it as unflagged when a record was found — \
-             got:\n{html}"
-        );
-    }
-
-    /// Governance history must show the NEWEST transitions.
-    ///
-    /// `GovernanceSnapshot::history` is documented as "newest last", so a
-    /// plain `.take(10)` renders the ten OLDEST and hides everything recent —
-    /// exactly inverted from what someone opening the page wants. The bug is
-    /// invisible until a contract accumulates more than ten transitions, which
-    /// is why it needs a test rather than a look.
-    #[test]
-    fn contract_detail_shows_the_newest_governance_transitions() {
-        use crate::node::network_status::{
-            ContractGovernanceEntry, GovernanceStateSnapshot, GovernanceTransitionEntry,
-            GovernanceTransitionReasonSnapshot,
-        };
-
-        // 14 transitions, oldest first, distinguishable by their age.
-        let history: Vec<GovernanceTransitionEntry> = (0..14)
-            .map(|i| GovernanceTransitionEntry {
-                secs_ago: (14 - i) * 60,
-                from: GovernanceStateSnapshot::Normal,
-                to: GovernanceStateSnapshot::Borderline,
-                reason: GovernanceTransitionReasonSnapshot::ThresholdCrossed,
-            })
-            .collect();
-        let oldest_secs = history[0].secs_ago;
-        let newest_secs = history[13].secs_ago;
-
-        let mut snap = base_snapshot();
-        snap.open_connections = 2;
-        snap.governance.contracts = vec![ContractGovernanceEntry {
-            instance_id: "GOVKEY1".to_string(),
-            instance_id_short: "GOVKEY1".to_string(),
-            state: GovernanceStateSnapshot::Borderline,
-            cost_used: 1.0,
-            benefit_score: 2.0,
-            log_ratio: Some(0.5),
-            age_secs: 900,
-            last_transition_secs_ago: newest_secs,
-            history,
-        }];
-
-        let html = contract_detail_html_from(&Some(snap), "GOVKEY1", false, None);
-        let newest = format_duration(newest_secs);
-        let oldest = format_duration(oldest_secs);
-        assert!(
-            html.contains(&format!("{newest} ago")),
-            "the most recent transition ({newest} ago) must be shown — \
-             got:\n{html}"
-        );
-        assert!(
-            !html.contains(&format!("{oldest} ago")),
-            "the oldest transition ({oldest} ago) must have been dropped by \
-             the cap, not the newest — got:\n{html}"
         );
     }
 

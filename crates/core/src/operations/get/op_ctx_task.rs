@@ -2476,26 +2476,6 @@ async fn cache_contract_locally(
         note_reply_not_for_request();
         return CacheOutcome::default();
     }
-    // Skip passive transit-GET local caching for contracts recently shed by
-    // cost-pressure eviction unless this node now has active demand for them
-    // (or this relay GET carries `subscribe = true`, which is about to register
-    // a downstream subscriber). Prevents immediate re-admission churn of
-    // zero-subscriber storm contracts while still serving the upstream
-    // requester and allowing ClientGet/SubOpGet/PUT/SUBSCRIBE to re-admit and
-    // clear quarantine immediately.
-    if !is_client_requester
-        && !for_subscription
-        && cause == crate::ring::HostingCause::TransitGet
-        && op_manager.ring.is_cost_eviction_quarantined(&key)
-        && !op_manager.ring.contract_in_use(&key)
-    {
-        op_manager.ring.record_cost_eviction_quarantine_skip();
-        tracing::debug!(
-            %key,
-            "get: skipping transit-GET local caching for cost-eviction quarantined contract"
-        );
-        return CacheOutcome::default();
-    }
     let reply_state_size = state.size() as u64;
 
     // (1) Idempotency short-circuit: re-query the local store FIRST.
@@ -19383,13 +19363,13 @@ mod code_hash_first_get_tests {
     /// cost-eviction churn on production gateways). Local client demand
     /// (`ClientGet`) must still bypass and clear the quarantine.
     #[tokio::test(flavor = "current_thread", start_paused = true)]
-    async fn cache_contract_locally_skips_transit_get_after_cost_eviction_but_allows_client_get() {
+    async fn cache_contract_locally_declines_transit_get_via_post_eviction_cost_history_but_allows_unconditional()
+     {
         let (op_manager, _rx, _peers, _guards, _store) =
-            op_manager_with_peers_and_store("cost-evict-transit-quarantine", 1).await;
+            op_manager_with_peers_and_store("cost-evict-transit-history", 1).await;
         let (contract, key, _code) = clean_contract(91);
         let state = WrappedState::new(vec![1u8, 2, 3, 4]);
 
-        // Host the contract, age past COST_RATE_MIN_WINDOW, and cost-evict it.
         let _ = op_manager.ring.host_contract(
             key,
             state.size() as u64,
@@ -19398,15 +19378,16 @@ mod code_hash_first_get_tests {
         );
         assert!(op_manager.ring.is_hosting_contract(&key));
 
-        tokio::time::advance(std::time::Duration::from_secs(310)).await;
         let evicted = op_manager.ring.trigger_cost_eviction_for_test(&key);
-        assert_eq!(evicted, 1, "precondition: contract cost-evicted");
+        assert_eq!(evicted, 1, "precondition: contract evicted on cost axis");
         assert!(!op_manager.ring.is_hosting_contract(&key));
 
         // 1. Passive TransitGet (for_subscription=false, !contract_in_use) must
-        //    NOT re-host the cost-evicted contract during quarantine and must
-        //    increment the refusal counter.
-        let before_skips = op_manager.ring.cost_eviction_quarantine_skips();
+        //    decline via unified post-eviction cost history and record an offer decline.
+        let before_declines = op_manager
+            .ring
+            .hosting_observation_snapshot()
+            .offer_declined_total;
         let transit_outcome = cache_contract_locally(
             &op_manager,
             key.id(),
@@ -19421,20 +19402,22 @@ mod code_hash_first_get_tests {
         .await;
         assert!(
             !transit_outcome.local_copy,
-            "TransitGet must skip local caching for a cost-eviction quarantined contract"
+            "TransitGet must decline local caching for a recently cost-evicted storm contract"
         );
         assert!(
             !op_manager.ring.is_hosting_contract(&key),
-            "cost-evicted contract must stay unhosted on TransitGet"
+            "cost-evicted storm contract must stay unhosted on TransitGet"
         );
         assert_eq!(
-            op_manager.ring.cost_eviction_quarantine_skips(),
-            before_skips + 1,
-            "skipped TransitGet must increment cost_eviction_quarantine_skips"
+            op_manager
+                .ring
+                .hosting_observation_snapshot()
+                .offer_declined_total,
+            before_declines + 1,
+            "declined TransitGet must increment offer_declined_total"
         );
 
-        // 2. SubOpGet (is_client_requester=false, for_subscription=false) MUST
-        //    bypass and clear quarantine.
+        // 2. SubOpGet admits unconditionally and clears post-eviction cost history.
         let sub_op_outcome = cache_contract_locally(
             &op_manager,
             key.id(),
@@ -19447,21 +19430,11 @@ mod code_hash_first_get_tests {
             crate::ring::DemandOrigin::RepairSubOp,
         )
         .await;
-        assert!(
-            sub_op_outcome.local_copy,
-            "SubOpGet must bypass cost-eviction quarantine"
-        );
-        assert!(
-            op_manager.ring.is_hosting_contract(&key)
-                && !op_manager.ring.is_cost_eviction_quarantined(&key),
-            "SubOpGet must re-host the contract and clear quarantine"
-        );
+        assert!(sub_op_outcome.local_copy);
+        assert!(op_manager.ring.is_hosting_contract(&key));
 
-        // 3. Re-evict and verify subscribe=true TransitGet (for_subscription=true)
-        //    bypasses and clears quarantine so downstream subscriber registration succeeds.
-        tokio::time::advance(std::time::Duration::from_secs(310)).await;
+        // 3. Re-evict and verify subscribe=true TransitGet admits unconditionally.
         assert_eq!(op_manager.ring.trigger_cost_eviction_for_test(&key), 1);
-        assert!(op_manager.ring.is_cost_eviction_quarantined(&key));
         let sub_transit_outcome = cache_contract_locally(
             &op_manager,
             key.id(),
@@ -19474,15 +19447,11 @@ mod code_hash_first_get_tests {
             crate::ring::DemandOrigin::TransitGet,
         )
         .await;
-        assert!(
-            sub_transit_outcome.local_copy && !op_manager.ring.is_cost_eviction_quarantined(&key),
-            "TransitGet with for_subscription=true must bypass and clear quarantine"
-        );
+        assert!(sub_transit_outcome.local_copy);
+        assert!(op_manager.ring.is_hosting_contract(&key));
 
-        // 4. Re-evict, mark contract_in_use, and verify TransitGet bypasses quarantine.
-        tokio::time::advance(std::time::Duration::from_secs(310)).await;
+        // 4. Re-evict, mark contract_in_use, and verify TransitGet admits unconditionally.
         assert_eq!(op_manager.ring.trigger_cost_eviction_for_test(&key), 1);
-        assert!(op_manager.ring.is_cost_eviction_quarantined(&key));
         let sub_client = crate::client_events::ClientId::next();
         op_manager
             .ring
@@ -19499,18 +19468,13 @@ mod code_hash_first_get_tests {
             crate::ring::DemandOrigin::TransitGet,
         )
         .await;
-        assert!(
-            in_use_outcome.local_copy && !op_manager.ring.is_cost_eviction_quarantined(&key),
-            "TransitGet when contract_in_use must bypass and clear quarantine"
-        );
+        assert!(in_use_outcome.local_copy);
         op_manager
             .ring
             .remove_client_from_all_subscriptions(sub_client);
 
-        // 5. Re-evict and verify ClientGet bypasses and clears quarantine.
-        tokio::time::advance(std::time::Duration::from_secs(310)).await;
+        // 5. Re-evict and verify ClientGet admits unconditionally.
         assert_eq!(op_manager.ring.trigger_cost_eviction_for_test(&key), 1);
-        assert!(op_manager.ring.is_cost_eviction_quarantined(&key));
         let client_outcome = cache_contract_locally(
             &op_manager,
             key.id(),
@@ -19523,15 +19487,8 @@ mod code_hash_first_get_tests {
             crate::ring::DemandOrigin::ClientGet,
         )
         .await;
-        assert!(
-            client_outcome.local_copy,
-            "ClientGet must bypass cost-eviction quarantine"
-        );
-        assert!(
-            op_manager.ring.is_hosting_contract(&key)
-                && !op_manager.ring.is_cost_eviction_quarantined(&key),
-            "ClientGet must re-host the contract and clear quarantine"
-        );
+        assert!(client_outcome.local_copy);
+        assert!(op_manager.ring.is_hosting_contract(&key));
     }
 
     /// Regression test: when `assemble_and_cache_stream` fails assembly

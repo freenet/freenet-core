@@ -30,12 +30,13 @@ use crate::ring::interest::{
 use crate::ring::{Distance, Location, PeerKeyLocation, Ring};
 use crate::tracing::event_kind::STATE_SIZE_BUCKET_COUNT;
 pub(crate) use hierarchical::{
-    MIN_CURVE_POINTS_FAILURE, MIN_CURVE_POINTS_LOG, PeerOffset,
-    WINDOW_EVENTS as HIERARCHICAL_WINDOW_EVENTS,
+    Block as PavBlock, Curve as PavCurve, MIN_CURVE_POINTS_FAILURE, MIN_CURVE_POINTS_LOG,
+    PeerOffset, WINDOW_EVENTS as HIERARCHICAL_WINDOW_EVENTS,
 };
 pub(crate) use isotonic_estimator::{
     AdjustmentMode, EstimatorType, IsotonicEstimator, IsotonicEvent,
 };
+pub(crate) use skill::SkillTracker;
 use util::{Mean, TransferSpeed};
 
 /// Default size of the candidate window the prediction-based router considers.

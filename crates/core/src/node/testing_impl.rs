@@ -1780,13 +1780,6 @@ pub struct SimNetwork {
     /// (clock advance, crash/recover) keep their own fixed settle. See
     /// [`with_controlled_op_interval`](Self::with_controlled_op_interval).
     controlled_op_interval: Option<Duration>,
-    /// Optional governance-manager config override applied to every node
-    /// this network builds. Lets governance sim tests compress the
-    /// production minute-to-hour timescales and lower `min_samples` so the
-    /// rate-limit → MAD → evict → ban chain fires within a paused-time sim.
-    /// Pair with `use_mock_wasm = true` so the production cost-reporting
-    /// path actually feeds the detector. See #4301.
-    governance_config_override: Option<crate::contract::governance::GovernanceConfig>,
     /// Per-node summary-first PUT probe version-floor override (see
     /// [`SimNetwork::enable_summary_first_put`]). Mirrors
     /// `subscribe_hint_floor_override` exactly: defaults to
@@ -2056,7 +2049,6 @@ impl SimNetwork {
             wait_for_join_before_ops: None,
             wait_for_links_before_ops: None,
             controlled_op_interval: None,
-            governance_config_override: None,
             // Fail-closed by default: summary-first PUT is genuinely opt-in per
             // sim via `enable_summary_first_put`.
             summary_first_put_floor_override: Some(Self::SIM_MIGRATION_DISABLED_FLOOR),
@@ -3202,37 +3194,6 @@ impl SimNetwork {
         self
     }
 
-    /// Inject a governance-manager config override into every node this
-    /// network builds. Compresses the production minute-to-hour governance
-    /// timescales and lowers `min_samples` so the rate-limit → MAD → evict
-    /// → ban chain can be exercised within a paused-time sim. Pair with
-    /// `use_mock_wasm = true` so the production cost-reporting path feeds
-    /// the detector. Test-only; see #4301.
-    ///
-    /// `allow(dead_code)`: consumed only by the `cfg(test)` governance
-    /// e2e module, so the lib-only build sees it as unused.
-    #[allow(dead_code)]
-    pub(crate) fn with_governance_config(
-        &mut self,
-        config: crate::contract::governance::GovernanceConfig,
-    ) -> &mut Self {
-        self.governance_config_override = Some(config.clone());
-        // `config_gateways` / `config_nodes` already ran during
-        // `SimNetwork::new()`, when `governance_config_override` was still
-        // `None`, so the builders captured `None`. Patch the already-built
-        // node/gateway configs here so the override actually reaches each
-        // node's `Ring::new` → `GovernanceManager`. Without this, the
-        // builders keep the production default (e.g. `min_samples = 30`)
-        // and the override is silently a no-op.
-        for (builder, _) in self.gateways.iter_mut() {
-            builder.config.governance_config_override = Some(config.clone());
-        }
-        for (builder, _) in self.nodes.iter_mut() {
-            builder.config.governance_config_override = Some(config.clone());
-        }
-        self
-    }
-
     /// Make `Self::run_controlled_simulation` wait
     /// for the ring to form before firing any scheduled operation: the
     /// controlled-event client blocks until at least `min_fraction` of this
@@ -4183,7 +4144,6 @@ impl SimNetwork {
             let mut config = NodeConfig::new(config_args.build().await.unwrap())
                 .await
                 .unwrap();
-            config.governance_config_override = self.governance_config_override.clone();
             config.summary_first_put_floor_override = self.summary_first_put_floor_override;
             config.hash_first_summaries_floor_override = self.hash_first_summaries_floor_override;
             config.ack_version_floor_override = self.ack_version_floor_override;
@@ -4310,7 +4270,6 @@ impl SimNetwork {
             let mut config = NodeConfig::new(config_args.build().await.unwrap())
                 .await
                 .unwrap();
-            config.governance_config_override = self.governance_config_override.clone();
             config.summary_first_put_floor_override = self.summary_first_put_floor_override;
             config.hash_first_summaries_floor_override = self.hash_first_summaries_floor_override;
             config.ack_version_floor_override = self.ack_version_floor_override;

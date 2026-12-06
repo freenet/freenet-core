@@ -1,6 +1,6 @@
 # Demand-driven hosting and subscription
 
-**Status: canonical design-intent doc for the demand-driven hosting/subscription model. Converged with Ian on 2026-07-01 and carrying the eviction, reads-as-demand, and SUBSCRIBE-retirement decisions settled through 2026-07-08. This is the WHY-and-HOW reference the invariants file points at; the code does not yet fully implement it (that is the redesign, tracked in the epic below). Where this doc and `.claude/rules/hosting-invariants.md` differ, the invariants file is newer and wins.**
+**Status: canonical design-intent doc for the demand-driven hosting/subscription model. Note: eviction and transit offer admission have been unified into the 5-axis retrievability-and-cost decision (#6636; see `docs/design/hosting-eviction.md`).**
 
 - Tracker: [freenet/freenet-core#4642](https://github.com/freenet/freenet-core/issues/4642)
 - Invariants (the short, load-bearing rules this doc explains): `.claude/rules/hosting-invariants.md`
