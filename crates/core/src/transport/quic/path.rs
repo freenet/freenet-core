@@ -1011,7 +1011,8 @@ impl QuicPath {
         windows: Option<&Arc<super::budget::QuicBudget>>,
     ) -> (Self, QuicInbound) {
         let (data, inbox) = channels_of(limits.short_capacity, limits.stream_capacity);
-        let (path, controls) = Self::with_budget(connection, time, limits, budget, data, windows);
+        let (path, controls) =
+            Self::with_budget(connection, time, limits, budget, data, windows, None);
         let QuicDataInbox {
             shorts,
             streams,
@@ -1070,6 +1071,7 @@ impl QuicPath {
         budget: SharedInboundBudget,
         data: QuicDataSenders,
         windows: Option<&Arc<super::budget::QuicBudget>>,
+        link_quality: Option<&Arc<crate::ring::link_quality::LinkQuality>>,
     ) -> (Self, mpsc::Receiver<Bytes>) {
         let sleeper: Sleeper = {
             let time = time.clone();
@@ -1183,7 +1185,8 @@ impl QuicPath {
                 at_end: ended_as_data_path.clone(),
             },
         )
-        .with_read(read_ranges);
+        .with_read(read_ranges)
+        .with_link_quality(link_quality.cloned());
         #[cfg(test)]
         {
             report.panic_once_bucketed = limits.panic_in_watch;

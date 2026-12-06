@@ -165,6 +165,7 @@ impl QuicUpgrades {
             version,
             self.path_clock.clone(),
             Some(self.endpoint.buffer_budget()),
+            self.endpoint.link_quality(),
             self.native_rate.clone(),
             self.route_note(remote),
         )

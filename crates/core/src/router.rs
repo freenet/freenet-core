@@ -1429,6 +1429,46 @@ pub(crate) struct RouterSnapshotInfo {
     /// event log is bincode, so field order is wire order.
     #[serde(default)]
     pub put_underconnected_forward_total: Option<u64>,
+    /// Packet loss on this node's links (`ring::link_quality`), populated by
+    /// `Ring` on the snapshot cadence. Appended last with `serde(default)`:
+    /// the event log is bincode, so field order is wire order. Over the links
+    /// with enough evidence to judge: how many, the node's baseline (median)
+    /// and largest estimate in parts per million, how many fall in each loss
+    /// band, how many are over the lossy line (and that and twice the
+    /// baseline), how many of those have been lossy long enough to act on,
+    /// and whether the loss is judged to be the node's own link (1) or not
+    /// (0). Then the monotonic counts of what topology maintenance did,
+    /// counted where it decided: connections chosen as a drop or swap victim
+    /// because they were lossy, replacements started for loss alone, and
+    /// maintenance ticks that held off because most links were lossy.
+    #[serde(default)]
+    pub link_loss_measured_links: Option<u64>,
+    #[serde(default)]
+    pub link_loss_baseline_ppm: Option<u64>,
+    #[serde(default)]
+    pub link_loss_max_ppm: Option<u64>,
+    #[serde(default)]
+    pub link_loss_links_lt_0_5pct: Option<u64>,
+    #[serde(default)]
+    pub link_loss_links_0_5_1pct: Option<u64>,
+    #[serde(default)]
+    pub link_loss_links_1_2pct: Option<u64>,
+    #[serde(default)]
+    pub link_loss_links_2_5pct: Option<u64>,
+    #[serde(default)]
+    pub link_loss_links_ge_5pct: Option<u64>,
+    #[serde(default)]
+    pub link_loss_lossy_links: Option<u64>,
+    #[serde(default)]
+    pub link_loss_persistently_lossy_links: Option<u64>,
+    #[serde(default)]
+    pub link_loss_common_mode: Option<u64>,
+    #[serde(default)]
+    pub link_loss_victims_total: Option<u64>,
+    #[serde(default)]
+    pub link_loss_swaps_total: Option<u64>,
+    #[serde(default)]
+    pub link_loss_common_mode_holds_total: Option<u64>,
 }
 
 /// Plain-data lognormality check for one hierarchical log stage (#4485).
@@ -1598,6 +1638,17 @@ pub(crate) struct Router {
     /// Counted because the discard is otherwise silent in a release build.
     #[serde(skip)]
     route_events_discarded_unlocated: u64,
+    /// This node's per-peer packet loss, measured on its QUIC paths
+    /// ([`crate::ring::link_quality`]); `None` for a router not attached to a
+    /// node. Priced into every candidate's cost by [`Self::loss_cost`].
+    #[serde(skip)]
+    link_quality: Option<std::sync::Arc<crate::ring::link_quality::LinkQuality>>,
+    /// The node's own baseline loss (the median over its measured links), set
+    /// by the ring on each maintenance tick. Without a transfer-speed estimate
+    /// a peer is priced for its loss ABOVE this, so a node whose own link loses
+    /// does not price every peer for it.
+    #[serde(skip)]
+    loss_baseline: f64,
     /// Test-only: `(peer address, source)` of every ingested event, so driver
     /// tests can assert which dataset tag an outcome was recorded under.
     #[cfg(test)]
@@ -1672,6 +1723,8 @@ impl Clone for Router {
             peer_selections: self.peer_selections.clone(),
             outcome_totals: self.outcome_totals,
             route_events_discarded_unlocated: self.route_events_discarded_unlocated,
+            link_quality: self.link_quality.clone(),
+            loss_baseline: self.loss_baseline,
             #[cfg(test)]
             recorded_sources: self.recorded_sources.clone(),
             #[cfg(test)]
@@ -2525,6 +2578,8 @@ impl Router {
             )),
             outcome_totals: RouteOutcomeTotals::default(),
             route_events_discarded_unlocated: discarded_unlocated,
+            link_quality: None,
+            loss_baseline: crate::ring::link_quality::NEUTRAL_LOSS,
             #[cfg(test)]
             recorded_sources: Vec::new(),
             #[cfg(test)]
@@ -2532,6 +2587,95 @@ impl Router {
             #[cfg(test)]
             events_by_fallback_switch: [0; 2],
         }
+    }
+
+    /// Price this node's measured packet loss into every candidate's cost
+    /// (`ring::link_quality`, filled by the node's QUIC paths).
+    pub(crate) fn set_link_quality(
+        &mut self,
+        quality: std::sync::Arc<crate::ring::link_quality::LinkQuality>,
+    ) {
+        self.link_quality = Some(quality);
+    }
+
+    /// The node's own baseline loss, the median over its measured links
+    /// (`ring::link_quality::LossView::baseline`).
+    pub(crate) fn set_loss_baseline(&mut self, baseline: f64) {
+        if baseline.is_finite() {
+            self.loss_baseline = baseline.max(crate::ring::link_quality::NEUTRAL_LOSS);
+        }
+    }
+
+    /// What `peer`'s measured packet loss adds to its routing cost: never
+    /// negative, never infinite, so a lossy peer is the LAST choice and still
+    /// a choice (a lossy peer is lossy for everyone, and its short ring links
+    /// are what greedy routing near its location needs).
+    ///
+    /// The size comes from the model of what loss does to a transfer: Cubic on
+    /// a path losing a share `p` of its packets runs at most
+    /// [`loss_limited_throughput`](crate::ring::link_quality::loss_limited_throughput)
+    /// (RFC 8312's average window over the round trip), so a transfer of `S`
+    /// bytes takes at least `S / thr(p)`. Two cases, matching the two branches
+    /// of the cost formula:
+    ///
+    /// - **A transfer-speed estimate `v` exists** (cost is seconds:
+    ///   `t + S / v + 3 t p_fail`). The transfer cannot run faster than the loss
+    ///   allows, so the speed is taken as `min(v, thr(p))` and the extra
+    ///   seconds are added. Once timed transfers through a lossy peer have
+    ///   taught `v`, `v` is already below `thr(p)` and nothing is added twice.
+    /// - **No speed estimate** (most nodes, #6643; cost is `3 p_fail`, the
+    ///   seconds formula divided by the response time with the unknown
+    ///   transfer term dropped). The extra seconds the loss costs OVER the
+    ///   node's own baseline loss are divided by the response time (the
+    ///   path's round trip when there is no response-time estimate either),
+    ///   so they are in the same units.
+    ///
+    /// `S` is the router's mean transfer size, but at least
+    /// [`LOSS_PRICED_MIN_TRANSFER_BYTES`]: every timed transfer is a streamed
+    /// one of at least 64 KiB, so a smaller mean is the 100 B seed of a node
+    /// that has timed none, and pricing loss on 100 B would price it at
+    /// nothing exactly where no speed estimate can.
+    fn loss_cost(
+        &self,
+        peer: &PeerKeyLocation,
+        response_time: Option<f64>,
+        transfer_speed: Option<f64>,
+    ) -> f64 {
+        let (Some(quality), Some(addr)) = (&self.link_quality, peer.socket_addr()) else {
+            return 0.0;
+        };
+        let Some(loss) = quality.peer(&addr) else {
+            return 0.0;
+        };
+        let bytes = self
+            .mean_transfer_size
+            .compute()
+            .max(LOSS_PRICED_MIN_TRANSFER_BYTES);
+        let cost = match (response_time, transfer_speed) {
+            (Some(_), Some(speed)) => {
+                let limit = crate::ring::link_quality::loss_limited_throughput(loss.loss, loss.rtt);
+                // A floored (degenerate) speed already sorts the peer last.
+                if speed <= 0.0 || limit >= speed {
+                    0.0
+                } else {
+                    bytes / limit - bytes / speed
+                }
+            }
+            (response_time, _) => {
+                let extra = crate::ring::link_quality::excess_transfer_time(
+                    bytes,
+                    loss.loss,
+                    self.loss_baseline,
+                    loss.rtt,
+                );
+                let unit = response_time
+                    .filter(|t| t.is_finite() && *t > 0.0)
+                    .unwrap_or_else(|| loss.rtt.as_secs_f64())
+                    .max(LOSS_COST_MIN_RESPONSE_TIME_SECS);
+                extra / unit
+            }
+        };
+        if cost.is_finite() { cost.max(0.0) } else { 0.0 }
     }
 
     /// Run the hierarchical estimator's horizons on `source`. Production passes
@@ -3243,6 +3387,11 @@ impl Router {
 
         let time_available = time_estimate.is_some() || hierarchical_time.is_some();
         let transfer_available = transfer_estimate.is_some() || hierarchical_speed.is_some();
+        let loss_cost = self.loss_cost(
+            peer,
+            time_available.then_some(time_to_response_start),
+            transfer_available.then_some(xfer_speed),
+        );
         let expected_total_time = if time_available && transfer_available {
             // Guard against NaN from 0.0/0.0 (mean_transfer_size with no samples
             // divided by zero xfer_speed). Use a large finite fallback so the peer
@@ -3256,8 +3405,9 @@ impl Router {
             time_to_response_start
                 + transfer_time
                 + (time_to_response_start * failure_for_cost * failure_cost_multiplier)
+                + loss_cost
         } else {
-            failure_for_cost * failure_cost_multiplier
+            failure_for_cost * failure_cost_multiplier + loss_cost
         };
 
         let stages = dataset::HierarchicalStages {
@@ -3381,10 +3531,23 @@ impl Router {
             // exploration strategy: it breaks death spirals where the closest peer
             // always times out, and helps the router accumulate diverse data toward
             // the prediction threshold. Within each group, closest peer wins.
+            //
+            // Packet loss is priced here too, so it acts from a node's first
+            // request rather than only past the 50-event gate (every restart
+            // starts below it). With no time model the distance stands for the
+            // route's cost, so it is scaled by one plus the loss cost in
+            // round-trip units (`loss_cost` with no response time), the same
+            // quantity the gated branch adds in response-time units. A peer
+            // with no measured loss, or loss at the node's baseline, keeps its
+            // distance, so this order is unchanged without loss data.
+            let effective = |peer: &PeerKeyLocation, distance: &Distance| {
+                distance.as_f64() * (1.0 + self.loss_cost(peer, None, None))
+            };
             peer_distances.sort_by(|(pa, da), (pb, db)| {
                 let fa = self.failure_estimator.peer_adjustments.contains_key(pa);
                 let fb = self.failure_estimator.peer_adjustments.contains_key(pb);
-                fa.cmp(&fb).then_with(|| da.cmp(db))
+                fa.cmp(&fb)
+                    .then_with(|| effective(pa, da).total_cmp(&effective(pb, db)))
             });
             peer_distances.truncate(k);
 
@@ -3924,6 +4087,20 @@ impl Router {
             relay_get_overload_not_found_total: None,
             put_finalized_local_after_forward_failure_total: None,
             put_underconnected_forward_total: None,
+            link_loss_measured_links: None,
+            link_loss_baseline_ppm: None,
+            link_loss_max_ppm: None,
+            link_loss_links_lt_0_5pct: None,
+            link_loss_links_0_5_1pct: None,
+            link_loss_links_1_2pct: None,
+            link_loss_links_2_5pct: None,
+            link_loss_links_ge_5pct: None,
+            link_loss_lossy_links: None,
+            link_loss_persistently_lossy_links: None,
+            link_loss_common_mode: None,
+            link_loss_victims_total: None,
+            link_loss_swaps_total: None,
+            link_loss_common_mode_holds_total: None,
         }
     }
 
@@ -4130,6 +4307,17 @@ struct IsotonicTimingForecast {
     time_to_response_start_secs: Option<f64>,
     transfer_speed_bps: Option<f64>,
 }
+
+/// The least transfer size loss is priced on ([`Router::loss_cost`]): the
+/// streaming threshold. Every timed transfer is a stream of at least this
+/// (inline replies carry no transfer time, and a relay times only a stream of
+/// at least 64 KiB), so a mean below it is the seed of a node with no timed
+/// transfer, not a measured size.
+const LOSS_PRICED_MIN_TRANSFER_BYTES: f64 = 64.0 * 1024.0;
+
+/// The least response time loss cost is divided by, so a loopback round trip
+/// (or none yet measured) cannot inflate it without bound.
+const LOSS_COST_MIN_RESPONSE_TIME_SECS: f64 = 0.01;
 
 /// Floor, in bytes/s, under every isotonic transfer-speed estimate routing
 /// uses.
@@ -11008,6 +11196,158 @@ mod tests {
         assert!(
             lowest > 0.3,
             "share of first choices fell to {lowest} of its true rate"
+        );
+    }
+
+    // ============ packet loss in the routing cost (`ring::link_quality`) ============
+
+    /// Feed `quality` thirty minutes of 2 s path reports for `peer` at `loss`.
+    fn feed_loss(
+        quality: &crate::ring::link_quality::LinkQuality,
+        peer: &PeerKeyLocation,
+        loss: f64,
+        rtt: Duration,
+    ) {
+        let addr = peer.socket_addr().expect("test peers have an address");
+        let sent = 500u64;
+        let lost = (sent as f64 * loss).round() as u64;
+        for tick in 0..900u64 {
+            quality.record(addr, sent, lost, rtt, tick * 2_000_000_000);
+        }
+    }
+
+    /// Past the 50-event gate with no timed transfers (the common case), a
+    /// lossy peer that routing would otherwise pick first ranks lower, stays
+    /// a candidate, and a peer at the node's own baseline loss costs nothing
+    /// extra. In both training modes.
+    #[test]
+    fn a_lossy_peer_ranks_lower_but_is_never_excluded() {
+        for training in [Training::History, Training::WarmHierarchical] {
+            let _guard = training.guard();
+            let _seed = GlobalRng::seed_guard(0x6643_1055);
+            let pool: Vec<PeerKeyLocation> = (0..20).map(|i| peer_in_subnet(100 + i)).collect();
+            let history = gradient_history(&pool, 12, 0.0);
+            let target = Location::random();
+
+            let plain = training.train(&history);
+            assert!(plain.has_sufficient_routing_events(), "{training:?}");
+            training.check_decides(&plain, &pool, target);
+            let order: Vec<PeerKeyLocation> = plain
+                .select_k_best_peers(&pool, target, pool.len())
+                .into_iter()
+                .cloned()
+                .collect();
+            let first = order[0].clone();
+
+            // Every peer measured at the baseline loss: no change.
+            let neutral = std::sync::Arc::new(crate::ring::link_quality::LinkQuality::new());
+            for peer in &pool {
+                feed_loss(&neutral, peer, 0.002, Duration::from_millis(80));
+            }
+            let mut router = training.train(&history);
+            router.set_link_quality(neutral);
+            let same: Vec<PeerKeyLocation> = router
+                .select_k_best_peers(&pool, target, pool.len())
+                .into_iter()
+                .cloned()
+                .collect();
+            assert_eq!(
+                same, order,
+                "{training:?}: loss at the baseline changes nothing"
+            );
+
+            // The first choice at 5% loss: no longer first, still selectable.
+            let lossy = std::sync::Arc::new(crate::ring::link_quality::LinkQuality::new());
+            for peer in &pool {
+                let loss = if *peer == first { 0.05 } else { 0.002 };
+                feed_loss(&lossy, peer, loss, Duration::from_millis(80));
+            }
+            let mut router = training.train(&history);
+            router.set_link_quality(lossy);
+            let ranked: Vec<PeerKeyLocation> = router
+                .select_k_best_peers(&pool, target, pool.len())
+                .into_iter()
+                .cloned()
+                .collect();
+            assert_ne!(
+                ranked[0], first,
+                "{training:?}: the lossy peer is not first"
+            );
+            assert!(
+                ranked.contains(&first),
+                "{training:?}: the lossy peer is still a candidate"
+            );
+            assert_eq!(ranked.len(), pool.len(), "{training:?}");
+            assert_eq!(
+                router.select_k_best_peers([&first], target, 1),
+                vec![&first],
+                "{training:?}: alone, the lossy peer is chosen"
+            );
+        }
+    }
+
+    /// The loss penalty is finite, non-negative, zero without a measurement
+    /// or at the baseline, and grows with loss.
+    #[test]
+    fn the_loss_cost_is_bounded_and_grows_with_loss() {
+        let peer = peer_in_subnet(7);
+        let mut router = Router::new(&[]);
+        assert_eq!(router.loss_cost(&peer, Some(0.1), None), 0.0, "no table");
+        let quality = std::sync::Arc::new(crate::ring::link_quality::LinkQuality::new());
+        router.set_link_quality(quality.clone());
+        assert_eq!(
+            router.loss_cost(&peer, Some(0.1), None),
+            0.0,
+            "not measured"
+        );
+
+        let mut last = 0.0;
+        for loss in [0.002, 0.01, 0.03, 0.1, 0.5, 1.0] {
+            let quality = std::sync::Arc::new(crate::ring::link_quality::LinkQuality::new());
+            feed_loss(&quality, &peer, loss, Duration::from_millis(100));
+            router.set_link_quality(quality);
+            let cost = router.loss_cost(&peer, Some(0.1), None);
+            assert!(cost.is_finite() && cost >= 0.0, "{loss}: {cost}");
+            assert!(cost >= last, "{loss}: {cost} < {last}");
+            if loss <= 0.002 {
+                assert_eq!(cost, 0.0, "at the baseline");
+            }
+            last = cost;
+        }
+        assert!(last > 0.0);
+    }
+
+    /// Once a peer's transfer speed is learned, loss caps it at the
+    /// loss-limited throughput and adds only the difference: a learned speed
+    /// already below that limit (the loss is in it) is not charged again.
+    #[test]
+    fn a_learned_speed_is_not_charged_for_loss_twice() {
+        let peer = peer_in_subnet(9);
+        let mut router = Router::new(&[]);
+        let quality = std::sync::Arc::new(crate::ring::link_quality::LinkQuality::new());
+        let rtt = Duration::from_millis(100);
+        feed_loss(&quality, &peer, 0.05, rtt);
+        let loss = quality
+            .peer(&peer.socket_addr().unwrap())
+            .expect("measured")
+            .loss;
+        router.set_link_quality(quality);
+        let limit = crate::ring::link_quality::loss_limited_throughput(loss, rtt);
+
+        assert_eq!(
+            router.loss_cost(&peer, Some(0.1), Some(limit / 2.0)),
+            0.0,
+            "a speed below the loss limit already prices the loss"
+        );
+        let fast = router.loss_cost(&peer, Some(0.1), Some(limit * 10.0));
+        let bytes = router
+            .mean_transfer_size
+            .compute()
+            .max(LOSS_PRICED_MIN_TRANSFER_BYTES);
+        let expected = bytes / limit - bytes / (limit * 10.0);
+        assert!(
+            (fast - expected).abs() < 1e-9 * expected.max(1.0),
+            "{fast} vs {expected}"
         );
     }
 }

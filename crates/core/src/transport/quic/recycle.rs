@@ -2484,6 +2484,9 @@ pub(crate) struct PathReport {
     meter: Option<Arc<super::budget::ConnMeter>>,
     /// Whether the path carries data ([`Carrying`]).
     carrying: Carrying,
+    /// Where the path's packet counts are also recorded per peer, for
+    /// routing (`ring::link_quality`); `None` records nothing.
+    link_quality: Option<Arc<crate::ring::link_quality::LinkQuality>>,
     /// The next report that finds the path in a bucket panics, once
     /// (supervisor test).
     #[cfg(test)]
@@ -2528,6 +2531,7 @@ impl PathReport {
             connection,
             node,
             carrying,
+            link_quality: None,
             #[cfg(test)]
             panic_once_bucketed: false,
             #[cfg(test)]
@@ -2542,6 +2546,15 @@ impl PathReport {
     ) -> Self {
         self.read_reported = read.read_bytes();
         self.read = Some(read);
+        self
+    }
+
+    /// Record the path's packet counts per peer in `link_quality` too.
+    pub(in crate::transport::quic) fn with_link_quality(
+        mut self,
+        link_quality: Option<Arc<crate::ring::link_quality::LinkQuality>>,
+    ) -> Self {
+        self.link_quality = link_quality;
         self
     }
 
@@ -2603,6 +2616,19 @@ impl PathReport {
                     .load(std::sync::atomic::Ordering::Acquire));
         self.node
             .record_path_loss(&mut self.window, delta, carrying);
+        // The same change, per peer, for routing. The final report has no
+        // clock and is stamped with the last tick's time: its packets are
+        // often the losses that ended the path, which is exactly what routing
+        // should remember about the peer.
+        if let Some(quality) = &self.link_quality {
+            quality.record(
+                self.remote,
+                delta.sent_packets,
+                delta.lost_packets,
+                stats.path.rtt,
+                now.unwrap_or(self.timed_at),
+            );
+        }
         self.loss = next;
         // The round-trip time and send-rate gauges of data paths
         // (`quic_srtt_<bucket>`, `quic_tx_bps_<bucket>`), at each timed tick.

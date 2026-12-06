@@ -4722,6 +4722,35 @@ fn event_kind_to_json(kind: &EventKind) -> serde_json::Value {
                         "put_underconnected_forward_total",
                         snapshot.put_underconnected_forward_total,
                     ),
+                    (
+                        "link_loss_measured_links",
+                        snapshot.link_loss_measured_links,
+                    ),
+                    ("link_loss_baseline_ppm", snapshot.link_loss_baseline_ppm),
+                    ("link_loss_max_ppm", snapshot.link_loss_max_ppm),
+                    (
+                        "link_loss_links_lt_0_5pct",
+                        snapshot.link_loss_links_lt_0_5pct,
+                    ),
+                    (
+                        "link_loss_links_0_5_1pct",
+                        snapshot.link_loss_links_0_5_1pct,
+                    ),
+                    ("link_loss_links_1_2pct", snapshot.link_loss_links_1_2pct),
+                    ("link_loss_links_2_5pct", snapshot.link_loss_links_2_5pct),
+                    ("link_loss_links_ge_5pct", snapshot.link_loss_links_ge_5pct),
+                    ("link_loss_lossy_links", snapshot.link_loss_lossy_links),
+                    (
+                        "link_loss_persistently_lossy_links",
+                        snapshot.link_loss_persistently_lossy_links,
+                    ),
+                    ("link_loss_common_mode", snapshot.link_loss_common_mode),
+                    ("link_loss_victims_total", snapshot.link_loss_victims_total),
+                    ("link_loss_swaps_total", snapshot.link_loss_swaps_total),
+                    (
+                        "link_loss_common_mode_holds_total",
+                        snapshot.link_loss_common_mode_holds_total,
+                    ),
                     ("connect_accepts_emitted", snapshot.connect_accepts_emitted),
                     ("connect_rejects_emitted", snapshot.connect_rejects_emitted),
                     (
@@ -5924,6 +5953,49 @@ mod tests {
             ("relay_get_overload_not_found_total", 32),
             ("put_finalized_local_after_forward_failure_total", 33),
             ("put_underconnected_forward_total", 34),
+        ] {
+            assert_eq!(json[key], want, "{key} must reach the OTLP body");
+        }
+    }
+
+    /// Pin: the link-loss gauges and decision counters (`ring::link_quality`)
+    /// must reach the hand-mirrored OTLP body.
+    #[test]
+    fn router_snapshot_json_includes_link_loss_fields() {
+        use arbitrary::{Arbitrary, Unstructured};
+        let mut u = Unstructured::new(&[0u8; 4096]);
+        let mut info = crate::router::RouterSnapshotInfo::arbitrary(&mut u)
+            .expect("construct RouterSnapshotInfo for test");
+        info.link_loss_measured_links = Some(100);
+        info.link_loss_baseline_ppm = Some(101);
+        info.link_loss_max_ppm = Some(102);
+        info.link_loss_links_lt_0_5pct = Some(103);
+        info.link_loss_links_0_5_1pct = Some(104);
+        info.link_loss_links_1_2pct = Some(105);
+        info.link_loss_links_2_5pct = Some(106);
+        info.link_loss_links_ge_5pct = Some(107);
+        info.link_loss_lossy_links = Some(108);
+        info.link_loss_persistently_lossy_links = Some(109);
+        info.link_loss_common_mode = Some(110);
+        info.link_loss_victims_total = Some(111);
+        info.link_loss_swaps_total = Some(112);
+        info.link_loss_common_mode_holds_total = Some(113);
+        let json = event_kind_to_json(&EventKind::RouterSnapshot(Box::new(info)));
+        for (key, want) in [
+            ("link_loss_measured_links", 100),
+            ("link_loss_baseline_ppm", 101),
+            ("link_loss_max_ppm", 102),
+            ("link_loss_links_lt_0_5pct", 103),
+            ("link_loss_links_0_5_1pct", 104),
+            ("link_loss_links_1_2pct", 105),
+            ("link_loss_links_2_5pct", 106),
+            ("link_loss_links_ge_5pct", 107),
+            ("link_loss_lossy_links", 108),
+            ("link_loss_persistently_lossy_links", 109),
+            ("link_loss_common_mode", 110),
+            ("link_loss_victims_total", 111),
+            ("link_loss_swaps_total", 112),
+            ("link_loss_common_mode_holds_total", 113),
         ] {
             assert_eq!(json[key], want, "{key} must reach the OTLP body");
         }

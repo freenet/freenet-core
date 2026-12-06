@@ -1583,6 +1583,7 @@ impl Session {
             self.budget.clone(),
             self.data.clone(),
             Some(self.hub.endpoint.buffer_budget()),
+            self.hub.endpoint.link_quality(),
         );
         let pump = spawn_pump(
             attempt,

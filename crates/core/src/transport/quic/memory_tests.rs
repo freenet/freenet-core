@@ -63,6 +63,7 @@ fn settings() -> QuicSettings {
         initial_window: Some(268_435),
         rate_limit: Default::default(),
         hello_version: None,
+        link_quality: None,
     }
 }
 
@@ -1159,6 +1160,7 @@ fn an_unordered_reader_leaves_quinn_within_the_window_charge() {
             initial_window: Some(window),
             rate_limit: Default::default(),
             hello_version: None,
+            link_quality: None,
         };
         let w = window as usize;
         for len in [444, 470] {

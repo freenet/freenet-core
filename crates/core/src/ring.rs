@@ -167,6 +167,7 @@ pub(crate) use hosting::{disk_available_bytes, disk_directory_size_bytes};
 pub(crate) mod applied_payloads;
 pub(crate) mod contract_merge_budget;
 pub mod interest;
+pub(crate) mod link_quality;
 mod live_tx;
 mod location;
 pub(crate) mod merge_backoff;
@@ -348,6 +349,10 @@ pub(crate) struct Ring {
     pub max_hops_to_live: usize,
     pub connection_manager: ConnectionManager,
     pub router: Arc<RwLock<Router>>,
+    /// Per-peer packet loss measured on this node's QUIC paths
+    /// ([`link_quality`]). The transport writes it; the router prices it and
+    /// topology maintenance prefers persistently lossy links as victims.
+    pub link_quality: Arc<link_quality::LinkQuality>,
     /// Route failure labels fed to the router, by the attempt outcome that
     /// produced them (#5657). Diagnostics only.
     route_failure_causes: RouteFailureCauseCounts,
@@ -819,11 +824,19 @@ impl Ring {
         // `InstantTimeSrc`, which reads tokio's clock (so they advance under a
         // paused tokio runtime, but do NOT follow a hosting-only time override),
         // and its peer tables are sized from this node's own `max_connections`.
-        let router = Arc::new(RwLock::new(
-            Router::new(&[])
-                .with_time_source(time_source.clone())
-                .with_max_connections(max_connections),
-        ));
+        // This node's per-peer packet loss: written by its QUIC paths (the
+        // transport takes this handle when it opens), read by the router's
+        // cost and by topology maintenance.
+        let link_quality = Arc::new(link_quality::LinkQuality::new());
+        let mut router = Router::new(&[])
+            .with_time_source(time_source.clone())
+            .with_max_connections(max_connections);
+        router.set_link_quality(link_quality.clone());
+        connection_manager
+            .topology_manager
+            .write()
+            .set_link_quality(link_quality.clone());
+        let router = Arc::new(RwLock::new(router));
         crate::node::network_status::set_router(router.clone());
         let hosting_manager = hosting::HostingManager::with_time_source(
             config.config.max_hosting_storage,
@@ -853,6 +866,7 @@ impl Ring {
         let ring = Ring {
             max_hops_to_live,
             router,
+            link_quality,
             route_failure_causes: RouteFailureCauseCounts::default(),
             timeout_label_window: parking_lot::Mutex::new(TimeoutLabelWindow::default()),
             connection_manager,
@@ -2291,6 +2305,19 @@ impl Ring {
                 );
                 snapshot.put_underconnected_forward_total =
                     Some(crate::operations::relay_admission::put_underconnected_forward_total());
+            }
+
+            // Packet loss on this node's links (`link_quality`).
+            {
+                let links: Vec<std::net::SocketAddr> = ring
+                    .connection_manager
+                    .get_connections_by_location()
+                    .values()
+                    .flatten()
+                    .filter_map(|conn| conn.location.socket_addr())
+                    .collect();
+                ring.link_quality
+                    .fill_snapshot(&ring.link_quality.view(&links), &mut snapshot);
             }
 
             // Connect-event emission counters (firehose-retirement precursor).
@@ -6969,6 +6996,35 @@ impl Ring {
                 prev_bandwidth_tick,
             );
             prev_bandwidth_tick = bandwidth_tick_now;
+
+            // Loss on this node's links (`link_quality`): the router prices a
+            // peer's loss above the node's own baseline, and topology prefers
+            // persistently lossy links as victims, unless most links are lossy
+            // (the node's own link), when it acts on none.
+            let loss_view = {
+                let links: Vec<std::net::SocketAddr> = peers
+                    .values()
+                    .flatten()
+                    .filter_map(|conn| conn.location.socket_addr())
+                    .collect();
+                self.link_quality.view(&links)
+            };
+            self.router.write().set_loss_baseline(loss_view.baseline);
+            if loss_view.common_mode
+                && loss_view
+                    .measured
+                    .iter()
+                    .any(|(_, loss)| loss.lossy_since_nanos.is_some())
+            {
+                self.link_quality
+                    .decisions
+                    .common_mode_holds
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            self.connection_manager
+                .topology_manager
+                .write()
+                .set_lossy_peers(loss_view.persistently_lossy());
 
             let adjustment = self
                 .connection_manager

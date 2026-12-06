@@ -122,6 +122,7 @@ impl NativePeerConnection {
         remote_version: (u8, u8, u16),
         clock: PathClock,
         windows: Option<&Arc<crate::transport::quic::budget::QuicBudget>>,
+        link_quality: Option<&Arc<crate::ring::link_quality::LinkQuality>>,
         rate_limit: QuicRateLimit,
         note: RouteNote,
     ) -> Self {
@@ -139,6 +140,7 @@ impl NativePeerConnection {
             budget.clone(),
             senders,
             windows,
+            link_quality,
         );
         path.enable_data();
         let global_bandwidth = rate_limit.global().cloned();
