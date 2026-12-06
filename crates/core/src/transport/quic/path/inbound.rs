@@ -226,6 +226,9 @@ pub(in crate::transport::quic) struct Receiver<T> {
     /// The peer's uni-stream limit, lowered while one-packet Shorts wait for
     /// room ([`StreamLimit`]).
     stream_limit: Arc<StreamLimit>,
+    /// Reads the connection's figures for a large stream's
+    /// `transfer_completed` ([`super::transfer`]); `None` until set.
+    figures: Option<super::transfer::FiguresSource>,
     /// The connection's round trip, for the consumers of the streams it
     /// fills (`StreamHandle::fragment_gap_limit`): set at each stream
     /// admitted and at each tick of the path's acknowledgement watch.
@@ -333,6 +336,59 @@ impl<T: TimeSource> Receiver<T> {
         }
     }
 
+    /// Read the connection's figures from `figures` for large streams'
+    /// `transfer_completed` events. Before any stream is read.
+    pub(in crate::transport::quic) fn set_figures(
+        &mut self,
+        figures: super::transfer::FiguresSource,
+    ) {
+        self.figures = Some(figures);
+    }
+
+    /// Start watching a data stream of `bytes` (wire bytes) for its
+    /// `transfer_completed`; `None` below `QuicTransferDetail::MIN_BYTES`,
+    /// so small streams emit no receive event. `TransferWatch::start`
+    /// enforces that threshold itself; the early return here only saves a
+    /// small stream reading the connection's figures.
+    fn watch_transfer(
+        &self,
+        bytes: u64,
+        metadata: Option<&[u8]>,
+    ) -> Option<super::transfer::TransferWatch> {
+        if bytes < crate::tracing::QuicTransferDetail::MIN_BYTES {
+            return None;
+        }
+        let figures = self.figures.as_ref()?;
+        super::transfer::TransferWatch::start(figures, figures.figures(), bytes, metadata)
+    }
+
+    /// A watched data stream was read whole: emit its receive-side
+    /// `transfer_completed`, timed from `started` (when its reader began).
+    fn emit_received(
+        &self,
+        watch: Option<super::transfer::TransferWatch>,
+        stream_id: StreamId,
+        bytes: u64,
+        started: u64,
+    ) {
+        let (Some(watch), Some(figures)) = (watch, self.figures.as_ref()) else {
+            return;
+        };
+        let at_start = watch.at_start();
+        let at_end = figures.figures();
+        let detail = watch.finish(at_end, None);
+        super::transfer::emit_completed(
+            stream_id.0 as u64,
+            figures.remote_addr(),
+            bytes,
+            Duration::from_nanos(self.time.now_nanos().saturating_sub(started)),
+            Some(at_start),
+            at_end,
+            detail,
+            crate::tracing::TransferDirection::Receive,
+        );
+    }
+
     /// Tell `meter` of every read from now on. Before any stream is read.
     pub(in crate::transport::quic) fn set_meter(&mut self, meter: Arc<ConnMeter>) {
         self.meter = Some(meter);
@@ -395,6 +451,7 @@ impl<T: TimeSource> Receiver<T> {
             meter: None,
             staging: Arc::new(ConnStaging::new(staging_cap, node)),
             stream_limit: Arc::new(StreamLimit::new(None, 0, 0)),
+            figures: None,
             #[cfg(test)]
             panic_on_stream: false,
             #[cfg(test)]
@@ -2631,6 +2688,7 @@ impl<T: TimeSource> Receiver<T> {
     }
 
     async fn read_stream(&self, mut reader: BodyReader<T>, header: FrameHeader) {
+        let started = self.time.now_nanos();
         let stream_id = header.stream_id();
         let total = header.total_len();
         let handle = {
@@ -2743,6 +2801,7 @@ impl<T: TimeSource> Receiver<T> {
                 }
             }
         };
+        let watch = self.watch_transfer(total, metadata.as_deref());
         let arrival = InboundStreamArrival {
             stream_id,
             metadata,
@@ -2892,6 +2951,7 @@ impl<T: TimeSource> Receiver<T> {
         guard.complete = true;
         self.stats.record(QuicInboundOutcome::CompletedStream);
         self.completed(&mut reader);
+        self.emit_received(watch, stream_id, total, started);
     }
 
     async fn read_stream_zstd(&self, mut reader: BodyReader<T>, header: FrameHeader) {
@@ -2903,6 +2963,7 @@ impl<T: TimeSource> Receiver<T> {
             ZstdStreamDecompressor, ZstdStreamError,
         };
 
+        let started = self.time.now_nanos();
         let stream_id = header.stream_id();
         let meta_len = header.metadata_len() as usize;
         let prefix_len = meta_len + STREAM_ZSTD_LEN_PREFIX_BYTES;
@@ -3031,6 +3092,8 @@ impl<T: TimeSource> Receiver<T> {
             + u64::from(header.metadata_len())
             + (STREAM_ZSTD_LEN_PREFIX_BYTES as u64);
         let mut rechunker = Rechunker::new(uncompressed_len);
+        // Wire bytes, as the sender's event counts a compressed stream.
+        let watch = self.watch_transfer(header.total_len(), metadata.as_deref());
         let arrival = InboundStreamArrival {
             stream_id,
             metadata,
@@ -3225,6 +3288,7 @@ impl<T: TimeSource> Receiver<T> {
         guard.complete = true;
         self.stats.record(QuicInboundOutcome::CompletedStream);
         self.completed(&mut reader);
+        self.emit_received(watch, stream_id, header.total_len(), started);
     }
 
     #[allow(clippy::too_many_arguments)]

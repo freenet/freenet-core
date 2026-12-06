@@ -145,6 +145,7 @@
 pub(crate) mod bounded;
 pub(crate) mod inbound;
 pub(in crate::transport) mod pacer;
+pub(crate) mod transfer;
 
 use std::future::Future;
 use std::pin::Pin;
@@ -185,6 +186,7 @@ pub(crate) use inbound::{InboundShort, InboundStreamArrival};
 #[cfg(test)]
 pub(crate) use route::STALLED_SENDS_LIMIT;
 pub(crate) use route::{NextStep, QuicSendEvent, QuicSendResult, SendKind};
+pub(crate) use transfer::PathFigures;
 
 /// Application error codes a receiver stops a stream with (STOP_SENDING),
 /// and the sender sees as [`QuicSendError::Stopped`]. Range `0x10..=0x1f`,
@@ -843,6 +845,8 @@ impl From<quinn::WriteError> for QuicSendError {
 /// task; streams still being received are then cancelled.
 pub(crate) struct QuicPath {
     connection: QuicConnection,
+    /// Reads the connection's figures for transfer telemetry.
+    figures: transfer::FiguresSource,
     stats: Arc<QuicPathStats>,
     receive: tokio::task::JoinHandle<()>,
     /// Sends this side reset; closes the connection past the limit.
@@ -1108,6 +1112,7 @@ impl QuicPath {
         // connection at `config::INITIAL_UNI_STREAMS`), raised with load up
         // to `MAX_UNI_STREAMS`, less one per one-packet Short waiting for room
         // (`inbound::StreamLimit`).
+        receiver.set_figures(transfer::FiguresSource::of(&connection));
         if limits.accept_data {
             receiver.set_stream_limit(
                 connection.inner().clone(),
@@ -1208,6 +1213,7 @@ impl QuicPath {
         ));
         (
             Self {
+                figures: transfer::FiguresSource::of(&connection),
                 connection,
                 stats,
                 receive,
@@ -1373,6 +1379,20 @@ impl QuicPath {
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn peer_key(&self) -> &PeerKey {
         self.connection.peer_key()
+    }
+
+    /// The path's congestion figures now, for a transfer's telemetry
+    /// (`peer_connection::quic_send`): quinn's smoothed RTT, window and
+    /// packet counts, and the loss gate's windowed minimum RTT (`None` when
+    /// the controller has no gate). `None` once quinn may be poisoned (a
+    /// panic in its driver), when nothing more may call it.
+    pub(crate) fn figures(&self) -> Option<PathFigures> {
+        self.figures.figures()
+    }
+
+    /// What reads the path's figures, for a send's [`transfer::TransferWatch`].
+    pub(crate) fn figures_source(&self) -> &transfer::FiguresSource {
+        &self.figures
     }
 
     /// The receive side's counters.

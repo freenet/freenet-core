@@ -3525,9 +3525,18 @@ QUIC send route (#5940 e5b-6, quic/upgrade/data_route.rs,
   count is the only sign of it.
   Telemetry: a transfer on a path emits transfer_completed and transfer_failed
   through the same arm (`transfer_started` is recorded only in `#[cfg(test)]`
-  builds because the collector drops it unconditionally in production). What
-  comes from the UDP congestion controller and sent tracker does not exist
-  there: those fields are None or 0. In `#[cfg(test)]` builds, a send that
+  builds because the collector drops it unconditionally in production).
+  `final_srtt_ms`, `min_rtt_ms`, `final_cwnd_bytes`, `lost_packets` and
+  `sent_packets` come from quinn's path stats (loss and sent as deltas over the
+  transfer); the other UDP controller and sent-tracker fields are None.
+  A transfer of at least `QuicTransferDetail::MIN_BYTES` (256 KiB) is emitted
+  at BOTH ends (`direction` Send and Receive) as `transfer_completed_large`,
+  which the collector does not sample, with a `QuicTransferDetail`
+  (`path/transfer.rs`): tx id from the stream metadata, the far end's key,
+  controller, window low/mean/end, ack and cap counts, DATA_BLOCKED both ways,
+  a pipe's source wait and gate verdicts, each a delta over the transfer.
+  Smaller transfers keep the sender-only `transfer_completed` with no detail,
+  so their volume is unchanged. In `#[cfg(test)]` builds, a send that
   falls back records two starts under one id. The counts are per path
   (QuicPathStats::send_count, send_event_count, stop_count).
   Clocks: a send's deadlines are on the path's clock (DataRoute::clock), a transfer's
