@@ -7024,7 +7024,11 @@ impl Ring {
             self.connection_manager
                 .topology_manager
                 .write()
-                .set_lossy_peers(loss_view.persistently_lossy());
+                .set_lossy_peers(if link_quality::loss_pricing_enabled() {
+                    loss_view.persistently_lossy()
+                } else {
+                    Vec::new()
+                });
 
             let adjustment = self
                 .connection_manager

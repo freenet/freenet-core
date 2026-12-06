@@ -16,6 +16,11 @@ mod util;
 #[cfg(all(test, feature = "simulation_tests"))]
 mod sim_e2e_tests;
 
+/// Simulation coverage for loss-priced routing (`ring::link_quality`). Named
+/// to contain `sim_e2e_tests` for the same CI selection reason.
+#[cfg(all(test, feature = "simulation_tests"))]
+mod loss_sim_e2e_tests;
+
 use std::collections::HashMap;
 use std::time::Duration;
 
@@ -1671,6 +1676,28 @@ pub(crate) struct Router {
     #[cfg(test)]
     #[serde(skip)]
     events_by_fallback_switch: [u64; 2],
+    /// Test-only: every recorded op-routing decision (`routes`, see
+    /// [`Self::select_k_best_peers_capturing`]), in either routing branch, as
+    /// it was made: the candidates' addresses, the first pick, and whether
+    /// loss pricing was on on the deciding thread. Router state, so a
+    /// simulation can measure how often a lossy peer was picked when it was
+    /// eligible, and that its loss-pricing override reached the nodes
+    /// (`loss_sim_e2e_tests`).
+    #[cfg(test)]
+    #[serde(skip)]
+    routing_decisions: parking_lot::Mutex<Vec<RoutingDecisionForTest>>,
+}
+
+/// One op-routing decision, as [`Router`] records it in tests.
+#[cfg(test)]
+#[derive(Debug, Clone)]
+pub(crate) struct RoutingDecisionForTest {
+    /// Addresses of every candidate offered.
+    pub eligible: Vec<std::net::SocketAddr>,
+    /// The first pick's address.
+    pub chosen: Option<std::net::SocketAddr>,
+    /// `ring::link_quality::loss_pricing_enabled()` on the deciding thread.
+    pub loss_pricing: bool,
 }
 
 /// Cumulative success / failure counts of the route events this router has
@@ -1731,6 +1758,8 @@ impl Clone for Router {
             predictions_by_model: Default::default(),
             #[cfg(test)]
             events_by_fallback_switch: [0; 2],
+            #[cfg(test)]
+            routing_decisions: parking_lot::Mutex::new(self.routing_decisions.lock().clone()),
         }
     }
 }
@@ -2586,6 +2615,8 @@ impl Router {
             predictions_by_model: Default::default(),
             #[cfg(test)]
             events_by_fallback_switch: [0; 2],
+            #[cfg(test)]
+            routing_decisions: parking_lot::Mutex::new(Vec::new()),
         }
     }
 
@@ -2641,6 +2672,9 @@ impl Router {
         response_time: Option<f64>,
         transfer_speed: Option<f64>,
     ) -> f64 {
+        if !crate::ring::link_quality::loss_pricing_enabled() {
+            return 0.0;
+        }
         let (Some(quality), Some(addr)) = (&self.link_quality, peer.socket_addr()) else {
             return 0.0;
         };
@@ -2928,6 +2962,13 @@ impl Router {
     #[cfg_attr(not(any(test, feature = "testing")), allow(dead_code))]
     pub(crate) fn outcome_totals(&self) -> RouteOutcomeTotals {
         self.outcome_totals
+    }
+
+    /// Every recorded op-routing decision. See `routing_decisions`.
+    #[cfg(test)]
+    #[cfg_attr(not(feature = "simulation_tests"), allow(dead_code))]
+    pub(crate) fn routing_decisions_for_test(&self) -> Vec<RoutingDecisionForTest> {
+        self.routing_decisions.lock().clone()
     }
 
     /// `(peer address, source)` of every event this router learned. See
@@ -3485,6 +3526,49 @@ impl Router {
     }
 
     fn select_k_best_peers_inner<'a>(
+        &self,
+        peers: impl IntoIterator<Item = &'a PeerKeyLocation>,
+        target_location: Location,
+        k: usize,
+        capture: bool,
+        routes: bool,
+        record_stats: bool,
+    ) -> (
+        Vec<&'a PeerKeyLocation>,
+        RoutingDecisionInfo,
+        Option<dataset::DecisionCapture<'a>>,
+    ) {
+        #[cfg(test)]
+        let peers: Vec<&'a PeerKeyLocation> = peers.into_iter().collect();
+        #[cfg(test)]
+        let eligible: Vec<std::net::SocketAddr> =
+            peers.iter().filter_map(|peer| peer.socket_addr()).collect();
+        let result = self.select_k_best_peers_ranked(
+            peers,
+            target_location,
+            k,
+            capture,
+            routes,
+            record_stats,
+        );
+        #[cfg(test)]
+        if record_stats && routes {
+            let mut decisions = self.routing_decisions.lock();
+            // A bound so a long-running test cannot grow it without limit; far
+            // above what any simulation here makes.
+            if decisions.len() < 1_000_000 {
+                decisions.push(RoutingDecisionForTest {
+                    eligible,
+                    chosen: result.0.first().and_then(|peer| peer.socket_addr()),
+                    loss_pricing: crate::ring::link_quality::loss_pricing_enabled(),
+                });
+            }
+        }
+        result
+    }
+
+    /// The selection itself; [`Self::select_k_best_peers_inner`] wraps it.
+    fn select_k_best_peers_ranked<'a>(
         &self,
         peers: impl IntoIterator<Item = &'a PeerKeyLocation>,
         target_location: Location,

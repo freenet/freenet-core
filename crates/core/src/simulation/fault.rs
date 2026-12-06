@@ -1,13 +1,18 @@
 //! Fault injection configuration for simulation testing.
 //!
 //! This module provides configuration for injecting various faults:
-//! - Message loss (random drops)
+//! - Message loss (random drops), network-wide or per node
 //! - Latency variation
 //! - Network partitions
 //! - Node crashes
 //! - QUIC-class datagram drops between two peers
 
-use std::{collections::HashSet, net::SocketAddr, ops::Range, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    net::SocketAddr,
+    ops::Range,
+    time::Duration,
+};
 
 use crate::config::GlobalRng;
 
@@ -168,6 +173,12 @@ pub struct FaultConfig {
     pub node_crash_rate: f64,
     /// Rules that drop QUIC-class datagrams between a pair of peers.
     pub quic_datagram_drops: Vec<QuicDatagramDrop>,
+    /// Loss on one node's own link: the probability that a datagram sent
+    /// FROM or TO that node is dropped (a peer on bad wifi loses in both
+    /// directions). A datagram between two such nodes passes only if it
+    /// survives both. Applied on top of `message_loss_rate`, and counted
+    /// separately (`messages_dropped_node_loss`).
+    pub node_loss_rates: HashMap<SocketAddr, f64>,
 }
 
 impl Default for FaultConfig {
@@ -179,6 +190,7 @@ impl Default for FaultConfig {
             crashed_nodes: HashSet::new(),
             node_crash_rate: 0.0,
             quic_datagram_drops: Vec::new(),
+            node_loss_rates: HashMap::new(),
         }
     }
 }
@@ -201,6 +213,33 @@ impl FaultConfig {
     /// cannot panic on the datagram path.
     pub fn should_drop_message(&self, rng: &SimulationRng) -> bool {
         let rate = self.effective_loss_rate();
+        rate > 0.0 && rng.gen_bool(rate)
+    }
+
+    /// Returns true if a datagram from `from` to `to` is lost to either
+    /// end's own link (`node_loss_rates`).
+    ///
+    /// Draws from `rng` only when one of the two has a rate above zero, so a
+    /// network with no per-node loss keeps its exact trajectory. Rates set
+    /// directly on the field are clamped to `[0, 1]`, NaN read as 0.
+    pub fn should_drop_for_node_loss(
+        &self,
+        from: &SocketAddr,
+        to: &SocketAddr,
+        rng: &SimulationRng,
+    ) -> bool {
+        if self.node_loss_rates.is_empty() {
+            return false;
+        }
+        let rate_of = |addr: &SocketAddr| {
+            self.node_loss_rates
+                .get(addr)
+                .map_or(0.0, |rate| clamp_rate(*rate))
+        };
+        // Independent losses at the two ends: the datagram survives only if
+        // it survives both.
+        let survive = (1.0 - rate_of(from)) * (1.0 - rate_of(to));
+        let rate = (1.0 - survive).clamp(0.0, 1.0);
         rate > 0.0 && rng.gen_bool(rate)
     }
 
@@ -402,9 +441,25 @@ impl FaultConfigBuilder {
         self
     }
 
+    /// Makes `node`'s own link lossy: every datagram from or to it is dropped
+    /// with probability `rate` (0.0 to 1.0; NaN reads as 0).
+    pub fn node_loss_rate(mut self, node: SocketAddr, rate: f64) -> Self {
+        self.config.node_loss_rates.insert(node, clamp_rate(rate));
+        self
+    }
+
     /// Builds the FaultConfig.
     pub fn build(self) -> FaultConfig {
         self.config
+    }
+}
+
+/// A probability clamped to `[0, 1]`, with NaN read as 0.
+fn clamp_rate(rate: f64) -> f64 {
+    if rate.is_nan() {
+        0.0
+    } else {
+        rate.clamp(0.0, 1.0)
     }
 }
 
@@ -601,6 +656,48 @@ mod tests {
             rng.lock().next_u64(),
             SimulationRng::new(5).lock().next_u64()
         );
+    }
+
+    /// Per-node loss applies to datagrams from or to the node, combines the two
+    /// ends' rates, clamps a bad rate, and draws nothing for a clean pair.
+    #[test]
+    fn node_loss_rates_apply_to_either_end_and_are_clamped() {
+        use rand::RngCore;
+        let rng = SimulationRng::new(9);
+        let (lossy, other, clean_a, clean_b) = (addr(1), addr(2), addr(3), addr(4));
+        let config = FaultConfig::builder()
+            .node_loss_rate(lossy, 1.0)
+            .node_loss_rate(other, f64::NAN)
+            .build();
+        assert_eq!(config.node_loss_rates[&other], 0.0, "NaN reads as 0");
+        assert!(config.should_drop_for_node_loss(&lossy, &clean_a, &rng));
+        assert!(config.should_drop_for_node_loss(&clean_a, &lossy, &rng));
+        assert!(!config.should_drop_for_node_loss(&other, &clean_a, &rng));
+
+        let untouched = SimulationRng::new(9).lock().next_u64();
+        let rng = SimulationRng::new(9);
+        assert!(!config.should_drop_for_node_loss(&clean_a, &clean_b, &rng));
+        assert_eq!(
+            rng.lock().next_u64(),
+            untouched,
+            "a clean pair draws nothing from the RNG"
+        );
+
+        // Two ends at 50% each: a datagram survives 25% of the time.
+        let half = FaultConfig::builder()
+            .node_loss_rate(clean_a, 0.5)
+            .node_loss_rate(clean_b, 0.5)
+            .build();
+        let rng = SimulationRng::new(11);
+        let dropped = (0..10_000)
+            .filter(|_| half.should_drop_for_node_loss(&clean_a, &clean_b, &rng))
+            .count();
+        assert!((7_200..=7_800).contains(&dropped), "{dropped}");
+
+        // A rate set directly on the field is clamped too.
+        let mut direct = FaultConfig::default();
+        direct.node_loss_rates.insert(lossy, 3.0);
+        assert!(direct.should_drop_for_node_loss(&lossy, &clean_a, &rng));
     }
 
     #[test]

@@ -396,6 +396,49 @@ impl LossView {
     }
 }
 
+/// Whether measured loss acts on routing and connection management: the
+/// router's [`Router::loss_cost`](crate::router::Router) and topology's lossy
+/// victims and replacements. Always true in production; a test can switch it
+/// off ([`disable_loss_pricing`]) to run the same network without them. The
+/// table is filled either way, so a test can still read what was measured.
+pub(crate) fn loss_pricing_enabled() -> bool {
+    #[cfg(test)]
+    {
+        if TEST_LOSS_PRICING_OFF.with(|cell| cell.get()) {
+            return false;
+        }
+    }
+    true
+}
+
+// Test-only override for `loss_pricing_enabled`. Thread-local, so parallel
+// tests in one process cannot see each other's setting; it reaches every node
+// of a turmoil simulation because turmoil runs them on the calling thread (see
+// `router::loss_sim_e2e_tests`, which checks that it did).
+#[cfg(test)]
+thread_local! {
+    static TEST_LOSS_PRICING_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Switch loss pricing off on this thread until the guard drops.
+#[cfg(test)]
+pub(crate) fn disable_loss_pricing() -> LossPricingGuard {
+    let previous = TEST_LOSS_PRICING_OFF.with(|cell| cell.replace(true));
+    LossPricingGuard { previous }
+}
+
+#[cfg(test)]
+pub(crate) struct LossPricingGuard {
+    previous: bool,
+}
+
+#[cfg(test)]
+impl Drop for LossPricingGuard {
+    fn drop(&mut self) {
+        TEST_LOSS_PRICING_OFF.with(|cell| cell.set(self.previous));
+    }
+}
+
 fn decay_factor(elapsed_nanos: u64) -> f64 {
     let half_lives = elapsed_nanos as f64 / HALF_LIFE.as_nanos() as f64;
     0.5f64.powf(half_lives)
