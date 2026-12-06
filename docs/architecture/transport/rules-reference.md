@@ -2396,8 +2396,11 @@ Fallback: a failed native setup is followed by today's UDP dial to the same
   each failure is followed by a UDP dial from that node to that peer).
   The server waits longer than its client, so the client's fallback can
   connect the pair before the server's setup ends; a native failure for an
-  address that is already connected is only reported (the
-  in-transit prune would remove the live peer's ring entry).
+  address that is already connected is only reported (it has no
+  waiting requester, and its failure must not be recorded against the
+  live peer). A UDP failure for a connected address likewise skips the
+  failed-address mark and the backoff; the ring entry survives either
+  way, since the in-transit prune never removes an established entry.
 Success: the connection's key is bound as IdentitySource::Proven; a
   gateway records a JoinTransport::Native join.
 Rescues, and no demotion: a RESCUE is a native setup that failed on the path

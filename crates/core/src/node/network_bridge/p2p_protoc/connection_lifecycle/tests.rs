@@ -4653,6 +4653,78 @@ async fn a_late_native_failure_keeps_the_connection_made_meanwhile() {
     assert_eq!(h_count(&h), 1);
 }
 
+/// #6227: a UDP dial for an address that is connected already ends with a
+/// transport failure (the pair connected another way meanwhile). The live
+/// connection stays in the connection map, the ring and the count, and the
+/// address is neither marked failed nor backed off, or CONNECT would avoid a
+/// working neighbour.
+#[tokio::test]
+async fn a_late_udp_dial_failure_keeps_the_connection_and_does_not_mark_it_failed() {
+    use crate::operations::connect::native::DialTransport;
+    let mut h = Harness::new("udp-late-failure").await;
+    let addr: SocketAddr = "203.0.113.232:6231".parse().unwrap();
+    let peer = key();
+    h.dial(addr, &peer).await;
+    assert_eq!(h.ring_key_at(addr).as_ref(), Some(&peer), "premise");
+
+    h.handshake_event(HandshakeEvent::OutboundFailed {
+        transaction: Transaction::new::<ConnectMsg>(),
+        peer: PeerKeyLocation::new(peer.clone(), addr),
+        error: ConnectionError::TransportError("hole punch failed".into()),
+        transient: false,
+        transport: DialTransport::Udp,
+        native_outcome: None,
+        origin: crate::transport::NatAttemptOrigin::ConnectJoiner,
+    })
+    .await;
+    assert!(h.mgr.connections.contains_key(&addr), "transport kept");
+    assert_eq!(h.ring_key_at(addr).as_ref(), Some(&peer), "ring entry kept");
+    assert_eq!(h_count(&h), 1);
+    assert!(!failed_addrs(&h).contains(&addr), "not marked failed");
+    assert!(
+        !h.state.peer_backoff.is_in_backoff(addr),
+        "no backoff for a live neighbour"
+    );
+}
+
+/// #6227 hardening: a ring entry with no transport behind it (it cannot be
+/// reached by a normal flow) is removed when a dial for its address fails,
+/// since the in-transit prune no longer removes ring entries.
+#[tokio::test]
+async fn a_failed_dial_removes_a_ring_entry_that_has_no_transport() {
+    use crate::operations::connect::native::DialTransport;
+    let mut h = Harness::new("udp-ghost-ring-entry").await;
+    let addr: SocketAddr = "203.0.113.232:6232".parse().unwrap();
+    let peer = key();
+    let cm = &h.mgr.bridge.op_manager.ring.connection_manager;
+    cm.add_connection(Location::new(0.3), addr, peer.clone(), false);
+    assert!(cm.is_in_ring(addr), "premise: ghost entry");
+    assert!(
+        !h.mgr.connections.contains_key(&addr),
+        "premise: no transport"
+    );
+
+    h.handshake_event(HandshakeEvent::OutboundFailed {
+        transaction: Transaction::new::<ConnectMsg>(),
+        peer: PeerKeyLocation::new(peer, addr),
+        error: ConnectionError::TransportError("hole punch failed".into()),
+        transient: false,
+        transport: DialTransport::Udp,
+        native_outcome: None,
+        origin: crate::transport::NatAttemptOrigin::ConnectJoiner,
+    })
+    .await;
+    assert!(
+        !h.mgr
+            .bridge
+            .op_manager
+            .ring
+            .connection_manager
+            .is_in_ring(addr),
+        "ghost removed"
+    );
+}
+
 /// How a connection reaches the handler, for the survivor-rule tests.
 #[derive(Debug, Clone, Copy)]
 enum Arrival {

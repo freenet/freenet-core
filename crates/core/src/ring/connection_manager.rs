@@ -8986,6 +8986,32 @@ mod tests {
         assert_eq!(cm.connection_count(), 1);
     }
 
+    /// #6227: with an established entry AND a pending reservation for the
+    /// same address, the in-transit prune releases the reservation and keeps
+    /// the ring entry.
+    #[test]
+    fn test_prune_in_transit_releases_reservation_of_established_address() {
+        let cm = make_connection_manager(Some(make_addr(8000)), 5, 20, false);
+        let keypair = TransportKeypair::new();
+        let addr = make_addr(8001);
+        cm.add_connection(Location::new(0.1), addr, keypair.public().clone(), false);
+        // A reservation made before the connection was established (a dial
+        // started, and the pair connected another way meanwhile).
+        cm.pending_reservations
+            .write()
+            .insert(addr, (Location::new(0.1), Instant::now(), 0));
+        assert!(cm.pending_reservations.read().contains_key(&addr));
+
+        assert_eq!(cm.prune_in_transit_connection(addr), None);
+
+        assert!(
+            !cm.pending_reservations.read().contains_key(&addr),
+            "reservation released"
+        );
+        assert!(cm.is_in_ring(addr), "ring entry kept");
+        assert_eq!(cm.connection_count(), 1);
+    }
+
     // ============ Readiness gating tests ============
 
     fn make_connection_manager_with_readiness(
@@ -9331,7 +9357,8 @@ mod tests {
                             let _ = cm.prune_alive_connection(addr);
                         }
                         // prune_in_transit_connection: acquires location_for_peer(W),
-                        // connections_by_location(W), pending_reservations(W)
+                        // connections_by_location(R, or W for a phantom mapping),
+                        // pending_reservations(W)
                         3 => {
                             let _ = cm.prune_in_transit_connection(addr);
                         }
