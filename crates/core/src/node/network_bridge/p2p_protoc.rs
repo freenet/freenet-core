@@ -1350,15 +1350,19 @@ impl P2pConnManager {
     /// Removes a transport from the connection map and the open-transport set.
     fn remove_connection(&mut self, addr: SocketAddr) -> Option<ConnectionEntry> {
         let removed = self.connections.remove(addr);
-        // A native link that closes before a frame from the peer is a failed
-        // gateway join if the peer is a marked gateway (#5940).
         if let Some(entry) = &removed {
-            self.bridge
-                .op_manager
-                .ring
-                .connection_manager
+            let conn_manager = &self.bridge.op_manager.ring.connection_manager;
+            // A native link that closes before a frame from the peer is a
+            // failed gateway join if the peer is a marked gateway (#5940).
+            conn_manager
                 .native_connect()
                 .gateway_link_closed(addr, entry.native, entry.frame_seen);
+            // The removal half of the version mirror written where the entry
+            // is inserted (`connection_lifecycle`). Without it the map keeps
+            // one entry per address ever connected, transient ones included
+            // (#5082). Both writes run on this task, so a later entry at the
+            // address records its own version after this.
+            conn_manager.record_remote_version(addr, None);
         }
         // A native connection held beside the entry belongs to its session:
         // it must never be promoted onto a later entry at this address.

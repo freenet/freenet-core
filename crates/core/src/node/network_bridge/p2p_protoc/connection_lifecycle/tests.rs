@@ -8225,3 +8225,34 @@ fn joiners_behind_one_address_recover_from_saturation_on_udp_gateway_joins() {
          or the seeds no longer reach the saturated shape"
     );
 }
+
+/// Removing a connection entry forgets the peer's recorded protocol version,
+/// so the `ConnectionManager` mirror holds one entry per open connection
+/// rather than one per address ever connected (#5082). An address with no
+/// entry is left alone.
+#[tokio::test]
+async fn removing_a_connection_forgets_its_remote_version() {
+    let mut h = Harness::new("forget-version").await;
+    let addr: SocketAddr = "203.0.113.240:6541".parse().unwrap();
+    let other: SocketAddr = "203.0.113.241:6542".parse().unwrap();
+    let peer = PeerKeyLocation::new(key(), addr);
+    h.handshake_event(Arrival::OutboundUdp.event(&peer, false))
+        .await;
+    assert!(h.mgr.connections.contains_key(&addr), "premise: open");
+    let cm = h.mgr.bridge.op_manager.ring.connection_manager.clone();
+    cm.record_remote_version(addr, Some((0, 2, 172)));
+    cm.record_remote_version(other, Some((0, 2, 172)));
+
+    assert!(h.mgr.remove_connection(addr).is_some());
+    assert_eq!(cm.remote_version(addr), None, "forgotten with its entry");
+
+    // Removing at an address with no entry, or removing twice, writes
+    // nothing: a version recorded there by other means survives.
+    assert!(h.mgr.remove_connection(other).is_none());
+    assert!(h.mgr.remove_connection(addr).is_none());
+    assert_eq!(
+        cm.remote_version(other),
+        Some((0, 2, 172)),
+        "an address with no entry is untouched"
+    );
+}
