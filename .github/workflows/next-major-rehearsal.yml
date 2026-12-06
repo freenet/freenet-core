@@ -13,31 +13,40 @@ name: Next Major Version Rehearsal
 # changes the number can turn CI red (the 2026-11-27 pre-1.0 audit, finding 1,
 # fixed in #6483 / #6505). This workflow keeps that fixed.
 #
-# What it runs, in the configurations main's CI already gates, so a red run
-# means the bump broke something rather than an ungated configuration:
-#   1. ci.yml Unit & Integration's features: the freenet lib and binary tests
-#      (the auto-updater lives in the binary) and the integration binaries
-#      that check the crate version directly; then all of fdev's tests (the
-#      bump rewrites fdev's manifest, pinned by fdev's binstall_metadata).
-#   2. The Simulation job's features (simulation_tests,testing): its lib
-#      filter, every lib test whose name mentions the version, the floor or
-#      advertising, and the simulation_integration tests that also cover
-#      native joins and the QUIC shadow.
-# Not run: the real-node integration binaries (connectivity, operations, ...),
-# which the in-process connection_handler and simulation tests stand in for,
-# and version-sensitive simulations named otherwise (a name heuristic).
+# Every step runs in a configuration main's CI already gates, with that job's
+# features and env, so a red run means the bump broke something rather than
+# an ungated configuration:
+#   1. ci.yml Unit & Integration: ALL freenet lib tests (this is where the
+#      version_cmp, floor, advertised-version and wire-format tests run), the
+#      freenet binary's tests (the auto-updater lives there) and the
+#      integration binaries that check the crate version directly; then all
+#      of fdev's tests (the bump rewrites fdev's manifest, pinned by fdev's
+#      binstall_metadata).
+#   2. ci.yml Simulation: its lib filter (the simulation_tests-gated lib
+#      tests) and the simulation_integration tests whose names mention the
+#      version, the floor or advertising, native joins and the QUIC upgrade
+#      (`quic_`, which includes the tests that run a node as the first
+#      negotiating release). Simulation tests that read the version but are
+#      named otherwise are missed (a name heuristic).
+# Not run: the real-node integration binaries (connectivity, operations, ...).
 # Cross-version interop against real 0.2.x binaries is mixed-version.yml's job.
 #
 # After a major release the floor can fall more than one major behind the
-# next version, which build/version_floor.rs refuses. The rehearsal then
-# skips with a warning instead of failing daily: raising the floor is a
-# network-compatibility decision, not something this workflow should page on.
+# next version, which build/version_floor.rs refuses. A scheduled or PR run
+# then skips with a warning (raising the floor is a network-compatibility
+# decision, not something to page on daily); a manual run fails, because
+# someone checking before a cut needs a real answer. The skip check runs
+# before anything is installed. The floor's other cross-series limits
+# (minor <= 63, patch <= 255) are deliberately NOT mirrored: a real cut would
+# hit the same build.rs refusal, so that red is the right signal.
 #
-# Runs daily on main, on demand, and on pull requests that touch the version
-# floor, version-checking code or the bump script (the daily run covers the
-# rest). It reports no required status context, so a path-filtered skip
-# blocks nothing. A scheduled failure or timeout is posted to the private dev
-# room.
+# Runs daily on main (until 1.0 ships the version-gated code changes almost
+# daily), on demand, and on pull requests that touch the floor, the version
+# comparison code or the bump script; the daily run covers changes elsewhere
+# within a day. It reports no required status context, so a path-filtered
+# skip blocks nothing. A scheduled failure or timeout is posted to the
+# private dev room; a skip is not (it would post daily until the floor is
+# raised), which is why a release check must dispatch it by hand.
 
 on:
   schedule:
@@ -51,12 +60,9 @@ on:
       - crates/fdev/Cargo.toml
       - crates/core/build.rs
       - crates/core/build/**
-      - crates/core/src/bin/**
-      - crates/core/src/transport/connection_handler/**
+      - crates/core/src/transport/connection_handler/version_cmp.rs
+      - crates/core/src/transport/join_versions.rs
       - crates/core/src/node/testing_impl.rs
-      - crates/core/tests/simulation_integration.rs
-      - crates/core/tests/post_update_probation_commit.rs
-      - crates/fdev/tests/binstall_metadata.rs
       - scripts/apply_version_bump.sh
       - .github/workflows/next-major-rehearsal.yml
 
@@ -74,15 +80,11 @@ jobs:
     # its real-time lib tests (e.g. the native QUIC setup matrix), which can
     # outrun nextest's 240 s cap on a 4-vCPU free runner, and a timeout here
     # must mean the bump broke something, not that the runner was small.
-    # About 15-25 minutes a run.
     runs-on: ubicloud-standard-16
     timeout-minutes: 180
     env:
       CARGO_TERM_COLOR: always
-      RUST_LOG: error
-      # The same values as ci.yml's Unit & Integration job.
       RUST_MIN_STACK: 268435456
-      FREENET_BACKOFF_BASE_SECS: "5"
       # Use mold linker to avoid rust-lld crashes (see issue #2519)
       CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
       CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C link-arg=-fuse-ld=mold
@@ -91,27 +93,9 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          toolchain: 1.95.0
-          targets: wasm32-unknown-unknown
-
-      - name: Install mold linker
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y mold
-
-      # Rationale for timeout-minutes and `fallback: none` at the first of
-      # these in ci.yml (test_unit job); see #5296.
-      - name: Install nextest
-        uses: taiki-e/install-action@v2
-        timeout-minutes: 5
-        with:
-          tool: cargo-nextest
-          fallback: none
-
-      - name: Bump to the next major version
-        id: bump
+      # Decide before installing anything, so a skipped run costs seconds.
+      - name: Plan the next major version
+        id: plan
         run: |
           set -euo pipefail
           package_version() {
@@ -139,18 +123,69 @@ jobs:
           # build/version_floor.rs accepts a cross-series floor at most one
           # major below the package. See the header for why this skips.
           if [ "$floor_major" -lt $((next_major - 1)) ]; then
-            echo "::warning::min-compatible-version $floor is more than one major below $next, which build.rs refuses. Skipping the rehearsal; raise the floor before cutting $next."
+            msg="min-compatible-version $floor is more than one major below $next, which build.rs refuses. Nothing was tested; raise the floor before cutting $next."
+            if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+              echo "::error::$msg"
+              exit 1
+            fi
+            echo "::warning::$msg"
+            echo "### Skipped: $msg" >> "$GITHUB_STEP_SUMMARY"
             echo "run=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          bash scripts/apply_version_bump.sh "$next" "$fdev"
+          {
+            echo "run=true"
+            echo "next=$next"
+            echo "fdev=$fdev"
+          } >> "$GITHUB_OUTPUT"
+
+      - uses: dtolnay/rust-toolchain@stable
+        if: ${{ steps.plan.outputs.run == 'true' }}
+        with:
+          toolchain: 1.95.0
+          targets: wasm32-unknown-unknown
+
+      # Dependencies only: the bump changes every workspace crate's version,
+      # so those rebuild regardless. Saved from main's scheduled runs.
+      - uses: Swatinem/rust-cache@v2
+        if: ${{ steps.plan.outputs.run == 'true' }}
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Install mold linker
+        if: ${{ steps.plan.outputs.run == 'true' }}
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y mold
+
+      # Rationale for timeout-minutes and `fallback: none` at the first of
+      # these in ci.yml (test_unit job); see #5296.
+      - name: Install nextest
+        id: install-nextest
+        if: ${{ steps.plan.outputs.run == 'true' }}
+        uses: taiki-e/install-action@v2
+        timeout-minutes: 5
+        with:
+          tool: cargo-nextest
+          fallback: none
+
+      - name: Apply the version bump
+        id: bump
+        if: ${{ steps.plan.outputs.run == 'true' }}
+        run: |
+          set -euo pipefail
+          bash scripts/apply_version_bump.sh "${{ steps.plan.outputs.next }}" "${{ steps.plan.outputs.fdev }}"
           cargo update --workspace
           git diff --stat
-          echo "run=true" >> "$GITHUB_OUTPUT"
 
-      # Configuration 1: ci.yml Unit & Integration's features.
+      # Configuration 1: ci.yml Unit & Integration's features and env. The
+      # test steps require the install and the bump to have succeeded, so a
+      # tool-acquisition failure is not reported as a test regression.
       - name: freenet lib, binary and version-checking integration tests
-        if: ${{ !cancelled() && steps.bump.outputs.run == 'true' }}
+        if: ${{ !cancelled() && steps.bump.conclusion == 'success' && steps.install-nextest.conclusion == 'success' }}
+        env:
+          RUST_LOG: error
+          FREENET_BACKOFF_BASE_SECS: "5"
         run: |
           cargo nextest run --profile ci --no-fail-fast -p freenet \
             --no-default-features \
@@ -159,27 +194,37 @@ jobs:
             --test post_update_probation_commit --test compile_worker_binary --test binstall_metadata
 
       - name: fdev tests
-        if: ${{ !cancelled() && steps.bump.outputs.run == 'true' }}
+        if: ${{ !cancelled() && steps.bump.conclusion == 'success' && steps.install-nextest.conclusion == 'success' }}
+        env:
+          RUST_LOG: error
+          FREENET_BACKOFF_BASE_SECS: "5"
         run: cargo nextest run --profile ci --no-fail-fast -p fdev
 
-      # Configuration 2: the Simulation job's features. `--lib` and `--test`
-      # choose what is built; `-E` chooses what runs.
+      # Configuration 2: ci.yml Simulation's features and env (no
+      # FREENET_BACKOFF_BASE_SECS: simulations that do not pin their backoff
+      # base read it). From the lib, only the Simulation job's own filter:
+      # the other lib tests already ran in configuration 1, and running them
+      # under simulation_tests would test a build CI never gates. `--lib` and
+      # `--test` choose what is built; `-E` chooses what runs.
       - name: Version-sensitive simulations
-        if: ${{ !cancelled() && steps.bump.outputs.run == 'true' }}
+        if: ${{ !cancelled() && steps.bump.conclusion == 'success' && steps.install-nextest.conclusion == 'success' }}
+        env:
+          RUST_LOG: info,turmoil=warn
         run: |
           cargo nextest run --profile ci --no-fail-fast -p freenet \
             --features simulation_tests,testing --lib --test simulation_integration \
-            -E '(binary_id(freenet) & (test(sim_e2e_tests) | test(decision_hasher) | test(/version|advertis|floor/))) | (binary(simulation_integration) & test(/version|advertis|floor|native|quic_shadow/))'
+            -E '(kind(lib) & (test(sim_e2e_tests) | test(decision_hasher))) | (binary(simulation_integration) & test(/version|advertis|floor|native|quic_/))'
 
       - name: Disk usage
-        if: ${{ always() }}
+        if: ${{ always() && steps.plan.outputs.run == 'true' }}
         run: |
           df -h /
           du -sh target 2>/dev/null || true
 
-  # Tell the private freenet-dev room when a scheduled run fails or times out
-  # (a timed-out job concludes `cancelled`, which `failure()` misses). Manual
-  # and pull-request runs are already being watched by whoever started them.
+  # Tell the private freenet-dev room when a scheduled run fails or times
+  # out (a timed-out job concludes `cancelled`, which `failure()` misses; a
+  # hand cancellation of a scheduled run also posts). Manual and
+  # pull-request runs are watched by whoever started them.
   notify-dev-room-failure:
     name: Notify dev room on Failure
     runs-on: ubuntu-latest

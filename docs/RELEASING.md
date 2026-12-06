@@ -1035,6 +1035,9 @@ Caveats:
 
 ## Live pre-flight
 
+For a new MAJOR version, run the next-major rehearsal first (see
+[Rehearsing a major version bump](#rehearsing-a-major-version-bump)).
+
 A live run's `validate` job runs `scripts/check_release_preflight.sh` before
 anything is created, and refuses when:
 
@@ -1536,14 +1539,17 @@ Before raising it:
 
 ### Rehearsing a major version bump
 
-Before cutting a new major version, check that the latest run of
-`.github/workflows/next-major-rehearsal.yml` on `main` is green (dispatch it by
-hand if it is stale). It applies the next major version with the floor left in
-the current series and runs the freenet library, binary and version-checking
-integration tests, fdev's tests, and the version-sensitive simulations at that
-version. Nothing else tests that tree before the cut's own `release/vX.0.0`
-push. Once the floor is more than one major behind the next version, which
-`build.rs` refuses, the workflow skips with a warning until the floor is raised.
+Before cutting a new major version, dispatch
+`.github/workflows/next-major-rehearsal.yml` on `main` by hand
+(`gh workflow run next-major-rehearsal.yml --ref main`) and wait for it to pass
+on the commit you will ship. It applies the next major version with the floor
+left in the current series and runs the freenet library, binary and
+version-checking integration tests, fdev's tests, and the version-sensitive
+simulations at that version. Nothing else tests that tree before the cut's own
+`release/vX.0.0` push. A scheduled run that finds the floor more than one major
+behind the next version (which `build.rs` refuses) skips with a warning and
+still shows green, so do not rely on the latest scheduled run; a manual
+dispatch fails in that case.
 
 ## Rollback
 
