@@ -162,7 +162,7 @@ slow-timeout = { period = "300s", terminate-after = 2 }
 # `Simulation` job runs on `merge_group` as well as `pull_request`, so a
 # breach stalls the whole merge queue, not just one PR.
 [[profile.ci.overrides]]
-filter = "test(test_placement_migration_at_scale_renewal_load_stays_bounded) | test(test_connection_growth_plateau_diagnostic) | test(test_connection_growth_stall_regression)"
+filter = "test(test_subscription_renewal_load_stays_bounded) | test(test_connection_growth_plateau_diagnostic) | test(test_connection_growth_stall_regression)"
 slow-timeout = { period = "150s", terminate-after = 2 }
 
 # The post-update probation tests (#5232) spawn the real `freenet` binary and

@@ -38,7 +38,7 @@ Driver entry points:
 | GET | `get/op_ctx_task.rs::start_client_get`, `start_relay_get`, `start_sub_op_get`, `start_targeted_sub_op_get` |
 | PUT | `put/op_ctx_task.rs::start_client_put`, `start_relay_put`, `start_relay_put_streaming` |
 | UPDATE | `update/op_ctx_task.rs::start_client_update`, `start_relay_request_update`, `start_relay_broadcast_to`, `start_relay_request_update_streaming`, `start_relay_broadcast_to_streaming` |
-| SUBSCRIBE | `subscribe/op_ctx_task.rs::start_client_subscribe`, `start_directed_subscribe` (SubscribeHint placement nudge, #4404 — the inbound-hint receive arm in `node.rs` now refuses it above the module-cache INTERESTED-occupancy ceiling via `migration_admission_decision`, #4534), `run_executor_subscribe`, `run_renewal_subscribe`, `start_relay_subscribe`; `subscribe.rs::handle_unsubscribe_inbound` for `Unsubscribe` |
+| SUBSCRIBE | `subscribe/op_ctx_task.rs::start_client_subscribe`, `run_executor_subscribe`, `run_renewal_subscribe`, `start_relay_subscribe`; `subscribe.rs::handle_unsubscribe_inbound` for `Unsubscribe` |
 
 The shared retry-loop driver lives in `op_ctx.rs` (`RetryDriver` trait
 + `drive_retry_loop`). UPDATE is fire-and-forget (no retry loop, no
@@ -234,9 +234,9 @@ Rules for choosing the class at a send site:
 
   Background   → best-effort node-internal work that must yield to client/relay
                  traffic: the periodic interest-sync summarize
-                 (summary_if_hosted_or_in_use), placement-migration caching,
-                 and renewal. NEVER tag a client- or peer-visible op Background,
-                 nor work that enforces a resource bound (EvictContract).
+                 (summary_if_hosted_or_in_use) and renewal. NEVER tag a client-
+                 or peer-visible op Background, nor work that enforces a
+                 resource bound (EvictContract).
 
 When a shared helper is reached from BOTH a client and a relay path (e.g.
 put_contract, update_contract), thread a `priority` param through rather

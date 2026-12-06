@@ -7507,10 +7507,10 @@ mod tests {
             ".host_contract(",
             ".record_get_access(",
             ".touch_hosting(",
-            ".touch_with_demand(",
+            ".touch(",
             ".record_contract_access(",
             ".record_access(",
-            ".record_access_with_demand(",
+            ".record_access_with_cause(",
             ".mark_local_client_access(",
         ];
         for (name, src) in sources {

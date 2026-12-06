@@ -106,9 +106,7 @@ pub(crate) use module_cache::combine_ram_limits;
 pub use module_cache::default_module_cache_budget_bytes;
 pub(crate) use module_cache::{
     DELEGATE_MODULE_CACHE_BUDGET_DIVISOR, InterestPredicate, ModuleCache, ModuleCacheMetrics,
-    contract_cache_interested_occupancy_pct, contract_cache_occupancy_pct,
-    default_module_cache_budget_bytes_for_profile, interest_tiered_enabled,
-    migration_admission_recovered_now, read_own_rss_bytes, read_total_ram_bytes,
+    default_module_cache_budget_bytes_for_profile, read_own_rss_bytes, read_total_ram_bytes,
 };
 // Only `contract::executor::declared_cache_ceiling` reads this through the
 // module root, and that is test-only since #5647.

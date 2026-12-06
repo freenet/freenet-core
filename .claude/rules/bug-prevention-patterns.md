@@ -1136,8 +1136,8 @@ unchecked writer.
   paths end the same state and nothing comes back to retry.
 
 The two paths that form a CACHE host (the GET cache path and the PUT relay
-store) go through `operations::complete_host_formation` (announce, migration
-nudge, register local hosting, interest change). The caller checks
+store) go through `operations::complete_host_formation` (announce, register
+local hosting, interest change). The caller checks
 `is_hosting_contract` before it, and the helper checks again after the
 announce await and registers nothing if the contract was evicted meanwhile.
 Its retraction there is usually a no-op (the eviction already removed the

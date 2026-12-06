@@ -1166,15 +1166,6 @@ impl Ring {
         &self.contract_exec_metrics
     }
 
-    /// Shared per-node placement-migration counter sink (#4404 follow-up). The
-    /// migration send/receive sites clone this to increment `sent` / `received`
-    /// / `acted`; the snapshot task reads it on the `router_snapshot` cadence.
-    pub(crate) fn placement_migration_metrics(
-        &self,
-    ) -> Arc<placement_migration_metrics::PlacementMigrationMetrics> {
-        self.placement_migration_metrics.clone()
-    }
-
     /// Signal the long-lived background tasks (spawned in [`Ring::new`]) to
     /// shut down. Idempotent and thread-safe — calling it more than once, or
     /// from multiple threads, is a no-op after the first call.
@@ -2609,32 +2600,21 @@ impl Ring {
                     Some(shadow.connection_drop.comparisons);
                 snapshot.reconcile_shadow_connection_drop_divergences =
                     Some(shadow.connection_drop.divergences);
-                snapshot.reconcile_shadow_host_formation_comparisons =
-                    Some(shadow.host_formation.comparisons);
-                snapshot.reconcile_shadow_host_formation_divergences =
-                    Some(shadow.host_formation.divergences);
-            }
-
-            // Keep the hosting manager's copy of our own ring location current so
-            // the proximity-prior demand estimate (#4642 A3) can turn a contract
-            // key into a distance. Best-effort: only push a known location.
-            if let Some(own_loc) = ring.connection_manager.own_location().location() {
-                ring.hosting_manager.set_own_location(own_loc);
+                // `reconcile_shadow_host_formation_{comparisons,divergences}` stay
+                // `None` (bincode wire order preserved after removing the pure
+                // host-formation shadow site in #6636).
             }
 
             // Interest-weighted (two-tier) module-cache SHADOW gauges
             // (#4441/#4534): always-on, independent of the
-            // FREENET_MODULE_CACHE_INTEREST_TIERED feature flag. They quantify
-            // what the two-tier policy WOULD reclaim/reclassify; the
-            // migration-admission counter now records actual admissions the
-            // interested-occupancy gate (#4534) RECOVERS versus the old raw gate.
+            // FREENET_MODULE_CACHE_INTEREST_TIERED feature flag.
             snapshot.contract_module_cache_cold_evictable_bytes =
                 Some(mc.contract_cold_evictable_bytes);
             snapshot.contract_module_cache_interested_bytes = Some(mc.contract_interested_bytes);
             snapshot.contract_module_cache_evictions_would_reclassify_total =
                 Some(mc.contract_evictions_would_reclassify_total);
-            snapshot.migration_admission_recovered_total =
-                Some(mc.migration_admission_recovered_total);
+            // `migration_admission_recovered_total` stays `None` (bincode wire
+            // order preserved for one release after #6636 removed migration).
 
             // UPDATE-broadcast stream-assembly failure gauge (#4440): the exact
             // signal that flagged the v0.2.73 incident. The broadcast queue
@@ -2773,23 +2753,11 @@ impl Ring {
                 }
             }
 
-            // Placement-migration activity counters (#4404 follow-up): is the
-            // migration firing, and at what rate? Monotonic lifetime totals read
-            // from the per-node counter sink the send/receive sites publish into.
+            // Subscription-root renewal short-circuit counter (#4440). The
+            // retired `subscribe_hint_*` fields stay `None` on `RouterSnapshotInfo`
+            // for one release to preserve bincode wire order (#6636).
             let pm = ring.placement_migration_metrics.snapshot();
-            snapshot.subscribe_hint_sent = Some(pm.sent);
-            snapshot.subscribe_hint_received = Some(pm.received);
-            snapshot.subscribe_hint_acted = Some(pm.acted);
             snapshot.renewal_terminus_satisfied = Some(pm.renewal_terminus_satisfied);
-            // Per-gate refusal + directed-subscribe outcome breakdown (#4534
-            // diagnostics).
-            snapshot.subscribe_hint_refused_version = Some(pm.received_refused_version_floor);
-            snapshot.subscribe_hint_refused_already_hosting =
-                Some(pm.received_refused_already_hosting);
-            snapshot.subscribe_hint_refused_holder = Some(pm.received_refused_holder_mismatch);
-            snapshot.subscribe_hint_refused_cache = Some(pm.received_refused_cache_admission);
-            snapshot.subscribe_hint_acted_succeeded = Some(pm.acted_succeeded);
-            snapshot.subscribe_hint_acted_failed = Some(pm.acted_failed);
 
             // Large-state decision evidence (#5090). The fixed-cardinality
             // block rides the existing snapshot event once every six ticks
@@ -2977,9 +2945,6 @@ impl Ring {
                 hosted_key_distance_median = ?snapshot.hosted_key_distance_median,
                 hosted_key_distance_p90 = ?snapshot.hosted_key_distance_p90,
                 hosted_key_distance_frac_within_0_1 = ?snapshot.hosted_key_distance_frac_within_0_1,
-                subscribe_hint_sent = pm.sent,
-                subscribe_hint_received = pm.received,
-                subscribe_hint_acted = pm.acted,
                 renewal_terminus_satisfied = pm.renewal_terminus_satisfied,
                 terminal_consult_attempts = ?snapshot.terminal_consult_attempts,
                 terminal_consult_hits = ?snapshot.terminal_consult_hits,
@@ -9515,7 +9480,7 @@ mod k_closest_source_tests {
     /// each per-site counter into a matching `RouterSnapshotInfo` field; a field
     /// swap (e.g. feeding `reconcile_shadow_collapse_comparisons` from
     /// `shadow.renewal`) would silently emit the wrong per-site value to the
-    /// collector with no compile error. This asserts every one of the 24 export
+    /// collector with no compile error. This asserts every one of the 22 export
     /// assignments reads from `shadow.<SITE>.<FIELD>` for its OWN site, so a swap
     /// fails CI here. Whitespace-normalized so rustfmt line-wrapping is irrelevant.
     #[test]
@@ -9540,12 +9505,11 @@ mod k_closest_source_tests {
             "reroot_search_diffs",
         ];
         let edge: &[&str] = &["comparisons", "divergences"];
-        let sites: [(&str, &[&str]); 5] = [
+        let sites: [(&str, &[&str]); 4] = [
             ("collapse", full),
             ("renewal", full),
             ("inbound_unsubscribe", edge),
             ("connection_drop", edge),
-            ("host_formation", edge),
         ];
 
         let mut checked = 0usize;
@@ -9556,13 +9520,13 @@ mod k_closest_source_tests {
                 );
                 assert!(
                     norm.contains(&expected),
-                    "mirror-seam: export must contain `{expected}` — a field-swap here \
-                     silently emits the wrong per-site value to the collector"
+                    "mirror-seam: export must contain `{expected}` (a field-swap here \
+                     silently emits the wrong per-site value to the collector)"
                 );
                 checked += 1;
             }
         }
-        assert_eq!(checked, 24, "expected exactly 24 export assignments");
+        assert_eq!(checked, 22, "expected exactly 22 export assignments");
     }
 
     /// The routing-dataset peer task is registered with the background task

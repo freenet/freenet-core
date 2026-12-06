@@ -2688,28 +2688,6 @@ async fn cache_contract_locally(
     let forms_host = access_result.is_new
         && (put_persisted || rehost_has_code)
         && op_manager.ring.is_hosting_contract(&key);
-    // Reconcile-controller SHADOW comparison (keystone step-2, #4642),
-    // HOST-FORMATION site (GET cache path). About to (conditionally) announce
-    // hosting; does the controller agree? Focused on `Announce`. Actual =
-    // `{Announce}` iff production announces a NOT-yet-advertised host this event
-    // (`forms_host` AND not already advertised — the announce is
-    // idempotent), else `{}`. Built BEFORE the announce so `is_advertised`
-    // reflects the pre-announce state. DRIVES NOTHING.
-    {
-        let will_announce = forms_host;
-        op_manager.record_reconcile_shadow_event(
-            crate::node::network_status::ReconcileShadowSite::HostFormation,
-            &key,
-            &[crate::ring::reconcile::Action::Announce],
-            |inputs| {
-                if will_announce && !inputs.is_advertised {
-                    vec![crate::ring::reconcile::Action::Announce]
-                } else {
-                    Vec::new()
-                }
-            },
-        );
-    }
 
     // (4) A fresh host whose state is held locally, either persisted now or
     // already on disk (`state_matches`, e.g. re-hosted after an eviction that

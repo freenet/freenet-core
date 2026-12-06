@@ -1656,44 +1656,6 @@ impl OpManager {
         has_strictly_farther(my_distance, subscriber_distances)
     }
 
-    /// Record one reconcile-controller SHADOW comparison at a single-aspect EDGE
-    /// site (keystone step-2 completion, #4642): inbound-unsubscribe collapse,
-    /// connection-drop re-root, or host-formation announce.
-    ///
-    /// DRIVES NOTHING. Builds the [`reconcile::ReconcileInputs`] snapshot,
-    /// computes what the controller WOULD do, maps the caller's per-event actual
-    /// behavior (`actual_of(&inputs)`), and records the divergence FOCUSED on the
-    /// `relevant` action class(es) — so level-triggered actions the event does
-    /// not decide (notably `Renew`, which is the renewal site's concern) can't
-    /// pollute this site's signal. Skipped (no record) when the snapshot is
-    /// distance-blind (`build_reconcile_inputs` returns `None`: own-location
-    /// unknown), same as the maintenance sites.
-    pub(crate) fn record_reconcile_shadow_event(
-        &self,
-        site: crate::node::network_status::ReconcileShadowSite,
-        contract: &ContractKey,
-        relevant: &[reconcile::Action],
-        actual_of: impl FnOnce(&reconcile::ReconcileInputs) -> Vec<reconcile::Action>,
-    ) {
-        let Some(inputs) = self.build_reconcile_inputs(contract) else {
-            return;
-        };
-        let reconcile_actions = reconcile::reconcile(&inputs);
-        let actual = actual_of(&inputs);
-        let divergence =
-            reconcile::action_set_divergence_focused(&reconcile_actions, &actual, relevant);
-        crate::node::network_status::record_reconcile_shadow_comparison(site, divergence);
-        if divergence.any() {
-            tracing::debug!(
-                contract = %contract,
-                ?site,
-                ?reconcile_actions,
-                ?actual,
-                "reconcile shadow diverges from actual behavior (#4642 keystone step-2)"
-            );
-        }
-    }
-
     /// Reconcile-controller FLIP of the RENEWAL-site interest gate (#4642
     /// keystone, sub-task 3 "the flip"; demand-driven-hosting design doc §5a).
     ///
@@ -3633,10 +3595,6 @@ mod tests {
              send_unsubscribe_upstream must no longer build a reconcile snapshot"
         );
         assert!(
-            !body.contains("action_set_divergence(&reconcile_actions"),
-            "the record-only collapse action-set shadow must be removed after the flip"
-        );
-        assert!(
             !body.contains("ReconcileShadowSite::Collapse"),
             "send_unsubscribe_upstream must no longer record the Collapse shadow — \
              the repurposed Collapse counter is recorded in reconcile_wants_collapse"
@@ -3742,61 +3700,10 @@ mod tests {
         );
     }
 
-    /// Hardening pin (keystone step-2 completion, #4642): the shared edge-site
-    /// helper `record_reconcile_shadow_event` DRIVES NOTHING — reconcile's output
-    /// flows only into the focused divergence comparator + the per-site counter.
-    /// One pin covers the still-SHADOW edge sites (connection-drop, host-formation)
-    /// since they route through this helper. (The inbound-unsubscribe collapse was
-    /// FLIPPED to driving in P6 and no longer uses this record-only helper.)
+    /// Connection-drop disconnect bookkeeping pin: `on_ring_connection_lost`
+    /// keeps its production disconnect bookkeeping alongside its driven re-root.
     #[test]
-    fn record_reconcile_shadow_event_drives_nothing() {
-        const SRC: &str = include_str!("op_state_manager.rs");
-        let body = braced_block_after(SRC, "pub(crate) fn record_reconcile_shadow_event(");
-        assert!(
-            body.contains("action_set_divergence_focused"),
-            "the edge-site helper must compare via action_set_divergence_focused"
-        );
-        assert!(
-            body.contains("record_reconcile_shadow_comparison"),
-            "the edge-site helper must record the per-site divergence"
-        );
-        for driver in [
-            ".send(",
-            "self.ring.subscribe",
-            "self.ring.unsubscribe",
-            "send_unsubscribe",
-            "mark_subscription_pending",
-            "announce_contract_hosted",
-            "on_contract_hosted",
-            "on_contract_unhosted",
-            "notify_node_event",
-        ] {
-            assert!(
-                !body.contains(driver),
-                "record_reconcile_shadow_event must not drive `{driver}` — it records only"
-            );
-        }
-    }
-
-    /// Hardening pin (keystone step-2 completion, #4642): the still-SHADOW EDGE
-    /// decision site (host-formation) is wired to the record-only helper with its
-    /// own `ReconcileShadowSite`. A future edit that drops its shadow fails here.
-    /// (Inbound-unsubscribe was FLIPPED to driving in P6 — covered by
-    /// `collapse_decision_is_reconcile_driven`. Connection-drop was FLIPPED to
-    /// driving in piece F — covered by `connection_drop_re_root_is_driven`, no
-    /// longer a shadow site.)
-    #[test]
-    fn edge_sites_wire_the_record_only_helper() {
-        // Host-formation lives in operations/subscribe.rs.
-        let sub = include_str!("../operations/subscribe.rs");
-        assert!(sub.contains("ReconcileShadowSite::HostFormation"));
-        assert!(sub.contains("record_reconcile_shadow_event"));
-        // Host-formation GET path lives in operations/get/op_ctx_task.rs.
-        let get = include_str!("../operations/get/op_ctx_task.rs");
-        assert!(get.contains("ReconcileShadowSite::HostFormation"));
-        assert!(get.contains("record_reconcile_shadow_event"));
-        // Connection-drop still runs its production disconnect bookkeeping
-        // (behavior-preserving) even though its re-root now DRIVES.
+    fn on_ring_connection_lost_keeps_disconnect_bookkeeping() {
         const SRC: &str = include_str!("op_state_manager.rs");
         let drop_body = braced_block_after(SRC, "pub(crate) fn on_ring_connection_lost(");
         assert!(
@@ -3811,10 +3718,8 @@ mod tests {
     /// counterpart to `collapse_decision_is_reconcile_driven` for the piece-F flip.
     ///
     /// Asserts, by source scrape:
-    /// - `on_ring_connection_lost` no longer records the ConnectionDrop shadow
-    ///   (`record_reconcile_shadow_event` gone from its body) and instead drives a
-    ///   PROMPT re-root via `spawn_prompt_reroots` — i.e. the old
-    ///   record-only-with-`|_| Vec::new()` arm is gone.
+    /// - `on_ring_connection_lost` drives a prompt re-root via
+    ///   `spawn_prompt_reroots` (the old record-only `|_| Vec::new()` arm is gone).
     /// - `spawn_prompt_reroots` carries every storm-safety guard: the zero-connection
     ///   guard, the bounded candidate scan, the per-drop cap
     ///   (`MAX_PROMPT_REROOTS_PER_DROP`), the per-contract backoff/dedup
@@ -3829,11 +3734,6 @@ mod tests {
         assert!(
             drop_body.contains("spawn_prompt_reroots"),
             "on_ring_connection_lost must DRIVE a prompt re-root via spawn_prompt_reroots"
-        );
-        assert!(
-            !drop_body.contains("record_reconcile_shadow_event"),
-            "the connection-drop re-root must DRIVE, not record a shadow — the \
-             record-only helper must be gone from on_ring_connection_lost"
         );
         assert!(
             !drop_body.contains("|_| Vec::new()"),

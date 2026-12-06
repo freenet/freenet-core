@@ -27,9 +27,9 @@ use crate::node::network_bridge::handshake::{
 };
 use crate::node::network_bridge::priority_select;
 use crate::operations::connect::ConnectMsg;
+use crate::ring::Location;
 #[cfg(feature = "simulation_tests")]
 use crate::ring::PeerKey;
-use crate::ring::{Distance, Location};
 use crate::transport::{
     CongestionControlConfig, InboundExpectations, ListenerExit, OutboundConnector,
     PeerConnectionApi, Socket, StreamId, StreamSendOutcome, TransportError, TransportHandle,
@@ -59,7 +59,6 @@ mod hosting_coalescer;
 mod identity;
 #[cfg(all(test, not(feature = "simulation_tests")))]
 mod large_state_fanout_tests;
-mod migration;
 mod zombie_sweep;
 
 use connection_map::ConnectionMap;
@@ -897,124 +896,9 @@ pub(in crate::node) struct P2pConnManager {
     broadcast_queue: super::broadcast_queue::BroadcastQueue,
 }
 
-/// Minimum negotiated protocol version a peer must report before we send it a
-/// [`SubscribeHint`](crate::message::NetMessageV1::SubscribeHint).
-///
-/// RE-ENABLED at `(0, 2, 80)` after the #4145 event-loop fix (#4499) made the
-/// migration load-safe. 0.2.80 is the first release that ships SubscribeHint with
-/// that fix, so the floor follows the standard "set to the first-shipping release
-/// version, then FREEZE" rule. The gate (`remote.is_some_and(|v| v >= floor)`,
-/// fail-closed on unknown) sends a hint only to peers on `>= 0.2.80`, so the
-/// migration activates among upgraded peers and ramps with fleet upgrade rather
-/// than switching on everywhere at once.
-///
-/// History: the migration first shipped in v0.2.73, where the placement-migration
-/// path (directed subscribes plus the `ConsiderContractMigration` emits) amplified
-/// the #4145/#4231 broadcast-backpressure surface and drove a network-wide
-/// UPDATE-broadcast degradation. v0.2.74 disabled it by raising this floor to
-/// `(0, 3, 0)`, above every shipped 0.2.x peer. It was re-enabled at `(0, 2, 80)`
-/// only after #4145 was fixed (#4499), validated at incident-scale fan-out, and
-/// the broadcast-assembly-failure telemetry (#4498) was deployed.
-///
-/// Wire-compat contract: a peer is only sent SubscribeHint if its negotiated
-/// version is `>=` this floor; older peers cannot deserialize the wire variant and
-/// would drop the connection. None (unknown, e.g. joiner->gateway) is treated as
-/// unsupported.
-///
-/// DO NOT bump this floor on later releases. Once shipped in 0.2.80, peers running
-/// 0.2.80+ can deserialize the variant, so the floor must stay at 0.2.80 forever;
-/// raising it would silently stop sending hints to fully-capable peers. (This is
-/// why there is no `floor` vs `CARGO_PKG_VERSION` unit test; see docs/RELEASING.md.)
-///
-/// This is a single non-cfg constant: deliberately NOT lowered under any test
-/// feature, because `testing` is pulled into the SHIPPED release binary (`fdev`
-/// depends on `freenet` with `features = ["testing"]` and the release builds
-/// `-p freenet -p fdev` together, unifying `testing` onto the freenet binary),
-/// so a cfg-gated test floor would defeat the wire-compat gate in production.
-/// Simulation tests that want the cascade lower the floor per-node at runtime via
-/// `NodeConfig::subscribe_hint_floor_override` (set by
-/// `SimNetwork::enable_placement_migration`), which never touches production.
-///
-/// `pub(crate)` so the INBOUND `SubscribeHint` receive handler in
-/// [`crate::node`] can share the same floor: the send-side gate alone is not
-/// enough, because a 0.2.74 node would otherwise still ACT on hints sent by a
-/// pre-floor 0.2.73 peer and keep the (deactivated) migration load alive during
-/// the staggered rollout.
-///
-/// Set to `(0, 2, 80)`: the first release that ships SubscribeHint together with
-/// the #4145 event-loop fix (#4499) that makes the migration load-safe. The
-/// migration is RE-ENABLED at this floor, and the value is now FROZEN per the
-/// general wire-gated-floor rule in `docs/RELEASING.md` (do NOT bump it on later
-/// releases). Only peer pairs both on `>= 0.2.80` exchange hints, so activation
-/// ramps with fleet upgrade rather than switching on everywhere at once.
-pub(crate) const SUBSCRIBE_HINT_MIN_VERSION: (u8, u8, u16) = (0, 2, 80);
-
-/// Production kill switch for SubscribeHint placement migration (the #4404
-/// directed-subscribe mechanism), gating BOTH the emit sides and the
-/// inbound-act site.
-///
-/// Disabled 0.2.88: over-aggressive migration storm (#4630-adjacent). do NOT
-/// re-enable aggressive placement migration; see
-/// `.claude/rules/hosting-invariants.md` (anti-pattern: holding-driven placement
-/// push). 0.2.87 fresh nodes pulled ~1000 contracts with no locality pattern,
-/// saturating bandwidth. Migration was re-enabled in v0.2.80 (#4404 / #4511) and
-/// then amplified by the v0.2.87 admission-gate loosening (#4625 / #4628).
-///
-/// When `false`, a PRODUCTION node neither EMITS SubscribeHint nudges
-/// (`consider_contract_migration` / `consider_migration_for_new_peer` in
-/// `p2p_protoc/migration.rs`) nor ACTS on inbound hints (the `SubscribeHint`
-/// receive handler in `crate::node` early-returns), so a fresh upgraded node is
-/// protected from the storm even when a not-yet-upgraded 0.2.87 neighbor still
-/// emits hints.
-///
-/// This const is consulted ONLY for production nodes; see
-/// [`placement_migration_enabled`] for how simulation nodes are carved out so
-/// the existing per-node floor-override test mechanism still drives migration
-/// on/off (preserving coverage of the mechanism for the eventual re-enable).
-///
-/// `SUBSCRIBE_HINT_MIN_VERSION` is deliberately left untouched: disabling
-/// emission only NARROWS what is sent (strictly fewer SubscribeHint messages on
-/// the wire), so the kill switch is wire-safe and the frozen-floor doctrine above
-/// is preserved. Re-enabling is a placement-migration-surface change that needs
-/// Ian (@sanity) sign-off and the staged re-enable plan (#4440).
-pub(crate) const PLACEMENT_MIGRATION_ENABLED: bool = false;
-
-/// Whether SubscribeHint placement migration runs on this node at all.
-///
-/// `floor_override` is this node's per-node `subscribe_hint_floor_override`. It
-/// is the seam that distinguishes a SIMULATION node from a PRODUCTION one:
-///
-/// * Production nodes NEVER set the override (`None`, see `NodeConfig` /
-///   `ConnectionManager` defaults), so the [`PLACEMENT_MIGRATION_ENABLED`] kill
-///   switch decides. In 0.2.88 that means migration is OFF.
-/// * Simulation nodes ALWAYS set the override (`Some(..)`): the harness defaults
-///   it to an unreachable floor (migration off) and `enable_placement_migration`
-///   lowers it to `(0,0,0)` (migration on) — see `SimNetwork`. When the override
-///   is present we return `true` here so the kill switch does NOT blanket-block;
-///   the downstream version-floor checks (which read the same override) then
-///   drive migration on/off exactly as before this hotfix, keeping the
-///   simulation tests of the mechanism (`test_contract_migrates_*`,
-///   `test_placement_migration_at_scale_*`, the fanout-liveness scenarios) intact.
-///
-/// Read through this function (not the `const` directly) at the guard sites so
-/// the `if !placement_migration_enabled(..) { return; }` early-returns stay
-/// opaque to rustc's `unreachable_code` analysis: a bare comparison against a
-/// compile-time-`false` const would mark the rest of each guarded body
-/// unreachable and fail the `-D warnings` build. See [`PLACEMENT_MIGRATION_ENABLED`].
-pub(crate) fn placement_migration_enabled(floor_override: Option<(u8, u8, u16)>) -> bool {
-    // Simulation node (override present) → defer to the floor checks; production
-    // node (override absent) → the kill switch decides.
-    floor_override.is_some() || PLACEMENT_MIGRATION_ENABLED
-}
-
 /// This node's own crate version as a `(major, minor, patch)` tuple, parsed at
 /// compile time from `CARGO_PKG_VERSION`.
-///
-/// Used by the INBOUND `SubscribeHint` receive gate (see [`crate::node`]) to ask
-/// "is the placement migration active for a node running THIS version?" via
-/// [`version_supports_subscribe_hint`]. With the floor at `(0, 2, 80)`, a node on
-/// `>= 0.2.80` acts on inbound hints and a pre-floor node ignores them; the send
-/// and receive sides share this floor so they activate together.
+#[cfg(any(test, feature = "testing"))]
 pub(crate) const fn own_crate_version() -> (u8, u8, u16) {
     parse_crate_version(env!("CARGO_PKG_VERSION"))
 }
@@ -1048,24 +932,6 @@ pub(crate) const fn parse_crate_version(version: &str) -> (u8, u8, u16) {
         i += 1;
     }
     (major, minor, patch)
-}
-
-/// Pure version-gate decision, factored out so the comparison and the
-/// fail-closed-on-unknown-version (`None`) behavior are unit-testable with an
-/// explicit floor rather than the production [`SUBSCRIBE_HINT_MIN_VERSION`].
-///
-/// Returns `true` iff `remote` is known (`Some`) and at least `floor`. An
-/// unknown remote version is treated as unsupported: an older peer that cannot
-/// deserialize the appended `SubscribeHint` wire variant would drop the
-/// connection, so when in doubt we do not send the hint.
-///
-/// `pub(crate)` so the inbound `SubscribeHint` receive gate in [`crate::node`]
-/// can reuse the identical predicate (kept symmetric with the send side).
-pub(crate) fn version_supports_subscribe_hint(
-    remote: Option<(u8, u8, u16)>,
-    floor: (u8, u8, u16),
-) -> bool {
-    remote.is_some_and(|v| v >= floor)
 }
 
 /// Minimum negotiated protocol version a peer must report before this node
@@ -1110,9 +976,8 @@ pub(crate) fn version_supports_subscribe_hint(
 /// feature against fully-capable peers.
 pub(crate) const SUMMARY_FIRST_PUT_MIN_VERSION: (u8, u8, u16) = (0, 2, 95);
 
-/// Pure version-gate for the summary-first PUT probe/dispatch variants,
-/// mirroring [`version_supports_subscribe_hint`]: returns `true` iff
-/// `remote` is known (`Some`) AND at least `floor`.
+/// Pure version-gate for the summary-first PUT probe/dispatch variants:
+/// returns `true` iff `remote` is known (`Some`) AND at least `floor`.
 ///
 /// An unknown remote version is treated as unsupported (fail-closed): an
 /// older peer that cannot deserialize the appended `ProbeRequest` /
@@ -1216,7 +1081,6 @@ pub(crate) const HASH_FIRST_SHIPPED_IN: Option<(u8, u8, u16)> =
 pub(crate) const HASH_FIRST_SUMMARIES_MIN_VERSION: (u8, u8, u16) = (0, 2, 116);
 
 /// Pure version-gate for the hash-first summary exchange, mirroring
-/// [`version_supports_subscribe_hint`] and
 /// [`version_supports_summary_first_put`]: `true` iff `remote` is known
 /// (`Some`) AND at least `floor`.
 ///
@@ -1471,68 +1335,6 @@ pub(crate) const QUIC_NATIVE_MIN_VERSION: (u8, u8, u16) = (0, 2, 163);
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) const QUIC_NATIVE_SHIPPED_IN: Option<(u8, u8, u16)> = Some((0, 2, 163));
 
-/// Upper bound on the number of hosted contracts examined per new-peer
-/// migration trigger. Each examined contract may emit a best-effort
-/// non-blocking `try_send` (the SubscribeHint nudge), so an unbounded scan
-/// would still put O(hosted-contracts) work inline on the connection-handling
-/// path per connection (see `.claude/rules/channel-safety.md`). 32 keeps the
-/// per-event work bounded; remaining contracts are reconsidered on the next
-/// hosting/peer event.
-const MIGRATION_SCAN_CAP_PER_NEW_PEER: usize = 32;
-
-/// Pure selection core for directed-subscribe placement (#4404).
-///
-/// Given the contract's ring location, OUR distance to it (`my_dist`), the set
-/// of peers already known to host it, and an iterator over candidate
-/// neighbors, return the single best neighbor to nudge — or `None`.
-///
-/// A candidate qualifies iff it has a known socket address, a known ring
-/// location, is not already hosting (per `hosting`), and is STRICTLY closer to
-/// the contract than we are (`dist < my_dist`). Among qualifying candidates the
-/// closest wins; ties are broken deterministically by public-key bytes
-/// (`TransportPublicKey: Ord` compares `as_bytes()`), so the choice is
-/// reproducible regardless of iteration order.
-///
-/// Factored out of [`P2pConnManager::select_migration_target`] so the decision
-/// logic is unit-testable without constructing a full connection manager.
-fn pick_closest_migration_target<'a, I>(
-    contract_loc: Location,
-    my_dist: Distance,
-    hosting: &HashSet<TransportPublicKey>,
-    candidates: I,
-) -> Option<PeerKeyLocation>
-where
-    I: IntoIterator<Item = &'a PeerKeyLocation>,
-{
-    let mut best: Option<(Distance, &'a TransportPublicKey, &'a PeerKeyLocation)> = None;
-    for pkl in candidates {
-        if pkl.socket_addr().is_none() {
-            continue;
-        }
-        if hosting.contains(pkl.pub_key()) {
-            continue;
-        }
-        let Some(pkl_loc) = pkl.location() else {
-            continue;
-        };
-        let dist = contract_loc.distance(pkl_loc);
-        if dist >= my_dist {
-            continue;
-        }
-        let candidate_pk = pkl.pub_key();
-        let replace = match &best {
-            None => true,
-            Some((best_dist, best_pk, _)) => {
-                dist < *best_dist || (dist == *best_dist && candidate_pk < *best_pk)
-            }
-        };
-        if replace {
-            best = Some((dist, candidate_pk, pkl));
-        }
-    }
-    best.map(|(_, _, pkl)| pkl.clone())
-}
-
 impl P2pConnManager {
     /// Adds a transport to the connection map and the connection manager's
     /// open-transport set (`ConnectionManager::has_open_transport`), which
@@ -1707,26 +1509,6 @@ impl P2pConnManager {
                     .await;
                 DirectSendOutcome::Sent
             }
-            Err(outcome) => outcome,
-        }
-    }
-
-    /// Synchronous variant of [`Self::try_send_to_connected_peer`] for
-    /// non-async on-loop callers sending control messages whose
-    /// `NetEventLog::from_outbound_msg` is `EventKind::Ignored` (e.g.
-    /// `SubscribeHint`).
-    pub(super) fn try_send_to_connected_peer_sync(
-        &self,
-        target_addr: SocketAddr,
-        msg: NetMessage,
-    ) -> DirectSendOutcome {
-        debug_assert!(
-            is_gossip_or_control_message(&msg),
-            "try_send_to_connected_peer_sync is only valid for EventKind::Ignored \
-             gossip/control messages (got {msg})"
-        );
-        match self.try_send_to_connected_peer_inner(target_addr, msg) {
-            Ok(_) => DirectSendOutcome::Sent,
             Err(outcome) => outcome,
         }
     }
@@ -3848,9 +3630,6 @@ impl P2pConnManager {
                             } => {
                                 ctx.handle_sync_state_to_peer(&op_manager, key, new_state, target)
                                     .await;
-                            }
-                            NodeEvent::ConsiderContractMigration { key } => {
-                                ctx.consider_contract_migration(key);
                             }
                         },
                     }
@@ -6611,55 +6390,9 @@ pub(crate) mod tests {
 
     mod version_gate {
         use super::super::{
-            HASH_FIRST_SUMMARIES_MIN_VERSION, SUBSCRIBE_HINT_MIN_VERSION,
-            SUMMARY_FIRST_PUT_MIN_VERSION, version_supports_hash_first_summaries,
-            version_supports_subscribe_hint, version_supports_summary_first_put,
+            HASH_FIRST_SUMMARIES_MIN_VERSION, SUMMARY_FIRST_PUT_MIN_VERSION,
+            version_supports_hash_first_summaries, version_supports_summary_first_put,
         };
-
-        const FLOOR: (u8, u8, u16) = (0, 2, 73);
-
-        // NOTE: there is deliberately NO test asserting the floor relative to
-        // CARGO_PKG_VERSION. The floor must be set to the EXACT release that
-        // first ships SubscribeHint and then FROZEN; the crate version keeps
-        // climbing afterward, so any `floor >= crate_version` / `floor <=
-        // crate_version` assertion would false-fail on a later release and
-        // invite the wrong "fix" (bumping the floor above the ship version,
-        // silently cutting off capable peers). The release coupling is enforced
-        // by docs/RELEASING.md + the const's "UPDATE AT RELEASE TIME" doc, not a
-        // unit test.
-
-        #[test]
-        fn unknown_remote_version_fails_closed() {
-            // A peer whose negotiated version we never captured (e.g. the
-            // joiner->gateway path) must NOT be sent the appended wire variant.
-            assert!(!version_supports_subscribe_hint(None, FLOOR));
-        }
-
-        #[test]
-        fn older_remote_version_is_rejected() {
-            assert!(!version_supports_subscribe_hint(Some((0, 2, 72)), FLOOR));
-            assert!(!version_supports_subscribe_hint(Some((0, 1, 99)), FLOOR));
-        }
-
-        #[test]
-        fn equal_or_newer_remote_version_is_accepted() {
-            // Exactly at the floor qualifies.
-            assert!(version_supports_subscribe_hint(Some((0, 2, 73)), FLOOR));
-            // Strictly newer (patch, minor, major) qualifies.
-            assert!(version_supports_subscribe_hint(Some((0, 2, 74)), FLOOR));
-            assert!(version_supports_subscribe_hint(Some((0, 3, 0)), FLOOR));
-            assert!(version_supports_subscribe_hint(Some((1, 0, 0)), FLOOR));
-        }
-
-        #[test]
-        fn tuple_ordering_is_major_then_minor_then_patch() {
-            // (0,3,0) >= (0,2,73) even though its patch is smaller: minor wins.
-            assert!(version_supports_subscribe_hint(Some((0, 3, 0)), FLOOR));
-            // A zero floor accepts any known version but still fails closed on None
-            // (this is the simulation/test floor behavior).
-            assert!(version_supports_subscribe_hint(Some((0, 0, 0)), (0, 0, 0)));
-            assert!(!version_supports_subscribe_hint(None, (0, 0, 0)));
-        }
 
         // ---- Summary-first PUT probe/dispatch gate (#4642) ----
         // Same fail-closed semantics as the SubscribeHint gate. This is the
@@ -6795,218 +6528,6 @@ pub(crate) mod tests {
                 Some(SUMMARY_FIRST_PUT_MIN_VERSION),
                 SUMMARY_FIRST_PUT_MIN_VERSION
             ));
-        }
-
-        // Superseded: the placement migration was RE-ENABLED at `(0, 2, 80)` by
-        // PR #4511 (#4145 fixed in #4499). This test pinned the v0.2.74
-        // deactivation (dormant for every 0.2.x peer) and now documents that
-        // prior behavior; its asserts no longer hold against the lowered floor.
-        // The wire floor is pinned by `subscribe_hint_wire_floor_frozen_at_0_2_80`
-        // below. Note (0.2.88): migration is again disabled for all production
-        // peers, but now by the `PLACEMENT_MIGRATION_ENABLED` kill switch rather
-        // than the wire floor (see `placement_migration_disabled_by_flag`).
-        #[ignore]
-        #[test]
-        fn placement_migration_deactivated_for_all_0_2_x() {
-            assert!(!version_supports_subscribe_hint(
-                Some((0, 2, 73)),
-                SUBSCRIBE_HINT_MIN_VERSION
-            ));
-            assert!(!version_supports_subscribe_hint(
-                Some((0, 2, 255)),
-                SUBSCRIBE_HINT_MIN_VERSION
-            ));
-            assert!(!version_supports_subscribe_hint(
-                None,
-                SUBSCRIBE_HINT_MIN_VERSION
-            ));
-        }
-
-        /// Pin the PRODUCTION wire-compat floor (not the local `FLOOR`) at
-        /// exactly `(0, 2, 80)`. This guards the WIRE GATE only: which peer
-        /// versions may exchange the `SubscribeHint` wire variant without a
-        /// deserialization break (the frozen-floor doctrine). It does NOT mean
-        /// placement migration is active: as of 0.2.88 migration is disabled for
-        /// PRODUCTION nodes by `PLACEMENT_MIGRATION_ENABLED` regardless of version
-        /// (simulations still drive it via the floor override — see
-        /// `placement_migration_disabled_by_flag` and the emit/act source-scrape
-        /// pins). The floor is left untouched on purpose so re-enabling later is a
-        /// one-line flag flip rather than a wire change. An accidental change to
-        /// the floor moves the wire-eligibility set and trips the pinned value
-        /// below. See docs/RELEASING.md and issues #4145 / #4499.
-        #[test]
-        fn subscribe_hint_wire_floor_frozen_at_0_2_80() {
-            // The `supported(0,2,80)` + `!supported(0,2,79)` pair below pins the
-            // floor to exactly `(0, 2, 80)`: an accidental change moves the
-            // wire-eligibility set and trips these asserts.
-            // At or above the floor: wire-eligible (migration still gated off by
-            // the kill switch).
-            assert!(version_supports_subscribe_hint(
-                Some((0, 2, 80)),
-                SUBSCRIBE_HINT_MIN_VERSION
-            ));
-            assert!(version_supports_subscribe_hint(
-                Some((0, 2, 255)),
-                SUBSCRIBE_HINT_MIN_VERSION
-            ));
-            // Below the floor: still gated off.
-            assert!(!version_supports_subscribe_hint(
-                Some((0, 2, 79)),
-                SUBSCRIBE_HINT_MIN_VERSION
-            ));
-            assert!(!version_supports_subscribe_hint(
-                Some((0, 2, 73)),
-                SUBSCRIBE_HINT_MIN_VERSION
-            ));
-            // Unknown version fails closed.
-            assert!(!version_supports_subscribe_hint(
-                None,
-                SUBSCRIBE_HINT_MIN_VERSION
-            ));
-        }
-    }
-
-    mod migration_selection {
-        use super::super::pick_closest_migration_target;
-        use crate::ring::{Location, PeerKeyLocation};
-        use crate::transport::TransportPublicKey;
-        use std::collections::HashSet;
-        use std::net::SocketAddr;
-
-        /// Build a `PeerKeyLocation` with a deterministic public key (so the
-        /// tie-break is reproducible) and the given socket address (which
-        /// determines its ring `location()`).
-        fn pkl(pk_byte: u8, addr: &str) -> PeerKeyLocation {
-            let pub_key = TransportPublicKey::from_bytes([pk_byte; 32]);
-            let addr: SocketAddr = addr.parse().expect("valid socket addr");
-            PeerKeyLocation::new(pub_key, addr)
-        }
-
-        /// Distance from the contract location to a candidate's ring location.
-        fn dist_to(contract: Location, p: &PeerKeyLocation) -> crate::ring::Distance {
-            contract.distance(p.location().expect("known location"))
-        }
-
-        #[test]
-        fn picks_strictly_closest_non_hosting_candidate() {
-            let contract = Location::new(0.5);
-            // Three candidates at distinct ring locations.
-            let a = pkl(1, "10.0.0.1:1000");
-            let b = pkl(2, "10.0.0.2:1000");
-            let c = pkl(3, "10.0.0.3:1000");
-            let candidates = [a.clone(), b.clone(), c.clone()];
-
-            // Identify which candidate is actually closest to `contract`.
-            let closest = candidates
-                .iter()
-                .min_by_key(|p| dist_to(contract, p))
-                .unwrap()
-                .clone();
-
-            // `my_dist` is larger than every candidate's distance, so all
-            // qualify and the single closest must be chosen.
-            let my_dist = candidates
-                .iter()
-                .map(|p| dist_to(contract, p))
-                .max()
-                .unwrap();
-            // Make `my_dist` strictly larger than all candidates so each is
-            // strictly closer than us.
-            let my_dist = crate::ring::Distance::new(my_dist.as_f64() + 0.01);
-
-            let hosting = HashSet::new();
-            let chosen = pick_closest_migration_target(contract, my_dist, &hosting, &candidates)
-                .expect("a qualifying candidate exists");
-            assert_eq!(
-                chosen.pub_key(),
-                closest.pub_key(),
-                "must pick the candidate closest to the contract location"
-            );
-        }
-
-        #[test]
-        fn excludes_candidates_not_closer_than_us() {
-            let contract = Location::new(0.5);
-            let a = pkl(1, "10.0.0.1:1000");
-            let candidates = [a.clone()];
-            // `my_dist` smaller than the candidate's distance → it does NOT
-            // qualify (not strictly closer than us).
-            let my_dist = crate::ring::Distance::new(dist_to(contract, &a).as_f64() - 0.0001);
-            let hosting = HashSet::new();
-            assert!(
-                pick_closest_migration_target(contract, my_dist, &hosting, &candidates).is_none(),
-                "a candidate no closer than us must be excluded"
-            );
-        }
-
-        #[test]
-        fn excludes_already_hosting_candidates() {
-            let contract = Location::new(0.5);
-            let a = pkl(1, "10.0.0.1:1000");
-            let candidates = [a.clone()];
-            let my_dist = crate::ring::Distance::new(dist_to(contract, &a).as_f64() + 0.01);
-            let mut hosting = HashSet::new();
-            hosting.insert(a.pub_key().clone());
-            assert!(
-                pick_closest_migration_target(contract, my_dist, &hosting, &candidates).is_none(),
-                "a candidate already hosting the contract must be excluded"
-            );
-        }
-
-        #[test]
-        fn excludes_unknown_address_candidates() {
-            let contract = Location::new(0.5);
-            let unknown =
-                PeerKeyLocation::with_unknown_addr(TransportPublicKey::from_bytes([7; 32]));
-            let candidates = [unknown];
-            let my_dist = crate::ring::Distance::new(1.0);
-            let hosting = HashSet::new();
-            assert!(
-                pick_closest_migration_target(contract, my_dist, &hosting, &candidates).is_none(),
-                "a candidate without a known socket address must be excluded"
-            );
-        }
-
-        #[test]
-        fn breaks_ties_deterministically_by_pubkey() {
-            // Two candidates at the SAME ring location (same address) but
-            // different pub keys: the smaller pub-key bytes must win,
-            // regardless of input order.
-            let contract = Location::new(0.5);
-            let low = pkl(1, "10.0.0.9:1000");
-            let high = pkl(9, "10.0.0.9:1000");
-            assert_eq!(
-                dist_to(contract, &low),
-                dist_to(contract, &high),
-                "test setup: both candidates must be equidistant"
-            );
-            let my_dist = crate::ring::Distance::new(dist_to(contract, &low).as_f64() + 0.01);
-            let hosting = HashSet::new();
-
-            let forward = [low.clone(), high.clone()];
-            let reverse = [high.clone(), low.clone()];
-            let chosen_fwd =
-                pick_closest_migration_target(contract, my_dist, &hosting, &forward).unwrap();
-            let chosen_rev =
-                pick_closest_migration_target(contract, my_dist, &hosting, &reverse).unwrap();
-            assert_eq!(chosen_fwd.pub_key(), low.pub_key());
-            assert_eq!(chosen_rev.pub_key(), low.pub_key());
-        }
-
-        #[test]
-        fn returns_none_when_no_candidates() {
-            let contract = Location::new(0.5);
-            let candidates: [PeerKeyLocation; 0] = [];
-            let hosting = HashSet::new();
-            assert!(
-                pick_closest_migration_target(
-                    contract,
-                    crate::ring::Distance::new(1.0),
-                    &hosting,
-                    &candidates
-                )
-                .is_none()
-            );
         }
     }
 
@@ -9116,128 +8637,11 @@ pub(crate) mod tests {
             .expect("p2p_protoc.rs must have a `pub(crate) mod tests {` block");
         [
             &full[..cut],
-            include_str!("p2p_protoc/migration.rs"),
             include_str!("p2p_protoc/broadcast.rs"),
             include_str!("p2p_protoc/dispatch.rs"),
             include_str!("p2p_protoc/connection_lifecycle.rs"),
         ]
         .join("\n")
-    }
-
-    /// Kill-switch value pin: SubscribeHint placement migration is OFF for
-    /// PRODUCTION nodes in 0.2.88, while SIMULATION nodes still drive it via the
-    /// floor override.
-    ///
-    /// A production node never sets `subscribe_hint_floor_override` (the gate
-    /// argument is `None`), so `placement_migration_enabled(None)` MUST be
-    /// `false` until the staged re-enable plan (#4440) flips
-    /// `PLACEMENT_MIGRATION_ENABLED` back with Ian (@sanity) sign-off. Re-enabling
-    /// without that review reopens the over-aggressive migration storm (0.2.87:
-    /// fresh nodes pull ~1000 contracts, saturating bandwidth). A simulation node
-    /// always sets the override (the gate argument is `Some(..)`), so the kill
-    /// switch must NOT blanket-block it — the downstream floor checks decide,
-    /// keeping the migration-mechanism tests working. Paired with the two
-    /// source-scrape pins below (which prove every site early-returns on this
-    /// gate), this pins the production-off / simulation-defer split.
-    #[test]
-    fn placement_migration_disabled_by_flag() {
-        // Production node: no floor override → kill switch decides → OFF.
-        assert!(
-            !super::placement_migration_enabled(None),
-            "production nodes (no subscribe_hint_floor_override) must have placement \
-             migration OFF (PLACEMENT_MIGRATION_ENABLED == false, 0.2.88 \
-             migration-storm hotfix). Flipping it on re-enables the SubscribeHint \
-             placement-migration storm; that is a placement-migration-surface change \
-             requiring Ian (@sanity) sign-off and the #4440 staged re-enable plan."
-        );
-        // Simulation node: override present → defer to the floor checks (the kill
-        // switch must not blanket-block, or the migration-mechanism sim tests
-        // would silently pass vacuously / fail).
-        assert!(
-            super::placement_migration_enabled(Some(super::SUBSCRIBE_HINT_MIN_VERSION)),
-            "a simulation node (subscribe_hint_floor_override present) must NOT be \
-             blanket-blocked by the production kill switch — migration on/off is \
-             decided by the floor override so test coverage of the mechanism is \
-             preserved"
-        );
-        assert!(super::placement_migration_enabled(Some((0, 0, 0))));
-    }
-
-    /// Source-scrape pin: BOTH SubscribeHint emit sites are gated by the kill
-    /// switch. `consider_contract_migration` and `consider_migration_for_new_peer`
-    /// (in `p2p_protoc/migration.rs`, included by `production_src()`) MUST each
-    /// early-return on `!placement_migration_enabled()` BEFORE any nudge work, so
-    /// a disabled node emits zero SubscribeHint messages. There is no lightweight
-    /// `P2pConnManager` harness in this crate (the emit path needs a full bridge +
-    /// op_manager + ring), so this pins the guard at the source level, matching
-    /// the existing source-scrape pins in this module. Removing either guard
-    /// re-opens the storm source (a node nudging every closer neighbor for each
-    /// hosted contract on every new connection) and trips this pin.
-    #[test]
-    fn placement_migration_emit_sites_gated_by_flag() {
-        let src = production_src();
-        let guard = "if !placement_migration_enabled(";
-        for (func, work_anchor) in [
-            (
-                "fn consider_contract_migration(",
-                "select_migration_target(",
-            ),
-            (
-                "fn consider_migration_for_new_peer(",
-                "hosting_contract_keys(",
-            ),
-        ] {
-            let start = src
-                .find(func)
-                .unwrap_or_else(|| panic!("emit site `{func}` not found in production source"));
-            let body = &src[start..];
-            let guard_at = body.find(guard).unwrap_or_else(|| {
-                panic!(
-                    "emit site `{func}` MUST early-return on `{guard}` (0.2.88 kill \
-                     switch) before emitting any SubscribeHint nudge"
-                )
-            });
-            let work_at = body.find(work_anchor).unwrap_or_else(|| {
-                panic!("expected `{work_anchor}` in `{func}` body (anchor moved?)")
-            });
-            assert!(
-                guard_at < work_at,
-                "emit site `{func}`: the `{guard}` kill-switch guard must come BEFORE \
-                 `{work_anchor}` so no nudge work runs while migration is disabled"
-            );
-        }
-    }
-
-    /// Source-scrape pin: the inbound SubscribeHint act site is gated by the kill
-    /// switch. The `SubscribeHint` receive handler in `node.rs` MUST early-return
-    /// on `!placement_migration_enabled()` before it starts a directed subscribe,
-    /// so a fresh 0.2.88 node ignores hints from a not-yet-upgraded 0.2.87
-    /// neighbor and is never pulled into the storm. The handler needs a full
-    /// `OpManager` to run, so (like the emit pin above) this pins the guard at the
-    /// source level. The guard must precede `start_directed_subscribe(`; removing
-    /// it would let a disabled node act on hints and trips this pin.
-    #[test]
-    fn placement_migration_inbound_act_gated_by_flag() {
-        let node_src = std::fs::read_to_string(
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/node.rs"),
-        )
-        .expect("read crates/core/src/node.rs");
-        let handler_at = node_src
-            .find("NetMessageV1::SubscribeHint(hint) =>")
-            .expect("SubscribeHint inbound handler arm not found in node.rs");
-        let body = &node_src[handler_at..];
-        let guard_at = body.find("placement_migration_enabled(").expect(
-            "inbound SubscribeHint handler MUST gate on placement_migration_enabled(..) \
-             (0.2.88 kill switch) before acting on a hint",
-        );
-        let act_at = body.find("start_directed_subscribe(").expect(
-            "expected start_directed_subscribe( in the SubscribeHint handler (anchor moved?)",
-        );
-        assert!(
-            guard_at < act_at,
-            "the placement_migration_enabled() kill-switch guard must come BEFORE \
-             start_directed_subscribe() so a disabled node never acts on an inbound hint"
-        );
     }
 
     /// Source-scrape pin: SITE 1. The ConnectPeer enqueue in the
@@ -9284,10 +8688,10 @@ pub(crate) mod tests {
     }
 
     /// Source-scrape pin: inline-on-event-loop send paths (both
-    /// connection-establishment interest/cache fan-out loops, both unicast
-    /// NodeEvent handlers, and the placement-migration nudge) must dispatch
-    /// directly via `self.try_send_to_connected_peer*` rather than looping
-    /// back through `self.bridge.send(...).await` (deadlock, #4145) or
+    /// connection-establishment interest/cache fan-out loops and both unicast
+    /// NodeEvent handlers) must dispatch directly via
+    /// `self.try_send_to_connected_peer` rather than looping back through
+    /// `self.bridge.send(...).await` (deadlock, #4145) or
     /// `self.bridge.try_send(...)` (self-loop into the P5-starved
     /// `ev_listener_tx`). The off-loop callers (`broadcast_to_peers`' spawned
     /// task, the sim-only `broadcast_state_to_peers`) and op-driver/contract
@@ -9301,24 +8705,18 @@ pub(crate) mod tests {
             "expected four inline-on-loop self.try_send_to_connected_peer(...) \
              call sites (2 fan-out loops + 2 unicast handlers), found {direct_async}."
         );
-        let direct_sync = src.matches("self.try_send_to_connected_peer_sync(").count();
-        assert_eq!(
-            direct_sync, 1,
-            "expected one inline-on-loop self.try_send_to_connected_peer_sync(...) \
-             call site (migration nudge), found {direct_sync}."
-        );
         assert!(
             !src.contains("self.bridge.send("),
             "#4145 item 2: a blocking self.bridge.send(...).await remains on an \
-             inline-on-event-loop path — must use self.try_send_to_connected_peer*."
+             inline-on-event-loop path: must use self.try_send_to_connected_peer."
         );
         assert!(
             !src.contains("self.bridge.try_send("),
-            "on-loop self.bridge.try_send(...) self-loops into ev_listener_tx — \
-             must dispatch directly via self.try_send_to_connected_peer*."
+            "on-loop self.bridge.try_send(...) self-loops into ev_listener_tx: \
+             must dispatch directly via self.try_send_to_connected_peer."
         );
         // Pin SITE 1 as the sole `ev_listener_tx.try_send(` call site so
-        // on-loop senders (such as migration.rs) cannot revert to raw
+        // on-loop senders cannot revert to raw
         // `self.bridge.ev_listener_tx.try_send(...)`.
         let raw_ev_try_send = src.matches("ev_listener_tx.try_send(").count();
         assert_eq!(

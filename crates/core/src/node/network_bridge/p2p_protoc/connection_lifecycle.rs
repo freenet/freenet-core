@@ -800,10 +800,6 @@ impl P2pConnManager {
                 }
             }
 
-            // Directed-subscribe placement (#4404): the new neighbor may be
-            // the closest non-hosting peer for some contracts we host.
-            self.consider_migration_for_new_peer(peer_addr);
-
             // Broadcast readiness if we just crossed the threshold
             if just_became_ready {
                 self.handle_broadcast_ready_state(true).await;
@@ -3087,10 +3083,6 @@ impl P2pConnManager {
                         }
                     }
                 }
-
-                // Directed-subscribe placement (#4404): the new neighbor may be
-                // the closest non-hosting peer for some contracts we host.
-                self.consider_migration_for_new_peer(peer_addr);
 
                 // Broadcast readiness if we just crossed the threshold (deferred)
                 if just_became_ready {

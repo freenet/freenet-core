@@ -1086,13 +1086,6 @@ pub(crate) enum NodeEvent {
         new_state: WrappedState,
         target: SocketAddr,
     },
-    /// Nudge the node to consider migrating a contract we host toward a
-    /// closer, non-hosting neighbor (directed-subscribe placement). Emitted
-    /// best-effort when we begin hosting a contract or gain a new neighbor;
-    /// handled in `p2p_protoc` where the connection table and version gate live.
-    ConsiderContractMigration {
-        key: ContractKey,
-    },
 }
 
 #[derive(Debug, Clone)]
@@ -1237,9 +1230,6 @@ impl Display for NodeEvent {
             }
             NodeEvent::SyncStateToPeer { key, target, .. } => {
                 write!(f, "SyncStateToPeer (contract: {key}, target: {target})")
-            }
-            NodeEvent::ConsiderContractMigration { key } => {
-                write!(f, "ConsiderContractMigration (contract: {key})")
             }
         }
     }

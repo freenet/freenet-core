@@ -559,19 +559,12 @@ pub struct NetworkStatus {
     /// site's divergence must be separately gate-able — a single global tally
     /// would be dominated by the renewal set size and hide the other signals.
     ///
-    /// `collapse`, `renewal`, and `inbound_unsubscribe` are the FLIPPED (P6) sites:
-    /// they no longer record a shadow divergence — the controller DRIVES — and their
-    /// counters are REPURPOSED to measure the flip's effect (renewal: strict gate
-    /// SUPPRESSED a renewal; collapse / inbound_unsubscribe: driven strict-farther
-    /// gate DISAGREED with the legacy `should_unsubscribe_upstream` predicate it
-    /// replaced, per collapse site). `connection_drop` (re-root on an upstream loss)
-    /// and `host_formation` (announce on first host) remain single-aspect EDGE
-    /// shadow sites (focused comparison, record-only).
+    /// `collapse`, `renewal`, `inbound_unsubscribe`, and `connection_drop` are
+    /// the flipped reconcile-driven sites.
     pub reconcile_shadow_collapse: ReconcileShadowStats,
     pub reconcile_shadow_renewal: ReconcileShadowStats,
     pub reconcile_shadow_inbound_unsubscribe: ReconcileShadowStats,
     pub reconcile_shadow_connection_drop: ReconcileShadowStats,
-    pub reconcile_shadow_host_formation: ReconcileShadowStats,
     /// Bootstrap-acceptance-churn counters (#4787). See [`BootstrapChurnStats`].
     pub bootstrap_churn_stats: BootstrapChurnStats,
 }
@@ -776,9 +769,8 @@ pub struct UpstreamDivergenceStats {
 /// Which decision site a reconcile shadow comparison came from. The FLIP is
 /// site-by-site, so the counters are split per site (keystone step-2, #4642).
 ///
-/// `Collapse` / `Renewal` are the MAINTENANCE sites (full action-set
-/// comparison). The other three are single-aspect EDGE sites, each compared on
-/// ONE focused action class (see `action_set_divergence_focused`).
+/// `Collapse` / `Renewal` are the maintenance sites; `InboundUnsubscribe` and
+/// `ConnectionDrop` are single-aspect edge sites.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReconcileShadowSite {
     /// The interest-gated collapse. **FLIPPED (keystone P6, #4642):** the collapse
@@ -816,10 +808,6 @@ pub enum ReconcileShadowSite {
     /// `reroot_search`, so this reads as "of N candidates, K drove a prompt
     /// re-root", not a shadow divergence. Focused on `ReRootSearch`.
     ConnectionDrop,
-    /// A peer finished host formation and announced hosting
-    /// (`finalize_originator_subscribe`, GET `cache_contract_locally`): does the
-    /// controller agree it should announce? Focused on `Announce`.
-    HostFormation,
 }
 
 /// Per-node counters for the reconcile-controller SHADOW comparison AT ONE SITE
@@ -1201,7 +1189,6 @@ pub fn init(listening_port: u16, gateway_addrs: HashSet<SocketAddr>, version: St
         reconcile_shadow_renewal: ReconcileShadowStats::default(),
         reconcile_shadow_inbound_unsubscribe: ReconcileShadowStats::default(),
         reconcile_shadow_connection_drop: ReconcileShadowStats::default(),
-        reconcile_shadow_host_formation: ReconcileShadowStats::default(),
         bootstrap_churn_stats: BootstrapChurnStats::default(),
     };
     #[cfg(test)]
@@ -2076,7 +2063,6 @@ pub fn record_reconcile_shadow_comparison(
                     &mut s.reconcile_shadow_inbound_unsubscribe
                 }
                 ReconcileShadowSite::ConnectionDrop => &mut s.reconcile_shadow_connection_drop,
-                ReconcileShadowSite::HostFormation => &mut s.reconcile_shadow_host_formation,
             };
             r.comparisons = r.comparisons.saturating_add(1);
             if divergence.any() {
@@ -2115,7 +2101,6 @@ pub struct ReconcileShadowSnapshot {
     pub renewal: ReconcileShadowStats,
     pub inbound_unsubscribe: ReconcileShadowStats,
     pub connection_drop: ReconcileShadowStats,
-    pub host_formation: ReconcileShadowStats,
 }
 
 /// Read the per-site reconcile-controller SHADOW counters (keystone step-2,
@@ -2131,7 +2116,6 @@ pub fn reconcile_shadow_counts() -> Option<ReconcileShadowSnapshot> {
         renewal: s.reconcile_shadow_renewal,
         inbound_unsubscribe: s.reconcile_shadow_inbound_unsubscribe,
         connection_drop: s.reconcile_shadow_connection_drop,
-        host_formation: s.reconcile_shadow_host_formation,
     })
 }
 
@@ -3507,9 +3491,8 @@ mod tests {
                 z.renewal.comparisons,
                 z.inbound_unsubscribe.comparisons,
                 z.connection_drop.comparisons,
-                z.host_formation.comparisons,
             ),
-            (0, 0, 0, 0, 0),
+            (0, 0, 0, 0),
             "all sites start at zero after init"
         );
 
@@ -3566,7 +3549,6 @@ mod tests {
         assert_eq!(c.connection_drop.renew_diffs, 0);
         // Sites never touched stay zero.
         assert_eq!(c.inbound_unsubscribe.comparisons, 0);
-        assert_eq!(c.host_formation.comparisons, 0);
     }
 
     #[test]

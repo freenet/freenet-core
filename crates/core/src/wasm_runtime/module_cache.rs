@@ -476,9 +476,7 @@ impl<K: Hash + Eq + Clone, V> ModuleCache<K, V> {
         // Divergence-now: plain LRU would evict the (interested) absolute-LRU
         // entry while a cold entry exists; two-tier would spare it and evict the
         // cold one instead. Bumped only on the throttled / per-snapshot cadence
-        // (this method's callers), NOT on the gate's per-hint gauge refresh
-        // (which uses `force_refresh_interest_gauges_only`) — so a burst of
-        // SubscribeHints cannot inflate the counter by hint volume (Codex review).
+        // (this method's callers).
         if let Some(true) = self.recompute_interest_split() {
             if let Some(metrics) = &self.metrics {
                 metrics.add_would_reclassify(self.label, 1);
@@ -610,18 +608,6 @@ impl<K: Hash + Eq + Clone, V> ModuleCache<K, V> {
         self.record_interest_shadow();
     }
 
-    /// Recompute + store the interest gauges ONLY: no would-reclassify counter
-    /// bump and no throttle-window reset. Used by the migration-admission gate,
-    /// which needs a fresh hot-occupancy read per inbound `SubscribeHint` but must
-    /// NOT (a) inflate the throttle-sampled divergence counter by hint volume, nor
-    /// (b) reset the throttle that governs that counter's sampling — either would
-    /// corrupt the divergence signal under a migration burst (Codex review).
-    /// Takes `&self` (the scan and gauge store need no mutation); reached via
-    /// [`ModuleCacheMetrics::refresh_interest_gauges_now`].
-    pub(crate) fn force_refresh_interest_gauges_only(&self) {
-        self.recompute_interest_split();
-    }
-
     /// Mark the interest-shadow throttle as DUE, so the next get/insert/remove
     /// will recompute the gauges regardless of how recently one fired. Test-only,
     /// used to exercise the throttled refresh path deterministically.
@@ -685,26 +671,6 @@ struct CacheGauges {
 pub(crate) struct ModuleCacheMetrics {
     contract: CacheGauges,
     delegate: CacheGauges,
-    /// RECOVERED / RECOVERABLE admissions counter (#4534): lifetime count of
-    /// inbound placement-migration `SubscribeHint`s that the raw-occupancy gate
-    /// refuses but the interested-occupancy gate would admit — a cache LRU-full of
-    /// cold (evictable) modules while its hot/interested working set is well under
-    /// the ceiling. Published by the admission gate at `node.rs` (which has no
-    /// per-cache handle), so it lives at the node level rather than under a cache
-    /// label. Monotonic; the collector differences it across the cadence.
-    ///
-    /// The live gate keys on the active eviction policy, so the meaning is:
-    /// - interest-tiered eviction ACTIVE (the default) → the gate actually admits
-    ///   these, so this is an EXACT tally of RECOVERED admissions (neither the
-    ///   gate nor this model reserves cache room for the incoming contract's own
-    ///   bytes, so the modeled admit condition is byte-for-byte the gate's);
-    /// - plain byte-LRU (operator opt-out) → the gate still refuses on raw
-    ///   occupancy, so this is the count that WOULD be recovered if interest-tiered
-    ///   eviction were enabled — i.e. the data that quantifies the benefit of the
-    ///   default.
-    ///
-    /// See [`migration_admission_recovered`] for the full rationale.
-    migration_admission_recovered_total: AtomicU64,
     /// Hook that forces a fresh recompute of the contract cache's interest split
     /// (cold-evictable / interested bytes) ON DEMAND. Set once by
     /// `RuntimePool::new` to a closure that locks the contract `ModuleCache` and
@@ -715,18 +681,8 @@ pub(crate) struct ModuleCacheMetrics {
     /// goes quiet after a mutation would emit stale interest bytes in every
     /// `router_snapshot` indefinitely (Codex/coordinator review). The snapshot
     /// emitter invokes this immediately before reading, so EVERY emitted 5-min
-    /// snapshot carries a fresh split regardless of traffic. The cheap O(1)
-    /// occupancy gauge and the live admission gate stay on the lock-free atomics;
-    /// only this O(entries) split is refreshed here, once per snapshot.
+    /// snapshot carries a fresh split regardless of traffic.
     interest_shadow_refresher: std::sync::OnceLock<Arc<dyn Fn() + Send + Sync>>,
-    /// Like [`Self::interest_shadow_refresher`] but GAUGES-ONLY: it recomputes and
-    /// stores the interest split WITHOUT bumping the would-reclassify counter or
-    /// resetting the throttle window. Set once by `RuntimePool::new` to a closure
-    /// that calls `force_refresh_interest_gauges_only`. Invoked by the migration-
-    /// admission gate before reading the hot-occupancy gauge, so a burst of
-    /// `SubscribeHint`s gets a fresh read per hint without inflating the
-    /// throttle-sampled divergence counter (Codex review).
-    interest_gauges_refresher: std::sync::OnceLock<Arc<dyn Fn() + Send + Sync>>,
     /// Counters of the compile path, published by the engine that compiles.
     compile: Arc<super::engine::compile_worker::metrics::CompileMetrics>,
 }
@@ -749,10 +705,6 @@ pub(crate) struct ModuleCacheMetricsSnapshot {
     pub contract_cold_evictable_bytes: u64,
     pub contract_interested_bytes: u64,
     pub contract_evictions_would_reclassify_total: u64,
-    /// Node-level recovered-admissions count for the migration admission gate
-    /// (#4534). See
-    /// [`ModuleCacheMetrics::migration_admission_recovered_total`].
-    pub migration_admission_recovered_total: u64,
 }
 
 impl ModuleCacheMetrics {
@@ -762,9 +714,7 @@ impl ModuleCacheMetrics {
         Self {
             contract: CacheGauges::default(),
             delegate: CacheGauges::default(),
-            migration_admission_recovered_total: AtomicU64::new(0),
             interest_shadow_refresher: std::sync::OnceLock::new(),
-            interest_gauges_refresher: std::sync::OnceLock::new(),
             compile: Arc::new(Default::default()),
         }
     }
@@ -796,27 +746,6 @@ impl ModuleCacheMetrics {
     /// test/tool binaries with no WASM runtime.
     pub(crate) fn refresh_interest_shadow_now(&self) {
         if let Some(refresher) = self.interest_shadow_refresher.get() {
-            refresher();
-        }
-    }
-
-    /// Install the on-demand GAUGES-ONLY interest refresher (see the field docs).
-    /// Called once by `RuntimePool::new`; a second call is ignored.
-    pub(crate) fn set_interest_gauges_refresher(&self, refresher: Arc<dyn Fn() + Send + Sync>) {
-        if self.interest_gauges_refresher.set(refresher).is_err() {
-            tracing::debug!(
-                "module-cache interest-gauges refresher already set; ignoring re-registration"
-            );
-        }
-    }
-
-    /// Force a GAUGES-ONLY recompute of the contract cache's interest split, if a
-    /// refresher has been installed: updates the cold/interested gauges WITHOUT
-    /// bumping the would-reclassify counter or resetting the throttle. Invoked by
-    /// the migration-admission gate before reading the hot-occupancy gauge. No-op
-    /// before the runtime pool is built (early startup / test binaries).
-    pub(crate) fn refresh_interest_gauges_now(&self) {
-        if let Some(refresher) = self.interest_gauges_refresher.get() {
             refresher();
         }
     }
@@ -878,15 +807,6 @@ impl ModuleCacheMetrics {
         }
     }
 
-    /// Record one inbound placement-migration `SubscribeHint` that the old
-    /// raw-occupancy gate would have refused but the current interested-
-    /// occupancy gate admits (#4534 recovered admission). Called from the
-    /// admission gate before/independent of the admit decision. Monotonic.
-    pub(crate) fn record_migration_admission_recovered(&self) {
-        self.migration_admission_recovered_total
-            .fetch_add(1, Ordering::Relaxed);
-    }
-
     /// Read all gauges for telemetry.
     pub(crate) fn snapshot(&self) -> ModuleCacheMetricsSnapshot {
         let load = |g: &CacheGauges| {
@@ -917,185 +837,8 @@ impl ModuleCacheMetrics {
                 .contract
                 .evictions_would_reclassify_total
                 .load(Ordering::Relaxed),
-            migration_admission_recovered_total: self
-                .migration_admission_recovered_total
-                .load(Ordering::Relaxed),
         }
     }
-}
-
-#[cfg(test)]
-impl ModuleCacheMetrics {
-    /// Test-only: build a sink with the contract cache's total, budget, and
-    /// interested gauges pre-set, so admission-gate tests in OTHER modules (e.g.
-    /// `node.rs`) can exercise the occupancy helpers without constructing a real
-    /// `ModuleCache`/`RuntimePool`. Cold-evictable bytes are derived as
-    /// `total - interested` to keep the split self-consistent.
-    pub(crate) fn with_contract_gauges_for_test(
-        total_bytes: u64,
-        budget_bytes: u64,
-        interested_bytes: u64,
-    ) -> Self {
-        let m = Self::new();
-        m.record_occupancy("contract", 0, total_bytes as usize, budget_bytes as usize);
-        m.record_interest_shadow(
-            "contract",
-            total_bytes.saturating_sub(interested_bytes),
-            interested_bytes,
-        );
-        m
-    }
-}
-
-/// Contract-module-cache occupancy as a percentage of the configured byte
-/// budget, read lock-free from the per-node [`ModuleCacheMetrics`] sink (reach it
-/// off `op_manager.ring.module_cache_metrics()`; a process-global until #4488).
-///
-/// Returns `None` when the budget gauge has not been published yet — i.e. no
-/// runtime pool has been built on this node (early startup, or a test / tool
-/// binary with no WASM runtime). Callers treat `None` as "no pressure signal".
-///
-/// Used by the placement-migration admission gate (#4534): once occupancy is at
-/// or above the admission ceiling, the node stops accepting inbound
-/// `SubscribeHint` migrations so the hosted working set cannot grow past cache
-/// capacity and thrash (recompile-on-access), which had filled the contract fair
-/// queue and produced client-facing "contract queue full" outages and gateway
-/// OOMs on 0.2.80.
-///
-/// This is a deliberate PROXY for hosting pressure, not a direct measure of the
-/// hosted set: it reflects *compiled-module-cache bytes*, which a module only
-/// joins when it is first executed (summarize / GET / UPDATE), so it LAGS the
-/// hosted set after a directed subscribe makes the node a holder. The lag is
-/// acceptable here because (a) the hosted set is independently bounded by the
-/// hosting cache's own byte budget and the node's ring-responsibility region, so
-/// a burst cannot grow it without bound, and (b) the gate only ever *refuses*
-/// new load — the failure mode of a stale read is at worst deferring one
-/// migration that would have fit, never accepting one it should have refused
-/// once occupancy has caught up.
-pub(crate) fn contract_cache_occupancy_pct(metrics: &ModuleCacheMetrics) -> Option<u64> {
-    let snapshot = metrics.snapshot();
-    occupancy_pct(
-        snapshot.contract_total_bytes,
-        snapshot.contract_budget_bytes,
-    )
-}
-
-/// Contract-module-cache INTERESTED (hot working-set) occupancy as a percentage
-/// of the configured byte budget — the signal the placement-migration admission
-/// gate (#4534) actually gates on (see the gate at `node.rs`).
-///
-/// Mirrors [`contract_cache_occupancy_pct`] but over `contract_interested_bytes`
-/// (resident modules the node still has a client/downstream interest in) instead
-/// of `contract_total_bytes` (every resident module, including cold evictable
-/// ones). Same `None`-on-zero-budget semantics: `None` when the budget gauge has
-/// not been published yet (no WASM runtime pool built), which callers treat as
-/// "no pressure signal".
-///
-/// Why the gate uses THIS rather than raw occupancy: the module cache is an LRU
-/// that, in steady state, fills to ~100% with cold modules a node executed once
-/// and never reclaims until something needs the room. Raw occupancy is therefore
-/// ~98% on the small-cache majority even when the hot set is near-zero, which
-/// made the raw-occupancy gate refuse migration ~permanently for no real reason.
-/// The thrash #4534 guards against (recompile-on-access) only happens when the
-/// HOT/interested working set exceeds the budget — admitting a migration while
-/// there is cold-evictable headroom merely evicts a cold module, no recompile
-/// thrash. Gating on interested occupancy refuses exactly when there is real
-/// thrash risk and admits otherwise.
-///
-/// Freshness: the underlying `contract_interested_bytes` gauge is recomputed on
-/// the throttled cache get/insert/remove paths (≤ once per
-/// [`INTEREST_SHADOW_REFRESH_INTERVAL`] = 10 s) and on demand before each 5-min
-/// `router_snapshot`, so a bare read can be up to ~10 s stale (longer on an idle
-/// node). The migration-admission gate therefore calls
-/// [`ModuleCacheMetrics::refresh_interest_gauges_now`] IMMEDIATELY before reading
-/// this, so at gate time the value reflects the cache's CURRENT resident hot set
-/// — important so a burst of `SubscribeHint`s cannot be admitted against a
-/// stale-low reading. The only residual lag is migrations that are admitted but
-/// not yet hosted/compiled (they have not consumed cache yet), which the gate
-/// accounts for as they complete.
-pub(crate) fn contract_cache_interested_occupancy_pct(metrics: &ModuleCacheMetrics) -> Option<u64> {
-    let snapshot = metrics.snapshot();
-    occupancy_pct(
-        snapshot.contract_interested_bytes,
-        snapshot.contract_budget_bytes,
-    )
-}
-
-/// Pure occupancy-percent computation, split out so the threshold arithmetic is
-/// unit-testable without touching the process-global gauges. `None` when
-/// `budget_bytes == 0` (gauge uninitialized): with no known budget there is no
-/// meaningful occupancy, so callers must not infer pressure from it.
-fn occupancy_pct(total_bytes: u64, budget_bytes: u64) -> Option<u64> {
-    if budget_bytes == 0 {
-        return None;
-    }
-    // `saturating_mul` guards the (practically impossible) overflow of
-    // `total_bytes * 100`; at realistic cache sizes (a few GiB) it never trips.
-    Some(total_bytes.saturating_mul(100) / budget_bytes)
-}
-
-/// RECOVERED / RECOVERABLE ADMISSION (#4534): would a raw-occupancy gate REFUSE
-/// this snapshot while an interested-occupancy gate ADMITS it? Returns `true`
-/// only when the two disagree in that direction: raw occupancy is at/above
-/// `ceiling_pct` (raw gate refuses) **and** the interested (hot) occupancy is
-/// below `ceiling_pct` (interested gate admits because the over-budget bytes are
-/// all cold-evictable, so — under cold-first eviction — admitting only evicts a
-/// cold module, no recompile thrash).
-///
-/// Pure (snapshot fields in, bool out) so it is unit-testable and so the live
-/// gate at `node.rs` can call it to bump the
-/// `migration_admission_recovered_total` counter. `None` budget means no
-/// pressure signal, so neither gate refuses and there is nothing to recover:
-/// returns `false`.
-///
-/// # Exactness depends on the active eviction policy
-///
-/// The interested-occupancy admit condition modeled here (`interested < ceiling`)
-/// is byte-for-byte the interested-gate's admit condition — neither reserves
-/// cache room for the incoming contract's own bytes. When interest-tiered
-/// eviction is ACTIVE the live gate uses exactly that condition, so this is an
-/// EXACT tally of RECOVERED admissions. When the cache evicts with plain LRU
-/// (the operator opt-out) the live gate still refuses on raw occupancy, so this
-/// is the RECOVERABLE count — what re-enabling tiered eviction would unlock —
-/// rather than admissions that happened. Either way it never over-counts the
-/// recoverable set.
-fn migration_admission_recovered(
-    total_bytes: u64,
-    interested_bytes: u64,
-    budget_bytes: u64,
-    ceiling_pct: u64,
-) -> bool {
-    let Some(occupancy) = occupancy_pct(total_bytes, budget_bytes) else {
-        return false;
-    };
-    let old_raw_gate_refused = occupancy >= ceiling_pct;
-    // The current gate admits when the interested (hot) occupancy is below the
-    // ceiling — i.e. the over-budget bytes are all cold-evictable, so there is
-    // enough cold cache to reclaim to make room without recompile thrash.
-    let new_interested_gate_admits = match occupancy_pct(interested_bytes, budget_bytes) {
-        Some(interested_pct) => interested_pct < ceiling_pct,
-        None => false,
-    };
-    old_raw_gate_refused && new_interested_gate_admits
-}
-
-/// Snapshot-driven wrapper over [`migration_admission_recovered`] for the live
-/// admission gate. Reads the contract cache's total / interested bytes and budget
-/// from `metrics` and reports whether the old raw-occupancy gate would have
-/// refused a hint the current interested-occupancy gate admits — i.e. a recovered
-/// admission. The gate calls this to bump `migration_admission_recovered_total`
-/// before and independent of its own admit decision.
-pub(crate) fn migration_admission_recovered_now(
-    metrics: &ModuleCacheMetrics,
-    ceiling_pct: u64,
-) -> bool {
-    let s = metrics.snapshot();
-    migration_admission_recovered(
-        s.contract_total_bytes,
-        s.contract_interested_bytes,
-        s.contract_budget_bytes,
-        ceiling_pct,
-    )
 }
 
 /// Lower clamp for the default contract-module cache budget (64 MiB).
@@ -2307,48 +2050,6 @@ mod tests {
         assert_eq!(cache.len(), 1, "eviction still happens without a sink");
     }
 
-    /// An uninitialized budget gauge yields no occupancy signal (the
-    /// placement-migration gate treats `None` as "no backpressure" — #4534).
-    #[test]
-    fn occupancy_pct_is_none_when_budget_uninitialized() {
-        assert_eq!(occupancy_pct(0, 0), None);
-        assert_eq!(occupancy_pct(1_000, 0), None);
-    }
-
-    /// Occupancy is `total * 100 / budget`, including the over-budget transient
-    /// (> 100%) the cache shows between an insert and the eviction that follows.
-    #[test]
-    fn occupancy_pct_computes_percentage_of_budget() {
-        assert_eq!(occupancy_pct(0, 1_000), Some(0));
-        assert_eq!(occupancy_pct(500, 1_000), Some(50));
-        assert_eq!(occupancy_pct(900, 1_000), Some(90));
-        assert_eq!(occupancy_pct(1_000, 1_000), Some(100));
-        assert_eq!(occupancy_pct(1_500, 1_000), Some(150));
-    }
-
-    /// A fully-occupied max-budget cache must not overflow `total * 100`.
-    #[test]
-    fn occupancy_pct_handles_gib_scale_without_overflow() {
-        // `4 GiB * 100` is ~4.3e11, well within u64; assert no overflow panic.
-        let budget = 4_096u64 * 1024 * 1024;
-        assert_eq!(occupancy_pct(budget, budget), Some(100));
-        // Cleanly-divisible large budget to assert the 90% boundary exactly
-        // (avoids integer-truncation noise from a non-divisible GiB budget).
-        assert_eq!(occupancy_pct(900_000_000, 1_000_000_000), Some(90));
-    }
-
-    /// Floor-division must land 89.x% occupancy on the admit side of the 90%
-    /// decision boundary and exactly-90% on the refuse side — the truncation
-    /// edge the whole gate hinges on (#4534). 899/1000 = 89.9% → 89 (admit);
-    /// 900/1000 = 90.0% → 90 (refuse).
-    #[test]
-    fn occupancy_pct_truncates_below_the_decision_boundary() {
-        assert_eq!(occupancy_pct(899, 1_000), Some(89));
-        assert_eq!(occupancy_pct(900, 1_000), Some(90));
-        // Just over the boundary stays refused.
-        assert_eq!(occupancy_pct(901, 1_000), Some(90));
-    }
-
     // ========================================================================
     // Interest-weighted (two-tier) eviction (#4441/#4534).
     // ========================================================================
@@ -2886,59 +2587,6 @@ mod tests {
         // The delegate cache has no cold/interested split — both stay zero.
         assert_eq!(s.contract_cold_evictable_bytes, 0);
         assert_eq!(s.contract_interested_bytes, 0);
-    }
-
-    /// `contract_cache_interested_occupancy_pct`: interested bytes over budget,
-    /// `None` on an unpublished (zero) budget, and independent of raw occupancy.
-    #[test]
-    fn contract_cache_interested_occupancy_pct_reads_interested_over_budget() {
-        // raw occupancy 98% (980/1000) but only 30% of budget is hot (300/1000).
-        let m = ModuleCacheMetrics::with_contract_gauges_for_test(980, 1000, 300);
-        assert_eq!(contract_cache_interested_occupancy_pct(&m), Some(30));
-        // The raw gauge is independent and much higher — this is the whole point.
-        assert_eq!(contract_cache_occupancy_pct(&m), Some(98));
-
-        // No interest at all → 0% even though the cache is nearly full of cold.
-        let cold = ModuleCacheMetrics::with_contract_gauges_for_test(980, 1000, 0);
-        assert_eq!(contract_cache_interested_occupancy_pct(&cold), Some(0));
-
-        // Unpublished budget gauge → None (no pressure signal), same as the raw
-        // helper.
-        let fresh = ModuleCacheMetrics::new();
-        assert_eq!(contract_cache_interested_occupancy_pct(&fresh), None);
-    }
-
-    /// `migration_admission_recovered`: flags exactly the snapshots the old
-    /// raw-occupancy gate refused but the new interested-occupancy gate admits.
-    #[test]
-    fn migration_admission_recovered_logic() {
-        const CEIL: u64 = 90;
-        // Raw over the ceiling but the interested set alone is well under it →
-        // old gate refused, new gate admits → RECOVERED.
-        assert!(migration_admission_recovered(
-            /* total */ 950, /* interested */ 100, /* budget */ 1000, CEIL
-        ));
-        // Raw over the ceiling AND the interested set is still over it → both
-        // gates refuse → not recovered (thrash protection preserved).
-        assert!(!migration_admission_recovered(950, 950, 1000, CEIL));
-        // Raw under the ceiling → old gate already admitted → nothing to recover.
-        assert!(!migration_admission_recovered(500, 100, 1000, CEIL));
-        // Budget uninitialized → no pressure signal → nothing to recover.
-        assert!(!migration_admission_recovered(950, 100, 0, CEIL));
-        // Raw exactly at the ceiling counts as the old refuse; interested under
-        // it → recovered.
-        assert!(migration_admission_recovered(900, 100, 1000, CEIL));
-    }
-
-    /// The node-level migration-admission recovered counter is monotonic and
-    /// surfaces in the snapshot.
-    #[test]
-    fn migration_admission_recovered_counter_accumulates() {
-        let m = ModuleCacheMetrics::new();
-        assert_eq!(m.snapshot().migration_admission_recovered_total, 0);
-        m.record_migration_admission_recovered();
-        m.record_migration_admission_recovered();
-        assert_eq!(m.snapshot().migration_admission_recovered_total, 2);
     }
 
     /// The on-demand interest-shadow refresher (the headline Arc-cycle fix):

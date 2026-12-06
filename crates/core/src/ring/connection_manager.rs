@@ -618,11 +618,6 @@ pub(crate) struct ConnectionManager {
     /// configuration (#6378).
     location_from_observation: Arc<std::sync::atomic::AtomicBool>,
     is_gateway: bool,
-    /// Test-only override for the placement-migration version floor. `None` in
-    /// production (the real `SUBSCRIBE_HINT_MIN_VERSION` applies); `Some(floor)`
-    /// only in a sim test that opted into the migration cascade via
-    /// `SimNetwork::enable_placement_migration`. See `NodeConfig`.
-    subscribe_hint_floor_override: Option<(u8, u8, u16)>,
     /// Mirror of `P2pConnManager.connections[addr].remote_version`, kept on
     /// `ConnectionManager` so op drivers (`operations::put::op_ctx_task`,
     /// reached via `op_manager.ring.connection_manager`) can gate emission of
@@ -718,13 +713,6 @@ pub(crate) struct ConnectionManager {
     /// Test-only override for the streamed large broadcast delta version floor.
     /// `None` in production (`STREAM_DELTA_MIN_VERSION`).
     stream_delta_floor_override: Option<(u8, u8, u16)>,
-    /// Rotating start offset for the per-new-peer migration scan. The scan
-    /// examines at most `MIGRATION_SCAN_CAP_PER_NEW_PEER` hosted contracts per
-    /// event; advancing this cursor each event makes successive events cover
-    /// different windows of the hosting set, so a node hosting more contracts
-    /// than the cap doesn't repeatedly examine the same prefix (which would
-    /// starve the rest of new-peer-triggered migration).
-    migration_scan_cursor: Arc<AtomicUsize>,
     /// Transient connections keyed by socket address.
     transient_connections: Arc<DashMap<SocketAddr, TransientEntry>>,
     /// Addresses of the transports the network bridge holds open, whether or
@@ -931,11 +919,9 @@ impl ConnectionManager {
             min_ready_connections,
         );
         // Set after init (rather than threading through init's many call sites):
-        // None for all the test-helper constructions, Some(floor) only when a
-        // sim opted into the migration cascade.
+        // None for test-helper constructions, Some(floor) when a sim opts in.
         cm.telemetry_learned_addr = config.telemetry_learned_addr.clone();
         *cm.telemetry_learned_addr.write() = config.own_addr;
-        cm.subscribe_hint_floor_override = config.subscribe_hint_floor_override;
         cm.summary_first_put_floor_override = config.summary_first_put_floor_override;
         cm.hash_first_summaries_floor_override = config.hash_first_summaries_floor_override;
         cm.native_wire = crate::operations::connect::native::NativeWire::new(
@@ -1012,8 +998,6 @@ impl ConnectionManager {
             telemetry_learned_addr: Arc::new(parking_lot::RwLock::new(own_addr)),
             location_from_observation: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             is_gateway,
-            // Default off; `new(config)` overrides from config after init.
-            subscribe_hint_floor_override: None,
             remote_version: Arc::new(RwLock::new(BTreeMap::new())),
             // Default off; `new(config)` overrides from config after init.
             summary_first_put_floor_override: None,
@@ -1032,7 +1016,6 @@ impl ConnectionManager {
             code_hash_first_floor_override: None,
             plumtree_floor_override: None,
             stream_delta_floor_override: None,
-            migration_scan_cursor: Arc::new(AtomicUsize::new(0)),
             transient_connections: Arc::new(crate::util::compact_dashmap()),
             open_transports: Arc::new(crate::util::CompactDashSet::new()),
             remote_gateway_addrs: Arc::new(HashSet::new()),
@@ -1905,17 +1888,6 @@ impl ConnectionManager {
         }
     }
 
-    /// Returns this node's PeerKeyLocation.
-    ///
-    /// If the node's external address is not yet known (e.g., peer behind NAT
-    /// that hasn't received ObservedAddress yet), returns a PeerKeyLocation
-    /// with PeerAddr::Unknown.
-    /// Test-only placement-migration version-floor override (`None` in
-    /// production). See `NodeConfig::subscribe_hint_floor_override`.
-    pub(crate) fn subscribe_hint_floor_override(&self) -> Option<(u8, u8, u16)> {
-        self.subscribe_hint_floor_override
-    }
-
     /// How this node encodes and decodes the QUIC-native connect variants.
     pub(crate) fn native_wire(&self) -> crate::operations::connect::native::NativeWire {
         self.native_wire
@@ -2197,16 +2169,6 @@ impl ConnectionManager {
             .stream_delta_floor_override
             .unwrap_or(crate::node::STREAM_DELTA_MIN_VERSION);
         crate::node::version_supports_stream_delta(self.remote_version(addr), floor)
-    }
-
-    /// Reserve the next `window`-sized slice of the hosting set for a migration
-    /// scan and advance the rotating cursor by `window`. Returns the start
-    /// offset (callers should take it modulo the current hosting-set size). Over
-    /// successive new-peer events this rotates coverage across all hosted
-    /// contracts rather than repeatedly scanning the same prefix.
-    pub(crate) fn next_migration_scan_offset(&self, window: usize) -> usize {
-        self.migration_scan_cursor
-            .fetch_add(window, Ordering::Relaxed)
     }
 
     pub fn own_location(&self) -> PeerKeyLocation {

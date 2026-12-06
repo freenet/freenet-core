@@ -427,28 +427,6 @@ pub struct NodeConfig {
     /// `Option` is simply always `None` outside tests.
     #[serde(skip)]
     pub(crate) governance_config_override: Option<crate::contract::governance::GovernanceConfig>,
-    /// Test-only override for the placement-migration version floor
-    /// (`SUBSCRIBE_HINT_MIN_VERSION`). The floor is consulted as
-    /// `subscribe_hint_floor_override().unwrap_or(SUBSCRIBE_HINT_MIN_VERSION)`
-    /// on both the send gate (`p2p_protoc::peer_supports_subscribe_hint`) and the
-    /// receive gate (`node::handle_pure_network_message_v1`).
-    ///
-    /// In production this is `None` → the real `(0,2,80)` floor (untouched).
-    ///
-    /// In simulations the crate version is now AT/ABOVE the real floor, so a
-    /// `None` override would make the `SubscribeHint` gate fire in EVERY sim and
-    /// pile migration load onto unrelated simulations (the #4601 regression that
-    /// reddened the 500-node nightly). `SimNetwork` therefore defaults this to an
-    /// unreachable floor (`SimNetwork::SIM_MIGRATION_DISABLED_FLOOR`) — FAIL-CLOSED,
-    /// so migration is genuinely OPT-IN. A test exercising the cascade calls
-    /// `SimNetwork::enable_placement_migration`, which sets it to `Some((0,0,0))`
-    /// for its own nodes; every other sim stays off and cannot be perturbed.
-    ///
-    /// Not cfg-gated for the same reason as `governance_config_override`:
-    /// `node::testing_impl` sets it and is compiled unconditionally.
-    /// `#[serde(skip)]`; never serialized.
-    #[serde(skip)]
-    pub(crate) subscribe_hint_floor_override: Option<(u8, u8, u16)>,
     /// Test-only override for the summary-first PUT probe version floor
     /// (`SUMMARY_FIRST_PUT_MIN_VERSION`). Threaded exactly like
     /// `subscribe_hint_floor_override` above: consulted as
@@ -1035,7 +1013,6 @@ impl NodeConfig {
                 Some(3) // Production: require 3 relay-ready upstream peers
             },
             governance_config_override: None,
-            subscribe_hint_floor_override: None,
             summary_first_put_floor_override: None,
             hash_first_summaries_floor_override: None,
             ack_version_floor_override: None,
@@ -3201,255 +3178,13 @@ where
             return Ok(());
         }
         NetMessageV1::SubscribeHint(hint) => {
-            // Disabled 0.2.88: over-aggressive migration storm (#4630-adjacent).
-            // do NOT re-enable aggressive placement migration; see
-            // .claude/rules/hosting-invariants.md (anti-pattern: holding-driven
-            // placement push). A PRODUCTION node (no floor override) ignores
-            // inbound hints entirely so a fresh 0.2.88 node is never pulled into
-            // the storm by a not-yet-upgraded 0.2.87 neighbor that still emits
-            // hints. A SIMULATION node (override present) defers to the
-            // version-floor check below, preserving the migration-mechanism
-            // tests. Early-return BEFORE any telemetry so a disabled production
-            // node reports no placement-migration activity at all, matching the
-            // pre-0.2.80 "migration off" baseline; the debug log still surfaces
-            // residual inbound hint volume for operators.
-            if !crate::node::network_bridge::p2p_protoc::placement_migration_enabled(
-                op_manager
-                    .ring
-                    .connection_manager
-                    .subscribe_hint_floor_override(),
-            ) {
-                tracing::debug!(
-                    key = %hint.key,
-                    ?source_addr,
-                    "Ignoring inbound SubscribeHint: placement migration disabled \
-                     (0.2.88 kill switch)"
-                );
-                return Ok(());
-            }
-            // Placement-migration telemetry (#4404 follow-up): count every inbound
-            // hint, before any admission gate, so `received` is the true arrival
-            // rate and `received - acted` is the gated/dropped fraction.
-            op_manager
-                .ring
-                .placement_migration_metrics()
-                .record_received();
-            // Placement-migration version gate. The migration is re-enabled at
-            // floor `(0, 2, 80)` (#4499 made it load-safe). The SEND side
-            // (`p2p_protoc::peer_supports_subscribe_hint`) gates emission on the
-            // remote peer's version; the RECEIVE path must gate too, so a node on
-            // an older release does not ACT on a hint from an upgraded peer and
-            // keep migration load alive on a peer that predates the load-safe fix.
-            //
-            // The symmetric (sender-version) gate is not cleanly reachable here:
-            // the per-connection remote version lives in `P2pConnManager.connections`
-            // and is not exposed through the `NetworkBridge` trait, so use this
-            // node's OWN version against the SAME floor the send side uses. A node
-            // on `>= 0.2.80` acts on inbound hints; a pre-floor node ignores them.
-            // Lowering the floor (sim override) re-activates both sides together.
-            //
-            // Read the floor via `subscribe_hint_floor_override().unwrap_or(...)`,
-            // identical to the send side, so a simulation that opts into the
-            // cascade (`SimNetwork::enable_placement_migration`, which lowers the
-            // per-node floor to `(0,0,0)`) still has its receivers act on hints.
-            let floor = op_manager
-                .ring
-                .connection_manager
-                .subscribe_hint_floor_override()
-                .unwrap_or(crate::node::network_bridge::p2p_protoc::SUBSCRIBE_HINT_MIN_VERSION);
-            let own_version = crate::node::network_bridge::p2p_protoc::own_crate_version();
-            if !crate::node::network_bridge::p2p_protoc::version_supports_subscribe_hint(
-                Some(own_version),
-                floor,
-            ) {
-                tracing::debug!(
-                    key = %hint.key,
-                    ?own_version,
-                    ?floor,
-                    ?source_addr,
-                    "Ignoring inbound SubscribeHint: own version is below the \
-                     SubscribeHint re-enable floor (pre-floor peer, wire-compat)"
-                );
-                op_manager
-                    .ring
-                    .placement_migration_metrics()
-                    .record_refused_version_floor();
-                return Ok(());
-            }
-            // Directed-subscribe placement (#4404): a holder is nudging us to
-            // host `hint.key` because we are closer to it in the ring. If we
-            // already host it there is nothing to do. Otherwise start a
-            // fire-and-forget directed subscribe routed THROUGH the holder
-            // (`hint.holder`), which fetches and thereby hosts the contract.
-            if op_manager.ring.is_hosting_contract(&hint.key) {
-                tracing::debug!(
-                    key = %hint.key,
-                    ?source_addr,
-                    "Received SubscribeHint for an already-hosted contract — ignoring"
-                );
-                op_manager
-                    .ring
-                    .placement_migration_metrics()
-                    .record_refused_already_hosting();
-                return Ok(());
-            }
-            // `hint.holder` is network-sourced. A legitimate sender always sets
-            // `holder = its own location`, so the holder's address must equal the
-            // address this hint actually arrived from. Requiring that:
-            //   - drops an address-less holder (the directed-subscribe driver
-            //     routes through the holder's socket address and would otherwise
-            //     panic), and
-            //   - prevents a peer from redirecting us to directed-subscribe
-            //     through an arbitrary THIRD party (a cheap 1-packet → 1-spawned-
-            //     -op amplification / SSRF-style vector). A peer can still nudge
-            //     us toward ITSELF, which is exactly a legitimate hint.
-            // Fail-safe: a dropped legitimate hint is re-sent on the next
-            // migration trigger, so being strict here costs nothing.
-            if hint.holder.socket_addr() != source_addr {
-                tracing::debug!(
-                    key = %hint.key,
-                    holder = ?hint.holder.socket_addr(),
-                    ?source_addr,
-                    "Received SubscribeHint whose holder is not the sender — ignoring"
-                );
-                op_manager
-                    .ring
-                    .placement_migration_metrics()
-                    .record_refused_holder_mismatch();
-                return Ok(());
-            }
-            // Backpressure-aware migration admission (#4534): refuse to take on
-            // a NEW migrated contract when the contract module cache lacks the
-            // headroom to host it without recompile thrash (which fills the fair
-            // queue / OOMs memory-bound gateways). The signal the gate keys on
-            // depends on the ACTIVE eviction policy, because the gate is only
-            // sound if it predicts what eviction will actually do:
-            //
-            //  * Interest-tiered eviction ACTIVE (the DEFAULT since the canary
-            //    validation on 2026-06-28; FREENET_MODULE_CACHE_INTEREST_TIERED
-            //    unset or truthy): eviction reclaims COLD (no-interest) entries
-            //    first, so admitting while the cache is full of cold modules
-            //    merely evicts cold ones — no thrash. Here we gate on INTERESTED
-            //    (hot) occupancy. This is the fix: the cache is an LRU that fills
-            //    to ~100% with cold modules even on an idle node, so the old raw
-            //    gate refused migration ~permanently on the small-cache majority
-            //    for no real reason (live 0.2.86: 340/635 small nodes refused, all
-            //    at interested-occ ~0% vs raw ~98%).
-            //
-            //  * Plain byte-LRU (operator opt-out, FREENET_MODULE_CACHE_INTEREST_TIERED=0):
-            //    eviction reclaims the absolute LRU entry regardless of interest,
-            //    so admitting into a full cache can evict a HOT module and
-            //    recompile it — exactly the #4534 thrash. Cold-evictable headroom
-            //    is NOT guaranteed to be reclaimed, so the interested-occupancy
-            //    assumption does not hold (Codex review). Here we keep gating on
-            //    RAW occupancy: identical to #4534's shipped behavior, so thrash
-            //    protection is preserved unchanged.
-            //
-            // Preserving #4534 thrash protection is the load-bearing invariant, so
-            // the gate matches the active policy rather than always trusting the
-            // interested signal. With interest-tiered eviction now the default the
-            // over-refusal fix reaches the small-cache majority; an operator who
-            // forces plain byte-LRU keeps the raw gate. The recovered/recoverable
-            // counter below tallies admissions the interested gate recovers
-            // (default) or would recover (opt-out).
-            //
-            // This gates ONLY the directed-subscribe placement nudge; the node's
-            // own local client subscribes/GETs are never gated here. The hint is
-            // dropped silently and the holder re-proposes it on its next migration
-            // trigger once headroom returns.
-            // Read the per-node module-cache metrics off the same `Ring` the
-            // caches publish into (a process-global until #4488).
-            let module_cache_metrics = op_manager.ring.module_cache_metrics();
-            let interest_tiered = crate::wasm_runtime::interest_tiered_enabled();
-            // Force a fresh interested/cold recompute BEFORE reading the gauge —
-            // but ONLY when the gate actually reads the interested gauge (tiered
-            // eviction active). The interested-bytes split is otherwise throttled
-            // to ≤ once per INTEREST_SHADOW_REFRESH_INTERVAL (10 s) on cache
-            // touches, and on an idle node only refreshes at the 5-min
-            // router-snapshot cadence; a burst of SubscribeHints would otherwise
-            // be gated against a stale-low hot-occupancy reading and over-admit,
-            // re-opening the #4534 thrash window (Codex review). The refresh is an
-            // O(entries) scan under the cache mutex, so under plain LRU — where the
-            // gate decision uses RAW occupancy (already fresh, O(1) per
-            // insert/remove) and never reads the interested gauge — we skip it to
-            // avoid paying that per-hint cost for nothing (Codex review). The
-            // refresh makes the gauge reflect the cache's CURRENT resident hot set
-            // as of the last interest-set snapshot (no-op before the runtime pool
-            // is built). Since #5268 that is NOT strictly decision-time fresh: the
-            // cache is keyed by code hash, so its interest predicate answers "is
-            // any in-use contract running this code", and that set is itself
-            // memoized for 10 s (`InUseCodeHashes`). The scan this forces is fresh;
-            // the demand it reads can be up to that window stale. It also cannot
-            // see migrations still in-flight (admitted but not yet
-            // hosted/compiled), so a tight burst can still overshoot by ~one
-            // migration-completion latency before completed migrations push the hot
-            // set to the ceiling — a bounded, self-correcting residual, not the
-            // unbounded 10-s-stale window this refresh was added to close. Uses the
-            // GAUGES-ONLY refresher: it must
-            // NOT bump the throttle-sampled would-reclassify counter (a burst would
-            // inflate it by hint volume) nor reset that throttle (Codex review).
-            if interest_tiered {
-                module_cache_metrics.refresh_interest_gauges_now();
-            }
-            // Recovered/recoverable measurement (#4534): bump BEFORE and
-            // independent of the gate decision below. Counts inbound hints the raw
-            // gate refuses but the interested gate would admit — actually RECOVERED
-            // when interest-tiered eviction is active, or RECOVERABLE (the benefit
-            // a tiered-eviction flip would unlock) when it is not. Kept
-            // UNCONDITIONAL so plain-LRU nodes still record the recoverable benefit
-            // — exactly the data that justifies flipping the eviction policy. This
-            // read is cheap (O(1) atomics, no cache mutex / no scan), so unlike the
-            // refresh above it costs nothing per hint; under plain LRU it reads the
-            // throttled (≤10s-stale) interested gauge, which is fine for a coarse
-            // benefit metric.
-            if crate::wasm_runtime::migration_admission_recovered_now(
-                &module_cache_metrics,
-                MIGRATION_ADMISSION_MAX_CONTRACT_CACHE_INTERESTED_OCCUPANCY_PCT,
-            ) {
-                module_cache_metrics.record_migration_admission_recovered();
-            }
-            let admission = migration_admission_decision(&module_cache_metrics, interest_tiered);
-            if !admission.admit {
-                tracing::debug!(
-                    key = %hint.key,
-                    holder = %hint.holder,
-                    ?source_addr,
-                    gate_signal = if admission.interest_tiered {
-                        "interested"
-                    } else {
-                        "raw"
-                    },
-                    occupancy_pct = ?admission.occupancy_pct,
-                    interested_occupancy_pct = ?crate::wasm_runtime::contract_cache_interested_occupancy_pct(
-                        &module_cache_metrics
-                    ),
-                    raw_occupancy_pct = ?crate::wasm_runtime::contract_cache_occupancy_pct(
-                        &module_cache_metrics
-                    ),
-                    ceiling_pct = MIGRATION_ADMISSION_MAX_CONTRACT_CACHE_INTERESTED_OCCUPANCY_PCT,
-                    "Refusing inbound SubscribeHint: contract module cache at/above \
-                     the migration-admission occupancy ceiling — deferring placement \
-                     migration to bound the hosted working set and avoid recompile \
-                     thrash (#4534)"
-                );
-                op_manager
-                    .ring
-                    .placement_migration_metrics()
-                    .record_refused_cache_admission();
-                return Ok(());
-            }
+            // Wire variant retained for mixed-version bincode compatibility;
+            // SubscribeHint placement migration was permanently retired (#6636).
             tracing::debug!(
                 key = %hint.key,
-                holder = %hint.holder,
                 ?source_addr,
-                "Received SubscribeHint — starting directed subscribe to holder"
+                "Ignoring inbound SubscribeHint (placement migration retired)"
             );
-            // Placement-migration telemetry (#4404 follow-up): count only the
-            // hints we actually act on (all gates passed), i.e. the migrations
-            // that actually start a directed subscribe and thereby host the
-            // contract closer to its key.
-            op_manager.ring.placement_migration_metrics().record_acted();
-            subscribe::start_directed_subscribe(op_manager.clone(), hint.key, hint.holder);
             return Ok(());
         }
         NetMessageV1::Aborted(tx) => {
@@ -3634,229 +3369,6 @@ fn plan_staleness_probe(cached: Option<bool>, probes_used: usize) -> StalenessPr
         Some(has_change) => StalenessProbeAction::UseCached(has_change),
         None if probes_used < MAX_STALENESS_PROBES_PER_SUMMARIES => StalenessProbeAction::RunProbe,
         None => StalenessProbeAction::BudgetExhaustedFallBack,
-    }
-}
-
-/// Maximum contract-module-cache occupancy (percent of budget) at which this
-/// node still accepts an inbound placement-migration `SubscribeHint` (#4534).
-///
-/// The ceiling is applied to whichever occupancy signal
-/// [`migration_admission_decision`] selects for the active eviction policy
-/// (INTERESTED occupancy under interest-tiered eviction, RAW occupancy under
-/// plain byte-LRU). The ~10% headroom below 100% is reserved for the node's own
-/// locally-requested contracts, whose directed subscribes are NOT gated here.
-/// Refusal is silent and best-effort: the holder re-proposes the migration on
-/// its next trigger, so placement migration resumes automatically once occupancy
-/// falls back below the ceiling.
-///
-/// Under interest-tiered eviction the signal is the HOT (interested) working set,
-/// which is self-limiting: as admitted migrations complete and compile in, the
-/// hot set grows until it reaches the ceiling and the node sheds further load —
-/// the #4534 thrash boundary, applied to the set that actually causes thrash. The
-/// gate forces a fresh hot-occupancy read at decision time
-/// (`refresh_interest_gauges_now`), so the only slack is migrations admitted but
-/// not yet hosted/compiled: a tight burst can overshoot by ~one migration-
-/// completion latency before completed migrations pull the gauge to the ceiling.
-/// That residual is bounded and self-correcting (and the producer side of the
-/// migration storm is bounded separately, #4440/#4145); accounting for in-flight,
-/// not-yet-compiled migrations would need a reserved-bytes counter with its own
-/// leak/TTL risk and is deliberately left as a follow-up.
-const MIGRATION_ADMISSION_MAX_CONTRACT_CACHE_INTERESTED_OCCUPANCY_PCT: u64 = 90;
-
-/// Whether to accept an inbound placement-migration hint given the selected
-/// contract-module-cache occupancy signal. `None` (budget gauge not yet published
-/// — no runtime pool built) admits, since there is no pressure signal to act on.
-///
-/// Split out as a pure function so the threshold logic is unit-testable without
-/// constructing an `OpManager` or touching the global cache gauges (#4534).
-fn migration_admission_allowed(occupancy_pct: Option<u64>) -> bool {
-    match occupancy_pct {
-        Some(pct) => pct < MIGRATION_ADMISSION_MAX_CONTRACT_CACHE_INTERESTED_OCCUPANCY_PCT,
-        None => true,
-    }
-}
-
-/// Outcome of the placement-migration admission gate for the current contract-
-/// cache state. Carries the occupancy value the decision was based on and which
-/// signal was used, both for the refuse-path log.
-struct MigrationAdmission {
-    /// Whether to admit the migration hint.
-    admit: bool,
-    /// Occupancy percent the decision was based on (the selected signal), or
-    /// `None` when the budget gauge is unpublished.
-    occupancy_pct: Option<u64>,
-    /// `true` when interest-tiered eviction is active and the gate used INTERESTED
-    /// occupancy; `false` when it fell back to RAW occupancy under plain LRU.
-    interest_tiered: bool,
-}
-
-/// The placement-migration admission decision for the current contract-cache
-/// state, keyed on the signal that matches the ACTIVE eviction policy.
-///
-/// Soundness depends on predicting what eviction will actually do (see the gate
-/// comment in `handle_pure_network_message_v1`):
-/// - interest-tiered eviction active → cold entries are reclaimed first, so the
-///   INTERESTED (hot) occupancy is the right thrash signal (the #4534 fix);
-/// - plain byte-LRU (operator opt-out) → eviction is interest-blind, so
-///   cold-evictable headroom is not guaranteed to be reclaimed; gating on RAW
-///   occupancy keeps #4534's shipped thrash protection unchanged.
-///
-/// `interest_tiered` is the live eviction policy (the gate passes
-/// [`crate::wasm_runtime::interest_tiered_enabled`]); injected as a parameter so
-/// the unit tests can pin BOTH policies deterministically without touching the
-/// process environment (`gate_*` tests).
-fn migration_admission_decision(
-    metrics: &crate::wasm_runtime::ModuleCacheMetrics,
-    interest_tiered: bool,
-) -> MigrationAdmission {
-    let occupancy_pct = if interest_tiered {
-        crate::wasm_runtime::contract_cache_interested_occupancy_pct(metrics)
-    } else {
-        crate::wasm_runtime::contract_cache_occupancy_pct(metrics)
-    };
-    MigrationAdmission {
-        admit: migration_admission_allowed(occupancy_pct),
-        occupancy_pct,
-        interest_tiered,
-    }
-}
-
-#[cfg(test)]
-mod migration_admission_tests {
-    use super::{
-        MIGRATION_ADMISSION_MAX_CONTRACT_CACHE_INTERESTED_OCCUPANCY_PCT,
-        migration_admission_allowed, migration_admission_decision,
-    };
-    use crate::wasm_runtime::{
-        ModuleCacheMetrics, contract_cache_interested_occupancy_pct, contract_cache_occupancy_pct,
-    };
-
-    /// No runtime pool / budget gauge yet → no pressure signal → admit.
-    #[test]
-    fn admits_when_cache_budget_uninitialized() {
-        assert!(migration_admission_allowed(None));
-    }
-
-    /// Below the ceiling the node keeps accepting migration (the #4404 feature
-    /// is not crippled on healthy nodes).
-    #[test]
-    fn admits_below_occupancy_ceiling() {
-        assert!(migration_admission_allowed(Some(0)));
-        assert!(migration_admission_allowed(Some(
-            MIGRATION_ADMISSION_MAX_CONTRACT_CACHE_INTERESTED_OCCUPANCY_PCT - 1
-        )));
-    }
-
-    /// At or above the ceiling the node sheds inbound migration — this is the
-    /// #4534 fix. The over-budget transient (> 100%) is refused too.
-    #[test]
-    fn refuses_at_or_above_occupancy_ceiling() {
-        assert!(!migration_admission_allowed(Some(
-            MIGRATION_ADMISSION_MAX_CONTRACT_CACHE_INTERESTED_OCCUPANCY_PCT
-        )));
-        assert!(!migration_admission_allowed(Some(
-            MIGRATION_ADMISSION_MAX_CONTRACT_CACHE_INTERESTED_OCCUPANCY_PCT + 5
-        )));
-        assert!(!migration_admission_allowed(Some(150)));
-    }
-
-    /// THE FIX (#4534), and its eviction-policy dependency: a cache that is
-    /// LRU-full of COLD modules (raw occupancy 98%) but whose HOT/interested
-    /// working set is ~empty (0%).
-    ///
-    /// - Under interest-tiered eviction (`interest_tiered = true`) the gate keys
-    ///   on interested occupancy and ADMITS — the over-budget bytes are
-    ///   cold-evictable, so admitting only evicts a cold module (no thrash). This
-    ///   is the recovered admission.
-    /// - Under plain byte-LRU (`interest_tiered = false`, the operator opt-out)
-    ///   eviction is interest-blind, so cold-evictable headroom is NOT guaranteed
-    ///   to be reclaimed; the gate keys on raw occupancy and REFUSES, exactly as
-    ///   the shipped #4534 gate did — preserving thrash protection on opted-out
-    ///   nodes (Codex review).
-    ///
-    /// Drives the exact composition the live gate uses, so a regression that
-    /// keyed the tiered branch on raw occupancy (the bug this fixes) would flip
-    /// the admit assertion and fail.
-    #[test]
-    fn gate_admits_cold_filled_only_under_tiered_eviction() {
-        // raw 980/1000 = 98%, interested 0/1000 = 0%.
-        let cold_filled = ModuleCacheMetrics::with_contract_gauges_for_test(980, 1000, 0);
-
-        // Tiered eviction active → interested signal → ADMIT (the fix).
-        let tiered = migration_admission_decision(&cold_filled, true);
-        assert!(tiered.interest_tiered);
-        assert_eq!(tiered.occupancy_pct, Some(0), "hot set is empty");
-        assert!(
-            tiered.admit,
-            "under tiered eviction a cold-filled cache must ADMIT — admitting \
-             evicts only a cold module (no thrash)"
-        );
-
-        // Plain LRU (operator opt-out) → raw signal → REFUSE (preserve #4534 on
-        // opted-out nodes; cold-evictable headroom is not guaranteed to be
-        // reclaimed).
-        let plain = migration_admission_decision(&cold_filled, false);
-        assert!(!plain.interest_tiered);
-        assert_eq!(
-            plain.occupancy_pct,
-            Some(98),
-            "raw occupancy under plain LRU"
-        );
-        assert!(
-            !plain.admit,
-            "under plain byte-LRU the gate must keep refusing at raw 98% — \
-             admitting could evict a hot module and re-open the #4534 thrash"
-        );
-
-        // Witness the divergence directly via the occupancy helpers.
-        assert_eq!(
-            contract_cache_interested_occupancy_pct(&cold_filled),
-            Some(0)
-        );
-        assert_eq!(contract_cache_occupancy_pct(&cold_filled), Some(98));
-    }
-
-    /// Thrash protection preserved under tiered eviction (#4534): raw occupancy
-    /// 98% AND the HOT/interested set is also near budget (95%) → REFUSE.
-    /// Admitting here would force recompile thrash even with cold-first eviction.
-    #[test]
-    fn gate_refuses_when_hot_set_near_budget_under_tiered() {
-        // raw 980/1000 = 98%, interested 950/1000 = 95%.
-        let hot = ModuleCacheMetrics::with_contract_gauges_for_test(980, 1000, 950);
-        let d = migration_admission_decision(&hot, true);
-        assert_eq!(d.occupancy_pct, Some(95));
-        assert!(
-            !d.admit,
-            "a genuinely hot working set near budget must REFUSE (thrash risk)"
-        );
-    }
-
-    /// Boundary (tiered eviction): interested occupancy exactly at the ceiling
-    /// refuses; one below admits. `None` (unpublished budget) admits under both
-    /// policies.
-    #[test]
-    fn gate_boundary_and_unpublished_budget() {
-        // interested exactly at the ceiling → refuse.
-        let at_ceiling = ModuleCacheMetrics::with_contract_gauges_for_test(1000, 1000, 900);
-        assert_eq!(
-            contract_cache_interested_occupancy_pct(&at_ceiling),
-            Some(MIGRATION_ADMISSION_MAX_CONTRACT_CACHE_INTERESTED_OCCUPANCY_PCT)
-        );
-        assert!(!migration_admission_decision(&at_ceiling, true).admit);
-
-        // interested one below the ceiling → admit (even with raw at 100%).
-        let below = ModuleCacheMetrics::with_contract_gauges_for_test(1000, 1000, 890);
-        assert_eq!(contract_cache_interested_occupancy_pct(&below), Some(89));
-        assert!(migration_admission_decision(&below, true).admit);
-
-        // Unpublished budget gauge → no pressure signal → admit under either
-        // eviction policy.
-        let fresh = ModuleCacheMetrics::new();
-        for tiered in [true, false] {
-            let d = migration_admission_decision(&fresh, tiered);
-            assert_eq!(d.occupancy_pct, None);
-            assert!(d.admit);
-        }
     }
 }
 
@@ -11335,130 +10847,6 @@ mod tests {
         assert_eq!(init_peer.location, location);
     }
 
-    // Tests for the INBOUND `SubscribeHint` receive gate.
-    //
-    // The placement migration is RE-ENABLED at floor `(0, 2, 80)` (#4499 made it
-    // load-safe). The receive handler shares this floor with the send side, so a
-    // node acts on an inbound hint only when both it and the producing peer are at
-    // or above the floor; it still ignores hints from pre-floor peers, which
-    // preserves wire-compat during the staggered rollout.
-    mod inbound_subscribe_hint_gate {
-        use crate::node::network_bridge::p2p_protoc::{
-            SUBSCRIBE_HINT_MIN_VERSION, own_crate_version, version_supports_subscribe_hint,
-        };
-
-        // Superseded: the placement migration was RE-ENABLED at `(0, 2, 80)` by
-        // PR #4511 (#4145 fixed in #4499). This test pinned the v0.2.74
-        // deactivation (own version below the parked floor, so all inbound hints
-        // ignored) and now documents that prior behavior; its `own < floor`
-        // assert no longer holds once the crate reaches the floor. Replaced by
-        // `receive_gate_active_at_reenable_floor` below.
-        #[ignore]
-        #[test]
-        fn receive_gate_ignores_hint_while_deactivated() {
-            let own = own_crate_version();
-            assert!(
-                own < SUBSCRIBE_HINT_MIN_VERSION,
-                "own version {own:?} must be below the parked floor \
-                 {SUBSCRIBE_HINT_MIN_VERSION:?} for the migration to stay off"
-            );
-            assert!(
-                !version_supports_subscribe_hint(Some(own), SUBSCRIBE_HINT_MIN_VERSION),
-                "while deactivated, the receive gate must IGNORE inbound hints \
-                 (own version below the floor)"
-            );
-            assert!(!version_supports_subscribe_hint(
-                Some((0, 2, 73)),
-                SUBSCRIBE_HINT_MIN_VERSION
-            ));
-        }
-
-        /// At the re-enable floor the receive gate ACTS on hints from peers at or
-        /// above the floor and IGNORES hints from pre-floor peers (wire-compat).
-        /// Uses explicit versions rather than `own_crate_version` so the assertion
-        /// is stable across the 0.2.79 -> 0.2.80 boundary (the crate is still
-        /// 0.2.79 until the re-enable release bumps it to the floor version).
-        #[test]
-        fn receive_gate_active_at_reenable_floor() {
-            // The `supported(0,2,80)` + `!supported(0,2,79)` pair pins the floor
-            // to exactly `(0, 2, 80)`; an accidental change trips these asserts.
-            // Peers at or above the floor are acted on.
-            assert!(version_supports_subscribe_hint(
-                Some((0, 2, 80)),
-                SUBSCRIBE_HINT_MIN_VERSION
-            ));
-            assert!(version_supports_subscribe_hint(
-                Some((0, 3, 0)),
-                SUBSCRIBE_HINT_MIN_VERSION
-            ));
-            // Pre-floor peers are still ignored: older 0.2.x peers, and the
-            // original 0.2.73 sender from the staggered rollout.
-            assert!(!version_supports_subscribe_hint(
-                Some((0, 2, 79)),
-                SUBSCRIBE_HINT_MIN_VERSION
-            ));
-            assert!(!version_supports_subscribe_hint(
-                Some((0, 2, 73)),
-                SUBSCRIBE_HINT_MIN_VERSION
-            ));
-            // Unknown remote version fails closed (the migration's send/receive
-            // gate must never act on a peer whose version we could not determine).
-            assert!(!version_supports_subscribe_hint(
-                None,
-                SUBSCRIBE_HINT_MIN_VERSION
-            ));
-        }
-
-        /// Lowering the floor (as `SimNetwork::enable_placement_migration` does
-        /// to `(0, 0, 0)`) re-activates the receive side: the gate now ACTS on
-        /// the hint. This is the symmetry the cascade simulation test relies on.
-        #[test]
-        fn receive_gate_acts_on_hint_when_floor_lowered() {
-            let own = own_crate_version();
-            assert!(
-                version_supports_subscribe_hint(Some(own), (0, 0, 0)),
-                "with the floor lowered to (0,0,0) the receive side must act on hints"
-            );
-        }
-
-        /// Source-pin: the `SubscribeHint` receive arm must compute the floor
-        /// the SAME way as the send side (`subscribe_hint_floor_override()`
-        /// `unwrap_or` the production constant) and bail via the gate predicate
-        /// BEFORE invoking `start_directed_subscribe`. Without this pin a future
-        /// refactor could delete the gate and the predicate unit tests above
-        /// would still pass.
-        #[test]
-        fn receive_gate_is_wired_before_directed_subscribe() {
-            const SOURCE: &str = include_str!("node.rs");
-            let arm_anchor: String = ["NetMessageV1::", "SubscribeHint(hint)", " => {"].concat();
-            let arm_start = SOURCE
-                .find(&arm_anchor)
-                .expect("SubscribeHint receive arm not found — update this guard");
-            // Bound at the start of the next match arm.
-            let next_anchor: String = ["NetMessageV1::", "Aborted(tx)", " => {"].concat();
-            let arm_end = SOURCE[arm_start..]
-                .find(&next_anchor)
-                .map(|i| arm_start + i)
-                .expect("end of SubscribeHint arm not found — update guard");
-            let arm = &SOURCE[arm_start..arm_end];
-
-            let gate_idx = arm
-                .find("version_supports_subscribe_hint(")
-                .expect("receive arm must call version_supports_subscribe_hint as a gate");
-            let directed_idx = arm
-                .find("start_directed_subscribe(")
-                .expect("receive arm must still call start_directed_subscribe");
-            assert!(
-                gate_idx < directed_idx,
-                "the version gate must run BEFORE start_directed_subscribe"
-            );
-            assert!(
-                arm.contains("subscribe_hint_floor_override()"),
-                "receive gate must read the same per-node floor override as the send side"
-            );
-        }
-    }
-
     // Tests for `try_forward_driver_reply`.
     //
     // The bypass routes a reply directly to an awaiting
@@ -12641,6 +12029,55 @@ mod tests {
                 "genuine loopback (source_addr = None) must bypass relay_driver_admission"
             );
             drop(held);
+        }
+
+        /// Wire-compatibility guard (#6636): an inbound `NetMessageV1::SubscribeHint`
+        /// from an older peer must deserialize and be silently ignored without
+        /// failing dispatch, emitting outbound traffic, or hosting the contract.
+        #[tokio::test(flavor = "current_thread", start_paused = true)]
+        async fn inbound_subscribe_hint_is_a_receive_side_noop() {
+            use crate::message::{NetMessageV1, SubscribeHintMsg};
+            use crate::operations::route_attempt::driver_test_support::op_manager_with_peers_and_store;
+            use crate::operations::test_utils::{MockNetworkBridge, make_test_contract};
+            use crate::tracing::NetEventRegister;
+
+            let (op_manager, mut rx, peers, _guards, _store) =
+                op_manager_with_peers_and_store("subscribe-hint-noop", 1).await;
+            let sender = peers[0].clone();
+            let sender_addr = sender.socket_addr().expect("peer addr");
+            let contract = make_test_contract(b"subscribe-hint-noop");
+            let key = contract.key();
+
+            let bridge = MockNetworkBridge::new();
+            let mut listener: Box<dyn NetEventRegister> =
+                Box::new(crate::tracing::DynamicRegister::new(vec![]));
+
+            super::super::handle_pure_network_message_v1(
+                NetMessageV1::SubscribeHint(SubscribeHintMsg {
+                    key,
+                    holder: sender,
+                }),
+                Some(sender_addr),
+                op_manager.clone(),
+                bridge.clone(),
+                listener.as_mut(),
+                None,
+            )
+            .await
+            .expect("inbound SubscribeHint must return Ok(()) as a no-op");
+
+            assert!(
+                bridge.sent_messages().is_empty(),
+                "inbound SubscribeHint must emit zero outbound messages"
+            );
+            assert!(
+                rx.try_recv().is_err(),
+                "inbound SubscribeHint must not dispatch any contract-executor request"
+            );
+            assert!(
+                !op_manager.ring.is_hosting_contract(&key),
+                "inbound SubscribeHint must not host the hinted contract"
+            );
         }
     }
 
