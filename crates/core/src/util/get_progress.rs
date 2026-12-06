@@ -1,289 +1,239 @@
-//! Progress of streamed client GETs, readable from the HTTP gateway (#6639).
+//! Progress of an HTTP gateway's contract fetch, readable by its waiter (#6639).
 //!
-//! The GET driver samples a streamed reply's received-fragment count about
-//! once a second while it assembles the body. It records each increase here,
-//! keyed by the client that asked and the contract, so the gateway can tell a
-//! fetch that is still receiving bytes from one that has stalled. Without it
-//! the gateway can only see "no reply yet", and a fixed wait cuts off slow but
-//! healthy transfers.
+//! The gateway starts a GET through a transient client and waits for the
+//! answer. Alone it can only see "no reply yet", and a fixed wait cuts off a
+//! slow but healthy streamed transfer. So the gateway's fetch registers a
+//! [`ProgressCell`] under its transient client id before it sends the GET, and
+//! the GET driver, which learns the cell where the client's GET starts
+//! ([`with_progress_scope`]), bumps it whenever a streamed assembly receives
+//! another fragment. The waiter treats "no reply and no bump for the stall
+//! timeout" as a stall.
 //!
-//! Keyed by client as well as contract so that an unrelated GET of the same
-//! contract (another client, a sub-operation) cannot keep a stalled fetch
-//! alive or mask its stall. The key is the transient client the gateway
-//! registered for its own fetch; the GET driver learns it from
-//! [`CLIENT_SCOPE`], set where the client's GET is started.
+//! The cell belongs to the one fetch that registered it and lives exactly as
+//! long as that fetch ([`ProgressRegistration`]), so it spans the retry
+//! attempts and the store after the last assembly without any retention or
+//! sweeping. Only HTTP-originated GETs have a cell; every other client's GET,
+//! relay task and sub-operation runs without a scope and reports nothing.
 //!
-//! One registry per node (owned by the `OpManager`, handed to the HTTP layer
-//! through `set_op_manager`), never a process global: simulations and tests
-//! run several nodes in one process.
+//! The registry is keyed by `ClientId`, which is unique across the whole
+//! process, so several nodes in one process (simulations, tests) never see
+//! each other's cells. An entry exists only while its registration does, and
+//! the gateway bounds how many fetches it runs at once, so the map is bounded
+//! by that.
 //!
-//! An entry outlives its last assembly for [`RETAIN`], with `last_progress`
-//! set to the moment the assembly ended. That keeps the gateway's stall timer
-//! running across the gap between retry attempts and through the post-assembly
-//! store, which report no fragments of their own. Entries older than that are
-//! swept whenever an assembly starts, and the gateway forgets its own entry
-//! when its fetch ends, so the map is bounded by the streams recently
-//! assembled.
-//!
-//! Times are `tokio::time::Instant`: the consumer is the HTTP gateway's wait,
-//! which runs on tokio's clock (as the rest of `server/` does), and under
-//! `start_paused` tests that clock is deterministic. Nothing here feeds a
-//! simulated decision.
+//! Times are `tokio::time::Instant`: the reader is the gateway's wait, which
+//! runs on tokio's clock like the rest of `server/`, and under `start_paused`
+//! tests that clock is deterministic. Nothing here feeds a simulated decision.
 
+use std::future::Future;
 use std::sync::Arc;
+use std::sync::LazyLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
 
 use dashmap::DashMap;
-use freenet_stdlib::prelude::ContractInstanceId;
+use parking_lot::Mutex;
 use tokio::time::Instant;
 
 use super::compact_dashmap::compact_dashmap;
 use crate::client_events::ClientId;
 
-/// How long an entry outlives its last assembly.
-pub(crate) const RETAIN: Duration = Duration::from_secs(60);
+/// When one fetch last received a fragment, or started if none has yet.
+#[derive(Debug)]
+pub(crate) struct ProgressCell(Mutex<Instant>);
+
+impl ProgressCell {
+    fn new() -> Self {
+        Self(Mutex::new(Instant::now()))
+    }
+
+    /// The last sign of life from the fetch's GET.
+    pub(crate) fn last_progress(&self) -> Instant {
+        *self.0.lock()
+    }
+
+    fn bump(&self) {
+        *self.0.lock() = Instant::now();
+    }
+}
+
+static CELLS: LazyLock<DashMap<ClientId, Arc<ProgressCell>>> = LazyLock::new(compact_dashmap);
 
 tokio::task_local! {
-    /// The client whose GET the current driver task serves, if any. Set by
-    /// `start_client_get`; unset on relay and sub-operation tasks, which have
-    /// no HTTP waiter to inform.
-    pub(crate) static CLIENT_SCOPE: ClientId;
+    /// The cell of the fetch whose GET the current driver task serves.
+    static PROGRESS_SCOPE: Arc<ProgressCell>;
 }
 
-type Key = (ClientId, ContractInstanceId);
-
+/// A fetch's registered cell. Dropping it (every exit, including a cancelled or
+/// timed-out fetch) removes the registry entry.
 #[derive(Debug)]
-struct Entry {
-    /// Assemblies currently running for this key.
-    active: usize,
-    /// Last time any of them gained a fragment, or the last one ended.
-    last_progress: Instant,
+#[must_use = "dropping the registration immediately unregisters the cell"]
+pub(crate) struct ProgressRegistration {
+    client_id: ClientId,
+    cell: Arc<ProgressCell>,
 }
 
-/// A node's streamed-GET progress, by client and contract.
-#[derive(Debug)]
-pub(crate) struct GetProgress {
-    map: DashMap<Key, Entry>,
-}
-
-impl Default for GetProgress {
-    fn default() -> Self {
-        Self {
-            map: compact_dashmap(),
-        }
-    }
-}
-
-impl GetProgress {
-    /// When the client's GET for `instance_id` last made progress, or `None`
-    /// when it has none running and none ended within [`RETAIN`].
-    pub(crate) fn last_progress(
-        &self,
-        client_id: ClientId,
-        instance_id: &ContractInstanceId,
-    ) -> Option<Instant> {
-        let entry = self.map.get(&(client_id, *instance_id))?;
-        (entry.active > 0 || entry.last_progress.elapsed() <= RETAIN).then_some(entry.last_progress)
-    }
-
-    /// Drop the entry for a fetch that has ended.
-    pub(crate) fn forget(&self, client_id: ClientId, instance_id: &ContractInstanceId) {
-        self.map
-            .remove_if(&(client_id, *instance_id), |_, e| e.active == 0);
-    }
-
-    fn touch(&self, key: &Key) {
-        if let Some(mut e) = self.map.get_mut(key) {
-            e.last_progress = Instant::now();
+impl ProgressRegistration {
+    /// Register a cell for `client_id`'s GET, before the GET is sent. Returns
+    /// `None` if the id is already registered, which leaves that fetch
+    /// reporting nothing rather than disturbing the first.
+    pub(crate) fn register(client_id: ClientId) -> Option<Self> {
+        let cell = Arc::new(ProgressCell::new());
+        match CELLS.entry(client_id) {
+            dashmap::mapref::entry::Entry::Occupied(_) => None,
+            dashmap::mapref::entry::Entry::Vacant(v) => {
+                v.insert(cell.clone());
+                Some(Self { client_id, cell })
+            }
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn len(&self) -> usize {
-        self.map.len()
+    pub(crate) fn cell(&self) -> &ProgressCell {
+        &self.cell
     }
 }
 
-/// Marks one streamed GET assembly as running. Dropping it (success, failure
-/// or cancellation) counts as the last sign of life and leaves the entry for
-/// [`RETAIN`].
-#[must_use = "dropping the guard immediately ends the assembly's progress"]
-pub(crate) struct GetProgressGuard {
-    registry: Arc<GetProgress>,
-    key: Key,
-    /// Highest fragment count this assembly has reported. Per assembly: a
-    /// retry attempt starts again from zero and must still count as growth.
+impl Drop for ProgressRegistration {
+    fn drop(&mut self) {
+        let mine = &self.cell;
+        CELLS.remove_if(&self.client_id, |_, cell| Arc::ptr_eq(cell, mine));
+    }
+}
+
+/// Run `driver` with the progress cell of `client_id`'s fetch in scope, if that
+/// client is a gateway fetch. Called where a client's GET is started.
+pub(crate) async fn with_progress_scope<F: Future>(client_id: ClientId, driver: F) -> F::Output {
+    let cell = CELLS.get(&client_id).map(|c| c.value().clone());
+    match cell {
+        Some(cell) => PROGRESS_SCOPE.scope(cell, driver).await,
+        None => driver.await,
+    }
+}
+
+/// One streamed assembly's reports into the current scope's cell.
+pub(crate) struct AssemblyProgress {
+    cell: Arc<ProgressCell>,
+    /// Highest fragment count this assembly has reported. Per assembly: a retry
+    /// attempt starts again from zero and its first fragments still count.
     fragments: AtomicUsize,
 }
 
-impl GetProgressGuard {
-    pub(crate) fn start(
-        registry: &Arc<GetProgress>,
-        client_id: ClientId,
-        instance_id: ContractInstanceId,
-    ) -> Self {
-        let now = Instant::now();
-        registry.map.retain(|_, e| {
-            e.active > 0 || now.saturating_duration_since(e.last_progress) <= RETAIN
-        });
-        let key = (client_id, instance_id);
-        registry
-            .map
-            .entry(key)
-            .and_modify(|e| {
-                e.active += 1;
-                e.last_progress = now;
-            })
-            .or_insert(Entry {
-                active: 1,
-                last_progress: now,
-            });
-        Self {
-            registry: registry.clone(),
-            key,
+impl AssemblyProgress {
+    /// `None` on a task that serves no gateway fetch.
+    pub(crate) fn for_current_scope() -> Option<Self> {
+        let cell = PROGRESS_SCOPE.try_with(Arc::clone).ok()?;
+        Some(Self {
+            cell,
             fragments: AtomicUsize::new(0),
-        }
+        })
     }
 
-    /// Start a guard for the client the current task serves, or `None` on a
-    /// task that serves no client (relay, sub-operation).
-    pub(crate) fn for_current_client(
-        registry: &Arc<GetProgress>,
-        instance_id: ContractInstanceId,
-    ) -> Option<Self> {
-        let client_id = CLIENT_SCOPE.try_with(|c| *c).ok()?;
-        Some(Self::start(registry, client_id, instance_id))
-    }
-
-    /// Record the stream's current received-fragment count; counts as
-    /// progress only when it grew since this assembly's last observation.
+    /// Record the stream's received-fragment count; counts as progress only
+    /// when it grew since this assembly's last report.
     pub(crate) fn observe(&self, fragments: usize) {
         if fragments > self.fragments.fetch_max(fragments, Ordering::Relaxed) {
-            self.registry.touch(&self.key);
-        }
-    }
-}
-
-impl Drop for GetProgressGuard {
-    fn drop(&mut self) {
-        if let Some(mut e) = self.registry.map.get_mut(&self.key) {
-            e.active = e.active.saturating_sub(1);
-            e.last_progress = Instant::now();
+            self.cell.bump();
         }
     }
 }
 
 #[cfg(test)]
+pub(crate) fn registered_len() -> usize {
+    CELLS.len()
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
-    fn id(n: u8) -> ContractInstanceId {
-        ContractInstanceId::new([n; 32])
-    }
-
-    fn client(n: usize) -> ClientId {
-        ClientId(n)
+    /// A client id no other test uses.
+    fn client() -> ClientId {
+        ClientId::next()
     }
 
     #[tokio::test(start_paused = true)]
-    async fn progress_advances_only_when_fragments_grow() {
-        let reg = Arc::new(GetProgress::default());
-        let (c, key) = (client(1), id(1));
-        assert!(reg.last_progress(c, &key).is_none());
-        let guard = GetProgressGuard::start(&reg, c, key);
-        let started = reg.last_progress(c, &key).unwrap();
-
-        tokio::time::advance(Duration::from_secs(5)).await;
-        guard.observe(0);
-        assert_eq!(reg.last_progress(c, &key), Some(started), "no growth");
-
-        guard.observe(10);
-        let grew = reg.last_progress(c, &key).unwrap();
-        assert!(grew > started);
-
-        tokio::time::advance(Duration::from_secs(5)).await;
-        guard.observe(10);
-        assert_eq!(
-            reg.last_progress(c, &key),
-            Some(grew),
-            "same count is a stall"
-        );
+    async fn the_cell_advances_only_when_fragments_grow() {
+        let id = client();
+        let reg = ProgressRegistration::register(id).unwrap();
+        let started = reg.cell().last_progress();
+        with_progress_scope(id, async {
+            let progress = AssemblyProgress::for_current_scope().expect("scoped");
+            tokio::time::advance(Duration::from_secs(5)).await;
+            progress.observe(0);
+            assert_eq!(reg.cell().last_progress(), started, "no growth");
+            progress.observe(10);
+            let grew = reg.cell().last_progress();
+            assert!(grew > started);
+            tokio::time::advance(Duration::from_secs(5)).await;
+            progress.observe(10);
+            assert_eq!(reg.cell().last_progress(), grew, "same count is a stall");
+        })
+        .await;
     }
 
-    /// The count is per assembly: a retry attempt restarts at zero and its
-    /// first fragments are still progress, and a second assembly of the same
-    /// contract does not have to pass the first one's count.
+    /// A retry attempt restarts at zero fragments and must still count.
     #[tokio::test(start_paused = true)]
     async fn the_fragment_count_is_per_assembly() {
-        let reg = Arc::new(GetProgress::default());
-        let (c, key) = (client(1), id(1));
-        let first = GetProgressGuard::start(&reg, c, key);
-        first.observe(500);
+        let id = client();
+        let reg = ProgressRegistration::register(id).unwrap();
+        with_progress_scope(id, async {
+            AssemblyProgress::for_current_scope().unwrap().observe(500);
+            tokio::time::advance(Duration::from_secs(10)).await;
+            let before = reg.cell().last_progress();
+            AssemblyProgress::for_current_scope().unwrap().observe(3);
+            assert!(
+                reg.cell().last_progress() > before,
+                "3 fragments on a fresh attempt"
+            );
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn only_a_registered_gateway_fetch_has_a_scope() {
+        // Not registered: the driver runs unscoped and reports nothing.
+        with_progress_scope(client(), async {
+            assert!(AssemblyProgress::for_current_scope().is_none());
+        })
+        .await;
+        assert!(
+            AssemblyProgress::for_current_scope().is_none(),
+            "no ambient scope"
+        );
+    }
+
+    #[tokio::test]
+    async fn another_fetchs_assembly_does_not_move_this_cell() {
+        let (a, b) = (client(), client());
+        let (reg_a, reg_b) = (
+            ProgressRegistration::register(a).unwrap(),
+            ProgressRegistration::register(b).unwrap(),
+        );
+        let before_a = reg_a.cell().last_progress();
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        with_progress_scope(b, async {
+            AssemblyProgress::for_current_scope().unwrap().observe(1);
+        })
+        .await;
+        assert_eq!(reg_a.cell().last_progress(), before_a);
+        assert!(reg_b.cell().last_progress() > before_a);
+    }
+
+    #[tokio::test]
+    async fn dropping_the_registration_removes_the_entry_and_only_its_own() {
+        let id = client();
+        let first = ProgressRegistration::register(id).unwrap();
+        assert!(
+            ProgressRegistration::register(id).is_none(),
+            "no clobbering"
+        );
         drop(first);
-
-        tokio::time::advance(Duration::from_secs(10)).await;
-        let second = GetProgressGuard::start(&reg, c, key);
-        tokio::time::advance(Duration::from_secs(10)).await;
-        let before = reg.last_progress(c, &key).unwrap();
-        second.observe(3);
-        assert!(
-            reg.last_progress(c, &key).unwrap() > before,
-            "3 fragments on a fresh assembly are progress though 500 were seen before"
-        );
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn the_gap_between_assemblies_counts_from_the_last_one_ending() {
-        let reg = Arc::new(GetProgress::default());
-        let (c, key) = (client(1), id(1));
-        let guard = GetProgressGuard::start(&reg, c, key);
-        guard.observe(10);
-        tokio::time::advance(Duration::from_secs(20)).await;
-        drop(guard);
-        let ended = reg
-            .last_progress(c, &key)
-            .expect("kept after the guard drops");
-
-        tokio::time::advance(Duration::from_secs(RETAIN.as_secs() + 1)).await;
-        assert!(
-            reg.last_progress(c, &key).is_none(),
-            "stale entries read as none"
-        );
-        assert!(ended > Instant::now() - Duration::from_secs(RETAIN.as_secs() + 2));
-        // Starting another assembly sweeps the stale entry.
-        let _other = GetProgressGuard::start(&reg, client(2), id(2));
-        assert_eq!(reg.len(), 1, "stale entry must be swept");
-    }
-
-    #[tokio::test]
-    async fn forget_removes_an_idle_entry_only() {
-        let reg = Arc::new(GetProgress::default());
-        let (c, key) = (client(1), id(1));
-        let guard = GetProgressGuard::start(&reg, c, key);
-        reg.forget(c, &key);
-        assert_eq!(reg.len(), 1, "a running assembly keeps its entry");
-        drop(guard);
-        reg.forget(c, &key);
-        assert_eq!(reg.len(), 0, "an idle entry is forgotten");
-    }
-
-    #[tokio::test]
-    async fn other_clients_contracts_and_registries_are_invisible() {
-        let (a, b) = (
-            Arc::new(GetProgress::default()),
-            Arc::new(GetProgress::default()),
-        );
-        let _guard = GetProgressGuard::start(&a, client(1), id(3));
-        assert!(
-            a.last_progress(client(2), &id(3)).is_none(),
-            "another client"
-        );
-        assert!(
-            a.last_progress(client(1), &id(4)).is_none(),
-            "another contract"
-        );
-        assert!(b.last_progress(client(1), &id(3)).is_none(), "another node");
-        assert!(a.last_progress(client(1), &id(3)).is_some());
+        let again = ProgressRegistration::register(id).expect("free after drop");
+        drop(again);
+        let before = registered_len();
+        let other = ProgressRegistration::register(client()).unwrap();
+        assert_eq!(registered_len(), before + 1);
+        drop(other);
+        assert_eq!(registered_len(), before);
     }
 }

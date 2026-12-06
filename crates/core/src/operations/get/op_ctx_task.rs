@@ -222,9 +222,9 @@ pub static RELAY_GET_STREAMING_FORWARD_COUNT: std::sync::atomic::AtomicUsize =
 pub(crate) async fn start_client_get(
     op_manager: Arc<OpManager>,
     client_tx: Transaction,
-    // The client the GET serves. Scopes the driver's stream-progress reports
-    // (`util::get_progress`) to that client, so an HTTP gateway fetch follows
-    // its own GET and not another client's GET of the same contract (#6639).
+    // The client the GET serves. If it is an HTTP gateway fetch, the driver's
+    // stream-progress reports go to that fetch's progress cell
+    // (`util::get_progress`), so the gateway's wait follows its own GET (#6639).
     client_id: crate::client_events::ClientId,
     instance_id: ContractInstanceId,
     return_contract_code: bool,
@@ -270,22 +270,21 @@ pub(crate) async fn start_client_get(
         // Lets the streaming phases extend this op's shutdown-drain
         // deadline as they make progress (#5838, `note_client_op_progress`).
         let drain = _inflight_guard.drain_handle();
-        crate::util::get_progress::CLIENT_SCOPE
-            .scope(
-                client_id,
-                crate::node::with_client_op_drain(
-                    drain,
-                    run_client_get(
-                        op_manager,
-                        client_tx,
-                        instance_id,
-                        return_contract_code,
-                        subscribe,
-                        blocking_subscribe,
-                    ),
+        crate::util::get_progress::with_progress_scope(
+            client_id,
+            crate::node::with_client_op_drain(
+                drain,
+                run_client_get(
+                    op_manager,
+                    client_tx,
+                    instance_id,
+                    return_contract_code,
+                    subscribe,
+                    blocking_subscribe,
                 ),
-            )
-            .await;
+            ),
+        )
+        .await;
     });
 
     Ok(client_tx)
@@ -2906,16 +2905,13 @@ async fn assemble_and_cache_stream(
 
     // Publish fragment growth so the HTTP gateway can keep a web-contract
     // request waiting while this stream is still arriving (#6639).
-    let progress_guard = crate::util::get_progress::GetProgressGuard::for_current_client(
-        op_manager.get_progress(),
-        *requested,
-    );
+    let progress = crate::util::get_progress::AssemblyProgress::for_current_scope();
     let bytes = match assemble_noting_progress(
         handle.assemble(),
         || {
             let received = handle.received_fragments();
-            if let Some(guard) = &progress_guard {
-                guard.observe(received);
+            if let Some(progress) = &progress {
+                progress.observe(received);
             }
             received
         },
@@ -4711,9 +4707,17 @@ async fn fetch_remote_code_once_with_deadline(
                     total_fragments: None,
                 });
             }
+            // The WASM download of a cold GET is part of the gateway's wait.
+            let progress = crate::util::get_progress::AssemblyProgress::for_current_scope();
             let assemble_fut = assemble_noting_progress(
                 handle.assemble(),
-                || handle.received_fragments(),
+                || {
+                    let received = handle.received_fragments();
+                    if let Some(progress) = &progress {
+                        progress.observe(received);
+                    }
+                    received
+                },
                 handle.fragment_gap_limit(),
             );
             let assembled_result = if let Some(deadline) = relay_deadline {
@@ -4945,16 +4949,13 @@ async fn assemble_code_hash_stream_payload_with_deadline(
     };
     // Publish fragment growth for a client GET's HTTP waiter (#6639); a no-op
     // on relay tasks, which serve no client.
-    let progress_guard = crate::util::get_progress::GetProgressGuard::for_current_client(
-        op_manager.get_progress(),
-        *requested,
-    );
+    let progress = crate::util::get_progress::AssemblyProgress::for_current_scope();
     let assemble_fut = assemble_noting_progress(
         handle.assemble(),
         || {
             let received = handle.received_fragments();
-            if let Some(guard) = &progress_guard {
-                guard.observe(received);
+            if let Some(progress) = &progress {
+                progress.observe(received);
             }
             received
         },
@@ -9505,7 +9506,7 @@ mod tests {
         let compact: String = body.split_whitespace().collect();
         assert!(
             compact.contains(
-                "assemble_noting_progress(handle.assemble(),||{letreceived=handle.received_fragments();ifletSome(guard)=&progress_guard{guard.observe(received);}received},handle.fragment_gap_limit(),)"
+                "assemble_noting_progress(handle.assemble(),||{letreceived=handle.received_fragments();ifletSome(progress)=&progress{progress.observe(received);}received},handle.fragment_gap_limit(),)"
             ) && body.contains(".await"),
             "assemble_and_cache_stream must await stream assembly, noting \
              progress against the stream's own gap limit"
@@ -11467,6 +11468,27 @@ mod tests {
     /// callout on PR #4070, "panic / abort path still leaks").
     /// Pin both the guard installation and the Drop impl that clears
     /// the legacy entry.
+    /// `start_client_get` is where a gateway fetch's cell reaches the driver.
+    /// Driving it end to end needs a whole network, so pin the one thing that
+    /// can be silently dropped: the driver runs inside `with_progress_scope`
+    /// for the client's id.
+    #[test]
+    fn start_client_get_scopes_the_driver_to_the_clients_progress_cell() {
+        let src = production_source();
+        let body = extract_fn_body(src, "pub(crate) async fn start_client_get(");
+        let compact: String = body.split_whitespace().collect();
+        assert!(
+            compact.contains("with_progress_scope(client_id,"),
+            "start_client_get must run the driver inside with_progress_scope(client_id, ..) \
+             or the gateway's wait cannot see the GET's progress (#6639)"
+        );
+        assert!(
+            compact.find("with_progress_scope(").unwrap()
+                < compact.find("with_client_op_drain(").unwrap(),
+            "the progress scope must wrap the drain scope and the driver"
+        );
+    }
+
     #[test]
     fn run_client_get_installs_completion_guard() {
         let src = production_source();
@@ -19084,17 +19106,19 @@ mod code_hash_first_get_tests {
     }
 
     /// The real GET driver reports a streamed assembly's progress to the
-    /// node's registry, under the client that asked (#6639). This is the link
-    /// the HTTP gateway's wait depends on; a broken one silently reverts it to
-    /// a fixed 30 s with every other test green.
+    /// gateway fetch's cell (#6639). This is the link the gateway's wait
+    /// depends on; a broken one silently reverts it to a fixed 30 s with every
+    /// other test green.
     #[tokio::test(flavor = "current_thread", start_paused = true)]
-    async fn a_client_get_stream_reports_progress_to_the_node_registry() {
+    async fn a_scoped_get_stream_advances_the_gateway_fetchs_cell() {
         use crate::transport::peer_connection::streaming_buffer::FRAGMENT_PAYLOAD_SIZE;
+        use crate::util::get_progress::{ProgressRegistration, with_progress_scope};
         let (op_manager, _rx, peers, _guards, _store) =
             op_manager_with_peers_and_store("get-progress-wiring", 1).await;
         let peer_addr = peers[0].socket_addr().unwrap();
         let (_c, key, _code) = clean_contract(93);
         let client = crate::client_events::ClientId::next();
+        let registration = ProgressRegistration::register(client).unwrap();
 
         let payload = GetCodeHashStreamingPayload {
             key,
@@ -19116,93 +19140,59 @@ mod code_hash_first_get_tests {
             .orphan_stream_registry()
             .register_test_orphan(peer_addr, sid, handle.clone());
 
-        let registry = op_manager.get_progress().clone();
         let assembly = {
             let op_manager = op_manager.clone();
-            tokio::spawn(
-                crate::util::get_progress::CLIENT_SCOPE.scope(client, async move {
-                    assemble_code_hash_stream_payload(&op_manager, peer_addr, sid, key, key.id())
-                        .await
-                        .map(|(payload, _)| payload.key)
-                }),
-            )
+            tokio::spawn(with_progress_scope(client, async move {
+                assemble_code_hash_stream_payload(&op_manager, peer_addr, sid, key, key.id())
+                    .await
+                    .map(|(payload, _)| payload.key)
+            }))
         };
 
-        // Nothing for another client, and nothing before the first fragment.
+        // Idle before the first fragment: nothing moves the cell.
+        let begun = registration.cell().last_progress();
         tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-        let stranger = crate::client_events::ClientId::next();
-        assert!(registry.last_progress(stranger, key.id()).is_none());
-        let begun = registry
-            .last_progress(client, key.id())
-            .expect("the assembly must register progress under the asking client");
+        assert_eq!(registration.cell().last_progress(), begun);
 
         let mut last = begun;
         for (n, chunk) in chunks.iter().enumerate() {
             handle.push_fragment(n as u32 + 1, chunk.clone()).unwrap();
             tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            // The final fragment completes the assembly before the next
+            // once-a-second sample, so only the earlier ones are observed.
             if n + 1 < chunks.len() {
-                let now = registry.last_progress(client, key.id()).unwrap();
-                assert!(now > last, "fragment {} must advance the registry", n + 1);
+                let now = registration.cell().last_progress();
+                assert!(now > last, "fragment {} must advance the cell", n + 1);
                 last = now;
             }
         }
         let done = assembly.await.unwrap();
         assert!(done.is_ok(), "{done:?}");
-        assert!(
-            registry.last_progress(client, key.id()).is_some(),
-            "the end of an assembly stays visible for the post-assembly store"
-        );
     }
 
-    /// The node's startup wiring hands the HTTP gateway the SAME registry the
-    /// GET driver writes to (`set_op_manager`), so what the driver records is
-    /// what the gateway's wait reads.
+    /// A relay, a sub-operation or another client's GET runs without a scope and
+    /// must not move a gateway fetch's cell.
     #[tokio::test(flavor = "current_thread", start_paused = true)]
-    async fn set_op_manager_gives_the_gateway_the_drivers_registry() {
-        use crate::client_events::ClientEventsProxy;
-        let (op_manager, _rx, _peers, _guards, _store) =
-            op_manager_with_peers_and_store("get-progress-set-op-manager", 1).await;
-        let (api, _router) =
-            crate::server::client_api::HttpClientApi::as_router(&"127.0.0.1:0".parse().unwrap());
-        let (_c, key, _code) = clean_contract(95);
-        let client = crate::client_events::ClientId::next();
-
-        let guard = crate::util::get_progress::GetProgressGuard::start(
-            op_manager.get_progress(),
-            client,
-            *key.id(),
-        );
-        assert!(
-            api.webapp_cache()
-                .last_get_progress(client, key.id())
-                .is_none(),
-            "before wiring the gateway sees no node"
-        );
-        api.set_op_manager(&op_manager as &dyn std::any::Any);
-        assert!(
-            api.webapp_cache()
-                .last_get_progress(client, key.id())
-                .is_some(),
-            "after wiring the gateway reads the registry the driver writes"
-        );
-        drop(guard);
-    }
-
-    /// A relay or sub-operation task serves no client, so it reports nothing.
-    #[tokio::test(flavor = "current_thread", start_paused = true)]
-    async fn a_stream_assembled_outside_a_client_scope_reports_no_progress() {
+    async fn an_unscoped_get_stream_does_not_move_a_gateway_fetchs_cell() {
+        use crate::util::get_progress::ProgressRegistration;
         let (op_manager, _rx, peers, _guards, _store) =
             op_manager_with_peers_and_store("get-progress-no-scope", 1).await;
         let peer_addr = peers[0].socket_addr().unwrap();
         let (_c, key, _code) = clean_contract(94);
+        let registration =
+            ProgressRegistration::register(crate::client_events::ClientId::next()).unwrap();
+        let begun = registration.cell().last_progress();
         let sid = StreamId::next();
         let handle = crate::transport::peer_connection::streaming::StreamHandle::new(sid, 4096);
         op_manager
             .orphan_stream_registry()
-            .register_test_orphan(peer_addr, sid, handle);
+            .register_test_orphan(peer_addr, sid, handle.clone());
+        handle
+            .push_fragment(1, bytes::Bytes::from(vec![1u8; 1024]))
+            .unwrap();
         let _inactive =
             assemble_code_hash_stream_payload(&op_manager, peer_addr, sid, key, key.id()).await;
-        assert_eq!(op_manager.get_progress().len(), 0);
+        assert_eq!(registration.cell().last_progress(), begun);
     }
 
     /// Regression test: when code-hash stream assembly fails (e.g., inactivity

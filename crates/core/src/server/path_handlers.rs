@@ -713,10 +713,6 @@ pub(crate) struct WebappCache {
     /// another (#6639). See [`InflightFetches`]. Per node, like the other
     /// shared state here.
     inflight_fetches: InflightFetches,
-    /// This node's streamed-GET progress, filled by `set_op_manager` once the
-    /// node is up. Until then (and in tests with no node) a fetch is judged by
-    /// replies alone, as before #6639.
-    get_progress: Arc<std::sync::OnceLock<Arc<crate::util::get_progress::GetProgress>>>,
 }
 
 impl WebappCache {
@@ -763,7 +759,6 @@ impl WebappCache {
             speculative_fetches: Arc::new(Semaphore::new(SPECULATIVE_FETCH_LIMIT)),
             unpacks: Arc::new(Semaphore::new(MAX_CONCURRENT_UNPACKS)),
             inflight_fetches: InflightFetches::default(),
-            get_progress: Arc::default(),
             negative_unpack_cache: Arc::new(
                 parking_lot::Mutex::new(UnpackNegativeCache::default()),
             ),
@@ -787,31 +782,6 @@ impl WebappCache {
             .await
             .ok()
             .and_then(Result::ok)
-    }
-
-    /// Wire in the node's GET progress registry. Write-once; a repeat is ignored.
-    pub(crate) fn set_get_progress(&self, progress: Arc<crate::util::get_progress::GetProgress>) {
-        let _repeat_is_benign = self.get_progress.set(progress);
-    }
-
-    pub(crate) fn last_get_progress(
-        &self,
-        client_id: crate::client_events::ClientId,
-        instance_id: &ContractInstanceId,
-    ) -> Option<tokio::time::Instant> {
-        self.get_progress
-            .get()
-            .and_then(|progress| progress.last_progress(client_id, instance_id))
-    }
-
-    fn forget_get_progress(
-        &self,
-        client_id: crate::client_events::ClientId,
-        instance_id: &ContractInstanceId,
-    ) {
-        if let Some(progress) = self.get_progress.get() {
-            progress.forget(client_id, instance_id);
-        }
     }
 
     /// The directory this cache owns — i.e. the one its sweep deletes from.
@@ -1466,6 +1436,21 @@ pub(super) async fn is_locally_known(
     known
 }
 
+/// The end of a refresh that attached to another request's fetch: the same
+/// bookkeeping a request that ran the fetch itself does on success, and the
+/// access is recorded again because the wait may have outlasted the one made
+/// when the request began.
+async fn finish_attached_refresh(
+    instance_id: ContractInstanceId,
+    cache: &WebappCache,
+    outcome: Result<(), WebSocketApiError>,
+) -> Result<(), WebSocketApiError> {
+    outcome?;
+    CONTRACT_CACHE_REFRESH.insert(instance_id, Instant::now());
+    note_cache_access(cache, instance_id).await;
+    Ok(())
+}
+
 /// Ensures the contract's webapp cache is populated and not stale before it is
 /// served from disk.
 ///
@@ -1546,9 +1531,31 @@ async fn refresh_cache_if_due(
         return Ok(());
     }
 
+    // A fetch for this contract is already running: attach to it WITHOUT the
+    // refresh lock. The lock is held across a fetch's whole wait, so queuing on
+    // it first would stack one wait per queued request (#6639).
+    //
+    // The whole request, lock queue included, is held to one
+    // `SHARED_FETCH_MAX_WAIT`.
+    let deadline = tokio::time::Instant::now() + SHARED_FETCH_MAX_WAIT;
+    if let Some(rx) = cache.inflight_fetches.follow(&instance_id) {
+        return finish_attached_refresh(
+            instance_id,
+            cache,
+            await_shared_fetch_until(rx, deadline).await,
+        )
+        .await;
+    }
+
     // Slow path: refresh looks due. Serialize concurrent refreshers for this
     // contract so only the first issues a GET; the rest re-check below.
-    let mut refresh = acquire_refresh_lock(&instance_id).await;
+    let Ok(mut refresh) =
+        tokio::time::timeout_at(deadline, acquire_refresh_lock(&instance_id)).await
+    else {
+        return Err(WebSocketApiError::AxumError {
+            error: ErrorKind::RequestError(RequestError::Timeout),
+        });
+    };
     // Re-check under the lock, and RE-STAT rather than trusting the timer
     // alone. The timer is per-process; the cache directory is per-USER, and the
     // documented multi-peer setup (peer-manager.sh) runs several nodes as one
@@ -1563,6 +1570,18 @@ async fn refresh_cache_if_due(
     let still_warm = tokio::fs::try_exists(&hash_path).await.unwrap_or(false);
     if still_warm && cache_reconciled_recently(&instance_id) {
         return Ok(());
+    }
+
+    // A fetch started while this request queued for the lock: release the lock
+    // and attach, so the lock is not held across the wait.
+    if let Some(rx) = cache.inflight_fetches.follow(&instance_id) {
+        drop(refresh);
+        return finish_attached_refresh(
+            instance_id,
+            cache,
+            await_shared_fetch_until(rx, deadline).await,
+        )
+        .await;
     }
 
     // Cold path only: bound how many contracts this node will speculatively
@@ -1796,11 +1815,12 @@ pub(super) async fn ensure_contract_cached_holding(
     speculative_slot: Option<OwnedSemaphorePermit>,
 ) -> Result<(), WebSocketApiError> {
     // A fetch that binds an auth token to its own connection cannot be shared.
-    if assigned_token.is_some() {
-        let _slot = speculative_slot;
-        return fetch_contract_once(instance_id, request_sender, assigned_token, cache).await;
-    }
-    match cache.inflight_fetches.attach(instance_id) {
+    let role = if assigned_token.is_some() {
+        FetchRole::Unshared
+    } else {
+        cache.inflight_fetches.attach(instance_id)
+    };
+    match role {
         FetchRole::Follower(rx) => {
             drop(speculative_slot);
             tracing::debug!(
@@ -1815,9 +1835,11 @@ pub(super) async fn ensure_contract_cached_holding(
             // the reload must find this GET still running, not start another.
             let sender = request_sender.clone();
             let cache = cache.clone();
-            // Not tracked beyond this: the whole task, sends included, is
-            // bounded by `LEADER_BOUND`, and a panic drops `done`, which wakes
-            // every follower with `ChannelClosed`.
+            // Not registered with `BackgroundTaskMonitor`: the task is
+            // per-fetch work, bounded as a whole (sends included) by
+            // `LEADER_BOUND`. A panic drops `done`, which wakes every follower
+            // with `ChannelClosed`, and the runtime dropping it at shutdown
+            // drops the same handles.
             crate::config::GlobalExecutor::spawn(async move {
                 let _slot = speculative_slot;
                 let run = tokio::time::timeout(
@@ -1825,8 +1847,8 @@ pub(super) async fn ensure_contract_cached_holding(
                     run_contract_fetch(instance_id, &sender, None, &cache),
                 )
                 .await;
-                let (outcome, client_id, disconnect) = match run {
-                    Ok(run) => (run.outcome, run.client_id, run.disconnect),
+                let (outcome, disconnect) = match run {
+                    Ok(run) => (run.outcome, run.disconnect),
                     // A node that stopped answering mid-handshake: the
                     // unfinished fetch future (and its disconnect guard) is
                     // dropped here.
@@ -1835,12 +1857,8 @@ pub(super) async fn ensure_contract_cached_holding(
                             error: ErrorKind::RequestError(RequestError::Timeout),
                         }),
                         None,
-                        None,
                     ),
                 };
-                if let Some(client_id) = client_id {
-                    cache.forget_get_progress(client_id, &instance_id);
-                }
                 // Leave the map and publish BEFORE releasing the client, so a
                 // slow or wedged node cannot hold waiters or the entry past
                 // the outcome. A request arriving after this point starts
@@ -1860,10 +1878,9 @@ pub(super) async fn ensure_contract_cached_holding(
             });
             await_shared_fetch(rx).await
         }
-        // The map is full: fetch without sharing, as before #6639.
-        FetchRole::Saturated => {
+        FetchRole::Unshared => {
             let _slot = speculative_slot;
-            fetch_contract_once(instance_id, request_sender, None, cache).await
+            fetch_contract_once(instance_id, request_sender, assigned_token, cache).await
         }
     }
 }
@@ -1895,7 +1912,7 @@ const MAX_INFLIGHT_FETCHES: usize = 64;
 /// ceiling on the wait for the reply, plus room for the sends before it and
 /// the unpack after it. A wedged node must not pin the in-flight entry or the
 /// speculative permit longer than this.
-const LEADER_BOUND: Duration = Duration::from_secs(10 * 60 + 60);
+const LEADER_BOUND: Duration = Duration::from_secs(FETCH_CEILING.as_secs() + 60);
 
 type FetchOutcome = Result<(), WebSocketApiError>;
 
@@ -1931,7 +1948,9 @@ enum FetchRole {
         rx: tokio::sync::watch::Receiver<Option<FetchOutcome>>,
         guard: InflightFetchGuard,
     },
-    Saturated,
+    /// Fetch without sharing: the fetch is bound to the caller's own
+    /// connection, or the map is full.
+    Unshared,
 }
 
 /// Removes a fetch's map entry when dropped, on every path out of the leader
@@ -1968,7 +1987,7 @@ impl InflightFetches {
                     "shared contract fetches at capacity; fetching without sharing"
                 );
             }
-            return FetchRole::Saturated;
+            return FetchRole::Unshared;
         }
         match self.map.entry(instance_id) {
             dashmap::mapref::entry::Entry::Occupied(e) => {
@@ -1998,6 +2017,14 @@ impl InflightFetches {
         self.map.contains_key(instance_id)
     }
 
+    /// Attach to a fetch already in flight, without starting one.
+    fn follow(
+        &self,
+        instance_id: &ContractInstanceId,
+    ) -> Option<tokio::sync::watch::Receiver<Option<FetchOutcome>>> {
+        self.map.get(instance_id).map(|e| e.outcome.clone())
+    }
+
     #[cfg(test)]
     fn len(&self) -> usize {
         self.map.len()
@@ -2007,13 +2034,19 @@ impl InflightFetches {
 /// Wait for a shared fetch's outcome, for at most [`SHARED_FETCH_MAX_WAIT`].
 /// Dropping this (the browser went away) leaves the fetch running.
 async fn await_shared_fetch(
-    mut rx: tokio::sync::watch::Receiver<Option<FetchOutcome>>,
+    rx: tokio::sync::watch::Receiver<Option<FetchOutcome>>,
 ) -> Result<(), WebSocketApiError> {
-    let waited = tokio::time::timeout(
-        SHARED_FETCH_MAX_WAIT,
-        rx.wait_for(|outcome| outcome.is_some()),
-    )
-    .await;
+    await_shared_fetch_until(rx, tokio::time::Instant::now() + SHARED_FETCH_MAX_WAIT).await
+}
+
+/// [`await_shared_fetch`] against a deadline the request already started
+/// counting, so a request never waits more than [`SHARED_FETCH_MAX_WAIT`] in
+/// all, however it spent the time before attaching.
+async fn await_shared_fetch_until(
+    mut rx: tokio::sync::watch::Receiver<Option<FetchOutcome>>,
+    deadline: tokio::time::Instant,
+) -> Result<(), WebSocketApiError> {
+    let waited = tokio::time::timeout_at(deadline, rx.wait_for(|outcome| outcome.is_some())).await;
     match waited {
         Err(_) => Err(WebSocketApiError::AxumError {
             error: ErrorKind::RequestError(RequestError::Timeout),
@@ -2036,18 +2069,12 @@ async fn await_shared_fetch(
 /// Times out when nothing has arrived for [`FETCH_STALL_TIMEOUT`], counting a
 /// streamed reply's fragments as arrivals, or when [`FETCH_CEILING`] passes.
 async fn recv_following_progress(
-    instance_id: ContractInstanceId,
-    client_id: crate::client_events::ClientId,
-    cache: &WebappCache,
+    progress: Option<&crate::util::get_progress::ProgressCell>,
     response_recv: &mut mpsc::Receiver<HostCallbackResult>,
 ) -> Result<Option<HostCallbackResult>, tokio::time::error::Elapsed> {
     let started = tokio::time::Instant::now();
     let ceiling = started + FETCH_CEILING;
-    let last_sign_of_life = || {
-        cache
-            .last_get_progress(client_id, &instance_id)
-            .map_or(started, |p| p.max(started))
-    };
+    let last_sign_of_life = || progress.map_or(started, |p| p.last_progress().max(started));
     loop {
         let deadline = (last_sign_of_life() + FETCH_STALL_TIMEOUT).min(ceiling);
         match tokio::time::timeout_at(deadline, response_recv.recv()).await {
@@ -2067,8 +2094,6 @@ async fn recv_following_progress(
 /// What one fetch produced, with the transient client still to be released.
 struct FetchRun {
     outcome: FetchOutcome,
-    /// The transient client the fetch registered, once it has one.
-    client_id: Option<crate::client_events::ClientId>,
     /// Sends the `Disconnect` that releases the client, on `finish` or on drop.
     disconnect: Option<DisconnectOnDrop>,
 }
@@ -2077,7 +2102,6 @@ impl FetchRun {
     fn failed(error: WebSocketApiError) -> Self {
         Self {
             outcome: Err(error),
-            client_id: None,
             disconnect: None,
         }
     }
@@ -2093,9 +2117,6 @@ async fn fetch_contract_once(
     cache: &WebappCache,
 ) -> Result<(), WebSocketApiError> {
     let run = run_contract_fetch(instance_id, request_sender, assigned_token, cache).await;
-    if let Some(client_id) = run.client_id {
-        cache.forget_get_progress(client_id, &instance_id);
-    }
     // Disconnect regardless of whether the fetch succeeded, so the node
     // can reap the transient client registration. A send failure means the
     // node is gone, which is already the important signal — we don't fail
@@ -2151,9 +2172,12 @@ async fn run_contract_fetch(
     let disconnect = DisconnectOnDrop::new(request_sender, client_id);
     let run = |outcome| FetchRun {
         outcome,
-        client_id: Some(client_id),
         disconnect: Some(disconnect),
     };
+    // Register the fetch's progress cell BEFORE the GET is sent, so the driver
+    // finds it where the client's GET starts. It lives until this fetch ends,
+    // on every path (including the leader's bound cutting the future off).
+    let registration = crate::util::get_progress::ProgressRegistration::register(client_id);
     if let Err(err) = request_sender
         .send(ClientConnection::Request {
             client_id,
@@ -2184,8 +2208,10 @@ async fn run_contract_fetch(
     }
 
     let recv_result =
-        recv_following_progress(instance_id, client_id, cache, &mut response_recv).await;
-    run(handle_get_response(instance_id, recv_result, cache).await)
+        recv_following_progress(registration.as_ref().map(|r| r.cell()), &mut response_recv).await;
+    let outcome = handle_get_response(instance_id, recv_result, cache).await;
+    drop(registration);
+    run(outcome)
 }
 
 /// Processes the GetResponse from the node, unpacking into the cache if needed.
@@ -3801,7 +3827,6 @@ mod tests {
             speculative_fetches: Arc::new(Semaphore::new(SPECULATIVE_FETCH_LIMIT)),
             unpacks: Arc::new(Semaphore::new(MAX_CONCURRENT_UNPACKS)),
             inflight_fetches: InflightFetches::default(),
-            get_progress: Arc::default(),
             negative_unpack_cache: Arc::new(
                 parking_lot::Mutex::new(UnpackNegativeCache::default()),
             ),
@@ -12370,16 +12395,24 @@ mod tests {
 mod shared_fetch_tests {
     use super::*;
     use crate::client_events::ClientId;
-    use crate::util::get_progress::{GetProgress, GetProgressGuard};
+    use crate::util::get_progress::{AssemblyProgress, ProgressRegistration, with_progress_scope};
     use tokio::sync::mpsc::{Receiver, Sender};
 
-    /// A node's cache wired to its own progress registry.
-    fn fresh_cache() -> (WebappCache, Arc<GetProgress>, tempfile::TempDir) {
+    fn fresh_cache() -> (WebappCache, tempfile::TempDir) {
         let dir = tempfile::tempdir().expect("cache root");
-        let cache = WebappCache::with_root(dir.path().to_path_buf());
-        let progress = Arc::new(GetProgress::default());
-        cache.set_get_progress(progress.clone());
-        (cache, progress, dir)
+        (WebappCache::with_root(dir.path().to_path_buf()), dir)
+    }
+
+    /// The reports the GET driver makes for `client`'s GET: what an assembly
+    /// running in the scope `start_client_get` sets up would call. Fails if the
+    /// gateway fetch did not register a cell under its client id before
+    /// sending the GET.
+    async fn report_for(client: ClientId) -> AssemblyProgress {
+        with_progress_scope(client, async {
+            AssemblyProgress::for_current_scope()
+                .expect("the gateway fetch must register a progress cell for its client")
+        })
+        .await
     }
 
     fn contract_id(n: u8) -> ContractInstanceId {
@@ -12462,6 +12495,14 @@ mod shared_fetch_tests {
         ready
     }
 
+    /// [`accept_gets`] that fails the test instead of hanging when a fetch
+    /// never arrives (a regression that serialized or shared the fetches).
+    async fn accept_gets_within(rx: &mut Receiver<ClientConnection>, n: usize) -> Vec<Fetch> {
+        tokio::time::timeout(Duration::from_secs(5), accept_gets(rx, n))
+            .await
+            .expect("every fetch must reach the node")
+    }
+
     /// Answers with `contract: None`, which the gateway maps to
     /// `MissingContract`: a terminal outcome that needs no archive on disk.
     fn answer_missing(callbacks: &Sender<HostCallbackResult>, id: ContractInstanceId) {
@@ -12513,7 +12554,7 @@ mod shared_fetch_tests {
     /// The bug: every request for a contract started its own network GET.
     #[tokio::test(start_paused = true)]
     async fn concurrent_requests_for_one_contract_share_one_get() {
-        let (cache, _progress, _dir) = fresh_cache();
+        let (cache, _dir) = fresh_cache();
         let id = contract_id(0xA1);
         let (sender, mut rx) = request_channel();
 
@@ -12540,7 +12581,7 @@ mod shared_fetch_tests {
     /// reload started a second GET. The reload must find the first running.
     #[tokio::test(start_paused = true)]
     async fn reload_after_the_first_request_leaves_attaches_to_the_running_get() {
-        let (cache, _progress, _dir) = fresh_cache();
+        let (cache, _dir) = fresh_cache();
         let id = contract_id(0xA2);
         let (sender, mut rx) = request_channel();
 
@@ -12572,14 +12613,14 @@ mod shared_fetch_tests {
     /// long it runs.
     #[tokio::test(start_paused = true)]
     async fn a_slow_fetch_that_keeps_progressing_is_not_cut_off_at_30s() {
-        let (cache, progress, _dir) = fresh_cache();
+        let (cache, _dir) = fresh_cache();
         let id = contract_id(0xA3);
         let (sender, mut rx) = request_channel();
         let caller = spawn_request(id, &sender, &cache);
         let fetch = accept_get(&mut rx).await;
 
         // 90 s of steady fragments, three times the old fixed wait.
-        let guard = GetProgressGuard::start(&progress, fetch.client, id);
+        let guard = report_for(fetch.client).await;
         for fragments in 1..=9 {
             tokio::time::sleep(Duration::from_secs(10)).await;
             guard.observe(fragments * 100);
@@ -12599,13 +12640,13 @@ mod shared_fetch_tests {
     /// long passed since it began.
     #[tokio::test(start_paused = true)]
     async fn the_stall_timer_counts_from_the_last_progress() {
-        let (cache, progress, _dir) = fresh_cache();
+        let (cache, _dir) = fresh_cache();
         let id = contract_id(0xA6);
         let (sender, mut rx) = request_channel();
         let caller = spawn_request(id, &sender, &cache);
         let fetch = accept_get(&mut rx).await;
 
-        let guard = GetProgressGuard::start(&progress, fetch.client, id);
+        let guard = report_for(fetch.client).await;
         tokio::time::sleep(Duration::from_secs(25)).await;
         guard.observe(100);
         tokio::time::sleep(Duration::from_secs(25)).await;
@@ -12624,14 +12665,19 @@ mod shared_fetch_tests {
     /// alive nor mask its stall.
     #[tokio::test(start_paused = true)]
     async fn another_clients_progress_does_not_keep_a_stalled_fetch_alive() {
-        let (cache, progress, _dir) = fresh_cache();
+        let (cache, _dir) = fresh_cache();
         let id = contract_id(0xA7);
         let (sender, mut rx) = request_channel();
         let started = tokio::time::Instant::now();
         let caller = spawn_request(id, &sender, &cache);
         let fetch = accept_get(&mut rx).await;
 
-        let stranger = GetProgressGuard::start(&progress, ClientId::next(), id);
+        let stranger_client = ClientId::next();
+        let _stranger_cell = ProgressRegistration::register(stranger_client).unwrap();
+        let stranger = with_progress_scope(stranger_client, async {
+            AssemblyProgress::for_current_scope().unwrap()
+        })
+        .await;
         let ticker = tokio::spawn(async move {
             for fragments in 1..=20 {
                 tokio::time::sleep(Duration::from_secs(5)).await;
@@ -12654,7 +12700,7 @@ mod shared_fetch_tests {
     /// leaves nothing behind for the next request to adopt.
     #[tokio::test(start_paused = true)]
     async fn a_stalled_fetch_times_out_and_cleans_up() {
-        let (cache, progress, _dir) = fresh_cache();
+        let (cache, _dir) = fresh_cache();
         let id = contract_id(0xA4);
         let (sender, mut rx) = request_channel();
         let started = tokio::time::Instant::now();
@@ -12662,7 +12708,7 @@ mod shared_fetch_tests {
         let fetch = accept_get(&mut rx).await;
 
         // Fragments arrive for a while, then stop.
-        let guard = GetProgressGuard::start(&progress, fetch.client, id);
+        let guard = report_for(fetch.client).await;
         guard.observe(100);
         tokio::time::sleep(Duration::from_secs(20)).await;
         guard.observe(200);
@@ -12696,18 +12742,18 @@ mod shared_fetch_tests {
     /// long transfer is not judged against its start time.
     #[tokio::test(start_paused = true)]
     async fn the_gap_after_an_assembly_is_not_judged_from_the_fetch_start() {
-        let (cache, progress, _dir) = fresh_cache();
+        let (cache, _dir) = fresh_cache();
         let id = contract_id(0xA8);
         let (sender, mut rx) = request_channel();
         let caller = spawn_request(id, &sender, &cache);
         let fetch = accept_get(&mut rx).await;
 
-        let guard = GetProgressGuard::start(&progress, fetch.client, id);
+        let guard = report_for(fetch.client).await;
         for fragments in 1..=8 {
             tokio::time::sleep(Duration::from_secs(10)).await;
             guard.observe(fragments * 100);
         }
-        drop(guard); // assembly ends at 80 s; the store/next attempt takes 20 s
+        drop(guard); // assembly ends at 80 s; the store takes 20 s more
         tokio::time::sleep(Duration::from_secs(20)).await;
         answer_missing(&fetch.callbacks, id);
 
@@ -12722,13 +12768,13 @@ mod shared_fetch_tests {
     /// waiting on keeps running for the reload.
     #[tokio::test(start_paused = true)]
     async fn a_request_gives_up_at_its_ceiling_while_the_fetch_runs_on() {
-        let (cache, progress, _dir) = fresh_cache();
+        let (cache, _dir) = fresh_cache();
         let id = contract_id(0xA5);
         let (sender, mut rx) = request_channel();
         let first = spawn_request(id, &sender, &cache);
         let fetch = accept_get(&mut rx).await;
 
-        let guard = GetProgressGuard::start(&progress, fetch.client, id);
+        let guard = report_for(fetch.client).await;
         let ticker = tokio::spawn(async move {
             for fragments in 1..=40 {
                 tokio::time::sleep(Duration::from_secs(10)).await;
@@ -12758,13 +12804,13 @@ mod shared_fetch_tests {
     /// waiter is left, and the client is released.
     #[tokio::test(start_paused = true)]
     async fn the_fetch_ceiling_ends_a_fetch_that_never_stalls() {
-        let (cache, progress, _dir) = fresh_cache();
+        let (cache, _dir) = fresh_cache();
         let id = contract_id(0xA9);
         let (sender, mut rx) = request_channel();
         let started = tokio::time::Instant::now();
         let first = spawn_request(id, &sender, &cache);
         let fetch = accept_get(&mut rx).await;
-        let guard = GetProgressGuard::start(&progress, fetch.client, id);
+        let guard = report_for(fetch.client).await;
         let ticker = tokio::spawn(async move {
             for fragments in 1..=100 {
                 tokio::time::sleep(Duration::from_secs(10)).await;
@@ -12799,7 +12845,7 @@ mod shared_fetch_tests {
     /// entry, the waiters or the permit behind a blocked `Disconnect`.
     #[tokio::test(start_paused = true)]
     async fn a_blocked_disconnect_does_not_hold_the_outcome_or_the_entry() {
-        let (cache, _progress, _dir) = fresh_cache();
+        let (cache, _dir) = fresh_cache();
         let id = contract_id(0xAA);
         // Capacity 1: the Get fills the channel once the node stops reading.
         let (sender, mut rx) = request_channel_of(1);
@@ -12850,7 +12896,7 @@ mod shared_fetch_tests {
     /// A node that never answers the handshake cannot pin the fetch.
     #[tokio::test(start_paused = true)]
     async fn a_node_that_never_assigns_a_client_fails_the_fetch() {
-        let (cache, _progress, _dir) = fresh_cache();
+        let (cache, _dir) = fresh_cache();
         let id = contract_id(0xAB);
         let (sender, mut rx) = request_channel();
         let caller = spawn_request(id, &sender, &cache);
@@ -12867,7 +12913,7 @@ mod shared_fetch_tests {
     /// the map does not grow.
     #[tokio::test(start_paused = true)]
     async fn a_full_map_falls_back_to_an_unshared_fetch() {
-        let (cache, _progress, _dir) = fresh_cache();
+        let (cache, _dir) = fresh_cache();
         let mut roles = Vec::new();
         for n in 0..MAX_INFLIGHT_FETCHES {
             let role = cache
@@ -12880,7 +12926,11 @@ mod shared_fetch_tests {
         let (sender, mut rx) = request_channel();
         let first = spawn_request(id, &sender, &cache);
         let second = spawn_request(id, &sender, &cache);
-        let [fetch_a, fetch_b]: [Fetch; 2] = accept_gets(&mut rx, 2).await.try_into().ok().unwrap();
+        let [fetch_a, fetch_b]: [Fetch; 2] = accept_gets_within(&mut rx, 2)
+            .await
+            .try_into()
+            .ok()
+            .unwrap();
         assert_eq!(cache.inflight_fetches.len(), MAX_INFLIGHT_FETCHES);
         answer_missing(&fetch_a.callbacks, id);
         answer_missing(&fetch_b.callbacks, id);
@@ -12893,7 +12943,7 @@ mod shared_fetch_tests {
     /// never shared.
     #[tokio::test(start_paused = true)]
     async fn a_fetch_with_an_assigned_token_is_not_shared() {
-        let (cache, _progress, _dir) = fresh_cache();
+        let (cache, _dir) = fresh_cache();
         let id = contract_id(0xAC);
         let (sender, mut rx) = request_channel();
         let spawn_with_token = || {
@@ -12903,7 +12953,11 @@ mod shared_fetch_tests {
             })
         };
         let (a, b) = (spawn_with_token(), spawn_with_token());
-        let [fetch_a, fetch_b]: [Fetch; 2] = accept_gets(&mut rx, 2).await.try_into().ok().unwrap();
+        let [fetch_a, fetch_b]: [Fetch; 2] = accept_gets_within(&mut rx, 2)
+            .await
+            .try_into()
+            .ok()
+            .unwrap();
         assert_eq!(
             cache.inflight_fetches.len(),
             0,
@@ -12919,7 +12973,7 @@ mod shared_fetch_tests {
     /// transient error and leaves no entry.
     #[tokio::test(start_paused = true)]
     async fn a_leader_that_dies_wakes_followers_and_clears_the_map() {
-        let (cache, _progress, _dir) = fresh_cache();
+        let (cache, _dir) = fresh_cache();
         let id = contract_id(0xAD);
         let FetchRole::Leader { done, rx, guard } = cache.inflight_fetches.attach(id) else {
             panic!("first attach must lead");
@@ -12947,7 +13001,7 @@ mod shared_fetch_tests {
     /// A follower runs no fetch, so it returns its speculative permit at once.
     #[tokio::test(start_paused = true)]
     async fn a_follower_returns_its_permit_at_once() {
-        let (cache, _progress, _dir) = fresh_cache();
+        let (cache, _dir) = fresh_cache();
         let id = contract_id(0xAE);
         let (sender, mut rx) = request_channel();
         let leader = spawn_request(id, &sender, &cache);
@@ -12973,11 +13027,21 @@ mod shared_fetch_tests {
         assert!(is_missing(&follower.await.unwrap()));
     }
 
+    /// `no_second_fetch` for tests on the real clock.
+    async fn no_second_fetch_real(rx: &mut Receiver<ClientConnection>) -> bool {
+        tokio::time::timeout(Duration::from_millis(300), rx.recv())
+            .await
+            .is_err()
+    }
+
     /// A request for a contract already being fetched needs no permit, so a
     /// full lane cannot refuse the reload (#6639 under load).
-    #[tokio::test(start_paused = true)]
+    ///
+    /// Real clock: the refresh path stats the filesystem, and a paused clock
+    /// auto-advances while that blocking call is pending.
+    #[tokio::test]
     async fn a_reload_attaches_even_when_the_speculative_lane_is_full() {
-        let (cache, _progress, _dir) = fresh_cache();
+        let (cache, _dir) = fresh_cache();
         let id = contract_id(0xAF);
         let (sender, mut rx) = request_channel();
         let leader = spawn_request(id, &sender, &cache);
@@ -12993,7 +13057,7 @@ mod shared_fetch_tests {
             let sender = sender.clone();
             tokio::spawn(async move { refresh_cache_if_due(id, &sender, &full).await })
         };
-        assert!(no_second_fetch(&mut rx).await, "no new GET");
+        assert!(no_second_fetch_real(&mut rx).await, "no new GET");
         answer_missing(&fetch.callbacks, id);
         assert!(is_missing(&leader.await.unwrap()));
         let reloaded = reload.await.unwrap();
@@ -13001,5 +13065,96 @@ mod shared_fetch_tests {
             is_missing(&reloaded),
             "the reload must attach and get the fetch's outcome, not 'lane full': {reloaded:?}"
         );
+    }
+
+    /// The refresh lock is held across a fetch's whole wait by the request that
+    /// started it. A request for the same contract must attach to that fetch
+    /// without queuing on the lock, or each queued request would then start its
+    /// own wait behind the last.
+    #[tokio::test]
+    async fn a_refresh_attaches_to_a_running_fetch_without_the_refresh_lock() {
+        let (cache, _dir) = fresh_cache();
+        let id = contract_id(0xB0);
+        let (sender, mut rx) = request_channel();
+        let leader = spawn_request(id, &sender, &cache);
+        let fetch = accept_get(&mut rx).await;
+
+        let _held = acquire_refresh_lock(&id).await;
+        let follower = {
+            let (sender, cache) = (sender.clone(), cache.clone());
+            tokio::spawn(async move { refresh_cache_if_due(id, &sender, &cache).await })
+        };
+        assert!(no_second_fetch_real(&mut rx).await, "no new GET");
+        answer_missing(&fetch.callbacks, id);
+        assert!(is_missing(&leader.await.unwrap()));
+        let result = tokio::time::timeout(Duration::from_secs(5), follower)
+            .await
+            .expect("the follower must not wait on the held refresh lock")
+            .unwrap();
+        assert!(is_missing(&result), "{result:?}");
+    }
+
+    /// A request queued on the refresh lock is held to one request wait, not
+    /// to however long the holder takes.
+    #[tokio::test(start_paused = true)]
+    async fn a_request_queued_on_the_refresh_lock_gives_up_at_its_deadline() {
+        let (cache, _dir) = fresh_cache();
+        let id = contract_id(0xB1);
+        let (sender, _rx) = request_channel();
+        let _held = acquire_refresh_lock(&id).await;
+        let started = tokio::time::Instant::now();
+        let queued = {
+            let (sender, cache) = (sender.clone(), cache.clone());
+            tokio::spawn(async move { refresh_cache_if_due(id, &sender, &cache).await })
+        };
+        let result = queued.await.unwrap();
+        assert!(is_timeout(&result), "{result:?}");
+        let waited = started.elapsed();
+        assert!(
+            waited >= SHARED_FETCH_MAX_WAIT
+                && waited < SHARED_FETCH_MAX_WAIT + Duration::from_secs(5),
+            "waited {waited:?}"
+        );
+    }
+
+    /// A node that stops reading mid-handshake (here: its channel is full when
+    /// the fetch sends the GET) cannot hold the entry past `LEADER_BOUND`.
+    #[tokio::test(start_paused = true)]
+    async fn a_wedged_node_cannot_hold_the_fetch_past_the_leader_bound() {
+        let (cache, _dir) = fresh_cache();
+        let id = contract_id(0xB2);
+        let (sender, mut rx) = request_channel_of(1);
+        let started = tokio::time::Instant::now();
+        let caller = spawn_request(id, &sender, &cache);
+        let callbacks = match rx.recv().await.unwrap() {
+            ClientConnection::NewConnection { callbacks, .. } => callbacks,
+            other => panic!("expected NewConnection, got: {other:?}"),
+        };
+        // Fill the one slot so the GET send blocks, then assign the client.
+        let client = ClientId::next();
+        sender
+            .send(DisconnectOnDrop::message(ClientId::next()))
+            .await
+            .unwrap();
+        callbacks
+            .try_send(HostCallbackResult::NewId { id: client })
+            .unwrap();
+
+        // The request leaves at its own ceiling; the fetch is still pinned.
+        assert!(is_timeout(&caller.await.unwrap()));
+        assert_eq!(
+            cache.inflight_fetches.len(),
+            1,
+            "the fetch is wedged, not done"
+        );
+
+        tokio::time::sleep(LEADER_BOUND).await;
+        assert_eq!(
+            cache.inflight_fetches.len(),
+            0,
+            "LEADER_BOUND must end the fetch ({:?} in)",
+            started.elapsed()
+        );
+        drop((rx, callbacks));
     }
 }
