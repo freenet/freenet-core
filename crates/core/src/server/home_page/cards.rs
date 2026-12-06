@@ -1044,12 +1044,7 @@ pub fn build_peers_card(snap: &Option<network_status::NetworkStatusSnapshot>) ->
         );
     }
 
-    let ring_svg = build_ring_svg(
-        snap.own_location,
-        &snap.peers,
-        Some(&snap.governance),
-        &snap.contracts,
-    );
+    let ring_svg = build_ring_svg(snap.own_location, &snap.peers, &snap.contracts);
 
     let mut rows = String::new();
     for p in &snap.peers {
@@ -1146,19 +1141,13 @@ fn table_filter_controls(table_id: &str, label: &str) -> String {
 pub fn build_ring_svg(
     own_location: Option<f64>,
     peers: &[network_status::PeerSnapshot],
-    governance: Option<&network_status::GovernanceSnapshot>,
     hosted_contracts: &[network_status::ContractSnapshot],
 ) -> String {
-    // Render when there's *something* to show. The historical guard
-    // (at least one peer with a location) still applies.
     let has_any_location = own_location.is_some() || peers.iter().any(|p| p.location.is_some());
     if !has_any_location {
         return String::new();
     }
 
-    // Larger viewBox than the original 240×240 so the inner ring +
-    // labels have room. Use a viewBox-only sizing (no fixed width)
-    // so the SVG scales with the card.
     let size: f64 = 480.0;
     let cx: f64 = size / 2.0;
     let cy: f64 = size / 2.0;
@@ -1169,11 +1158,7 @@ pub fn build_ring_svg(
         "<div class=\"ring-wrap\"><svg viewBox=\"0 0 {size:.0} {size:.0}\" class=\"ring-svg\" preserveAspectRatio=\"xMidYMid meet\">"
     );
 
-    // Show the inner ring when there are *any* contracts to display
-    // (governance-flagged OR hosted).  Without this the hosted dots
-    // render orphaned on an invisible ring.
-    let has_inner_ring =
-        governance.is_some_and(|g| !g.contracts.is_empty()) || !hosted_contracts.is_empty();
+    let has_inner_ring = !hosted_contracts.is_empty();
 
     // === Background rings ===
     write!(
@@ -1291,23 +1276,9 @@ pub fn build_ring_svg(
     // This addresses the "inner ring looks broken" finding from the
     // UI feedback doc — operators saw the CONTRACTS wordmark with
     // no dots beneath it and assumed the renderer was unfinished.
-    let governance_ids: std::collections::HashSet<&str> = governance
-        .map(|g| g.contracts.iter().map(|c| c.instance_id.as_str()).collect())
-        .unwrap_or_default();
     for c in hosted_contracts {
-        // Skip contracts that are flagged — they get a more visible
-        // marker in the flagged-rendering loop below. Drawing them
-        // here would just be overlapped.
-        if governance_ids.contains(c.instance_id.as_str()) {
-            continue;
-        }
-        // Hash on the instance_id so the hosted-dot position matches
-        // the same contract's flagged-dot position (which also hashes
-        // on instance_id) — Codex review caught the previous
-        // key_full vs instance_id mismatch.
         let loc = hash_to_loc(&c.instance_id);
         let (kx, ky) = loc_to_xy(loc, r_inner);
-        // Small translucent dot so flagged contracts stand out by contrast.
         write!(
             svg,
             "<circle cx=\"{x:.1}\" cy=\"{y:.1}\" r=\"2.5\" class=\"ring-hosted\"><title>{title}</title></circle>",
@@ -1316,64 +1287,6 @@ pub fn build_ring_svg(
             title = html_escape(&format!("{} (hosted)", &c.key_short)),
         )
         .ok();
-    }
-
-    // === Contract dots (and YOU → flagged-contract curves) ===
-    if let Some(gov) = governance {
-        for c in &gov.contracts {
-            let loc = hash_to_loc(&c.instance_id);
-            let (kx, ky) = loc_to_xy(loc, r_inner);
-            // One class per state; style.css maps each to a token. Flagged
-            // states used to add a drop-shadow glow; the design language rules
-            // glow out, so size and shape (below) carry the emphasis instead.
-            let state_class = match c.state {
-                network_status::GovernanceStateSnapshot::Normal => "ring-gov-normal",
-                network_status::GovernanceStateSnapshot::Borderline => "ring-gov-borderline",
-                network_status::GovernanceStateSnapshot::WouldEvict => "ring-gov-wouldevict",
-                network_status::GovernanceStateSnapshot::Evicted => "ring-gov-evicted",
-                network_status::GovernanceStateSnapshot::Banned => "ring-gov-banned",
-            };
-            // Flagged contracts get a curve from YOU into the inner
-            // ring + a small label of the short instance id. Normal
-            // ones get a dot only — they'd otherwise overwhelm the
-            // visual with curves.
-            let is_flagged = !matches!(c.state, network_status::GovernanceStateSnapshot::Normal);
-            if is_flagged {
-                if let Some((ox, oy)) = own_xy {
-                    let path = curve_path(ox, oy, kx, ky, 0.6);
-                    write!(
-                        svg,
-                        "<path d=\"{path}\" class=\"ring-gov-arc {state_class}\"/>"
-                    )
-                    .ok();
-                }
-            }
-            // Use a more distinctive shape for flagged (rect) than
-            // normal (smaller, dimmer dot) so glance-scanning the
-            // ring surfaces flagged contracts first.
-            let size_px = if is_flagged { 6.0 } else { 3.0 };
-            let opacity = if is_flagged { "1.0" } else { "0.55" };
-            write!(
-                svg,
-                "<rect x=\"{x:.1}\" y=\"{y:.1}\" width=\"{size_px:.1}\" height=\"{size_px:.1}\" class=\"ring-gov-dot {state_class}\" fill-opacity=\"{opacity}\"><title>{title}</title></rect>",
-                x = kx - size_px / 2.0,
-                y = ky - size_px / 2.0,
-                title = html_escape(&format!("{} ({:?})", c.instance_id_short, c.state)),
-            )
-            .ok();
-            // Short label next to flagged contracts so the ring view
-            // matches the table without clicking.
-            if is_flagged {
-                let label_loc_r = r_inner - 12.0;
-                let (lx, ly) = loc_to_xy(loc, label_loc_r);
-                write!(
-                    svg,
-                    "<text x=\"{lx:.1}\" y=\"{ly:.1}\" text-anchor=\"middle\" dominant-baseline=\"middle\" class=\"ring-gov-label {state_class}\">{label}</text>",
-                    label = html_escape(&c.instance_id_short),
-                )
-                .ok();
-            }
-        }
     }
 
     // === Peer dots on the outer ring ===
@@ -1421,370 +1334,10 @@ pub fn build_ring_svg(
         "<span class=\"ring-key\"><span class=\"ring-dot ring-dot-peer\"></span> Peer</span>",
         "<span class=\"ring-key\"><span class=\"ring-dot ring-dot-gw\"></span> Gateway</span>",
         "<span class=\"ring-key\"><span class=\"ring-dot ring-dot-contract-normal\"></span> Hosted</span>",
-        "<span class=\"ring-key\"><span class=\"ring-dot ring-dot-contract-flagged\"></span> Flagged</span>",
         "</div></div>",
     ));
 
     svg
-}
-
-/// Format the governance card's "last evaluated" footer from the number
-/// of seconds since the reaper last ticked. `format_ago` already appends
-/// " ago" (or returns "just now"), so the template must NOT add a second
-/// "ago" — doing so rendered "Last evaluated 18s ago ago".
-pub fn format_last_evaluated(secs: u64) -> String {
-    format!("Last evaluated {}", format_ago(secs))
-}
-
-/// Build the governance card. Reads `snap.governance` (sourced from
-/// `Ring::dashboard_governance_snapshot` → `GovernanceManager`). Every
-/// field rendered here came from the back-end's computation —
-/// nothing is invented at render time.
-///
-/// Layout follows the prototype: verdict block on the left (big
-/// number + headline), mini-strip with network-norms on the right,
-/// then the per-contract table below. The histogram and ring inner-
-/// ring renderings are deliberately separate commits — this commit
-/// proves the data path end-to-end with the simplest visualisations.
-pub fn build_governance_card(snap: &Option<network_status::NetworkStatusSnapshot>) -> String {
-    let Some(snap) = snap else {
-        return String::new();
-    };
-    let g = &snap.governance;
-
-    // Retire the dormant MAD-governance card on default nodes. The MAD-based
-    // `GovernanceManager` is default-Off (see `GovernanceConfig` in
-    // contract/governance.rs) and is being replaced by demand-driven eviction
-    // (#4296, #4642); on a default node it only ever renders "Governance is
-    // off", so hide the card entirely unless an operator has explicitly enabled
-    // governance (DryRun/Enforce). Live retention is surfaced by the
-    // demand-driven eviction card instead. See .claude/rules/hosting-invariants.md
-    // (retention is now demand-driven, not MAD cost/benefit outlier detection).
-    if matches!(g.mode, network_status::GovernanceModeSnapshot::Off) {
-        return String::new();
-    }
-
-    let mode_txt = match g.mode {
-        network_status::GovernanceModeSnapshot::Off => "off",
-        network_status::GovernanceModeSnapshot::DryRun => "dry-run",
-        network_status::GovernanceModeSnapshot::Enforce => "enforce",
-    };
-
-    let last_tick_footer = match g.last_tick_at {
-        Some(at) => {
-            // Compute "Ns ago" using TOKIO instant arithmetic via
-            // a wall-clock comparison. The snapshot was built
-            // moments ago so we can approximate "now" inline.
-            let now = tokio::time::Instant::now();
-            let secs = now.saturating_duration_since(at).as_secs();
-            format_last_evaluated(secs)
-        }
-        None => "Reaper has not yet ticked".to_string(),
-    };
-
-    // Empty state: no FLAGGED contracts. Render the structural
-    // skeleton (mode pill, 5-tile mini-strip with em-dashes if data
-    // is unavailable, observed/required progress) rather than just a
-    // paragraph — teaches operators what data will appear and what
-    // mode is active. The previous empty state hid this and made
-    // an operator think the dashboard was half-implemented.
-    if g.contracts.is_empty() {
-        let observed = g.observed_count;
-        let needed = g.min_samples;
-        // NOTE: this branch is only reachable when governance is explicitly
-        // enabled (DryRun/Enforce) — the default `Off` mode returns an empty
-        // card above, so the ramp-up / "scoring activates" copy below is only
-        // shown to an operator who opted in.
-        // Tiny pluralization helper so the user-facing messages
-        // don't read "1 contracts" — Codex review nit.
-        let plural = |n: usize| if n == 1 { "contract" } else { "contracts" };
-        let progress_msg = if needed == 0 {
-            "Governance manager is not yet wired.".to_string()
-        } else if observed == 0 {
-            format!(
-                "No contracts observed yet. Scoring activates after {needed} {n_word} \
-                 have accumulated cost.",
-                n_word = plural(needed),
-            )
-        } else if observed < needed {
-            let remaining = needed - observed;
-            let verb = if remaining == 1 {
-                "accumulates"
-            } else {
-                "accumulate"
-            };
-            format!(
-                "Observed {observed} / {needed} {n_word} needed for statistical scoring. \
-                 Scoring activates once {remaining} more {r_word} {verb} cost.",
-                n_word = plural(needed),
-                r_word = plural(remaining),
-            )
-        } else {
-            // Enough samples observed but none flagged — that's the
-            // healthy steady state.
-            format!(
-                "All {observed} tracked {n_word} within normal range. \
-                 (Scored against the network's own observed distribution.)",
-                n_word = plural(observed),
-            )
-        };
-        let verdict_main = if observed >= needed {
-            format!(
-                r#"<div class="verdict-num">✓</div>
-                   <div class="verdict-headline">{observed} contracts within normal range</div>
-                   <div class="verdict-detail">No flags raised.</div>"#
-            )
-        } else {
-            format!(
-                r#"<div class="verdict-num">{observed}<span class="verdict-num-denom">/{needed}</span></div>
-                   <div class="verdict-headline">contracts observed</div>
-                   <div class="verdict-detail">Scoring activates at {needed}.</div>"#
-            )
-        };
-
-        // 5-tile skeleton — render even with no data, using em-dashes
-        // for missing values. This shows operators what fields will
-        // populate as the reaper ticks.
-        let median_txt = g
-            .norms
-            .median_log_ratio
-            .map(|v| format!("{:.2}", v))
-            .unwrap_or_else(|| "—".to_string());
-        let mad_txt = g
-            .norms
-            .mad
-            .map(|v| format!("{:.2}", v))
-            .unwrap_or_else(|| "—".to_string());
-        let threshold_txt = g
-            .norms
-            .threshold
-            .map(|v| format!("{:.2}", v))
-            .unwrap_or_else(|| "—".to_string());
-        let sample_size_txt = if g.norms.sample_size == 0 {
-            "—".to_string()
-        } else {
-            g.norms.sample_size.to_string()
-        };
-
-        return format!(
-            r##"<div class="card">
-                <div class="card-header"><h2>Contract Governance</h2><span class="g-mode g-mode-{mode}">{mode}</span></div>
-                <div class="g-verdict-row">
-                    <div class="g-verdict verdict-ok">{verdict_main}</div>
-                    <div class="g-norms">
-                        <div class="g-norm"><div class="g-norm-label">Tracked</div><div class="g-norm-value">{observed}</div></div>
-                        <div class="g-norm"><div class="g-norm-label">Sample size</div><div class="g-norm-value">{sample_size}</div></div>
-                        <div class="g-norm"><div class="g-norm-label">Median log-ratio</div><div class="g-norm-value">{median}</div></div>
-                        <div class="g-norm"><div class="g-norm-label">MAD spread</div><div class="g-norm-value">{mad}</div></div>
-                        <div class="g-norm"><div class="g-norm-label">Eviction threshold</div><div class="g-norm-value">{threshold}</div></div>
-                    </div>
-                </div>
-                <p class="empty" style="margin: 0.6rem 0.9rem 0.2rem; font-size: 0.9rem;">{progress}</p>
-                <p class="empty" style="margin: 0 0.9rem 0.6rem; font-size: 0.78rem; color: var(--text-muted, #888);">{tick_footer}</p>
-            </div>"##,
-            mode = mode_txt,
-            verdict_main = verdict_main,
-            observed = observed,
-            sample_size = sample_size_txt,
-            median = median_txt,
-            mad = mad_txt,
-            threshold = threshold_txt,
-            progress = progress_msg,
-            tick_footer = last_tick_footer,
-        );
-    }
-
-    // Verdict counts. Mirror state-snapshot enum → string.
-    let mut counts = [0u32; 5];
-    for c in &g.contracts {
-        let idx = match c.state {
-            network_status::GovernanceStateSnapshot::Normal => 0,
-            network_status::GovernanceStateSnapshot::Borderline => 1,
-            network_status::GovernanceStateSnapshot::WouldEvict => 2,
-            network_status::GovernanceStateSnapshot::Evicted => 3,
-            network_status::GovernanceStateSnapshot::Banned => 4,
-        };
-        counts[idx] = counts[idx].saturating_add(1);
-    }
-    let borderline = counts[1];
-    let would_evict = counts[2];
-    let evicted = counts[3];
-    let banned = counts[4];
-    let flagged = borderline + would_evict + evicted + banned;
-    let total = g.contracts.len();
-
-    let verdict_class = if flagged == 0 {
-        "verdict-ok"
-    } else {
-        "verdict-alert"
-    };
-    let verdict_main = if flagged == 0 {
-        format!(
-            r#"<div class="verdict-num">✓</div>
-               <div class="verdict-headline">All {total} contracts within normal range</div>"#,
-        )
-    } else {
-        let mut detail_parts: Vec<String> = Vec::new();
-        if would_evict > 0 {
-            detail_parts.push(format!(
-                r#"<span class="sw sw-wouldevict"></span>{would_evict} would be evicted"#
-            ));
-        }
-        if borderline > 0 {
-            detail_parts.push(format!(
-                r#"<span class="sw sw-borderline"></span>{borderline} borderline"#
-            ));
-        }
-        if evicted > 0 {
-            detail_parts.push(format!(
-                r#"<span class="sw sw-evicted"></span>{evicted} evicted"#
-            ));
-        }
-        if banned > 0 {
-            detail_parts.push(format!(
-                r#"<span class="sw sw-banned"></span>{banned} banned"#
-            ));
-        }
-        format!(
-            r#"<div class="verdict-num">{flagged}</div>
-               <div class="verdict-headline">contracts flagged on this node</div>
-               <div class="verdict-detail">{detail}</div>"#,
-            detail = detail_parts.join(" &nbsp;·&nbsp; "),
-        )
-    };
-
-    // Network-norms mini-strip — sourced from the last reaper-tick
-    // result. Empty if no tick has run yet (cold start; sample size
-    // didn't reach min_samples; MAD collapsed).
-    let median_txt = g
-        .norms
-        .median_log_ratio
-        .map(|v| format!("{:.2}", v))
-        .unwrap_or_else(|| "—".to_string());
-    let mad_txt = g
-        .norms
-        .mad
-        .map(|v| format!("{:.2}", v))
-        .unwrap_or_else(|| "—".to_string());
-    let threshold_txt = g
-        .norms
-        .threshold
-        .map(|v| format!("{:.2}", v))
-        .unwrap_or_else(|| "—".to_string());
-    let sample_size_txt = g.norms.sample_size.to_string();
-    // `mode_txt` and `last_tick_footer` are in scope from the top
-    // of this function (defined once, reused in both empty and
-    // populated branches).
-
-    // Per-contract table — flagged-only by default; an "all" link
-    // could come later. Honest principle: this table reflects the
-    // governance manager's `iter_scores()`, nothing else.
-    let mut rows = String::new();
-    let mut shown_count = 0;
-    // Sort: most-flagged first (Banned > Evicted > WouldEvict >
-    // Borderline > Normal), then by highest log-ratio descending so
-    // the worst offenders sit at the top.
-    let mut sorted: Vec<&network_status::ContractGovernanceEntry> = g.contracts.iter().collect();
-    sorted.sort_by(|a, b| {
-        let rank = |s: network_status::GovernanceStateSnapshot| match s {
-            network_status::GovernanceStateSnapshot::Banned => 0,
-            network_status::GovernanceStateSnapshot::Evicted => 1,
-            network_status::GovernanceStateSnapshot::WouldEvict => 2,
-            network_status::GovernanceStateSnapshot::Borderline => 3,
-            network_status::GovernanceStateSnapshot::Normal => 4,
-        };
-        rank(a.state).cmp(&rank(b.state)).then_with(|| {
-            b.log_ratio
-                .partial_cmp(&a.log_ratio)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        })
-    });
-    for c in sorted.iter() {
-        // Default: only show flagged contracts. An "all" toggle could
-        // come later; for now keeping the table digestible.
-        if matches!(c.state, network_status::GovernanceStateSnapshot::Normal) {
-            continue;
-        }
-        shown_count += 1;
-        let state_label = match c.state {
-            network_status::GovernanceStateSnapshot::Normal => "normal",
-            network_status::GovernanceStateSnapshot::Borderline => "borderline",
-            network_status::GovernanceStateSnapshot::WouldEvict => "would evict",
-            network_status::GovernanceStateSnapshot::Evicted => "evicted",
-            network_status::GovernanceStateSnapshot::Banned => "banned",
-        };
-        let state_class = match c.state {
-            network_status::GovernanceStateSnapshot::Normal => "g-normal",
-            network_status::GovernanceStateSnapshot::Borderline => "g-borderline",
-            network_status::GovernanceStateSnapshot::WouldEvict => "g-wouldevict",
-            network_status::GovernanceStateSnapshot::Evicted => "g-evicted",
-            network_status::GovernanceStateSnapshot::Banned => "g-banned",
-        };
-        let log_ratio_txt = c
-            .log_ratio
-            .map(|v| format!("{:+.2}", v))
-            .unwrap_or_else(|| "—".to_string());
-        let age = format_ago(c.age_secs);
-        let state_rank = match c.state {
-            network_status::GovernanceStateSnapshot::Banned => 0u8,
-            network_status::GovernanceStateSnapshot::Evicted => 1,
-            network_status::GovernanceStateSnapshot::WouldEvict => 2,
-            network_status::GovernanceStateSnapshot::Borderline => 3,
-            network_status::GovernanceStateSnapshot::Normal => 4,
-        };
-        let log_ratio_sort = c.log_ratio.map(|v| format!("{v:.6}")).unwrap_or_default();
-        rows.push_str(&format!(
-            r#"<tr><td title="{full}" data-sort="{full}"><code>{short}</code><button type="button" class="copy-key" data-copy="{full}" title="Copy contract key" aria-label="Copy contract key">⧉</button></td><td data-sort="{state_rank}"><span class="g-badge {state_class}">{state_label}</span></td><td class="right" data-sort="{log_ratio_sort}">{log_ratio}</td><td class="right" data-sort="{cost:.6}">{cost:.2}</td><td class="right" data-sort="{benefit:.6}">{benefit:.2}</td><td class="right" data-sort="{age_secs}">{age}</td></tr>"#,
-            full = html_escape(&c.instance_id),
-            short = html_escape(&c.instance_id_short),
-            state_class = state_class,
-            state_label = state_label,
-            state_rank = state_rank,
-            log_ratio = log_ratio_txt,
-            log_ratio_sort = log_ratio_sort,
-            cost = c.cost_used,
-            benefit = c.benefit_score,
-            age = age,
-            age_secs = c.age_secs,
-        ));
-    }
-    if shown_count == 0 {
-        rows = r#"<tr class="sort-disabled"><td colspan="6" class="empty" style="padding: 0.5rem 0.9rem">All contracts within normal range.</td></tr>"#.to_string();
-    }
-
-    let tracked_total = g.observed_count.max(total);
-    format!(
-        r##"<div class="card">
-            <div class="card-header"><h2>Contract Governance</h2><span class="g-mode g-mode-{mode}">{mode}</span></div>
-            <div class="g-verdict-row">
-                <div class="g-verdict {verdict_class}">{verdict_main}</div>
-                <div class="g-norms">
-                    <div class="g-norm"><div class="g-norm-label">Tracked</div><div class="g-norm-value">{tracked_total}</div></div>
-                    <div class="g-norm"><div class="g-norm-label">Sample size</div><div class="g-norm-value">{sample_size}</div></div>
-                    <div class="g-norm"><div class="g-norm-label">Median log-ratio</div><div class="g-norm-value">{median}</div></div>
-                    <div class="g-norm"><div class="g-norm-label">MAD spread</div><div class="g-norm-value">{mad}</div></div>
-                    <div class="g-norm"><div class="g-norm-label">Eviction threshold</div><div class="g-norm-value">{threshold}</div></div>
-                </div>
-            </div>
-            <div class="table-wrap">
-                <table class="sortable" data-table-id="governance">
-                    <thead><tr><th data-sort-type="text">Contract</th><th data-sort-type="num">State</th><th class="right" data-sort-type="num">log-ratio</th><th class="right" data-sort-type="num">Cost</th><th class="right" data-sort-type="num">Benefit</th><th class="right" data-sort-type="num">Age</th></tr></thead>
-                    <tbody>{rows}</tbody>
-                </table>
-            </div>
-            <p class="empty" style="margin: 0.4rem 0.9rem 0.6rem; font-size: 0.78rem; color: var(--text-muted, #888);">{tick_footer}</p>
-        </div>"##,
-        mode = mode_txt,
-        verdict_class = verdict_class,
-        verdict_main = verdict_main,
-        tracked_total = tracked_total,
-        tick_footer = last_tick_footer,
-        sample_size = sample_size_txt,
-        median = median_txt,
-        mad = mad_txt,
-        threshold = threshold_txt,
-        rows = rows,
-    )
 }
 
 /// What reaching a ceiling on the hosting card MEANS, which decides whether a
@@ -2000,26 +1553,11 @@ pub fn build_hosting_card(snap: &Option<network_status::NetworkStatusSnapshot>) 
     let axis_utilisation = |used: u64, budget: u64| -> Option<f64> {
         (budget > 0).then(|| used as f64 / budget as f64)
     };
-    // Each axis carries a note saying what CROSSING it actually does, because
-    // the three are not the same kind of ceiling and "closest limit" alone
-    // would imply they are:
-    //
-    //   - contract state: the sweep's own condition (`current_bytes >
-    //     budget_bytes`), so crossing fires it directly.
-    //   - contract memory: also a sweep condition, but only once the breach has
-    //     been SUSTAINED (`resident_overhead_over_budget` requires half of
-    //     RESIDENT_OVERHEAD_SUSTAINED_WINDOW, ~2.5 min). A transient spike to
-    //     99% here self-resolves without evicting anything, so the strip must
-    //     not read as though eviction is imminent.
-    //   - disk: not a sweep condition at all. Its direct consequence is
-    //     ADMISSION: `admit_state_write` / `admit_state_update` /
-    //     `admit_wasm_write` (disk_usage.rs) reject new growth once the
-    //     projected total exceeds the budget. It can additionally tighten the
-    //     contract-state limit via `effective = ram.min(disk_budget)`, but
-    //     only when the disk budget is the SMALLER of the two — on a typical
-    //     node it is not (measured: 1.0 GB RAM budget against 32.0 GB disk),
-    //     so saying "filling disk tightens the state limit" would be wrong in
-    //     the ordinary case and wrong precisely when writes start failing.
+    // Each axis carries a note saying what CROSSING it actually does:
+    //   - contract state: crossing triggers unified eviction on the DiskBytes axis.
+    //   - contract memory: crossing triggers unified eviction on the ResidentMemBytes axis.
+    //   - disk: bounds total on-disk usage (state + WASM + compile cache) via write
+    //     admission gates and sets the live state ceiling (`disk_budget - wasm - compile_cache`).
     let mut axes: Vec<LimitAxis> = Vec::new();
     if let Some(u) = axis_utilisation(h.used_bytes, h.budget_bytes) {
         axes.push(LimitAxis {
@@ -2045,10 +1583,8 @@ pub fn build_hosting_card(snap: &Option<network_status::NetworkStatusSnapshot>) 
                 detail: format!("{} of {}", format_bytes(used), format_bytes(disk_budget)),
                 tooltip: "Filling this rejects new writes — the disk admission gates refuse \
                  state and WASM growth once the projected total would exceed the \
-                 budget. It does not by itself trigger an eviction sweep. It can \
-                 also tighten the contract-state limit, but only when the disk \
-                 budget is the smaller of the two, since that limit is \
-                 min(RAM budget, disk budget).",
+                 budget. The live contract-state eviction ceiling tracks disk budget \
+                 minus WASM and compile-cache bytes.",
                 over_note: "At its limit, so new writes are being refused.",
             });
         }
@@ -2064,10 +1600,11 @@ pub fn build_hosting_card(snap: &Option<network_status::NetworkStatusSnapshot>) 
                 format_bytes(h.resident_overhead_budget_bytes)
             ),
             tooltip: "Memory hosted contracts hold to stay up to date (neighbours' \
-             summaries). Crossing this triggers a sweep only if it stays over for a \
-             few minutes, so a brief spike here resolves on its own.",
-            over_note: "A little over is normal while summaries arrive. If it stays \
-             over for a few minutes the node evicts its least-demanded contracts.",
+             summaries plus per-entry metadata). Crossing this triggers unified \
+             eviction on the resident-memory axis.",
+            over_note: "A little over is normal while summaries arrive; the unified \
+             solver sheds the lowest-value unsubscribed contracts on sweep to get \
+             back under.",
         });
     }
     // Cost pressure (#4861) is deliberately absent: it is a sustained-rate
@@ -2178,7 +1715,7 @@ pub fn build_hosting_card(snap: &Option<network_status::NetworkStatusSnapshot>) 
     let shown = (h.contracts.len()).min(MAX_ROWS);
     let footer = if (h.contract_count as usize) > shown {
         format!(
-            r#"<p class="empty" style="margin: 0.4rem 0.9rem 0.6rem; font-size: 0.78rem; color: var(--text-muted, #888);">Showing {shown} of {total} hosted contracts, lowest eviction-recency first. That clock is set by a real GET or PUT and also when a contract loses its last subscriber, so it is not purely a last-read time. Contracts with a local client or downstream subscriber outrank recency and are evicted last, but those counts aren't available here — so this is the eviction order only among contracts with no subscribers.</p>"#,
+            r#"<p class="empty" style="margin: 0.4rem 0.9rem 0.6rem; font-size: 0.78rem; color: var(--text-muted, #888);">Showing {shown} of {total} hosted contracts, lowest unified net score first (recency tiebreak shown). That recency clock is set by a real GET or PUT and also when a contract loses its last subscriber. Contracts with a local client or downstream subscriber sit in higher priority tiers and are evicted last, so this table reflects the eviction order only among contracts with no subscribers.</p>"#,
             shown = shown,
             total = h.contract_count,
         )
@@ -2240,63 +1777,60 @@ pub fn build_hosting_card(snap: &Option<network_status::NetworkStatusSnapshot>) 
 
     // The state-byte tile was labelled "RAM used" until 2026-09. It is not RAM:
     // `used_bytes` is `HostingCacheStats::current_bytes`, the tracked contract
-    // STATE bytes, and `budget_bytes` is a ceiling on that STATE — most of which
-    // lives on disk. Reading it as resident memory produced a real support
-    // thread: an operator saw a 4 GB node "near full" while the process used
-    // well under 1 GB, and the node's home page was the reason. The node's
-    // actual RSS is the `memory_rss_bytes` / `memory_limit_bytes` pair from
-    // `node::resource_metrics`, which is exported to telemetry and is NOT
-    // rendered anywhere on this page — so the tooltip must not send an operator
-    // looking for it here. Do NOT re-label this as memory: it is on-disk state.
-    // (The contract-memory tile below IS memory, and says so, because since
-    // #5647 its figure is counted bytes held in RAM.)
-    //
-    // The ceiling is NOT simply "RAM/8". `budget_bytes` is documented as "the
-    // RAM-scaled default, OR THE OPERATOR OVERRIDE" (`HostingCacheStats`), and
-    // `HostingManager::recompute_effective_budget` installs `ram.min(disk_budget)`
-    // on every 60s recompute. Stating the default as though it were the only path
-    // contradicts the disk tooltip on this very card, which already says
-    // `min(RAM budget, disk budget)` — and a confidently wrong explanation inside
-    // the fix for a wrong label is the same defect one layer out.
+    // STATE bytes on disk, bounded by `disk_budget - wasm_bytes - compile_cache_bytes`
+    // (or an explicit `--max-hosting-storage` cap). Resident memory overhead is
+    // tracked independently in the Contract memory row below.
     let state_tooltip = format!(
-        "Contract STATE bytes, not the node's resident memory. The node tracks \
-         {used} of stored contract state against a {budget} ceiling. That ceiling is \
-         whatever max-hosting-storage is set to, or by default one eighth of system \
-         RAM (clamped between 128 MB and 1 GB), tightened to the disk budget when \
-         that is smaller. Either way what it bounds is stored state, most of which \
-         lives on disk, so this filling up does not mean the process is using that \
-         much memory. The node's own resident memory is a separate measurement and \
-         is not shown on this page.",
+        "Contract STATE bytes, not the node's resident memory. The node tracks {used} \
+         of stored contract state against a {budget} ceiling bounded by the disk budget \
+         (available disk less WASM code and compile cache, or an explicit \
+         --max-hosting-storage override). Resident memory overhead is tracked separately.",
         used = format_bytes(h.used_bytes),
         budget = format_bytes(h.budget_bytes),
     );
 
-    // Contract-memory tiles (#5325, #5647): the state-byte budget above bounds
-    // contract STATE bytes, which live on disk. This axis bounds the memory
-    // hosted contracts hold in RAM, mostly neighbours' summaries, counted from
-    // what is stored rather than estimated per contract, so printing it in
-    // bytes is accurate.
     let memory_tooltip = format!(
-        "Memory hosted contracts hold to stay up to date: each neighbour's summary of \
-         its copy, plus a small fixed amount per contract. Counted from what is \
-         stored. The budget is the --hosting-mem-share of this node's memory limit. \
-         Currently {used} of {budget}.",
+        "Memory hosted contracts hold in RAM to stay up to date (neighbour summaries \
+         plus fixed per-entry metadata), sized automatically at 1/8 of the host/cgroup \
+         memory limit. Currently {used} of {budget}.",
         used = format_bytes(h.resident_overhead_bytes),
         budget = format_bytes(h.resident_overhead_budget_bytes),
     );
 
+    let mem_evictions = h.evictions_by_axis[crate::ring::ResourceAxis::ResidentMemBytes.index()];
+    let cost_evictions = h.evictions_by_axis
+        [crate::ring::ResourceAxis::UpdateCpuMicrosPerSec.index()]
+    .saturating_add(
+        h.evictions_by_axis[crate::ring::ResourceAxis::FanoutBandwidthBytesPerSec.index()],
+    )
+    .saturating_add(h.evictions_by_axis[crate::ring::ResourceAxis::UpdateMsgRatePerSec.index()]);
+    let alt_skill_display = match h.alt_retrievability_skill {
+        Some(skill) => format!("{skill:+.2} ({} obs)", h.alt_retrievability_samples),
+        None => format!("warming up ({} obs)", h.alt_retrievability_samples),
+    };
+    let active_shadow_axes = h.shadow_prices.iter().filter(|&&p| p > 0.0).count();
+    let shadow_tooltip = format!(
+        "Lagrangian dual shadow prices [disk={:.3e}, mem={:.3e}, cpu={:.3e}, bw={:.3e}, msgs={:.3e}]. \
+         All zero when all 5 ceilings have headroom.",
+        h.shadow_prices[0],
+        h.shadow_prices[1],
+        h.shadow_prices[2],
+        h.shadow_prices[3],
+        h.shadow_prices[4],
+    );
+
     format!(
         r##"<div class="card">
-            <div class="card-header"><h2>Demand-driven eviction</h2></div>
-            <p class="empty" style="margin: 0.2rem 0.9rem 0.4rem; font-size: 0.82rem; color: var(--text-muted, #888);">Retention is demand-driven. When over budget the node sheds contracts with the fewest subscribers first — a local client subscription outranks a downstream one, and among contracts with neither, the one with the lowest eviction-recency goes first. A sweep can be triggered by any of several independent pressures: contract state bytes, disk usage, the memory hosted contracts hold to stay up to date (#5325, #5647), a single zero-demand contract taking a sustained share of the node's update work (#4861), or proactive idle-TTL shedding once a zero-subscriber contract has been idle for 7 days with confirmed stable closer co-hosts.</p>
+            <div class="card-header"><h2>Unified hosting decision</h2></div>
+            <p class="empty" style="margin: 0.2rem 0.9rem 0.4rem; font-size: 0.82rem; color: var(--text-muted, #888);">Retention uses one unified 5-axis optimization decision across contract state bytes on disk, the memory hosted contracts hold in RAM, and ongoing update work (CPU, fan-out bandwidth, and update message rate). When all ceilings have headroom, zero contracts are evicted. Under pressure, unsubscribed contracts are ranked by expected retrievability loss minus shadow-priced resource cost, while subscribed contracts stay protected in higher priority tiers.</p>
             {binding}
             <div class="g-verdict-row">
                 <div class="g-norms">
                     <div class="g-norm" title="{state_tooltip}"><div class="g-norm-label">Contract state</div><div class="g-norm-value">{used} / {budget} ({pct:.0}%)</div></div>
                     <div class="g-norm"><div class="g-norm-label">Headroom</div><div class="g-norm-value">{headroom}</div></div>
                     <div class="g-norm"><div class="g-norm-label">Hosted</div><div class="g-norm-value">{count}</div></div>
-                    <div class="g-norm"><div class="g-norm-label">Budget evictions</div><div class="g-norm-value">{budget_evictions}</div></div>
-                    <div class="g-norm" title="Evictions of a contract that had been read at least twice while this node held it. A lifetime count since the node started, so it grows on any node running at its ceiling. It is only a concern if it is a large and rising share of budget evictions."><div class="g-norm-label">Evicted w/ demand</div><div class="g-norm-value">{recently_read}</div></div>
+                    <div class="g-norm" title="{shadow_tooltip}"><div class="g-norm-label">Evictions ({active_shadow_axes} tight)</div><div class="g-norm-value">{budget_evictions}</div></div>
+                    <div class="g-norm" title="Evictions of a contract that had been read at least twice while this node held it."><div class="g-norm-label">Evicted w/ demand</div><div class="g-norm-value">{recently_read}</div></div>
                 </div>
             </div>
             <div class="g-verdict-row">
@@ -2304,19 +1838,21 @@ pub fn build_hosting_card(snap: &Option<network_status::NetworkStatusSnapshot>) 
                     <div class="g-norm" title="{disk_breakdown_title}"><div class="g-norm-label">Disk used</div><div class="g-norm-value">{disk_used}</div></div>
                     <div class="g-norm"><div class="g-norm-label">Disk budget</div><div class="g-norm-value">{disk_budget}</div></div>
                     <div class="g-norm"><div class="g-norm-label">Disk headroom</div><div class="g-norm-value">{disk_headroom}</div></div>
+                    <div class="g-norm" title="Passive transit offers declined without displacing subscribed or higher-value incumbents."><div class="g-norm-label">Offers declined</div><div class="g-norm-value">{offers_declined}</div></div>
                 </div>
             </div>
             <div class="g-verdict-row">
                 <div class="g-norms">
                     <div class="g-norm" title="{memory_tooltip}"><div class="g-norm-label">Contract memory</div><div class="g-norm-value">{memory_used} / {memory_budget}</div></div>
                     <div class="g-norm"><div class="g-norm-label">Memory headroom</div><div class="g-norm-value">{memory_headroom}</div></div>
-                    <div class="g-norm" title="Evictions where contract memory was the active pressure (#5325). May overlap with budget evictions."><div class="g-norm-label">Memory-pressure evictions</div><div class="g-norm-value">{resident_overhead_evictions}</div></div>
-                    <div class="g-norm" title="Proactive idle-TTL evictions: zero-subscriber contracts idle (no GET/PUT, local access, or subscription activity) for at least 7 days that are confirmed hosted by at least 2 strictly closer neighbors continuously connected for at least 6 hours. Independent of budget/memory pressure; disjoint from budget evictions."><div class="g-norm-label">Idle-TTL evictions</div><div class="g-norm-value">{idle_ttl_evictions}</div></div>
+                    <div class="g-norm" title="Evictions driven primarily by the resident memory axis."><div class="g-norm-label">Memory-axis evictions</div><div class="g-norm-value">{mem_evictions}</div></div>
+                    <div class="g-norm" title="Evictions driven primarily by update CPU, fan-out bandwidth, or update message rate."><div class="g-norm-label">Cost-axis evictions</div><div class="g-norm-value">{cost_evictions}</div></div>
+                    <div class="g-norm" title="Prequential Brier skill of the monotone PAV P_alt(d) estimator on unhosted forwarded GETs."><div class="g-norm-label">P_alt(d) skill</div><div class="g-norm-value">{alt_skill}</div></div>
                 </div>
             </div>
             <div class="table-wrap">
                 <table class="sortable" data-table-id="hosting">
-                    <thead><tr><th data-sort-type="text">Contract</th><th class="right" data-sort-type="num" title="The eviction recency clock: a per-run sequence, higher is more recent. Reset by a real GET or PUT, and also when a contract loses its last subscriber — the sweep deliberately gives a just-unsubscribed contract a grace period, so this is NOT purely a last-read time. &quot;never&quot; means the clock has not been set since this node started, which includes everything reloaded from disk at startup. This is the column the eviction sweep orders by among contracts with no subscribers.">Recency</th><th class="right" data-sort-type="num">Size</th><th class="right" data-sort-type="num">Reads</th></tr></thead>
+                    <thead><tr><th data-sort-type="text">Contract</th><th class="right" data-sort-type="num" title="Per-run recency tiebreak sequence used when unified net scores tie.">Recency</th><th class="right" data-sort-type="num">Size</th><th class="right" data-sort-type="num">Reads</th></tr></thead>
                     <tbody>{rows}</tbody>
                 </table>
             </div>
@@ -2329,12 +1865,15 @@ pub fn build_hosting_card(snap: &Option<network_status::NetworkStatusSnapshot>) 
         pct = used_pct,
         headroom = format_bytes(headroom),
         count = h.contract_count,
+        shadow_tooltip = html_escape(&shadow_tooltip),
+        active_shadow_axes = active_shadow_axes,
         budget_evictions = h.budget_evictions_total,
         recently_read = recently_read_value,
         disk_breakdown_title = html_escape(&disk_breakdown_title),
         disk_used = disk_used_value,
         disk_budget = disk_budget_value,
         disk_headroom = disk_headroom_value,
+        offers_declined = h.offer_declined_total,
         memory_tooltip = html_escape(&memory_tooltip),
         memory_used = format_bytes(h.resident_overhead_bytes),
         memory_budget = format_bytes(h.resident_overhead_budget_bytes),
@@ -2342,8 +1881,9 @@ pub fn build_hosting_card(snap: &Option<network_status::NetworkStatusSnapshot>) 
             h.resident_overhead_budget_bytes
                 .saturating_sub(h.resident_overhead_bytes)
         ),
-        resident_overhead_evictions = h.resident_overhead_evictions_total,
-        idle_ttl_evictions = h.idle_ttl_evictions_total,
+        mem_evictions = mem_evictions,
+        cost_evictions = cost_evictions,
+        alt_skill = alt_skill_display,
         rows = rows,
         footer = footer,
     )

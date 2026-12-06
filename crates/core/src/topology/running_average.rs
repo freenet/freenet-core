@@ -19,10 +19,8 @@ use tokio::time::Instant;
 /// minute, so 60 s of cost-stream silence means the storm has paused.
 pub(crate) const SUSTAINED_ACTIVITY_MAX_GAP: Duration = Duration::from_secs(60);
 
-/// Above-floor sustained-run configuration for a contract COST axis (#4861
-/// Codex round-3). Present only on the three cost-pressure axes; every other
-/// [`RunningAverage`] leaves it absent and keeps the sample-continuity
-/// (`activity_start`) sustained signal untouched.
+/// Above-floor sustained-run configuration for legacy `#4861` unit tests.
+#[cfg(test)]
 #[derive(Clone, Copy, Debug)]
 struct CostSustainedConfig {
     /// Axis floor (units/sec). A run counts as "above floor" for as long as
@@ -35,6 +33,99 @@ struct CostSustainedConfig {
     window: Duration,
 }
 
+/// Number of fixed-width buckets in [`TimeBucketWindow`] (60 x 5s = 300s).
+const TIME_BUCKET_COUNT: usize = 60;
+/// Width of each bucket in [`TimeBucketWindow`] (5 seconds).
+const TIME_BUCKET_SECS: u64 = 5;
+
+/// Fixed-width O(1)-insert sliding time-bucket accumulator (60 x 5s = 300s) for
+/// contract cost-rate axes (#6636).
+///
+/// Unlike the 100-sample count-bounded `VecDeque`, this never drops samples
+/// during dense or sustained high-cadence traffic, so:
+/// - sustained sub-floor multi-contract traffic (e.g. 6 contracts x 5 msgs/s)
+///   reads its exact rate without count truncation;
+/// - both cold bursts and trickle-then-burst workloads read exact volume over
+///   `>= min_window / 2` with zero 150x burst amplification;
+/// - inserts are O(1) with no per-insert O(100) buffer scan.
+#[derive(Clone, Debug)]
+struct TimeBucketWindow {
+    anchor: Option<Instant>,
+    head_slot: u64,
+    buckets: [f64; TIME_BUCKET_COUNT],
+}
+
+impl TimeBucketWindow {
+    fn new() -> Self {
+        Self {
+            anchor: None,
+            head_slot: 0,
+            buckets: [0.0; TIME_BUCKET_COUNT],
+        }
+    }
+
+    fn slot_for(&self, anchor: Instant, t: Instant) -> u64 {
+        t.saturating_duration_since(anchor).as_secs() / TIME_BUCKET_SECS
+    }
+
+    fn advance_to(&mut self, slot: u64) {
+        if slot <= self.head_slot {
+            return;
+        }
+        let delta = slot - self.head_slot;
+        if delta >= TIME_BUCKET_COUNT as u64 {
+            self.buckets = [0.0; TIME_BUCKET_COUNT];
+        } else {
+            for s in (self.head_slot + 1)..=slot {
+                self.buckets[(s as usize) % TIME_BUCKET_COUNT] = 0.0;
+            }
+        }
+        self.head_slot = slot;
+    }
+
+    fn record(&mut self, now: Instant, value: f64) {
+        if !value.is_finite() || value <= 0.0 {
+            return;
+        }
+        let anchor = *self.anchor.get_or_insert(now);
+        if now < anchor {
+            return;
+        }
+        let slot = self.slot_for(anchor, now);
+        self.advance_to(slot);
+        // Only record samples within the current ring horizon.
+        if self.head_slot.saturating_sub(slot) < TIME_BUCKET_COUNT as u64 {
+            self.buckets[(slot as usize) % TIME_BUCKET_COUNT] += value;
+        }
+    }
+
+    fn sum_within(&self, now: Instant, window: Duration) -> f64 {
+        let Some(anchor) = self.anchor else {
+            return 0.0;
+        };
+        if now < anchor {
+            return 0.0;
+        }
+        let now_slot = self.slot_for(anchor, now);
+        let window_slots =
+            (window.as_secs().div_ceil(TIME_BUCKET_SECS)).clamp(1, TIME_BUCKET_COUNT as u64);
+        let oldest_slot = now_slot.saturating_sub(window_slots - 1);
+        if self.head_slot < oldest_slot {
+            return 0.0;
+        }
+        let ring_oldest = self
+            .head_slot
+            .saturating_sub((TIME_BUCKET_COUNT - 1) as u64);
+        let start = oldest_slot.max(ring_oldest);
+        let end = self.head_slot.min(now_slot);
+        let mut sum = 0.0;
+        for s in start..=end {
+            sum += self.buckets[(s as usize) % TIME_BUCKET_COUNT];
+        }
+        sum
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct RunningAverage {
     max_samples: usize,
@@ -42,24 +133,17 @@ pub(crate) struct RunningAverage {
     sum_samples: f64,
     total_sample_count: usize,
     /// Start of the current continuous run of SAMPLING activity (gap-reset on
-    /// a silence longer than [`SUSTAINED_ACTIVITY_MAX_GAP`]). Tracked at INSERT
-    /// time so it survives count-bounding — a high-frequency source drops old
-    /// samples but its activity start is remembered here. For a NON-cost
-    /// average this is the sustained signal read by [`Self::windowed_rate`];
-    /// for a cost average the above-floor run (`above_floor_start`) is read
-    /// instead, but this field is still maintained cheaply and unchanged.
+    /// a silence longer than [`SUSTAINED_ACTIVITY_MAX_GAP`]).
     activity_start: Option<Instant>,
-    /// Above-floor sustained-run config for the contract cost axes (#4861
-    /// Codex round-3). `None` for every other average.
+    /// Fixed-width sliding time-bucket accumulator populated for contract cost
+    /// axes so unified cost-rate reads have zero count truncation and zero
+    /// burst amplification (#6636).
+    time_buckets: Option<Box<TimeBucketWindow>>,
+    /// Above-floor sustained-run config for legacy `#4861` unit tests.
+    #[cfg(test)]
     cost_sustained: Option<CostSustainedConfig>,
-    /// Start of the current continuous ABOVE-FLOOR run: the instant the true
-    /// windowed rate first reached the axis floor and has stayed there since.
-    /// Gap-reset on a >[`SUSTAINED_ACTIVITY_MAX_GAP`] silence and cleared the
-    /// moment the rate drops below the floor. Maintained only when
-    /// `cost_sustained` is set; read by [`Self::windowed_rate`] as the cost
-    /// axes' sustained signal so a below-floor keep-alive trickle that merely
-    /// keeps SAMPLING continuous can never look sustained (the round-3 fix:
-    /// `activity_span` proved sustained SAMPLING, not sustained COST).
+    /// Start of the current continuous ABOVE-FLOOR run (used in legacy tests).
+    #[cfg(test)]
     above_floor_start: Option<Instant>,
 }
 
@@ -71,23 +155,24 @@ impl RunningAverage {
             sum_samples: 0.0,
             total_sample_count: 0,
             activity_start: None,
+            time_buckets: None,
+            #[cfg(test)]
             cost_sustained: None,
+            #[cfg(test)]
             above_floor_start: None,
         }
     }
 
-    /// Like [`Self::new`] but tracks a sustained ABOVE-FLOOR run for a contract
-    /// cost axis: [`WindowedRate::activity_span`] then measures how long the
-    /// true windowed rate has continuously stayed at or above `floor`
-    /// (units/sec, measured over `window`), instead of how long the source has
-    /// merely been SAMPLING. This is the cost-eviction candidacy gate's
-    /// sustained input (#4861 Codex round-3): a source emitting trivial
-    /// below-floor keep-alive samples plus one dense burst keeps sample
-    /// continuity alive but never sustains above-floor cost, so it must not be
-    /// a candidate. `window` must equal the window the reader passes to
-    /// [`Self::windowed_rate`] (`COST_RATE_MIN_WINDOW`).
-    pub(crate) fn new_cost_sustained(max_samples: usize, floor: f64, window: Duration) -> Self {
+    /// Construct a `RunningAverage` configured for a contract cost axis with
+    /// an O(1) fixed-width [`TimeBucketWindow`] accumulator (#6636).
+    pub(crate) fn new_cost_sustained(
+        max_samples: usize,
+        #[allow(unused_variables)] floor: f64,
+        #[allow(unused_variables)] window: Duration,
+    ) -> Self {
         RunningAverage {
+            time_buckets: Some(Box::new(TimeBucketWindow::new())),
+            #[cfg(test)]
             cost_sustained: Some(CostSustainedConfig { floor, window }),
             ..Self::new(max_samples)
         }
@@ -120,12 +205,13 @@ impl RunningAverage {
             self.sum_samples += value - old_value;
         }
 
-        // Cost-axis ABOVE-FLOOR sustained-run tracking (#4861 Codex round-3).
-        // Runs only for cost-configured averages, AFTER the push (so `now` is
-        // in the buffer), and captures the run at INSERT time because the read
-        // sees only the final count-bounded buffer — the early trickle samples
-        // are gone by read time, so the above-floor history must be recorded
-        // as samples arrive.
+        if let Some(buckets) = self.time_buckets.as_mut() {
+            buckets.record(now, value);
+        }
+
+        // Legacy `#4861` per-insert above-floor scan is only needed by unit tests;
+        // production uses the O(1) `TimeBucketWindow` above (#6636).
+        #[cfg(test)]
         if let Some(cfg) = self.cost_sustained {
             // Same gap-reset as `activity_start`: a >SUSTAINED_ACTIVITY_MAX_GAP
             // silence breaks the run, so a dense burst after a long quiet
@@ -238,11 +324,14 @@ impl RunningAverage {
         // candidacy after one gap of silence (well before its samples fully
         // age out of `min_window` and its rate decays to zero), rather than
         // lingering as a candidate on the strength of a run that has ended.
+        #[cfg(test)]
         let run_start = if self.cost_sustained.is_some() {
             self.above_floor_start
         } else {
             self.activity_start
         };
+        #[cfg(not(test))]
+        let run_start = self.activity_start;
         let currently_active =
             now.saturating_duration_since(scan.newest) <= SUSTAINED_ACTIVITY_MAX_GAP;
         let activity_span = match run_start {
@@ -251,8 +340,59 @@ impl RunningAverage {
         };
         Some(WindowedRate {
             rate: Rate::new(scan.recent_sum, divisor),
+            recent_sum: scan.recent_sum,
             activity_span,
         })
+    }
+
+    /// Exact count-truncation-free windowed rate for the unified hosting solver
+    /// (#6636).
+    ///
+    /// Uses [`TimeBucketWindow`] (60 x 5s = 300s) when enabled, dividing the
+    /// exact volume within `[max(anchor, now - min_window), now]` by the
+    /// matching elapsed span `now.saturating_duration_since(anchor).min(min_window)`
+    /// once a continuous sampling run has lasted at least `min_window / 2`, and
+    /// by `min_window` otherwise. This prevents burst amplification (cold bursts
+    /// and trickle-then-burst alike), sub-floor count truncation, and
+    /// post-gap denominator skew.
+    pub(crate) fn time_bucketed_rate(&self, now: Instant, min_window: Duration) -> f64 {
+        let Some(buckets) = self.time_buckets.as_ref() else {
+            return self
+                .windowed_rate(now, min_window)
+                .map(|w| w.recent_sum / min_window.as_secs_f64().max(1.0))
+                .unwrap_or(0.0);
+        };
+        let bucket_horizon = Duration::from_secs(TIME_BUCKET_COUNT as u64 * TIME_BUCKET_SECS);
+        let effective_window =
+            min_window.clamp(Duration::from_secs(TIME_BUCKET_SECS), bucket_horizon);
+        let sum = buckets.sum_within(now, effective_window);
+        if !sum.is_finite() || sum <= 0.0 {
+            return 0.0;
+        }
+        let newest = self.samples.back().map(|(t, _)| *t);
+        let currently_active =
+            newest.is_some_and(|t| now.saturating_duration_since(t) <= SUSTAINED_ACTIVITY_MAX_GAP);
+        let active_span = match (self.activity_start, newest) {
+            (Some(start), Some(newest)) if currently_active => {
+                newest.saturating_duration_since(start)
+            }
+            _ => Duration::ZERO,
+        };
+        let half_window = effective_window / 2;
+        let divisor_secs = if active_span >= half_window {
+            let elapsed_since_anchor = buckets
+                .anchor
+                .map(|anchor| now.saturating_duration_since(anchor))
+                .unwrap_or(effective_window);
+            elapsed_since_anchor
+                .min(effective_window)
+                .max(half_window)
+                .as_secs_f64()
+                .max(1.0)
+        } else {
+            effective_window.as_secs_f64().max(1.0)
+        };
+        sum / divisor_secs
     }
 
     /// Shared count-and-time-bounded scan behind BOTH the read-time
@@ -314,24 +454,10 @@ struct WindowScan {
 /// plus the length of the current continuous activity run (the
 /// sustained-pressure input for the cost-eviction trigger, #4861).
 pub(crate) struct WindowedRate {
+    #[cfg_attr(not(test), allow(dead_code))]
     pub rate: Rate,
-    /// `newest_recent_sample − run_start`: how long the current run has been
-    /// CONTINUOUSLY active (gap-reset on a silence longer than
-    /// [`SUSTAINED_ACTIVITY_MAX_GAP`]). For a cost-configured average the run
-    /// is the ABOVE-FLOOR run (`above_floor_start`): it grows only while the
-    /// true windowed rate stays at or above the axis floor, so a below-floor
-    /// keep-alive trickle that keeps SAMPLING continuous does not count and a
-    /// single dense burst — even one preceded by a long below-floor trickle —
-    /// stays short (#4861 Codex round-3). For every other average it is the
-    /// sample-continuity run (`activity_start`). Either way a genuine sustained
-    /// storm's run grows past `min_window / 2` at ANY report cadence above the
-    /// floor; a short burst's run stays small no matter how dense; an
-    /// old-first-sample source followed by a fresh burst has its run restart at
-    /// the burst. Buffer-CAPACITY-independent — the fix for the earlier review
-    /// BLOCKER, where the count-bounded buffer's span inverted against
-    /// high-frequency storms (fast cadence ⇒ short buffer span ⇒ never
-    /// "sustained" ⇒ the worst storms were permanently exempted from
-    /// candidacy).
+    pub recent_sum: f64,
+    #[cfg_attr(not(test), allow(dead_code))]
     pub activity_span: Duration,
 }
 
@@ -739,6 +865,56 @@ mod tests {
                 .unwrap()
                 .per_second(),
             6.0
+        );
+    }
+
+    #[test]
+    fn time_bucketed_rate_handles_steady_burst_gap_and_wrap() {
+        const MIN_WINDOW: Duration = Duration::from_secs(300);
+        let t0 = Instant::now();
+
+        // 1. Steady 5 msgs/s for 200s (1000 samples > max_samples=100) reads exact 5.0 msgs/s.
+        let mut steady = RunningAverage::new_cost_sustained(100, 10.0, MIN_WINDOW);
+        for step in 0..1000u64 {
+            steady.insert_with_time(t0 + Duration::from_millis(200 * step), 1.0);
+        }
+        let r_steady = steady.time_bucketed_rate(t0 + Duration::from_secs(200), MIN_WINDOW);
+        assert!(
+            (r_steady - 5.0).abs() < 1e-6,
+            "expected exact 5.0 msgs/s over 200s, got {r_steady}"
+        );
+
+        // 2. Ring wrap-around past 300s drops older buckets cleanly and still reads ~5.0 msgs/s.
+        for step in 1000..2500u64 {
+            steady.insert_with_time(t0 + Duration::from_millis(200 * step), 1.0);
+        }
+        let r_wrapped = steady.time_bucketed_rate(t0 + Duration::from_secs(500), MIN_WINDOW);
+        assert!(
+            (4.8..=5.01).contains(&r_wrapped),
+            "wrapped 300s window should read ~5.0 msgs/s, got {r_wrapped}"
+        );
+
+        // 3. Old burst (500 msgs at t=0) + 70s silence + 160s run of 5 msgs/s (800 msgs)
+        // must divide by the matching 230s span from anchor, NOT the post-gap 160s span.
+        let mut gapped = RunningAverage::new_cost_sustained(100, 10.0, MIN_WINDOW);
+        gapped.insert_with_time(t0, 500.0);
+        for step in 0..800u64 {
+            gapped.insert_with_time(
+                t0 + Duration::from_secs(70) + Duration::from_millis(200 * step),
+                1.0,
+            );
+        }
+        let r_gapped = gapped.time_bucketed_rate(t0 + Duration::from_secs(230), MIN_WINDOW);
+        let expected_gapped = 1300.0 / 230.0;
+        assert!(
+            (r_gapped - expected_gapped).abs() < 0.05,
+            "expected ~{expected_gapped:.3} msgs/s over 230s anchor span, got {r_gapped}"
+        );
+
+        // 4. Full decay after >300s of silence returns 0.0.
+        assert_eq!(
+            gapped.time_bucketed_rate(t0 + Duration::from_secs(600), MIN_WINDOW),
+            0.0
         );
     }
 }

@@ -165,87 +165,40 @@ pub struct ConfigArgs {
     #[arg(long, env = "MAX_BLOCKING_THREADS")]
     pub max_blocking_threads: Option<usize>,
 
-    /// Budget in bytes for hosted contract state. Once it is exceeded,
-    /// contracts are evicted (least valuable first) and their on-disk state is
-    /// reclaimed. This counts contract state only, which is kept on disk (only
-    /// memory-bounded caches of it are held in RAM); WASM code blobs and
-    /// database overhead are extra. Default: one eighth of the memory available
-    /// to the node (system RAM, or the cgroup limit if lower), clamped to
-    /// 128 MiB - 1 GiB.
+    /// Optional cap in bytes for hosted contract state. Once exceeded, the
+    /// unified hosting solver sheds the lowest-value unsubscribed contracts
+    /// and reclaims their on-disk state. Contract state lives on disk (resident
+    /// memory overhead is bounded independently at 1/8 of the host/cgroup
+    /// memory limit); WASM code blobs and the compile cache share the disk
+    /// budget (`--hosting-disk-pct` of reachable disk up to `--max-hosting-disk`,
+    /// default 32 GiB).
     ///
-    /// Set it higher to contribute more disk to the network, but keep it a
-    /// few GiB BELOW the disk budget. The disk budget is the smaller of
-    /// `--hosting-disk-pct` of the space available to Freenet (Freenet's own
-    /// usage plus free space) and `--max-hosting-disk` (default 32 GiB), and it
-    /// counts WASM code and the compile cache (up to about 512 MiB) as well as
-    /// state, so the headroom is for those. If this value is not at least that
-    /// far below the disk budget, the node can stop accepting new contracts
-    /// and state growth instead of evicting to make room. For example, with
-    /// 40 GiB available and default settings the disk budget is
-    /// min(0.5 x 40 GiB, 32 GiB) = 20 GiB, so set this to about 17 GiB; on a
-    /// larger disk the 32 GiB cap binds unless `--max-hosting-disk` is raised
-    /// too. Allow more headroom if the node hosts many contracts with distinct
-    /// code, since WASM grows with those. The number of contracts hosted is
-    /// limited separately by available memory, so raising this does not make a
-    /// node take on more contracts than its memory can hold.
-    // Internal: the explicit value is passed to `HostingManager` unclamped;
-    // only the DEFAULT is RAM-scaled. (One exception: a config.toml value of
-    // exactly 1 GiB is the legacy flat-default sentinel and re-derives from RAM,
-    // see `ConfigArgs::build`; a CLI or env value of 1 GiB still wins.) The
-    // resident-overhead (contract-count) budget derives from
-    // `budget_for_ram(total_ram)`, not from this value, so an override cannot
-    // move it. Pinned by `explicit_state_budget_above_ram_clamp_survives_recompute`.
-    //
-    // The "keep this below the disk budget" advice exists because eviction
-    // compares STATE bytes against `min(this, disk_budget)` while the admission
-    // gates (`admit_state_write` / `admit_state_update` / `admit_wasm_write`)
-    // refuse against `disk_budget` using state + WASM + compile cache. Whenever
-    // this value is within (WASM + compile cache) of disk_budget, or above it,
-    // there is a band — state in (disk_budget - WASM - cache, min(this,
-    // disk_budget)] — where writes are refused and eviction never fires. It is phrased against the DISK BUDGET, not the
-    // `--max-hosting-disk` flag, because `disk_budget = min(pct * (freenet_used
-    // + free), cap)`: an operator giving "half the disk" at the default pct hits
-    // the band via the pct term no matter how high the cap is set.
-    // That mismatch is a code gap (#5652); until it is fixed the help text must
-    // steer operators away from it.
+    /// When omitted, state storage tracks available disk headroom directly
+    /// (`disk_budget - wasm_bytes - compile_cache_bytes`, up to `--max-hosting-disk`,
+    /// eliminating the `#5652` dead-band). Set this explicitly to cap contract
+    /// state below the disk budget.
     #[arg(long, env = "MAX_HOSTING_STORAGE")]
     pub max_hosting_storage: Option<u64>,
 
     /// Fraction (0.0 to 1.0) of the disk space available to Freenet (Freenet's
     /// own usage plus the free space on the data-dir mount) used to size the
-    /// disk budget. The disk budget bounds contract state, WASM code and the
-    /// compile cache together (database overhead is extra), and also caps
-    /// `--max-hosting-storage`, which should be kept a few GiB below it.
-    /// Default: 0.5.
-    // Internal (#4683): `effective_budget = min(ram_budget, disk_budget)`.
+    /// aggregate disk budget. Bounds contract state, WASM code, and the compile
+    /// cache together (database overhead is extra). Default: 0.5.
     #[arg(long, env = "HOSTING_DISK_PCT")]
     pub hosting_disk_pct: Option<f64>,
 
-    /// Upper limit in bytes on the disk budget, so a host with a very large
-    /// data disk does not get an unbounded budget. It bounds contract state,
-    /// WASM code and the compile cache together (database overhead is extra).
-    /// To contribute more than about 32 GiB of state, raise this so the disk
-    /// budget stays a few GiB above `--max-hosting-storage`. Raising it has no
-    /// effect if `--hosting-disk-pct` of the available disk space is already the
-    /// smaller limit; raise that instead, leaving room for database overhead
-    /// and anything else on the disk. Default: 32 GiB.
-    // Internal: #4683.
+    /// Upper limit in bytes on the aggregate disk budget, so a host with a very
+    /// large data disk does not get an unbounded budget. Bounds contract state,
+    /// WASM code, and the compile cache together (database overhead is extra).
+    /// Raising this automatically raises default state storage capacity unless
+    /// `--max-hosting-storage` is set lower. Default: 32 GiB.
     #[arg(long, env = "MAX_HOSTING_DISK")]
     pub max_hosting_disk: Option<u64>,
 
-    /// Fraction (0.0 to 1.0) of this node's memory limit that hosted contracts
-    /// may hold in RAM (mainly the summaries neighbours send so the node can
-    /// keep each hosted contract up to date). The limit is physical RAM (or a
-    /// smaller cgroup / systemd `MemoryMax` limit) on every node, desktop peers
-    /// included. The budget is never below 64 MiB. Past it, the node stops
-    /// hosting its least-demanded contracts. A separate axis from
-    /// `--max-hosting-storage`, which bounds state bytes on disk. Default:
-    /// 0.125.
-    // Internal (#5647): before #5647 this was a share of LIVE spare memory added
-    // to current RSS, applied to a count-based estimate; a persisted
-    // non-default value now means a share of the whole limit. The 1/8 default
-    // matches this codebase's other RAM-scaled budgets.
-    #[arg(long, env = "HOSTING_MEM_SHARE")]
+    /// Deprecated no-op retained for 2 releases while `--hosting-mem-share` is
+    /// retired (#6636). Ignored when set; resident hosting memory is sized
+    /// automatically at 1/8 of the host/cgroup memory limit.
+    #[arg(long, env = "HOSTING_MEM_SHARE", hide = true)]
     pub hosting_mem_share: Option<f64>,
 
     /// Per-user secret-storage quota in bytes, for hosted mode. Limits the total
@@ -1231,19 +1184,16 @@ impl ConfigArgs {
                 self.network_api.location.get_or_insert(loc);
             }
             self.log_level.get_or_insert(cfg.log_level);
-            // #4565 upgrade migration: a pre-A2 release auto-persisted the OLD
-            // flat 1 GiB default as `max-hosting-storage = 1073741824`. Treat
-            // that exact historical sentinel as auto-derived (NOT an explicit
-            // operator choice) so it RE-DERIVES from live RAM on upgrade —
-            // otherwise a small box that upgraded would keep the 1 GiB budget and
-            // stay on the #4565 OOM path. `skip_serializing_if` alone only stops
-            // NEW configs from pinning; it can't unpin the historical value.
-            // CLI/env explicit values are parsed into `self` BEFORE this file
-            // merge, so `--max-hosting-storage 1073741824` / the env var still
-            // wins; only a FILE value equal to the sentinel is re-derived. On a
-            // >=8 GiB box the re-derivation yields 1 GiB anyway; on a smaller box
-            // reducing it is the whole point.
-            if cfg.max_hosting_storage != crate::ring::LEGACY_FLAT_HOSTING_BUDGET_BYTES {
+            // #4565 / #6636 upgrade migration: skip merging `cfg.max_hosting_storage`
+            // when it matches the legacy 1 GiB flat sentinel, the 32 GiB default, or
+            // `cfg.max_hosting_disk`, so upgrading or raising `--max-hosting-disk` on
+            // an existing node is never silently pinned to the previous cap. Explicit
+            // operator overrides smaller than `max_hosting_disk` still persist across
+            // flagless restarts.
+            if cfg.max_hosting_storage != crate::ring::LEGACY_FLAT_HOSTING_BUDGET_BYTES
+                && cfg.max_hosting_storage != default_max_hosting_storage()
+                && cfg.max_hosting_storage != cfg.max_hosting_disk
+            {
                 self.max_hosting_storage
                     .get_or_insert(cfg.max_hosting_storage);
             }
@@ -1885,9 +1835,10 @@ impl ConfigArgs {
             // (ON in Local, OFF in Network) and an upgrading local node whose
             // config.toml predates this key keeps its log.
             enable_event_log: self.enable_event_log,
-            max_hosting_storage: self
-                .max_hosting_storage
-                .unwrap_or_else(crate::ring::default_hosting_budget_bytes),
+            max_hosting_storage: self.max_hosting_storage.unwrap_or_else(|| {
+                self.max_hosting_disk
+                    .unwrap_or_else(crate::ring::default_hosting_budget_bytes)
+            }),
             hosting_disk_pct: self
                 .hosting_disk_pct
                 .unwrap_or(crate::ring::DEFAULT_HOSTING_DISK_PCT),
@@ -2148,47 +2099,36 @@ pub struct Config {
         alias = "max-blocking-threads"
     )]
     pub max_blocking_threads: usize,
-    /// Budget in bytes for hosted contract *state*. Once exceeded, contracts
-    /// are evicted (least-valuable-first) and their on-disk state reclaimed.
-    /// This bounds tracked contract state only — WASM code blobs and ReDb/
-    /// SQLite database overhead are additional and not counted against it.
+    /// Optional cap in bytes for hosted contract *state*. Once exceeded, the
+    /// unified hosting solver sheds the lowest-value unsubscribed contracts
+    /// and reclaims their on-disk state. WASM code blobs and database overhead
+    /// are tracked separately.
     ///
-    /// The default is capability-relative (RAM-scaled): `clamp(total_ram / 8,
-    /// 128 MiB, 1 GiB)`, so a memory-constrained host gets a proportionally
-    /// smaller budget instead of the old flat 1 GiB (#4642 A2 / #4565). Set an
-    /// explicit value to override the RAM-scaled default.
-    ///
-    /// `skip_serializing_if` drops this field from `config.toml` when it holds
-    /// the auto-derived default, so the budget RE-DERIVES from live RAM on every
-    /// boot instead of being pinned at first boot. Without this, a node that
-    /// first-booted on a large box would bake the large budget into `config.toml`
-    /// and keep it after moving to a smaller box / tighter cgroup — defeating the
-    /// #4565 OOM protection. An explicit operator value differs from the derived
-    /// default, so it is persisted and survives restarts. See
-    /// [`is_default_hosting_budget`].
+    /// Defaults to `max_hosting_disk` (32 GiB by default, `#6636`), and
+    /// `recompute_effective_budget` tracks `disk_budget - wasm_bytes -
+    /// compile_cache_bytes` up to this cap. `skip_serializing_if` omits the
+    /// default so restarts follow `--max-hosting-disk` unless the operator sets
+    /// an explicit smaller cap.
     #[serde(
         default = "default_max_hosting_storage",
         rename = "max-hosting-storage",
         skip_serializing_if = "is_default_hosting_budget"
     )]
     pub max_hosting_storage: u64,
-    /// Fraction (0.0–1.0) of the data-dir mount's Freenet-reachable capacity
-    /// (`used + free`) used to size the aggregate disk budget (#4683). The disk
-    /// budget is the second floor on hosting eviction
-    /// (`effective = min(ram_budget, disk_budget)`). Default 0.5. Persisted so an
-    /// operator override survives a flag-less restart.
+    /// Fraction (0.0-1.0) of the data-dir mount's Freenet-reachable capacity
+    /// (`used + free`) used to size the aggregate disk budget (#4683, #6636).
+    /// `recompute_effective_budget` subtracts non-state disk usage
+    /// (`wasm_bytes + compile_cache_bytes`) from this disk budget to set the
+    /// live state eviction ceiling. Default 0.5.
     #[serde(default = "default_hosting_disk_pct", rename = "hosting-disk-pct")]
     pub hosting_disk_pct: f64,
-    /// Hard upper clamp in bytes for the aggregate disk budget (#4683), the disk
-    /// analogue of `max-hosting-storage`. The disk budget never exceeds this even
-    /// on a host with a very large data disk. Default 32 GiB. Persisted so an
-    /// operator override survives a flag-less restart.
+    /// Hard upper clamp in bytes for the aggregate disk budget (#4683, #6636).
+    /// Default 32 GiB. Persisted so an operator override survives restart.
     #[serde(default = "default_max_hosting_disk", rename = "max-hosting-disk")]
     pub max_hosting_disk: u64,
-    /// Fraction (0.0-1.0) of the node's memory limit (cgroup-aware, never capped
-    /// by the desktop memory profile) that hosted contracts may hold in RAM
-    /// (#5647). Default 0.125 (1/8). Persisted so an operator override
-    /// survives a flag-less restart.
+    /// Deprecated no-op retained for 2 releases while `--hosting-mem-share` is
+    /// retired (#6636). Ignored at runtime; resident hosting memory is sized
+    /// automatically at 1/8 of the host/cgroup memory limit.
     #[serde(default = "default_hosting_mem_share", rename = "hosting-mem-share")]
     pub hosting_mem_share: f64,
     /// Per-user secret-storage quota in bytes for hosted mode (#4561, P5 of
@@ -2697,15 +2637,11 @@ fn default_max_blocking_threads() -> usize {
     )
 }
 
-/// Default operator-facing budget for hosted contract state (RAM-scaled).
+/// Default operator-facing cap for hosted contract state (disk-sized, 32 GiB, #6636).
 ///
-/// Resolves to [`crate::ring::default_hosting_budget_bytes`], the single source
-/// of truth for this value — the RAM-scaled in-code default used by the hosting
-/// cache and its tests. This indirection keeps the operator-facing default and
-/// the in-code default from ever drifting apart. The default is capability-
-/// relative (`clamp(total_ram / 8, 128 MiB, 1 GiB)`, #4642 A2) rather than a
-/// flat constant, so a memory-constrained host gets a proportionally smaller
-/// budget (addresses #4565); an explicit value always overrides it.
+/// Resolves to [`crate::ring::default_hosting_budget_bytes`]. When `--max-hosting-disk`
+/// is raised without an explicit `--max-hosting-storage`, `ConfigArgs::build` defaults
+/// `max_hosting_storage` to `max_hosting_disk`.
 fn default_max_hosting_storage() -> u64 {
     crate::ring::default_hosting_budget_bytes()
 }
@@ -2732,15 +2668,8 @@ fn default_hosting_mem_share() -> f64 {
 }
 
 /// `skip_serializing_if` predicate for [`Config::max_hosting_storage`]: true
-/// when the resolved value equals the auto-derived RAM-scaled default, so it is
-/// omitted from `config.toml` and re-derived from live RAM on the next boot
-/// (#4565 first-boot-pinning fix — see the field docs).
-///
-/// Because the derived default is always clamped to `[128 MiB, 1 GiB]`, an
-/// explicit operator value OUTSIDE that range can never match and is always
-/// persisted. The one ambiguous case — an explicit value that happens to equal
-/// the current derived default — re-derives on a RAM change, which is the safe
-/// direction (toward the smaller, capability-relative budget) anyway.
+/// when the resolved value equals the default 32 GiB cap so it is omitted from
+/// `config.toml`.
 fn is_default_hosting_budget(v: &u64) -> bool {
     *v == default_max_hosting_storage()
 }
@@ -10281,16 +10210,16 @@ shutdown-drain-secs = 42
         // Reference the constants rather than hardcoded byte values so this test
         // never drifts from the clamp.
         let min = crate::ring::MIN_DEFAULT_HOSTING_BUDGET_BYTES;
-        let max = crate::ring::MAX_DEFAULT_HOSTING_BUDGET_BYTES;
+        let max = crate::ring::DEFAULT_MAX_HOSTING_DISK_BYTES;
         assert_eq!(
             cfg.max_hosting_storage,
             crate::ring::default_hosting_budget_bytes(),
             "default max_hosting_storage should resolve to the hosting cache's \
-             single-source-of-truth RAM-scaled default budget"
+             single-source-of-truth disk-sized default budget"
         );
         assert!(
             (min..=max).contains(&cfg.max_hosting_storage),
-            "default budget {} must be within the [{min}, {max}] clamp",
+            "default budget {} must be within the [{min}, {max}] range",
             cfg.max_hosting_storage
         );
     }
@@ -10720,8 +10649,89 @@ shutdown-drain-secs = 42
         assert_eq!(
             rebuilt.max_hosting_storage,
             crate::ring::default_hosting_budget_bytes(),
-            "a config.toml without the key must re-derive the budget from live RAM"
+            "a config.toml without the key must re-derive the budget from live disk default"
         );
+    }
+
+    /// `#6636`: raising `--max-hosting-disk` on an existing node with a persisted
+    /// `config.toml` (both default 32 GiB and previously raised 64 GiB -> 100 GiB)
+    /// must raise `max_hosting_storage` automatically, while an explicit smaller
+    /// `--max-hosting-storage` still persists across restarts.
+    #[tokio::test]
+    async fn raising_max_hosting_disk_is_not_pinned_by_persisted_config() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let temp_dir = tempfile::tempdir().unwrap();
+        let paths = || ConfigPathsArgs {
+            config_dir: Some(temp_dir.path().to_path_buf()),
+            data_dir: Some(temp_dir.path().to_path_buf()),
+            log_dir: Some(temp_dir.path().to_path_buf()),
+        };
+
+        // Boot 0: default config writes config.toml without max-hosting-storage.
+        let boot0 = ConfigArgs {
+            mode: Some(OperationMode::Local),
+            config_paths: paths(),
+            ..Default::default()
+        }
+        .build()
+        .await
+        .unwrap();
+        assert_eq!(boot0.max_hosting_storage, 32 * GIB);
+
+        // Boot 1: raise --max-hosting-disk to 64 GiB on the existing config.toml.
+        let boot1 = ConfigArgs {
+            mode: Some(OperationMode::Local),
+            config_paths: paths(),
+            max_hosting_disk: Some(64 * GIB),
+            ..Default::default()
+        }
+        .build()
+        .await
+        .unwrap();
+        assert_eq!(boot1.max_hosting_disk, 64 * GIB);
+        assert_eq!(
+            boot1.max_hosting_storage,
+            64 * GIB,
+            "raising --max-hosting-disk on an existing config.toml must not pin state storage at 32 GiB"
+        );
+
+        // Boot 2: raise --max-hosting-disk again to 100 GiB -> must not stay pinned at 64 GiB.
+        let boot2 = ConfigArgs {
+            mode: Some(OperationMode::Local),
+            config_paths: paths(),
+            max_hosting_disk: Some(100 * GIB),
+            ..Default::default()
+        }
+        .build()
+        .await
+        .unwrap();
+        assert_eq!(boot2.max_hosting_disk, 100 * GIB);
+        assert_eq!(
+            boot2.max_hosting_storage,
+            100 * GIB,
+            "raising --max-hosting-disk a second time must not stay pinned at 64 GiB"
+        );
+
+        // Boot 3: explicit smaller --max-hosting-storage (20 GiB) persists on Boot 4.
+        let boot3 = ConfigArgs {
+            mode: Some(OperationMode::Local),
+            config_paths: paths(),
+            max_hosting_storage: Some(20 * GIB),
+            ..Default::default()
+        }
+        .build()
+        .await
+        .unwrap();
+        assert_eq!(boot3.max_hosting_storage, 20 * GIB);
+        let boot4 = ConfigArgs {
+            mode: Some(OperationMode::Local),
+            config_paths: paths(),
+            ..Default::default()
+        }
+        .build()
+        .await
+        .unwrap();
+        assert_eq!(boot4.max_hosting_storage, 20 * GIB);
     }
     /// The telemetry endpoint is PERSISTED into config.toml by `build()`, so
     /// changing `DEFAULT_TELEMETRY_ENDPOINT` alone reaches FRESH INSTALLS ONLY —

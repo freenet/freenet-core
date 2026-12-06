@@ -92,19 +92,7 @@ static ROUTER: OnceLock<Arc<parking_lot::RwLock<Router>>> = OnceLock::new();
 pub type SubscriptionProvider =
     Arc<dyn Fn() -> Vec<SubscribedContractSnapshot> + Send + Sync + 'static>;
 
-/// Provider for the per-contract governance snapshot. Same pattern as
-/// `SubscriptionProvider`: registered at node startup, replaceable for
-/// multi-node test harnesses, used by `get_snapshot` to build the
-/// dashboard payload from real back-end data.
-///
-/// In production this closure captures `Arc<Ring>` and reads from
-/// `ring.governance` — the GovernanceManager populated by the
-/// meter-driven cost reporters and the HostingManager-driven demand
-/// reporters.
-pub type GovernanceProvider = Arc<dyn Fn() -> GovernanceSnapshot + Send + Sync + 'static>;
-
 /// Provider for live ring-level stats (connection count, hosted contracts).
-/// Same provider pattern as `SubscriptionProvider`/`GovernanceProvider`.
 pub type RingStatsProvider = Arc<dyn Fn() -> RingStatsSnapshot + Send + Sync + 'static>;
 
 /// Provider for the contract ban-list snapshot (#4302). Same pattern as
@@ -326,13 +314,34 @@ pub fn set_hosting_reason_provider(provider: HostingReasonProvider) {
     *HOSTING_REASON_PROVIDER.write() = Some(provider);
 }
 
-static GOVERNANCE_PROVIDER: parking_lot::RwLock<Option<GovernanceProvider>> =
+/// Unified hosting decision scalars exported via OTel observable gauges (#4009, #6636).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct OtelUnifiedHostingSnapshot {
+    pub shadow_prices: [f64; crate::ring::RESOURCE_AXIS_COUNT],
+    pub evictions_by_axis: [u64; crate::ring::RESOURCE_AXIS_COUNT],
+    pub offer_declined_total: u64,
+    pub alt_retrievability_samples: u64,
+    pub alt_retrievability_skill: Option<f64>,
+}
+
+/// Source of unified hosting solver diagnostics for OTel observable gauges.
+pub type UnifiedHostingProvider =
+    Arc<dyn Fn() -> OtelUnifiedHostingSnapshot + Send + Sync + 'static>;
+
+static UNIFIED_HOSTING_PROVIDER: parking_lot::RwLock<Option<UnifiedHostingProvider>> =
     parking_lot::RwLock::new(None);
 
-/// Register the dashboard's governance data source. Replaces any
-/// previously-registered provider.
-pub fn set_governance_provider(provider: GovernanceProvider) {
-    *GOVERNANCE_PROVIDER.write() = Some(provider);
+/// Register the unified hosting OTel data source (#4009, #6636).
+pub fn set_unified_hosting_provider(provider: UnifiedHostingProvider) {
+    *UNIFIED_HOSTING_PROVIDER.write() = Some(provider);
+}
+
+/// Live unified hosting solver scalars for OTel observable callbacks.
+pub(crate) fn otel_unified_hosting() -> Option<OtelUnifiedHostingSnapshot> {
+    UNIFIED_HOSTING_PROVIDER
+        .read()
+        .as_ref()
+        .map(|provider| provider())
 }
 
 /// The auto-update summary the `freenet` binary reads from its state
@@ -395,14 +404,6 @@ pub fn set_ring_stats_provider(provider: RingStatsProvider) {
 #[cfg(test)]
 pub(crate) fn clear_ring_stats_provider() {
     *RING_STATS_PROVIDER.write() = None;
-}
-
-/// Clear the governance provider. Used by tests once they're added
-/// for the dashboard renderer (Phase 4.5).
-#[cfg(test)]
-#[allow(dead_code)] // consumed by Phase 4.5 dashboard tests
-pub(crate) fn clear_governance_provider() {
-    *GOVERNANCE_PROVIDER.write() = None;
 }
 
 static BAN_LIST_PROVIDER: parking_lot::RwLock<Option<BanListProvider>> =
@@ -2233,17 +2234,6 @@ pub struct NetworkStatusSnapshot {
     pub fair_queue: crate::contract::FairQueueStats,
     /// Period transport metrics (current values, not reset on read).
     pub transport_snapshot: TransportSnapshot,
-    /// Per-contract governance state (Phase 4). The dashboard's
-    /// verdict block, contracts table, ring inner-ring, and
-    /// distribution histogram all read from this. Empty when the
-    /// governance manager has no contracts yet (cold start).
-    ///
-    /// `#[allow(dead_code)]` is on the inner types — see
-    /// `GovernanceSnapshot` — and that flows through; CI lint
-    /// strictness on `-D warnings` flags the outer field anyway, so
-    /// we silence it here too with the same justification.
-    #[allow(dead_code)] // consumed by the dashboard renderer (Phase 4.5)
-    pub governance: GovernanceSnapshot,
     /// Contract ban list (Phase 7, #4302). Drives the "N contracts on
     /// ban list" tile and the per-entry list in the dashboard's ban-list
     /// card. Read from the canonical `Ring::contract_ban_list` via the
@@ -2304,132 +2294,6 @@ pub enum BanReasonSnapshot {
     AutoMad,
     /// Operator-driven via the CLI / config flag (#4274).
     Operator,
-}
-
-/// Snapshot of the governance system's state, mirrored from
-/// `crate::contract::governance::GovernanceManager`. Public-facing
-/// mirror so the manager's `pub(crate)` types stay internal.
-///
-/// Fields are consumed by the dashboard renderer in `home_page.rs`
-/// (Phase 4.5, landing in a subsequent commit). The `#[allow]` lives
-/// here so the snapshot can be built and tested independently of the
-/// renderer landing.
-#[allow(dead_code)] // consumed by the dashboard renderer (Phase 4.5)
-#[derive(Default)]
-pub struct GovernanceSnapshot {
-    /// Off / DryRun / Enforce — visible on the dashboard as the
-    /// "mode" pill.
-    pub mode: GovernanceModeSnapshot,
-    /// One entry per contract the manager is currently tracking
-    /// AND flagged (Borderline / WouldEvict / Evicted / Banned).
-    /// Normal contracts are excluded to keep the snapshot cheap on
-    /// large nodes — see `Ring::iter_flagged_scores`.
-    pub contracts: Vec<ContractGovernanceEntry>,
-    /// Total count of contracts the manager is scoring (including
-    /// Normal). Surfaces on the dashboard as "Observed N / 30
-    /// contracts needed for scoring" — gives operators a progress
-    /// signal during the ramp-up window where the existing
-    /// `contracts` list is empty.
-    pub observed_count: usize,
-    /// `min_samples` from the outlier detector config — the
-    /// threshold at which the MAD distribution becomes reliable.
-    /// Surfaced so the dashboard can render "Observed N / `M`"
-    /// without hard-coding 30.
-    pub min_samples: usize,
-    /// Network-level statistics from the last reaper tick. Drives
-    /// the median / MAD / threshold / sample-size mini-tiles.
-    pub norms: NetworkNorms,
-    /// When the reaper tick last ran. Surfaces as "Last evaluated
-    /// Ns ago" on the dashboard so operators can tell if the
-    /// scoring engine is alive even when there are no decisions
-    /// to log. None when the reaper has not run yet.
-    pub last_tick_at: Option<tokio::time::Instant>,
-    /// Map from `ContractInstanceId.to_string()` → governance
-    /// state. Lets the Subscribed Contracts table cross-reference
-    /// each row to its current governance state without iterating
-    /// the `contracts` list per row.
-    pub state_by_id: std::collections::HashMap<String, GovernanceStateSnapshot>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum GovernanceModeSnapshot {
-    Off,
-    #[default]
-    DryRun,
-    Enforce,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum GovernanceStateSnapshot {
-    Normal,
-    Borderline,
-    WouldEvict,
-    Evicted,
-    Banned,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum GovernanceTransitionReasonSnapshot {
-    FirstSeen,
-    BorderlineEntered,
-    ThresholdCrossed,
-    Evicted,
-    BanTriggered,
-    Recovered,
-    BanLifted,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum GovernanceSkipReasonSnapshot {
-    InsufficientSamples,
-    MadCollapsed,
-    NoExtractableRatios,
-}
-
-#[allow(dead_code)] // consumed by the dashboard renderer (Phase 4.5)
-#[derive(Debug, Clone)]
-pub struct ContractGovernanceEntry {
-    /// `key.id().to_string()` — same string the dashboard's
-    /// contracts-table renders.
-    pub instance_id: String,
-    /// Short-form key (first ~10 chars) for the dashboard's compact
-    /// labels on the ring.
-    pub instance_id_short: String,
-    pub state: GovernanceStateSnapshot,
-    pub cost_used: f64,
-    pub benefit_score: f64,
-    /// log10(cost/benefit). None when benefit_score is too small to
-    /// produce a stable ratio.
-    pub log_ratio: Option<f64>,
-    /// Age in seconds since first observation.
-    pub age_secs: u64,
-    /// Seconds since the last state transition.
-    pub last_transition_secs_ago: u64,
-    /// State history (bounded). Newest last.
-    pub history: Vec<GovernanceTransitionEntry>,
-}
-
-#[allow(dead_code)] // consumed by the dashboard renderer (Phase 4.5)
-#[derive(Debug, Clone)]
-pub struct GovernanceTransitionEntry {
-    /// Seconds ago this transition happened.
-    pub secs_ago: u64,
-    pub from: GovernanceStateSnapshot,
-    pub to: GovernanceStateSnapshot,
-    pub reason: GovernanceTransitionReasonSnapshot,
-}
-
-#[allow(dead_code)] // consumed by the dashboard renderer (Phase 4.5)
-#[derive(Default, Debug, Clone)]
-pub struct NetworkNorms {
-    pub median_log_ratio: Option<f64>,
-    pub mad: Option<f64>,
-    pub threshold: Option<f64>,
-    pub sample_size: usize,
-    /// True if the threshold was clamped at the capacity ceiling
-    /// instead of being driven by the MAD-derived value.
-    pub capacity_ceiling_binding: bool,
-    pub skip_reason: Option<GovernanceSkipReasonSnapshot>,
 }
 
 /// Overall health verdict for the node, synthesized from multiple signals.
@@ -2561,19 +2425,18 @@ pub struct HostingSnapshot {
     /// which cover contract STATE bytes on disk. See
     /// `.claude/rules/hosting-invariants.md` invariant 3.
     pub resident_overhead_budget_bytes: u64,
-    /// Bytes hosted contracts currently hold in RAM (#5647): neighbour
-    /// summaries plus a fixed per-entry charge, counted from what is stored.
-    /// Compare against `resident_overhead_budget_bytes` the same way
-    /// `used_bytes` is compared against `budget_bytes`.
+    /// Bytes hosted contracts currently hold in RAM (#5647).
     pub resident_overhead_bytes: u64,
-    /// Monotonic count of evictions where resident-overhead pressure was
-    /// active at decision time (#5325); may overlap with
-    /// `budget_evictions_total`.
-    pub resident_overhead_evictions_total: u64,
-    /// Monotonic count of proactive idle-TTL evictions: zero-subscriber
-    /// contracts idle for at least 7 days with at least 2 stable (>= 6h
-    /// connected) strictly closer co-hosts confirmed across a heartbeat window.
-    pub idle_ttl_evictions_total: u64,
+    /// Monotonic evictions partitioned by dominant binding resource axis (#6636).
+    pub evictions_by_axis: [u64; crate::ring::RESOURCE_AXIS_COUNT],
+    /// Latest Lagrangian dual shadow prices `[disk, mem, cpu, bw, msgs]` (#6636).
+    pub shadow_prices: [f64; crate::ring::RESOURCE_AXIS_COUNT],
+    /// Cumulative declined passive transit hosting offers (#4735, #6636).
+    pub offer_declined_total: u64,
+    /// Number of `!was_hosted` forwarded-GET samples seen by `P_alt(d)` (#6636).
+    pub alt_retrievability_samples: u64,
+    /// Prequential Brier skill score of `P_alt(d)` (`None` until warmed up).
+    pub alt_retrievability_skill: Option<f64>,
 }
 
 /// One hosted contract's demand-driven eviction row for the dashboard.
@@ -2754,11 +2617,6 @@ fn snapshot_at(now: Instant) -> Option<NetworkStatusSnapshot> {
         .map(|provider| provider())
         .unwrap_or_default();
 
-    let governance = GOVERNANCE_PROVIDER
-        .read()
-        .as_ref()
-        .map(|provider| provider())
-        .unwrap_or_default();
     let ban_list = BAN_LIST_PROVIDER
         .read()
         .as_ref()
@@ -2915,7 +2773,6 @@ fn snapshot_at(now: Instant) -> Option<NetworkStatusSnapshot> {
         health,
         ring_stats,
         transport_snapshot,
-        governance,
         ban_list,
         hosting,
         compile_isolation_degraded: compile_isolation_degraded(),

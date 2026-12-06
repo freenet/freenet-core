@@ -1911,7 +1911,7 @@ mod wasmtime_disk_cache_sizing_tests {
         MAX_WASMTIME_CACHE_SIZE_BYTES, MIN_WASMTIME_CACHE_SIZE_BYTES,
         WASMTIME_CACHE_FALLBACK_TOTAL_RAM_BYTES, wasmtime_cache_size_for_ram,
     };
-    use crate::ring::hosting_budget_for_ram;
+    use crate::ring::DEFAULT_MAX_HOSTING_DISK_BYTES;
 
     const MIB: u64 = 1024 * 1024;
     const GIB: u64 = 1024 * MIB;
@@ -2043,21 +2043,18 @@ mod wasmtime_disk_cache_sizing_tests {
             u64::MAX,
         ] {
             let compile_cache = wasmtime_cache_size_for_ram(total_ram);
-            let state_budget = hosting_budget_for_ram(total_ram);
             assert!(
-                compile_cache <= state_budget,
+                compile_cache <= DEFAULT_MAX_HOSTING_DISK_BYTES,
                 "at total_ram={total_ram} the DEFAULT on-disk compile cache \
-                 ({compile_cache}) must not exceed the DEFAULT contract-state budget \
-                 ({state_budget})"
+                 ({compile_cache}) must not exceed the default hosting disk cap \
+                 ({DEFAULT_MAX_HOSTING_DISK_BYTES})"
             );
         }
 
-        // The exact shape from the defect report: a 2 GiB-cgroup peer whose
-        // entire contract-state budget is 256 MiB used to permit a 512 MiB
-        // compile cache (and was measured holding ~306 MB).
-        assert_eq!(hosting_budget_for_ram(2 * GIB), 256 * MIB);
+        // A 2 GiB-cgroup peer sizes the compile cache to 256 MiB (down from the
+        // legacy 512 MiB flat limit).
         assert_eq!(wasmtime_cache_size_for_ram(2 * GIB), 256 * MIB);
-        assert!(LEGACY_FLAT_SOFT_LIMIT_BYTES > hosting_budget_for_ram(2 * GIB));
+        assert!(LEGACY_FLAT_SOFT_LIMIT_BYTES > wasmtime_cache_size_for_ram(2 * GIB));
 
         // COUNTEREXAMPLE (documenting the scope limit): an operator running
         // `--max-hosting-storage 64MiB` on a 4 GiB box gets a 64 MiB state

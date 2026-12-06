@@ -55,41 +55,21 @@ pub(crate) const MAX_ATTRIBUTION_SOURCES: usize = 4096;
 /// the same schedule.
 pub(crate) const ATTRIBUTION_SOURCE_TTL: Duration = Duration::from_secs(15 * 60);
 
-// ---------------------------------------------------------------------------
-// Cost-pressure per-axis floors + sustained window (#4861 Codex round-3).
-//
-// These MIRROR the authoritative constants in `ring/hosting/cache.rs`
-// (`EXEC_CPU_PRESSURE_FLOOR_MICROS_PER_SEC`, `BROADCAST_FANOUT_PRESSURE_FLOOR_
-// BYTES_PER_SEC`, `BROADCAST_MESSAGES_PRESSURE_FLOOR_PER_SEC`,
-// `COST_RATE_MIN_WINDOW`). They cannot be imported: the `cache` module is
-// private to `hosting`, which is itself private to `ring`, so the constants
-// are not nameable from `topology::meter`. The insert-time above-floor
-// sustained-run detection (`RunningAverage::new_cost_sustained`) needs the
-// floor + window at sample time, on this side of that privacy boundary.
-//
-// The drift risk is closed by the guard test
-// `ring::cost_pressure_seam_tests::meter_cost_floors_mirror_cache_source_of_truth`,
-// which reads the authoritative cache.rs values (through `build_cost_axes`
-// and the re-exported `COST_RATE_MIN_WINDOW`, both reachable from `ring`) and
-// asserts they equal these mirrors — so CI fails if the two ever diverge.
-// ---------------------------------------------------------------------------
-
-/// Mirror of `cache::EXEC_CPU_PRESSURE_FLOOR_MICROS_PER_SEC`.
+// Legacy per-axis floors retained for `RunningAverage::new_cost_sustained`
+// unit tests in `meter.rs`. The unified hosting solver (#6636) reads
+// `contract_cost_rates_unfiltered_multi`, which uses the O(1) 60x5s
+// `TimeBucketWindow` so sustained sub-floor multi-contract traffic is never
+// under-counted and short bursts are never amplified.
 const EXEC_CPU_COST_FLOOR_MICROS_PER_SEC: f64 = 50_000.0;
-/// Mirror of `cache::BROADCAST_FANOUT_PRESSURE_FLOOR_BYTES_PER_SEC`.
 const BROADCAST_FANOUT_COST_FLOOR_BYTES_PER_SEC: f64 = 128.0 * 1024.0;
-/// Mirror of `cache::BROADCAST_MESSAGES_PRESSURE_FLOOR_PER_SEC`.
 const BROADCAST_MESSAGES_COST_FLOOR_PER_SEC: f64 = 10.0;
-/// Mirror of `cache::COST_RATE_MIN_WINDOW`. `pub(crate)` so the `ring` guard
-/// test can assert it equals the authoritative value.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) const COST_SUSTAINED_WINDOW: Duration = Duration::from_secs(300);
 
 /// Construct the [`RunningAverage`] for one `(source, resource)` cell.
-/// Contract cost axes ([`ResourceType::cost_pressure_floor`] is `Some`) get
-/// insert-time ABOVE-FLOOR sustained-run tracking (#4861 Codex round-3) so
-/// their eviction-candidacy gate keys on sustained above-FLOOR cost rather
-/// than mere sample continuity; every other axis keeps the plain running
-/// average, behaviorally unchanged.
+/// Contract cost axes ([`ResourceType::cost_pressure_floor`] is `Some`) attach
+/// a fixed-width `TimeBucketWindow` (60 x 5s = 300s) for exact unified cost
+/// rate reads (#6636); every other axis keeps the plain running average.
 fn new_running_average(window_size: usize, resource: ResourceType) -> RunningAverage {
     match resource.cost_pressure_floor() {
         Some(floor) => {
@@ -257,6 +237,7 @@ impl Meter {
     /// attribution-meter map three times under the topology read lock (#4903
     /// review perf). One pass amortizes the scan; the per-source windowing and
     /// the SUSTAINED continuous-run gate are identical to the single-axis form.
+    #[cfg(test)]
     pub(crate) fn contract_cost_rates_multi(
         &self,
         resources: &[ResourceType],
@@ -289,6 +270,45 @@ impl Meter {
                     if windowed.activity_span >= sustained_min_span {
                         results[i].1.insert(*id, per_second);
                     }
+                }
+            }
+        }
+        results
+    }
+
+    /// Unfiltered multi-axis contract cost-rate read for the unified hosting
+    /// decision (#6636).
+    ///
+    /// Reads each contract's count-truncation-free [`RunningAverage::time_bucketed_rate`]
+    /// (60 x 5s = 300s sliding window), which measures sustained sub-floor
+    /// multi-contract traffic accurately while amortizing both cold bursts and
+    /// trickle-then-burst workloads with zero burst amplification.
+    pub(crate) fn contract_cost_rates_unfiltered_multi(
+        &self,
+        resources: &[ResourceType],
+        at_time: Instant,
+        min_window: Duration,
+    ) -> Vec<(f64, std::collections::HashMap<ContractInstanceId, f64>)> {
+        let mut results: Vec<(f64, std::collections::HashMap<ContractInstanceId, f64>)> = resources
+            .iter()
+            .map(|_| (0.0_f64, std::collections::HashMap::new()))
+            .collect();
+        if resources.is_empty() {
+            return results;
+        }
+        for entry in self.attribution_meters.iter() {
+            let AttributionSource::Contract(id) = entry.key() else {
+                continue;
+            };
+            let source_map = &entry.value().map;
+            for (i, resource) in resources.iter().enumerate() {
+                let Some(avg) = source_map.get(resource) else {
+                    continue;
+                };
+                let per_second = avg.time_bucketed_rate(at_time, min_window);
+                if per_second.is_finite() && per_second > 0.0 {
+                    results[i].0 += per_second;
+                    results[i].1.insert(*id, per_second);
                 }
             }
         }

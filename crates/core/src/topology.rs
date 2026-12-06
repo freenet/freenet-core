@@ -134,6 +134,7 @@ use request_density_tracker::DensityMapError;
 /// targeting or acceptance.
 pub(crate) struct TopologyManager {
     limits: Limits,
+    default_max_upstream_bandwidth: Rate,
     meter: Meter,
     source_creation_times: BTreeMap<AttributionSource, Instant>,
     slow_connection_evaluator: ConnectionEvaluator,
@@ -148,9 +149,11 @@ pub(crate) struct TopologyManager {
 impl TopologyManager {
     /// Create a new TopologyManager specifying the peer's own Location
     pub(crate) fn new(limits: Limits) -> Self {
+        let default_max_upstream_bandwidth = limits.max_upstream_bandwidth;
         TopologyManager {
             meter: Meter::new_with_window_size(100),
             limits,
+            default_max_upstream_bandwidth,
             source_creation_times: BTreeMap::new(),
             slow_connection_evaluator: ConnectionEvaluator::new(
                 SLOW_CONNECTION_EVALUATOR_WINDOW_DURATION,
@@ -465,13 +468,9 @@ impl TopologyManager {
         self.meter.attributed_usage_rate(source, resource_type, now)
     }
 
-    /// Per-contract attributed cost rates + their sum for SEVERAL cost axes,
-    /// read in one pass over the meter (the hosting sweep reads all three per
-    /// tick — #4903 review perf), each amortized over at least `min_window`.
-    /// Read by the hosting sweep's cost-pressure trigger (cost-aware eviction,
-    /// #4861). Delegates to
-    /// [`crate::topology::meter::Meter::contract_cost_rates_multi`].
-    pub(crate) fn contract_cost_rates_multi(
+    /// Unfiltered multi-axis per-contract cost-rate read for the unified hosting
+    /// decision (#6636).
+    pub(crate) fn contract_cost_rates_unfiltered_multi(
         &self,
         resources: &[ResourceType],
         now: Instant,
@@ -481,7 +480,22 @@ impl TopologyManager {
         std::collections::HashMap<freenet_stdlib::prelude::ContractInstanceId, f64>,
     )> {
         self.meter
-            .contract_cost_rates_multi(resources, now, min_window)
+            .contract_cost_rates_unfiltered_multi(resources, now, min_window)
+    }
+
+    /// Update the upstream bandwidth limit live when the operator changes
+    /// `LiveBandwidthControl` (#6636).
+    pub(crate) fn update_upstream_bandwidth_limit(&mut self, bytes_per_sec: Option<u64>) {
+        let rate = match bytes_per_sec {
+            Some(bytes) if bytes > 0 => Rate::new_per_second(bytes as f64),
+            _ => self.default_max_upstream_bandwidth,
+        };
+        self.limits.max_upstream_bandwidth = rate;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn max_upstream_bandwidth_per_sec(&self) -> f64 {
+        self.limits.max_upstream_bandwidth.per_second()
     }
 
     /// Determine whether to add or remove connections based on current connection

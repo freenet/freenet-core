@@ -600,10 +600,6 @@ pub(crate) struct ConnectionManager {
     pub(super) location_for_peer: Arc<RwLock<BTreeMap<SocketAddr, Location>>>,
     pub(super) topology_manager: Arc<RwLock<TopologyManager>>,
     connections_by_location: Arc<RwLock<BTreeMap<Location, Vec<Connection>>>>,
-    /// Clock used to stamp and evaluate connection age for idle-TTL co-host
-    /// stability. Matches `HostingManager`'s time source (real tokio clock in
-    /// production, or `NodeConfig::hosting_time_source_override` in simulations).
-    hosting_time_source: crate::util::time_source::DynTimeSource,
     /// Interim connections ongoing handshake or successfully open connections
     /// Is important to keep track of this so no more connections are accepted prematurely.
     own_location: Arc<AtomicU64>,
@@ -958,9 +954,6 @@ impl ConnectionManager {
         cm.code_hash_first_floor_override = config.code_hash_first_floor_override;
         cm.plumtree_floor_override = config.plumtree_floor_override;
         cm.stream_delta_floor_override = config.stream_delta_floor_override;
-        if let Some(ts) = &config.hosting_time_source_override {
-            cm.hosting_time_source = ts.clone();
-        }
         cm
     }
 
@@ -986,7 +979,6 @@ impl ConnectionManager {
 
         Self {
             connections_by_location: Arc::new(RwLock::new(BTreeMap::new())),
-            hosting_time_source: Arc::new(crate::util::time_source::InstantTimeSrc::new()),
             location_for_peer: Arc::new(RwLock::new(BTreeMap::new())),
             pending_reservations: Arc::new(RwLock::new(BTreeMap::new())),
             next_reservation_token: Arc::new(AtomicU64::new(1)),
@@ -3280,10 +3272,7 @@ impl ConnectionManager {
                 }
             }
 
-            let mut conn = Connection::new_with_hosting_now(
-                PeerKeyLocation::new(pub_key, addr),
-                self.hosting_time_source.now(),
-            );
+            let mut conn = Connection::new(PeerKeyLocation::new(pub_key, addr));
             // Preserve accumulated connection age and byte baseline on an
             // idempotent re-add of the exact same (location, addr, pub_key)
             // peer (using exact `Location::cmp` to match BTreeMap / Distance),
@@ -3293,7 +3282,6 @@ impl ConnectionManager {
                     && prev_conn.location.pub_key() == conn.location.pub_key()
                 {
                     conn.connected_at = prev_conn.connected_at;
-                    conn.connected_at_hosting = prev_conn.connected_at_hosting;
                     conn.bytes_at_connect = prev_conn.bytes_at_connect;
                 }
             }
@@ -3500,18 +3488,7 @@ impl ConnectionManager {
             .write()
             .entry(loc)
             .or_default()
-            .push(Connection::new_with_hosting_now(
-                peer,
-                self.hosting_time_source.now(),
-            ));
-    }
-
-    #[cfg(test)]
-    pub(crate) fn set_hosting_time_source(
-        &mut self,
-        time_source: crate::util::time_source::DynTimeSource,
-    ) {
-        self.hosting_time_source = time_source;
+            .push(Connection::new(peer));
     }
 
     pub(crate) fn connection_count(&self) -> usize {
@@ -3713,38 +3690,6 @@ impl ConnectionManager {
 
     pub(crate) fn get_connections_by_location(&self) -> BTreeMap<Location, Vec<Connection>> {
         self.connections_by_location.read().clone()
-    }
-
-    /// Snapshot `(Location, TransportPublicKey)` for currently ring-connected
-    /// peers whose current connection has stayed continuously established for
-    /// at least `min_age` on `self.hosting_time_source`, deduplicated by public
-    /// key and excluding self.
-    ///
-    /// Takes a single brief read lock on `connections_by_location` so callers
-    /// can evaluate ring proximity without holding any `ConnectionManager` lock
-    /// across downstream locks (such as `hosting_cache.write()`). Passing a
-    /// non-zero `min_age` filters out short-lived transient peers when checking
-    /// idle-TTL closer-co-host quorum.
-    pub(crate) fn connected_peer_locations_and_keys_min_age(
-        &self,
-        min_age: Duration,
-    ) -> Vec<(Location, TransportPublicKey)> {
-        let conns = self.connections_by_location.read();
-        let now = self.hosting_time_source.now();
-        let mut seen: HashSet<&TransportPublicKey> = HashSet::new();
-        let mut out = Vec::new();
-        for (loc, list) in conns.iter() {
-            for conn in list {
-                let pk = conn.location.pub_key();
-                if pk != self.pub_key.as_ref()
-                    && now.saturating_duration_since(conn.connected_at_hosting) >= min_age
-                    && seen.insert(pk)
-                {
-                    out.push((*loc, pk.clone()));
-                }
-            }
-        }
-        out
     }
 
     /// Route an op to the most optimal target.
@@ -10124,169 +10069,6 @@ mod tests {
         assert!(
             (score - 2.0 / 3.0).abs() < 0.01,
             "fresh entry after cleanup should reflect new data, got {score}"
-        );
-    }
-
-    #[test]
-    fn connected_peer_locations_and_keys_min_age_filters_self_duplicates_relocation_and_mock_clock()
-    {
-        use crate::util::time_source::SharedMockTimeSource;
-
-        let mut cm = ConnectionManager::test_default();
-        let clock = SharedMockTimeSource::new();
-        cm.set_hosting_time_source(Arc::new(clock.clone()));
-        let min_age = Duration::from_secs(6 * 3600);
-
-        let own_pk = (*cm.pub_key).clone();
-        let pk_dup = TransportPublicKey::from_bytes([31u8; 32]);
-        let pk_reloc = TransportPublicKey::from_bytes([32u8; 32]);
-        let pk_readd = TransportPublicKey::from_bytes([33u8; 32]);
-        let pk_dup_old = TransportPublicKey::from_bytes([34u8; 32]);
-
-        let loc_self = Location::new(0.10);
-        let loc_dup_young = Location::new(0.20); // numerically lower -> visited BEFORE loc_dup_old
-        let loc_dup_old = Location::new(0.80);
-        let loc_reloc_1 = Location::new(0.30);
-        let loc_reloc_2 = Location::new(0.35);
-        let loc_readd = Location::new(0.40);
-        let loc_two_old_a = Location::new(0.50);
-        let loc_two_old_b = Location::new(0.60);
-
-        let addr_self: SocketAddr = "10.0.1.1:7000".parse().unwrap();
-        let addr_dup_young: SocketAddr = "10.0.1.2:7000".parse().unwrap();
-        let addr_dup_old: SocketAddr = "10.0.1.3:7000".parse().unwrap();
-        let addr_reloc: SocketAddr = "10.0.1.4:7000".parse().unwrap();
-        let addr_readd: SocketAddr = "10.0.1.5:7000".parse().unwrap();
-        let addr_two_old_a: SocketAddr = "10.0.1.6:7000".parse().unwrap();
-        let addr_two_old_b: SocketAddr = "10.0.1.7:7000".parse().unwrap();
-
-        // Insert self, old duplicate, reloc peer, readd peer, and two-old-conns peer at t=0.
-        cm.insert_raw_connection_for_test(
-            loc_self,
-            PeerKeyLocation::new(own_pk.clone(), addr_self),
-        );
-        cm.insert_raw_connection_for_test(
-            loc_dup_old,
-            PeerKeyLocation::new(pk_dup.clone(), addr_dup_old),
-        );
-        assert!(cm.add_connection(loc_reloc_1, addr_reloc, pk_reloc.clone(), false));
-        assert!(cm.add_connection(loc_readd, addr_readd, pk_readd.clone(), false));
-        cm.insert_raw_connection_for_test(
-            loc_two_old_a,
-            PeerKeyLocation::new(pk_dup_old.clone(), addr_two_old_a),
-        );
-        cm.insert_raw_connection_for_test(
-            loc_two_old_b,
-            PeerKeyLocation::new(pk_dup_old.clone(), addr_two_old_b),
-        );
-
-        // At t=0: nothing meets min_age = 6h.
-        assert!(
-            cm.connected_peer_locations_and_keys_min_age(min_age)
-                .is_empty()
-        );
-
-        // Advance controllable hosting clock to 6h - 1s: still empty.
-        clock.advance_time(min_age - Duration::from_secs(1));
-        assert!(
-            cm.connected_peer_locations_and_keys_min_age(min_age)
-                .is_empty()
-        );
-
-        // Add a young connection for `pk_dup` at a LOWER location (visited first in BTreeMap).
-        cm.insert_raw_connection_for_test(
-            loc_dup_young,
-            PeerKeyLocation::new(pk_dup.clone(), addr_dup_young),
-        );
-
-        // Advance +1s so t=0 peers reach exact 6h while `loc_dup_young` is only 1s old.
-        clock.advance_time(Duration::from_secs(1));
-
-        // Idempotent re-add of `pk_readd` at the exact same (loc, addr, pub_key) preserves age.
-        assert!(cm.add_connection(loc_readd, addr_readd, pk_readd.clone(), false));
-
-        // Relocating `pk_reloc` to a different ring location resets its connection age.
-        assert!(cm.add_connection(loc_reloc_2, addr_reloc, pk_reloc.clone(), false));
-
-        let snap = cm.connected_peer_locations_and_keys_min_age(min_age);
-        let pks: Vec<TransportPublicKey> = snap.iter().map(|(_, pk)| pk.clone()).collect();
-        // Self excluded; `pk_reloc` excluded after relocation; `pk_dup` STILL included via
-        // `loc_dup_old` (young entry at lower Location must not mask old entry); `pk_dup_old`
-        // deduplicated to a single entry; `pk_readd` preserved across idempotent re-add.
-        assert!(!pks.contains(&own_pk), "self pub_key must be excluded");
-        assert!(
-            !pks.contains(&pk_reloc),
-            "relocating peer must reset connection age below min_age"
-        );
-        assert!(
-            snap.contains(&(loc_dup_old, pk_dup.clone())),
-            "young connection at lower Location must not mask qualifying old connection for same pub_key"
-        );
-        assert!(
-            pks.contains(&pk_readd),
-            "idempotent re-add at same (loc, addr, pub_key) must preserve accumulated age"
-        );
-        assert_eq!(
-            pks.iter().filter(|pk| *pk == &pk_dup_old).count(),
-            1,
-            "two qualifying connections for the same pub_key must deduplicate to 1"
-        );
-        assert_eq!(snap.len(), 3);
-
-        // Disconnecting and reconnecting `pk_readd` resets its connection age below min_age.
-        cm.prune_connection(addr_readd, false);
-        assert!(cm.add_connection(loc_readd, addr_readd, pk_readd.clone(), false));
-        let snap_after_reconnect = cm.connected_peer_locations_and_keys_min_age(min_age);
-        assert!(
-            !snap_after_reconnect.iter().any(|(_, pk)| pk == &pk_readd),
-            "disconnecting and reconnecting must reset connection age"
-        );
-
-        // Advancing another 6h makes both the relocated and reconnected peers qualify again.
-        clock.advance_time(min_age);
-        let snap_later = cm.connected_peer_locations_and_keys_min_age(min_age);
-        assert!(snap_later.iter().any(|(_, pk)| pk == &pk_reloc));
-        assert!(snap_later.iter().any(|(_, pk)| pk == &pk_readd));
-
-        // Rotating the peer public key at the same (loc, addr) must reset connection age.
-        let pk_rotated = TransportPublicKey::from_bytes([35u8; 32]);
-        assert!(cm.add_connection(loc_readd, addr_readd, pk_rotated.clone(), false));
-        let snap_after_rotate = cm.connected_peer_locations_and_keys_min_age(min_age);
-        assert!(
-            !snap_after_rotate.iter().any(|(_, pk)| pk == &pk_rotated),
-            "key rotation at the same (loc, addr) must reset connection age below min_age"
-        );
-    }
-
-    #[tokio::test]
-    async fn connection_manager_new_propagates_hosting_time_source_override() {
-        use crate::util::time_source::SharedMockTimeSource;
-
-        let clock = SharedMockTimeSource::new();
-        let config_args = crate::config::ConfigArgs {
-            id: Some("cm-hosting-clock-override".to_string()),
-            mode: Some(crate::contract::OperationMode::Local),
-            ..Default::default()
-        };
-        let mut node_config =
-            crate::node::NodeConfig::new(config_args.build().await.expect("build Config"))
-                .await
-                .expect("build NodeConfig");
-        node_config.hosting_time_source_override = Some(Arc::new(clock.clone()));
-        let cm = ConnectionManager::new(&node_config);
-        let pk = TransportPublicKey::from_bytes([41u8; 32]);
-        let addr: SocketAddr = "10.0.2.1:7000".parse().unwrap();
-        assert!(cm.add_connection(Location::new(0.25), addr, pk.clone(), false));
-
-        let min_age = Duration::from_secs(6 * 3600);
-        assert!(
-            cm.connected_peer_locations_and_keys_min_age(min_age)
-                .is_empty()
-        );
-        clock.advance_time(min_age);
-        assert_eq!(
-            cm.connected_peer_locations_and_keys_min_age(min_age),
-            vec![(Location::new(0.25), pk)]
         );
     }
 

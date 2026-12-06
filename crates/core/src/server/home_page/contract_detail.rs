@@ -87,34 +87,9 @@ pub fn contract_detail_html_from(
     let hosted = snap
         .as_ref()
         .and_then(|s| s.hosting.contracts.iter().find(|c| c.key_full == key_str));
-    // Governance is keyed by `ContractInstanceId`. That sounds like it needs a
-    // separate lookup value, and `ContractSnapshot` carries both `key_full` and
-    // `instance_id` as if they differed — but they do not.
-    // `impl Display for ContractKey` delegates to `self.instance`, and
-    // `ContractKey::id()` returns `&self.instance`, so `key.to_string()` and
-    // `key.id().to_string()` produce the SAME string. The requested key is
-    // therefore always a valid governance lookup value, including for a
-    // hosted-only contract that carries no `instance_id` field of its own.
-    //
-    // Worth stating because the rustdoc on `ContractSnapshot::instance_id`
-    // asserts the opposite ("Distinct from `key_full` which carries the full
-    // ContractKey encoding"), which is wrong and cost a wrong turn here.
-    let governance = snap.as_ref().and_then(|s| {
-        s.governance.contracts.iter().find(|c| {
-            c.instance_id == key_str || Some(&c.instance_id) == subscribed.map(|x| &x.instance_id)
-        })
-    });
 
-    // The merge-law window is a FOURTH place this node knows about a contract, and it
-    // outlives the other three. The checked window holds ~32 hours (256 records at two
-    // per fifteen-minute tick) while the hosting cache evicts under budget pressure
-    // well inside that, and `network_status::get_snapshot()` returning `None` empties
-    // all three at once. Without this, the page asserted "This node knows nothing
-    // about <key>" while holding a recorded merge-law VIOLATION for it — the strongest
-    // statement the checker ever makes, rendered as an absence. `merge_view` was
-    // already computed at the call site and thrown away.
     let merge_record_known = merge_view.is_some_and(|v| v.contract.is_some());
-    if subscribed.is_none() && hosted.is_none() && governance.is_none() && !merge_record_known {
+    if subscribed.is_none() && hosted.is_none() && !merge_record_known {
         return format!(
             include_str!("assets/contract_not_found.html"),
             CSS = CSS,
@@ -143,7 +118,7 @@ pub fn contract_detail_html_from(
         key_enc = key_enc,
         instance_row = subscribed
             .map(|c| format!(
-                r#"<div class="info-label" title="The 32-byte content-hash portion of the key. Governance scores are keyed by this, not by the full key — which is why the two tables could not be cross-referenced by eye.">Instance id</div><div class="info-value"><code class="key-wrap">{}</code></div>"#,
+                r#"<div class="info-label" title="The 32-byte content-hash portion of the contract key.">Instance id</div><div class="info-value"><code class="key-wrap">{}</code></div>"#,
                 html_escape(&c.instance_id)
             ))
             .unwrap_or_default(),
@@ -211,61 +186,6 @@ pub fn contract_detail_html_from(
             .to_string(),
     };
 
-    let governance_card = match governance {
-        Some(g) => {
-            let mut history = String::new();
-            /* Newest FIRST, and taken from the TAIL. `GovernanceSnapshot`
-               documents this vec as "State history (bounded). Newest last", so
-               a plain `.take(10)` shows the ten OLDEST transitions and hides
-               every recent one — the opposite of what an operator opening this
-               page wants, and it degrades as the contract accumulates history.
-               The cap also preserves `FirstSeen` and drops older non-anchor
-               entries, so the head is not even a stable window. */
-            for t in g.history.iter().rev().take(MAX_HISTORY_ROWS) {
-                history.push_str(&format!(
-                    r#"<tr><td>{from} &rarr; {to}</td><td>{reason}</td><td class="right">{ago} ago</td></tr>"#,
-                    from = html_escape(&format!("{:?}", t.from)),
-                    to = html_escape(&format!("{:?}", t.to)),
-                    reason = html_escape(&format!("{:?}", t.reason)),
-                    ago = format_duration(t.secs_ago),
-                ));
-            }
-            format!(
-                r#"<div class="card">
-                    <h2>Governance</h2>
-                    <div class="info-grid">
-                        <div class="info-label">State</div><div class="info-value">{state}</div>
-                        <div class="info-label">Cost used</div><div class="info-value">{cost:.2}</div>
-                        <div class="info-label">Benefit</div><div class="info-value">{benefit:.2}</div>
-                        <div class="info-label">log-ratio</div><div class="info-value">{ratio}</div>
-                        <div class="info-label">Age</div><div class="info-value">{age}</div>
-                    </div>
-                    {history_block}
-                </div>"#,
-                state = html_escape(&format!("{:?}", g.state)),
-                cost = g.cost_used,
-                benefit = g.benefit_score,
-                ratio = g
-                    .log_ratio
-                    .map(|r| format!("{r:.3}"))
-                    .unwrap_or_else(|| "—".to_string()),
-                age = format_duration(g.age_secs),
-                history_block = if history.is_empty() {
-                    String::new()
-                } else {
-                    format!(
-                        r#"<div class="table-wrap" style="margin-top:0.75rem"><table><thead><tr><th>Transition</th><th>Reason</th><th class="right">When</th></tr></thead><tbody>{history}</tbody></table></div>"#
-                    )
-                },
-            )
-        }
-        None => r#"<div class="card">
-                <h2>Governance</h2>
-                <p class="empty">Not flagged by the governance manager. Only Borderline / WouldEvict / Evicted / Banned contracts appear in the snapshot — a normal contract being absent here is the expected case, not a gap.</p>
-            </div>"#
-            .to_string(),
-    };
-
     let merge_card = merge_law_card(merge_enabled, merge_view);
 
     format!(
@@ -279,7 +199,6 @@ pub fn contract_detail_html_from(
         subscription = subscription_card,
         hosting = hosting_card,
         merge = merge_card,
-        governance = governance_card,
     )
 }
 
@@ -556,15 +475,6 @@ fn merge_law_card(merge_enabled: bool, merge_view: Option<&status::MergeCheckVie
         )
     }
 }
-
-/// Governance transitions shown on the detail page.
-///
-/// A display truncation, not a safety threshold: the snapshot's history is
-/// already bounded on the producing side. Ten is enough to show the shape of a
-/// contract's recent trajectory without turning the panel into a log. Taken
-/// from the TAIL — see the comment at the call site for why the direction
-/// matters more than the count.
-const MAX_HISTORY_ROWS: usize = 10;
 
 /// Shorten a key for display when neither card supplied a short form.
 fn abbreviate(key: &str) -> String {

@@ -520,10 +520,10 @@ impl Target {
 
 /// A weighted point, or a PAV block of them.
 #[derive(Debug, Clone, Copy, PartialEq)]
-struct Block {
-    x: f64,
-    y: f64,
-    w: f64,
+pub(crate) struct Block {
+    pub(crate) x: f64,
+    pub(crate) y: f64,
+    pub(crate) w: f64,
 }
 
 /// A monotone piecewise-linear curve.
@@ -536,7 +536,7 @@ struct Block {
 /// both. Reimplemented because the crate re-sorts its input on every fit and
 /// the window here is already sorted.
 #[derive(Debug, Clone)]
-struct Curve {
+pub(crate) struct Curve {
     /// Blocks in ascending `x`.
     blocks: Vec<Block>,
     /// Weighted centroid of the input points.
@@ -549,7 +549,7 @@ impl Curve {
     /// PAV over points already in [`window_order`] for `ascending`: `x`
     /// ascending, ties by `y` descending for an ascending curve and ascending
     /// for a descending one.
-    fn pav(points: impl Iterator<Item = Block>, ascending: bool) -> Option<Curve> {
+    pub(crate) fn pav(points: impl Iterator<Item = Block>, ascending: bool) -> Option<Curve> {
         let mut blocks: Vec<Block> = Vec::new();
         let (mut sum_x, mut sum_y, mut sum_w) = (0.0, 0.0, 0.0);
         for point in points {
@@ -641,7 +641,14 @@ impl Curve {
         Some(shrunk)
     }
 
-    fn value(&self, x: f64) -> Option<f64> {
+    /// Configure whether endpoint queries hold the end-block value instead of
+    /// extrapolating through the centroid.
+    pub(crate) fn with_flat_ends(mut self, flat_ends: bool) -> Self {
+        self.flat_ends = flat_ends;
+        self
+    }
+
+    pub(crate) fn value(&self, x: f64) -> Option<f64> {
         let mut cursor = self.blocks.partition_point(|block| block.x <= x);
         self.value_sorted(x, &mut cursor)
     }

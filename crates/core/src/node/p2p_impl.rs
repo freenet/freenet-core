@@ -598,11 +598,17 @@ impl NodeP2P {
             let ring = ring.clone();
             move || ring.dashboard_subscription_snapshot()
         }));
-        // Same pattern for the per-contract governance snapshot —
-        // dashboard reads live state from the GovernanceManager
-        // populated by the meter and HostingManager wiring.
-        super::network_status::set_governance_provider(std::sync::Arc::new(move || {
-            ring.dashboard_governance_snapshot()
+        let unified_ring = self.op_manager.ring.clone();
+        super::network_status::set_unified_hosting_provider(std::sync::Arc::new(move || {
+            let diag = unified_ring.unified_hosting_diagnostics();
+            let offer_declined_total = unified_ring.hosting_offer_declined_total();
+            super::network_status::OtelUnifiedHostingSnapshot {
+                shadow_prices: diag.shadow_prices,
+                evictions_by_axis: diag.evictions_by_axis,
+                offer_declined_total,
+                alt_retrievability_samples: diag.alt_retrievability_samples,
+                alt_retrievability_skill: diag.alt_retrievability_skill,
+            }
         }));
         // Same pattern for the contract ban list (#4302) — dashboard
         // reads the canonical `Ring::contract_ban_list` so the count
@@ -611,10 +617,8 @@ impl NodeP2P {
         super::network_status::set_ban_list_provider(std::sync::Arc::new(move || {
             ban_list_ring.dashboard_ban_list_snapshot()
         }));
-        // Same pattern for the demand-driven hosting snapshot (#4642) — the
-        // dashboard reads the canonical hosting cache. Retention is governed
-        // by the subscriber-primary sweep (`cache::victim_order`), NOT by the
-        // demoted telemetry-only Greedy-Dual `keep_score`.
+        // Same pattern for the unified hosting snapshot (#6636) — the
+        // dashboard reads the canonical hosting cache and solver diagnostics.
         let hosting_ring = self.op_manager.ring.clone();
         super::network_status::set_hosting_provider(std::sync::Arc::new(move || {
             hosting_ring.dashboard_hosting_snapshot()

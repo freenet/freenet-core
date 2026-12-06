@@ -3210,8 +3210,8 @@ mod tests {
                 "clamp inside the hosting state-byte budget, on the consumer side",
             ),
             (
-                "MAX_DEFAULT_HOSTING_BUDGET_BYTES",
-                "clamp inside the hosting state-byte budget, on the consumer side",
+                "MIN_STATE_DISK_FLOOR_BYTES",
+                "minimum on-disk state floor when non-state disk usage exceeds disk_budget (#6636), not RAM",
             ),
             (
                 "LEGACY_FLAT_HOSTING_BUDGET_BYTES",

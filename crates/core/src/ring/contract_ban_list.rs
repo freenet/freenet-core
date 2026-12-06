@@ -108,6 +108,7 @@ pub(crate) const MAX_BANNED_CONTRACTS: usize = 8_192;
 pub(crate) enum BanReason {
     /// Auto-flipped by `GovernanceManager` after `BanTriggered`
     /// (repeat-eviction within the ban_window).
+    #[cfg_attr(not(test), allow(dead_code))]
     AutoMad,
     /// Operator-driven via the CLI / config flag (#4274). Reserved
     /// for the follow-up PR that wires the operator-facing surface.
@@ -129,6 +130,7 @@ struct BanEntry {
 /// `RateLimitDecision` shape in [`crate::ring::update_rate_limit`] so
 /// the cap behaviour is observable (callers / the dashboard can tell
 /// "ban applied" apart from "ban list full").
+#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum BanOutcome {
     /// The contract was newly added to the ban list (a slot was
@@ -167,6 +169,7 @@ pub(crate) struct ContractBanList {
     /// Maximum number of simultaneously-banned contracts. Defaults to
     /// [`MAX_BANNED_CONTRACTS`]; overridable in tests via
     /// [`Self::with_max`].
+    #[cfg_attr(not(test), allow(dead_code))]
     max_banned: usize,
     /// Total bans rejected because the list was at capacity (operator
     /// adds that couldn't displace a reaper-driven ban). A non-zero
@@ -244,6 +247,7 @@ impl ContractBanList {
     /// a security decision the node made itself.
     ///
     /// Returns a [`BanOutcome`] describing what happened.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn ban(
         &self,
         contract: ContractInstanceId,
@@ -333,6 +337,7 @@ impl ContractBanList {
     /// order is promised — at the cap, any operator entry is a fair
     /// victim, and operator bans are advisory relative to the node's
     /// own security decisions.
+    #[cfg_attr(not(test), allow(dead_code))]
     fn evict_one_operator(&self) -> bool {
         let mut evicted = false;
         self.entries.retain(|_, entry| {
@@ -354,6 +359,7 @@ impl ContractBanList {
     ///
     /// Decrements the [`Self::size`] counter when an entry was actually
     /// present, so the strict capacity accounting stays in sync.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn unban(&self, contract: &ContractInstanceId) {
         if self.entries.remove(contract).is_some() {
             self.size.fetch_sub(1, Ordering::Relaxed);
@@ -445,38 +451,11 @@ pub(crate) struct BanListEntry {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::contract::governance::{GovernanceState, ReaperDecision, TransitionReason};
-    use crate::ring::Ring;
     use crate::util::time_source::SharedMockTimeSource;
     use std::time::Duration;
 
     fn mk_contract(byte: u8) -> ContractInstanceId {
         ContractInstanceId::new([byte; 32])
-    }
-
-    fn mk_decision(
-        contract: ContractInstanceId,
-        reason: TransitionReason,
-        at: Instant,
-    ) -> ReaperDecision {
-        // The from/to states aren't load-bearing for the
-        // `apply_ban_decisions` wiring — only `reason` is — but
-        // populate them with a plausible pair so the value reads
-        // naturally in test failure output.
-        #[allow(clippy::wildcard_enum_match_arm)]
-        let (from, to) = match reason {
-            TransitionReason::BanTriggered => (GovernanceState::Evicted, GovernanceState::Banned),
-            TransitionReason::BanLifted => (GovernanceState::Banned, GovernanceState::Normal),
-            _ => (GovernanceState::Normal, GovernanceState::Normal),
-        };
-        ReaperDecision {
-            key: contract,
-            from,
-            to,
-            reason,
-            at,
-            actionable: true,
-        }
     }
 
     fn mk_ban_list() -> (ContractBanList, SharedMockTimeSource) {
@@ -911,108 +890,6 @@ mod tests {
         assert_eq!(cap_rejected, THREADS - CAP);
         assert_eq!(updated, 0, "all keys distinct, no Updated outcomes");
         assert_eq!(bl.capacity_rejected_total(), (THREADS - CAP) as u64);
-    }
-
-    // Wiring tests — `Ring::apply_ban_decisions` is the bridge between
-    // governance decisions and the ban list. Even with the unit tests
-    // above passing, a missing or reversed match arm in the wiring
-    // would silently break Phase 7. These tests pin the contract.
-
-    #[test]
-    fn ban_decision_adds_to_list() {
-        let (bl, ts) = mk_ban_list();
-        let contract = mk_contract(7);
-        let now = ts.now();
-        let decisions = vec![mk_decision(contract, TransitionReason::BanTriggered, now)];
-        Ring::apply_ban_decisions(&bl, &decisions, now + Duration::from_secs(60));
-        assert!(
-            bl.is_banned(&contract),
-            "BanTriggered decision must add the contract to the ban list"
-        );
-    }
-
-    #[test]
-    fn lifted_decision_removes_from_list() {
-        let (bl, ts) = mk_ban_list();
-        let contract = mk_contract(7);
-        bl.ban(
-            contract,
-            ts.now() + Duration::from_secs(60),
-            BanReason::AutoMad,
-        );
-        let decisions = vec![mk_decision(contract, TransitionReason::BanLifted, ts.now())];
-        Ring::apply_ban_decisions(&bl, &decisions, ts.now() + Duration::from_secs(60));
-        assert!(
-            !bl.is_banned(&contract),
-            "BanLifted decision must remove the contract from the ban list"
-        );
-    }
-
-    #[test]
-    fn unrelated_decisions_do_not_touch_ban_list() {
-        let (bl, ts) = mk_ban_list();
-        let contract = mk_contract(7);
-        // Non-ban transitions (Evicted, etc.) should be no-ops here —
-        // they're handled elsewhere (eviction queue, dashboard).
-        let decisions = vec![mk_decision(contract, TransitionReason::Evicted, ts.now())];
-        Ring::apply_ban_decisions(&bl, &decisions, ts.now() + Duration::from_secs(60));
-        assert!(
-            !bl.is_banned(&contract),
-            "non-ban transition reasons must not affect the ban list"
-        );
-        assert_eq!(bl.len(), 0);
-    }
-
-    #[test]
-    fn non_actionable_decision_is_skipped() {
-        // DryRun-mode safety: even if a BanTriggered somehow reaches
-        // the wiring with `actionable: false` (a future Shadow mode,
-        // a misconfigured GovernanceManager), it must not enter the
-        // ban list. Otherwise DryRun silently enforces.
-        let (bl, ts) = mk_ban_list();
-        let contract = mk_contract(9);
-        let mut decision = mk_decision(contract, TransitionReason::BanTriggered, ts.now());
-        decision.actionable = false;
-        Ring::apply_ban_decisions(&bl, &[decision], ts.now() + Duration::from_secs(60));
-        assert!(
-            !bl.is_banned(&contract),
-            "non-actionable BanTriggered must not land on the ban list"
-        );
-
-        // And the same for BanLifted — a non-actionable lift must
-        // not silently delete an enforcement-mode ban.
-        bl.ban(
-            contract,
-            ts.now() + Duration::from_secs(60),
-            BanReason::AutoMad,
-        );
-        let mut decision = mk_decision(contract, TransitionReason::BanLifted, ts.now());
-        decision.actionable = false;
-        Ring::apply_ban_decisions(&bl, &[decision], ts.now() + Duration::from_secs(60));
-        assert!(
-            bl.is_banned(&contract),
-            "non-actionable BanLifted must not remove an existing ban"
-        );
-    }
-
-    #[test]
-    fn batch_mixed_decisions_apply_in_order() {
-        let (bl, ts) = mk_ban_list();
-        let a = mk_contract(1);
-        let b = mk_contract(2);
-        let c = mk_contract(3);
-        // Pre-ban `b` so a BanLifted in the same batch can clear it.
-        bl.ban(b, ts.now() + Duration::from_secs(60), BanReason::AutoMad);
-        let now = ts.now();
-        let decisions = vec![
-            mk_decision(a, TransitionReason::BanTriggered, now),
-            mk_decision(b, TransitionReason::BanLifted, now),
-            mk_decision(c, TransitionReason::BanTriggered, now),
-        ];
-        Ring::apply_ban_decisions(&bl, &decisions, now + Duration::from_secs(60));
-        assert!(bl.is_banned(&a), "contract A must be newly banned");
-        assert!(!bl.is_banned(&b), "contract B must be unbanned");
-        assert!(bl.is_banned(&c), "contract C must be newly banned");
     }
 
     // Source-grep pin tests for the wire-boundary and egress gates in
