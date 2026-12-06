@@ -1,8 +1,9 @@
 use std::time::{Duration, Instant};
 
 use super::{
-    GateState, LOSS_SHARE_CEILING, MIN_RTT_WINDOW, QUEUE_FLOOR, SEND_BUCKETS, Verdict,
-    queue_threshold,
+    ESTIMATE_LABELS, Estimate, GATE_VERDICTS, GateState, GateVerdicts, LOSS_SHARE_CEILING,
+    MAX_ACK_DELAY, MIN_RTT_SLOT, MIN_RTT_WINDOW, PAIR_GAP, QUEUE_FLOOR, SEND_BUCKETS, Verdict,
+    estimate_bucket, queue_threshold,
 };
 
 const MS: Duration = Duration::from_millis(1);
@@ -366,8 +367,10 @@ fn a_high_share_decays_through_small_rounds() {
     assert_eq!(gate.on_loss(now, now - rtt, 1200, false), Verdict::Ignored);
 }
 
-/// A route that grows longer reads as a queue, so the gate passes every
-/// loss: it falls back to Cubic, not to ignoring congestion.
+/// A route that grows longer reads as a queue until the old minimum leaves
+/// the window, so for up to [`MIN_RTT_WINDOW`] the gate passes every loss:
+/// it falls back to Cubic, not to ignoring congestion
+/// (`a_risen_base_rtt_is_the_minimum_once_the_window_passes` for after).
 #[test]
 fn a_longer_route_falls_back_to_passing_losses() {
     let mut gate = GateState::default();
@@ -623,7 +626,7 @@ fn a_risen_base_rtt_is_the_minimum_once_the_window_passes() {
         &mut |_| 1,
         &mut |r, t| (if t > rise_at { 14.0 } else { 0.0 }, r.next() < 0.02),
     );
-    let settled = rise_at + 140.0 + MIN_RTT_WINDOW.as_secs_f64() * 1000.0;
+    let settled = rise_at + 140.0 + (MIN_RTT_WINDOW + MIN_RTT_SLOT).as_secs_f64() * 1000.0;
     let counts = run(&pkts, 63.0, settled);
     assert!(counts.ignored > 500, "{counts:?}");
     assert!(counts.queue_share() < 0.02, "{counts:?}");
@@ -713,4 +716,229 @@ fn overflow_at_the_top_of_a_queue_counts() {
     let counts = run(&pkts, 50.0, 0.0);
     assert!(counts.queue > 50, "{counts:?}");
     assert!(counts.queue_share() > 0.9, "{counts:?}");
+}
+
+// ---------------------------------------------------------------------------
+// The windowed minimum and the delayed-acknowledgement rule, directly.
+// ---------------------------------------------------------------------------
+
+/// A connection that sends nothing for longer than the window keeps its
+/// last minimum: the gate still judges, rather than passing every loss as
+/// `no_sample`, and the next queue is measured against the old base.
+#[test]
+fn an_idle_connection_keeps_its_minimum() {
+    let mut gate = GateState::default();
+    let rtt = 100 * MS;
+    let (now, _) = steady(&mut gate, Instant::now(), rtt, Duration::ZERO, 4, 40);
+    let later = now + 3 * MIN_RTT_WINDOW;
+    let (now, last) = steady(&mut gate, later, rtt, 2 * THRESHOLD_100, 1, 40);
+    assert_eq!(gate.min_rtt(), Some(rtt));
+    assert_eq!(gate.on_loss(now, last, 1200, false), Verdict::Queue);
+}
+
+/// Cubic's own sawtooth is not absorbed into the windowed minimum: each cut
+/// drains the queue by about 30% of the round trip, so every trough within
+/// the window keeps the minimum near the base, and the overflow at each peak
+/// still counts, for many windows.
+#[test]
+fn cubics_own_sawtooth_is_not_absorbed() {
+    let mut gate = GateState::default();
+    let rtt = 100 * MS;
+    let start = Instant::now();
+    let step = 5 * MS;
+    // 8 s epochs for 120 s: the queue climbs from 10 ms (the trough a cut
+    // leaves) to 45 ms (full), where the buffer overflows.
+    let epoch = 1600u32;
+    let mut verdicts = Vec::new();
+    for n in 0..(15 * epoch) {
+        let at = start + step * n;
+        let phase = n % epoch;
+        let queue = 10 * MS + (35 * MS) * phase / epoch;
+        gate.on_ack(at + rtt + queue, at, 1200, rtt + queue);
+        if phase == epoch - 2 {
+            let lost = at - step;
+            verdicts.push(gate.on_loss(at + rtt + queue, lost, 1200, false));
+        }
+    }
+    assert_eq!(verdicts.len(), 15);
+    assert!(
+        verdicts.iter().all(|v| *v == Verdict::Queue),
+        "{verdicts:?}"
+    );
+    assert!(
+        gate.min_rtt() <= Some(rtt + 11 * MS),
+        "{:?}",
+        gate.min_rtt()
+    );
+}
+
+/// The case the window does give up: a queue another sender holds constant
+/// for longer than the window becomes the minimum, so losses into it read as
+/// random. What bounds the gate there is the loss share: once a quarter of
+/// what it sends is lost, every loss passes again.
+#[test]
+fn a_standing_queue_longer_than_the_window_is_bounded_by_the_share() {
+    let mut gate = GateState::default();
+    let rtt = 100 * MS;
+    let standing = 40 * MS;
+    let (mut now, _) = steady(&mut gate, Instant::now(), rtt, Duration::ZERO, 4, 40);
+    // The queue stands for twice the window, with a few losses: passed while
+    // the old minimum is in the window, then ignored.
+    let mut early = None;
+    let mut late = None;
+    let rounds = (2 * MIN_RTT_WINDOW.as_millis() / 140) as u32;
+    for round in 0..rounds {
+        let (next, last) = steady(&mut gate, now, rtt, standing, 1, 40);
+        now = next;
+        let verdict = gate.on_loss(now, last, 1200, false);
+        if round == 2 {
+            early = Some(verdict);
+        }
+        late = Some(verdict);
+    }
+    assert_eq!(early, Some(Verdict::Queue));
+    assert_eq!(late, Some(Verdict::Ignored));
+    assert_eq!(gate.min_rtt(), Some(rtt + standing));
+    // Now a third of each round is lost: the share crosses the ceiling and
+    // every loss passes.
+    let mut verdicts = Vec::new();
+    for _ in 0..12 {
+        let (next, last) = steady(&mut gate, now, rtt, standing, 1, 30);
+        now = next;
+        verdicts.push(gate.on_loss(now, last, 15 * 1200, false));
+    }
+    assert!(
+        gate.loss_share() >= LOSS_SHARE_CEILING,
+        "{}",
+        gate.loss_share()
+    );
+    assert_eq!(verdicts.last(), Some(&Verdict::LossShare));
+}
+
+/// Packets sent more than [`PAIR_GAP`] apart: each acknowledgement may have
+/// waited out the peer's timer, so a sample up to [`MAX_ACK_DELAY`] over the
+/// minimum is not taken as a queue.
+#[test]
+fn a_lone_packets_acknowledgement_delay_is_not_a_queue() {
+    let mut gate = GateState::default();
+    let rtt = 80 * MS;
+    let start = Instant::now();
+    // A pair sets the minimum.
+    gate.on_ack(start + rtt, start, 1200, rtt);
+    gate.on_ack(start + MS + rtt, start + MS, 1200, rtt);
+    // Then lone packets a second apart, each acknowledged 25 ms late.
+    let mut now = start;
+    let mut last = start;
+    for i in 1..20u32 {
+        last = start + Duration::from_secs(u64::from(i));
+        now = last + rtt + MAX_ACK_DELAY;
+        gate.on_ack(now, last, 1200, rtt);
+    }
+    let lost = last + 10 * MS;
+    assert_eq!(gate.queue_at(lost), Some(Duration::ZERO));
+    assert_eq!(gate.on_loss(now + rtt, lost, 1200, false), Verdict::Ignored);
+}
+
+/// ... but a queue larger than the timer still shows through it: the lower
+/// bound left after taking [`MAX_ACK_DELAY`] off is over the threshold.
+#[test]
+fn a_large_queue_on_sparse_traffic_still_counts() {
+    let mut gate = GateState::default();
+    let rtt = 100 * MS;
+    let start = Instant::now();
+    gate.on_ack(start + rtt, start, 1200, rtt);
+    gate.on_ack(start + MS + rtt, start + MS, 1200, rtt);
+    let queue = MAX_ACK_DELAY + 2 * THRESHOLD_100;
+    let mut now = start;
+    let mut last = start;
+    for i in 1..20u32 {
+        last = start + Duration::from_millis(u64::from(i) * 500);
+        now = last + rtt + queue;
+        gate.on_ack(now, last, 1200, rtt);
+    }
+    assert_eq!(gate.queue_at(last), Some(2 * THRESHOLD_100));
+    assert_eq!(gate.on_loss(now, last, 1200, false), Verdict::Queue);
+}
+
+/// Two packets sent within [`PAIR_GAP`] of each other vouch for their
+/// smallest RTT: the peer acknowledged one of them at once, so a queue they
+/// show counts in full, also when the pair straddles two spans.
+#[test]
+fn a_pair_vouches_for_its_samples_across_spans() {
+    let rtt = 100 * MS;
+    let start = Instant::now();
+    for gap in [PAIR_GAP - MS, 19 * MS / 2] {
+        let mut gate = GateState::default();
+        gate.on_ack(start + rtt, start, 1200, rtt);
+        gate.on_ack(start + MS + rtt, start + MS, 1200, rtt);
+        // A queue of 1.5 thresholds, under MAX_ACK_DELAY: only a pair can
+        // show it.
+        let queue = THRESHOLD_100 + THRESHOLD_100 / 2;
+        let a = start + Duration::from_secs(2);
+        let b = a + gap;
+        gate.on_ack(a + rtt + queue, a, 1200, rtt);
+        gate.on_ack(b + rtt + queue, b, 1200, rtt);
+        assert_eq!(gate.queue_at(a), Some(queue), "gap {gap:?}");
+        assert_eq!(
+            gate.on_loss(b + rtt + queue, a + gap / 2, 1200, false),
+            Verdict::Queue,
+            "gap {gap:?}"
+        );
+    }
+    // Further apart than the pair gap, the same samples are lone.
+    let mut gate = GateState::default();
+    gate.on_ack(start + rtt, start, 1200, rtt);
+    gate.on_ack(start + MS + rtt, start + MS, 1200, rtt);
+    let queue = THRESHOLD_100 + THRESHOLD_100 / 2;
+    let a = start + Duration::from_secs(2);
+    let b = a + PAIR_GAP + MS;
+    gate.on_ack(a + rtt + queue, a, 1200, rtt);
+    gate.on_ack(b + rtt + queue, b, 1200, rtt);
+    assert_eq!(gate.queue_at(a), Some(Duration::ZERO));
+}
+
+/// The estimate is reported for the verdicts judged by the queue, and only
+/// for them; each lands in one ratio bucket, so the buckets sum to the
+/// `queue` and `ignored` verdicts and the buckets from 1x up are exactly the
+/// `queue` ones.
+#[test]
+fn the_estimate_is_counted_for_queue_and_ignored_verdicts() {
+    assert_eq!(estimate_bucket(0.0), 0);
+    assert_eq!(estimate_bucket(0.25), 1, "0.25 is not under 0.25");
+    assert_eq!(estimate_bucket(0.99), 2);
+    assert_eq!(estimate_bucket(1.0), 3, "the threshold itself is a queue");
+    assert_eq!(estimate_bucket(3.99), 4);
+    assert_eq!(estimate_bucket(4.0), 5);
+    assert_eq!(estimate_bucket(1e9), 5);
+
+    let mut gate = GateState::default();
+    let start = Instant::now();
+    let rtt = 100 * MS;
+    let (now, last) = steady(&mut gate, start, rtt, Duration::ZERO, 4, 40);
+    let counts = GateVerdicts::default();
+    let mut record = |judged: (Verdict, Option<Estimate>)| counts.record(judged.0, judged.1);
+    let ignored = gate.on_loss_judged(now, last, 1200, false);
+    assert_eq!(ignored.0, Verdict::Ignored);
+    let estimate = ignored.1.expect("judged by the queue");
+    assert!(!estimate.sparse && !estimate.round, "{estimate:?}");
+    record(ignored);
+    record(gate.on_loss_judged(now, last, 1200, true));
+    record(gate.on_loss_judged(now, last, 0, false));
+    assert_eq!(gate.on_loss_judged(now, last, 1200, true).1, None);
+    let (now, last) = steady(&mut gate, now, rtt, 3 * THRESHOLD_100, 3, 40);
+    let queue = gate.on_loss_judged(now, last, 1200, false);
+    assert_eq!(queue.0, Verdict::Queue);
+    record(queue);
+    // A loss older than every span: judged by the round minimum.
+    let round = gate.on_loss_judged(now, start, 1200, false);
+    assert!(round.1.is_some_and(|e| e.round), "{round:?}");
+    record(round);
+
+    let read = counts.read();
+    let (verdicts, estimates) = read.split_at(GATE_VERDICTS);
+    assert_eq!(ESTIMATE_LABELS.len(), estimates.len());
+    let buckets: u64 = estimates[..6].iter().sum();
+    assert_eq!(buckets, verdicts[0] + verdicts[5], "{read:?}");
+    assert_eq!(estimates[3..6].iter().sum::<u64>(), verdicts[0], "{read:?}");
+    assert_eq!(estimates[7], 1, "one judged by the round minimum");
 }

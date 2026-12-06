@@ -313,9 +313,12 @@ impl GateVerdicts {
 }
 
 /// A window of the smallest RTT samples: the minimum over the last
-/// [`MIN_RTT_WINDOW`], kept as the minimum of each [`MIN_RTT_SLOT`]. The
-/// newest slot is always kept, so a connection with no sample for longer than
-/// the window keeps its last minimum instead of losing it.
+/// [`MIN_RTT_WINDOW`], kept as the minimum of each [`MIN_RTT_SLOT`]. A slot
+/// is dropped only a window after the next slot began, so a connection idle
+/// for longer than the window keeps its last minimum, and the first window of
+/// samples after the idle spell is judged against it (a base that rose
+/// meanwhile then reads as a queue for that window: the gate falls back to
+/// Cubic, the safe side, rather than absorbing the first burst's queue).
 #[derive(Debug, Clone, Default)]
 struct MinWindow {
     /// (start, smallest sample since), oldest first.
@@ -330,11 +333,13 @@ impl MinWindow {
             }
             _ => self.slots.push_back((now, sample)),
         }
-        while self.slots.len() > 1
-            && self
-                .slots
-                .front()
-                .is_some_and(|(start, _)| now.saturating_duration_since(*start) >= MIN_RTT_WINDOW)
+        // A slot stands until a window after the next one began: under steady
+        // traffic that is a window and a slot, and after an idle spell the
+        // minimum from before it judges the first window of the next burst.
+        while self
+            .slots
+            .get(1)
+            .is_some_and(|(next, _)| now.saturating_duration_since(*next) >= MIN_RTT_WINDOW)
         {
             self.slots.pop_front();
         }
