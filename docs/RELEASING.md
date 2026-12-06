@@ -1035,6 +1035,9 @@ Caveats:
 
 ## Live pre-flight
 
+For a new MAJOR version, run the next-major rehearsal first (see
+[Rehearsing a major version bump](#rehearsing-a-major-version-bump)).
+
 A live run's `validate` job runs `scripts/check_release_preflight.sh` before
 anything is created, and refuses when:
 
@@ -1533,6 +1536,24 @@ Before raising it:
   the repaired bloom indices (confirmed via `REPAIRED_CHECK_FLOOR_CONFIRMED =
   true` when `min-compatible-version` was raised to `0.2.157`; enforced by
   `visited_peers::tests::repaired_check_is_a_decision_not_a_side_effect`).
+
+### Rehearsing a major version bump
+
+Before cutting a new major version, dispatch
+`.github/workflows/next-major-rehearsal.yml` by hand on the commit you will
+ship and wait for it to pass. `workflow_dispatch` takes a branch or tag, not a
+SHA: if `main` is at the ship commit, use
+`gh workflow run next-major-rehearsal.yml --ref main`; otherwise push a branch
+at the ship commit and pass that. Confirm the run tested the right commit with
+`gh run list --workflow next-major-rehearsal.yml --event workflow_dispatch --branch <ref> --limit 5 --json headSha,status,conclusion`
+(a branch that has moved since the dispatch needs a new run).
+It applies the next major version with the floor left in the current series
+and runs the freenet library, binary and version-checking integration tests,
+fdev's tests, and the version-sensitive simulations at that version. Nothing
+else tests that tree before the cut's own `release/vX.0.0` push. A scheduled
+run that finds the floor more than one major behind the next version (which
+`build.rs` refuses) skips with a warning and still shows green, so do not rely
+on the latest scheduled run; a manual dispatch fails in that case.
 
 ## Rollback
 
