@@ -3296,7 +3296,10 @@ mod tests {
     }
 
     /// Both writes refused: a read-only counter in a read-only directory.
-    /// Nothing may panic, no temporary may be left, and the counter stays.
+    /// A no-panic smoke test: recording must not panic and must leave the
+    /// counter as it was. (No temporary can be created in a read-only
+    /// directory, so the listing check below cannot catch a leaked one;
+    /// `a_failed_atomic_write_leaves_no_temp_file` covers that.)
     #[cfg(unix)]
     #[test]
     fn an_unwritable_counter_in_an_unwritable_dir_is_left_alone() {
