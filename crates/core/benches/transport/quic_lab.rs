@@ -1715,6 +1715,7 @@ fn quic_lab_burst() {
             let base1 = comp.delivered();
             let (c_off0, c_lost0, c_q0) = comp.counts();
             let (h_off0, h_drop0) = link_counts(port).expect("shaped");
+            freenet::transport::quic_lab::take_gate_counts();
             let start = Instant::now();
             let burst = async {
                 match &mut side {
@@ -1764,6 +1765,7 @@ fn quic_lab_burst() {
             };
             let ((delivered, done), (during, c_off, c_lost, c_q90, h_off, h_drop)) =
                 tokio::join!(burst, watch);
+            let gate = freenet::transport::quic_lab::take_gate_counts();
             // Datagrams from the burst's own connections, and those of them
             // the queue dropped, in the measured window.
             let own_off = h_off.saturating_sub(c_off);
@@ -1780,13 +1782,18 @@ fn quic_lab_burst() {
                 "delivered={delivered}/{conns} done_s_p50={:.2} done_s_max={:.2} \
                  comp_base_kBps={:.0} comp_during_kBps={:.0} comp_share={:.2} \
                  comp_loss_during={:.3} comp_queue_p90_ms_during={c_q90:.0} \
-                 burst_datagrams={own_off} burst_dropped~={own_drop}",
+                 burst_datagrams={own_off} burst_dropped~={own_drop} \
+                 gate_persist={} gate_share={} gate_queue={} gate_ignored={}",
                 pick(0.5),
                 pick(1.0),
                 (base1 - base0) as f64 / secs / 1000.0,
                 during as f64 / secs / 1000.0,
                 during as f64 / (base1 - base0).max(1) as f64,
                 c_lost as f64 / c_off.max(1) as f64,
+                gate[0],
+                gate[1],
+                gate[2],
+                gate[3],
             )
         });
         rt.shutdown_timeout(Duration::from_secs(1));
