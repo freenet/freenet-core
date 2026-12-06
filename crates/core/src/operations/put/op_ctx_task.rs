@@ -1297,7 +1297,7 @@ async fn try_summary_first_put(
     )
     .await
     {
-        Ok((v, _stored)) => v,
+        Ok((v, _stored, _deferred)) => v,
         Err(err) => {
             tracing::debug!(
                 tx = %client_tx,
@@ -3445,20 +3445,21 @@ where
     // Read only by the findability-probe stores below.
     #[cfg(any(test, feature = "testing"))]
     let apply_related_map = put_applies_related_map(op_manager, &incoming_tx, originator_loopback);
-    let (merged_value, stored_here, store_skipped, terminus) = relay_put_store_or_skip(
-        op_manager,
-        incoming_tx,
-        key,
-        &value,
-        &contract,
-        related_contracts.clone(),
-        htl,
-        originator_loopback,
-        upstream_addr,
-        entered,
-        admission_policy,
-    )
-    .await?;
+    let (merged_value, stored_here, store_skipped, terminus, mut deferred_reclaim) =
+        relay_put_store_or_skip(
+            op_manager,
+            incoming_tx,
+            key,
+            &value,
+            &contract,
+            related_contracts.clone(),
+            htl,
+            originator_loopback,
+            upstream_addr,
+            entered,
+            admission_policy,
+        )
+        .await?;
     // Local storage either committed (so poll 1 finds it immediately), was
     // declined as a transit offer, or was skipped for `MissingRelated` (so
     // downstream will store). Release the in-flight PUT guard now so incoming
@@ -3553,29 +3554,29 @@ where
                 (hop.upstream_loc, hop.own_loc, hop.next_hop_loc);
             let peer = hop.peer;
             if hop.terminate {
-                // Ring drift between Step 0 (offer declined) and Step 2 (became
-                // terminus): store unconditionally BEFORE replication so we
-                // validate and merge locally before replicating onward and
-                // never report local success without holding the copy.
-                let (merged_value, store_skipped, terminus) = if offer_declined {
-                    let (v, _, skipped, t) = relay_put_store_or_skip(
+                // Ring drift or concurrent cache fill between Step 0/1 (offer
+                // declined) and Step 2 (became terminus): admit already-written
+                // state directly (disarming deferred reclamation) or store
+                // unconditionally BEFORE replication so we validate/merge first
+                // and never race `EvictContract` against a second `PutQuery`.
+                let (merged_value, store_skipped, terminus) =
+                    ensure_terminus_store_after_offer_decline(
                         op_manager,
                         incoming_tx,
                         key,
-                        &value,
+                        merged_value,
                         &contract,
                         related_contracts.clone(),
                         htl,
                         originator_loopback,
                         upstream_addr,
                         entered,
-                        crate::ring::AdmissionPolicy::Unconditional,
+                        offer_declined,
+                        deferred_reclaim.take(),
+                        store_skipped,
+                        terminus,
                     )
                     .await?;
-                    (v, skipped, t)
-                } else {
-                    (merged_value, store_skipped, terminus)
-                };
                 // Finalize the operation at this closest-seen node (#4363
                 // placement) but STILL replicate the contract one hop onward so
                 // the UPDATE broadcast tree stays connected (#4509 convergence).
@@ -3665,25 +3666,24 @@ where
                         target_pub_key = %peer.pub_key(),
                         "PUT relay: next hop has no socket address"
                     );
-                    let (merged_value, store_skipped, terminus) = if offer_declined {
-                        let (v, _, skipped, t) = relay_put_store_or_skip(
+                    let (merged_value, store_skipped, terminus) =
+                        ensure_terminus_store_after_offer_decline(
                             op_manager,
                             incoming_tx,
                             key,
-                            &value,
+                            merged_value,
                             &contract,
                             related_contracts.clone(),
                             htl,
                             originator_loopback,
                             upstream_addr,
                             entered,
-                            crate::ring::AdmissionPolicy::Unconditional,
+                            offer_declined,
+                            deferred_reclaim.take(),
+                            store_skipped,
+                            terminus,
                         )
                         .await?;
-                        (v, skipped, t)
-                    } else {
-                        (merged_value, store_skipped, terminus)
-                    };
                     // No next hop. A hop that skipped its store holds no copy and
                     // reports the skip upstream rather than success.
                     let merged_value = terminus.finish(merged_value, store_skipped).await?;
@@ -3783,7 +3783,26 @@ where
                 }
                 None => {
                     // No next hop and no configured gateway — genuinely
-                    // isolated, so this node is the final destination.
+                    // isolated, so this node is the final destination. Ensure
+                    // local storage succeeds before logging finalization.
+                    let (merged_value, store_skipped, terminus) =
+                        ensure_terminus_store_after_offer_decline(
+                            op_manager,
+                            incoming_tx,
+                            key,
+                            merged_value,
+                            &contract,
+                            related_contracts.clone(),
+                            htl,
+                            originator_loopback,
+                            upstream_addr,
+                            entered,
+                            offer_declined,
+                            deferred_reclaim.take(),
+                            store_skipped,
+                            terminus,
+                        )
+                        .await?;
                     super::path_log::log_finalized(
                         incoming_tx,
                         key,
@@ -3801,25 +3820,6 @@ where
                         None,
                         false,
                     );
-                    let (merged_value, store_skipped, terminus) = if offer_declined {
-                        let (v, _, skipped, t) = relay_put_store_or_skip(
-                            op_manager,
-                            incoming_tx,
-                            key,
-                            &value,
-                            &contract,
-                            related_contracts.clone(),
-                            htl,
-                            originator_loopback,
-                            upstream_addr,
-                            entered,
-                            crate::ring::AdmissionPolicy::Unconditional,
-                        )
-                        .await?;
-                        (v, skipped, t)
-                    } else {
-                        (merged_value, store_skipped, terminus)
-                    };
                     // Same arm as above: no copy if the store was skipped.
                     let merged_value = terminus.finish(merged_value, store_skipped).await?;
                     // Same arm as above: this node IS the storer.
@@ -3875,6 +3875,9 @@ where
     };
 
     // ── Step 3: Forward downstream, await Response, bubble up ──────────────
+    // Confirmed non-terminus forward: release any deferred post-write declined
+    // offer reclamation now (before awaiting the downstream round-trip).
+    drop(deferred_reclaim.take());
 
     let new_htl = htl.saturating_sub(1);
     // Depth reported when a forward fails and this node finalizes as the
@@ -5071,7 +5074,7 @@ impl RelayPutTerminusStore {
             )
             .await
             {
-                Ok((stored, _)) => return Ok(stored),
+                Ok((stored, _, _)) => return Ok(stored),
                 Err(err) if err.is_missing_related() => match err.missing_related_id() {
                     Some(next) => id = next,
                     None => return Err(None),
@@ -5129,6 +5132,104 @@ impl RelayPutTerminusStore {
 /// skipped), the skip error (if the store was skipped) and the terminus retry
 /// state. `entered` is when the driver was entered; the retry's deadline
 /// counts from it.
+/// Pending disk reclamation for a Step 1 `Offer` whose `put_contract` mutated
+/// disk state (`state_changed == true`) before `admit_hosted_contract` declined.
+///
+/// Deferring reclamation until Step 2 closes the `EvictContract` vs `PutQuery`
+/// ghost-hosting race: if Step 2 turns out to be a terminus, disarming this
+/// guard and calling `admit_hosted_contract(..., Unconditional)` directly
+/// keeps the already-persisted `merged_value` without a second `put_contract`
+/// or a racing `EvictContract`. On forwarding or any early exit, `Drop`
+/// automatically dispatches `reclaim_evicted_contract`.
+struct DeferredOfferReclaim {
+    op_manager: Arc<OpManager>,
+    key: ContractKey,
+    expected_gen: u64,
+    armed: bool,
+}
+
+impl DeferredOfferReclaim {
+    fn disarm(mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for DeferredOfferReclaim {
+    fn drop(&mut self) {
+        if self.armed {
+            crate::operations::reclaim_evicted_contract(
+                &self.op_manager,
+                self.key,
+                self.expected_gen,
+            );
+        }
+    }
+}
+
+/// Complete unconditional terminus admission when Step 1 declined an `Offer`
+/// (due to ring drift, concurrent cache saturation, or post-merge size growth).
+#[allow(clippy::too_many_arguments)]
+async fn ensure_terminus_store_after_offer_decline(
+    op_manager: &Arc<OpManager>,
+    incoming_tx: Transaction,
+    key: ContractKey,
+    merged_value: WrappedState,
+    contract: &ContractContainer,
+    related_contracts: RelatedContracts<'static>,
+    htl: usize,
+    originator_loopback: bool,
+    upstream_addr: SocketAddr,
+    entered: tokio::time::Instant,
+    offer_declined: bool,
+    deferred_reclaim: Option<DeferredOfferReclaim>,
+    store_skipped: Option<OpError>,
+    terminus: RelayPutTerminusStore,
+) -> Result<(WrappedState, Option<OpError>, RelayPutTerminusStore), OpError> {
+    if let Some(reclaim) = deferred_reclaim {
+        // Step 1 already validated, merged, and persisted `merged_value` on
+        // disk (`state_changed == true`). Disarm reclamation and admit
+        // unconditionally with the exact post-merge byte size.
+        reclaim.disarm();
+        let cause = put_store_cause(originator_loopback);
+        let demand_origin =
+            crate::ring::DemandOrigin::from_cause_and_access(cause, crate::ring::AccessType::Put);
+        let is_relay = matches!(cause, crate::ring::HostingCause::TransitPut);
+        let _admit = crate::operations::admit_hosted_contract(
+            op_manager,
+            key,
+            merged_value.size() as u64,
+            crate::ring::AccessType::Put,
+            cause,
+            demand_origin,
+            crate::ring::AdmissionPolicy::Unconditional,
+            false,
+            true,
+            false,
+            is_relay,
+        )
+        .await;
+        return Ok((merged_value, store_skipped, terminus));
+    }
+    if offer_declined {
+        let (v, _, skipped, t, _) = relay_put_store_or_skip(
+            op_manager,
+            incoming_tx,
+            key,
+            &merged_value,
+            contract,
+            related_contracts,
+            htl,
+            originator_loopback,
+            upstream_addr,
+            entered,
+            crate::ring::AdmissionPolicy::Unconditional,
+        )
+        .await?;
+        return Ok((v, skipped, t));
+    }
+    Ok((merged_value, store_skipped, terminus))
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn relay_put_store_or_skip(
     op_manager: &Arc<OpManager>,
@@ -5142,7 +5243,16 @@ async fn relay_put_store_or_skip(
     upstream_addr: SocketAddr,
     entered: tokio::time::Instant,
     admission_policy: crate::ring::AdmissionPolicy,
-) -> Result<(WrappedState, bool, Option<OpError>, RelayPutTerminusStore), OpError> {
+) -> Result<
+    (
+        WrappedState,
+        bool,
+        Option<OpError>,
+        RelayPutTerminusStore,
+        Option<DeferredOfferReclaim>,
+    ),
+    OpError,
+> {
     let store_priority = put_store_priority(originator_loopback);
     let apply_related_map = put_applies_related_map(op_manager, &incoming_tx, originator_loopback);
     let origin = put_store_origin(originator_loopback);
@@ -5171,8 +5281,10 @@ async fn relay_put_store_or_skip(
         admission_policy,
     )
     .await;
-    let (merged_value, stored_here, store_skipped) = match stored {
-        Ok((merged, stored_here)) => (merged, stored_here, None),
+    let (merged_value, stored_here, store_skipped, deferred_reclaim) = match stored {
+        Ok((merged, stored_here, deferred_reclaim)) => {
+            (merged, stored_here, None, deferred_reclaim)
+        }
         Err(err) if !apply_related_map && err.is_missing_related() => {
             crate::contract::related_fetch::count_decision(
                 &RELAY_PUT_STORES_SKIPPED,
@@ -5190,7 +5302,7 @@ async fn relay_put_store_or_skip(
                 "PUT relay: related state not held locally; skipping the local \
                  store and forwarding unchanged"
             );
-            (value.clone(), false, Some(err))
+            (value.clone(), false, Some(err), None)
         }
         Err(err) => return Err(err),
     };
@@ -5209,7 +5321,13 @@ async fn relay_put_store_or_skip(
         deadline: entered + RELAY_PUT_TERMINUS_FETCH_BUDGET,
         forwarded: Arc::new(std::sync::atomic::AtomicBool::new(false)),
     };
-    Ok((merged_value, stored_here, store_skipped, terminus))
+    Ok((
+        merged_value,
+        stored_here,
+        store_skipped,
+        terminus,
+        deferred_reclaim,
+    ))
 }
 
 // NAMING LANDMINE: "store" (and the "relay_" prefix) here means HOSTING when
@@ -5240,7 +5358,7 @@ async fn relay_put_store_locally(
     // state (see `PutOrigin`).
     origin: crate::contract::PutOrigin,
     admission_policy: crate::ring::AdmissionPolicy,
-) -> Result<(WrappedState, bool), OpError> {
+) -> Result<(WrappedState, bool, Option<DeferredOfferReclaim>), OpError> {
     // EXPERIMENT-ONLY (findability_probe): suppress the every-hop PUT store so
     // the copy lands ONLY at the routing terminus (stored there explicitly by
     // `relay_put_finalize_scatter_disabled_store`). Return the value unmerged —
@@ -5248,7 +5366,7 @@ async fn relay_put_store_locally(
     // NOT for ship. See operations::findability_probe.
     #[cfg(any(test, feature = "testing"))]
     if crate::operations::findability_probe::scatter_disabled() {
-        return Ok((value, false));
+        return Ok((value, false, None));
     }
     // Non-terminus transit PUT offers decline before running `put_contract`
     // when the hosting cache cannot admit without displacing subscribed
@@ -5266,7 +5384,7 @@ async fn relay_put_store_locally(
             size_bytes = value.size(),
             "PUT relay: declining transit-PUT hosting offer (insufficient unsubscribed headroom)"
         );
-        return Ok((value, false));
+        return Ok((value, false, None));
     }
     // Capture state generation BEFORE `put_contract` so if a concurrent race
     // declines an offer after `put_contract` commits, reclamation targets only
@@ -5364,19 +5482,23 @@ async fn relay_put_store_locally(
     )
     .await;
     if !admit.admitted {
-        // Concurrent race after `would_admit_offer`: only reclaim when this
-        // `put_contract` actually mutated state (`state_changed`), targeting
-        // `pre_write_gen + 1`. When `state_changed` is false, `state_generation`
-        // did not advance, so reclaiming `pre_write_gen + 1` could delete a
-        // concurrent writer's state.
-        if state_changed {
-            let expected_gen = pre_write_gen.saturating_add(1);
-            crate::operations::reclaim_evicted_contract(op_manager, key, expected_gen);
-        }
-        return Ok((merged_value, false));
+        // Concurrent race or post-merge size growth after `would_admit_offer`:
+        // only schedule reclamation when this `put_contract` actually mutated
+        // state (`state_changed`), targeting `pre_write_gen + 1`. Defer
+        // dispatch via `DeferredOfferReclaim` so `drive_relay_put` can disarm
+        // and admit unconditionally if Step 2 lands on a terminus arm (avoiding
+        // an `EvictContract` vs `PutQuery` ghost-hosting race); streaming PUT
+        // and forward paths drop it immediately.
+        let deferred = state_changed.then(|| DeferredOfferReclaim {
+            op_manager: op_manager.clone(),
+            key,
+            expected_gen: pre_write_gen.saturating_add(1),
+            armed: true,
+        });
+        return Ok((merged_value, false, deferred));
     }
 
-    Ok((merged_value, true))
+    Ok((merged_value, true, None))
 }
 
 /// Fire-and-forget a replication-only `PutMsg::Request` to `next_addr`
@@ -6735,21 +6857,25 @@ where
         };
     // Originator-loopback client PUT -> ClientLocal reserved lane (#4534), and
     // the same explicit provenance names the hosting cause.
-    let (merged_value, stored_here, store_skipped, terminus) = relay_put_store_or_skip(
-        op_manager,
-        incoming_tx,
-        key,
-        &value,
-        &contract,
-        related_contracts,
-        htl,
-        originator_loopback,
-        upstream_addr,
-        entered,
-        admission_policy,
-    )
-    .await
-    .map_err(RelayStreamingFailure::BeforeReply)?;
+    let (merged_value, stored_here, store_skipped, terminus, deferred_reclaim) =
+        relay_put_store_or_skip(
+            op_manager,
+            incoming_tx,
+            key,
+            &value,
+            &contract,
+            related_contracts,
+            htl,
+            originator_loopback,
+            upstream_addr,
+            entered,
+            admission_policy,
+        )
+        .await
+        .map_err(RelayStreamingFailure::BeforeReply)?;
+    // Streaming PUT already knows terminus vs forward before Step 6: drop
+    // immediately so any declined post-write offer reclaims without delay.
+    drop(deferred_reclaim);
     let may_store_here = stored_here || store_skipped.is_some();
     // Release the in-flight PUT guard once local storage completes or skips
     // (#6513); `RelayPutTerminusStore::fetch_and_store` re-acquires if needed.
