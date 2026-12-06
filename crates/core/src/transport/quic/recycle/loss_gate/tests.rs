@@ -169,7 +169,7 @@ fn an_out_of_order_acknowledgement_goes_to_its_own_span() {
     let before = gate.queue_at(early);
     gate.on_ack(early + rtt, early, 1200, rtt);
     assert!(gate.queue_at(early) < before, "{before:?}");
-    assert_eq!(gate.sends.back().map(|s| s.2), Some(rtt + 10 * MS));
+    assert_eq!(gate.sends.back().map(|s| s.rtt), Some(rtt + 10 * MS));
 }
 
 /// A span ends where it was made to end, not where the next begins: after

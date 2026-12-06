@@ -30,6 +30,7 @@
 //! | `quic_tx_bps_<bucket>` | live QUIC paths that carry data, by the datagram bits per second quinn built on them over their last tick (about 2 s; a gauge, not reset, every bucket sent every period, 0 included): `lt_10kbps`, `lt_100kbps`, `lt_1mbps`, `lt_10mbps`, `lt_100mbps`, `ge_100mbps`. The bytes are UDP payload as quinn counts them (`udp_tx.bytes`): retransmissions, acknowledgements, padding and keepalives included, so it is neither goodput nor capacity. These two gauges describe path conditions; the speed of QUIC against UDP is answered from transfer events (bytes over duration, by transport and release), not from them. One tick's rate, sampled when the snapshot is taken, so it describes the fleet's distribution rather than one path's throughput; a tick of 0 ms is not counted |
 //! | `quic_streams_sampled_paths`, `quic_streams_open_ge_<n>`, `quic_streams_peak_max` | per path and period, the peak of inbound streams read at once: the paths sampled, those whose peak reached each level, and the highest peak |
 //! | `quic_gate_loss_<verdict>` | congestion events by the loss gate's verdict (`recycle::loss_gate`): passed to Cubic as `queue`, `share` (loss share above the ceiling), `persistent`, `ecn` (a congestion mark), `no_sample`, or `ignored` as random loss; summed over the node's paths up to each path's last tick. Over a path's life they sum to its `quic_congestion_events`; within one period they can differ by the events between the two reads of a tick |
+//! | `quic_gate_est_<label>` | the loss gate's queue estimate behind each `queue` and `ignored` verdict, as a multiple of the verdict's threshold: `lt_0_25x`, `lt_0_5x`, `lt_1x`, `lt_2x`, `lt_4x`, `ge_4x` (one per verdict, so they sum to `quic_gate_loss_queue` plus `quic_gate_loss_ignored`, and the `lt_2x` to `ge_4x` buckets are the `queue` ones); then `sparse`, the verdicts judged with the peer's 25 ms acknowledgement delay taken off because no two packets near the loss were sent within 20 ms of each other, and `round`, those judged by the round minimum because no send near the loss was kept (each a subset of the buckets' total). Summed like `quic_gate_loss_<verdict>` |
 //! | `quic_gate_ended_queue_<bucket>` | paths that ended in the period after at least 20 gate verdicts, by the share of them passed as `queue`: `lt_10pct`, `lt_50pct`, `ge_50pct`. A path whose losses mostly read as a queue runs as plain Cubic, whether the queue is real or jitter |
 //! | `quic_carried_dark_episode_<label>` | the same, for the episodes of paths that carried data when the episode ended: a subset of `quic_dark_episode_<label>`, counted by the same decision |
 //! | `quic_dark_episode_<label>` | dark episodes on QUIC paths (`recycle::AckWatch`: packets outstanding, nothing acknowledged and nothing heard) by how they ended: `recovered_lt_5s`, `lt_10s`, `lt_30s`, `lt_120s`, `recovered_ge_120s`, `unrecovered` (the path closed, or nothing was outstanding any more), `cap_held` (the egress cap held this side's sends, so darkness could no longer be told), `closed_at_window` (the dark-path rule closed a path that carries data and has no UDP session, a native path). A path that carries no data, and since 0.2.159 a data path with a UDP session (`recycle::DARK_CLOSES_WITH_UDP`), is never closed by that rule, so its episodes run to their end (a data path with a UDP session counts the close the rule would have made in `quic_stall_would_close_dark`); read at the watch's 2 s ticks |
@@ -85,7 +86,9 @@ use super::QuicPathAge;
 use crate::transport::quic::path::{
     QuicInboundOutcome, QuicSendEvent, QuicSendResult, SendKind, stop_code,
 };
-use crate::transport::quic::recycle::loss_gate::{GATE_VERDICTS, VERDICT_LABELS, Verdict};
+use crate::transport::quic::recycle::loss_gate::{
+    ESTIMATE_LABELS, GATE_ESTIMATES, GATE_VERDICTS, VERDICT_LABELS, Verdict,
+};
 use crate::transport::quic::upgrade::policy::DataShare;
 
 /// The gauge's key, uploaded in every snapshot ([`QuicDataSnapshot::upload_keys`]).
@@ -657,6 +660,7 @@ pub(crate) struct QuicDataCounters {
     ack_wait_expired: [AtomicU64; ACK_WAIT_EXPIRED_LABELS.len()],
     late_end: [AtomicU64; ACK_WAIT_EXPIRED_LABELS.len()],
     late_end_judged: [AtomicU64; ACK_WAIT_EXPIRED_LABELS.len()],
+    gate_estimate: [AtomicU64; GATE_ESTIMATES],
     stall_closes: [AtomicU64; STALL_CLOSE_LABELS.len()],
     stall_would_close: [AtomicU64; STALL_CLOSE_LABELS.len()],
     pipe_source: [AtomicU64; PIPE_SOURCE_LABELS.len()],
@@ -701,6 +705,7 @@ impl QuicDataCounters {
             ack_wait_expired: std::array::from_fn(|_| zero()),
             late_end: std::array::from_fn(|_| zero()),
             late_end_judged: std::array::from_fn(|_| zero()),
+            gate_estimate: std::array::from_fn(|_| zero()),
             stall_closes: std::array::from_fn(|_| zero()),
             stall_would_close: std::array::from_fn(|_| zero()),
             pipe_source: std::array::from_fn(|_| zero()),
@@ -962,6 +967,16 @@ impl QuicDataCounters {
         }
     }
 
+    /// A path's loss gate judged `delta` more losses by their queue estimate,
+    /// in the order of `loss_gate::ESTIMATE_LABELS`, since its last report.
+    pub(crate) fn record_gate_estimates(&self, delta: [u64; GATE_ESTIMATES]) {
+        for (i, n) in delta.into_iter().enumerate() {
+            if n != 0 {
+                self.gate_estimate[i].fetch_add(n, Ordering::Relaxed);
+            }
+        }
+    }
+
     /// A path was up for `ms` more milliseconds (`recycle::PathReport`).
     pub(crate) fn record_path_time(&self, ms: u64) {
         self.path_ms.fetch_add(ms, Ordering::Relaxed);
@@ -1146,6 +1161,7 @@ impl QuicDataCounters {
             ack_wait_expired: self.ack_wait_expired.iter().map(get).collect(),
             late_end: self.late_end.iter().map(get).collect(),
             late_end_judged: self.late_end_judged.iter().map(get).collect(),
+            gate_estimate: self.gate_estimate.iter().map(get).collect(),
             stall_closes: self.stall_closes.iter().map(get).collect(),
             stall_would_close: self.stall_would_close.iter().map(get).collect(),
             pipe_source: self.pipe_source.iter().map(get).collect(),
@@ -1288,6 +1304,10 @@ pub struct QuicDataSnapshot {
     /// `ACK_WAIT_EXPIRED_LABELS`: the denominator of `late_end`.
     #[serde(default)]
     pub late_end_judged: Vec<u64>,
+    /// The queue estimates behind the gate's `queue` and `ignored` verdicts,
+    /// by `loss_gate::ESTIMATE_LABELS`.
+    #[serde(default)]
+    pub gate_estimate: Vec<u64>,
 }
 
 impl QuicDataSnapshot {
@@ -1361,6 +1381,7 @@ impl QuicDataSnapshot {
             short_dropped,
             late_end,
             late_end_judged,
+            gate_estimate,
         } = self;
         let mut keys = Vec::new();
         let mut family = |prefix: &'static str, labels: Vec<String>, values: Vec<u64>| {
@@ -1530,6 +1551,11 @@ impl QuicDataSnapshot {
                 .collect(),
             late_end_judged.clone(),
         );
+        family(
+            "quic_gate_est_",
+            ESTIMATE_LABELS.iter().map(|l| l.to_string()).collect(),
+            gate_estimate.clone(),
+        );
         for (key, value) in [
             ("quic_enabled_data_paths", *data_enabled),
             (LIVE_DATA_PATHS, *data_paths),
@@ -1650,6 +1676,7 @@ impl QuicDataSnapshot {
             short_dropped,
             late_end,
             late_end_judged,
+            gate_estimate,
         } = self;
         let any = |values: &[u64]| values.iter().any(|n| *n != 0);
         any(sends)
@@ -1672,6 +1699,7 @@ impl QuicDataSnapshot {
             || any(short_dropped)
             || any(late_end)
             || any(late_end_judged)
+            || any(gate_estimate)
             || [
                 *data_enabled,
                 *sends_opened,

@@ -45,6 +45,50 @@
 //! minimum, so its overflow losses read as random and the flow kept up to a
 //! fifth of what it sent being dropped (e5b-9 lab).
 //!
+//! ## Delayed acknowledgements
+//!
+//! An RTT sample is the time from send to acknowledgement, so it includes
+//! however long the peer held the acknowledgement. A quinn peer acknowledges
+//! at once when a second ack-eliciting packet is pending, or one arrives out
+//! of order, and otherwise when its `max_ack_delay` timer fires
+//! ([`MAX_ACK_DELAY`], 25 ms). quinn's controller interface does not pass the
+//! delay the peer reports. A lone packet's sample can so be 25 ms over the
+//! path's RTT, more than the threshold on any path under 250 ms, and on
+//! sparse traffic every loss read as a queue (#6183: 96% of losses on a
+//! simulated path sending one packet a second).
+//!
+//! Of two consecutive packets that arrive within `max_ack_delay` of each
+//! other, the peer acknowledged at least one at once: if the first was still
+//! pending when the second arrived, the second made two; if it was not, it
+//! was acknowledged as the second of two (its timer cannot have fired before
+//! the next packet came). So when the packets near a loss include two sent
+//! within [`PAIR_GAP`] of each other, a pair, their smallest RTT holds no
+//! acknowledgement delay and is used as measured. When they include no pair,
+//! [`MAX_ACK_DELAY`] is taken off it: a lower bound on the queue. Such a
+//! connection sent no two packets within 20 ms of each other around the
+//! loss, so it is application-limited, not building the queue; the loss
+//! share ceiling and persistent congestion still apply to it.
+//!
+//! ## The minimum RTT
+//!
+//! The minimum is the smallest sample over the last [`MIN_RTT_WINDOW`]
+//! (30 s). A minimum kept for the connection's life made a later rise of the
+//! base RTT (a route change, or a daily shift) read as a queue on every loss
+//! for the rest of the connection, which can live for hours (#6183: a 14 ms
+//! rise on a 126 ms path turned 99% of losses into `queue`).
+//!
+//! A windowed minimum can absorb a queue that stands for the whole window.
+//! It cannot absorb Cubic's own: a Cubic cut lowers the window by 30%, so the
+//! trough of each sawtooth is about 30% of the round trip below its peak,
+//! against a threshold of 10%, and at Freenet's windows (a 1 MB/s cap and
+//! RTTs up to 800 ms) an epoch is under about 10 s, a third of the window. A
+//! queue another sender holds constant for 30 s or more is absorbed: losses
+//! into it then read as random, and the loss-share ceiling and persistent
+//! congestion are what bound the gate there, as on a queue shallower than the
+//! threshold (`a_standing_queue_longer_than_the_window_is_bounded_by_the_share`
+//! in the tests). BBR keeps a 10 s minimum because it drains the queue every
+//! 10 s to measure it; this gate does not, so its window is longer.
+//!
 //! # What this does to other traffic
 //!
 //! On a drop-tail queue deeper than the threshold, an overflow loss comes
@@ -66,11 +110,10 @@
 //! Every verdict is counted per connection ([`GateVerdicts`]) and reported
 //! node-wide by the path's report as `quic_gate_loss_<verdict>`, with
 //! `quic_gate_ended_queue_<bucket>` counting ended paths by the share of
-//! their losses passed as a queue (`transport::metrics::quic_data`).
-//!
-//! The minimum RTT is never forgotten. If a route grows longer the estimate
-//! reads the extra delay as a queue and every loss is passed: the controller
-//! falls back to plain Cubic, the behaviour before this gate.
+//! their losses passed as a queue (`transport::metrics::quic_data`). The
+//! queue estimate behind each `queue` and `ignored` verdict is counted too,
+//! as a multiple of the threshold, with whether it was judged from samples no
+//! pair vouched for or from the round minimum (`quic_gate_est_<label>`).
 
 use std::any::Any;
 use std::collections::VecDeque;
@@ -124,6 +167,26 @@ const SEND_BUCKETS: usize = 32;
 
 /// The shortest span of send times one bucket covers.
 const BUCKET_MIN: Duration = Duration::from_millis(1);
+
+/// How long an RTT sample can stand as the minimum. Long enough that Cubic's
+/// own sawtooth cannot be absorbed into it (each cut lowers the window, and
+/// so the queue, by 30%, and at Freenet's windows a Cubic epoch is under
+/// about 10 s), short enough that a path whose base RTT rose is judged by
+/// its new base within a minute (see the module docs).
+pub(crate) const MIN_RTT_WINDOW: Duration = Duration::from_secs(30);
+
+/// The minimum is kept per slot of this length within [`MIN_RTT_WINDOW`].
+const MIN_RTT_SLOT: Duration = Duration::from_secs(5);
+
+/// The most a peer holds an acknowledgement for a lone packet: its
+/// `max_ack_delay` transport parameter. Every Freenet peer runs quinn's
+/// default (`quic::config` sets none).
+pub(crate) const MAX_ACK_DELAY: Duration = Duration::from_millis(25);
+
+/// Two packets sent within this of each other are a pair: the peer
+/// acknowledges at least one of them at once (see the module docs). Less
+/// than [`MAX_ACK_DELAY`] by a margin for jitter between their arrivals.
+pub(crate) const PAIR_GAP: Duration = Duration::from_millis(20);
 
 /// The queue delay at which a loss counts as congestion on a path whose
 /// minimum RTT is `min_rtt`.
@@ -186,46 +249,212 @@ pub(crate) const VERDICT_LABELS: [&str; GATE_VERDICTS] = [
 /// The number of verdicts.
 pub(crate) const GATE_VERDICTS: usize = 6;
 
-/// A connection's congestion events by the gate's verdict, since the
-/// connection started. Shared by the gate and its clones (quinn's
-/// `Connection::congestion_state`), so the path's report reads the live
-/// counts (`recycle::PathReport`, `quic_gate_loss_<verdict>`).
+/// The labels of the queue-estimate counts (`quic_gate_est_<label>`), in
+/// counter order: the estimate behind each `queue` and `ignored` verdict as
+/// a multiple of the threshold (`lt_0_25x` to `ge_4x`, one bucket per
+/// verdict, so they sum to those two verdicts; `lt_2x`, `lt_4x` and `ge_4x` are exactly
+/// the `queue` ones), then `sparse` (judged with [`MAX_ACK_DELAY`] taken
+/// off, no pair near) and `round` (judged by the round minimum, no span
+/// near), each a subset of the buckets' total.
+pub(crate) const ESTIMATE_LABELS: [&str; GATE_ESTIMATES] = [
+    "lt_0_25x", "lt_0_5x", "lt_1x", "lt_2x", "lt_4x", "ge_4x", "sparse", "round",
+];
+
+/// The number of queue-estimate counts.
+pub(crate) const GATE_ESTIMATES: usize = 8;
+
+/// The upper bounds (exclusive) of the ratio buckets in [`ESTIMATE_LABELS`];
+/// the last bucket has none.
+const ESTIMATE_BOUNDS: [f64; 5] = [0.25, 0.5, 1.0, 2.0, 4.0];
+const ESTIMATE_SPARSE: usize = ESTIMATE_BOUNDS.len() + 1;
+const ESTIMATE_ROUND: usize = ESTIMATE_SPARSE + 1;
+const _: () = assert!(ESTIMATE_ROUND + 1 == GATE_ESTIMATES);
+
+/// The number of counters [`GateVerdicts::read`] returns: the verdicts, then
+/// the queue-estimate counts.
+pub(crate) const GATE_COUNTERS: usize = GATE_VERDICTS + GATE_ESTIMATES;
+
+/// The ratio bucket of an estimate.
+pub(crate) fn estimate_bucket(ratio: f64) -> usize {
+    ESTIMATE_BOUNDS
+        .iter()
+        .position(|bound| ratio < *bound)
+        .unwrap_or(ESTIMATE_BOUNDS.len())
+}
+
+/// A connection's congestion events by the gate's verdict, and the queue
+/// estimates behind them, since the connection started. Shared by the gate
+/// and its clones (quinn's `Connection::congestion_state`), so the path's
+/// report reads the live counts (`recycle::PathReport`,
+/// `quic_gate_loss_<verdict>`, `quic_gate_est_<label>`).
 #[derive(Debug, Default)]
-pub(crate) struct GateVerdicts([AtomicU64; GATE_VERDICTS]);
+pub(crate) struct GateVerdicts([AtomicU64; GATE_COUNTERS]);
 
 impl GateVerdicts {
-    fn record(&self, verdict: Verdict) {
+    fn record(&self, verdict: Verdict, estimate: Option<Estimate>) {
         self.0[verdict.index()].fetch_add(1, Ordering::Relaxed);
+        if let Some(estimate) = estimate {
+            let at = |i: usize| &self.0[GATE_VERDICTS + i];
+            at(estimate_bucket(estimate.ratio)).fetch_add(1, Ordering::Relaxed);
+            if estimate.sparse {
+                at(ESTIMATE_SPARSE).fetch_add(1, Ordering::Relaxed);
+            }
+            if estimate.round {
+                at(ESTIMATE_ROUND).fetch_add(1, Ordering::Relaxed);
+            }
+        }
     }
 
-    /// The counts so far, in the order of [`Verdict::ALL`].
-    pub(crate) fn read(&self) -> [u64; GATE_VERDICTS] {
+    /// The counts so far: the verdicts in the order of [`Verdict::ALL`], then
+    /// the estimates in the order of [`ESTIMATE_LABELS`].
+    pub(crate) fn read(&self) -> [u64; GATE_COUNTERS] {
         std::array::from_fn(|i| self.0[i].load(Ordering::Relaxed))
     }
+}
+
+/// A window of the smallest RTT samples: the minimum over the last
+/// [`MIN_RTT_WINDOW`], kept as the minimum of each [`MIN_RTT_SLOT`]. The
+/// newest slot is always kept, so a connection with no sample for longer than
+/// the window keeps its last minimum instead of losing it.
+#[derive(Debug, Clone, Default)]
+struct MinWindow {
+    /// (start, smallest sample since), oldest first.
+    slots: VecDeque<(Instant, Duration)>,
+}
+
+impl MinWindow {
+    fn update(&mut self, now: Instant, sample: Duration) {
+        match self.slots.back_mut() {
+            Some((start, min)) if now.saturating_duration_since(*start) < MIN_RTT_SLOT => {
+                *min = (*min).min(sample);
+            }
+            _ => self.slots.push_back((now, sample)),
+        }
+        while self.slots.len() > 1
+            && self
+                .slots
+                .front()
+                .is_some_and(|(start, _)| now.saturating_duration_since(*start) >= MIN_RTT_WINDOW)
+        {
+            self.slots.pop_front();
+        }
+    }
+
+    fn get(&self) -> Option<Duration> {
+        self.slots.iter().map(|(_, min)| *min).min()
+    }
+}
+
+/// The smallest RTT of the packets sent in one span of send times.
+#[derive(Debug, Clone, Copy)]
+struct Span {
+    start: Instant,
+    end: Instant,
+    /// The smallest RTT of the packets acknowledged from this span.
+    rtt: Duration,
+    /// The first and last send times among them.
+    first: Instant,
+    last: Instant,
+    /// Two of them were sent within [`PAIR_GAP`] of each other, so the
+    /// smallest RTT here holds no delayed acknowledgement (see the module
+    /// docs).
+    paired: bool,
+    /// The first packet of this span was sent within [`PAIR_GAP`] of the last
+    /// one of the span before: the two together are a pair.
+    pairs_prev: bool,
+}
+
+impl Span {
+    fn new(sent: Instant, width: Duration, sample: Duration, prev: Option<&Span>) -> Self {
+        Self {
+            start: sent,
+            end: sent + width,
+            rtt: sample,
+            first: sent,
+            last: sent,
+            paired: false,
+            pairs_prev: prev.is_some_and(|p| sent.saturating_duration_since(p.last) < PAIR_GAP),
+        }
+    }
+
+    fn add(&mut self, sent: Instant, sample: Duration) {
+        let gap = if sent < self.first {
+            self.first - sent
+        } else if sent > self.last {
+            sent - self.last
+        } else {
+            (sent - self.first).min(self.last - sent)
+        };
+        self.paired |= gap < PAIR_GAP;
+        self.first = self.first.min(sent);
+        self.last = self.last.max(sent);
+        self.rtt = self.rtt.min(sample);
+    }
+}
+
+/// The smallest RTT of some packets, and whether two of them were a pair
+/// (sent within [`PAIR_GAP`] of each other).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Near {
+    rtt: Duration,
+    paired: bool,
+}
+
+impl Near {
+    fn with(self, other: Near) -> Near {
+        Near {
+            rtt: self.rtt.min(other.rtt),
+            paired: self.paired || other.paired,
+        }
+    }
+
+    /// The RTT with the peer's acknowledgement delay taken out: as measured
+    /// when a pair vouches for it, else less the most the peer may have held
+    /// the acknowledgement ([`MAX_ACK_DELAY`]).
+    fn without_ack_delay(self) -> Duration {
+        if self.paired {
+            self.rtt
+        } else {
+            self.rtt.saturating_sub(MAX_ACK_DELAY)
+        }
+    }
+}
+
+/// What a verdict on a loss was judged from, for telemetry
+/// ([`GateVerdicts`]): the queue estimate against the threshold, and where
+/// the estimate came from.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Estimate {
+    /// The queue estimate over the threshold.
+    pub(crate) ratio: f64,
+    /// No pair vouched for the samples, so [`MAX_ACK_DELAY`] was taken off.
+    pub(crate) sparse: bool,
+    /// No span near the lost packet was kept, so the round minimum judged.
+    pub(crate) round: bool,
 }
 
 /// The gate's state, apart from the controller it wraps.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct GateState {
-    min_rtt: Option<Duration>,
+    min_rtt: MinWindow,
     srtt: Option<Duration>,
-    round_min: Option<Duration>,
-    last_round_min: Option<Duration>,
+    round_min: Option<Near>,
+    last_round_min: Option<Near>,
     round_start: Option<Instant>,
     round_acked: u64,
     round_lost: u64,
     share: f64,
     /// The smallest RTT of the packets sent in each recent span of send
-    /// times: (start, end, smallest RTT), oldest first. In `queue_at` a span
-    /// covers up to the next span's start, but at most a smoothed RTT past
-    /// its own end. With the quarter-RTT neighbour window that lets a span
-    /// judge a lost packet sent up to about 1.25 smoothed RTTs after the
-    /// span's end (1.4 after its start), so after a longer idle gap a span
-    /// from before the gap does not judge a loss after it. Ending each span at its own
-    /// end instead left gaps between spans that a lost packet's neighbours
-    /// often fell into: 8 MiB at 5% loss with 30 ms of jitter at 300 ms took
-    /// over 15 s in 7 of 46 lab runs, against 2 of 32 with this rule.
-    sends: VecDeque<(Instant, Instant, Duration)>,
+    /// times, oldest first. In `queue_at` a span covers up to the next span's
+    /// start, but at most a smoothed RTT past its own end. With the
+    /// quarter-RTT neighbour window that lets a span judge a lost packet sent
+    /// up to about 1.25 smoothed RTTs after the span's end (1.4 after its
+    /// start), so after a longer idle gap a span from before the gap does not
+    /// judge a loss after it. Ending each span at its own end instead left
+    /// gaps between spans that a lost packet's neighbours often fell into:
+    /// 8 MiB at 5% loss with 30 ms of jitter at 300 ms took over 15 s in 7 of
+    /// 46 lab runs, against 2 of 32 with this rule.
+    sends: VecDeque<Span>,
     /// Losses passed to the inner controller, and ignored.
     pub(crate) passed: u64,
     pub(crate) ignored: u64,
@@ -236,12 +465,16 @@ impl GateState {
     /// RTT `srtt`.
     pub(crate) fn on_ack(&mut self, now: Instant, sent: Instant, bytes: u64, srtt: Duration) {
         let sample = now.saturating_duration_since(sent);
-        self.min_rtt = Some(self.min_rtt.map_or(sample, |m| m.min(sample)));
+        self.min_rtt.update(now, sample);
         self.srtt = Some(srtt);
         self.roll(now);
-        self.round_min = Some(self.round_min.map_or(sample, |m| m.min(sample)));
+        let paired = self.record_send(sent, sample);
+        let near = Near {
+            rtt: sample,
+            paired,
+        };
+        self.round_min = Some(self.round_min.map_or(near, |m| m.with(near)));
         self.round_acked += bytes;
-        self.record_send(sent, sample);
     }
 
     /// A loss of `lost_bytes`, the last of them sent at `sent`; returns
@@ -253,78 +486,127 @@ impl GateState {
         lost_bytes: u64,
         persistent: bool,
     ) -> Verdict {
+        self.on_loss_judged(now, sent, lost_bytes, persistent).0
+    }
+
+    /// [`Self::on_loss`], with what the verdict was judged from when it was
+    /// judged by the queue (`Queue` or `Ignored`).
+    pub(crate) fn on_loss_judged(
+        &mut self,
+        now: Instant,
+        sent: Instant,
+        lost_bytes: u64,
+        persistent: bool,
+    ) -> (Verdict, Option<Estimate>) {
         self.roll(now);
         self.round_lost += lost_bytes;
-        let verdict = self.judge(sent, lost_bytes, persistent);
-        if verdict == Verdict::Ignored {
+        let judged = self.judge(sent, lost_bytes, persistent);
+        if judged.0 == Verdict::Ignored {
             self.ignored += 1;
         } else {
             self.passed += 1;
         }
-        verdict
+        judged
+    }
+
+    /// The smallest RTT over the last [`MIN_RTT_WINDOW`].
+    pub(crate) fn min_rtt(&self) -> Option<Duration> {
+        self.min_rtt.get()
     }
 
     /// The queue the path shows: the smallest RTT sample over this round and
-    /// the last, less the smallest sample seen.
+    /// the last, without the peer's acknowledgement delay, less the minimum
+    /// RTT.
     pub(crate) fn queue(&self) -> Option<Duration> {
-        let recent = match (self.round_min, self.last_round_min) {
-            (Some(a), Some(b)) => Some(a.min(b)),
+        Some(
+            self.near_round()?
+                .without_ack_delay()
+                .saturating_sub(self.min_rtt()?),
+        )
+    }
+
+    fn near_round(&self) -> Option<Near> {
+        match (self.round_min, self.last_round_min) {
+            (Some(a), Some(b)) => Some(a.with(b)),
             (a, b) => a.or(b),
-        };
-        Some(recent?.saturating_sub(self.min_rtt?))
+        }
     }
 
     /// The queue around `sent`: the smallest RTT of the packets sent near it
-    /// (see the module docs), less the smallest sample seen. `None` when no
-    /// span near it is kept.
+    /// (see the module docs), without the peer's acknowledgement delay, less
+    /// the minimum RTT. `None` when no span near it is kept.
     pub(crate) fn queue_at(&self, sent: Instant) -> Option<Duration> {
-        let window = (self.srtt? / NEAR_WINDOW_FRACTION).max(NEAR_WINDOW_MIN);
-        let (from, to) = (sent.checked_sub(window).unwrap_or(sent), sent + window);
-        let mut near: Option<Duration> = None;
+        Some(
+            self.near_at(sent)?
+                .without_ack_delay()
+                .saturating_sub(self.min_rtt()?),
+        )
+    }
+
+    fn near_at(&self, sent: Instant) -> Option<Near> {
         let srtt = self.srtt?;
-        for (i, &(start, end, rtt)) in self.sends.iter().enumerate() {
+        let window = (srtt / NEAR_WINDOW_FRACTION).max(NEAR_WINDOW_MIN);
+        let (from, to) = (sent.checked_sub(window).unwrap_or(sent), sent + window);
+        let mut near: Option<Near> = None;
+        let mut prev_near = false;
+        for (i, span) in self.sends.iter().enumerate() {
             // A span covers up to the next one, but never more than a
             // smoothed RTT past its own end. With the neighbour window, a
             // loss sent up to about 1.25 smoothed RTTs after the span's end
             // can still be judged by it, so it does not reach across a
             // longer idle gap.
-            let reach = end + srtt;
+            let reach = span.end + srtt;
             let end = self
                 .sends
                 .get(i + 1)
-                .map_or(reach, |&(next, _, _)| next.min(reach));
-            if start <= to && end > from {
-                near = Some(near.map_or(rtt, |m| m.min(rtt)));
+                .map_or(reach, |next| next.start.min(reach));
+            let is_near = span.start <= to && end > from;
+            if is_near {
+                let this = Near {
+                    rtt: span.rtt,
+                    paired: span.paired || (span.pairs_prev && prev_near),
+                };
+                near = Some(near.map_or(this, |n| n.with(this)));
             }
+            prev_near = is_near;
         }
-        Some(near?.saturating_sub(self.min_rtt?))
+        near
     }
 
-    /// Keep `sample` as the RTT of a packet sent at `sent`.
-    fn record_send(&mut self, sent: Instant, sample: Duration) {
+    /// Keep `sample` as the RTT of a packet sent at `sent`; returns whether
+    /// the span it went to holds a pair.
+    fn record_send(&mut self, sent: Instant, sample: Duration) -> bool {
         let width = self
             .srtt
             .map_or(BUCKET_MIN, |srtt| (srtt / 8).max(BUCKET_MIN));
         match self.sends.back_mut() {
-            Some((start, end, min)) if sent >= *start && sent < *end => {
-                *min = (*min).min(sample);
+            Some(span) if sent >= span.start && sent < span.end => {
+                span.add(sent, sample);
+                span.paired
             }
-            Some((start, _, _)) if sent < *start => {
+            Some(span) if sent < span.start => {
                 // Acknowledged out of order: the span it was sent in, if kept.
-                if let Some((_, _, min)) = self
+                match self
                     .sends
                     .iter_mut()
                     .rev()
-                    .find(|(s, e, _)| *s <= sent && sent < *e)
+                    .find(|s| s.start <= sent && sent < s.end)
                 {
-                    *min = (*min).min(sample);
+                    Some(span) => {
+                        span.add(sent, sample);
+                        span.paired
+                    }
+                    None => false,
                 }
             }
             _ => {
                 if self.sends.len() == SEND_BUCKETS {
                     self.sends.pop_front();
                 }
-                self.sends.push_back((sent, sent + width, sample));
+                let span = Span::new(sent, width, sample, self.sends.back());
+                let paired = span.pairs_prev;
+                self.sends.push_back(span);
+                paired
             }
         }
     }
@@ -335,25 +617,41 @@ impl GateState {
         self.share
     }
 
-    fn judge(&self, sent: Instant, lost_bytes: u64, persistent: bool) -> Verdict {
+    fn judge(
+        &self,
+        sent: Instant,
+        lost_bytes: u64,
+        persistent: bool,
+    ) -> (Verdict, Option<Estimate>) {
         if persistent {
-            return Verdict::Persistent;
+            return (Verdict::Persistent, None);
         }
         if lost_bytes == 0 {
-            return Verdict::Ecn;
+            return (Verdict::Ecn, None);
         }
         if self.share >= LOSS_SHARE_CEILING {
-            return Verdict::LossShare;
+            return (Verdict::LossShare, None);
         }
-        let queue = self.queue_at(sent).or_else(|| self.queue());
-        let (Some(queue), Some(min_rtt)) = (queue, self.min_rtt) else {
-            return Verdict::NoSample;
+        let (near, round) = match self.near_at(sent) {
+            Some(near) => (Some(near), false),
+            None => (self.near_round(), true),
         };
-        if queue >= queue_threshold(min_rtt) {
+        let (Some(near), Some(min_rtt)) = (near, self.min_rtt()) else {
+            return (Verdict::NoSample, None);
+        };
+        let queue = near.without_ack_delay().saturating_sub(min_rtt);
+        let threshold = queue_threshold(min_rtt);
+        let estimate = Estimate {
+            ratio: queue.as_secs_f64() / threshold.as_secs_f64(),
+            sparse: !near.paired,
+            round,
+        };
+        let verdict = if queue >= threshold {
             Verdict::Queue
         } else {
             Verdict::Ignored
-        }
+        };
+        (verdict, Some(estimate))
     }
 
     /// Start a new round once a smoothed RTT has passed since this one began.
@@ -447,10 +745,10 @@ impl Controller for LossGate {
         is_persistent_congestion: bool,
         lost_bytes: u64,
     ) {
-        let verdict = self
-            .state
-            .on_loss(now, sent, lost_bytes, is_persistent_congestion);
-        self.verdicts.record(verdict);
+        let (verdict, estimate) =
+            self.state
+                .on_loss_judged(now, sent, lost_bytes, is_persistent_congestion);
+        self.verdicts.record(verdict, estimate);
         if verdict != Verdict::Ignored {
             self.inner
                 .on_congestion_event(now, sent, is_persistent_congestion, lost_bytes);
