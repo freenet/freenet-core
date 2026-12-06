@@ -696,10 +696,56 @@ async fn connect_request_naming_another_key_closes_the_connection() {
     assert!(!h.mgr.addr_by_pub_key.contains_key(&first));
 }
 
+/// A ConnectRequest that carries the connection's own address next to another
+/// key is what a relay forwards for a joiner whose address it recorded as its
+/// own. It is not the peer naming itself: the request is dropped, and the
+/// connection keeps its key and stays open.
+#[tokio::test]
+async fn relayed_connect_request_carrying_the_relays_address_keeps_the_connection() {
+    let mut h = Harness::new("conn-identity-relayed-own-addr").await;
+    let relay: SocketAddr = "203.0.113.142:4411".parse().unwrap();
+    let (bound, other) = (key(), key());
+
+    h.accept(relay).await;
+    h.connect_request(relay, PeerKeyLocation::with_unknown_addr(bound.clone()))
+        .await;
+    assert_eq!(h.mgr.connections[&relay].pub_key(), Some(&bound));
+
+    h.refused_connect_request(relay, PeerKeyLocation::new(other.clone(), relay))
+        .await;
+    let unspecified: SocketAddr = "0.0.0.0:1".parse().unwrap();
+    h.refused_connect_request(relay, PeerKeyLocation::new(other.clone(), unspecified))
+        .await;
+
+    assert!(
+        h.mgr.connections.contains_key(&relay),
+        "the connection stays open"
+    );
+    assert_eq!(h.mgr.connections[&relay].pub_key(), Some(&bound));
+    assert!(!h.mgr.addr_by_pub_key.contains_key(&other));
+}
+
+/// A peer naming itself with its own known address and the key already bound
+/// to the connection is accepted as before.
+#[tokio::test]
+async fn known_addr_connect_request_with_the_bound_key_is_passed_on() {
+    let mut h = Harness::new("conn-identity-known-addr-same-key").await;
+    let remote: SocketAddr = "203.0.113.143:4412".parse().unwrap();
+    let peer = key();
+
+    h.accept(remote).await;
+    h.connect_request(remote, PeerKeyLocation::with_unknown_addr(peer.clone()))
+        .await;
+    h.connect_request(remote, PeerKeyLocation::new(peer.clone(), remote))
+        .await;
+    assert!(h.mgr.connections.contains_key(&remote));
+}
+
 /// A ConnectRequest whose joiner address is given as the connection's own
-/// remote address counts `connect_request_known_addr` alongside its kind; one
-/// whose joiner address is another known address is not an identity claim
-/// for this connection and counts nothing.
+/// remote address counts `connect_request_known_addr` and is not an identity
+/// claim: a joiner never knows its own address, so it came from a relay. It
+/// binds nothing and, naming a key the connection does not have, is dropped.
+/// One whose joiner address is another known address counts nothing.
 #[tokio::test]
 async fn connect_request_with_known_addr_counts_known_addr() {
     let mut h = Harness::new("conn-identity-known-addr").await;
@@ -715,15 +761,10 @@ async fn connect_request_with_known_addr_counts_known_addr() {
         "a forwarded request is not a claim"
     );
 
-    h.connect_request(remote, PeerKeyLocation::new(key(), remote))
+    h.refused_connect_request(remote, PeerKeyLocation::new(key(), remote))
         .await;
-    assert_eq!(
-        seen(remote),
-        vec![
-            ConnIdentity::SetConnectRequest,
-            ConnIdentity::ConnectRequestKnownAddr
-        ]
-    );
+    assert_eq!(seen(remote), vec![ConnIdentity::ConnectRequestKnownAddr]);
+    assert_eq!(h.mgr.connections[&remote].pub_key(), None, "nothing bound");
 }
 
 /// A ConnectPeer for an unidentified connection sets its key.
@@ -3314,11 +3355,12 @@ async fn a_transient_dial_keeps_its_reservation() {
     );
 }
 
-/// A ConnectRequest giving the connection's own address counts
-/// `connect_request_known_addr` when it replaces a quiet holder, as on every
-/// other outcome.
+/// A ConnectRequest giving the connection's own address is not a claim, so
+/// it does not replace a quiet holder of the key it names: it is counted as
+/// `connect_request_known_addr` and dropped. The same request with an
+/// unknown address does replace it.
 #[tokio::test]
-async fn connect_request_replacing_a_quiet_holder_counts_known_addr() {
+async fn only_an_unknown_addr_connect_request_replaces_a_quiet_holder() {
     let mut h = Harness::new("conn-identity-request-quiet-known").await;
     let old: SocketAddr = "198.51.100.48:6001".parse().unwrap();
     let new: SocketAddr = "198.51.100.48:6002".parse().unwrap();
@@ -3328,11 +3370,14 @@ async fn connect_request_replacing_a_quiet_holder_counts_known_addr() {
     let clock = h.dial_with_receipt(old, &peer).await;
     h.accept(new).await;
     clock.go_quiet(identity::HOLD_WINDOW + Duration::from_secs(1));
-    h.connect_request(new, PeerKeyLocation::new(peer.clone(), new))
+    h.refused_connect_request(new, PeerKeyLocation::new(peer.clone(), new))
         .await;
-
-    assert!(!h.mgr.connections.contains_key(&old), "premise: replaced");
+    assert!(h.mgr.connections.contains_key(&old), "not replaced");
     assert!(seen(new).contains(&ConnIdentity::ConnectRequestKnownAddr));
+
+    h.connect_request(new, PeerKeyLocation::with_unknown_addr(peer.clone()))
+        .await;
+    assert!(!h.mgr.connections.contains_key(&old), "replaced");
 }
 
 /// A claim waiting behind a holder that is heard from is counted as a long
@@ -6735,7 +6780,7 @@ async fn a_native_join_swapped_back_in_after_promotion_is_given_its_key() {
 }
 
 /// A native join's ConnectRequest naming its proven key is passed on; one
-/// naming any other key closes the connection.
+/// in which it names any other key closes the connection.
 #[tokio::test]
 async fn a_native_joins_connect_request_must_name_its_proven_key() {
     let mut h = Harness::new("native-join-request").await;
@@ -6747,7 +6792,7 @@ async fn a_native_joins_connect_request_must_name_its_proven_key() {
         .await;
     assert!(h.mgr.connections.contains_key(&honest));
     native_join(&mut h, liar, &other).await;
-    h.refused_connect_request(liar, PeerKeyLocation::new(joiner, liar))
+    h.refused_connect_request(liar, PeerKeyLocation::with_unknown_addr(joiner))
         .await;
     assert!(!h.mgr.connections.contains_key(&liar), "closed");
 }
