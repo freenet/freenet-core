@@ -1522,7 +1522,10 @@ pub(crate) fn clear_update_failures_at(dir: &std::path::Path) {
 //     token refills within ~10 min.
 //   * A runaway loop is bounded to ~1 token per [`GITHUB_POLL_REFILL_SECS`] once
 //     the initial capacity drains, i.e. ~6 GitHub calls/hour/node PER PATH
-//     regardless of restart rate. (The per-target-version install-failure gate
+//     regardless of restart rate, except across a backwards clock step of more
+//     than [`GITHUB_POLL_REFILL_SECS`] (600 s): a stamp further ahead than that
+//     is dropped and the bucket starts full (#5974), see
+//     `try_consume_github_poll_at`. (The per-target-version install-failure gate
 //     normally stops the failed-install loop well before then.)
 
 /// Maximum number of GitHub release polls (per path) in a burst before the
@@ -1587,7 +1590,11 @@ fn github_poll_bucket_step(
     // rewound timestamp and grant refill credit for time that already elapsed
     // before the rewind. Anchoring on `max(now, prev)` makes the bucket measure
     // elapsed only from the highest timestamp ever seen, so a clock that dips and
-    // recovers yields zero net credit.
+    // recovers yields zero net credit. That holds only for a dip of up to 600 s:
+    // `try_consume_github_poll_at` drops a stamp more than 600 s ahead of `now`
+    // before this step runs (#5974), so a clock more than 600 s behind the
+    // stored stamp (including a reboot that comes up that far behind) gets a
+    // fresh full bucket.
     let stored_unix = match prev {
         Some(s) => now_unix.max(s.updated_unix),
         None => now_unix,
@@ -1658,7 +1665,8 @@ pub(crate) fn try_consume_github_poll_at(dir: &std::path::Path, file: &str, now_
         // A stamp more than one refill interval ahead is not a clock that is
         // a little off: refilling from it could take years (#5974). Treat it
         // as absent, which grants nothing deleting the file would not. The
-        // cooldown and budget records treat future times the same way.
+        // cooldown and budget records apply the same idea, but with their own
+        // thresholds (their caps), not this 600 s one.
         BucketRead::Present(s)
             if s.updated_unix > now_unix.saturating_add(GITHUB_POLL_REFILL_SECS as u64) =>
         {
@@ -3976,6 +3984,69 @@ mod tests {
             }
             assert!(!try_consume_github_poll_at(dir, file, now), "{file}");
         }
+    }
+
+    #[test]
+    fn a_poll_bucket_just_over_one_refill_ahead_is_reset() {
+        // One second past the threshold: reset to a full bucket dated now.
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let now = 31_000_000u64;
+        let refill = GITHUB_POLL_REFILL_SECS as u64;
+        write_github_poll_bucket_at(
+            dir,
+            NODE_POLL_BUCKET_FILE,
+            &GithubPollBucket {
+                tokens: 0.0,
+                updated_unix: now + refill + 1,
+            },
+        )
+        .unwrap();
+        assert!(try_consume_github_poll_at(dir, NODE_POLL_BUCKET_FILE, now));
+        assert_eq!(
+            read_github_poll_bucket_at(dir, NODE_POLL_BUCKET_FILE),
+            BucketRead::Present(GithubPollBucket {
+                tokens: GITHUB_POLL_BUCKET_CAPACITY - 1.0,
+                updated_unix: now,
+            })
+        );
+    }
+
+    #[test]
+    fn a_dip_of_more_than_one_refill_then_recovery_allows_at_most_two_bursts() {
+        // Documents the allowance #5974 adds: a backwards step of more than 600 s
+        // resets the bucket (up to capacity polls at the dip), and the return to
+        // the original time adds at most the refill for the dip's width, capped
+        // at capacity. Never more than 2 * capacity in total, and the limit
+        // holds again right after.
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let t = 40_000_000u64;
+        let cap = GITHUB_POLL_BUCKET_CAPACITY as u64;
+        let refill = GITHUB_POLL_REFILL_SECS as u64;
+        for _ in 0..cap {
+            assert!(try_consume_github_poll_at(dir, NODE_POLL_BUCKET_FILE, t));
+        }
+        assert!(!try_consume_github_poll_at(dir, NODE_POLL_BUCKET_FILE, t));
+
+        // Dip by far more than one refill: a fresh bucket's worth is allowed.
+        let dip = t - 100 * refill;
+        let mut allowed = 0;
+        while try_consume_github_poll_at(dir, NODE_POLL_BUCKET_FILE, dip) {
+            allowed += 1;
+            assert!(allowed <= cap, "more than capacity at the dip");
+        }
+        assert_eq!(allowed, cap);
+
+        // Return to t: the bucket is dated `dip`, so the 100 refills of elapsed
+        // time cap out at capacity.
+        let mut back = 0;
+        while try_consume_github_poll_at(dir, NODE_POLL_BUCKET_FILE, t) {
+            back += 1;
+            assert!(back <= cap, "more than capacity on return");
+        }
+        assert_eq!(back, cap);
+        assert!(!try_consume_github_poll_at(dir, NODE_POLL_BUCKET_FILE, t));
     }
 
     #[test]

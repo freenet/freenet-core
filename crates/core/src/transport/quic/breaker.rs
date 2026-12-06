@@ -215,9 +215,9 @@
 //!   and a new one.** The clean exit reads the marker and then removes it, so
 //!   a newer node arming between the two can lose its marker and then run
 //!   unprotected.
-//! - **A panic in the update-check task counts as clean.** The run then ends
-//!   `Ok` (exit 0, as before this change), and the breaker follows the exit
-//!   code.
+//! - **A panic in the update-check task counts as clean.** The run then
+//!   ends in an error that exits 1 (#5974), which the breaker treats as clean
+//!   because the fault is not QUIC's, so it does not turn QUIC off.
 //! - **A trip that cannot be written repeats** at the next start, with QUIC
 //!   off throughout. A marker that cannot be armed lets QUIC run with a WARN.
 //! - **QUIC turned off right after a crash, then back on later**, trips at

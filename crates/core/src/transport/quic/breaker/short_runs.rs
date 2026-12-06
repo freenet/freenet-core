@@ -45,7 +45,7 @@
 //!   ([`super::quic_breaker_clean_exit`]). The clean exit is the update exit
 //!   (code 42 from `run_network_node`) and a Ctrl+C. An abort or a kill does
 //!   not reach it. A panic in the update-check task does, as in the exit rule: the run
-//!   then ends `Ok`. The Ctrl+C path is untested in a real process on Windows:
+//!   then ends in an error that exits 1, counted as clean (#5974). The Ctrl+C path is untested in a real process on Windows:
 //!   a test would have to send the console event, which can reach the runner.
 //! - **Marked** by the panic hook on the first panic attributed to QUIC code,
 //!   but only while the marker is still this run's: after [`SHORT_RUN`] the
