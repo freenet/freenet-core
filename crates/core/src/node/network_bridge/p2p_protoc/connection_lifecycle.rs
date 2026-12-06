@@ -3286,32 +3286,47 @@ impl P2pConnManager {
         handshake_commands: &HandshakeCommandSender,
     ) -> anyhow::Result<EventResult> {
         match event {
-            Some(ConnEvent::InboundMessage(mut inbound)) => {
+            Some(ConnEvent::InboundMessage(inbound)) => {
                 let tx = *inbound.msg.id();
 
                 if let Some(remote_addr) = inbound.remote_addr {
                     if let Some(sender_peer) = extract_sender_from_message(&inbound.msg) {
-                        // Try to get known address, fall back to remote_addr if unknown
+                        // The joiner's address, if known.
                         let sender_addr = KnownPeerKeyLocation::try_from(&sender_peer)
                             .ok()
                             .map(|k| k.socket_addr());
-                        if sender_addr.map(|a| a == remote_addr).unwrap_or(false)
-                            || sender_addr.map(|a| a.ip().is_unspecified()).unwrap_or(true)
-                        {
-                            // A sender given with an unspecified address gets
-                            // the connection's remote address.
-                            if sender_addr.is_some_and(|a| a.ip().is_unspecified()) {
-                                if let Some(sender_mut) =
-                                    extract_sender_from_message_mut(&mut inbound.msg)
-                                {
-                                    if sender_mut
-                                        .socket_addr()
-                                        .is_none_or(|a| a.ip().is_unspecified())
-                                    {
-                                        sender_mut.set_addr(remote_addr);
-                                    }
-                                }
+                        // Only a request whose joiner address is unknown is
+                        // the connection naming itself: a joiner never knows
+                        // its own address, and a relay fills it in before
+                        // forwarding. A known address that equals this
+                        // connection's, or is unspecified, came from further
+                        // back, so it neither binds nor closes the connection.
+                        // An unspecified address is never valid here and is
+                        // dropped; one equal to this connection's is passed on
+                        // only if it names the key the connection has.
+                        let own_or_unspecified_addr = sender_addr
+                            .is_some_and(|a| a == remote_addr || a.ip().is_unspecified());
+                        if own_or_unspecified_addr {
+                            TRANSPORT_METRICS.record_conn_identity(
+                                remote_addr,
+                                ConnIdentity::ConnectRequestKnownAddr,
+                            );
+                            let passes = sender_addr == Some(remote_addr)
+                                && self.connections.get(&remote_addr).is_some_and(|entry| {
+                                    entry.pub_key() == Some(sender_peer.pub_key())
+                                });
+                            if !passes {
+                                tracing::debug!(
+                                    remote = %remote_addr,
+                                    named = %sender_peer.pub_key(),
+                                    %tx,
+                                    "ConnectRequest gives this connection's address \
+                                     for another key, or an unspecified address; \
+                                     dropping the request"
+                                );
+                                return Ok(EventResult::Continue);
                             }
+                        } else if sender_addr.is_none() {
                             // The peer names itself. A connection without an
                             // identity is bound to the named key; one that has
                             // an identity keeps it.
@@ -3323,14 +3338,6 @@ impl P2pConnManager {
                             );
                             if let Some(kind) = identity_kind(&outcome, CONNECT_REQUEST_KINDS) {
                                 TRANSPORT_METRICS.record_conn_identity(remote_addr, kind);
-                            }
-                            if sender_addr == Some(remote_addr)
-                                && outcome != BindOutcome::NoConnection
-                            {
-                                TRANSPORT_METRICS.record_conn_identity(
-                                    remote_addr,
-                                    ConnIdentity::ConnectRequestKnownAddr,
-                                );
                             }
                             match outcome {
                                 BindOutcome::Bound => {

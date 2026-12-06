@@ -4910,25 +4910,6 @@ fn extract_sender_from_message(msg: &NetMessage) -> Option<PeerKeyLocation> {
     }
 }
 
-fn extract_sender_from_message_mut(msg: &mut NetMessage) -> Option<&mut PeerKeyLocation> {
-    match msg {
-        NetMessage::V1(msg_v1) => match msg_v1 {
-            // All operations now use hop-by-hop routing via upstream_addr in operation state.
-            // No sender/target is embedded in messages - routing is determined by transport layer.
-            NetMessageV1::Connect(_)
-            | NetMessageV1::Get(_)
-            | NetMessageV1::Put(_)
-            | NetMessageV1::Update(_)
-            | NetMessageV1::Subscribe(_) => None,
-            NetMessageV1::Aborted(_)
-            | NetMessageV1::NeighborHosting { .. }
-            | NetMessageV1::InterestSync { .. }
-            | NetMessageV1::ReadyState { .. }
-            | NetMessageV1::SubscribeHint(_) => None,
-        },
-    }
-}
-
 // TODO: add testing for the network loop, now it should be possible to do since we don't depend upon having real connections
 
 /// Records, when dropped, how long the event loop spent on one event
