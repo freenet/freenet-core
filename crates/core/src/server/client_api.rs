@@ -318,6 +318,14 @@ pub struct HttpClientApi {
     /// opened with each grant. Shared (same `Arc`) with the router's
     /// `Extension`; the WebSocket router gets it from `server.rs`.
     app_grants: app_grants::AppGrantState,
+    /// The webapp cache's node identity, filled by `set_op_manager` so the
+    /// gateway's fetches and the node's GET driver name the same node when they
+    /// share a progress cell (`util::get_progress`).
+    webapp_node_key: Arc<std::sync::OnceLock<crate::util::get_progress::NodeKey>>,
+    /// The cache the router's handlers use, for the test that checks the node
+    /// and the gateway name the same node.
+    #[cfg(test)]
+    webapp_cache: path_handlers::WebappCache,
 }
 
 /// Set `HostedMode(false)` on a request that has no `HostedMode`; keep one set
@@ -385,6 +393,9 @@ impl HttpClientApi {
         let (proxy_request_sender, request_to_server) = mpsc::channel(1);
 
         let config = Config::new(localhost, webapp_cache_dir);
+        let webapp_node_key = config.webapp_cache.node_key_handle();
+        #[cfg(test)]
+        let webapp_cache_for_test = config.webapp_cache.clone();
 
         // Per-node route to the executor for the hosted-mode export endpoint.
         // The SAME handle is injected as a request `Extension` (read by the
@@ -483,6 +494,9 @@ impl HttpClientApi {
                 response_channels: HashMap::new(),
                 export_op_manager,
                 app_grants,
+                webapp_node_key,
+                #[cfg(test)]
+                webapp_cache: webapp_cache_for_test,
             },
             router,
         )
@@ -1520,6 +1534,14 @@ impl ClientEventsProxy for HttpClientApi {
         // out of the public `ClientEventsProxy` signature; downcast it here.
         if let Some(op_manager) = op_manager.downcast_ref::<Arc<crate::node::OpManager>>() {
             self.export_op_manager.set(op_manager);
+            // Write-once like the export handle; a repeat is the same node.
+            if self
+                .webapp_node_key
+                .set(crate::util::get_progress::NodeKey::of(op_manager))
+                .is_err()
+            {
+                tracing::debug!("webapp node key already set; ignoring repeat wiring");
+            }
         } else {
             tracing::error!(
                 "HttpClientApi::set_op_manager called with a non-OpManager argument; \
@@ -1534,12 +1556,37 @@ mod tests {
     use super::*;
     use freenet_stdlib::client_api::ClientRequest;
 
+    /// The gateway's fetches and the node's GET driver share a progress cell by
+    /// naming the same node. The node names itself to the server when it wires
+    /// its `OpManager` in; until then the server has no identity to register
+    /// under.
+    #[tokio::test]
+    async fn the_node_names_itself_to_the_gateway_when_it_wires_its_op_manager() {
+        use crate::client_events::ClientEventsProxy;
+        use crate::util::get_progress::NodeKey;
+        let (api, _router) = HttpClientApi::as_router(&"127.0.0.1:0".parse().unwrap());
+        assert!(api.webapp_node_key.get().is_none(), "unwired at first");
+        let (op_manager, _rx, _peers, _guards, _store) =
+            crate::operations::route_attempt::driver_test_support::op_manager_with_peers_and_store(
+                "gateway-node-key",
+                0,
+            )
+            .await;
+        api.set_op_manager(&op_manager);
+        // The key the router's own cache registers fetches under is the one
+        // `start_client_get` scopes the driver with (`NodeKey::of(&op_manager)`).
+        assert_eq!(
+            api.webapp_cache.node_key_for_test(),
+            Some(NodeKey::of(&op_manager))
+        );
+    }
+
     /// The HTTP handlers register a transient client with the node and send a
     /// `Disconnect` after waiting on it. Hyper drops the handler future when
     /// the browser aborts the load, which used to skip that `Disconnect`, so
     /// the response channel (and the subscription under the client id) leaked.
     /// Drives the real `HttpClientApi` and drops the handler mid-wait.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn aborted_handler_still_releases_its_client() {
         use crate::client_events::ClientEventsProxy;
         let (mut api, _router) = HttpClientApi::as_router(&"127.0.0.1:0".parse().unwrap());
@@ -1577,10 +1624,34 @@ mod tests {
             handler.abort();
             assert!(handler.await.unwrap_err().is_cancelled());
 
-            let last = tokio::time::timeout(std::time::Duration::from_secs(5), api.recv())
-                .await
-                .expect("an aborted handler must still send Disconnect")
-                .expect("recv must not fail");
+            // The presence query's client is released by the dropped handler at
+            // once. A contract fetch is shared and outlives the handler that
+            // started it (#6639), so its client is released when the fetch
+            // ends: here, at the stall timeout with nothing arriving, and not
+            // before.
+            let aborted_at = tokio::time::Instant::now();
+            let wait = if presence_query {
+                std::time::Duration::from_secs(5)
+            } else {
+                std::time::Duration::from_secs(40)
+            };
+            let last = loop {
+                let msg = tokio::time::timeout(wait, api.recv())
+                    .await
+                    .expect("an aborted handler must still release its client")
+                    .expect("recv must not fail");
+                // The fetch carries on after the handler: its Get still follows.
+                if matches!(*msg.request, ClientRequest::Disconnect { .. }) {
+                    break msg;
+                }
+            };
+            if !presence_query {
+                assert!(
+                    aborted_at.elapsed() >= std::time::Duration::from_secs(25),
+                    "a shared fetch must keep its client until it ends, released after {:?}",
+                    aborted_at.elapsed()
+                );
+            }
             assert!(matches!(*last.request, ClientRequest::Disconnect { .. }));
             assert!(
                 api.response_channels.is_empty(),

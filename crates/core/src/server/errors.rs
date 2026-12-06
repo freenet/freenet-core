@@ -4,7 +4,7 @@ use freenet_stdlib::client_api::{ErrorKind, RequestError};
 use freenet_stdlib::prelude::ContractInstanceId;
 use std::fmt::{Display, Formatter};
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(super) enum WebSocketApiError {
     /// Something went wrong when calling the user repo.
     InvalidParam {
@@ -128,7 +128,7 @@ impl IntoResponse for WebSocketApiError {
                     | ErrorKind::ChannelClosed
                     | ErrorKind::TransportProtocolDisconnect
                     | ErrorKind::NodeUnavailable
-                    // The 30s GET fetch wrapper elapsed — the canonical #3472
+                    // The GET fetch stalled or hit its ceiling — the canonical #3472
                     // transient case. Synthesized by handle_get_response.
                     | ErrorKind::RequestError(RequestError::Timeout)
             }

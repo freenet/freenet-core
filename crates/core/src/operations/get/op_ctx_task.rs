@@ -222,6 +222,10 @@ pub static RELAY_GET_STREAMING_FORWARD_COUNT: std::sync::atomic::AtomicUsize =
 pub(crate) async fn start_client_get(
     op_manager: Arc<OpManager>,
     client_tx: Transaction,
+    // The client the GET serves. If it is an HTTP gateway fetch, the driver's
+    // stream-progress reports go to that fetch's progress cell
+    // (`util::get_progress`), so the gateway's wait follows its own GET (#6639).
+    client_id: crate::client_events::ClientId,
     instance_id: ContractInstanceId,
     return_contract_code: bool,
     subscribe: bool,
@@ -261,20 +265,25 @@ pub(crate) async fn start_client_get(
         Some(g) => g,
         None => return Err(OpError::NodeShuttingDown),
     };
+    let node_key = crate::util::get_progress::NodeKey::of(&op_manager);
     GlobalExecutor::spawn(async move {
         let _inflight_guard = inflight_guard;
         // Lets the streaming phases extend this op's shutdown-drain
         // deadline as they make progress (#5838, `note_client_op_progress`).
         let drain = _inflight_guard.drain_handle();
-        crate::node::with_client_op_drain(
-            drain,
-            run_client_get(
-                op_manager,
-                client_tx,
-                instance_id,
-                return_contract_code,
-                subscribe,
-                blocking_subscribe,
+        crate::util::get_progress::with_progress_scope(
+            node_key,
+            client_id,
+            crate::node::with_client_op_drain(
+                drain,
+                run_client_get(
+                    op_manager,
+                    client_tx,
+                    instance_id,
+                    return_contract_code,
+                    subscribe,
+                    blocking_subscribe,
+                ),
             ),
         )
         .await;
@@ -2874,9 +2883,18 @@ async fn assemble_and_cache_stream(
         }
     };
 
+    // Publish fragment growth so the HTTP gateway can keep a web-contract
+    // request waiting while this stream is still arriving (#6639).
+    let progress = crate::util::get_progress::AssemblyProgress::for_current_scope();
     let bytes = match assemble_noting_progress(
         handle.assemble(),
-        || handle.received_fragments(),
+        || {
+            let received = handle.received_fragments();
+            if let Some(progress) = &progress {
+                progress.observe(received);
+            }
+            received
+        },
         handle.fragment_gap_limit(),
     )
     .await
@@ -4669,9 +4687,17 @@ async fn fetch_remote_code_once_with_deadline(
                     total_fragments: None,
                 });
             }
+            // The WASM download of a cold GET is part of the gateway's wait.
+            let progress = crate::util::get_progress::AssemblyProgress::for_current_scope();
             let assemble_fut = assemble_noting_progress(
                 handle.assemble(),
-                || handle.received_fragments(),
+                || {
+                    let received = handle.received_fragments();
+                    if let Some(progress) = &progress {
+                        progress.observe(received);
+                    }
+                    received
+                },
                 handle.fragment_gap_limit(),
             );
             let assembled_result = if let Some(deadline) = relay_deadline {
@@ -4901,9 +4927,18 @@ async fn assemble_code_hash_stream_payload_with_deadline(
             return Err(failure);
         }
     };
+    // Publish fragment growth for a client GET's HTTP waiter (#6639); a no-op
+    // on relay tasks, which serve no client.
+    let progress = crate::util::get_progress::AssemblyProgress::for_current_scope();
     let assemble_fut = assemble_noting_progress(
         handle.assemble(),
-        || handle.received_fragments(),
+        || {
+            let received = handle.received_fragments();
+            if let Some(progress) = &progress {
+                progress.observe(received);
+            }
+            received
+        },
         handle.fragment_gap_limit(),
     );
     let assembled_result = if let Some(deadline) = relay_deadline {
@@ -9451,7 +9486,7 @@ mod tests {
         let compact: String = body.split_whitespace().collect();
         assert!(
             compact.contains(
-                "assemble_noting_progress(handle.assemble(),||handle.received_fragments(),handle.fragment_gap_limit(),)"
+                "assemble_noting_progress(handle.assemble(),||{letreceived=handle.received_fragments();ifletSome(progress)=&progress{progress.observe(received);}received},handle.fragment_gap_limit(),)"
             ) && body.contains(".await"),
             "assemble_and_cache_stream must await stream assembly, noting \
              progress against the stream's own gap limit"
@@ -11390,6 +11425,27 @@ mod tests {
         assert!(
             body.contains("AttemptOrigin::Relay"),
             "the relay GET recorder must count as a relay route event"
+        );
+    }
+
+    /// `start_client_get` is where a gateway fetch's cell reaches the driver.
+    /// Driving it end to end needs a whole network, so pin the one thing that
+    /// can be silently dropped: the driver runs inside `with_progress_scope`
+    /// for the client's id.
+    #[test]
+    fn start_client_get_scopes_the_driver_to_the_clients_progress_cell() {
+        let src = production_source();
+        let body = extract_fn_body(src, "pub(crate) async fn start_client_get(");
+        let compact: String = body.split_whitespace().collect();
+        assert!(
+            compact.contains("with_progress_scope(node_key,client_id,"),
+            "start_client_get must run the driver inside with_progress_scope(node_key, client_id, ..) \
+             or the gateway's wait cannot see the GET's progress (#6639)"
+        );
+        assert!(
+            compact.find("with_progress_scope(").unwrap()
+                < compact.find("with_client_op_drain(").unwrap(),
+            "the progress scope must wrap the drain scope and the driver"
         );
     }
 
@@ -19027,6 +19083,248 @@ mod code_hash_first_get_tests {
             handle.is_cancelled(),
             "assemble_and_cache_stream must cancel handle on assembly error"
         );
+    }
+
+    /// The real GET driver reports a streamed assembly's progress to the
+    /// gateway fetch's cell (#6639). This is the link the gateway's wait
+    /// depends on; a broken one silently reverts it to a fixed 30 s with every
+    /// other test green.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_scoped_get_stream_advances_the_gateway_fetchs_cell() {
+        use crate::transport::peer_connection::streaming_buffer::FRAGMENT_PAYLOAD_SIZE;
+        use crate::util::get_progress::{NodeKey, ProgressRegistration, with_progress_scope};
+        let (op_manager, _rx, peers, _guards, _store) =
+            op_manager_with_peers_and_store("get-progress-wiring", 1).await;
+        let peer_addr = peers[0].socket_addr().unwrap();
+        let (_c, key, _code) = clean_contract(93);
+        let client = crate::client_events::ClientId::next();
+        let node = NodeKey::of(&op_manager);
+        let registration = ProgressRegistration::register(node, client).unwrap();
+
+        let payload = GetCodeHashStreamingPayload {
+            key,
+            state: WrappedState::new(vec![7u8; FRAGMENT_PAYLOAD_SIZE * 3]),
+            params: Parameters::from(vec![93]),
+        };
+        let bytes = bincode::serialize(&payload).unwrap();
+        let chunks: Vec<bytes::Bytes> = bytes
+            .chunks(FRAGMENT_PAYLOAD_SIZE)
+            .map(bytes::Bytes::copy_from_slice)
+            .collect();
+        assert!(chunks.len() >= 3);
+        let sid = StreamId::next();
+        let handle = crate::transport::peer_connection::streaming::StreamHandle::new(
+            sid,
+            bytes.len() as u64,
+        );
+        op_manager
+            .orphan_stream_registry()
+            .register_test_orphan(peer_addr, sid, handle.clone());
+
+        let assembly = {
+            let op_manager = op_manager.clone();
+            tokio::spawn(with_progress_scope(node, client, async move {
+                assemble_code_hash_stream_payload(&op_manager, peer_addr, sid, key, key.id())
+                    .await
+                    .map(|(payload, _)| payload.key)
+            }))
+        };
+
+        // Idle before the first fragment: nothing moves the cell.
+        let begun = registration.cell().last_progress();
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        assert_eq!(registration.cell().last_progress(), begun);
+
+        let mut last = begun;
+        for (n, chunk) in chunks.iter().enumerate() {
+            handle.push_fragment(n as u32 + 1, chunk.clone()).unwrap();
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            // The final fragment completes the assembly before the next
+            // once-a-second sample, so only the earlier ones are observed.
+            if n + 1 < chunks.len() {
+                let now = registration.cell().last_progress();
+                assert!(now > last, "fragment {} must advance the cell", n + 1);
+                last = now;
+            }
+        }
+        let done = assembly.await.unwrap();
+        assert!(done.is_ok(), "{done:?}");
+    }
+
+    /// Pushes `count` fragments into `handle` two seconds apart and asserts each
+    /// one moves the gateway fetch's cell. The caller keeps the stream short of
+    /// complete, so none of these is the final fragment.
+    async fn fragments_advance_the_cell(
+        registration: &crate::util::get_progress::ProgressRegistration,
+        handle: &crate::transport::peer_connection::streaming::StreamHandle,
+        count: u32,
+    ) {
+        use crate::transport::peer_connection::streaming_buffer::FRAGMENT_PAYLOAD_SIZE;
+        let begun = registration.cell().last_progress();
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        assert_eq!(
+            registration.cell().last_progress(),
+            begun,
+            "nothing before the first fragment"
+        );
+        let mut last = begun;
+        for n in 1..=count {
+            handle
+                .push_fragment(n, bytes::Bytes::from(vec![5u8; FRAGMENT_PAYLOAD_SIZE]))
+                .unwrap();
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            let now = registration.cell().last_progress();
+            assert!(now > last, "fragment {n} must advance the cell");
+            last = now;
+        }
+    }
+
+    /// The main state stream (`assemble_and_cache_stream`, the originator's
+    /// GET of a contract's state) reports to the gateway fetch's cell. Without
+    /// this report a web contract's state transfer is judged by the 30 s stall
+    /// timer alone.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_scoped_state_stream_advances_the_gateway_fetchs_cell() {
+        use crate::transport::peer_connection::streaming_buffer::FRAGMENT_PAYLOAD_SIZE;
+        use crate::util::get_progress::{NodeKey, ProgressRegistration, with_progress_scope};
+        let (op_manager, _rx, peers, _guards, _store) =
+            op_manager_with_peers_and_store("get-progress-state-stream", 1).await;
+        let peer_addr = peers[0].socket_addr().unwrap();
+        let (_c, key, _code) = clean_contract(95);
+        let client = crate::client_events::ClientId::next();
+        let node = NodeKey::of(&op_manager);
+        let registration = ProgressRegistration::register(node, client).unwrap();
+
+        let sid = StreamId::next();
+        let handle = crate::transport::peer_connection::streaming::StreamHandle::new(
+            sid,
+            (FRAGMENT_PAYLOAD_SIZE * 8) as u64,
+        );
+        op_manager
+            .orphan_stream_registry()
+            .register_test_orphan(peer_addr, sid, handle.clone());
+        let assembly = {
+            let op_manager = op_manager.clone();
+            tokio::spawn(with_progress_scope(node, client, async move {
+                assemble_and_cache_stream(
+                    &op_manager,
+                    peer_addr,
+                    sid,
+                    key,
+                    key.id(),
+                    false,
+                    crate::ring::HostingCause::ClientGet,
+                )
+                .await
+                .map(|_| ())
+            }))
+        };
+
+        fragments_advance_the_cell(&registration, &handle, 4).await;
+
+        handle.cancel();
+        let ended = tokio::time::timeout(std::time::Duration::from_secs(120), assembly)
+            .await
+            .expect("a cancelled stream ends the assembly")
+            .unwrap();
+        assert!(ended.is_err(), "the stream never completed: {ended:?}");
+    }
+
+    /// The remote WASM download of a cold GET (`FetchCode`, answered with a
+    /// `CodeResponseStreaming`) reports to the gateway fetch's cell too: it is
+    /// the largest single transfer of a web contract's fetch.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_scoped_remote_code_stream_advances_the_gateway_fetchs_cell() {
+        use crate::transport::peer_connection::streaming_buffer::FRAGMENT_PAYLOAD_SIZE;
+        use crate::util::get_progress::{NodeKey, ProgressRegistration, with_progress_scope};
+        let (op_manager, mut rx, peers, _guards, _store) =
+            op_manager_with_peers_and_store("get-progress-code-stream", 1).await;
+        let peer_addr = peers[0].socket_addr().unwrap();
+        let (_c, key, _code) = clean_contract(96);
+        let code_hash = *key.code_hash();
+        let client = crate::client_events::ClientId::next();
+        let node = NodeKey::of(&op_manager);
+        let registration = ProgressRegistration::register(node, client).unwrap();
+
+        let fetch = {
+            let op_manager = op_manager.clone();
+            tokio::spawn(with_progress_scope(node, client, async move {
+                fetch_remote_code_once_with_deadline(&op_manager, peer_addr, code_hash, None)
+                    .await
+                    .map(|_| ())
+            }))
+        };
+        // Answer the FetchCode with a streaming header for a stream that stays
+        // incomplete.
+        let mut held_open = Vec::new();
+        let (callback, msg, _) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let item = rx.recv().await.expect("channel open");
+                if matches!(
+                    item.1,
+                    NetMessage::V1(NetMessageV1::Get(GetMsg::FetchCode { .. }))
+                ) {
+                    return item;
+                }
+                held_open.push(item.0);
+            }
+        })
+        .await
+        .expect("FetchCode dispatched");
+        let sid = StreamId::next();
+        let total = (FRAGMENT_PAYLOAD_SIZE * 8) as u64;
+        let handle = crate::transport::peer_connection::streaming::StreamHandle::new(sid, total);
+        op_manager
+            .orphan_stream_registry()
+            .register_test_orphan(peer_addr, sid, handle.clone());
+        callback
+            .send(crate::node::WaiterReply::Reply(NetMessage::from(
+                GetMsg::CodeResponseStreaming {
+                    id: *crate::message::MessageStats::id(&msg),
+                    code_hash,
+                    stream_id: sid,
+                    total_size: total,
+                },
+            )))
+            .await
+            .expect("deliver the streaming header");
+
+        fragments_advance_the_cell(&registration, &handle, 4).await;
+
+        handle.cancel();
+        let ended = tokio::time::timeout(std::time::Duration::from_secs(120), fetch)
+            .await
+            .expect("a cancelled stream ends the download")
+            .unwrap();
+        assert!(ended.is_err(), "the stream never completed: {ended:?}");
+    }
+
+    /// A relay, a sub-operation or another client's GET runs without a scope and
+    /// must not move a gateway fetch's cell.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn an_unscoped_get_stream_does_not_move_a_gateway_fetchs_cell() {
+        use crate::util::get_progress::{NodeKey, ProgressRegistration};
+        let (op_manager, _rx, peers, _guards, _store) =
+            op_manager_with_peers_and_store("get-progress-no-scope", 1).await;
+        let peer_addr = peers[0].socket_addr().unwrap();
+        let (_c, key, _code) = clean_contract(94);
+        let registration = ProgressRegistration::register(
+            NodeKey::of(&op_manager),
+            crate::client_events::ClientId::next(),
+        )
+        .unwrap();
+        let begun = registration.cell().last_progress();
+        let sid = StreamId::next();
+        let handle = crate::transport::peer_connection::streaming::StreamHandle::new(sid, 4096);
+        op_manager
+            .orphan_stream_registry()
+            .register_test_orphan(peer_addr, sid, handle.clone());
+        handle
+            .push_fragment(1, bytes::Bytes::from(vec![1u8; 1024]))
+            .unwrap();
+        let _inactive =
+            assemble_code_hash_stream_payload(&op_manager, peer_addr, sid, key, key.id()).await;
+        assert_eq!(registration.cell().last_progress(), begun);
     }
 
     /// Regression test: when code-hash stream assembly fails (e.g., inactivity
