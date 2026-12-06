@@ -234,6 +234,7 @@ pub(crate) enum EndObservations {
     Receive {
         longest_gap: Option<Duration>,
         announce_wait: Duration,
+        throttled: bool,
     },
     /// Nothing more (tests).
     #[default]
@@ -356,12 +357,15 @@ impl TransferWatch {
                 })
             }
             TransferDirection::Receive => {
-                let (longest_gap, announce_wait) = match observed {
+                let (longest_gap, announce_wait, throttled) = match observed {
                     EndObservations::Receive {
                         longest_gap,
                         announce_wait,
-                    } => (longest_gap, announce_wait),
-                    EndObservations::Send { .. } | EndObservations::None => (None, Duration::ZERO),
+                        throttled,
+                    } => (longest_gap, announce_wait, throttled),
+                    EndObservations::Send { .. } | EndObservations::None => {
+                        (None, Duration::ZERO, false)
+                    }
                 };
                 QuicTransferSide::Receive(QuicReceiveDetail {
                     data_blocked_received: end
@@ -372,6 +376,7 @@ impl TransferWatch {
                         .saturating_sub(start.stream_data_blocked_received),
                     longest_gap_ms: longest_gap.map(ms64),
                     announce_wait_ms: ms64(announce_wait),
+                    throttled,
                 })
             }
         };
@@ -443,15 +448,29 @@ pub(crate) fn emit_completed(
 
 /// Emit a QUIC transfer's `transfer_failed`, with the large-transfer
 /// `detail` up to the failure.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_failed(
     stream_id: u64,
     peer_addr: SocketAddr,
     bytes: u64,
     reason: String,
     elapsed: Duration,
+    at_start: Option<PathFigures>,
+    at_end: Option<PathFigures>,
     detail: Option<Box<QuicTransferDetail>>,
     direction: TransferDirection,
 ) {
+    // A send's packets over the transfer, as on a completed one; a receive's
+    // would describe our sending, not this transfer.
+    let packets = match direction {
+        TransferDirection::Send => at_start.zip(at_end).map(|(start, end)| {
+            (
+                end.lost_packets.saturating_sub(start.lost_packets),
+                end.sent_packets.saturating_sub(start.sent_packets),
+            )
+        }),
+        TransferDirection::Receive => None,
+    };
     crate::transport::metrics::emit_transfer_failed_with_detail(
         stream_id,
         peer_addr,
@@ -460,6 +479,8 @@ pub(crate) fn emit_failed(
         u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
         direction,
         crate::tracing::TransferTransport::Quic,
+        packets.map(|(lost, _)| lost),
+        packets.map(|(_, sent)| sent),
         detail,
     );
 }
@@ -565,6 +586,7 @@ mod tests {
                 EndObservations::Receive {
                     longest_gap: Some(Duration::from_millis(820)),
                     announce_wait: Duration::from_millis(45),
+                    throttled: true,
                 },
             )
             .expect("end figures read");
@@ -576,6 +598,7 @@ mod tests {
                 stream_data_blocked_received: 8,
                 longest_gap_ms: Some(820),
                 announce_wait_ms: 45,
+                throttled: true,
             })
         );
     }

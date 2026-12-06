@@ -5926,6 +5926,8 @@ pub fn emit_transfer_failed(
         direction,
         transport,
         None,
+        None,
+        None,
     );
 }
 
@@ -5935,6 +5937,8 @@ pub fn emit_transfer_failed(
 pub(crate) struct FailedReport {
     pub(crate) bytes_transferred: u64,
     pub(crate) reason: String,
+    pub(crate) lost_packets: Option<u64>,
+    pub(crate) sent_packets: Option<u64>,
     pub(crate) quic: Option<Box<crate::tracing::QuicTransferDetail>>,
     pub(crate) direction: TransferDirection,
 }
@@ -5958,8 +5962,9 @@ pub(crate) fn failed_reports_of(stream_id: u64) -> Vec<FailedReport> {
     })
 }
 
-/// [`emit_transfer_failed`] for a QUIC transfer that may carry its detail
-/// (`quic`, at or above `QuicTransferDetail::MIN_BYTES`).
+/// [`emit_transfer_failed`] for a QUIC transfer: a send's packets lost and
+/// sent over the transfer, and the detail of one at or above
+/// `QuicTransferDetail::MIN_BYTES` (`quic`).
 #[allow(clippy::too_many_arguments)]
 pub fn emit_transfer_failed_with_detail(
     stream_id: u64,
@@ -5969,6 +5974,8 @@ pub fn emit_transfer_failed_with_detail(
     elapsed_ms: u64,
     direction: TransferDirection,
     transport: TransferTransport,
+    lost_packets: Option<u64>,
+    sent_packets: Option<u64>,
     quic: Option<Box<crate::tracing::QuicTransferDetail>>,
 ) {
     #[cfg(test)]
@@ -5980,6 +5987,8 @@ pub fn emit_transfer_failed_with_detail(
             FailedReport {
                 bytes_transferred,
                 reason: reason.clone(),
+                lost_packets,
+                sent_packets,
                 quic: quic.clone(),
                 direction,
             },
@@ -5995,6 +6004,8 @@ pub fn emit_transfer_failed_with_detail(
             elapsed_ms,
             direction,
             transport,
+            lost_packets,
+            sent_packets,
             quic,
             timestamp: crate::tracing::telemetry::current_timestamp_ms(),
         };

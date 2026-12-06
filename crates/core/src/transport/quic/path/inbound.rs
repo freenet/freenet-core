@@ -944,8 +944,14 @@ struct BodyReader<T: TimeSource> {
     /// uncharged message.
     age: Option<StreamAge>,
     /// The longest time between two reads that returned bytes, in
-    /// nanoseconds; `None` before the second.
+    /// nanoseconds, while the transfer is watched; `None` before the second.
     longest_gap: Option<u64>,
+    /// Where the current gap began: the watch's start, the last read that
+    /// returned bytes, or the end of an announce wait (a wait of this
+    /// stream's own is not the peer's). `None` while not watched.
+    gap_since: Option<u64>,
+    /// Our throttle was in force during one of the gaps.
+    throttled: bool,
     /// A watched (large) data stream's report: emitted as completed by
     /// [`Self::report_completed`], else as failed when the reader drops.
     report: Option<ReceiveReport>,
@@ -1021,6 +1027,8 @@ impl<T: TimeSource> BodyReader<T> {
             ticket: None,
             age: None,
             longest_gap: None,
+            gap_since: None,
+            throttled: false,
             report: None,
         }
     }
@@ -1116,10 +1124,19 @@ impl<T: TimeSource> BodyReader<T> {
         match read {
             Ok(Some(chunk)) => {
                 let now = self.time.now_nanos();
-                if self.progressed {
-                    let gap = now.saturating_sub(self.last_byte);
+                if let Some(since) = self.gap_since {
+                    let gap = now.saturating_sub(since);
                     self.longest_gap =
                         Some(self.longest_gap.map_or(gap, |longest| longest.max(gap)));
+                    if !self.throttled
+                        && self
+                            .meter
+                            .as_ref()
+                            .is_some_and(|meter| meter.throttled_after(since))
+                    {
+                        self.throttled = true;
+                    }
+                    self.gap_since = Some(now);
                 }
                 self.last_progress = now;
                 self.last_byte = now;
@@ -1486,13 +1503,22 @@ impl<T: TimeSource> BodyReader<T> {
     fn note_announce_wait(&mut self, nanos: u64) {
         if let Some(report) = &mut self.report {
             report.announce_wait = report.announce_wait.saturating_add(nanos);
+            self.gap_since = Some(self.time.now_nanos());
         }
+    }
+
+    /// Watch this stream (`report` is `Some` for a large one): its gaps are
+    /// counted from now.
+    fn watch(&mut self, report: Option<ReceiveReport>) {
+        self.gap_since = report.as_ref().map(|_| self.time.now_nanos());
+        self.report = report;
     }
 
     fn observations(&self, announce_wait: u64) -> super::transfer::EndObservations {
         super::transfer::EndObservations::Receive {
             longest_gap: self.longest_gap.map(Duration::from_nanos),
             announce_wait: Duration::from_nanos(announce_wait),
+            throttled: self.throttled,
         }
     }
 
@@ -1543,6 +1569,8 @@ impl<T: TimeSource> BodyReader<T> {
                 .reason
                 .unwrap_or_else(|| "QUIC receive: ended before it was read whole".into()),
             elapsed,
+            None,
+            None,
             detail,
             crate::tracing::TransferDirection::Receive,
         );
@@ -2907,7 +2935,7 @@ impl<T: TimeSource> Receiver<T> {
                 }
             }
         };
-        reader.report = self.watch_transfer(total, metadata.as_deref(), &header, started);
+        reader.watch(self.watch_transfer(total, metadata.as_deref(), &header, started));
         let arrival = InboundStreamArrival {
             stream_id,
             metadata,
@@ -3201,8 +3229,12 @@ impl<T: TimeSource> Receiver<T> {
             + (STREAM_ZSTD_LEN_PREFIX_BYTES as u64);
         let mut rechunker = Rechunker::new(uncompressed_len);
         // Wire bytes, as the sender's event counts a compressed stream.
-        reader.report =
-            self.watch_transfer(header.total_len(), metadata.as_deref(), &header, started);
+        reader.watch(self.watch_transfer(
+            header.total_len(),
+            metadata.as_deref(),
+            &header,
+            started,
+        ));
         let arrival = InboundStreamArrival {
             stream_id,
             metadata,

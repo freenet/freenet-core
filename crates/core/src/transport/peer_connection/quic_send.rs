@@ -268,6 +268,36 @@ impl<T: TimeSource> PathTransfer<T> {
         at_end: Option<PathFigures>,
         source_wait: Option<Duration>,
     ) -> OutboundStreamResult {
+        let remote_addr = self.remote_addr;
+        self.report_failed(outcome, at_end, source_wait, "");
+        Err(TransportError::OutboundStreamFailed(remote_addr))
+    }
+
+    /// The path gave up and the message goes on UDP: report a large
+    /// transfer's QUIC attempt as failed first, with its detail, so a hop
+    /// that spent its time failing on QUIC and then went through on UDP
+    /// shows why. The UDP send reports itself, under the same stream id. A
+    /// small one reports nothing here, as before: it has no detail, and
+    /// `transfer_failed` is not sampled, so every small fallback would add
+    /// an event. `at_end` is read only for a large one.
+    fn fell_back(
+        self,
+        outcome: &BoundedSend,
+        at_end: impl FnOnce() -> Option<PathFigures>,
+        source_wait: Option<Duration>,
+    ) {
+        if self.watch.is_some() {
+            self.report_failed(outcome, at_end(), source_wait, ", falling back to UDP");
+        }
+    }
+
+    fn report_failed(
+        self,
+        outcome: &BoundedSend,
+        at_end: Option<PathFigures>,
+        source_wait: Option<Duration>,
+        note: &str,
+    ) {
         let elapsed = self.elapsed();
         let detail = self
             .watch
@@ -275,13 +305,25 @@ impl<T: TimeSource> PathTransfer<T> {
         transfer::emit_failed(
             self.stream_id.0 as u64,
             self.remote_addr,
-            0,
-            format!("QUIC send: {outcome:?}"),
+            bytes_written(outcome, self.bytes),
+            format!("QUIC send: {outcome:?}{note}"),
             elapsed,
+            self.at_start,
+            at_end,
             detail,
             TransferDirection::Send,
         );
-        Err(TransportError::OutboundStreamFailed(self.remote_addr))
+    }
+}
+
+/// The bytes a failed send is known to have written: all of them when the
+/// whole message was written ([`BoundedSend::MaybeDelivered`]), none when no
+/// stream was opened. Otherwise the send stopped part way and the path does
+/// not count how far, so it reports 0 (the reason says which case).
+fn bytes_written(outcome: &BoundedSend, bytes: u64) -> u64 {
+    match outcome {
+        BoundedSend::Sent | BoundedSend::MaybeDelivered(_) => bytes,
+        BoundedSend::Failed(_) => 0,
     }
 }
 
@@ -369,6 +411,7 @@ pub(super) async fn send_large_short_with<T: TimeSource>(
         NextStep::Done => transfer.completed(route.path().figures(), None),
         NextStep::SendOnUdp => match udp {
             Some(udp) => {
+                transfer.fell_back(&outcome, || route.path().figures(), None);
                 let sent = udp.send_stream(stream_id, data, None, None, None).await;
                 charge_fallback_if_sent(&route, &outcome, bytes, &sent);
                 sent
@@ -495,6 +538,7 @@ pub(super) async fn send_stream_with<T: TimeSource>(
         }
         NextStep::SendOnUdp => match udp {
             Some(udp) => {
+                transfer.fell_back(&outcome, || route.path().figures(), None);
                 let sent = udp
                     .send_stream(stream_id, data, metadata, completion_tx, progress)
                     .await;
@@ -631,6 +675,7 @@ pub(super) async fn pipe_stream_with<T: TimeSource>(
         }
         NextStep::SendOnUdp => match udp {
             Some(udp) => {
+                transfer.fell_back(&outcome, || route.path().figures(), Some(source_wait));
                 let sent = udp
                     .pipe_stream(stream_id, inbound_handle, metadata, progress)
                     .await;

@@ -520,7 +520,8 @@ let a sample racing the snapshot produce rows with `ge_T > conns_sampled`.
 connection (owned by `RollingRttStatsHandle`) for the snapshot's
 cross-connection SRTT / min-RTT percentiles. A connection's snapshot SRTT may
 be an unloaded keep-alive value; for bufferbloat analysis use the per-transfer
-`final_srtt_ms` vs `min_rtt_ms` on `transfer_completed`. Same rule as the shadow
+`final_srtt_ms` vs `min_rtt_ms` on `transfer_completed` (and, for large QUIC
+transfers, `transfer_completed_large`). Same rule as the shadow
 registry: written from the recv loop, read only by telemetry, NEVER by the
 data path.
 
@@ -1504,8 +1505,8 @@ a test passes its own; tests read their own, never the global).
   budget_refused, queue_full, path_ended, no_udp_session, since a path with a
   UDP session sends those on UDP; stopped_other, invalid_frame and source_error
   can occur on either. A full native queue is native_short_queue_full, not a
-  drop. transfer_failed and
-  transfer_completed events carry `transport`: udp or quic.
+  drop. transfer_failed, transfer_completed and transfer_completed_large
+  events carry `transport`: udp or quic.
   quic_ack_wait_expired_<stream|short|control>: ack-wait expiries that
   counted as strikes (path::StrikeCheck), by kind; expected 0 on honest
   paths. quic_stall_close_<not_acknowledging|dark|credit_starved|

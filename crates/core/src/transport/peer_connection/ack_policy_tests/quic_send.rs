@@ -2069,6 +2069,55 @@ fn messages_the_pacer_refuses_go_on_udp_and_are_charged_to_it() {
     );
 }
 
+/// A large stream the path gives up on reports its QUIC attempt as
+/// `transfer_failed` with its detail before going on UDP, so the time spent
+/// failing on QUIC is not lost; the UDP send then completes under the same
+/// id. A small one that falls back reports no failure.
+#[test]
+fn a_large_fallback_reports_its_quic_attempt_first() {
+    run(
+        "quic-send-large-fallback",
+        QuicPathLimits::DEFAULT,
+        |mut rig| async move {
+            use crate::tracing::{QuicTransferDetail, QuicTransferSide, TransferDirection};
+            rig.route
+                .path()
+                .pace_with(Arc::new(RefusingPacer::default()));
+            let (large, small) = (StreamId::next(), StreamId::next());
+            for (id, len) in [
+                (large, QuicTransferDetail::MIN_BYTES as usize),
+                (small, 3000),
+            ] {
+                rig.e
+                    .conn
+                    .outbound_stream_with_id(id, bytes_of(len), None, None, None)
+                    .await;
+            }
+            rig.path.settle(Duration::from_secs(5)).await;
+            rig.collect_tasks().await;
+            let failed = crate::transport::metrics::failed_reports_of(large.0 as u64);
+            assert_eq!(failed.len(), 1, "{failed:?}");
+            let report = &failed[0];
+            assert_eq!(report.direction, TransferDirection::Send);
+            assert!(report.reason.ends_with("falling back to UDP"), "{report:?}");
+            assert!(report.sent_packets.is_some() && report.lost_packets.is_some());
+            assert!(matches!(
+                report.quic.as_ref().expect("a detail").side,
+                QuicTransferSide::Send(_)
+            ));
+            assert_eq!(
+                rig.udp_data().stream_bytes.len(),
+                QuicTransferDetail::MIN_BYTES as usize + 3000,
+                "both went on UDP"
+            );
+            assert!(
+                crate::transport::metrics::failed_reports_of(small.0 as u64).is_empty(),
+                "a small fallback reports no failure"
+            );
+        },
+    );
+}
+
 /// A Short past one packet that the pacer refuses after its stream opened is
 /// reset and goes on UDP whole, and the whole message is charged to the
 /// pacer: UDP put all of it on the wire, on top of what the QUIC writes before
@@ -2408,6 +2457,16 @@ fn a_large_quic_transfer_is_reported_at_both_ends_with_its_detail() {
     );
 }
 
+fn receive_packets(
+    reports: &[crate::transport::metrics::FailedReport],
+) -> (Option<u64>, Option<u64>) {
+    let receive = reports
+        .iter()
+        .find(|r| r.direction == crate::tracing::TransferDirection::Receive)
+        .expect("a receive report");
+    (receive.lost_packets, receive.sent_packets)
+}
+
 /// Push fragments `from..` of a QUIC-fed handle of `total` bytes: every
 /// fragment full but the last.
 fn push_fragments_from(handle: &StreamHandle, total: u64, from: u32) {
@@ -2539,6 +2598,15 @@ fn a_failed_large_transfer_is_reported_at_both_ends_with_its_detail() {
             assert!(
                 sent.source_wait_ms.is_some_and(|wait| wait >= 4_000),
                 "stalled on its source: {sent:?}"
+            );
+            assert!(
+                send.sent_packets.is_some_and(|sent| sent > 0) && send.lost_packets.is_some(),
+                "a send failure carries its packets: {send:?}"
+            );
+            assert_eq!(
+                receive_packets(&reports),
+                (None, None),
+                "a receive carries none"
             );
             let receive = report(TransferDirection::Receive);
             let QuicTransferSide::Receive(_) = &receive.quic.as_ref().expect("detail").side else {

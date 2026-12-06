@@ -646,6 +646,7 @@ fn quic_transfer_detail_json(
         "stream_data_blocked_received": receive.map(|r| r.stream_data_blocked_received),
         "longest_gap_ms": receive.and_then(|r| r.longest_gap_ms),
         "announce_wait_ms": receive.map(|r| r.announce_wait_ms),
+        "throttled": receive.map(|r| r.throttled),
     });
     if let serde_json::Value::Object(object) = json {
         object
@@ -3064,6 +3065,8 @@ fn event_kind_to_json(kind: &EventKind) -> serde_json::Value {
                     elapsed_ms,
                     direction,
                     transport,
+                    lost_packets,
+                    sent_packets,
                     quic,
                     timestamp,
                 } => {
@@ -3074,6 +3077,8 @@ fn event_kind_to_json(kind: &EventKind) -> serde_json::Value {
                         "bytes_transferred": bytes_transferred,
                         "reason": reason,
                         "elapsed_ms": elapsed_ms,
+                        "lost_packets": lost_packets,
+                        "sent_packets": sent_packets,
                         "direction": format!("{:?}", direction),
                         "transport": transport.label(),
                         "timestamp": timestamp,
@@ -7003,6 +7008,8 @@ mod tests {
             elapsed_ms: 3000,
             direction: crate::tracing::TransferDirection::Send,
             transport: crate::tracing::TransferTransport::Udp,
+            lost_packets: None,
+            sent_packets: None,
             quic: None,
             timestamp: 1_700_000_000_000,
         });
@@ -7061,7 +7068,7 @@ mod tests {
     /// Every detail key, as the collector sees it, for each direction. A key
     /// added to the detail without a JSON field (or the other way round)
     /// fails here.
-    const DETAIL_KEYS: [&str; 27] = [
+    const DETAIL_KEYS: [&str; 28] = [
         "tx_id",
         "peer_key",
         "srtt_start_ms",
@@ -7089,6 +7096,7 @@ mod tests {
         "stream_data_blocked_received",
         "longest_gap_ms",
         "announce_wait_ms",
+        "throttled",
     ];
 
     /// A detail whose every number differs, so a field wired to the wrong
@@ -7188,6 +7196,7 @@ mod tests {
             "stream_data_blocked_received": null,
             "longest_gap_ms": null,
             "announce_wait_ms": null,
+            "throttled": null,
         });
         for (key, value) in expected.as_object().expect("object") {
             assert_eq!(&json[key], value, "{key}");
@@ -7202,6 +7211,7 @@ mod tests {
                 stream_data_blocked_received: 31,
                 longest_gap_ms: Some(32),
                 announce_wait_ms: 33,
+                throttled: true,
             }),
         );
         let received = worker.transfer_event_to_telemetry(completed_transfer(
@@ -7219,6 +7229,7 @@ mod tests {
         assert_eq!(json["stream_data_blocked_received"], 31);
         assert_eq!(json["longest_gap_ms"], 32);
         assert_eq!(json["announce_wait_ms"], 33);
+        assert_eq!(json["throttled"], true);
         assert_eq!(json["concurrent_peak"], 5);
         for key in [
             "controller",
@@ -7289,6 +7300,8 @@ mod tests {
             elapsed_ms: 30_000,
             direction: TransferDirection::Receive,
             transport: TransferTransport::Quic,
+            lost_packets: Some(4),
+            sent_packets: Some(90),
             quic: Some(Box::new(detail)),
             timestamp: 0,
         });
@@ -7301,6 +7314,8 @@ mod tests {
         assert_eq!(json["type"], "failed");
         assert_eq!(json["longest_gap_ms"], 32);
         assert_eq!(json["reason"], "QUIC receive: Idle");
+        assert_eq!(json["lost_packets"], 4);
+        assert_eq!(json["sent_packets"], 90);
         assert_eq!(json["controller"], serde_json::Value::Null);
     }
 
@@ -7375,6 +7390,8 @@ mod tests {
                 elapsed_ms: 0,
                 direction: TransferDirection::Send,
                 transport,
+                lost_packets: None,
+                sent_packets: None,
                 quic: None,
                 timestamp: 0,
             }));
@@ -10070,6 +10087,8 @@ mod tests {
                 elapsed_ms: 50,
                 direction: TransferDirection::Receive,
                 transport: TransferTransport::Udp,
+                lost_packets: None,
+                sent_packets: None,
                 quic: None,
                 timestamp: 101,
             })

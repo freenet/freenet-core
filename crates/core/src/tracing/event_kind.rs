@@ -1789,7 +1789,23 @@ impl TransferTransport {
 /// window, loss, cap, the peer's flow control), the receiver's
 /// [`QuicReceiveDetail`] (our flow control, arrival gaps, our reader). The
 /// two events of one transfer pair on `tx_id` and `peer_key` (each end
-/// names the other) and the event's `stream_id`.
+/// names the other) and the event's `stream_id`. A record's `peer_id`
+/// renders as `{key}@{addr}`, so joining `peer_key` to the other end's
+/// `peer_id` is a prefix match up to the `@`, not equality.
+///
+/// **Elapsed time.** The two ends' `elapsed_ms` start at different points:
+/// the sender's when it began the send, before opening the stream (so it
+/// includes waiting for stream credit and any retry); the receiver's when
+/// its reader admitted the stream, after the header arrived. A stream that
+/// fails before admission (refused, or ended before its header) emits no
+/// receive event at all. A QUIC send that falls back to UDP emits
+/// `transfer_failed` with its detail, then the UDP send reports itself
+/// under the same `stream_id`.
+///
+/// **UDP-only fields.** On a QUIC event the UDP controller's fields
+/// (`peak_cwnd_bytes`, `slowdowns_triggered`, `final_ssthresh_bytes`,
+/// `min_ssthresh_floor_bytes`, `total_timeouts`, `peak_flightsize_bytes`)
+/// are always null: the figures here replace them.
 ///
 /// **Transfer or connection.** Every count is the change over this
 /// transfer's lifetime, but most are read from the CONNECTION, so concurrent
@@ -1837,7 +1853,10 @@ pub struct QuicTransferDetail {
     pub min_rtt_end_ms: u32,
     /// The most other watched transfers (at least `MIN_BYTES`) in the same
     /// direction on this connection at once while this one ran. Non-zero
-    /// means the connection-wide counts include their traffic too.
+    /// means the connection-wide counts include their traffic too. Zero
+    /// does NOT mean the counts are this transfer's alone: smaller
+    /// transfers, control traffic and the other direction are not counted
+    /// here and still share the connection.
     pub concurrent_peak: u32,
     /// The figures of this end's direction.
     pub side: QuicTransferSide,
@@ -1912,9 +1931,15 @@ pub struct QuicReceiveDetail {
     pub data_blocked_received: u64,
     pub stream_data_blocked_received: u64,
     /// The longest time between two reads of this stream that returned
-    /// bytes: the peer, the path or the peer's flow control held it. `None`
-    /// before a second read. Transfer.
+    /// bytes, counted from when the transfer was watched (its header read)
+    /// and not across the stream's own announce waits: the peer, the path or
+    /// the peer's flow control held it. When `throttled`, our own bandwidth
+    /// throttle may also have held it, so this is an upper bound on the
+    /// peer's and path's share. `None` before a second read. Transfer.
     pub longest_gap_ms: Option<u64>,
+    /// Our connection's bandwidth throttle was in force during at least one
+    /// of the gaps between reads. Transfer.
+    pub throttled: bool,
     /// The time the stream waited for room to be announced to the node
     /// (its consumer of new streams was full). The stream is read on
     /// meanwhile; the rest of the elapsed time is waiting on the peer.
@@ -2033,6 +2058,12 @@ pub enum TransferEvent {
         direction: TransferDirection,
         /// Which transport carried it.
         transport: TransferTransport,
+        /// Packets lost and sent on the connection while a QUIC send ran,
+        /// as on `Completed`. `None` on UDP and on a receive.
+        #[serde(default)]
+        lost_packets: Option<u64>,
+        #[serde(default)]
+        sent_packets: Option<u64>,
         /// A large QUIC transfer's detail, as on `Completed`, up to the
         /// failure. `None` on UDP and below [`QuicTransferDetail::MIN_BYTES`].
         quic: Option<Box<QuicTransferDetail>>,
