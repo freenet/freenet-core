@@ -150,6 +150,17 @@ pub(crate) struct IsotonicEstimator {
     /// the same way [`Self::new_with_mode`] built it.
     #[serde(skip)]
     estimator_type: EstimatorType,
+    /// Whether the fit holds its edge values outside its own points instead of
+    /// extrapolating. Fixed at construction: peer adjustments are trained
+    /// against the same curve predictions read. See [`interpolate_within`].
+    #[serde(skip)]
+    hold_edges: bool,
+    /// The largest x of `global_regression`'s points, kept current wherever that
+    /// fit is replaced, so a prediction does not rescan the fit. Only for an
+    /// edge-holding [`FitPolicy::EveryEvent`] estimator; an `OnRead` one
+    /// builds its fit when read and computes them from it.
+    #[serde(skip)]
+    far_edge: Option<f64>,
     /// Events added via [`Self::add_event`] since the last refit. Drives the
     /// staleness trigger; see [`Self::refit_if_stale`].
     #[serde(skip)]
@@ -292,6 +303,7 @@ impl IsotonicEstimator {
             estimator_type,
             adjustment_mode,
             FitPolicy::EveryEvent,
+            false,
         )
     }
 
@@ -310,7 +322,44 @@ impl IsotonicEstimator {
     where
         I: IntoIterator<Item = IsotonicEvent>,
     {
-        Self::new_with_policy(history, estimator_type, adjustment_mode, FitPolicy::OnRead)
+        Self::new_with_policy(
+            history,
+            estimator_type,
+            adjustment_mode,
+            FitPolicy::OnRead,
+            false,
+        )
+    }
+
+    /// [`new`](Self::new) for a descending fit that must hold its edge values
+    /// outside the sampled range instead of extrapolating (the transfer-speed
+    /// estimator; see [`interpolate_within`]). Other users of a descending fit,
+    /// such as the CONNECT forward estimator, do not want this.
+    pub fn new_holding_edges<I>(history: I, adjustment_mode: AdjustmentMode) -> Self
+    where
+        I: IntoIterator<Item = IsotonicEvent>,
+    {
+        Self::new_with_policy(
+            history,
+            EstimatorType::Negative,
+            adjustment_mode,
+            FitPolicy::EveryEvent,
+            true,
+        )
+    }
+
+    /// [`Self::new_holding_edges`] that fits on read, for the dashboard curves.
+    pub fn new_fit_on_read_holding_edges<I>(history: I, adjustment_mode: AdjustmentMode) -> Self
+    where
+        I: IntoIterator<Item = IsotonicEvent>,
+    {
+        Self::new_with_policy(
+            history,
+            EstimatorType::Negative,
+            adjustment_mode,
+            FitPolicy::OnRead,
+            true,
+        )
     }
 
     fn new_with_policy<I>(
@@ -318,6 +367,7 @@ impl IsotonicEstimator {
         estimator_type: EstimatorType,
         adjustment_mode: AdjustmentMode,
         fit_policy: FitPolicy,
+        hold_edges: bool,
     ) -> Self
     where
         I: IntoIterator<Item = IsotonicEvent>,
@@ -337,8 +387,12 @@ impl IsotonicEstimator {
             FitPolicy::EveryEvent => {
                 let global_regression = Self::fit_points(sorted_points.as_slice(), estimator_type)
                     .expect("Failed to create isotonic regression");
-                let peer_adjustments =
-                    Self::anchor_peer_adjustments(&raw_events, &global_regression, adjustment_mode);
+                let peer_adjustments = Self::anchor_peer_adjustments(
+                    &raw_events,
+                    &global_regression,
+                    adjustment_mode,
+                    hold_edges,
+                );
                 (global_regression, peer_adjustments)
             }
             FitPolicy::OnRead => (
@@ -348,6 +402,11 @@ impl IsotonicEstimator {
             ),
         };
 
+        let far_edge = if hold_edges && fit_policy == FitPolicy::EveryEvent {
+            far_edge_of(&global_regression)
+        } else {
+            None
+        };
         IsotonicEstimator {
             global_regression,
             peer_adjustments,
@@ -357,6 +416,8 @@ impl IsotonicEstimator {
             raw_events,
             sorted_points,
             estimator_type,
+            hold_edges,
+            far_edge,
             events_since_refit: 0,
         }
     }
@@ -390,7 +451,14 @@ impl IsotonicEstimator {
         events: &VecDeque<IsotonicEvent>,
         global_regression: &IsotonicRegression<f64>,
         adjustment_mode: AdjustmentMode,
+        hold_edges: bool,
     ) -> HashMap<PeerKeyLocation, Adjustment> {
+        // The curve predictions read, so residuals are measured against it.
+        let bounds = if hold_edges {
+            far_edge_of(global_regression)
+        } else {
+            None
+        };
         let mut peer_adjustments: HashMap<PeerKeyLocation, Adjustment> = HashMap::new();
 
         if global_regression.len() >= Self::ADJUSTMENT_PRIOR_SIZE as usize {
@@ -406,9 +474,12 @@ impl IsotonicEstimator {
                 adjustment.effective_count = Self::ADJUSTMENT_PRIOR_SIZE as f64;
 
                 for event in peer_history {
-                    let global_estimate = global_regression
-                        .interpolate(event.route_distance().as_f64())
-                        .expect("Regression should always produce an estimate");
+                    let global_estimate = interpolate_within(
+                        global_regression,
+                        bounds,
+                        event.route_distance().as_f64(),
+                    )
+                    .expect("Regression should always produce an estimate");
                     if let Some(delta) = adjustment_mode.residual(event.result, global_estimate) {
                         adjustment.add(delta);
                     }
@@ -505,6 +576,7 @@ impl IsotonicEstimator {
             &self.raw_events,
             &self.global_regression,
             self.adjustment_mode,
+            self.hold_edges,
         );
         self.events_since_refit = 0;
     }
@@ -642,7 +714,12 @@ impl IsotonicEstimator {
         self.events_since_refit += 1;
 
         match Self::fit_points(self.sorted_points.as_slice(), self.estimator_type) {
-            Ok(regression) => self.global_regression = regression,
+            Ok(regression) => {
+                if self.hold_edges {
+                    self.far_edge = far_edge_of(&regression);
+                }
+                self.global_regression = regression;
+            }
             // Unreachable today: `new_ascending`/`new_descending` pass
             // `intersect_origin: false`, and the sole error variant
             // (`NegativePointWithIntersectOrigin`) is only produced when that
@@ -660,10 +737,12 @@ impl IsotonicEstimator {
         }
 
         if self.global_regression.len() >= Self::ADJUSTMENT_PRIOR_SIZE as usize {
-            let global_estimate = self
-                .global_regression
-                .interpolate(route_distance.as_f64())
-                .unwrap();
+            let global_estimate = interpolate_within(
+                &self.global_regression,
+                self.far_edge,
+                route_distance.as_f64(),
+            )
+            .unwrap();
 
             if let Some(delta) = self.adjustment_mode.residual(event.result, global_estimate) {
                 self.peer_adjustments
@@ -695,8 +774,7 @@ impl IsotonicEstimator {
         let peer_location = peer.location().ok_or(EstimationError::InsufficientData)?;
         let distance: f64 = contract_location.distance(peer_location).as_f64();
 
-        let global_estimate = fit
-            .interpolate(distance)
+        let global_estimate = interpolate_within(&fit, self.far_edge_for(&fit), distance)
             .ok_or(EstimationError::InsufficientData)?;
 
         // Regression can sometimes produce negative estimates. Floor the base
@@ -750,10 +828,13 @@ impl IsotonicEstimator {
             .and_then(|peer| self.peer_adjustments.get(peer))
             .filter(|adjustment| adjustment.effective_count >= MIN_POINTS_FOR_REGRESSION as f64)
             .map(Adjustment::value);
+        let bounds = self.far_edge_for(&fit);
         (0..=samples)
             .filter_map(|index| {
                 let distance = 0.5 * index as f64 / samples as f64;
-                let base = self.adjustment_mode.floor_base(fit.interpolate(distance)?);
+                let base = self
+                    .adjustment_mode
+                    .floor_base(interpolate_within(&fit, bounds, distance)?);
                 let value = adjustment.map_or(base, |adjustment| {
                     self.adjustment_mode.apply(base, adjustment)
                 });
@@ -769,6 +850,19 @@ impl IsotonicEstimator {
             // Counted without fitting. Equal to the fit's `len()` by
             // construction: the fit is over exactly these points.
             FitPolicy::OnRead => self.sorted_points.len(),
+        }
+    }
+
+    /// The far edge `fit` is held to, when this estimator holds its edges:
+    /// cached for an every-event fit, scanned from the fit read for an
+    /// on-read one.
+    fn far_edge_for(&self, fit: &IsotonicRegression<f64>) -> Option<f64> {
+        if !self.hold_edges {
+            return None;
+        }
+        match self.fit_policy {
+            FitPolicy::EveryEvent => self.far_edge,
+            FitPolicy::OnRead => far_edge_of(fit),
         }
     }
 
@@ -889,8 +983,7 @@ impl IsotonicEstimator {
         }
         let peer_location = peer.location().ok_or(EstimationError::InsufficientData)?;
         let distance: f64 = contract_location.distance(peer_location).as_f64();
-        let global_estimate = fit
-            .interpolate(distance)
+        let global_estimate = interpolate_within(&fit, self.far_edge_for(&fit), distance)
             .ok_or(EstimationError::InsufficientData)?;
         Ok(self.adjustment_mode.floor_base(global_estimate).max(0.0))
     }
@@ -926,7 +1019,14 @@ impl IsotonicEstimator {
         if num_samples < 2 {
             return Vec::new();
         }
-        Self::sample_fit(&self.current_fit(), y_clamp_min, y_clamp_max, num_samples)
+        let fit = self.current_fit();
+        Self::sample_fit(
+            &fit,
+            self.far_edge_for(&fit),
+            y_clamp_min,
+            y_clamp_max,
+            num_samples,
+        )
     }
 
     /// [`Self::sampled_curve`] and [`Self::data_x_range`] from ONE fit.
@@ -943,13 +1043,20 @@ impl IsotonicEstimator {
     ) -> (Vec<(f64, f64)>, (f64, f64)) {
         let fit = self.current_fit();
         (
-            Self::sample_fit(&fit, y_clamp_min, y_clamp_max, num_samples),
+            Self::sample_fit(
+                &fit,
+                self.far_edge_for(&fit),
+                y_clamp_min,
+                y_clamp_max,
+                num_samples,
+            ),
             Self::fit_x_range(&fit),
         )
     }
 
     fn sample_fit(
         fit: &IsotonicRegression<f64>,
+        bounds: Option<f64>,
         y_clamp_min: f64,
         y_clamp_max: f64,
         num_samples: usize,
@@ -960,8 +1067,7 @@ impl IsotonicEstimator {
         (0..num_samples)
             .filter_map(|i| {
                 let x = (i as f64 / (num_samples - 1) as f64) * 0.5;
-                fit.interpolate(x)
-                    .map(|y| (x, y.clamp(y_clamp_min, y_clamp_max)))
+                interpolate_within(fit, bounds, x).map(|y| (x, y.clamp(y_clamp_min, y_clamp_max)))
             })
             .collect()
     }
@@ -1093,6 +1199,39 @@ impl SortedWindow {
 
     fn as_slice(&self) -> &[Point<f64>] {
         &self.points
+    }
+}
+
+/// Largest x among a fit's own points (pooled blocks included), or `None` for
+/// an empty fit. A scan of the stored points: no clone, no sort.
+fn far_edge_of(fit: &IsotonicRegression<f64>) -> Option<f64> {
+    fit.get_points()
+        .iter()
+        .map(|point| *point.x())
+        .fold(None, |max, x| Some(max.map_or(x, |m: f64| m.max(x))))
+}
+
+/// Interpolate `fit` at `x`; with `far_edge`, an `x` beyond it is read at it, so
+/// the fit holds its value past its last point instead of extrapolating.
+///
+/// Used for the transfer-speed estimators only (see
+/// [`IsotonicEstimator::new_holding_edges`]). The library extrapolates linearly
+/// through the centroid. For a descending fit (transfer rate: farther is
+/// slower) that line crosses zero a little past the data, and a rate of 0 is
+/// priced as an unusable peer (the speed floor is 1e-6 B/s), so every
+/// candidate farther from the key than the farthest sampled transfer sorted
+/// last whatever its real speed (#6643). Holding the far edge says "no worse
+/// than the farthest peer measured", which is all the data supports.
+///
+/// Only the far side is held. Nearer than the nearest sample the library's
+/// line rises, which is the old behaviour and not a failure; changing it would
+/// flatten every near candidate to one speed and is outside this fix. The edge
+/// is that of the fit's own points, which after pooling can be nearer than the
+/// farthest sampled distance.
+fn interpolate_within(fit: &IsotonicRegression<f64>, far_edge: Option<f64>, x: f64) -> Option<f64> {
+    match far_edge {
+        Some(hi) => fit.interpolate(x.min(hi)),
+        None => fit.interpolate(x),
     }
 }
 
@@ -2413,6 +2552,7 @@ mod tests {
                 &estimator.raw_events,
                 &estimator.global_regression,
                 estimator.adjustment_mode,
+                estimator.hold_edges,
             );
             let summary = |adjustments: &HashMap<PeerKeyLocation, Adjustment>| {
                 let mut rows: Vec<(String, f64, f64)> = adjustments
@@ -2642,6 +2782,136 @@ mod tests {
         contract_location: Location,
     ) -> IsotonicEvent {
         simulate_request(peer, contract_location, |d| (100.0 - d).powf(0.5))
+    }
+
+    /// A transfer-rate curve (descending: farther is slower) fitted on distances
+    /// 0.025-0.19 and queried beyond them must not read ~0. The library
+    /// extrapolates linearly through the centroid, which for a descending fit
+    /// crosses zero; routing floors the result at 1e-6 B/s and then prices the
+    /// peer at ~7e11 s, so every candidate beyond the sampled range sorted last
+    /// (#6643).
+    #[test]
+    fn descending_fit_does_not_extrapolate_to_zero_beyond_sampled_range() {
+        let peer = PeerKeyLocation::random();
+        let distances = [0.025, 0.05, 0.08, 0.12, 0.16, 0.19];
+        let rates = [
+            900_000.0, 400_000.0, 200_000.0, 120_000.0, 70_000.0, 47_000.0,
+        ];
+        let events: Vec<IsotonicEvent> = distances
+            .iter()
+            .zip(rates)
+            .map(|(d, r)| event_at_distance(&peer, *d, r))
+            .collect();
+        let estimator = IsotonicEstimator::new_holding_edges(events, AdjustmentMode::Additive);
+        let far = event_at_distance(&peer, 0.3, 0.0).contract_location;
+        let edge = event_at_distance(&peer, 0.19, 0.0).contract_location;
+        let at_edge = estimator.estimate_retrieval_time(&peer, edge).unwrap();
+        let beyond = estimator.estimate_retrieval_time(&peer, far).unwrap();
+        assert!(at_edge > 10_000.0, "edge estimate {at_edge}");
+        assert!(
+            (beyond - at_edge).abs() < 1e-6 * at_edge,
+            "beyond the sampled range the estimate must hold the edge value \
+             {at_edge}, got {beyond}"
+        );
+        let global = estimator.estimate_global(&peer, far).unwrap();
+        assert!(
+            global > 10_000.0,
+            "global estimate beyond range was {global}"
+        );
+        for (x, y) in estimator.sampled_curve(0.0, f64::INFINITY, 51) {
+            if x > 0.19 {
+                assert!(y > 10_000.0, "sampled curve is {y} at {x}");
+            }
+        }
+    }
+
+    /// A peer's observations beyond the fit's last POOLED point (the last two
+    /// distances violate monotonicity, so they pool into one point at their mean
+    /// x) are residuals against the edge-held curve, the same curve predictions
+    /// read. Measured against the unclamped extrapolation instead, the peer
+    /// would be corrected for a curve nothing uses (#6643 review).
+    #[test]
+    fn edge_held_residuals_are_trained_against_the_curve_predictions_read() {
+        let peer = PeerKeyLocation::random();
+        let mut events = Vec::new();
+        // Descending rates with distance, except the last two distances, which
+        // rise and so pool.
+        let shape = [
+            (0.02, 900_000.0),
+            (0.04, 700_000.0),
+            (0.06, 500_000.0),
+            (0.08, 400_000.0),
+            (0.10, 300_000.0),
+            (0.12, 250_000.0),
+            (0.14, 200_000.0),
+            (0.16, 150_000.0),
+            (0.18, 60_000.0),
+            (0.20, 120_000.0),
+        ];
+        for _ in 0..4 {
+            for (d, r) in shape {
+                events.push(event_at_distance(&peer, d, r));
+            }
+        }
+        let mut estimator = IsotonicEstimator::new_holding_edges(events, AdjustmentMode::Additive);
+        // Incremental updates between refits take the other training path.
+        for _ in 0..3 {
+            estimator.add_event_incremental(event_at_distance(&peer, 0.20, 120_000.0));
+        }
+
+        let fit = estimator.current_fit().into_owned();
+        let hi = far_edge_of(&fit).expect("a fit has points");
+        assert!(
+            hi < 0.20 - 1e-9,
+            "the last two distances must pool: hi={hi}"
+        );
+        let held = |x: f64| fit.interpolate(x.min(hi)).unwrap();
+        assert!(
+            (held(0.20) - fit.interpolate(0.20).unwrap()).abs() > 1.0,
+            "the unclamped fit must differ at 0.20, or this proves nothing"
+        );
+
+        // Independent recomputation of the peer's residuals in window order.
+        let mut expected = Adjustment::new();
+        let mut unclamped = Adjustment::new();
+        for event in estimator.raw_events_for_test() {
+            let x = event.route_distance().as_f64();
+            expected.add(event.result - held(x));
+            unclamped.add(event.result - fit.interpolate(x).unwrap());
+        }
+        estimator.refit();
+        let trained = estimator.peer_adjustments[&peer].value();
+        assert!(
+            (trained - expected.value()).abs() < 1e-6 * expected.value().abs().max(1.0),
+            "peer adjustment {trained} must come from residuals against the held curve \
+             ({}), not the extrapolated one ({})",
+            expected.value(),
+            unclamped.value()
+        );
+    }
+
+    /// Edge holding belongs to the transfer-speed estimator alone. The CONNECT
+    /// forward estimator is also a descending fit and keeps extrapolating.
+    #[test]
+    fn a_plain_descending_fit_still_extrapolates() {
+        let peer = PeerKeyLocation::random();
+        let shape = [
+            (0.025, 900_000.0),
+            (0.05, 400_000.0),
+            (0.08, 200_000.0),
+            (0.12, 120_000.0),
+            (0.16, 70_000.0),
+            (0.19, 47_000.0),
+        ];
+        let events: Vec<IsotonicEvent> = shape
+            .iter()
+            .map(|(d, r)| event_at_distance(&peer, *d, *r))
+            .collect();
+        let plain = IsotonicEstimator::new(events.clone(), EstimatorType::Negative);
+        let held = IsotonicEstimator::new_holding_edges(events, AdjustmentMode::Additive);
+        let far = event_at_distance(&peer, 0.3, 0.0).contract_location;
+        assert_eq!(plain.estimate_retrieval_time(&peer, far).unwrap(), 0.0);
+        assert!(held.estimate_retrieval_time(&peer, far).unwrap() > 10_000.0);
     }
 
     #[test]

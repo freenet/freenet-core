@@ -287,8 +287,11 @@ WHEN touching the router:
         candidate: a floor relative to the curve at each candidate's own
         distance reordered peers across distances (the curve falls with
         distance, the additive per-peer adjustment does not), and one relative
-        to the curve's minimum tied real estimates because the curve
-        extrapolates toward zero. Pinned by
+        to the curve's minimum tied real estimates. Since #6643 the fit holds
+        its far edge instead of extrapolating to zero (transfer-speed
+        estimators only), so the floor no longer backstops the curve itself;
+        it stays for the per-peer adjustment path, where curve plus an
+        additive adjustment can still be non-positive. Pinned by
         a_degenerate_isotonic_transfer_speed_is_floored and the
         a_floored_transfer_speed_* ranking tests; golden_replay skips the
         decisions it changes (golden/degenerate.txt). A floored peer sorts

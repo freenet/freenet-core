@@ -89,6 +89,12 @@ WHEN adding or changing a site where a GET/PUT/SUBSCRIBE attempt resolves
     by `relay_deadline` during relay-side assembly, the peer is not blamed.
     The relay's failures after a successful claim label nothing, as before
     #5657.
+  → A relay that fully assembled a piped GET stream records a TIMED
+    `Success` for the downstream peer (`relay_stream_route_outcome`, #6643)
+    when the stream has at least `RELAY_SAMPLE_MIN_PAYLOAD` bytes and a
+    measurable arrival span (the stream buffer's `arrival_span`, never
+    claim-to-assembled). Anything smaller, unassembled or unmeasurable keeps
+    `SuccessUntimed`; one sample's rate is capped at `RELAY_SAMPLE_MAX_RATE`.
   → Never treat local evidence or later evidence as proof. This node's own
     (possibly stale) copy, a local completion, or a terminal with no recorded
     hop proves nothing about a remote peer. "The contract exists now" is not

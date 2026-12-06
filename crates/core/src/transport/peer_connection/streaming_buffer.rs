@@ -170,9 +170,17 @@ pub struct LockFreeStreamBuffer<T: TimeSource = RealTime> {
     /// Time source for handling delays in async operations.
     /// In production, this is `RealTime` which delegates to tokio.
     /// In tests, this can be `VirtualTime` for deterministic timing.
-    #[allow(dead_code)]
     time_source: T,
+    /// Time the first fragment was stored, in `time_source` nanoseconds, or
+    /// [`UNSET_NANOS`] before any. Read with `arrival_span`.
+    first_stored_nanos: AtomicU64,
+    /// Time the fragment that completed the stream's bytes was stored, or
+    /// [`UNSET_NANOS`] until then.
+    completed_nanos: AtomicU64,
 }
+
+/// "Not recorded yet" for the buffer's two arrival timestamps.
+const UNSET_NANOS: u64 = u64::MAX;
 
 // Production constructor (backward-compatible, uses real time)
 impl LockFreeStreamBuffer<RealTime> {
@@ -225,6 +233,8 @@ impl<T: TimeSource> LockFreeStreamBuffer<T> {
             consumed_frontier: AtomicU32::new(0),
             data_available: Event::new(),
             time_source,
+            first_stored_nanos: AtomicU64::new(UNSET_NANOS),
+            completed_nanos: AtomicU64::new(UNSET_NANOS),
         }
     }
 
@@ -483,11 +493,44 @@ impl<T: TimeSource> LockFreeStreamBuffer<T> {
         // final byte total also sees every fragment that contributed to it
         // (see `is_complete`).
         self.inserted_fragments.fetch_add(1, Ordering::Release);
-        self.received_bytes.fetch_add(len, Ordering::Release);
+        let received_before = self.received_bytes.fetch_add(len, Ordering::Release);
+        // Arrival times for `arrival_span`: the clock is read only for the
+        // first fragment and for the one that completes the bytes.
+        if self.first_stored_nanos.load(Ordering::Relaxed) == UNSET_NANOS {
+            // Losing the race means another insert recorded the first time.
+            self.first_stored_nanos
+                .compare_exchange(
+                    UNSET_NANOS,
+                    self.time_source.now_nanos(),
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                )
+                .ok();
+        }
+        if received_before + len == total_size {
+            self.completed_nanos
+                .store(self.time_source.now_nanos(), Ordering::Release);
+        }
         self.advance_frontier();
         // Notify all waiting listeners that new data is available
         self.data_available.notify(usize::MAX);
         Ok(true)
+    }
+
+    /// How long the stream took to arrive: from the first stored fragment to
+    /// the one that completed its bytes, on this buffer's time source. `None`
+    /// until the stream has fully arrived. Independent of when anything
+    /// claimed or read it, so a consumer that attaches late still gets the
+    /// transfer's own duration.
+    pub fn arrival_span(&self) -> Option<std::time::Duration> {
+        let completed = self.completed_nanos.load(Ordering::Acquire);
+        let first = self.first_stored_nanos.load(Ordering::Relaxed);
+        if completed == UNSET_NANOS || first == UNSET_NANOS {
+            return None;
+        }
+        Some(std::time::Duration::from_nanos(
+            completed.saturating_sub(first),
+        ))
     }
 
     /// Test-only first half of [`Self::insert`]: the fragment becomes readable
@@ -1566,6 +1609,51 @@ mod tests {
         let result = timeout_future.await;
         assert!(result.is_some());
         assert!(result.unwrap().unwrap());
+    }
+
+    /// #6643: the span is first stored fragment to the one that completes the
+    /// bytes, on the buffer's own clock, and does not exist before the stream is
+    /// complete or depend on when anyone reads it.
+    #[test]
+    fn arrival_span_runs_from_the_first_fragment_to_the_last() {
+        let clock = VirtualTime::new();
+        let data = Bytes::from(vec![7u8; 3000]);
+        let buffer = LockFreeStreamBuffer::new_with_time_source(3000, clock.clone());
+        assert_eq!(buffer.arrival_span(), None, "nothing arrived");
+
+        clock.advance(Duration::from_millis(40));
+        buffer.insert(1, data.slice(0..1000)).unwrap();
+        assert_eq!(buffer.arrival_span(), None, "incomplete");
+
+        clock.advance(Duration::from_millis(250));
+        buffer.insert(2, data.slice(1000..2000)).unwrap();
+        assert_eq!(buffer.arrival_span(), None, "still incomplete");
+
+        clock.advance(Duration::from_millis(500));
+        buffer.insert(3, data.slice(2000..3000)).unwrap();
+        // Time passing after completion does not stretch it.
+        clock.advance(Duration::from_secs(10));
+        assert_eq!(buffer.arrival_span(), Some(Duration::from_millis(750)));
+        // A duplicate does not move it.
+        assert!(!buffer.insert(3, data.slice(2000..3000)).unwrap());
+        assert_eq!(buffer.arrival_span(), Some(Duration::from_millis(750)));
+    }
+
+    /// Fragments may land in any order: the span still ends at the insert that
+    /// completes the bytes, not at the highest-numbered fragment.
+    #[test]
+    fn arrival_span_with_out_of_order_fragments() {
+        let clock = VirtualTime::new();
+        let data = Bytes::from(vec![7u8; 3000]);
+        let buffer = LockFreeStreamBuffer::new_with_time_source(3000, clock.clone());
+        clock.advance(Duration::from_millis(10));
+        buffer.insert(3, data.slice(2000..3000)).unwrap();
+        clock.advance(Duration::from_millis(100));
+        buffer.insert(1, data.slice(0..1000)).unwrap();
+        assert_eq!(buffer.arrival_span(), None);
+        clock.advance(Duration::from_millis(200));
+        buffer.insert(2, data.slice(1000..2000)).unwrap();
+        assert_eq!(buffer.arrival_span(), Some(Duration::from_millis(300)));
     }
 
     // ==================== Progressive Reclamation Tests ====================
