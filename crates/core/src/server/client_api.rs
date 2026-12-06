@@ -499,6 +499,12 @@ impl HttpClientApi {
         &self.origin_contracts
     }
 
+    /// This node's webapp cache, for tests of how the node is wired to it.
+    #[cfg(test)]
+    pub(crate) fn webapp_cache(&self) -> &path_handlers::WebappCache {
+        &self.webapp_cache
+    }
+
     /// The native-app-grant state, for the WebSocket router's on-upgrade
     /// lookup (see `server::serve_client_api_in_impl`).
     pub(crate) fn app_grants(&self) -> app_grants::AppGrantState {
@@ -1584,14 +1590,34 @@ mod tests {
             handler.abort();
             assert!(handler.await.unwrap_err().is_cancelled());
 
-            // A contract fetch is shared and outlives the handler that started
-            // it (#6639), so its client is released when the fetch ends: here,
-            // 30 s of virtual time later, when nothing has arrived. The
-            // presence query is released by the dropped handler at once.
-            let last = tokio::time::timeout(std::time::Duration::from_secs(40), api.recv())
-                .await
-                .expect("an aborted handler must still send Disconnect")
-                .expect("recv must not fail");
+            // The presence query's client is released by the dropped handler at
+            // once. A contract fetch is shared and outlives the handler that
+            // started it (#6639), so its client is released when the fetch
+            // ends: here, at the stall timeout with nothing arriving, and not
+            // before.
+            let aborted_at = tokio::time::Instant::now();
+            let wait = if presence_query {
+                std::time::Duration::from_secs(5)
+            } else {
+                std::time::Duration::from_secs(40)
+            };
+            let last = loop {
+                let msg = tokio::time::timeout(wait, api.recv())
+                    .await
+                    .expect("an aborted handler must still release its client")
+                    .expect("recv must not fail");
+                // The fetch carries on after the handler: its Get still follows.
+                if matches!(*msg.request, ClientRequest::Disconnect { .. }) {
+                    break msg;
+                }
+            };
+            if !presence_query {
+                assert!(
+                    aborted_at.elapsed() >= std::time::Duration::from_secs(25),
+                    "a shared fetch must keep its client until it ends, released after {:?}",
+                    aborted_at.elapsed()
+                );
+            }
             assert!(matches!(*last.request, ClientRequest::Disconnect { .. }));
             assert!(
                 api.response_channels.is_empty(),

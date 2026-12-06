@@ -1683,6 +1683,7 @@ async fn process_open_request(
                         if let Err(err) = get::op_ctx_task::start_client_get(
                             op_manager.clone(),
                             client_tx,
+                            client_id,
                             key,
                             return_contract_code,
                             subscribe,

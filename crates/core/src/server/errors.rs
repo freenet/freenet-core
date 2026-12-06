@@ -128,7 +128,7 @@ impl IntoResponse for WebSocketApiError {
                     | ErrorKind::ChannelClosed
                     | ErrorKind::TransportProtocolDisconnect
                     | ErrorKind::NodeUnavailable
-                    // The 30s GET fetch wrapper elapsed — the canonical #3472
+                    // The GET fetch stalled or hit its ceiling — the canonical #3472
                     // transient case. Synthesized by handle_get_response.
                     | ErrorKind::RequestError(RequestError::Timeout)
             }
