@@ -1545,7 +1545,8 @@ ship and wait for it to pass. `workflow_dispatch` takes a branch or tag, not a
 SHA: if `main` is at the ship commit, use
 `gh workflow run next-major-rehearsal.yml --ref main`; otherwise push a branch
 at the ship commit and pass that. Confirm the run tested the right commit with
-`gh run list --workflow next-major-rehearsal.yml --event workflow_dispatch --json headSha,conclusion`.
+`gh run list --workflow next-major-rehearsal.yml --event workflow_dispatch --branch <ref> --limit 5 --json headSha,status,conclusion`
+(a branch that has moved since the dispatch needs a new run).
 It applies the next major version with the floor left in the current series
 and runs the freenet library, binary and version-checking integration tests,
 fdev's tests, and the version-sensitive simulations at that version. Nothing

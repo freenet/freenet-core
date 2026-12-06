@@ -20,15 +20,18 @@ name: Next Major Version Rehearsal
 #   1. ci.yml Unit & Integration: ALL freenet lib tests (this is where the
 #      version_cmp, floor, advertised-version and wire-format tests run), the
 #      freenet binary's tests (the auto-updater lives there) and the
-#      integration binaries that check the crate version directly; then all
-#      of fdev's tests (the bump rewrites fdev's manifest, pinned by fdev's
-#      binstall_metadata).
+#      integration binaries that run that binary at the bumped version
+#      (post_update_probation_commit checks the version it reports,
+#      binstall_metadata the manifest, compile_worker_binary its worker
+#      mode); then all of fdev's tests (the bump rewrites fdev's manifest,
+#      pinned by fdev's own binstall_metadata).
 #   2. ci.yml Simulation: its lib filter (the simulation_tests-gated lib
 #      tests) and the simulation_integration tests whose names mention the
 #      version, the floor or advertising, native joins and the QUIC upgrade
-#      (`quic_`, which includes the tests that run a node as the first
-#      negotiating release). Simulation tests that read the version but are
-#      named otherwise are missed (a name heuristic).
+#      (`quic_`), plus the one other test that runs a node as the first
+#      negotiating release (put_stream_failed_by_the_transport). Simulation
+#      tests that read the version but are named otherwise are missed (a
+#      name heuristic).
 # Not run: the real-node integration binaries (connectivity, operations, ...).
 # Cross-version interop against real 0.2.x binaries is mixed-version.yml's job.
 #
@@ -42,12 +45,16 @@ name: Next Major Version Rehearsal
 # hit the same build.rs refusal, so that red is the right signal.
 #
 # Runs daily on main (until 1.0 ships the version-gated code changes almost
-# daily), on demand, and on pull requests that touch the floor, code that
-# compares the crate version, the tests that pin it, or the bump script; the
-# daily run covers changes elsewhere within a day. It reports no required status context, so a path-filtered
-# skip blocks nothing. A scheduled failure or timeout is posted to the
-# private dev room; a skip is not (it would post daily until the floor is
-# raised), which is why a release check must dispatch it by hand.
+# daily), on demand, and on pull requests that touch the floor, the bump
+# script, the main version-comparing code or the tests that pin it. The PR
+# filter is a best-effort early warning, not the coverage: about 30 files
+# read the crate version, and listing every caller (connection_manager.rs,
+# p2p_protoc.rs, ...) would run this on most core PRs. The daily run is the
+# coverage and finds a break elsewhere within a day. It reports no required
+# status context, so a path-filtered skip blocks nothing. A scheduled failure
+# or timeout is posted to the private dev room; a skip is not (it would post
+# daily until the floor is raised), which is why a release check must
+# dispatch it by hand.
 
 on:
   schedule:
@@ -222,7 +229,7 @@ jobs:
         run: |
           cargo nextest run --profile ci --no-fail-fast -p freenet \
             --features simulation_tests,testing --lib --test simulation_integration \
-            -E '(kind(lib) & (test(sim_e2e_tests) | test(decision_hasher))) | (binary(simulation_integration) & test(/version|advertis|floor|native|quic_/))'
+            -E '(kind(lib) & (test(sim_e2e_tests) | test(decision_hasher))) | (binary(simulation_integration) & test(/version|advertis|floor|native|quic_|put_stream_failed_by_the_transport/))'
 
       - name: Disk usage
         if: ${{ always() && steps.plan.outputs.run == 'true' }}
