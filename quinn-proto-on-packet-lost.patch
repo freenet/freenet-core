@@ -1,0 +1,31 @@
+diff -ru /home/ian/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/quinn-proto-0.11.19/src/congestion.rs qp/quinn-proto-0.11.19/src/congestion.rs
+--- /home/ian/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/quinn-proto-0.11.19/src/congestion.rs	2006-07-23 20:21:28.000000000 -0500
++++ qp/quinn-proto-0.11.19/src/congestion.rs	2026-12-05 22:11:30.022772336 -0600
+@@ -45,6 +45,12 @@
+     ) {
+     }
+ 
++    /// One ack-eliciting packet, sent at `sent` with `bytes` bytes, was just
++    /// declared lost. Called once per lost packet, before the
++    /// `on_congestion_event` for the batch it belongs to. Lab patch.
++    #[allow(unused_variables)]
++    fn on_packet_lost(&mut self, now: Instant, sent: Instant, bytes: u64) {}
++
+     /// Packets were deemed lost or marked congested
+     ///
+     /// `in_persistent_congestion` indicates whether all packets sent within the persistent
+diff -ru /home/ian/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/quinn-proto-0.11.19/src/connection/mod.rs qp/quinn-proto-0.11.19/src/connection/mod.rs
+--- /home/ian/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/quinn-proto-0.11.19/src/connection/mod.rs	2006-07-23 20:21:28.000000000 -0500
++++ qp/quinn-proto-0.11.19/src/connection/mod.rs	2026-12-05 22:11:30.023772340 -0600
+@@ -1784,6 +1784,11 @@
+                     self.orig_rem_cid,
+                 );
+                 self.remove_in_flight(&info);
++                if info.ack_eliciting {
++                    self.path
++                        .congestion
++                        .on_packet_lost(now, info.time_sent, info.size.into());
++                }
+                 for frame in info.stream_frames {
+                     self.streams.retransmit(frame);
+                 }

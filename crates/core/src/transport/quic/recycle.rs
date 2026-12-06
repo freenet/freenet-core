@@ -351,6 +351,15 @@ impl ControllerFactory for CappedCubicFactory {
                     current_mtu,
                 ));
             }
+            lab::RANK => {
+                return Box::new(CappedCubic::new(
+                    Box::new(rank_gate::RankGate::new(
+                        this.cubic.clone().build(now, current_mtu),
+                    )),
+                    this.rate.clone(),
+                    current_mtu,
+                ));
+            }
             lab::MODEL => {
                 return Box::new(CappedCubic::new(
                     Box::new(lab::Model::new(
@@ -418,6 +427,8 @@ pub(crate) mod lab {
     pub(crate) const MODEL: u8 = 5;
     /// `loss_gate::LossGate`, the code of the PR (fix/quic-delay-gated-cubic).
     pub(crate) const GATE_PR: u8 = 6;
+    /// `rank_gate::RankGate` around Cubic (#6641 candidate).
+    pub(crate) const RANK: u8 = 7;
 
     /// [`Model`]: a round whose share of bytes lost is at least this many
     /// thousandths counts as congested (BBRv2 and v3 use 20, 2%).
@@ -1379,6 +1390,10 @@ impl Controller for CappedCubic {
         self.inner.on_sent(now, bytes, last_packet_number);
     }
 
+    fn on_packet_lost(&mut self, now: Instant, sent: Instant, bytes: u64) {
+        self.inner.on_packet_lost(now, sent, bytes);
+    }
+
     fn on_ack(
         &mut self,
         now: Instant,
@@ -1869,6 +1884,8 @@ pub(crate) async fn watch_acknowledgements<T: TimeSource>(
 }
 
 pub(crate) mod loss_gate;
+#[cfg(feature = "bench")]
+pub(crate) mod rank_gate;
 
 #[cfg(test)]
 mod cap_tests;

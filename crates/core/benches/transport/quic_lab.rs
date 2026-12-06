@@ -689,8 +689,15 @@ fn quic_lab_loss() {
         "gated" => LabController::Gated,
         "model" => LabController::Model,
         "gatepr" => LabController::GatePr,
+        "rank" => LabController::Rank,
         other => panic!("unknown controller {other}"),
     });
+    freenet::transport::quic_lab::set_rank(
+        env_or("LAB_RANK_SAMPLES", 384),
+        env_or("LAB_RANK_MIN_LOST", 4),
+        env_or("LAB_RANK_Z_MILLI", 1645),
+        env_or("LAB_RANK_CEILING_MILLI", 250),
+    );
     let knobs = apply_start_knobs();
     let gap_rule = std::env::var("LAB_GAP").unwrap_or_else(|_| "stream".into());
     set_gap_on_connection_progress(match gap_rule.as_str() {
@@ -1017,8 +1024,15 @@ fn quic_lab_many() {
         "gated" => LabController::Gated,
         "model" => LabController::Model,
         "gatepr" => LabController::GatePr,
+        "rank" => LabController::Rank,
         other => panic!("unknown controller {other}"),
     });
+    freenet::transport::quic_lab::set_rank(
+        env_or("LAB_RANK_SAMPLES", 384),
+        env_or("LAB_RANK_MIN_LOST", 4),
+        env_or("LAB_RANK_Z_MILLI", 1645),
+        env_or("LAB_RANK_CEILING_MILLI", 250),
+    );
     let knobs = apply_start_knobs();
     let gap_rule = std::env::var("LAB_GAP").unwrap_or_else(|_| "stream".into());
     set_gap_on_connection_progress(gap_rule == "connection");
@@ -1255,8 +1269,15 @@ fn quic_lab_mix() {
         "gated" => LabController::Gated,
         "model" => LabController::Model,
         "gatepr" => LabController::GatePr,
+        "rank" => LabController::Rank,
         other => panic!("unknown controller {other}"),
     });
+    freenet::transport::quic_lab::set_rank(
+        env_or("LAB_RANK_SAMPLES", 384),
+        env_or("LAB_RANK_MIN_LOST", 4),
+        env_or("LAB_RANK_Z_MILLI", 1645),
+        env_or("LAB_RANK_CEILING_MILLI", 250),
+    );
     let gap_rule = std::env::var("LAB_GAP").unwrap_or_else(|_| "stream".into());
     set_gap_on_connection_progress(gap_rule == "connection");
     let conn_gap_s: u64 = env_or("LAB_CONN_GAP_S", 0);
@@ -1451,8 +1472,15 @@ fn quic_lab_cold() {
         "gated" => LabController::Gated,
         "model" => LabController::Model,
         "gatepr" => LabController::GatePr,
+        "rank" => LabController::Rank,
         other => panic!("unknown controller {other}"),
     });
+    freenet::transport::quic_lab::set_rank(
+        env_or("LAB_RANK_SAMPLES", 384),
+        env_or("LAB_RANK_MIN_LOST", 4),
+        env_or("LAB_RANK_Z_MILLI", 1645),
+        env_or("LAB_RANK_CEILING_MILLI", 250),
+    );
     let knobs = apply_start_knobs();
     for &delay_ms in &delays {
         for &size_kib in &sizes {
@@ -1631,8 +1659,15 @@ fn quic_lab_burst() {
         "gated" => LabController::Gated,
         "model" => LabController::Model,
         "gatepr" => LabController::GatePr,
+        "rank" => LabController::Rank,
         other => panic!("unknown controller {other}"),
     });
+    freenet::transport::quic_lab::set_rank(
+        env_or("LAB_RANK_SAMPLES", 384),
+        env_or("LAB_RANK_MIN_LOST", 4),
+        env_or("LAB_RANK_Z_MILLI", 1645),
+        env_or("LAB_RANK_CEILING_MILLI", 250),
+    );
     let knobs = apply_start_knobs();
     for rep in 0..reps {
         let link = LinkSpec {

@@ -72,6 +72,18 @@ pub enum LabController {
     Model,
     /// The loss gate of the PR (`recycle::loss_gate::LossGate`).
     GatePr,
+    /// The rank-test classifier (`recycle::rank_gate::RankGate`, #6641).
+    Rank,
+}
+
+/// The rank classifier's knobs: samples kept, lost samples needed, critical
+/// z and loss-share ceiling (both in thousandths).
+pub fn set_rank(samples: u64, min_lost: u64, z_milli: u64, ceiling_milli: u64) {
+    use super::recycle::rank_gate as r;
+    r::RANK_SAMPLES.store(samples, Ordering::Relaxed);
+    r::RANK_MIN_LOST.store(min_lost, Ordering::Relaxed);
+    r::RANK_Z_MILLI.store(z_milli, Ordering::Relaxed);
+    r::RANK_LOSS_CEILING.store(ceiling_milli, Ordering::Relaxed);
 }
 
 /// Choose the controller for connections built from now on.
@@ -85,6 +97,7 @@ pub fn set_controller(controller: LabController) {
         LabController::Gated => lab::GATED,
         LabController::Model => lab::MODEL,
         LabController::GatePr => lab::GATE_PR,
+        LabController::Rank => lab::RANK,
     };
     lab::INNER_CONTROLLER.store(value, Ordering::Relaxed);
 }
