@@ -8243,9 +8243,13 @@ async fn removing_a_connection_forgets_its_remote_version() {
     cm.record_remote_version(addr, Some((0, 2, 172)));
     cm.record_remote_version(other, Some((0, 2, 172)));
 
-    h.mgr.remove_connection(addr);
-
+    assert!(h.mgr.remove_connection(addr).is_some());
     assert_eq!(cm.remote_version(addr), None, "forgotten with its entry");
+
+    // Removing at an address with no entry, or removing twice, writes
+    // nothing: a version recorded there by other means survives.
+    assert!(h.mgr.remove_connection(other).is_none());
+    assert!(h.mgr.remove_connection(addr).is_none());
     assert_eq!(
         cm.remote_version(other),
         Some((0, 2, 172)),
