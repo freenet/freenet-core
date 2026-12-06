@@ -318,6 +318,9 @@ pub struct HttpClientApi {
     /// opened with each grant. Shared (same `Arc`) with the router's
     /// `Extension`; the WebSocket router gets it from `server.rs`.
     app_grants: app_grants::AppGrantState,
+    /// This node's webapp cache (same shared state as the router's), so
+    /// `set_op_manager` can hand it the node's GET progress registry.
+    webapp_cache: path_handlers::WebappCache,
 }
 
 /// Set `HostedMode(false)` on a request that has no `HostedMode`; keep one set
@@ -385,6 +388,7 @@ impl HttpClientApi {
         let (proxy_request_sender, request_to_server) = mpsc::channel(1);
 
         let config = Config::new(localhost, webapp_cache_dir);
+        let webapp_cache = config.webapp_cache.clone();
 
         // Per-node route to the executor for the hosted-mode export endpoint.
         // The SAME handle is injected as a request `Extension` (read by the
@@ -483,6 +487,7 @@ impl HttpClientApi {
                 response_channels: HashMap::new(),
                 export_op_manager,
                 app_grants,
+                webapp_cache,
             },
             router,
         )
@@ -1520,6 +1525,8 @@ impl ClientEventsProxy for HttpClientApi {
         // out of the public `ClientEventsProxy` signature; downcast it here.
         if let Some(op_manager) = op_manager.downcast_ref::<Arc<crate::node::OpManager>>() {
             self.export_op_manager.set(op_manager);
+            self.webapp_cache
+                .set_get_progress(op_manager.get_progress().clone());
         } else {
             tracing::error!(
                 "HttpClientApi::set_op_manager called with a non-OpManager argument; \
@@ -1539,7 +1546,7 @@ mod tests {
     /// the browser aborts the load, which used to skip that `Disconnect`, so
     /// the response channel (and the subscription under the client id) leaked.
     /// Drives the real `HttpClientApi` and drops the handler mid-wait.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn aborted_handler_still_releases_its_client() {
         use crate::client_events::ClientEventsProxy;
         let (mut api, _router) = HttpClientApi::as_router(&"127.0.0.1:0".parse().unwrap());
@@ -1577,7 +1584,11 @@ mod tests {
             handler.abort();
             assert!(handler.await.unwrap_err().is_cancelled());
 
-            let last = tokio::time::timeout(std::time::Duration::from_secs(5), api.recv())
+            // A contract fetch is shared and outlives the handler that started
+            // it (#6639), so its client is released when the fetch ends: here,
+            // 30 s of virtual time later, when nothing has arrived. The
+            // presence query is released by the dropped handler at once.
+            let last = tokio::time::timeout(std::time::Duration::from_secs(40), api.recv())
                 .await
                 .expect("an aborted handler must still send Disconnect")
                 .expect("recv must not fail");

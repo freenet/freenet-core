@@ -189,6 +189,8 @@ pub(crate) struct OpManager {
     /// and before `maybe_subscribe_child` on client PUTs) or by `put_contract`
     /// bounded by handler timeouts, and removed unconditionally on drop.
     inflight_puts: Arc<DashMap<ContractInstanceId, InflightPutEntry>>,
+    /// Streamed client GET progress, read by the HTTP gateway (#6639).
+    get_progress: Arc<crate::util::get_progress::GetProgress>,
     /// Monotonic counter incremented on every `notify_contract_stored` call
     /// (#6513) so `wait_for_inflight_put_for_relay` detects a PUT that both
     /// started and finished storing during poll 1 at two atomic loads cost.
@@ -485,6 +487,7 @@ impl Clone for OpManager {
             is_gateway: self.is_gateway,
             contract_waiters: self.contract_waiters.clone(),
             inflight_puts: self.inflight_puts.clone(),
+            get_progress: self.get_progress.clone(),
             contract_store_seq: self.contract_store_seq.clone(),
             neighbor_hosting: self.neighbor_hosting.clone(),
             payload_mix: self.payload_mix.clone(),
@@ -1008,6 +1011,7 @@ impl OpManager {
             is_gateway,
             contract_waiters,
             inflight_puts: Arc::new(crate::util::compact_dashmap()),
+            get_progress: Arc::default(),
             contract_store_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             neighbor_hosting,
             outbound_mix: Arc::new(
@@ -2441,6 +2445,10 @@ impl OpManager {
         self.inflight_puts
             .get(instance_id)
             .map(|entry| entry.done_tx.subscribe())
+    }
+
+    pub(crate) fn get_progress(&self) -> &Arc<crate::util::get_progress::GetProgress> {
+        &self.get_progress
     }
 
     #[cfg(test)]

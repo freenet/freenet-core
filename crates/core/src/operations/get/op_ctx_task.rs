@@ -2896,9 +2896,17 @@ async fn assemble_and_cache_stream(
         }
     };
 
+    // Publish fragment growth so the HTTP gateway can keep a web-contract
+    // request waiting while this stream is still arriving (#6639).
+    let progress_guard =
+        crate::util::get_progress::GetProgressGuard::start(op_manager.get_progress(), *requested);
     let bytes = match assemble_noting_progress(
         handle.assemble(),
-        || handle.received_fragments(),
+        || {
+            let received = handle.received_fragments();
+            progress_guard.observe(received);
+            received
+        },
         handle.fragment_gap_limit(),
     )
     .await
@@ -9473,7 +9481,7 @@ mod tests {
         let compact: String = body.split_whitespace().collect();
         assert!(
             compact.contains(
-                "assemble_noting_progress(handle.assemble(),||handle.received_fragments(),handle.fragment_gap_limit(),)"
+                "assemble_noting_progress(handle.assemble(),||{letreceived=handle.received_fragments();progress_guard.observe(received);received},handle.fragment_gap_limit(),)"
             ) && body.contains(".await"),
             "assemble_and_cache_stream must await stream assembly, noting \
              progress against the stream's own gap limit"

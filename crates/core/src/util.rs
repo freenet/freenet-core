@@ -6,6 +6,7 @@ pub(crate) mod blocking;
 pub(crate) mod byte_bounded_lru;
 pub(crate) mod compact_dashmap;
 pub(crate) mod decision_hasher;
+pub(crate) mod get_progress;
 pub(crate) mod id_block;
 pub(crate) use compact_dashmap::{
     COMPACT_DASHMAP_SHARDS, CompactDashSet, HOT_DASHMAP_SHARDS, PER_CONN_DASHMAP_SHARDS,

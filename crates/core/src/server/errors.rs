@@ -4,7 +4,7 @@ use freenet_stdlib::client_api::{ErrorKind, RequestError};
 use freenet_stdlib::prelude::ContractInstanceId;
 use std::fmt::{Display, Formatter};
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(super) enum WebSocketApiError {
     /// Something went wrong when calling the user repo.
     InvalidParam {
