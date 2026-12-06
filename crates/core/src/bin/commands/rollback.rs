@@ -293,22 +293,48 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-/// [`atomic_write`] for the update records (#5799), which the node, the
-/// updater and a tray "Check for Updates" can write at once: each write uses
+/// [`atomic_write`] for the records in [`RECORD_FILES`]: the update records
+/// (#5799), which the node, the updater and a tray "Check for Updates" can
+/// write at once, and the #3934 lockout files (`UPDATE_FAILURES_FILE`,
+/// `LOCKOUT_RETRY_FILE`) written from `auto_update` (#5763). Each write uses
 /// its own temporary name, so one never renames another's half-written bytes
 /// into place. The crash-loop rollback files keep [`atomic_write`]'s fixed
 /// name, which their writers never share.
+///
+/// The record is left mode 0644 so whoever read the old one can read the new
+/// one. The chmod is best-effort: a filesystem that refuses it (vfat, exfat,
+/// some NFS/FUSE mounts) still gets the record, with whatever mode it gives.
 pub(crate) fn atomic_write_record(path: &Path, bytes: &[u8]) -> Result<()> {
     use std::io::Write;
-    atomic_write_record_with(path, bytes, |file, bytes| file.write_all(bytes))
+    atomic_write_record_with(
+        path,
+        bytes,
+        |file, bytes| file.write_all(bytes),
+        set_record_mode,
+    )
 }
 
-/// [`atomic_write_record`] with the write injected, so the cleanup is
-/// testable.
+/// Mode 0644 on a record temporary (a no-op off unix).
+fn set_record_mode(file: &std::fs::File) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(std::fs::Permissions::from_mode(0o644))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = file;
+        Ok(())
+    }
+}
+
+/// [`atomic_write_record`] with the write and the chmod injected, so the
+/// cleanup and the chmod's best-effort handling are testable.
 fn atomic_write_record_with(
     path: &Path,
     bytes: &[u8],
     write: impl FnOnce(&mut std::fs::File, &[u8]) -> std::io::Result<()>,
+    chmod: impl FnOnce(&std::fs::File) -> std::io::Result<()>,
 ) -> Result<()> {
     let dir = path.parent().context("path has no parent directory")?;
     std::fs::create_dir_all(dir).ok();
@@ -331,11 +357,17 @@ fn atomic_write_record_with(
             // service file). Ownership is not changed: a root writer in a
             // directory owned by someone else still leaves a root-owned,
             // world-readable record.
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                f.set_permissions(std::fs::Permissions::from_mode(0o644))
-                    .context("set mode of temp for atomic write")?;
+            //
+            // Best-effort: a filesystem that refuses chmod must not fail
+            // every record write. The cooldown and download budget have no
+            // fallback, and a failed cooldown write exits the node each
+            // check with no backoff.
+            if let Err(e) = chmod(&f) {
+                tracing::debug!(
+                    path = %tmp.display(),
+                    error = %e,
+                    "could not set mode of record temp; keeping the default"
+                );
             }
             write(&mut f, bytes).context("write temp for atomic write")?;
             f.sync_all().context("fsync temp for atomic write")
@@ -3053,9 +3085,12 @@ pub(crate) mod tests {
     fn a_failed_atomic_write_leaves_no_temp_file() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path();
-        let failed = atomic_write_record_with(&dir.join(UPDATE_COOLDOWN_FILE), b"x", |_, _| {
-            Err(std::io::Error::other("disk full"))
-        });
+        let failed = atomic_write_record_with(
+            &dir.join(UPDATE_COOLDOWN_FILE),
+            b"x",
+            |_, _| Err(std::io::Error::other("disk full")),
+            set_record_mode,
+        );
         assert!(failed.is_err());
         assert_eq!(temp_files(dir), Vec::<String>::new());
         // A failed rename (onto a non-empty directory) too.
@@ -3066,6 +3101,25 @@ pub(crate) mod tests {
         assert_eq!(temp_files(dir), Vec::<String>::new());
         assert!(atomic_write(&target, b"x").is_err());
         assert_eq!(temp_files(dir), Vec::<String>::new());
+    }
+
+    /// A filesystem that refuses chmod (vfat, exfat, some NFS/FUSE) must not
+    /// fail the record write: the cooldown and download budget have no
+    /// fallback.
+    #[test]
+    fn a_refused_chmod_does_not_fail_the_record_write() {
+        use std::io::Write;
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join(UPDATE_COOLDOWN_FILE);
+        atomic_write_record_with(
+            &path,
+            b"123",
+            |f, b| f.write_all(b),
+            |_| Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied)),
+        )
+        .expect("a refused chmod must not fail the write");
+        assert_eq!(std::fs::read(&path).unwrap(), b"123");
+        assert_eq!(temp_files(tmp.path()), Vec::<String>::new());
     }
 
     /// Concurrent writers (the node, the updater, a tray "Check for Updates")
@@ -3903,6 +3957,11 @@ pub(crate) mod tests {
         let swept = [
             format!(".{UPDATE_COOLDOWN_FILE}.123.0.tmp"),
             format!(".{DOWNLOAD_BUDGET_FILE}.9.41.tmp"),
+            format!(
+                ".{}.5.7.tmp",
+                super::super::auto_update::UPDATE_FAILURES_FILE
+            ),
+            format!(".{}.5.8.tmp", super::super::auto_update::LOCKOUT_RETRY_FILE),
         ];
         let kept = [
             ".unrelated.json.123.0.tmp".to_string(),

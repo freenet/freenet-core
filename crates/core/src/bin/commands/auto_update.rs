@@ -3295,6 +3295,60 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&counter).unwrap(), "2");
     }
 
+    /// Both writes refused: a read-only counter in a read-only directory.
+    /// Nothing may panic, no temporary may be left, and the counter stays.
+    #[cfg(unix)]
+    #[test]
+    fn an_unwritable_counter_in_an_unwritable_dir_is_left_alone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let counter = tmp.path().join(UPDATE_FAILURES_FILE);
+        if !read_only_file(&counter, "1") {
+            return;
+        }
+        let Some(_ro) = ReadOnlyDir::new(tmp.path()) else {
+            return;
+        };
+        record_update_failure_at(tmp.path());
+        assert_eq!(std::fs::read_to_string(&counter).unwrap(), "1");
+        assert_eq!(
+            dir_names(tmp.path()),
+            vec![UPDATE_FAILURES_FILE.to_string()]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unwritable_retry_stamp_in_an_unwritable_dir_is_not_recordable() {
+        let tmp = tempfile::tempdir().unwrap();
+        let stamp = lock_out(tmp.path());
+        let retry = tmp.path().join(LOCKOUT_RETRY_FILE);
+        if !read_only_file(&retry, "0") {
+            return;
+        }
+        let Some(_ro) = ReadOnlyDir::new(tmp.path()) else {
+            return;
+        };
+        assert_eq!(
+            claim_update_attempt_at(tmp.path(), stamp + UPDATE_LOCKOUT_COOLDOWN).unwrap_err(),
+            ClaimRefused::NotRecordable
+        );
+        assert_eq!(std::fs::read_to_string(&retry).unwrap(), "0");
+        assert!(
+            dir_names(tmp.path()).iter().all(|n| !n.ends_with(".tmp")),
+            "a temporary was left behind"
+        );
+    }
+
+    #[cfg(unix)]
+    fn dir_names(dir: &std::path::Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
     #[cfg(unix)]
     #[test]
     fn the_in_place_fallback_still_records_the_retry_stamp() {
