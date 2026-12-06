@@ -2939,6 +2939,10 @@ impl ConnectionManager {
         self.prune_connection(addr, true)
     }
 
+    /// Releases the in-transit state (location mapping and pending
+    /// reservation) for `addr` after a failed or abandoned outbound dial.
+    /// Never removes an established ring entry for `addr` (#6227); use
+    /// [`Self::prune_alive_connection`] to drop a live connection.
     pub fn prune_in_transit_connection(&self, addr: SocketAddr) -> Option<Location> {
         self.prune_connection(addr, false)
     }
@@ -3366,6 +3370,27 @@ impl ConnectionManager {
 
         let mut locations_for_peer = self.location_for_peer.write();
 
+        // #6227: a failed outbound dial reports through the in-transit path.
+        // It releases only the in-transit state (the pending reservation) for
+        // the address. An established ring entry for the same address belongs
+        // to a live connection, so its entry, location mapping and per-peer
+        // state stay. Lock order matches the rest of this function.
+        if !is_alive {
+            let established = self
+                .connections_by_location
+                .read()
+                .values()
+                .any(|conns| conns.iter().any(|c| c.location.socket_addr() == Some(addr)));
+            if established {
+                self.pending_reservations.write().remove(&addr);
+                tracing::debug!(
+                    addr = %addr,
+                    "prune_connection: in-transit prune skipped, peer has an established ring connection"
+                );
+                return None;
+            }
+        }
+
         let Some(loc) = locations_for_peer.remove(&addr) else {
             if is_alive {
                 // No mapping, but an established entry may still exist (its
@@ -3408,7 +3433,6 @@ impl ConnectionManager {
             return None;
         };
 
-        let mut removed_established = false;
         let cbl = &mut *self.connections_by_location.write();
         if let Some(bucket) = cbl.get_mut(&loc) {
             if let Some(pos) = bucket
@@ -3416,7 +3440,6 @@ impl ConnectionManager {
                 .position(|c| c.location.socket_addr() == Some(addr))
             {
                 bucket.swap_remove(pos);
-                removed_established = true;
                 if bucket.is_empty() {
                     cbl.remove(&loc);
                 }
@@ -3424,13 +3447,6 @@ impl ConnectionManager {
         }
 
         if !is_alive {
-            if removed_established {
-                tracing::warn!(
-                    addr = %addr,
-                    location = %loc,
-                    "prune_connection: in-transit prune removed an established ring connection"
-                );
-            }
             self.pending_reservations.write().remove(&addr);
         }
 
@@ -8921,6 +8937,53 @@ mod tests {
             !cm.has_connection_or_pending(phantom_addr),
             "has_connection_or_pending should return false after prune_in_transit_connection"
         );
+    }
+
+    /// #6227: a failed outbound dial to an address that is already an
+    /// established ring connection must not remove that connection.
+    #[test]
+    fn test_prune_in_transit_keeps_established_connection() {
+        let cm = make_connection_manager(Some(make_addr(8000)), 5, 20, false);
+        let keypair = TransportKeypair::new();
+        let addr = make_addr(8001);
+        let loc = Location::new(0.1);
+        cm.add_connection(loc, addr, keypair.public().clone(), false);
+        assert!(cm.is_in_ring(addr));
+        assert_eq!(cm.connection_count(), 1);
+
+        assert_eq!(cm.prune_in_transit_connection(addr), None);
+
+        assert!(cm.is_in_ring(addr), "ring entry must survive");
+        assert_eq!(cm.connection_count(), 1);
+        assert_eq!(
+            cm.location_for_peer.read().get(&addr),
+            Some(&loc),
+            "location mapping must survive"
+        );
+    }
+
+    /// #6227: a genuinely in-transit failure still releases the reservation
+    /// and the location mapping, even with other established connections.
+    #[test]
+    fn test_prune_in_transit_still_releases_reservation() {
+        let cm = make_connection_manager(Some(make_addr(8000)), 5, 20, false);
+        let keypair = TransportKeypair::new();
+        cm.add_connection(
+            Location::new(0.1),
+            make_addr(8001),
+            keypair.public().clone(),
+            false,
+        );
+        let transit = make_addr(8002);
+        assert!(cm.should_accept(Location::new(0.5), transit));
+        assert!(cm.has_connection_or_pending(transit));
+
+        cm.prune_in_transit_connection(transit);
+
+        assert!(!cm.location_for_peer.read().contains_key(&transit));
+        assert!(!cm.has_connection_or_pending(transit));
+        assert!(cm.is_in_ring(make_addr(8001)), "other entries untouched");
+        assert_eq!(cm.connection_count(), 1);
     }
 
     // ============ Readiness gating tests ============
