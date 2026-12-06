@@ -3462,11 +3462,11 @@ mod tests {
             .map(|offset| peer_at(&nb, at(my_loc, *offset)).1)
             .collect();
 
-        let run = |lossy_links: usize| -> u64 {
+        // `losses[i]` for the i-th link (long links first); the rest clean.
+        let run = |losses: &[f64]| -> u64 {
             let quality = std::sync::Arc::new(crate::ring::link_quality::LinkQuality::new());
             for (i, addr) in addrs.iter().enumerate() {
-                let loss = if i < lossy_links { 0.04 } else { 0.001 };
-                feed(&quality, *addr, loss, 30);
+                feed(&quality, *addr, losses.get(i).copied().unwrap_or(0.001), 30);
             }
             let view = quality.view(&addrs);
             let mut tm = loss_manager(5, 64);
@@ -3484,9 +3484,17 @@ mod tests {
             loss_swaps(&quality)
         };
 
-        assert_eq!(run(addrs.len()), 0, "all links lossy: no loss swap");
-        assert_eq!(run(5), 0, "half the links lossy: no loss swap");
-        assert!(run(1) > 0, "control: one lossy link is replaced");
+        assert_eq!(run(&[0.04; 10]), 0, "all links lossy: no loss swap");
+        assert_eq!(run(&[0.04; 5]), 0, "half the links lossy: no loss swap");
+        // Half the links over the lossy line at mixed rates: the median sits
+        // between a clean link and a mildly lossy one, so the 10% links are
+        // more than twice it, and only the common-mode hold keeps them.
+        assert_eq!(
+            run(&[0.10, 0.10, 0.10, 0.012, 0.012]),
+            0,
+            "half the links lossy at mixed rates: no loss swap"
+        );
+        assert!(run(&[0.04]) > 0, "control: one lossy link is replaced");
     }
 }
 
