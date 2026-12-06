@@ -7506,6 +7506,9 @@ mod tests {
         let forbidden = [
             ".host_contract(",
             ".record_get_access(",
+            ".admit_contract(",
+            ".record_contract_access_with_policy(",
+            "admit_hosted_contract(",
             ".touch_hosting(",
             ".touch(",
             ".record_contract_access(",

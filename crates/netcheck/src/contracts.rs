@@ -30,6 +30,10 @@ pub struct RunContract {
     pub label: String,
     pub contract: ContractContainer,
     pub state: WrappedState,
+    /// When `Some(window)`, this contract belongs to an untouched durability
+    /// cohort (#6636): it is PUT once and never GET at 0h or any earlier
+    /// window, only once at `window` (emitted as `"{window}-untouched"`).
+    pub untouched_window: Option<String>,
 }
 
 /// Compile the contract crate to WASM and return the bytes.
@@ -91,8 +95,21 @@ fn contract_crate_name(contract_dir: &Path) -> Result<String> {
 }
 
 /// Build this run's contracts: `small` one-task lists plus one ~1 MB list.
+#[cfg(test)]
 pub fn build_run_contracts(wasm: &[u8], run_id: &str, small: usize) -> Result<Vec<RunContract>> {
-    let mut out = Vec::with_capacity(small + 1);
+    build_run_contracts_with_untouched(wasm, run_id, small, &[])
+}
+
+/// Build this run's contracts: `small` one-task lists, one ~1 MB list, plus
+/// one small untouched durability cohort contract per window in
+/// `untouched_windows` (#6636).
+pub fn build_run_contracts_with_untouched(
+    wasm: &[u8],
+    run_id: &str,
+    small: usize,
+    untouched_windows: &[&str],
+) -> Result<Vec<RunContract>> {
+    let mut out = Vec::with_capacity(small + 1 + untouched_windows.len());
     for i in 0..small {
         let label = format!("small-{i}");
         out.push(make_contract(
@@ -100,6 +117,7 @@ pub fn build_run_contracts(wasm: &[u8], run_id: &str, small: usize) -> Result<Ve
             run_id,
             &label,
             small_todo_list(run_id, &label)?,
+            None,
         )?);
     }
     out.push(make_contract(
@@ -107,11 +125,28 @@ pub fn build_run_contracts(wasm: &[u8], run_id: &str, small: usize) -> Result<Ve
         run_id,
         "large-1MB",
         large_todo_list(run_id)?,
+        None,
     )?);
+    for &window in untouched_windows {
+        let label = format!("untouched-{window}");
+        out.push(make_contract(
+            wasm,
+            run_id,
+            &label,
+            small_todo_list(run_id, &label)?,
+            Some(window.to_string()),
+        )?);
+    }
     Ok(out)
 }
 
-fn make_contract(wasm: &[u8], run_id: &str, label: &str, state: Vec<u8>) -> Result<RunContract> {
+fn make_contract(
+    wasm: &[u8],
+    run_id: &str,
+    label: &str,
+    state: Vec<u8>,
+    untouched_window: Option<String>,
+) -> Result<RunContract> {
     let params = Parameters::from(format!("netcheck/{run_id}/{label}").into_bytes());
     let code = ContractCode::from(wasm.to_vec());
     let contract = ContractContainer::Wasm(ContractWasmAPIVersion::V1(WrappedContract::new(
@@ -122,6 +157,7 @@ fn make_contract(wasm: &[u8], run_id: &str, label: &str, state: Vec<u8>) -> Resu
         label: label.to_string(),
         contract,
         state: WrappedState::from(state),
+        untouched_window,
     })
 }
 

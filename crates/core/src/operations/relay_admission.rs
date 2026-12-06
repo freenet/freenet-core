@@ -65,11 +65,23 @@ pub(crate) const PUT_RELAY_OVERLOADED_CAUSE: &str = "PUT relay: peer overloaded,
 pub(crate) const PUT_RELATED_UNAVAILABLE_CAUSE: &str =
     "PUT relay: related contract unavailable, try another";
 
+/// The `PutMsg::Error` cause a relay sends when it declined to store a transit
+/// PUT locally (`AdmissionPolicy::Offer`) and its downstream forward failed
+/// transiently (disconnect, timeout, send failure, wrong-key, or unexpected
+/// reply). Handled like [`PUT_RELAY_OVERLOADED_CAUSE`]: an upstream hop that
+/// holds a copy finalizes locally, and the originator tries its next peer
+/// instead of aborting the PUT with zero retries (#6636).
+pub(crate) const PUT_FORWARD_FAILED_NO_LOCAL_COPY_CAUSE: &str =
+    "PUT relay: forward failed without local copy, try another";
+
 /// Whether a relayed PUT's error cause means "this peer could not take the PUT
 /// now; another peer may" ([`PUT_RELAY_OVERLOADED_CAUSE`],
-/// [`PUT_RELATED_UNAVAILABLE_CAUSE`]), as opposed to a definite rejection.
+/// [`PUT_RELATED_UNAVAILABLE_CAUSE`], [`PUT_FORWARD_FAILED_NO_LOCAL_COPY_CAUSE`]),
+/// as opposed to a definite rejection.
 pub(crate) fn is_retryable_put_cause(cause: &str) -> bool {
-    cause == PUT_RELAY_OVERLOADED_CAUSE || cause == PUT_RELATED_UNAVAILABLE_CAUSE
+    cause == PUT_RELAY_OVERLOADED_CAUSE
+        || cause == PUT_RELATED_UNAVAILABLE_CAUSE
+        || cause == PUT_FORWARD_FAILED_NO_LOCAL_COPY_CAUSE
 }
 
 /// Relay requests refused by any [`RelayDriverAdmission`], for telemetry.

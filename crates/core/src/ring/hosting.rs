@@ -31,6 +31,7 @@
 
 mod cache;
 mod disk_usage;
+pub(crate) mod observation;
 // `pub(crate)` so `ring.rs` can re-export the reconcile controller to the node
 // layer for the shadow-mode wiring (keystone step-2, #4642).
 pub(crate) mod reconcile;
@@ -42,6 +43,8 @@ pub(crate) use cache::BROADCAST_MESSAGES_PRESSURE_FLOOR_PER_SEC;
 /// Fixed per-entry resident charge; re-exported for the `Ring` wiring tests (#5647).
 #[cfg(test)]
 pub(crate) use cache::HOSTED_ENTRY_BYTES;
+#[cfg(test)]
+pub(crate) use cache::HostedContract;
 /// Hosting-BEGIN attribution (#5090-family observability): WHY a peer started
 /// hosting a contract. Re-exported so the operation drivers — the only code that
 /// knows whether a store is client-originated, transit, or a sub-op fetch — can
@@ -76,7 +79,9 @@ pub(crate) use cache::hosting_memory_limit;
 pub(crate) use cache::resident_overhead_budget_for;
 #[cfg(test)]
 pub(crate) use cache::total_ram_or_fallback;
-pub use cache::{AccessType, EvictedInUseTeardown, RecordAccessResult};
+pub use cache::{
+    AccessType, AdmissionPolicy, DemandOrigin, EvictedInUseTeardown, RecordAccessResult,
+};
 /// Cost-pressure eviction inputs + day-one calibration constants (cost-aware
 /// eviction, #4861). Re-exported so `Ring` (which reads the topology meter)
 /// can build the per-axis snapshots the sweep consumes; the policy constants
@@ -97,6 +102,9 @@ use cache::{HostingCache, HostingCacheStats, ReasonRow};
 pub(crate) use cache::{IDLE_CONTRACT_TTL, IDLE_QUORUM_CONFIRMATION_WINDOW};
 pub(crate) use cache::{
     MIN_CLOSER_CO_HOSTS_FOR_IDLE_EVICTION, MIN_CO_HOST_CONNECTION_AGE_FOR_IDLE_EVICTION,
+};
+pub(crate) use observation::{
+    ForwardedGetObservation, ForwardedGetOutcome, HostingObservationSnapshot, HostingObservations,
 };
 // Re-exported (not just used internally) so the wasmtime disk-cache sizing
 // tests (#5328 review) can verify headroom against the SAME aggregate
@@ -927,6 +935,10 @@ pub(crate) struct HostingManager {
     /// as bits so it lives in an `AtomicU64` (the recompute reads it off the
     /// sweep task without a lock).
     resident_overhead_mem_share_bits: AtomicU64,
+
+    /// Bounded in-memory collector for per-contract eviction observations and
+    /// forwarded-GET outcome observations (#6636).
+    observations: parking_lot::Mutex<HostingObservations>,
 }
 
 /// Largest `--hosting-mem-share` that does not draw a startup warning (#5647).
@@ -1005,6 +1017,7 @@ impl HostingManager {
             resident_overhead_mem_share_bits: AtomicU64::new(
                 DEFAULT_RESIDENT_OVERHEAD_MEM_SHARE.to_bits(),
             ),
+            observations: parking_lot::Mutex::new(HostingObservations::new()),
         }
     }
 
@@ -3061,25 +3074,58 @@ impl HostingManager {
         self.local_get_forwards.load(Ordering::Relaxed)
     }
 
-    /// Record a contract access in the hosting cache.
+    /// Pre-check whether a transit [`AdmissionPolicy::Offer`] for `(key, size_bytes)`
+    /// can be admitted without displacing any subscribed incumbent (#4735, #6636).
+    pub fn would_admit_offer(&self, key: &ContractKey, size_bytes: u64) -> bool {
+        let cache = self.hosting_cache.read();
+        cache.would_admit_offer(key, size_bytes, &|k: &ContractKey| {
+            self.local_and_downstream_counts(k)
+        })
+    }
+
+    /// Record a transit hosting offer declined before local storage (#6636).
+    pub(crate) fn record_offer_declined(&self) {
+        self.observations.lock().record_offer_declined();
+    }
+
+    /// Record a forwarded GET outcome observed at the GET relay boundary (#6636).
+    pub(crate) fn record_forwarded_get_outcome(
+        &self,
+        ring_distance: f64,
+        was_hosted: bool,
+        outcome: ForwardedGetOutcome,
+    ) {
+        self.observations
+            .lock()
+            .record_forwarded_get(ForwardedGetObservation {
+                ring_distance: ring_distance.clamp(0.0, 0.5),
+                was_hosted,
+                outcome,
+            });
+    }
+
+    /// Snapshot bounded hosting eviction and forwarding observations (#6636).
+    pub(crate) fn observation_snapshot(&self) -> HostingObservationSnapshot {
+        self.observations.lock().snapshot()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_hosting_budget_for_test(&self, budget_bytes: u64) {
+        self.hosting_cache.write().set_budget_for_test(budget_bytes);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn hosted_entry_for_test(&self, key: &ContractKey) -> Option<HostedContract> {
+        self.hosting_cache.read().get(key).cloned()
+    }
+
+    /// Record a contract access in the hosting cache under
+    /// [`AdmissionPolicy::Unconditional`].
     ///
-    /// This is the main entry point for adding contracts to the hosting cache.
-    /// Cached contracts are retained for durability (stale fallback) but only
-    /// those with active interest (client subscriptions or downstream subscribers)
-    /// will have their subscriptions renewed.
-    ///
-    /// Returns a `RecordAccessResult` containing:
-    /// - `is_new`: Whether this contract was newly added (vs. refreshed existing)
-    /// - `evicted`: `(ContractKey, write_generation)` pairs for contracts
-    ///   evicted to make room — the generation snapshot is carried through
-    ///   `EvictContract` and re-checked at deletion time.
-    ///
-    /// Automatically persists hosting metadata for the accessed contract and
-    /// removes persisted metadata for evicted contracts.
-    ///
-    /// `cause` is the hosting ATTRIBUTION (see [`HostingCause`]); it is passed
-    /// straight through to the cache, which counts it only if this access
-    /// actually begins hosting. It influences nothing else.
+    /// This is the test wrapper over [`Self::record_contract_access_with_policy`],
+    /// deriving `DemandOrigin` from `(cause, access_type)` and passing `None`
+    /// for `own_location`.
+    #[cfg(test)]
     pub fn record_contract_access(
         &self,
         key: ContractKey,
@@ -3087,44 +3133,71 @@ impl HostingManager {
         access_type: AccessType,
         cause: HostingCause,
     ) -> RecordAccessResult {
-        // `contract_in_use` reads only the client_subscriptions /
-        // downstream_subscribers / active_subscriptions DashMaps — never
-        // `hosting_cache` — so calling it from inside the `hosting_cache`
-        // write guard does not re-enter that lock. `sweep_expired_hosting`
-        // uses this same pattern.
-        //
-        // Read the current state-write generation BEFORE taking the
-        // hosting-cache write lock to avoid nested lock order against the
-        // `state_generation` DashMap shards. The generation is monotonic so
-        // a value read here is a valid lower bound; if a write races and
-        // bumps it after this read, the cached entry will simply be
-        // refreshed by the subsequent `record_contract_access` from that
-        // write path.
+        let origin = DemandOrigin::from_cause_and_access(cause, access_type);
+        self.record_contract_access_with_policy(
+            key,
+            size_bytes,
+            access_type,
+            cause,
+            origin,
+            AdmissionPolicy::Unconditional,
+            None,
+        )
+    }
+
+    /// Record a contract access in the hosting cache with explicit
+    /// [`HostingCause`], [`DemandOrigin`], [`AdmissionPolicy`], and optional
+    /// own ring location for eviction-distance telemetry (#4735, #6636).
+    ///
+    /// Returns a `RecordAccessResult` containing `admitted`, `is_new`, and
+    /// `(ContractKey, write_generation)` pairs for contracts evicted to make
+    /// room (the generation snapshot is carried through `EvictContract` and
+    /// re-checked at deletion time). Automatically persists hosting metadata
+    /// for the accessed contract and removes persisted metadata for evicted
+    /// contracts.
+    ///
+    /// `cause` is the hosting attribution (see [`HostingCause`]); it is passed
+    /// straight through to the cache, which counts it only if this access
+    /// actually begins hosting.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_contract_access_with_policy(
+        &self,
+        key: ContractKey,
+        size_bytes: u64,
+        access_type: AccessType,
+        cause: HostingCause,
+        origin: DemandOrigin,
+        policy: AdmissionPolicy,
+        own_location: Option<super::Location>,
+    ) -> RecordAccessResult {
         let current_generation = self.state_generation(&key);
 
         let mut result = {
             let mut cache = self.hosting_cache.write();
-            let result = cache.record_access_with_cause(
+            let result = cache.record_access_with_policy(
                 key,
                 size_bytes,
                 access_type,
                 current_generation,
                 cause,
+                origin,
+                policy,
                 |k: &ContractKey| self.local_and_downstream_counts(k),
             );
-            // Hold the hosting_cache write guard across `active_subscriptions.remove_if`
-            // so a concurrent re-host or post-eviction SUBSCRIBE cannot race with
-            // dropping zero-subscriber pre-eviction leases. `evicted_in_use`
-            // victims are torn down separately right after the cache lock drops.
-            if result.evicted_in_use.is_empty() {
-                for (evicted_key, _) in &result.evicted {
-                    self.unsubscribe_if_unused_under_cache_lock(evicted_key);
-                }
-            } else {
-                let in_use_set: HashSet<&ContractKey> = result.evicted_in_use.iter().collect();
-                for (evicted_key, _) in &result.evicted {
-                    if !in_use_set.contains(evicted_key) {
+            if result.admitted {
+                // Hold the hosting_cache write guard across `active_subscriptions.remove_if`
+                // so a concurrent re-host or post-eviction SUBSCRIBE cannot race with
+                // dropping zero-subscriber pre-eviction leases.
+                if result.evicted_in_use.is_empty() {
+                    for (evicted_key, _) in &result.evicted {
                         self.unsubscribe_if_unused_under_cache_lock(evicted_key);
+                    }
+                } else {
+                    let in_use_set: HashSet<&ContractKey> = result.evicted_in_use.iter().collect();
+                    for (evicted_key, _) in &result.evicted {
+                        if !in_use_set.contains(evicted_key) {
+                            self.unsubscribe_if_unused_under_cache_lock(evicted_key);
+                        }
                     }
                 }
             }
@@ -3132,19 +3205,31 @@ impl HostingManager {
             result
         };
 
-        // Subscriber-primary eviction (#4642, invariant 3) can now shed a
-        // still-in-use contract as a last resort. For each such victim tear down
-        // its subscription state HERE — before the caller iterates `result.evicted`
-        // and calls `reclaim_evicted_contract` — so `contract_in_use` is already
-        // false when the reclaim gate checks it and the on-disk state is actually
-        // freed (the memory-teardown the shipped #4720 code was missing). The
-        // cache write lock is already dropped; the teardown touches only the
-        // subscription DashMaps + active_subscriptions, never the hosting cache.
-        //
-        // Collect what each teardown removed so the CONSUMER can replay the same
-        // removals against the `InterestManager` (which lives on `OpManager`, not
-        // here) — otherwise ghost `interested_peers` / `peer_contracts` /
-        // `local_client_count` entries survive (PR #4734 Fix 1).
+        if !result.admitted {
+            self.observations.lock().record_offer_declined();
+            return result;
+        }
+
+        if !result.eviction_observations.is_empty() {
+            {
+                let mut obs_guard = self.observations.lock();
+                for ((evicted_key, _), obs) in result
+                    .evicted
+                    .iter()
+                    .zip(result.eviction_observations.iter_mut())
+                {
+                    if let Some(my_loc) = own_location {
+                        obs.ring_distance =
+                            Some(my_loc.distance(super::Location::from(evicted_key)).as_f64());
+                    }
+                    obs_guard.record_eviction(*obs);
+                }
+            }
+            for obs in &result.eviction_observations {
+                emit_eviction_observation(obs);
+            }
+        }
+
         result.evicted_in_use_teardown = result
             .evicted_in_use
             .iter()
@@ -3184,8 +3269,6 @@ impl HostingManager {
             }
             #[cfg(all(feature = "sqlite", not(feature = "redb")))]
             {
-                // For sqlite, we can't easily run async from a sync context
-                // The metadata is persisted via StateStorage::store() when state is stored
                 tracing::trace!(
                     contract = %key,
                     "Sqlite hosting metadata update deferred to state store"
@@ -3635,7 +3718,7 @@ impl HostingManager {
         &self,
         cost_axes: &[cache::CostAxisPressure],
     ) -> HostingSweepResult {
-        self.sweep_expired_hosting_with_cost_and_idle(cost_axes, |_| HashSet::new())
+        self.sweep_expired_hosting_with_cost_and_idle(cost_axes, None, |_| HashSet::new())
     }
 
     /// Full periodic hosting sweep:
@@ -3648,6 +3731,7 @@ impl HostingManager {
     pub fn sweep_expired_hosting_with_cost_and_idle<F>(
         &self,
         cost_axes: &[cache::CostAxisPressure],
+        own_location: Option<super::Location>,
         filter_closer_quorum: F,
     ) -> HostingSweepResult
     where
@@ -3704,6 +3788,24 @@ impl HostingManager {
         // Collect each teardown so the caller can replay the removals against the
         // `InterestManager` (which lives on `OpManager`, not here).
         let mut evicted_in_use_teardown = Vec::new();
+        if !evicted.is_empty() {
+            let mut sweep_obs = Vec::with_capacity(evicted.len());
+            {
+                let mut obs_guard = self.observations.lock();
+                for e in &evicted {
+                    let mut obs = e.observation;
+                    if let Some(my_loc) = own_location {
+                        obs.ring_distance =
+                            Some(my_loc.distance(super::Location::from(&e.key)).as_f64());
+                    }
+                    obs_guard.record_eviction(obs);
+                    sweep_obs.push(obs);
+                }
+            }
+            for obs in &sweep_obs {
+                emit_eviction_observation(obs);
+            }
+        }
         let expired: Vec<(ContractKey, u64)> = evicted
             .iter()
             .map(|e| {
@@ -4382,6 +4484,28 @@ impl Default for HostingManager {
 // =============================================================================
 // Tests
 // =============================================================================
+
+/// Emit a structured, privacy-conscious per-contract eviction event (#6636).
+/// Uses a 4-byte key prefix (never the full contract key) so operators and
+/// offline replay tools can analyze eviction distance, age, demand, and reason.
+fn emit_eviction_observation(obs: &observation::EvictionObservation) {
+    tracing::info!(
+        target: "freenet::hosting::eviction",
+        key_prefix = format_args!(
+            "{:02x}{:02x}{:02x}{:02x}",
+            obs.key_prefix[0], obs.key_prefix[1], obs.key_prefix[2], obs.key_prefix[3]
+        ),
+        reason = obs.reason.as_str(),
+        ring_distance = ?obs.ring_distance,
+        age_secs = obs.age_secs,
+        state_bytes = obs.size_bytes,
+        client_read_count = obs.client_read_count,
+        transit_read_count = obs.transit_read_count,
+        local_subscribers = obs.local_subs,
+        downstream_subscribers = obs.downstream_subs,
+        "hosting_eviction_event"
+    );
+}
 
 #[cfg(test)]
 mod tests {
@@ -7725,7 +7849,7 @@ mod tests {
         // Push over budget via state write growth so sweep_expired_hosting_with_cost_and_idle evicts victim.
         manager.refresh_cache_after_write(&survivor, 1, 150);
 
-        let swept = manager.sweep_expired_hosting_with_cost_and_idle(&[], |_| HashSet::new());
+        let swept = manager.sweep_expired_hosting_with_cost_and_idle(&[], None, |_| HashSet::new());
         assert!(
             swept.expired.iter().any(|(k, _)| *k == victim),
             "sweep must evict zero-subscriber victim, got {:?}",
@@ -7829,7 +7953,7 @@ mod tests {
         manager.subscribe(rehosted);
         assert!(manager.is_hosting_contract(&rehosted));
         assert!(!manager.contract_in_use(&rehosted));
-        let swept = manager.sweep_expired_hosting_with_cost_and_idle(&[], |_| HashSet::new());
+        let swept = manager.sweep_expired_hosting_with_cost_and_idle(&[], None, |_| HashSet::new());
         assert!(swept.expired.is_empty());
         assert!(
             manager.is_hosting_contract(&rehosted) && manager.is_subscribed(&rehosted),
@@ -10147,6 +10271,173 @@ mod restore_code_hash_repair_tests {
         assert!(
             second_abandoned > first_abandoned,
             "subsequent abandonment must stamp a fresh abandoned_at"
+        );
+    }
+
+    #[test]
+    fn offer_declined_and_eviction_observations_are_recorded() {
+        use crate::ring::{AccessType, AdmissionPolicy, DemandOrigin, HostingCause, Location};
+
+        let manager = HostingManager::new(100);
+        let sub_key = ContractKey::from_id_and_code(
+            ContractInstanceId::new([0xA1; 32]),
+            CodeHash::new([0xB1; 32]),
+        );
+        let offer_key = ContractKey::from_id_and_code(
+            ContractInstanceId::new([0xA2; 32]),
+            CodeHash::new([0xB2; 32]),
+        );
+
+        let client_id = crate::client_events::ClientId::next();
+        manager.add_client_subscription(sub_key.id(), client_id);
+        let inserted = manager.record_contract_access_with_policy(
+            sub_key,
+            100,
+            AccessType::Get,
+            HostingCause::ClientGet,
+            DemandOrigin::ClientGet,
+            AdmissionPolicy::Unconditional,
+            Some(Location::new(0.25)),
+        );
+        assert!(inserted.admitted);
+
+        assert!(!manager.would_admit_offer(&offer_key, 100));
+        let declined = manager.record_contract_access_with_policy(
+            offer_key,
+            100,
+            AccessType::Get,
+            HostingCause::TransitGet,
+            DemandOrigin::TransitGet,
+            AdmissionPolicy::Offer,
+            Some(Location::new(0.25)),
+        );
+        assert!(!declined.admitted);
+        assert!(manager.is_hosting_contract(&sub_key));
+        assert!(!manager.is_hosting_contract(&offer_key));
+
+        let snap = manager.observation_snapshot();
+        assert_eq!(snap.offer_declined_total, 1);
+        assert!(snap.recent_evictions.is_empty());
+
+        // Now release subscription and insert an unsubscribed eviction so an
+        // eviction observation with distance is recorded.
+        manager.remove_client_from_all_subscriptions(client_id);
+        let admitted = manager.record_contract_access_with_policy(
+            offer_key,
+            100,
+            AccessType::Get,
+            HostingCause::TransitGet,
+            DemandOrigin::TransitGet,
+            AdmissionPolicy::Offer,
+            Some(Location::new(0.25)),
+        );
+        assert!(admitted.admitted);
+        let snap2 = manager.observation_snapshot();
+        assert_eq!(snap2.recent_evictions.len(), 1);
+        assert_eq!(snap2.recent_evictions[0].key_prefix, [0xA1; 4]);
+        assert!(snap2.recent_evictions[0].ring_distance.is_some());
+    }
+
+    /// #6636: periodic sweeps (`IdleTtl`, `CostPressure`, and over-budget
+    /// `MemoryBudget` sweeps) all record bounded eviction observations with
+    /// populated `ring_distance` when `own_location` is supplied.
+    #[test]
+    fn sweep_evictions_record_observations_with_ring_distance() {
+        use crate::ring::{AccessType, AdmissionPolicy, DemandOrigin, HostingCause, Location};
+        use std::time::Duration;
+
+        let time = crate::util::time_source::SharedMockTimeSource::new();
+        let manager =
+            HostingManager::with_time_source(1_000_000, std::sync::Arc::new(time.clone()));
+        let own_loc = Location::new(0.25);
+
+        let idle_key = ContractKey::from_id_and_code(
+            ContractInstanceId::new([0xC1; 32]),
+            CodeHash::new([0xD1; 32]),
+        );
+        let cost_key = ContractKey::from_id_and_code(
+            ContractInstanceId::new([0xC2; 32]),
+            CodeHash::new([0xD2; 32]),
+        );
+        let budget_key = ContractKey::from_id_and_code(
+            ContractInstanceId::new([0xC3; 32]),
+            CodeHash::new([0xD3; 32]),
+        );
+
+        for (k, size) in [(idle_key, 100u64), (cost_key, 100u64), (budget_key, 100u64)] {
+            manager.record_contract_access_with_policy(
+                k,
+                size,
+                AccessType::Put,
+                HostingCause::TransitPut,
+                DemandOrigin::TransitPut,
+                AdmissionPolicy::Unconditional,
+                Some(own_loc),
+            );
+        }
+
+        // 1. Advance past IDLE_CONTRACT_TTL + IDLE_EVICTION_STARTUP_GRACE +
+        //    COST_RATE_MIN_WINDOW. First sweep evicts `cost_key` via
+        //    CostPressure and seeds `idle_quorum_first_seen` for `idle_key`;
+        //    second sweep after IDLE_QUORUM_CONFIRMATION_WINDOW evicts `idle_key`.
+        time.advance_time(
+            super::cache::IDLE_CONTRACT_TTL
+                + super::cache::IDLE_EVICTION_STARTUP_GRACE
+                + super::cache::COST_RATE_MIN_WINDOW
+                + Duration::from_secs(60),
+        );
+        let mut cost_by_key = std::collections::HashMap::new();
+        cost_by_key.insert(*cost_key.id(), 80_000.0);
+        let cost_axes = [super::cache::CostAxisPressure {
+            axis: "update_cpu",
+            total_rate: 100_000.0,
+            floor: 50_000.0,
+            rates: cost_by_key,
+        }];
+        let mut quorum_only_idle = std::collections::HashSet::new();
+        quorum_only_idle.insert(idle_key);
+        let sweep1 =
+            manager.sweep_expired_hosting_with_cost_and_idle(&cost_axes, Some(own_loc), |_| {
+                quorum_only_idle.clone()
+            });
+        assert!(sweep1.expired.iter().any(|(k, _)| *k == cost_key));
+
+        time.advance_time(super::cache::IDLE_QUORUM_CONFIRMATION_WINDOW + Duration::from_secs(1));
+        let sweep_idle =
+            manager
+                .sweep_expired_hosting_with_cost_and_idle(&[], Some(own_loc), |_| quorum_only_idle);
+        assert!(sweep_idle.expired.iter().any(|(k, _)| *k == idle_key));
+
+        // 2. Shrink memory budget below `budget_key`'s size so the periodic
+        //    budget sweep evicts `budget_key` with reason `StateBudget`.
+        manager.set_hosting_budget_for_test(50);
+        let sweep2 = manager.sweep_expired_hosting_with_cost_and_idle(&[], Some(own_loc), |_| {
+            std::collections::HashSet::new()
+        });
+        assert!(sweep2.expired.iter().any(|(k, _)| *k == budget_key));
+
+        let snap = manager.observation_snapshot();
+        assert_eq!(snap.recent_evictions.len(), 3);
+        for obs in &snap.recent_evictions {
+            assert!(
+                obs.ring_distance.is_some(),
+                "sweep eviction observation must carry ring_distance when own_location is known: {obs:?}"
+            );
+        }
+        assert_eq!(
+            snap.evictions_by_reason
+                [super::observation::EvictionObservationReason::IdleTtl.index()],
+            1
+        );
+        assert_eq!(
+            snap.evictions_by_reason
+                [super::observation::EvictionObservationReason::CostPressure.index()],
+            1
+        );
+        assert_eq!(
+            snap.evictions_by_reason
+                [super::observation::EvictionObservationReason::StateBudget.index()],
+            1
         );
     }
 }

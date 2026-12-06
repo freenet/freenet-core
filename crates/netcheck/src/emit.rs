@@ -32,7 +32,16 @@ use crate::scenarios::put_get;
 /// That is the safe default: a new check that fails, fails.
 fn soft_dimensions(scenario: &str) -> &'static [&'static str] {
     if scenario == put_get::SCENARIO {
-        &["24h", "48h", "7d", "15d"]
+        &[
+            "24h",
+            "48h",
+            "7d",
+            "15d",
+            "24h-untouched",
+            "48h-untouched",
+            "7d-untouched",
+            "15d-untouched",
+        ]
     } else {
         &[]
     }
@@ -54,7 +63,8 @@ pub enum Verdict {
 /// are not a duration (a hop, a phase) have none, and the consumer falls back
 /// to showing the label as it is.
 fn dimension_secs(dimension: &str) -> Option<i64> {
-    let (value, unit) = dimension.split_at(dimension.len().checked_sub(1)?);
+    let base = dimension.strip_suffix("-untouched").unwrap_or(dimension);
+    let (value, unit) = base.split_at(base.len().checked_sub(1)?);
     let mult = match unit {
         "s" => 1,
         "m" => 60,
@@ -394,17 +404,25 @@ mod tests {
     fn every_manifest_window_is_soft_and_parseable() {
         let soft = soft_dimensions(put_get::SCENARIO);
         for &(label, _, _) in crate::manifest::WINDOWS {
-            assert!(
-                soft.contains(&label),
-                "manifest window {label:?} is missing from soft_dimensions(put_get)"
+            let untouched = format!("{label}-untouched");
+            for dim in [label, untouched.as_str()] {
+                assert!(
+                    soft.contains(&dim),
+                    "manifest window {dim:?} is missing from soft_dimensions(put_get)"
+                );
+                assert!(
+                    dimension_secs(dim).is_some(),
+                    "manifest window {dim:?} is not parseable by dimension_secs"
+                );
+                let ops = [op("get", dim, false), op("get", "0h", true)];
+                assert_eq!(verdict(put_get::SCENARIO, &ops, 0), Verdict::Degraded);
+                assert_eq!(verdict("update_propagation", &ops, 0), Verdict::Fail);
+            }
+            assert_eq!(
+                dimension_secs(&untouched),
+                dimension_secs(label),
+                "untouched dimension must parse to the same duration as its base window"
             );
-            assert!(
-                dimension_secs(label).is_some(),
-                "manifest window {label:?} is not parseable by dimension_secs"
-            );
-            let ops = [op("get", label, false), op("get", "0h", true)];
-            assert_eq!(verdict(put_get::SCENARIO, &ops, 0), Verdict::Degraded);
-            assert_eq!(verdict("update_propagation", &ops, 0), Verdict::Fail);
         }
     }
 

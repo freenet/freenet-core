@@ -35,7 +35,7 @@ Driver entry points:
 | Op | Entry points |
 |----|--------------|
 | CONNECT | `connect/op_ctx_task.rs::start_client_connect` (`ClientConnectKind::{Standard, LatticeProbe, VersionProbe, Bootstrap}`), `start_client_connect_counted`, `start_relay_connect` |
-| GET | `get/op_ctx_task.rs::start_client_get`, `start_relay_get`, `start_sub_op_get`, `start_targeted_sub_op_get` |
+| GET | `get/op_ctx_task.rs::start_client_get`, `start_relay_get`, `start_sub_op_get`, `start_delegate_sub_op_get`, `start_targeted_sub_op_get`, `start_pinned_sub_op_get` |
 | PUT | `put/op_ctx_task.rs::start_client_put`, `start_relay_put`, `start_relay_put_streaming` |
 | UPDATE | `update/op_ctx_task.rs::start_client_update`, `start_relay_request_update`, `start_relay_broadcast_to`, `start_relay_request_update_streaming`, `start_relay_broadcast_to_streaming` |
 | SUBSCRIBE | `subscribe/op_ctx_task.rs::start_client_subscribe`, `run_executor_subscribe`, `run_renewal_subscribe`, `start_relay_subscribe`; `subscribe.rs::handle_unsubscribe_inbound` for `Unsubscribe` |
@@ -89,6 +89,12 @@ WHEN adding or changing a site where a GET/PUT/SUBSCRIBE attempt resolves
     by `relay_deadline` during relay-side assembly, the peer is not blamed.
     The relay's failures after a successful claim label nothing, as before
     #5657.
+  → A relay that fully assembled a piped GET stream records a TIMED
+    `Success` for the downstream peer (`relay_stream_route_outcome`, #6643)
+    when the stream has at least `RELAY_SAMPLE_MIN_PAYLOAD` bytes and a
+    measurable arrival span (the stream buffer's `arrival_span`, never
+    claim-to-assembled). Anything smaller, unassembled or unmeasurable keeps
+    `SuccessUntimed`; one sample's rate is capped at `RELAY_SAMPLE_MAX_RATE`.
   → Never treat local evidence or later evidence as proof. This node's own
     (possibly stale) copy, a local completion, or a terminal with no recorded
     hop proves nothing about a remote peer. "The contract exists now" is not
@@ -346,7 +352,12 @@ The chain's end answers the same way (`PUT_RELATED_UNAVAILABLE_CAUSE`, handled
 everywhere `PUT_RELAY_OVERLOADED_CAUSE` is, via `is_retryable_put_cause`) when
 the contract needs related state it could not fetch before the driver's
 absolute deadline (taken at driver entry, 40 s): a plain error there would end
-the client's PUT while other hops hold copies.
+the client's PUT while other hops hold copies. Non-terminus transit relays may
+also decline local storage under `AdmissionPolicy::Offer` when the hosting cache
+is full of subscribed incumbents (#4735, #6636); if such an unstored transit
+relay hits a transient downstream forward fault, it answers with the retryable
+`PUT_FORWARD_FAILED_NO_LOCAL_COPY_CAUSE` (also matched by
+`is_retryable_put_cause`) rather than fabricating local success.
 The node's own PUT whose client-lane store is refused fails at once with
 `ContractQueueFull`. No path reports success without a stored copy.
 
