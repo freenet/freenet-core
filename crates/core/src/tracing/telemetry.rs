@@ -599,42 +599,53 @@ fn is_periodic_event_type(event_type: &str) -> bool {
     PERIODIC_EVENT_TYPES.contains(&event_type)
 }
 
-/// A large QUIC transfer's detail as top-level `transfer_completed_large`
-/// fields ([`super::QuicTransferDetail`]), so a query reads them as plainly
-/// as the event's other fields.
+/// A large QUIC transfer's detail as top-level fields of its
+/// `transfer_completed_large` or `transfer_failed` event
+/// ([`super::QuicTransferDetail`]), so a query reads them as plainly as the
+/// event's other fields. Every key is present on both directions; the other
+/// direction's keys are `null`, so the schema does not depend on direction.
 fn quic_transfer_detail_json(
     detail: &super::QuicTransferDetail,
 ) -> serde_json::Map<String, serde_json::Value> {
-    let gate_verdicts: serde_json::Map<String, serde_json::Value> = detail
-        .gate_verdicts
-        .iter()
-        .map(|(label, count)| (label.clone(), serde_json::Value::from(*count)))
-        .collect();
+    use super::QuicTransferSide;
+    let (send, receive) = match &detail.side {
+        QuicTransferSide::Send(send) => (Some(send), None),
+        QuicTransferSide::Receive(receive) => (None, Some(receive)),
+    };
+    let gate_verdicts = send.map(|send| {
+        send.gate_verdicts
+            .iter()
+            .map(|(label, count)| (label.clone(), serde_json::Value::from(*count)))
+            .collect::<serde_json::Map<String, serde_json::Value>>()
+    });
     let json = serde_json::json!({
         "tx_id": detail.tx_id.as_ref().map(|t| t.to_string()),
         "peer_key": detail.peer_key,
-        "controller": detail.controller,
         "srtt_start_ms": detail.srtt_start_ms,
         "srtt_end_ms": detail.srtt_end_ms,
         "min_rtt_start_ms": detail.min_rtt_start_ms,
         "min_rtt_end_ms": detail.min_rtt_end_ms,
-        "cwnd_start": detail.cwnd_start,
-        "cwnd_min": detail.cwnd_min,
-        "cwnd_mean": detail.cwnd_mean,
-        "cwnd_end": detail.cwnd_end,
-        "congestion_events": detail.congestion_events,
-        "ack_batches": detail.ack_batches,
-        "congestion_limited_batches": detail.congestion_limited_batches,
-        "acked_packets": detail.acked_packets,
-        "cap_limited_acks": detail.cap_limited_acks,
-        "cap_holds": detail.cap_holds,
-        "cap_held_ms": detail.cap_held_ms,
-        "data_blocked_sent": detail.data_blocked_sent,
-        "stream_data_blocked_sent": detail.stream_data_blocked_sent,
-        "data_blocked_received": detail.data_blocked_received,
-        "stream_data_blocked_received": detail.stream_data_blocked_received,
-        "source_wait_ms": detail.source_wait_ms,
+        "concurrent_peak": detail.concurrent_peak,
+        "controller": send.map(|s| s.controller.clone()),
+        "cwnd_start": send.map(|s| s.cwnd_start),
+        "cwnd_min": send.and_then(|s| s.cwnd_min),
+        "cwnd_mean": send.and_then(|s| s.cwnd_mean),
+        "cwnd_end": send.map(|s| s.cwnd_end),
+        "congestion_events": send.map(|s| s.congestion_events),
+        "ack_batches": send.map(|s| s.ack_batches),
+        "congestion_limited_batches": send.map(|s| s.congestion_limited_batches),
+        "acked_packets": send.map(|s| s.acked_packets),
+        "cap_limited_acks": send.map(|s| s.cap_limited_acks),
+        "cap_holds": send.map(|s| s.cap_holds),
+        "cap_held_ms": send.map(|s| s.cap_held_ms),
+        "data_blocked_sent": send.map(|s| s.data_blocked_sent),
+        "stream_data_blocked_sent": send.map(|s| s.stream_data_blocked_sent),
+        "source_wait_ms": send.and_then(|s| s.source_wait_ms),
         "gate_verdicts": gate_verdicts,
+        "data_blocked_received": receive.map(|r| r.data_blocked_received),
+        "stream_data_blocked_received": receive.map(|r| r.stream_data_blocked_received),
+        "longest_gap_ms": receive.and_then(|r| r.longest_gap_ms),
+        "announce_wait_ms": receive.map(|r| r.announce_wait_ms),
     });
     if let serde_json::Value::Object(object) = json {
         object
@@ -644,13 +655,17 @@ fn quic_transfer_detail_json(
     }
 }
 
-/// The event type of a completed transfer: `transfer_completed_large` at or
-/// above [`super::QuicTransferDetail::MIN_BYTES`], else `transfer_completed`.
-/// The collector samples `transfer_completed` at 5% of peers; the large ones
-/// are rare and are what a slow-transfer investigation reads, so they go
-/// under their own name, which the collector keeps whole.
-fn completed_event_type(bytes_transferred: u64) -> &'static str {
-    if bytes_transferred >= super::QuicTransferDetail::MIN_BYTES {
+/// The event type of a completed transfer: `transfer_completed_large` for a
+/// QUIC transfer that carries its detail (at or above
+/// [`super::QuicTransferDetail::MIN_BYTES`]), else `transfer_completed`.
+/// The collector samples `transfer_completed` at 5% of peers
+/// (`/etc/otelcol-contrib/config.yaml` on nova, `filter/keep_only_transfer_completed`);
+/// the large ones are rare and are what a slow-transfer investigation reads,
+/// so they go under their own name, which the collector keeps whole.
+/// `transfer_failed` is not sampled there, so a failure keeps its name and
+/// carries the detail as it is.
+fn completed_event_type(has_detail: bool) -> &'static str {
+    if has_detail {
         "transfer_completed_large"
     } else {
         "transfer_completed"
@@ -1501,15 +1516,16 @@ impl TelemetryWorker {
     fn transfer_event_to_telemetry(&self, transfer_event: super::TransferEvent) -> TelemetryEvent {
         let event_type = match &transfer_event {
             super::TransferEvent::Started { .. } => "transfer_started",
-            super::TransferEvent::Completed {
-                bytes_transferred, ..
-            } => completed_event_type(*bytes_transferred),
+            super::TransferEvent::Completed { quic, .. } => completed_event_type(quic.is_some()),
             super::TransferEvent::Failed { .. } => "transfer_failed",
         };
         // A large QUIC transfer knows its operation (read from the stream's
         // metadata); others leave it empty.
         let transaction_id = match &transfer_event {
             super::TransferEvent::Completed {
+                quic: Some(detail), ..
+            }
+            | super::TransferEvent::Failed {
                 quic: Some(detail), ..
             } => detail
                 .tx_id
@@ -1518,7 +1534,7 @@ impl TelemetryWorker {
                 .unwrap_or_default(),
             super::TransferEvent::Started { .. }
             | super::TransferEvent::Completed { quic: None, .. }
-            | super::TransferEvent::Failed { .. } => String::new(),
+            | super::TransferEvent::Failed { quic: None, .. } => String::new(),
         };
         TelemetryEvent {
             timestamp: current_timestamp_ms(),
@@ -2091,9 +2107,9 @@ fn event_kind_to_string(kind: &EventKind) -> String {
             use super::TransferEvent;
             match transfer_event {
                 TransferEvent::Started { .. } => "transfer_started".to_string(),
-                TransferEvent::Completed {
-                    bytes_transferred, ..
-                } => completed_event_type(*bytes_transferred).to_string(),
+                TransferEvent::Completed { quic, .. } => {
+                    completed_event_type(quic.is_some()).to_string()
+                }
                 TransferEvent::Failed { .. } => "transfer_failed".to_string(),
             }
         }
@@ -3048,9 +3064,10 @@ fn event_kind_to_json(kind: &EventKind) -> serde_json::Value {
                     elapsed_ms,
                     direction,
                     transport,
+                    quic,
                     timestamp,
                 } => {
-                    serde_json::json!({
+                    let mut json = serde_json::json!({
                         "type": "failed",
                         "stream_id": stream_id,
                         "peer_addr": peer_addr.to_string(),
@@ -3060,7 +3077,11 @@ fn event_kind_to_json(kind: &EventKind) -> serde_json::Value {
                         "direction": format!("{:?}", direction),
                         "transport": transport.label(),
                         "timestamp": timestamp,
-                    })
+                    });
+                    if let (Some(detail), Some(object)) = (quic, json.as_object_mut()) {
+                        object.extend(quic_transfer_detail_json(detail));
+                    }
+                    json
                 }
             }
         }
@@ -6982,6 +7003,7 @@ mod tests {
             elapsed_ms: 3000,
             direction: crate::tracing::TransferDirection::Send,
             transport: crate::tracing::TransferTransport::Udp,
+            quic: None,
             timestamp: 1_700_000_000_000,
         });
         assert_eq!(event.event_type, "transfer_failed");
@@ -6992,96 +7014,350 @@ mod tests {
         );
     }
 
-    /// A transfer at or above `QuicTransferDetail::MIN_BYTES` goes to the
-    /// collector as `transfer_completed_large`, which the collector does not
-    /// sample (it samples `transfer_completed` at 5% of peers), with its
-    /// operation as the record's transaction id and every detail field at
-    /// the top level of the JSON. One byte below the threshold it stays
-    /// `transfer_completed` with no transaction id. The new type is in the
-    /// admission-counter list, not counted as `other`.
-    #[test]
-    fn a_large_transfer_reaches_the_collector_unsampled_with_its_detail() {
-        use crate::tracing::{
-            QuicTransferDetail, TransferDirection, TransferEvent, TransferTransport,
-        };
+    /// The worker for the transfer-pipeline tests.
+    fn transfer_test_worker() -> TelemetryWorker {
         let (_cmd_tx, cmd_rx) = mpsc::channel(1);
         let (_transfer_tx, transfer_rx) = mpsc::channel(1);
-        let worker = TelemetryWorker::new(
+        TelemetryWorker::new(
             "http://localhost:4318".to_string(),
             cmd_rx,
             0,
             transfer_rx,
             TelemetryPeerId::fixed("test-local-peer-id"),
             Arc::new(TelemetryLocalMetrics::default()),
-        );
-        let tx = crate::message::Transaction::new::<crate::operations::get::GetMsg>();
-        let completed =
-            |bytes: u64, quic: Option<Box<QuicTransferDetail>>| TransferEvent::Completed {
-                stream_id: 7,
-                peer_addr: "127.0.0.1:31337".parse().unwrap(),
-                bytes_transferred: bytes,
-                elapsed_ms: 75_000,
-                avg_throughput_bps: 0,
-                peak_cwnd_bytes: None,
-                final_cwnd_bytes: Some(12_000),
-                slowdowns_triggered: None,
-                final_srtt_ms: Some(400),
-                final_ssthresh_bytes: None,
-                min_ssthresh_floor_bytes: None,
-                total_timeouts: None,
-                min_rtt_ms: Some(90),
-                peak_flightsize_bytes: None,
-                lost_packets: Some(40),
-                sent_packets: Some(4000),
-                quic,
-                direction: TransferDirection::Receive,
-                transport: TransferTransport::Quic,
-                timestamp: 0,
-            };
-        let detail = QuicTransferDetail {
+        )
+    }
+
+    fn completed_transfer(
+        bytes: u64,
+        quic: Option<Box<crate::tracing::QuicTransferDetail>>,
+        direction: crate::tracing::TransferDirection,
+        transport: crate::tracing::TransferTransport,
+    ) -> crate::tracing::TransferEvent {
+        crate::tracing::TransferEvent::Completed {
+            stream_id: 7,
+            peer_addr: "127.0.0.1:31337".parse().unwrap(),
+            bytes_transferred: bytes,
+            elapsed_ms: 75_000,
+            avg_throughput_bps: 0,
+            peak_cwnd_bytes: None,
+            final_cwnd_bytes: Some(12_000),
+            slowdowns_triggered: None,
+            final_srtt_ms: Some(400),
+            final_ssthresh_bytes: None,
+            min_ssthresh_floor_bytes: None,
+            total_timeouts: None,
+            min_rtt_ms: Some(90),
+            peak_flightsize_bytes: None,
+            lost_packets: Some(40),
+            sent_packets: Some(4000),
+            quic,
+            direction,
+            transport,
+            timestamp: 0,
+        }
+    }
+
+    /// Every detail key, as the collector sees it, for each direction. A key
+    /// added to the detail without a JSON field (or the other way round)
+    /// fails here.
+    const DETAIL_KEYS: [&str; 27] = [
+        "tx_id",
+        "peer_key",
+        "srtt_start_ms",
+        "srtt_end_ms",
+        "min_rtt_start_ms",
+        "min_rtt_end_ms",
+        "concurrent_peak",
+        "controller",
+        "cwnd_start",
+        "cwnd_min",
+        "cwnd_mean",
+        "cwnd_end",
+        "congestion_events",
+        "ack_batches",
+        "congestion_limited_batches",
+        "acked_packets",
+        "cap_limited_acks",
+        "cap_holds",
+        "cap_held_ms",
+        "data_blocked_sent",
+        "stream_data_blocked_sent",
+        "source_wait_ms",
+        "gate_verdicts",
+        "data_blocked_received",
+        "stream_data_blocked_received",
+        "longest_gap_ms",
+        "announce_wait_ms",
+    ];
+
+    /// A detail whose every number differs, so a field wired to the wrong
+    /// JSON key shows up as a wrong value.
+    fn distinct_detail(
+        tx: crate::message::Transaction,
+        side: crate::tracing::QuicTransferSide,
+    ) -> crate::tracing::QuicTransferDetail {
+        crate::tracing::QuicTransferDetail {
             tx_id: Some(tx),
             peer_key: Some("peer".into()),
-            controller: "cubic_gate".into(),
-            cwnd_min: Some(2401),
-            congestion_limited_batches: 3,
-            ack_batches: 10,
-            cap_held_ms: 900,
-            data_blocked_sent: 2,
-            source_wait_ms: Some(60_000),
-            gate_verdicts: vec![("queue".into(), 5)],
-            ..QuicTransferDetail::default()
+            srtt_start_ms: 1,
+            srtt_end_ms: 2,
+            min_rtt_start_ms: 3,
+            min_rtt_end_ms: 4,
+            concurrent_peak: 5,
+            side,
+        }
+    }
+
+    /// A large QUIC transfer goes to the collector as
+    /// `transfer_completed_large`, which the collector does not sample (it
+    /// samples `transfer_completed` at 5% of peers), with its operation as
+    /// the record's transaction id and every detail field at the top level
+    /// of the JSON, each under its own key. A receive reports the sender-side
+    /// keys as null, and the send the receive-side ones, so the schema does
+    /// not depend on direction. A transfer with no detail (UDP, however
+    /// large, or a QUIC transfer below the threshold) stays
+    /// `transfer_completed`. The new type is in the admission-counter list,
+    /// not counted as `other`.
+    #[test]
+    fn a_large_transfer_reaches_the_collector_unsampled_with_its_detail() {
+        use crate::tracing::{
+            QuicReceiveDetail, QuicSendDetail, QuicTransferDetail, QuicTransferSide,
+            TransferDirection, TransferTransport,
         };
-        let large = worker.transfer_event_to_telemetry(completed(
+        let worker = transfer_test_worker();
+        let tx = crate::message::Transaction::new::<crate::operations::get::GetMsg>();
+        let send = distinct_detail(
+            tx,
+            QuicTransferSide::Send(QuicSendDetail {
+                controller: "cubic_gate".into(),
+                cwnd_start: 10,
+                cwnd_min: Some(11),
+                cwnd_mean: Some(12),
+                cwnd_end: 13,
+                congestion_events: 14,
+                ack_batches: 15,
+                congestion_limited_batches: 16,
+                acked_packets: 17,
+                cap_limited_acks: 18,
+                cap_holds: 19,
+                cap_held_ms: 20,
+                data_blocked_sent: 21,
+                stream_data_blocked_sent: 22,
+                source_wait_ms: Some(23),
+                gate_verdicts: vec![("queue".into(), 24), ("ignored".into(), 25)],
+            }),
+        );
+        let large = worker.transfer_event_to_telemetry(completed_transfer(
             QuicTransferDetail::MIN_BYTES,
-            Some(Box::new(detail)),
+            Some(Box::new(send)),
+            TransferDirection::Send,
+            TransferTransport::Quic,
         ));
         assert_eq!(large.event_type, "transfer_completed_large");
         assert_eq!(large.transaction_id, tx.to_string());
         let json = &large.event_data;
-        assert_eq!(json["tx_id"], serde_json::json!(tx.to_string()));
-        assert_eq!(json["peer_key"], "peer");
-        assert_eq!(json["controller"], "cubic_gate");
-        assert_eq!(json["cwnd_min"], 2401);
-        assert_eq!(json["cwnd_mean"], serde_json::Value::Null);
-        assert_eq!(json["congestion_limited_batches"], 3);
-        assert_eq!(json["ack_batches"], 10);
-        assert_eq!(json["cap_held_ms"], 900);
-        assert_eq!(json["data_blocked_sent"], 2);
-        assert_eq!(json["source_wait_ms"], 60_000);
-        assert_eq!(json["gate_verdicts"]["queue"], 5);
-        assert_eq!(json["direction"], "Receive");
+        for key in DETAIL_KEYS {
+            assert!(json.get(key).is_some(), "missing {key}: {json}");
+        }
+        let expected = serde_json::json!({
+            "tx_id": tx.to_string(),
+            "peer_key": "peer",
+            "srtt_start_ms": 1,
+            "srtt_end_ms": 2,
+            "min_rtt_start_ms": 3,
+            "min_rtt_end_ms": 4,
+            "concurrent_peak": 5,
+            "controller": "cubic_gate",
+            "cwnd_start": 10,
+            "cwnd_min": 11,
+            "cwnd_mean": 12,
+            "cwnd_end": 13,
+            "congestion_events": 14,
+            "ack_batches": 15,
+            "congestion_limited_batches": 16,
+            "acked_packets": 17,
+            "cap_limited_acks": 18,
+            "cap_holds": 19,
+            "cap_held_ms": 20,
+            "data_blocked_sent": 21,
+            "stream_data_blocked_sent": 22,
+            "source_wait_ms": 23,
+            "gate_verdicts": {"queue": 24, "ignored": 25},
+            "data_blocked_received": null,
+            "stream_data_blocked_received": null,
+            "longest_gap_ms": null,
+            "announce_wait_ms": null,
+        });
+        for (key, value) in expected.as_object().expect("object") {
+            assert_eq!(&json[key], value, "{key}");
+        }
+        assert_eq!(json["direction"], "Send");
         assert_eq!(json["lost_packets"], 40);
 
-        let small =
-            worker.transfer_event_to_telemetry(completed(QuicTransferDetail::MIN_BYTES - 1, None));
-        assert_eq!(small.event_type, "transfer_completed");
-        assert!(small.transaction_id.is_empty());
-        assert!(small.event_data.get("controller").is_none());
+        let receive = distinct_detail(
+            tx,
+            QuicTransferSide::Receive(QuicReceiveDetail {
+                data_blocked_received: 30,
+                stream_data_blocked_received: 31,
+                longest_gap_ms: Some(32),
+                announce_wait_ms: 33,
+            }),
+        );
+        let received = worker.transfer_event_to_telemetry(completed_transfer(
+            QuicTransferDetail::MIN_BYTES,
+            Some(Box::new(receive)),
+            TransferDirection::Receive,
+            TransferTransport::Quic,
+        ));
+        assert_eq!(received.event_type, "transfer_completed_large");
+        let json = &received.event_data;
+        for key in DETAIL_KEYS {
+            assert!(json.get(key).is_some(), "missing {key}: {json}");
+        }
+        assert_eq!(json["data_blocked_received"], 30);
+        assert_eq!(json["stream_data_blocked_received"], 31);
+        assert_eq!(json["longest_gap_ms"], 32);
+        assert_eq!(json["announce_wait_ms"], 33);
+        assert_eq!(json["concurrent_peak"], 5);
+        for key in [
+            "controller",
+            "cwnd_start",
+            "cwnd_min",
+            "cwnd_mean",
+            "cwnd_end",
+            "congestion_events",
+            "ack_batches",
+            "congestion_limited_batches",
+            "acked_packets",
+            "cap_limited_acks",
+            "cap_holds",
+            "cap_held_ms",
+            "data_blocked_sent",
+            "stream_data_blocked_sent",
+            "source_wait_ms",
+            "gate_verdicts",
+        ] {
+            assert_eq!(json[key], serde_json::Value::Null, "{key} on a receive");
+        }
+
+        // The rename follows the detail, not the size.
+        for (bytes, transport) in [
+            (QuicTransferDetail::MIN_BYTES - 1, TransferTransport::Quic),
+            (QuicTransferDetail::MIN_BYTES * 4, TransferTransport::Udp),
+        ] {
+            let plain = worker.transfer_event_to_telemetry(completed_transfer(
+                bytes,
+                None,
+                TransferDirection::Send,
+                transport,
+            ));
+            assert_eq!(plain.event_type, "transfer_completed", "{transport:?}");
+            assert!(plain.transaction_id.is_empty());
+            assert!(plain.event_data.get("controller").is_none());
+        }
 
         assert_ne!(
             event_type_index("transfer_completed_large"),
             OTHER_EVENT_TYPE_INDEX
         );
+    }
+
+    /// A large QUIC transfer that fails keeps the name `transfer_failed`
+    /// (the collector does not sample it) and carries its detail and its
+    /// operation, as a completed one does.
+    #[test]
+    fn a_failed_large_transfer_carries_its_detail() {
+        use crate::tracing::{
+            QuicReceiveDetail, QuicTransferSide, TransferDirection, TransferEvent,
+            TransferTransport,
+        };
+        let worker = transfer_test_worker();
+        let tx = crate::message::Transaction::new::<crate::operations::get::GetMsg>();
+        let detail = distinct_detail(
+            tx,
+            QuicTransferSide::Receive(QuicReceiveDetail {
+                longest_gap_ms: Some(32),
+                ..QuicReceiveDetail::default()
+            }),
+        );
+        let failed = worker.transfer_event_to_telemetry(TransferEvent::Failed {
+            stream_id: 7,
+            peer_addr: "127.0.0.1:31337".parse().unwrap(),
+            bytes_transferred: 100_000,
+            reason: "QUIC receive: Idle".into(),
+            elapsed_ms: 30_000,
+            direction: TransferDirection::Receive,
+            transport: TransferTransport::Quic,
+            quic: Some(Box::new(detail)),
+            timestamp: 0,
+        });
+        assert_eq!(failed.event_type, "transfer_failed");
+        assert_eq!(failed.transaction_id, tx.to_string());
+        let json = &failed.event_data;
+        for key in DETAIL_KEYS {
+            assert!(json.get(key).is_some(), "missing {key}: {json}");
+        }
+        assert_eq!(json["type"], "failed");
+        assert_eq!(json["longest_gap_ms"], 32);
+        assert_eq!(json["reason"], "QUIC receive: Idle");
+        assert_eq!(json["controller"], serde_json::Value::Null);
+    }
+
+    /// The size of a large-transfer record as the collector receives it,
+    /// measured rather than assumed, with every field at a wide value. The
+    /// PR's volume estimate rests on it; this bound fails if the record
+    /// grows past it.
+    #[test]
+    fn a_large_transfer_record_stays_under_two_kib() {
+        use crate::tracing::{
+            QuicSendDetail, QuicTransferDetail, QuicTransferSide, TransferDirection,
+            TransferTransport,
+        };
+        let worker = transfer_test_worker();
+        let tx = crate::message::Transaction::new::<crate::operations::get::GetMsg>();
+        let wide = u64::from(u32::MAX);
+        let detail = QuicTransferDetail {
+            peer_key: Some("A".repeat(44)),
+            srtt_start_ms: u32::MAX,
+            srtt_end_ms: u32::MAX,
+            min_rtt_start_ms: u32::MAX,
+            min_rtt_end_ms: u32::MAX,
+            concurrent_peak: u32::MAX,
+            ..distinct_detail(
+                tx,
+                QuicTransferSide::Send(QuicSendDetail {
+                    controller: "cubic_gate".into(),
+                    cwnd_start: wide,
+                    cwnd_min: Some(wide),
+                    cwnd_mean: Some(wide),
+                    cwnd_end: wide,
+                    congestion_events: wide,
+                    ack_batches: wide,
+                    congestion_limited_batches: wide,
+                    acked_packets: wide,
+                    cap_limited_acks: wide,
+                    cap_holds: wide,
+                    cap_held_ms: wide,
+                    data_blocked_sent: wide,
+                    stream_data_blocked_sent: wide,
+                    source_wait_ms: Some(wide),
+                    gate_verdicts: crate::transport::quic::recycle::loss_gate::VERDICT_LABELS
+                        .iter()
+                        .map(|label| ((*label).to_string(), wide))
+                        .collect(),
+                }),
+            )
+        };
+        let event = worker.transfer_event_to_telemetry(completed_transfer(
+            QuicTransferDetail::MIN_BYTES,
+            Some(Box::new(detail)),
+            TransferDirection::Send,
+            TransferTransport::Quic,
+        ));
+        let record = serde_json::to_vec(&event).expect("serializes");
+        println!("large-transfer record: {} bytes", record.len());
+        assert!(record.len() < 2048, "{} bytes", record.len());
     }
 
     /// `transfer_started`, `transfer_failed` and `transfer_completed` say which
@@ -7099,6 +7375,7 @@ mod tests {
                 elapsed_ms: 0,
                 direction: TransferDirection::Send,
                 transport,
+                quic: None,
                 timestamp: 0,
             }));
             let completed = event_kind_to_json(&EventKind::Transfer(TransferEvent::Completed {
@@ -8164,8 +8441,8 @@ mod tests {
         // `completed_event_type`, which the scrape cannot see; both of its
         // names are checked below.
         const EXPECTED_NET_EVENT_NAMES: usize = 56;
-        for bytes in [0, crate::tracing::QuicTransferDetail::MIN_BYTES] {
-            let name = completed_event_type(bytes);
+        for has_detail in [false, true] {
+            let name = completed_event_type(has_detail);
             assert_ne!(
                 event_type_index(name),
                 OTHER_EVENT_TYPE_INDEX,
@@ -9793,6 +10070,7 @@ mod tests {
                 elapsed_ms: 50,
                 direction: TransferDirection::Receive,
                 transport: TransferTransport::Udp,
+                quic: None,
                 timestamp: 101,
             })
             .await;

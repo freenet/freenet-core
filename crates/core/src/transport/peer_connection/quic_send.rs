@@ -30,8 +30,8 @@ use super::{OutboundStreamResult, StreamId};
 use crate::simulation::TimeSource;
 use crate::tracing::{TransferDirection, TransferTransport};
 use crate::transport::congestion_control::CongestionController;
-use crate::transport::metrics::{PipeDropCause, emit_transfer_failed, emit_transfer_started};
-use crate::transport::quic::path::transfer::{self, FiguresSource, TransferWatch};
+use crate::transport::metrics::{PipeDropCause, emit_transfer_started};
+use crate::transport::quic::path::transfer::{self, EndObservations, FiguresSource, TransferWatch};
 use crate::transport::quic::path::{
     BoundedSend, NextStep, NotOpened, PathFigures, QuicSendError, SendDeadlines, SendFailure,
     SendKind,
@@ -201,7 +201,8 @@ impl<T: TimeSource> PathTransfer<T> {
         );
         let started = time_source.now();
         let at_start = figures.figures();
-        let watch = TransferWatch::start(figures, at_start, bytes, metadata);
+        let watch =
+            TransferWatch::start(figures, at_start, bytes, metadata, TransferDirection::Send);
         Self {
             stream_id,
             remote_addr,
@@ -229,7 +230,7 @@ impl<T: TimeSource> PathTransfer<T> {
         let stream_id = self.stream_id.0 as u64;
         let detail = self
             .watch
-            .and_then(|watch| watch.finish(at_end, source_wait));
+            .and_then(|watch| watch.finish(at_end, EndObservations::Send { source_wait }));
         transfer::emit_completed(
             stream_id,
             self.remote_addr,
@@ -259,15 +260,26 @@ impl<T: TimeSource> PathTransfer<T> {
 
     /// The transfer is gone: stream-scoped, like a UDP stream that failed. The
     /// connection stays up, and the operation layer retries with a fresh id.
-    fn failed(self, outcome: &BoundedSend) -> OutboundStreamResult {
-        emit_transfer_failed(
+    /// A large transfer's event carries its detail up to the failure, from
+    /// the path's figures `at_end` (and a pipe's `source_wait`).
+    fn failed(
+        self,
+        outcome: &BoundedSend,
+        at_end: Option<PathFigures>,
+        source_wait: Option<Duration>,
+    ) -> OutboundStreamResult {
+        let elapsed = self.elapsed();
+        let detail = self
+            .watch
+            .and_then(|watch| watch.finish(at_end, EndObservations::Send { source_wait }));
+        transfer::emit_failed(
             self.stream_id.0 as u64,
             self.remote_addr,
             0,
             format!("QUIC send: {outcome:?}"),
-            self.elapsed().as_millis() as u64,
+            elapsed,
+            detail,
             TransferDirection::Send,
-            TransferTransport::Quic,
         );
         Err(TransportError::OutboundStreamFailed(self.remote_addr))
     }
@@ -361,9 +373,9 @@ pub(super) async fn send_large_short_with<T: TimeSource>(
                 charge_fallback_if_sent(&route, &outcome, bytes, &sent);
                 sent
             }
-            None => transfer.failed(&outcome),
+            None => transfer.failed(&outcome, route.path().figures(), None),
         },
-        NextStep::GiveUp => transfer.failed(&outcome),
+        NextStep::GiveUp => transfer.failed(&outcome, route.path().figures(), None),
     }
 }
 
@@ -494,12 +506,12 @@ pub(super) async fn send_stream_with<T: TimeSource>(
             }
             None => {
                 complete(completion_tx, StreamSendOutcome::Dropped);
-                transfer.failed(&outcome)
+                transfer.failed(&outcome, route.path().figures(), None)
             }
         },
         NextStep::GiveUp => {
             complete(completion_tx, StreamSendOutcome::Dropped);
-            transfer.failed(&outcome)
+            transfer.failed(&outcome, route.path().figures(), None)
         }
     }
 }
@@ -628,9 +640,9 @@ pub(super) async fn pipe_stream_with<T: TimeSource>(
                 }
                 sent
             }
-            None => transfer.failed(&outcome),
+            None => transfer.failed(&outcome, route.path().figures(), Some(source_wait)),
         },
-        NextStep::GiveUp => transfer.failed(&outcome),
+        NextStep::GiveUp => transfer.failed(&outcome, route.path().figures(), Some(source_wait)),
     }
 }
 

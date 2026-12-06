@@ -1112,7 +1112,10 @@ impl QuicPath {
         // connection at `config::INITIAL_UNI_STREAMS`), raised with load up
         // to `MAX_UNI_STREAMS`, less one per one-packet Short waiting for room
         // (`inbound::StreamLimit`).
-        receiver.set_figures(transfer::FiguresSource::of(&connection));
+        // One figures source per connection, shared by the receiver and the
+        // sends, so both count the same live transfers (`concurrent_peak`).
+        let figures = transfer::FiguresSource::of(&connection);
+        receiver.set_figures(figures.clone());
         if limits.accept_data {
             receiver.set_stream_limit(
                 connection.inner().clone(),
@@ -1213,7 +1216,7 @@ impl QuicPath {
         ));
         (
             Self {
-                figures: transfer::FiguresSource::of(&connection),
+                figures,
                 connection,
                 stats,
                 receive,
@@ -1382,10 +1385,11 @@ impl QuicPath {
     }
 
     /// The path's congestion figures now, for a transfer's telemetry
-    /// (`peer_connection::quic_send`): quinn's smoothed RTT, window and
-    /// packet counts, and the loss gate's windowed minimum RTT (`None` when
-    /// the controller has no gate). `None` once quinn may be poisoned (a
-    /// panic in its driver), when nothing more may call it.
+    /// (`peer_connection::quic_send`): quinn's smoothed and minimum RTT,
+    /// window, packet and frame counts, the cap's holds, and the
+    /// controller's acknowledgement counts and gate verdicts
+    /// ([`PathFigures`]). `None` once quinn may be poisoned (a panic in its
+    /// driver), when nothing more may call it.
     pub(crate) fn figures(&self) -> Option<PathFigures> {
         self.figures.figures()
     }

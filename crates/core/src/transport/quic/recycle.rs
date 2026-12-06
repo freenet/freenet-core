@@ -624,6 +624,12 @@ impl AckProgress {
         })
     }
 
+    /// The window watches live now. Tests only.
+    #[cfg(test)]
+    pub(crate) fn window_watchers(&self) -> u32 {
+        self.0.lock().window_slots.count_ones()
+    }
+
     /// A record of no connection, moved by [`Self::ack`]. Tests only.
     #[cfg(test)]
     pub(crate) fn detached() -> Self {
@@ -739,11 +745,6 @@ impl Controller for CappedCubic {
         app_limited: bool,
         rtt: &quinn_proto::RttEstimator,
     ) {
-        {
-            let mut state = self.state.lock();
-            state.acked += 1;
-            state.acked_bytes = state.acked_bytes.saturating_add(bytes);
-        }
         // quinn updates `rtt` only after this call for the ACK frame, so this
         // is the estimate from before it: the initial 333 ms on the first
         // frames, and possibly still when the first data goes out after the
@@ -758,9 +759,13 @@ impl Controller for CappedCubic {
             Some(rate) => rate_window(rate, rtt.get(), self.mtu) < self.inner.window(),
             None => false,
         };
-        if capped {
+        {
             let mut state = self.state.lock();
-            state.capped_acks += 1;
+            state.acked += 1;
+            state.acked_bytes = state.acked_bytes.saturating_add(bytes);
+            if capped {
+                state.capped_acks += 1;
+            }
         }
         self.inner
             .on_ack(now, sent, bytes, app_limited || capped, rtt);
@@ -777,9 +782,11 @@ impl Controller for CappedCubic {
         {
             let mut state = self.state.lock();
             state.window_sum = state.window_sum.saturating_add(window);
-            for slot in 0..WINDOW_WATCHERS {
-                if state.window_slots & (1 << slot) != 0 {
-                    state.window_lows[slot] = state.window_lows[slot].min(window);
+            if state.window_slots != 0 {
+                for slot in 0..WINDOW_WATCHERS {
+                    if state.window_slots & (1 << slot) != 0 {
+                        state.window_lows[slot] = state.window_lows[slot].min(window);
+                    }
                 }
             }
             state.batches += 1;

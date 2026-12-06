@@ -1782,78 +1782,144 @@ impl TransferTransport {
     }
 }
 
-/// What a large QUIC transfer's `transfer_completed` event carries to say
-/// which hop was slow and why, recorded at both ends of the hop.
+/// What a large QUIC transfer's `transfer_completed_large` or
+/// `transfer_failed` event carries to say which hop was slow and why. Both
+/// ends of a hop record one, and each reports only figures about the data
+/// going its own way: the sender's [`QuicSendDetail`] (its congestion
+/// window, loss, cap, the peer's flow control), the receiver's
+/// [`QuicReceiveDetail`] (our flow control, arrival gaps, our reader). The
+/// two events of one transfer pair on `tx_id` and `peer_key` (each end
+/// names the other) and the event's `stream_id`.
 ///
-/// The connection-wide counts are deltas over the transfer, so concurrent
-/// transfers on one connection count the same packets, acknowledgements and
-/// holds. Each field answers one question:
+/// **Transfer or connection.** Every count is the change over this
+/// transfer's lifetime, but most are read from the CONNECTION, so concurrent
+/// transfers on one connection count the same packets, acknowledgements,
+/// holds and frames. `concurrent_peak` says whether that happened. Each
+/// field's doc says which kind it is.
+///
+/// Which question each field answers:
 ///
 /// - Which hop: the event's `direction` and `peer_addr`, with `peer_key` and
 ///   `tx_id` to join it to the operation's events and to the far end's event.
-/// - Held by the congestion window: `cwnd_*`, `congestion_events`, and
+/// - Held by the congestion window (send): `cwnd_*`, `congestion_events`, and
 ///   `congestion_limited_batches` (acknowledgement batches that came while
 ///   quinn had data its window held back).
-/// - Held by our bandwidth cap: `cap_limited_acks` (acknowledgements while the
-///   cap's window was below the controller's) and `cap_holds` /
-///   `cap_held_ms` (transmits the socket's rate cap made wait).
-/// - Held by the peer's flow control: `data_blocked_sent` and
-///   `stream_data_blocked_sent` (quinn's DATA_BLOCKED / STREAM_DATA_BLOCKED
-///   frames; on the receiving end, `*_received`).
-/// - Held by the application or an upstream hop: `ack_batches` less
-///   `congestion_limited_batches` (batches that came while quinn had nothing
-///   more to send) and, for a piped relay, `source_wait_ms`.
-/// - Loss and RTT: the event's `lost_packets` / `sent_packets`, and
-///   `srtt_*_ms` / `min_rtt_*_ms` at the start and end.
-/// - Which controller and how it judged: `controller` and `gate_verdicts`.
+/// - Held by our bandwidth cap (send): `cap_limited_acks` and `cap_holds` /
+///   `cap_held_ms`.
+/// - Held by the peer's flow control (send): `data_blocked_sent` and
+///   `stream_data_blocked_sent`. Our flow control holding the peer (receive):
+///   `data_blocked_received` and `stream_data_blocked_received`.
+/// - Held by the application or an upstream hop (send): `ack_batches` less
+///   `congestion_limited_batches` and, for a piped relay, `source_wait_ms`.
+///   Held by the peer or our reader (receive): `longest_gap_ms` and
+///   `announce_wait_ms`.
+/// - Loss and RTT: on a send event the event's `lost_packets` /
+///   `sent_packets`, and on both `srtt_*_ms` / `min_rtt_*_ms` at the start
+///   and end.
+/// - Which controller and how it judged (send): `controller` and
+///   `gate_verdicts`.
 #[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
 #[cfg_attr(test, derive(arbitrary::Arbitrary))]
 pub struct QuicTransferDetail {
     /// The operation the stream belongs to, read from the stream's metadata
-    /// (the operation message it carries). `None` if it carries none.
+    /// (the operation message it carries). `None` if it carries none. On a
+    /// receive event it is what the PEER put in the metadata, so it is the
+    /// peer's claim.
     pub tx_id: Option<Transaction>,
     /// The far end's transport key, as the handshake proved it.
     pub peer_key: Option<String>,
+    /// The connection's smoothed and minimum RTT (quinn's) at the start and
+    /// end. quinn's minimum is over the connection's whole life, so it can
+    /// sit below anything this transfer saw. Connection.
+    pub srtt_start_ms: u32,
+    pub srtt_end_ms: u32,
+    pub min_rtt_start_ms: u32,
+    pub min_rtt_end_ms: u32,
+    /// The most other watched transfers (at least `MIN_BYTES`) in the same
+    /// direction on this connection at once while this one ran. Non-zero
+    /// means the connection-wide counts include their traffic too.
+    pub concurrent_peak: u32,
+    /// The figures of this end's direction.
+    pub side: QuicTransferSide,
+}
+
+/// The direction-specific half of a [`QuicTransferDetail`].
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(test, derive(arbitrary::Arbitrary))]
+pub enum QuicTransferSide {
+    Send(QuicSendDetail),
+    Receive(QuicReceiveDetail),
+}
+
+impl Default for QuicTransferSide {
+    fn default() -> Self {
+        Self::Send(QuicSendDetail::default())
+    }
+}
+
+/// What the sending end reports of a large QUIC transfer.
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
+#[cfg_attr(test, derive(arbitrary::Arbitrary))]
+pub struct QuicSendDetail {
     /// The congestion controller: `cubic_gate` (`CappedCubic` around the
     /// loss gate), `cubic` (`CappedCubic` around plain Cubic) or `other`.
     pub controller: String,
-    pub srtt_start_ms: u32,
-    pub srtt_end_ms: u32,
-    /// quinn's minimum RTT of the path.
-    pub min_rtt_start_ms: u32,
-    pub min_rtt_end_ms: u32,
     /// Congestion window (after our cap) at the start, the lowest seen at an
     /// acknowledgement batch while the transfer ran, the batch-weighted mean,
-    /// and at the end. `cwnd_min` and `cwnd_mean` are `None` if no batch came.
+    /// and at the end. `cwnd_min` and `cwnd_mean` are `None` if no batch
+    /// came; `cwnd_min` is also `None` when the connection already had
+    /// `recycle::WINDOW_WATCHERS` (8) transfers watching its window.
+    /// Connection.
     pub cwnd_start: u64,
     pub cwnd_min: Option<u64>,
     pub cwnd_mean: Option<u64>,
     pub cwnd_end: u64,
-    /// quinn's congestion events on the path.
+    /// quinn's congestion events on the path. Connection.
     pub congestion_events: u64,
     /// Acknowledgement batches, and those that came while quinn was not
-    /// application-limited.
+    /// application-limited. Connection.
     pub ack_batches: u64,
     pub congestion_limited_batches: u64,
     /// Acknowledged packets, and those acknowledged while our bandwidth cap's
-    /// window was below the controller's.
+    /// window was below the controller's. Connection.
     pub acked_packets: u64,
     pub cap_limited_acks: u64,
-    /// Transmits our bandwidth cap made wait, and the time they waited.
+    /// How often the egress cap answered a poll of this connection's
+    /// transmits `Pending` (a waiting transmit is polled again on each wake,
+    /// so one transmit can count more than once), and the time those holds
+    /// lasted. A hold still in progress at the end is not in `cap_held_ms`.
+    /// Connection.
     pub cap_holds: u64,
     pub cap_held_ms: u64,
-    /// DATA_BLOCKED and STREAM_DATA_BLOCKED frames we sent (we were held by
-    /// the peer's flow control) and received (the peer was held by ours).
+    /// DATA_BLOCKED and STREAM_DATA_BLOCKED frames we sent: we were held by
+    /// the peer's flow control. Connection.
     pub data_blocked_sent: u64,
     pub stream_data_blocked_sent: u64,
-    pub data_blocked_received: u64,
-    pub stream_data_blocked_received: u64,
     /// A piped relay's time waiting for bytes from its inbound stream.
-    /// `None` when not a pipe.
+    /// `None` when not a pipe. Transfer.
     pub source_wait_ms: Option<u64>,
     /// The loss gate's verdicts while the transfer ran, as
-    /// `(label, count)`. Empty when the controller is not a gate.
+    /// `(label, count)`. Empty when the controller is not a gate. Connection.
     pub gate_verdicts: Vec<(String, u64)>,
+}
+
+/// What the receiving end reports of a large QUIC transfer.
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
+#[cfg_attr(test, derive(arbitrary::Arbitrary))]
+pub struct QuicReceiveDetail {
+    /// DATA_BLOCKED and STREAM_DATA_BLOCKED frames we received: the peer was
+    /// held by our flow control. Connection.
+    pub data_blocked_received: u64,
+    pub stream_data_blocked_received: u64,
+    /// The longest time between two reads of this stream that returned
+    /// bytes: the peer, the path or the peer's flow control held it. `None`
+    /// before a second read. Transfer.
+    pub longest_gap_ms: Option<u64>,
+    /// The time the stream waited for room to be announced to the node
+    /// (its consumer of new streams was full). The stream is read on
+    /// meanwhile; the rest of the elapsed time is waiting on the peer.
+    /// Transfer.
+    pub announce_wait_ms: u64,
 }
 
 impl QuicTransferDetail {
@@ -1967,6 +2033,9 @@ pub enum TransferEvent {
         direction: TransferDirection,
         /// Which transport carried it.
         transport: TransferTransport,
+        /// A large QUIC transfer's detail, as on `Completed`, up to the
+        /// failure. `None` on UDP and below [`QuicTransferDetail::MIN_BYTES`].
+        quic: Option<Box<QuicTransferDetail>>,
         timestamp: u64,
     },
 }

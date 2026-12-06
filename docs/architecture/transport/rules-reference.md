@@ -3526,15 +3526,28 @@ QUIC send route (#5940 e5b-6, quic/upgrade/data_route.rs,
   Telemetry: a transfer on a path emits transfer_completed and transfer_failed
   through the same arm (`transfer_started` is recorded only in `#[cfg(test)]`
   builds because the collector drops it unconditionally in production).
-  `final_srtt_ms`, `min_rtt_ms`, `final_cwnd_bytes`, `lost_packets` and
-  `sent_packets` come from quinn's path stats (loss and sent as deltas over the
-  transfer); the other UDP controller and sent-tracker fields are None.
-  A transfer of at least `QuicTransferDetail::MIN_BYTES` (256 KiB) is emitted
-  at BOTH ends (`direction` Send and Receive) as `transfer_completed_large`,
-  which the collector does not sample, with a `QuicTransferDetail`
-  (`path/transfer.rs`): tx id from the stream metadata, the far end's key,
-  controller, window low/mean/end, ack and cap counts, DATA_BLOCKED both ways,
-  a pipe's source wait and gate verdicts, each a delta over the transfer.
+  `final_srtt_ms` and `min_rtt_ms` come from quinn's path stats; on a send
+  so do `final_cwnd_bytes`, `lost_packets` and `sent_packets` (loss and sent
+  as deltas over the transfer), which a receive leaves None since they
+  describe our sending. The other UDP controller and sent-tracker fields are
+  None.
+  A transfer of at least `QuicTransferDetail::MIN_BYTES` (256 KiB) is reported
+  at BOTH ends (`direction` Send and Receive) with a `QuicTransferDetail`
+  (`path/transfer.rs`): as `transfer_completed_large` when it completes (the
+  collector samples only `transfer_completed`), and on `transfer_failed`
+  (never sampled) when it fails. Both ends give the tx id from the stream
+  metadata (on a receive, the peer's claim), the far end's proven key,
+  smoothed and minimum RTT, and `concurrent_peak` (other watched transfers in
+  the same direction on the connection). The sender adds its controller,
+  window low/mean/end, ack and cap counts, DATA_BLOCKED it sent, a pipe's
+  source wait and gate verdicts; the receiver adds DATA_BLOCKED it received,
+  its longest gap between reads and its announce wait. Counts are deltas over
+  the transfer; most are connection-wide. The receiver's event is held by
+  the stream's reader (`ReceiveReport`), so every way a read ends reports it
+  once, except during an unwind, when nothing may call quinn. The rename to
+  `_large` follows the detail, so UDP transfers of any size stay
+  `transfer_completed`. The telemetry worker's `MAX_EVENTS_PER_SECOND` limit
+  applies to these events as to any other.
   Smaller transfers keep the sender-only `transfer_completed` with no detail,
   so their volume is unchanged. In `#[cfg(test)]` builds, a send that
   falls back records two starts under one id. The counts are per path

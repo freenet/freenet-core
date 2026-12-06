@@ -5917,8 +5917,74 @@ pub fn emit_transfer_failed(
     direction: TransferDirection,
     transport: TransferTransport,
 ) {
+    emit_transfer_failed_with_detail(
+        stream_id,
+        peer_addr,
+        bytes_transferred,
+        reason,
+        elapsed_ms,
+        direction,
+        transport,
+        None,
+    );
+}
+
+/// Test-only: what a failed transfer reported.
+#[cfg(test)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct FailedReport {
+    pub(crate) bytes_transferred: u64,
+    pub(crate) reason: String,
+    pub(crate) quic: Option<Box<crate::tracing::QuicTransferDetail>>,
+    pub(crate) direction: TransferDirection,
+}
+
+#[cfg(test)]
+thread_local! {
+    static FAILED_TEST_LOG: std::cell::RefCell<Vec<(u64, FailedReport)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Test-only: the failed transfer events of `stream_id` emitted on this
+/// thread, in order.
+#[cfg(test)]
+pub(crate) fn failed_reports_of(stream_id: u64) -> Vec<FailedReport> {
+    FAILED_TEST_LOG.with(|log| {
+        log.borrow()
+            .iter()
+            .filter(|(id, _)| *id == stream_id)
+            .map(|(_, report)| report.clone())
+            .collect()
+    })
+}
+
+/// [`emit_transfer_failed`] for a QUIC transfer that may carry its detail
+/// (`quic`, at or above `QuicTransferDetail::MIN_BYTES`).
+#[allow(clippy::too_many_arguments)]
+pub fn emit_transfer_failed_with_detail(
+    stream_id: u64,
+    peer_addr: SocketAddr,
+    bytes_transferred: u64,
+    reason: String,
+    elapsed_ms: u64,
+    direction: TransferDirection,
+    transport: TransferTransport,
+    quic: Option<Box<crate::tracing::QuicTransferDetail>>,
+) {
     #[cfg(test)]
     note_transfer_event(stream_id, "transfer_failed", transport);
+    #[cfg(test)]
+    FAILED_TEST_LOG.with(|log| {
+        log.borrow_mut().push((
+            stream_id,
+            FailedReport {
+                bytes_transferred,
+                reason: reason.clone(),
+                quic: quic.clone(),
+                direction,
+            },
+        ))
+    });
     let sender_guard = TRANSFER_EVENT_SENDER.read();
     if let Some(sender) = sender_guard.as_ref() {
         let event = TransferEvent::Failed {
@@ -5929,6 +5995,7 @@ pub fn emit_transfer_failed(
             elapsed_ms,
             direction,
             transport,
+            quic,
             timestamp: crate::tracing::telemetry::current_timestamp_ms(),
         };
         // Fire-and-forget: try_send avoids blocking the transport layer; channel full means telemetry drops
