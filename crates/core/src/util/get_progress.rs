@@ -15,11 +15,12 @@
 //! sweeping. Only HTTP-originated GETs have a cell; every other client's GET,
 //! relay task and sub-operation runs without a scope and reports nothing.
 //!
-//! The registry is keyed by `ClientId`, which is unique across the whole
-//! process, so several nodes in one process (simulations, tests) never see
-//! each other's cells. An entry exists only while its registration does, and
-//! the gateway bounds how many fetches it runs at once, so the map is bounded
-//! by that.
+//! The map is keyed by (node, `ClientId`). `ClientId`s are only unique within
+//! one node: threads that share an index (a pinned seed, a reset counter) mint
+//! the same ids, so several nodes in one process (simulations, tests) could
+//! otherwise hand a colliding id each other's cell. An entry exists only while
+//! its registration does, so the map holds one entry per gateway fetch running
+//! at that moment and nothing else.
 //!
 //! Times are `tokio::time::Instant`: the reader is the gateway's wait, which
 //! runs on tokio's clock like the rest of `server/`, and under `start_paused`
@@ -36,6 +37,23 @@ use tokio::time::Instant;
 
 use super::compact_dashmap::compact_dashmap;
 use crate::client_events::ClientId;
+
+/// Which node in this process a client id belongs to: the address of its
+/// `OpManager`, which both the gateway (via the handle the node fills at
+/// startup) and the GET driver can name. Only compared, never dereferenced.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct NodeKey(usize);
+
+impl NodeKey {
+    pub(crate) fn of(op_manager: &Arc<crate::node::OpManager>) -> Self {
+        Self(Arc::as_ptr(op_manager) as usize)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(n: usize) -> Self {
+        Self(n)
+    }
+}
 
 /// When one fetch last received a fragment, or started if none has yet.
 #[derive(Debug)]
@@ -56,7 +74,8 @@ impl ProgressCell {
     }
 }
 
-static CELLS: LazyLock<DashMap<ClientId, Arc<ProgressCell>>> = LazyLock::new(compact_dashmap);
+static CELLS: LazyLock<DashMap<(NodeKey, ClientId), Arc<ProgressCell>>> =
+    LazyLock::new(compact_dashmap);
 
 tokio::task_local! {
     /// The cell of the fetch whose GET the current driver task serves.
@@ -64,25 +83,46 @@ tokio::task_local! {
 }
 
 /// A fetch's registered cell. Dropping it (every exit, including a cancelled or
-/// timed-out fetch) removes the registry entry.
+/// timed-out fetch) removes the map entry.
 #[derive(Debug)]
 #[must_use = "dropping the registration immediately unregisters the cell"]
 pub(crate) struct ProgressRegistration {
-    client_id: ClientId,
+    key: (NodeKey, ClientId),
     cell: Arc<ProgressCell>,
 }
 
 impl ProgressRegistration {
-    /// Register a cell for `client_id`'s GET, before the GET is sent. Returns
-    /// `None` if the id is already registered, which leaves that fetch
-    /// reporting nothing rather than disturbing the first.
-    pub(crate) fn register(client_id: ClientId) -> Option<Self> {
+    /// Register a cell for `client_id`'s GET on `node`, before the GET is sent.
+    /// Returns `None` if the id is already registered, which leaves that fetch
+    /// reporting nothing rather than disturbing the first. Loud: a second
+    /// holder of one (node, client) key means ids are not unique where they
+    /// must be.
+    pub(crate) fn register(node: NodeKey, client_id: ClientId) -> Option<Self> {
+        let registration = Self::try_register(node, client_id);
+        debug_assert!(
+            registration.is_some(),
+            "duplicate progress registration for client {client_id}"
+        );
+        registration
+    }
+
+    /// [`register`](Self::register) without the debug assertion, for the test
+    /// that exercises the duplicate case itself.
+    fn try_register(node: NodeKey, client_id: ClientId) -> Option<Self> {
+        let key = (node, client_id);
         let cell = Arc::new(ProgressCell::new());
-        match CELLS.entry(client_id) {
-            dashmap::mapref::entry::Entry::Occupied(_) => None,
+        match CELLS.entry(key) {
+            dashmap::mapref::entry::Entry::Occupied(_) => {
+                tracing::warn!(
+                    client = %client_id,
+                    "progress cell already registered for this client id; this fetch's \
+                     wait will not follow its GET's progress"
+                );
+                None
+            }
             dashmap::mapref::entry::Entry::Vacant(v) => {
                 v.insert(cell.clone());
-                Some(Self { client_id, cell })
+                Some(Self { key, cell })
             }
         }
     }
@@ -95,14 +135,18 @@ impl ProgressRegistration {
 impl Drop for ProgressRegistration {
     fn drop(&mut self) {
         let mine = &self.cell;
-        CELLS.remove_if(&self.client_id, |_, cell| Arc::ptr_eq(cell, mine));
+        CELLS.remove_if(&self.key, |_, cell| Arc::ptr_eq(cell, mine));
     }
 }
 
 /// Run `driver` with the progress cell of `client_id`'s fetch in scope, if that
 /// client is a gateway fetch. Called where a client's GET is started.
-pub(crate) async fn with_progress_scope<F: Future>(client_id: ClientId, driver: F) -> F::Output {
-    let cell = CELLS.get(&client_id).map(|c| c.value().clone());
+pub(crate) async fn with_progress_scope<F: Future>(
+    node: NodeKey,
+    client_id: ClientId,
+    driver: F,
+) -> F::Output {
+    let cell = CELLS.get(&(node, client_id)).map(|c| c.value().clone());
     match cell {
         Some(cell) => PROGRESS_SCOPE.scope(cell, driver).await,
         None => driver.await,
@@ -137,11 +181,6 @@ impl AssemblyProgress {
 }
 
 #[cfg(test)]
-pub(crate) fn registered_len() -> usize {
-    CELLS.len()
-}
-
-#[cfg(test)]
 mod tests {
     use super::*;
     use std::time::Duration;
@@ -151,12 +190,19 @@ mod tests {
         ClientId::next()
     }
 
+    /// A node key no other test uses (the map is process-wide and tests share
+    /// the process).
+    fn node() -> NodeKey {
+        static NEXT: AtomicUsize = AtomicUsize::new(1);
+        NodeKey::for_test(NEXT.fetch_add(1, Ordering::Relaxed))
+    }
+
     #[tokio::test(start_paused = true)]
     async fn the_cell_advances_only_when_fragments_grow() {
-        let id = client();
-        let reg = ProgressRegistration::register(id).unwrap();
+        let (n, id) = (node(), client());
+        let reg = ProgressRegistration::register(n, id).unwrap();
         let started = reg.cell().last_progress();
-        with_progress_scope(id, async {
+        with_progress_scope(n, id, async {
             let progress = AssemblyProgress::for_current_scope().expect("scoped");
             tokio::time::advance(Duration::from_secs(5)).await;
             progress.observe(0);
@@ -174,9 +220,9 @@ mod tests {
     /// A retry attempt restarts at zero fragments and must still count.
     #[tokio::test(start_paused = true)]
     async fn the_fragment_count_is_per_assembly() {
-        let id = client();
-        let reg = ProgressRegistration::register(id).unwrap();
-        with_progress_scope(id, async {
+        let (n, id) = (node(), client());
+        let reg = ProgressRegistration::register(n, id).unwrap();
+        with_progress_scope(n, id, async {
             AssemblyProgress::for_current_scope().unwrap().observe(500);
             tokio::time::advance(Duration::from_secs(10)).await;
             let before = reg.cell().last_progress();
@@ -192,7 +238,7 @@ mod tests {
     #[tokio::test]
     async fn only_a_registered_gateway_fetch_has_a_scope() {
         // Not registered: the driver runs unscoped and reports nothing.
-        with_progress_scope(client(), async {
+        with_progress_scope(node(), client(), async {
             assert!(AssemblyProgress::for_current_scope().is_none());
         })
         .await;
@@ -204,14 +250,15 @@ mod tests {
 
     #[tokio::test]
     async fn another_fetchs_assembly_does_not_move_this_cell() {
+        let n = node();
         let (a, b) = (client(), client());
         let (reg_a, reg_b) = (
-            ProgressRegistration::register(a).unwrap(),
-            ProgressRegistration::register(b).unwrap(),
+            ProgressRegistration::register(n, a).unwrap(),
+            ProgressRegistration::register(n, b).unwrap(),
         );
         let before_a = reg_a.cell().last_progress();
         tokio::time::sleep(Duration::from_millis(5)).await;
-        with_progress_scope(b, async {
+        with_progress_scope(n, b, async {
             AssemblyProgress::for_current_scope().unwrap().observe(1);
         })
         .await;
@@ -219,21 +266,41 @@ mod tests {
         assert!(reg_b.cell().last_progress() > before_a);
     }
 
+    /// The same client id on two nodes in one process is two different fetches.
     #[tokio::test]
-    async fn dropping_the_registration_removes_the_entry_and_only_its_own() {
-        let id = client();
-        let first = ProgressRegistration::register(id).unwrap();
+    async fn the_same_client_id_on_another_node_has_its_own_cell() {
+        let (n1, n2, id) = (node(), node(), client());
+        let reg1 = ProgressRegistration::register(n1, id).unwrap();
+        let reg2 = ProgressRegistration::register(n2, id).expect("other node, same id");
+        let before = reg1.cell().last_progress();
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        with_progress_scope(n2, id, async {
+            AssemblyProgress::for_current_scope().unwrap().observe(1);
+        })
+        .await;
+        assert_eq!(reg1.cell().last_progress(), before, "node 1 untouched");
+        assert!(reg2.cell().last_progress() > before);
+        // A third node with that id has no fetch registered, so no scope.
+        with_progress_scope(node(), id, async {
+            assert!(AssemblyProgress::for_current_scope().is_none());
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn dropping_the_registration_removes_the_entry() {
+        let (n, id) = (node(), client());
+        let first = ProgressRegistration::register(n, id).unwrap();
         assert!(
-            ProgressRegistration::register(id).is_none(),
+            ProgressRegistration::try_register(n, id).is_none(),
             "no clobbering"
         );
+        assert!(CELLS.contains_key(&(n, id)));
         drop(first);
-        let again = ProgressRegistration::register(id).expect("free after drop");
+        assert!(!CELLS.contains_key(&(n, id)), "removed on drop");
+        let again = ProgressRegistration::register(n, id).expect("free after drop");
+        assert!(CELLS.contains_key(&(n, id)));
         drop(again);
-        let before = registered_len();
-        let other = ProgressRegistration::register(client()).unwrap();
-        assert_eq!(registered_len(), before + 1);
-        drop(other);
-        assert_eq!(registered_len(), before);
+        assert!(!CELLS.contains_key(&(n, id)));
     }
 }
