@@ -2063,14 +2063,15 @@ fn with_no_udp_a_bind_failure_under_a_fast_crash_unit_exits_45() -> anyhow::Resu
 fn a_panicking_update_task_exits_46_and_leaves_the_breaker_marker_clean() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
     // The injected panic waits for this node to arm its QUIC breaker marker,
-    // then 1 s more, so the clean exit clearing the marker is observable
-    // however slowly the node starts.
+    // then 10 s more: the delay starts after arming, so it does not depend on
+    // how slowly the node starts, and it gives this test's 50 ms poll ample
+    // time to see the armed marker before the clean exit clears it.
     let mut node = spawn_quic_node_full(
         dir.path(),
         &dir.path().join("logs-1"),
         &[],
         None,
-        &[("FREENET_TEST_UPDATE_TASK_PANICS", "1")],
+        &[("FREENET_TEST_UPDATE_TASK_PANICS", "10")],
     )?;
     wait_for_armed_marker(dir.path(), &mut node)?;
     let status = node.wait_for_exit(Duration::from_secs(90))?;
