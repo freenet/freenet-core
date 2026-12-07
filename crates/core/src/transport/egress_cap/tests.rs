@@ -2681,11 +2681,11 @@ fn concurrent_set_rate_and_hot_path_charges_stay_consistent() {
 fn retx_deferral_is_active_and_uncapped_deadline_saturates() {
     let time = VirtualTime::with_initial_time(5_000);
     let cap = EgressCap::new(100_000, time.clone());
-    // Drain the burst window so the next RTO is deferred.
-    while let Ok(take) = cap.try_take_retransmit(1_200) {
-        take.sent(1_200);
-        time.advance(Duration::from_millis(15));
-    }
+    // Drain the burst window so the next RTO is deferred. A 1 ms step refills
+    // 100 B against 1 200 B taken, so the bucket (and the share, at any
+    // percentage up to 100) refuses within a bounded number of takes; a
+    // coarser step never refuses once FREENET_RETX_SHARE_PERCENT >= 80.
+    exhaust_retx_share(&cap, &time, Duration::from_millis(1));
 
     let mut def = RetxDeferral::default();
     assert!(!def.is_active());
