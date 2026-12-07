@@ -11093,10 +11093,10 @@ mod tests {
     /// simulation's own rings, so other tests in the process cannot add to
     /// them.
     ///
-    /// The code is the minimal 8-byte module, so the requester's `FetchCode`
-    /// is answered inline and the outbound budget's companion rule is not
-    /// exercised here (`fetch_code_is_served_beside_the_code_hash_body_it_belongs_to`
-    /// covers it).
+    /// The code is the minimal 8-byte module, so every `FetchCode` is
+    /// answered inline and never budgeted. A relay answering one from the
+    /// piped stream's source is covered by
+    /// `fetch_code_miss_is_served_from_the_piped_stream_s_source`.
     #[test]
     fn large_get_body_outlasting_relay_deadline_succeeds_through_relays_6606() {
         use crate::simulation::FaultConfig;

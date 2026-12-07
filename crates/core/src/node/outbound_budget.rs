@@ -21,16 +21,6 @@
 //! - **Idle source**: a source holding nothing is not checked against `P`; it
 //!   may be sent one response of any size that fits in the node budget it can
 //!   draw on.
-//! - **Companion code**: the WASM of a code-hash-first body
-//!   (`ResponseCodeHashStreaming`) is part of that response, sent separately
-//!   because the requester asks for it with `FetchCode`. One `CodeResponse`
-//!   for the body's code hash, to the source the body is charged to, is not
-//!   checked against `P` (#6606). It is still charged to the source and to
-//!   the node. Without this a source receiving a body above `P` could never
-//!   get its code until the body finished, which forces the requester (and
-//!   every relay piping the body) to fetch the code only afterwards. At most
-//!   one such companion per (source, code hash) is in flight at a time, so a
-//!   source can exceed `P` by at most one module per code-hash body it holds.
 //! - **Oversize slot**: a response that does not fit the node budget is still
 //!   admitted when its source holds nothing, no other oversize response is
 //!   in flight, and it is at most [`OVERSIZE_RESPONSE_MAX_BYTES`]. This keeps
@@ -225,77 +215,6 @@ struct State {
     next_copy_id: u64,
     /// The oversize slot is held by a copy now in flight.
     oversize_in_use: bool,
-    /// Code-hash-first bodies in flight per (source, code hash), and whether
-    /// that pair's companion `CodeResponse` is in flight.
-    companions: HashMap<(Source, [u8; 32]), Companions>,
-}
-
-/// See [`State::companions`].
-#[derive(Default)]
-struct Companions {
-    bodies: u32,
-    code: u32,
-}
-
-/// What a source charge counts towards in [`State::companions`].
-#[derive(Clone, Copy)]
-enum CompanionRole {
-    /// A code-hash-first body for this code hash.
-    Body([u8; 32]),
-    /// The companion code response for this code hash.
-    Code([u8; 32]),
-}
-
-impl State {
-    /// The companion role a response of `kind` for `contract` would take, if
-    /// any, and whether it is exempt from the per-source cap.
-    fn companion_role(
-        &self,
-        source: Source,
-        contract: &ContractKey,
-        kind: SharedPayloadKind,
-    ) -> (Option<CompanionRole>, bool) {
-        let code_hash: [u8; 32] = **contract.code_hash();
-        match kind {
-            SharedPayloadKind::CodeHashStateAndParams => {
-                (Some(CompanionRole::Body(code_hash)), false)
-            }
-            SharedPayloadKind::CodeResponse => {
-                let pending = self
-                    .companions
-                    .get(&(source, code_hash))
-                    .is_some_and(|c| c.bodies > 0 && c.code == 0);
-                if pending {
-                    (Some(CompanionRole::Code(code_hash)), true)
-                } else {
-                    (None, false)
-                }
-            }
-            SharedPayloadKind::Legacy { .. } => (None, false),
-        }
-    }
-
-    fn add_companion(&mut self, source: Source, role: CompanionRole) {
-        match role {
-            CompanionRole::Body(h) => self.companions.entry((source, h)).or_default().bodies += 1,
-            CompanionRole::Code(h) => self.companions.entry((source, h)).or_default().code += 1,
-        }
-    }
-
-    fn remove_companion(&mut self, source: Source, role: CompanionRole) {
-        let h = match role {
-            CompanionRole::Body(h) | CompanionRole::Code(h) => h,
-        };
-        if let Some(c) = self.companions.get_mut(&(source, h)) {
-            match role {
-                CompanionRole::Body(_) => c.bodies = c.bodies.saturating_sub(1),
-                CompanionRole::Code(_) => c.code = c.code.saturating_sub(1),
-            }
-            if c.bodies == 0 && c.code == 0 {
-                self.companions.remove(&(source, h));
-            }
-        }
-    }
 }
 
 impl OutboundPayloadBudget {
@@ -363,22 +282,16 @@ impl OutboundPayloadBudget {
     /// The admission rule. `source_bytes` is charged to the source,
     /// `node_bytes` to the node (zero when the bytes already exist as a
     /// shared copy). `Ok(true)` means the node charge takes the oversize slot.
-    /// `source_cap_exempt` skips only the per-source test (a companion code
-    /// response, see the module doc); the node tests still apply.
     fn admit(
         &self,
         state: &State,
         source: Source,
         source_bytes: u64,
         node_bytes: u64,
-        source_cap_exempt: bool,
     ) -> Result<bool, Refusal> {
         let node_cap = self.node_cap.load(Ordering::Relaxed);
         let held = state.per_source.get(&source).copied().unwrap_or(0);
-        if !source_cap_exempt
-            && held > 0
-            && held.saturating_add(source_bytes) > self.per_source_cap()
-        {
+        if held > 0 && held.saturating_add(source_bytes) > self.per_source_cap() {
             return Err(Refusal::SourceCap);
         }
         // A stream of an existing shared copy adds no node memory.
@@ -443,9 +356,8 @@ impl OutboundPayloadBudget {
             .filter_map(|(_, (_, weak))| weak.upgrade())
             .collect();
         let candidate = live.iter().any(|copy| copy.shareable(len));
-        let (_, exempt) = state.companion_role(source, &contract, kind);
         let result = self
-            .admit(&state, source, len, if candidate { 0 } else { len }, exempt)
+            .admit(&state, source, len, if candidate { 0 } else { len })
             .map(|_| ());
         drop(state);
         drop(live);
@@ -481,8 +393,7 @@ impl OutboundPayloadBudget {
             other => (None, other),
         };
         let node_bytes = if existing.is_some() { 0 } else { len };
-        let (role, exempt) = state.companion_role(source, &key.contract, key.kind);
-        let oversize = match self.admit(&state, source, len, node_bytes, exempt) {
+        let oversize = match self.admit(&state, source, len, node_bytes) {
             Ok(oversize) => oversize,
             Err(refusal) => {
                 drop(state);
@@ -494,16 +405,12 @@ impl OutboundPayloadBudget {
         *state.per_source.entry(source).or_insert(0) += len;
         state.node_total += node_bytes;
         state.oversize_in_use |= oversize;
-        if let Some(role) = role {
-            state.add_companion(source, role);
-        }
         drop(state);
         drop(mismatched);
         let source_charge = SourceCharge {
             budget: self.clone(),
             source,
             bytes: len,
-            role,
         };
         let copy = match existing {
             Some(copy) => copy,
@@ -605,7 +512,6 @@ struct SourceCharge {
     budget: Arc<OutboundPayloadBudget>,
     source: Source,
     bytes: u64,
-    role: Option<CompanionRole>,
 }
 
 impl Drop for SourceCharge {
@@ -616,9 +522,6 @@ impl Drop for SourceCharge {
             if *held == 0 {
                 state.per_source.remove(&self.source);
             }
-        }
-        if let Some(role) = self.role {
-            state.remove_companion(self.source, role);
         }
     }
 }
