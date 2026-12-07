@@ -9115,6 +9115,12 @@ fn test_readiness_gating_with_message_loss() {
 /// Verify that the periodic gateway version probe does not break
 /// connection_maintenance. Actual version mismatch detection is not testable
 /// in simulation (all nodes share the same PROTOC_VERSION). (#3677)
+///
+/// This counts every CONNECT, so bootstrap and connection acquisition can meet
+/// its bound without a probe; it does not show that probes run. That is
+/// checked by the lib test
+/// `gateway_version_probes_run_at_the_production_interval_unless_set`, which
+/// reads the per-peer probe count (#6626).
 #[test]
 fn test_gateway_version_probe_fires() {
     const SEED: u64 = 0x6A7E_7AE9_0001;
@@ -9123,7 +9129,7 @@ fn test_gateway_version_probe_fires() {
 
     let rt = create_runtime();
 
-    let sim = rt.block_on(async {
+    let mut sim = rt.block_on(async {
         SimNetwork::new(
             "test-gw-version-probe",
             1,  // gateways
@@ -9136,6 +9142,10 @@ fn test_gateway_version_probe_fires() {
         )
         .await
     });
+
+    // Production probes every 4 h; a 30 s run needs a short interval to see
+    // any (#6626).
+    sim.with_gateway_version_probe_interval(Duration::from_secs(10));
 
     let logs_handle = sim.event_logs_handle();
 
@@ -9164,16 +9174,18 @@ fn test_gateway_version_probe_fires() {
     // CONNECT to the gateway, so the bootstrap floor is 3 unique transactions.
     // (Bootstrap may also retry on failure, but that just adds to the floor.)
     //
-    // Probe budget: cfg(test) sets GATEWAY_VERSION_PROBE_INTERVAL to 10s with
+    // Probe budget, if probes run: the interval is set to 10 s above, with
     // a random initial delay in [0, 10)s and ±20% jitter per cycle. Over 30s
     // of sim time, each non-gateway can fire 1–3 probes, so 3 nodes contribute
     // an additional 3–9 unique CONNECT transactions on top of bootstrap.
     //
     // Asserting > 6 (bootstrap floor + at least one probe per node) is robust
-    // against the random initial delay while still proving probes fire.
+    // against the random initial delay. Bootstrap and connection acquisition
+    // can also produce more than 6 CONNECTs, so this shows the simulation runs
+    // with probes on, not that they fire.
     assert!(
         unique_connect_txs > 6,
-        "Expected bootstrap (~3) + at least 4 probe CONNECTs, got {unique_connect_txs}"
+        "Expected more than 6 CONNECT transactions (bootstrap, acquisition and probes), got {unique_connect_txs}"
     );
 }
 
