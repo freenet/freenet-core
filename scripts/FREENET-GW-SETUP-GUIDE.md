@@ -76,6 +76,8 @@ Is important to manually setup the gateways file. Use as a [template](http://fre
 
 Then remove as necessary. For the main gateway this file should not exist, for others, they should list other gateways than themselves.
 
+An empty list does not isolate a node: without `--skip-load-from-network` the network's gateway list (remote index, or the built-in list) replaces it and the file is overwritten. To isolate a node, pass `--skip-load-from-network` (the network's list is not fetched and the file is not rewritten) or run `freenet local` (a single node, no network).
+
 ## **5. Enable and Start the Service**
 
 ### **1. Reload systemd to recognize the new service:**
