@@ -321,7 +321,11 @@ fn remove_record_path(path: &std::path::Path) -> Result<()> {
 /// post-exit update does not honour the opt-out (the behaviour before #6664).
 /// Failing to REMOVE one is the case that could hold back a node that has not
 /// opted out, so it says so plainly.
-pub(crate) fn record_auto_update_opt_out(disabled: bool) {
+///
+/// Returns whether the record now says what was asked. The node logs the
+/// result once its logger exists, so the log file does not report success
+/// for a write that failed.
+pub(crate) fn record_auto_update_opt_out(disabled: bool) -> bool {
     let Some(dir) = state_dir() else {
         if disabled {
             eprintln!(
@@ -329,16 +333,17 @@ pub(crate) fn record_auto_update_opt_out(disabled: bool) {
                  auto-update is disabled (#6664)"
             );
         }
-        return;
+        return false;
     };
     let exe = match std::env::current_exe() {
         Ok(exe) => exe,
         Err(e) => {
             eprintln!("freenet: cannot locate this binary to record the auto-update opt-out: {e}");
-            return;
+            return false;
         }
     };
-    if let Err(e) = record_auto_update_opt_out_at(&dir, &exe, disabled) {
+    let result = record_auto_update_opt_out_at(&dir, &exe, disabled);
+    if let Err(e) = &result {
         if disabled {
             eprintln!(
                 "freenet: could not record the auto-update opt-out in {} ({e:#}); the update a \
@@ -354,6 +359,7 @@ pub(crate) fn record_auto_update_opt_out(disabled: bool) {
             );
         }
     }
+    result.is_ok()
 }
 
 /// Whether `args` (the full argv, program name first) start a node without

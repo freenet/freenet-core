@@ -295,15 +295,23 @@ async fn run_network(config: Config) -> anyhow::Result<()> {
     // dirty build), now that this node holds its client API port. Written no
     // earlier: a second start that loses to a running node (exit 43) must not
     // change the running node's record.
-    commands::auto_update::record_auto_update_opt_out(auto_update_is_disabled(
+    let recorded = commands::auto_update::record_auto_update_opt_out(auto_update_is_disabled(
         build_info::GIT_DIRTY,
         config.disable_auto_update,
     ));
-    tracing::info!(
-        disable_auto_update = config.disable_auto_update,
-        dirty_build = !build_info::GIT_DIRTY.is_empty(),
-        "Auto-update opt-out record reconciled (#6664)"
-    );
+    if recorded {
+        tracing::info!(
+            disable_auto_update = config.disable_auto_update,
+            dirty_build = !build_info::GIT_DIRTY.is_empty(),
+            "Auto-update opt-out record reconciled (#6664)"
+        );
+    } else {
+        tracing::warn!(
+            disable_auto_update = config.disable_auto_update,
+            dirty_build = !build_info::GIT_DIRTY.is_empty(),
+            "Auto-update opt-out record could not be updated; the reason is on stderr (#6664)"
+        );
+    }
 
     // Register the freenet:// link handler for a managed install whose
     // registration is missing or stale (#5726). This is how installs that
