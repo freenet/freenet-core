@@ -18332,6 +18332,152 @@ fn test_summary_first_put_holder_found_ships_delta() {
     freenet::dev_tool::clear_crdt_contracts();
 }
 
+/// **Test A2 — a holder-found delta about as large as the state takes the
+/// full-state path (#6675).**
+///
+/// `ProbeReconcile` is fire-and-forget, so a large delta went out as a stream
+/// nobody waited on: if it failed, the PUT still reported success while only
+/// the originator held the new state. #6675 hit this with a 3 MiB web
+/// container, whose "delta" is the whole state. Same scenario as Test A. The
+/// CRDT delta is 144 bytes (16-byte version header + 128 bytes of data)
+/// against a 136-byte state, so it is at least half the state and the
+/// streaming threshold alone decides: at 143 the gateway's PUT must fall
+/// through to the full-state driver and never ship the delta.
+///
+/// The holder ending on v2 is corroboration only: node1 is subscribed, so the
+/// gateway's local commit could also reach it by update fan-out. The counters
+/// carry the regression check.
+#[test_log::test]
+fn test_summary_first_put_large_delta_falls_through_to_full_state() {
+    let outcome = run_summary_first_put_threshold_sim("summary-first-put-large-delta", 143);
+    assert_eq!(
+        outcome.delta_sends, 0,
+        "a delta above the streaming threshold and at least half the state \
+         must not be shipped as an unconfirmed ProbeReconcile (#6675)"
+    );
+    assert_eq!(
+        outcome.large_delta_full_state_sends, 1,
+        "the gateway's PUT found node1 as holder and must take the \
+         large-delta full-state path"
+    );
+    assert_eq!(
+        outcome.new_contract_sends, 1,
+        "only node1's seeding PUT may take the no-holder path"
+    );
+    assert_eq!(
+        outcome.large_delta_full_state_bytes,
+        136 + 32 + 16,
+        "the large-delta path ships the full state plus the contract's \
+         32-byte code and 16-byte params"
+    );
+    assert_eq!(outcome.node1_version, 2, "the holder must end on v2");
+}
+
+/// Boundary for Test A2: at a streaming threshold EQUAL to the 144-byte delta
+/// the delta is not streamed, so the PUT keeps the `ProbeReconcile` path.
+/// Together with Test A2 this pins `>` (not `>=`) at the call site.
+#[test_log::test]
+fn test_summary_first_put_delta_at_threshold_keeps_reconcile() {
+    let outcome = run_summary_first_put_threshold_sim("summary-first-put-delta-at-threshold", 144);
+    assert_eq!(
+        outcome.delta_sends, 1,
+        "a delta at the threshold ships via ProbeReconcile"
+    );
+    assert_eq!(outcome.large_delta_full_state_sends, 0);
+    assert_eq!(outcome.new_contract_sends, 1);
+    assert_eq!(outcome.node1_version, 2);
+}
+
+struct SummaryFirstThresholdOutcome {
+    new_contract_sends: u64,
+    delta_sends: u64,
+    large_delta_full_state_sends: u64,
+    large_delta_full_state_bytes: u64,
+    node1_version: u64,
+}
+
+/// Test A's scenario (node1 seeds and subscribes to v1, then the gateway PUTs
+/// v2 of the same CRDT contract) with the given streaming threshold.
+fn run_summary_first_put_threshold_sim(
+    network_name: &'static str,
+    streaming_threshold: usize,
+) -> SummaryFirstThresholdOutcome {
+    use freenet::dev_tool::{NodeLabel, ScheduledOperation, SimOperation, register_crdt_contract};
+
+    const SEED: u64 = 0x6675_5F01_CAFE;
+
+    setup_deterministic_state(SEED);
+    let rt = create_runtime();
+
+    let gateway = NodeLabel::gateway(network_name, 0);
+    let node1 = NodeLabel::node(network_name, 1);
+
+    let contract = SimOperation::create_test_contract(0x5E);
+    let contract_id = *contract.key().id();
+    let contract_key = contract.key();
+    register_crdt_contract(contract_id);
+
+    let state_v1 = SimOperation::create_crdt_state(1, 0x11);
+    let state_v2 = SimOperation::create_crdt_state(2, 0x22);
+    assert_eq!(state_v2.len(), 136, "the thresholds above assume this size");
+
+    let mut sim =
+        rt.block_on(async { SimNetwork::new(network_name, 1, 1, 7, 3, 10, 2, SEED).await });
+    sim.enable_summary_first_put();
+    sim.with_streaming_threshold(streaming_threshold);
+
+    let operations = vec![
+        ScheduledOperation::new(
+            node1.clone(),
+            SimOperation::Put {
+                contract: contract.clone(),
+                state: state_v1,
+                subscribe: true,
+            },
+        ),
+        ScheduledOperation::new(
+            gateway,
+            SimOperation::Put {
+                contract,
+                state: state_v2,
+                subscribe: false,
+            },
+        ),
+    ];
+
+    let result = sim.run_controlled_simulation(
+        SEED,
+        operations,
+        Duration::from_secs(120),
+        Duration::from_secs(30),
+    );
+    freenet::dev_tool::clear_crdt_contracts();
+    assert!(
+        result.turmoil_result.is_ok(),
+        "summary-first PUT threshold sim failed: {:?}",
+        result.turmoil_result.err()
+    );
+
+    let node1_final_state = result
+        .node_storages
+        .get(&node1)
+        .and_then(|s| s.get_stored_state(&contract_key))
+        .expect("node1 should have a stored state for the contract");
+    let node1_version = u64::from_le_bytes(
+        node1_final_state.as_ref()[0..8]
+            .try_into()
+            .expect("CRDT state must have an 8-byte version prefix"),
+    );
+
+    SummaryFirstThresholdOutcome {
+        new_contract_sends: GlobalTestMetrics::put_probe_new_contract_sends(),
+        delta_sends: GlobalTestMetrics::put_probe_existing_mesh_delta_sends(),
+        large_delta_full_state_sends: GlobalTestMetrics::put_probe_large_delta_full_state_sends(),
+        large_delta_full_state_bytes: GlobalTestMetrics::put_probe_large_delta_full_state_bytes(),
+        node1_version,
+    }
+}
+
 /// **Test B — no-holder ships full state hop-by-hop.**
 ///
 /// Maps to spec "no holder → full state hop-by-hop, hops become hosts": PUTs
