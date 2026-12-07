@@ -1327,6 +1327,23 @@ impl ConfigArgs {
             });
         let gateways_file = config_paths.config_dir.join("gateways.toml");
 
+        // #5552: an explicitly empty list reads like a request for isolation,
+        // but without --skip-load-from-network the remote index replaces the
+        // local list and the node joins the network. Say so.
+        if mode == OperationMode::Network
+            && !self.network_api.skip_load_from_network
+            && gateways_file_is_empty_list(&gateways_file)
+        {
+            tracing::warn!(
+                file = ?gateways_file,
+                "gateways.toml is an empty list. An empty list does not isolate a node: \
+                 it is ignored and this node will join the network through the remote \
+                 gateway index. To isolate a node, run with --skip-load-from-network \
+                 (use only the local gateways file and never refresh it) or use \
+                 `freenet local` (a single node with no network)"
+            );
+        }
+
         // In Local mode, skip all gateway loading since we don't connect to external peers
         let remotely_loaded_gateways = if mode == OperationMode::Local {
             Gateways::default()
@@ -1911,7 +1928,14 @@ impl ConfigArgs {
         // Only persist gateways when they were fetched from the remote index.
         // When skip_load_from_network is set (local test networks), the gateways.toml
         // is managed externally and should not be overwritten.
-        if !self.network_api.skip_load_from_network {
+        //
+        // Never write an empty list (#5552). The node would otherwise create
+        // one itself on `freenet local`, or on a first-boot gateway or public
+        // peer with the index unreachable, and (in Local mode) overwrite a
+        // network node's list sharing the config dir. An empty file on disk is
+        // then always operator-made, and nothing reads the file expecting it
+        // to exist: a missing file already loads as an empty list.
+        if !self.network_api.skip_load_from_network && !gateways.gateways.is_empty() {
             gateways.save_to_file(&gateways_file)?;
         }
 
@@ -2966,6 +2990,11 @@ pub struct NetworkArgs {
     pub is_gateway: bool,
 
     /// Skip fetching the remote gateway index.
+    ///
+    /// This is how to run an isolated node on a custom gateway set: an empty
+    /// gateways.toml does not isolate a node, because without this flag the
+    /// remote index replaces the local list. For a single node with no network
+    /// at all, use `freenet local`.
     ///
     /// The on-disk gateways.toml cache is also skipped in two cases: when the
     /// node is a gateway (`--is-gateway`), which always runs isolated under this
@@ -6025,6 +6054,15 @@ impl Gateways {
         fs::write(path, content)?;
         Ok(())
     }
+}
+
+/// True when `path` exists and parses as a gateways file holding no entries.
+/// An absent, unreadable or malformed file is not an explicit empty list.
+fn gateways_file_is_empty_list(path: &Path) -> bool {
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|content| parse_gateways_toml(&content, "gateways.toml").ok())
+        .is_some_and(|g| g.gateways.is_empty())
 }
 
 /// Gateway addresses in `local` (the on-disk `gateways.toml` cache) absent
@@ -14321,6 +14359,177 @@ shutdown-drain-secs = 42
             "disjoint peer should start with no gateways, got {:?}",
             cfg.gateways
         );
+    }
+
+    // ---- #5552: an empty gateways.toml does not isolate a node ----
+
+    /// Build `args` with the index unreachable and `fallback` as the compiled-in
+    /// list, capturing everything logged while it builds.
+    async fn build_capturing(args: ConfigArgs, fallback: &[(&str, &str)]) -> (Config, Vec<String>) {
+        let (logs, guard) = crate::util::test_log_capture::install();
+        let cfg = args
+            .build_with_gateway_sources("http://127.0.0.1:9/unused", fallback)
+            .await
+            .unwrap();
+        drop(guard);
+        let captured = logs.lock().unwrap().clone();
+        (cfg, captured)
+    }
+
+    fn empty_list_warning(logs: &[String]) -> bool {
+        logs.iter().any(|l| {
+            l.starts_with("WARN")
+                && l.contains("empty")
+                && l.contains("--skip-load-from-network")
+                && l.contains("freenet local")
+        })
+    }
+
+    /// The #5552 trap: `gateways = []` without `--skip-load-from-network` looks
+    /// like isolation but the node still joins the network. The node says so,
+    /// names the two supported ways to isolate, and keeps using the same gateways.
+    #[tokio::test]
+    async fn empty_gateways_file_without_skip_flag_warns() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("gateways.toml"), "gateways = []\n").unwrap();
+        let key = random_key_hex();
+        let fallback = [("gw-b.example:31338", key.as_str())];
+
+        let (cfg, logs) = build_capturing(plain_peer_args(dir.path()), &fallback).await;
+
+        assert!(empty_list_warning(&logs), "captured: {logs:?}");
+        // Which gateways the node uses is unchanged: the fallback still applies
+        // and, being non-empty, is persisted as before.
+        assert_eq!(cfg.gateways.len(), 1);
+        let written = fs::read_to_string(dir.path().join("gateways.toml")).unwrap();
+        assert!(written.contains("gw-b.example:31338"), "{written}");
+    }
+
+    /// No warning when the operator did not write an empty list, or chose
+    /// isolation properly.
+    #[tokio::test]
+    async fn empty_list_warning_is_quiet_when_not_applicable() {
+        let key = random_key_hex();
+        let fallback = [("gw-b.example:31338", key.as_str())];
+
+        // Absent file.
+        let dir = tempfile::tempdir().unwrap();
+        let (_, logs) = build_capturing(plain_peer_args(dir.path()), &fallback).await;
+        assert!(
+            !empty_list_warning(&logs),
+            "absent file; captured: {logs:?}"
+        );
+
+        // Non-empty file.
+        let dir = tempfile::tempdir().unwrap();
+        write_cached_gateways(dir.path(), &[("gw-a.example:31337", "cached_a.pub")]);
+        let (_, logs) = build_capturing(plain_peer_args(dir.path()), &fallback).await;
+        assert!(
+            !empty_list_warning(&logs),
+            "non-empty file; captured: {logs:?}"
+        );
+
+        // Empty file with --skip-load-from-network: the supported isolation.
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("gateways.toml"), "gateways = []\n").unwrap();
+        let mut args = plain_peer_args(dir.path());
+        args.network_api.skip_load_from_network = true;
+        let (cfg, logs) = build_capturing(args, &fallback).await;
+        assert!(cfg.gateways.is_empty());
+        assert!(!empty_list_warning(&logs), "skip flag; captured: {logs:?}");
+
+        // Local mode never uses gateways.
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("gateways.toml"), "gateways = []\n").unwrap();
+        let mut args = plain_peer_args(dir.path());
+        args.mode = Some(OperationMode::Local);
+        let (_, logs) = build_capturing(args, &fallback).await;
+        assert!(!empty_list_warning(&logs), "local mode; captured: {logs:?}");
+    }
+
+    /// The node never writes an empty gateways list itself, so an empty file on
+    /// disk is always operator-made. Covers each build that ends empty.
+    #[tokio::test]
+    async fn build_never_writes_an_empty_gateways_file() {
+        // `freenet local` on a fresh config dir.
+        let dir = tempfile::tempdir().unwrap();
+        let mut args = plain_peer_args(dir.path());
+        args.mode = Some(OperationMode::Local);
+        let cfg = args
+            .build_with_gateway_sources("http://127.0.0.1:9/unused", &[])
+            .await
+            .unwrap();
+        assert!(cfg.gateways.is_empty());
+        assert!(
+            !dir.path().join("gateways.toml").exists(),
+            "local mode must not create gateways.toml"
+        );
+
+        // `freenet local` sharing a config dir with a network node must not
+        // clobber that node's gateway list with an empty one.
+        let dir = tempfile::tempdir().unwrap();
+        write_cached_gateways(dir.path(), &[("gw-a.example:31337", "cached_a.pub")]);
+        let before = fs::read_to_string(dir.path().join("gateways.toml")).unwrap();
+        let mut args = plain_peer_args(dir.path());
+        args.mode = Some(OperationMode::Local);
+        args.build_with_gateway_sources("http://127.0.0.1:9/unused", &[])
+            .await
+            .unwrap();
+        assert_eq!(
+            fs::read_to_string(dir.path().join("gateways.toml")).unwrap(),
+            before
+        );
+
+        // A first-boot gateway with the index unreachable and nothing to fall
+        // back on still starts (disjoint) and writes nothing.
+        let dir = tempfile::tempdir().unwrap();
+        let mut args = plain_peer_args(dir.path());
+        args.network_api.is_gateway = true;
+        args.network_api.public_address = Some("198.51.100.7".parse().unwrap());
+        args.network_api.public_port = Some(31337);
+        let (_server, index_url) = failing_gateways_index_server();
+        let cfg = args
+            .build_with_gateway_sources(&index_url, &[])
+            .await
+            .unwrap();
+        assert!(cfg.is_gateway);
+        assert!(cfg.gateways.is_empty());
+        assert!(
+            !dir.path().join("gateways.toml").exists(),
+            "disjoint gateway must not create gateways.toml"
+        );
+
+        // A file that already holds an empty list is not rewritten either.
+        let dir = tempfile::tempdir().unwrap();
+        let hand_written = "# keep me\ngateways = []\n";
+        fs::write(dir.path().join("gateways.toml"), hand_written).unwrap();
+        let mut args = plain_peer_args(dir.path());
+        args.network_api.is_gateway = true;
+        args.network_api.public_address = Some("198.51.100.7".parse().unwrap());
+        args.network_api.public_port = Some(31337);
+        let (_server, index_url) = failing_gateways_index_server();
+        args.build_with_gateway_sources(&index_url, &[])
+            .await
+            .unwrap();
+        assert_eq!(
+            fs::read_to_string(dir.path().join("gateways.toml")).unwrap(),
+            hand_written
+        );
+    }
+
+    /// A non-empty result is still persisted when no file exists.
+    #[tokio::test]
+    async fn build_still_persists_a_non_empty_gateways_list() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = random_key_hex();
+        let fallback = [("gw-b.example:31338", key.as_str())];
+        let cfg = plain_peer_args(dir.path())
+            .build_with_gateway_sources("http://127.0.0.1:9/unused", &fallback)
+            .await
+            .unwrap();
+        assert_eq!(cfg.gateways.len(), 1);
+        let written = fs::read_to_string(dir.path().join("gateways.toml")).unwrap();
+        assert!(written.contains("gw-b.example:31338"), "{written}");
     }
 
     /// A gateway index server that answers every request with HTTP 500: the
