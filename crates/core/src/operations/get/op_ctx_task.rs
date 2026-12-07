@@ -2573,7 +2573,7 @@ async fn cache_contract_locally(
             Ok(other) => {
                 tracing::warn!(
                     %key,
-                    ?other,
+                    %other,
                     "get: PutQuery returned unexpected event"
                 );
                 (false, false)
