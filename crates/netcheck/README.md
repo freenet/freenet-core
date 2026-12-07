@@ -156,11 +156,13 @@ What the split changes for anyone reading the series:
   run line records both (`ephemeral_addr`, `ephemeral_location`), also on a
   night the getter could not join.
 - The getter's join is a record of its own (`op: "join"`), with how long it
-  took from the node's start, including the wait for its websocket API.
-  When the getter is running but has no ring connection at
-  `--join-timeout-secs`, the record fails under dimension `ring`, with the
+  took from the node's start, including the wait for its websocket API. That
+  wait and the ring join share one `--join-timeout-secs` budget.
+  When the getter was seen running with an empty ring and still has no ring
+  connection at the deadline, the record fails under dimension `ring`, with the
   reason and the number of GETs not attempted, and the night is a `fail`: a
-  fresh peer that cannot join is what a new user's node would hit. When the
+  fresh peer that cannot join may be what a new user's node behind a
+  similar NAT would hit. When the
   harness loses the getter instead (it did not start, or its API did not
   answer), the record fails under dimension `getter` and the night is an
   `error`. Either way no GET is recorded that night, so the retention

@@ -122,15 +122,17 @@ pub struct GetArgs {
     pub gateway_spec: Vec<String>,
 
     /// Deadline for the ephemeral node to join the ring, seconds. Joined means
-    /// at least one ring connection, not just the gateway handshake. The same
-    /// deadline also bounds the wait for the node's websocket API to answer.
-    /// Missing it ends the run before any GET and leaves a failed `join`
-    /// record in the report saying why. If the node was running and reported
-    /// an empty ring, the record is under dimension `ring` and the night is a
-    /// `fail`: a fresh peer that cannot get into the ring is a network finding
-    /// (#6247). If the harness lost the node (it did not start, its API did
-    /// not answer, or it stopped answering), the record is under `getter` and
-    /// the night is an `error`.
+    /// at least one ring connection, not just the gateway handshake. One
+    /// budget, counted from the node's start, covers both the wait for the
+    /// node's websocket API to answer and the wait for a ring connection (the
+    /// last poll can run up to 5 s past it). Missing it ends the run before
+    /// any GET and leaves a failed `join` record in the report saying why. If
+    /// the node was seen running with an empty ring, the record is under
+    /// dimension `ring` and the night is a `fail`, treated as a network
+    /// finding (#6247). If the harness lost the node (it did not start, its
+    /// API did not answer, its API connection dropped, or it never gave a
+    /// clean empty-ring answer), the record is under `getter` and the night
+    /// is an `error`.
     ///
     /// The join's latency is recorded on successful nights too, so the
     /// published series shows whether this budget is tight.

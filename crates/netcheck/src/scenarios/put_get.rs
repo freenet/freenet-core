@@ -518,8 +518,12 @@ async fn get_phase(
         }
     };
 
+    // One budget for the whole join, counted from the node's start: the wait
+    // for its API and the wait for a ring connection share it, so the join
+    // cannot take longer than `--join-timeout-secs` (plus one poll).
     let join_timeout = Duration::from_secs(args.join_timeout_secs);
     let join_started = Instant::now();
+    let join_deadline = join_started + join_timeout;
     let mut peer = match client::connect(&node.ws_base, join_timeout).await {
         Ok(p) => p,
         Err(e) => {
@@ -541,7 +545,8 @@ async fn get_phase(
             anyhow::bail!(reason);
         }
     };
-    match client::wait_for_ring_join(&mut peer, join_timeout).await {
+    let join_remaining = join_deadline.saturating_duration_since(Instant::now());
+    match client::wait_for_ring_join(&mut peer, join_remaining).await {
         Ok(joined) => {
             meta.ephemeral_peers = joined.peers;
             meta.ephemeral_addr = joined.own_addr;
@@ -559,7 +564,7 @@ async fn get_phase(
                 report,
                 &args.gateway_spec,
                 join_started.elapsed(),
-                JoinFailed::from_wait(&not_joined),
+                JoinFailed::from_wait(&not_joined, join_timeout),
                 handoff.targets.len(),
             );
             meta.duration_ms = duration(started);
@@ -646,16 +651,16 @@ impl JoinFailed {
         }
     }
 
-    /// Classified by what the last poll saw, never by parsing the message:
-    /// only an empty ring from a node that was answering is about the network.
-    fn from_wait(not_joined: &client::NotJoined) -> Self {
+    /// Classified from the wait's structured outcome, never by parsing the
+    /// message: see `NotJoined::is_network_outcome`.
+    fn from_wait(not_joined: &client::NotJoined, budget: Duration) -> Self {
         Self {
-            kind: if not_joined.last_poll.is_network_outcome() {
+            kind: if not_joined.is_network_outcome() {
                 JoinFailureKind::Network
             } else {
                 JoinFailureKind::Harness
             },
-            cause: not_joined.to_string(),
+            cause: format!("{not_joined} (join budget {budget:?})"),
             own_addr: not_joined.own_addr.clone(),
             own_location: not_joined.own_location.clone(),
         }
@@ -1599,9 +1604,8 @@ mod tests {
     /// The getter node a test drives `get_phase` against.
     #[cfg(unix)]
     enum StandIn {
-        /// Starts, and its API answers every poll with this ring (`None`:
-        /// with an error).
-        Answers(Option<Vec<&'static str>>),
+        /// Starts, and its API answers every poll like this.
+        Answers(client::tests::Poll),
         /// Starts, but nothing answers on its API port.
         NoApi,
         /// Cannot be started at all.
@@ -1728,7 +1732,11 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn a_getter_that_never_joins_leaves_a_failed_join_record_in_the_report() {
-        let (result, report) = drive_get_phase(StandIn::Answers(Some(vec![])), &["0h", "7d"]).await;
+        let (result, report) = drive_get_phase(
+            StandIn::Answers(client::tests::Poll::Ring(vec![])),
+            &["0h", "7d"],
+        )
+        .await;
         let err = result.expect_err("a getter that never joins cannot pass");
         assert!(
             format!("{err:#}").starts_with("join failed:"),
@@ -1774,7 +1782,10 @@ mod tests {
     #[tokio::test]
     async fn a_getter_the_harness_lost_leaves_a_harness_join_record() {
         for (node, why) in [
-            (StandIn::Answers(None), "a query error"),
+            (
+                StandIn::Answers(client::tests::Poll::Error),
+                "a query error",
+            ),
             (StandIn::NoApi, "API did not answer"),
             (StandIn::Missing, "could not start the getter node"),
         ] {
@@ -1831,8 +1842,34 @@ mod tests {
         // from the wait's structured outcome.
         let body = fn_body(include_str!("put_get.rs"), "async fn get_phase(");
         assert!(
-            body.contains("JoinFailed::from_wait(&not_joined)"),
+            body.contains("JoinFailed::from_wait(&not_joined, join_timeout)"),
             "get_phase must record a failed join wait with record_join_failure"
+        );
+    }
+
+    /// The address on the run line comes from the wait's failure through
+    /// `from_wait`; dropping it there must fail a test, not just a scrape.
+    #[test]
+    fn a_failed_wait_keeps_the_getters_address_and_kind() {
+        let empty = client::NotJoined {
+            last_poll: client::LastPoll::QueryTimedOut,
+            saw_empty_ring: true,
+            own_addr: Some("203.0.113.9:33894".to_string()),
+            own_location: Some("0.621137".to_string()),
+        };
+        let failed = JoinFailed::from_wait(&empty, Duration::from_secs(120));
+        assert_eq!(failed.own_addr, empty.own_addr);
+        assert_eq!(failed.own_location, empty.own_location);
+        assert_eq!(failed.kind, JoinFailureKind::Network);
+        assert!(failed.cause.contains("120s"), "{}", failed.cause);
+
+        let lost = client::NotJoined {
+            last_poll: client::LastPoll::SendFailed("closed".to_string()),
+            ..empty
+        };
+        assert_eq!(
+            JoinFailed::from_wait(&lost, Duration::from_secs(120)).kind,
+            JoinFailureKind::Harness
         );
     }
 
@@ -1861,8 +1898,11 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn a_getter_that_joins_leaves_a_successful_join_record() {
-        let (result, report) =
-            drive_get_phase(StandIn::Answers(Some(vec!["203.0.113.7:40000"])), &[]).await;
+        let (result, report) = drive_get_phase(
+            StandIn::Answers(client::tests::Poll::Ring(vec!["203.0.113.7:40000"])),
+            &[],
+        )
+        .await;
         assert!(result.expect("joined, and had nothing to GET"));
         let join: Vec<&OpReport> = report.ops().iter().filter(|o| o.op == JOIN_OP).collect();
         assert_eq!(join.len(), 1);
