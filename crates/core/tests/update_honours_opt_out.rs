@@ -82,13 +82,15 @@ fn binary_is_dirty() -> bool {
         .output()
         .expect("freenet --version");
     let text = String::from_utf8_lossy(&out.stdout);
-    // `Freenet version: X (<commit><dirty suffix>)`
-    let inside = text
-        .split_once('(')
-        .and_then(|(_, rest)| rest.split_once(')'))
-        .map(|(inside, _)| inside.to_string())
-        .unwrap_or_else(|| panic!("unexpected --version output: {text}"));
-    inside.contains('-')
+    // `Freenet version: X (<commit><GIT_DIRTY>)`, where crates/core/build.rs
+    // sets GIT_DIRTY to exactly "-dirty" or "". The binary exposes no
+    // sturdier signal; if that output changes, this panics rather than
+    // silently picking the clean expectations.
+    assert!(
+        text.contains("Freenet version: ") && text.contains(')'),
+        "unexpected --version output: {text}"
+    );
+    text.contains("-dirty)")
 }
 
 fn write_marker(home: &Path, body: &str) {
@@ -127,6 +129,9 @@ fn base_command(home: &Path) -> Command {
         .env_remove("no_proxy")
         .env_remove("STATE_DIRECTORY")
         .env_remove("XDG_STATE_HOME")
+        // Read by the link-handler self-registration a node start runs.
+        .env_remove("XDG_DATA_HOME")
+        .env_remove("XDG_CONFIG_HOME")
         .env_remove("CONFIG_DIR")
         .env_remove("DATA_DIR")
         .env_remove("LOG_DIR")
@@ -378,12 +383,92 @@ impl Drop for NodeGuard {
     }
 }
 
-fn reserve_port() -> u16 {
+/// A free TCP port for the client API. The node binds it again a moment
+/// later, so another process could take it in between; the readiness check
+/// below therefore confirms the listener is the node's own.
+fn reserve_tcp_port() -> u16 {
     TcpListener::bind("127.0.0.1:0")
         .expect("bind an ephemeral port")
         .local_addr()
         .expect("local addr")
         .port()
+}
+
+/// A free UDP port for the node's network socket, reserved in the protocol it
+/// is used for. Another process could still take it before the node binds;
+/// the node then fails to start and the test reports that exit, never a
+/// false pass.
+fn reserve_udp_port() -> u16 {
+    std::net::UdpSocket::bind("127.0.0.1:0")
+        .expect("bind an ephemeral UDP port")
+        .local_addr()
+        .expect("local addr")
+        .port()
+}
+
+/// Whether process `pid` itself holds a listening TCP socket on `port`: its
+/// open socket inodes, matched against the LISTEN entries of its network
+/// namespace. Without this, a connect could reach another process that took
+/// the port, and the test would read that as the node being up.
+#[cfg(target_os = "linux")]
+fn process_listens_on(pid: u32, port: u16) -> bool {
+    let Ok(fds) = std::fs::read_dir(format!("/proc/{pid}/fd")) else {
+        return false;
+    };
+    let inodes: std::collections::HashSet<String> = fds
+        .filter_map(Result::ok)
+        .filter_map(|fd| std::fs::read_link(fd.path()).ok())
+        .filter_map(|target| {
+            target
+                .to_string_lossy()
+                .strip_prefix("socket:[")
+                .and_then(|rest| rest.strip_suffix(']'))
+                .map(str::to_string)
+        })
+        .collect();
+    ["tcp", "tcp6"].iter().any(|table| {
+        std::fs::read_to_string(format!("/proc/{pid}/net/{table}"))
+            .unwrap_or_default()
+            .lines()
+            .skip(1)
+            .any(|line| {
+                let fields: Vec<&str> = line.split_whitespace().collect();
+                let (Some(local), Some(state), Some(inode)) =
+                    (fields.get(1), fields.get(3), fields.get(9))
+                else {
+                    return false;
+                };
+                let on_port = local
+                    .rsplit_once(':')
+                    .and_then(|(_, hex)| u16::from_str_radix(hex, 16).ok())
+                    == Some(port);
+                *state == "0A" && on_port && inodes.contains(*inode)
+            })
+    })
+}
+
+/// Elsewhere there is no cheap way to tell who owns a port; only the child's
+/// liveness, checked on both sides of the connect, is verified.
+#[cfg(not(target_os = "linux"))]
+fn process_listens_on(_pid: u32, _port: u16) -> bool {
+    true
+}
+
+/// Wait until `node` itself holds its client API `port`. Panics if it exits
+/// first.
+fn wait_until_listening(node: &mut NodeGuard, port: u16) {
+    let alive = |node: &mut NodeGuard| {
+        if let Some(status) = node.0.try_wait().expect("poll node") {
+            panic!("the node exited ({status}) before holding its port");
+        }
+    };
+    wait_until("the node holds its port", Duration::from_secs(90), || {
+        alive(node);
+        let up = TcpStream::connect(("127.0.0.1", port)).is_ok()
+            && process_listens_on(node.0.id(), port);
+        alive(node);
+        up
+    });
 }
 
 /// The command for an isolated gateway node under `home`, with `before` placed
@@ -393,7 +478,7 @@ fn node_command(home: &Path, before: &[&str], ws_port: u16) -> Command {
     let dir = home.join("node");
     std::fs::create_dir_all(&dir).expect("node dir");
     arm_github_cooldown(home);
-    let network_port = reserve_port();
+    let network_port = reserve_udp_port();
     let mut cmd = base_command(home);
     cmd.args(before)
         .env("RUST_LOG", "info")
@@ -430,18 +515,13 @@ fn wait_until(what: &str, deadline: Duration, mut done: impl FnMut() -> bool) {
 /// writes the record. Then wait until the record says what a node with
 /// `expect_listed` should leave, and return the running node.
 fn run_node_until_recorded(home: &Path, before: &[&str], expect_listed: bool) -> NodeGuard {
-    let ws_port = reserve_port();
+    let ws_port = reserve_tcp_port();
     let mut node = NodeGuard(
         node_command(home, before, ws_port)
             .spawn()
             .expect("start the node"),
     );
-    wait_until("the node holds its port", Duration::from_secs(90), || {
-        if let Some(status) = node.0.try_wait().expect("poll node") {
-            panic!("the node exited ({status}) before holding its port");
-        }
-        TcpStream::connect(("127.0.0.1", ws_port)).is_ok()
-    });
+    wait_until_listening(&mut node, ws_port);
     wait_until("the record is reconciled", Duration::from_secs(10), || {
         listed_exes(home).contains(&this_binary()) == expect_listed
     });
@@ -492,22 +572,76 @@ fn a_node_without_the_flag_clears_only_its_own_entry() {
 /// update reads as no crash and acts on. If the record survived such a start,
 /// an operator who removed the flag and added an argument only a newer
 /// release knows would be refused the very update that fixes it, forever.
+///
+/// The same holds for spellings that only look like the opt-out: clap rejects
+/// a value on the flag, and nothing after `--` is an option.
 #[test]
 fn a_start_rejected_by_the_parser_clears_the_record_and_the_update_proceeds() {
+    for args in [
+        &["network", "--an-option-only-a-newer-release-knows"][..],
+        &["network", "--disable-auto-update=false"],
+        &["network", "--disable-auto-update=true"],
+        &["network", "--", "--disable-auto-update"],
+    ] {
+        let home = tempfile::tempdir().expect("tempdir");
+        arm_github_cooldown(home.path());
+        write_marker(home.path(), &marker_for(&[&this_binary()]));
+        let out = base_command(home.path())
+            .args(args)
+            .output()
+            .expect("start the node");
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "{args:?}: clap rejects the start"
+        );
+        assert!(
+            listed_exes(home.path()).is_empty(),
+            "{args:?}: the rejected start must clear this binary's opt-out"
+        );
+        let (_out, stderr) = run_update(home.path(), Some("2"), &[]);
+        assert_went_on_to_update(&stderr, &format!("after {args:?}"));
+    }
+}
+
+/// A version or help request starts no node, so it must not clear a running
+/// opted-out node's entry. `-v` is this CLI's short version flag.
+#[test]
+fn version_and_help_requests_leave_the_record_alone() {
+    for args in [
+        &["-v"][..],
+        &["--version"],
+        &["network", "-v"],
+        &["network", "--version"],
+        &["--help"],
+        &["network", "-h"],
+    ] {
+        let home = tempfile::tempdir().expect("tempdir");
+        write_marker(home.path(), &marker_for(&[&this_binary()]));
+        let out = base_command(home.path())
+            .args(args)
+            .output()
+            .expect("run freenet");
+        assert!(out.status.success(), "{args:?}: {out:?}");
+        assert_eq!(
+            listed_exes(home.path()),
+            [this_binary()],
+            "{args:?} must not clear the opt-out"
+        );
+    }
+}
+
+/// When a flag value spells a subcommand, the pre-parse scan reads the start
+/// as not a node start and skips the early clear. The running node still
+/// reconciles the record once it holds its port: cleared for a clean build,
+/// kept for a dirty one, which never self-updates.
+#[test]
+fn a_node_start_the_early_scan_misses_is_reconciled_by_the_running_node() {
+    let dirty = binary_is_dirty();
     let home = tempfile::tempdir().expect("tempdir");
-    arm_github_cooldown(home.path());
     write_marker(home.path(), &marker_for(&[&this_binary()]));
-    let out = base_command(home.path())
-        .args(["network", "--an-option-only-a-newer-release-knows"])
-        .output()
-        .expect("start the node");
-    assert_eq!(out.status.code(), Some(2), "clap rejects the start");
-    assert!(
-        listed_exes(home.path()).is_empty(),
-        "the rejected start must clear this binary's opt-out"
-    );
-    let (_out, stderr) = run_update(home.path(), Some("2"), &[]);
-    assert_went_on_to_update(&stderr, "after a rejected flagless start");
+    let _node = run_node_until_recorded(home.path(), &["--id", "update", "network"], dirty);
+    assert_eq!(listed_exes(home.path()).contains(&this_binary()), dirty);
 }
 
 /// M2 (review of #6671): a second start with the flag that loses the port to a
@@ -517,22 +651,13 @@ fn a_start_rejected_by_the_parser_clears_the_record_and_the_update_proceeds() {
 #[test]
 fn a_start_that_loses_the_port_does_not_record_the_opt_out() {
     let running_home = tempfile::tempdir().expect("tempdir");
-    let ws_port = reserve_port();
+    let ws_port = reserve_tcp_port();
     let mut running = NodeGuard(
         node_command(running_home.path(), &["network"], ws_port)
             .spawn()
             .expect("start the running node"),
     );
-    wait_until(
-        "the running node holds its port",
-        Duration::from_secs(90),
-        || {
-            if let Some(status) = running.0.try_wait().expect("poll node") {
-                panic!("the running node exited ({status})");
-            }
-            TcpStream::connect(("127.0.0.1", ws_port)).is_ok()
-        },
-    );
+    wait_until_listening(&mut running, ws_port);
 
     let second_home = tempfile::tempdir().expect("tempdir");
     let out = node_command(

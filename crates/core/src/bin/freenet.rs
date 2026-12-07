@@ -3268,7 +3268,9 @@ mod tests {
     /// that start no node are recognised by their real names (#6664).
     #[test]
     fn the_pre_parse_node_start_check_uses_the_real_subcommands() {
-        let parser = <super::Cli as clap::CommandFactory>::command();
+        let mut parser = <super::Cli as clap::CommandFactory>::command();
+        // Built, so clap's generated `help` argument is listed too.
+        parser.build();
         let subs: Vec<String> = parser
             .get_subcommands()
             .flat_map(|c| std::iter::once(c.get_name()).chain(c.get_all_aliases()))
@@ -3289,6 +3291,30 @@ mod tests {
         assert!(starts(&["network", "--not-a-flag-yet"]));
         assert!(!starts(&["network", "--disable-auto-update"]));
         assert!(!starts(&["--disable-auto-update", "network"]));
+        // The help and version flags print and exit, so they must leave the
+        // record alone. Their spellings come from the real CLI, so renaming
+        // one (or adding a short form) fails here until the scan knows it.
+        let mut info_flags = Vec::new();
+        for id in ["help", "version"] {
+            let arg = parser
+                .get_arguments()
+                .find(|a| a.get_id() == id)
+                .unwrap_or_else(|| panic!("the CLI has no `{id}` argument"));
+            if let Some(short) = arg.get_short() {
+                info_flags.push(format!("-{short}"));
+            }
+            if let Some(long) = arg.get_long() {
+                info_flags.push(format!("--{long}"));
+            }
+        }
+        assert!(info_flags.contains(&"-v".to_string()), "{info_flags:?}");
+        for flag in &info_flags {
+            assert!(!starts(&[flag]), "`{flag}` starts no node");
+            assert!(
+                !starts(&["network", flag]),
+                "`network {flag}` starts no node"
+            );
+        }
         for sub in [
             "update",
             "service",

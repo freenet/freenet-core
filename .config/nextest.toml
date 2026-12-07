@@ -273,3 +273,15 @@ retries = 0
 [[profile.nightly.overrides]]
 filter = "test(test_quic_data_ramp_turns_on_every_pair_within_a_day)"
 slow-timeout = { period = "1200s", terminate-after = 2 }
+
+# #6664 opt-out tests start real nodes that bind a client API port and a UDP
+# network port chosen a moment earlier. Each start verifies the listener it
+# reaches is its own, so a stolen port can only fail a test, never pass one;
+# running the file's tests one at a time keeps them from stealing each
+# other's. Default-profile overrides also apply to every other profile.
+[test-groups]
+opt-out-nodes = { max-threads = 1 }
+
+[[profile.default.overrides]]
+filter = "binary(update_honours_opt_out)"
+test-group = "opt-out-nodes"

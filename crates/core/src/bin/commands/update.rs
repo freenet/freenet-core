@@ -667,10 +667,17 @@ impl UpdateCommand {
             rollback::post_stop_status_present(),
             super::auto_update::auto_update_opted_out,
         ) {
+            // The node records the opt-out for the flag or a dirty build; this
+            // is the same binary, so its own build says which can apply.
+            let why = if env!("GIT_DIRTY").is_empty() {
+                "it was started with --disable-auto-update"
+            } else {
+                "it was started with --disable-auto-update or is a modified build"
+            };
             stderr_line!(
-                "Freenet {current_version}: auto-update is disabled on this node \
-                 (--disable-auto-update), so the update run after the node stopped installs \
-                 nothing. Run `freenet update` yourself to update it (#6664)."
+                "Freenet {current_version}: auto-update is disabled for this binary ({why}), \
+                 so the update run after the node stopped installs nothing. Run `freenet \
+                 update` yourself to update it (#6664)."
             );
             tracing::warn!(
                 version = current_version,

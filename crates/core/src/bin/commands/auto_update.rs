@@ -195,7 +195,9 @@ pub(crate) const UPDATE_FAILURES_FILE: &str = "update_failures";
 /// - **Removed early.** Before argument parsing, any start of a node (`network`,
 ///   `local`, or no subcommand) whose arguments do not contain
 ///   `--disable-auto-update` removes this binary's entry. A start that then
-///   fails, even one clap rejects, can never leave a stale opt-out behind.
+///   fails, even one clap rejects, can never leave a stale opt-out behind. A
+///   macOS app launch (Finder adds its own arguments) is not scanned; its
+///   node reconciles late like every node.
 /// - **Written late.** Only once a network node has bound its client API port,
 ///   so a second start that loses to a running node (exit 43) never writes.
 ///   Written when auto-update is disabled for the node
@@ -346,26 +348,35 @@ pub(crate) fn record_auto_update_opt_out(disabled: bool) {
 /// every subcommand name and alias the CLI defines.
 ///
 /// Deliberately coarse, and wrong only in the direction of clearing the
-/// opt-out, which can never stop an update:
-/// - `--disable-auto-update` anywhere (or `--disable-auto-update=...`) means
-///   not a flagless start;
-/// - `-h`, `--help`, `-V` and `--version` anywhere start no node;
+/// opt-out, which can never stop an update. Only the arguments before a `--`
+/// are looked at, since `--` ends option parsing; then:
+/// - the exact token `--disable-auto-update` means not a flagless start. Any
+///   other spelling (`--disable-auto-update=false`, which clap rejects because
+///   the flag takes no value) does not, so such a start still clears, and a
+///   node that really is opted out writes its entry back once it runs;
+/// - the help and version flags (`-h`, `--help`, `-v`, `--version`) start no
+///   node, so they leave the record alone;
 /// - otherwise the FIRST argument that names a subcommand decides: `network`
 ///   or `local` start a node, any other (`update`, `service`, `help`, ...)
 ///   does not, and none at all is the bare `freenet` node start. A flag value
-///   that happens to spell a subcommand can therefore misclassify a start as
-///   not a node start; the node itself still reconciles the record once it
+///   that happens to spell a subcommand (`--id update network`) therefore
+///   reads as not a node start; the node still reconciles the record once it
 ///   holds its port.
 pub(crate) fn is_node_start_without_opt_out(
     args: &[std::ffi::OsString],
     subcommands: &[String],
 ) -> bool {
-    let args: Vec<std::borrow::Cow<'_, str>> =
-        args.iter().skip(1).map(|a| a.to_string_lossy()).collect();
+    let args: Vec<std::borrow::Cow<'_, str>> = args
+        .iter()
+        .skip(1)
+        .map(|a| a.to_string_lossy())
+        .take_while(|a| a.as_ref() != "--")
+        .collect();
     let opt_out_or_info = |a: &str| {
-        a == "--disable-auto-update"
-            || a.starts_with("--disable-auto-update=")
-            || matches!(a, "-h" | "--help" | "-V" | "--version")
+        matches!(
+            a,
+            "--disable-auto-update" | "-h" | "--help" | "-v" | "--version"
+        )
     };
     if args.iter().any(|a| opt_out_or_info(a)) {
         return false;
@@ -6693,6 +6704,27 @@ mod auto_update_opt_out_tests {
         assert!(!record(dir).exists(), "clearing nothing creates nothing");
     }
 
+    /// A start the pre-parse scan does not recognise skips the early clear;
+    /// the running node's late write with the flag off must then clear it.
+    #[test]
+    fn the_late_write_clears_what_the_early_scan_missed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let exe = binary(dir, "freenet");
+        record_auto_update_opt_out_at(dir, &exe, true).unwrap();
+        let start = argv(&["--id", "update", "network"]);
+        assert!(
+            !is_node_start_without_opt_out(&start, &subs()),
+            "this start is one the early scan misses"
+        );
+        assert!(
+            auto_update_opted_out_at(dir, &exe),
+            "so nothing cleared yet"
+        );
+        record_auto_update_opt_out_at(dir, &exe, false).unwrap();
+        assert!(!auto_update_opted_out_at(dir, &exe));
+    }
+
     #[test]
     fn two_installations_sharing_a_state_directory_keep_separate_opt_outs() {
         let tmp = tempfile::tempdir().unwrap();
@@ -6824,6 +6856,14 @@ mod auto_update_opt_out_tests {
             &["--is-gateway"],
             // Not clearly another subcommand, so a node start.
             &["networkk"],
+            // Not the flag: clap rejects a value on it, and the start clears.
+            &["network", "--disable-auto-update=false"],
+            &["network", "--disable-auto-update=true"],
+            // After `--` nothing is an option.
+            &["network", "--", "--disable-auto-update"],
+            &["--", "--version"],
+            // `-V` is not this CLI's version flag.
+            &["network", "-V"],
         ] {
             assert!(
                 is_node_start_without_opt_out(&argv(args), &subs()),
@@ -6838,9 +6878,9 @@ mod auto_update_opt_out_tests {
             &["network", "--disable-auto-update"][..],
             &["--disable-auto-update", "network"],
             &["--disable-auto-update"],
-            &["network", "--disable-auto-update=true"],
             &["--version"],
-            &["network", "-V"],
+            &["-v"],
+            &["network", "-v"],
             &["--help"],
             &["network", "-h"],
             &["update"],
@@ -6850,6 +6890,9 @@ mod auto_update_opt_out_tests {
             &["help", "network"],
             &["secrets", "status"],
             &["--config-dir", "/x", "uninstall"],
+            // A flag value spelled as a subcommand reads as that subcommand.
+            &["--config-dir", "update", "network"],
+            &["--id", "update", "network"],
         ] {
             assert!(
                 !is_node_start_without_opt_out(&argv(args), &subs()),
