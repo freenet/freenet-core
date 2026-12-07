@@ -8214,13 +8214,26 @@ mod tests {
     /// callers do not control the exact location — they generate a pool and
     /// measure distances to a chosen target. `seed` in [0, 65535] (16 bits)
     /// keeps the octets in range.
+    fn peer_in_subnet(seed: u32) -> PeerKeyLocation {
+        use crate::transport::TransportKeypair;
+        use std::net::SocketAddr;
+        // Vary the second and third octets (the low octet is masked out by
+        // `Location::from_address`, so it can stay 0). First octet fixed at
+        // 198 (RFC 2544 benchmark range, non-loopback). 16 bits of `seed`
+        // give 65536 distinct masked IPs — more than any test below needs.
+        let b = ((seed >> 8) & 0xFF) as u8;
+        let c = (seed & 0xFF) as u8;
+        let addr: SocketAddr = format!("198.{b}.{c}.0:9000").parse().unwrap();
+        PeerKeyLocation::new(TransportKeypair::new().public().clone(), addr)
+    }
+
     /// A target 45% of the way from the lowest ring location in `pool` to the
-    /// next one up, so the second closest peer to it is less than twice as
-    /// far as the closest:
-    /// the most the capped unitless charge can move a lossy peer past
-    /// (LOSS_COST_UNITLESS_CAP). Asserts that geometry, so a layout that
-    /// breaks it (a peer across the 0/1 wrap, say) fails here, not as a
-    /// confusing ranking assertion.
+    /// next one up. The closest peer is then 0.45 of that gap away and the
+    /// second closest at most 0.55 of it (a peer across the 0/1 wrap is at
+    /// least 0.45 away, so it can only be second), which is within 2x: the
+    /// most the capped unitless charge can move a lossy peer past
+    /// (LOSS_COST_UNITLESS_CAP). The assertion fails only if two peers share
+    /// a location.
     fn target_where_the_cap_can_move_the_closest(pool: &[PeerKeyLocation]) -> Location {
         let mut ring: Vec<f64> = pool
             .iter()
@@ -8238,19 +8251,6 @@ mod tests {
             "the second closest is not within 2x: {distances:?}"
         );
         target
-    }
-
-    fn peer_in_subnet(seed: u32) -> PeerKeyLocation {
-        use crate::transport::TransportKeypair;
-        use std::net::SocketAddr;
-        // Vary the second and third octets (the low octet is masked out by
-        // `Location::from_address`, so it can stay 0). First octet fixed at
-        // 198 (RFC 2544 benchmark range, non-loopback). 16 bits of `seed`
-        // give 65536 distinct masked IPs — more than any test below needs.
-        let b = ((seed >> 8) & 0xFF) as u8;
-        let c = (seed & 0xFF) as u8;
-        let addr: SocketAddr = format!("198.{b}.{c}.0:9000").parse().unwrap();
-        PeerKeyLocation::new(TransportKeypair::new().public().clone(), addr)
     }
 
     /// Build a synthetic history whose global shape matches what both routing

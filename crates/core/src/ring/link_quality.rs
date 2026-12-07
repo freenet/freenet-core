@@ -196,6 +196,11 @@ pub(crate) const QUEUE_RTT_MULTIPLE: f64 = 1.5;
 /// path does not read as a queue.
 pub(crate) const QUEUE_RTT_MARGIN: Duration = Duration::from_millis(5);
 
+/// A sample this far behind the latest one seen means the transport's clock
+/// was restarted (a QUIC endpoint rebuild starts a new epoch), not a late
+/// report: the final report of a path is at most one 2 s tick old.
+pub(crate) const CLOCK_RESET_GAP: Duration = Duration::from_secs(60);
+
 /// The largest share of a path's recent packets the queue filter may leave
 /// out (module docs, "Loss our own sending caused").
 pub(crate) const MAX_QUEUE_EXCLUDED_SHARE: f64 = 0.5;
@@ -276,6 +281,11 @@ struct Entry {
     /// cap ([`MAX_QUEUE_EXCLUDED_SHARE`]).
     reported: f64,
     excluded: f64,
+    /// Whether the last tick that sent packets was left out. A tick that sends
+    /// nothing but declares losses is declaring them for packets sent earlier,
+    /// so it follows that tick: losses from a queued burst that was left out
+    /// stay out.
+    last_excluded: bool,
     lossy_since_nanos: Option<u64>,
     lossy_observed_nanos: u64,
     lossy_intervals: u32,
@@ -399,6 +409,11 @@ impl LinkQuality {
         rtt: Duration,
         now_nanos: u64,
     ) {
+        if now_nanos.saturating_add(CLOCK_RESET_GAP.as_nanos() as u64)
+            < self.latest_nanos.load(Ordering::Relaxed)
+        {
+            self.rebase(now_nanos);
+        }
         self.latest_nanos.fetch_max(now_nanos, Ordering::Relaxed);
         if !self.peers.contains_key(&remote) && self.peers.len() >= self.cap {
             self.evict_oldest();
@@ -410,6 +425,7 @@ impl LinkQuality {
             min_rtt: Duration::ZERO,
             reported: 0.0,
             excluded: 0.0,
+            last_excluded: false,
             lossy_since_nanos: None,
             lossy_observed_nanos: 0,
             lossy_intervals: 0,
@@ -423,9 +439,14 @@ impl LinkQuality {
         let keep = decay_factor(elapsed);
         entry.reported = entry.reported * keep + sent as f64;
         entry.excluded *= keep;
-        let exclude = sent > 0
-            && entry.queued(rtt)
-            && entry.excluded + sent as f64 <= MAX_QUEUE_EXCLUDED_SHARE * entry.reported;
+        let exclude = if sent > 0 {
+            let exclude = entry.queued(rtt)
+                && entry.excluded + sent as f64 <= MAX_QUEUE_EXCLUDED_SHARE * entry.reported;
+            entry.last_excluded = exclude;
+            exclude
+        } else {
+            entry.last_excluded && lost > 0
+        };
         entry.note_rtt(rtt);
         let (sent, lost) = if exclude {
             entry.excluded += sent as f64;
@@ -483,6 +504,37 @@ impl LinkQuality {
             }
             None => {}
         }
+    }
+
+    /// The transport's clock went back by more than [`CLOCK_RESET_GAP`]: a
+    /// rebuilt QUIC endpoint started a new epoch while this table, which lives
+    /// for the node, kept the old one's timestamps. Move every entry to the
+    /// new epoch as if no time had passed, keeping its evidence. Without this
+    /// an entry's decay and observed time would stop until the new clock
+    /// caught up with the old (hours), and entries made in the new epoch would
+    /// read as hours old against the old epoch's latest sample. Approximate
+    /// under concurrent samples: one that lands during the rebase is counted
+    /// against whichever epoch it saw.
+    fn rebase(&self, now_nanos: u64) {
+        let previous = self.latest_nanos.swap(now_nanos, Ordering::Relaxed);
+        if now_nanos.saturating_add(CLOCK_RESET_GAP.as_nanos() as u64) >= previous {
+            // Another sample already rebased.
+            return;
+        }
+        for mut entry in self.peers.iter_mut() {
+            let entry = entry.value_mut();
+            entry.updated_nanos = now_nanos;
+            if entry.lossy_since_nanos.is_some() {
+                entry.lossy_since_nanos = Some(now_nanos);
+            }
+            entry.last_lossy_interval = None;
+        }
+        tracing::info!(
+            previous_nanos = previous,
+            now_nanos,
+            peers = self.peers.len(),
+            "Link-quality clock went back (transport restarted): rebased the table"
+        );
     }
 
     fn evict_oldest(&self) {
@@ -1263,24 +1315,32 @@ mod tests {
 
     /// An entry whose path stops reporting (closed, or the peer moved to the
     /// legacy transport) is aged to the latest sample on any other path: its
-    /// evidence fades with the half-life, so after a couple of hours it is
-    /// neither priced nor judged, while the paths still reporting are.
+    /// evidence fades with the half-life, so a link that was persistently
+    /// lossy is, three hours later, neither priced nor judged, while the paths
+    /// still reporting are.
     #[test]
     fn an_entry_whose_path_stopped_reporting_fades() {
         let quality = LinkQuality::new();
         let gone = addr(1);
         let others: Vec<SocketAddr> = (2..=6).map(addr).collect();
-        record_steady(&quality, gone, 30, 0, 600 * SEC);
+        let until = 2 * PERSISTENCE.as_nanos() as u64;
+        record_steady(&quality, gone, 30, 0, until);
         for link in &others {
-            record_steady(&quality, *link, 2, 0, 600 * SEC);
+            record_steady(&quality, *link, 2, 0, until);
         }
         let mut links = vec![gone];
         links.extend(&others);
         assert!(quality.priced(&gone).is_some());
-        assert_eq!(quality.view(&links).lossy, vec![gone]);
-        // Two hours more on the other paths only.
-        for link in &others {
-            record_steady(&quality, *link, 2, 602 * SEC, 7_800 * SEC);
+        assert_eq!(quality.view(&links).persistently_lossy(), vec![gone]);
+        // Three hours more on the other paths only, ticking together as live
+        // paths do (one path run hours ahead of the next would read as a
+        // restarted clock: CLOCK_RESET_GAP).
+        let mut at = until + 2 * SEC;
+        while at <= until + 10_800 * SEC {
+            for link in &others {
+                quality.record(*link, 500, 1, Duration::from_millis(50), at);
+            }
+            at += 2 * SEC;
         }
         let aged = quality.peer(&gone).unwrap();
         assert!(aged.evidence < MIN_EVIDENCE_PACKETS, "{aged:?}");
@@ -1288,9 +1348,60 @@ mod tests {
         let view = quality.view(&links);
         assert!(view.measured.iter().all(|(a, _)| *a != gone));
         assert!(view.persistently_lossy().is_empty());
-        assert_eq!(view.below_bar, 1);
+        assert_eq!(view.below_bar, 1, "{view:?}");
         // The others are still measured: only the silent entry faded.
         assert_eq!(view.measured.len(), others.len());
+    }
+
+    /// A rebuilt QUIC endpoint restarts the transport's clock. An entry from
+    /// before keeps its evidence, ages again from the new epoch, and a peer
+    /// first measured after the restart is not read as hours old.
+    #[test]
+    fn a_restarted_transport_clock_neither_wipes_nor_freezes_the_table() {
+        let quality = LinkQuality::new();
+        let old = addr(1);
+        let new = addr(2);
+        record_steady(&quality, old, 30, 0, 3_600 * SEC);
+        let before = quality.peer(&old).unwrap();
+        // The new epoch starts near zero.
+        record_steady(&quality, new, 30, 2 * SEC, 120 * SEC);
+        let fresh = quality.peer(&new).unwrap();
+        assert!(fresh.evidence > 25_000.0, "{fresh:?}");
+        assert!(quality.priced(&new).is_some());
+        let kept = quality.peer(&old).unwrap();
+        assert!(
+            kept.evidence > 0.9 * before.evidence,
+            "{before:?} -> {kept:?}"
+        );
+        // Ageing runs again: three hours on the new path only fades the old one.
+        record_steady(&quality, new, 30, 122 * SEC, 10_900 * SEC);
+        assert!(quality.priced(&old).is_none(), "{:?}", quality.peer(&old));
+        // A final report one tick late is not a restart.
+        let latest = quality.peer(&new).unwrap();
+        quality.record(new, 100, 3, Duration::from_millis(50), 10_898 * SEC);
+        let after = quality.peer(&old).unwrap();
+        assert!(after.evidence < MIN_EVIDENCE_PACKETS, "{after:?}");
+        assert!(quality.peer(&new).unwrap().evidence > latest.evidence);
+    }
+
+    /// Losses declared in a tick that sends nothing belong to packets sent
+    /// earlier: after a queued burst that was left out, they are left out
+    /// too; after a counted tick, they count.
+    #[test]
+    fn losses_declared_after_an_excluded_burst_are_left_out() {
+        let run = |queued_burst: bool| {
+            let quality = LinkQuality::new();
+            let peer = addr(1);
+            quality.record(peer, 2_000, 0, Duration::from_millis(50), 0);
+            let rtt = if queued_burst { 150 } else { 50 };
+            quality.record(peer, 1_000, 0, Duration::from_millis(rtt), 2 * SEC);
+            quality.record(peer, 0, 100, Duration::from_millis(150), 4 * SEC);
+            quality.peer(&peer).unwrap()
+        };
+        let excluded = run(true);
+        assert!(excluded.loss < 0.005, "{excluded:?}");
+        let counted = run(false);
+        assert!(counted.loss > LOSSY_ENTER, "{counted:?}");
     }
 
     /// Every counter and view field reaches its own snapshot field.
