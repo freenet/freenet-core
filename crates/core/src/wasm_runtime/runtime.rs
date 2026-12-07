@@ -777,7 +777,7 @@ const WASMTIME_CACHE_DISK_DIVISOR: u64 = 8;
 /// floor's ~161, but a host this disk-constrained also hosts far fewer
 /// distinct contracts, so a smaller working set is the right trade rather
 /// than zero state headroom.
-const MIN_WASMTIME_CACHE_SIZE_BYTES_FOR_DISK: u64 = MIN_WASMTIME_CACHE_SIZE_BYTES / 4;
+pub(crate) const MIN_WASMTIME_CACHE_SIZE_BYTES_FOR_DISK: u64 = MIN_WASMTIME_CACHE_SIZE_BYTES / 4;
 
 /// Pure clamp math for the compile cache's DISK-side term (#5014), the disk
 /// analogue of [`wasmtime_cache_size_for_ram`]. Same ceiling
@@ -950,7 +950,7 @@ pub(crate) fn default_wasmtime_cache_size_bytes_for_dir(
 /// 32 MiB — [`MIN_WASMTIME_CACHE_SIZE_BYTES_FOR_DISK`]'s own value — so this
 /// term never re-opens the floor-collision headroom gap that constant was
 /// added to close.
-const CONFIGURED_DISK_BUDGET_ALLOWANCE_DIVISOR: u64 = 4;
+pub(crate) const CONFIGURED_DISK_BUDGET_ALLOWANCE_DIVISOR: u64 = 4;
 
 /// Further bound `physical_term` (already sized from RAM + raw physical disk)
 /// by a fraction of what the AGGREGATE hosting-disk budget will project to,

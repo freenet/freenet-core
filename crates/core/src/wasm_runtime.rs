@@ -147,10 +147,11 @@ pub(crate) use native_api::DelegateContextEntry;
 // Read only by the test-only `declared_cache_ceiling_terms` aggregate.
 #[cfg(test)]
 pub(crate) use native_api::delegate_context_budget_for;
-pub use runtime::{ContractExecError, Runtime};
 pub(crate) use runtime::{
+    CONFIGURED_DISK_BUDGET_ALLOWANCE_DIVISOR, MIN_WASMTIME_CACHE_SIZE_BYTES_FOR_DISK,
     RuntimeConfig, SharedModuleCache, default_wasmtime_cache_size_bytes_for_dir,
 };
+pub use runtime::{ContractExecError, Runtime};
 pub use secrets_store::{
     BlobCensus, DEFAULT_LAST_SEEN_DEBOUNCE_SECS, DEFAULT_PER_USER_INACTIVE_TTL_SECS,
     DEFAULT_PER_USER_SECRET_QUOTA_BYTES, ExportSecretEntry, KekCheckInspection, KekCheckState,
