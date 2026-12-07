@@ -596,7 +596,7 @@ pub struct RuntimeConfig {
 /// one room-contract blob — share a single entry. A node hosting hundreds of
 /// contracts does not need hundreds of entries.
 ///
-/// Measured directly on the production gateway (nova,
+/// Measured directly on the production gateway at `OptLevel::None` (nova,
 /// `~freenet/.local/share/freenet/wasmtime-cache`, 2026-07-28): **418 artifacts,
 /// 198.8 MiB total, mean 487 KiB, p50 397 KiB, p90 811 KiB, max 1.70 MiB**,
 /// against **185 live `*.wasm` blobs** in the contracts dir (entries outlive blob
