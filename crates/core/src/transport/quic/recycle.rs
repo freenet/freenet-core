@@ -2619,7 +2619,8 @@ impl PathReport {
         // The same change, per peer, for routing. The final report has no
         // clock and is stamped with the last tick's time: its packets are
         // often the losses that ended the path, which is exactly what routing
-        // should remember about the peer.
+        // should remember about the peer, unless the last timed tick was left
+        // out as queued (link_quality module docs: its late losses follow it).
         if let Some(quality) = &self.link_quality {
             quality.record(
                 self.remote,

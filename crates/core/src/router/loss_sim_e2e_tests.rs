@@ -49,6 +49,7 @@
 //! selection (`DecisionLog::Joinable`): each candidate's distance,
 //! routing-history flag and measured loss cost (recorded even when pricing is
 //! off, so both arms are classified alike), and the first pick.
+//! `PeerSelectionCounts` was not used: it counts only decisions past the gate.
 //!
 //! Pricing never excludes a peer: below the 50-event gate (where every router
 //! in this run decides; #5789) it scales each candidate's distance by
@@ -66,10 +67,14 @@
 //!
 //! FINDABILITY is gated on: GET and subscribe success with pricing on may be
 //! at most [`SUCCESS_TOLERANCE`] below success with it off, so steering
-//! around loss never costs reachability. `PeerSelectionCounts` was not used: it
-//! counts only decisions past the gate.
+//! around loss never costs reachability.
 //!
 //! # What this test does NOT cover
+//!
+//! It does not gate on routed TRAFFIC moving off lossy peers (the share
+//! above): that depends on the layout. The mechanism gate shows the pick
+//! changes in the decisions pricing is meant to change; how much traffic
+//! moves in the field is `link_loss_changed_picks_total`.
 //!
 //! A link here carries a few hundred packets, short of the
 //! `MIN_EVIDENCE_PACKETS` (1000) the router needs before it prices loss, so
@@ -85,7 +90,8 @@
 //!
 //! Topology's loss behaviour (a lossy link preferred as the victim of a drop
 //! or swap topology makes for its own reasons) needs a link to be lossy on at
-//! least 1,000 packets of evidence for 10 minutes. A clean node's path to a lossy peer here carries a few hundred to
+//! least 1,000 packets of evidence for 10 minutes. A clean node's path to a
+//! lossy peer here carries a few hundred to
 //! about a thousand packets over a run of about four virtual minutes, so no
 //! link reaches `persistently_lossy` and the OFF switch's topology half is
 //! inert in this workload. Both arms still run with it, so a future workload

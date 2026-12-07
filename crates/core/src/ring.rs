@@ -7810,6 +7810,42 @@ mod link_loss_tick_tests {
 
     const SEC: u64 = 1_000_000_000;
 
+    /// The maintenance loop hands `apply_link_loss` the ring time since its
+    /// previous pass, read before that pass's timestamp is replaced. Read
+    /// after, it would always be zero and no idle entry would ever fade, with
+    /// every behavioural test green (they pass a fixed interval).
+    #[test]
+    fn the_maintenance_loop_passes_the_time_since_its_previous_pass() {
+        let src = include_str!("ring.rs");
+        let tests_at = src.find("mod link_loss_tick_tests").unwrap();
+        let start = src
+            .find("    async fn connection_maintenance(")
+            .expect("connection_maintenance moved");
+        assert!(start < tests_at, "matched inside the test module");
+        let len = src[start..].find("\n    }\n").expect("no end of fn");
+        let body = &src[start..start + len];
+        let at_statement = |needle: &str| {
+            body.match_indices(needle)
+                .map(|(i, _)| i)
+                .find(|i| {
+                    let line = body[..*i].rfind('\n').map_or(0, |n| n + 1);
+                    body[line..*i].trim().is_empty()
+                })
+                .unwrap_or_else(|| panic!("`{needle}` is not at statement position"))
+        };
+        let call = at_statement("apply_link_loss(");
+        let call_text = &body[call..call + body[call..].find(");").unwrap()];
+        assert!(
+            call_text.contains("bandwidth_tick_now.saturating_duration_since(prev_bandwidth_tick)"),
+            "{call_text}"
+        );
+        let replaced = at_statement("prev_bandwidth_tick = bandwidth_tick_now;");
+        assert!(
+            call < replaced,
+            "the previous pass's time is replaced before it is read"
+        );
+    }
+
     /// `n` connections around `my_loc`, the per-side nearest close in and
     /// the rest farther out, nearest first.
     fn ring_of(my_loc: Location, n: usize) -> BTreeMap<Location, Vec<Connection>> {
