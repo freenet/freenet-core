@@ -33,7 +33,7 @@ concurrency:
 jobs:
   macos-install-e2e:
     name: macOS cold install E2E
-    runs-on: macos-14
+    runs-on: macos-latest
     timeout-minutes: 25
     env:
       RIVER_DESKTOP_VER: ${{ inputs.river_desktop_version || '0.1.8' }}
