@@ -189,6 +189,7 @@ pub async fn base_node_test_config_with_rng<R: Rng>(
             quic_max_paths: None,
             quic_data_percent: None,
             quic_ignore_crash_breaker: None,
+            quic_floor_gate_percent: None,
         },
         config_paths: freenet::config::ConfigPathsArgs {
             config_dir: Some(temp_dir.path().to_path_buf()),
