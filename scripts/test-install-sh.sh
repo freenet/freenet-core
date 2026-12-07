@@ -714,6 +714,33 @@ fi
 GW_KEY_HEX=$(sed -n 's/^RELEASE_PUBKEY_HEX="\([0-9a-f]\{64\}\)"$/\1/p' "$GATEWAY_UPDATE_SH")
 check_eq "key parity: gateway-auto-update.sh matches install.sh" "$INSTALL_KEY_HEX" "$GW_KEY_HEX"
 
+# ── print_path_instructions / check_path with unset SHELL or PATH ─────────
+# Minimal containers, cron, and non-login shells may leave SHELL unset.
+# Under `set -eu`, `basename "$SHELL"` used to abort with "SHELL: parameter not set"
+# right after installing binaries, skipping PATH instructions and service setup.
+
+# shellcheck disable=SC2016
+unset_shell_rc=$(FREENET_INSTALL_SH_LIB=1 INSTALL="$INSTALL" env -u SHELL sh -eu -c '
+    . "$INSTALL"
+    print_path_instructions "/tmp/freenet-test-bin" >/dev/null
+' >/dev/null 2>&1; echo $?)
+check_eq "print_path_instructions: succeeds with SHELL unset under set -eu" "0" "$unset_shell_rc"
+
+# shellcheck disable=SC2016
+empty_shell_rc=$(FREENET_INSTALL_SH_LIB=1 INSTALL="$INSTALL" SHELL="" sh -eu -c '
+    . "$INSTALL"
+    print_path_instructions "/tmp/freenet-test-bin" >/dev/null
+' >/dev/null 2>&1; echo $?)
+check_eq "print_path_instructions: succeeds with empty SHELL under set -eu" "0" "$empty_shell_rc"
+
+# shellcheck disable=SC2016
+unset_path_rc=$(FREENET_INSTALL_SH_LIB=1 INSTALL="$INSTALL" /bin/sh -eu -c '
+    . "$INSTALL"
+    unset PATH
+    if check_path "/tmp/freenet-test-bin"; then exit 2; fi
+' >/dev/null 2>&1; echo $?)
+check_eq "check_path: returns 1 cleanly with PATH unset under set -eu" "0" "$unset_path_rc"
+
 echo
 if [ "$fails" -eq 0 ]; then
     echo "All install.sh smoke tests passed."

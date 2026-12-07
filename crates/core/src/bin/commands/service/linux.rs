@@ -1263,6 +1263,27 @@ fn install_user_service(no_linger: bool) -> Result<()> {
     Ok(())
 }
 
+/// Build the shell command to start the system service via `sudo`.
+///
+/// Uses the binary's full path because `sudo`'s `secure_path` usually excludes
+/// `~/.local/bin`, where `install.sh` places `freenet` (so a bare
+/// `sudo freenet` fails with `command not found`). Quotes the path when it
+/// contains whitespace or shell metacharacters.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(super) fn system_service_start_command(exe_path: &Path) -> String {
+    let raw = exe_path.to_string_lossy();
+    let needs_quotes = raw.is_empty()
+        || !raw.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'_' | b'-' | b'+' | b':')
+        });
+    if needs_quotes {
+        let escaped = raw.replace('\'', "'\\''");
+        format!("sudo '{escaped}' service start --system")
+    } else {
+        format!("sudo {raw} service start --system")
+    }
+}
+
 #[cfg(target_os = "linux")]
 fn install_system_service() -> Result<()> {
     let exe_path = std::env::current_exe().context("Failed to get current executable path")?;
@@ -1339,7 +1360,8 @@ fn install_system_service() -> Result<()> {
     println!("  Service runs as user: {username}");
     println!();
     println!("To start the service now:");
-    println!("  sudo freenet service start --system");
+    println!("  {}", system_service_start_command(&exe_path));
+    println!("  (equivalently: sudo systemctl start freenet)");
     println!();
     println!("The service will start automatically on boot.");
     println!("Logs will be written to: {}", log_dir.display());

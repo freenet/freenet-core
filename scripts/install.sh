@@ -460,7 +460,7 @@ get_latest_version() {
 # Check if directory is in PATH
 check_path() {
     dir=$1
-    case ":$PATH:" in
+    case ":${PATH:-}:" in
         *":$dir:"*)
             return 0
             ;;
@@ -473,7 +473,11 @@ check_path() {
 # Provide shell-specific PATH instructions
 print_path_instructions() {
     dir=$1
-    shell=$(basename "$SHELL")
+    if [ -n "${SHELL:-}" ]; then
+        shell=$(basename "$SHELL")
+    else
+        shell=""
+    fi
 
     warn "$dir is not in your PATH"
     echo ""
