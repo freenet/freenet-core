@@ -627,7 +627,7 @@ impl Drop for LossPricingGuard {
 /// The evidence [`LinkQuality::priced`] requires: [`MIN_EVIDENCE_PACKETS`],
 /// except under a test override ([`lower_priced_evidence`]).
 fn priced_evidence_bar() -> f64 {
-    #[cfg(test)]
+    #[cfg(all(test, feature = "simulation_tests"))]
     {
         if let Some(bar) = TEST_PRICED_EVIDENCE.with(|cell| cell.get()) {
             return bar;
@@ -640,8 +640,9 @@ fn priced_evidence_bar() -> f64 {
 // `TEST_LOSS_PRICING_OFF`. A CI-sized simulation sends a few hundred packets
 // down a link, never the 1000 the bar needs, so without this the router would
 // price nothing there. The bar itself is pinned by
-// `router::tests::a_thin_loss_sample_is_not_priced`.
-#[cfg(test)]
+// `router::tests::a_thin_loss_sample_is_not_priced`. Compiled only with the
+// simulation feature, where its one caller (`router::loss_sim_e2e_tests`) is.
+#[cfg(all(test, feature = "simulation_tests"))]
 thread_local! {
     static TEST_PRICED_EVIDENCE: std::cell::Cell<Option<f64>> = const { std::cell::Cell::new(None) };
 }
@@ -649,18 +650,18 @@ thread_local! {
 /// Lower the evidence the router needs before it prices a peer's loss, on
 /// this thread until the guard drops. Topology's view keeps
 /// [`MIN_EVIDENCE_PACKETS`].
-#[cfg(test)]
+#[cfg(all(test, feature = "simulation_tests"))]
 pub(crate) fn lower_priced_evidence(bar: f64) -> PricedEvidenceGuard {
     let previous = TEST_PRICED_EVIDENCE.with(|cell| cell.replace(Some(bar)));
     PricedEvidenceGuard { previous }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "simulation_tests"))]
 pub(crate) struct PricedEvidenceGuard {
     previous: Option<f64>,
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "simulation_tests"))]
 impl Drop for PricedEvidenceGuard {
     fn drop(&mut self) {
         TEST_PRICED_EVIDENCE.with(|cell| cell.set(self.previous));
