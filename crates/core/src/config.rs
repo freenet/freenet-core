@@ -304,8 +304,17 @@ pub struct ConfigArgs {
     /// spots the newer published release, exits with code 42 to request an
     /// update, and is then either replaced by the stock release or left
     /// restart-looping. Builds from a dirty working tree already skip the check.
+    ///
+    /// It also stops the `freenet update` that a service supervisor runs after
+    /// the node exits from installing anything. Running `freenet update`
+    /// yourself, or `freenet update --force`, still updates the node.
     // Internal (#4690): dirty builds are exempt via `build_info::GIT_DIRTY`;
     // this flag covers the clean-but-unofficial case `GIT_DIRTY` misses.
+    //
+    // A running node records it in the updater state directory
+    // (`auto_update::AUTO_UPDATE_OPT_OUT_FILE`, lifecycle documented there) so
+    // the post-exit `freenet update` can see it (#6664). That record is not
+    // the config file: this stays unpersisted.
     //
     // Deliberately a plain boolean flag with no `env` binding: a truthy env
     // value is easy to leave set by accident, and silently disabling

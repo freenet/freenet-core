@@ -317,7 +317,8 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
 /// [`atomic_write`] for the records in [`RECORD_FILES`]: the update records
 /// (#5799), which the node, the updater and a tray "Check for Updates" can
 /// write at once, and the #3934 lockout files (`UPDATE_FAILURES_FILE`,
-/// `LOCKOUT_RETRY_FILE`) written from `auto_update` (#5763). Each write uses
+/// `LOCKOUT_RETRY_FILE`) written from `auto_update` (#5763), and the
+/// auto-update opt-out record (#6664). Each write uses
 /// its own temporary name, so one never renames another's half-written bytes
 /// into place. The crash-loop rollback files keep [`atomic_write`]'s fixed
 /// name, which their writers never share.
@@ -408,13 +409,15 @@ fn atomic_write_record_with(
 
 /// Every file [`atomic_write_record`] writes in the state directory. Only
 /// their temporaries are swept; `record_writes_name_only_swept_files` keeps
-/// this list complete. The last two are the #3934 lockout files, written from
-/// `auto_update` (#5763).
-const RECORD_FILES: [&str; 4] = [
+/// this list complete. Two are the #3934 lockout files, written from
+/// `auto_update` (#5763), and the last is the auto-update opt-out record
+/// written by `freenet network` (#6664).
+const RECORD_FILES: [&str; 5] = [
     UPDATE_COOLDOWN_FILE,
     DOWNLOAD_BUDGET_FILE,
     super::auto_update::UPDATE_FAILURES_FILE,
     super::auto_update::LOCKOUT_RETRY_FILE,
+    super::auto_update::AUTO_UPDATE_OPT_OUT_FILE,
 ];
 /// How old a temporary must be before the sweep removes it: far longer than
 /// any write takes, so a write in progress in another process is never hit.
@@ -1344,7 +1347,7 @@ const RECORD_LOCK_WAIT: std::time::Duration = std::time::Duration::from_millis(1
 /// [`RECORD_LOCK_FILE`]. Unlocked, concurrent writers lose each other's
 /// increments. Fails open: if the lock cannot be taken within
 /// [`RECORD_LOCK_WAIT`], or at all, `f` runs anyway.
-fn with_record_lock<T>(dir: &Path, f: impl FnOnce() -> T) -> T {
+pub(crate) fn with_record_lock<T>(dir: &Path, f: impl FnOnce() -> T) -> T {
     // Serialises this process's writers, which a record lock cannot, and
     // keeps at most one descriptor of the lock file open here: closing a
     // second one would release the lock.
@@ -4121,7 +4124,14 @@ pub(crate) mod tests {
             .collect();
         let mut au_records = files_written_by(&au_production, concat!("atomic_write", "_record"));
         au_records.sort();
-        assert_eq!(au_records, ["LOCKOUT_RETRY_FILE", "UPDATE_FAILURES_FILE"]);
+        assert_eq!(
+            au_records,
+            [
+                "AUTO_UPDATE_OPT_OUT_FILE",
+                "LOCKOUT_RETRY_FILE",
+                "UPDATE_FAILURES_FILE"
+            ]
+        );
         assert_eq!(
             RECORD_FILES,
             [
@@ -4129,6 +4139,7 @@ pub(crate) mod tests {
                 DOWNLOAD_BUDGET_FILE,
                 super::super::auto_update::UPDATE_FAILURES_FILE,
                 super::super::auto_update::LOCKOUT_RETRY_FILE,
+                super::super::auto_update::AUTO_UPDATE_OPT_OUT_FILE,
             ]
         );
         let mut rollback_files = written(concat!("atomic", "_write"));

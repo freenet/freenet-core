@@ -148,6 +148,21 @@ the newer published release, exits 42 to request an update, and is restarted
 onto the same version indefinitely. Do not reach for it to hold a peer on a
 pinned version; this page deliberately does not describe a way to do that.
 
+Since #6664 the flag also covers the `freenet update` this wrapper runs after
+the node exits. Once the node is running and holds its client API port, it
+records the opt-out in `auto_update_opt_out.json` in its state directory (the
+same directory as the rollback state above), listing the binary it applies to.
+The post-exit update reads that and installs nothing. Any start of the node
+without the flag removes this binary's entry before it even parses its
+arguments, so dropping the flag takes effect at the next start, even one that
+fails. Two starts are not recognised that early: a macOS app launch, and a
+start where a flag's value spells a subcommand (`--id update network`). For
+those the entry is removed once the node holds its port, so a start of that
+kind that fails before then leaves it in place. A dirty build, which never
+updates itself, is also recorded once it holds its port. A
+`freenet update` you run yourself, or `freenet update --force`, ignores the
+record. If a stale record ever holds a node back, delete the file.
+
 To go back to a self-updating node after seeding one by hand, delete the
 state-dir binary and let `freenet-node` re-seed it.
 
