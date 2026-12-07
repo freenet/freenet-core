@@ -1902,6 +1902,34 @@ fn register_queue_metrics(meter: &opentelemetry::metrics::Meter) {
         .with_description("Background events shed to make room for higher-priority work")
         .with_callback(|observer| observer.observe(snapshot().background_shed, &[]))
         .build();
+
+    let _idle_debts_dropped = meter
+        .u64_observable_counter("freenet.contract.queue.idle_debts_dropped")
+        .with_description(
+            "Counts per-key loop-time debts the fair queue forgot because its \
+             cap on remembered debts was reached.",
+        )
+        .with_callback(|observer| observer.observe(snapshot().idle_debts_dropped, &[]))
+        .build();
+
+    let _vt_spread = meter
+        .u64_observable_gauge("freenet.contract.queue.vt_spread")
+        .with_description(
+            "Per tier, the difference in charged loop time between the most- \
+             and least-charged keys with queued events.",
+        )
+        .with_unit("us")
+        .with_callback(|observer| {
+            let q = snapshot();
+            for (tier, spread) in [
+                ("client_local", q.vt_spread_client_local_us),
+                ("network_relay", q.vt_spread_network_relay_us),
+                ("background", q.vt_spread_background_us),
+            ] {
+                observer.observe(spread, &[KeyValue::new("queue", tier)]);
+            }
+        })
+        .build();
 }
 
 #[cfg(test)]
@@ -3145,6 +3173,8 @@ mod tests {
             "freenet.contract.queue.depth.high_water",
             "freenet.contract.queue.rejected",
             "freenet.contract.queue.background_shed",
+            "freenet.contract.queue.idle_debts_dropped",
+            "freenet.contract.queue.vt_spread",
             // Ring- and status-sourced: unasserted before `RingSources` made
             // their sources injectable, because the guarded bodies never ran.
             "freenet.ring.connections",

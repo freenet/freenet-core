@@ -2194,7 +2194,7 @@ async fn process_open_request(
                             user_context,
                             lane_ticket: Default::default(),
                         },
-                        crate::contract::Priority::ClientLocal,
+                        crate::contract::Priority::DELEGATE_REQUEST,
                     )
                     .await;
                 let res = delegate_request_outcome(
