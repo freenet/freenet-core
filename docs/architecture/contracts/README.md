@@ -68,24 +68,40 @@ Cranelift is explicitly hardened for compiling untrusted WASM modules:
 
 ### Compiler Optimization Level
 
-**Current choice: `OptLevel::None`**
-
-We disable Cranelift optimizations for maximum simplicity and safety:
+**Current choice: `OptLevel::Speed`** (wasmtime's default, since #6688)
 
 ```rust
-// Simpler compiler = smaller attack surface
-wasmtime_config.cranelift_opt_level(OptLevel::None);
+wasmtime_config.cranelift_opt_level(OptLevel::Speed);
 ```
 
-**Rationale:**
-- Optimization passes add complexity to the compiler
-- For untrusted code, simplicity > performance
-- Memory benefits come from compact code generation, not optimizations
+From February to December 2026 the node used `OptLevel::None` (#2966) to keep
+the compiler small for untrusted code. Measured on wasmtime 48 (#6688, x86-64
+only), `Speed` took the River chat delegate's 200-member update notification
+from 542-595 ms to 446-453 ms of CPU, produces 9-18% less machine code (so the
+module and compile caches hold more modules), and costs 3-16% more compile CPU
+on deployed modules, with lower peak compile memory. Synthetic modules shaped
+against the compile limits cost up to about 25% more compile CPU at `Speed`
+(less where the optimizer folds code), and the costliest stayed at 11 s against
+the compile worker's 30 s cap. The module
+docs of `engine/wasmtime_engine.rs` have the full figures.
 
-**Alternative considered:**
-- `OptLevel::SpeedAndSize` – more optimizations, slightly higher attack surface
-- Cranelift's optimizations are security-hardened, so this is also safe
-- We chose `None` to minimize risk for untrusted contracts
+Security: of the Cranelift advisories reviewed in #6688 (to wasmtime 48.0.11),
+all but one were in IR construction, instruction selection, register allocation
+or code emission, which run at every opt level. The one tied to an optimization
+pass (GHSA-pv4f-cfmc-gph7, LICM) affected fuel accounting only; it is fixed in
+48.0.11, and fuel is off by default (preemption uses epoch interruption). This
+is a judgement from the advisory record, not a proof.
+
+The 256 MiB linear-memory reservation (#3990) is kept although it forces an
+explicit bounds check on every memory access: removing the checks needs a 4 GiB
+reservation per instance, and a Store keeps the reservations of up to
+`STORE_REFRESH_THRESHOLD` (500) instances (fewer when instances hold much
+memory, since a Store is also refreshed at a byte bound), so that is up to about
+2 TiB of address space per Store. Measured on compute loops, the 4 GiB
+reservation would save a further 5-37% of guest CPU (median about 21%; about 29%
+on the River chat delegate). A 32 MiB guard region with the 256 MiB reservation
+showed no consistent difference. A larger reservation for delegates only is
+tracked in #6690.
 
 ### Acceptance rule
 

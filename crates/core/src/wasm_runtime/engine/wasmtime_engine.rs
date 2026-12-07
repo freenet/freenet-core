@@ -27,7 +27,8 @@
 //! - **Guards against JIT bombs** – pathological compilation that takes excessive time
 //!   - Avoids input-length-bounded recursion
 //!   - Avoids quadratic or higher algorithmic complexity
-//! - **Security-first optimizations** – consciously avoids riskier optimization techniques
+//! - **Security-first optimizations** – Cranelift's optimizer is designed to avoid
+//!   riskier techniques (a property of Cranelift in general, at any opt level)
 //! - **Production-vetted** for untrusted code at scale:
 //!   - Fastly Compute@Edge (serverless functions)
 //!   - Firefox SpiderMonkey (WebAssembly baseline compiler)
@@ -38,27 +39,61 @@
 //! - <https://www.fastly.com/blog/how-we-vetted-cranelift-for-secure-sandboxing-in-compute-edge>
 //! - <https://docs.wasmtime.dev/security.html>
 //!
-//! ## Optimization Level: None
+//! ## Optimization Level: Speed
 //!
-//! We configure Cranelift with `OptLevel::None` for maximum simplicity:
+//! Cranelift runs at `OptLevel::Speed`, wasmtime's default (#6688):
 //!
 //! ```rust,ignore
-//! wasmtime_config.cranelift_opt_level(OptLevel::None);
+//! wasmtime_config.cranelift_opt_level(OptLevel::Speed);
 //! ```
 //!
-//! **Rationale:**
-//! - Simpler compiler = smaller attack surface
-//! - Optimization passes add complexity (even though Cranelift's are security-hardened)
-//! - For untrusted code, we prioritize safety over performance
-//! - Memory benefits come from bounded on-demand reservations and explicit cleanup, not optimizations
-//! - Fast, minimal optimization for maximum safety
+//! From February to December 2026 this was `OptLevel::None` (#2966), chosen to
+//! keep the compiler small for untrusted code, without a measurement. #6688
+//! measured both on wasmtime 48 (release build, x86-64 only; aarch64 is not
+//! measured), on the River room contract and chat delegate, the Harvest contract
+//! and delegate, a web container, a 20 MB module that is over the node's size
+//! limit, and synthetic modules shaped against the compile limits:
+//!
+//! - Guest CPU: on the River chat delegate's 200-member update notification,
+//!   446-453 ms instead of 542-595 ms (thread CPU, three runs each). On SHA-3,
+//!   BLAKE3, Ed25519, CBOR and BTreeMap loops, from 3% more (BTreeMap, within
+//!   run-to-run noise) to 28% less, median about 8% less. Real calls also pay
+//!   instantiation and host-call costs, so the saving per call is smaller.
+//! - Compiled code: 9-18% smaller, so the module cache and the on-disk compile
+//!   cache hold more modules in the same budget.
+//! - Compile, deployed modules: 3-16% more CPU time (medians of 3-5 runs on a
+//!   loaded host, so a few points are noise). Peak VmData with 4 compile
+//!   threads is about 6-16% lower.
+//! - Compile, synthetic modules near the scan limits (many empty or branching
+//!   loops, if/else chains with 200 live locals, 400k straight-line operators,
+//!   4000 locals, 1000-deep blocks): from 96% less CPU (straight-line code the
+//!   optimizer folds) to 5-25% more on the rest (one noisy 4-thread run of the
+//!   if/else module read 40% more). Peak VmData on the four measured was within
+//!   1%. The costliest took 11 s CPU at `Speed` against the worker's 30 s cap,
+//!   and the largest VmData peak was 366 MiB at `Speed` (370 MiB at `None`)
+//!   against its 624 MiB floor (`compile_worker::caps`).
+//!
+//! Security: `Speed` is the configuration wasmtime ships by default and fuzzes
+//! most, though this node's memory settings (explicit bounds checks under a
+//! 256 MiB reservation) are not the default ones. Of the Cranelift security
+//! advisories reviewed in #6688 (to wasmtime 48.0.11), all but one were in IR
+//! construction, instruction selection, register allocation or code emission,
+//! which run at every opt level. The one tied to an optimization pass
+//! (GHSA-pv4f-cfmc-gph7, LICM) let code escape FUEL accounting; it is fixed in
+//! 48.0.11, and fuel is off by default here (preemption is epoch-based). That
+//! is a judgement from the advisory record and wasmtime's fuzzing, not a proof:
+//! optimizer bugs fixed without an advisory do not appear in it.
+//!
+//! The opt level changes stack frame sizes, so the recursion depth at which a
+//! guest hits the 512 KiB stack limit differs between nodes on either side of
+//! this change (as it already differs between architectures).
 //!
 //! **Alternatives considered:**
-//! - `OptLevel::SpeedAndSize` – more optimizations, slightly higher complexity
-//!   - Still safe (Cranelift's optimizations are security-hardened)
-//!   - We chose `None` to minimize risk for untrusted contracts
+//! - `OptLevel::SpeedAndSize` – produced byte-identical code size to `Speed` on
+//!   these modules with slightly more compile CPU, and run time with no
+//!   consistent difference (single runs, within noise)
 //! - Winch compiler – Wasmtime's baseline compiler
-//!   - Even simpler than Cranelift with `OptLevel::None`
+//!   - Simpler than Cranelift, slower code
 //!   - Could be added as a future configuration option
 //!
 //! ## WebAssembly Sandbox
@@ -95,10 +130,6 @@
 //! manageable on low-RAM hosts (#3986). Instance memory is only freed
 //! when the Store itself is dropped; see `STORE_REFRESH_THRESHOLD` and
 //! `replace_store()` for periodic reclamation.
-//!
-//! ## Compact Code Generation (Cranelift)
-//!
-//! Generates efficient machine code with low per-contract footprint.
 //!
 //! ## Proper Memory Cleanup
 //!
@@ -2813,10 +2844,11 @@ impl WasmtimeEngine {
         wasmtime_config.memory_guard_size(WASM_MEMORY_GUARD_BYTES);
         wasmtime_config.memory_reservation_for_growth(0);
 
-        // Use OptLevel::None for maximum security with untrusted code
-        // Simpler compiler = smaller attack surface
-        // Memory benefits come from bounded on-demand reservations and proper cleanup, not optimizations
-        wasmtime_config.cranelift_opt_level(OptLevel::None);
+        // wasmtime's default opt level; see "Optimization Level" in the module
+        // docs for the measurements and the security reasoning (#6688). This is
+        // part of the compile-cache key, so changing it recompiles every cached
+        // module once on upgrade.
+        wasmtime_config.cranelift_opt_level(OptLevel::Speed);
 
         // Disable native (DWARF) unwind-info registration (#4549).
         //
@@ -8594,18 +8626,114 @@ mod tests {
         }
     }
 
+    /// The node's engines compile with Cranelift's optimizer on (#6688). The
+    /// module below is mostly redundant arithmetic that the optimizer folds
+    /// away, so each engine the node actually builds (the backend engine, and on
+    /// Linux the compile worker's) must produce clearly less machine code than
+    /// the shared configuration with `OptLevel::None`. Building through the real
+    /// constructors means an opt-level override added after
+    /// `base_wasmtime_config` fails here too.
     #[test]
-    fn test_cranelift_optimization() {
-        // Verify cranelift optimization is enabled by checking module size
-        let config = RuntimeConfig::default();
-        let (engine, _, _) = WasmtimeEngine::create_engine(&config).unwrap();
+    fn engine_config_compiles_with_the_optimizer_on() {
+        let mut body = String::from("local.get 0\n");
+        for i in 0..200 {
+            body.push_str(&format!("i32.const {i}\ni32.add\ni32.const {i}\ni32.sub\n"));
+        }
+        let code = wat::parse_str(format!(
+            "(module (func (export \"f\") (param i32) (result i32)\n{body}))"
+        ))
+        .unwrap();
+        // Machine code of the module's own functions; the whole image is
+        // page-padded and would hide the difference.
+        let text_len = |engine: &Engine| {
+            let module = Module::new(engine, &code).unwrap();
+            module.functions().map(|f| f.len).sum::<usize>()
+        };
 
-        let module = Module::new(&engine, SIMPLE_WASM).unwrap();
+        let mut unoptimized = WasmtimeEngine::base_wasmtime_config(&RuntimeConfig::default());
+        unoptimized.cranelift_opt_level(OptLevel::None);
+        let unoptimized_len = text_len(&Engine::new(&unoptimized).unwrap());
+        assert!(
+            unoptimized_len > 0,
+            "the module compiled to no machine code"
+        );
 
-        // With SpeedAndSize optimization, the compiled code should be compact.
-        // We can't easily measure the exact size without internals access,
-        // but we verify it compiles successfully.
-        assert!(module.exports().count() > 0, "Module should have exports");
+        let backend = WasmtimeEngine::create_backend_engine(
+            &RuntimeConfig::default(),
+            Arc::new(crate::util::time_source::InstantTimeSrc::new()),
+        )
+        .unwrap()
+        .engine;
+        #[allow(unused_mut)]
+        let mut engines = vec![("backend", backend)];
+        #[cfg(target_os = "linux")]
+        engines.push((
+            "compile worker",
+            WasmtimeEngine::create_worker_engine(false).unwrap(),
+        ));
+        for (label, engine) in engines {
+            let optimized_len = text_len(&engine);
+            assert!(
+                optimized_len * 2 < unoptimized_len,
+                "{label} engine compiled {optimized_len} bytes vs {unoptimized_len} bytes at \
+                 OptLevel::None; expected the optimizer to remove most of the redundant arithmetic"
+            );
+        }
+    }
+
+    /// A runaway loop whose body has work the optimizer can move (a pure,
+    /// loop-invariant product of the parameters, which LICM may hoist) next to
+    /// memory traffic it cannot remove is still preempted by the epoch deadline
+    /// under the node's optimized configuration (#6688). The empty
+    /// `INFINITE_LOOP_WAT` covers the bare loop; this covers a loop where the
+    /// mid-end has work to do next to the epoch check.
+    #[test]
+    fn epoch_preemption_stops_an_optimizable_loop() {
+        const WAT: &str = r#"
+            (module
+              (memory 1)
+              (func (export "spin") (param i64 i64 i64) (result i64)
+                (local $acc i64)
+                (loop $l
+                  (local.set $acc
+                    (i64.add (local.get $acc)
+                      (i64.add (i64.load (i32.const 8))
+                        (i64.mul (local.get 0) (local.get 1)))))
+                  (i64.store (i32.const 64) (local.get $acc))
+                  (br $l))
+                unreachable))
+        "#;
+        let engine = WasmtimeEngine::create_backend_engine(
+            &RuntimeConfig::default(),
+            Arc::new(crate::util::time_source::InstantTimeSrc::new()),
+        )
+        .unwrap()
+        .engine;
+        let module = Module::new(&engine, wat::parse_str(WAT).unwrap()).unwrap();
+        let mut store = Store::new(&engine, HostState::new(DEFAULT_MAX_MEMORY_PAGES));
+        store.limiter(|s| s);
+        let _epoch_guard = arm_epoch_deadline(&mut store, 2, None);
+        let instance = Linker::new(&engine)
+            .instantiate(&mut store, &module)
+            .unwrap();
+        let func = instance
+            .get_typed_func::<(i64, i64, i64), i64>(&mut store, "spin")
+            .unwrap();
+
+        let start = std::time::Instant::now();
+        let err = func
+            .call(&mut store, (3, 5, 0))
+            .expect_err("the loop must be preempted by the epoch deadline");
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "epoch preemption took too long ({:?})",
+            start.elapsed()
+        );
+        assert!(
+            err.downcast_ref::<wasmtime::Trap>()
+                .is_some_and(|t| matches!(t, wasmtime::Trap::Interrupt)),
+            "preemption must surface as a Trap::Interrupt, got: {err:?}"
+        );
     }
 
     /// Verify that host function namespaces and names match what freenet-stdlib
