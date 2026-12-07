@@ -720,26 +720,95 @@ check_eq "key parity: gateway-auto-update.sh matches install.sh" "$INSTALL_KEY_H
 # right after installing binaries, skipping PATH instructions and service setup.
 
 # shellcheck disable=SC2016
-unset_shell_rc=$(FREENET_INSTALL_SH_LIB=1 INSTALL="$INSTALL" env -u SHELL sh -eu -c '
+unset_shell_out=$(FREENET_INSTALL_SH_LIB=1 INSTALL="$INSTALL" sh -eu -c '
     . "$INSTALL"
-    print_path_instructions "/tmp/freenet-test-bin" >/dev/null
-' >/dev/null 2>&1; echo $?)
+    unset SHELL
+    print_path_instructions "/tmp/freenet-test-bin"
+' 2>&1)
+unset_shell_rc=$?
 check_eq "print_path_instructions: succeeds with SHELL unset under set -eu" "0" "$unset_shell_rc"
+case "$unset_shell_out" in
+    *"Add this line to your shell's configuration file."*)
+        pass "print_path_instructions: unset SHELL prints generic PATH fallback"
+        ;;
+    *)
+        fail "print_path_instructions: unset SHELL prints generic PATH fallback" "output was: $unset_shell_out"
+        ;;
+esac
 
 # shellcheck disable=SC2016
-empty_shell_rc=$(FREENET_INSTALL_SH_LIB=1 INSTALL="$INSTALL" SHELL="" sh -eu -c '
+empty_shell_out=$(FREENET_INSTALL_SH_LIB=1 INSTALL="$INSTALL" SHELL="" sh -eu -c '
+    . "$INSTALL"
+    print_path_instructions "/tmp/freenet-test-bin"
+' 2>&1)
+empty_shell_rc=$?
+check_eq "print_path_instructions: succeeds with empty SHELL under set -eu" "0" "$empty_shell_rc"
+case "$empty_shell_out" in
+    *"Add this line to your shell's configuration file."*)
+        pass "print_path_instructions: empty SHELL prints generic PATH fallback"
+        ;;
+    *)
+        fail "print_path_instructions: empty SHELL prints generic PATH fallback" "output was: $empty_shell_out"
+        ;;
+esac
+
+# Leading '-' (e.g. login-shell style `-bash`) and empty PATH must not abort
+# (using POSIX parameter expansion avoids calling external `basename`).
+# shellcheck disable=SC2016
+dash_shell_rc=$(FREENET_INSTALL_SH_LIB=1 INSTALL="$INSTALL" SHELL="-bash" sh -eu -c '
     . "$INSTALL"
     print_path_instructions "/tmp/freenet-test-bin" >/dev/null
-' >/dev/null 2>&1; echo $?)
-check_eq "print_path_instructions: succeeds with empty SHELL under set -eu" "0" "$empty_shell_rc"
+' 2>&1; echo $?)
+check_eq "print_path_instructions: handles leading-dash SHELL under set -eu" "0" "$dash_shell_rc"
 
 # shellcheck disable=SC2016
-unset_path_rc=$(FREENET_INSTALL_SH_LIB=1 INSTALL="$INSTALL" /bin/sh -eu -c '
+bash_no_path_out=$(FREENET_INSTALL_SH_LIB=1 INSTALL="$INSTALL" SHELL="/bin/bash/" sh -eu -c '
+    . "$INSTALL"
+    PATH=""
+    print_path_instructions "/tmp/freenet-test-bin"
+' 2>&1)
+bash_no_path_rc=$?
+check_eq "print_path_instructions: succeeds for bash with empty PATH under set -eu" "0" "$bash_no_path_rc"
+case "$bash_no_path_out" in
+    *"~/.bashrc"*)
+        pass "print_path_instructions: bash SHELL prints ~/.bashrc instructions"
+        ;;
+    *)
+        fail "print_path_instructions: bash SHELL prints ~/.bashrc instructions" "output was: $bash_no_path_out"
+        ;;
+esac
+
+# shellcheck disable=SC2016
+unset_path_rc=$(FREENET_INSTALL_SH_LIB=1 INSTALL="$INSTALL" sh -eu -c '
     . "$INSTALL"
     unset PATH
     if check_path "/tmp/freenet-test-bin"; then exit 2; fi
 ' >/dev/null 2>&1; echo $?)
 check_eq "check_path: returns 1 cleanly with PATH unset under set -eu" "0" "$unset_path_rc"
+
+# shellcheck disable=SC2016
+path_match_rc=$(FREENET_INSTALL_SH_LIB=1 INSTALL="$INSTALL" sh -eu -c '
+    . "$INSTALL"
+    PATH="/usr/bin:/tmp/freenet-test-bin:/bin"
+    check_path "/tmp/freenet-test-bin"
+' >/dev/null 2>&1; echo $?)
+check_eq "check_path: returns 0 when dir is present in PATH" "0" "$path_match_rc"
+
+# shellcheck disable=SC2016
+path_prefix_rc=$(FREENET_INSTALL_SH_LIB=1 INSTALL="$INSTALL" sh -eu -c '
+    . "$INSTALL"
+    PATH="/tmp/freenet-test-bin2"
+    if check_path "/tmp/freenet-test-bin"; then exit 2; fi
+' >/dev/null 2>&1; echo $?)
+check_eq "check_path: does not match partial directory prefix" "0" "$path_prefix_rc"
+
+# shellcheck disable=SC2016
+path_empty_rc=$(FREENET_INSTALL_SH_LIB=1 INSTALL="$INSTALL" sh -eu -c '
+    . "$INSTALL"
+    PATH=""
+    if check_path "/tmp/freenet-test-bin"; then exit 2; fi
+' >/dev/null 2>&1; echo $?)
+check_eq "check_path: returns 1 cleanly when PATH is empty" "0" "$path_empty_rc"
 
 echo
 if [ "$fails" -eq 0 ]; then

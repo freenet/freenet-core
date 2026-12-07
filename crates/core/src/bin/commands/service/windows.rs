@@ -156,8 +156,11 @@ pub(super) fn service_status(system: bool) -> Result<()> {
                 .args(["/fi", "imagename eq freenet.exe", "/fo", "csv", "/nh"])
                 .output()
                 .map(|o| {
-                    let stdout = String::from_utf8_lossy(&o.stdout);
-                    tasklist_csv_has_other_freenet(&stdout, our_pid)
+                    o.status.success()
+                        && tasklist_csv_has_other_freenet(
+                            &String::from_utf8_lossy(&o.stdout),
+                            our_pid,
+                        )
                 })
                 .unwrap_or(false),
         };
@@ -165,6 +168,7 @@ pub(super) fn service_status(system: bool) -> Result<()> {
             println!("Freenet is currently running.");
         } else {
             println!("Freenet is not currently running.");
+            std::process::exit(3);
         }
     } else {
         println!("Freenet autostart is not registered.");
@@ -325,7 +329,7 @@ fn list_freenet_processes() -> Option<Vec<(u32, String)>> {
             "-NoProfile",
             "-NonInteractive",
             "-Command",
-            "Get-CimInstance Win32_Process -Filter \"Name='freenet.exe'\" | \
+            "Get-CimInstance Win32_Process -Filter \"Name='freenet.exe'\" -ErrorAction Stop | \
              ForEach-Object { \"$($_.ProcessId)`t$($_.CommandLine)\" }",
         ])
         .output()

@@ -1,8 +1,8 @@
-// Every item in this module is `#[cfg(target_os = "linux")]`, so gate the
-// imports too — otherwise they are unused on macOS/Windows builds.
+// Most items in this module are `#[cfg(target_os = "linux")]`, so gate Linux-only
+// imports (`anyhow`) while keeping `Path` ungated for cross-platform unit-tested
+// helpers such as `system_service_command`.
 #[cfg(target_os = "linux")]
 use anyhow::{Context, Result};
-#[cfg(target_os = "linux")]
 use std::path::Path;
 
 /// Path to the system-wide systemd service file.
@@ -961,10 +961,12 @@ fn write_system_service_files(
         Some(SYSTEM_UNIT_FILE_MODE),
     )
     .with_context(|| {
+        let exe = std::env::current_exe().unwrap_or_else(|_| std::path::PathBuf::from("freenet"));
         format!(
             "Failed to write service file to {}. \
-             Are you running as root? Try: sudo freenet service install --system",
-            service_path.display()
+             Are you running as root? Try: {}",
+            service_path.display(),
+            system_service_command(&exe, "install")
         )
     })?;
 
@@ -1039,15 +1041,18 @@ fn systemctl_with_hint(system_mode: bool, args: &[&str], action: &str) -> Result
                 || stderr.contains("XDG_RUNTIME_DIR")
                 || stderr.contains("Failed to connect")
             {
-                Some(
+                let exe =
+                    std::env::current_exe().unwrap_or_else(|_| std::path::PathBuf::from("freenet"));
+                Some(format!(
                     "\n\nHint: User systemd session not available (common in containers/LXC).\n\
-                     Try: sudo freenet service install --system",
-                )
+                     Try: {}",
+                    system_service_command(&exe, "install")
+                ))
             } else {
                 None
             }
         })
-        .unwrap_or("");
+        .unwrap_or_default();
 
     anyhow::bail!("Failed to {action}{hint}");
 }
@@ -1152,13 +1157,16 @@ fn enable_linger(username: &str) {
             );
         }
         _ => {
+            let exe =
+                std::env::current_exe().unwrap_or_else(|_| std::path::PathBuf::from("freenet"));
             eprintln!(
                 "Warning: could not enable systemd lingering for user '{username}'.\n\
                  The user service will run ONLY while you are logged in, so it will\n\
                  NOT auto-update on a headless server. Enable it manually with:\n  \
                  sudo loginctl enable-linger {username}\n\
                  Or reinstall as a system service:\n  \
-                 sudo freenet service install --system"
+                 {}",
+                system_service_command(&exe, "install")
             );
         }
     }
@@ -1263,25 +1271,32 @@ fn install_user_service(no_linger: bool) -> Result<()> {
     Ok(())
 }
 
-/// Build the shell command to start the system service via `sudo`.
+/// Build the shell command to run `freenet service <subcommand> --system` via `sudo`.
 ///
 /// Uses the binary's full path because `sudo`'s `secure_path` usually excludes
 /// `~/.local/bin`, where `install.sh` places `freenet` (so a bare
 /// `sudo freenet` fails with `command not found`). Quotes the path when it
-/// contains whitespace or shell metacharacters.
+/// contains whitespace or shell metacharacters, and inserts `--` if the path
+/// begins with `-`.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-pub(super) fn system_service_start_command(exe_path: &Path) -> String {
+pub(super) fn system_service_command(exe_path: &Path, subcommand: &str) -> String {
     let raw = exe_path.to_string_lossy();
     let needs_quotes = raw.is_empty()
         || !raw.bytes().all(|b| {
             b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'_' | b'-' | b'+' | b':')
         });
+    let dash_sep = if raw.starts_with('-') { "-- " } else { "" };
     if needs_quotes {
         let escaped = raw.replace('\'', "'\\''");
-        format!("sudo '{escaped}' service start --system")
+        format!("sudo {dash_sep}'{escaped}' service {subcommand} --system")
     } else {
-        format!("sudo {raw} service start --system")
+        format!("sudo {dash_sep}{raw} service {subcommand} --system")
     }
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(super) fn system_service_start_command(exe_path: &Path) -> String {
+    system_service_command(exe_path, "start")
 }
 
 #[cfg(target_os = "linux")]

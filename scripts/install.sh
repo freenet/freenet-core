@@ -473,11 +473,9 @@ check_path() {
 # Provide shell-specific PATH instructions
 print_path_instructions() {
     dir=$1
-    if [ -n "${SHELL:-}" ]; then
-        shell=$(basename "$SHELL")
-    else
-        shell=""
-    fi
+    shell=${SHELL:-}
+    shell=${shell%/}
+    shell=${shell##*/}
 
     warn "$dir is not in your PATH"
     echo ""

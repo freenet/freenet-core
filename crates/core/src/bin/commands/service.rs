@@ -936,6 +936,8 @@ mod tests {
 
     #[test]
     fn has_running_service_process_ignores_self_and_cli_commands() {
+        assert!(!has_running_service_process(&[], 4242));
+
         let only_self = vec![(
             4242u32,
             "\"C:\\Users\\me\\AppData\\Local\\Freenet\\bin\\freenet.exe\" service status"
@@ -953,6 +955,8 @@ mod tests {
                 "\"C:\\Users\\me\\Downloads\\freenet.exe\"".to_string(),
             ),
             (5001u32, "\"C:\\bin\\freenet.exe\" update".to_string()),
+            // Unreadable CommandLine (e.g. another user) yields an empty string.
+            (5002u32, String::new()),
         ];
         assert!(!has_running_service_process(&installer_and_cli, 4242));
 
@@ -976,8 +980,14 @@ mod tests {
 
     #[test]
     fn tasklist_csv_has_other_freenet_excludes_current_pid() {
+        assert!(!tasklist_csv_has_other_freenet("", 4242));
+
         let only_self = "\"freenet.exe\",\"4242\",\"Console\",\"1\",\"12,345 K\"\r\n";
         assert!(!tasklist_csv_has_other_freenet(only_self, 4242));
+
+        let other_images = "\"notepad.exe\",\"9999\",\"Console\",\"1\",\"5,000 K\"\r\n\
+                            \"freenet-helper.exe\",\"8888\",\"Console\",\"1\",\"5,000 K\"\r\n";
+        assert!(!tasklist_csv_has_other_freenet(other_images, 4242));
 
         let no_tasks = "INFO: No tasks are running which match the specified criteria.\r\n";
         assert!(!tasklist_csv_has_other_freenet(no_tasks, 4242));
@@ -997,12 +1007,28 @@ mod tests {
             "sudo /home/alice/.local/bin/freenet service start --system"
         );
         assert_eq!(
+            system_service_command(Path::new("/home/alice/.local/bin/freenet"), "install"),
+            "sudo /home/alice/.local/bin/freenet service install --system"
+        );
+        assert_eq!(
             system_service_start_command(Path::new("/home/alice smith/.local/bin/freenet")),
             "sudo '/home/alice smith/.local/bin/freenet' service start --system"
         );
         assert_eq!(
             system_service_start_command(Path::new("/home/o'brien/.local/bin/freenet")),
             "sudo '/home/o'\\''brien/.local/bin/freenet' service start --system"
+        );
+        assert_eq!(
+            system_service_start_command(Path::new("/tmp/$HOME;id/freenet")),
+            "sudo '/tmp/$HOME;id/freenet' service start --system"
+        );
+        assert_eq!(
+            system_service_start_command(Path::new("")),
+            "sudo '' service start --system"
+        );
+        assert_eq!(
+            system_service_start_command(Path::new("-weird")),
+            "sudo -- -weird service start --system"
         );
     }
 
