@@ -1859,19 +1859,15 @@ impl P2pConnManager {
                     "Outbound connection failed"
                 );
 
-                // A dial to an address with a live transport ended after the
-                // pair connected another way (#6227). The ring entry, the
-                // address-keyed failed-address mark and the backoff belong to
-                // that connection: release only the pending reservation, and
-                // for UDP take no failure mark, gateway-failure record or
-                // backoff, or CONNECT would avoid a working neighbour.
-                // Requesters still waiting on this dial are answered with the
-                // connection, as for a UDP dial beside a native one. (A success
-                // drains the waiting callbacks, so normally none is left; unlike
-                // connect_peer's reuse path this does not re-run the identity
-                // check, consistent with answer_beside.)
+                // A UDP dial to an address with a live transport ended after
+                // the pair connected another way (#6227; a native one returned
+                // above). The ring entry, the address-keyed failed-address mark
+                // and the backoff belong to that connection: release only the
+                // pending reservation, and take no failure mark,
+                // gateway-failure record or backoff, or CONNECT would avoid a
+                // working neighbour.
                 let transport_live = self.connections.contains_key(&peer_addr);
-                let superseded = !native && transport_live;
+                debug_assert!(!(native && transport_live));
 
                 if transport_live {
                     self.bridge
@@ -1921,7 +1917,7 @@ impl P2pConnManager {
                     );
                 }
                 if !native
-                    && !superseded
+                    && !transport_live
                     && matches!(
                         error,
                         ConnectionError::TransportError(_)
@@ -1955,12 +1951,12 @@ impl P2pConnManager {
                         crate::node::network_status::FailureReason::Other(other.to_string())
                     }
                 };
-                if !superseded {
+                if !transport_live {
                     crate::node::network_status::record_gateway_failure(peer_addr, failure_reason);
                 }
 
                 // Record failure for exponential backoff to prevent rapid retries
-                if !native && !superseded && !peer_addr.ip().is_unspecified() {
+                if !native && !transport_live && !peer_addr.ip().is_unspecified() {
                     state.peer_backoff.record_failure(peer_addr);
                 }
 
@@ -1983,14 +1979,9 @@ impl P2pConnManager {
                     // local refusal (the rescue definition, 10.2 item 16);
                     // a UDP dial's carry nothing.
                     let failure = if native { native_outcome } else { None };
-                    let result: crate::message::ConnectResult = if superseded {
-                        Ok((peer_addr, None))
-                    } else {
-                        Err(failure)
-                    };
                     let mut callbacks = callbacks.into_iter();
                     if let Some(mut cb) = callbacks.next() {
-                        cb.send_result(result)
+                        cb.send_result(Err(failure))
                             .await
                             .inspect_err(|err| {
                                 tracing::debug!(
@@ -2002,7 +1993,7 @@ impl P2pConnManager {
                             .ok();
                     }
                     for mut cb in callbacks {
-                        cb.send_result(result)
+                        cb.send_result(Err(failure))
                             .await
                             .inspect_err(|err| {
                                 tracing::debug!(

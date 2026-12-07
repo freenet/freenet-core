@@ -4704,46 +4704,6 @@ fn gateway_failure_addrs() -> Vec<SocketAddr> {
         .collect()
 }
 
-/// #6227: a requester still waiting on a UDP dial that ends after the pair
-/// connected another way is answered with that connection, as a requester of
-/// a UDP dial beside a native one is, and the connection survives. (A
-/// success drains the waiting callbacks, so the harness registers the
-/// callback after the connection exists.)
-#[tokio::test]
-async fn a_waiting_requester_of_a_superseded_udp_dial_gets_the_connection() {
-    use crate::operations::connect::native::DialTransport;
-    let mut h = Harness::new("udp-late-failure-requester").await;
-    let addr: SocketAddr = "203.0.113.232:6233".parse().unwrap();
-    let peer = key();
-    h.dial(addr, &peer).await;
-    let (callback, mut result_rx) = mpsc::channel(1);
-    let tx = Transaction::new::<ConnectMsg>();
-    h.state
-        .awaiting_connection
-        .entry(addr)
-        .or_default()
-        .push(Box::new(callback));
-    h.state
-        .awaiting_connection_txs
-        .entry(addr)
-        .or_default()
-        .push(tx);
-
-    h.handshake_event(HandshakeEvent::OutboundFailed {
-        transaction: tx,
-        peer: PeerKeyLocation::new(peer.clone(), addr),
-        error: ConnectionError::TransportError("hole punch failed".into()),
-        transient: false,
-        transport: DialTransport::Udp,
-        native_outcome: None,
-        origin: crate::transport::NatAttemptOrigin::ConnectJoiner,
-    })
-    .await;
-    assert_eq!(result_rx.try_recv(), Ok(Ok((addr, None))));
-    assert!(h.mgr.connections.contains_key(&addr), "transport kept");
-    assert_eq!(h.ring_key_at(addr).as_ref(), Some(&peer), "ring entry kept");
-}
-
 /// #6227: with no transport at the address, a failed dial behaves as on main:
 /// the in-transit prune removes a ring entry for it. Pins that the cleanup of
 /// an entry without a transport was kept.
@@ -4752,12 +4712,15 @@ async fn a_failed_dial_removes_a_ring_entry_that_has_no_transport() {
     use crate::operations::connect::native::DialTransport;
     let _scope = crate::node::network_status::ScopedStatus::new();
     crate::node::network_status::init(31337, Default::default(), "test".to_string());
-    let mut h = Harness::new("udp-ghost-ring-entry").await;
+    let mut h = Harness::new("udp-ring-entry-no-transport").await;
     let addr: SocketAddr = "203.0.113.232:6232".parse().unwrap();
     let peer = key();
     let cm = &h.mgr.bridge.op_manager.ring.connection_manager;
     cm.add_connection(Location::new(0.3), addr, peer.clone(), false);
-    assert!(cm.is_in_ring(addr), "premise: ghost entry");
+    assert!(
+        cm.is_in_ring(addr),
+        "premise: ring entry without a transport"
+    );
     assert!(
         !h.mgr.connections.contains_key(&addr),
         "premise: no transport"
@@ -4780,16 +4743,18 @@ async fn a_failed_dial_removes_a_ring_entry_that_has_no_transport() {
             .ring
             .connection_manager
             .is_in_ring(addr),
-        "ghost removed"
+        "ring entry removed"
     );
-    // A ghost has no live connection, so the failure is recorded as usual.
+    // No live connection at the address, so the failure is recorded as usual.
     assert!(failed_addrs(&h).contains(&addr), "marked failed");
     assert!(h.state.peer_backoff.is_in_backoff(addr), "backed off");
     assert_eq!(gateway_failure_addrs(), vec![addr], "failure recorded");
 }
 
-/// A failed dial to one host of a /24 must not touch a live neighbour in the
-/// same /24 that shares its location.
+/// Guard (passes on main too): a failed dial to one host of a /24 must not
+/// touch a live neighbour in the same /24 that shares its location. It pins
+/// that the dial-failure handler acts on its own address only, which an
+/// earlier draft of #6227's fix broke.
 /// `Location::from_address` masks the last IPv4 byte, and `get_peer_by_addr`
 /// falls back to the location bucket, so the fuzzy lookup resolves the failing
 /// address to the neighbour; the failed dial must act on its own address only.

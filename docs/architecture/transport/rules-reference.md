@@ -2398,14 +2398,13 @@ Fallback: a failed native setup is followed by today's UDP dial to the same
   connect the pair before the server's setup ends; a native failure for an
   address that is already connected is only reported (it has no
   waiting requester, and its failure must not be recorded against the
-  live peer). Rule for any failed outbound dial: if a transport is live at
-  the address (any key; the ring entry and the failed-address marks are
-  address-keyed), the ring entry stays and only the pending reservation is
-  released. A UDP failure there also skips the failed-address mark, the
-  gateway-failure record and the backoff, and answers any requester still
-  waiting with that connection. With no transport at the address the
-  handler behaves as before: the in-transit prune runs (skipped while a UDP
-  dial beside a native one is pending).
+  live peer). A UDP dial that fails for an address with a live transport
+  (any key; the ring entry and the failed-address marks are address-keyed)
+  leaves the ring entry in place and releases only the pending reservation,
+  with no failed-address mark, gateway-failure record or backoff (#6227).
+  With no transport at the address the handler behaves as before: the
+  in-transit prune runs (skipped while a UDP dial beside a native one is
+  pending).
 Success: the connection's key is bound as IdentitySource::Proven; a
   gateway records a JoinTransport::Native join.
 Rescues, and no demotion: a RESCUE is a native setup that failed on the path
