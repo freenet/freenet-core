@@ -32,8 +32,9 @@ name: Trial - free runners
 #   than a moved job with a warm cache would be. Compare test results and
 #   nextest run times, not job wall-clock.
 # - The job timeouts are longer than the real ones to leave room for that cold
-#   build. Step timeouts keep a hung run bounded and finish before the job
-#   timeout so `TRIAL FAILED` still records it.
+#   build. Step timeouts keep hung steps bounded; in `test_unit`, build, compile,
+#   and test step timeouts fit inside the job timeout so `TRIAL FAILED` still
+#   records a hang.
 #
 # The steps mirror ci.yml; they are copies, not shared, and will drift if
 # ci.yml changes during the trial.
@@ -55,7 +56,7 @@ jobs:
   test_unit:
     name: "Trial (non-gating): Unit & Integration on ubuntu-24.04"
     runs-on: ubuntu-24.04
-    timeout-minutes: 120
+    timeout-minutes: 155
     if: "!startsWith(github.head_ref, 'release/v') && !startsWith(github.head_ref, 'dependabot/')"
 
     env:
@@ -70,11 +71,13 @@ jobs:
       - uses: actions/checkout@v7
 
       - name: Install mold linker
+        timeout-minutes: 5
         run: |
           sudo apt-get update
           sudo apt-get install -y mold
 
       - uses: dtolnay/rust-toolchain@stable
+        timeout-minutes: 5
         with:
           toolchain: 1.95.0
           targets: wasm32-unknown-unknown
@@ -89,7 +92,7 @@ jobs:
       - name: Build
         id: build
         continue-on-error: true
-        timeout-minutes: 20
+        timeout-minutes: 25
         run: |
           cargo build --locked
           export PATH="$PWD/target/debug:$PATH"
@@ -100,7 +103,7 @@ jobs:
         id: compile
         if: steps.build.outcome == 'success'
         continue-on-error: true
-        timeout-minutes: 25
+        timeout-minutes: 35
         run: |
           cargo nextest run --workspace --exclude freenet-ping-types \
             --no-default-features \
@@ -123,9 +126,9 @@ jobs:
 
       - name: Test blocked-peers (serial)
         id: blocked
-        if: ${{ !cancelled() && steps.compile.outcome == 'success' }}
+        if: steps.compile.outcome == 'success'
         continue-on-error: true
-        timeout-minutes: 15
+        timeout-minutes: 17
         run: |
           cargo nextest run -p freenet-ping-app \
             --features testing --profile ci \
@@ -133,7 +136,7 @@ jobs:
 
       - name: Test ping-types
         id: ping_types
-        if: ${{ !cancelled() && steps.compile.outcome == 'success' }}
+        if: steps.compile.outcome == 'success'
         continue-on-error: true
         timeout-minutes: 5
         run: cargo nextest run -p freenet-ping-types --profile ci
@@ -143,10 +146,14 @@ jobs:
         run: |
           df -h / || true
           free -h || true
-          du -sh target 2>/dev/null || true
-          sudo dmesg 2>/dev/null | grep -i -E 'oom|out of memory|killed process' | tail -n 10 || true
+          du -sh target ~/.cargo apps/freenet-ping/contracts/ping/target 2>/dev/null || true
+          if dmesg_out=$(sudo dmesg 2>&1); then
+            printf '%s\n' "$dmesg_out" | grep -i -E 'oom|out of memory|killed process' | tail -n 10 || true
+          else
+            echo "dmesg unavailable: $(printf '%s\n' "$dmesg_out" | head -n 1)"
+          fi
 
-      # The summary script looks for this step by name.
+      # External trial-analysis scripts look for this step by name.
       - name: TRIAL FAILED
         if: >-
           steps.build.outcome == 'failure' || steps.compile.outcome == 'failure' ||
