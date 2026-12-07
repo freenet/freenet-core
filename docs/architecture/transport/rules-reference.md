@@ -1818,7 +1818,9 @@ memory <= data paths x (QUIC_CONNECTION_CHARGE_BYTES + floor grant) + budget.
 The fixed charge includes the acknowledgement waits a path's dropped sends
 leave (`path::ACK_WAITS_WITHOUT_PERMIT` 64 + STREAMED_SEND_LIMIT 48, each
 QUIC_ACK_WAIT_BYTES 384 B: task, boxed stopped() future and map entry,
-measured 296 B), 952,320 B in all.
+measured 296 B), and FloorGate's state (floor_gate::MAX_STATE_BYTES,
+268,288 B, charged to every connection since which ones run it follows a
+hash), 1,220,608 B in all.
 Data paths are bounded by the connection limit, which is lowered to the QUIC
 connection cap (`quic::config::quic_connection_cap`: an eighth of effective QUIC
 memory, less the budget, over fixed charge + floor grant, every connection
@@ -2835,7 +2837,7 @@ Sending (QuicPath::send_short_bounded / send_stream_bounded /
   on a closed connection) and closes the connection past
   recycle::SEND_ABORT_LIMIT (4096) with close code SEND_ABORT_LIMIT (M6).
   The fixed charge per connection (config::QUIC_CONNECTION_CHARGE_BYTES,
-  930 KiB) takes the map at that worst case, 4096 x QUIC_STOPPED_ENTRY_BYTES
+  1,192 KiB) takes the map at that worst case, 4096 x QUIC_STOPPED_ENTRY_BYTES
   (104 B, an upper bound: 88 B with quinn 0.11.12, 0 B with
   freenet-quinn). Polling stopped() only after finish() would not
   avoid the entries: a writer blocked on connection credit must still race

@@ -145,8 +145,14 @@ pub(crate) const MAX_ROUNDS_KEPT: usize = 2 * MAX_ROUNDS;
 pub(crate) const MAX_ROUND_SAMPLES: usize = 512;
 /// Send records kept for the veto's window lookup.
 pub(crate) const SENDS_KEPT: usize = 8192;
-/// Judged round medians (and queue-correlation rows) kept within [`WINDOW`].
-pub(crate) const MAX_HISTORY: usize = 2048;
+/// Judged round medians (and queue-correlation rows) kept within [`WINDOW`]:
+/// a round is at least [`MIN_ROUND_WIDTH`] wide, so [`WINDOW`] holds at most
+/// 1000 judged rounds.
+pub(crate) const MAX_HISTORY: usize = 1024;
+const _: () = assert!(
+    MAX_HISTORY as u128 * MIN_ROUND_WIDTH.as_nanos() >= WINDOW.as_nanos(),
+    "the history must hold a whole window of the narrowest rounds"
+);
 
 /// A bound on one controller's own state, not counting the controller it
 /// wraps.
