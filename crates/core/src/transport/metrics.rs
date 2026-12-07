@@ -1224,10 +1224,25 @@ pub struct TransportMetrics {
     /// many acceptors as its acceptor limit (reset each snapshot). Not counted
     /// as failures above.
     connect_native_decision_over_cap: AtomicU64,
-    /// Native setups this node did not admit as acceptor, deciding UDP
-    /// instead (`connect::native::NativeSetupAdmission`) (reset each
-    /// snapshot).
+    /// Native setups this node did not admit as acceptor
+    /// (`connect::native::NativeSetupAdmission`) (reset each snapshot). With
+    /// UDP each is decided UDP (equal to the second count below); without
+    /// UDP each declines the joiner (the first count below), and a refusal
+    /// can also be for a joiner this node would have refused anyway, since
+    /// the setup is admitted before `should_accept` is asked.
     connect_native_admission_refused: AtomicU64,
+    /// Declines of a joiner as acceptor, without UDP, because this node could
+    /// not admit its native setup: the CONNECT went on to another acceptor or
+    /// was rejected (#6615). Per decline, so a retried request counts again,
+    /// and a relay near the target that only skips its extra accept (its
+    /// forward was already chosen) counts too, so this overstates how many
+    /// CONNECTs were redirected (reset each snapshot). Always 0 while UDP
+    /// exists.
+    connect_native_setup_declined: AtomicU64,
+    /// Native setups this node could not admit as acceptor and decided UDP
+    /// for instead, which happens only while UDP exists (#6615) (reset each
+    /// snapshot).
+    connect_native_refused_decided_udp: AtomicU64,
     /// Control pairs this node left out of the connect arms as acceptor
     /// because it had no room for a native setup (reset each snapshot).
     connect_native_admission_control_dropped: AtomicU64,
@@ -1733,6 +1748,15 @@ thread_local! {
     pub(crate) static NATIVE_CONTROL_DROPPED_ON_THIS_THREAD: std::cell::Cell<u64> =
         const { std::cell::Cell::new(0) };
 
+    /// Test-only: joiners declined for lack of native setup room on this
+    /// thread (#6615).
+    pub(crate) static NATIVE_SETUPS_DECLINED_ON_THIS_THREAD: std::cell::Cell<u64> =
+        const { std::cell::Cell::new(0) };
+
+    /// Test-only: refused native setups decided UDP on this thread (#6615).
+    pub(crate) static NATIVE_REFUSED_DECIDED_UDP_ON_THIS_THREAD: std::cell::Cell<u64> =
+        const { std::cell::Cell::new(0) };
+
     /// Test-only: native setups not admitted as acceptor on this thread.
     pub(crate) static NATIVE_ADMISSIONS_REFUSED_ON_THIS_THREAD: std::cell::Cell<u64> =
         const { std::cell::Cell::new(0) };
@@ -1861,6 +1885,8 @@ impl TransportMetrics {
             connect_native_decision_native_unsupported: AtomicU64::new(0),
             connect_native_decision_over_cap: AtomicU64::new(0),
             connect_native_admission_refused: AtomicU64::new(0),
+            connect_native_setup_declined: AtomicU64::new(0),
+            connect_native_refused_decided_udp: AtomicU64::new(0),
             connect_native_admission_control_dropped: AtomicU64::new(0),
             connect_native_rescued_by_udp_joiner: AtomicU64::new(0),
             connect_native_rescued_by_udp_acceptor: AtomicU64::new(0),
@@ -2560,7 +2586,28 @@ impl TransportMetrics {
         NATIVE_CONTROL_DROPPED_ON_THIS_THREAD.with(|count| count.set(count.get() + 1));
     }
 
-    /// This node did not admit a native setup as acceptor and decided UDP.
+    /// This node, without UDP, declined a joiner as acceptor because it
+    /// could not admit the native setup, so the CONNECT went on to another
+    /// acceptor or was rejected (#6615). Counted per decline: a joiner
+    /// declined again on a retried request counts again.
+    pub(crate) fn record_connect_native_setup_declined(&self) {
+        self.connect_native_setup_declined
+            .fetch_add(1, Ordering::Relaxed);
+        #[cfg(test)]
+        NATIVE_SETUPS_DECLINED_ON_THIS_THREAD.with(|count| count.set(count.get() + 1));
+    }
+
+    /// This node could not admit a native setup as acceptor and decided UDP
+    /// for the joiner instead (#6615). On a node with UDP this equals
+    /// `connect_native_admission_refused`.
+    pub(crate) fn record_connect_native_refused_decided_udp(&self) {
+        self.connect_native_refused_decided_udp
+            .fetch_add(1, Ordering::Relaxed);
+        #[cfg(test)]
+        NATIVE_REFUSED_DECIDED_UDP_ON_THIS_THREAD.with(|count| count.set(count.get() + 1));
+    }
+
+    /// This node did not admit a native setup as acceptor.
     pub(crate) fn record_connect_native_admission_refused(&self) {
         self.connect_native_admission_refused
             .fetch_add(1, Ordering::Relaxed);
@@ -3611,6 +3658,8 @@ impl TransportMetrics {
             connect_native_demotions: 0,
             connect_native_acceptor_demotions: 0,
             connect_native_admission_refused: get64(&self.connect_native_admission_refused),
+            connect_native_setup_declined: get64(&self.connect_native_setup_declined),
+            connect_native_refused_decided_udp: get64(&self.connect_native_refused_decided_udp),
             connect_native_admission_control_dropped: get64(
                 &self.connect_native_admission_control_dropped,
             ),
@@ -4365,8 +4414,13 @@ pub struct TransportSnapshot {
     pub connect_native_demotions: u64,
     /// Retired: always 0, as [`Self::connect_native_demotions`].
     pub connect_native_acceptor_demotions: u64,
-    /// Native setups not admitted as acceptor (decided UDP instead).
+    /// Native setups not admitted as acceptor.
     pub connect_native_admission_refused: u64,
+    /// Declines of a joiner as acceptor, without UDP, for a native setup that
+    /// could not be admitted (#6615). Always 0 while UDP exists.
+    pub connect_native_setup_declined: u64,
+    /// Native setups not admitted as acceptor that were decided UDP (#6615).
+    pub connect_native_refused_decided_udp: u64,
     /// Control pairs left out of the arms for lack of setup room.
     pub connect_native_admission_control_dropped: u64,
     /// UDP dials that connected after a native setup that failed on the
@@ -4848,6 +4902,8 @@ impl TransportSnapshot {
             connect_native_demotions,
             connect_native_acceptor_demotions,
             connect_native_admission_refused,
+            connect_native_setup_declined,
+            connect_native_refused_decided_udp,
             connect_native_admission_control_dropped,
             connect_native_rescued_by_udp_joiner,
             connect_native_rescued_by_udp_acceptor,
@@ -5040,6 +5096,8 @@ impl TransportSnapshot {
         self.connect_native_demotions = connect_native_demotions;
         self.connect_native_acceptor_demotions = connect_native_acceptor_demotions;
         self.connect_native_admission_refused = connect_native_admission_refused;
+        self.connect_native_setup_declined = connect_native_setup_declined;
+        self.connect_native_refused_decided_udp = connect_native_refused_decided_udp;
         self.connect_native_admission_control_dropped = connect_native_admission_control_dropped;
         self.connect_native_rescued_by_udp_joiner = connect_native_rescued_by_udp_joiner;
         self.connect_native_rescued_by_udp_acceptor = connect_native_rescued_by_udp_acceptor;
@@ -5307,8 +5365,13 @@ struct SnapshotExtras {
     pub connect_native_demotions: u64,
     /// Retired: always 0, as [`Self::connect_native_demotions`].
     pub connect_native_acceptor_demotions: u64,
-    /// Native setups not admitted as acceptor (decided UDP instead).
+    /// Native setups not admitted as acceptor.
     pub connect_native_admission_refused: u64,
+    /// Declines of a joiner as acceptor, without UDP, for a native setup that
+    /// could not be admitted (#6615). Always 0 while UDP exists.
+    pub connect_native_setup_declined: u64,
+    /// Native setups not admitted as acceptor that were decided UDP (#6615).
+    pub connect_native_refused_decided_udp: u64,
     /// Control pairs left out of the arms for lack of setup room.
     pub connect_native_admission_control_dropped: u64,
     /// UDP dials that connected after a native setup that failed on the
@@ -5602,6 +5665,8 @@ impl SnapshotExtras {
             || self.connect_native_decision_native_unsupported != 0
             || self.connect_native_decision_over_cap != 0
             || self.connect_native_admission_refused != 0
+            || self.connect_native_setup_declined != 0
+            || self.connect_native_refused_decided_udp != 0
             || self.connect_native_admission_control_dropped != 0
             || self.connect_native_rescued_by_udp_joiner != 0
             || self.connect_native_rescued_by_udp_acceptor != 0
@@ -8523,6 +8588,8 @@ mod tests {
             "connect_native_demotions",
             "connect_native_acceptor_demotions",
             "connect_native_admission_refused",
+            "connect_native_setup_declined",
+            "connect_native_refused_decided_udp",
             "connect_native_admission_control_dropped",
             "connect_native_rescued_by_udp_joiner",
             "connect_native_rescued_by_udp_acceptor",

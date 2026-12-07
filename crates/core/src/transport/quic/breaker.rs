@@ -2494,6 +2494,7 @@ mod tests {
     const EXPECTED_READERS: &[(&str, &str, usize)] = &[
         ("lib.rs", "constant", 1),
         ("node/network_bridge/handshake.rs", "accessor", 1),
+        ("operations/connect.rs", "accessor", 1),
         ("operations/connect/native.rs", "accessor", 2),
         ("transport/peer_connection.rs", "queue_short caller", 1),
         ("transport/quic/breaker.rs", "bare", 3),

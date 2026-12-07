@@ -69,6 +69,10 @@
 //! 3. If we CAN'T forward (terminus): accept if `should_accept()` allows, otherwise route
 //!    uphill. A relay that has already forwarded never also accepts at terminus.
 //!
+//! Without UDP (`breaker::udp_fallback()` false), a node that would decide `Native` but
+//! cannot admit the native setup also counts as unable to accept, in both steps 2 and 3
+//! (`RelayState::plan_acceptance`, #6615): a `Udp` decision could not be dialled.
+//!
 //! Address scope (#6378, `ScopeFilter`), applied by every relay that has learned a public
 //! address, home nodes included. A peer such a relay sees on a private address is behind
 //! its own NAT and reaches it through hairpin NAT; the address works from this relay alone.
@@ -607,8 +611,10 @@ pub(crate) trait RelayContext {
     fn holds_transport_to(&self, joiner: &PeerKeyLocation) -> bool;
 
     /// Admits a native setup with the joiner before this node, as acceptor,
-    /// decides `Native` (`NativeConnectState::admit_acceptor_setup`); a
-    /// refusal makes the decision `Udp`. The ticket rides in the
+    /// decides `Native` (`NativeConnectState::admit_acceptor_setup`). A refusal
+    /// decides `Udp` while UDP exists, and without UDP the node asks before
+    /// it commits to accepting and declines the joiner on a refusal
+    /// ([`RelayState::plan_acceptance`], #6615). The ticket rides in the
     /// `AcceptOutcome` and is dropped at the acceptor's native dial deadline.
     fn admit_native_setup(
         &self,
@@ -830,61 +836,222 @@ impl ConnectForwardEstimator {
         )
     }
 }
+/// The acceptor's QUIC-native verdict on one request, read once
+/// ([`RelayState::plan_native`]). A `Native` decision needs a native setup
+/// slot, so the slot is taken here. The ticket is held by this value: a plan
+/// that is dropped because the node does not accept releases its slot.
+pub(crate) struct NativePlan {
+    /// `None`: the request carried no offer, so nothing is decided.
+    verdict: Option<NativeVerdict>,
+}
+
+struct NativeVerdict {
+    /// The pair's bucket is below the offered percent and the acceptor holds
+    /// no transport to the joiner (the sim trace's `in_slice`).
+    in_slice: bool,
+    decision: native::NativeDecision,
+    arm: Option<crate::transport::ConnectArm>,
+    /// For a `Native` decision: the admitted setup, or why it was refused.
+    admission: Option<Result<native::SetupTicket, native::SetupAdmissionRefusal>>,
+    #[cfg(any(test, feature = "testing"))]
+    arm_cause: &'static str,
+}
+
+impl NativePlan {
+    /// The refusal of a `Native` decision's setup, for which this node,
+    /// without UDP, declines the joiner so the CONNECT can find another
+    /// acceptor ([`RelayState::plan_acceptance`]): no room (`Full`) or the
+    /// joiner's source holds its share here (`SourceFull`), both this node's
+    /// own state, so another acceptor may admit. `NoAddress` declines too,
+    /// since without UDP there is no other answer; it does not occur in
+    /// practice, as a node plans only once the joiner's address is known.
+    fn declined(&self) -> Option<native::SetupAdmissionRefusal> {
+        match self.verdict.as_ref()?.admission.as_ref()? {
+            Err(refusal) => Some(*refusal),
+            Ok(_) => None,
+        }
+    }
+}
+
+/// What a node that could accept a joiner does with it
+/// ([`RelayState::plan_acceptance`]).
+enum AcceptancePlan {
+    /// Accept, deciding from this plan.
+    Accept(NativePlan),
+    /// Decline for lack of room for the native setup, so the CONNECT goes on
+    /// to another acceptor (#6615). Only once UDP is removed.
+    Decline(native::SetupAdmissionRefusal),
+    /// `should_accept` said no.
+    Refuse,
+}
+
 impl RelayState {
-    /// The QUIC-native decision for the response this node is about to send
-    /// as acceptor: `None` when the request carried no offer, else the
-    /// acceptor's decision (`native::decide_native`), counted. Whether this
-    /// node holds a transport to the joiner is read now, not when the request
-    /// first arrived: a re-routed request can be accepted here long after, and
-    /// the joiner may have connected in between.
-    fn native_decision<C: RelayContext>(
+    /// Whether this node accepts the joiner, and its native plan if so.
+    ///
+    /// While UDP is there to fall back to (`breaker::udp_fallback()`):
+    /// `should_accept`, then the native plan, and a
+    /// setup it cannot admit is decided `Udp` ([`Self::native_decision`]), so
+    /// the joiner dials UDP at once to the acceptor nearest its target.
+    ///
+    /// Without UDP a `Udp` decision cannot be dialled, so the plan is read
+    /// FIRST and a [`NativePlan::declined`] refusal declines the joiner as a
+    /// node that cannot accept does: the CONNECT goes on to an acceptor with
+    /// room, or is rejected and the joiner retries (#6615). The plan is read
+    /// before `should_accept` because that reserves a connection slot a
+    /// decline would have to give back; an admitted plan that `should_accept`
+    /// then refuses is dropped, which releases its setup slot.
+    fn plan_acceptance<C: RelayContext>(
+        &self,
+        ctx: &C,
+        joiner: &KnownPeerKeyLocation,
+    ) -> AcceptancePlan {
+        let own_key = ctx.self_location().pub_key();
+        if crate::transport::quic::breaker::udp_fallback() {
+            return if ctx.should_accept(joiner) {
+                AcceptancePlan::Accept(self.plan_native(ctx, own_key))
+            } else {
+                AcceptancePlan::Refuse
+            };
+        }
+        let plan = self.plan_native(ctx, own_key);
+        if let Some(refusal) = plan.declined() {
+            AcceptancePlan::Decline(refusal)
+        } else if ctx.should_accept(joiner) {
+            AcceptancePlan::Accept(plan)
+        } else {
+            AcceptancePlan::Refuse
+        }
+    }
+
+    /// The acceptor's QUIC-native verdict for the response this node may be
+    /// about to send ([`NativePlan`]): the decision (`native::decide_native`)
+    /// and, for a `Native` one, the admitted setup or its refusal
+    /// ([`Self::plan_acceptance`] decides when). Whether this node holds a
+    /// transport to the joiner is read now, not when the request first
+    /// arrived: a re-routed request can be accepted here long after, and the
+    /// joiner may have connected in between.
+    fn plan_native<C: RelayContext>(
         &self,
         ctx: &C,
         own_key: &crate::transport::TransportPublicKey,
+    ) -> NativePlan {
+        let Some(offer) = self.request.native_offer else {
+            return NativePlan { verdict: None };
+        };
+        let bucket = native::native_bucket(own_key, self.request.joiner.pub_key());
+        let readiness = ctx.native_readiness();
+        let holds = ctx.holds_transport_to(&self.request.joiner);
+        let decision = native::decide_native(Some(offer), readiness, bucket, holds);
+        let arm = native::acceptor_arm(Some(offer), readiness, bucket, holds);
+        #[cfg(any(test, feature = "testing"))]
+        let arm_cause = native::acceptor_verdict(Some(offer), readiness, bucket, holds)
+            .map_or("no_offer", |(_, cause)| cause.label());
+        // A `Native` decision holds a native setup slot and an allow-set slot
+        // here for up to the server's window, so it is admitted first.
+        let admission = (decision == native::NativeDecision::Native)
+            .then(|| ctx.admit_native_setup(&self.request.joiner));
+        NativePlan {
+            verdict: Some(NativeVerdict {
+                in_slice: !holds && bucket < offer.effective_percent(),
+                decision,
+                arm,
+                admission,
+                #[cfg(any(test, feature = "testing"))]
+                arm_cause,
+            }),
+        }
+    }
+
+    /// Counts a native setup this node declined as acceptor
+    /// ([`NativePlan::declined`], only without UDP): the CONNECT goes on to
+    /// another acceptor or is rejected, rather than being decided `Udp` here
+    /// (#6615). Counted per decline, so a joiner declined again on a retried
+    /// request counts again, and a joiner this node would also have refused
+    /// for another reason (`should_accept`, not asked) counts too.
+    fn record_native_declined<C: RelayContext>(
+        &self,
+        #[cfg_attr(not(any(test, feature = "testing")), allow(unused_variables))] ctx: &C,
+        refusal: native::SetupAdmissionRefusal,
+        #[cfg_attr(not(any(test, feature = "testing")), allow(unused_variables))]
+        outcome: &'static str,
+    ) {
+        crate::transport::metrics::TRANSPORT_METRICS.record_connect_native_setup_declined();
+        tracing::debug!(
+            joiner_addr = ?self.request.joiner.socket_addr(),
+            ?refusal,
+            "connect: native setup not admitted here; declining the joiner (routed uphill or rejected)"
+        );
+        #[cfg(any(test, feature = "testing"))]
+        if let Some(own) = ctx.self_location().socket_addr() {
+            native_wire_trace::record_at(
+                own,
+                native_wire_trace::NativeWireEvent::SetupDeclined {
+                    own,
+                    refusal: refusal.label(),
+                    joiner: self.request.joiner.socket_addr(),
+                    outcome,
+                },
+            );
+        }
+    }
+
+    /// The decision this node sends as acceptor, from its [`NativePlan`]:
+    /// `None` when the request carried no offer, else the decision, counted.
+    ///
+    /// A `Native` decision whose setup was refused is decided `Udp`, so the
+    /// joiner dials UDP at once instead of waiting out the fallback. A refusal
+    /// reaches here only while UDP is there to fall back to; without it the
+    /// node declines instead ([`Self::plan_acceptance`], #6615). The pair is
+    /// then in neither arm: it
+    /// left the treated arm for a reason other than the slice, and a control
+    /// pair at an acceptor with no room leaves the control arm the same way.
+    fn native_decision<C: RelayContext>(
+        &self,
+        ctx: &C,
+        plan: NativePlan,
     ) -> (
         Option<native::NativeDecision>,
         Option<crate::transport::ConnectArm>,
         Option<native::SetupTicket>,
     ) {
-        let Some(offer) = self.request.native_offer else {
+        let Some(NativeVerdict {
+            in_slice,
+            mut decision,
+            mut arm,
+            admission: planned,
+            #[cfg(any(test, feature = "testing"))]
+            arm_cause,
+        }) = plan.verdict
+        else {
             return (None, None, None);
         };
-        let bucket = native::native_bucket(own_key, self.request.joiner.pub_key());
-        let readiness = ctx.native_readiness();
-        let holds = ctx.holds_transport_to(&self.request.joiner);
-        let mut decision = native::decide_native(Some(offer), readiness, bucket, holds);
-        let mut arm = native::acceptor_arm(Some(offer), readiness, bucket, holds);
-        #[cfg(any(test, feature = "testing"))]
-        let arm_cause = native::acceptor_verdict(Some(offer), readiness, bucket, holds)
-            .map_or("no_offer", |(_, cause)| cause.label());
-        // A `Native` decision holds a native setup slot and an allow-set slot
-        // here for up to the server's window. Admit it first; with no room
-        // (or too many pending from the joiner's source) decide `Udp`, so the
-        // joiner dials UDP at once instead of waiting out the fallback. The
-        // pair is then in neither arm: it left the treated arm for a reason
-        // other than the slice, and a control pair at an acceptor with no room
-        // leaves the control arm the same way.
+        #[cfg(not(any(test, feature = "testing")))]
+        let _ = in_slice;
         let mut admission = None;
         #[cfg(any(test, feature = "testing"))]
         let mut setup_refused: Option<&'static str> = None;
-        if decision == native::NativeDecision::Native {
-            match ctx.admit_native_setup(&self.request.joiner) {
-                Ok(ticket) => admission = Some(ticket),
-                #[cfg_attr(not(any(test, feature = "testing")), allow(unused_variables))]
-                Err(refusal) => {
-                    #[cfg(any(test, feature = "testing"))]
-                    {
-                        setup_refused = Some(refusal.label());
-                    }
-                    decision = native::NativeDecision::Udp;
+        match planned {
+            Some(Ok(ticket)) => admission = Some(ticket),
+            #[cfg_attr(not(any(test, feature = "testing")), allow(unused_variables))]
+            Some(Err(refusal)) => {
+                #[cfg(any(test, feature = "testing"))]
+                {
+                    setup_refused = Some(refusal.label());
+                }
+                crate::transport::metrics::TRANSPORT_METRICS
+                    .record_connect_native_refused_decided_udp();
+                decision = native::NativeDecision::Udp;
+                arm = None;
+            }
+            None => {
+                if arm == Some(crate::transport::ConnectArm::Control)
+                    && ctx.native_setup_room(&self.request.joiner).is_err()
+                {
                     arm = None;
+                    crate::transport::metrics::TRANSPORT_METRICS
+                        .record_connect_native_control_dropped();
                 }
             }
-        } else if arm == Some(crate::transport::ConnectArm::Control)
-            && ctx.native_setup_room(&self.request.joiner).is_err()
-        {
-            arm = None;
-            crate::transport::metrics::TRANSPORT_METRICS.record_connect_native_control_dropped();
         }
         crate::transport::metrics::TRANSPORT_METRICS.record_connect_native_decided(decision);
         #[cfg(any(test, feature = "testing"))]
@@ -894,7 +1061,7 @@ impl RelayState {
                 native_wire_trace::NativeWireEvent::Decided {
                     own,
                     native: decision == native::NativeDecision::Native,
-                    in_slice: !holds && bucket < offer.effective_percent(),
+                    in_slice,
                     cause: if setup_refused.is_some() {
                         "setup_refused"
                     } else {
@@ -1168,14 +1335,25 @@ impl RelayState {
                             if let Ok(joiner_known) =
                                 KnownPeerKeyLocation::try_from(&self.request.joiner)
                             {
-                                if ctx.should_accept(&joiner_known) {
+                                let self_loc = ctx.self_location();
+                                let plan = match self.plan_acceptance(ctx, &joiner_known) {
+                                    AcceptancePlan::Accept(plan) => Some(plan),
+                                    AcceptancePlan::Decline(refusal) => {
+                                        // The forward above carries the
+                                        // CONNECT on, so this node only
+                                        // skips the extra accept (#6615).
+                                        self.record_native_declined(ctx, refusal, "forwarded");
+                                        None
+                                    }
+                                    AcceptancePlan::Refuse => None,
+                                };
+                                if let Some(plan) = plan {
                                     self.accepted_locally = true;
-                                    let self_loc = ctx.self_location();
                                     let acceptor = PeerKeyLocation::with_unknown_addr(
                                         self_loc.pub_key().clone(),
                                     );
                                     let (native_decision, native_arm, native_admission) =
-                                        self.native_decision(ctx, self_loc.pub_key());
+                                        self.native_decision(ctx, plan);
                                     actions.accept = Some(AcceptOutcome {
                                         response: ConnectResponse {
                                             acceptor,
@@ -1222,44 +1400,26 @@ impl RelayState {
                 None
             }
         };
-        if is_terminus
-            && !self.accepted_locally
-            && self.forwarded_to.is_none()
-            && joiner_known.as_ref().is_some_and(|j| ctx.should_accept(j))
-        {
-            self.accepted_locally = true;
-            // Use unknown address for the acceptor - the acceptor doesn't know their own
-            // external address (especially behind NAT). The first relay that receives this
-            // response will fill in the address from the packet source, similar to how
-            // joiner addresses are filled in for ConnectRequest.
-            let self_loc = ctx.self_location();
-            let acceptor = PeerKeyLocation::with_unknown_addr(self_loc.pub_key().clone());
-            let dist = ring_distance(self_loc.location(), self.request.joiner.location());
-            let (native_decision, native_arm, native_admission) =
-                self.native_decision(ctx, self_loc.pub_key());
-            actions.accept = Some(AcceptOutcome {
-                response: ConnectResponse {
-                    acceptor,
-                    native_decision,
-                },
-                joiner: self.request.joiner.clone(),
-                native_arm,
-                native_admission,
-            });
-            // Response is routed hop-by-hop via upstream_addr, no target embedded in message
-            tracing::info!(
-                acceptor_pub_key = %self_loc.pub_key(),
-                joiner_pub_key = %self.request.joiner.pub_key(),
-                acceptor_loc = ?self_loc.location(),
-                joiner_loc = ?self.request.joiner.location(),
-                ring_distance = ?dist,
-                "connect: acceptance issued at terminus (acceptor addr will be filled by relay)"
-            );
-        } else if is_terminus
-            && !self.accepted_locally
-            && self.forwarded_to.is_none()
-            && scope.joiner_private
-        {
+        let at_free_terminus = is_terminus && !self.accepted_locally && self.forwarded_to.is_none();
+        // Without UDP, a native setup this node cannot admit makes it decline
+        // the joiner as a node that cannot accept does, so the branches below
+        // route it uphill or reject it (#6615, `plan_acceptance`). A declined
+        // private joiner is rejected as out of scope: no other hop may take
+        // it, and the decline counter records the capacity cause.
+        let mut declined: Option<native::SetupAdmissionRefusal> = None;
+        let mut accept_plan: Option<NativePlan> = None;
+        if at_free_terminus {
+            if let Some(joiner) = joiner_known.as_ref() {
+                match self.plan_acceptance(ctx, joiner) {
+                    AcceptancePlan::Accept(plan) => accept_plan = Some(plan),
+                    AcceptancePlan::Decline(refusal) => declined = Some(refusal),
+                    AcceptancePlan::Refuse => {}
+                }
+            }
+        }
+        if let Some(plan) = accept_plan {
+            actions.accept = Some(self.accept_at_terminus(ctx, plan));
+        } else if at_free_terminus && scope.joiner_private {
             // A private joiner this relay cannot accept has no other hop
             // (`ScopeFilter::joiner_private`), so it is refused with the
             // scope reason at once: routing uphill could only come back
@@ -1366,8 +1526,54 @@ impl RelayState {
             );
         }
 
-        self.log_scope_exclusions(&scope, &actions);
+        // A declined joiner went uphill or was rejected by the branches
+        // above; without UDP there is nothing to decide here (#6615).
+        // A private joiner declined for capacity is rejected as out of scope
+        // above, but the cause is the setup refusal the decline counts, so it
+        // must not reach the #6378 INFO line, which counts scope rejections.
+        if let Some(refusal) = declined {
+            let outcome = if actions.forward.is_some() {
+                "uphill"
+            } else {
+                "rejected"
+            };
+            self.record_native_declined(ctx, refusal, outcome);
+        }
+        if declined.is_none() || !scope.joiner_private {
+            self.log_scope_exclusions(&scope, &actions);
+        }
         actions
+    }
+
+    /// Accept the joiner here, at terminus, with `plan`'s native decision.
+    fn accept_at_terminus<C: RelayContext>(&mut self, ctx: &C, plan: NativePlan) -> AcceptOutcome {
+        self.accepted_locally = true;
+        // Use unknown address for the acceptor - the acceptor doesn't know their own
+        // external address (especially behind NAT). The first relay that receives this
+        // response will fill in the address from the packet source, similar to how
+        // joiner addresses are filled in for ConnectRequest.
+        let self_loc = ctx.self_location();
+        let acceptor = PeerKeyLocation::with_unknown_addr(self_loc.pub_key().clone());
+        let dist = ring_distance(self_loc.location(), self.request.joiner.location());
+        let (native_decision, native_arm, native_admission) = self.native_decision(ctx, plan);
+        // Response is routed hop-by-hop via upstream_addr, no target embedded in message
+        tracing::info!(
+            acceptor_pub_key = %self_loc.pub_key(),
+            joiner_pub_key = %self.request.joiner.pub_key(),
+            acceptor_loc = ?self_loc.location(),
+            joiner_loc = ?self.request.joiner.location(),
+            ring_distance = ?dist,
+            "connect: acceptance issued at terminus (acceptor addr will be filled by relay)"
+        );
+        AcceptOutcome {
+            response: ConnectResponse {
+                acceptor,
+                native_decision,
+            },
+            joiner: self.request.joiner.clone(),
+            native_arm,
+            native_admission,
+        }
     }
 }
 
@@ -4862,6 +5068,12 @@ mod tests {
         /// Selection ignores the scope filter, as a `RelayContext` that
         /// forgot it would: for the guard `handle_request` keeps itself.
         ignore_scope: bool,
+        /// How many times `should_accept` was asked (the real one reserves a
+        /// connection slot each time it says yes).
+        should_accept_calls: std::cell::Cell<usize>,
+        /// Admit native setups through this real admission state instead of
+        /// `admission`, so a test can see slots taken and released.
+        real_admission: Option<std::sync::Arc<native::NativeConnectState>>,
     }
 
     impl TestRelayContext {
@@ -4877,7 +5089,14 @@ mod tests {
                 next_hop_candidates: Vec::new(),
                 uphill_candidates: Vec::new(),
                 ignore_scope: false,
+                should_accept_calls: std::cell::Cell::new(0),
+                real_admission: None,
             }
+        }
+
+        fn real_admission(mut self, state: std::sync::Arc<native::NativeConnectState>) -> Self {
+            self.real_admission = Some(state);
+            self
         }
 
         fn ignore_scope(mut self) -> Self {
@@ -4958,6 +5177,8 @@ mod tests {
         }
 
         fn should_accept(&self, _joiner: &KnownPeerKeyLocation) -> bool {
+            self.should_accept_calls
+                .set(self.should_accept_calls.get() + 1);
             self.accept
         }
 
@@ -4998,14 +5219,20 @@ mod tests {
             &self,
             joiner: &PeerKeyLocation,
         ) -> Result<native::SetupTicket, native::SetupAdmissionRefusal> {
+            if let Some(state) = &self.real_admission {
+                return state.admit_acceptor_setup(joiner.socket_addr());
+            }
             self.admission
                 .map(|()| native::SetupTicket::detached(joiner.socket_addr().expect("known")))
         }
 
         fn native_setup_room(
             &self,
-            _joiner: &PeerKeyLocation,
+            joiner: &PeerKeyLocation,
         ) -> Result<(), native::SetupAdmissionRefusal> {
+            if let Some(state) = &self.real_admission {
+                return state.acceptor_setup_room(joiner.socket_addr());
+            }
             self.admission
         }
     }
@@ -5993,8 +6220,10 @@ mod tests {
 
     /// A pair the acceptor would decide `Native` for, but whose native setup
     /// it cannot admit (no room, or its source has too many pending), is
-    /// decided `Udp` at once and counted in neither arm; admitted, it is
-    /// `Native` and treated.
+    /// decided `Udp` at once while UDP exists and counted in neither arm;
+    /// admitted, it is `Native` and treated. Without UDP a `Full` or
+    /// `SourceFull` refusal declines the joiner instead (#6615, the
+    /// `without_udp_*` tests below).
     #[test]
     fn acceptor_decides_udp_when_it_cannot_admit_the_setup() {
         let self_loc = make_peer(4000);
@@ -6059,6 +6288,413 @@ mod tests {
             dropped_before + 1,
             "the drop is counted"
         );
+    }
+
+    fn ready_at_100() -> native::NativeReadiness {
+        native::NativeReadiness {
+            ready: true,
+            percent: 100,
+        }
+    }
+
+    fn handle(state: &mut RelayState, ctx: &TestRelayContext) -> RelayActions {
+        state.handle_request(
+            ctx,
+            &HashMap::new(),
+            &mut HashMap::new(),
+            &ConnectForwardEstimator::new(),
+            Instant::now(),
+        )
+    }
+
+    fn declines_on_this_thread() -> u64 {
+        crate::transport::metrics::NATIVE_SETUPS_DECLINED_ON_THIS_THREAD.with(|c| c.get())
+    }
+
+    fn refused_decided_udp_on_this_thread() -> u64 {
+        crate::transport::metrics::NATIVE_REFUSED_DECIDED_UDP_ON_THIS_THREAD.with(|c| c.get())
+    }
+
+    /// While UDP exists (`breaker::udp_fallback()`, production today), a
+    /// terminus that cannot admit the native setup decides `Udp` for the
+    /// joiner, even with an uphill peer it could send the
+    /// CONNECT to: the joiner dials UDP at once to the acceptor nearest its
+    /// target. Nothing is declined (#6615 declines only without UDP), and
+    /// `should_accept` is asked before the native setup is admitted.
+    #[test]
+    fn while_udp_exists_a_terminus_without_room_still_decides_udp() {
+        assert!(crate::transport::quic::breaker::udp_fallback());
+        let self_loc = make_peer(4000);
+        let joiner = make_peer(5000);
+        let offer = Some(native::NativeOffer::capable(100));
+        for refusal in [
+            native::SetupAdmissionRefusal::Full,
+            native::SetupAdmissionRefusal::SourceFull,
+        ] {
+            let declines = declines_on_this_thread();
+            let decided_udp = refused_decided_udp_on_this_thread();
+            let ctx = TestRelayContext::new(self_loc.clone())
+                .native(ready_at_100())
+                .admission(Err(refusal))
+                .uphill_hop(Some(make_peer(6000)));
+            let actions = handle(&mut native_relay_state(&joiner, offer), &ctx);
+            assert!(actions.forward.is_none(), "{refusal:?}: not sent uphill");
+            let accept = actions.accept.expect("accepted here");
+            assert_eq!(
+                accept.response.native_decision,
+                Some(native::NativeDecision::Udp),
+                "{refusal:?}"
+            );
+            assert_eq!(declines_on_this_thread(), declines, "{refusal:?}");
+            assert_eq!(
+                refused_decided_udp_on_this_thread(),
+                decided_udp + 1,
+                "{refusal:?}"
+            );
+        }
+        // A terminus that will not accept the joiner never admits a native
+        // setup for it: `should_accept` is asked first while UDP exists.
+        let state = std::sync::Arc::new(native::NativeConnectState::new(None));
+        let refuses = TestRelayContext::new(self_loc)
+            .native(ready_at_100())
+            .accept(false)
+            .real_admission(state.clone())
+            .uphill_hop(Some(make_peer(6000)));
+        let actions = handle(&mut native_relay_state(&joiner, offer), &refuses);
+        assert!(actions.forward.is_some());
+        assert_eq!(state.pending_acceptor_setups(), 0);
+    }
+
+    /// #6615, without UDP: a terminus that would decide `Native` but cannot
+    /// admit the setup for a reason another acceptor need not share (`Full`,
+    /// `SourceFull`) declines the joiner, so the CONNECT goes uphill to an
+    /// acceptor with room, instead of deciding a `Udp` no node could dial. It
+    /// never asks `should_accept`, which would reserve a connection slot for
+    /// a joiner it does not take. A joiner that is not decided `Native` here
+    /// (held transport, outside the slice) is not declined. Runs in a child
+    /// process (`run_with_no_udp_fallback`).
+    #[test]
+    fn without_udp_a_terminus_without_room_routes_the_joiner_uphill() {
+        if !crate::transport::quic::breaker::run_with_no_udp_fallback(
+            module_path!(),
+            "without_udp_a_terminus_without_room_routes_the_joiner_uphill",
+        ) {
+            return;
+        }
+        assert!(!crate::transport::quic::breaker::udp_fallback());
+        let self_loc = make_peer(4000);
+        let joiner = make_peer(5000);
+        let uphill = make_peer(6000);
+        let offer = Some(native::NativeOffer::capable(100));
+        for refusal in [
+            native::SetupAdmissionRefusal::Full,
+            native::SetupAdmissionRefusal::SourceFull,
+        ] {
+            let declines = declines_on_this_thread();
+            let ctx = TestRelayContext::new(self_loc.clone())
+                .native(ready_at_100())
+                .admission(Err(refusal))
+                .uphill_hop(Some(uphill.clone()));
+            let mut state = native_relay_state(&joiner, offer);
+            let actions = handle(&mut state, &ctx);
+            assert!(actions.accept.is_none(), "{refusal:?}: not accepted here");
+            assert!(actions.rejected.is_none(), "{refusal:?}");
+            let (to, forwarded) = actions.forward.expect("routed uphill");
+            assert_eq!(to.pub_key(), uphill.pub_key(), "{refusal:?}");
+            assert_eq!(
+                forwarded.uphill_budget,
+                DEFAULT_UPHILL_BUDGET - 1,
+                "{refusal:?}: an uphill hop, charged to the uphill budget"
+            );
+            assert_eq!(
+                forwarded.native_offer, offer,
+                "{refusal:?}: the next acceptor decides on the same offer"
+            );
+            assert!(!state.accepted_locally, "{refusal:?}");
+            assert_eq!(
+                ctx.should_accept_calls.get(),
+                0,
+                "{refusal:?}: no connection slot is reserved for a declined joiner"
+            );
+            assert_eq!(declines_on_this_thread(), declines + 1, "{refusal:?}");
+        }
+        // With room the same terminus accepts natively, uphill peer or not.
+        let room = TestRelayContext::new(self_loc.clone())
+            .native(ready_at_100())
+            .uphill_hop(Some(uphill.clone()));
+        let accept = accept_once(&mut native_relay_state(&joiner, offer), &room);
+        assert_eq!(
+            accept.response.native_decision,
+            Some(native::NativeDecision::Native)
+        );
+        assert!(accept.native_admission.is_some());
+        // Only a `Native` decision needs a setup slot: a pair this node holds
+        // a transport to, or one outside the slice, is accepted at once.
+        let full = |ctx: TestRelayContext| {
+            ctx.admission(Err(native::SetupAdmissionRefusal::Full))
+                .uphill_hop(Some(uphill.clone()))
+        };
+        let held = full(TestRelayContext::new(self_loc.clone()).native(ready_at_100()))
+            .holds_transport(true);
+        let accept = accept_once(&mut native_relay_state(&joiner, offer), &held);
+        assert_eq!(
+            accept.response.native_decision,
+            Some(native::NativeDecision::Udp)
+        );
+        let offered_zero = full(TestRelayContext::new(self_loc).native(ready_at_100()));
+        let accept = accept_once(
+            &mut native_relay_state(&joiner, Some(native::NativeOffer::capable(0))),
+            &offered_zero,
+        );
+        assert_eq!(
+            accept.response.native_decision,
+            Some(native::NativeDecision::Udp)
+        );
+    }
+
+    /// Without UDP a declined terminus with no other acceptor rejects the
+    /// joiner, which retries later, rather than deciding a `Udp` it could not
+    /// dial; nothing is decided `Udp` and the decline is counted. The same
+    /// with the uphill budget spent. Runs in a child process.
+    #[test]
+    fn without_udp_a_declined_terminus_with_no_other_acceptor_rejects() {
+        if !crate::transport::quic::breaker::run_with_no_udp_fallback(
+            module_path!(),
+            "without_udp_a_declined_terminus_with_no_other_acceptor_rejects",
+        ) {
+            return;
+        }
+        assert!(!crate::transport::quic::breaker::udp_fallback());
+        let self_loc = make_peer(4000);
+        let joiner = make_peer(5000);
+        let offer = Some(native::NativeOffer::capable(100));
+        let full = || {
+            TestRelayContext::new(self_loc.clone())
+                .native(ready_at_100())
+                .admission(Err(native::SetupAdmissionRefusal::Full))
+        };
+        let declines = declines_on_this_thread();
+        let decided_udp = refused_decided_udp_on_this_thread();
+        let alone = full();
+        let actions = handle(&mut native_relay_state(&joiner, offer), &alone);
+        assert!(actions.accept.is_none(), "no UDP decision without UDP");
+        assert!(actions.forward.is_none());
+        assert_eq!(actions.rejected, Some(RejectReason::NoUphillPeers));
+        assert_eq!(alone.should_accept_calls.get(), 0);
+
+        let spent = full().uphill_hop(Some(make_peer(6000)));
+        let mut state = native_relay_state(&joiner, offer);
+        state.request.uphill_budget = 0;
+        let actions = handle(&mut state, &spent);
+        assert!(actions.accept.is_none());
+        assert_eq!(actions.rejected, Some(RejectReason::UphillBudgetExhausted));
+
+        assert_eq!(declines_on_this_thread(), declines + 2);
+        assert_eq!(refused_decided_udp_on_this_thread(), decided_udp);
+    }
+
+    /// Without UDP the native setup is admitted before `should_accept`, so a
+    /// slot taken for a joiner this node then refuses must be given back at
+    /// once, and one taken for a joiner it accepts is held by the accept
+    /// until that is dropped. Against the real admission state. Runs in a
+    /// child process.
+    #[test]
+    fn without_udp_a_setup_admitted_for_a_refused_joiner_is_released() {
+        if !crate::transport::quic::breaker::run_with_no_udp_fallback(
+            module_path!(),
+            "without_udp_a_setup_admitted_for_a_refused_joiner_is_released",
+        ) {
+            return;
+        }
+        let self_loc = make_peer(4000);
+        let joiner = make_peer(5000);
+        let offer = Some(native::NativeOffer::capable(100));
+        let state = std::sync::Arc::new(native::NativeConnectState::new(None));
+        let refuses = TestRelayContext::new(self_loc.clone())
+            .native(ready_at_100())
+            .accept(false)
+            .real_admission(state.clone())
+            .uphill_hop(Some(make_peer(6000)));
+        let actions = handle(&mut native_relay_state(&joiner, offer), &refuses);
+        assert!(actions.forward.is_some(), "refused here, so routed uphill");
+        assert_eq!(refuses.should_accept_calls.get(), 1);
+        assert_eq!(state.pending_acceptor_setups(), 0, "the slot was released");
+
+        let accepts = TestRelayContext::new(self_loc)
+            .native(ready_at_100())
+            .real_admission(state.clone());
+        let accept = accept_once(&mut native_relay_state(&joiner, offer), &accepts);
+        assert_eq!(
+            accept.response.native_decision,
+            Some(native::NativeDecision::Native)
+        );
+        assert_eq!(state.pending_acceptor_setups(), 1, "held by the accept");
+        drop(accept);
+        assert_eq!(state.pending_acceptor_setups(), 0);
+    }
+
+    /// Without UDP, refusals from the real admission state decline the
+    /// joiner (#6615): a node at its pending-setup cap (`Full`) and a source
+    /// holding its share (`SourceFull`) both send the CONNECT uphill, and the
+    /// refused try leaves the pending setups as they were. Runs in a child
+    /// process.
+    #[test]
+    fn without_udp_real_admission_refusals_route_the_joiner_uphill() {
+        if !crate::transport::quic::breaker::run_with_no_udp_fallback(
+            module_path!(),
+            "without_udp_real_admission_refusals_route_the_joiner_uphill",
+        ) {
+            return;
+        }
+        let offer = Some(native::NativeOffer::capable(100));
+        let terminus = |state: &std::sync::Arc<native::NativeConnectState>| {
+            TestRelayContext::new(peer_at(PUBLIC_GATEWAY))
+                .native(ready_at_100())
+                .real_admission(state.clone())
+                .uphill_hop(Some(peer_at(PUBLIC_PEER)))
+        };
+        let addr = |s: &str| Some(s.parse::<SocketAddr>().expect("address"));
+
+        // Full: a cap of one pending setup, held for another address.
+        let full =
+            std::sync::Arc::new(native::NativeConnectState::new(None).with_acceptor_setup_limit(2));
+        let _held = full
+            .admit_acceptor_setup(addr("198.51.100.30:1000"))
+            .expect("first setup admitted");
+        let declines = declines_on_this_thread();
+        let ctx = terminus(&full);
+        let actions = handle(
+            &mut native_relay_state(&peer_at("198.51.100.31:1000"), offer),
+            &ctx,
+        );
+        assert!(actions.accept.is_none(), "no UDP decision without UDP");
+        assert!(actions.forward.is_some(), "routed uphill");
+        assert_eq!(ctx.should_accept_calls.get(), 0);
+        assert_eq!(
+            full.pending_acceptor_setups(),
+            1,
+            "nothing taken for the decline"
+        );
+        assert_eq!(declines_on_this_thread(), declines + 1);
+
+        // SourceFull: the joiner's IPv4 address already holds its share.
+        let crowded = std::sync::Arc::new(native::NativeConnectState::new(None));
+        let _held: Vec<_> = (0..native::ACCEPTOR_PENDING_SETUPS_PER_SOURCE as u16)
+            .map(|i| {
+                crowded
+                    .admit_acceptor_setup(addr(&format!("198.51.100.40:{}", 1000 + i)))
+                    .expect("within the source's share")
+            })
+            .collect();
+        assert!(
+            matches!(
+                crowded.admit_acceptor_setup(addr("198.51.100.40:2000")),
+                Err(native::SetupAdmissionRefusal::SourceFull)
+            ),
+            "premise: the joiner's source is at its share, not the node cap"
+        );
+        let ctx = terminus(&crowded);
+        let actions = handle(
+            &mut native_relay_state(&peer_at("198.51.100.40:2000"), offer),
+            &ctx,
+        );
+        assert!(actions.accept.is_none());
+        assert!(actions.forward.is_some(), "routed uphill");
+        assert_eq!(ctx.should_accept_calls.get(), 0);
+        assert_eq!(
+            crowded.pending_acceptor_setups(),
+            native::ACCEPTOR_PENDING_SETUPS_PER_SOURCE
+        );
+        assert_eq!(declines_on_this_thread(), declines + 2);
+    }
+
+    /// Without UDP a private joiner this relay cannot admit a native setup
+    /// for is rejected (no other hop may take it), and the decline is what
+    /// is counted: the rejection's scope reason is not the cause (#6615).
+    /// Runs in a child process.
+    #[test]
+    fn without_udp_a_declined_private_joiner_is_rejected_and_counted() {
+        if !crate::transport::quic::breaker::run_with_no_udp_fallback(
+            module_path!(),
+            "without_udp_a_declined_private_joiner_is_rejected_and_counted",
+        ) {
+            return;
+        }
+        // A private joiner filled in by a relay on this node's LAN: one
+        // observed here directly would be held (this node has a transport to
+        // it), so no setup would be admitted or declined.
+        let mut state = relay_state_with_joiner("192.168.1.5:40000", "192.168.1.10:31337");
+        state.request.native_offer = Some(native::NativeOffer::capable(100));
+        let ctx = TestRelayContext::new(peer_at(PUBLIC_GATEWAY))
+            .native(ready_at_100())
+            .admission(Err(native::SetupAdmissionRefusal::Full))
+            .next_hop_candidates(vec![peer_at(PUBLIC_PEER), peer_at(LAN_PEER)]);
+        let declines = declines_on_this_thread();
+        let actions = run_relay(&mut state, &ctx);
+        assert!(
+            actions.forward.is_none(),
+            "a private joiner is never forwarded"
+        );
+        assert!(actions.accept.is_none(), "no UDP decision without UDP");
+        assert_eq!(actions.rejected, Some(RejectReason::JoinerOutOfScope));
+        assert_eq!(declines_on_this_thread(), declines + 1);
+    }
+
+    /// Without UDP a relay near the target that may accept while it forwards
+    /// only forwards when it has no room for the native setup (#6615): the
+    /// forward carries the CONNECT to another acceptor, and nothing is decided
+    /// `Udp` here. With room some of the same tries accept, so the loop is
+    /// not vacuous. Runs in a child process.
+    #[test]
+    fn without_udp_a_near_terminus_relay_without_room_only_forwards() {
+        if !crate::transport::quic::breaker::run_with_no_udp_fallback(
+            module_path!(),
+            "without_udp_a_near_terminus_relay_without_room_only_forwards",
+        ) {
+            return;
+        }
+        let self_loc = make_peer(4000);
+        let joiner = make_peer(5000);
+        let closer = make_peer(7000);
+        let target = self_loc.location().expect("located");
+        let offer = Some(native::NativeOffer::capable(100));
+        let run = |ctx: &TestRelayContext| {
+            let mut accepted = 0;
+            for _ in 0..200 {
+                let mut state = native_relay_state(&joiner, offer);
+                state.request.desired_location = target;
+                let actions = handle(&mut state, ctx);
+                assert!(
+                    actions.forward.is_some(),
+                    "always forwards to the closer peer"
+                );
+                if let Some(accept) = actions.accept {
+                    assert_eq!(
+                        accept.response.native_decision,
+                        Some(native::NativeDecision::Native)
+                    );
+                    accepted += 1;
+                }
+            }
+            accepted
+        };
+        for refusal in [
+            native::SetupAdmissionRefusal::Full,
+            native::SetupAdmissionRefusal::SourceFull,
+        ] {
+            let declines = declines_on_this_thread();
+            let no_room = TestRelayContext::new(self_loc.clone())
+                .native(ready_at_100())
+                .admission(Err(refusal))
+                .next_hop(Some(closer.clone()));
+            assert_eq!(run(&no_room), 0, "{refusal:?}: no near-terminus accept");
+            assert_eq!(no_room.should_accept_calls.get(), 0, "{refusal:?}");
+            assert!(declines_on_this_thread() > declines, "{refusal:?}");
+        }
+        let room = TestRelayContext::new(self_loc)
+            .native(ready_at_100())
+            .next_hop(Some(closer));
+        assert!(run(&room) > 0, "premise: near-terminus accepts happen");
     }
 
     /// The "already connected" input is read when this node accepts, not
