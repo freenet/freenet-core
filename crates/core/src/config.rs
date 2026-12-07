@@ -7537,6 +7537,10 @@ impl GlobalTestMetrics {
         GLOBAL_PUT_PROBE_LARGE_DELTA_FULL_STATE_COUNT.with(|c| c.get())
     }
 
+    pub fn put_probe_large_delta_full_state_bytes() -> u64 {
+        GLOBAL_PUT_PROBE_LARGE_DELTA_FULL_STATE_BYTES.with(|c| c.get())
+    }
+
     // === Hash-first summary exchange falsifiers (#4965) ===
     //
     // The claim under test is "the common case stops shipping summary bytes".

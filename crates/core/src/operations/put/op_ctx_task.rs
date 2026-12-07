@@ -1632,9 +1632,11 @@ async fn try_summary_first_put(
     // #6675), ship the full state through the full-state driver instead. The
     // originator uploads about the same bytes, and that driver hears when the
     // transport drops the stream and retries or fails (#6627). Like any
-    // routed PUT, each hop on its route stores and forwards the state. It does not close every
-    // false success: a stream that stalls without being dropped still ends
-    // as a local success (`exhausted_attempt_is_local_success`, #5458).
+    // routed PUT, each hop on its route stores and forwards the state.
+    //
+    // This does not close every false success: a stream that stalls without
+    // being dropped still ends as a local success
+    // (`exhausted_attempt_is_local_success`, #5458).
     if let Some(delta) = &delta {
         if reconcile_delta_ships_full_state(
             op_manager.streaming_threshold,

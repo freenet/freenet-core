@@ -18364,6 +18364,12 @@ fn test_summary_first_put_large_delta_falls_through_to_full_state() {
         outcome.new_contract_sends, 1,
         "only node1's seeding PUT may take the no-holder path"
     );
+    assert_eq!(
+        outcome.large_delta_full_state_bytes,
+        136 + 32 + 16,
+        "the large-delta path ships the full state plus the contract's \
+         32-byte code and 16-byte params"
+    );
     assert_eq!(outcome.node1_version, 2, "the holder must end on v2");
 }
 
@@ -18386,6 +18392,7 @@ struct SummaryFirstThresholdOutcome {
     new_contract_sends: u64,
     delta_sends: u64,
     large_delta_full_state_sends: u64,
+    large_delta_full_state_bytes: u64,
     node1_version: u64,
 }
 
@@ -18466,6 +18473,7 @@ fn run_summary_first_put_threshold_sim(
         new_contract_sends: GlobalTestMetrics::put_probe_new_contract_sends(),
         delta_sends: GlobalTestMetrics::put_probe_existing_mesh_delta_sends(),
         large_delta_full_state_sends: GlobalTestMetrics::put_probe_large_delta_full_state_sends(),
+        large_delta_full_state_bytes: GlobalTestMetrics::put_probe_large_delta_full_state_bytes(),
         node1_version,
     }
 }
