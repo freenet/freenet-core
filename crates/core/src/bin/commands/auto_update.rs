@@ -182,6 +182,132 @@ pub(crate) const LOCKOUT_RETRY_FILE: &str = "update_lockout_retry";
 /// The install-failure lockout counter (#3934).
 pub(crate) const UPDATE_FAILURES_FILE: &str = "update_failures";
 
+/// The record that the node was last started with `--disable-auto-update`
+/// (#6664), in [`state_dir`]. The flag reaches only `freenet network`; the
+/// `freenet update` every supervisor runs after the node exits never sees it,
+/// so this is how that run learns the operator opted out.
+///
+/// Written by `freenet network` on every start with the flag and removed on
+/// every start without it, so it follows the operator's ExecStart line across
+/// edits and reboots. It names the binary it protects, and a reader honours it
+/// only for that binary. Anything else, including an absent, unreadable or
+/// corrupt record, means NOT opted out: this record can only ever hold an
+/// update back, so every doubt resolves towards updating.
+pub(crate) const AUTO_UPDATE_OPT_OUT_FILE: &str = "auto_update_opt_out.json";
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct AutoUpdateOptOut {
+    /// The binary the node ran as, canonicalised.
+    exe: PathBuf,
+}
+
+/// `exe` canonicalised, or as given when that fails (a deleted or moved
+/// binary): the comparison then falls back to the literal path.
+fn canonical_exe(exe: &std::path::Path) -> PathBuf {
+    fs::canonicalize(exe).unwrap_or_else(|_| exe.to_path_buf())
+}
+
+/// The binary named by the opt-out record in `dir`, or `None` when there is
+/// no usable record (absent, unreadable, not the expected JSON, empty path).
+fn opt_out_record_exe_at(dir: &std::path::Path) -> Option<PathBuf> {
+    let raw = fs::read(dir.join(AUTO_UPDATE_OPT_OUT_FILE)).ok()?;
+    let record: AutoUpdateOptOut = serde_json::from_slice(&raw).ok()?;
+    (!record.exe.as_os_str().is_empty()).then_some(record.exe)
+}
+
+/// Whether the node running as `exe` last started with `--disable-auto-update`,
+/// per the record in `dir`. False unless a well-formed record names `exe`.
+pub(crate) fn auto_update_opted_out_at(dir: &std::path::Path, exe: &std::path::Path) -> bool {
+    opt_out_record_exe_at(dir).is_some_and(|named| canonical_exe(&named) == canonical_exe(exe))
+}
+
+/// Whether this binary's node last started with `--disable-auto-update`. False
+/// when there is no state directory or the running binary cannot be found.
+pub(crate) fn auto_update_opted_out() -> bool {
+    match (state_dir(), std::env::current_exe()) {
+        (Some(dir), Ok(exe)) => auto_update_opted_out_at(&dir, &exe),
+        _ => false,
+    }
+}
+
+/// Bring the opt-out record in `dir` in line with a node starting as `exe`:
+/// write it when `disabled`, otherwise remove it unless it names another
+/// binary (a different install sharing this state directory owns that one).
+pub(crate) fn record_auto_update_opt_out_at(
+    dir: &std::path::Path,
+    exe: &std::path::Path,
+    disabled: bool,
+) -> Result<()> {
+    let path = dir.join(AUTO_UPDATE_OPT_OUT_FILE);
+    if disabled {
+        let raw = serde_json::to_vec(&AutoUpdateOptOut {
+            exe: canonical_exe(exe),
+        })?;
+        return super::rollback::atomic_write_record(&path, &raw);
+    }
+    if let Some(named) = opt_out_record_exe_at(dir) {
+        if canonical_exe(&named) != canonical_exe(exe) {
+            return Ok(());
+        }
+    }
+    match fs::remove_file(&path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            // A directory or other non-file in its place: try that too, since
+            // anything left at this path is a record a reader must not trust.
+            if path.is_dir() {
+                fs::remove_dir_all(&path)?;
+                return Ok(());
+            }
+            Err(e.into())
+        }
+        _ => Ok(()),
+    }
+}
+
+/// [`record_auto_update_opt_out_at`] for this binary, run by `freenet network`
+/// before anything else that can fail, so a node whose operator removed the
+/// flag never leaves a stale record behind by failing early in startup.
+///
+/// Best-effort. The tracing logger is not installed yet, so a failure goes to
+/// stderr, which every supervisor captures. Failing to WRITE the record only
+/// means the post-exit update does not honour the opt-out (the behaviour
+/// before #6664). Failing to REMOVE one is the case that could hold back a
+/// node that has not opted out, so it says so plainly.
+pub(crate) fn record_auto_update_opt_out(disabled: bool) {
+    let Some(dir) = state_dir() else {
+        if disabled {
+            eprintln!(
+                "freenet: no updater state directory, so the post-exit update cannot see \
+                 --disable-auto-update (#6664)"
+            );
+        }
+        return;
+    };
+    let exe = match std::env::current_exe() {
+        Ok(exe) => exe,
+        Err(e) => {
+            eprintln!("freenet: cannot locate this binary to record the auto-update opt-out: {e}");
+            return;
+        }
+    };
+    if let Err(e) = record_auto_update_opt_out_at(&dir, &exe, disabled) {
+        if disabled {
+            eprintln!(
+                "freenet: could not record --disable-auto-update in {} ({e:#}); the update a \
+                 supervisor runs after this node exits will not honour it (#6664)",
+                dir.display()
+            );
+        } else {
+            eprintln!(
+                "freenet: ERROR: could not remove the stale auto-update opt-out record {} \
+                 ({e:#}); until it is removed, the update a supervisor runs after this node \
+                 exits will not install releases. Delete it by hand (#6664)",
+                dir.join(AUTO_UPDATE_OPT_OUT_FILE).display()
+            );
+        }
+    }
+}
+
 /// Non-API "latest release" URL (#5102).
 ///
 /// This is deliberately **not** `api.github.com`. GitHub's REST API allows only
@@ -6451,5 +6577,116 @@ mod update_state_summary_tests {
                 "{key}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod auto_update_opt_out_tests {
+    //! #6664: the record that tells a supervisor-run `freenet update` the
+    //! node was started with `--disable-auto-update`. It can only ever hold an
+    //! update back, so everything short of a well-formed record naming this
+    //! binary must read as NOT opted out.
+    use super::*;
+    use std::path::Path;
+
+    fn record(dir: &Path) -> PathBuf {
+        dir.join(AUTO_UPDATE_OPT_OUT_FILE)
+    }
+
+    #[test]
+    fn a_start_with_the_flag_records_it_and_a_start_without_clears_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let exe = dir.join("freenet");
+        fs::write(&exe, b"bin").unwrap();
+        assert!(!auto_update_opted_out_at(dir, &exe), "nothing recorded yet");
+
+        record_auto_update_opt_out_at(dir, &exe, true).unwrap();
+        assert!(auto_update_opted_out_at(dir, &exe));
+        // Refreshed on every start: writing again is harmless.
+        record_auto_update_opt_out_at(dir, &exe, true).unwrap();
+        assert!(auto_update_opted_out_at(dir, &exe));
+
+        record_auto_update_opt_out_at(dir, &exe, false).unwrap();
+        assert!(!record(dir).exists(), "a start without the flag removes it");
+        assert!(!auto_update_opted_out_at(dir, &exe));
+        // And with nothing to remove, it is still fine.
+        record_auto_update_opt_out_at(dir, &exe, false).unwrap();
+    }
+
+    #[test]
+    fn the_record_matches_the_binary_however_it_is_named() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let exe = dir.join("freenet");
+        fs::write(&exe, b"bin").unwrap();
+        record_auto_update_opt_out_at(dir, &exe, true).unwrap();
+        let roundabout = dir.join(".").join("freenet");
+        assert!(auto_update_opted_out_at(dir, &roundabout));
+        #[cfg(unix)]
+        {
+            let link = dir.join("link");
+            std::os::unix::fs::symlink(&exe, &link).unwrap();
+            assert!(auto_update_opted_out_at(dir, &link));
+        }
+    }
+
+    #[test]
+    fn anything_but_a_well_formed_record_for_this_binary_is_not_opted_out() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let exe = dir.join("freenet");
+        fs::write(&exe, b"bin").unwrap();
+        for body in [
+            "",
+            "disable-auto-update",
+            "{}",
+            "null",
+            r#"{"exe":""}"#,
+            r#"{"exe":7}"#,
+            r#"{"exe":"/nonexistent/other/freenet"}"#,
+            "\u{0}\u{1}garbage",
+        ] {
+            fs::write(record(dir), body).unwrap();
+            assert!(!auto_update_opted_out_at(dir, &exe), "{body:?}");
+        }
+        // Unreadable: a directory where the file should be.
+        fs::remove_file(record(dir)).unwrap();
+        fs::create_dir(record(dir)).unwrap();
+        assert!(!auto_update_opted_out_at(dir, &exe), "unreadable");
+        // No state directory contents at all.
+        let empty = tempfile::tempdir().unwrap();
+        assert!(!auto_update_opted_out_at(empty.path(), &exe), "absent");
+    }
+
+    #[test]
+    fn a_start_without_the_flag_clears_a_corrupt_or_unreadable_record() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let exe = dir.join("freenet");
+        fs::write(&exe, b"bin").unwrap();
+        fs::write(record(dir), "garbage").unwrap();
+        record_auto_update_opt_out_at(dir, &exe, false).unwrap();
+        assert!(!record(dir).exists(), "corrupt record");
+        fs::create_dir(record(dir)).unwrap();
+        record_auto_update_opt_out_at(dir, &exe, false).unwrap();
+        assert!(!record(dir).exists(), "directory in its place");
+    }
+
+    #[test]
+    fn a_start_without_the_flag_leaves_another_binarys_record() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let exe = dir.join("freenet");
+        let other = dir.join("other-freenet");
+        fs::write(&exe, b"bin").unwrap();
+        fs::write(&other, b"bin").unwrap();
+        record_auto_update_opt_out_at(dir, &other, true).unwrap();
+        record_auto_update_opt_out_at(dir, &exe, false).unwrap();
+        assert!(auto_update_opted_out_at(dir, &other), "still opted out");
+        assert!(
+            !auto_update_opted_out_at(dir, &exe),
+            "never applies to this one"
+        );
     }
 }

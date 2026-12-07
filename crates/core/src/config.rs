@@ -307,6 +307,11 @@ pub struct ConfigArgs {
     // Internal (#4690): dirty builds are exempt via `build_info::GIT_DIRTY`;
     // this flag covers the clean-but-unofficial case `GIT_DIRTY` misses.
     //
+    // `freenet network` also records it in the updater state directory
+    // (`auto_update::AUTO_UPDATE_OPT_OUT_FILE`) on every start, so the
+    // `freenet update` a supervisor runs after the node exits honours it too
+    // (#6664). That record is not the config file: this stays unpersisted.
+    //
     // Deliberately a plain boolean flag with no `env` binding: a truthy env
     // value is easy to leave set by accident, and silently disabling
     // auto-update fleet-wide is the exact failure this must avoid. The one

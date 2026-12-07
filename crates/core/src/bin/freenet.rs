@@ -2351,6 +2351,11 @@ fn freenet_main() -> anyhow::Result<()> {
             // opt-out leaves the from-source node auto-updating (the exact loop
             // we are preventing).
             config.disable_auto_update |= cli.config.disable_auto_update;
+            // #6664: tell the `freenet update` a supervisor runs after this
+            // node exits whether the operator opted out. Done here, before the
+            // config is built, so a start that then fails cannot leave a stale
+            // record from an earlier start with the flag.
+            commands::auto_update::record_auto_update_opt_out(config.disable_auto_update);
             merge_pre_subcommand_ws_api_args(&mut config, &cli.config);
             config.network_api.quic_ignore_crash_breaker = quic_ignore_crash_breaker_from(&matches);
             run_node(config)
