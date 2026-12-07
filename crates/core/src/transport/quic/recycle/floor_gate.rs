@@ -590,7 +590,7 @@ impl FloorState {
         }
         let z = mann_whitney_z(self.samples.iter().map(|s| (s.window, s.lost)));
         if z * 1000.0 >= f64::from(VETO_Z_MILLI) {
-            let fresh = !self.veto_until.is_some_and(|t| now < t);
+            let fresh = self.veto_until.is_none_or(|t| now >= t);
             self.veto_until = Some(now + VETO_HOLD);
             self.e_sent = 0.0;
             self.e_lost = 0.0;
@@ -783,7 +783,9 @@ impl FloorState {
 impl Controller for FloorGate {
     fn on_sent(&mut self, now: Instant, bytes: u64, last_packet_number: u64) {
         let window = self.inner.window();
-        self.state.lock().on_sent(now, bytes, window);
+        if FG_MODE.load(Ordering::Relaxed) != 2 {
+            self.state.lock().on_sent(now, bytes, window);
+        }
         self.inner.on_sent(now, bytes, last_packet_number);
     }
 
@@ -795,7 +797,9 @@ impl Controller for FloorGate {
         app_limited: bool,
         rtt: &quinn_proto::RttEstimator,
     ) {
-        self.state.lock().on_ack(now, sent, rtt.get());
+        if FG_MODE.load(Ordering::Relaxed) != 2 {
+            self.state.lock().on_ack(now, sent, rtt.get());
+        }
         self.inner.on_ack(now, sent, bytes, app_limited, rtt);
     }
 
@@ -806,7 +810,9 @@ impl Controller for FloorGate {
         app_limited: bool,
         largest_packet_num_acked: Option<u64>,
     ) {
-        self.state.lock().on_end_acks(now);
+        if FG_MODE.load(Ordering::Relaxed) != 2 {
+            self.state.lock().on_end_acks(now);
+        }
         self.inner
             .on_end_acks(now, in_flight, app_limited, largest_packet_num_acked);
     }
@@ -818,10 +824,16 @@ impl Controller for FloorGate {
         is_persistent_congestion: bool,
         lost_bytes: u64,
     ) {
-        let pass = self
-            .state
-            .lock()
-            .on_loss(now, sent, is_persistent_congestion, lost_bytes);
+        let mode = FG_MODE.load(Ordering::Relaxed);
+        let pass = if mode == 2 {
+            Some(lost_bytes)
+        } else {
+            let p = self
+                .state
+                .lock()
+                .on_loss(now, sent, is_persistent_congestion, lost_bytes);
+            if mode == 1 { Some(lost_bytes) } else { p }
+        };
         if let Some(bytes) = pass {
             self.inner
                 .on_congestion_event(now, sent, is_persistent_congestion, bytes);
@@ -863,4 +875,7 @@ mod tests;
 /// Lab only: every connection's counts summed, read by the bench.
 pub(crate) static FG_COUNTS: [AtomicU64; FLOOR_COUNTS] = [const { AtomicU64::new(0) }; FLOOR_COUNTS];
 /// Lab only: no knobs in the production port.
-pub(crate) static KNOBS: [(&str, &AtomicU64); 0] = [];
+pub(crate) static FG_MODE: AtomicU64 = AtomicU64::new(0);
+/// Lab only: `LAB_FG_MODE` 0 = production, 1 = estimator runs but every loss
+/// passes whole, 2 = estimator skipped (a pure wrapper).
+pub(crate) static KNOBS: [(&str, &AtomicU64); 1] = [("MODE", &FG_MODE)];

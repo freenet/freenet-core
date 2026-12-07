@@ -262,7 +262,7 @@ fn rounds_stay_bounded_when_nothing_comes_back() {
     assert!(state.sends.len() <= super::SENDS_KEPT);
     // The bound the module doc states, in bytes: well under the per-connection
     // QUIC charge's largest terms.
-    assert!(MAX_STATE_BYTES < 512 * 1024, "{MAX_STATE_BYTES}");
+    const { assert!(MAX_STATE_BYTES < 512 * 1024) };
 }
 
 #[test]
