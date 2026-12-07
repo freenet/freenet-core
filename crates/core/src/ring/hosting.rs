@@ -79,7 +79,10 @@ pub(crate) use observation::{
 // math.
 pub(crate) use cache::disk_budget_for_clamped;
 use dashmap::DashMap;
-use disk_usage::DiskUsageTracker;
+use disk_usage::{
+    COMPILE_CACHE_PRUNE_HEADROOM_BYTES, COMPILE_CACHE_PRUNE_MIN_AGE, CompileCachePruneOutcome,
+    DiskUsageTracker, MIN_RUNTIME_COMPILE_CACHE_FLOOR_BYTES,
+};
 pub(crate) use disk_usage::{DiskBudgetExceeded, DiskUsageStats, HostingDiskPaths};
 // #5014: the wasmtime on-disk compile-cache startup sizing needs the same
 // mount-availability probe and directory walk this module already uses for
@@ -95,6 +98,84 @@ use std::time::Duration;
 use tokio::time::Instant;
 
 use crate::tracing::event_kind::{STATE_SIZE_BUCKET_COUNT, state_size_bucket};
+
+/// Number of consecutive periodic disk-budget readings required before a
+/// downward state-budget drop takes effect (~3 minutes at the 60 s sweep
+/// cadence). Upward recoveries apply immediately so freeing disk space
+/// restores hosting headroom without delay.
+pub(crate) const DISK_BUDGET_SHRINK_WINDOW: usize = 3;
+
+/// Sliding-window `max` filter that debounces downward disk-driven state-budget
+/// drops while passing initial startup sizing and upward recoveries through
+/// immediately.
+///
+/// Using `max(last N readings)` rather than a simple "consecutive drops"
+/// counter prevents a slow background free-disk drift from priming the counter
+/// so that a single transient dip triggers immediate bulk eviction.
+#[derive(Debug, Default)]
+struct DiskBudgetDebounce {
+    window: Option<[u64; DISK_BUDGET_SHRINK_WINDOW]>,
+    cursor: usize,
+    installed: u64,
+}
+
+impl DiskBudgetDebounce {
+    fn observe(&mut self, proposed: u64) -> u64 {
+        match &mut self.window {
+            None => {
+                self.window = Some([proposed; DISK_BUDGET_SHRINK_WINDOW]);
+                self.cursor = 0;
+                self.installed = proposed;
+                proposed
+            }
+            Some(w) => {
+                if proposed >= self.installed {
+                    *w = [proposed; DISK_BUDGET_SHRINK_WINDOW];
+                    self.cursor = 0;
+                    self.installed = proposed;
+                    proposed
+                } else {
+                    w[self.cursor] = proposed;
+                    self.cursor = (self.cursor + 1) % DISK_BUDGET_SHRINK_WINDOW;
+                    let debounced = w
+                        .iter()
+                        .copied()
+                        .max()
+                        .unwrap_or(proposed)
+                        .min(self.installed);
+                    self.installed = debounced;
+                    debounced
+                }
+            }
+        }
+    }
+
+    fn peek_if_observed(&self, proposed: u64) -> u64 {
+        let Some(mut w) = self.window else {
+            return proposed;
+        };
+        if proposed >= self.installed {
+            return proposed;
+        }
+        w[self.cursor] = proposed;
+        w.iter()
+            .copied()
+            .max()
+            .unwrap_or(proposed)
+            .min(self.installed)
+    }
+
+    /// Raise stale pre-prune readings in the window up to `new_floor` after a
+    /// compile-cache reclamation pass frees disk space, so a transient dip
+    /// right after reclamation still receives the full confirmation window.
+    fn lift_window_floor(&mut self, new_floor: u64) {
+        if let Some(w) = &mut self.window {
+            for slot in w.iter_mut() {
+                *slot = (*slot).max(new_floor);
+            }
+        }
+    }
+}
 
 /// Current cost-eviction eligibility by state-size bucket. Class order is
 /// `[eligible_zero_demand, subscribed, recent_unsubscribed]`.
@@ -885,6 +966,11 @@ pub(crate) struct HostingManager {
     /// (#4683, admission gate live since #4702).
     disk_budget_bytes: AtomicU64,
 
+    /// Sliding-window downward debounce for the disk-derived state eviction
+    /// budget so transient host free-disk dips do not immediately bulk-evict
+    /// hosted contracts.
+    disk_budget_debounce: parking_lot::Mutex<DiskBudgetDebounce>,
+
     /// Bounded in-memory collector for per-contract eviction observations and
     /// forwarded-GET outcome observations (#6636).
     observations: parking_lot::Mutex<HostingObservations>,
@@ -956,6 +1042,7 @@ impl HostingManager {
             disk_pct_bits: AtomicU64::new(DEFAULT_HOSTING_DISK_PCT.to_bits()),
             max_hosting_disk_bytes: AtomicU64::new(DEFAULT_MAX_HOSTING_DISK_BYTES),
             disk_budget_bytes: AtomicU64::new(u64::MAX),
+            disk_budget_debounce: parking_lot::Mutex::new(DiskBudgetDebounce::default()),
             observations: parking_lot::Mutex::new(HostingObservations::new()),
             alt_retrievability: RwLock::new(estimators::AltRetrievabilityEstimator::new()),
         }
@@ -1177,14 +1264,141 @@ impl HostingManager {
 
     /// Recompute the effective hosting state-byte budget and install it via
     /// [`HostingCache::set_budget_bytes`] (#4683, #5652, #6636).
+    /// Reclaim oldest-used wasmtime compile-cache artifacts BEFORE a sustained
+    /// disk-budget drop squeezes hosted contract state (#6636 tight-disk
+    /// follow-up).
     ///
-    /// Computes the aggregate `disk_budget` and subtracts non-state disk usage
-    /// (`wasm_bytes + compile_cache_bytes`) to derive the exact disk headroom
-    /// available for contract state, closing the `#5652` dead-band where
-    /// `DiskUsageTracker::admit_state_write` could reject writes while the
-    /// state eviction budget had not yet been reached. When no explicit
-    /// `--max-hosting-storage` cap is smaller, the state budget tracks that
-    /// disk headroom directly instead of a RAM-derived 1 GiB cap.
+    /// Runs inside `offload_blocking` on the periodic maintenance tick. Only
+    /// prunes when:
+    /// 1. The disk tracker is seeded and `compile_cache_bytes` exceeds
+    ///    [`MIN_RUNTIME_COMPILE_CACHE_FLOOR_BYTES`] (32 MiB);
+    /// 2. The disk ceiling (not an explicit smaller `--max-hosting-storage`)
+    ///    is what constrains the state budget;
+    /// 3. The downward shrink is confirmed by the `DiskBudgetDebounce` window
+    ///    and would actually drop below currently hosted contract state.
+    pub(crate) fn reclaim_compile_cache_before_budget_shrink(
+        &self,
+        available: u64,
+    ) -> CompileCachePruneOutcome {
+        self.reclaim_compile_cache_before_budget_shrink_at(available, std::time::SystemTime::now())
+    }
+
+    pub(crate) fn reclaim_compile_cache_before_budget_shrink_at(
+        &self,
+        available: u64,
+        now: std::time::SystemTime,
+    ) -> CompileCachePruneOutcome {
+        let guard = self.disk_tracker.read();
+        let Some(tracker) = guard.as_ref() else {
+            return CompileCachePruneOutcome::default();
+        };
+        if !tracker.is_seeded() {
+            return CompileCachePruneOutcome::default();
+        }
+        let stats = tracker.stats();
+        if stats.compile_cache_bytes <= MIN_RUNTIME_COMPILE_CACHE_FLOOR_BYTES {
+            return CompileCachePruneOutcome::default();
+        }
+
+        let pct = f64::from_bits(self.disk_pct_bits.load(Ordering::Relaxed));
+        let cap = self.max_hosting_disk_bytes.load(Ordering::Relaxed);
+        let configured_state_cap = self.state_budget_cap_bytes.load(Ordering::Relaxed);
+        let disk_budget = disk_budget_for_clamped(
+            stats.total_bytes,
+            available,
+            pct,
+            MIN_DEFAULT_HOSTING_BUDGET_BYTES,
+            cap,
+        );
+        let non_state_disk = stats.wasm_bytes.saturating_add(stats.compile_cache_bytes);
+        let floor = cache::MIN_STATE_DISK_FLOOR_BYTES.min(disk_budget);
+        let raw_state_ceiling = disk_budget.saturating_sub(non_state_disk).max(floor);
+
+        // If an explicit operator `--max-hosting-storage` cap is smaller than
+        // the disk headroom, pruning the compile cache cannot raise `effective`.
+        if raw_state_ceiling >= configured_state_cap {
+            return CompileCachePruneOutcome::default();
+        }
+
+        let raw_effective = configured_state_cap.min(raw_state_ceiling);
+        let projected_debounced = self
+            .disk_budget_debounce
+            .lock()
+            .peek_if_observed(raw_effective);
+        let current_state = self
+            .hosting_cache
+            .read()
+            .current_bytes()
+            .max(stats.state_bytes);
+        if projected_debounced >= current_state {
+            return CompileCachePruneOutcome::default();
+        }
+
+        // Compute how much compile-cache space must be freed so hosted state
+        // fits within `disk_budget`, plus a small headroom buffer to prevent
+        // micro-pruning on successive ticks.
+        let required_total = current_state
+            .saturating_add(stats.wasm_bytes)
+            .saturating_add(stats.compile_cache_bytes);
+        let shortfall = required_total.saturating_sub(disk_budget);
+        if shortfall == 0 {
+            return CompileCachePruneOutcome::default();
+        }
+        let target_compile_cache = stats
+            .compile_cache_bytes
+            .saturating_sub(shortfall.saturating_add(COMPILE_CACHE_PRUNE_HEADROOM_BYTES))
+            .max(MIN_RUNTIME_COMPILE_CACHE_FLOOR_BYTES);
+        if stats.compile_cache_bytes <= target_compile_cache {
+            return CompileCachePruneOutcome::default();
+        }
+
+        let outcome =
+            tracker.prune_compile_cache_to(target_compile_cache, COMPILE_CACHE_PRUNE_MIN_AGE, now);
+        if outcome.bytes_freed > 0 {
+            let new_stats = tracker.stats();
+            // `used + available` is invariant when files are deleted on the
+            // same mount; project the post-prune state ceiling to lift stale
+            // pre-prune debounce slots so a transient dip right after reclaim
+            // still requires a full confirmation window.
+            let available_after = available.saturating_add(outcome.bytes_freed);
+            let new_disk_budget = disk_budget_for_clamped(
+                new_stats.total_bytes,
+                available_after,
+                pct,
+                MIN_DEFAULT_HOSTING_BUDGET_BYTES,
+                cap,
+            );
+            let new_non_state = new_stats
+                .wasm_bytes
+                .saturating_add(new_stats.compile_cache_bytes);
+            let new_floor = cache::MIN_STATE_DISK_FLOOR_BYTES.min(new_disk_budget);
+            let new_raw_effective = configured_state_cap
+                .min(new_disk_budget.saturating_sub(new_non_state).max(new_floor));
+            self.disk_budget_debounce
+                .lock()
+                .lift_window_floor(new_raw_effective);
+            tracing::info!(
+                files_removed = outcome.files_removed,
+                bytes_freed = outcome.bytes_freed,
+                skipped_recent = outcome.skipped_recent,
+                target_compile_cache_bytes = target_compile_cache,
+                new_compile_cache_bytes = new_stats.compile_cache_bytes,
+                disk_budget_bytes = new_disk_budget,
+                "Reclaimed wasmtime compile cache under sustained tight disk before shrinking state budget"
+            );
+        }
+        outcome
+    }
+
+    /// Recompute the effective hosting-cache state budget from the disk budget
+    /// and install it (#4683, #5652, #6636).
+    ///
+    /// Updates the pre-write admission ceiling (`disk_budget_bytes`) immediately
+    /// on every tick so a filling disk stops accepting new growth right away,
+    /// while debouncing downward drops of the state eviction ceiling across
+    /// [`DISK_BUDGET_SHRINK_WINDOW`] consecutive readings (3 ticks / ~3 min) so
+    /// transient host free-disk dips do not bulk-evict hosted contracts. Initial
+    /// post-seed sizing and upward recoveries apply immediately.
     pub(crate) fn recompute_effective_budget(&self, available: u64) -> Option<u64> {
         let (used, non_state_disk) = {
             let guard = self.disk_tracker.read();
@@ -1210,7 +1424,8 @@ impl HostingManager {
         // eliminating the `#5652` dead-band on all normal disks.
         let floor = cache::MIN_STATE_DISK_FLOOR_BYTES.min(disk_budget);
         let state_disk_ceiling = disk_budget.saturating_sub(non_state_disk).max(floor);
-        let effective = configured_state_cap.min(state_disk_ceiling);
+        let raw_effective = configured_state_cap.min(state_disk_ceiling);
+        let effective = self.disk_budget_debounce.lock().observe(raw_effective);
         self.hosting_cache.write().set_budget_bytes(effective);
         Some(effective)
     }
@@ -8994,6 +9209,206 @@ mod tests {
             tight_eff,
             cache::MIN_STATE_DISK_FLOOR_BYTES,
             "excess non-state disk must floor state ceiling at MIN_STATE_DISK_FLOOR_BYTES instead of 0"
+        );
+    }
+
+    /// Transient free-disk dips (1 or 2 ticks, even immediately following slow
+    /// downward drift) must not drop the installed state eviction budget, while
+    /// `disk_budget_bytes` (the pre-write admission gate) immediately reflects
+    /// the tighter disk and upward recoveries take effect immediately.
+    #[test]
+    fn downward_disk_budget_shrink_debounces_transient_dips_and_drift() {
+        const MIB: u64 = 1024 * 1024;
+        const GIB: u64 = 1024 * 1024 * 1024;
+
+        let manager = HostingManager::new(DEFAULT_MAX_HOSTING_DISK_BYTES);
+        manager.configure_disk_budget(0.5, DEFAULT_MAX_HOSTING_DISK_BYTES);
+        manager.seed_disk_tracker_for_test([(make_contract_key(1), 200 * MIB)]);
+
+        // Startup baseline: 0.5 * (200 MiB + 1800 MiB) = 1000 MiB installed immediately.
+        assert_eq!(
+            manager.recompute_effective_budget(1800 * MIB),
+            Some(1000 * MIB)
+        );
+        assert_eq!(manager.disk_budget_bytes(), 1000 * MIB);
+
+        // Two ticks of slight downward drift (990 MiB, 980 MiB) followed by a
+        // sudden 1-tick free-disk blip (0 available -> 128 MiB floor): max-of-3
+        // keeps installed budget at 990 MiB (not 128 MiB!), while admission gate
+        // tightens immediately to 128 MiB.
+        assert_eq!(
+            manager.recompute_effective_budget(1780 * MIB),
+            Some(1000 * MIB)
+        );
+        assert_eq!(
+            manager.recompute_effective_budget(1760 * MIB),
+            Some(1000 * MIB)
+        );
+        assert_eq!(manager.recompute_effective_budget(0), Some(990 * MIB));
+        assert_eq!(
+            manager.disk_budget_bytes(),
+            MIN_DEFAULT_HOSTING_BUDGET_BYTES,
+            "admission gate must tighten immediately even while eviction budget debounces"
+        );
+
+        // Upward recovery on the next tick applies immediately and resets window.
+        assert_eq!(
+            manager.recompute_effective_budget(4 * GIB),
+            Some(2 * GIB + 100 * MIB)
+        );
+
+        // Genuine sustained tight disk (3 consecutive ticks at available = 0)
+        // confirms the downward drop on the 3rd tick.
+        let high = manager.hosting_budget_bytes();
+        assert_eq!(manager.recompute_effective_budget(0), Some(high));
+        assert_eq!(manager.recompute_effective_budget(0), Some(high));
+        assert_eq!(
+            manager.recompute_effective_budget(0),
+            Some(MIN_DEFAULT_HOSTING_BUDGET_BYTES),
+            "3 consecutive low readings must confirm the downward budget shrink"
+        );
+    }
+
+    /// Under sustained tight disk where a large wasmtime compile cache squeezes
+    /// hosted state, `reclaim_compile_cache_before_budget_shrink` must prune
+    /// oldest compile-cache files first (down to >= 32 MiB floor), preserving
+    /// hosted contract state without triggering evictions.
+    #[test]
+    fn sustained_tight_disk_reclaims_compile_cache_before_squeezing_state() {
+        const MIB: u64 = 1024 * 1024;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let contracts_dir = tmp.path().join("contracts");
+        let cache_dir = tmp.path().join("wasmtime-cache");
+        let modules_dir = cache_dir.join("modules").join("wasmtime-48.0.10");
+        std::fs::create_dir_all(&contracts_dir).unwrap();
+        std::fs::create_dir_all(&modules_dir).unwrap();
+
+        let now = std::time::SystemTime::now();
+        let set_mtime = |path: &std::path::Path, t: std::time::SystemTime| {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(t)
+                .unwrap();
+        };
+
+        // 20 MiB of WASM blobs + 80 MiB of compile cache (10 x 8 MiB aged artifacts)
+        // + 80 MiB of hosted state => total 180 MiB.
+        std::fs::write(
+            contracts_dir.join("blob.wasm"),
+            vec![0u8; 20 * MIB as usize],
+        )
+        .unwrap();
+        for i in 0..10u8 {
+            let p = modules_dir.join(format!("modhash{i:02}"));
+            std::fs::write(&p, vec![i; 8 * MIB as usize]).unwrap();
+            set_mtime(
+                &p,
+                now - std::time::Duration::from_secs(3600 - u64::from(i) * 60),
+            );
+        }
+
+        let manager = HostingManager::new(DEFAULT_MAX_HOSTING_DISK_BYTES);
+        manager.configure_disk_budget(0.5, DEFAULT_MAX_HOSTING_DISK_BYTES);
+        manager.configure_disk_tracker(HostingDiskPaths {
+            contracts_dir,
+            wasmtime_cache_dir: cache_dir,
+            db_dir: tmp.path().join("db"),
+            webapp_cache_dir: tmp.path().join("webapp"),
+        });
+        let k1 = make_contract_key(1);
+        manager.record_contract_access(k1, 80 * MIB, AccessType::Put, HostingCause::Other);
+        manager.seed_configured_disk_tracker_for_test([(k1, 80 * MIB)]);
+
+        // Initial roomy disk: available = 820 MiB -> disk_budget = 500 MiB -> state_ceiling = 400 MiB.
+        let initial = manager.recompute_effective_budget(820 * MIB).unwrap();
+        assert_eq!(initial, 400 * MIB);
+
+        // Disk tightens: available = 100 MiB -> disk_budget = 0.5 * (180 + 100) = 140 MiB.
+        // Without reclaiming compile cache (80 MiB) + wasm (20 MiB) = 100 MiB,
+        // state ceiling would drop to 40 MiB (< 80 MiB hosted state, forcing eviction!).
+        // Ticks 1 and 2 are inside the debounce window: neither cache nor state is touched.
+        for _ in 0..2 {
+            let pruned = manager.reclaim_compile_cache_before_budget_shrink_at(100 * MIB, now);
+            assert_eq!(
+                pruned.files_removed, 0,
+                "transient ticks must not prune cache"
+            );
+            assert_eq!(manager.recompute_effective_budget(100 * MIB), Some(initial));
+        }
+
+        // Tick 3 confirms sustained tight disk: compile cache is reclaimed FIRST
+        // down to the 32 MiB floor (freeing 48 MiB of oldest artifacts), raising
+        // state ceiling from 40 MiB to 140 - (20 + 32) = 88 MiB >= 80 MiB hosted state!
+        let pruned = manager.reclaim_compile_cache_before_budget_shrink_at(100 * MIB, now);
+        assert!(
+            pruned.files_removed > 0 && pruned.bytes_freed >= 40 * MIB,
+            "confirmed tight disk must reclaim compile cache first, got {pruned:?}"
+        );
+        let post_stats = manager.disk_usage_stats().unwrap();
+        assert!(
+            post_stats.compile_cache_bytes >= MIN_RUNTIME_COMPILE_CACHE_FLOOR_BYTES,
+            "runtime reclaim must preserve the 32 MiB compile-cache floor, got {}",
+            post_stats.compile_cache_bytes
+        );
+
+        // `used + available` stays invariant after freeing `bytes_freed` on the mount.
+        let post_eff = manager
+            .recompute_effective_budget(100 * MIB + pruned.bytes_freed)
+            .unwrap();
+        assert!(
+            post_eff >= 80 * MIB,
+            "after compile-cache reclaim, hosted state (80 MiB) must fit without eviction, got {post_eff}"
+        );
+        let swept = manager.sweep_expired_hosting_unified(&ContractCostSnapshot::default(), None);
+        assert!(
+            swept.expired.is_empty(),
+            "zero hosted contracts should be evicted after compile-cache reclaim"
+        );
+    }
+
+    /// An explicit small `--max-hosting-storage` cap must never cause runtime
+    /// compile-cache pruning when the underlying disk itself has headroom.
+    #[test]
+    fn explicit_small_state_cap_never_prunes_compile_cache() {
+        const MIB: u64 = 1024 * 1024;
+        const GIB: u64 = 1024 * 1024 * 1024;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let cache_dir = tmp.path().join("wasmtime-cache");
+        let modules_dir = cache_dir.join("modules").join("wasmtime-48.0.10");
+        std::fs::create_dir_all(&modules_dir).unwrap();
+        let now = std::time::SystemTime::now();
+        for i in 0..6u8 {
+            let p = modules_dir.join(format!("capmod{i:02}"));
+            std::fs::write(&p, vec![i; 8 * MIB as usize]).unwrap();
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&p)
+                .unwrap()
+                .set_modified(now - std::time::Duration::from_secs(3600))
+                .unwrap();
+        }
+
+        // Explicit 32 MiB state cap on a roomy disk (10 GiB free).
+        let manager = HostingManager::new(32 * MIB);
+        manager.configure_disk_budget(0.5, DEFAULT_MAX_HOSTING_DISK_BYTES);
+        manager.configure_disk_tracker(HostingDiskPaths {
+            contracts_dir: tmp.path().join("contracts"),
+            wasmtime_cache_dir: cache_dir,
+            db_dir: tmp.path().join("db"),
+            webapp_cache_dir: tmp.path().join("webapp"),
+        });
+        let k1 = make_contract_key(9);
+        manager.record_contract_access(k1, 64 * MIB, AccessType::Put, HostingCause::Other);
+        manager.seed_configured_disk_tracker_for_test([(k1, 64 * MIB)]);
+
+        let pruned = manager.reclaim_compile_cache_before_budget_shrink_at(10 * GIB, now);
+        assert_eq!(
+            pruned.files_removed, 0,
+            "explicit --max-hosting-storage cap must not trigger compile-cache pruning"
         );
     }
 

@@ -3647,6 +3647,16 @@ mod tests {
                 "DelegateContextCache constructor wrapping delegate_context_budget_for, \
                  which is already summed",
             ),
+            (
+                "MIN_RUNTIME_COMPILE_CACHE_FLOOR_BYTES",
+                "on-disk wasmtime compile-cache retention floor during tight-disk reclamation \
+                 (ring::hosting::disk_usage), disk cache threshold, not resident memory",
+            ),
+            (
+                "COMPILE_CACHE_PRUNE_HEADROOM_BYTES",
+                "on-disk hysteresis headroom trimmed when reclaiming the wasmtime compile cache \
+                 under sustained tight disk (ring::hosting::disk_usage), not resident memory",
+            ),
         ];
 
         // WHAT THE SUM ACTUALLY CONSUMED, not what its source text mentions.

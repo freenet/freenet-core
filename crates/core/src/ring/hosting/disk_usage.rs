@@ -78,12 +78,41 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, SystemTime};
 
 use freenet_stdlib::prelude::ContractKey;
 use parking_lot::Mutex;
 
 use crate::tracing::event_kind::{STATE_SIZE_BUCKET_COUNT, state_size_bucket};
 use crate::wasm_runtime::MAX_STATE_SIZE;
+
+/// Minimum on-disk wasmtime compile-cache footprint retained during runtime
+/// tight-disk reclamation (32 MiB, matching `MIN_WASMTIME_CACHE_SIZE_BYTES_FOR_DISK`
+/// from #5014). Keeps the hottest compiled modules warm on disk so a tight-disk
+/// peer avoids a Cranelift recompile CPU storm.
+pub(crate) const MIN_RUNTIME_COMPILE_CACHE_FLOOR_BYTES: u64 = 32 * 1024 * 1024;
+
+/// Minimum age since last cache hit/write before a compile-cache artifact is
+/// eligible for runtime tight-disk pruning (5 minutes). Protects actively-used
+/// modules from recompile/delete thrashing.
+pub(crate) const COMPILE_CACHE_PRUNE_MIN_AGE: Duration = Duration::from_secs(5 * 60);
+
+/// Extra headroom trimmed when reclaiming the compile cache under sustained
+/// disk pressure (16 MiB) so successive 60 s ticks do not micro-prune one file
+/// at a time.
+pub(crate) const COMPILE_CACHE_PRUNE_HEADROOM_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Summary of one runtime compile-cache reclamation pass.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CompileCachePruneOutcome {
+    /// Number of compiled module artifact files removed.
+    pub files_removed: u64,
+    /// Total bytes removed (module artifacts plus companion `.stats` files).
+    pub bytes_freed: u64,
+    /// Number of artifacts skipped because they were touched within `min_age`
+    /// (or carried a future-skewed timestamp).
+    pub skipped_recent: u64,
+}
 
 /// A pre-write admission check rejected a state/code write because it would
 /// push aggregate on-disk usage past the disk budget (#4683, admission gate live
@@ -722,6 +751,157 @@ impl DiskUsageTracker {
     pub(crate) fn refresh_compile_cache(&self) {
         self.compile_cache_bytes
             .store(du_walk(&self.paths.wasmtime_cache_dir), Ordering::Relaxed);
+    }
+
+    /// Reclaim oldest-used wasmtime compile-cache artifacts under
+    /// `<wasmtime_cache_dir>/modules/<compiler_dir>/` until the cache fits
+    /// within `target_bytes` (or no eligible artifacts remain).
+    ///
+    /// Safety invariants matching `wasmtime-internal-cache`:
+    /// - Only touches regular files (checked via `symlink_metadata`, never
+    ///   following symlinks) two levels under `modules/<compiler_dir>/`.
+    /// - Never touches `.cleanup.wip-*`, `*.wip-*` in-flight atomic writes,
+    ///   dotfiles, or directories.
+    /// - Ranks LRU using `max(mod_mtime, stats_mtime)` because wasmtime bumps
+    ///   `<hash>.stats` on every cache hit while leaving `<hash>`'s mtime at
+    ///   compile time.
+    /// - Skips artifacts touched within `min_age` of `now` (and future-skewed
+    ///   timestamps) to prevent recompile thrashing.
+    /// - Deletes `<hash>` BEFORE its companion `<hash>.stats`; if removing
+    ///   `<hash>` fails (for example a Windows sharing violation or concurrent
+    ///   removal), `.stats` is left intact and the pass continues best-effort.
+    /// - Refreshes `compile_cache_bytes` via `refresh_compile_cache()` whenever
+    ///   any artifact was removed.
+    pub(crate) fn prune_compile_cache_to(
+        &self,
+        target_bytes: u64,
+        min_age: Duration,
+        now: SystemTime,
+    ) -> CompileCachePruneOutcome {
+        let current = self.compile_cache_bytes.load(Ordering::Relaxed);
+        let bytes_to_free = current.saturating_sub(target_bytes);
+        if bytes_to_free == 0 {
+            return CompileCachePruneOutcome::default();
+        }
+
+        let modules_dir = self.paths.wasmtime_cache_dir.join("modules");
+        let Ok(compiler_dirs) = std::fs::read_dir(&modules_dir) else {
+            return CompileCachePruneOutcome::default();
+        };
+
+        struct ArtifactEntry {
+            last_used: SystemTime,
+            mod_path: PathBuf,
+            mod_size: u64,
+            stats_path: Option<(PathBuf, u64)>,
+        }
+
+        let mut eligible: Vec<ArtifactEntry> = Vec::new();
+        let mut skipped_recent = 0u64;
+
+        for compiler_entry in compiler_dirs.flatten() {
+            let compiler_path = compiler_entry.path();
+            let Ok(compiler_meta) = std::fs::symlink_metadata(&compiler_path) else {
+                continue;
+            };
+            if !compiler_meta.file_type().is_dir() {
+                continue;
+            }
+            let Ok(files) = std::fs::read_dir(&compiler_path) else {
+                continue;
+            };
+
+            let mut mods: HashMap<String, (PathBuf, u64, SystemTime)> = HashMap::new();
+            let mut stats: HashMap<String, (PathBuf, u64, SystemTime)> = HashMap::new();
+
+            for entry in files.flatten() {
+                let path = entry.path();
+                let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                if name.starts_with('.') || name.contains(".wip-") {
+                    continue;
+                }
+                let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                    continue;
+                };
+                if !meta.file_type().is_file() {
+                    continue;
+                }
+                let Ok(mtime) = meta.modified() else {
+                    continue;
+                };
+                let size = meta.len();
+
+                if let Some(stem) = name.strip_suffix(".stats") {
+                    if !stem.is_empty() && !stem.contains('.') {
+                        stats.insert(stem.to_string(), (path, size, mtime));
+                    }
+                } else if !name.contains('.') {
+                    mods.insert(name.to_string(), (path, size, mtime));
+                }
+            }
+
+            for (stem, (mod_path, mod_size, mod_mtime)) in mods {
+                let (last_used, stats_path) = match stats.remove(&stem) {
+                    Some((sp, s_size, s_mtime)) => (mod_mtime.max(s_mtime), Some((sp, s_size))),
+                    None => (mod_mtime, None),
+                };
+                // Skip artifacts touched within `min_age` (and future-skewed
+                // timestamps where `duration_since` returns `Err`).
+                let old_enough = now
+                    .duration_since(last_used)
+                    .is_ok_and(|age| age >= min_age);
+                if !old_enough {
+                    skipped_recent = skipped_recent.saturating_add(1);
+                    continue;
+                }
+                eligible.push(ArtifactEntry {
+                    last_used,
+                    mod_path,
+                    mod_size,
+                    stats_path,
+                });
+            }
+        }
+
+        eligible.sort_by(|a, b| {
+            a.last_used
+                .cmp(&b.last_used)
+                .then_with(|| a.mod_path.cmp(&b.mod_path))
+        });
+
+        let mut outcome = CompileCachePruneOutcome {
+            skipped_recent,
+            ..CompileCachePruneOutcome::default()
+        };
+
+        for entry in eligible {
+            if outcome.bytes_freed >= bytes_to_free {
+                break;
+            }
+            if let Err(err) = std::fs::remove_file(&entry.mod_path) {
+                tracing::debug!(
+                    path = %entry.mod_path.display(),
+                    %err,
+                    "skipping compile-cache artifact that could not be removed"
+                );
+                continue;
+            }
+            outcome.files_removed = outcome.files_removed.saturating_add(1);
+            outcome.bytes_freed = outcome.bytes_freed.saturating_add(entry.mod_size);
+            if let Some((stats_path, stats_size)) = entry.stats_path
+                && std::fs::remove_file(&stats_path).is_ok()
+            {
+                outcome.bytes_freed = outcome.bytes_freed.saturating_add(stats_size);
+            }
+        }
+
+        if outcome.files_removed > 0 {
+            self.refresh_compile_cache();
+        }
+
+        outcome
     }
 
     /// Store the result of one walk of a REPORTED directory, distinguishing
@@ -2064,5 +2244,120 @@ mod tests {
         );
         #[cfg(not(unix))]
         let _ = missing;
+    }
+
+    #[test]
+    fn prune_compile_cache_respects_stats_mtime_min_age_locks_and_subdirs() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("wasmtime-cache");
+        let old_ver = cache.join("modules").join("wasmtime-47.0.3");
+        let cur_ver = cache.join("modules").join("wasmtime-48.0.10");
+        std::fs::create_dir_all(&old_ver).unwrap();
+        std::fs::create_dir_all(&cur_ver).unwrap();
+
+        let now = SystemTime::now();
+        let set_mtime = |path: &Path, t: SystemTime| {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(t)
+                .unwrap();
+        };
+
+        // Top-level cleanup lock and in-flight .wip file must never be touched.
+        let root_lock = cache.join(".cleanup.wip-1234");
+        std::fs::write(&root_lock, vec![0u8; 1024]).unwrap();
+        set_mtime(&root_lock, now - Duration::from_secs(7200));
+
+        let wip_file = cur_ver.join("inflightmod.wip-1234-1");
+        std::fs::write(&wip_file, vec![0u8; 4096]).unwrap();
+        set_mtime(&wip_file, now - Duration::from_secs(7200));
+
+        // Artifact 1 (old compiler dir, 2h old, 4 KiB): oldest, must be pruned first.
+        let art_old_ver = old_ver.join("oldverhash");
+        let art_old_ver_stats = old_ver.join("oldverhash.stats");
+        std::fs::write(&art_old_ver, vec![1u8; 4096]).unwrap();
+        std::fs::write(&art_old_ver_stats, vec![1u8; 37]).unwrap();
+        set_mtime(&art_old_ver, now - Duration::from_secs(7200));
+        set_mtime(&art_old_ver_stats, now - Duration::from_secs(7200));
+
+        // Artifact 2 (current dir, created 2h ago, .stats hit 1 min ago): HOT via .stats!
+        // Must be skipped by min_age (5 min) despite old artifact mtime.
+        let art_hot = cur_ver.join("hothash");
+        let art_hot_stats = cur_ver.join("hothash.stats");
+        std::fs::write(&art_hot, vec![2u8; 4096]).unwrap();
+        std::fs::write(&art_hot_stats, vec![2u8; 37]).unwrap();
+        set_mtime(&art_hot, now - Duration::from_secs(7200));
+        set_mtime(&art_hot_stats, now - Duration::from_secs(60));
+
+        // Artifact 3 (current dir, 1h old, 4 KiB): second-oldest eligible.
+        let art_mid = cur_ver.join("midhash");
+        let art_mid_stats = cur_ver.join("midhash.stats");
+        std::fs::write(&art_mid, vec![3u8; 4096]).unwrap();
+        std::fs::write(&art_mid_stats, vec![3u8; 37]).unwrap();
+        set_mtime(&art_mid, now - Duration::from_secs(3600));
+        set_mtime(&art_mid_stats, now - Duration::from_secs(3600));
+
+        // Artifact 4 (current dir, 20m old, 4 KiB): youngest eligible, should remain once target met.
+        let art_keep = cur_ver.join("keephash");
+        std::fs::write(&art_keep, vec![4u8; 4096]).unwrap();
+        set_mtime(&art_keep, now - Duration::from_secs(1200));
+
+        // Artifact 5 (future-skewed timestamp): treated as recent, never deleted.
+        let art_future = cur_ver.join("futurehash");
+        std::fs::write(&art_future, vec![5u8; 4096]).unwrap();
+        set_mtime(&art_future, now + Duration::from_secs(3600));
+
+        let tracker = DiskUsageTracker::new(HostingDiskPaths {
+            contracts_dir: dir.path().join("contracts"),
+            wasmtime_cache_dir: cache.clone(),
+            db_dir: dir.path().join("db"),
+            webapp_cache_dir: dir.path().join("webapp"),
+        });
+        tracker.seed(std::iter::empty());
+        let before = tracker.stats().compile_cache_bytes;
+        assert!(before >= 5 * 4096 + 4096 + 1024);
+
+        // Request freeing 6 KiB: must delete art_old_ver (4096+37) and art_mid (4096+37),
+        // stopping before art_keep, and never deleting art_hot, art_future, root_lock, or wip_file.
+        let target = before - 6000;
+        let outcome = tracker.prune_compile_cache_to(target, COMPILE_CACHE_PRUNE_MIN_AGE, now);
+        assert_eq!(outcome.files_removed, 2);
+        assert_eq!(
+            outcome.skipped_recent, 2,
+            "hot (.stats) and future artifacts skipped"
+        );
+        assert!(outcome.bytes_freed >= 8192);
+
+        assert!(!art_old_ver.exists(), "oldest compiler-dir artifact pruned");
+        assert!(!art_old_ver_stats.exists(), "companion .stats removed");
+        assert!(!art_mid.exists(), "second-oldest artifact pruned");
+        assert!(!art_mid_stats.exists(), "second companion .stats removed");
+        assert!(
+            art_hot.exists(),
+            "hot artifact via recent .stats must be preserved"
+        );
+        assert!(art_hot_stats.exists());
+        assert!(
+            art_keep.exists(),
+            "younger artifact kept once target satisfied"
+        );
+        assert!(
+            art_future.exists(),
+            "future-skewed artifact must not be pruned"
+        );
+        assert!(
+            root_lock.exists(),
+            ".cleanup.wip-* lock must never be deleted"
+        );
+        assert!(
+            wip_file.exists(),
+            "in-flight .wip-* file must never be deleted"
+        );
+        assert!(
+            tracker.stats().compile_cache_bytes <= target,
+            "tracker compile_cache_bytes must refresh immediately after prune"
+        );
     }
 }

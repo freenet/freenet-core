@@ -3836,10 +3836,15 @@ impl Ring {
             // resumed depended on OS scheduling and one seed gave different
             // results from run to run (#6123).
             let ring_for_disk = ring.clone();
+            let available_before =
+                Self::sweep_free_space_bytes(|| ring.hosting_manager.disk_available_bytes());
             if let Err(err) = crate::util::blocking::offload_blocking(move || {
                 #[cfg(feature = "redb")]
                 ring_for_disk.hosting_manager.seed_disk_tracker_if_absent();
                 ring_for_disk.hosting_manager.refresh_disk_usage();
+                ring_for_disk
+                    .hosting_manager
+                    .reclaim_compile_cache_before_budget_shrink(available_before);
             })
             .await
             {
@@ -3848,16 +3853,13 @@ impl Ring {
                 tracing::warn!(%err, "disk-usage accounting maintenance task failed");
             }
 
-            // Eviction floor (#4683, PR 2): recompute
-            // `effective = min(ram_budget, disk_budget)` and install it as the
-            // hosting-cache budget so the next `evict_over_budget` sheds state
-            // down to the tighter of the two resource floors. The free-space read
-            // is the determinism seam — production reads the data-dir mount; a
-            // failed read falls back to `u64::MAX`, which makes the disk budget
-            // clamp to its cap (degrade to "cap only", never to zero). The
-            // du-walks above already ran OUTSIDE any cache lock (in the blocking
-            // task); only the O(1) `set_budget_bytes` inside
-            // `recompute_effective_budget` takes the cache write lock.
+            // Eviction floor (#4683, PR 2): recompute the disk-derived state
+            // ceiling and install it (with downward shrink debounce) as the
+            // hosting-cache budget. Re-read free space after any compile-cache
+            // reclamation above so `used + available` stays invariant on the
+            // same tick. The free-space read is the determinism seam: production
+            // reads the data-dir mount; a failed read falls back to `u64::MAX`,
+            // which clamps to the configured cap.
             let available =
                 Self::sweep_free_space_bytes(|| ring.hosting_manager.disk_available_bytes());
             ring.hosting_manager.recompute_effective_budget(available);
