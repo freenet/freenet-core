@@ -1,0 +1,60 @@
+# TEMPORARY, never to be merged: reproduce #6692 on a throwaway branch.
+name: repro-macos-e2e-6692
+on:
+  pull_request:
+jobs:
+  repro:
+    if: github.head_ref == 'repro/macos-e2e-6692'
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+    runs-on: macos-latest
+    timeout-minutes: 90
+    env:
+      RUST_LOG: error
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
+      RUST_MIN_STACK: 268435456
+      FREENET_GIT_IS_DIRTY: "1"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.95.0
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: false
+          key: ci-${{ hashFiles('.github/workflows/ci-cache-warm.yml') }}
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+          fallback: none
+      - run: cargo build --locked -p freenet --bin freenet
+      # Same preceding steps as ci.yml's macos_unit, in case one leaves state behind.
+      - run: cargo nextest run -p freenet --bin freenet --profile ci -E 'test(commands::service) | test(commands::url_handler) | test(commands::open_link)'
+      - run: cargo nextest run -p freenet --profile ci --test graceful_shutdown_exit_code
+      - run: cargo nextest run -p freenet --profile ci --test url_scheme_handler
+      - name: e2e, repeated
+        run: |
+          cargo build --locked -p freenet --bin freenet
+          pass=0; failn=0
+          for i in 1 2 3 4 5 6; do
+            echo "=================== ITERATION $i ==================="
+            if [ "$i" -gt 1 ]; then
+              # Make this a fresh first launch, as on a new runner.
+              pkill -f 'Freenet.app/Contents/MacOS/freenet-bin' || true
+              sleep 2
+              launchctl bootout "gui/$(id -u)/org.freenet.Freenet" 2>/dev/null || true
+              rm -f "$HOME/Library/LaunchAgents/org.freenet.Freenet.plist"
+              rm -rf "$HOME/Library/Application Support/freenet" "$HOME/Library/Logs/freenet"
+              sleep 3
+            fi
+            if scripts/macos-url-scheme-e2e.sh target/debug/freenet; then
+              pass=$((pass+1)); echo "ITERATION $i PASS"
+            else
+              failn=$((failn+1)); echo "ITERATION $i FAIL"
+            fi
+          done
+          echo "SUMMARY shard=${{ matrix.shard }} pass=$pass fail=$failn"
+          [ "$failn" -eq 0 ]
