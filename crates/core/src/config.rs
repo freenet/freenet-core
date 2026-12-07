@@ -259,10 +259,10 @@ pub struct ConfigArgs {
     /// (a module is skipped when another dry-run check is running or memory is
     /// short); no outcome changes. `enforce` refuses what the check refuses.
     /// Delegate code is covered in `enforce` only on a node run with
-    /// `--hosted-mode`. `enforce` needs a systemd `MemoryMax` of at least 4 GiB
-    /// (or none): on a smaller limit the node cannot spare a worker beside its
-    /// own memory, the startup check marks isolation degraded, and compiles are
-    /// not checked. Linux only; other platforms ignore it.
+    /// `--hosted-mode`. `enforce` needs a service memory limit of about 2.34 GiB
+    /// or more (or none): on a smaller limit the node cannot spare a worker
+    /// beside its own memory, the startup check marks isolation degraded, and
+    /// compiles are not checked. Linux only; other platforms ignore it.
     #[arg(long, env = "FREENET_COMPILE_ISOLATION", value_enum)]
     pub compile_isolation: Option<CompileIsolationMode>,
 

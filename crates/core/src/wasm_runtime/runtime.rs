@@ -46,7 +46,7 @@ use super::ModuleCache;
 /// retained one copy of identical machine code per PARAMETER SET: a measured
 /// ~17x duplication on a production gateway (3,746 cached modules for 215
 /// distinct `.wasm` files), which is issue #5268's largest single contributor to
-/// peers being OOM-killed at the shipped 2 GiB `MemoryMax`. The source-bytes
+/// peers being OOM-killed at the 2 GiB `MemoryMax` service units then set. The source-bytes
 /// cache one layer down (`ContractStore::contract_cache`) already keys this way.
 pub(crate) type SharedModuleCache<K> = Arc<Mutex<ModuleCache<K, <Engine as WasmEngine>::Module>>>;
 

@@ -1585,9 +1585,10 @@ type SharedClientCounts = Arc<dashmap::DashMap<ClientId, usize>>;
 //
 // Both per-executor budgets are derived from a pool size that comes from CPU
 // count — which `MemoryMax` does not constrain. So the RAM-scaled clamps alone were not
-// a bound on what the node commits: a 20-core laptop inside the shipped 2 GiB
-// cgroup got 16 workers × (32 MiB summary + 64 MiB delta) = 1.5 GiB of declared
-// ceiling out of a 2 GiB limit, and no code anywhere composed the two (#5268
+// a bound on what the node commits: a 20-core laptop inside the 2 GiB cgroup
+// that service units then shipped got 16 workers × (32 MiB summary + 64 MiB
+// delta) = 1.5 GiB of declared ceiling out of a 2 GiB limit, and no code
+// anywhere composed the two (#5268
 // defect 3). Each budget is therefore additionally capped by its share of
 // `per_executor_cache_envelope_bytes`, the node-wide envelope divided by the pool
 // size. That cap binds only on memory-constrained many-core hosts; a single-worker
@@ -2423,8 +2424,8 @@ mod tests {
 
     /// The per-executor byte budgets stay within their documented clamps, and the
     /// aggregate of EVERY declared cache ceiling stays a safe fraction of the
-    /// node's memory — on a production gateway AND on a peer running under the
-    /// shipped 2 GiB `MemoryMax`.
+    /// node's memory — on a production gateway AND on a peer running under a
+    /// 2 GiB `MemoryMax` (older service units, and small hosts).
     ///
     /// REGRESSION (issue #5268 defect 3): this test previously modelled only a
     /// 7600 MiB gateway and multiplied the per-executor budgets by a hardcoded
@@ -2452,7 +2453,8 @@ mod tests {
         // Worst case is the MAXIMUM pool size, because every per-executor budget
         // is multiplied by it.
         const MAX_POOL_SIZE: usize = 16;
-        // The shipped systemd `MemoryMax=2G`, which 87.5% of peers report.
+        // A 2 GiB systemd `MemoryMax`: the value older service units set (87.5%
+        // of peers reported it) and the floor small hosts still get.
         let peer_limit: usize = 2 * 1024 * 1024 * 1024;
         // Reference gateway RAM (7600 MiB ≈ 7.42 GiB; 7_600 * 1024 * 1024 is
         // 7600 MiB, not 7.6 GiB).

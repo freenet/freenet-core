@@ -765,8 +765,8 @@ const STORE_ARENA_MAX_BYTES: usize = 256 * 1024 * 1024;
 /// with `set_store_arena_budget_bytes`), set aside from the envelope first.
 /// The memory limit comes from
 /// [`read_total_ram_bytes`](crate::wasm_runtime::read_total_ram_bytes), which
-/// already resolves `min(MemTotal, cgroup limit)` and so honours the shipped
-/// `MemoryMax=2G`. A 2 GiB peer with 16 workers resolves to 15 MiB per Store
+/// already resolves `min(MemTotal, cgroup limit)` and so honours the service
+/// unit's `MemoryMax`. A 2 GiB peer with 16 workers resolves to 15 MiB per Store
 /// (240 MiB node-wide, plus the delegate executor's 16 MiB) from the
 /// RAM-scaled share; an unconstrained gateway
 /// saturates at [`STORE_ARENA_MAX_BYTES`].
@@ -9254,8 +9254,8 @@ mod tests {
     /// The arena budget must be derived from the memory the node may use divided
     /// by the number of pool Stores (one per pool worker, after the delegate
     /// executor's fixed share), not from a constant — and
-    /// must land at its floor for the shape that OOMs today: a 2 GiB `MemoryMax`
-    /// on a many-core box.
+    /// must land at its floor for the shape that OOMed under older service
+    /// units: a 2 GiB `MemoryMax` on a many-core box.
     #[test]
     fn arena_budget_is_memory_derived_and_pool_divided() {
         let budget = store_arena_budget_bytes();

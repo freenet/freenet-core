@@ -4432,12 +4432,60 @@ mod tests {
                 }
             );
             // Hand-edited unit: sidecar still records the previous template.
-            let edited = previous.replace("MemoryMax=2G", "MemoryMax=4G");
+            // MemoryMax is per host; 1G is a value the template never renders.
+            let memory_max = previous
+                .lines()
+                .find(|l| l.starts_with("MemoryMax="))
+                .expect("the unit sets MemoryMax");
+            let edited = previous.replace(memory_max, "MemoryMax=1G");
             assert_ne!(edited, previous);
             assert_eq!(
                 decide_wrapper_action(&new_unit, Some(&edited), Some(&previous_hash)),
                 WrapperAction::UserModified {
                     on_disk_hash: wrapper_content_hash(&edited)
+                }
+            );
+        }
+    }
+
+    /// A unit installed when this host rendered `MemoryMax=2048M`, with a
+    /// matching sidecar, is ours and stale once the template renders a larger
+    /// value: it is rewritten (WriteOurs), never treated as hand-edited, for
+    /// both the user and the system unit.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_unit_with_the_old_memory_max_is_rewritten_with_the_new_one() {
+        use super::super::service::{
+            generate_system_service_file_with_memory_max,
+            generate_user_service_file_with_memory_max,
+        };
+        use std::path::PathBuf;
+        let binary = PathBuf::from("/usr/local/bin/freenet");
+        let log_dir = PathBuf::from("/home/u/.local/state/freenet");
+        let home = PathBuf::from("/home/svc");
+        let render = |memory_max: &str| {
+            [
+                generate_user_service_file_with_memory_max(&binary, &log_dir, memory_max),
+                generate_system_service_file_with_memory_max(
+                    &binary, &log_dir, "svc", &home, memory_max,
+                ),
+            ]
+        };
+        for (old, new) in render("2048M").into_iter().zip(render("3072M")) {
+            assert!(old.contains("\nMemoryMax=2048M\n"));
+            assert!(new.contains("\nMemoryMax=3072M\n"));
+            let old_hash = wrapper_content_hash(&old);
+            assert_eq!(
+                decide_wrapper_action(&new, Some(&old), Some(&old_hash)),
+                WrapperAction::WriteOurs {
+                    new_hash: wrapper_content_hash(&new)
+                }
+            );
+            // Same host, same value: nothing to do.
+            assert_eq!(
+                decide_wrapper_action(&new, Some(&new), Some(&wrapper_content_hash(&new))),
+                WrapperAction::UpToDate {
+                    backfill_sidecar: None
                 }
             );
         }

@@ -46,8 +46,12 @@ mod process {
     const MIB: u64 = 1 << 20;
     const GIB: u64 = 1 << 30;
 
-    /// The node status flag is one process-wide value; tests that set it and
-    /// read it back take this lock so they do not see each other's writes.
+    /// The node status flags (degraded, refusing-for-memory) are process-wide
+    /// values; tests that set them and read them back take this lock so they
+    /// do not see each other's writes. So must every test that can SET either
+    /// flag without reading it: a test whose probe fails (degraded), and a
+    /// test that runs out of headroom (refusing-for-memory). One that did not
+    /// let a concurrent reader see the flag set.
     static STATUS_FLAG: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     fn engine_id() -> u64 {
@@ -716,6 +720,7 @@ mod process {
     /// that is a probe failure, not a node that refuses every new contract.
     #[test]
     fn too_little_memory_at_the_probe_is_a_probe_failure() {
+        let _status = STATUS_FLAG.lock().unwrap_or_else(|e| e.into_inner());
         let (i, metrics) = iso_on(
             CompileIsolationMode::Enforce,
             false,
@@ -1080,6 +1085,7 @@ mod process {
             "not the module's fault"
         );
         // Such a worker also fails the startup probe: isolation is off, loudly.
+        let _status = STATUS_FLAG.lock().unwrap_or_else(|e| e.into_inner());
         i.probe();
         assert!(i.is_degraded());
     }
@@ -1196,6 +1202,7 @@ mod process {
     /// transient refusal and nothing is reserved, for a module of any size.
     #[test]
     fn insufficient_headroom_for_an_accepted_module_is_busy_and_reserves_nothing() {
+        let _status = STATUS_FLAG.lock().unwrap_or_else(|e| e.into_inner());
         let rss = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let rss2 = rss.clone();
         let (i, m) = iso_on(
@@ -1243,6 +1250,7 @@ mod process {
     /// compiled beside the node: a transient refusal, as for a worker.
     #[test]
     fn a_large_accepted_module_is_refused_transiently_when_memory_is_gone() {
+        let _status = STATUS_FLAG.lock().unwrap_or_else(|e| e.into_inner());
         let rss = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let rss2 = rss.clone();
         let (i, _) = iso_on(
