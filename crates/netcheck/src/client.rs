@@ -3,7 +3,7 @@
 
 use std::time::{Duration, Instant};
 
-use anyhow::{Result, anyhow, bail, ensure};
+use anyhow::{Result, anyhow, bail};
 use freenet_stdlib::client_api::{
     ClientError, ClientRequest, ContractError, ContractRequest, ContractResponse, ErrorKind,
     HostResponse, NodeDiagnosticsConfig, NodeQuery, QueryResponse, RequestError, WebApi,
@@ -486,56 +486,112 @@ pub struct Joined {
 /// One ring connection is the minimum bar, not proof of a well-joined peer:
 /// it may be the bootstrap gateway itself, accepted as a neighbour. The
 /// returned addresses (the report's `ephemeral_peers`) say which.
-pub async fn wait_for_ring_join(client: &mut WebApi, timeout: Duration) -> Result<Joined> {
+pub async fn wait_for_ring_join(
+    client: &mut WebApi,
+    timeout: Duration,
+) -> Result<Joined, NotJoined> {
     let deadline = Instant::now() + timeout;
+    // The getter's own address, from the last poll that reported one. The
+    // node learns it from the gateway handshake, before and regardless of a
+    // ring join, so a failed join can still say where the getter was.
+    let (mut own_addr, mut own_location) = (None, None);
     loop {
-        client.send(ring_connections_query()).await?;
-        let last_seen = match tokio::time::timeout(Duration::from_secs(5), client.recv()).await {
-            Ok(Ok(HostResponse::QueryResponse(QueryResponse::NodeDiagnostics(diag)))) => {
-                let peers = diag.network_info.map(|n| n.connected_peers);
-                if let Some(peers) = peers.filter(|p| !p.is_empty()) {
-                    let addrs: Vec<String> = peers.into_iter().map(|(_, addr)| addr).collect();
-                    let (own_addr, own_location) = diag
-                        .node_info
-                        .map_or((None, None), |n| (n.listening_address, n.location));
-                    eprintln!(
-                        "ephemeral node joined the ring ({} connection(s): {}) as {} at location {}",
-                        addrs.len(),
-                        addrs.join(", "),
-                        own_addr.as_deref().unwrap_or("an unreported address"),
-                        own_location.as_deref().unwrap_or("unreported")
-                    );
-                    return Ok(Joined {
-                        peers: addrs,
-                        own_addr,
-                        own_location,
-                    });
+        let last_seen = match client.send(ring_connections_query()).await {
+            // The API connection is gone, so no later poll can succeed.
+            Err(e) => {
+                return Err(NotJoined {
+                    timeout,
+                    last_seen: format!("a query that could not be sent ({e})"),
+                    own_addr,
+                    own_location,
+                });
+            }
+            Ok(()) => match tokio::time::timeout(Duration::from_secs(5), client.recv()).await {
+                Ok(Ok(HostResponse::QueryResponse(QueryResponse::NodeDiagnostics(diag)))) => {
+                    if let Some(info) = diag.node_info {
+                        own_addr = info.listening_address.or(own_addr);
+                        own_location = info.location.or(own_location);
+                    }
+                    let peers = diag.network_info.map(|n| n.connected_peers);
+                    if let Some(peers) = peers.filter(|p| !p.is_empty()) {
+                        let addrs: Vec<String> = peers.into_iter().map(|(_, addr)| addr).collect();
+                        eprintln!(
+                            "ephemeral node joined the ring ({} connection(s): {}) as {} at location {}",
+                            addrs.len(),
+                            addrs.join(", "),
+                            own_addr.as_deref().unwrap_or("an unreported address"),
+                            own_location.as_deref().unwrap_or("unreported")
+                        );
+                        return Ok(Joined {
+                            peers: addrs,
+                            own_addr,
+                            own_location,
+                        });
+                    }
+                    "the node reported an empty ring".to_string()
                 }
-                "the node reported an empty ring".to_string()
-            }
-            Ok(Ok(other)) => {
-                eprintln!("unexpected response to NodeDiagnostics: {other:?}");
-                "an unexpected response".to_string()
-            }
-            Ok(Err(e)) => {
-                eprintln!("NodeDiagnostics query error: {e}");
-                format!("a query error ({e})")
-            }
-            Err(_) => {
-                eprintln!("NodeDiagnostics query timed out");
-                "a query that timed out".to_string()
-            }
+                Ok(Ok(other)) => {
+                    eprintln!("unexpected response to NodeDiagnostics: {other:?}");
+                    "an unexpected response".to_string()
+                }
+                Ok(Err(e)) => {
+                    eprintln!("NodeDiagnostics query error: {e}");
+                    format!("a query error ({e})")
+                }
+                Err(_) => {
+                    eprintln!("NodeDiagnostics query timed out");
+                    "a query that timed out".to_string()
+                }
+            },
         };
-        ensure!(
-            Instant::now() < deadline,
-            "ephemeral node did not join the ring within {timeout:?} (last poll: {last_seen})"
-        );
+        if Instant::now() >= deadline {
+            return Err(NotJoined {
+                timeout,
+                last_seen,
+                own_addr,
+                own_location,
+            });
+        }
         tokio::time::sleep(jittered(Duration::from_secs(2))).await;
     }
 }
 
+/// The getter did not get a single ring connection before the deadline.
+///
+/// Carries the getter's own address because that is what the nightly's join
+/// failures turned on: the runner's NAT. A hosted runner gets a new address
+/// every night, and the two nights the getter never joined (2026-12-01 and
+/// 2026-12-07) it was on a runner whose hole punches to NATed peers all went
+/// unanswered, while the nights that joined were on runners whose punches
+/// succeeded (#6247). Without the address on the failure record that
+/// correlation cannot be seen from the published series.
+#[derive(Debug)]
+pub struct NotJoined {
+    pub timeout: Duration,
+    /// What the last poll saw, e.g. "the node reported an empty ring".
+    pub last_seen: String,
+    pub own_addr: Option<String>,
+    pub own_location: Option<String>,
+}
+
+impl std::fmt::Display for NotJoined {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "ephemeral node did not join the ring within {:?} (last poll: {})",
+            self.timeout, self.last_seen
+        )?;
+        if let Some(addr) = &self.own_addr {
+            write!(f, "; the node reported its own address as {addr}")?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for NotJoined {}
+
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::net::Ipv4Addr;
     use std::sync::Arc;
 
@@ -683,7 +739,7 @@ mod tests {
     /// lists the gateway, `NodeDiagnostics` reports the ring, one entry of
     /// `ring` per query (the last repeats). A `None` entry answers that query
     /// with an error.
-    async fn joining_node(
+    pub(crate) async fn joining_node(
         listener: TcpListener,
         gateway: &'static str,
         ring: Vec<Option<Vec<&str>>>,
@@ -761,6 +817,24 @@ mod tests {
         assert!(
             err.contains("did not join the ring") && err.contains("empty ring"),
             "unexpected error: {err}"
+        );
+    }
+
+    /// A join that fails must still say where the getter was: its address is
+    /// what separates "this runner's NAT cannot hole-punch" from "the network
+    /// would not take a new peer", and the node knows it before any join.
+    #[tokio::test]
+    async fn a_failed_join_still_reports_where_the_getter_was() {
+        let mut client = start_joining_node("5.9.111.215:31338", vec![Some(vec![])]).await;
+        let not_joined = wait_for_ring_join(&mut client, Duration::from_secs(3))
+            .await
+            .expect_err("a node with zero ring connections never joins");
+        assert_eq!(not_joined.last_seen, "the node reported an empty ring");
+        assert_eq!(not_joined.own_addr.as_deref(), Some(OWN_ADDR));
+        assert_eq!(not_joined.own_location.as_deref(), Some(OWN_LOCATION));
+        assert!(
+            not_joined.to_string().contains(OWN_ADDR),
+            "the message logged and published must carry the address: {not_joined}"
         );
     }
 

@@ -123,9 +123,17 @@ pub struct GetArgs {
 
     /// Deadline for the ephemeral node to join the ring, seconds. Joined means
     /// at least one ring connection, not just the gateway handshake. Missing it
-    /// ends the run before any GET. If every PUT succeeded, the run is published
-    /// as an error (the check could not run) rather than a findability failure;
-    /// a failed PUT still makes it a failure.
+    /// ends the run before any GET, and leaves a failed `join` record in the
+    /// report saying why, so the run is published as a failure: a fresh peer
+    /// that cannot get into the ring is a network finding (#6247), and the
+    /// night's GET phase must not go unrecorded.
+    ///
+    /// Not sized up from 120: each acceptor the gateway offers costs the
+    /// joiner about 16 s to give up on (a QUIC-native dial that times out,
+    /// then a 3 s UDP punch), so 120 s is about seven acceptors. On the nights
+    /// it failed (2026-12-01, 2026-12-07) every punch to a NATed acceptor went
+    /// unanswered, so more time would have meant more failed acceptors, not a
+    /// join. On the nights it succeeded the first or second acceptor answered.
     #[arg(long, default_value_t = 120)]
     pub join_timeout_secs: u64,
 }

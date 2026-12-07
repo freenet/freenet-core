@@ -153,7 +153,20 @@ What the split changes for anyone reading the series:
   120 s) comes on top. `duration_ms` covers only the time spent in either
   phase.
 - The getter's address, and so its ring location, changes every night. The
-  run line records both (`ephemeral_addr`, `ephemeral_location`).
+  run line records both (`ephemeral_addr`, `ephemeral_location`), also on a
+  night the getter could not join.
+- The getter's join is a record of its own (`op: "join"`, dimension `ring`),
+  with how long it took. When the getter cannot get a single ring connection
+  within `--join-timeout-secs`, that record fails with the reason and the
+  number of GETs not attempted, and the night is a `fail`: a fresh peer that
+  cannot join is what a new user's node would hit. No GET is recorded that
+  night, so the retention windows' success rates do not count it.
+  Hosted runners come from pools with different NATs: on the two nights the
+  getter never joined (2026-12-01, 2026-12-07) its runner's hole punches to
+  NATed peers all went unanswered, the pattern #6247 measures for nodes
+  behind endpoint-dependent NATs.
+  Compare `ephemeral_addr` across nights before reading a join failure as a
+  change in the network.
 - The PUTs are recorded in the manifest before the GETs run, whatever they
   find, and a manifest that cannot be written no longer ends the night early:
   the GETs still run, and the run fails afterwards so the gap in later
