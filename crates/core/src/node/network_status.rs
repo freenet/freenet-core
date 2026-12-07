@@ -1035,8 +1035,9 @@ pub struct OperationStats {
     /// These are push-based and don't have success/failure semantics.
     pub updates_received: u32,
     /// Summary-first PUT (#4642 step 3-bis): count + bytes shipped for the
-    /// new-contract case (no holder found; full state ships hop-by-hop via
-    /// the existing `PutMsg::Request` path). See [`record_put_bytes`].
+    /// full-state case: no holder found, or a holder whose delta was about as
+    /// large as the state (#6675). Full state ships hop-by-hop via the
+    /// existing `PutMsg::Request` path. See [`record_put_bytes`].
     pub put_probe_new_contract: (u32, u64),
     /// Summary-first PUT: count + bytes shipped for the existing-mesh case
     /// (holder found; only a `StateDelta` ships via `ProbeReconcile`). See
@@ -1048,9 +1049,9 @@ pub struct OperationStats {
 /// [`record_put_bytes`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PutProbeCase {
-    /// No holder found along the probe route — treated as a genuinely new
-    /// contract; full state ships hop-by-hop via the existing
-    /// `PutMsg::Request` path.
+    /// Full state ships hop-by-hop via the existing `PutMsg::Request` path:
+    /// no holder was found along the probe route, or the holder's delta was
+    /// about as large as the state (#6675).
     NewContract,
     /// A holder was found — only a `StateDelta` ships via `ProbeReconcile`.
     ExistingMeshDelta,
@@ -1430,7 +1431,8 @@ pub fn record_update_received() {
 ///
 /// Single call site: `operations::put::op_ctx_task::record_put_probe_outcome`,
 /// which also feeds the matching `GlobalTestMetrics` counter from the same
-/// call so the two can never drift relative to each other (see
+/// call so the two cannot drift. The test counters split `NewContract` into
+/// no-holder and large-delta (#6675); the dashboard bucket is their sum (see
 /// `.claude/rules/bug-prevention-patterns.md`: manually-mirrored counters).
 pub fn record_put_bytes(case: PutProbeCase, bytes: u64) {
     if let Some(status) = status_cell() {

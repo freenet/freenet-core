@@ -1629,16 +1629,17 @@ async fn try_summary_first_put(
     // `ProbeReconcile` is fire-and-forget: nothing learns whether it arrived.
     // When the delta is about as large as the state (a web container
     // replaces its state wholesale, so its "delta" is the whole state,
-    // #6675), ship the full state through the full-state driver instead. It
-    // costs about the same bytes, and that driver hears when the transport
-    // drops the stream and retries or fails (#6627). It does not close every
+    // #6675), ship the full state through the full-state driver instead. The
+    // originator uploads about the same bytes, and that driver hears when the
+    // transport drops the stream and retries or fails (#6627). Like any
+    // routed PUT, each hop on its route stores and forwards the state. It does not close every
     // false success: a stream that stalls without being dropped still ends
     // as a local success (`exhausted_attempt_is_local_success`, #5458).
     if let Some(delta) = &delta {
         if reconcile_delta_ships_full_state(
             op_manager.streaming_threshold,
             delta.size(),
-            our_state_size,
+            value.size(),
         ) {
             super::path_log::log_summary_first_outcome(
                 client_tx,
@@ -1654,7 +1655,7 @@ async fn try_summary_first_put(
                 tx = %client_tx,
                 contract = %key,
                 delta_bytes = delta.size(),
-                state_bytes = our_state_size,
+                state_bytes = value.size(),
                 phase = "summary_first_delta_too_large",
                 "PUT summary-first: delta is about as large as the state; \
                  falling through to the full-state driver"
@@ -1746,7 +1747,7 @@ fn record_put_probe_outcome(outcome: PutProbeOutcome, bytes: u64) {
             record_put_bytes(PutProbeCase::NewContract, bytes);
         }
         PutProbeOutcome::LargeDeltaFullState => {
-            GlobalTestMetrics::record_put_probe_large_delta_full_state();
+            GlobalTestMetrics::record_put_probe_large_delta_full_state(bytes);
             record_put_bytes(PutProbeCase::NewContract, bytes);
         }
         PutProbeOutcome::ExistingMeshDelta => {
@@ -1785,10 +1786,14 @@ fn full_state_put_bytes(value: &WrappedState, contract: &ContractContainer) -> u
 /// - the delta is above `streaming_threshold`, the size at which the
 ///   full-state driver itself streams. A smaller delta still leaves as an
 ///   unconfirmed message (fragmented above one packet), but it is short.
-/// - the delta is at least half the state, so the full state costs at most
-///   about twice the delta's bytes. A large delta against a much larger
-///   state keeps the reconcile, because shipping the state would multiply
-///   the bytes; confirming that case needs a reply to `ProbeReconcile`.
+/// - the delta is at least half of `state_size`, the client's state that
+///   the full-state driver ships, so the originator uploads at most about
+///   twice the delta's bytes (plus the contract code). A `ProbeReconcile`
+///   stops at the first holder, while a routed PUT is stored and forwarded
+///   at each hop, so the network-wide cost can be higher. A large delta
+///   against a much larger state keeps the reconcile, because shipping the
+///   state would multiply the bytes; confirming that case needs a reply to
+///   `ProbeReconcile`.
 fn reconcile_delta_ships_full_state(
     streaming_threshold: usize,
     delta_size: usize,
