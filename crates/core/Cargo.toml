@@ -1,6 +1,6 @@
 [package]
 name = "freenet"
-version = "0.2.173"
+version = "0.2.174"
 edition = "2024"
 rust-version = "1.95"
 publish = true
