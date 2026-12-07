@@ -384,7 +384,7 @@ pub(crate) const QUIC_ACK_WAIT_BYTES: usize = 384;
 /// | ACK-only tail ([`QUIC_ACK_TAIL_BYTES`]) | 245,760 |
 /// | receive side at the initial window: unread credit and the staging cap (`budget::receive_charge` of [`INITIAL_RECEIVE_WINDOW_BYTES`]) | 49,152 |
 /// | acknowledgement waits, (`path::ACK_WAITS_WITHOUT_PERMIT` + [`STREAMED_SEND_LIMIT`]) x [`QUIC_ACK_WAIT_BYTES`] | 43,008 |
-/// | FloorGate's state, on a connection `quic-floor-gate-percent` selects (`recycle::floor_gate::MAX_STATE_BYTES`) | 268,288 |
+/// | FloorGate's state, on a connection `quic-floor-gate-percent` selects (`recycle::floor_gate::FLOOR_GATE_STATE_BYTES`) | 268,288 |
 /// | **total** | **1,220,608 (1,192 KiB)** |
 ///
 /// FloorGate's state is charged to every connection, selected or not: which
@@ -414,7 +414,7 @@ pub(crate) const QUIC_CONNECTION_CHARGE_BYTES: usize = QUIC_CONNECTION_FIXED_BYT
     + QUIC_ACK_TAIL_BYTES
     + super::budget::receive_charge(INITIAL_RECEIVE_WINDOW_BYTES) as usize
     + (super::path::ACK_WAITS_WITHOUT_PERMIT + STREAMED_SEND_LIMIT as usize) * QUIC_ACK_WAIT_BYTES
-    + super::recycle::floor_gate::MAX_STATE_BYTES;
+    + super::recycle::floor_gate::FLOOR_GATE_STATE_BYTES;
 
 /// What one shadow path (no data, `QuicPathLimits::SHADOW`) may hold, from what
 /// it GRANTS the peer, not from what an honest peer sends: the fixed state and

@@ -1042,7 +1042,7 @@ fn the_fixed_charge_and_the_buffer_budget_match_the_design() {
         416 * 1024
     );
     assert_eq!(QUIC_CONNECTION_CHARGE_BYTES, 1_220_608);
-    assert_eq!(super::recycle::floor_gate::MAX_STATE_BYTES, 268_288);
+    assert_eq!(super::recycle::floor_gate::FLOOR_GATE_STATE_BYTES, 268_288);
     const MIB: usize = 1024 * 1024;
     assert_eq!(quic_buffer_budget_for(1024 * MIB), 64 * MIB);
     assert_eq!(quic_buffer_budget_for(2048 * MIB), 128 * MIB);

@@ -3265,9 +3265,10 @@ pub struct NetworkArgs {
     /// The share of QUIC connections, from 0 to 100, whose congestion control
     /// does not take the path's measured random-loss floor as congestion
     /// (FloorGate, #6641). The rest use the loss gate. Chosen per connection
-    /// from this node's key and the peer's address. 0 turns FloorGate off; a
-    /// value that cannot be read is ignored with a warning in the log and the
-    /// default (10) applies.
+    /// from this node's key and the peer's address. Applies only while the
+    /// node may carry data on QUIC (`transport-quic` prefer with a data share
+    /// above 0). 0 turns FloorGate off; a value that cannot be read is ignored
+    /// with a warning in the log and the default (10) applies.
     #[arg(
         long = "quic-floor-gate-percent",
         env = "FREENET_QUIC_FLOOR_GATE_PERCENT",
@@ -3836,7 +3837,16 @@ impl NetworkApiConfig {
             rate_limit: Default::default(),
             hello_version: None,
             link_quality: None,
-            floor_gate_percent: self.quic_floor_gate_percent(),
+            // FloorGate's state is charged per connection only in the
+            // data-carrying bound (`QUIC_CONNECTION_CHARGE_BYTES`); the
+            // shadow charge does not include it. So it runs only while the
+            // node may carry QUIC data, which is also when the connection
+            // limit is lowered to fit that charge.
+            floor_gate_percent: if crate::transport::quic::upgrade::policy::may_carry_data(self) {
+                self.quic_floor_gate_percent()
+            } else {
+                0
+            },
         })
     }
 
@@ -11406,6 +11416,32 @@ shutdown-drain-secs = 42
     /// `quic-floor-gate-percent` (#6641) survives a bare restart as written;
     /// unset or anything but a whole number from 0 to 100 reads as the
     /// default share, and 0 turns FloorGate off.
+    /// FloorGate runs only on a node that may carry QUIC data: its state is
+    /// charged only in the data-carrying per-connection bound.
+    #[tokio::test]
+    async fn quic_floor_gate_runs_only_while_the_node_may_carry_data() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let mut cfg = local_args(temp_dir.path())
+            .build()
+            .await
+            .unwrap()
+            .network_api;
+        cfg.transport_quic = Some("prefer".to_string());
+        cfg.quic_data_percent = Some("100".to_string());
+        cfg.quic_floor_gate_percent = Some("45".to_string());
+        let percent = |cfg: &NetworkApiConfig| {
+            cfg.quic_settings_with_memory(1 << 30)
+                .expect("an endpoint")
+                .floor_gate_percent
+        };
+        assert_eq!(percent(&cfg), 45);
+        cfg.quic_data_percent = Some("0".to_string());
+        assert_eq!(percent(&cfg), 0, "no data share");
+        cfg.quic_data_percent = Some("100".to_string());
+        cfg.transport_quic = Some("shadow".to_string());
+        assert_eq!(percent(&cfg), 0, "shadow carries no data");
+    }
+
     #[tokio::test]
     async fn quic_floor_gate_percent_survives_a_bare_build_and_bad_values_read_as_the_default() {
         use crate::transport::quic::recycle::floor_gate::DEFAULT_ROLLOUT_PERCENT;

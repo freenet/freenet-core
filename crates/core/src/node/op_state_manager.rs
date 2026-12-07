@@ -3808,6 +3808,11 @@ mod tests {
             ..Default::default()
         };
         config_args.network_api.max_connections = max_connections;
+        // These fixtures need more connections than the QUIC memory cap allows
+        // on a desktop host (69 at its 2 GiB QUIC memory limit), and they test
+        // routing state, not QUIC memory: with no QUIC data share the
+        // configured limit stands.
+        config_args.network_api.quic_data_percent = Some("0".to_string());
         let node_config =
             crate::node::NodeConfig::new(config_args.build().await.expect("build Config"))
                 .await

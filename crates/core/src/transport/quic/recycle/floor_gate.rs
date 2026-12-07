@@ -67,7 +67,7 @@
 //! [`MAX_ROUNDS_KEPT`] rounds (RTT samples are freed when a round is judged,
 //! and an unjudged round keeps at most [`MAX_ROUND_SAMPLES`]), at most
 //! [`MAX_HISTORY`] judged-round medians, and [`VETO_SAMPLES`] veto samples:
-//! [`MAX_STATE_BYTES`] at most.
+//! [`FLOOR_GATE_STATE_BYTES`] at most.
 //!
 //! The constants are those of the lab candidate measured in #6641 (runs4,
 //! the queue-correlation cap). Changing one needs the lab matrix rerun
@@ -156,7 +156,7 @@ const _: () = assert!(
 
 /// A bound on one controller's own state, not counting the controller it
 /// wraps.
-pub(crate) const MAX_STATE_BYTES: usize = SENDS_KEPT * std::mem::size_of::<(u64, u64)>()
+pub(crate) const FLOOR_GATE_STATE_BYTES: usize = SENDS_KEPT * std::mem::size_of::<(u64, u64)>()
     + MAX_ROUNDS_KEPT * std::mem::size_of::<Round>()
     + (FINAL_UNJUDGED_ROUNDS_WITH_SAMPLES * MAX_ROUND_SAMPLES * std::mem::size_of::<u32>())
     + MAX_HISTORY * (std::mem::size_of::<(Instant, u32)>() + std::mem::size_of::<HistRow>())
@@ -278,7 +278,7 @@ struct Qcorr {
 ///
 /// Its clones (quinn's `Connection::congestion_state`, read on every budget
 /// tick and acknowledgement sample) share the state rather than copy it: the
-/// history is up to [`MAX_STATE_BYTES`], and only quinn's own instance is ever
+/// history is up to [`FLOOR_GATE_STATE_BYTES`], and only quinn's own instance is ever
 /// driven.
 pub(crate) struct FloorGate {
     inner: Box<dyn Controller>,
@@ -350,6 +350,7 @@ impl FloorState {
     }
 
     /// The decision counts.
+    #[cfg(test)]
     pub(crate) fn counts(&self) -> &FloorCounts {
         &self.counts
     }
@@ -589,7 +590,7 @@ impl FloorState {
         }
         let z = mann_whitney_z(self.samples.iter().map(|s| (s.window, s.lost)));
         if z * 1000.0 >= f64::from(VETO_Z_MILLI) {
-            let fresh = !self.veto_until.is_some_and(|t| now < t);
+            let fresh = self.veto_until.is_none_or(|t| now >= t);
             self.veto_until = Some(now + VETO_HOLD);
             self.e_sent = 0.0;
             self.e_lost = 0.0;

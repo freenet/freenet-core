@@ -7,7 +7,7 @@
 use std::time::{Duration, Instant};
 
 use super::{
-    FLOOR_COUNTS, FLOOR_LABELS, FloorEvent, FloorState, MAX_ROUNDS_KEPT, MAX_STATE_BYTES,
+    FLOOR_COUNTS, FLOOR_GATE_STATE_BYTES, FLOOR_LABELS, FloorEvent, FloorState, MAX_ROUNDS_KEPT,
     mann_whitney_z,
 };
 
@@ -262,7 +262,7 @@ fn rounds_stay_bounded_when_nothing_comes_back() {
     assert!(state.sends.len() <= super::SENDS_KEPT);
     // The bound the module doc states, in bytes: well under the per-connection
     // QUIC charge's largest terms.
-    assert!(MAX_STATE_BYTES < 512 * 1024, "{MAX_STATE_BYTES}");
+    const { assert!(FLOOR_GATE_STATE_BYTES < 512 * 1024) };
 }
 
 #[test]

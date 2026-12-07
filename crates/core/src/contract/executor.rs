@@ -3508,6 +3508,11 @@ mod tests {
                  adds to these caches and the hosting budget",
             ),
             (
+                "FLOOR_GATE_STATE_BYTES",
+                "the bound on ONE FloorGate's estimator state (one QUIC connection's \
+                 congestion controller); a term inside QUIC_CONNECTION_CHARGE_BYTES",
+            ),
+            (
                 "quic_buffer_budget_for",
                 "the node-wide QUIC buffer budget (memory / 16): the data paths' \
                  window growth above their floor grants (quic::budget), which are \

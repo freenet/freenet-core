@@ -1779,8 +1779,11 @@ compression): #6641 and the PR that added it. Selection is per connection
 and per direction (BLAKE3 of own key and remote address), so the two ends of
 a connection may run different filters. Telemetry: controller `cubic_floor`,
 `floor_<label>` in a transfer's gate_verdicts and `floor_p0_ppm`, node-wide
-`quic_floor_<label>`. Each FloorGate's state is bounded by MAX_STATE_BYTES
-and charged per connection in QUIC_CONNECTION_CHARGE_BYTES.
+`quic_floor_<label>`. Each FloorGate's state is bounded by FLOOR_GATE_STATE_BYTES
+and charged per connection in QUIC_CONNECTION_CHARGE_BYTES. That charge is the
+data-carrying bound, so FloorGate runs only while the node may carry QUIC data
+(`may_carry_data`); a shadow node, or one with a data share of 0, runs the loss
+gate everywhere, and the shadow charge does not include FloorGate's state.
 
 QUIC memory: every connection starts with a 16 KiB receive window and 4 uni
 streams (`config::INITIAL_RECEIVE_WINDOW_BYTES`, `INITIAL_UNI_STREAMS`): quinn
@@ -1818,7 +1821,7 @@ memory <= data paths x (QUIC_CONNECTION_CHARGE_BYTES + floor grant) + budget.
 The fixed charge includes the acknowledgement waits a path's dropped sends
 leave (`path::ACK_WAITS_WITHOUT_PERMIT` 64 + STREAMED_SEND_LIMIT 48, each
 QUIC_ACK_WAIT_BYTES 384 B: task, boxed stopped() future and map entry,
-measured 296 B), and FloorGate's state (floor_gate::MAX_STATE_BYTES,
+measured 296 B), and FloorGate's state (floor_gate::FLOOR_GATE_STATE_BYTES,
 268,288 B, charged to every connection since which ones run it follows a
 hash), 1,220,608 B in all.
 Data paths are bounded by the connection limit, which is lowered to the QUIC
