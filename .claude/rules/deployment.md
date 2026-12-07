@@ -52,6 +52,18 @@ would detect the newer published release and exit 42 in a loop. For that case,
 pass `--disable-auto-update` on that deployment's `ExecStart` (default is off,
 so release nodes are unaffected). See #4690.
 
+The flag reaches only `freenet network`, so the `freenet update` that every
+supervisor runs after the node exits learns it from a record in the updater
+state directory (`auto_update::AUTO_UPDATE_OPT_OUT_FILE`, #6664). It lists the
+binaries whose node runs with auto-update disabled (the flag or a dirty build).
+A node writes its entry only once it holds its client API port, and any
+flagless node start (`network`, `local`, bare `freenet`) removes it before
+argument parsing. That ordering matters in both directions: a start that loses
+to a running node (exit 43) must not write, and a start that clap rejects
+(exit 2) must still clear. Only a supervisor-run update without `--force`
+honours the record; an absent, unreadable or corrupt record means not opted
+out. To clear a stale one, delete the file.
+
 There are THREE ways the gate is controlled, not two. The third is BUILD-TIME
 and is the easiest to set by accident:
 

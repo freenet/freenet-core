@@ -1345,7 +1345,7 @@ const RECORD_LOCK_WAIT: std::time::Duration = std::time::Duration::from_millis(1
 /// [`RECORD_LOCK_FILE`]. Unlocked, concurrent writers lose each other's
 /// increments. Fails open: if the lock cannot be taken within
 /// [`RECORD_LOCK_WAIT`], or at all, `f` runs anyway.
-fn with_record_lock<T>(dir: &Path, f: impl FnOnce() -> T) -> T {
+pub(crate) fn with_record_lock<T>(dir: &Path, f: impl FnOnce() -> T) -> T {
     // Serialises this process's writers, which a record lock cannot, and
     // keeps at most one descriptor of the lock file open here: closing a
     // second one would release the lock.

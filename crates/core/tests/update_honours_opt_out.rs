@@ -5,40 +5,55 @@
 //! `ExecStopPost`, the macOS launchd script, the nix wrapper, the in-process
 //! wrapper) then runs `freenet update` with `FREENET_POST_STOP_EXIT_CODE` set,
 //! and that process never saw the flag, so an opted-out node installed a newer
-//! release after any crash or update exit. The node now records the opt-out in
-//! the updater state directory on every start, and a supervisor-run update
-//! reads it.
+//! release after any crash or update exit. A running node now records the
+//! opt-out in the updater state directory, and a supervisor-run update reads
+//! it. The record's lifecycle is documented on
+//! `auto_update::AUTO_UPDATE_OPT_OUT_FILE`.
 //!
-//! These run the real binary against a temporary `HOME` with the GitHub
-//! cooldown armed, so a run that gets as far as asking GitHub stops at once
-//! with "Update check deferred" and nothing here touches the network. That line
-//! is how a test tells "went on to update" from "refused".
+//! Everything here runs the real binary against a temporary `HOME`, OFFLINE:
+//! every proxy variable points at a closed local port (`OFFLINE_PROXY`), so a
+//! request that slips past the GitHub cooldown below fails at once instead of
+//! reaching GitHub, and can never download a release over the binary under
+//! test. Nodes run as isolated gateways with `--skip-load-from-network`.
 
 #![cfg(unix)]
 
+use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// The binary Cargo built for this test run (see `update_command_is_not_mute.rs`
 /// for why this is not a hand-rolled `target/` lookup).
 const FREENET_BIN: &str = env!("CARGO_BIN_EXE_freenet");
 
-/// The marker file the node writes, relative to the updater state directory.
+/// The record file, relative to the updater state directory.
 const MARKER: &str = "auto_update_opt_out.json";
 
-/// The line a run prints when it gets as far as asking GitHub (cooldown armed).
+/// A proxy nothing listens on (the discard port), so any HTTP(S) request the
+/// binary makes fails locally. reqwest reads these variables by default.
+const OFFLINE_PROXY: &str = "http://127.0.0.1:9";
+
+/// The line a run prints when it gets as far as asking GitHub (the cooldown
+/// is armed, so it stops there). Used in BOTH directions and both matter:
+/// present proves a run went on to update, absent proves a refused run never
+/// got that far. Deleting either use leaves the other blind.
 const REACHED_GITHUB: &str = "Update check deferred";
 
 /// The line a supervised run prints when it refuses because of the opt-out.
 const REFUSED: &str = "auto-update is disabled";
 
 /// `EXIT_CODE_ALREADY_UP_TO_DATE`: what every supervisor already treats as
-/// "nothing to do".
+/// "nothing to do". The cooldown deferral exits with it too, so the exit code
+/// alone never distinguishes refused from proceeded.
 const ALREADY_UP_TO_DATE: i32 = 2;
 
 fn state_dir(home: &Path) -> PathBuf {
     home.join(".local/state/freenet")
+}
+
+fn marker(home: &Path) -> PathBuf {
+    state_dir(home).join(MARKER)
 }
 
 /// Put the installer's GitHub cooldown in the near future so a run that reaches
@@ -59,26 +74,68 @@ fn this_binary() -> PathBuf {
     std::fs::canonicalize(FREENET_BIN).expect("canonicalize the freenet binary")
 }
 
-fn write_marker(home: &Path, body: &str) {
-    let dir = state_dir(home);
-    std::fs::create_dir_all(&dir).expect("create state dir");
-    std::fs::write(dir.join(MARKER), body).expect("write marker");
+/// Whether the binary under test is a dirty build, which records the opt-out
+/// even without the flag (it never self-updates either).
+fn binary_is_dirty() -> bool {
+    let out = Command::new(FREENET_BIN)
+        .arg("--version")
+        .output()
+        .expect("freenet --version");
+    let text = String::from_utf8_lossy(&out.stdout);
+    // `Freenet version: X (<commit><dirty suffix>)`
+    let inside = text
+        .split_once('(')
+        .and_then(|(_, rest)| rest.split_once(')'))
+        .map(|(inside, _)| inside.to_string())
+        .unwrap_or_else(|| panic!("unexpected --version output: {text}"));
+    inside.contains('-')
 }
 
-fn marker_for(exe: &Path) -> String {
-    serde_json::json!({ "exe": exe }).to_string()
+fn write_marker(home: &Path, body: &str) {
+    std::fs::create_dir_all(state_dir(home)).expect("create state dir");
+    std::fs::write(marker(home), body).expect("write marker");
+}
+
+fn marker_for(exes: &[&Path]) -> String {
+    serde_json::json!({ "exes": exes }).to_string()
+}
+
+fn listed_exes(home: &Path) -> Vec<PathBuf> {
+    let Ok(raw) = std::fs::read(marker(home)) else {
+        return Vec::new();
+    };
+    let v: serde_json::Value = serde_json::from_slice(&raw).expect("record is JSON");
+    v["exes"]
+        .as_array()
+        .expect("exes")
+        .iter()
+        .map(|e| PathBuf::from(e.as_str().expect("path")))
+        .collect()
 }
 
 fn base_command(home: &Path) -> Command {
     let mut cmd = Command::new(FREENET_BIN);
     cmd.env("HOME", home)
         .env("FREENET_TELEMETRY_ENABLED", "false")
+        .env("HTTPS_PROXY", OFFLINE_PROXY)
+        .env("https_proxy", OFFLINE_PROXY)
+        .env("HTTP_PROXY", OFFLINE_PROXY)
+        .env("http_proxy", OFFLINE_PROXY)
+        .env("ALL_PROXY", OFFLINE_PROXY)
+        .env("all_proxy", OFFLINE_PROXY)
+        .env_remove("NO_PROXY")
+        .env_remove("no_proxy")
         .env_remove("STATE_DIRECTORY")
+        .env_remove("XDG_STATE_HOME")
+        .env_remove("CONFIG_DIR")
+        .env_remove("DATA_DIR")
+        .env_remove("LOG_DIR")
         .env_remove("FREENET_DISABLE_LOGS")
         .env_remove("FREENET_LOG_FORMAT")
         .env_remove("FREENET_LOG_TO_STDERR")
         .env_remove("RUST_LOG")
-        .env_remove("LOG_DIR")
+        .env_remove("FREENET_SUPERVISED")
+        .env_remove("INVOCATION_ID")
         .env_remove("FREENET_POST_STOP_EXIT_CODE");
     cmd
 }
@@ -133,11 +190,22 @@ fn supervised_update_refuses_when_opted_out() {
     for status in ["1", "42", "101", "SEGV", ""] {
         let home = tempfile::tempdir().expect("tempdir");
         arm_github_cooldown(home.path());
-        write_marker(home.path(), &marker_for(&this_binary()));
+        write_marker(home.path(), &marker_for(&[&this_binary()]));
 
         let (out, stderr) = run_update(home.path(), Some(status), &[]);
         assert_refused(&out, &stderr, &format!("post-stop status {status:?}"));
     }
+}
+
+/// Another installation's entry beside ours does not get in the way.
+#[test]
+fn supervised_update_refuses_when_listed_among_other_binaries() {
+    let home = tempfile::tempdir().expect("tempdir");
+    arm_github_cooldown(home.path());
+    let other = Path::new("/nonexistent/other/freenet");
+    write_marker(home.path(), &marker_for(&[other, &this_binary()]));
+    let (out, stderr) = run_update(home.path(), Some("1"), &[]);
+    assert_refused(&out, &stderr, "listed second");
 }
 
 /// A refusal must leave no state behind: no hold, no cooldown, no failure
@@ -146,7 +214,7 @@ fn supervised_update_refuses_when_opted_out() {
 fn refusal_writes_no_updater_state() {
     let home = tempfile::tempdir().expect("tempdir");
     arm_github_cooldown(home.path());
-    write_marker(home.path(), &marker_for(&this_binary()));
+    write_marker(home.path(), &marker_for(&[&this_binary()]));
     let list = |dir: &Path| {
         let mut names: Vec<String> = std::fs::read_dir(dir)
             .expect("read state dir")
@@ -167,18 +235,21 @@ fn refusal_writes_no_updater_state() {
 }
 
 /// A node that has NOT opted out must update exactly as before: no marker,
-/// or one that is corrupt, unreadable or names another binary.
+/// or one that is corrupt, empty, or lists only other binaries.
 #[test]
 fn supervised_update_proceeds_when_not_opted_out() {
     let other = Path::new("/nonexistent/other/freenet");
-    let cases: [(&str, Option<String>); 7] = [
+    let ours = serde_json::to_string(&this_binary()).expect("path json");
+    let cases: Vec<(&str, Option<String>)> = vec![
         ("no marker", None),
         ("empty marker", Some(String::new())),
         ("not JSON", Some("disable-auto-update\n".into())),
-        ("JSON without exe", Some("{}".into())),
-        ("empty exe", Some(r#"{"exe":""}"#.into())),
-        ("wrong type", Some(r#"{"exe":7}"#.into())),
-        ("another binary", Some(marker_for(other))),
+        ("JSON without exes", Some("{}".into())),
+        ("empty list", Some(r#"{"exes":[]}"#.into())),
+        ("empty path", Some(r#"{"exes":[""]}"#.into())),
+        ("wrong type", Some(r#"{"exes":7}"#.into())),
+        ("another binary", Some(marker_for(&[other]))),
+        ("another key", Some(format!(r#"{{"exe":{ours}}}"#))),
     ];
     for (case, marker) in cases {
         let home = tempfile::tempdir().expect("tempdir");
@@ -197,27 +268,46 @@ fn supervised_update_proceeds_when_not_opted_out() {
 fn supervised_update_proceeds_when_marker_is_unreadable() {
     let home = tempfile::tempdir().expect("tempdir");
     arm_github_cooldown(home.path());
-    std::fs::create_dir_all(state_dir(home.path()).join(MARKER)).expect("dir in marker's place");
+    std::fs::create_dir_all(marker(home.path())).expect("dir in marker's place");
     let (_out, stderr) = run_update(home.path(), Some("1"), &[]);
     assert_went_on_to_update(&stderr, "unreadable marker");
 }
 
-/// The operator can always update by hand: a run with no post-stop status
-/// (a shell, or the tray's "Check for Updates") ignores the opt-out, and so
-/// does `--force`.
+/// The operator can always update by hand: a run with no post-stop status (a
+/// shell, or the tray's "Check for Updates") ignores the opt-out, and so does
+/// `--force`.
+///
+/// `--force` waives the cooldown, so that run really does try GitHub; the
+/// offline proxy makes the attempt fail locally, and the failure it reports
+/// is the positive proof that it went past the refusal check.
 #[test]
 fn manual_update_proceeds_when_opted_out() {
     let home = tempfile::tempdir().expect("tempdir");
     arm_github_cooldown(home.path());
-    write_marker(home.path(), &marker_for(&this_binary()));
+    write_marker(home.path(), &marker_for(&[&this_binary()]));
     let (_out, stderr) = run_update(home.path(), None, &[]);
     assert_went_on_to_update(&stderr, "manual run");
 
     let (out, stderr) = run_update(home.path(), Some("1"), &["--force"]);
     assert!(
         !stderr.contains(REFUSED),
-        "--force must override the opt-out.\nstderr:\n{stderr}\nstatus: {:?}",
-        out.status
+        "--force must override the opt-out.\nstderr:\n{stderr}"
+    );
+    assert!(
+        !out.status.success(),
+        "offline, a forced run cannot install anything.\nstderr:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("Failed to query GitHub releases"),
+        "--force must go on to ask GitHub (and fail offline).\nstderr:\n{stderr}"
+    );
+    // The request died at the offline proxy. If the HTTP client ever stopped
+    // honouring the proxy variables this run would reach GitHub for real, so
+    // fail rather than let that pass.
+    assert!(
+        stderr.contains("tunnel error"),
+        "the forced run did not go through the offline proxy, so it was not offline.\n\
+         stderr:\n{stderr}"
     );
 }
 
@@ -252,7 +342,7 @@ fn probation_crash_handling_still_runs_when_opted_out() {
     // Below the threshold: the crash is counted.
     let home = tempfile::tempdir().expect("tempdir");
     arm_github_cooldown(home.path());
-    write_marker(home.path(), &marker_for(&this_binary()));
+    write_marker(home.path(), &marker_for(&[&this_binary()]));
     probation(home.path(), 0);
     let (out, stderr) = run_update(home.path(), Some("1"), &[]);
     assert!(
@@ -265,7 +355,7 @@ fn probation_crash_handling_still_runs_when_opted_out() {
     // cannot run, because the test retains no known-good binary).
     let home = tempfile::tempdir().expect("tempdir");
     arm_github_cooldown(home.path());
-    write_marker(home.path(), &marker_for(&this_binary()));
+    write_marker(home.path(), &marker_for(&[&this_binary()]));
     probation(home.path(), 2);
     let (_out, stderr) = run_update(home.path(), Some("1"), &[]);
     assert!(
@@ -274,96 +364,191 @@ fn probation_crash_handling_still_runs_when_opted_out() {
     );
 }
 
-/// Start `freenet network` with `args` and stop it once `done` holds or a
-/// deadline passes. The config dir carries the `freenet service disable`
-/// marker, so the node parks idle without binding a port or joining the
-/// network; it is killed either way.
-fn start_node_until(home: &Path, args: &[&str], done: impl Fn() -> bool) {
-    let config = home.join("config");
-    std::fs::create_dir_all(&config).expect("config dir");
-    std::fs::write(config.join("daemon-disabled"), "test").expect("park the node");
-    let mut child = base_command(home)
-        .arg("network")
-        .args(args)
+// ── Node starts ─────────────────────────────────────────────────────────────
+
+/// A node child that is killed and reaped however the test ends, so a failing
+/// assertion cannot orphan it.
+struct NodeGuard(Child);
+
+impl Drop for NodeGuard {
+    fn drop(&mut self) {
+        // It may already have exited, so a failed kill is expected.
+        self.0.kill().ok();
+        self.0.wait().ok();
+    }
+}
+
+fn reserve_port() -> u16 {
+    TcpListener::bind("127.0.0.1:0")
+        .expect("bind an ephemeral port")
+        .local_addr()
+        .expect("local addr")
+        .port()
+}
+
+/// The command for an isolated gateway node under `home`, with `before` placed
+/// ahead of the arguments (an optional subcommand and anything else), using
+/// `ws_port` for its client API. No gateway-index fetch, no internet.
+fn node_command(home: &Path, before: &[&str], ws_port: u16) -> Command {
+    let dir = home.join("node");
+    std::fs::create_dir_all(&dir).expect("node dir");
+    arm_github_cooldown(home);
+    let network_port = reserve_port();
+    let mut cmd = base_command(home);
+    cmd.args(before)
+        .env("RUST_LOG", "info")
+        .args(["--ws-api-address", "127.0.0.1"])
+        .args(["--ws-api-port", &ws_port.to_string()])
+        .args(["--network-address", "127.0.0.1"])
+        .args(["--network-port", &network_port.to_string()])
+        .args(["--public-network-address", "127.0.0.1"])
+        .args(["--public-network-port", &network_port.to_string()])
+        .arg("--is-gateway")
+        .arg("--skip-load-from-network")
+        .arg("--ignore-protocol-checking")
+        .args(["--location", "0.5"])
         .arg("--config-dir")
-        .arg(&config)
+        .arg(&dir)
         .arg("--data-dir")
-        .arg(home.join("data"))
-        .env_remove("CONFIG_DIR")
-        .env_remove("DATA_DIR")
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .expect("start freenet network");
-    let deadline = Instant::now() + Duration::from_secs(60);
-    while !done() && Instant::now() < deadline {
-        if child.try_wait().expect("poll node").is_some() {
-            break;
-        }
+        .arg(&dir)
+        .arg("--log-dir")
+        .arg(home.join("logs"))
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    cmd
+}
+
+fn wait_until(what: &str, deadline: Duration, mut done: impl FnMut() -> bool) {
+    let until = Instant::now() + deadline;
+    while !done() {
+        assert!(Instant::now() < until, "timed out waiting until {what}");
         std::thread::sleep(Duration::from_millis(50));
     }
-    // The node may already have exited, so a failed kill is expected.
-    child.kill().ok();
-    child.wait().expect("reap the node");
 }
 
-/// How many times a node has logged that it parked disabled, from the logs it
-/// writes in the state directory.
-fn parked_count(dir: &Path) -> usize {
-    std::fs::read_dir(dir)
-        .map(|entries| {
-            entries
-                .filter_map(Result::ok)
-                .filter(|e| {
-                    e.file_name()
-                        .to_string_lossy()
-                        .starts_with("freenet.error.")
-                })
-                .filter_map(|e| std::fs::read_to_string(e.path()).ok())
-                .map(|log| log.matches("background daemon is DISABLED").count())
-                .sum()
-        })
-        .unwrap_or(0)
+/// Start a node and wait until it holds its client API port, after which it
+/// writes the record. Then wait until the record says what a node with
+/// `expect_listed` should leave, and return the running node.
+fn run_node_until_recorded(home: &Path, before: &[&str], expect_listed: bool) -> NodeGuard {
+    let ws_port = reserve_port();
+    let mut node = NodeGuard(
+        node_command(home, before, ws_port)
+            .spawn()
+            .expect("start the node"),
+    );
+    wait_until("the node holds its port", Duration::from_secs(90), || {
+        if let Some(status) = node.0.try_wait().expect("poll node") {
+            panic!("the node exited ({status}) before holding its port");
+        }
+        TcpStream::connect(("127.0.0.1", ws_port)).is_ok()
+    });
+    wait_until("the record is reconciled", Duration::from_secs(10), || {
+        listed_exes(home).contains(&this_binary()) == expect_listed
+    });
+    node
 }
 
-/// The node records the opt-out when started with the flag and removes it when
-/// started without, so the record follows the operator's ExecStart line.
+/// A running node with the flag records it, in either position, with or
+/// without the `network` subcommand.
 #[test]
-fn node_start_records_and_clears_the_opt_out() {
+fn a_running_node_with_the_flag_records_it() {
+    for before in [
+        &["network", "--disable-auto-update"][..],
+        &["--disable-auto-update", "network"],
+        &["--disable-auto-update"],
+    ] {
+        let home = tempfile::tempdir().expect("tempdir");
+        let _node = run_node_until_recorded(home.path(), before, true);
+        assert_eq!(listed_exes(home.path()), [this_binary()], "{before:?}");
+    }
+}
+
+/// A node started without the flag (with or without `network`) clears this
+/// binary's entry and leaves another installation's alone. A dirty build
+/// writes its own entry back once it holds its port, because it never
+/// self-updates either.
+#[test]
+fn a_node_without_the_flag_clears_only_its_own_entry() {
+    let dirty = binary_is_dirty();
+    let other = PathBuf::from("/nonexistent/other/freenet");
+    for before in [&["network"][..], &[]] {
+        let home = tempfile::tempdir().expect("tempdir");
+        write_marker(home.path(), &marker_for(&[&other, &this_binary()]));
+        let _node = run_node_until_recorded(home.path(), before, dirty);
+        let listed = listed_exes(home.path());
+        assert!(
+            listed.contains(&other),
+            "{before:?}: another binary's entry survives"
+        );
+        assert_eq!(
+            listed.contains(&this_binary()),
+            dirty,
+            "{before:?}: this binary is listed only if it is a dirty build"
+        );
+    }
+}
+
+/// M1 (review of #6671): a start clap rejects exits 2, which the post-exit
+/// update reads as no crash and acts on. If the record survived such a start,
+/// an operator who removed the flag and added an argument only a newer
+/// release knows would be refused the very update that fixes it, forever.
+#[test]
+fn a_start_rejected_by_the_parser_clears_the_record_and_the_update_proceeds() {
     let home = tempfile::tempdir().expect("tempdir");
-    let marker = state_dir(home.path()).join(MARKER);
-
-    start_node_until(home.path(), &["--disable-auto-update"], || marker.exists());
-    let body = std::fs::read_to_string(&marker).expect("node with the flag writes the marker");
-    let parsed: serde_json::Value = serde_json::from_str(&body).expect("marker is JSON");
-    assert_eq!(
-        parsed["exe"].as_str().map(PathBuf::from),
-        Some(this_binary()),
-        "the marker names the binary it protects"
-    );
-
-    start_node_until(home.path(), &[], || !marker.exists());
+    arm_github_cooldown(home.path());
+    write_marker(home.path(), &marker_for(&[&this_binary()]));
+    let out = base_command(home.path())
+        .args(["network", "--an-option-only-a-newer-release-knows"])
+        .output()
+        .expect("start the node");
+    assert_eq!(out.status.code(), Some(2), "clap rejects the start");
     assert!(
-        !marker.exists(),
-        "a node started without the flag must remove the marker"
+        listed_exes(home.path()).is_empty(),
+        "the rejected start must clear this binary's opt-out"
+    );
+    let (_out, stderr) = run_update(home.path(), Some("2"), &[]);
+    assert_went_on_to_update(&stderr, "after a rejected flagless start");
+}
+
+/// M2 (review of #6671): a second start with the flag that loses the port to a
+/// running node (exit 43) must not write the record the running node's
+/// post-exit update reads. The two use separate state directories, so a
+/// dirty-build running node's own entry cannot hide a write by the second.
+#[test]
+fn a_start_that_loses_the_port_does_not_record_the_opt_out() {
+    let running_home = tempfile::tempdir().expect("tempdir");
+    let ws_port = reserve_port();
+    let mut running = NodeGuard(
+        node_command(running_home.path(), &["network"], ws_port)
+            .spawn()
+            .expect("start the running node"),
+    );
+    wait_until(
+        "the running node holds its port",
+        Duration::from_secs(90),
+        || {
+            if let Some(status) = running.0.try_wait().expect("poll node") {
+                panic!("the running node exited ({status})");
+            }
+            TcpStream::connect(("127.0.0.1", ws_port)).is_ok()
+        },
     );
 
-    // A marker naming another binary is left for that binary. Wait until the
-    // node has logged that it parked, which it does after the record is
-    // refreshed, so a node that has not got that far cannot pass this.
-    let foreign = marker_for(Path::new("/nonexistent/other/freenet"));
-    write_marker(home.path(), &foreign);
-    let dir = state_dir(home.path());
-    let parked = || parked_count(&dir);
-    let before = parked();
-    start_node_until(home.path(), &[], || parked() > before);
-    assert!(
-        parked() > before,
-        "the node never reached the point after the record is refreshed"
-    );
+    let second_home = tempfile::tempdir().expect("tempdir");
+    let out = node_command(
+        second_home.path(),
+        &["network", "--disable-auto-update"],
+        ws_port,
+    )
+    .output()
+    .expect("start the second node");
     assert_eq!(
-        std::fs::read_to_string(&marker).ok().as_deref(),
-        Some(foreign.as_str()),
-        "a node must not remove another binary's opt-out"
+        out.status.code(),
+        Some(43),
+        "the second start must lose to the running node"
+    );
+    assert!(
+        !marker(second_home.path()).exists(),
+        "a start that never held the port must not write the record"
     );
 }
