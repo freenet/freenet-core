@@ -9810,6 +9810,13 @@ async fn test_connection_growth_stall_regression() {
 /// Like any test that re-runs `current_exe()`, it fails with `NotFound` if a
 /// concurrent `cargo` build replaces the test binary while it runs.
 fn run_alone_in_child_process(name: &str) -> bool {
+    run_alone_in_child_process_with_env(name, &[])
+}
+
+/// [`run_alone_in_child_process`], with `env` set in the child's environment:
+/// for a process-wide switch read once per process, such as
+/// `FREENET_TEST_NO_UDP_FALLBACK` (`breaker::udp_fallback()`).
+fn run_alone_in_child_process_with_env(name: &str, env: &[(&str, &str)]) -> bool {
     const IN_CHILD: &str = "FREENET_SIM_TEST_IN_CHILD";
     if std::env::var_os(IN_CHILD).is_some() {
         return false;
@@ -9817,6 +9824,7 @@ fn run_alone_in_child_process(name: &str) -> bool {
     let exe = std::env::current_exe().expect("the test binary");
     let output = std::process::Command::new(exe)
         .args(["--exact", name, "--nocapture", "--test-threads=1"])
+        .envs(env.iter().copied())
         .env(IN_CHILD, "1")
         .stdin(std::process::Stdio::null())
         .output()
@@ -25226,13 +25234,18 @@ fn test_quic_native_at_the_shipped_percent_decides_most_pairs_native() {
     // joiners finish joining within milliseconds of each other and their
     // CONNECTs converge on the few early acceptors inside one dial window
     // (#6492). It is counted separately and must be the only refusal kind.
-    // Today a `Full` refusal decides UDP and the joiner dials UDP at once;
-    // once UDP is removed it has no UDP arm to fall to, so the joiner must
-    // retry natively instead (#6615, before D-9). Measured: 2 of 39
-    // decisions before #6625 and 1 of 35 after it; the ceiling is twice the 1.
+    // While UDP exists a `Full` refusal decides UDP and the joiner dials UDP
+    // at once, and nothing is declined. Without UDP the acceptor declines
+    // the joiner instead and the CONNECT goes on to another acceptor (#6615):
+    // `test_quic_native_full_acceptors_send_joiners_on_without_udp`.
+    // Measured: 2 of 39 decisions before #6625 and 1 of 35 after it; the
+    // ceiling is twice the 1.
     let causes = t.decision_causes();
     let refusals = t.setup_refusal_kinds();
-    println!("SHIPPED decision causes: {causes:?} setup refusals: {refusals:?}");
+    let declines = t.setup_decline_kinds();
+    println!(
+        "SHIPPED decision causes: {causes:?} setup refusals: {refusals:?} declines: {declines:?}"
+    );
     let all = t.decisions();
     let held = causes.get("held").copied().unwrap_or(0);
     let native_count = causes.get("native").copied().unwrap_or(0);
@@ -25253,6 +25266,10 @@ fn test_quic_native_at_the_shipped_percent_decides_most_pairs_native() {
         refused <= 2,
         "{refused} `Full` refusals, at most 2 allowed (1 measured, #6615): {causes:?}"
     );
+    assert!(
+        declines.is_empty(),
+        "nothing is declined while UDP exists (#6615): {declines:?}"
+    );
     assert_eq!(
         all.iter().filter(|(_, _, _, in_slice)| !in_slice).count() as u64,
         held,
@@ -25268,6 +25285,84 @@ fn test_quic_native_at_the_shipped_percent_decides_most_pairs_native() {
         "native share {share:.2} of {decided} decisions: at 100% most decided pairs go native"
     );
     assert_eq!(t.undecodable_closes(), 0);
+    let (peers, connected) = quic_mesh_peers_and_connected(&run.wire.mesh);
+    assert_eq!(peers.len(), run.wire.nodes, "every node joined");
+    assert!(connected);
+}
+
+/// #6615, after UDP is removed (`breaker::udp_fallback()` false): an acceptor
+/// whose native setups are at the cap declines the joiner and the CONNECT goes
+/// on to another acceptor, and no refused setup is decided UDP, which a node
+/// without UDP could not dial; every node still joins. Same network and seed
+/// as `test_quic_native_at_the_shipped_percent_decides_most_pairs_native`,
+/// where the same acceptors refuse as `Full` and decide UDP. Runs in a child
+/// process started with `FREENET_TEST_NO_UDP_FALLBACK`, read once per process.
+/// A partial no-UDP check: the switch removes UDP decisions and fallbacks the
+/// connect op makes, but a connection still has its UDP session until UDP is
+/// deleted (see `breaker::udp_fallback`).
+#[test_log::test]
+fn test_quic_native_full_acceptors_send_joiners_on_without_udp() {
+    let name = "test_quic_native_full_acceptors_send_joiners_on_without_udp";
+    if run_alone_in_child_process_with_env(name, &[("FREENET_TEST_NO_UDP_FALLBACK", "1")]) {
+        return;
+    }
+    assert!(
+        std::env::var_os("FREENET_TEST_NO_UDP_FALLBACK").is_some(),
+        "premise: the child runs without the UDP fallback"
+    );
+    const SEED: u64 = 0x0059_40A5_0013;
+    let run = run_native_connect_sim("native-connect-full-no-udp", SEED, 60, |_| {});
+    log_native_connect("full-no-udp", &run);
+    let t = &run.wire.trace;
+    let causes = t.decision_causes();
+    let declines = t.setup_decline_kinds();
+    println!("NO-UDP decision causes: {causes:?} declines: {declines:?}");
+    assert!(
+        declines.get("full").copied().unwrap_or(0) > 0,
+        "premise: acceptors without room declined joiners: {declines:?}"
+    );
+    assert_eq!(
+        causes.get("setup_refused").copied().unwrap_or(0),
+        0,
+        "a refused native setup was decided UDP with no UDP to dial: {causes:?}"
+    );
+    assert!(causes.get("native").copied().unwrap_or(0) > 0);
+    // The decline's point: a joiner a terminus declined and routed uphill
+    // is taken natively by another acceptor. The trace cannot tie a decision
+    // to the declined CONNECT (it has no transaction), so this asks that some
+    // uphill decline is followed by a Native decision for that joiner by a
+    // node other than the decliner; the unit tests show the routing itself.
+    // Not every one is: at this seed the last joiner, already connected
+    // natively to six peers, is declined while growing its connections when
+    // no acceptor is left (its uphill CONNECTs find none, and 4 declines are
+    // rejected outright, measured). Making a terminus reject declined joiners
+    // instead of routing them uphill fails the `uphill` premise below.
+    let declined = t.setup_declines();
+    let decided = t.native_decisions_directed();
+    let mut outcomes = std::collections::BTreeMap::new();
+    for (_, _, outcome, _) in &declined {
+        *outcomes.entry(*outcome).or_insert(0u32) += 1;
+    }
+    let taken_elsewhere: Vec<_> = declined
+        .iter()
+        .filter(|(decliner, joiner, outcome, at)| {
+            *outcome == "uphill"
+                && decided
+                    .iter()
+                    .any(|(acceptor, j, seq)| j == joiner && acceptor != decliner && seq > at)
+        })
+        .collect();
+    println!(
+        "NO-UDP decline outcomes: {outcomes:?} uphill declines taken natively elsewhere afterwards: {taken_elsewhere:?}"
+    );
+    assert!(
+        outcomes.contains_key("uphill"),
+        "premise: a terminus declined and routed uphill: {outcomes:?}"
+    );
+    assert!(
+        !taken_elsewhere.is_empty(),
+        "no joiner routed uphill after a decline was decided Native by another acceptor: {declined:?}"
+    );
     let (peers, connected) = quic_mesh_peers_and_connected(&run.wire.mesh);
     assert_eq!(peers.len(), run.wire.nodes, "every node joined");
     assert!(connected);

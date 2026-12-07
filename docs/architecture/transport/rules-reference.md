@@ -449,7 +449,12 @@ dropped unanswered past the per-CONNECT cap on refused acceptors,
 that removed native demotion; the keys stay because the snapshot JSON is
 additive and older nodes still report them),
 `connect_native_admission_refused` for each native setup it did not admit as
-acceptor (deciding UDP instead),
+acceptor, `connect_native_refused_decided_udp` for each of those it decided
+UDP for instead (all of them while UDP exists), and
+`connect_native_setup_declined` for each time, without UDP, it declined a
+joiner for that reason so the CONNECT went on or was rejected (#6615;
+always 0 while UDP exists, and counted again when a retried request is
+declined again),
 `connect_native_admission_control_dropped` for each control pair it left out
 of the arms as acceptor for lack of setup room,
 `connect_native_rescued_by_udp_{joiner,acceptor}` for each UDP dial that
@@ -2447,13 +2452,30 @@ Setup admission: before deciding Native, the acceptor admits the setup
   one source (put::stream_admission::Source: an IPv4 address or an IPv6 /64;
   loopback counted per port for local test networks), and only with a known
   address. Another CONNECT to a pending address shares its entry (a
-  refcount). A refusal decides Udp at once (counted
-  connect_native_admission_refused), so a joiner never waits out the native
-  fallback because the acceptor had no room; the pair is in neither arm, and
-  a control pair at an acceptor with no room (acceptor_setup_room) leaves
-  the control arm too. The admission is a SetupTicket carried in the
-  AcceptOutcome into dispatch_expect_connection_from and dropped at the
-  acceptor's native dial deadline (NATIVE_CONNECT_WITHIN after the dispatch,
+  refcount). While UDP exists (breaker::udp_fallback()) a refusal decides
+  Udp at once (counted connect_native_refused_decided_udp), so a joiner
+  never waits out the native fallback because the acceptor had no room.
+  Without UDP a Udp decision cannot be dialled, so the node reads its native
+  plan BEFORE should_accept (RelayState::plan_acceptance; should_accept
+  reserves a connection slot) and a refusal (Full or SourceFull, this
+  node's own state; NoAddress cannot occur there, since a node plans only
+  once the joiner's address is known, and is declined too) makes it decline
+  the joiner as a node that cannot accept does (#6615,
+  connect_native_setup_declined): a near-terminus relay only forwards, a
+  terminus routes uphill, and with no uphill hop, budget or TTL left the
+  joiner is rejected and retries later. A declined private joiner is
+  rejected as out of scope (no other hop may take it); the decline, not
+  the #6378 scope line, records it. An admitted plan that should_accept
+  then refuses is dropped, releasing its slot. A gateway answering its own
+  direct joiner holds a transport to it, so that pair is Held: no setup is
+  admitted and the joiner is never declined there. Only an acceptor that
+  runs this rule declines; an older acceptor still decides Udp for a
+  refused setup, which a node without UDP cannot dial. A refused pair is
+  in neither arm, and a control pair at an acceptor with no room
+  (acceptor_setup_room) leaves the control arm too. The admission is a
+  SetupTicket carried in the AcceptOutcome into
+  dispatch_expect_connection_from and dropped at the acceptor's native
+  dial deadline (NATIVE_CONNECT_WITHIN after the dispatch,
   which ends every window the setup can run in, however late it starts), not
   at the dial's answer, which can come before the setup ends (a UDP
   connection beside it or from the joiner, a transient-budget refusal) or
@@ -2463,14 +2485,27 @@ Setup admission: before deciding Native, the acceptor admits the setup
   the CONNECT carries, which the joiner or a relay on its path chooses, so
   the per-source cap bounds honest crowding (one host, one CGNAT line), not
   a sender that forges addresses; what holds either way is the node cap,
-  and that a refused pair dials UDP at once. A control pair dropped for lack
-  of room is counted (connect_native_admission_control_dropped), so step 1
-  sees how much of the control arm load removed, beside the treated
+  and, while UDP exists, that a refused pair dials UDP at once. A control
+  pair dropped for lack of room is counted
+  (connect_native_admission_control_dropped), so step 1 sees how much of
+  the control arm load removed, beside the treated
   refusals (connect_native_admission_refused). Residuals: the cap bounds
   distinct pending addresses, not decisions; the node's own native dials as
   joiner take setup slots uncapped; loopback is counted per port only in
-  test builds; and after phase D a refusal cannot "decide UDP", so it will
-  need another answer (a Rejected).
+  test builds. Without UDP: connect_native_admission_refused also counts
+  refusals for joiners the node would have refused anyway (the plan is
+  read before should_accept), and so does a joiner should_accept would
+  have refused for being blocked, which is then counted as a decline and
+  not logged as blocked; a declined joiner lands on an uphill acceptor,
+  farther from its target, and a SourceFull source's joiners spread over
+  up to DEFAULT_UPHILL_BUDGET uphill hops, as a should_accept capacity
+  refusal already does; a joiner rejected at or above min_connections
+  takes the escalating location backoff (30 s to 600 s), so a cap full
+  for seconds can hold a region off for minutes; and a node whose pending
+  setups are held full turns joiners away rather than taking them over
+  UDP, whoever holds them (the setups are keyed by the address the CONNECT
+  carries), so the node cap then limits how many joiners it takes, not
+  only how they connect. Review these before UDP is removed (D-9).
 Existing transport: a native dial does not drop a connection the node
   already has to that peer; the joiner may have connected another way since
   the acceptor decided.

@@ -3441,6 +3441,14 @@ fn event_kind_to_json(kind: &EventKind) -> serde_json::Value {
                 serde_json::json!(snapshot.connect_native_admission_refused),
             );
             m.insert(
+                "connect_native_setup_declined".into(),
+                serde_json::json!(snapshot.connect_native_setup_declined),
+            );
+            m.insert(
+                "connect_native_refused_decided_udp".into(),
+                serde_json::json!(snapshot.connect_native_refused_decided_udp),
+            );
+            m.insert(
                 "connect_native_admission_control_dropped".into(),
                 serde_json::json!(snapshot.connect_native_admission_control_dropped),
             );

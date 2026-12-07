@@ -293,6 +293,16 @@ pub mod sim_trace {
         decision_causes: parking_lot::Mutex<std::collections::BTreeMap<&'static str, u64>>,
         /// `setup_refused` decisions by refusal kind.
         setup_refusals: parking_lot::Mutex<std::collections::BTreeMap<&'static str, u64>>,
+        /// Joiners declined as acceptor for an unadmitted native setup, by
+        /// refusal kind (#6615).
+        setup_declines: parking_lot::Mutex<std::collections::BTreeMap<&'static str, u64>>,
+        /// Each decline whose joiner address the request carried, as
+        /// (declining node, joiner, outcome, `seq`), in the order made
+        /// (#6615).
+        declined: parking_lot::Mutex<Vec<(SocketAddr, SocketAddr, &'static str, u64)>>,
+        /// Each `Native` decision whose joiner address the request carried,
+        /// as (acceptor, joiner, `seq`), in the order made.
+        native_decisions_directed: parking_lot::Mutex<Vec<(SocketAddr, SocketAddr, u64)>>,
         /// Pairs `(lower, higher address)` of an acceptor and a joiner whose
         /// request the acceptor decided `Native`.
         native_decided_pairs:
@@ -518,6 +528,19 @@ pub mod sim_trace {
         /// The node `own` added the peer at the recorded address to its ring
         /// (`member`), or removed it.
         Ring { own: SocketAddr, member: bool },
+        /// The node `own` declined a joiner as acceptor because it could not
+        /// admit the native setup, so the CONNECT went on to another acceptor
+        /// or was rejected (#6615). `refusal` is the refusal's kind
+        /// (`native::SetupAdmissionRefusal::label`); `joiner` is the joiner's
+        /// address, when the request carries it; `outcome` is what the
+        /// CONNECT did next at this node: `forwarded` (a near-terminus relay,
+        /// whose forward was already chosen), `uphill` or `rejected`.
+        SetupDeclined {
+            own: SocketAddr,
+            refusal: &'static str,
+            joiner: Option<SocketAddr>,
+            outcome: &'static str,
+        },
     }
 
     static TRACES: LazyLock<dashmap::DashMap<String, NativeWireTrace>> =
@@ -591,15 +614,16 @@ pub mod sim_trace {
                 joiner,
             } => {
                 *c.decision_causes.lock().entry(cause).or_insert(0) += 1;
+                let seq = c.seq.fetch_add(1, Ordering::Relaxed);
                 if let (true, Some(joiner)) = (native, joiner) {
                     c.native_decided_pairs
                         .lock()
                         .insert((own.min(joiner), own.max(joiner)));
+                    c.native_decisions_directed.lock().push((own, joiner, seq));
                 }
                 if let Some(kind) = refusal {
                     *c.setup_refusals.lock().entry(kind).or_insert(0) += 1;
                 }
-                let seq = c.seq.fetch_add(1, Ordering::Relaxed);
                 c.decisions.lock().push((own, seq, native, in_slice));
                 return;
             }
@@ -725,6 +749,19 @@ pub mod sim_trace {
             NativeWireEvent::NativeSuperseded => {
                 c.native_failed.fetch_add(1, Ordering::Relaxed);
                 &c.native_superseded
+            }
+            NativeWireEvent::SetupDeclined {
+                own,
+                refusal,
+                joiner,
+                outcome,
+            } => {
+                *c.setup_declines.lock().entry(refusal).or_insert(0) += 1;
+                if let Some(joiner) = joiner {
+                    let seq = c.seq.fetch_add(1, Ordering::Relaxed);
+                    c.declined.lock().push((own, joiner, outcome, seq));
+                }
+                return;
             }
         };
         counter.fetch_add(1, Ordering::Relaxed);
@@ -880,6 +917,23 @@ pub mod sim_trace {
         /// kind (`full`, `source_full`, `no_address`).
         pub fn setup_refusal_kinds(&self) -> std::collections::BTreeMap<&'static str, u64> {
             self.0.setup_refusals.lock().clone()
+        }
+        /// Joiners an acceptor declined for a native setup it could not
+        /// admit, sending the CONNECT on to another acceptor, counted by the
+        /// refusal kind (`full`, `source_full`) (#6615).
+        pub fn setup_decline_kinds(&self) -> std::collections::BTreeMap<&'static str, u64> {
+            self.0.setup_declines.lock().clone()
+        }
+        /// Each decline that carried the joiner's address, as (declining
+        /// node, joiner, outcome, order), on the same order as
+        /// [`Self::native_decisions_directed`] (#6615).
+        pub fn setup_declines(&self) -> Vec<(SocketAddr, SocketAddr, &'static str, u64)> {
+            self.0.declined.lock().clone()
+        }
+        /// Each `Native` decision that carried the joiner's address, as
+        /// (acceptor, joiner, order).
+        pub fn native_decisions_directed(&self) -> Vec<(SocketAddr, SocketAddr, u64)> {
+            self.0.native_decisions_directed.lock().clone()
         }
         /// Native failures followed by a UDP dial from the same node to the
         /// same peer in the same transaction.
