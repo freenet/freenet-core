@@ -125,10 +125,12 @@
 //! read on the old clock) is cleared and the entry is re-anchored on the new
 //! clock, keeping its packet evidence, so decay and forgetting resume at once.
 //! If a report from the old clock arrives after that (an old path still
-//! reporting during the rebuild), it reads as a long gap and decays the
-//! entry's evidence to almost nothing: the peer is then priced as unmeasured
-//! until it is measured again, which can only make routing use it more, not
-//! less. Endpoint rebuild is off today.
+//! reporting during the rebuild), it reads as a gap as long as the old clock
+//! is ahead and decays the entry's evidence by that much (to almost nothing
+//! when the old endpoint ran for hours), and its own packets then stand
+//! nearly alone: a lossy final tick can price the peer until newer samples
+//! outweigh it, while the next new-clock sample clears the verdict again.
+//! Endpoint rebuild is off today.
 //!
 //! # Common mode
 //!
@@ -214,7 +216,8 @@ pub(crate) const LOSSY_INTERVAL: Duration = Duration::from_secs(2 * 60);
 /// [`LinkQuality::record`]. The exceptions are a path whose acknowledgement
 /// watch never ticked or stopped (its final report carries an old stamp)
 /// while another path to the same address stayed up for more than this: its
-/// report then clears that address's verdict, which only delays a verdict.
+/// report then clears that address's verdict, and the next sample decays the
+/// evidence again over the stale stamp's age, both toward less pricing.
 const CLOCK_RESTART_GAP: Duration = MAX_COUNTED_GAP;
 
 /// Distinct [`LOSSY_INTERVAL`] windows in which a lossy peer must have had a
