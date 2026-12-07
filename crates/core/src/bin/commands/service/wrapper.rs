@@ -501,7 +501,10 @@ pub(super) fn probation_stop_log_line(exit_code: i32) -> String {
 /// ([`is_probation_crash`]). The run itself clears a marker for another
 /// version (`rollback::handle_post_stop_at`, any stop status, #6667), and the
 /// gate ignores one past `PROBATION_MAX_AGE_SECS`, so a release that exits 46
-/// before it commits repeats this for at most about an hour. What bounds the
+/// before it commits repeats this for about an hour after its install time. A
+/// marker dated up to a day in the future (clock skew) stays live until the
+/// clock reaches its install time plus that hour, so up to about 25 hours.
+/// What bounds the
 /// GitHub and download cost meanwhile is the updater's own limits: the install
 /// poll bucket, the daily download budget (#5799) and the install cooldown.
 fn probation_update_after_task_end(

@@ -121,8 +121,9 @@
 //!   ([`probation_expired`]) is treated as stale (committed) so a never-cleared
 //!   marker cannot roll back a long-healthy version much later (GC discipline,
 //!   AGENTS.md). Every post-stop run clears a stale marker whatever the stop
-//!   status, and re-stamps one dated in the future so it cannot stay fresh
-//!   forever; every reader, including the in-process wrapper's gate, ignores an
+//!   status, and re-stamps one dated more than a day in the future
+//!   ([`PROBATION_RESTAMP_AHEAD_SECS`]) so it cannot stay fresh forever; every
+//!   reader, including the in-process wrapper's gate, ignores an
 //!   expired one (#6667).
 
 use anyhow::{Context, Result};
@@ -710,8 +711,9 @@ pub(crate) fn read_probation_at(dir: &Path) -> Option<ProbationState> {
 /// Whether a marker is more than [`PROBATION_MAX_AGE_SECS`] old. The one age
 /// test every reader of the marker uses (#6667). A future-dated marker (clock
 /// stepped back after the install) is NOT expired, so it keeps rollback
-/// protection; [`handle_post_stop_at`] re-stamps it so it cannot stay fresh
-/// forever.
+/// protection. One dated more than [`PROBATION_RESTAMP_AHEAD_SECS`] ahead is
+/// re-stamped by [`handle_post_stop_at`] so it cannot stay fresh forever; one
+/// less than that ahead keeps its real install time.
 pub(crate) fn probation_expired(state: &ProbationState, now_unix_secs: u64) -> bool {
     now_unix_secs.saturating_sub(state.installed_at_unix) > PROBATION_MAX_AGE_SECS
 }
