@@ -15,7 +15,7 @@
 //! `Err(EventLoopExitReason::GracefulShutdown)` — a typed sentinel, not a real
 //! error — and `main` handed it to the `eprintln!("Error: …")` +
 //! `std::process::exit(1)` fallback. `rollback::classify_stop` treats any status
-//! outside {0, 2, 42, 43, 44} as a crash, so three clean stops of a freshly
+//! outside {0, 2, 42, 43, 44, 46} as a crash, so three clean stops of a freshly
 //! updated node inside its probation window were enough to auto-roll-back a
 //! perfectly healthy release (#4073).
 //!
@@ -229,6 +229,7 @@ impl NodeProcess {
             .env_remove("FREENET_TEST_FATAL_EXIT_CHECK_PANICS")
             .env_remove("FREENET_TEST_FATAL_EXIT_CHECK_TIMEOUT_SECS")
             .env_remove("FREENET_TEST_STARTUP_UPDATE_JITTER_SECS")
+            .env_remove("FREENET_TEST_UPDATE_TASK_PANICS")
             .env_remove("FREENET_SYSTEMD_FAST_CRASH")
             .env_remove("XDG_STATE_HOME");
         command.envs(env.iter().copied());
@@ -527,7 +528,7 @@ fn spawn_quic_node_full(
 
 /// Wait until the breaker marker is Armed by `node`. The node arms it just
 /// after binding its socket, so it can lag the bind log line slightly.
-fn wait_for_armed_marker(dir: &Path, node: &NodeProcess) -> anyhow::Result<serde_json::Value> {
+fn wait_for_armed_marker(dir: &Path, node: &mut NodeProcess) -> anyhow::Result<serde_json::Value> {
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         let marker = read_quic_marker(dir)?;
@@ -536,6 +537,16 @@ fn wait_for_armed_marker(dir: &Path, node: &NodeProcess) -> anyhow::Result<serde
         });
         if armed_by == Some(i64::from(node.pid())) {
             return Ok(marker.expect("checked above"));
+        }
+        // A node that has exited will never arm: say so now rather than
+        // waiting out the deadline against a dead process.
+        if let Some(status) = node.child.try_wait()? {
+            anyhow::bail!(
+                "pid {} exited ({status}) before arming the QUIC breaker marker; it is \
+                 {marker:?}. Logs:\n{}",
+                node.pid(),
+                node.logs()
+            );
         }
         if Instant::now() >= deadline {
             anyhow::bail!(
@@ -568,7 +579,7 @@ fn quic_breaker_marker_is_armed_and_cleared_by_a_clean_stop() -> anyhow::Result<
     let mut node = spawn_quic_node(dir.path(), &dir.path().join("logs-1"))?;
 
     // (a)
-    let marker = wait_for_armed_marker(dir.path(), &node)?;
+    let marker = wait_for_armed_marker(dir.path(), &mut node)?;
     assert!(
         marker.get("boot_id").and_then(|b| b.as_str()).is_some(),
         "the marker records the boot identity: {marker}"
@@ -624,7 +635,7 @@ fn a_node_with_no_quic_setting_runs_prefer_and_arms_the_breaker() -> anyhow::Res
         mode_line.contains("Prefer") && mode_line.contains("default"),
         "the mode line must say prefer, from the default: {mode_line}"
     );
-    wait_for_armed_marker(dir.path(), &node)?;
+    wait_for_armed_marker(dir.path(), &mut node)?;
     node.send_sigterm()?;
     let status = node.wait_for_exit(Duration::from_secs(45))?;
     assert_eq!(status.code(), Some(0), "Logs:\n{}", node.logs());
@@ -659,7 +670,7 @@ fn quic_breaker_trips_after_an_abnormal_exit() -> anyhow::Result<()> {
         first.logs()
     );
     // Killed only once it has armed, or there is nothing to trip on.
-    wait_for_armed_marker(dir.path(), &first)?;
+    wait_for_armed_marker(dir.path(), &mut first)?;
     first.kill_abnormally()?;
     drop(first);
 
@@ -726,7 +737,7 @@ fn quic_breaker_trips_after_an_abnormal_exit() -> anyhow::Result<()> {
         "the override must run QUIC inside the cooldown. Logs:\n{logs}"
     );
     // The override arms the marker like any QUIC start.
-    wait_for_armed_marker(dir.path(), &fourth)?;
+    wait_for_armed_marker(dir.path(), &mut fourth)?;
     fourth.send_sigterm()?;
     assert_eq!(
         fourth.wait_for_exit(Duration::from_secs(45))?.code(),
@@ -1351,7 +1362,7 @@ fn a_gateway_replaces_an_unreadable_breaker_marker() -> anyhow::Result<()> {
         logs.contains(QUIC_BUILT_MARKER) && logs.contains("this gateway replaced it"),
         "Logs:\n{logs}"
     );
-    wait_for_armed_marker(dir.path(), &node)?;
+    wait_for_armed_marker(dir.path(), &mut node)?;
     node.send_sigterm()?;
     assert_eq!(node.wait_for_exit(Duration::from_secs(45))?.code(), Some(0));
 
@@ -1382,7 +1393,7 @@ fn quic_breaker_stop_note_excuses_only_the_noted_pid() -> anyhow::Result<()> {
     for noted_matches in [true, false] {
         let dir = tempfile::tempdir()?;
         let mut first = spawn_quic_node(dir.path(), &dir.path().join("logs-1"))?;
-        wait_for_armed_marker(dir.path(), &first)?;
+        wait_for_armed_marker(dir.path(), &mut first)?;
         let pid = u32::try_from(first.pid())?;
         first.kill_abnormally()?;
         drop(first);
@@ -1400,7 +1411,7 @@ fn quic_breaker_stop_note_excuses_only_the_noted_pid() -> anyhow::Result<()> {
                 !logs.contains(QUIC_TRIP_MARKER) && logs.contains(QUIC_BUILT_MARKER),
                 "a noted kill is not a trip. Logs:\n{logs}"
             );
-            wait_for_armed_marker(dir.path(), &second)?;
+            wait_for_armed_marker(dir.path(), &mut second)?;
         } else {
             assert!(
                 logs.contains(QUIC_TRIP_MARKER) && !logs.contains(QUIC_BUILT_MARKER),
@@ -1454,7 +1465,7 @@ fn quic_breaker_default_path_note_keeps_other_entries() -> anyhow::Result<()> {
         Some(&home),
         &[],
     )?;
-    wait_for_armed_marker(dir.path(), &first)?;
+    wait_for_armed_marker(dir.path(), &mut first)?;
     assert_eq!(entries(&note)?, vec![OTHER], "another node's entry is left");
 
     // Our pid beside it: no trip, and only our pid is taken out.
@@ -1475,7 +1486,7 @@ fn quic_breaker_default_path_note_keeps_other_entries() -> anyhow::Result<()> {
         "a kill noted at the default path is not a trip. Logs:\n{logs}"
     );
     assert_eq!(entries(&note)?, vec![OTHER], "only our pid is taken out");
-    wait_for_armed_marker(dir.path(), &second)?;
+    wait_for_armed_marker(dir.path(), &mut second)?;
     second.send_sigterm()?;
     assert_eq!(
         second.wait_for_exit(Duration::from_secs(45))?.code(),
@@ -1578,7 +1589,7 @@ fn a_gateway_cooldown_grows_on_a_repeat_trip() -> anyhow::Result<()> {
         .as_secs();
     let dir = tempfile::tempdir()?;
     let mut first = spawn_quic_node(dir.path(), &dir.path().join("logs-1"))?;
-    let mut armed = wait_for_armed_marker(dir.path(), &first)?;
+    let mut armed = wait_for_armed_marker(dir.path(), &mut first)?;
     first.kill_abnormally()?;
     drop(first);
     // The crashed run had restarted after a first trip 20 minutes ago.
@@ -2027,5 +2038,62 @@ fn with_no_udp_a_bind_failure_under_a_fast_crash_unit_exits_45() -> anyhow::Resu
     let status = node.wait_for_exit(Duration::from_secs(60))?;
     let logs = node.logs();
     assert_eq!(status.code(), Some(45), "Logs:\n{logs}");
+    Ok(())
+}
+
+/// #5974: when the update-check task panics, the PROCESS exits 46
+/// (`EXIT_CODE_UPDATE_TASK_ENDED`, a bin-crate constant this test cannot
+/// import): not 0 (a deliberate stop to launchd and the Windows wrapper, which
+/// would leave the node down), not 1 (which the post-update rollback counts as
+/// a crash, so an environment-caused panic could roll back and pin a good
+/// release), and not 42, 43 or 45. The test observes the exit code, the logged
+/// panic payload and error line, and the QUIC breaker's marker being cleared:
+/// the fault is the update task's, not QUIC's, so the next start must not run
+/// without QUIC. It does not observe the graceful shutdown; the source pin
+/// `a_dropped_update_sender_exits_non_zero` in `bin/freenet.rs` requires the
+/// arm to call it.
+///
+/// FALSIFY: return `Ok(())` from the `update_rx` arm's error case in
+/// `run_network_node_with_signals` (exit 0), or drop the
+/// `UpdateTaskEndedError` branch from `main` (exit 1); either fails the code
+/// assertion. Drop `UpdateTaskEndedError` from `quic_breaker_exit_is_clean`
+/// and the marker stays armed, failing the marker assertion.
+#[cfg(feature = "testing")]
+#[test]
+fn a_panicking_update_task_exits_46_and_leaves_the_breaker_marker_clean() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    // The injected panic waits for this node to arm its QUIC breaker marker,
+    // then 10 s more: the delay starts after arming, so it does not depend on
+    // how slowly the node starts, and it gives this test's 50 ms poll ample
+    // time to see the armed marker before the clean exit clears it.
+    let mut node = spawn_quic_node_full(
+        dir.path(),
+        &dir.path().join("logs-1"),
+        &[],
+        None,
+        &[("FREENET_TEST_UPDATE_TASK_PANICS", "10")],
+    )?;
+    wait_for_armed_marker(dir.path(), &mut node)?;
+    let status = node.wait_for_exit(Duration::from_secs(90))?;
+    let logs = node.logs();
+    assert_eq!(status.code(), Some(46), "Logs:\n{logs}");
+    assert!(
+        logs.contains("Auto-update task panicked")
+            && logs.contains("test fault: the update-check task panics"),
+        "the panic payload must be logged. Logs:\n{logs}"
+    );
+    assert!(
+        logs.contains("Auto-update task ended unexpectedly"),
+        "Logs:\n{logs}"
+    );
+    assert!(
+        !logs.contains(SHUTDOWN_MARKER),
+        "this is not the update or signal path. Logs:\n{logs}"
+    );
+    assert_eq!(
+        read_quic_marker(dir.path())?,
+        None,
+        "an update-task panic must not leave the QUIC breaker armed"
+    );
     Ok(())
 }

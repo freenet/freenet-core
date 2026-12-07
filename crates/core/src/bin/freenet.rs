@@ -430,7 +430,7 @@ async fn run_network_node_with_signals(
 ) -> anyhow::Result<()> {
     use commands::auto_update::{
         HandshakeFailureTrigger, UPDATE_REPOLL_INTERVAL, UPDATE_REPOLL_JITTER_FRACTION,
-        UpdateCheckResult, UpdateNeededError, check_if_update_available, claim_update_attempt,
+        UpdateCheckResult, check_if_update_available, claim_update_attempt,
         claim_update_attempt_after_staging, clear_version_mismatch, get_open_connection_count,
         has_reached_max_backoff, has_version_mismatch, jittered_repoll_interval,
         repoll_deadline_while_cooling, reset_backoff, should_attempt_update, startup_update_check,
@@ -597,12 +597,32 @@ async fn run_network_node_with_signals(
     // of releases (#4690). A clean release build with the flag unset keeps
     // auto-update ON — see `auto_update_is_disabled`.
     let auto_update_disabled = auto_update_is_disabled(build_info::GIT_DIRTY, disable_auto_update);
-    let update_check_task = GlobalExecutor::spawn(async move {
+    let mut update_check_task = GlobalExecutor::spawn(async move {
         use std::time::Instant;
 
         // Temporaries a killed write left behind never heal on their own,
         // since each write uses a new name (#5799).
         commands::rollback::sweep_stale_atomic_temps();
+
+        // Test builds only: end the task by a panic, so a real-process test
+        // can drive the exit taken when it dies without sending (#5974). The
+        // panic waits for the QUIC breaker's marker to be armed, so the test
+        // can observe the clean exit clearing it however slowly the node
+        // starts; the value is a further delay in seconds after arming. The
+        // wait is bounded so a node whose marker never arms still ends; the
+        // test's own marker wait reports that case first.
+        #[cfg(feature = "testing")]
+        if let Some(delay) = std::env::var("FREENET_TEST_UPDATE_TASK_PANICS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+        {
+            let give_up = tokio::time::Instant::now() + std::time::Duration::from_secs(120);
+            while !freenet::quic_breaker_armed() && tokio::time::Instant::now() < give_up {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(delay)).await;
+            panic!("test fault: the update-check task panics");
+        }
 
         if auto_update_disabled {
             // Loud, operator-visible (issue #4580): this node never even checks
@@ -1355,20 +1375,34 @@ async fn run_network_node_with_signals(
     // Run the node - it will exit when it receives the shutdown signal or an update is needed
     let result = tokio::select! {
         r = run_network_node(node) => r,
-        new_version = &mut update_rx => {
-            match new_version {
+        signal = &mut update_rx => {
+            match &signal {
                 Ok(version) => {
                     tracing::info!(version = %version, "Initiating graceful shutdown for auto-update");
-                    // Trigger graceful shutdown before exiting with update error.
-                    // This properly closes peer connections instead of just dropping them.
-                    shutdown_handle.shutdown().await;
-                    Err(UpdateNeededError { new_version: version }.into())
                 }
                 Err(_) => {
-                    // Channel closed without sending, shouldn't happen
-                    Ok(())
+                    // The update task dropped its sender without sending. Every
+                    // return in it follows a send and the disabled path pends
+                    // forever, so this is a panic. `main` exits
+                    // EXIT_CODE_UPDATE_TASK_ENDED (46), not 0: launchd and the
+                    // Windows wrapper treat 0 as a deliberate stop and would
+                    // leave the node down with no update path (#5974). Every
+                    // supervisor restarts 46 with backoff, and the post-update
+                    // rollback does not count it as a crash. If an operator
+                    // asked the node to stop meanwhile, `finish_run` makes it 0.
+                    // The task has ended, so logging its cause returns at once.
+                    log_update_task_end(&mut update_check_task).await;
+                    tracing::error!(
+                        "Auto-update task ended unexpectedly; exiting so the supervisor \
+                         restarts the node"
+                    );
                 }
             }
+            // Trigger graceful shutdown before exiting. This properly closes peer
+            // connections instead of just dropping them. `shutdown()` does not
+            // wait on the update task, so it cannot hang on its absence.
+            shutdown_handle.shutdown().await;
+            Err(update_signal_to_error(signal))
         }
     };
 
@@ -1625,13 +1659,17 @@ fn startup_update_jitter_secs(crash_loop: bool, random: u64) -> u64 {
 
 /// Whether a finished run (after [`finish_run`]) ended cleanly for the QUIC
 /// crash-loop breaker (#5940): an operator stop, which `finish_run` made `Ok`,
-/// or an auto-update exit. Every other ending leaves the marker armed.
+/// or an auto-update exit. A dead update-check task ([`UpdateTaskEndedError`])
+/// is also clean: the fault is not QUIC's, and it must not turn QUIC off. Every
+/// other ending leaves the marker armed.
 fn quic_breaker_exit_is_clean(result: &anyhow::Result<()>) -> bool {
     match result {
         Ok(()) => true,
-        Err(e) => e
-            .downcast_ref::<commands::auto_update::UpdateNeededError>()
-            .is_some(),
+        Err(e) => {
+            e.downcast_ref::<commands::auto_update::UpdateNeededError>()
+                .is_some()
+                || e.downcast_ref::<UpdateTaskEndedError>().is_some()
+        }
     }
 }
 
@@ -1642,7 +1680,7 @@ fn quic_breaker_exit_is_clean(result: &anyhow::Result<()>) -> bool {
 /// error. `main` used to hand that straight to its `eprintln!("Error: …")` +
 /// `std::process::exit(1)` fallback, so a deliberate `systemctl stop` was logged
 /// as `status=1/FAILURE`; and because `rollback::classify_stop` treats any
-/// status outside {0, 2, 42, 43, 44} as a crash, three clean stops of a freshly
+/// status outside {0, 2, 42, 43, 44, 46} as a crash, three clean stops of a freshly
 /// updated node inside its post-update probation window were enough to trigger
 /// an auto-rollback of a perfectly healthy release (#4073).
 ///
@@ -1674,9 +1712,19 @@ fn quic_breaker_exit_is_clean(result: &anyhow::Result<()>) -> bool {
 /// same instant as a SIGTERM, the unbiased `select!` above may resolve the node
 /// arm and the exit is a clean 0 — the operator asked us to stop, so stopping
 /// wins, and the update is picked up by `startup_update_check` on the next boot.
+///
+/// The same holds for a dead update-check task ([`UpdateTaskEndedError`],
+/// #5974) when a stop was requested: the operator asked the node to stop, so it
+/// exits 0 like any other stop, and the next start runs the update task again.
+/// Without a stop request it stays an error and `main` exits
+/// [`commands::auto_update::EXIT_CODE_UPDATE_TASK_ENDED`], which every
+/// supervisor restarts.
 fn finish_run(result: anyhow::Result<()>, shutdown_requested: bool) -> anyhow::Result<()> {
     match result {
         Err(e) if shutdown_requested && freenet::listener_exit_is_graceful(&e) => Ok(()),
+        Err(e) if shutdown_requested && e.downcast_ref::<UpdateTaskEndedError>().is_some() => {
+            Ok(())
+        }
         other => other,
     }
 }
@@ -1690,6 +1738,85 @@ const EXIT_CODE_ALREADY_RUNNING: i32 = 43;
 #[derive(Debug, thiserror::Error)]
 #[error("another freenet instance is already running")]
 struct AlreadyRunningError;
+
+/// The update-check task ended without asking for an update (#5974).
+#[derive(Debug, thiserror::Error)]
+#[error("the auto-update task ended unexpectedly")]
+struct UpdateTaskEndedError;
+
+/// The error the node exits with when the update-check task ends without
+/// sending. `main` turns it into
+/// [`commands::auto_update::EXIT_CODE_UPDATE_TASK_ENDED`] (46), which every
+/// supervisor restarts and the post-update rollback does not count as a crash.
+fn update_task_ended() -> anyhow::Error {
+    UpdateTaskEndedError.into()
+}
+
+/// What the `update_rx` arm of the run `select!` resolves to: an update exit
+/// when a version arrived, [`UpdateTaskEndedError`] when the sender was dropped.
+fn update_signal_to_error(
+    signal: Result<String, tokio::sync::oneshot::error::RecvError>,
+) -> anyhow::Error {
+    match signal {
+        Ok(new_version) => commands::auto_update::UpdateNeededError { new_version }.into(),
+        Err(_) => update_task_ended(),
+    }
+}
+
+/// How the update-check task ended, as far as its handle says.
+#[derive(Debug, PartialEq, Eq)]
+enum UpdateTaskEnd {
+    /// It returned without asking for an update.
+    Returned,
+    /// It panicked; the payload as text.
+    Panicked(String),
+    /// Its handle reported a failure that is not a panic (a cancellation).
+    Failed(String),
+    /// Its handle did not resolve within the bound.
+    Unresolved,
+}
+
+/// How long [`log_update_task_end`] waits for the handle to resolve.
+const UPDATE_TASK_END_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Classify how the update-check task ended. The task has already dropped its
+/// sender, so this normally returns at once; the timeout bounds it if the
+/// handle has not resolved yet. Separate from the logging so a test can assert
+/// on the classification without a tracing capture.
+async fn update_task_end(task: &mut tokio::task::JoinHandle<()>) -> UpdateTaskEnd {
+    match tokio::time::timeout(UPDATE_TASK_END_WAIT, task).await {
+        Ok(Ok(())) => UpdateTaskEnd::Returned,
+        Ok(Err(e)) if e.is_panic() => {
+            let payload = e.into_panic();
+            let msg = payload
+                .downcast_ref::<&str>()
+                .map(|s| (*s).to_string())
+                .or_else(|| payload.downcast_ref::<String>().cloned())
+                .unwrap_or_else(|| "non-string panic payload".to_string());
+            UpdateTaskEnd::Panicked(msg)
+        }
+        Ok(Err(e)) => UpdateTaskEnd::Failed(e.to_string()),
+        Err(_) => UpdateTaskEnd::Unresolved,
+    }
+}
+
+/// Log why the update-check task ended (panic payload if it panicked).
+async fn log_update_task_end(task: &mut tokio::task::JoinHandle<()>) {
+    match update_task_end(task).await {
+        UpdateTaskEnd::Returned => {
+            tracing::error!("Auto-update task returned without requesting an update");
+        }
+        UpdateTaskEnd::Panicked(msg) => {
+            tracing::error!(panic = %msg, "Auto-update task panicked");
+        }
+        UpdateTaskEnd::Failed(error) => {
+            tracing::error!(error = %error, "Auto-update task failed");
+        }
+        UpdateTaskEnd::Unresolved => {
+            tracing::error!("Auto-update task has not finished; cause unknown");
+        }
+    }
+}
 
 /// How many times to probe the WS API port before concluding it is genuinely
 /// held by a live process.
@@ -2357,7 +2484,8 @@ fn main() {
     disable_transparent_huge_pages();
 
     use commands::auto_update::{
-        EXIT_CODE_UPDATE_NEEDED, SupervisorStatus, UpdateNeededError, supervisor_status,
+        EXIT_CODE_UPDATE_NEEDED, EXIT_CODE_UPDATE_TASK_ENDED, SupervisorStatus, UpdateNeededError,
+        supervisor_status,
     };
 
     match freenet_main() {
@@ -2438,6 +2566,16 @@ fn main() {
                      Exiting without error to avoid restart loop."
                 );
                 std::process::exit(EXIT_CODE_ALREADY_RUNNING);
+            }
+            // The update-check task died (#5974): a code of its own, so that
+            // supervisors restart the node while the post-update rollback does
+            // not count it as a crash (see EXIT_CODE_UPDATE_TASK_ENDED).
+            if e.downcast_ref::<UpdateTaskEndedError>().is_some() {
+                eprintln!(
+                    "Error: {e}. Exiting with code {EXIT_CODE_UPDATE_TASK_ENDED} for the service \
+                     supervisor to restart the node."
+                );
+                std::process::exit(EXIT_CODE_UPDATE_TASK_ENDED);
             }
             eprintln!("Error: {e:?}");
             std::process::exit(1);
@@ -2899,6 +3037,9 @@ mod tests {
             // plain `bool`, so it cannot raise the flag:
             ":bool)->anyho", // the parameter
             "&&freenet::li", // the guard that consumes it
+            // ... and the guard for a dead update-check task (#5974), which
+            // also only reads the parameter:
+            "&&e.downcast_",
         ];
         assert_eq!(
             follows, expected,
@@ -3978,6 +4119,164 @@ mod tests {
         assert!(!clean(Err(anyhow::anyhow!("boom")), true));
     }
 
+    /// #5974: when the update task ends without sending (it panicked), the
+    /// node must exit non-zero. An exit 0 is a deliberate stop to launchd and
+    /// to the Windows wrapper, so neither restarted the node and it stayed down
+    /// with no update path. The select arm must resolve through
+    /// `update_signal_to_error`, and must not produce `Ok(())`.
+    #[test]
+    fn a_dropped_update_sender_exits_non_zero() {
+        let src = strip_line_comments(include_str!("freenet.rs"));
+        let body = fn_body(&src, "async fn run_network_node_with_signals(");
+        let (_, arm) = body
+            .split_once("= &mut update_rx => {")
+            .expect("update_rx select arm not found");
+        let (arm, _) = arm
+            .split_once("\n    };\n")
+            .expect("end of the select! not found");
+        let arm: String = arm.split_whitespace().collect();
+        assert!(
+            arm.contains("Err(update_signal_to_error("),
+            "the update_rx arm must return update_signal_to_error(..): {arm}"
+        );
+        assert!(!arm.contains("Ok(())"), "the arm must not exit 0: {arm}");
+        // The arm logs the task's cause and runs the graceful shutdown, both
+        // before it returns the error.
+        let ret = arm
+            .find("Err(update_signal_to_error(")
+            .expect("checked above");
+        for needed in ["log_update_task_end(", "shutdown_handle.shutdown().await"] {
+            let at = arm
+                .find(needed)
+                .unwrap_or_else(|| panic!("the update_rx arm must call {needed}: {arm}"));
+            assert!(at < ret, "{needed} must come before the arm returns: {arm}");
+        }
+        // The cause is logged in the dropped-sender branch of the match, not
+        // in the `Ok(version)` branch (where it would await a task that is
+        // still running) and not after the match (where it would also run on
+        // the update path).
+        let ok_branch = arm
+            .find("Ok(version)=>{")
+            .expect("the arm matches Ok(version)");
+        let err_branch = arm.find("Err(_)=>{").expect("the arm matches Err(_)");
+        let shutdown = arm
+            .find("shutdown_handle.shutdown().await")
+            .expect("checked above");
+        assert!(ok_branch < err_branch && err_branch < shutdown, "{arm}");
+        let logs: Vec<usize> = arm
+            .match_indices("log_update_task_end(")
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(logs.len(), 1, "one log_update_task_end call: {arm}");
+        assert!(
+            err_branch < logs[0] && logs[0] < shutdown,
+            "log_update_task_end must sit in the Err(_) branch: {arm}"
+        );
+    }
+
+    /// #5974: the classification `log_update_task_end` logs, for each way the
+    /// task can end. Asserted on the classification, not on captured tracing
+    /// events: the bin has no capture helper, and a per-callsite `Interest`
+    /// race (#5314) would make a capture here flaky. The real-process test
+    /// `a_panicking_update_task_exits_46_and_leaves_the_breaker_marker_clean`
+    /// asserts the logged line for the panic case.
+    #[tokio::test]
+    async fn the_update_task_end_is_classified_by_how_it_ended() {
+        use super::{UpdateTaskEnd, update_task_end};
+
+        let mut t = tokio::spawn(async { panic!("a literal") });
+        assert_eq!(
+            update_task_end(&mut t).await,
+            UpdateTaskEnd::Panicked("a literal".to_string())
+        );
+
+        let n = 7;
+        let mut t = tokio::spawn(async move { panic!("formatted {n}") });
+        assert_eq!(
+            update_task_end(&mut t).await,
+            UpdateTaskEnd::Panicked("formatted 7".to_string())
+        );
+
+        let mut t = tokio::spawn(async { std::panic::panic_any(42u32) });
+        assert_eq!(
+            update_task_end(&mut t).await,
+            UpdateTaskEnd::Panicked("non-string panic payload".to_string())
+        );
+
+        let mut t = tokio::spawn(async {});
+        assert_eq!(update_task_end(&mut t).await, UpdateTaskEnd::Returned);
+
+        let mut t = tokio::spawn(std::future::pending::<()>());
+        t.abort();
+        assert!(matches!(
+            update_task_end(&mut t).await,
+            UpdateTaskEnd::Failed(_)
+        ));
+    }
+
+    /// #5974: a task that has not finished is given 2 s, then reported as
+    /// unresolved; the node does not wait on it forever.
+    #[tokio::test(start_paused = true)]
+    async fn an_unfinished_update_task_is_reported_after_the_bound() {
+        use super::{UpdateTaskEnd, update_task_end};
+        let mut t = tokio::spawn(std::future::pending::<()>());
+        let start = tokio::time::Instant::now();
+        assert_eq!(update_task_end(&mut t).await, UpdateTaskEnd::Unresolved);
+        assert_eq!(start.elapsed(), std::time::Duration::from_secs(2));
+        t.abort();
+    }
+
+    /// #5974: the behaviour behind that arm: a dropped sender is an
+    /// `UpdateTaskEndedError`, a sent version is the update exit.
+    #[tokio::test]
+    async fn the_update_signal_maps_to_the_right_error() {
+        use super::commands::auto_update::UpdateNeededError;
+        use super::{AlreadyRunningError, UpdateTaskEndedError, update_signal_to_error};
+        let (tx, rx) = tokio::sync::oneshot::channel::<String>();
+        drop(tx);
+        let err = update_signal_to_error(rx.await);
+        assert!(err.downcast_ref::<UpdateTaskEndedError>().is_some());
+        assert!(err.downcast_ref::<UpdateNeededError>().is_none());
+        assert!(err.downcast_ref::<AlreadyRunningError>().is_none());
+
+        let (tx, rx) = tokio::sync::oneshot::channel::<String>();
+        tx.send("0.9.9".to_string()).unwrap();
+        let err = update_signal_to_error(rx.await);
+        let needed = err
+            .downcast_ref::<UpdateNeededError>()
+            .expect("a sent version is the update exit");
+        assert_eq!(needed.new_version, "0.9.9");
+    }
+
+    /// #5974: the error the closed-channel arm returns is neither the update
+    /// exit (42) nor the already-running exit (43); `main` gives it its own
+    /// code (46). Without a stop request it stays an error through
+    /// `finish_run`; with one it becomes a clean stop (exit 0), because the
+    /// operator asked the node to stop. Either way it is a clean exit for the
+    /// QUIC breaker: the fault is the update task's, not QUIC's.
+    #[test]
+    fn update_task_ended_is_its_own_failure_unless_a_stop_was_requested() {
+        use super::commands::auto_update::UpdateNeededError;
+        use super::{
+            AlreadyRunningError, UpdateTaskEndedError, finish_run, quic_breaker_exit_is_clean,
+            update_task_ended,
+        };
+        let err = update_task_ended();
+        assert!(err.downcast_ref::<UpdateNeededError>().is_none());
+        assert!(err.downcast_ref::<AlreadyRunningError>().is_none());
+
+        let result = finish_run(Err(update_task_ended()), false);
+        let err = result
+            .as_ref()
+            .expect_err("no stop requested: still an error");
+        assert!(err.downcast_ref::<UpdateTaskEndedError>().is_some());
+        assert!(quic_breaker_exit_is_clean(&result));
+
+        let result = finish_run(Err(update_task_ended()), true);
+        assert!(result.is_ok(), "a requested stop exits 0");
+        assert!(quic_breaker_exit_is_clean(&result));
+    }
+
     /// #5940: the clean-exit call runs right after the run is classified and
     /// before the 2 s pause and the runtime drop, so it finishes inside a
     /// supervisor's stop timeout. It is the binary's only call. Reads the raw
@@ -4171,7 +4470,7 @@ mod tests {
         let src = strip_line_comments(include_str!("freenet.rs"));
         let task = fn_body(&src, "async fn run_network_node_with_signals(");
         let start = task
-            .find("let update_check_task = GlobalExecutor::spawn(async move {")
+            .find("let mut update_check_task = GlobalExecutor::spawn(async move {")
             .expect("update task");
         let end = start
             + task[start..]

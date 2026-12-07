@@ -42,11 +42,12 @@
 //!   bind (a second node on the same port) changes nothing.
 //! - **Removed** after the run has lasted [`SHORT_RUN`], by a task registered
 //!   as [`TIMER_TASK`] ([`start_clear_timer`]), or by a clean exit
-//!   ([`super::quic_breaker_clean_exit`]). The clean exit is the update exit
-//!   (code 42 from `run_network_node`) and a Ctrl+C. An abort or a kill does
-//!   not reach it. A panic in the update-check task does, as in the exit rule: the run
-//!   then ends `Ok`. The Ctrl+C path is untested in a real process on Windows:
-//!   a test would have to send the console event, which can reach the runner.
+//!   ([`super::quic_breaker_clean_exit`]). A clean exit is the update exit
+//!   (code 42 from `run_network_node`), the update-check task ending without a
+//!   version (a panic in it; the run ends in an error that exits 46, #5974), and
+//!   a Ctrl+C. An abort or a kill does not reach it. The Ctrl+C path is
+//!   untested in a real process on Windows: a test would have to send the
+//!   console event, which can reach the runner.
 //! - **Marked** by the panic hook on the first panic attributed to QUIC code,
 //!   but only while the marker is still this run's: after [`SHORT_RUN`] the
 //!   timer has removed it, so a later panic finds nothing to mark. The timer

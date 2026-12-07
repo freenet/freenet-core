@@ -215,9 +215,10 @@
 //!   and a new one.** The clean exit reads the marker and then removes it, so
 //!   a newer node arming between the two can lose its marker and then run
 //!   unprotected.
-//! - **A panic in the update-check task counts as clean.** The run then ends
-//!   `Ok` (exit 0, as before this change), and the breaker follows the exit
-//!   code.
+//! - **A panic in the update-check task counts as clean.** The run then
+//!   ends in an error that exits 46 (#5974; 0 if a stop was requested), which
+//!   the breaker treats as clean because the fault is not QUIC's, so it does
+//!   not turn QUIC off.
 //! - **A trip that cannot be written repeats** at the next start, with QUIC
 //!   off throughout. A marker that cannot be armed lets QUIC run with a WARN.
 //! - **QUIC turned off right after a crash, then back on later**, trips at
@@ -502,6 +503,15 @@ pub(crate) async fn wait_out_crash_loop_backoff(shutting_down: &AtomicBool) -> b
 /// runs early in the node's build) has decided.
 pub async fn wait_for_transport_open() -> bool {
     BACKOFF.wait_for_transport_open().await
+}
+
+/// Test builds only: whether this process has written its QUIC breaker marker
+/// ([`ARMED`]). The binary's injected update-task panic (#5974) waits on it,
+/// so its real-process test does not race the node's start.
+#[cfg(feature = "testing")]
+#[doc(hidden)]
+pub fn quic_breaker_armed() -> bool {
+    ARMED.get().is_some()
 }
 
 async fn wait_while_pending(pending: &AtomicBool, over: &tokio::sync::Notify) -> bool {

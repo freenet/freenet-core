@@ -52,6 +52,9 @@
 #   Restart=always / RestartSec=10    -> the `while` loop + `restart_pause`.
 #   RestartSteps / RestartMaxDelaySec -> `restart_delay`, the growing backoff.
 #   SuccessExitStatus=42 43           -> 42 and 43 are not counted as failures.
+#                                       46 (the update task died, #5974) is
+#                                       counted, as in the unit; only the
+#                                       rollback treats it as not a crash.
 #   RestartPreventExitStatus=43       -> exit 43 stands down instead of looping.
 #   ExecStopPost=... update --quiet   -> `run_updater`, for every exit except
 #                                       0 and 43.

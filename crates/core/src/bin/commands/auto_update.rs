@@ -29,6 +29,54 @@ pub use freenet::transport::{
 /// The service wrapper catches this and runs `freenet update` before restarting.
 pub const EXIT_CODE_UPDATE_NEEDED: i32 = 42;
 
+/// Exit code when the node's update-check task ended without asking for an
+/// update, which means it panicked (#5974).
+///
+/// The other node and updater codes: 0 clean stop, 1 any other error, 2
+/// `EXIT_CODE_ALREADY_UP_TO_DATE` (updater), 42 [`EXIT_CODE_UPDATE_NEEDED`]
+/// (also the fatal-listener and QUIC-restart exit), 43
+/// `EXIT_CODE_ALREADY_RUNNING`, 44 `EXIT_CODE_BUNDLE_UPDATE_STAGED` (updater),
+/// 45 the fast-crash code (`p2p_impl`).
+///
+/// It has its own code for two reasons:
+/// - It must restart the node under every supervisor. Exit 0 did not: launchd
+///   and the Windows wrapper read 0 as a deliberate stop and left the node
+///   down. None of the systemd unit, the macOS wrapper script, the in-process
+///   wrapper, the Docker or the nix wrapper gives 46 a branch of its own, so it
+///   takes their generic failure path: restart with backoff. Whether
+///   `freenet update` runs first depends on the supervisor. The systemd unit's
+///   `ExecStopPost`, the macOS wrapper script and the nix wrapper run it after
+///   every 46, and the Docker wrapper does unless auto-update is disabled
+///   there. The in-process wrapper (Windows, the macOS app) runs it only while
+///   the release is on post-update probation, or at 3, 6, 12, 24 and 48
+///   consecutive failures (`service::wrapper::crash_update_due`); a run of
+///   300 s or more resets that count.
+/// - It must not count as a crash for the post-update rollback
+///   (`rollback::classify_stop` lists it as not a crash). A panic here can come
+///   from the environment, such as a malformed GitHub response or a corrupt
+///   state file, and would then recur on every start of a good release, so
+///   counting it could roll back and pin that release on every affected node.
+///
+/// The cost of the second point falls on the in-process wrapper. A release
+/// whose OWN update code panics at every start, with no newer release to
+/// install, is restarted there with backoff (10 s doubling to 300 s) about 50
+/// times, roughly 4 hours, and then the wrapper gives up and the node stays
+/// down. Before #5974 such a node went down at once (exit 0); with exit 1 the
+/// rollback would have restored the previous release if the three crashes fell
+/// inside probation. Under the other supervisors the node keeps restarting and
+/// runs `freenet update` each time, within their own crash-loop limits.
+///
+/// If the panic comes only after 300 s or more of runtime, every run resets
+/// the in-process wrapper's failure count, so the count never reaches 3: the
+/// wrapper never gives up, restarts the node after its initial backoff each
+/// time, and runs `freenet update` for a 46 only while a probation marker
+/// exists.
+///
+/// Not in the systemd unit's `SuccessExitStatus`, so the journal shows a
+/// failure; that list does not change the start limit, which counts every
+/// start.
+pub const EXIT_CODE_UPDATE_TASK_ENDED: i32 = 46;
+
 /// Environment variable set by every Freenet supervisor (systemd unit, macOS
 /// launchd wrapper script, and the Windows/Linux in-process `service
 /// run-wrapper` loop) on the `freenet network` child it spawns. Its presence is
@@ -1545,7 +1593,10 @@ pub(crate) fn clear_update_failures_at(dir: &std::path::Path) {
 //     token refills within ~10 min.
 //   * A runaway loop is bounded to ~1 token per [`GITHUB_POLL_REFILL_SECS`] once
 //     the initial capacity drains, i.e. ~6 GitHub calls/hour/node PER PATH
-//     regardless of restart rate. (The per-target-version install-failure gate
+//     regardless of restart rate, except across a backwards clock step of more
+//     than [`GITHUB_POLL_REFILL_SECS`] (600 s): a stamp further ahead than that
+//     is dropped and the bucket starts full (#5974), see
+//     `try_consume_github_poll_at`. (The per-target-version install-failure gate
 //     normally stops the failed-install loop well before then.)
 
 /// Maximum number of GitHub release polls (per path) in a burst before the
@@ -1610,7 +1661,13 @@ fn github_poll_bucket_step(
     // rewound timestamp and grant refill credit for time that already elapsed
     // before the rewind. Anchoring on `max(now, prev)` makes the bucket measure
     // elapsed only from the highest timestamp ever seen, so a clock that dips and
-    // recovers yields zero net credit.
+    // recovers yields zero net credit. That holds only for a dip of up to 600 s:
+    // `try_consume_github_poll_at` drops a stamp more than 600 s ahead of `now`
+    // before this step runs (#5974), so a clock more than 600 s behind the
+    // stored stamp (including a reboot that comes up that far behind) gets a
+    // fresh full bucket. So the bound "at most capacity at the step plus
+    // capacity on return" holds per backward step of more than 600 s; a clock
+    // that oscillates repeatedly gets a fresh bucket on each backward step.
     let stored_unix = match prev {
         Some(s) => now_unix.max(s.updated_unix),
         None => now_unix,
@@ -1678,6 +1735,22 @@ fn write_github_poll_bucket_at(
 /// Returns `true` if a poll is permitted (token spent), `false` if rate-limited.
 pub(crate) fn try_consume_github_poll_at(dir: &std::path::Path, file: &str, now_unix: u64) -> bool {
     let prev = match read_github_poll_bucket_at(dir, file) {
+        // A stamp more than one refill interval ahead is not a clock that is
+        // a little off: refilling from it could take years (#5974). Treat it
+        // as absent, which grants nothing deleting the file would not. The
+        // cooldown and budget records apply the same idea, but with their own
+        // thresholds (their caps), not this 600 s one.
+        BucketRead::Present(s)
+            if s.updated_unix > now_unix.saturating_add(GITHUB_POLL_REFILL_SECS as u64) =>
+        {
+            tracing::info!(
+                file,
+                stored_unix = s.updated_unix,
+                now_unix,
+                "GitHub-poll bucket is dated in the future; starting it afresh"
+            );
+            None
+        }
         BucketRead::Present(s) => Some(s),
         BucketRead::Missing => None,
         BucketRead::Corrupt => {
@@ -4176,6 +4249,125 @@ mod tests {
             NODE_POLL_BUCKET_FILE,
             t + GITHUB_POLL_REFILL_SECS as u64
         ));
+    }
+
+    #[test]
+    fn a_poll_bucket_dated_far_in_the_future_reads_as_absent() {
+        // #5974: a bucket stamped more than one refill interval ahead (a clock
+        // that was wrong when it was written, or stepped back since) used to
+        // refill nothing until the wall clock caught up, which could be years.
+        // It now reads as absent, i.e. full, which is what deleting it gives.
+        // Both buckets go through the same code; check both.
+        let refill = GITHUB_POLL_REFILL_SECS as u64;
+        for file in [NODE_POLL_BUCKET_FILE, INSTALL_POLL_BUCKET_FILE] {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path();
+            let now = 20_000_000u64;
+            write_github_poll_bucket_at(
+                dir,
+                file,
+                &GithubPollBucket {
+                    tokens: 0.0,
+                    updated_unix: now + refill * 1000,
+                },
+            )
+            .unwrap();
+            assert!(
+                try_consume_github_poll_at(dir, file, now),
+                "{file}: a far-future bucket must not block polling"
+            );
+            // The replacement is dated now, so the limit applies again from
+            // here: a full bucket's worth, then denied.
+            for _ in 1..GITHUB_POLL_BUCKET_CAPACITY as u64 {
+                assert!(try_consume_github_poll_at(dir, file, now));
+            }
+            assert!(!try_consume_github_poll_at(dir, file, now), "{file}");
+        }
+    }
+
+    #[test]
+    fn a_poll_bucket_just_over_one_refill_ahead_is_reset() {
+        // One second past the threshold: reset to a full bucket dated now.
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let now = 31_000_000u64;
+        let refill = GITHUB_POLL_REFILL_SECS as u64;
+        write_github_poll_bucket_at(
+            dir,
+            NODE_POLL_BUCKET_FILE,
+            &GithubPollBucket {
+                tokens: 0.0,
+                updated_unix: now + refill + 1,
+            },
+        )
+        .unwrap();
+        assert!(try_consume_github_poll_at(dir, NODE_POLL_BUCKET_FILE, now));
+        assert_eq!(
+            read_github_poll_bucket_at(dir, NODE_POLL_BUCKET_FILE),
+            BucketRead::Present(GithubPollBucket {
+                tokens: GITHUB_POLL_BUCKET_CAPACITY - 1.0,
+                updated_unix: now,
+            })
+        );
+    }
+
+    #[test]
+    fn a_dip_of_more_than_one_refill_then_recovery_allows_at_most_two_bursts() {
+        // Documents the allowance #5974 adds: a backwards step of more than 600 s
+        // resets the bucket (up to capacity polls at the dip), and the return to
+        // the original time adds at most the refill for the dip's width, capped
+        // at capacity. Never more than 2 * capacity in total for this one
+        // backward step (each further step of more than 600 s grants a fresh
+        // bucket), and the limit holds again right after.
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let t = 40_000_000u64;
+        let cap = GITHUB_POLL_BUCKET_CAPACITY as u64;
+        let refill = GITHUB_POLL_REFILL_SECS as u64;
+        for _ in 0..cap {
+            assert!(try_consume_github_poll_at(dir, NODE_POLL_BUCKET_FILE, t));
+        }
+        assert!(!try_consume_github_poll_at(dir, NODE_POLL_BUCKET_FILE, t));
+
+        // Dip by far more than one refill: a fresh bucket's worth is allowed.
+        let dip = t - 100 * refill;
+        let mut allowed = 0;
+        while try_consume_github_poll_at(dir, NODE_POLL_BUCKET_FILE, dip) {
+            allowed += 1;
+            assert!(allowed <= cap, "more than capacity at the dip");
+        }
+        assert_eq!(allowed, cap);
+
+        // Return to t: the bucket is dated `dip`, so the 100 refills of elapsed
+        // time cap out at capacity.
+        let mut back = 0;
+        while try_consume_github_poll_at(dir, NODE_POLL_BUCKET_FILE, t) {
+            back += 1;
+            assert!(back <= cap, "more than capacity on return");
+        }
+        assert_eq!(back, cap);
+        assert!(!try_consume_github_poll_at(dir, NODE_POLL_BUCKET_FILE, t));
+    }
+
+    #[test]
+    fn a_poll_bucket_at_most_one_refill_ahead_is_still_trusted() {
+        // The boundary: a stamp exactly one refill interval ahead is a clock
+        // that is a little off, not a bogus one. It is kept, and an empty
+        // bucket stays empty, so a small backwards step grants nothing.
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let now = 30_000_000u64;
+        let refill = GITHUB_POLL_REFILL_SECS as u64;
+        write_github_poll_bucket_at(
+            dir,
+            NODE_POLL_BUCKET_FILE,
+            &GithubPollBucket {
+                tokens: 0.0,
+                updated_unix: now + refill,
+            },
+        )
+        .unwrap();
+        assert!(!try_consume_github_poll_at(dir, NODE_POLL_BUCKET_FILE, now));
     }
 
     #[test]
