@@ -7846,7 +7846,8 @@ mod link_loss_tick_tests {
         );
         // Nothing else writes or shadows it before the call: only its
         // initial `let mut`. Comment lines are skipped; any `=`, `op=` or
-        // type annotation after the name is a write.
+        // type annotation after the name, or a `&mut` borrow of it, is a
+        // write.
         let writes: Vec<&str> = body[..call]
             .lines()
             .map(str::trim)
@@ -7854,8 +7855,10 @@ mod link_loss_tick_tests {
             .filter(|line| {
                 line.match_indices("prev_bandwidth_tick").any(|(i, name)| {
                     let rest = line[i + name.len()..].trim_start();
+                    let borrowed_mut = line[..i].trim_end().ends_with("&mut");
                     rest.starts_with('=') && !rest.starts_with("==")
                         || rest.starts_with(':')
+                        || borrowed_mut
                         || ["+=", "-=", "*=", "/="]
                             .iter()
                             .any(|op| rest.starts_with(op))

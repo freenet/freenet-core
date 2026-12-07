@@ -119,9 +119,11 @@
 //! verdict needs recent loss. Timestamps
 //! of different paths are never compared (eviction is by ring time without a
 //! sample too), so a late report or a transport clock restarted by an
-//! endpoint rebuild cannot age or evict other entries. A path whose own clock
-//! went back stops decaying, and keeps its lossy windows, until its clock
-//! passes its last sample.
+//! endpoint rebuild cannot age or evict other entries. A sample more than
+//! [`CLOCK_RESTART_GAP`] older than its own entry's last one is that entry's
+//! path on a restarted clock: the entry's verdict (lossy time and windows,
+//! read on the old clock) is cleared and the entry is re-anchored on the new
+//! clock, keeping its packet evidence, so decay and forgetting resume at once.
 //!
 //! # Common mode
 //!
@@ -198,6 +200,13 @@ pub(crate) const MAX_COUNTED_GAP: Duration = Duration::from_secs(10);
 /// The windows a lossy peer must have lost packets in, see
 /// [`MIN_LOSSY_INTERVALS`].
 pub(crate) const LOSSY_INTERVAL: Duration = Duration::from_secs(2 * 60);
+
+/// How far a sample may be stamped behind its entry's last sample and still
+/// be a late report. A path's final report is stamped with its last tick, a
+/// millisecond or less behind; a sample further back than this is the path's
+/// transport clock restarting (an endpoint rebuild builds a new clock), see
+/// [`LinkQuality::record`].
+const CLOCK_RESTART_GAP: Duration = MAX_COUNTED_GAP;
 
 /// Distinct [`LOSSY_INTERVAL`] windows in which a lossy peer must have had a
 /// tick losing at least [`LOSSY_EXIT`] of its packets before connection
@@ -296,8 +305,9 @@ pub(crate) struct PeerLoss {
     /// disconnected does not count.
     pub lossy_observed: Duration,
     /// Distinct [`LOSSY_INTERVAL`] windows with a tick that lost at least
-    /// [`LOSSY_EXIT`] of its packets, forgotten once the latest is
-    /// [`PERSISTENCE`] old.
+    /// [`LOSSY_EXIT`] of its packets, counted in order and forgotten once the
+    /// latest is [`PERSISTENCE`] old, after [`PERSISTENCE`] of ring time with
+    /// no sample, when the verdict ends, or when the path's clock restarts.
     pub lossy_intervals: u32,
     /// When the last sample arrived, in the transport's clock.
     pub updated_nanos: u64,
@@ -476,6 +486,24 @@ impl LinkQuality {
             updated_nanos: now_nanos,
         });
         let entry = entry.value_mut();
+        // Far older than this entry's last sample: not a late report but the
+        // path's transport clock restarted. Lossy time and windows read on
+        // the old clock cannot be compared with the new one, so the verdict
+        // is cleared and must be earned again; the entry is re-anchored on
+        // the new clock so it decays and forgets from here. Only this entry's
+        // own timestamps are compared.
+        if now_nanos.saturating_add(CLOCK_RESTART_GAP.as_nanos() as u64) < entry.updated_nanos {
+            tracing::info!(
+                %remote,
+                behind_secs = (entry.updated_nanos - now_nanos) / 1_000_000_000,
+                "Link-quality: path clock went back; cleared the peer's lossy verdict"
+            );
+            entry.lossy_since_nanos = None;
+            entry.lossy_observed_nanos = 0;
+            entry.lossy_intervals = 0;
+            entry.last_lossy_interval = None;
+            entry.updated_nanos = now_nanos;
+        }
         // A sample older than the last one (the final report of a path, stamped
         // with its last tick) neither decays nor adds observed time.
         let elapsed = now_nanos.saturating_sub(entry.updated_nanos);
@@ -1230,20 +1258,70 @@ mod tests {
         );
     }
 
-    /// A sample stamped earlier than the last one (a path's final report)
-    /// neither decays the evidence nor adds observed time, and still counts
-    /// its packets.
+    /// A sample stamped earlier than the last one (a path's final report,
+    /// up to [`CLOCK_RESTART_GAP`] behind) neither decays the evidence nor
+    /// adds observed time, and still counts its packets.
     #[test]
     fn a_sample_older_than_the_last_counts_its_packets_only() {
         let quality = LinkQuality::new();
         let peer = addr(1);
         record_steady(&quality, peer, 30, 0, 60 * SEC);
         let before = quality.peer(&peer).unwrap();
-        quality.record(peer, 100, 3, Duration::from_millis(50), 30 * SEC);
+        let behind = CLOCK_RESTART_GAP.as_nanos() as u64;
+        quality.record(peer, 100, 3, Duration::from_millis(50), 60 * SEC - behind);
         let after = quality.peer(&peer).unwrap();
         assert_eq!(after.updated_nanos, before.updated_nanos);
         assert_eq!(after.lossy_observed, before.lossy_observed);
         assert!((after.evidence - before.evidence - 100.0).abs() < 1e-9);
+    }
+
+    /// A path whose transport clock restarts (an endpoint rebuild) does not
+    /// keep a verdict earned on the old clock: its next sample, far behind the
+    /// entry's last, clears the lossy time and windows and re-anchors the
+    /// entry, which then decays from the new clock. Its evidence is kept.
+    /// Control: a late report just inside [`CLOCK_RESTART_GAP`] changes
+    /// nothing.
+    #[test]
+    fn a_restarted_path_clock_clears_the_verdict_and_resumes_decay() {
+        let links: Vec<SocketAddr> = (1..=6).map(addr).collect();
+        let until = 2 * PERSISTENCE.as_nanos() as u64;
+        let quality = LinkQuality::new();
+        for link in &links[1..] {
+            record_steady(&quality, *link, 2, 0, until);
+        }
+        let mut at = 0;
+        while at <= until {
+            quality.record(links[0], 200, 4, Duration::from_millis(50), at);
+            at += 2 * SEC;
+        }
+        let last = at - 2 * SEC;
+        assert_eq!(quality.view(&links).persistently_lossy(), vec![links[0]]);
+        // Control: a late report stamped just inside the gap.
+        let late = last - CLOCK_RESTART_GAP.as_nanos() as u64;
+        quality.record(links[0], 5, 0, Duration::from_millis(50), late);
+        assert_eq!(quality.view(&links).persistently_lossy(), vec![links[0]]);
+        // The clock restarts: the next sample is stamped 2 s.
+        let before = quality.peer(&links[0]).unwrap();
+        quality.record(links[0], 5, 0, Duration::from_millis(50), 2 * SEC);
+        let restarted = quality.peer(&links[0]).unwrap();
+        assert!(quality.view(&links).persistently_lossy().is_empty());
+        assert_eq!(restarted.lossy_intervals, 0, "{restarted:?}");
+        assert_eq!(restarted.lossy_observed, Duration::ZERO, "{restarted:?}");
+        assert_eq!(restarted.updated_nanos, 2 * SEC);
+        assert!((restarted.evidence - before.evidence - 5.0).abs() < 1e-6);
+        // Decay resumes on the new clock: one half-life later, half is left.
+        quality.record(
+            links[0],
+            0,
+            0,
+            Duration::from_millis(50),
+            2 * SEC + 900 * SEC,
+        );
+        let faded = quality.peer(&links[0]).unwrap();
+        assert!(
+            (faded.evidence - restarted.evidence * 0.5).abs() < 1e-6 * restarted.evidence,
+            "{restarted:?} {faded:?}"
+        );
     }
 
     /// A tick while the round trip stands well above the path's minimum is
@@ -1661,7 +1739,7 @@ mod tests {
         // All sampled since the last pass: exactly the sixteen least
         // measured go, whatever the map's iteration order (a random pick of
         // sixteen would keep all 240 measured ones with odds of about 1 in
-        // 10^28).
+        // 10^25).
         let quality = LinkQuality::for_max_connections(1);
         let thin = cap / 16;
         for port in 1..=thin as u16 {

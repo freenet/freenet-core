@@ -287,7 +287,9 @@ tick's losses beyond its own sends are not counted; the maintenance tick
 decays every entry with no sample since its last pass
 (`LinkQuality::age_idle`, ring clock), so one whose path stopped reporting
 fades with the half-life, and evicts by that ring time; transport timestamps
-of different paths are never compared). Router::loss_cost adds, never excludes:
+of different paths are never compared; a sample more than 10 s behind its own
+entry's last is a restarted path clock, which clears that entry's verdict and
+re-anchors it). Router::loss_cost adds, never excludes:
   - charged only above 2x the node's baseline (the median loss over its
     measured links, set by the maintenance tick via set_loss_baseline) and
     only with >= 1000 packets of evidence (LinkQuality::priced), so a peer
