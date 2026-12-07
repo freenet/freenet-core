@@ -69,10 +69,12 @@ pub static QCORR_Z_MILLI: AtomicU64 = AtomicU64::new(3000);
 pub static QLOW_PERMILLE: AtomicU64 = AtomicU64::new(250);
 /// 1 disables the queue-correlation cap.
 pub static QCORR_OFF: AtomicU64 = AtomicU64::new(0);
+/// 1: excuse a loss only when its own round already looks empty-queue (variant b).
+pub static EXCUSE_EMPTY_ONLY: AtomicU64 = AtomicU64::new(0);
 pub static DEBUG: AtomicU64 = AtomicU64::new(0);
 
 /// Knobs by name, for `LAB_FG_<NAME>` in the lab.
-pub static KNOBS: [(&str, &AtomicU64); 21] = [
+pub static KNOBS: [(&str, &AtomicU64); 22] = [
     ("DEBUG", &DEBUG),
     ("WINDOW_S", &WINDOW_S),
     ("THR_MIN_US", &THR_MIN_US),
@@ -94,6 +96,7 @@ pub static KNOBS: [(&str, &AtomicU64); 21] = [
     ("QCORR_Z_MILLI", &QCORR_Z_MILLI),
     ("QLOW_PERMILLE", &QLOW_PERMILLE),
     ("QCORR_OFF", &QCORR_OFF),
+    ("EXCUSE_EMPTY_ONLY", &EXCUSE_EMPTY_ONLY),
 ];
 
 /// Decision counts: 0 passed (persistent, ECN, unknown round), 1 excused in
@@ -366,6 +369,29 @@ impl FloorGate {
         self.qcorr = Some((correlated, l_sum / s_sum.max(1.0), s_sum));
     }
 
+    /// Whether round `i` already looks empty-queue on the RTT samples seen so
+    /// far (its losses are reported before it is judged).
+    fn round_looks_empty(&self, i: usize) -> bool {
+        let r = &self.rounds[i];
+        if r.rtts.len() < knob(&MIN_ROUND_SAMPLES) as usize {
+            return false;
+        }
+        let mut v = r.rtts.clone();
+        let mid = v.len() / 2;
+        let median = *v.select_nth_unstable(mid).1;
+        let ref_median = self
+            .medians
+            .iter()
+            .map(|(_, m)| *m)
+            .min()
+            .map_or(median, |m| m.min(median));
+        let thr = self
+            .min_rtt()
+            .map_or(knob(&THR_MIN_US), |m| self.threshold(m).as_micros() as u64)
+            as u32;
+        median <= ref_median.saturating_add(thr)
+    }
+
     /// The random-loss floor, 0 when unknown, vetoed or stale.
     fn p0(&self, now: Instant) -> f64 {
         if self.veto_until.is_some_and(|t| now < t) {
@@ -506,6 +532,11 @@ impl Controller for FloorGate {
             bump(0);
             return pass(self, lost_bytes);
         }
+        let p0 = if knob(&EXCUSE_EMPTY_ONLY) == 1 && !self.round_looks_empty(i) {
+            0.0
+        } else {
+            p0
+        };
         let r = &mut self.rounds[i];
         let mean = p0 * f64::from(r.sent);
         let allowance = if p0 > 0.0 {
