@@ -6873,6 +6873,10 @@ std::thread_local! {
     static GLOBAL_PUT_PROBE_NEW_CONTRACT_BYTES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     // Count + bytes for the existing-mesh case (holder found; only a
     // `StateDelta` ships via `ProbeReconcile`).
+    //
+    // Holder found, but the delta was about as large as the state, so the
+    // full state shipped through the full-state driver instead (#6675).
+    static GLOBAL_PUT_PROBE_LARGE_DELTA_FULL_STATE_COUNT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static GLOBAL_PUT_PROBE_EXISTING_MESH_DELTA_COUNT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static GLOBAL_PUT_PROBE_EXISTING_MESH_DELTA_BYTES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     // UPDATE broadcast merges skipped by the per-contract merge-failure backoff
@@ -6985,6 +6989,7 @@ impl GlobalTestMetrics {
         GLOBAL_PUT_PROBE_NEW_CONTRACT_BYTES.with(|c| c.set(0));
         GLOBAL_PUT_PROBE_EXISTING_MESH_DELTA_COUNT.with(|c| c.set(0));
         GLOBAL_PUT_PROBE_EXISTING_MESH_DELTA_BYTES.with(|c| c.set(0));
+        GLOBAL_PUT_PROBE_LARGE_DELTA_FULL_STATE_COUNT.with(|c| c.set(0));
         GLOBAL_MERGES_SUPPRESSED_BY_BACKOFF.with(|c| c.set(0));
         GLOBAL_RESYNC_REQUESTS_SUPPRESSED.with(|c| c.set(0));
         GLOBAL_RESYNC_RESPONSES_SUPPRESSED_PER_PEER.with(|c| c.set(0));
@@ -7515,6 +7520,18 @@ impl GlobalTestMetrics {
 
     pub fn put_probe_existing_mesh_delta_bytes() -> u64 {
         GLOBAL_PUT_PROBE_EXISTING_MESH_DELTA_BYTES.with(|c| c.get())
+    }
+
+    /// Record a summary-first PUT that found a holder but shipped full state
+    /// instead of a `ProbeReconcile`, because the delta was about as large
+    /// as the state (#6675). Its bytes are counted with the new-contract
+    /// case, which counts full state shipped after the probe.
+    pub fn record_put_probe_large_delta_full_state() {
+        GLOBAL_PUT_PROBE_LARGE_DELTA_FULL_STATE_COUNT.with(|c| c.set(c.get() + 1));
+    }
+
+    pub fn put_probe_large_delta_full_state_sends() -> u64 {
+        GLOBAL_PUT_PROBE_LARGE_DELTA_FULL_STATE_COUNT.with(|c| c.get())
     }
 
     // === Hash-first summary exchange falsifiers (#4965) ===

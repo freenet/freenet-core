@@ -470,8 +470,9 @@ async fn drive_client_put_inner(
     // ── Summary-first PUT (#4642 step 3-bis) ────────────────────────────────
     //
     // Best-effort front-end to the full-state retry loop below. On ANY
-    // failure (version gate closed, probe timeout/error, no holder found)
-    // this falls straight through to the unchanged `PutRetryDriver` loop —
+    // failure (version gate closed, probe timeout/error, no holder found),
+    // and when the delta is about as large as the state (#6675), this falls
+    // straight through to the unchanged `PutRetryDriver` loop —
     // a summary-first failure must never break a PUT (risk-bounded graceful
     // fallback; the full-state path remains the default and the fallback,
     // per the hosting redesign's demand-driven invariants).
@@ -533,8 +534,9 @@ async fn drive_client_put_inner(
                     ContractResponse::PutResponse { key },
                 ))));
             }
-            // FallThrough: no holder found, or the probe failed — continue
-            // to the existing full-state driver below, unchanged.
+            // FallThrough: no holder found, the probe failed, or the delta was
+            // about as large as the state (#6675) — continue to the existing
+            // full-state driver below, unchanged.
         }
     }
 
@@ -1232,8 +1234,9 @@ enum SummaryFirstOutcome {
         target: PeerKeyLocation,
         hop_count: usize,
     },
-    /// No holder found (genuinely new contract), or any step of the probe
-    /// failed — the caller falls through to the unchanged full-state
+    /// No holder found (genuinely new contract), any step of the probe
+    /// failed, or the delta was about as large as the state (#6675) — the
+    /// caller falls through to the unchanged full-state
     /// `PutRetryDriver` loop.
     FallThrough,
     /// [`Self::FallThrough`], after the probed peer answered for another
@@ -1245,7 +1248,8 @@ enum SummaryFirstOutcome {
 /// Summary-first PUT attempt: best-effort front-end to the full-state
 /// retry loop in `drive_client_put_inner`. Probes `target` with just a
 /// state summary; if the mesh already holds the contract, ships only a
-/// delta instead of the full state. On ANY failure (local-store error,
+/// delta instead of the full state, unless the delta is about as large as
+/// the state (see [`reconcile_delta_ships_full_state`]). On ANY failure (local-store error,
 /// summary-compute error, probe timeout/error, no holder found) returns
 /// [`SummaryFirstOutcome::FallThrough`] — this function must never be the
 /// reason a PUT fails; the caller always has the full-state driver as a
@@ -1473,11 +1477,10 @@ async fn try_summary_first_put(
             "PUT summary-first: no holder found (new contract); falling through \
              to full-state driver"
         );
-        let full_state_bytes = value
-            .size()
-            .saturating_add(contract.data().len())
-            .saturating_add(contract.params().size()) as u64;
-        record_put_probe_outcome(true, full_state_bytes);
+        record_put_probe_outcome(
+            PutProbeOutcome::NewContract,
+            full_state_put_bytes(value, contract),
+        );
         return SummaryFirstOutcome::FallThrough;
     }
 
@@ -1623,14 +1626,20 @@ async fn try_summary_first_put(
         }
     };
 
-    // A delta too large for one message would be streamed, and a
-    // fire-and-forget `ProbeReconcile` has no completion channel: if the
-    // stream failed, the PUT would still report success while only this node
-    // held the new state (#6675: a 3 MiB web container whose "delta" was the
-    // whole state). The full-state driver streams the same bytes but learns
-    // whether the hop received them, and retries or fails (#6627).
+    // `ProbeReconcile` is fire-and-forget: nothing learns whether it arrived.
+    // When the delta is about as large as the state (a web container
+    // replaces its state wholesale, so its "delta" is the whole state,
+    // #6675), ship the full state through the full-state driver instead. It
+    // costs about the same bytes, and that driver hears when the transport
+    // drops the stream and retries or fails (#6627). It does not close every
+    // false success: a stream that stalls without being dropped still ends
+    // as a local success (`exhausted_attempt_is_local_success`, #5458).
     if let Some(delta) = &delta {
-        if crate::operations::should_use_streaming(op_manager.streaming_threshold, delta.size()) {
+        if reconcile_delta_ships_full_state(
+            op_manager.streaming_threshold,
+            delta.size(),
+            our_state_size,
+        ) {
             super::path_log::log_summary_first_outcome(
                 client_tx,
                 key,
@@ -1645,16 +1654,15 @@ async fn try_summary_first_put(
                 tx = %client_tx,
                 contract = %key,
                 delta_bytes = delta.size(),
-                streaming_threshold = op_manager.streaming_threshold,
+                state_bytes = our_state_size,
                 phase = "summary_first_delta_too_large",
-                "PUT summary-first: delta would be streamed; falling through \
-                 to the full-state driver so delivery is confirmed"
+                "PUT summary-first: delta is about as large as the state; \
+                 falling through to the full-state driver"
             );
-            let full_state_bytes = value
-                .size()
-                .saturating_add(contract.data().len())
-                .saturating_add(contract.params().size()) as u64;
-            record_put_probe_outcome(true, full_state_bytes);
+            record_put_probe_outcome(
+                PutProbeOutcome::LargeDeltaFullState,
+                full_state_put_bytes(value, contract),
+            );
             return SummaryFirstOutcome::FallThrough;
         }
     }
@@ -1700,7 +1708,7 @@ async fn try_summary_first_put(
         None => 0,
     };
 
-    record_put_probe_outcome(false, delta_bytes);
+    record_put_probe_outcome(PutProbeOutcome::ExistingMeshDelta, delta_bytes);
     super::path_log::log_summary_first_outcome(
         client_tx,
         key,
@@ -1724,25 +1732,70 @@ async fn try_summary_first_put(
 /// `.claude/rules/bug-prevention-patterns.md` ("Manually-mirrored
 /// telemetry counters").
 ///
-/// `new_contract` is the probe's `holder_found == false`, which since #5839
+/// `NewContract` is the probe's `holder_found == false`, which since #5839
 /// also covers a relay that answered no-holder because its own downstream
-/// failed (the wire format carries no reason), and a holder whose delta was
-/// too large to send unconfirmed (#6675). It means "full state shipped after
-/// the probe", not strictly "nobody hosts this contract".
-fn record_put_probe_outcome(new_contract: bool, bytes: u64) {
-    if new_contract {
-        crate::config::GlobalTestMetrics::record_put_probe_new_contract(bytes);
-        crate::node::network_status::record_put_bytes(
-            crate::node::network_status::PutProbeCase::NewContract,
-            bytes,
-        );
-    } else {
-        crate::config::GlobalTestMetrics::record_put_probe_existing_mesh_delta(bytes);
-        crate::node::network_status::record_put_bytes(
-            crate::node::network_status::PutProbeCase::ExistingMeshDelta,
-            bytes,
-        );
+/// failed (the wire format carries no reason). The dashboard counts
+/// `LargeDeltaFullState` (#6675) with it, as full state shipped after the
+/// probe; only the test counters tell the two apart.
+fn record_put_probe_outcome(outcome: PutProbeOutcome, bytes: u64) {
+    use crate::config::GlobalTestMetrics;
+    use crate::node::network_status::{PutProbeCase, record_put_bytes};
+    match outcome {
+        PutProbeOutcome::NewContract => {
+            GlobalTestMetrics::record_put_probe_new_contract(bytes);
+            record_put_bytes(PutProbeCase::NewContract, bytes);
+        }
+        PutProbeOutcome::LargeDeltaFullState => {
+            GlobalTestMetrics::record_put_probe_large_delta_full_state();
+            record_put_bytes(PutProbeCase::NewContract, bytes);
+        }
+        PutProbeOutcome::ExistingMeshDelta => {
+            GlobalTestMetrics::record_put_probe_existing_mesh_delta(bytes);
+            record_put_bytes(PutProbeCase::ExistingMeshDelta, bytes);
+        }
     }
+}
+
+/// Which way a summary-first PUT shipped its contribution, for
+/// [`record_put_probe_outcome`].
+#[derive(Debug, Clone, Copy)]
+enum PutProbeOutcome {
+    /// No holder found: full state through the full-state driver.
+    NewContract,
+    /// Holder found, but the delta was about as large as the state, so full
+    /// state went through the full-state driver (#6675).
+    LargeDeltaFullState,
+    /// Holder found: only the delta, via `ProbeReconcile`.
+    ExistingMeshDelta,
+}
+
+/// Bytes a full-state PUT ships: the state plus the contract's code and
+/// parameters.
+fn full_state_put_bytes(value: &WrappedState, contract: &ContractContainer) -> u64 {
+    value
+        .size()
+        .saturating_add(contract.data().len())
+        .saturating_add(contract.params().size()) as u64
+}
+
+/// Whether a holder-found summary-first PUT ships its full state through the
+/// full-state driver instead of a fire-and-forget `ProbeReconcile` (#6675).
+///
+/// Both conditions must hold:
+/// - the delta is above `streaming_threshold`, the size at which the
+///   full-state driver itself streams. A smaller delta still leaves as an
+///   unconfirmed message (fragmented above one packet), but it is short.
+/// - the delta is at least half the state, so the full state costs at most
+///   about twice the delta's bytes. A large delta against a much larger
+///   state keeps the reconcile, because shipping the state would multiply
+///   the bytes; confirming that case needs a reply to `ProbeReconcile`.
+fn reconcile_delta_ships_full_state(
+    streaming_threshold: usize,
+    delta_size: usize,
+    state_size: usize,
+) -> bool {
+    crate::operations::should_use_streaming(streaming_threshold, delta_size)
+        && delta_size.saturating_mul(2) >= state_size
 }
 
 // --- Reply classification ---
@@ -8252,6 +8305,65 @@ mod tests {
         assert!(
             fallthrough.contains("SummaryFirstOutcome::FallThrough"),
             "an armed contract must fall through to the full-state driver"
+        );
+    }
+
+    /// #6675: a holder-found delta ships as full state only when it is above
+    /// the streaming threshold AND at least half the state. Boundaries on
+    /// both conditions.
+    #[test]
+    fn reconcile_delta_ships_full_state_boundaries() {
+        const T: usize = 64 * 1024;
+        // A web container: its delta is the whole state.
+        assert!(reconcile_delta_ships_full_state(
+            T,
+            3 * 1024 * 1024,
+            3 * 1024 * 1024
+        ));
+        // At the threshold the delta is not streamed by the full-state
+        // driver either: keep the reconcile.
+        assert!(!reconcile_delta_ships_full_state(T, T, T));
+        assert!(reconcile_delta_ships_full_state(T, T + 1, T + 1));
+        // Exactly half the state ships full state; just under half does not.
+        assert!(reconcile_delta_ships_full_state(T, 200_000, 400_000));
+        assert!(!reconcile_delta_ships_full_state(T, 200_000, 400_001));
+        // A large delta against a much larger state keeps the reconcile:
+        // shipping 50 MiB to save sending 100 KB unconfirmed is a regression.
+        assert!(!reconcile_delta_ships_full_state(
+            T,
+            100 * 1024,
+            50 * 1024 * 1024
+        ));
+        // A delta larger than the state (an append-only contract's delta
+        // carries headers) ships full state.
+        assert!(reconcile_delta_ships_full_state(T, T + 16, T));
+        // No overflow at the top of the range.
+        assert!(reconcile_delta_ships_full_state(T, usize::MAX, usize::MAX));
+    }
+
+    /// Source pin (#6675): `try_summary_first_put` must consult
+    /// `reconcile_delta_ships_full_state` BEFORE it sends the fire-and-forget
+    /// `ProbeReconcile`, and fall through to the full-state driver when it
+    /// says so. Comments are stripped, so a commented-out gate fails, and the
+    /// gate must be the `if` condition itself, so `if false && ...` fails.
+    #[test]
+    fn summary_first_put_gates_large_delta_before_reconcile_send() {
+        let body = extract_fn_body(production_source(), "async fn try_summary_first_put(");
+        let code = without_line_comments(body);
+        let gate = code
+            .find("if reconcile_delta_ships_full_state(")
+            .expect("try_summary_first_put must gate on reconcile_delta_ships_full_state");
+        let send = code
+            .find(".send_fire_and_forget(")
+            .expect("ProbeReconcile send_fire_and_forget not found");
+        assert!(
+            gate < send,
+            "the large-delta gate must run BEFORE the ProbeReconcile send \
+             (gate {gate} < send {send})"
+        );
+        assert!(
+            code[gate..send].contains("return SummaryFirstOutcome::FallThrough;"),
+            "a large delta must fall through to the full-state driver"
         );
     }
 

@@ -646,10 +646,10 @@ mod messages {
         /// mechanism `Update` operations use. Fire-and-forget: there is no
         /// reply variant, matching the originator's `try_summary_first_put`,
         /// which completes the PUT once the reconcile is dispatched rather
-        /// than waiting for a merge confirmation. The originator sends it
-        /// only for a delta at or below `streaming_threshold`: a larger one
-        /// would be an unconfirmed stream, so that PUT takes the full-state
-        /// path, which confirms delivery (#6675).
+        /// than waiting for a merge confirmation. When the delta is above
+        /// `streaming_threshold` and at least half the state, the originator
+        /// ships the full state through the full-state driver instead, which
+        /// hears when the transport drops the stream (#6675).
         ProbeReconcile {
             id: Transaction,
             /// Key of the contract being reconciled.
