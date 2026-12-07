@@ -279,11 +279,12 @@ half-life; a tick whose RTT is at least 1.5x the path's minimum plus 5 ms is
 left out whether or not it lost packets, but never more than half of the
 path's recent packets, so loss that always comes with a raised RTT (Wi-Fi,
 cellular) still shows; that minimum is never forgotten, as for the
-transport's loss gate; a tick that sends nothing follows the previous
-tick, so losses declared for an excluded burst stay out; an entry is aged to
-the latest sample on any path when read, so one whose path stopped reporting
-fades with the half-life; a sample over 60 s behind the latest means a
-rebuilt QUIC endpoint restarted the clock, and the table is rebased). Router::loss_cost adds, never excludes:
+transport's loss gate; after an excluded tick, a tick's losses beyond its
+own sends are not counted, so losses declared for an excluded burst stay
+out; the maintenance tick decays every entry with no sample since its last
+pass (`LinkQuality::age_idle`, ring clock), so one whose path stopped
+reporting fades with the half-life; transport timestamps of different paths
+are never compared). Router::loss_cost adds, never excludes:
   - charged only above 2x the node's baseline (the median loss over its
     measured links, set by the maintenance tick via set_loss_baseline) and
     only with >= 1000 packets of evidence (LinkQuality::priced), so a peer

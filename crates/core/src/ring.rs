@@ -6997,14 +6997,14 @@ impl Ring {
                 // length, not the 1s floor. See feed_peer_bandwidth_to_meter.
                 prev_bandwidth_tick,
             );
-            prev_bandwidth_tick = bandwidth_tick_now;
-
             apply_link_loss(
                 &self.link_quality,
                 &self.router,
                 &self.connection_manager.topology_manager,
                 &peers,
+                bandwidth_tick_now.saturating_duration_since(prev_bandwidth_tick),
             );
+            prev_bandwidth_tick = bandwidth_tick_now;
 
             let adjustment = self
                 .connection_manager
@@ -7781,7 +7781,9 @@ fn apply_link_loss(
     router: &RwLock<Router>,
     topology: &RwLock<crate::topology::TopologyManager>,
     peers: &BTreeMap<Location, Vec<Connection>>,
+    elapsed: Duration,
 ) {
+    link_quality.age_idle(elapsed);
     let links: Vec<std::net::SocketAddr> = peers
         .values()
         .flatten()
@@ -7877,7 +7879,13 @@ mod link_loss_tick_tests {
                 }
                 now += 2 * SEC;
             }
-            apply_link_loss(&quality, &router, &topology, &peers);
+            apply_link_loss(
+                &quality,
+                &router,
+                &topology,
+                &peers,
+                Duration::from_secs(60),
+            );
         }
         let handed = topology.read().lossy_peers_for_test().to_vec();
         let baseline = router.read().loss_baseline_for_test();
