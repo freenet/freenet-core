@@ -496,12 +496,12 @@ pub async fn wait_for_ring_join(
     // ring join, so a failed join can still say where the getter was.
     let (mut own_addr, mut own_location) = (None, None);
     loop {
-        let last_seen = match client.send(ring_connections_query()).await {
+        let last_poll = match client.send(ring_connections_query()).await {
             // The API connection is gone, so no later poll can succeed.
             Err(e) => {
                 return Err(NotJoined {
                     timeout,
-                    last_seen: format!("a query that could not be sent ({e})"),
+                    last_poll: LastPoll::SendFailed(e.to_string()),
                     own_addr,
                     own_location,
                 });
@@ -528,26 +528,26 @@ pub async fn wait_for_ring_join(
                             own_location,
                         });
                     }
-                    "the node reported an empty ring".to_string()
+                    LastPoll::EmptyRing
                 }
                 Ok(Ok(other)) => {
                     eprintln!("unexpected response to NodeDiagnostics: {other:?}");
-                    "an unexpected response".to_string()
+                    LastPoll::UnexpectedResponse
                 }
                 Ok(Err(e)) => {
                     eprintln!("NodeDiagnostics query error: {e}");
-                    format!("a query error ({e})")
+                    LastPoll::QueryError(e.to_string())
                 }
                 Err(_) => {
                     eprintln!("NodeDiagnostics query timed out");
-                    "a query that timed out".to_string()
+                    LastPoll::QueryTimedOut
                 }
             },
         };
         if Instant::now() >= deadline {
             return Err(NotJoined {
                 timeout,
-                last_seen,
+                last_poll,
                 own_addr,
                 own_location,
             });
@@ -556,20 +556,56 @@ pub async fn wait_for_ring_join(
     }
 }
 
-/// The getter did not get a single ring connection before the deadline.
+/// What the last poll of a failed join wait saw. Only [`LastPoll::EmptyRing`]
+/// says anything about the network: the node was running, answering its API,
+/// and had no ring connection. Every other variant means the harness lost
+/// sight of the node, so it cannot tell whether the node would have joined.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LastPoll {
+    /// The node answered and reported zero ring connections.
+    EmptyRing,
+    /// The query could not be sent: the API connection is gone, so the node
+    /// most likely exited.
+    SendFailed(String),
+    /// The node answered the query with an error.
+    QueryError(String),
+    /// The node answered with something other than diagnostics.
+    UnexpectedResponse,
+    /// The node did not answer within the per-poll timeout.
+    QueryTimedOut,
+}
+
+impl LastPoll {
+    /// Whether this outcome is about the network rather than the harness.
+    pub fn is_network_outcome(&self) -> bool {
+        matches!(self, LastPoll::EmptyRing)
+    }
+}
+
+impl std::fmt::Display for LastPoll {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            LastPoll::EmptyRing => write!(f, "the node reported an empty ring"),
+            LastPoll::SendFailed(e) => write!(f, "a query that could not be sent ({e})"),
+            LastPoll::QueryError(e) => write!(f, "a query error ({e})"),
+            LastPoll::UnexpectedResponse => write!(f, "an unexpected response"),
+            LastPoll::QueryTimedOut => write!(f, "a query that timed out"),
+        }
+    }
+}
+
+/// The getter did not get a single ring connection before the deadline, or
+/// the harness lost sight of it while waiting (see [`LastPoll`]).
 ///
-/// Carries the getter's own address because that is what the nightly's join
-/// failures turned on: the runner's NAT. A hosted runner gets a new address
-/// every night, and the two nights the getter never joined (2026-12-01 and
-/// 2026-12-07) it was on a runner whose hole punches to NATed peers all went
-/// unanswered, while the nights that joined were on runners whose punches
-/// succeeded (#6247). Without the address on the failure record that
-/// correlation cannot be seen from the published series.
+/// Carries the getter's own address so a failed night can be compared with
+/// the others. The node reports it before any ring join: the gateway sends
+/// `ObservedAddress` during the CONNECT, the connect driver applies it with
+/// `apply_observed_address`, and the diagnostics handler reads it back with
+/// `get_own_addr`. Before that it is the node's local fallback address.
 #[derive(Debug)]
 pub struct NotJoined {
     pub timeout: Duration,
-    /// What the last poll saw, e.g. "the node reported an empty ring".
-    pub last_seen: String,
+    pub last_poll: LastPoll,
     pub own_addr: Option<String>,
     pub own_location: Option<String>,
 }
@@ -579,7 +615,7 @@ impl std::fmt::Display for NotJoined {
         write!(
             f,
             "ephemeral node did not join the ring within {:?} (last poll: {})",
-            self.timeout, self.last_seen
+            self.timeout, self.last_poll
         )?;
         if let Some(addr) = &self.own_addr {
             write!(f, "; the node reported its own address as {addr}")?;
@@ -829,13 +865,30 @@ pub(crate) mod tests {
         let not_joined = wait_for_ring_join(&mut client, Duration::from_secs(3))
             .await
             .expect_err("a node with zero ring connections never joins");
-        assert_eq!(not_joined.last_seen, "the node reported an empty ring");
+        assert_eq!(not_joined.last_poll, LastPoll::EmptyRing);
+        assert!(not_joined.last_poll.is_network_outcome());
         assert_eq!(not_joined.own_addr.as_deref(), Some(OWN_ADDR));
         assert_eq!(not_joined.own_location.as_deref(), Some(OWN_LOCATION));
         assert!(
             not_joined.to_string().contains(OWN_ADDR),
             "the message logged and published must carry the address: {not_joined}"
         );
+    }
+
+    /// A node that only ever answers with errors never showed an empty ring,
+    /// so its failed join says nothing about the network.
+    #[tokio::test]
+    async fn a_join_wait_that_only_saw_errors_is_not_a_network_outcome() {
+        let mut client = start_joining_node("5.9.111.215:31338", vec![None]).await;
+        let not_joined = wait_for_ring_join(&mut client, Duration::from_secs(3))
+            .await
+            .expect_err("a node that only answers with errors never joins");
+        assert!(
+            matches!(not_joined.last_poll, LastPoll::QueryError(_)),
+            "{:?}",
+            not_joined.last_poll
+        );
+        assert!(!not_joined.last_poll.is_network_outcome());
     }
 
     #[tokio::test]

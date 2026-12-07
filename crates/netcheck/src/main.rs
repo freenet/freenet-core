@@ -122,18 +122,18 @@ pub struct GetArgs {
     pub gateway_spec: Vec<String>,
 
     /// Deadline for the ephemeral node to join the ring, seconds. Joined means
-    /// at least one ring connection, not just the gateway handshake. Missing it
-    /// ends the run before any GET, and leaves a failed `join` record in the
-    /// report saying why, so the run is published as a failure: a fresh peer
-    /// that cannot get into the ring is a network finding (#6247), and the
-    /// night's GET phase must not go unrecorded.
+    /// at least one ring connection, not just the gateway handshake. The same
+    /// deadline also bounds the wait for the node's websocket API to answer.
+    /// Missing it ends the run before any GET and leaves a failed `join`
+    /// record in the report saying why. If the node was running and reported
+    /// an empty ring, the record is under dimension `ring` and the night is a
+    /// `fail`: a fresh peer that cannot get into the ring is a network finding
+    /// (#6247). If the harness lost the node (it did not start, its API did
+    /// not answer, or it stopped answering), the record is under `getter` and
+    /// the night is an `error`.
     ///
-    /// Not sized up from 120: each acceptor the gateway offers costs the
-    /// joiner about 16 s to give up on (a QUIC-native dial that times out,
-    /// then a 3 s UDP punch), so 120 s is about seven acceptors. On the nights
-    /// it failed (2026-12-01, 2026-12-07) every punch to a NATed acceptor went
-    /// unanswered, so more time would have meant more failed acceptors, not a
-    /// join. On the nights it succeeded the first or second acceptor answered.
+    /// The join's latency is recorded on successful nights too, so the
+    /// published series shows whether this budget is tight.
     #[arg(long, default_value_t = 120)]
     pub join_timeout_secs: u64,
 }
