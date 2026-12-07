@@ -63,10 +63,16 @@ pub static VETO_SAMPLES: AtomicU64 = AtomicU64::new(384);
 /// 1 disables the veto (lab ablation).
 pub static VETO_OFF: AtomicU64 = AtomicU64::new(0);
 /// 1 prints each judged round to stderr (lab diagnosis).
+/// Queue-correlation test: z (x1000) at which loss is judged to follow the round RTT.
+pub static QCORR_Z_MILLI: AtomicU64 = AtomicU64::new(3000);
+/// Share of packets (per mille) in the lowest-RTT rounds used as the capped floor.
+pub static QLOW_PERMILLE: AtomicU64 = AtomicU64::new(250);
+/// 1 disables the queue-correlation cap.
+pub static QCORR_OFF: AtomicU64 = AtomicU64::new(0);
 pub static DEBUG: AtomicU64 = AtomicU64::new(0);
 
 /// Knobs by name, for `LAB_FG_<NAME>` in the lab.
-pub static KNOBS: [(&str, &AtomicU64); 18] = [
+pub static KNOBS: [(&str, &AtomicU64); 21] = [
     ("DEBUG", &DEBUG),
     ("WINDOW_S", &WINDOW_S),
     ("THR_MIN_US", &THR_MIN_US),
@@ -85,6 +91,9 @@ pub static KNOBS: [(&str, &AtomicU64); 18] = [
     ("VETO_MIN_LOST", &VETO_MIN_LOST),
     ("VETO_SAMPLES", &VETO_SAMPLES),
     ("VETO_OFF", &VETO_OFF),
+    ("QCORR_Z_MILLI", &QCORR_Z_MILLI),
+    ("QLOW_PERMILLE", &QLOW_PERMILLE),
+    ("QCORR_OFF", &QCORR_OFF),
 ];
 
 /// Decision counts: 0 passed (persistent, ECN, unknown round), 1 excused in
@@ -139,6 +148,10 @@ pub(crate) struct FloorGate {
     e_lost: f64,
     last_empty: Option<Instant>,
     veto_until: Option<Instant>,
+    /// `(judged at, round median RTT us, sent, lost)` of rounds in the window.
+    hist: VecDeque<(Instant, u32, u32, u32)>,
+    /// `(loss follows round RTT, loss rate of the lowest-RTT rounds, packets in them)`.
+    qcorr: Option<(bool, f64, f64)>,
     avg_pkt: f64,
     sends: VecDeque<(Instant, u64)>,
     samples: VecDeque<Sample>,
@@ -157,6 +170,8 @@ impl FloorGate {
             e_lost: 0.0,
             last_empty: None,
             veto_until: None,
+            hist: VecDeque::new(),
+            qcorr: None,
             avg_pkt: f64::from(mtu),
             sends: VecDeque::new(),
             samples: VecDeque::new(),
@@ -261,6 +276,14 @@ impl FloorGate {
             }
             if enough {
                 self.medians.push_back((now, median));
+                self.hist.push_back((now, median, r.sent, r.lost));
+            }
+            while self
+                .hist
+                .front()
+                .is_some_and(|(t, ..)| now.saturating_duration_since(*t) > window)
+            {
+                self.hist.pop_front();
             }
             let ref_median = self.medians.iter().map(|(_, m)| *m).min().unwrap_or(median);
             let thr = min_rtt_thr.as_micros() as u32;
@@ -283,9 +306,64 @@ impl FloorGate {
         if folded_empty {
             self.last_empty = Some(now);
         }
+        self.update_qcorr();
         while self.rounds.len() > MAX_ROUNDS && self.rounds.front().is_some_and(|r| r.judged) {
             self.rounds.pop_front();
         }
+    }
+
+    /// Test whether loss follows the round RTT (a queue is dropping) and, if so,
+    /// measure the loss rate of the lowest-RTT rounds alone. Random loss does
+    /// not depend on the RTT, so it passes unchanged; AQM and drop-tail drops
+    /// cluster in rounds the queue has raised, even when jitter blurs the
+    /// empty-queue classification.
+    fn update_qcorr(&mut self) {
+        if knob(&QCORR_OFF) == 1 || self.hist.len() < 8 {
+            self.qcorr = None;
+            return;
+        }
+        let total_sent: u64 = self.hist.iter().map(|(_, _, s, _)| u64::from(*s)).sum();
+        let total_lost: u64 = self.hist.iter().map(|(_, _, _, l)| u64::from(*l)).sum();
+        if total_lost < knob(&VETO_MIN_LOST) {
+            self.qcorr = None;
+            return;
+        }
+        // Rank test on packets, scaled down to about 1500 samples by error diffusion.
+        let k = (total_sent as f64 / 1500.0).max(1.0);
+        let (mut carry_l, mut carry_d) = (0.0f64, 0.0f64);
+        let mut samples: Vec<(u64, bool)> = Vec::new();
+        for (_, med, sent, lost) in &self.hist {
+            let l = f64::from(*lost);
+            let d = f64::from(sent.saturating_sub(*lost));
+            carry_l += l / k;
+            carry_d += d / k;
+            let (nl, nd) = (carry_l.floor(), carry_d.floor());
+            carry_l -= nl;
+            carry_d -= nd;
+            samples.extend(std::iter::repeat_n((u64::from(*med), true), nl as usize));
+            samples.extend(std::iter::repeat_n((u64::from(*med), false), nd as usize));
+        }
+        let lost_n = samples.iter().filter(|s| s.1).count();
+        if (lost_n as u64) < 4 || samples.len() - lost_n < 16 {
+            self.qcorr = None;
+            return;
+        }
+        let z = mann_whitney_z(samples.into_iter());
+        let correlated = z * 1000.0 >= knob(&QCORR_Z_MILLI) as f64;
+        // Loss rate over the lowest-RTT rounds holding QLOW_PERMILLE of the packets.
+        let mut by_med: Vec<(u32, u32, u32)> =
+            self.hist.iter().map(|(_, m, s, l)| (*m, *s, *l)).collect();
+        by_med.sort_unstable();
+        let want = total_sent as f64 * knob(&QLOW_PERMILLE).min(1000) as f64 / 1000.0;
+        let (mut s_sum, mut l_sum) = (0.0f64, 0.0f64);
+        for (_, s, l) in by_med {
+            if s_sum >= want {
+                break;
+            }
+            s_sum += f64::from(s);
+            l_sum += f64::from(l);
+        }
+        self.qcorr = Some((correlated, l_sum / s_sum.max(1.0), s_sum));
     }
 
     /// The random-loss floor, 0 when unknown, vetoed or stale.
@@ -299,7 +377,16 @@ impl FloorGate {
         if !fresh || self.e_sent < knob(&MIN_PKTS) as f64 {
             return 0.0;
         }
-        (self.e_lost / self.e_sent).min(knob(&CEIL_PERMILLE) as f64 / 1000.0)
+        let mut p = (self.e_lost / self.e_sent).min(knob(&CEIL_PERMILLE) as f64 / 1000.0);
+        if let Some((true, p_low, n_low)) = self.qcorr {
+            // Loss follows the queue: only the lowest-RTT rounds may set the floor.
+            p = if n_low >= knob(&MIN_PKTS) as f64 {
+                p.min(p_low)
+            } else {
+                0.0
+            };
+        }
+        p
     }
 
     /// Run the rank test over the recent samples; on a significant result
@@ -472,6 +559,8 @@ impl Controller for FloorGate {
             e_lost: self.e_lost,
             last_empty: self.last_empty,
             veto_until: self.veto_until,
+            hist: self.hist.clone(),
+            qcorr: self.qcorr,
             avg_pkt: self.avg_pkt,
             sends: self.sends.clone(),
             samples: self.samples.clone(),

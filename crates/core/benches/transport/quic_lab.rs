@@ -1766,8 +1766,16 @@ fn quic_lab_burst() {
                     }
                 }
             };
+            let tail = Duration::from_secs(env_or("LAB_TAIL_S", 40)).min(measure);
+            let tail_snap = std::sync::Mutex::new((0u64, 0u64, 0u64, 0u64, 0u64));
             let watch = async {
-                tokio::time::sleep(measure).await;
+                tokio::time::sleep(measure - tail).await;
+                {
+                    let (o, d) = link_counts(port).expect("shaped");
+                    let (co, cl, _) = comp.counts();
+                    *tail_snap.lock().unwrap() = (o, d, co, cl, comp.delivered());
+                }
+                tokio::time::sleep(tail).await;
                 let during = comp.delivered() - base1;
                 let (c_off1, c_lost1, _) = comp.counts();
                 let (h_off1, h_drop1) = link_counts(port).expect("shaped");
@@ -1784,6 +1792,19 @@ fn quic_lab_burst() {
                 tokio::join!(burst, watch);
             let gate = freenet::transport::quic_lab::take_gate_counts();
             let fg = freenet::transport::quic_lab::take_floor_counts();
+            // Our throughput and the competitor's over the last `tail` seconds of the
+            // shared window: our delivered datagrams = (link offered - competitor
+            // offered) - (link dropped - competitor lost), times ~1200 bytes. The
+            // link and competitor counters are read at the same two instants.
+            let (t_o, t_d, t_co, t_cl, t_cd) = *tail_snap.lock().unwrap();
+            let (e_o, e_d) = link_counts(port).expect("shaped");
+            let (e_co, e_cl, _) = comp.counts();
+            let own_tail = (e_o - t_o).saturating_sub(e_co - t_co);
+            let own_tail_drop = (e_d - t_d).saturating_sub(e_cl - t_cl);
+            let tail_s = tail.as_secs_f64().max(1.0);
+            let ours_tail_kbps =
+                own_tail.saturating_sub(own_tail_drop) as f64 * 1200.0 / tail_s / 1000.0;
+            let comp_tail_kbps = (comp.delivered() - t_cd) as f64 / tail_s / 1000.0;
             // Datagrams from the burst's own connections, and those of them
             // the queue dropped, in the measured window.
             let own_off = h_off.saturating_sub(c_off);
@@ -1801,6 +1822,7 @@ fn quic_lab_burst() {
                  comp_base_kBps={:.0} comp_during_kBps={:.0} comp_share={:.2} \
                  comp_loss_during={:.3} comp_queue_p90_ms_during={c_q90:.0} \
                  burst_datagrams={own_off} burst_dropped~={own_drop} \
+                 ours_tail_kBps~={ours_tail_kbps:.0} comp_tail_kBps={comp_tail_kbps:.0} \
                  gate_persist={} gate_share={} gate_queue={} gate_ignored={} fg={:?}",
                 pick(0.5),
                 pick(1.0),
