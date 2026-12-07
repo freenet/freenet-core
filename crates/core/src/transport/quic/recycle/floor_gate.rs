@@ -13,13 +13,12 @@
 //!    was sent in, and each loss event adds lost packets to the round of its
 //!    newest lost packet. A round is judged once it is [`FINAL_LAG_RTTS`]
 //!    smoothed RTTs old, so its losses have been detected.
-//! 3. **Empty-queue round**: at least [`EMPTY_FRAC_PERMILLE`] of its RTT
-//!    samples are within `min_rtt + thr` of the windowed minimum, where
-//!    `thr = clamp(min_rtt * THR_FRAC, THR_MIN, THR_MAX)`. The cap sits below
-//!    CoDel's 5 ms target so a CoDel queue at target reads as a queue; the
-//!    floor sits above the receiver's ack-delay noise on a busy flow and
-//!    small jitter. Using a fraction of samples rather than the round minimum
-//!    keeps one lucky sample from declaring a standing queue empty.
+//! 3. **Empty-queue round**: the round's median RTT is within `thr` of the
+//!    lowest round median in the last [`WINDOW_S`] seconds, where
+//!    `thr = clamp(min_rtt * THR_FRAC, THR_MIN, THR_MAX)`. Comparing round
+//!    medians with each other (not with a minimum sample) cancels steady
+//!    jitter. The cap sits below CoDel's 5 ms target so a CoDel queue at
+//!    target reads as a queue.
 //! 4. **`p0`**: the loss rate over empty-queue rounds only, an exponentially
 //!    forgotten ratio of lost to sent packets ([`DECAY_PERMILLE`] per empty
 //!    round). Zero until [`MIN_PKTS`] effective packets have been seen,
@@ -32,6 +31,13 @@
 //!    packets by the window they were sent at). A significant result
 //!    (z >= [`VETO_Z_MILLI`]) sets `p0` to 0 and holds it there for
 //!    [`VETO_HOLD_S`] seconds, discarding the accumulated rounds.
+//!
+//! 7. **Queue-correlation cap** (`update_qcorr`): a rank test of loss against
+//!    the round median RTT over the window. When loss is significantly more
+//!    frequent in higher-RTT rounds (z >= [`QCORR_Z_MILLI`]) `p0` is capped at
+//!    the loss rate of the lowest-RTT [`QLOW_PERMILLE`] of packets, or zero if
+//!    those hold fewer than [`MIN_PKTS`] packets. Random loss is independent of
+//!    RTT, so it passes; AQM and drop-tail drops cluster in queued rounds.
 //!
 //! The worst case is Cubic on a path with `p0 * sent + margin` less loss.
 
