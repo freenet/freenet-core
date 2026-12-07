@@ -1833,12 +1833,10 @@ impl P2pConnManager {
                 // A native setup can end after the pair connected another way:
                 // the server waits longer than the client, and the client's UDP
                 // fallback can connect the pair meanwhile. Its failure then
-                // must not touch that connection: the in-transit prune below
-                // removes an address's ring entry whether or not it is in
-                // transit, and nothing waits on this dial any more (the
-                // connection answered its callback). A path failure here is a
-                // rescue when that connection is UDP, struck above; nothing
-                // else to do.
+                // must not touch that connection, and nothing waits on this
+                // dial any more (the connection answered its callback). A path
+                // failure here is a rescue when that connection is UDP, struck
+                // above; nothing else to do.
                 if native && self.connections.contains_key(&peer_addr) {
                     tracing::debug!(
                         remote = %peer_addr,
@@ -1861,9 +1859,25 @@ impl P2pConnManager {
                     "Outbound connection failed"
                 );
 
-                // A UDP dial beside this native one still holds the in-transit
-                // slot; it releases it when it ends.
-                if !(native && state.udp_beside_native.contains_key(&peer_addr)) {
+                // A UDP dial to an address with a live transport ended after
+                // the pair connected another way (#6227; a native one returned
+                // above). The ring entry, the address-keyed failed-address mark
+                // and the backoff belong to that connection: release only the
+                // pending reservation, and take no failure mark,
+                // gateway-failure record or backoff, or CONNECT would avoid a
+                // working neighbour.
+                let transport_live = self.connections.contains_key(&peer_addr);
+                debug_assert!(!(native && transport_live));
+
+                if transport_live {
+                    self.bridge
+                        .op_manager
+                        .ring
+                        .connection_manager
+                        .release_pending_reservation(peer_addr);
+                } else if !(native && state.udp_beside_native.contains_key(&peer_addr)) {
+                    // A UDP dial beside this native one still holds the
+                    // in-transit slot; it releases it when it ends.
                     self.bridge
                         .op_manager
                         .ring
@@ -1903,6 +1917,7 @@ impl P2pConnManager {
                     );
                 }
                 if !native
+                    && !transport_live
                     && matches!(
                         error,
                         ConnectionError::TransportError(_)
@@ -1936,10 +1951,12 @@ impl P2pConnManager {
                         crate::node::network_status::FailureReason::Other(other.to_string())
                     }
                 };
-                crate::node::network_status::record_gateway_failure(peer_addr, failure_reason);
+                if !transport_live {
+                    crate::node::network_status::record_gateway_failure(peer_addr, failure_reason);
+                }
 
                 // Record failure for exponential backoff to prevent rapid retries
-                if !native && !peer_addr.ip().is_unspecified() {
+                if !native && !transport_live && !peer_addr.ip().is_unspecified() {
                     state.peer_backoff.record_failure(peer_addr);
                 }
 

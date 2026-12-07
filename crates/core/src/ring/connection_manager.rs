@@ -8923,6 +8923,43 @@ mod tests {
         );
     }
 
+    /// #6227: releasing the pending reservation leaves the ring entry, its
+    /// location mapping and its connection time alone.
+    #[test]
+    fn test_release_pending_reservation_keeps_established_entry() {
+        let cm = make_connection_manager(Some(make_addr(8000)), 5, 20, false);
+        let keypair = TransportKeypair::new();
+        let addr = make_addr(8001);
+        let loc = Location::new(0.1);
+        cm.add_connection(loc, addr, keypair.public().clone(), false);
+        cm.pending_reservations
+            .write()
+            .insert(addr, (loc, Instant::now(), 0));
+
+        cm.release_pending_reservation(addr);
+
+        assert!(!cm.pending_reservations.read().contains_key(&addr));
+        assert!(cm.is_in_ring(addr), "ring entry kept");
+        assert!(cm.get_connection_duration_ms(addr).is_some());
+        assert_eq!(cm.location_for_peer.read().get(&addr), Some(&loc));
+        assert_eq!(cm.connection_count(), 1);
+    }
+
+    /// #6227: it releases nothing but the reservation, so another address's
+    /// state is untouched.
+    #[test]
+    fn test_release_pending_reservation_touches_only_that_address() {
+        let cm = make_connection_manager(Some(make_addr(8000)), 5, 20, false);
+        let (a, b) = (make_addr(8001), make_addr(8002));
+        assert!(cm.should_accept(Location::new(0.5), a));
+        assert!(cm.should_accept(Location::new(0.6), b));
+
+        cm.release_pending_reservation(a);
+
+        assert!(!cm.pending_reservations.read().contains_key(&a));
+        assert!(cm.pending_reservations.read().contains_key(&b));
+    }
+
     // ============ Readiness gating tests ============
 
     fn make_connection_manager_with_readiness(
