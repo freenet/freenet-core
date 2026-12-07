@@ -18332,6 +18332,114 @@ fn test_summary_first_put_holder_found_ships_delta() {
     freenet::dev_tool::clear_crdt_contracts();
 }
 
+/// **Test A2 — a holder-found delta too large to send unconfirmed takes the
+/// full-state path (#6675).**
+///
+/// `ProbeReconcile` is fire-and-forget, so a delta above `streaming_threshold`
+/// would go out as a stream nobody waits on: if the stream failed, the PUT
+/// still reported success while only the originator held the new state.
+/// #6675 hit this with a 3 MiB web container, whose "delta" was the whole
+/// state. Same scenario as Test A, with the streaming threshold set below the
+/// CRDT delta's size. The gateway's PUT must fall through to the full-state
+/// driver (which confirms delivery and retries), never ship the delta, and the
+/// holder must still end on the gateway's v2.
+#[test_log::test]
+fn test_summary_first_put_large_delta_falls_through_to_full_state() {
+    use freenet::dev_tool::{NodeLabel, ScheduledOperation, SimOperation, register_crdt_contract};
+
+    const SEED: u64 = 0x6675_5F01_CAFE;
+    const NETWORK_NAME: &str = "summary-first-put-large-delta";
+    // Below the CRDT delta (8-byte from-version + 8-byte to-version + 128
+    // bytes of data) and below the 136-byte state, so both the reconcile
+    // delta and the full-state PUT would be streamed.
+    const STREAMING_THRESHOLD: usize = 64;
+
+    setup_deterministic_state(SEED);
+    let rt = create_runtime();
+
+    let gateway = NodeLabel::gateway(NETWORK_NAME, 0);
+    let node1 = NodeLabel::node(NETWORK_NAME, 1);
+
+    let contract = SimOperation::create_test_contract(0x5E);
+    let contract_id = *contract.key().id();
+    let contract_key = contract.key();
+    register_crdt_contract(contract_id);
+
+    let state_v1 = SimOperation::create_crdt_state(1, 0x11);
+    let state_v2 = SimOperation::create_crdt_state(2, 0x22);
+    assert!(
+        state_v2.len() > STREAMING_THRESHOLD,
+        "the test needs a delta above the streaming threshold"
+    );
+
+    let mut sim =
+        rt.block_on(async { SimNetwork::new(NETWORK_NAME, 1, 1, 7, 3, 10, 2, SEED).await });
+    sim.enable_summary_first_put();
+    sim.with_streaming_threshold(STREAMING_THRESHOLD);
+
+    let operations = vec![
+        ScheduledOperation::new(
+            node1.clone(),
+            SimOperation::Put {
+                contract: contract.clone(),
+                state: state_v1.clone(),
+                subscribe: true,
+            },
+        ),
+        ScheduledOperation::new(
+            gateway.clone(),
+            SimOperation::Put {
+                contract: contract.clone(),
+                state: state_v2.clone(),
+                subscribe: false,
+            },
+        ),
+    ];
+
+    let result = sim.run_controlled_simulation(
+        SEED,
+        operations,
+        Duration::from_secs(120),
+        Duration::from_secs(30),
+    );
+    assert!(
+        result.turmoil_result.is_ok(),
+        "summary-first PUT large-delta sim failed: {:?}",
+        result.turmoil_result.err()
+    );
+
+    let new_contract_sends = GlobalTestMetrics::put_probe_new_contract_sends();
+    let delta_sends = GlobalTestMetrics::put_probe_existing_mesh_delta_sends();
+
+    assert_eq!(
+        delta_sends, 0,
+        "a delta above the streaming threshold must not be shipped as an \
+         unconfirmed ProbeReconcile (#6675)"
+    );
+    assert_eq!(
+        new_contract_sends, 2,
+        "node1's seeding PUT found no holder, and the gateway's PUT found \
+         node1 but must fall through to the full-state driver"
+    );
+
+    let node1_final_state = result
+        .node_storages
+        .get(&node1)
+        .and_then(|s| s.get_stored_state(&contract_key))
+        .expect("node1 should have a stored state for the contract");
+    let node1_version = u64::from_le_bytes(
+        node1_final_state.as_ref()[0..8]
+            .try_into()
+            .expect("CRDT state must have an 8-byte version prefix"),
+    );
+    assert_eq!(
+        node1_version, 2,
+        "the holder must receive the gateway's v2 through the full-state PUT"
+    );
+
+    freenet::dev_tool::clear_crdt_contracts();
+}
+
 /// **Test B — no-holder ships full state hop-by-hop.**
 ///
 /// Maps to spec "no holder → full state hop-by-hop, hops become hosts": PUTs

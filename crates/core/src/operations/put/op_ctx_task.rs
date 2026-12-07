@@ -1623,6 +1623,42 @@ async fn try_summary_first_put(
         }
     };
 
+    // A delta too large for one message would be streamed, and a
+    // fire-and-forget `ProbeReconcile` has no completion channel: if the
+    // stream failed, the PUT would still report success while only this node
+    // held the new state (#6675: a 3 MiB web container whose "delta" was the
+    // whole state). The full-state driver streams the same bytes but learns
+    // whether the hop received them, and retries or fails (#6627).
+    if let Some(delta) = &delta {
+        if crate::operations::should_use_streaming(op_manager.streaming_threshold, delta.size()) {
+            super::path_log::log_summary_first_outcome(
+                client_tx,
+                key,
+                "delta_too_large",
+                Some(true),
+                Some(target_addr),
+                target.location(),
+                crate::ring::Location::from(&key),
+                true,
+            );
+            tracing::debug!(
+                tx = %client_tx,
+                contract = %key,
+                delta_bytes = delta.size(),
+                streaming_threshold = op_manager.streaming_threshold,
+                phase = "summary_first_delta_too_large",
+                "PUT summary-first: delta would be streamed; falling through \
+                 to the full-state driver so delivery is confirmed"
+            );
+            let full_state_bytes = value
+                .size()
+                .saturating_add(contract.data().len())
+                .saturating_add(contract.params().size()) as u64;
+            record_put_probe_outcome(true, full_state_bytes);
+            return SummaryFirstOutcome::FallThrough;
+        }
+    }
+
     // `Ok(None)` = the contract's delta relative to the holder's summary is
     // empty (peer's state is already logically equivalent to ours) — the
     // existing-mesh case still holds, just with nothing to send.
@@ -1690,8 +1726,9 @@ async fn try_summary_first_put(
 ///
 /// `new_contract` is the probe's `holder_found == false`, which since #5839
 /// also covers a relay that answered no-holder because its own downstream
-/// failed (the wire format carries no reason). It means "full state shipped
-/// after the probe", not strictly "nobody hosts this contract".
+/// failed (the wire format carries no reason), and a holder whose delta was
+/// too large to send unconfirmed (#6675). It means "full state shipped after
+/// the probe", not strictly "nobody hosts this contract".
 fn record_put_probe_outcome(new_contract: bool, bytes: u64) {
     if new_contract {
         crate::config::GlobalTestMetrics::record_put_probe_new_contract(bytes);
@@ -9057,12 +9094,16 @@ mod tests {
         let body = extract_fn_body(src, "async fn try_summary_first_put(");
         assert_eq!(
             path_log_calls(body, "log_summary_first_outcome"),
-            7,
+            8,
             "probe_failed, unexpected_reply, new_contract, missing_holder_summary, \
-             delta_suppressed_incompat, delta_failed, reconciled_existing"
+             delta_suppressed_incompat, delta_failed, delta_too_large, reconciled_existing"
         );
         let code = without_line_comments(body);
-        for outcome in ["\"new_contract\"", "\"reconciled_existing\""] {
+        for outcome in [
+            "\"new_contract\"",
+            "\"delta_too_large\"",
+            "\"reconciled_existing\"",
+        ] {
             assert!(code.contains(outcome), "missing outcome {outcome}");
         }
 
