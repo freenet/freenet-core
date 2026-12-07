@@ -2,6 +2,7 @@
 name = "freenet-website-contract"
 version = "0.1.0"
 edition = "2021"
+publish = false
 description = "Freenet website container contract - serves signed, versioned static websites"
 license-file = "../../LICENSE.md"
 repository = "https://github.com/freenet/freenet-core"

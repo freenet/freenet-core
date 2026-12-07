@@ -1,10 +1,13 @@
 name: Cargo Deny
 
-# Dependency ban enforcement and weekly advisory visibility (deny.toml).
+# Dependency ban, license and source enforcement, plus weekly advisory
+# visibility (deny.toml).
 #
-#   pull_request / push to main: deterministic `cargo deny --locked check bans`
-#       only, enforcing the aws-lc-rs / aws-lc-sys ban in deny.toml without
-#       fetching RustSec advisory databases or stalling unrelated PRs.
+#   pull_request / push to main: deterministic
+#       `cargo deny --locked check bans licenses sources`, enforcing the
+#       aws-lc-rs / aws-lc-sys ban, the license allowlist and the crates.io-only
+#       source policy in deny.toml without fetching RustSec advisory databases
+#       or stalling unrelated PRs.
 #   schedule / workflow_dispatch: also runs `advisories` in non-blocking
 #       advisory-only mode so newly disclosed RustSec CVEs are surfaced weekly.
 
@@ -35,7 +38,7 @@ concurrency:
 
 jobs:
   bans:
-    name: Check banned crates
+    name: Check bans, licenses and sources
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -51,8 +54,8 @@ jobs:
         with:
           tool: cargo-deny@0.22.2
 
-      - name: Check banned crates
-        run: cargo deny --locked check bans
+      - name: Check bans, licenses and sources
+        run: cargo deny --locked check bans licenses sources
 
   advisories:
     name: Weekly RustSec advisories (advisory-only)
