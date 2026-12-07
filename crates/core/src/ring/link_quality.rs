@@ -124,6 +124,11 @@
 //! path on a restarted clock: the entry's verdict (lossy time and windows,
 //! read on the old clock) is cleared and the entry is re-anchored on the new
 //! clock, keeping its packet evidence, so decay and forgetting resume at once.
+//! If a report from the old clock arrives after that (an old path still
+//! reporting during the rebuild), it reads as a long gap and decays the
+//! entry's evidence to almost nothing: the peer is then priced as unmeasured
+//! until it is measured again, which can only make routing use it more, not
+//! less. Endpoint rebuild is off today.
 //!
 //! # Common mode
 //!
@@ -202,10 +207,14 @@ pub(crate) const MAX_COUNTED_GAP: Duration = Duration::from_secs(10);
 pub(crate) const LOSSY_INTERVAL: Duration = Duration::from_secs(2 * 60);
 
 /// How far a sample may be stamped behind its entry's last sample and still
-/// be a late report. A path's final report is stamped with its last tick, a
-/// millisecond or less behind; a sample further back than this is the path's
+/// be a late report. A path's final report is stamped with its last tick,
+/// within a tick (2 s) of the latest sample of any path to the same address on
+/// the same clock; a sample further back than this is taken as the path's
 /// transport clock restarting (an endpoint rebuild builds a new clock), see
-/// [`LinkQuality::record`].
+/// [`LinkQuality::record`]. The exceptions are a path whose acknowledgement
+/// watch never ticked or stopped (its final report carries an old stamp)
+/// while another path to the same address stayed up for more than this: its
+/// report then clears that address's verdict, which only delays a verdict.
 const CLOCK_RESTART_GAP: Duration = MAX_COUNTED_GAP;
 
 /// Distinct [`LOSSY_INTERVAL`] windows in which a lossy peer must have had a
@@ -502,6 +511,9 @@ impl LinkQuality {
             entry.lossy_observed_nanos = 0;
             entry.lossy_intervals = 0;
             entry.last_lossy_interval = None;
+            // Idle time decayed before the restart is not owed by the new
+            // clock: keeping it would leave the next stretch undecayed.
+            entry.idle_aged_nanos = 0;
             entry.updated_nanos = now_nanos;
         }
         // A sample older than the last one (the final report of a path, stamped
@@ -1302,7 +1314,11 @@ mod tests {
         let late = last - 10 * SEC;
         quality.record(links[0], 5, 0, Duration::from_millis(50), late);
         assert_eq!(quality.view(&links).persistently_lossy(), vec![links[0]]);
-        // The clock restarts: the next sample is stamped 2 s.
+        // The endpoint is down for three minutes of ring time, aged by two
+        // maintenance passes (the first skips an entry sampled since the last
+        // one), then the clock restarts: the next sample is stamped 2 s.
+        quality.age_idle(Duration::from_secs(60));
+        quality.age_idle(Duration::from_secs(180));
         let before = quality.peer(&links[0]).unwrap();
         quality.record(links[0], 5, 0, Duration::from_millis(50), 2 * SEC);
         let restarted = quality.peer(&links[0]).unwrap();
@@ -1311,7 +1327,8 @@ mod tests {
         assert_eq!(restarted.lossy_observed, Duration::ZERO, "{restarted:?}");
         assert_eq!(restarted.updated_nanos, 2 * SEC);
         assert!((restarted.evidence - before.evidence - 5.0).abs() < 1e-6);
-        // Decay resumes on the new clock: one half-life later, half is left.
+        // Decay resumes on the new clock, with no credit left from the idle
+        // time before the restart: one half-life later, half is left.
         quality.record(
             links[0],
             0,
