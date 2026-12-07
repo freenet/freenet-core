@@ -365,6 +365,7 @@ impl ControllerFactory for CappedCubicFactory {
                 return Box::new(CappedCubic::new(
                     Box::new(floor_gate::FloorGate::new(
                         this.cubic.clone().build(now, current_mtu),
+                        now,
                         current_mtu,
                     )),
                     this.rate.clone(),
