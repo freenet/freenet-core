@@ -21,9 +21,86 @@ multiple-versions = "allow"
 # `ring`). aws-lc-sys needs cmake and a C toolchain on every release target,
 # and two providers in one rustls make `CryptoProvider::get_default` ambiguous.
 # A dependency that turns on a default feature pulling it in fails here.
-# Enforced in CI via .github/workflows/cargo-deny.yml (`cargo deny --locked check bans`)
+# Enforced in CI via .github/workflows/cargo-deny.yml (`cargo deny --locked check bans licenses sources`)
 # and locally via scripts/static-checks.sh.
 deny = [
     { name = "aws-lc-rs" },
     { name = "aws-lc-sys" },
 ]
+
+[licenses]
+# Every dependency of the ROOT workspace (Cargo.lock) must have a license on
+# this list. The nested workspaces with their own lockfiles (test contracts,
+# apps, interop) are NOT covered by this check.
+#
+# freenet-core is distributed under the AGPL-3.0, so every license here must be
+# compatible with that. A dual-licensed (`A OR B`) dependency passes if any one
+# branch is on the list, so list the license you are willing to accept, not
+# every license the crate offers. `A AND B` needs both.
+#
+# A new dependency fails `cargo deny check licenses`? Do this:
+#   1. Read the license(s) it reports. If it is a permissive license, or a
+#      weak copyleft one that is AGPL-3.0 compatible (MIT, BSD, Apache-2.0,
+#      MPL-2.0, LGPL-3.0, ...), add the SPDX id below.
+#   2. Do NOT add licenses that cannot be combined with the AGPL-3.0, such as
+#      GPL-2.0-only, or source-available / non-commercial / proprietary terms.
+#      Choose a different crate or ask a maintainer.
+#   3. If cargo-deny cannot read the crate's license at all, add a
+#      `[[licenses.clarify]]` entry with a comment saying where the license
+#      text lives.
+# LGPL-2.1-or-later is admitted only because r-efi offers it as one branch of
+# an `MIT OR Apache-2.0 OR LGPL-2.1-or-later` expression ("or later" lets us
+# take it under LGPL-3.0, which the AGPL accepts); those crates would pass on
+# MIT alone, so it is not load-bearing.
+#
+# The list is exactly the set the dependency tree uses today; cargo-deny warns
+# about allowances nothing uses, so prune entries when the last user goes away.
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-1-Clause",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "0BSD",
+    "ISC",
+    "Zlib",
+    "Unicode-3.0",
+    "Unlicense",
+    "CC0-1.0",
+    "MIT-0",
+    "MPL-2.0",
+    "LGPL-3.0-only",
+    "LGPL-3.0-or-later",
+    "LGPL-2.1-or-later",
+    "BSL-1.0",
+    "CDLA-Permissive-2.0",
+]
+confidence-threshold = 0.93
+
+[licenses.private]
+# Workspace crates with `publish = false` are exempt from the allowlist. Keep
+# `publish = false` on any new unpublished workspace crate (test contracts,
+# apps, tools) so it does not need a license field.
+ignore = true
+
+# The two published workspace crates are our own AGPL-3.0 code (read from their
+# LICENSE.md). AGPL is deliberately not on the global allowlist, so that no
+# third-party dependency can bring it in unnoticed.
+[[licenses.exceptions]]
+crate = "freenet"
+allow = ["AGPL-3.0-or-later"]
+
+[[licenses.exceptions]]
+crate = "fdev"
+allow = ["AGPL-3.0-or-later"]
+
+[sources]
+# Only crates.io. A git or alternate-registry dependency bypasses the
+# crates.io immutability and yanking guarantees and needs a maintainer decision.
+# If one is ever approved, allow that exact repository in `allow-git` below
+# (never loosen `unknown-git`).
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

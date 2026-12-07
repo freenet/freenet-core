@@ -106,6 +106,7 @@ REQUIRED_CONTEXTS = frozenset(
         "Claude Rule Review",
         "macOS bundle-swap E2E",
         "Windows Check",
+        "Check bans, licenses and sources",
     }
 )
 

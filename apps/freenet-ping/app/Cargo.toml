@@ -2,6 +2,7 @@
 name = "freenet-ping-app"
 version = "0.1.11"
 edition = "2024"
+publish = false
 
 [features]
 testing = ["freenet-stdlib/testing", "freenet/testing"]

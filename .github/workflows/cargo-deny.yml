@@ -1,29 +1,45 @@
 name: Cargo Deny
 
-# Dependency ban enforcement and weekly advisory visibility (deny.toml).
+# Dependency ban, license and source enforcement, plus weekly advisory
+# visibility (deny.toml).
 #
-#   pull_request / push to main: deterministic `cargo deny --locked check bans`
-#       only, enforcing the aws-lc-rs / aws-lc-sys ban in deny.toml without
-#       fetching RustSec advisory databases or stalling unrelated PRs.
+#   pull_request / push to main: deterministic
+#       `cargo deny --locked check bans licenses sources`, enforcing the
+#       aws-lc-rs / aws-lc-sys ban, the license allowlist and the crates.io-only
+#       source policy in deny.toml without fetching RustSec advisory databases
+#       or stalling unrelated PRs.
+#   merge_group: same checks, so the required context reports in the merge queue.
 #   schedule / workflow_dispatch: also runs `advisories` in non-blocking
 #       advisory-only mode so newly disclosed RustSec CVEs are surfaced weekly.
+#
+# Blocking status: the job fails the PR check, but it only BLOCKS merging once
+# its context ("Check bans, licenses and sources") is listed as required in the
+# repository ruleset. That is a manual step after this workflow merges. The
+# context is also in REQUIRED_CONTEXTS in
+# .github/scripts/check_required_check_path_filters.py so that linter guards it.
 
 on:
   schedule:
     - cron: "23 6 * * 1"
   push:
+    # A push run to main gates nothing, so this filter is only a cost saver.
+    # LICENSE.md files are listed because cargo-deny infers the AGPL license of
+    # `freenet`, `fdev` from them.
     branches: [main]
     paths:
       - "**/Cargo.toml"
       - Cargo.lock
       - deny.toml
+      - LICENSE.md
+      - "crates/*/LICENSE.md"
       - .github/workflows/cargo-deny.yml
+  # No path filter on pull_request or merge_group: "Check bans, licenses and
+  # sources" is meant to be a REQUIRED check, and a path-filtered required check
+  # never reports on PRs that skip it, which blocks them from merging (#5322;
+  # enforced by .github/scripts/check_required_check_path_filters.py). The job is
+  # cheap. merge_group is needed so the required check reports in the queue.
   pull_request:
-    paths:
-      - "**/Cargo.toml"
-      - Cargo.lock
-      - deny.toml
-      - .github/workflows/cargo-deny.yml
+  merge_group:
   workflow_dispatch:
 
 permissions:
@@ -35,7 +51,7 @@ concurrency:
 
 jobs:
   bans:
-    name: Check banned crates
+    name: Check bans, licenses and sources
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -51,8 +67,8 @@ jobs:
         with:
           tool: cargo-deny@0.22.2
 
-      - name: Check banned crates
-        run: cargo deny --locked check bans
+      - name: Check bans, licenses and sources
+        run: cargo deny --locked check bans licenses sources
 
   advisories:
     name: Weekly RustSec advisories (advisory-only)
