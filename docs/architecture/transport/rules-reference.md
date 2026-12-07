@@ -1457,6 +1457,12 @@ a test passes its own; tests read their own, never the global).
   exception the bug-prevention rule on a metric re-derived at the call site
   allows (as for broadcast_payload_mix). The single keys are not under quic_carrying_, which the two carrying
   families share.
+  The same per-tick sent and lost packets, with the path's smoothed RTT, are
+  recorded per peer into the node's ring::link_quality::LinkQuality (handed in
+  through QuicSettings::link_quality), which the router prices and topology
+  maintenance reads (.claude/rules/ring.md, "PACKET LOSS"). A tick whose RTT
+  stands at 1.5x the path's recent minimum plus 5 ms while it lost packets is
+  left out of that table as self-induced queue loss.
   Two more gauges of live paths, moved at each watch tick under the same lock and
   left by the window's drop: quic_srtt_<bucket> (quinn's PathStats::rtt) and
   quic_tx_bps_<bucket> (UDP payload bits per second over the last tick), every

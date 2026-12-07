@@ -21,13 +21,36 @@
 //! own access link is bad loses in both directions, and the receive side has no
 //! loss count of its own. Legacy UDP data paths are not measured.
 //!
+//! The table is keyed by the path's remote address, the address the ring
+//! knows the peer by (`PeerKeyLocation::socket_addr`, which is the transport's
+//! remote address, so a peer behind NAT is keyed by its observed public
+//! address on both sides). Two peers sharing one public address and port
+//! cannot both be connected, so they share one estimate only in turn.
+//!
+//! # Loss our own sending caused
+//!
+//! Cubic filling a thin bottleneck (a slow downlink at the peer) also makes
+//! quinn declare packets lost, and that loss depends on how fast we send: the
+//! peer's transfer speed is the right signal for it, not this table. quinn
+//! raises `congestion_events` for every batch of ack-eliciting loss, random or
+//! not, so that count cannot tell the two apart. A queue can: loss from
+//! filling a bottleneck comes after the bottleneck's buffer has filled, which
+//! raises the round trip, while random loss on a path that is not full leaves
+//! it near its minimum. A tick that lost packets while the smoothed round trip
+//! stood at [`QUEUE_RTT_MULTIPLE`] times the path's recent minimum or more is
+//! left out of the estimate (neither its sent nor its lost packets count) and
+//! counted in [`LossDecisionCounters::queue_loss_ticks_excluded`]. A
+//! bottleneck with almost no buffer builds no queue and is not caught; its
+//! loss is priced, which the transfer speed then corrects (`Router::loss_cost`
+//! never charges a learned speed twice).
+//!
 //! # Estimator
 //!
 //! A Beta posterior over the loss probability: a prior worth
 //! [`PRIOR_PACKETS`] packets at [`NEUTRAL_LOSS`], plus the path's sent and lost
 //! packets, each weighted by `0.5^(age / HALF_LIFE)`. So:
 //! - a peer starts neutral, and a handful of packets moves it little (one loss
-//!   in ten packets reads as about 0.7%, not 10%);
+//!   in ten packets reads as about 0.39%, not 10%);
 //! - a steady 2% over a few thousand packets reads close to 2%;
 //! - with no new packets the evidence fades and the estimate returns to
 //!   neutral, so a peer whose wifi recovered is forgiven within the hour.
@@ -84,18 +107,56 @@ pub(crate) const LOSSY_EXIT: f64 = 0.006;
 
 /// A peer must also lose at least this multiple of the node's own baseline
 /// (the median over its links) to be judged lossy, so a node whose every link
-/// loses about the same judges none of them.
+/// loses about the same judges none of them. The router charges only loss
+/// above the same multiple (`Router::loss_cost`): below it a reading is within
+/// the noise a clean path shows (quinn declares a reordered packet lost, so a
+/// clean path can read 0.3-0.5% for a while), and pricing it would reorder
+/// routing on noise.
 pub(crate) const LOSSY_BASELINE_MULTIPLE: f64 = 2.0;
 
 /// How much (decayed) evidence a lossy verdict needs, in packets sent: with
-/// fewer, the estimate is mostly prior and says little either way.
+/// fewer, the estimate is mostly prior and says little either way. The router
+/// prices loss only past the same amount ([`LinkQuality::priced`]).
 pub(crate) const MIN_EVIDENCE_PACKETS: f64 = 1_000.0;
 
 /// How long a peer must stay lossy before connection management acts on it,
-/// in the transport's clock. Routing prices loss at once; dropping a
-/// connection is costlier to undo, so it waits for the loss to persist past
-/// a single bad transfer or a burst of interference.
+/// in the transport's clock, counting only time the path was reporting (see
+/// [`MAX_COUNTED_GAP`]). Routing prices loss at once; dropping a connection is
+/// costlier to undo, so it waits for the loss to persist past a single bad
+/// transfer or a burst of interference.
 pub(crate) const PERSISTENCE: Duration = Duration::from_secs(10 * 60);
+
+/// The most time one sample adds to how long a peer has been lossy. A
+/// connected path reports every 2 s; a longer gap is the peer being
+/// disconnected, and a peer that reconnects after an hour has been observed
+/// lossy for the time it was connected, not for the hour.
+pub(crate) const MAX_COUNTED_GAP: Duration = Duration::from_secs(10);
+
+/// The windows a lossy peer must have lost packets in, see
+/// [`MIN_LOSSY_INTERVALS`].
+pub(crate) const LOSSY_INTERVAL: Duration = Duration::from_secs(2 * 60);
+
+/// Distinct [`LOSSY_INTERVAL`] windows in which a lossy peer must have had a
+/// tick losing at least [`LOSSY_EXIT`] of its packets before connection
+/// management acts on it. One stall that declares many packets lost at once
+/// lifts the estimate for half an hour as it decays; without this it would
+/// pass [`PERSISTENCE`] with no further loss.
+pub(crate) const MIN_LOSSY_INTERVALS: u32 = 3;
+
+/// A tick that lost packets while the smoothed round trip was at least this
+/// multiple of the path's recent minimum (plus [`QUEUE_RTT_MARGIN`]) is taken
+/// as loss our own sending caused by filling a bottleneck queue, and left out
+/// (module docs, "Loss our own sending caused").
+pub(crate) const QUEUE_RTT_MULTIPLE: f64 = 1.5;
+
+/// Added to the queue threshold so a few milliseconds of jitter on a short
+/// path does not read as a queue.
+pub(crate) const QUEUE_RTT_MARGIN: Duration = Duration::from_millis(5);
+
+/// How long a path's minimum round trip is kept before it is taken afresh
+/// from the current one, so a route change that raises the base round trip
+/// does not make every later tick look queued.
+pub(crate) const MIN_RTT_WINDOW: Duration = Duration::from_secs(5 * 60);
 
 /// When at least this share of measured links is lossy, the loss is taken to
 /// be this node's own access link, and connection management acts on none.
@@ -105,6 +166,13 @@ pub(crate) const COMMON_MODE_SHARE: f64 = 0.5;
 /// judged from them; with fewer, the baseline is [`NEUTRAL_LOSS`] and the node
 /// is treated as common-mode lossy whenever any measured link is lossy, so a
 /// node with two links never drops one for loss.
+///
+/// A fixed statistical minimum, not derived from `min_connections` or
+/// `max_connections`: it is the fewest links whose median says anything about
+/// this node's own access link (with three, one lossy link is a third of
+/// them), which does not change with how many links the node may have. A node
+/// configured with fewer than four busy links therefore never replaces a link
+/// for loss; routing still prices it.
 pub(crate) const MIN_LINKS_FOR_BASELINE: usize = 4;
 
 /// The most peers tracked. Connections are bounded by `max_connections` (64 by
@@ -137,6 +205,13 @@ pub(crate) struct PeerLoss {
     /// Whether the peer is currently over the lossy line (with hysteresis,
     /// before the baseline check), and since when in the transport's clock.
     pub lossy_since_nanos: Option<u64>,
+    /// How long the peer has been observed lossy since then: time between
+    /// samples, each gap counted up to [`MAX_COUNTED_GAP`], so time spent
+    /// disconnected does not count.
+    pub lossy_observed: Duration,
+    /// Distinct [`LOSSY_INTERVAL`] windows since then with a tick that lost
+    /// at least [`LOSSY_EXIT`] of its packets.
+    pub lossy_intervals: u32,
     /// When the last sample arrived, in the transport's clock.
     pub updated_nanos: u64,
 }
@@ -146,7 +221,14 @@ struct Entry {
     sent: f64,
     lost: f64,
     rtt: Duration,
+    /// The least smoothed round trip seen since `min_rtt_at_nanos`; zero
+    /// before the first.
+    min_rtt: Duration,
+    min_rtt_at_nanos: u64,
     lossy_since_nanos: Option<u64>,
+    lossy_observed_nanos: u64,
+    lossy_intervals: u32,
+    last_lossy_interval: Option<u64>,
     updated_nanos: u64,
 }
 
@@ -161,7 +243,38 @@ impl Entry {
             evidence: self.sent,
             rtt: self.rtt,
             lossy_since_nanos: self.lossy_since_nanos,
+            lossy_observed: Duration::from_nanos(self.lossy_observed_nanos),
+            lossy_intervals: self.lossy_intervals,
             updated_nanos: self.updated_nanos,
+        }
+    }
+
+    /// Whether a tick that lost packets at round trip `rtt` looks like loss
+    /// from filling a queue: the round trip well above the path's minimum.
+    fn queued(&self, rtt: Duration) -> bool {
+        !rtt.is_zero()
+            && !self.min_rtt.is_zero()
+            && rtt.as_secs_f64()
+                >= self.min_rtt.as_secs_f64() * QUEUE_RTT_MULTIPLE + QUEUE_RTT_MARGIN.as_secs_f64()
+    }
+
+    fn note_rtt(&mut self, rtt: Duration, now_nanos: u64) {
+        if rtt.is_zero() {
+            return;
+        }
+        let expired =
+            now_nanos.saturating_sub(self.min_rtt_at_nanos) > MIN_RTT_WINDOW.as_nanos() as u64;
+        if self.min_rtt.is_zero() || rtt <= self.min_rtt || expired {
+            self.min_rtt = rtt;
+            self.min_rtt_at_nanos = now_nanos;
+        }
+    }
+
+    fn count_lossy_interval(&mut self, now_nanos: u64) {
+        let interval = now_nanos / LOSSY_INTERVAL.as_nanos() as u64;
+        if self.last_lossy_interval != Some(interval) {
+            self.last_lossy_interval = Some(interval);
+            self.lossy_intervals = self.lossy_intervals.saturating_add(1);
         }
     }
 }
@@ -175,9 +288,13 @@ pub(crate) struct LossDecisionCounters {
     pub lossy_victims: AtomicU64,
     /// Loss-driven replacements started (a swap whose only reason was loss).
     pub loss_swaps: AtomicU64,
-    /// Maintenance ticks on which lossy links existed but nothing was done
-    /// because most links were lossy (this node's own link).
+    /// Loss-only replacements that would have started but were held because
+    /// most links were lossy (this node's own link). Counted in topology,
+    /// where the replacement is decided, once per maintenance tick it holds.
     pub common_mode_holds: AtomicU64,
+    /// Path ticks whose loss was left out of the estimate because it looked
+    /// like our own sending filling a queue (module docs).
+    pub queue_loss_ticks_excluded: AtomicU64,
 }
 
 /// The per-node table of per-peer loss estimates. One per node, shared by the
@@ -214,11 +331,29 @@ impl LinkQuality {
             sent: 0.0,
             lost: 0.0,
             rtt,
+            min_rtt: Duration::ZERO,
+            min_rtt_at_nanos: now_nanos,
             lossy_since_nanos: None,
+            lossy_observed_nanos: 0,
+            lossy_intervals: 0,
+            last_lossy_interval: None,
             updated_nanos: now_nanos,
         });
         let entry = entry.value_mut();
-        let keep = decay_factor(now_nanos.saturating_sub(entry.updated_nanos));
+        // A sample older than the last one (the final report of a path, stamped
+        // with its last tick) neither decays nor adds observed time.
+        let elapsed = now_nanos.saturating_sub(entry.updated_nanos);
+        let keep = decay_factor(elapsed);
+        let queued = lost > 0 && entry.queued(rtt);
+        entry.note_rtt(rtt, now_nanos);
+        let (sent, lost) = if queued {
+            self.decisions
+                .queue_loss_ticks_excluded
+                .fetch_add(1, Ordering::Relaxed);
+            (0, 0)
+        } else {
+            (sent, lost)
+        };
         entry.sent = entry.sent * keep + sent as f64;
         // quinn never takes a lost packet back, and a packet declared lost was
         // sent: a delta with more lost than sent is a declaration of packets
@@ -232,13 +367,34 @@ impl LinkQuality {
             entry.rtt = rtt;
         }
         entry.updated_nanos = entry.updated_nanos.max(now_nanos);
+        let tick_lossy = lost > 0 && lost as f64 >= LOSSY_EXIT * sent as f64;
         let loss = entry.posterior();
-        entry.lossy_since_nanos = match entry.lossy_since_nanos {
-            Some(since) if loss >= LOSSY_EXIT => Some(since),
-            Some(_) => None,
-            None if loss >= LOSSY_ENTER && entry.sent >= MIN_EVIDENCE_PACKETS => Some(now_nanos),
-            None => None,
-        };
+        match entry.lossy_since_nanos {
+            Some(_) if loss >= LOSSY_EXIT => {
+                entry.lossy_observed_nanos = entry
+                    .lossy_observed_nanos
+                    .saturating_add(elapsed.min(MAX_COUNTED_GAP.as_nanos() as u64));
+                if tick_lossy {
+                    entry.count_lossy_interval(now_nanos);
+                }
+            }
+            Some(_) => {
+                entry.lossy_since_nanos = None;
+                entry.lossy_observed_nanos = 0;
+                entry.lossy_intervals = 0;
+                entry.last_lossy_interval = None;
+            }
+            None if loss >= LOSSY_ENTER && entry.sent >= MIN_EVIDENCE_PACKETS => {
+                entry.lossy_since_nanos = Some(now_nanos);
+                entry.lossy_observed_nanos = 0;
+                entry.lossy_intervals = 0;
+                entry.last_lossy_interval = None;
+                if tick_lossy {
+                    entry.count_lossy_interval(now_nanos);
+                }
+            }
+            None => {}
+        }
     }
 
     fn evict_oldest(&self) {
@@ -256,6 +412,14 @@ impl LinkQuality {
     /// The estimate for `peer`, if any packet to it was measured.
     pub(crate) fn peer(&self, peer: &SocketAddr) -> Option<PeerLoss> {
         self.peers.get(peer).map(|entry| entry.view())
+    }
+
+    /// The estimate the router prices: only with at least
+    /// [`MIN_EVIDENCE_PACKETS`] behind it, the same bar the lossy verdict
+    /// uses, so a thin sample never reorders routing.
+    pub(crate) fn priced(&self, peer: &SocketAddr) -> Option<PeerLoss> {
+        let bar = priced_evidence_bar();
+        self.peer(peer).filter(|loss| loss.evidence >= bar)
     }
 
     /// The node's view over `links`, its current connections: each measured
@@ -303,6 +467,11 @@ impl LinkQuality {
         snapshot.link_loss_swaps_total = Some(self.decisions.loss_swaps.load(Ordering::Relaxed));
         snapshot.link_loss_common_mode_holds_total =
             Some(self.decisions.common_mode_holds.load(Ordering::Relaxed));
+        snapshot.link_loss_queue_ticks_excluded_total = Some(
+            self.decisions
+                .queue_loss_ticks_excluded
+                .load(Ordering::Relaxed),
+        );
     }
 
     #[cfg(test)]
@@ -368,24 +537,39 @@ impl LossView {
         }
     }
 
-    /// The links connection management may act on for loss: lossy for at
-    /// least [`PERSISTENCE`] (in the transport's clock, measured to each
-    /// link's latest sample), and none at all in common mode.
+    /// The links connection management may act on for loss, worst first:
+    /// observed lossy for at least [`PERSISTENCE`], with losses in at least
+    /// [`MIN_LOSSY_INTERVALS`] distinct windows, and none at all in common
+    /// mode.
     pub(crate) fn persistently_lossy(&self) -> Vec<SocketAddr> {
         if self.common_mode {
             return Vec::new();
         }
-        let persistence = PERSISTENCE.as_nanos() as u64;
-        self.measured
+        self.persistent_candidates()
+    }
+
+    /// The links [`Self::persistently_lossy`] would name if the node were not
+    /// in common mode, and only then: what common mode is holding back.
+    pub(crate) fn withheld(&self) -> Vec<SocketAddr> {
+        if self.common_mode {
+            self.persistent_candidates()
+        } else {
+            Vec::new()
+        }
+    }
+
+    fn persistent_candidates(&self) -> Vec<SocketAddr> {
+        let mut candidates: Vec<&(SocketAddr, PeerLoss)> = self
+            .measured
             .iter()
             .filter(|(addr, loss)| {
                 self.lossy.contains(addr)
-                    && loss.lossy_since_nanos.is_some_and(|since| {
-                        loss.updated_nanos.saturating_sub(since) >= persistence
-                    })
+                    && loss.lossy_observed >= PERSISTENCE
+                    && loss.lossy_intervals >= MIN_LOSSY_INTERVALS
             })
-            .map(|(addr, _)| *addr)
-            .collect()
+            .collect();
+        candidates.sort_by(|(_, a), (_, b)| b.loss.total_cmp(&a.loss));
+        candidates.into_iter().map(|(addr, _)| *addr).collect()
     }
 
     /// The largest loss over measured links, for telemetry.
@@ -437,6 +621,49 @@ pub(crate) struct LossPricingGuard {
 impl Drop for LossPricingGuard {
     fn drop(&mut self) {
         TEST_LOSS_PRICING_OFF.with(|cell| cell.set(self.previous));
+    }
+}
+
+/// The evidence [`LinkQuality::priced`] requires: [`MIN_EVIDENCE_PACKETS`],
+/// except under a test override ([`lower_priced_evidence`]).
+fn priced_evidence_bar() -> f64 {
+    #[cfg(test)]
+    {
+        if let Some(bar) = TEST_PRICED_EVIDENCE.with(|cell| cell.get()) {
+            return bar;
+        }
+    }
+    MIN_EVIDENCE_PACKETS
+}
+
+// Test-only override of the router's evidence bar, thread-local like
+// `TEST_LOSS_PRICING_OFF`. A CI-sized simulation sends a few hundred packets
+// down a link, never the 1000 the bar needs, so without this the router would
+// price nothing there. The bar itself is pinned by
+// `router::tests::a_thin_loss_sample_is_not_priced`.
+#[cfg(test)]
+thread_local! {
+    static TEST_PRICED_EVIDENCE: std::cell::Cell<Option<f64>> = const { std::cell::Cell::new(None) };
+}
+
+/// Lower the evidence the router needs before it prices a peer's loss, on
+/// this thread until the guard drops. Topology's view keeps
+/// [`MIN_EVIDENCE_PACKETS`].
+#[cfg(test)]
+pub(crate) fn lower_priced_evidence(bar: f64) -> PricedEvidenceGuard {
+    let previous = TEST_PRICED_EVIDENCE.with(|cell| cell.replace(Some(bar)));
+    PricedEvidenceGuard { previous }
+}
+
+#[cfg(test)]
+pub(crate) struct PricedEvidenceGuard {
+    previous: Option<f64>,
+}
+
+#[cfg(test)]
+impl Drop for PricedEvidenceGuard {
+    fn drop(&mut self) {
+        TEST_PRICED_EVIDENCE.with(|cell| cell.set(self.previous));
     }
 }
 
@@ -598,11 +825,19 @@ mod tests {
         assert!(quality.view([&addr(1)]).measured.is_empty());
     }
 
-    fn record_steady(quality: &LinkQuality, peer: SocketAddr, per_mille: u64, until: u64) {
-        let mut at = 0;
+    /// 2 s path ticks of 500 packets losing `per_mille`/1000, from `from` to
+    /// `until` (nanoseconds) inclusive, at a steady 50 ms round trip.
+    fn record_steady(
+        quality: &LinkQuality,
+        peer: SocketAddr,
+        per_mille: u64,
+        from: u64,
+        until: u64,
+    ) {
+        let mut at = from;
         while at <= until {
-            quality.record(peer, 1_000, per_mille, Duration::from_millis(50), at);
-            at += 60 * SEC;
+            quality.record(peer, 500, per_mille / 2, Duration::from_millis(50), at);
+            at += 2 * SEC;
         }
     }
 
@@ -612,22 +847,183 @@ mod tests {
         let links: Vec<SocketAddr> = (1..=6).map(addr).collect();
         let dwell = PERSISTENCE.as_nanos() as u64;
         for link in &links[1..] {
-            record_steady(&quality, *link, 1, dwell / 2);
+            record_steady(&quality, *link, 2, 0, dwell / 2);
         }
-        record_steady(&quality, links[0], 30, dwell / 2);
+        record_steady(&quality, links[0], 30, 0, dwell / 2);
         let view = quality.view(&links);
         assert!(!view.common_mode);
         assert_eq!(view.lossy, vec![links[0]]);
         // Not yet long enough.
         assert!(view.persistently_lossy().is_empty());
         for link in &links[1..] {
-            record_steady(&quality, *link, 1, dwell + 60 * SEC);
+            record_steady(&quality, *link, 2, dwell / 2 + 2 * SEC, dwell + 60 * SEC);
         }
-        record_steady(&quality, links[0], 30, dwell + 60 * SEC);
+        record_steady(
+            &quality,
+            links[0],
+            30,
+            dwell / 2 + 2 * SEC,
+            dwell + 60 * SEC,
+        );
         let view = quality.view(&links);
         assert_eq!(view.persistently_lossy(), vec![links[0]]);
+        assert!(view.withheld().is_empty());
         assert!(view.baseline < LOSSY_ENTER);
         assert!(view.max_loss().unwrap() > LOSSY_ENTER);
+    }
+
+    /// Two persistently lossy links are named worst first, so the one replaced
+    /// is the one losing most.
+    #[test]
+    fn persistently_lossy_links_are_named_worst_first() {
+        let quality = LinkQuality::new();
+        let links: Vec<SocketAddr> = (1..=8).map(addr).collect();
+        let until = 2 * PERSISTENCE.as_nanos() as u64;
+        for link in &links[2..] {
+            record_steady(&quality, *link, 2, 0, until);
+        }
+        record_steady(&quality, links[0], 30, 0, until);
+        record_steady(&quality, links[1], 60, 0, until);
+        assert_eq!(
+            quality.view(&links).persistently_lossy(),
+            vec![links[1], links[0]]
+        );
+    }
+
+    /// One stall that declares many packets lost at once, on a quiet link,
+    /// lifts the estimate for half an hour as it decays, but it is loss in one
+    /// window: the peer is lossy (routing prices it) and never persistently
+    /// lossy. Control: the same quiet link losing a packet now and then over
+    /// the run is.
+    #[test]
+    fn one_burst_never_makes_a_peer_persistently_lossy() {
+        let links: Vec<SocketAddr> = (1..=6).map(addr).collect();
+        // Twenty minutes: the burst still holds the estimate over the exit
+        // line (it falls below it after about half an hour).
+        let until = 2 * PERSISTENCE.as_nanos() as u64;
+        let run = |burst: bool| {
+            let quality = LinkQuality::new();
+            for link in &links[1..] {
+                record_steady(&quality, *link, 2, 0, until);
+            }
+            // 1000 packets, then 60 of the next 500 lost in one tick.
+            quality.record(links[0], 1_000, 0, Duration::from_millis(50), 0);
+            quality.record(links[0], 500, 60, Duration::from_millis(50), 2 * SEC);
+            // Then a control-only trickle of 5 packets a tick.
+            let mut at = 4 * SEC;
+            let mut tick = 0u64;
+            while at <= until {
+                let lost = u64::from(!burst && tick % 30 == 0);
+                quality.record(links[0], 5, lost, Duration::from_millis(50), at);
+                at += 2 * SEC;
+                tick += 1;
+            }
+            quality.view(&links)
+        };
+        let view = run(true);
+        let loss = view
+            .measured
+            .iter()
+            .find(|(a, _)| *a == links[0])
+            .unwrap()
+            .1;
+        assert!(loss.lossy_since_nanos.is_some(), "the burst is lossy");
+        assert!(loss.lossy_observed >= PERSISTENCE, "{loss:?}");
+        assert_eq!(loss.lossy_intervals, 1);
+        assert!(view.persistently_lossy().is_empty());
+        assert_eq!(run(false).persistently_lossy(), vec![links[0]]);
+    }
+
+    /// A lossy peer that disconnects and comes back an hour later has been
+    /// observed lossy for the time it reported, not for the hour, so it is not
+    /// replaced on its first tick back.
+    #[test]
+    fn time_disconnected_does_not_count_toward_persistence() {
+        let quality = LinkQuality::new();
+        let peer = addr(1);
+        record_steady(&quality, peer, 30, 0, 60 * SEC);
+        let before = quality.peer(&peer).unwrap();
+        assert!(before.lossy_since_nanos.is_some());
+        let back = 3_600 * SEC;
+        quality.record(peer, 500, 15, Duration::from_millis(50), back);
+        let after = quality.peer(&peer).unwrap();
+        assert!(
+            after.lossy_observed <= before.lossy_observed + MAX_COUNTED_GAP,
+            "{before:?} -> {after:?}"
+        );
+        assert!(after.lossy_observed < PERSISTENCE);
+    }
+
+    /// A sample stamped earlier than the last one (a path's final report)
+    /// neither decays the evidence nor adds observed time, and still counts
+    /// its packets.
+    #[test]
+    fn a_sample_older_than_the_last_counts_its_packets_only() {
+        let quality = LinkQuality::new();
+        let peer = addr(1);
+        record_steady(&quality, peer, 30, 0, 60 * SEC);
+        let before = quality.peer(&peer).unwrap();
+        quality.record(peer, 100, 3, Duration::from_millis(50), 30 * SEC);
+        let after = quality.peer(&peer).unwrap();
+        assert_eq!(after.updated_nanos, before.updated_nanos);
+        assert_eq!(after.lossy_observed, before.lossy_observed);
+        assert!((after.evidence - before.evidence - 100.0).abs() < 1e-9);
+    }
+
+    /// Loss while the round trip stands well above the path's minimum is loss
+    /// from filling a queue and is left out (and counted); the same loss at
+    /// the minimum round trip is counted as the path's.
+    #[test]
+    fn loss_with_a_queue_built_is_left_out() {
+        let run = |rtt_ms: u64| {
+            let quality = LinkQuality::new();
+            let peer = addr(1);
+            // Clean ticks establish the 50 ms minimum.
+            record_steady(&quality, peer, 0, 0, 20 * SEC);
+            for tick in 0..30u64 {
+                quality.record(
+                    peer,
+                    500,
+                    15,
+                    Duration::from_millis(rtt_ms),
+                    (22 + 2 * tick) * SEC,
+                );
+            }
+            let excluded = quality
+                .decisions
+                .queue_loss_ticks_excluded
+                .load(Ordering::Relaxed);
+            (quality.peer(&peer).unwrap(), excluded)
+        };
+        let (queued, excluded) = run(120);
+        assert_eq!(excluded, 30);
+        assert!(queued.loss < 0.002 + 1e-9, "{queued:?}");
+        let (random, excluded) = run(52);
+        assert_eq!(excluded, 0);
+        assert!(random.loss > LOSSY_ENTER, "{random:?}");
+    }
+
+    /// The minimum round trip is taken afresh after [`MIN_RTT_WINDOW`], so a
+    /// route change that raises the base round trip for good does not leave
+    /// every later lossy tick looking queued.
+    #[test]
+    fn the_minimum_round_trip_follows_a_route_change() {
+        let quality = LinkQuality::new();
+        let peer = addr(1);
+        record_steady(&quality, peer, 0, 0, 20 * SEC);
+        let window = MIN_RTT_WINDOW.as_nanos() as u64;
+        let mut at = 22 * SEC;
+        while at <= window + 120 * SEC {
+            quality.record(peer, 500, 15, Duration::from_millis(150), at);
+            at += 2 * SEC;
+        }
+        let excluded = quality
+            .decisions
+            .queue_loss_ticks_excluded
+            .load(Ordering::Relaxed);
+        let loss = quality.peer(&peer).unwrap();
+        assert!(excluded > 0, "loss right after the change looks queued");
+        assert!(loss.loss > LOSSY_ENTER, "{excluded} {loss:?}");
     }
 
     #[test]
@@ -636,8 +1032,8 @@ mod tests {
         let links: Vec<SocketAddr> = (1..=8).map(addr).collect();
         let until = 2 * PERSISTENCE.as_nanos() as u64;
         for (i, link) in links.iter().enumerate() {
-            // 2.5% to 3.2%: every link over the line, the node's own link.
-            record_steady(&quality, *link, 25 + i as u64, until);
+            // 2.4% to 3.8%: every link over the line, the node's own link.
+            record_steady(&quality, *link, 24 + 2 * i as u64, 0, until);
         }
         let view = quality.view(&links);
         assert!(view.common_mode);
@@ -645,6 +1041,7 @@ mod tests {
         // The baseline is the node's own loss, so no link is twice it.
         assert!(view.baseline > LOSSY_ENTER);
         assert!(view.lossy.is_empty());
+        assert!(view.withheld().is_empty(), "nothing would be replaced");
     }
 
     #[test]
@@ -652,12 +1049,83 @@ mod tests {
         let quality = LinkQuality::new();
         let links: Vec<SocketAddr> = (1..=2).map(addr).collect();
         let until = 2 * PERSISTENCE.as_nanos() as u64;
-        record_steady(&quality, links[0], 30, until);
-        record_steady(&quality, links[1], 1, until);
+        record_steady(&quality, links[0], 30, 0, until);
+        record_steady(&quality, links[1], 2, 0, until);
         let view = quality.view(&links);
         assert!(view.common_mode);
         assert!(view.persistently_lossy().is_empty());
+        assert_eq!(view.withheld(), vec![links[0]]);
         assert_eq!(view.baseline, NEUTRAL_LOSS);
+    }
+
+    /// The boundaries of the common-mode test: three measured links with one
+    /// lossy are too few to tell (held), four with one lossy are not (acted
+    /// on), and exactly half lossy is common mode.
+    #[test]
+    fn common_mode_boundaries_three_versus_four_links_and_exactly_half() {
+        let until = 2 * PERSISTENCE.as_nanos() as u64;
+        let view = |clean: u16, lossy: u16| {
+            let quality = LinkQuality::new();
+            let links: Vec<SocketAddr> = (1..=clean + lossy).map(addr).collect();
+            for (i, link) in links.iter().enumerate() {
+                let per_mille = if (i as u16) < lossy { 40 } else { 2 };
+                record_steady(&quality, *link, per_mille, 0, until);
+            }
+            (quality.view(&links), links)
+        };
+        let (three, links) = view(2, 1);
+        assert_eq!(three.measured.len(), 3);
+        assert!(three.common_mode, "3 links: too few to judge");
+        assert!(three.persistently_lossy().is_empty());
+        assert_eq!(three.withheld(), vec![links[0]]);
+
+        let (four, links) = view(3, 1);
+        assert_eq!(four.measured.len(), MIN_LINKS_FOR_BASELINE);
+        assert!(!four.common_mode, "4 links, 1 lossy");
+        assert_eq!(four.persistently_lossy(), vec![links[0]]);
+
+        let (half, _) = view(3, 3);
+        assert!(half.common_mode, "exactly half lossy is common mode");
+        assert!(half.persistently_lossy().is_empty());
+
+        let (under_half, links) = view(4, 3);
+        assert!(!under_half.common_mode, "3 of 7 lossy");
+        assert_eq!(under_half.persistently_lossy().len(), 3);
+        assert!(under_half.persistently_lossy().contains(&links[0]));
+    }
+
+    /// The router prices only an estimate with as much evidence as the lossy
+    /// verdict needs.
+    #[test]
+    fn the_router_prices_only_an_estimate_with_enough_evidence() {
+        let quality = LinkQuality::new();
+        quality.record(addr(1), 600, 60, Duration::from_millis(50), 0);
+        assert!(quality.peer(&addr(1)).unwrap().loss > LOSSY_ENTER);
+        assert!(quality.priced(&addr(1)).is_none());
+        quality.record(addr(1), 600, 60, Duration::from_millis(50), 2 * SEC);
+        assert!(quality.priced(&addr(1)).is_some());
+    }
+
+    /// Several paths to one peer (a reconnect overlapping the old path's last
+    /// report) recording at once lose no packets.
+    #[test]
+    fn concurrent_records_to_one_peer_lose_no_packets() {
+        let quality = std::sync::Arc::new(LinkQuality::new());
+        let threads: Vec<_> = (0..4)
+            .map(|_| {
+                let quality = quality.clone();
+                std::thread::spawn(move || {
+                    for _ in 0..1_000 {
+                        quality.record(addr(1), 10, 1, Duration::from_millis(50), 0);
+                    }
+                })
+            })
+            .collect();
+        for thread in threads {
+            thread.join().unwrap();
+        }
+        let loss = quality.peer(&addr(1)).unwrap();
+        assert!((loss.evidence - 40_000.0).abs() < 1e-6, "{loss:?}");
     }
 
     #[test]

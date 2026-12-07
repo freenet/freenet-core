@@ -8052,6 +8052,7 @@ impl Drop for SimNetwork {
                 dropped_partition = stats.messages_dropped_partition,
                 dropped_loss = stats.messages_dropped_loss,
                 dropped_quic_datagram = stats.messages_dropped_quic_datagram,
+                dropped_node_loss = stats.messages_dropped_node_loss,
                 delayed_by_latency = stats.messages_queued,
                 mean_latency_ms = stats.average_latency().as_millis(),
                 "Simulation fault injection totals"

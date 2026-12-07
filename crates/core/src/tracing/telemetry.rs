@@ -4751,6 +4751,10 @@ fn event_kind_to_json(kind: &EventKind) -> serde_json::Value {
                         "link_loss_common_mode_holds_total",
                         snapshot.link_loss_common_mode_holds_total,
                     ),
+                    (
+                        "link_loss_queue_ticks_excluded_total",
+                        snapshot.link_loss_queue_ticks_excluded_total,
+                    ),
                     ("connect_accepts_emitted", snapshot.connect_accepts_emitted),
                     ("connect_rejects_emitted", snapshot.connect_rejects_emitted),
                     (
@@ -5980,6 +5984,7 @@ mod tests {
         info.link_loss_victims_total = Some(111);
         info.link_loss_swaps_total = Some(112);
         info.link_loss_common_mode_holds_total = Some(113);
+        info.link_loss_queue_ticks_excluded_total = Some(114);
         let json = event_kind_to_json(&EventKind::RouterSnapshot(Box::new(info)));
         for (key, want) in [
             ("link_loss_measured_links", 100),
@@ -5996,6 +6001,7 @@ mod tests {
             ("link_loss_victims_total", 111),
             ("link_loss_swaps_total", 112),
             ("link_loss_common_mode_holds_total", 113),
+            ("link_loss_queue_ticks_excluded_total", 114),
         ] {
             assert_eq!(json[key], want, "{key} must reach the OTLP body");
         }

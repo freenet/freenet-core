@@ -6997,38 +6997,12 @@ impl Ring {
             );
             prev_bandwidth_tick = bandwidth_tick_now;
 
-            // Loss on this node's links (`link_quality`): the router prices a
-            // peer's loss above the node's own baseline, and topology prefers
-            // persistently lossy links as victims, unless most links are lossy
-            // (the node's own link), when it acts on none.
-            let loss_view = {
-                let links: Vec<std::net::SocketAddr> = peers
-                    .values()
-                    .flatten()
-                    .filter_map(|conn| conn.location.socket_addr())
-                    .collect();
-                self.link_quality.view(&links)
-            };
-            self.router.write().set_loss_baseline(loss_view.baseline);
-            if loss_view.common_mode
-                && loss_view
-                    .measured
-                    .iter()
-                    .any(|(_, loss)| loss.lossy_since_nanos.is_some())
-            {
-                self.link_quality
-                    .decisions
-                    .common_mode_holds
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            }
-            self.connection_manager
-                .topology_manager
-                .write()
-                .set_lossy_peers(if link_quality::loss_pricing_enabled() {
-                    loss_view.persistently_lossy()
-                } else {
-                    Vec::new()
-                });
+            apply_link_loss(
+                &self.link_quality,
+                &self.router,
+                &self.connection_manager.topology_manager,
+                &peers,
+            );
 
             let adjustment = self
                 .connection_manager
@@ -7792,6 +7766,171 @@ pub mod put_cost_pick_hook {
         by_dist
             .get(window.min(by_dist.len()).checked_sub(1)?)
             .copied()
+    }
+}
+
+/// One maintenance tick's packet-loss step (`link_quality`), run just before
+/// `adjust_topology`: the router prices a peer's loss above the node's own
+/// baseline, and topology prefers persistently lossy links as victims unless
+/// most links are lossy (the node's own link), when it acts on none and counts
+/// what it holds back.
+fn apply_link_loss(
+    link_quality: &link_quality::LinkQuality,
+    router: &RwLock<Router>,
+    topology: &RwLock<crate::topology::TopologyManager>,
+    peers: &BTreeMap<Location, Vec<Connection>>,
+) {
+    let links: Vec<std::net::SocketAddr> = peers
+        .values()
+        .flatten()
+        .filter_map(|conn| conn.location.socket_addr())
+        .collect();
+    let view = link_quality.view(&links);
+    router.write().set_loss_baseline(view.baseline);
+    let (lossy, withheld) = if link_quality::loss_pricing_enabled() {
+        (view.persistently_lossy(), view.withheld())
+    } else {
+        (Vec::new(), Vec::new())
+    };
+    topology.write().set_lossy_peers(lossy, withheld);
+}
+
+#[cfg(test)]
+mod link_loss_tick_tests {
+    //! The maintenance tick's loss wiring end to end: measured loss
+    //! (`LinkQuality`) through [`apply_link_loss`] into
+    //! `TopologyManager::adjust_topology`, as the tick runs them, over hours
+    //! of ticks.
+    use super::*;
+    use crate::topology::{Limits, TopologyManager, rate::Rate};
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+
+    const SEC: u64 = 1_000_000_000;
+
+    /// `n` connections around `my_loc`, the per-side nearest close in and
+    /// the rest farther out, nearest first.
+    fn ring_of(my_loc: Location, n: usize) -> BTreeMap<Location, Vec<Connection>> {
+        const OFFSETS: [f64; 10] = [
+            0.01, -0.01, 0.03, -0.04, 0.08, -0.12, 0.17, -0.22, 0.3, -0.41,
+        ];
+        OFFSETS[..n]
+            .iter()
+            .map(|offset| {
+                (
+                    Location::new_rounded(my_loc.as_f64() + offset),
+                    vec![Connection::new(PeerKeyLocation::random())],
+                )
+            })
+            .collect()
+    }
+
+    /// Run `hours` of 60 s maintenance ticks over `n` links, the `lossy`
+    /// farthest of them losing 4%, 8%, 12% and so on (mixed rates, so with
+    /// half of them lossy the median does not hide the worst) and the rest
+    /// 0.2%, the transport reporting
+    /// every 2 s in between. Returns (loss swaps, common-mode holds, lossy
+    /// victims).
+    fn run(n: usize, lossy: usize, hours: u64) -> (u64, u64, u64) {
+        let my_loc = Location::new(0.5);
+        let peers = ring_of(my_loc, n);
+        // Farthest last in `ring_of`, so the lossy ones are never the
+        // protected nearest edges.
+        let addrs: Vec<std::net::SocketAddr> = peers
+            .values()
+            .flatten()
+            .filter_map(|conn| conn.location.socket_addr())
+            .collect();
+        let far_first: Vec<std::net::SocketAddr> = {
+            let mut by_distance: Vec<(f64, std::net::SocketAddr)> = peers
+                .iter()
+                .flat_map(|(loc, conns)| {
+                    conns.iter().filter_map(move |conn| {
+                        conn.location
+                            .socket_addr()
+                            .map(|addr| (my_loc.distance(*loc).as_f64(), addr))
+                    })
+                })
+                .collect();
+            by_distance.sort_by(|a, b| b.0.total_cmp(&a.0));
+            by_distance.into_iter().map(|(_, addr)| addr).collect()
+        };
+        assert_eq!(addrs.len(), n);
+        let quality = Arc::new(link_quality::LinkQuality::new());
+        let router = RwLock::new(Router::new(&[]));
+        let mut manager = TopologyManager::new(Limits {
+            max_upstream_bandwidth: Rate::new_per_second(1_000_000.0),
+            max_downstream_bandwidth: Rate::new_per_second(1_000_000.0),
+            min_connections: 2,
+            max_connections: 64,
+        });
+        manager.set_link_quality(quality.clone());
+        let topology = RwLock::new(manager);
+        let t0 = tokio::time::Instant::now();
+        let mut now = 0u64;
+        for minute in 0..(hours * 60) {
+            for _ in 0..30 {
+                for addr in &addrs {
+                    let lost = match far_first[..lossy].iter().position(|a| a == addr) {
+                        Some(i) => 20 + 20 * i as u64,
+                        None => 1,
+                    };
+                    quality.record(*addr, 500, lost, Duration::from_millis(50), now);
+                }
+                now += 2 * SEC;
+            }
+            apply_link_loss(&quality, &router, &topology, &peers);
+            let _ = topology.write().adjust_topology(
+                &peers,
+                &Some(my_loc),
+                t0 + Duration::from_secs(60 * minute),
+                n,
+            );
+        }
+        let decisions = &quality.decisions;
+        (
+            decisions.loss_swaps.load(Ordering::Relaxed),
+            decisions.common_mode_holds.load(Ordering::Relaxed),
+            decisions.lossy_victims.load(Ordering::Relaxed),
+        )
+    }
+
+    /// Every link lossy (this node's own access link): four hours of
+    /// maintenance ticks start no loss swap and pick no lossy victim.
+    #[test]
+    fn all_links_lossy_starts_no_loss_swap_over_hours_of_ticks() {
+        let (swaps, _, victims) = run(10, 10, 4);
+        assert_eq!(swaps, 0);
+        assert_eq!(victims, 0);
+    }
+
+    /// Exactly half the links lossy is common mode: no loss swap, and each
+    /// tick the hold blocks a replacement is counted. Control: one fewer lossy
+    /// link is not common mode and is replaced, rate limited.
+    #[test]
+    fn exactly_half_lossy_is_held_and_one_fewer_is_replaced() {
+        let (swaps, holds, _) = run(10, 5, 2);
+        assert_eq!(swaps, 0, "5 of 10 lossy");
+        assert!(holds > 0, "the hold is counted where it blocks");
+        let (swaps, holds, victims) = run(10, 4, 2);
+        assert!(swaps > 0, "4 of 10 lossy");
+        assert!(
+            swaps <= 2 * 60 / crate::topology::LOSS_SWAP_INTERVAL.as_secs().div_ceil(60) + 1,
+            "{swaps}"
+        );
+        assert_eq!(holds, 0);
+        assert!(victims >= swaps);
+    }
+
+    /// Three measured links are too few to tell this node's own link from a
+    /// lossy peer: nothing is replaced. Four are enough.
+    #[test]
+    fn three_links_never_swap_for_loss_and_four_do() {
+        let (swaps, holds, _) = run(3, 1, 2);
+        assert_eq!(swaps, 0, "3 links");
+        assert!(holds > 0);
+        let (swaps, _, _) = run(4, 1, 2);
+        assert!(swaps > 0, "4 links");
     }
 }
 

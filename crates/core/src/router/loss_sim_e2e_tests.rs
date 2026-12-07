@@ -31,7 +31,19 @@
 //!
 //! # What "routed around" is measured by
 //!
-//! The router's own record of each op-routing decision
+//! Two measures, both gated on.
+//!
+//! The OUTCOME: of the route events the clean nodes' routers learned (one per
+//! request they sent and saw end), the share that went to a lossy peer. ON's
+//! share must be at most [`MAX_ON_ROUTE_SHARE_RATIO`] of OFF's. This is where
+//! requests actually went, so it fails if pricing reorders candidates and
+//! traffic does not move. It cannot fall much further: most requests that
+//! reach a lossy peer here have no clean candidate within `1 + cost` of it
+//! (the lossy peer is far closer to the key), and pricing never excludes a
+//! peer. Both arms run the same seed deterministically, so with pricing
+//! inert (cost forced to 0) the ratio is exactly 1.
+//!
+//! The MECHANISM: the router's own record of each op-routing decision
 //! (`Router::routing_decisions_for_test`), written in
 //! `select_k_best_peers_inner` for every GET, PUT, SUBSCRIBE and UPDATE hop
 //! selection (`DecisionLog::Joinable`): each candidate's distance,
@@ -46,13 +58,26 @@
 //! ones it is meant to leave alone. [`classify`] separates them: a decision is
 //! CONTESTABLE when the loss-blind order puts a lossy peer first and a clean
 //! candidate overtakes it once costs are applied. The assertion is on those:
-//! OFF picks the lossy peer in nearly all of them, ON in almost none.
-//! Uncontestable lossy picks, the raw share and the route events the routers
-//! learned about lossy peers (where requests actually went) are printed beside
-//! it so the report shows the whole picture, but not gated on.
-//! `PeerSelectionCounts` was not used: it counts only decisions past the gate.
+//! OFF picks the lossy peer in nearly all of them, ON in almost none. This
+//! half rebuilds the router's own sort, so on its own it shows only that the
+//! switch is live and the sort follows the cost; the outcome measure above is
+//! what shows traffic moved. Uncontestable lossy picks and the raw share are
+//! printed beside them, not gated on. `PeerSelectionCounts` was not used: it
+//! counts only decisions past the gate.
 //!
 //! # What this test does NOT cover
+//!
+//! A link here carries a few hundred packets, short of the
+//! `MIN_EVIDENCE_PACKETS` (1000) the router needs before it prices loss, so
+//! this test lowers that bar to [`SIM_PRICED_EVIDENCE`] for both arms
+//! (`lower_priced_evidence`). The 1000-packet bar is covered by
+//! `router::tests::a_thin_loss_sample_is_not_priced`, and topology's view keeps
+//! it here too.
+//!
+//! Every router here decides below the 50-event gate, so the gated branch of
+//! the cost (`expected_total_time` plus `loss_cost`, with or without a learned
+//! transfer speed) is covered by the router's unit tests only
+//! (`router::tests`, "packet loss in the routing cost").
 //!
 //! Topology's loss behaviour (lossy drop victims, `maybe_replace_lossy_connection`)
 //! needs a link to be lossy on at least 1,000 packets of evidence for 10
@@ -112,8 +137,29 @@ const SEEDS: [u64; 2] = [0x1055_0001, 0x1055_0002];
 const MIN_OFF_CONTESTABLE_PICK_RATE: f64 = 0.8;
 const MAX_ON_CONTESTABLE_PICK_RATE: f64 = 0.2;
 
+/// ON's share of route events that went to a lossy peer must be at most this
+/// fraction of OFF's (the outcome measure, module docs). Measured 0.78 (seed 1)
+/// and 0.72 (seed 2); pricing inert gives 1.0.
+const MAX_ON_ROUTE_SHARE_RATIO: f64 = 0.85;
+
+/// The evidence bar the router prices at in this test, in place of
+/// `MIN_EVIDENCE_PACKETS` (module docs). At 6% loss that is about six losses.
+/// At 300 packets seed 2 had only 3 contestable decisions; at 100 it has 12+.
+const SIM_PRICED_EVIDENCE: f64 = 100.0;
+
+/// Route events about lossy peers OFF must have seen for the outcome measure
+/// to say anything.
+const MIN_OFF_LOSSY_ROUTE_EVENTS: u64 = 10;
+
 /// How far ON's GET and subscribe success may fall below OFF's.
 const SUCCESS_TOLERANCE: f64 = 0.05;
+
+/// The share of judged table entries that must read on the right side of the
+/// line (lossy peers over it, clean peers under it). Not all of them: an
+/// unrelated transport change that shifts one path's count by a few packets
+/// must not fail this precondition, which exists to show the loss is
+/// measured at all.
+const MIN_JUDGED_AGREEMENT: f64 = 0.9;
 
 /// Below these the run is too small to say anything. Contestable decisions
 /// measured per arm: 16-54 over the two seeds (the
@@ -242,7 +288,7 @@ struct ArmMetrics {
     /// classify.
     gated_decisions: u64,
     /// Route events the clean nodes' routers learned, and those about a lossy
-    /// peer. Printed, not gated on.
+    /// peer: where requests actually went (the outcome measure).
     route_events: u64,
     route_events_lossy: u64,
     /// Client GET outcomes, one per transaction (`ClientTerminal`, sub-ops
@@ -262,6 +308,9 @@ struct ArmMetrics {
     judged_lossy_entries_over_line: u64,
     judged_clean_entries: u64,
     judged_clean_entries_under_line: u64,
+    /// Clean nodes' entries for lossy peers the router would price (at the
+    /// lowered evidence bar this test sets).
+    priced_lossy_entries: u64,
 }
 
 impl ArmMetrics {
@@ -270,6 +319,9 @@ impl ArmMetrics {
     }
     fn contestable_pick_rate(&self) -> f64 {
         rate(self.contestable_lossy_picks, self.contestable)
+    }
+    fn lossy_route_share(&self) -> f64 {
+        rate(self.route_events_lossy, self.route_events)
     }
     fn get_rate(&self) -> f64 {
         rate(self.get_ok, self.get_total)
@@ -347,6 +399,10 @@ fn classify(
 
 fn run_arm(seed: u64, priced: bool) -> ArmMetrics {
     let _switch = (!priced).then(crate::ring::link_quality::disable_loss_pricing);
+    // A link here carries a few hundred packets, short of the 1000 the router
+    // normally needs before it prices loss (module docs, "What this test does
+    // NOT cover").
+    let _bar = crate::ring::link_quality::lower_priced_evidence(SIM_PRICED_EVIDENCE);
     reset_simulation_state(seed);
     let network = format!("loss-sim-{}-{seed:x}", if priced { "on" } else { "off" });
     let (operations, _keys) = build_workload(&network);
@@ -427,6 +483,7 @@ fn run_arm(seed: u64, priced: bool) -> ArmMetrics {
                 continue;
             }
             if lossy.contains(addr) {
+                m.priced_lossy_entries += u64::from(ring.link_quality.priced(addr).is_some());
                 m.judged_lossy_entries += 1;
                 m.judged_lossy_entries_over_line += u64::from(loss.loss >= LOSSY_ENTER);
             } else {
@@ -498,7 +555,7 @@ fn run_arm(seed: u64, priced: bool) -> ArmMetrics {
          lossy picked {}/{} eligible decisions ({:.3}) of {} decisions \
          (pricing on in {}) | route events to lossy {}/{} | get {}/{} ({:.3}) \
          subscribe {}/{} ({:.3}) | node-loss drops {} | judged entries: lossy {}/{} \
-         over the line, clean {}/{} under it",
+         over the line, clean {}/{} under it | lossy entries priced {}",
         m.contestable_lossy_picks,
         m.contestable,
         m.contestable_pick_rate(),
@@ -524,6 +581,7 @@ fn run_arm(seed: u64, priced: bool) -> ArmMetrics {
         m.judged_lossy_entries,
         m.judged_clean_entries_under_line,
         m.judged_clean_entries,
+        m.priced_lossy_entries,
     );
     m
 }
@@ -553,14 +611,14 @@ fn assert_seed(seed: u64) {
             m.judged_lossy_entries >= 4,
             "{arm}: too few clean nodes measured a lossy peer: {m:?}"
         );
-        assert_eq!(
-            m.judged_lossy_entries_over_line, m.judged_lossy_entries,
-            "{arm}: a clean node's table read a lossy peer as clean: {m:?}"
+        assert!(
+            rate(m.judged_lossy_entries_over_line, m.judged_lossy_entries) >= MIN_JUDGED_AGREEMENT,
+            "{arm}: clean nodes' tables read lossy peers as clean: {m:?}"
         );
         assert!(m.judged_clean_entries >= 10, "{arm}: {m:?}");
-        assert_eq!(
-            m.judged_clean_entries_under_line, m.judged_clean_entries,
-            "{arm}: a clean node's table read a clean peer as lossy: {m:?}"
+        assert!(
+            rate(m.judged_clean_entries_under_line, m.judged_clean_entries) >= MIN_JUDGED_AGREEMENT,
+            "{arm}: clean nodes' tables read clean peers as lossy: {m:?}"
         );
     }
 
@@ -578,8 +636,27 @@ fn assert_seed(seed: u64) {
         );
     }
 
-    // 4. Routed around: where pricing can change the pick, ON picks the
-    // lossy peer clearly less often than OFF. OFF follows the loss-blind
+    // 4. Routed around, the outcome: the share of requests the clean nodes
+    // sent to a lossy peer falls well below OFF's.
+    assert!(
+        off.route_events_lossy >= MIN_OFF_LOSSY_ROUTE_EVENTS,
+        "OFF sent too few requests to lossy peers to compare (n = {}): {off:?}",
+        off.route_events_lossy
+    );
+    assert!(
+        on.lossy_route_share() <= MAX_ON_ROUTE_SHARE_RATIO * off.lossy_route_share(),
+        "requests to lossy peers: ON {}/{} ({:.3}), OFF {}/{} ({:.3}); ON must be at \
+         most {MAX_ON_ROUTE_SHARE_RATIO} of OFF",
+        on.route_events_lossy,
+        on.route_events,
+        on.lossy_route_share(),
+        off.route_events_lossy,
+        off.route_events,
+        off.lossy_route_share()
+    );
+
+    // 5. Routed around, the mechanism: where pricing can change the pick, ON
+    // picks the lossy peer clearly less often than OFF. OFF follows the loss-blind
     // order, so it picks the lossy peer in nearly every contestable decision;
     // ON should in almost none.
     assert!(
@@ -601,7 +678,7 @@ fn assert_seed(seed: u64) {
         off.contestable_pick_rate()
     );
 
-    // 5. Success does not drop.
+    // 6. Success does not drop.
     assert!(
         on.get_rate() >= off.get_rate() - SUCCESS_TOLERANCE,
         "GET success fell: ON {:.3} OFF {:.3}",

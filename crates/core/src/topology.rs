@@ -145,11 +145,16 @@ pub(crate) struct TopologyManager {
     cached_density_map: CachedDensityMap,
     connection_acquisition_strategy: ConnectionAcquisitionStrategy,
     /// Connections that have been lossy for a while (`ring::link_quality`),
-    /// set by the maintenance loop before each `adjust_topology`. Preferred as
-    /// the victim of every drop and swap, and replaced on their own (one at a
-    /// time, [`LOSS_SWAP_INTERVAL`]). Empty when most of the node's links are
-    /// lossy, since the loss is then its own link and replacing would churn.
+    /// worst first, set by the maintenance loop before each `adjust_topology`.
+    /// Preferred as the victim of every drop and swap, and replaced on their
+    /// own (one at a time, [`LOSS_SWAP_INTERVAL`]). Empty when most of the
+    /// node's links are lossy, since the loss is then its own link and
+    /// replacing would churn.
     lossy_peers: Vec<std::net::SocketAddr>,
+    /// The links that would be in `lossy_peers` but for that common-mode
+    /// hold (`LossView::withheld`), so a replacement the hold blocks is
+    /// counted where it is blocked.
+    withheld_lossy_peers: Vec<std::net::SocketAddr>,
     /// When the last loss-only replacement was started.
     last_loss_swap: Option<Instant>,
     /// Where the loss decisions are counted (telemetry).
@@ -186,6 +191,7 @@ impl TopologyManager {
             ),
             connection_acquisition_strategy: ConnectionAcquisitionStrategy::Fast,
             lossy_peers: Vec::new(),
+            withheld_lossy_peers: Vec::new(),
             last_loss_swap: None,
             link_quality: None,
         }
@@ -199,10 +205,17 @@ impl TopologyManager {
         self.link_quality = Some(quality);
     }
 
-    /// The connections that are persistently lossy now
-    /// (`LossView::persistently_lossy`: empty when the loss is the node's own).
-    pub(crate) fn set_lossy_peers(&mut self, lossy: Vec<std::net::SocketAddr>) {
+    /// The connections that are persistently lossy now, worst first
+    /// (`LossView::persistently_lossy`: empty when the loss is the node's
+    /// own), and those the common-mode hold keeps back
+    /// (`LossView::withheld`).
+    pub(crate) fn set_lossy_peers(
+        &mut self,
+        lossy: Vec<std::net::SocketAddr>,
+        withheld: Vec<std::net::SocketAddr>,
+    ) {
         self.lossy_peers = lossy;
+        self.withheld_lossy_peers = withheld;
     }
 
     fn is_lossy(&self, peer: &PeerKeyLocation) -> bool {
@@ -750,7 +763,10 @@ impl TopologyManager {
     ///   (routing still prices their loss);
     /// - at most one every [`LOSS_SWAP_INTERVAL`];
     /// - never when most links are lossy: `lossy_peers` is empty then
-    ///   (`LossView::persistently_lossy`).
+    ///   (`LossView::persistently_lossy`), and a replacement that would
+    ///   otherwise have started is counted as a common-mode hold.
+    ///
+    /// Of several lossy links, the one losing most is replaced.
     fn maybe_replace_lossy_connection(
         &mut self,
         my_location: &Option<Location>,
@@ -758,7 +774,13 @@ impl TopologyManager {
         current_connections: usize,
         at_time: Instant,
     ) -> TopologyAdjustment {
-        if self.lossy_peers.is_empty() || current_connections < self.limits.min_connections {
+        let held = self.lossy_peers.is_empty();
+        let candidates = if held {
+            &self.withheld_lossy_peers
+        } else {
+            &self.lossy_peers
+        };
+        if candidates.is_empty() || current_connections < self.limits.min_connections {
             return TopologyAdjustment::NoChange;
         }
         if self
@@ -769,14 +791,31 @@ impl TopologyManager {
         }
         let protected =
             protected_nearest_neighbors(self.nn_lattice_active(), my_location, neighbor_locations);
-        let Some((location, peer)) = neighbor_locations
-            .iter()
-            .filter(|(loc, _)| !protected.contains(loc))
-            .flat_map(|(loc, conns)| conns.iter().map(move |conn| (*loc, &conn.location)))
-            .find(|(_, peer)| self.is_lossy(peer))
-        else {
+        // `candidates` is worst first: the first one that is a replaceable
+        // connection is the one to replace.
+        let Some((location, peer)) = candidates.iter().find_map(|addr| {
+            neighbor_locations
+                .iter()
+                .filter(|(loc, _)| !protected.contains(loc))
+                .flat_map(|(loc, conns)| conns.iter().map(move |conn| (*loc, &conn.location)))
+                .find(|(_, peer)| peer.socket_addr() == Some(*addr))
+        }) else {
             return TopologyAdjustment::NoChange;
         };
+        if held {
+            if let Some(quality) = &self.link_quality {
+                quality
+                    .decisions
+                    .common_mode_holds
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            debug!(
+                held_peer = %peer,
+                current_connections,
+                "Not replacing a lossy connection: most links are lossy (this node's own link)"
+            );
+            return TopologyAdjustment::NoChange;
+        }
         let remove = peer.clone();
         self.last_loss_swap = Some(at_time);
         if let Some(quality) = &self.link_quality {
@@ -3333,7 +3372,7 @@ mod tests {
         let quality = std::sync::Arc::new(crate::ring::link_quality::LinkQuality::new());
         let mut tm = loss_manager(5, 64);
         tm.set_link_quality(quality.clone());
-        tm.set_lossy_peers(vec![lossy_addr]);
+        tm.set_lossy_peers(vec![lossy_addr], Vec::new());
 
         let t0 = Instant::now();
         match tm.maybe_replace_lossy_connection(&Some(my_loc), &nb, 10, t0) {
@@ -3389,14 +3428,14 @@ mod tests {
         let t0 = Instant::now();
 
         let mut tm = loss_manager(5, 64);
-        tm.set_lossy_peers(vec![nearest]);
+        tm.set_lossy_peers(vec![nearest], Vec::new());
         assert!(matches!(
             tm.maybe_replace_lossy_connection(&Some(my_loc), &nb, 10, t0),
             TopologyAdjustment::NoChange
         ));
 
         let mut tm = loss_manager(11, 64);
-        tm.set_lossy_peers(vec![far]);
+        tm.set_lossy_peers(vec![far], Vec::new());
         assert!(matches!(
             tm.maybe_replace_lossy_connection(&Some(my_loc), &nb, 10, t0),
             TopologyAdjustment::NoChange
@@ -3465,15 +3504,16 @@ mod tests {
             .collect();
 
         // `losses[i]` for the i-th link (long links first); the rest clean.
-        let run = |losses: &[f64]| -> u64 {
+        // Returns (loss swaps, common-mode holds).
+        let run = |losses: &[f64]| -> (u64, u64) {
             let quality = std::sync::Arc::new(crate::ring::link_quality::LinkQuality::new());
             for (i, addr) in addrs.iter().enumerate() {
-                feed(&quality, *addr, losses.get(i).copied().unwrap_or(0.001), 30);
+                feed(&quality, *addr, losses.get(i).copied().unwrap_or(0.002), 30);
             }
             let view = quality.view(&addrs);
             let mut tm = loss_manager(5, 64);
             tm.set_link_quality(quality.clone());
-            tm.set_lossy_peers(view.persistently_lossy());
+            tm.set_lossy_peers(view.persistently_lossy(), view.withheld());
             let t0 = Instant::now();
             for tick in 0..(4 * 60) {
                 let _ = tm.maybe_replace_lossy_connection(
@@ -3483,20 +3523,56 @@ mod tests {
                     t0 + Duration::from_secs(60 * tick),
                 );
             }
-            loss_swaps(&quality)
+            (
+                loss_swaps(&quality),
+                quality
+                    .decisions
+                    .common_mode_holds
+                    .load(std::sync::atomic::Ordering::Relaxed),
+            )
         };
 
-        assert_eq!(run(&[0.04; 10]), 0, "all links lossy: no loss swap");
-        assert_eq!(run(&[0.04; 5]), 0, "half the links lossy: no loss swap");
+        // Every link at the same loss: the baseline is that loss, no link is
+        // twice it, so nothing would be replaced and nothing is held.
+        assert_eq!(run(&[0.04; 10]), (0, 0), "all links lossy: no loss swap");
+        assert_eq!(run(&[0.04; 5]).0, 0, "half the links lossy: no loss swap");
         // Half the links over the lossy line at mixed rates: the median sits
         // between a clean link and a mildly lossy one, so the 10% links are
-        // more than twice it, and only the common-mode hold keeps them.
+        // more than twice it, and only the common-mode hold keeps them; each
+        // tick that hold blocks a replacement is counted.
         assert_eq!(
             run(&[0.10, 0.10, 0.10, 0.012, 0.012]),
-            0,
-            "half the links lossy at mixed rates: no loss swap"
+            (0, 4 * 60),
+            "half the links lossy at mixed rates: no loss swap, every tick held"
         );
-        assert!(run(&[0.04]) > 0, "control: one lossy link is replaced");
+        let (swaps, holds) = run(&[0.04]);
+        assert!(swaps > 0, "control: one lossy link is replaced");
+        assert_eq!(holds, 0, "control: nothing held");
+    }
+
+    /// Of two persistently lossy links, the one losing most is replaced
+    /// first, whatever the map order.
+    #[test_log::test]
+    fn the_worst_lossy_link_is_replaced_first() {
+        let _nn_guard = NnLatticeOverrideGuard;
+        crate::ring::set_nn_lattice_enabled(true);
+        let my_loc = Location::new(0.5);
+        let nb = ring_of_ten(my_loc);
+        let (first_peer, first) = peer_at(&nb, at(my_loc, -0.41));
+        let (second_peer, second) = peer_at(&nb, at(my_loc, 0.3));
+        for (order, worst) in [
+            (vec![first, second], first_peer.clone()),
+            (vec![second, first], second_peer.clone()),
+        ] {
+            let mut tm = loss_manager(5, 64);
+            tm.set_lossy_peers(order, Vec::new());
+            match tm.maybe_replace_lossy_connection(&Some(my_loc), &nb, 10, Instant::now()) {
+                TopologyAdjustment::SwapConnection { remove, .. } => assert_eq!(remove, worst),
+                other @ (TopologyAdjustment::AddConnections(_)
+                | TopologyAdjustment::RemoveConnections(_)
+                | TopologyAdjustment::NoChange) => panic!("expected a loss swap, got {other:?}"),
+            }
+        }
     }
 }
 
