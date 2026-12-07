@@ -2196,6 +2196,9 @@ fn run_node(config_args: ConfigArgs) -> anyhow::Result<()> {
         // Same reason: a loopback `network-address` dropped from config.toml
         // (#5798) is reported only on the boot that moved it.
         config.log_network_address_migration();
+        // Same reason: the empty-gateways.toml warning (#5552) is recorded by
+        // `build()`, which then overwrites the file.
+        config.log_ignored_empty_gateways_file();
         // UDP-only tuning keys are accepted-and-ignored once legacy UDP is removed.
         config.log_udp_only_settings();
         // The logger is needed before this info which is why it's here instead of above
