@@ -3835,34 +3835,44 @@ impl Ring {
             // finishes in wall-clock time, so the step at which this loop
             // resumed depended on OS scheduling and one seed gave different
             // results from run to run (#6123).
-            let ring_for_disk = ring.clone();
-            let available_before =
+            let available =
                 Self::sweep_free_space_bytes(|| ring.hosting_manager.disk_available_bytes());
-            if let Err(err) = crate::util::blocking::offload_blocking(move || {
+            let ring_for_disk = ring.clone();
+            let reclaim_outcome = match crate::util::blocking::offload_blocking(move || {
                 #[cfg(feature = "redb")]
                 ring_for_disk.hosting_manager.seed_disk_tracker_if_absent();
                 ring_for_disk.hosting_manager.refresh_disk_usage();
                 ring_for_disk
                     .hosting_manager
-                    .reclaim_compile_cache_before_budget_shrink(available_before);
+                    .reclaim_compile_cache_before_budget_shrink(available)
             })
             .await
             {
-                // The walk is observational only; a panic here must not wedge the
-                // sweep loop, but it must not be swallowed silently either.
-                tracing::warn!(%err, "disk-usage accounting maintenance task failed");
-            }
+                Ok(outcome) => outcome,
+                Err(err) => {
+                    // A panic in blocking disk maintenance or compile-cache
+                    // reclamation must not wedge the periodic sweep loop.
+                    tracing::warn!(%err, "disk-usage accounting maintenance task failed");
+                    crate::ring::hosting::CompileCachePruneOutcome::default()
+                }
+            };
 
             // Eviction floor (#4683, PR 2): recompute the disk-derived state
             // ceiling and install it (with downward shrink debounce) as the
-            // hosting-cache budget. Re-read free space after any compile-cache
-            // reclamation above so `used + available` stays invariant on the
-            // same tick. The free-space read is the determinism seam: production
-            // reads the data-dir mount; a failed read falls back to `u64::MAX`,
-            // which clamps to the configured cap.
-            let available =
-                Self::sweep_free_space_bytes(|| ring.hosting_manager.disk_available_bytes());
-            ring.hosting_manager.recompute_effective_budget(available);
+            // hosting-cache budget. Only re-read free space when compile-cache
+            // reclamation actually freed bytes so the normal tick does one
+            // `statvfs` call and the post-prune tick lifts stale debounce slots
+            // from real mount free space.
+            let post_available = if reclaim_outcome.bytes_freed > 0 {
+                Self::sweep_free_space_bytes(|| ring.hosting_manager.disk_available_bytes())
+            } else {
+                available
+            };
+            ring.hosting_manager
+                .recompute_effective_budget_after_reclaim(
+                    post_available,
+                    reclaim_outcome.bytes_freed,
+                );
         }
     }
 
@@ -8347,7 +8357,8 @@ mod k_closest_source_tests {
             .filter(|line| !line.trim_start().starts_with("//"))
             .flat_map(|line| line.chars())
             .filter(|c| !c.is_whitespace())
-            .collect();
+            .collect::<String>()
+            .replace(",)", ")");
         assert!(
             !code.contains("spawn_blocking("),
             "the sweep awaits a bare spawn_blocking; use offload_blocking (#6123)"
@@ -8358,15 +8369,33 @@ mod k_closest_source_tests {
             .and_then(|after| after.split_once("}).await"))
             .map(|(walk, _)| walk)
             .expect("the sweep runs a closure through offload_blocking");
+        let refresh_at = walk
+            .find("ring_for_disk.hosting_manager.refresh_disk_usage();")
+            .expect("offload_blocking must wrap the disk-usage walk");
+        let reclaim_at = walk
+            .find("ring_for_disk.hosting_manager.reclaim_compile_cache_before_budget_shrink(available)")
+            .expect("offload_blocking must run compile-cache reclamation inside blocking task");
         assert!(
-            walk.contains("ring_for_disk.hosting_manager.refresh_disk_usage();"),
-            "offload_blocking must wrap the disk-usage walk"
+            refresh_at < reclaim_at,
+            "refresh_disk_usage must run before reclaim_compile_cache_before_budget_shrink"
         );
         assert!(
             code.contains(
                 "letavailable=Self::sweep_free_space_bytes(||ring.hosting_manager.disk_available_bytes());"
             ),
             "the sweep's free space goes through the simulation gate (#6123)"
+        );
+        assert!(
+            code.contains(
+                "letpost_available=ifreclaim_outcome.bytes_freed>0{Self::sweep_free_space_bytes(||ring.hosting_manager.disk_available_bytes())}else{available};"
+            ),
+            "post-reclaim free-space re-read must go through the simulation gate"
+        );
+        assert!(
+            code.contains(
+                "ring.hosting_manager.recompute_effective_budget_after_reclaim(post_available,reclaim_outcome.bytes_freed);"
+            ),
+            "recompute_effective_budget_after_reclaim must run after offload_blocking"
         );
     }
 
@@ -8415,7 +8444,8 @@ mod k_closest_source_tests {
             .filter(|line| !line.trim_start().starts_with("//"))
             .flat_map(|line| line.chars())
             .filter(|c| !c.is_whitespace())
-            .collect();
+            .collect::<String>()
+            .replace(",)", ")");
         for needle in [
             // the call, with the hosting facts in the right order
             concat!(
