@@ -273,9 +273,13 @@ Do not remove them without replacing every role.
 PACKET LOSS (ring/link_quality.rs, #6663) is priced into routing on top of
 the estimators. Each QUIC path's 2 s PathReport records its sent and lost
 packets and smoothed RTT per peer into the node's LinkQuality table (keyed by
-the peer's socket address; a Beta posterior with a 500-packet prior at 0.2%
-and a 15 min half-life; ticks whose RTT shows a queue our own sending built
-are left out). Router::loss_cost adds, never excludes:
+the peer's socket address, sized 16 entries per max_connections, at least
+256; a Beta posterior with a 500-packet prior at 0.2% and a 15 min
+half-life; a tick whose RTT is at least 1.5x the path's minimum plus 5 ms is
+left out whether or not it lost packets, but never more than half of the
+path's recent ticks, so loss that always comes with a raised RTT (Wi-Fi,
+cellular) still shows; that minimum is never forgotten, as for the
+transport's loss gate). Router::loss_cost adds, never excludes:
   - charged only above 2x the node's baseline (the median loss over its
     measured links, set by the maintenance tick via set_loss_baseline) and
     only with >= 1000 packets of evidence (LinkQuality::priced), so a peer
@@ -283,19 +287,32 @@ are left out). Router::loss_cost adds, never excludes:
   - size from the Cubic loss-limited throughput thr(p) (RFC 8312 average
     window): with a learned speed v, S/min(v,thr(p)) - S/min(v,thr(p_ref))
     seconds on the SAME mean size S the transfer term uses (so S/v plus the
-    charge never rises with v); without one, the extra transfer time over
-    p_ref on max(S, 64 KiB) divided by the response time (or RTT)
+    charge never rises with v), uncapped; without one, the extra transfer
+    time over p_ref on max(S, 64 KiB) divided by the response time (or RTT),
+    capped at 1 (LOSS_COST_UNITLESS_CAP)
   - so routing ranks by `t + transfer + 3*t*p + loss_cost` past the gate,
-    `3*p + loss_cost` without timing, and by distance * (1 + loss_cost) below
-    the gate
+    `3*p + loss_cost` without timing (loss weighs at most a third of a
+    certain failure), and by distance * (1 + loss_cost) below the gate (a
+    lossy peer goes behind clean peers at most 2x as far, never farther:
+    GET and SUBSCRIBE have no strictly-closer filter, so an uncapped charge
+    could route away from the contract's closest host)
+  - counted per recorded decision: link_loss_priced_decisions_total (some
+    candidate charged) and link_loss_changed_picks_total (the charge changed
+    the first pick); link_loss_below_bar_links counts links measured but not
+    yet at 1000 packets, so "no loss" can be told from "not enough evidence"
+  - FREENET_ROUTING_LOSS_PRICING=0 switches routing's and topology's use of
+    loss off (default on, fail-safe parse, WARN at startup when off or
+    unrecognised); the table is still filled and reported
 Topology reads the same table (LossView): links lossy for 10 min of observed
 time (gaps over 10 s not counted) with losses in >= 3 distinct 2-minute
-windows, over 1% (exit 0.6%) and over 2x the baseline, are preferred as drop
-and swap victims and replaced one at a time (at most one per 30 min, never a
-protected nearest-neighbour edge, never below min_connections, worst first).
-With half or more of the measured links lossy, or fewer than 4 measured, the
-loss is taken as this node's own link and nothing is replaced (counted as
-link_loss_common_mode_holds_total where a replacement is blocked).
+windows (a tick counts only from 100 packets sent and 3 lost), over 1% (exit 0.6%) and
+over 2x the baseline, are preferred as the victim of a drop or swap topology
+makes for its own reasons (never a protected nearest-neighbour edge). Loss
+alone never starts a replacement: one aimed at the lossy peer's location
+would usually reconnect to that same peer. link_loss_victims_total counts
+only the choices the preference changed. With half or more of the measured
+links lossy, or fewer than 4 measured, the loss is taken as this node's own
+link and no link is preferred.
 
 WHEN touching the router:
   → router/golden_replay.rs pins routing decisions bit for bit to the last
@@ -392,7 +409,9 @@ WHEN touching the router:
     keep in mind: an offline tool CANNOT reproduce the router's order among
     candidates that all clamp, because the unbounded value is recorded
     nowhere; and recomputing expected_total_time from the recorded
-    failure_probability reproduces it only to within the slope.
+    failure_probability reproduces it only to within the slope, and only for
+    a peer with no packet-loss charge (loss_cost is in expected_total_time
+    but is not in the recorded prediction, the dataset or telemetry).
   → Do NOT write that a contract-level change "cannot change which peer is
     picked". A quantity common to every candidate cannot reorder the
     candidates' failure PROBABILITIES, but routing ranks by

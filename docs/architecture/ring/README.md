@@ -173,6 +173,7 @@ connection distances in log-distance space:
 | Kleinberg gap score | Inbound candidates are scored by how much they fill a gap in log-distance coverage | `small_world_rand::kleinberg_score`, `ConnectionManager::should_accept` |
 | Topology swaps | At steady state, a connection may be replaced by one targeting the largest gap, with probability proportional to how far that gap exceeds the expected `ln(k)/k` | `TopologyManager::maybe_swap_connection` |
 | Protected pruning | Peers whose removal would open a gap more than 2x the expected size are excluded from composite-score pruning and from swaps. A fallback drops the lowest-topology-value peer when every removal candidate is protected, or when over `max_connections` and composite pruning finds no candidate | `TopologyManager::select_connections_to_remove`, `TOPOLOGY_PROTECTION_THRESHOLD` |
+| Lossy victims | When pruning, a swap or the fallback drops a connection, a persistently lossy one (measured per peer from QUIC loss counts) is taken first, unless it is a protected lattice edge or most links are lossy. Loss alone never starts a drop or swap | `ring::link_quality::LossView::persistently_lossy`, `TopologyManager::set_lossy_peers` |
 
 In addition, peers configured with `max_connections` of at least 25 (production uses 64 for regular peers and 200 for gateways)
 maintain their nearest ring neighbor on each side (the nearest-neighbor lattice): a new

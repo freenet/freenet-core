@@ -1442,10 +1442,12 @@ pub(crate) struct RouterSnapshotInfo {
     /// band, how many are over the lossy line (and that and twice the
     /// baseline), how many of those have been lossy long enough to act on,
     /// and whether the loss is judged to be the node's own link (1) or not
-    /// (0). Then the monotonic counts of what topology maintenance did,
-    /// counted where it decided: connections chosen as a drop or swap victim
-    /// because they were lossy, replacements started for loss alone, and
-    /// maintenance ticks that held off because most links were lossy.
+    /// (0), and how many links have an estimate but too little evidence to be
+    /// judged or priced yet. Then monotonic counts, each counted where it is
+    /// decided: topology decisions whose victim the lossy preference changed,
+    /// path ticks left out as queued, table entries evicted, next-hop
+    /// decisions that charged some candidate's loss, and those whose pick the
+    /// charge changed.
     #[serde(default)]
     pub link_loss_measured_links: Option<u64>,
     #[serde(default)]
@@ -1469,16 +1471,17 @@ pub(crate) struct RouterSnapshotInfo {
     #[serde(default)]
     pub link_loss_common_mode: Option<u64>,
     #[serde(default)]
+    pub link_loss_below_bar_links: Option<u64>,
+    #[serde(default)]
     pub link_loss_victims_total: Option<u64>,
     #[serde(default)]
-    pub link_loss_swaps_total: Option<u64>,
-    #[serde(default)]
-    pub link_loss_common_mode_holds_total: Option<u64>,
-    /// Path ticks whose loss was left out of the estimate because the round
-    /// trip showed a queue our own sending had built (`ring::link_quality`,
-    /// "Loss our own sending caused"). Monotonic, counted where it decides.
-    #[serde(default)]
     pub link_loss_queue_ticks_excluded_total: Option<u64>,
+    #[serde(default)]
+    pub link_loss_evicted_total: Option<u64>,
+    #[serde(default)]
+    pub link_loss_priced_decisions_total: Option<u64>,
+    #[serde(default)]
+    pub link_loss_changed_picks_total: Option<u64>,
 }
 
 /// Plain-data lognormality check for one hierarchical log stage (#4485).
@@ -1864,6 +1867,28 @@ fn parse_routing_flag(value: Option<&std::ffi::OsStr>) -> RoutingFlag {
 /// The environment variable that routes on the isotonic fallback.
 const ISOTONIC_FALLBACK_ENV: &str = "FREENET_ROUTING_FALLBACK_ISOTONIC";
 
+/// The environment variable that switches packet-loss pricing off
+/// (`ring::link_quality`): routing then ignores measured loss and topology
+/// prefers no lossy victim. The table is still filled and reported.
+const LOSS_PRICING_ENV: &str = "FREENET_ROUTING_LOSS_PRICING";
+
+/// Whether a `FREENET_ROUTING_LOSS_PRICING` value leaves loss pricing on. On by
+/// default: only an explicit negative (`0`, `false`, `no`, `off`, empty)
+/// turns it off, and an unrecognised value leaves it on (with a warning).
+fn loss_pricing_on(flag: RoutingFlag) -> bool {
+    flag != RoutingFlag::Off
+}
+
+/// Whether the operator left loss pricing on. Read once per process.
+pub(crate) fn loss_pricing_env_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        loss_pricing_on(parse_routing_flag(
+            std::env::var_os(LOSS_PRICING_ENV).as_deref(),
+        ))
+    })
+}
+
 /// Whether routing is on the emergency isotonic fallback instead of the
 /// hierarchical estimator.
 ///
@@ -1991,6 +2016,26 @@ fn routing_flag_warnings(
             ),
         )),
         RoutingFlag::Unset | RoutingFlag::Off => {}
+    }
+    let loss = var(LOSS_PRICING_ENV);
+    match parse_routing_flag(loss.as_deref()) {
+        RoutingFlag::Off => warnings.push((
+            LOSS_PRICING_ENV,
+            format!(
+                "{LOSS_PRICING_ENV} is set off: routing ignores measured packet loss and \
+                 topology prefers no lossy connection as a drop victim. Unset it once the \
+                 problem it was set for is resolved (#6663)"
+            ),
+        )),
+        RoutingFlag::Unrecognised => warnings.push((
+            LOSS_PRICING_ENV,
+            format!(
+                "{LOSS_PRICING_ENV} is set to {:?}, which is not a recognised value, so \
+                 packet-loss pricing stays on. Use 0/false/no/off to switch it off (#6663)",
+                loss.unwrap_or_default().to_string_lossy()
+            ),
+        )),
+        RoutingFlag::Unset | RoutingFlag::On => {}
     }
     warnings
 }
@@ -2664,6 +2709,11 @@ impl Router {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn loss_baseline_for_test(&self) -> f64 {
+        self.loss_baseline
+    }
+
     /// What `peer`'s measured packet loss adds to its routing cost: never
     /// negative, never infinite, so a lossy peer is the LAST choice and still
     /// a choice (a lossy peer is lossy for everyone, and its short ring links
@@ -2705,7 +2755,14 @@ impl Router {
     ///   streamed one of at least 64 KiB, so a smaller mean is the 100 B seed
     ///   of a node that has timed none, and pricing loss on 100 B would price
     ///   it at nothing exactly where no speed estimate can. This branch has no
-    ///   transfer term for the size to be inconsistent with.
+    ///   transfer term for the size to be inconsistent with. The charge here
+    ///   is at most [`LOSS_COST_UNITLESS_CAP`]: it is a ratio, which grows
+    ///   with the mean size, and uncapped it could send a request far from
+    ///   the key to avoid loss.
+    ///
+    /// Below the 50-event gate the same capped charge scales distance
+    /// (`distance * (1 + charge)`), so a lossy peer goes behind clean peers
+    /// at most twice as far from the target.
     fn loss_cost(
         &self,
         peer: &PeerKeyLocation,
@@ -2761,10 +2818,30 @@ impl Router {
                     .filter(|t| t.is_finite() && *t > 0.0)
                     .unwrap_or(loss.rtt.as_secs_f64())
                     .max(LOSS_COST_MIN_RESPONSE_TIME_SECS);
-                extra / unit
+                (extra / unit).min(LOSS_COST_UNITLESS_CAP)
             }
         };
         if cost.is_finite() { cost.max(0.0) } else { 0.0 }
+    }
+
+    /// Count one next-hop decision in the link-quality counters: whether any
+    /// candidate's loss was charged, and whether the charge changed the pick.
+    fn count_loss_decision(&self, priced: bool, changed: bool) {
+        let Some(quality) = &self.link_quality else {
+            return;
+        };
+        if priced {
+            quality
+                .decisions
+                .priced_decisions
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        if changed {
+            quality
+                .decisions
+                .loss_changed_picks
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
     }
 
     /// Run the hierarchical estimator's horizons on `source`. Production passes
@@ -3519,6 +3596,7 @@ impl Router {
                 },
                 time_to_response_start,
                 expected_total_time,
+                loss_cost,
             },
             stages,
         ))
@@ -3700,6 +3778,28 @@ impl Router {
                     (tried, effective, peer, distance)
                 })
                 .collect();
+            if record_stats {
+                // The pick without the loss charge: the first of the same
+                // (tried, distance) order, taken before the sort reorders.
+                let unpriced = keyed
+                    .iter()
+                    .enumerate()
+                    .min_by(|(_, (ta, _, _, da)), (_, (tb, _, _, db))| {
+                        ta.cmp(tb).then_with(|| da.as_f64().total_cmp(&db.as_f64()))
+                    })
+                    .map(|(i, _)| i);
+                let priced = keyed
+                    .iter()
+                    .any(|(_, effective, _, distance)| *effective != distance.as_f64());
+                let pick = keyed
+                    .iter()
+                    .enumerate()
+                    .min_by(|(_, (ta, ea, ..)), (_, (tb, eb, ..))| {
+                        ta.cmp(tb).then_with(|| ea.total_cmp(eb))
+                    })
+                    .map(|(i, _)| i);
+                self.count_loss_decision(priced, priced && pick != unpriced);
+            }
             // Stable, so equal keys keep the shuffled order.
             keyed.sort_by(|(ta, ea, ..), (tb, eb, ..)| ta.cmp(tb).then_with(|| ea.total_cmp(eb)));
             let mut peer_distances: Vec<(&'a PeerKeyLocation, Distance)> = keyed
@@ -3815,6 +3915,27 @@ impl Router {
                 let time_b = dataset::cost_order_key(b.3.map(|p| p.expected_total_time));
                 time_a.total_cmp(&time_b)
             });
+
+            if record_stats {
+                let priced = scored
+                    .iter()
+                    .any(|(.., p)| p.is_some_and(|p| p.loss_cost > 0.0));
+                // The pick without the loss charge, among the same candidates.
+                let unpriced = scored
+                    .iter()
+                    .min_by(|a, b| {
+                        let key =
+                            |c: &(usize, &PeerKeyLocation, f64, Option<RoutingPrediction>)| {
+                                dataset::cost_order_key(
+                                    c.3.map(|p| p.expected_total_time - p.loss_cost),
+                                )
+                            };
+                        key(a).total_cmp(&key(b))
+                    })
+                    .map(|(rank, ..)| *rank);
+                let pick = scored.first().map(|(rank, ..)| *rank);
+                self.count_loss_decision(priced, priced && pick != unpriced);
+            }
 
             // Record where the winner sat in distance order, so the cost of the
             // candidate-window truncation can be measured rather than guessed.
@@ -4255,10 +4376,12 @@ impl Router {
             link_loss_lossy_links: None,
             link_loss_persistently_lossy_links: None,
             link_loss_common_mode: None,
+            link_loss_below_bar_links: None,
             link_loss_victims_total: None,
-            link_loss_swaps_total: None,
-            link_loss_common_mode_holds_total: None,
             link_loss_queue_ticks_excluded_total: None,
+            link_loss_evicted_total: None,
+            link_loss_priced_decisions_total: None,
+            link_loss_changed_picks_total: None,
         }
     }
 
@@ -4476,6 +4599,15 @@ const LOSS_PRICED_MIN_TRANSFER_BYTES: f64 = 64.0 * 1024.0;
 /// The least response time loss cost is divided by, so a loopback round trip
 /// (or none yet measured) cannot inflate it without bound.
 const LOSS_COST_MIN_RESPONSE_TIME_SECS: f64 = 0.01;
+
+/// The most [`Router::loss_cost`] charges where it is a ratio rather than
+/// seconds (no learned transfer speed): below the 50-event gate a lossy peer
+/// then loses only to a clean peer at most twice as far from the target, and
+/// in the no-timing branch loss weighs at most a third of a certain failure
+/// (`3 * p`). Without the cap the charge grows with the mean transfer size
+/// (about 57 at 1 MiB and 2% loss), enough to route a GET or SUBSCRIBE, which
+/// have no strictly-closer filter, away from the contract's closest host.
+const LOSS_COST_UNITLESS_CAP: f64 = 1.0;
 
 /// Floor, in bytes/s, under every isotonic transfer-speed estimate routing
 /// uses.
@@ -4732,6 +4864,11 @@ pub(crate) struct RoutingPrediction {
     pub xfer_speed: TransferSpeed,
     pub time_to_response_start: f64,
     pub expected_total_time: f64,
+    /// The part of `expected_total_time` that is the packet-loss charge
+    /// (`Router::loss_cost`), so a decision can tell whether loss changed its
+    /// pick. Not recorded anywhere.
+    #[serde(skip)]
+    pub loss_cost: f64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -8551,6 +8688,7 @@ mod tests {
             },
             time_to_response_start,
             expected_total_time: time_to_response_start + transfer_time,
+            loss_cost: 0.0,
         }
     }
 
@@ -11528,7 +11666,15 @@ mod tests {
     fn the_loss_pricing_switch_restores_the_loss_blind_order_and_is_recorded() {
         let _seed = GlobalRng::seed_guard(0x6643_3055);
         let pool: Vec<PeerKeyLocation> = (0..8).map(|i| peer_in_subnet(500 + i)).collect();
-        let target = Location::random();
+        // A target 40% of the way between two ring neighbours, so the closest
+        // peer has a clean one less than twice its distance away: the most
+        // the capped charge can move it past (LOSS_COST_UNITLESS_CAP).
+        let mut ring: Vec<f64> = pool
+            .iter()
+            .map(|p| p.location().unwrap().as_f64())
+            .collect();
+        ring.sort_by(f64::total_cmp);
+        let target = Location::new(ring[0] + 0.4 * (ring[1] - ring[0]));
         let closest = pool
             .iter()
             .min_by(|a, b| {
@@ -11725,6 +11871,203 @@ mod tests {
             assert!(total <= last + 1e-12, "{speed}: {total} > {last}");
             last = total;
             speed *= 1.3;
+        }
+    }
+
+    /// Without a learned speed the charge is the extra transfer time over the
+    /// reference, on at least 64 KiB, divided by the response time (or, with
+    /// none, the path's round trip), and never more than
+    /// [`LOSS_COST_UNITLESS_CAP`].
+    #[test]
+    fn the_unitless_loss_charge_is_excess_time_per_unit_capped_at_one() {
+        use crate::ring::link_quality::{LOSSY_BASELINE_MULTIPLE, NEUTRAL_LOSS};
+        let peer = peer_in_subnet(16);
+        let rtt = Duration::from_millis(80);
+        let charge = |loss: f64| {
+            let quality = std::sync::Arc::new(crate::ring::link_quality::LinkQuality::new());
+            feed_loss(&quality, &peer, loss, rtt);
+            let measured = quality.peer(&peer.socket_addr().unwrap()).unwrap();
+            let mut router = Router::new(&[]);
+            router.set_link_quality(quality);
+            (
+                router.loss_cost(&peer, None, None),
+                router.loss_cost(&peer, Some(2.0), None),
+                measured,
+            )
+        };
+        let (by_rtt, by_response, measured) = charge(0.006);
+        let extra = crate::ring::link_quality::excess_transfer_time(
+            LOSS_PRICED_MIN_TRANSFER_BYTES,
+            measured.loss,
+            LOSSY_BASELINE_MULTIPLE * NEUTRAL_LOSS,
+            measured.rtt,
+        );
+        assert!(extra > 0.0);
+        let per_rtt = extra / measured.rtt.as_secs_f64();
+        assert!(per_rtt < LOSS_COST_UNITLESS_CAP, "{per_rtt}: under the cap");
+        assert!((by_rtt - per_rtt).abs() < 1e-12, "{by_rtt} vs {per_rtt}");
+        assert!((by_response - extra / 2.0).abs() < 1e-12, "{by_response}");
+
+        let (by_rtt, by_response, _) = charge(0.05);
+        assert_eq!(by_rtt, LOSS_COST_UNITLESS_CAP);
+        assert!(by_response < LOSS_COST_UNITLESS_CAP, "{by_response}");
+        let (by_rtt, _, _) = charge(0.5);
+        assert_eq!(by_rtt, LOSS_COST_UNITLESS_CAP, "capped whatever the loss");
+    }
+
+    /// Below the gate the cap bounds how far loss can push a peer: a lossy
+    /// closest peer goes behind clean peers at most twice its distance and
+    /// stays ahead of every peer farther than that, so a request is never
+    /// routed far from the key to avoid loss.
+    #[test]
+    fn below_the_gate_loss_never_outweighs_more_than_twice_the_distance() {
+        let _seed = GlobalRng::seed_guard(0x6663_0003);
+        for round in 0..20 {
+            let pool: Vec<PeerKeyLocation> = (0..20)
+                .map(|i| peer_in_subnet(700 + 20 * round + i))
+                .collect();
+            let target = Location::random();
+            let distance =
+                |peer: &PeerKeyLocation| target.distance(peer.location().unwrap()).as_f64();
+            let closest = pool
+                .iter()
+                .min_by(|a, b| distance(a).total_cmp(&distance(b)))
+                .unwrap()
+                .clone();
+            let quality = std::sync::Arc::new(crate::ring::link_quality::LinkQuality::new());
+            for peer in &pool {
+                let loss = if *peer == closest { 0.5 } else { 0.002 };
+                feed_loss(&quality, peer, loss, Duration::from_millis(80));
+            }
+            let mut router = Router::new(&[]);
+            router.set_link_quality(quality);
+            let ranked = router.select_k_best_peers(&pool, target, pool.len());
+            let at = ranked.iter().position(|p| **p == closest).unwrap();
+            let limit = 2.0 * distance(&closest);
+            for ahead in &ranked[..at] {
+                assert!(distance(ahead) <= limit, "round {round}");
+            }
+            for behind in &ranked[at + 1..] {
+                assert!(distance(behind) >= limit, "round {round}");
+            }
+        }
+    }
+
+    /// With a learned response time and transfer speed the charge is in
+    /// seconds and is exactly what the prediction adds to the cost.
+    #[test]
+    fn with_a_learned_speed_the_loss_charge_is_added_to_the_cost_in_seconds() {
+        let mut router = Router::new(&[]);
+        let (peer, contract) = feed_mixed_traffic(&mut router, 300);
+        let quality = std::sync::Arc::new(crate::ring::link_quality::LinkQuality::new());
+        feed_loss(&quality, &peer, 0.2, Duration::from_millis(80));
+        router.set_link_quality(quality);
+        let priced = router.predict_routing_outcome(&peer, contract).unwrap();
+        let blind = {
+            let _off = crate::ring::link_quality::disable_loss_pricing();
+            router.predict_routing_outcome(&peer, contract).unwrap()
+        };
+        assert!(priced.xfer_speed.bytes_per_second > 0.0);
+        assert!(priced.loss_cost > 0.0, "{priced:?}");
+        assert_eq!(blind.loss_cost, 0.0);
+        let full = router.loss_cost(
+            &peer,
+            Some(priced.time_to_response_start),
+            Some(priced.xfer_speed.bytes_per_second),
+        );
+        assert!((priced.loss_cost - full).abs() < 1e-12);
+        let added = priced.expected_total_time - blind.expected_total_time;
+        assert!((added - priced.loss_cost).abs() < 1e-9, "{added}");
+    }
+
+    fn loss_decisions(quality: &crate::ring::link_quality::LinkQuality) -> (u64, u64) {
+        use std::sync::atomic::Ordering;
+        (
+            quality.decisions.priced_decisions.load(Ordering::Relaxed),
+            quality.decisions.loss_changed_picks.load(Ordering::Relaxed),
+        )
+    }
+
+    /// Each recorded next-hop decision counts whether it charged any loss and
+    /// whether the charge changed its first pick; an unrecorded probe counts
+    /// nothing. Below the gate and past it.
+    #[test]
+    fn decisions_count_priced_and_changed_picks() {
+        let _seed = GlobalRng::seed_guard(0x6663_0004);
+        let pool: Vec<PeerKeyLocation> = (0..12).map(|i| peer_in_subnet(1200 + i)).collect();
+        // 45% of the way between two ring neighbours, so the second closest
+        // is less than twice as far as the closest: the most the capped
+        // charge can move a lossy peer past (LOSS_COST_UNITLESS_CAP).
+        let mut ring: Vec<f64> = pool
+            .iter()
+            .map(|p| p.location().unwrap().as_f64())
+            .collect();
+        ring.sort_by(f64::total_cmp);
+        let target = Location::new(ring[0] + 0.45 * (ring[1] - ring[0]));
+        let distance = |peer: &PeerKeyLocation| target.distance(peer.location().unwrap()).as_f64();
+        let mut by_distance = pool.clone();
+        by_distance.sort_by(|a, b| distance(a).total_cmp(&distance(b)));
+        let run = |lossy: Option<&PeerKeyLocation>| {
+            let quality = std::sync::Arc::new(crate::ring::link_quality::LinkQuality::new());
+            for peer in &pool {
+                let loss = if Some(peer) == lossy { 0.05 } else { 0.002 };
+                feed_loss(&quality, peer, loss, Duration::from_millis(80));
+            }
+            let mut router = Router::new(&[]);
+            router.set_link_quality(quality.clone());
+            router.select_k_best_peers_unrecorded(pool.iter(), target, 1);
+            assert_eq!(loss_decisions(&quality), (0, 0), "a probe counts nothing");
+            router.select_k_best_peers(&pool, target, 1);
+            loss_decisions(&quality)
+        };
+        assert_eq!(run(None), (0, 0), "no loss charged");
+        assert_eq!(run(by_distance.last()), (1, 0), "charged, pick unchanged");
+        assert_eq!(run(by_distance.first()), (1, 1), "charged, pick changed");
+
+        // Past the gate.
+        let _guard = Training::WarmHierarchical.guard();
+        let history = gradient_history(&pool, 12, 0.05);
+        let plain = Training::WarmHierarchical.train(&history);
+        assert!(plain.has_sufficient_routing_events());
+        let first = plain.select_k_best_peers(&pool, target, 1)[0].clone();
+        let gated = |lossy: &PeerKeyLocation| {
+            let quality = std::sync::Arc::new(crate::ring::link_quality::LinkQuality::new());
+            for peer in &pool {
+                let loss = if peer == lossy { 0.05 } else { 0.002 };
+                feed_loss(&quality, peer, loss, Duration::from_millis(80));
+            }
+            let mut router = Training::WarmHierarchical.train(&history);
+            router.set_link_quality(quality.clone());
+            router.select_k_best_peers(&pool, target, 1);
+            loss_decisions(&quality)
+        };
+        assert_eq!(gated(&first), (1, 1), "the first pick is lossy: changed");
+        let order = plain.select_k_best_peers(&pool, target, pool.len());
+        let last = order.last().unwrap();
+        assert_eq!(gated(last), (1, 0), "the last pick is lossy: unchanged");
+    }
+
+    /// `FREENET_ROUTING_LOSS_PRICING`: on unless set to an explicit negative;
+    /// off and an unrecognised value both warn.
+    #[test]
+    fn the_loss_pricing_env_switch_defaults_on_and_warns() {
+        let flag = |value: Option<&str>| parse_routing_flag(value.map(std::ffi::OsStr::new));
+        assert!(loss_pricing_on(flag(None)));
+        assert!(loss_pricing_on(flag(Some("1"))));
+        assert!(loss_pricing_on(flag(Some("ture"))), "unrecognised stays on");
+        for off in ["0", "false", "no", "off", ""] {
+            assert!(!loss_pricing_on(flag(Some(off))), "{off:?}");
+        }
+        let warnings = |value: &'static str| {
+            routing_flag_warnings(move |name| {
+                (name == LOSS_PRICING_ENV).then(|| std::ffi::OsString::from(value))
+            })
+        };
+        assert!(warnings("1").is_empty());
+        for value in ["0", "ture"] {
+            let warned = warnings(value);
+            assert_eq!(warned.len(), 1, "{value}");
+            assert_eq!(warned[0].0, LOSS_PRICING_ENV);
         }
     }
 }

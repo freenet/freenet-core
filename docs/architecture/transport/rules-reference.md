@@ -1461,8 +1461,9 @@ a test passes its own; tests read their own, never the global).
   recorded per peer into the node's ring::link_quality::LinkQuality (handed in
   through QuicSettings::link_quality), which the router prices and topology
   maintenance reads (.claude/rules/ring.md, "PACKET LOSS"). A tick whose RTT
-  stands at 1.5x the path's recent minimum plus 5 ms while it lost packets is
-  left out of that table as self-induced queue loss.
+  stands at 1.5x the path's minimum plus 5 ms is left out of that table,
+  whether or not it lost packets, as a tick our own sending queued, up to
+  half of the path's recent ticks; the minimum is never forgotten.
   Two more gauges of live paths, moved at each watch tick under the same lock and
   left by the window's drop: quic_srtt_<bucket> (quinn's PathStats::rtt) and
   quic_tx_bps_<bucket> (UDP payload bits per second over the last tick), every

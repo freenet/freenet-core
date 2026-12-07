@@ -4745,15 +4745,23 @@ fn event_kind_to_json(kind: &EventKind) -> serde_json::Value {
                         snapshot.link_loss_persistently_lossy_links,
                     ),
                     ("link_loss_common_mode", snapshot.link_loss_common_mode),
-                    ("link_loss_victims_total", snapshot.link_loss_victims_total),
-                    ("link_loss_swaps_total", snapshot.link_loss_swaps_total),
                     (
-                        "link_loss_common_mode_holds_total",
-                        snapshot.link_loss_common_mode_holds_total,
+                        "link_loss_below_bar_links",
+                        snapshot.link_loss_below_bar_links,
                     ),
+                    ("link_loss_victims_total", snapshot.link_loss_victims_total),
                     (
                         "link_loss_queue_ticks_excluded_total",
                         snapshot.link_loss_queue_ticks_excluded_total,
+                    ),
+                    ("link_loss_evicted_total", snapshot.link_loss_evicted_total),
+                    (
+                        "link_loss_priced_decisions_total",
+                        snapshot.link_loss_priced_decisions_total,
+                    ),
+                    (
+                        "link_loss_changed_picks_total",
+                        snapshot.link_loss_changed_picks_total,
                     ),
                     ("connect_accepts_emitted", snapshot.connect_accepts_emitted),
                     ("connect_rejects_emitted", snapshot.connect_rejects_emitted),
@@ -5982,9 +5990,11 @@ mod tests {
         info.link_loss_persistently_lossy_links = Some(109);
         info.link_loss_common_mode = Some(110);
         info.link_loss_victims_total = Some(111);
-        info.link_loss_swaps_total = Some(112);
-        info.link_loss_common_mode_holds_total = Some(113);
+        info.link_loss_below_bar_links = Some(112);
+        info.link_loss_evicted_total = Some(113);
         info.link_loss_queue_ticks_excluded_total = Some(114);
+        info.link_loss_priced_decisions_total = Some(115);
+        info.link_loss_changed_picks_total = Some(116);
         let json = event_kind_to_json(&EventKind::RouterSnapshot(Box::new(info)));
         for (key, want) in [
             ("link_loss_measured_links", 100),
@@ -5999,9 +6009,11 @@ mod tests {
             ("link_loss_persistently_lossy_links", 109),
             ("link_loss_common_mode", 110),
             ("link_loss_victims_total", 111),
-            ("link_loss_swaps_total", 112),
-            ("link_loss_common_mode_holds_total", 113),
+            ("link_loss_below_bar_links", 112),
+            ("link_loss_evicted_total", 113),
             ("link_loss_queue_ticks_excluded_total", 114),
+            ("link_loss_priced_decisions_total", 115),
+            ("link_loss_changed_picks_total", 116),
         ] {
             assert_eq!(json[key], want, "{key} must reach the OTLP body");
         }
