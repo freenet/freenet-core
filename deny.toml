@@ -29,8 +29,14 @@ deny = [
 ]
 
 [licenses]
-# Every dependency's license must be on this list. freenet-core is distributed
-# under the AGPL-3.0, so every license here must be compatible with that.
+# Every dependency of the ROOT workspace (Cargo.lock) must have a license on
+# this list. The nested workspaces with their own lockfiles (test contracts,
+# apps, interop) are NOT covered by this check.
+#
+# freenet-core is distributed under the AGPL-3.0, so every license here must be
+# compatible with that. A dual-licensed (`A OR B`) dependency passes if any one
+# branch is on the list, so list the license you are willing to accept, not
+# every license the crate offers. `A AND B` needs both.
 #
 # A new dependency fails `cargo deny check licenses`? Do this:
 #   1. Read the license(s) it reports. If it is a permissive license, or a
@@ -42,6 +48,11 @@ deny = [
 #   3. If cargo-deny cannot read the crate's license at all, add a
 #      `[[licenses.clarify]]` entry with a comment saying where the license
 #      text lives.
+# LGPL-2.1-or-later is admitted only because r-efi offers it as one branch of
+# an `MIT OR Apache-2.0 OR LGPL-2.1-or-later` expression ("or later" lets us
+# take it under LGPL-3.0, which the AGPL accepts); those crates would pass on
+# MIT alone, so it is not load-bearing.
+#
 # The list is exactly the set the dependency tree uses today; cargo-deny warns
 # about allowances nothing uses, so prune entries when the last user goes away.
 allow = [
@@ -87,6 +98,8 @@ allow = ["AGPL-3.0-or-later"]
 [sources]
 # Only crates.io. A git or alternate-registry dependency bypasses the
 # crates.io immutability and yanking guarantees and needs a maintainer decision.
+# If one is ever approved, allow that exact repository in `allow-git` below
+# (never loosen `unknown-git`).
 unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
