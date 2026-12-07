@@ -1283,6 +1283,9 @@ impl HostingManager {
         &self,
         available: u64,
     ) -> CompileCachePruneOutcome {
+        // Wall-clock `SystemTime::now()` is intentional here because the age
+        // guards compare against real filesystem mtimes on disk (not a
+        // simulated `TimeSource`); `_at` provides the deterministic test seam.
         self.reclaim_compile_cache_before_budget_shrink_at(available, std::time::SystemTime::now())
     }
 
@@ -9562,7 +9565,7 @@ mod tests {
 
     /// Non-vacuous regression (Testing #1): an explicit small `--max-hosting-storage`
     /// cap must never cause runtime compile-cache pruning EVEN WHEN `shortfall > 0`
-    /// (`raw_state_ceiling >= configured_state_cap`, so removing that guard would
+    /// (`unfloored_state_ceiling >= configured_state_cap`, so removing that guard would
     /// prune the cache and fail this test).
     #[test]
     fn explicit_small_state_cap_never_prunes_compile_cache() {
@@ -9583,7 +9586,7 @@ mod tests {
 
         // Explicit 32 MiB state cap, 80 MiB current state, 80 MiB compile cache,
         // available = 120 MiB -> total = 160 MiB, disk_budget = 0.5*(160+120) = 140 MiB.
-        // `raw_state_ceiling = 140 - 80 = 60 MiB >= configured_state_cap (32 MiB)`,
+        // `unfloored_state_ceiling = 140 - 80 = 60 MiB >= configured_state_cap (32 MiB)`,
         // while `shortfall = 160 - 140 = 20 MiB > 0`! Removing the explicit-cap guard
         // would prune the compile cache and fail this assertion.
         let manager = HostingManager::new(32 * MIB);

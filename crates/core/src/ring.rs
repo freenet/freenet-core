@@ -3861,8 +3861,8 @@ impl Ring {
             // ceiling and install it (with downward shrink debounce) as the
             // hosting-cache budget. Only re-read free space when compile-cache
             // reclamation actually freed bytes so the normal tick does one
-            // `statvfs` call and the post-prune tick lifts stale debounce slots
-            // from real mount free space.
+            // `statvfs` call and the post-prune tick observes real mount free
+            // space after reclamation.
             let post_available = if reclaim_outcome.bytes_freed > 0 {
                 Self::sweep_free_space_bytes(|| ring.hosting_manager.disk_available_bytes())
             } else {
