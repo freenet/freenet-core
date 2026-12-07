@@ -368,6 +368,12 @@ pub(crate) struct Ring {
     /// exported as a `broken_invariant_flagged` telemetry event. Diagnostic
     /// only (#6190).
     broken_invariant_detections: std::sync::atomic::AtomicU64,
+    /// GET code-hash streams this node received as a relay (not as the
+    /// originator's loopback), and how many of them it piped upstream
+    /// (#6606). Per node, so a simulation test can read its own network's
+    /// counts with no interference from tests sharing the process.
+    #[cfg(any(test, feature = "testing"))]
+    pub(crate) relay_code_hash_streams: RelayCodeHashStreamCounts,
     /// Front-line per-(sender, contract) UPDATE rate limit. Catches
     /// flood patterns at the receive boundary in milliseconds, before
     /// the slower MAD-based governance reaper can react. See
@@ -875,6 +881,8 @@ impl Ring {
             hosting_manager,
             broken_invariants: BrokenInvariantsTracker::new(time_source.clone()),
             broken_invariant_detections: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(any(test, feature = "testing"))]
+            relay_code_hash_streams: RelayCodeHashStreamCounts::default(),
             contract_merge_budget: Arc::new(contract_merge_budget::ContractMergeBudget::new(
                 // Same clock override as the per-pair limiter, so a test can
                 // decide the budget's verdict instead of racing it.
@@ -13993,4 +14001,12 @@ pub(crate) mod candidate_log_wiring_tests {
         }
         .into_record(op, 1)
     }
+}
+
+/// See `Ring::relay_code_hash_streams`.
+#[cfg(any(test, feature = "testing"))]
+#[derive(Default)]
+pub(crate) struct RelayCodeHashStreamCounts {
+    pub(crate) received: std::sync::atomic::AtomicU64,
+    pub(crate) piped: std::sync::atomic::AtomicU64,
 }

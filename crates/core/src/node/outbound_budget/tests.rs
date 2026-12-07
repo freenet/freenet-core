@@ -584,3 +584,107 @@ fn precheck_does_not_count_a_copy_that_cannot_be_joined() {
     );
     assert!(b.precheck(v4(5, 1), k.contract, kind, 90).is_ok());
 }
+
+/// A code-hash-first body for contract `n` (code hash `[n; 32]`).
+fn body_key(n: u8) -> SharedPayloadKey {
+    let mut k = key(n);
+    k.kind = SharedPayloadKind::CodeHashStateAndParams;
+    k
+}
+
+/// The `FetchCode` response for code hash `[n; 32]`, keyed as the responder
+/// keys it (a synthetic contract whose code hash is the requested one).
+fn code_key(n: u8) -> SharedPayloadKey {
+    let code_hash = freenet_stdlib::prelude::CodeHash::new([n; 32]);
+    SharedPayloadKey {
+        contract: ContractKey::from_id_and_code(
+            freenet_stdlib::prelude::ContractInstanceId::new([n; 32]),
+            code_hash,
+        ),
+        state_hash: [n; 32],
+        kind: SharedPayloadKind::CodeResponse,
+    }
+}
+
+/// #6606: a source receiving a code-hash body above `P` still gets that
+/// body's code, so a requester can fetch the code while the body streams.
+/// Before, `held + code > P` refused it and the requester (or the relay
+/// piping the body) was told the holder had no code.
+#[test]
+fn a_code_hash_body_s_code_is_not_refused_by_the_source_cap() {
+    let b = small();
+    let to = v4(1, 1);
+    let _body = shared(&b, to, body_key(3), 90).unwrap();
+    b.precheck(
+        to,
+        code_key(3).contract,
+        SharedPayloadKind::CodeResponse,
+        50,
+    )
+    .expect("the body's own code passes precheck");
+    let code = shared(&b, to, code_key(3), 50).expect("the body's own code is admitted");
+    assert_eq!(
+        b.charged_to(to),
+        140,
+        "the code is still charged to the source"
+    );
+    assert_eq!(b.node_total(), 140, "and to the node");
+    drop(code);
+    assert_eq!(b.charged_to(to), 90);
+}
+
+/// The exemption is one companion per body, for that body's code hash and
+/// that source only, and the node limits still apply.
+#[test]
+fn the_companion_exemption_is_narrow() {
+    let b = small();
+    let to = v4(1, 1);
+    let _body = shared(&b, to, body_key(3), 90).unwrap();
+
+    // Other code: ordinary rule.
+    assert_eq!(
+        shared(&b, to, code_key(4), 50).unwrap_err(),
+        Refusal::SourceCap
+    );
+    // Another source asking for this code: ordinary rule for that source.
+    let other = v4(2, 1);
+    let _other_held = shared(&b, other, body_key(9), 90).unwrap();
+    assert_eq!(
+        shared(&b, other, code_key(3), 50).unwrap_err(),
+        Refusal::SourceCap
+    );
+
+    // The first companion is exempt; a second one while it is in flight is not.
+    let first = shared(&b, to, code_key(3), 50).unwrap();
+    assert_eq!(
+        shared(&b, to, code_key(3), 50).unwrap_err(),
+        Refusal::SourceCap
+    );
+    drop(first);
+    let again = shared(&b, to, code_key(3), 50).expect("exempt again once the first is gone");
+    drop(again);
+
+    // Not exempt from the node limits: with 180 held, a 150-byte module does
+    // not fit the 300 a busy source may draw on.
+    assert_eq!(
+        shared(&b, to, code_key(3), 150).unwrap_err(),
+        Refusal::NodeCap
+    );
+}
+
+/// Once the body is released, its code is an ordinary response again, and no
+/// bookkeeping is left behind.
+#[test]
+fn the_exemption_ends_with_the_body() {
+    let b = small();
+    let to = v4(1, 1);
+    let body = shared(&b, to, body_key(3), 90).unwrap();
+    let held = shared(&b, to, key(5), 5).unwrap();
+    drop(body);
+    assert_eq!(
+        shared(&b, to, code_key(3), 100).unwrap_err(),
+        Refusal::SourceCap
+    );
+    drop(held);
+    assert!(b.state.lock().companions.is_empty());
+}

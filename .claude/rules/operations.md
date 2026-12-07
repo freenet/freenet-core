@@ -273,6 +273,14 @@ bytes handed to `send_stream` and released when the transport drops them, so the
 memory bound holds whatever the peer does. How long one response is held is
 bounded on QUIC paths only (`QuicPath::stream_deadlines`). A response at or
 below the streaming threshold, and every other outbound send, is not budgeted.
+A `FetchCode` reply for the code of a code-hash body this node is streaming to
+the same source is exempt from `P` (one such reply per body, still charged to
+the source and the node): requesters and piping relays fetch the code while
+the body streams (#6606), and the body alone is often over `P`.
+That covers a response a node ORIGINATES. A relay that pipes a downstream stream
+upstream (`pipe_stream`, for `ResponseStreaming` and, since #6606,
+`ResponseCodeHashStreaming`) does not charge this budget: the bytes are bounded by
+the inbound reassembly allowance of the connection they arrive on.
 On production `RuntimePool` nodes, `OpManager::lookup_local_code` checks the
 shared `contract_code_cache` lock-free and offloads cold `.wasm` disk reads via
 `tokio::task::spawn_blocking`, keeping code-hash resolution off the serial
@@ -532,6 +540,14 @@ MUST:
   - Handle stream cancellation gracefully
 
 DON'T:
+  - Make a relay assemble a streamed reply before forwarding it. A GET
+    relay's `relay_deadline` (12 s..=57 s) may bound the stream CLAIM, never
+    the body transfer: a 50 MB state at ~1 MB/s needs ~50 s per hop. The
+    code-hash reply (`ResponseCodeHashStreaming`) was assembled first until
+    #6606, which made every multi-hop 50 MB GET fail as NotFound; it is now
+    piped like `ResponseStreaming` whenever the upstream takes code-hash
+    replies and the relay is not the originator's loopback
+    (`relay_pipes_code_hash_stream`)
   - Buffer entire payload in memory (defeats streaming purpose)
   - Forget to claim orphan streams when fragments arrive first
 ```
