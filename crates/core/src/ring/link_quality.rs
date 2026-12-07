@@ -361,7 +361,7 @@ impl Entry {
         (PRIOR_PACKETS * NEUTRAL_LOSS + self.lost) / (PRIOR_PACKETS + self.sent)
     }
 
-    fn to_view(&self) -> PeerLoss {
+    fn to_view(self) -> PeerLoss {
         PeerLoss {
             loss: self.posterior(),
             evidence: self.sent,
