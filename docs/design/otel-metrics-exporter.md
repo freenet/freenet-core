@@ -64,6 +64,8 @@ Registered in `tracing/otel.rs::register_metrics`.
 | `freenet.contract.queue.depth.high_water` | gauge | — | `FairQueueStats` |
 | `freenet.contract.queue.rejected` | counter | `reason` | `FairQueueStats` |
 | `freenet.contract.queue.background_shed` | counter | — | `FairQueueStats` |
+| `freenet.contract.queue.idle_debts_dropped` | counter | — | `FairQueueStats` |
+| `freenet.contract.queue.vt_spread` | gauge (µs) | `queue` | `FairQueueStats` |
 | `freenet.bootstrap.churn` | counter | `event` | `NetworkStatus::bootstrap_churn_stats` (#4787) |
 | `freenet.bootstrap.time_to_min_connections_seconds` | gauge | — | `NetworkStatus::bootstrap_churn_stats` (#4787) |
 | `freenet.bootstrap.completed` | gauge | — | `NetworkStatus::bootstrap_churn_stats` (#4787) |

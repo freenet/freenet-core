@@ -373,6 +373,9 @@ pub(crate) struct LaneUnit {
     /// What the lane's `process()` call returned; the loop continues the
     /// round-trip from here without calling `process()` again.
     pub(crate) first_values: Vec<OutboundDelegateMsg>,
+    /// The class the request was admitted at, so the loop charges the time
+    /// it spends on this unit in that tier of the fair queue.
+    pub(crate) priority: super::fair_queue::Priority,
 }
 
 #[derive(Default, Debug)]
@@ -1002,7 +1005,7 @@ async fn serve(
         origin_contract,
         connection_scope,
         user_context,
-        priority: _,
+        priority,
     } = request;
     let continuation = continuation_request(&req);
     tracing::debug!(delegate_key = %key, "Processing delegate request on the delegate lane");
@@ -1071,6 +1074,7 @@ async fn serve(
                 connection_scope,
                 user_context,
                 first_values: values,
+                priority,
             });
         }
     }
@@ -1104,6 +1108,7 @@ mod tests {
             connection_scope: crate::client_events::ConnectionScope::Local,
             user_context: None,
             first_values: Vec::new(),
+            priority: super::super::fair_queue::Priority::ClientLocal,
         }
     }
 

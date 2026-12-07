@@ -484,6 +484,10 @@ struct DeferralCtx {
     /// `ClientLocal` lane). Set by the loop before each event, and read to
     /// decide which related-fetch slots the event's deferral may take.
     event_is_client_local: bool,
+    /// The fair-queue tier of the event that parked each stashed deferral, so
+    /// its resume is charged in that tier (`FairEventQueue::charge_resumed`).
+    /// Holds only ids that are in `stashed`, so it is bounded the same way.
+    stashed_tiers: std::collections::HashMap<u64, fair_queue::Priority>,
 }
 
 impl DeferralCtx {
@@ -497,7 +501,34 @@ impl DeferralCtx {
             next_deferral_id: 0,
             export_resume_tx,
             event_is_client_local: false,
+            stashed_tiers: std::collections::HashMap::new(),
         }
+    }
+
+    /// Record `tier` for every deferral parked since `first_id`, i.e. by the
+    /// event just handled.
+    fn record_tiers_since(&mut self, first_id: u64, tier: Option<fair_queue::Priority>) {
+        let Some(tier) = tier else {
+            return;
+        };
+        let mut id = first_id;
+        while id != self.next_deferral_id {
+            if self.stashed.contains_key(&id) {
+                self.stashed_tiers.insert(id, tier);
+            }
+            id = id.wrapping_add(1);
+        }
+        // Every stashed deferral is answered by exactly one resume, which takes
+        // its entry; this only guards the bound if that ever stops holding.
+        if self.stashed_tiers.len() > self.stashed.len() {
+            let stashed = &self.stashed;
+            self.stashed_tiers.retain(|id, _| stashed.contains_key(id));
+        }
+    }
+
+    /// The tier recorded for a deferral, removed as its resume runs.
+    fn take_tier(&mut self, deferral_id: u64) -> Option<fair_queue::Priority> {
+        self.stashed_tiers.remove(&deferral_id)
     }
 
     /// Which related-fetch slots the event being handled may take: the
@@ -4005,12 +4036,14 @@ where
                 };
                 // The claim is this unit's alone: released before the client
                 // is answered.
-                run_lane_unit(
+                run_charged_lane_unit(
                     &mut contract_handler,
                     &mut park_ctx,
                     &prompter,
+                    &mut fair_queue,
                     unit,
                     Some(claim),
+                    tokio::time::Instant::now,
                 )
                 .await;
             }
@@ -4023,8 +4056,14 @@ where
         for _ in 0..MAX_RESUME_DRAIN_BATCH {
             match resume_rx.try_recv() {
                 Ok(resume) => {
-                    handle_deferred_resume(&mut contract_handler, &mut deferral_ctx, resume)
-                        .await?;
+                    run_charged_resume(
+                        &mut contract_handler,
+                        &mut deferral_ctx,
+                        &mut fair_queue,
+                        resume,
+                        tokio::time::Instant::now,
+                    )
+                    .await?;
                 }
                 Err(_) => break,
             }
@@ -4056,11 +4095,13 @@ where
                     // Spend the WHOLE cost, including the pending requests
                     // drained behind the park — each is a full delegate run
                     // (#5544 S5).
-                    let runs = handle_delegate_resume(
+                    let runs = run_charged_delegate_resume(
                         &mut contract_handler,
                         &mut park_ctx,
                         &prompter,
+                        &mut fair_queue,
                         resume,
+                        tokio::time::Instant::now,
                     )
                     .await;
                     // A resume whose park is already gone did no work, but it
@@ -4141,6 +4182,7 @@ where
             &mut contract_handler,
             &mut park_ctx,
             &prompter,
+            &mut fair_queue,
             &mut delegate_resume_rx,
             &mut delegate_resumes,
             tokio::time::Instant::now(),
@@ -4239,14 +4281,25 @@ where
         // has work. This prevents delegate starvation under sustained contract load.
         // We drain up to MAX_DELEGATE_DRAIN_BATCH to handle bursts (e.g., a contract
         // update triggering many delegate notifications simultaneously).
+        //
+        // Each notification's loop time is charged to its delegate's key
+        // (`run_charged_delegate_notification`), as is each park resume's
+        // (`run_charged_delegate_resume`) and each lane unit's
+        // (`run_charged_lane_unit`). These run ahead of the pop below, capped
+        // by count per iteration, so the charge does not slow them; it delays
+        // the delegate's later requests in the fair queue. The lifecycle runs
+        // above are bounded by their own per-iteration limit and are not
+        // charged to the fair queue.
         for _ in 0..MAX_DELEGATE_DRAIN_BATCH {
             match try_recv_delegate_notification(&mut delegate_rx) {
                 Some(notification) => {
-                    handle_delegate_notification(
+                    run_charged_delegate_notification(
                         &mut contract_handler,
+                        &mut fair_queue,
                         notification,
                         &prompter,
                         Some(&mut park_ctx),
+                        tokio::time::Instant::now,
                     )
                     .await;
                 }
@@ -4254,7 +4307,8 @@ where
             }
         }
 
-        // Process one event from the fair queue in normal round-robin order.
+        // Process one event from the fair queue, in the order it chooses (the
+        // key with the least loop time charged; see `fair_queue::PriorityTier`).
         // There is NO per-contract holding: an event for a contract whose
         // PUT/UPDATE is mid-deferral runs immediately and may observe the
         // pre-deferral state. The deferring op's own response is still delivered
@@ -4262,6 +4316,24 @@ where
         // its causality is preserved; concurrent same-key ops reconcile via the
         // contract's CRDT merge on resume. This reordering is intended (#4391).
         if let Some((id, event)) = fair_queue.pop() {
+            // Charge the time this event held the loop to its key, so the fair
+            // queue shares the loop's time between contracts, not turns.
+            //
+            // This is WALL time across every await in the handler (state store
+            // I/O, channel waits, a module recompile), not CPU time: it is how
+            // long this event kept every other event waiting. It is tokio's
+            // clock, like the rest of this loop. Under a paused simulation
+            // clock it reads 0 unless the handler awaits a timer, in which
+            // case the clock auto-advances and that jump is charged; either way
+            // it is deterministic.
+            //
+            // When this event defers a related-contract fetch, the resume that
+            // later re-runs the upsert on the loop is charged to the same
+            // contract, in this event's tier (`run_charged_resume`). Delegate
+            // notifications, park resumes and lane units are charged to their
+            // delegate's key (see their drains).
+            let handling_started = tokio::time::Instant::now();
+            let first_new_deferral = deferral_ctx.next_deferral_id;
             deferral_ctx.event_is_client_local =
                 fair_queue.last_popped_priority() == Some(fair_queue::Priority::ClientLocal);
             handle_contract_event(
@@ -4273,6 +4345,10 @@ where
                 Some(&mut park_ctx),
             )
             .await?;
+            fair_queue.charge_last_popped(
+                tokio::time::Instant::now().saturating_duration_since(handling_started),
+            );
+            deferral_ctx.record_tiers_since(first_new_deferral, fair_queue.last_popped_priority());
             continue;
         }
 
@@ -4378,7 +4454,14 @@ where
                 .await;
             }
             Some(resume) = resume_rx.recv() => {
-                handle_deferred_resume(&mut contract_handler, &mut deferral_ctx, resume).await?;
+                run_charged_resume(
+                    &mut contract_handler,
+                    &mut deferral_ctx,
+                    &mut fair_queue,
+                    resume,
+                    tokio::time::Instant::now,
+                )
+                .await?;
             }
             Some(export_resume) = export_resume_rx.recv() => {
                 handle_export_resume(&mut contract_handler, export_resume).await;
@@ -4401,20 +4484,24 @@ where
                 // already empty and cannot block anything ahead of it. If that
                 // ever stops being true, this needs a budget and the bound
                 // above needs re-deriving.
-                let _ = handle_delegate_resume(
+                let _ = run_charged_delegate_resume(
                     &mut contract_handler,
                     &mut park_ctx,
                     &prompter,
+                    &mut fair_queue,
                     delegate_resume,
+                    tokio::time::Instant::now,
                 )
                 .await;
             }
             notification = recv_delegate_notification(&mut delegate_rx) => {
-                handle_delegate_notification(
+                run_charged_delegate_notification(
                     &mut contract_handler,
+                    &mut fair_queue,
                     notification,
                     &prompter,
                     Some(&mut park_ctx),
+                    tokio::time::Instant::now,
                 )
                 .await;
             }
@@ -4669,6 +4756,8 @@ async fn send_export_response_inline<CH>(
 /// executor in the pool and answer the parked client. Runs ON the loop (the
 /// pool return needs `&mut contract_handler`), but the work is just a pool
 /// slot-return + a oneshot send — microseconds, never the export itself.
+/// It runs no contract or delegate code, so it is not part of the fair
+/// queue's accounting.
 async fn handle_export_resume<CH>(contract_handler: &mut CH, resume: ExportResume)
 where
     CH: ContractHandler + Send + 'static,
@@ -4714,6 +4803,127 @@ async fn send_import_response_inline<CH>(
     }
 }
 
+/// Run one deferred resume on the loop and charge the loop time it took to its
+/// contract ([`fair_queue::FairEventQueue::charge_resumed`]). The resume re-runs
+/// the PUT/UPDATE (validate, merge, store) on this loop, so its time counts
+/// toward the contract's share like a popped event's. Every place the loop
+/// receives a resume goes through here; the pin
+/// `the_loop_charges_each_events_handling_time_to_the_fair_queue` checks that.
+///
+/// `now` is the loop's clock (`tokio::time::Instant::now` in production), a
+/// parameter so a test can make the elapsed time deterministic.
+async fn run_charged_resume<CH>(
+    contract_handler: &mut CH,
+    deferral_ctx: &mut DeferralCtx,
+    fair_queue: &mut fair_queue::FairEventQueue,
+    resume: DeferredResume,
+    now: impl Fn() -> tokio::time::Instant,
+) -> Result<(), ContractError>
+where
+    CH: ContractHandler + Send + 'static,
+{
+    let resumed_contract = *resume.key.id();
+    let recorded_tier = deferral_ctx.take_tier(resume.deferral_id);
+    let resume_started = now();
+    handle_deferred_resume(contract_handler, deferral_ctx, resume).await?;
+    fair_queue.charge_resumed(
+        resumed_contract,
+        recorded_tier,
+        now().saturating_duration_since(resume_started),
+    );
+    Ok(())
+}
+
+/// Run one delegate notification on the loop and charge the loop time it took
+/// to the delegate ([`fair_queue::FairEventQueue::charge_delegate`]). A
+/// notification runs the delegate, and any contract requests it makes, on this
+/// loop, so its time counts toward the delegate's share like its own queued
+/// requests. Every place the loop takes a notification goes through here; the
+/// pin `the_loop_charges_each_events_handling_time_to_the_fair_queue` checks
+/// that. `now` is as for [`run_charged_resume`].
+async fn run_charged_delegate_notification<CH, P>(
+    contract_handler: &mut CH,
+    fair_queue: &mut fair_queue::FairEventQueue,
+    notification: executor::DelegateNotification,
+    prompter: &std::sync::Arc<P>,
+    park: Option<&mut delegate_park::DelegateParkCtx>,
+    now: impl Fn() -> tokio::time::Instant,
+) where
+    CH: ContractHandler + Send + 'static,
+    P: UserInputPrompter + 'static,
+{
+    let delegate = notification.delegate_key.clone();
+    let notification_started = now();
+    handle_delegate_notification(contract_handler, notification, prompter, park).await;
+    fair_queue.charge_delegate(
+        &delegate,
+        None,
+        now().saturating_duration_since(notification_started),
+    );
+}
+
+/// Run one parked delegate's resume on the loop and charge the loop time it
+/// took to the delegate ([`fair_queue::FairEventQueue::charge_delegate`]),
+/// returning [`handle_delegate_resume`]'s run count. A resume runs the
+/// delegate, the contract upserts it was waiting on, and the requests queued
+/// behind the park, on this loop. Every place that resumes a park goes through
+/// here, including the TTL sweep; the pin
+/// `the_loop_charges_each_events_handling_time_to_the_fair_queue` checks that.
+/// `now` is as for [`run_charged_resume`].
+async fn run_charged_delegate_resume<CH, P>(
+    contract_handler: &mut CH,
+    park: &mut delegate_park::DelegateParkCtx,
+    prompter: &std::sync::Arc<P>,
+    fair_queue: &mut fair_queue::FairEventQueue,
+    resume: delegate_park::DelegateResume,
+    now: impl Fn() -> tokio::time::Instant,
+) -> Option<usize>
+where
+    CH: ContractHandler + Send + 'static,
+    P: UserInputPrompter + 'static,
+{
+    let delegate = resume.delegate_key.clone();
+    let resume_started = now();
+    let runs = handle_delegate_resume(contract_handler, park, prompter, resume).await;
+    fair_queue.charge_delegate(
+        &delegate,
+        None,
+        now().saturating_duration_since(resume_started),
+    );
+    runs
+}
+
+/// Run one unit the delegate lane handed to the loop (the rest of a
+/// round-trip whose first `process()` call the lane made) and charge the loop
+/// time it took to the delegate, in the tier its request was admitted at
+/// ([`fair_queue::FairEventQueue::charge_delegate`]). The loop's lane-unit
+/// drain goes through here; units run nested inside other charged work
+/// (`claim_delegate`, the inter-delegate hop) are part of that work's charge.
+/// The pin `the_loop_charges_each_events_handling_time_to_the_fair_queue`
+/// checks that. `now` is as for [`run_charged_resume`].
+async fn run_charged_lane_unit<CH, P>(
+    contract_handler: &mut CH,
+    park: &mut delegate_park::DelegateParkCtx,
+    prompter: &std::sync::Arc<P>,
+    fair_queue: &mut fair_queue::FairEventQueue,
+    unit: delegate_lane::LaneUnit,
+    claim: Option<delegate_lane::LoopClaim>,
+    now: impl Fn() -> tokio::time::Instant,
+) where
+    CH: ContractHandler + Send + 'static,
+    P: UserInputPrompter + 'static,
+{
+    let delegate = unit.key.clone();
+    let tier = unit.priority;
+    let unit_started = now();
+    run_lane_unit(contract_handler, park, prompter, unit, claim).await;
+    fair_queue.charge_delegate(
+        &delegate,
+        Some(tier),
+        now().saturating_duration_since(unit_started),
+    );
+}
+
 /// Resume a PUT/UPDATE upsert whose related-contract fetch was deferred off-loop
 /// (#4391). Runs ON the contract loop. Reclaims the parked client responder,
 /// injects the off-loop-fetched related states so the re-run resolves them
@@ -4723,6 +4933,8 @@ async fn send_import_response_inline<CH>(
 /// upsert resume path, NOT a secrets-import path: the live import (#4592) is
 /// handled on the loop, runs under the delegate executor's lock, and never
 /// defers (see the `ImportSecrets` arm and [`send_import_response_inline`]).
+///
+/// Called only through [`run_charged_resume`], which charges its loop time.
 async fn handle_deferred_resume<CH>(
     contract_handler: &mut CH,
     deferral_ctx: &mut DeferralCtx,
@@ -6396,6 +6608,7 @@ async fn run_lane_unit<CH, P>(
         connection_scope,
         user_context,
         first_values,
+        priority: _,
     } = unit;
     // Into the loop's own waiting-response map, so every answer below takes
     // the path an event received from the channel takes, including being
@@ -6772,10 +6985,12 @@ async fn send_delegate_response<CH>(
 /// `PARK_WORK_BUDGET` and `USER_INPUT_TIMEOUT` timers that auto-advance would
 /// fire first. See
 /// `the_ttl_sweep_is_bounded_and_leaves_the_rest_for_the_next_pass`.
+#[allow(clippy::too_many_arguments)]
 async fn sweep_expired_parks<CH, P>(
     contract_handler: &mut CH,
     park_ctx: &mut delegate_park::DelegateParkCtx,
     prompter: &std::sync::Arc<P>,
+    fair_queue: &mut fair_queue::FairEventQueue,
     delegate_resume_rx: &mut tokio::sync::mpsc::UnboundedReceiver<delegate_park::DelegateResume>,
     delegate_resumes: &mut std::collections::VecDeque<delegate_park::DelegateResume>,
     now: tokio::time::Instant,
@@ -6826,10 +7041,11 @@ where
         // is what lets that late resume be recognised as stale and dropped
         // rather than absorbed by whatever park exists by then (#5544 H1).
         let swept = delegate_key.clone();
-        let runs = handle_delegate_resume(
+        let runs = run_charged_delegate_resume(
             contract_handler,
             park_ctx,
             prompter,
+            fair_queue,
             delegate_park::DelegateResume {
                 delegate_key,
                 epoch,
@@ -6844,6 +7060,7 @@ where
                 contract_ops: Vec::new(),
                 unresolved_contract_ops: Vec::new(),
             },
+            tokio::time::Instant::now,
         )
         .await;
         // NOTHING WAS FORCE-RESUMED, so nothing is charged and nothing is
@@ -9794,6 +10011,8 @@ mod tests {
             "dispatch_delegate_request",
             "run_lane_unit",
             "run_lane_unit_boxed",
+            // The loop's lane-unit drain, which passes the unit's claim in.
+            "run_charged_lane_unit",
             "run_queued_notification",
         ];
         // Take the claim themselves, and the call that takes it.
@@ -12634,6 +12853,120 @@ mod hol_4391_tests {
         }
     }
 
+    /// `run_charged_resume` charges a resume the time it took, to its
+    /// contract, in the tier recorded when the deferring event was popped, and
+    /// consumes that record. This drives the helper directly; that both
+    /// places the loop receives a resume (the drain and the idle `select!`
+    /// arm) go through it is pinned by
+    /// `the_loop_charges_each_events_handling_time_to_the_fair_queue`.
+    #[tokio::test]
+    async fn run_charged_resume_charges_its_contract_in_the_recorded_tier() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<DeferredResume>();
+        let (export_tx, _export_rx) = tokio::sync::mpsc::unbounded_channel::<ExportResume>();
+        let mut ctx = DeferralCtx::new(tx.clone(), export_tx);
+        let mut handler =
+            MockWasmContractHandler::new_test(handler::contract_handler_channel().1, None, "idle")
+                .await;
+        let mut queue = fair_queue::FairEventQueue::new();
+
+        let contract = make_contract(b"idle_resume_k");
+        let key = contract.key();
+        let (resp_tx, _resp_rx) = tokio::sync::oneshot::channel();
+        ctx.stashed
+            .insert(4, StashedResponder::for_test(4, resp_tx));
+        ctx.next_deferral_id = 5;
+        ctx.record_tiers_since(4, Some(fair_queue::Priority::Background));
+
+        drop(ResumeGuard::new(ResumePayload {
+            resume_tx: tx,
+            deferral_id: 4,
+            key,
+            update: Either::Left(WrappedState::new(vec![1])),
+            related_contracts: RelatedContracts::default(),
+            code: Some(contract),
+            is_put: true,
+        }));
+        let resume = rx.try_recv().expect("the guard delivers one resume");
+
+        // The clock reads `base` when the resume starts and 250 ms later when
+        // it ends.
+        let base = tokio::time::Instant::now();
+        let reads = std::cell::Cell::new(0u32);
+        let now = || {
+            reads.set(reads.get() + 1);
+            if reads.get() == 1 {
+                base
+            } else {
+                base + Duration::from_millis(250)
+            }
+        };
+        run_charged_resume(&mut handler, &mut ctx, &mut queue, resume, now)
+            .await
+            .expect("resume handled");
+
+        assert_eq!(reads.get(), 2, "the resume is timed once, start and end");
+        assert_eq!(
+            queue.charged_us(*key.id(), fair_queue::Priority::Background),
+            Some(250_000),
+            "the resume's time is charged to its contract in the recorded tier"
+        );
+        assert_eq!(
+            queue.charged_us(*key.id(), fair_queue::Priority::NetworkRelay),
+            None,
+            "and not in the fallback tier"
+        );
+        assert!(ctx.take_tier(4).is_none(), "the tier record is consumed");
+        assert!(!ctx.stashed.contains_key(&4), "the responder is consumed");
+    }
+
+    /// `record_tiers_since` records a tier only for the deferrals the event
+    /// parked (ids from `first_id` up to `next_deferral_id` still stashed),
+    /// `take_tier` removes the record, and a record whose deferral is no
+    /// longer stashed is swept so the map stays bounded by `stashed`.
+    #[test]
+    fn deferral_tiers_are_recorded_taken_and_swept() {
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel::<DeferredResume>();
+        let (export_tx, _export_rx) = tokio::sync::mpsc::unbounded_channel::<ExportResume>();
+        let mut ctx = DeferralCtx::new(tx, export_tx);
+        let stash = |ctx: &mut DeferralCtx, id: u64| {
+            let (resp_tx, _resp_rx) = tokio::sync::oneshot::channel();
+            ctx.stashed
+                .insert(id, StashedResponder::for_test(id, resp_tx));
+        };
+        // An older deferral, parked before this event.
+        stash(&mut ctx, 2);
+        // The event parked 5 and 7; 6 was allocated but answered at once.
+        stash(&mut ctx, 5);
+        stash(&mut ctx, 7);
+        ctx.next_deferral_id = 8;
+
+        ctx.record_tiers_since(5, None);
+        assert!(ctx.stashed_tiers.is_empty(), "no tier, nothing recorded");
+
+        ctx.record_tiers_since(5, Some(fair_queue::Priority::ClientLocal));
+        let mut recorded: Vec<u64> = ctx.stashed_tiers.keys().copied().collect();
+        recorded.sort_unstable();
+        assert_eq!(recorded, vec![5, 7], "only this event's stashed deferrals");
+
+        assert_eq!(ctx.take_tier(5), Some(fair_queue::Priority::ClientLocal));
+        assert_eq!(ctx.take_tier(5), None, "taken once");
+        assert_eq!(ctx.take_tier(2), None, "never recorded");
+
+        // 2, 5 and 7 are answered, 7 without its record being taken. Once
+        // the records outnumber the stashed deferrals, a later event's
+        // recording sweeps the stale one.
+        ctx.stashed.remove(&2);
+        ctx.stashed.remove(&5);
+        ctx.stashed.remove(&7);
+        stash(&mut ctx, 8);
+        ctx.next_deferral_id = 9;
+        ctx.record_tiers_since(8, Some(fair_queue::Priority::Background));
+        let mut recorded: Vec<u64> = ctx.stashed_tiers.keys().copied().collect();
+        recorded.sort_unstable();
+        assert_eq!(recorded, vec![8], "the stale record for 7 is swept");
+        assert!(ctx.stashed_tiers.len() <= ctx.stashed.len());
+    }
+
     /// Round-4 (unit): the success path delivers EXACTLY ONE resume — the
     /// explicit `send` consumes the payload, so the guard's `Drop` is a no-op
     /// (never a double-send).
@@ -14547,6 +14880,7 @@ mod hol_4391_tests {
                 connection_scope: crate::client_events::ConnectionScope::Local,
                 user_context: None,
                 first_values,
+                priority: fair_queue::Priority::ClientLocal,
             },
             rx,
         )
@@ -16529,6 +16863,409 @@ mod hol_4391_tests {
         super::tests::fn_region(&code, "pub(crate) async fn contract_handling").to_string()
     }
 
+    /// Asserts that, inside the block opened at `block_open` (a `{`), the
+    /// block runs `start_stmt` (a `let NAME = ...;`), then `handler`, then
+    /// `follow`, all as statements at the block's own top level, with nothing
+    /// between the end of the handler's statement and `follow` that could skip
+    /// it (no conditional, loop, or early exit). Also checks that the `follow`
+    /// call uses NAME.
+    fn assert_follows(
+        body: &str,
+        block_open: usize,
+        start_stmt: &str,
+        handler: &str,
+        follow: &str,
+    ) {
+        let name = start_stmt
+            .strip_prefix("let ")
+            .and_then(|rest| rest.split(" = ").next())
+            .expect("start_stmt is `let NAME = ...;`");
+        let block = &body[block_open..super::tests::end_of_block(body, block_open)];
+        let depth_at = |pos: usize| -> i64 {
+            block[..pos]
+                .chars()
+                .map(|c| match c {
+                    '{' => 1,
+                    '}' => -1,
+                    _ => 0,
+                })
+                .sum()
+        };
+        let top_level = |call: &str| -> usize {
+            block
+                .match_indices(call)
+                .find(|(i, _)| {
+                    // At the start of a statement, or bound by `let NAME = `.
+                    let line_start = block[..*i].rfind('\n').map_or(0, |n| n + 1);
+                    let prefix = block[line_start..*i].trim();
+                    let bound = prefix
+                        .strip_prefix("let ")
+                        .and_then(|rest| rest.strip_suffix(" ="))
+                        .is_some_and(|name| name.chars().all(|c| c.is_alphanumeric() || c == '_'));
+                    (prefix.is_empty() || bound) && depth_at(*i) == 1
+                })
+                .map(|(i, _)| i)
+                .unwrap_or_else(|| {
+                    panic!("`{call}` is not a statement at the top level of its block")
+                })
+        };
+        let started = top_level(start_stmt);
+        let handled = top_level(handler);
+        let followed = top_level(follow);
+        assert!(
+            started < handled && handled < followed,
+            "`{start_stmt}` must come before `{handler}` and `{follow}` after it"
+        );
+        let handler_end = handled
+            + block[handled..]
+                .char_indices()
+                .find(|(i, c)| *c == ';' && depth_at(handled + i) == 1)
+                .map(|(i, _)| i + 1)
+                .expect("the handler call ends in a statement");
+        let between = &block[handler_end..followed];
+        let words: Vec<&str> = between
+            .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+            .collect();
+        for word in [
+            "if", "else", "match", "return", "continue", "break", "loop", "while", "for",
+        ] {
+            assert!(
+                !words.contains(&word),
+                "`{word}` between `{handler}` and `{follow}` could skip it"
+            );
+        }
+        assert!(!between.contains('?'), "an early exit before `{follow}`");
+        let follow_call = &block[followed..];
+        let follow_call = &follow_call[..follow_call.find(';').expect("a statement")];
+        assert!(
+            follow_call.contains(name),
+            "`{follow}` must use `{name}`: {follow_call}"
+        );
+    }
+
+    /// The loop charges the wall time of each fair-queue event, and of each
+    /// resumed deferral, back to the fair queue. Without the charges every
+    /// event costs zero and the queue falls back to per-event round-robin, and
+    /// without the resume charge a resume's time counts toward no share.
+    /// The scheduling itself is tested in `fair_queue::tests`; this pins that
+    /// the loop feeds it.
+    ///
+    /// Each charge must be a statement at the top level of the block that ran
+    /// the work, after the handler, with nothing between that could skip it.
+    /// Every place the loop receives a deferred resume must run it through
+    /// `run_charged_resume`, which is the only caller of
+    /// `handle_deferred_resume`. After a popped event, the loop must record
+    /// the tier for the deferrals that event created, so their resumes are
+    /// charged in the tier the event came from. The region is
+    /// comment-stripped, so a commented-out call fails too.
+    ///
+    /// Delegate notifications and park resumes run through
+    /// `run_charged_delegate_notification` / `run_charged_delegate_resume`,
+    /// the only callers of `handle_delegate_notification` /
+    /// `handle_delegate_resume`, which charge the delegate's key.
+    ///
+    /// FALSIFY: delete or comment out any charge or the `record_tiers_since`
+    /// call, move one above its handler, wrap it in `if false { ... }`, or
+    /// call `handle_deferred_resume`, `handle_delegate_notification` or
+    /// `handle_delegate_resume` directly from the loop or the TTL sweep.
+    #[test]
+    fn the_loop_charges_each_events_handling_time_to_the_fair_queue() {
+        let code = super::tests::production_code();
+        let body = contract_handling_body();
+
+        let pop = "if let Some((id, event)) = fair_queue.pop() {";
+        assert_eq!(
+            body.matches(pop).count(),
+            1,
+            "contract_handling must pop the fair queue in exactly one place"
+        );
+        let pop_open = body.find(pop).expect("counted above") + pop.len() - 1;
+        assert_follows(
+            &body,
+            pop_open,
+            "let handling_started = tokio::time::Instant::now();",
+            "handle_contract_event(",
+            "fair_queue.charge_last_popped(",
+        );
+        assert_follows(
+            &body,
+            pop_open,
+            "let first_new_deferral = deferral_ctx.next_deferral_id;",
+            "handle_contract_event(",
+            "deferral_ctx.record_tiers_since(",
+        );
+
+        // The one resume runner: takes the recorded tier, times the resume,
+        // and charges it.
+        assert_eq!(
+            code.matches("handle_deferred_resume(").count(),
+            1,
+            "only run_charged_resume may run a deferred resume"
+        );
+        let runner = super::tests::fn_region(&code, "async fn run_charged_resume");
+        assert!(runner.contains("handle_deferred_resume("));
+        let runner_open = runner.find('{').expect("a body");
+        assert_follows(
+            runner,
+            runner_open,
+            "let resume_started = now();",
+            "handle_deferred_resume(",
+            "fair_queue.charge_resumed(",
+        );
+        assert_follows(
+            runner,
+            runner_open,
+            "let recorded_tier = deferral_ctx.take_tier(resume.deferral_id);",
+            "handle_deferred_resume(",
+            "fair_queue.charge_resumed(",
+        );
+
+        // Every receive from the resume channel goes to the runner, with the
+        // loop's clock and the loop's fair queue.
+        let receives = body
+            .match_indices("resume_rx.")
+            .filter(|(i, _)| {
+                !body[..*i]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| c.is_alphanumeric() || c == '_')
+            })
+            .count();
+        let runs: Vec<&str> = body
+            .match_indices("run_charged_resume(")
+            .map(|(i, _)| {
+                let call = &body[i..];
+                &call[..call.find(".await").expect("the run is awaited")]
+            })
+            .collect();
+        assert!(
+            receives >= 2,
+            "the resume drain and the idle select both receive resumes"
+        );
+        assert_eq!(
+            runs.len(),
+            receives,
+            "every resume receive site must run the resume through run_charged_resume"
+        );
+        for call in runs {
+            assert!(
+                call.contains("&mut fair_queue") && call.contains("tokio::time::Instant::now"),
+                "a resume must be charged to the loop's queue on the loop's clock: {call}"
+            );
+        }
+
+        // Delegate notifications, park resumes and lane units: one runner
+        // each, which charges the delegate's key, and every call to it on the
+        // loop's clock. Notifications and park resumes have no other caller;
+        // lane units also run nested inside other charged delegate work.
+        for (runner_sig, handler, start, min_calls, sole_caller) in [
+            (
+                "async fn run_charged_delegate_notification",
+                "handle_delegate_notification(",
+                "let notification_started = now();",
+                2,
+                true,
+            ),
+            (
+                "async fn run_charged_delegate_resume",
+                "handle_delegate_resume(",
+                "let resume_started = now();",
+                3,
+                true,
+            ),
+            (
+                "async fn run_charged_lane_unit",
+                "run_lane_unit(",
+                "let unit_started = now();",
+                1,
+                false,
+            ),
+        ] {
+            if sole_caller {
+                assert_eq!(
+                    code.matches(handler).count(),
+                    1,
+                    "only `{runner_sig}` may call `{handler}`"
+                );
+            }
+            let runner = super::tests::fn_region(&code, runner_sig);
+            assert!(runner.contains(handler), "`{runner_sig}` runs `{handler}`");
+            let open = runner.find('{').expect("a body");
+            assert_follows(runner, open, start, handler, "fair_queue.charge_delegate(");
+            let name = runner_sig.trim_start_matches("async fn ");
+            let calls: Vec<&str> = code
+                .match_indices(&format!("{name}("))
+                .map(|(i, _)| {
+                    let call = &code[i..];
+                    &call[..call.find(".await").expect("the run is awaited")]
+                })
+                .collect();
+            assert!(
+                calls.len() >= min_calls,
+                "expected every on-loop site to call `{name}`, found {}",
+                calls.len()
+            );
+            for call in calls {
+                assert!(
+                    call.contains("fair_queue") && call.contains("tokio::time::Instant::now"),
+                    "delegate work must be charged to the loop's queue on the loop's clock: {call}"
+                );
+            }
+        }
+
+        // Every function that runs contract or delegate code on the loop,
+        // found transitively from the executor calls that run it: the loop
+        // body and the TTL sweep may call one only through a charging helper,
+        // or as a path charged elsewhere (`handle_contract_event`, the popped
+        // event, exactly once and inside the pop block) or exempt
+        // (`run_lifecycle`, bounded by its own per-iteration limit).
+        //
+        // A call to a helper is `name(` or a turbofish `name::<`, preceded by
+        // a word boundary that is not a `.` (so a helper named `get` would
+        // not match every `.get(`), or by `self.`. A call to an executor
+        // entry is `.name(` or `ContractExecutor::name(`. The scan stops at
+        // the charging helpers: a function that calls one is charged by it,
+        // so a wrapper around a `run_charged_*` call is not flagged. Not
+        // seen: a call through a macro (`macro_rules!` bodies are attributed
+        // to the preceding function), a `use ... as` alias or a function
+        // pointer, a helper method called on a receiver other than `self`
+        // (`ctx.helper(`), executor entries called as `Self::name(`,
+        // `T::name(` or `<_ as ContractExecutor>::name(`, and executor calls
+        // from files other than this one.
+        let calls_in = |region: &str, name: &str| -> Vec<usize> {
+            [format!("{name}("), format!("{name}::<")]
+                .iter()
+                .flat_map(|needle| {
+                    region
+                        .match_indices(needle.as_str())
+                        .map(|(idx, _)| idx)
+                        .collect::<Vec<_>>()
+                })
+                .filter(|&idx| {
+                    let before = &region[..idx];
+                    let at_boundary = !before
+                        .chars()
+                        .next_back()
+                        .is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '.');
+                    let self_call = before.ends_with("self.")
+                        && !before[..before.len() - "self.".len()]
+                            .chars()
+                            .next_back()
+                            .is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '.');
+                    (at_boundary || self_call) && !before.ends_with("fn ")
+                })
+                .collect()
+        };
+        let executor_calls_in = |region: &str, name: &str| -> Vec<usize> {
+            [format!(".{name}("), format!("ContractExecutor::{name}(")]
+                .iter()
+                .flat_map(|needle| {
+                    region
+                        .match_indices(needle.as_str())
+                        .map(|(idx, _)| idx)
+                        .collect::<Vec<_>>()
+                })
+                .collect()
+        };
+        let executor_entries = [
+            "upsert_contract_state",
+            "upsert_contract_state_deferrable",
+            "summarize_contract_state",
+            "get_contract_state_delta",
+            "execute_delegate_request",
+            "execute_delegate_hop",
+        ];
+        let charging_helpers = [
+            "run_charged_resume",
+            "run_charged_delegate_notification",
+            "run_charged_delegate_resume",
+            "run_charged_lane_unit",
+        ];
+        let mut runs_wasm: std::collections::BTreeSet<&str> = executor_entries
+            .into_iter()
+            .flat_map(|entry| {
+                executor_calls_in(&code, entry)
+                    .into_iter()
+                    .map(|idx| super::tests::enclosing_fn(&code, idx))
+                    .collect::<Vec<_>>()
+            })
+            .filter(|owner| !owner.is_empty())
+            .collect();
+        loop {
+            let before = runs_wasm.len();
+            for name in runs_wasm.clone() {
+                if charging_helpers.contains(&name) {
+                    continue;
+                }
+                for idx in calls_in(&code, name) {
+                    let owner = super::tests::enclosing_fn(&code, idx);
+                    if !owner.is_empty() && owner != name {
+                        runs_wasm.insert(owner);
+                    }
+                }
+            }
+            if runs_wasm.len() == before {
+                break;
+            }
+        }
+        for expected in [
+            "handle_delegate_with_contract_requests",
+            "handle_delegate_notification",
+            "handle_delegate_resume",
+            "handle_deferred_resume",
+            "run_lane_unit",
+            "handle_contract_event",
+            "contract_handling",
+        ]
+        .into_iter()
+        .chain(charging_helpers)
+        {
+            assert!(
+                runs_wasm.contains(expected),
+                "the scan must find that `{expected}` runs contract or delegate code: \
+                 {runs_wasm:?}"
+            );
+        }
+        assert_eq!(
+            calls_in(&body, "handle_contract_event").len(),
+            1,
+            "contract_handling must run handle_contract_event once, for the popped event"
+        );
+        let pop_block = &body[pop_open..super::tests::end_of_block(&body, pop_open)];
+        assert_eq!(
+            calls_in(pop_block, "handle_contract_event").len(),
+            1,
+            "handle_contract_event must run inside the pop block, where it is charged"
+        );
+        let allowed: Vec<&str> = charging_helpers
+            .into_iter()
+            .chain(["handle_contract_event", "run_lifecycle"])
+            .collect();
+        for (region_sig, region) in [
+            ("pub(crate) async fn contract_handling", body.as_str()),
+            (
+                "async fn sweep_expired_parks",
+                super::tests::fn_region(&code, "async fn sweep_expired_parks"),
+            ),
+        ] {
+            for entry in executor_entries {
+                assert!(
+                    executor_calls_in(region, entry).is_empty(),
+                    "`{region_sig}` calls `{entry}` directly, without a charging helper"
+                );
+            }
+            for name in &runs_wasm {
+                for _ in calls_in(region, name) {
+                    assert!(
+                        allowed.contains(name),
+                        "`{region_sig}` calls `{name}`, which runs contract or delegate \
+                         code, without a charging helper"
+                    );
+                }
+            }
+        }
+    }
+
     /// #5554: the loop must not block in the `select!` while it is still
     /// holding delegate resumes.
     ///
@@ -16669,6 +17406,7 @@ mod hol_4391_tests {
             &mut handler,
             &mut park_ctx,
             &prompter,
+            &mut fair_queue::FairEventQueue::new(),
             &mut rx,
             &mut buffered,
             past_due,
@@ -16784,6 +17522,7 @@ mod hol_4391_tests {
             &mut handler,
             &mut park_ctx,
             &prompter,
+            &mut fair_queue::FairEventQueue::new(),
             &mut rx,
             &mut buffered,
             past_due,
@@ -16889,6 +17628,7 @@ mod hol_4391_tests {
             &mut handler,
             &mut park_ctx,
             &prompter,
+            &mut fair_queue::FairEventQueue::new(),
             &mut rx,
             &mut buffered,
             past_due,
@@ -16915,6 +17655,7 @@ mod hol_4391_tests {
             &mut handler,
             &mut park_ctx,
             &prompter,
+            &mut fair_queue::FairEventQueue::new(),
             &mut rx,
             &mut buffered,
             past_due,

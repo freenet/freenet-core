@@ -253,6 +253,14 @@ stops sustained ClientLocal load from indefinitely starving NetworkRelay and
 Background. BACKGROUND_STARVATION_FLOOR stops sustained NetworkRelay load (the
 tier remote peers feed) from indefinitely starving Background. Both are
 backstops only: tag each send site with the class it belongs to.
+
+Within a tier the queue shares the loop's TIME, not turns: the loop charges the
+wall time it spent on each event to the event's key (contract, delegate, or the
+shared no-identity key), and pop() serves the key with the least time charged.
+Resumed deferrals are charged to their contract, and delegate notifications,
+park resumes and delegate-lane units to their delegate. Lifecycle runs are bounded by their own
+per-iteration limit and are not charged. Any new path that runs contract or
+delegate WASM on the loop must be charged too (see contracts.md).
 ```
 
 **Outbound GET response budget.** A streamed GET response

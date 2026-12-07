@@ -1,5 +1,6 @@
 ---
 paths:
+  - "crates/core/src/contract.rs"
   - "crates/core/src/contract/**"
   - "crates/core/src/wasm_runtime/**"
 ---
@@ -837,6 +838,34 @@ DON'T: Allow unbounded related contract chains
 WHY: DoS via deep dependency graphs
 LIMIT: Maximum depth and total contracts fetched
 ```
+
+## Contract-loop time accounting
+
+All contract validate/update/summarize work, and delegate runs, execute on the
+single `contract_handling` loop. Within a priority tier the fair queue
+(`contract/fair_queue.rs`) shares the loop's wall time between keys, so every
+path that runs contract or delegate WASM on the loop must charge the time it
+took to the right key:
+
+- a popped event: `charge_last_popped`, right after `handle_contract_event`;
+- a resumed deferral: through `run_charged_resume` (`charge_resumed`);
+- a delegate notification, park resume or delegate-lane unit: through
+  `run_charged_delegate_notification` / `run_charged_delegate_resume` /
+  `run_charged_lane_unit` (`charge_delegate`, in the tier the delegate's
+  requests are admitted at unless the caller knows the request's tier).
+  These paths run ahead of `pop`, capped by count per iteration, so the
+  charge does not slow them; it delays the delegate's later queued requests.
+  Notification debt grows with the delegate's notification rate and delays
+  only that delegate's later client requests. This is accepted because the
+  notification paths are capped by count per iteration.
+
+Lifecycle runs are bounded by their own per-iteration limit and are not
+charged; an export resume runs no contract or delegate code. A new on-loop path must be charged the same way; the pin
+`the_loop_charges_each_events_handling_time_to_the_fair_queue` finds every
+function that reaches an executor contract or delegate entry point (stopping
+at the charging helpers, so a wrapper around one is fine) and fails if the
+loop calls one without a charging helper. It does not see calls through a
+macro, a `use ... as` alias or a function pointer.
 
 ## Documentation
 
