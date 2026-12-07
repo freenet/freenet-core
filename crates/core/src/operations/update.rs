@@ -951,7 +951,7 @@ pub(crate) async fn update_contract(
             ..
         }) => state,
         Ok(other) => {
-            tracing::trace!(?other, %key, "Unexpected get response while preparing update summary");
+            tracing::trace!(%other, %key, "Unexpected get response while preparing update summary");
             None
         }
         Err(err) => {
@@ -1135,7 +1135,7 @@ pub(crate) async fn update_contract(
         }
         Err(err) => Err(err.into()),
         Ok(other) => {
-            tracing::error!(event = ?other, contract = %key, phase = "error", "Unexpected event from contract handler during update");
+            tracing::error!(event = %other, contract = %key, phase = "error", "Unexpected event from contract handler during update");
             Err(OpError::UnexpectedOpState)
         }
     }

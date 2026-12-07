@@ -727,9 +727,11 @@ impl Executor<Runtime> {
             | ClientRequest::NodeQueries(_)
             | ClientRequest::Close
             | _) => {
+                // Display, not Debug: `Authenticate` carries a token and
+                // `StreamChunk` carries payload bytes (#6601).
                 tracing::warn!(
                     client = %id,
-                    request = ?other,
+                    request = %other,
                     "unsupported client request"
                 );
                 Err(ExecutorError::other(anyhow::anyhow!("not supported")))
@@ -862,12 +864,10 @@ impl Executor<Runtime> {
                 }
                 .into())
             }
-            other => {
-                tracing::warn!(
-                    client = %cli_id,
-                    request = ?other,
-                    "unsupported contract request"
-                );
+            _ => {
+                // Only a future `ContractRequest` variant reaches this arm, and
+                // its contents are unknown, so log none of them (#6601).
+                tracing::warn!(client = %cli_id, "unsupported contract request");
                 Err(ExecutorError::other(anyhow::anyhow!("not supported")))
             }
         };

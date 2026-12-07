@@ -4909,7 +4909,7 @@ impl<T: TimeSource + Sync> InterestManager<T> {
             Ok(other) => {
                 tracing::warn!(
                     contract = %key,
-                    response = ?other,
+                    response = %other,
                     "Unexpected response to GetSummaryQuery"
                 );
                 None
@@ -4968,7 +4968,7 @@ impl<T: TimeSource + Sync> InterestManager<T> {
             Ok(other) => {
                 tracing::warn!(
                     contract = %key,
-                    response = ?other,
+                    response = %other,
                     "Unexpected response to GetQuery (state size)"
                 );
                 None
@@ -5275,7 +5275,7 @@ impl<T: TimeSource + Sync> InterestManager<T> {
             Ok(other) => {
                 tracing::warn!(
                     contract = %key,
-                    response = ?other,
+                    response = %other,
                     "Unexpected response to GetDeltaQuery (staleness probe)"
                 );
                 None
