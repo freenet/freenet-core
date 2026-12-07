@@ -3482,7 +3482,8 @@ mod tests {
     }
 
     /// Over `max_connections`, `adjust_topology`'s fallback drop takes the
-    /// lossy peer and counts it.
+    /// lossy peer and counts it; when the peer it takes anyway is the lossy
+    /// one, it is not counted.
     #[test_log::test]
     fn the_over_max_drop_prefers_a_lossy_peer_and_counts_it() {
         let _nn_guard = NnLatticeOverrideGuard;
@@ -3506,6 +3507,21 @@ mod tests {
             | TopologyAdjustment::NoChange) => panic!("expected the over-max drop, got {other:?}"),
         }
         assert_eq!(lossy_victims(&quality), 1);
+
+        // The peer the drop takes anyway is the lossy one: dropped, not
+        // counted, since the preference changed nothing.
+        let clean_addr = clean.socket_addr().expect("an address");
+        let quality = std::sync::Arc::new(crate::ring::link_quality::LinkQuality::new());
+        let mut tm = loss_manager(5, 8);
+        tm.set_link_quality(quality.clone());
+        tm.set_lossy_peers(vec![clean_addr]);
+        match tm.adjust_topology(&nb, &Some(my_loc), Instant::now(), 10) {
+            TopologyAdjustment::RemoveConnections(peers) => assert_eq!(peers, vec![clean]),
+            other @ (TopologyAdjustment::AddConnections(_)
+            | TopologyAdjustment::SwapConnection { .. }
+            | TopologyAdjustment::NoChange) => panic!("expected the over-max drop, got {other:?}"),
+        }
+        assert_eq!(lossy_victims(&quality), 0);
     }
 
     /// The over-max fallback drop takes a persistently lossy peer ahead of a

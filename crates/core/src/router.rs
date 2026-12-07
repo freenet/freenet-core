@@ -1873,17 +1873,29 @@ const ISOTONIC_FALLBACK_ENV: &str = "FREENET_ROUTING_FALLBACK_ISOTONIC";
 const LOSS_PRICING_ENV: &str = "FREENET_ROUTING_LOSS_PRICING";
 
 /// Whether a `FREENET_ROUTING_LOSS_PRICING` value leaves loss pricing on. On by
-/// default: only an explicit negative (`0`, `false`, `no`, `off`, empty)
-/// turns it off, and an unrecognised value leaves it on (with a warning).
+/// default: only an explicit negative (`0`, `false`, `no`, `off`) turns it
+/// off, and an unrecognised value leaves it on (with a warning).
 fn loss_pricing_on(flag: RoutingFlag) -> bool {
     flag != RoutingFlag::Off
+}
+
+/// Parse `FREENET_ROUTING_LOSS_PRICING`. As [`parse_routing_flag`], except
+/// that an empty value is unset: the other switches default off, so empty
+/// reading as off is harmless for them, but here off is not the default, and
+/// a blank `Environment=FREENET_ROUTING_LOSS_PRICING=` line must not switch
+/// pricing off.
+fn parse_loss_pricing_flag(value: Option<&std::ffi::OsStr>) -> RoutingFlag {
+    match value {
+        Some(value) if value.to_str().is_some_and(|v| v.trim().is_empty()) => RoutingFlag::Unset,
+        _ => parse_routing_flag(value),
+    }
 }
 
 /// Whether the operator left loss pricing on. Read once per process.
 pub(crate) fn loss_pricing_env_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| {
-        loss_pricing_on(parse_routing_flag(
+        loss_pricing_on(parse_loss_pricing_flag(
             std::env::var_os(LOSS_PRICING_ENV).as_deref(),
         ))
     })
@@ -2018,7 +2030,7 @@ fn routing_flag_warnings(
         RoutingFlag::Unset | RoutingFlag::Off => {}
     }
     let loss = var(LOSS_PRICING_ENV);
-    match parse_routing_flag(loss.as_deref()) {
+    match parse_loss_pricing_flag(loss.as_deref()) {
         RoutingFlag::Off => warnings.push((
             LOSS_PRICING_ENV,
             format!(
@@ -8202,6 +8214,32 @@ mod tests {
     /// callers do not control the exact location — they generate a pool and
     /// measure distances to a chosen target. `seed` in [0, 65535] (16 bits)
     /// keeps the octets in range.
+    /// A target 45% of the way from the lowest ring location in `pool` to the
+    /// next one up, so the second closest peer to it is less than twice as
+    /// far as the closest:
+    /// the most the capped unitless charge can move a lossy peer past
+    /// (LOSS_COST_UNITLESS_CAP). Asserts that geometry, so a layout that
+    /// breaks it (a peer across the 0/1 wrap, say) fails here, not as a
+    /// confusing ranking assertion.
+    fn target_where_the_cap_can_move_the_closest(pool: &[PeerKeyLocation]) -> Location {
+        let mut ring: Vec<f64> = pool
+            .iter()
+            .map(|p| p.location().unwrap().as_f64())
+            .collect();
+        ring.sort_by(f64::total_cmp);
+        let target = Location::new(ring[0] + 0.45 * (ring[1] - ring[0]));
+        let mut distances: Vec<f64> = pool
+            .iter()
+            .map(|p| target.distance(p.location().unwrap()).as_f64())
+            .collect();
+        distances.sort_by(f64::total_cmp);
+        assert!(
+            distances[1] < 2.0 * distances[0],
+            "the second closest is not within 2x: {distances:?}"
+        );
+        target
+    }
+
     fn peer_in_subnet(seed: u32) -> PeerKeyLocation {
         use crate::transport::TransportKeypair;
         use std::net::SocketAddr;
@@ -11621,7 +11659,7 @@ mod tests {
     fn below_the_gate_a_lossy_closest_peer_goes_behind_a_clean_one() {
         let _seed = GlobalRng::seed_guard(0x6643_2055);
         let pool: Vec<PeerKeyLocation> = (0..20).map(|i| peer_in_subnet(300 + i)).collect();
-        let target = Location::random();
+        let target = target_where_the_cap_can_move_the_closest(&pool);
         let mut by_distance = pool.clone();
         by_distance.sort_by(|a, b| {
             target
@@ -11666,15 +11704,7 @@ mod tests {
     fn the_loss_pricing_switch_restores_the_loss_blind_order_and_is_recorded() {
         let _seed = GlobalRng::seed_guard(0x6643_3055);
         let pool: Vec<PeerKeyLocation> = (0..8).map(|i| peer_in_subnet(500 + i)).collect();
-        // A target 40% of the way between two ring neighbours, so the closest
-        // peer has a clean one less than twice its distance away: the most
-        // the capped charge can move it past (LOSS_COST_UNITLESS_CAP).
-        let mut ring: Vec<f64> = pool
-            .iter()
-            .map(|p| p.location().unwrap().as_f64())
-            .collect();
-        ring.sort_by(f64::total_cmp);
-        let target = Location::new(ring[0] + 0.4 * (ring[1] - ring[0]));
+        let target = target_where_the_cap_can_move_the_closest(&pool);
         let closest = pool
             .iter()
             .min_by(|a, b| {
@@ -11995,15 +12025,7 @@ mod tests {
     fn decisions_count_priced_and_changed_picks() {
         let _seed = GlobalRng::seed_guard(0x6663_0004);
         let pool: Vec<PeerKeyLocation> = (0..12).map(|i| peer_in_subnet(1200 + i)).collect();
-        // 45% of the way between two ring neighbours, so the second closest
-        // is less than twice as far as the closest: the most the capped
-        // charge can move a lossy peer past (LOSS_COST_UNITLESS_CAP).
-        let mut ring: Vec<f64> = pool
-            .iter()
-            .map(|p| p.location().unwrap().as_f64())
-            .collect();
-        ring.sort_by(f64::total_cmp);
-        let target = Location::new(ring[0] + 0.45 * (ring[1] - ring[0]));
+        let target = target_where_the_cap_can_move_the_closest(&pool);
         let distance = |peer: &PeerKeyLocation| target.distance(peer.location().unwrap()).as_f64();
         let mut by_distance = pool.clone();
         by_distance.sort_by(|a, b| distance(a).total_cmp(&distance(b)));
@@ -12047,15 +12069,17 @@ mod tests {
         assert_eq!(gated(last), (1, 0), "the last pick is lossy: unchanged");
     }
 
-    /// `FREENET_ROUTING_LOSS_PRICING`: on unless set to an explicit negative;
-    /// off and an unrecognised value both warn.
+    /// `FREENET_ROUTING_LOSS_PRICING`: on unless set to an explicit negative
+    /// (empty is unset); off and an unrecognised value both warn.
     #[test]
     fn the_loss_pricing_env_switch_defaults_on_and_warns() {
-        let flag = |value: Option<&str>| parse_routing_flag(value.map(std::ffi::OsStr::new));
+        let flag = |value: Option<&str>| parse_loss_pricing_flag(value.map(std::ffi::OsStr::new));
         assert!(loss_pricing_on(flag(None)));
         assert!(loss_pricing_on(flag(Some("1"))));
         assert!(loss_pricing_on(flag(Some("ture"))), "unrecognised stays on");
-        for off in ["0", "false", "no", "off", ""] {
+        assert!(loss_pricing_on(flag(Some(""))), "empty is unset, so on");
+        assert!(loss_pricing_on(flag(Some("  "))), "blank is unset, so on");
+        for off in ["0", "false", "no", "off", " OFF "] {
             assert!(!loss_pricing_on(flag(Some(off))), "{off:?}");
         }
         let warnings = |value: &'static str| {
@@ -12064,6 +12088,7 @@ mod tests {
             })
         };
         assert!(warnings("1").is_empty());
+        assert!(warnings("").is_empty());
         for value in ["0", "ture"] {
             let warned = warnings(value);
             assert_eq!(warned.len(), 1, "{value}");

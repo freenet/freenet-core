@@ -44,14 +44,17 @@
 //! ticks that lost packets would keep the clean ones and bias the estimate
 //! low on exactly the jittery paths this module is for.
 //!
-//! At most [`MAX_QUEUE_EXCLUDED_SHARE`] of a path's recent ticks (counted with
-//! the same half-life as its packets) are left out; past that a queued tick
-//! counts. On Wi-Fi, cellular or satellite paths, and on any path whose
+//! At most [`MAX_QUEUE_EXCLUDED_SHARE`] of a path's recent packets (decayed
+//! with the same half-life as the estimate) are left out; past that a queued
+//! tick counts. The share is of packets, not ticks: a peer whose transfers
+//! are queued and lossy while its idle keepalive ticks are clean would
+//! otherwise have every transfer tick left out under a cap on ticks. On Wi-Fi, cellular or satellite paths, and on any path whose
 //! jitter exceeds half its base round trip, loss and a raised round trip come
 //! together, and so would a peer that delays acknowledgements while dropping
 //! packets. Without the cap the filter would remove every lossy tick on such
 //! a path and the estimate would stay at the prior. With it at least half of
-//! the queued ticks count, so loss that always comes with a queue still
+//! the packets count, so on a path whose traffic is mostly queued most of
+//! the queued packets count, and loss that always comes with a queue still
 //! shows, at the cost of counting some loss our own sending caused on a path
 //! that is queued most of the time.
 //!
@@ -193,8 +196,8 @@ pub(crate) const QUEUE_RTT_MULTIPLE: f64 = 1.5;
 /// path does not read as a queue.
 pub(crate) const QUEUE_RTT_MARGIN: Duration = Duration::from_millis(5);
 
-/// The largest share of a path's recent ticks the queue filter may leave out
-/// (module docs, "Loss our own sending caused").
+/// The largest share of a path's recent packets the queue filter may leave
+/// out (module docs, "Loss our own sending caused").
 pub(crate) const MAX_QUEUE_EXCLUDED_SHARE: f64 = 0.5;
 
 /// When at least this share of measured links is lossy, the loss is taken to
@@ -268,11 +271,11 @@ struct Entry {
     rtt: Duration,
     /// The least smoothed round trip seen; zero before the first.
     min_rtt: Duration,
-    /// Ticks that sent packets, and those of them the queue filter left out,
-    /// both decayed like `sent`: the filter's cap
-    /// ([`MAX_QUEUE_EXCLUDED_SHARE`]).
-    ticks: f64,
-    excluded_ticks: f64,
+    /// Packets reported, and those of them the queue filter left out, both
+    /// decayed like `sent` (which counts only the packets kept): the filter's
+    /// cap ([`MAX_QUEUE_EXCLUDED_SHARE`]).
+    reported: f64,
+    excluded: f64,
     lossy_since_nanos: Option<u64>,
     lossy_observed_nanos: u64,
     lossy_intervals: u32,
@@ -285,10 +288,18 @@ impl Entry {
         (PRIOR_PACKETS * NEUTRAL_LOSS + self.lost) / (PRIOR_PACKETS + self.sent)
     }
 
-    fn view(&self) -> PeerLoss {
+    /// The estimate as of `now_nanos`: the evidence decayed for the time since
+    /// the last sample, as the next sample would decay it.
+    fn view_at(&self, now_nanos: u64) -> PeerLoss {
+        let keep = decay_factor(now_nanos.saturating_sub(self.updated_nanos));
+        let aged = Entry {
+            sent: self.sent * keep,
+            lost: self.lost * keep,
+            ..*self
+        };
         PeerLoss {
-            loss: self.posterior(),
-            evidence: self.sent,
+            loss: aged.posterior(),
+            evidence: aged.sent,
             rtt: self.rtt,
             lossy_since_nanos: self.lossy_since_nanos,
             lossy_observed: Duration::from_nanos(self.lossy_observed_nanos),
@@ -350,6 +361,11 @@ pub(crate) struct LinkQuality {
     peers: DashMap<SocketAddr, Entry>,
     /// The most entries kept ([`TRACKED_PEERS_PER_CONNECTION`]).
     cap: usize,
+    /// The latest sample time seen on any path, in the transport's clock. An
+    /// entry is aged to it when read, so one whose path stopped reporting
+    /// (closed, or the peer moved to the legacy transport) fades with the
+    /// same half-life instead of keeping its last estimate for ever.
+    latest_nanos: AtomicU64,
     pub(crate) decisions: LossDecisionCounters,
 }
 
@@ -367,6 +383,7 @@ impl LinkQuality {
             cap: max_connections
                 .saturating_mul(TRACKED_PEERS_PER_CONNECTION)
                 .max(MIN_TRACKED_PEERS),
+            latest_nanos: AtomicU64::new(0),
             decisions: LossDecisionCounters::default(),
         }
     }
@@ -382,6 +399,7 @@ impl LinkQuality {
         rtt: Duration,
         now_nanos: u64,
     ) {
+        self.latest_nanos.fetch_max(now_nanos, Ordering::Relaxed);
         if !self.peers.contains_key(&remote) && self.peers.len() >= self.cap {
             self.evict_oldest();
         }
@@ -390,8 +408,8 @@ impl LinkQuality {
             lost: 0.0,
             rtt,
             min_rtt: Duration::ZERO,
-            ticks: 0.0,
-            excluded_ticks: 0.0,
+            reported: 0.0,
+            excluded: 0.0,
             lossy_since_nanos: None,
             lossy_observed_nanos: 0,
             lossy_intervals: 0,
@@ -403,17 +421,14 @@ impl LinkQuality {
         // with its last tick) neither decays nor adds observed time.
         let elapsed = now_nanos.saturating_sub(entry.updated_nanos);
         let keep = decay_factor(elapsed);
-        entry.ticks *= keep;
-        entry.excluded_ticks *= keep;
+        entry.reported = entry.reported * keep + sent as f64;
+        entry.excluded *= keep;
         let exclude = sent > 0
             && entry.queued(rtt)
-            && entry.excluded_ticks + 1.0 <= MAX_QUEUE_EXCLUDED_SHARE * (entry.ticks + 1.0);
+            && entry.excluded + sent as f64 <= MAX_QUEUE_EXCLUDED_SHARE * entry.reported;
         entry.note_rtt(rtt);
-        if sent > 0 {
-            entry.ticks += 1.0;
-        }
         let (sent, lost) = if exclude {
-            entry.excluded_ticks += 1.0;
+            entry.excluded += sent as f64;
             self.decisions
                 .queue_ticks_excluded
                 .fetch_add(1, Ordering::Relaxed);
@@ -491,9 +506,11 @@ impl LinkQuality {
         );
     }
 
-    /// The estimate for `peer`, if any packet to it was measured.
+    /// The estimate for `peer`, if any packet to it was measured, aged to the
+    /// latest sample on any path (`latest_nanos`).
     pub(crate) fn peer(&self, peer: &SocketAddr) -> Option<PeerLoss> {
-        self.peers.get(peer).map(|entry| entry.view())
+        let latest = self.latest_nanos.load(Ordering::Relaxed);
+        self.peers.get(peer).map(|entry| entry.view_at(latest))
     }
 
     /// The estimate the router prices: only with at least
@@ -1047,10 +1064,11 @@ mod tests {
             }
             quality.peer(&addr(1)).unwrap().lossy_intervals
         };
-        let floor = MIN_WINDOW_TICK_LOSSES;
-        assert_eq!(windows(MIN_WINDOW_TICK_PACKETS - 1, floor), 1);
-        assert_eq!(windows(MIN_WINDOW_TICK_PACKETS, floor - 1), 1);
-        assert_eq!(windows(MIN_WINDOW_TICK_PACKETS, floor), 4);
+        // Literal values: a test reading the constants would follow a change
+        // to them and pass.
+        assert_eq!(windows(99, 3), 1);
+        assert_eq!(windows(100, 2), 1);
+        assert_eq!(windows(100, 3), 4);
     }
 
     /// The persistence a link accumulated over the lossy line counts as soon
@@ -1217,6 +1235,97 @@ mod tests {
         );
         let loss = quality.peer(&peer).unwrap();
         assert!(loss.loss > LOSSY_ENTER, "{loss:?}");
+    }
+
+    /// The cap is on packets, not ticks: a peer whose transfer ticks (one in
+    /// three) are queued and lose 3% while its keepalive ticks between them
+    /// are clean still reads lossy. Under a cap on ticks every transfer tick
+    /// would be left out and the estimate would stay at the prior.
+    #[test]
+    fn queued_lossy_transfers_between_clean_keepalives_are_not_hidden() {
+        let quality = LinkQuality::new();
+        let peer = addr(1);
+        record_steady(&quality, peer, 0, 0, 20 * SEC);
+        let mut at = 22 * SEC;
+        let mut tick = 0u64;
+        while at <= 3_600 * SEC {
+            if tick % 3 == 0 {
+                quality.record(peer, 500, 15, Duration::from_millis(150), at);
+            } else {
+                quality.record(peer, 5, 0, Duration::from_millis(50), at);
+            }
+            at += 2 * SEC;
+            tick += 1;
+        }
+        let loss = quality.peer(&peer).unwrap();
+        assert!(loss.loss > LOSSY_ENTER, "{loss:?}");
+    }
+
+    /// An entry whose path stops reporting (closed, or the peer moved to the
+    /// legacy transport) is aged to the latest sample on any other path: its
+    /// evidence fades with the half-life, so after a couple of hours it is
+    /// neither priced nor judged, while the paths still reporting are.
+    #[test]
+    fn an_entry_whose_path_stopped_reporting_fades() {
+        let quality = LinkQuality::new();
+        let gone = addr(1);
+        let others: Vec<SocketAddr> = (2..=6).map(addr).collect();
+        record_steady(&quality, gone, 30, 0, 600 * SEC);
+        for link in &others {
+            record_steady(&quality, *link, 2, 0, 600 * SEC);
+        }
+        let mut links = vec![gone];
+        links.extend(&others);
+        assert!(quality.priced(&gone).is_some());
+        assert_eq!(quality.view(&links).lossy, vec![gone]);
+        // Two hours more on the other paths only.
+        for link in &others {
+            record_steady(&quality, *link, 2, 602 * SEC, 7_800 * SEC);
+        }
+        let aged = quality.peer(&gone).unwrap();
+        assert!(aged.evidence < MIN_EVIDENCE_PACKETS, "{aged:?}");
+        assert!(quality.priced(&gone).is_none());
+        let view = quality.view(&links);
+        assert!(view.measured.iter().all(|(a, _)| *a != gone));
+        assert!(view.persistently_lossy().is_empty());
+        assert_eq!(view.below_bar, 1);
+        // The others are still measured: only the silent entry faded.
+        assert_eq!(view.measured.len(), others.len());
+    }
+
+    /// Every counter and view field reaches its own snapshot field.
+    #[test]
+    fn the_snapshot_carries_each_counter_in_its_own_field() {
+        let quality = LinkQuality::new();
+        let d = &quality.decisions;
+        d.lossy_victims.store(11, Ordering::Relaxed);
+        d.queue_ticks_excluded.store(12, Ordering::Relaxed);
+        d.evicted.store(13, Ordering::Relaxed);
+        d.priced_decisions.store(14, Ordering::Relaxed);
+        d.loss_changed_picks.store(15, Ordering::Relaxed);
+        let links: Vec<SocketAddr> = (1..=6).map(addr).collect();
+        let until = 2 * PERSISTENCE.as_nanos() as u64;
+        record_steady(&quality, links[0], 60, 0, until);
+        for link in &links[1..5] {
+            record_steady(&quality, *link, 2, 0, until);
+        }
+        // One link under the evidence bar.
+        quality.record(links[5], 400, 0, Duration::from_millis(50), until);
+        let view = quality.view(&links);
+        let mut snapshot = crate::router::Router::new(&[]).snapshot();
+        quality.fill_snapshot(&view, &mut snapshot);
+        assert_eq!(snapshot.link_loss_victims_total, Some(11));
+        assert_eq!(snapshot.link_loss_queue_ticks_excluded_total, Some(12));
+        assert_eq!(snapshot.link_loss_evicted_total, Some(13));
+        assert_eq!(snapshot.link_loss_priced_decisions_total, Some(14));
+        assert_eq!(snapshot.link_loss_changed_picks_total, Some(15));
+        assert_eq!(snapshot.link_loss_measured_links, Some(5));
+        assert_eq!(snapshot.link_loss_below_bar_links, Some(1));
+        assert_eq!(snapshot.link_loss_lossy_links, Some(1));
+        assert_eq!(snapshot.link_loss_persistently_lossy_links, Some(1));
+        assert_eq!(snapshot.link_loss_common_mode, Some(0));
+        assert_eq!(snapshot.link_loss_links_ge_5pct, Some(1));
+        assert_eq!(snapshot.link_loss_links_lt_0_5pct, Some(4));
     }
 
     #[test]
