@@ -190,6 +190,7 @@ async fn udp_transport_config_reaches_the_listener_by_name() {
             quic_policy: None,
             advertised_version_override: Some(override_version),
             task_registrar: None,
+            link_quality: None,
         },
         None,
         None,

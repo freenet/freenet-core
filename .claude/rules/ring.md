@@ -257,6 +257,8 @@ The ISOTONIC estimators (isotonic_estimator.rs) REMAIN, in four routing roles
     (has_sufficient_routing_events reads the failure estimator's window)
   - below the gate, the "prefer untried peers" order: a peer with an entry in
     the failure estimator's per-peer EWMA map sorts after one without
+    (within each group, by distance scaled by 1 + the peer's packet-loss
+    cost, below)
   - the fallback for a TIMING stage without a hierarchical curve yet (timing
     stages need 30 samples; the failure stage is warm long before the gate
     opens), with the transfer-speed floor below
@@ -267,6 +269,68 @@ The ISOTONIC estimators (isotonic_estimator.rs) REMAIN, in four routing roles
     the reliability tile and request tabs, which count the failure window);
     and ConnectForwardEstimator (CONNECT) is an IsotonicEstimator of its own
 Do not remove them without replacing every role.
+
+PACKET LOSS (ring/link_quality.rs, #6663) is priced into routing on top of
+the estimators. Each QUIC path's 2 s PathReport records its sent and lost
+packets and smoothed RTT per peer into the node's LinkQuality table (keyed by
+the peer's socket address, sized 16 entries per max_connections, at least
+256; a Beta posterior with a 500-packet prior at 0.2% and a 15 min
+half-life; a tick whose RTT is at least 1.5x the path's minimum plus 5 ms is
+left out whether or not it lost packets, but never more than half of the
+path's recent packets, so loss that always comes with a raised RTT (Wi-Fi,
+cellular) still shows; that minimum is never forgotten, as for the
+transport's loss gate; it cannot tell self-caused queue loss from loss
+that comes with a raised RTT for other reasons, so it hides such loss on a path less than half
+queued and counts part of a large transfer's own loss on a quiet path (see
+link_quality.rs module docs); after an excluded tick, the next counted
+tick's losses beyond its own sends are not counted; the maintenance tick
+decays every entry with no sample since its last pass
+(`LinkQuality::age_idle`, ring clock), so one whose path stopped reporting
+fades with the half-life, and evicts by that ring time; transport timestamps
+of different paths are never compared; a sample more than 10 s behind its own
+entry's last is a restarted path clock, which clears that entry's verdict and
+re-anchors it). Router::loss_cost adds, never excludes:
+  - charged only above 2x the node's baseline (the median loss over its
+    measured links, set by the maintenance tick via set_loss_baseline) and
+    only with >= 1000 packets of evidence (LinkQuality::priced), so a peer
+    measured clean costs exactly what an unmeasured one does
+  - size from the Cubic loss-limited throughput thr(p) (RFC 8312 average
+    window): with a learned speed v, S/min(v,thr(p)) - S/min(v,thr(p_ref))
+    seconds on the SAME mean size S the transfer term uses (so S/v plus the
+    charge never rises with v), uncapped; without one, the extra transfer
+    time over p_ref on max(S, 64 KiB) divided by the response time (or RTT),
+    capped at 1 (LOSS_COST_UNITLESS_CAP)
+  - so routing ranks by `t + transfer + 3*t*p + loss_cost` past the gate,
+    `3*p + loss_cost` without timing (loss weighs at most a third of a
+    certain failure), and by distance * (1 + loss_cost) below the gate (a
+    lossy peer goes behind clean peers at most 2x as far, never farther:
+    GET and SUBSCRIBE have no strictly-closer filter, so an uncapped charge
+    could route away from the contract's closest host). Past the gate no
+    cost term is bounded by distance: the cost has no distance term, so
+    loss, like response time and failure, can rank a farther peer first.
+    link_loss_changed_picks_total counts every pick the charge changed,
+    farther or not
+  - counted per recorded decision: link_loss_priced_decisions_total (some
+    candidate charged) and link_loss_changed_picks_total (the charge changed
+    the first pick); link_loss_below_bar_links counts links measured but not
+    yet at 1000 packets, so "no loss" can be told from "not enough evidence"
+  - FREENET_ROUTING_LOSS_PRICING=0 switches routing's and topology's use of
+    loss off (default on, fail-safe parse, WARN at startup when off or
+    unrecognised); the table is still filled and reported
+Topology reads the same table (LossView): links lossy for 10 min of observed
+time (gaps over 10 s not counted) with losses in >= 3 distinct 2-minute
+windows (a tick counts only from 100 packets sent and 3 lost; the windows
+are forgotten once the latest is 10 min old), over 1% (exit 0.6%) and
+over 2x the baseline, are preferred as the victim of a drop or swap topology
+makes for its own reasons (never a protected nearest-neighbour edge). Loss
+alone never starts a replacement: one aimed at the lossy peer's location
+would usually reconnect to that same peer. link_loss_victims_total counts
+only the choices the preference changed. With half or more of the measured
+links lossy, or fewer than 4 measured, the loss is taken as this node's own
+link and no link is preferred. A link with no sample for 10 min of ring
+time (plus up to one maintenance tick) has no verdict. Windows count only
+in order (a late sample stamped in an earlier window adds none). Eviction
+from the table is by ring time without a sample, then least evidence.
 
 WHEN touching the router:
   → router/golden_replay.rs pins routing decisions bit for bit to the last
@@ -363,11 +427,14 @@ WHEN touching the router:
     keep in mind: an offline tool CANNOT reproduce the router's order among
     candidates that all clamp, because the unbounded value is recorded
     nowhere; and recomputing expected_total_time from the recorded
-    failure_probability reproduces it only to within the slope.
+    failure_probability reproduces it only to within the slope, and only for
+    a peer with no packet-loss charge (loss_cost is in expected_total_time
+    but is not in the recorded prediction, the dataset or telemetry).
   → Do NOT write that a contract-level change "cannot change which peer is
     picked". A quantity common to every candidate cannot reorder the
     candidates' failure PROBABILITIES, but routing ranks by
-    `t + transfer + 3*t*p`, so a common change of `d` moves candidate i's cost
+    `t + transfer + 3*t*p` (plus a per-peer `loss_cost`, which a contract
+    term does not touch), so a common change of `d` moves candidate i's cost
     by `3*t_i*d`, which differs across candidates whose response times differ.
     See hierarchical.rs, "Contract term", and
     a_shared_contract_effect_reweights_peers_that_differ_in_response_time.

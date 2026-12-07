@@ -6071,6 +6071,7 @@ impl Scripted {
             initial_window: Some(super::super::tests::TEST_WINDOW),
             rate_limit: Default::default(),
             hello_version: None,
+            link_quality: None,
         };
         let (a_keys, b_keys) = (TransportKeypair::new(), TransportKeypair::new());
         let mut tasks = Vec::new();

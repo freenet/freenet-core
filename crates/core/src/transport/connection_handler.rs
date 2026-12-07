@@ -299,6 +299,7 @@ pub async fn create_connection_handler<S: Socket>(
             quic_policy: None,
             advertised_version_override: None,
             task_registrar: None,
+            link_quality: None,
         },
     )
     .await
@@ -325,6 +326,10 @@ pub(crate) struct UdpTransportConfig {
     /// QUIC endpoint settings when `transport-quic` is on, `None` (no
     /// endpoint, no QUIC ingress) when it is off. See `transport::quic`.
     pub(crate) quic: Option<super::quic::QuicSettings>,
+    /// Where the QUIC paths record per-peer packet counts for routing
+    /// (`ring::link_quality`); the node passes its ring's table. `None` (tools
+    /// and tests) records nothing.
+    pub(crate) link_quality: Option<Arc<crate::ring::link_quality::LinkQuality>>,
     /// What the node's upgrade policy reads from its configuration. Without it,
     /// or without [`Self::task_registrar`], the node never upgrades a session,
     /// whatever `quic` says, as for tools and tests that open only an endpoint.
@@ -424,6 +429,7 @@ pub(super) async fn bind_udp_listener<S: Socket>(
             hello_version: config
                 .advertised_version_override
                 .map(version_cmp::encode_version),
+            link_quality: config.link_quality.clone(),
             rate_limit: super::quic::config::QuicRateLimit::new(
                 config.bandwidth_limit,
                 config.global_bandwidth.clone(),
@@ -1424,6 +1430,8 @@ impl<S: Socket> OutboundConnectionHandler<S> {
             legacy_responder_override,
             // Used by `bind_udp_listener`, which built `quic_endpoint` from it.
             quic: _,
+            // Likewise: it went into the endpoint's settings.
+            link_quality: _,
             quic_policy,
             advertised_version_override,
             task_registrar,

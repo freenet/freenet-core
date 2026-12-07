@@ -666,6 +666,10 @@ pub(crate) struct QuicSettings {
     /// `UdpTransportConfig::advertised_version_override`, so a simulated node
     /// emulating an older release advertises that release on QUIC as on UDP.
     pub hello_version: Option<[u8; 8]>,
+    /// Where each path records its packet counts per peer for routing
+    /// (`ring::link_quality`). Set by the transport when it binds, from
+    /// `UdpTransportConfig::link_quality`; `None` records nothing.
+    pub link_quality: Option<std::sync::Arc<crate::ring::link_quality::LinkQuality>>,
 }
 
 impl QuicSettings {

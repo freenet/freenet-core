@@ -45,6 +45,14 @@ filter = "test(/non_settling_contract_is_bounded_by_merge_budget/)"
 slow-timeout = { period = "300s", terminate-after = 2 }
 retries = 0
 
+# Loss-priced routing A/B (#6663): each test runs the same 13-node simulation
+# twice (pricing on, then off) and compares them, so it cannot be split. About
+# 110 s alone on nova, 213 s with the full lib suite running beside it, which
+# is too close to the default 240 s kill.
+[[profile.ci.overrides]]
+filter = "test(loss_priced_routing_avoids_lossy_peers)"
+slow-timeout = { period = "300s", terminate-after = 2 }
+
 # #5814 degree-creep model: two arms of a 1000-peer topology model over 3h of
 # virtual time, on parallel threads. Measured ~55s wall-clock locally; give it
 # headroom on a contended runner.

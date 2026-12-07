@@ -499,10 +499,11 @@ pub(crate) fn run_turmoil_on_virtual_time(
 /// config set with `with_fault_injection` after `SimNetwork::new` applies. It
 /// DROPS a packet whose source or destination is a crashed node (counted in
 /// `stats.messages_dropped_crash`), one blocked by an active partition
-/// (`stats.messages_dropped_partition`), or one lost to `message_loss_rate`
-/// (`stats.messages_dropped_loss`). The loss draw uses the injector's own
-/// seeded RNG and is made only when the rate is above zero, so a network with
-/// no loss configured keeps its exact trajectory. A packet that passes every
+/// (`stats.messages_dropped_partition`), one lost to `message_loss_rate`
+/// (`stats.messages_dropped_loss`), or one lost to either end's own lossy link
+/// (`node_loss_rates`, `stats.messages_dropped_node_loss`). The loss draws use
+/// the injector's own seeded RNG and are made only when a rate applies, so a
+/// network with no loss configured keeps its exact trajectory. A packet that passes every
 /// drop rule (including the QUIC rules below) is delayed by a latency drawn
 /// from `latency_range` (counted in `stats.messages_queued` and
 /// `stats.total_latency_nanos`), drawn from the same RNG and only when a
@@ -543,6 +544,11 @@ fn fault_injection_delivery_decision(
         // `should_drop_message` draws only when the rate is above zero.
         if inj.config.should_drop_message(&inj.rng) {
             inj.stats.messages_dropped_loss += 1;
+            return PacketDeliveryDecision::Drop;
+        }
+        // Per-node loss draws only when either end has a rate.
+        if inj.config.should_drop_for_node_loss(&from, &to, &inj.rng) {
+            inj.stats.messages_dropped_node_loss += 1;
             return PacketDeliveryDecision::Drop;
         }
         if !inj.config.quic_datagram_drops.is_empty() || !inj.quic_datagram_cuts.is_empty() {
@@ -8046,6 +8052,7 @@ impl Drop for SimNetwork {
                 dropped_partition = stats.messages_dropped_partition,
                 dropped_loss = stats.messages_dropped_loss,
                 dropped_quic_datagram = stats.messages_dropped_quic_datagram,
+                dropped_node_loss = stats.messages_dropped_node_loss,
                 delayed_by_latency = stats.messages_queued,
                 mean_latency_ms = stats.average_latency().as_millis(),
                 "Simulation fault injection totals"
@@ -9877,6 +9884,94 @@ mod tests {
         );
         assert!((stats.loss_ratio() - 0.2).abs() < 0.03);
         assert_eq!(run(7).0, pattern, "the same seed gives the same drops");
+    }
+
+    /// `node_loss_rates` drops datagrams from or to a lossy node at its rate,
+    /// both directions, counted in `messages_dropped_node_loss`; a pair of
+    /// clean nodes loses nothing and draws nothing, so its decisions do not
+    /// shift the RNG the lossy pair draws from. Reproducible per seed.
+    #[test]
+    fn fault_injection_delivery_decision_applies_per_node_loss() {
+        use crate::node::network_bridge::{FaultInjectorState, set_fault_injector};
+        use crate::simulation::{FaultConfig, VirtualTime};
+        use crate::transport::in_memory_socket::PacketDeliveryDecision;
+        use std::sync::{Arc, Mutex};
+
+        const NETWORK: &str = "fault-decision-node-loss";
+        const SENT: u64 = 10_000;
+        let lossy: SocketAddr = "127.0.0.1:20021".parse().unwrap();
+        let clean_a: SocketAddr = "127.0.0.1:20022".parse().unwrap();
+        let clean_b: SocketAddr = "127.0.0.1:20023".parse().unwrap();
+
+        // `interleave_clean`: send a clean-pair datagram before each lossy
+        // one, to show the clean pair draws nothing from the shared RNG.
+        let run = |seed: u64, interleave_clean: bool| {
+            let config = FaultConfig::builder().node_loss_rate(lossy, 0.1).build();
+            let state = FaultInjectorState::new(config, seed).with_virtual_time(VirtualTime::new());
+            let injector = Arc::new(Mutex::new(state));
+            set_fault_injector(NETWORK, Some(injector.clone()));
+            let drop = |from, to| {
+                matches!(
+                    fault_injection_delivery_decision(NETWORK, from, to, &[0x02]),
+                    PacketDeliveryDecision::Drop
+                )
+            };
+            let mut clean_dropped = 0u64;
+            let pattern: Vec<bool> = (0..SENT)
+                .map(|i| {
+                    if interleave_clean && drop(clean_a, clean_b) {
+                        clean_dropped += 1;
+                    }
+                    // Alternate directions: the node loses both ways.
+                    if i % 2 == 0 {
+                        drop(lossy, clean_a)
+                    } else {
+                        drop(clean_b, lossy)
+                    }
+                })
+                .collect();
+            set_fault_injector(NETWORK, None);
+            let stats = injector.lock().unwrap().stats.clone();
+            (pattern, clean_dropped, stats)
+        };
+
+        let (pattern, clean_dropped, stats) = run(7, false);
+        assert_eq!(clean_dropped, 0);
+        let dropped = pattern.iter().filter(|d| **d).count() as u64;
+        let (out, inbound) =
+            pattern
+                .iter()
+                .enumerate()
+                .fold((0, 0), |(o, n), (i, d)| match (*d, i % 2 == 0) {
+                    (true, true) => (o + 1, n),
+                    (true, false) => (o, n + 1),
+                    (false, _) => (o, n),
+                });
+        assert_eq!(stats.messages_sent, SENT);
+        assert_eq!(stats.messages_dropped_node_loss, dropped);
+        assert_eq!(stats.messages_dropped_loss, 0, "no network-wide loss set");
+        assert_eq!(stats.total_dropped(), dropped);
+        // 10% of 10_000 is 1000, deviation 30; each direction is 500 of 5000,
+        // deviation about 21.
+        assert!((850..=1150).contains(&dropped), "{dropped} of {SENT}");
+        assert!((400..=600).contains(&out), "from the lossy node: {out}");
+        assert!(
+            (400..=600).contains(&inbound),
+            "to the lossy node: {inbound}"
+        );
+
+        let (interleaved, clean_dropped, stats) = run(7, true);
+        assert_eq!(clean_dropped, 0, "a clean pair loses nothing");
+        assert_eq!(stats.messages_sent, 2 * SENT);
+        assert_eq!(
+            interleaved, pattern,
+            "a clean pair draws nothing, so the lossy pair's drops are unchanged"
+        );
+        assert_eq!(
+            run(7, false).0,
+            pattern,
+            "the same seed gives the same drops"
+        );
     }
 
     /// `latency_range` delays every delivered datagram by a latency drawn from

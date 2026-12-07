@@ -1852,6 +1852,7 @@ impl P2pConnManager {
                 ack_version_floor_override: self.ack_version_floor_override,
                 legacy_responder_override: None,
                 quic: self.quic.settings.clone(),
+                link_quality: Some(op_manager.ring.link_quality.clone()),
                 quic_policy: Some(self.quic_policy),
                 advertised_version_override: self.advertised_version_override,
                 task_registrar: Some(self.task_registrar.clone()),

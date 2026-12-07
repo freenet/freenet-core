@@ -127,6 +127,7 @@ fn run_with<F, Fut>(
             VERSION,
             PathClock::Virtual(time.clone()),
             None,
+            None,
             rate_limit,
             RouteNote::default(),
         );

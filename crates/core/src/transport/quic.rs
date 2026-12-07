@@ -251,6 +251,9 @@ pub(crate) struct EndpointCore {
     /// The node's buffer budget, from which each data path's windows are set
     /// (`budget`).
     buffer_budget: Arc<budget::QuicBudget>,
+    /// Where each path records its per-peer packet counts for routing
+    /// (`QuicSettings::link_quality`).
+    link_quality: Option<Arc<crate::ring::link_quality::LinkQuality>>,
     /// Admission of native joins from sources nobody named, set on a gateway
     /// by [`QuicEndpoint::enable_gateway_admission`] (on for gateways since the
     /// floor release: see [`admission::GATEWAY_NATIVE_ADMISSION`]).
@@ -514,6 +517,11 @@ impl EndpointCore {
         &self.buffer_budget
     }
 
+    /// Where the node's paths record their per-peer packet counts.
+    pub(crate) fn link_quality(&self) -> Option<&Arc<crate::ring::link_quality::LinkQuality>> {
+        self.link_quality.as_ref()
+    }
+
     /// Connection pollers this endpoint's socket built outside
     /// `socket::with_poller_holds`: their cap holds go into a record nobody
     /// reads. Expected 0 (freenet-quinn 0.11.13 builds one elsewhere only on a
@@ -762,6 +770,7 @@ impl QuicEndpoint {
                 // Set by the closure, which ran: `endpoint` is built.
                 cap_holds: cap_holds.expect("the QUIC socket's cap holds"),
                 buffer_budget,
+                link_quality: settings.link_quality.clone(),
                 admission: Arc::default(),
                 joiner_cap: Arc::default(),
                 hello_version: settings

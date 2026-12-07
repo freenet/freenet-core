@@ -167,6 +167,7 @@ pub(crate) use hosting::{disk_available_bytes, disk_directory_size_bytes};
 pub(crate) mod applied_payloads;
 pub(crate) mod contract_merge_budget;
 pub mod interest;
+pub(crate) mod link_quality;
 mod live_tx;
 mod location;
 pub(crate) mod merge_backoff;
@@ -348,6 +349,10 @@ pub(crate) struct Ring {
     pub max_hops_to_live: usize,
     pub connection_manager: ConnectionManager,
     pub router: Arc<RwLock<Router>>,
+    /// Per-peer packet loss measured on this node's QUIC paths
+    /// ([`link_quality`]). The transport writes it; the router prices it and
+    /// topology maintenance prefers persistently lossy links as victims.
+    pub link_quality: Arc<link_quality::LinkQuality>,
     /// Route failure labels fed to the router, by the attempt outcome that
     /// produced them (#5657). Diagnostics only.
     route_failure_causes: RouteFailureCauseCounts,
@@ -819,11 +824,21 @@ impl Ring {
         // `InstantTimeSrc`, which reads tokio's clock (so they advance under a
         // paused tokio runtime, but do NOT follow a hosting-only time override),
         // and its peer tables are sized from this node's own `max_connections`.
-        let router = Arc::new(RwLock::new(
-            Router::new(&[])
-                .with_time_source(time_source.clone())
-                .with_max_connections(max_connections),
+        // This node's per-peer packet loss: written by its QUIC paths (the
+        // transport takes this handle when it opens), read by the router's
+        // cost and by topology maintenance.
+        let link_quality = Arc::new(link_quality::LinkQuality::for_max_connections(
+            max_connections,
         ));
+        let mut router = Router::new(&[])
+            .with_time_source(time_source.clone())
+            .with_max_connections(max_connections);
+        router.set_link_quality(link_quality.clone());
+        connection_manager
+            .topology_manager
+            .write()
+            .set_link_quality(link_quality.clone());
+        let router = Arc::new(RwLock::new(router));
         crate::node::network_status::set_router(router.clone());
         let hosting_manager = hosting::HostingManager::with_time_source(
             config.config.max_hosting_storage,
@@ -853,6 +868,7 @@ impl Ring {
         let ring = Ring {
             max_hops_to_live,
             router,
+            link_quality,
             route_failure_causes: RouteFailureCauseCounts::default(),
             timeout_label_window: parking_lot::Mutex::new(TimeoutLabelWindow::default()),
             connection_manager,
@@ -2291,6 +2307,19 @@ impl Ring {
                 );
                 snapshot.put_underconnected_forward_total =
                     Some(crate::operations::relay_admission::put_underconnected_forward_total());
+            }
+
+            // Packet loss on this node's links (`link_quality`).
+            {
+                let links: Vec<std::net::SocketAddr> = ring
+                    .connection_manager
+                    .get_connections_by_location()
+                    .values()
+                    .flatten()
+                    .filter_map(|conn| conn.location.socket_addr())
+                    .collect();
+                ring.link_quality
+                    .fill_snapshot(&ring.link_quality.view(&links), &mut snapshot);
             }
 
             // Connect-event emission counters (firehose-retirement precursor).
@@ -6977,6 +7006,13 @@ impl Ring {
                 // length, not the 1s floor. See feed_peer_bandwidth_to_meter.
                 prev_bandwidth_tick,
             );
+            apply_link_loss(
+                &self.link_quality,
+                &self.router,
+                &self.connection_manager.topology_manager,
+                &peers,
+                bandwidth_tick_now.saturating_duration_since(prev_bandwidth_tick),
+            );
             prev_bandwidth_tick = bandwidth_tick_now;
 
             let adjustment = self
@@ -7741,6 +7777,235 @@ pub mod put_cost_pick_hook {
         by_dist
             .get(window.min(by_dist.len()).checked_sub(1)?)
             .copied()
+    }
+}
+
+/// One maintenance tick's packet-loss step (`link_quality`), run just before
+/// `adjust_topology`: the router prices a peer's loss above the node's own
+/// baseline, and topology prefers persistently lossy links as the victim of a
+/// drop or swap it makes for its own reasons, unless most links are lossy
+/// (the node's own link), when it prefers none.
+fn apply_link_loss(
+    link_quality: &link_quality::LinkQuality,
+    router: &RwLock<Router>,
+    topology: &RwLock<crate::topology::TopologyManager>,
+    peers: &BTreeMap<Location, Vec<Connection>>,
+    elapsed: Duration,
+) {
+    link_quality.age_idle(elapsed);
+    let links: Vec<std::net::SocketAddr> = peers
+        .values()
+        .flatten()
+        .filter_map(|conn| conn.location.socket_addr())
+        .collect();
+    let view = link_quality.view(&links);
+    router.write().set_loss_baseline(view.baseline);
+    let lossy = if link_quality::loss_pricing_enabled() {
+        view.persistently_lossy()
+    } else {
+        Vec::new()
+    };
+    topology.write().set_lossy_peers(lossy);
+}
+
+#[cfg(test)]
+mod link_loss_tick_tests {
+    //! The maintenance tick's loss wiring end to end: measured loss
+    //! (`LinkQuality`) through [`apply_link_loss`] into what topology and the
+    //! router are handed, as the tick runs it, over an hour of ticks.
+    use super::*;
+    use crate::topology::{Limits, TopologyManager, rate::Rate};
+    use std::time::Duration;
+
+    const SEC: u64 = 1_000_000_000;
+
+    /// The maintenance loop hands `apply_link_loss` the ring time since its
+    /// previous pass, read before that pass's timestamp is replaced. Read
+    /// after, it would always be zero and no idle entry would ever fade, with
+    /// every behavioural test green (they pass a fixed interval).
+    #[test]
+    fn the_maintenance_loop_passes_the_time_since_its_previous_pass() {
+        let src = include_str!("ring.rs");
+        let tests_at = src.find("mod link_loss_tick_tests").unwrap();
+        let start = src
+            .find("    async fn connection_maintenance(")
+            .expect("connection_maintenance moved");
+        assert!(start < tests_at, "matched inside the test module");
+        let len = src[start..].find("\n    }\n").expect("no end of fn");
+        let body = &src[start..start + len];
+        let at_statement = |needle: &str| {
+            body.match_indices(needle)
+                .map(|(i, _)| i)
+                .find(|i| {
+                    let line = body[..*i].rfind('\n').map_or(0, |n| n + 1);
+                    body[line..*i].trim().is_empty()
+                })
+                .unwrap_or_else(|| panic!("`{needle}` is not at statement position"))
+        };
+        let call = at_statement("apply_link_loss(");
+        let call_text = &body[call..call + body[call..].find(");").unwrap()];
+        assert!(
+            call_text.contains("bandwidth_tick_now.saturating_duration_since(prev_bandwidth_tick)"),
+            "{call_text}"
+        );
+        let replaced = at_statement("prev_bandwidth_tick = bandwidth_tick_now;");
+        assert!(
+            call < replaced,
+            "the previous pass's time is replaced before it is read"
+        );
+        // Nothing else writes or shadows it before the call: only its
+        // initial `let mut`. Comment lines are skipped; any `=`, `op=` or
+        // type annotation after the name, or a `&mut` borrow of it, is a
+        // write.
+        let writes: Vec<&str> = body[..call]
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.starts_with("//"))
+            .filter(|line| {
+                line.match_indices("prev_bandwidth_tick").any(|(i, name)| {
+                    let rest = line[i + name.len()..].trim_start();
+                    let borrowed_mut = line[..i].trim_end().ends_with("&mut");
+                    rest.starts_with('=') && !rest.starts_with("==")
+                        || rest.starts_with(':')
+                        || borrowed_mut
+                        || ["+=", "-=", "*=", "/="]
+                            .iter()
+                            .any(|op| rest.starts_with(op))
+                })
+            })
+            .collect();
+        assert_eq!(writes.len(), 1, "{writes:?}");
+        assert!(
+            writes[0].starts_with("let mut prev_bandwidth_tick"),
+            "{writes:?}"
+        );
+    }
+
+    /// `n` connections around `my_loc`, the per-side nearest close in and
+    /// the rest farther out, nearest first.
+    fn ring_of(my_loc: Location, n: usize) -> BTreeMap<Location, Vec<Connection>> {
+        const OFFSETS: [f64; 10] = [
+            0.01, -0.01, 0.03, -0.04, 0.08, -0.12, 0.17, -0.22, 0.3, -0.41,
+        ];
+        OFFSETS[..n]
+            .iter()
+            .map(|offset| {
+                (
+                    Location::new_rounded(my_loc.as_f64() + offset),
+                    vec![Connection::new(PeerKeyLocation::random())],
+                )
+            })
+            .collect()
+    }
+
+    /// Run `hours` of 60 s maintenance ticks over `n` links, the `lossy`
+    /// farthest of them losing 4%, 8%, 12% and so on (mixed rates, so with
+    /// half of them lossy the median does not hide the worst) and the rest
+    /// 0.2%, or every link at 4% with `uniform`, the transport reporting every
+    /// 2 s in between. Returns what the tick handed topology (worst first),
+    /// the baseline it handed the router, and the links farthest first.
+    fn run(
+        n: usize,
+        lossy: usize,
+        uniform: bool,
+        hours: u64,
+    ) -> (Vec<std::net::SocketAddr>, f64, Vec<std::net::SocketAddr>) {
+        let my_loc = Location::new(0.5);
+        let peers = ring_of(my_loc, n);
+        let far_first: Vec<std::net::SocketAddr> = {
+            let mut by_distance: Vec<(f64, std::net::SocketAddr)> = peers
+                .iter()
+                .flat_map(|(loc, conns)| {
+                    conns.iter().filter_map(move |conn| {
+                        conn.location
+                            .socket_addr()
+                            .map(|addr| (my_loc.distance(*loc).as_f64(), addr))
+                    })
+                })
+                .collect();
+            by_distance.sort_by(|a, b| b.0.total_cmp(&a.0));
+            by_distance.into_iter().map(|(_, addr)| addr).collect()
+        };
+        assert_eq!(far_first.len(), n);
+        let quality = Arc::new(link_quality::LinkQuality::new());
+        let router = RwLock::new(Router::new(&[]));
+        let mut manager = TopologyManager::new(Limits {
+            max_upstream_bandwidth: Rate::new_per_second(1_000_000.0),
+            max_downstream_bandwidth: Rate::new_per_second(1_000_000.0),
+            min_connections: 2,
+            max_connections: 64,
+        });
+        manager.set_link_quality(quality.clone());
+        let topology = RwLock::new(manager);
+        let mut now = 0u64;
+        for _ in 0..(hours * 60) {
+            for _ in 0..30 {
+                for addr in &far_first {
+                    let lost = match far_first[..lossy].iter().position(|a| a == addr) {
+                        _ if uniform => 20,
+                        Some(i) => 20 + 20 * i as u64,
+                        None => 1,
+                    };
+                    quality.record(*addr, 500, lost, Duration::from_millis(50), now);
+                }
+                now += 2 * SEC;
+            }
+            apply_link_loss(
+                &quality,
+                &router,
+                &topology,
+                &peers,
+                Duration::from_secs(60),
+            );
+        }
+        let handed = topology.read().lossy_peers_for_test().to_vec();
+        let baseline = router.read().loss_baseline_for_test();
+        (handed, baseline, far_first)
+    }
+
+    /// Every link lossy at the same rate (this node's own access link): the
+    /// tick hands topology no lossy link, and hands the router that loss as
+    /// the baseline, so routing charges none of it.
+    #[test]
+    fn all_links_lossy_hands_topology_nothing_and_sets_the_baseline() {
+        let (handed, baseline, _) = run(10, 10, true, 1);
+        assert!(handed.is_empty());
+        assert!(
+            (0.03..0.05).contains(&baseline),
+            "the baseline is the links' own loss: {baseline}"
+        );
+    }
+
+    /// Exactly half the links lossy is common mode: nothing is handed over.
+    /// One fewer is not, and the lossy links are handed over worst first.
+    #[test]
+    fn exactly_half_lossy_hands_nothing_and_one_fewer_hands_them_worst_first() {
+        let (handed, _, _) = run(10, 5, false, 1);
+        assert!(handed.is_empty(), "5 of 10 lossy: {handed:?}");
+        let (handed, _, far_first) = run(10, 4, false, 1);
+        let mut worst_first = far_first[..4].to_vec();
+        worst_first.reverse();
+        assert_eq!(handed, worst_first, "4 of 10 lossy, worst first");
+    }
+
+    /// Three measured links are too few to tell this node's own link from a
+    /// lossy peer: nothing is handed over. Four are enough.
+    #[test]
+    fn three_links_hand_nothing_and_four_do() {
+        let (handed, _, _) = run(3, 1, false, 1);
+        assert!(handed.is_empty(), "3 links");
+        let (handed, _, far_first) = run(4, 1, false, 1);
+        assert_eq!(handed, vec![far_first[0]], "4 links");
+    }
+
+    /// With loss pricing switched off the tick hands topology nothing, and
+    /// still reports the baseline.
+    #[test]
+    fn pricing_off_hands_topology_nothing() {
+        let _off = link_quality::disable_loss_pricing();
+        let (handed, baseline, _) = run(10, 4, false, 1);
+        assert!(handed.is_empty());
+        assert!(baseline >= link_quality::NEUTRAL_LOSS);
     }
 }
 

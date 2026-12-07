@@ -144,6 +144,19 @@ pub(crate) struct TopologyManager {
     /// Must be updated when new neighbors are discovered.
     cached_density_map: CachedDensityMap,
     connection_acquisition_strategy: ConnectionAcquisitionStrategy,
+    /// Connections that have been lossy for a while (`ring::link_quality`),
+    /// worst first, set by the maintenance loop before each `adjust_topology`.
+    /// Preferred as the victim when a drop or swap happens for its own
+    /// reasons; loss alone never starts one. Empty when most of the node's
+    /// links are lossy, since the loss is then its own link.
+    ///
+    /// A replacement started for loss alone is deliberately not done: it
+    /// would aim at the lossy peer's own location, the CONNECT would usually
+    /// end at that same peer, and the peer would be replaced again on every
+    /// interval. Routing already steers traffic off it (`Router::loss_cost`).
+    lossy_peers: Vec<std::net::SocketAddr>,
+    /// Where the loss decisions are counted (telemetry).
+    link_quality: Option<std::sync::Arc<crate::ring::link_quality::LinkQuality>>,
 }
 
 impl TopologyManager {
@@ -169,6 +182,45 @@ impl TopologyManager {
                 OUTBOUND_REQUEST_COUNTER_WINDOW_SIZE,
             ),
             connection_acquisition_strategy: ConnectionAcquisitionStrategy::Fast,
+            lossy_peers: Vec::new(),
+            link_quality: None,
+        }
+    }
+
+    /// Count loss decisions in `quality`'s counters.
+    pub(crate) fn set_link_quality(
+        &mut self,
+        quality: std::sync::Arc<crate::ring::link_quality::LinkQuality>,
+    ) {
+        self.link_quality = Some(quality);
+    }
+
+    /// The connections that are persistently lossy now, worst first
+    /// (`LossView::persistently_lossy`: empty when the loss is the node's
+    /// own).
+    pub(crate) fn set_lossy_peers(&mut self, lossy: Vec<std::net::SocketAddr>) {
+        self.lossy_peers = lossy;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn lossy_peers_for_test(&self) -> &[std::net::SocketAddr] {
+        &self.lossy_peers
+    }
+
+    fn is_lossy(&self, peer: &PeerKeyLocation) -> bool {
+        is_lossy(&self.lossy_peers, peer)
+    }
+
+    /// Count a victim choice the lossy preference changed: `chosen` is lossy
+    /// and is not the peer `unpreferred` (the choice without the preference).
+    fn count_lossy_victim(&self, chosen: &PeerKeyLocation, unpreferred: Option<&PeerKeyLocation>) {
+        if self.is_lossy(chosen) && unpreferred != Some(chosen) {
+            if let Some(quality) = &self.link_quality {
+                quality
+                    .decisions
+                    .lossy_victims
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
         }
     }
 
@@ -640,7 +692,15 @@ impl TopologyManager {
                     self.nn_lattice_active(),
                     neighbor_locations,
                     my_location,
+                    &self.lossy_peers,
                 ) {
+                    let unpreferred = select_fallback_peer_to_drop(
+                        self.nn_lattice_active(),
+                        neighbor_locations,
+                        my_location,
+                        &[],
+                    );
+                    self.count_lossy_victim(&peer, unpreferred.as_ref());
                     info!(
                         current_connections,
                         max_connections = self.limits.max_connections,
@@ -855,7 +915,12 @@ impl TopologyManager {
             .fold(0.0_f64, f64::max);
 
         // Pass 2: compute composite scores with normalized routing values.
-        let mut worst: Option<(PeerKeyLocation, f64)> = None;
+        // A persistently lossy peer goes first whatever its score (the guards
+        // above and below still apply to it): `(clean, score)` is the order.
+        let mut worst: Option<(PeerKeyLocation, (bool, f64))> = None;
+        // The same choice without the lossy preference, to count only the
+        // choices the preference changed.
+        let mut worst_unpreferred: Option<(PeerKeyLocation, f64)> = None;
 
         for c in &candidates {
             // Skip guaranteed lattice edges (mechanism 4).
@@ -896,24 +961,46 @@ impl TopologyManager {
                 peer = ?c.peer,
             );
 
-            if let Some((_, worst_effective_value)) = worst {
-                if effective_value < worst_effective_value {
-                    worst = Some((c.peer.clone(), effective_value));
+            if worst_unpreferred
+                .as_ref()
+                .is_none_or(|(_, v)| effective_value.total_cmp(v) == Ordering::Less)
+            {
+                worst_unpreferred = Some((c.peer.clone(), effective_value));
+            }
+            let key = (!self.is_lossy(&c.peer), effective_value);
+            if let Some((_, worst_key)) = worst {
+                if key.0.cmp(&worst_key.0).then(key.1.total_cmp(&worst_key.1)) == Ordering::Less {
+                    worst = Some((c.peer.clone(), key));
                 }
             } else {
-                worst = Some((c.peer.clone(), effective_value));
+                worst = Some((c.peer.clone(), key));
             }
         }
 
         if let Some((peer, _)) = worst {
             event!(Level::INFO, action = "Recommend peer for removal", peer = ?peer);
+            self.count_lossy_victim(&peer, worst_unpreferred.as_ref().map(|(p, _)| p));
             TopologyAdjustment::RemoveConnections(vec![peer])
         } else if !candidates.is_empty() {
             // All candidates were topology-critical, but we're under resource
             // pressure and must shed load. Fall back to least-topology-important.
             event!(Level::WARN, "All peers topology-critical, using fallback");
-            match select_fallback_peer_to_drop(nn_active, neighbor_locations, my_location) {
-                Some(peer) => TopologyAdjustment::RemoveConnections(vec![peer]),
+            match select_fallback_peer_to_drop(
+                nn_active,
+                neighbor_locations,
+                my_location,
+                &self.lossy_peers,
+            ) {
+                Some(peer) => {
+                    let unpreferred = select_fallback_peer_to_drop(
+                        nn_active,
+                        neighbor_locations,
+                        my_location,
+                        &[],
+                    );
+                    self.count_lossy_victim(&peer, unpreferred.as_ref());
+                    TopologyAdjustment::RemoveConnections(vec![peer])
+                }
                 None => TopologyAdjustment::NoChange,
             }
         } else {
@@ -1034,14 +1121,29 @@ impl TopologyManager {
                     &signed_distances,
                     peers_at_loc,
                 )?;
-                Some((peer, score))
+                // A persistently lossy peer is swapped first.
+                Some(((!self.is_lossy(&peer), score), peer))
             })
-            .min_by(|(_, a), (_, b)| a.partial_cmp(b).unwrap_or(Ordering::Equal))
-            .map(|(peer, _)| peer);
+            .collect::<Vec<_>>();
+        // The same choice without the lossy preference, to count only the
+        // choices the preference changed.
+        let unpreferred = remove
+            .iter()
+            .min_by(|((_, a), _), ((_, b), _)| a.partial_cmp(b).unwrap_or(Ordering::Equal))
+            .map(|(_, peer)| peer.clone());
+        let remove = remove
+            .into_iter()
+            .min_by(|((clean_a, a), _), ((clean_b, b), _)| {
+                clean_a
+                    .cmp(clean_b)
+                    .then(a.partial_cmp(b).unwrap_or(Ordering::Equal))
+            })
+            .map(|(_, peer)| peer);
 
         let Some(remove) = remove else {
             return TopologyAdjustment::NoChange;
         };
+        self.count_lossy_victim(&remove, unpreferred.as_ref());
 
         // Target the largest gap for the replacement connection.
         let add_location = small_world_rand::gap_target_directional(my_loc, &signed_distances);
@@ -1220,6 +1322,10 @@ fn protected_nearest_neighbors(
     protected
 }
 
+fn is_lossy(lossy: &[std::net::SocketAddr], peer: &PeerKeyLocation) -> bool {
+    !lossy.is_empty() && peer.socket_addr().is_some_and(|addr| lossy.contains(&addr))
+}
+
 /// Select the least topologically important peer to drop as a fallback.
 ///
 /// Computes the removal gap for each peer and picks the one whose removal
@@ -1229,6 +1335,7 @@ fn select_fallback_peer_to_drop(
     nn_active: bool,
     neighbor_locations: &BTreeMap<Location, Vec<Connection>>,
     my_location: &Option<Location>,
+    lossy: &[std::net::SocketAddr],
 ) -> Option<PeerKeyLocation> {
     let Some(my_loc) = my_location else {
         // No own location — fall back to arbitrary peer
@@ -1255,7 +1362,7 @@ fn select_fallback_peer_to_drop(
             .iter()
             .filter(|(loc, _)| !exclude_protected || !protected.contains(loc))
             .flat_map(|(loc, conns)| conns.iter().map(move |conn| (loc, conn)))
-            .min_by(|(loc_a, _), (loc_b, _)| {
+            .min_by(|(loc_a, conn_a), (loc_b, conn_b)| {
                 let (gap_a, _) = small_world_rand::removal_gap_directional(
                     my_loc.signed_distance(**loc_a),
                     &all_signed_distances,
@@ -1264,7 +1371,10 @@ fn select_fallback_peer_to_drop(
                     my_loc.signed_distance(**loc_b),
                     &all_signed_distances,
                 );
-                gap_a.partial_cmp(&gap_b).unwrap_or(Ordering::Equal)
+                // A persistently lossy peer goes first.
+                (!is_lossy(lossy, &conn_a.location))
+                    .cmp(&!is_lossy(lossy, &conn_b.location))
+                    .then(gap_a.partial_cmp(&gap_b).unwrap_or(Ordering::Equal))
             })
             .map(|(_, conn)| conn.location.clone())
     };
@@ -2723,7 +2833,7 @@ mod tests {
         // Pure topology-fallback test, orthogonal to the lattice: pass
         // nn_active=false so it exercises the unfiltered least-important selection
         // (its pre-lattice semantics).
-        let dropped = select_fallback_peer_to_drop(false, &neighbor_locations, &Some(my_loc));
+        let dropped = select_fallback_peer_to_drop(false, &neighbor_locations, &Some(my_loc), &[]);
         let dropped = dropped.expect("Should select a peer to drop");
 
         // The old logic would drop the most distant (far_peer).
@@ -2799,7 +2909,7 @@ mod tests {
 
         // The safety fallback must still yield a victim (never None) so the node
         // does not stay permanently over max.
-        let dropped = select_fallback_peer_to_drop(true, &nb, &Some(my_loc))
+        let dropped = select_fallback_peer_to_drop(true, &nb, &Some(my_loc), &[])
             .expect("all-protected fallback must still return a victim, not None");
         assert!(
             dropped == succ_peer || dropped == pred_peer,
@@ -2859,7 +2969,7 @@ mod tests {
             protected.contains(&succ_near) && protected.contains(&pred_near),
             "the nearest per-side edges must be the protected set: {protected:?}"
         );
-        let dropped = select_fallback_peer_to_drop(true, &nb, &Some(my_loc))
+        let dropped = select_fallback_peer_to_drop(true, &nb, &Some(my_loc), &[])
             .expect("must select a droppable peer");
         assert_ne!(
             dropped, succ_near_peer,
@@ -3123,6 +3233,319 @@ mod tests {
             matches!(adjustment, TopologyAdjustment::NoChange),
             "Should not add connections above low-usage cap, got {adjustment:?}"
         );
+    }
+
+    // ============ loss-aware replacement (`ring::link_quality`) ============
+
+    fn loss_manager(min: usize, max: usize) -> TopologyManager {
+        TopologyManager::new(Limits {
+            max_upstream_bandwidth: Rate::new_per_second(1_000_000.0),
+            max_downstream_bandwidth: Rate::new_per_second(1_000_000.0),
+            min_connections: min,
+            max_connections: max,
+        })
+    }
+
+    const RING_OFFSETS: [f64; 10] = [
+        0.01, -0.01, 0.03, -0.04, 0.08, -0.12, 0.17, -0.22, 0.3, -0.41,
+    ];
+
+    fn at(my_loc: Location, offset: f64) -> Location {
+        Location::new_rounded(my_loc.as_f64() + offset)
+    }
+
+    /// Ten connections around `my_loc` at [`RING_OFFSETS`]: the per-side
+    /// nearest at +-0.01, the rest farther out, one per location.
+    fn ring_of_ten(my_loc: Location) -> BTreeMap<Location, Vec<Connection>> {
+        RING_OFFSETS
+            .iter()
+            .map(|offset| {
+                (
+                    at(my_loc, *offset),
+                    vec![Connection::new(PeerKeyLocation::random())],
+                )
+            })
+            .collect()
+    }
+
+    fn peer_at(
+        nb: &BTreeMap<Location, Vec<Connection>>,
+        loc: Location,
+    ) -> (PeerKeyLocation, std::net::SocketAddr) {
+        let peer = nb[&loc][0].location.clone();
+        let addr = peer.socket_addr().expect("random peers have an address");
+        (peer, addr)
+    }
+
+    fn lossy_victims(quality: &crate::ring::link_quality::LinkQuality) -> u64 {
+        quality
+            .decisions
+            .lossy_victims
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Loss alone never starts a replacement. A replacement aimed at the lossy
+    /// peer's own location would usually reconnect to that same peer, and
+    /// would repeat on every interval: twelve hours of maintenance ticks with
+    /// one persistently lossy long link never yield a swap that removes it
+    /// and targets its location. (The Kleinberg swap may still pick it as its
+    /// victim, aimed at the largest gap; that is allowed.)
+    #[test_log::test]
+    fn loss_alone_starts_no_replacement_toward_the_lossy_peers_location() {
+        let _guard = crate::config::GlobalRng::seed_guard(0x6663_0001);
+        let _nn_guard = NnLatticeOverrideGuard;
+        crate::ring::set_nn_lattice_enabled(true);
+        let my_loc = Location::new(0.5);
+        let nb = ring_of_ten(my_loc);
+        let far = at(my_loc, 0.17);
+        let (lossy_peer, lossy_addr) = peer_at(&nb, far);
+        let mut tm = loss_manager(5, 64);
+        tm.set_lossy_peers(vec![lossy_addr]);
+        let t0 = Instant::now();
+        for tick in 0..(12 * 60) {
+            if let TopologyAdjustment::SwapConnection {
+                remove,
+                add_location,
+            } = tm.adjust_topology(&nb, &Some(my_loc), t0 + Duration::from_secs(60 * tick), 10)
+            {
+                assert!(
+                    !(remove == lossy_peer && add_location == far),
+                    "tick {tick}: a replacement toward the lossy peer's own location"
+                );
+            }
+        }
+    }
+
+    /// `count_lossy_victim` counts a choice only when the lossy preference
+    /// changed it: the chosen peer is lossy AND is not what the same decision
+    /// picks without the preference.
+    #[test_log::test]
+    fn a_lossy_victim_is_counted_only_when_the_preference_changed_the_choice() {
+        let quality = std::sync::Arc::new(crate::ring::link_quality::LinkQuality::new());
+        let mut tm = loss_manager(5, 64);
+        tm.set_link_quality(quality.clone());
+        let lossy = PeerKeyLocation::random();
+        let clean = PeerKeyLocation::random();
+        tm.set_lossy_peers(vec![lossy.socket_addr().expect("an address")]);
+        tm.count_lossy_victim(&lossy, Some(&lossy));
+        assert_eq!(lossy_victims(&quality), 0, "the preference changed nothing");
+        tm.count_lossy_victim(&clean, Some(&clean));
+        tm.count_lossy_victim(&clean, Some(&lossy));
+        assert_eq!(
+            lossy_victims(&quality),
+            0,
+            "a clean victim is never counted"
+        );
+        tm.count_lossy_victim(&lossy, Some(&clean));
+        assert_eq!(lossy_victims(&quality), 1);
+        tm.count_lossy_victim(&lossy, None);
+        assert_eq!(lossy_victims(&quality), 2);
+    }
+
+    /// The Kleinberg swap (`maybe_swap_connection`) takes a persistently lossy
+    /// non-protected peer as its victim ahead of the peer it would otherwise
+    /// drop, and counts it; when the lossy peer is the one it would drop
+    /// anyway, nothing is counted.
+    #[test_log::test]
+    fn the_swap_victim_prefers_a_lossy_peer() {
+        let _guard = crate::config::GlobalRng::seed_guard(0x6663_0002);
+        let _nn_guard = NnLatticeOverrideGuard;
+        crate::ring::set_nn_lattice_enabled(true);
+        let my_loc = Location::new(0.5);
+        // The clustered layout of `maybe_swap_connection_never_swaps_lattice_edge`,
+        // which reliably triggers a swap.
+        let mut nb: BTreeMap<Location, Vec<Connection>> = BTreeMap::new();
+        let mut busy = Vec::new();
+        for loc in [Location::new(0.502), Location::new(0.498)] {
+            nb.insert(loc, vec![Connection::new(PeerKeyLocation::random())]);
+        }
+        for off in [0.010_f64, 0.012, 0.014, -0.010, -0.012] {
+            let peer = PeerKeyLocation::random();
+            busy.push(peer.clone());
+            nb.entry(Location::new_rounded(my_loc.as_f64() + off))
+                .or_default()
+                .push(Connection::new(peer));
+        }
+        nb.entry(Location::new_rounded(my_loc.as_f64() + 0.0141))
+            .or_default()
+            .push(Connection::new(PeerKeyLocation::random()));
+        let n = nb.values().map(|v| v.len()).sum::<usize>();
+        let manager = |lossy: Vec<std::net::SocketAddr>| {
+            let quality = std::sync::Arc::new(crate::ring::link_quality::LinkQuality::new());
+            let mut tm = loss_manager(5, 200);
+            for peer in &busy {
+                for _ in 0..50 {
+                    tm.outbound_request_counter.record_request(peer.clone());
+                }
+            }
+            tm.set_link_quality(quality.clone());
+            tm.set_lossy_peers(lossy);
+            (tm, quality)
+        };
+        let first_swap_victim = |tm: &TopologyManager| {
+            (0..400)
+                .find_map(|_| match tm.maybe_swap_connection(&Some(my_loc), &nb, n) {
+                    TopologyAdjustment::SwapConnection { remove, .. } => Some(remove),
+                    TopologyAdjustment::AddConnections(_)
+                    | TopologyAdjustment::RemoveConnections(_)
+                    | TopologyAdjustment::NoChange => None,
+                })
+                .expect("the clustered layout triggers a swap")
+        };
+
+        let (tm, _) = manager(Vec::new());
+        let natural = first_swap_victim(&tm);
+        let target = busy
+            .iter()
+            .find(|peer| **peer != natural)
+            .expect("five busy peers")
+            .clone();
+
+        let (tm, quality) = manager(vec![target.socket_addr().expect("an address")]);
+        assert_eq!(first_swap_victim(&tm), target, "the lossy peer is swapped");
+        assert_eq!(lossy_victims(&quality), 1);
+
+        let (tm, quality) = manager(vec![natural.socket_addr().expect("an address")]);
+        assert_eq!(first_swap_victim(&tm), natural);
+        assert_eq!(
+            lossy_victims(&quality),
+            0,
+            "the preference did not change the choice"
+        );
+    }
+
+    /// The resource-pressure removal (`select_connections_to_remove`) takes a
+    /// persistently lossy non-protected peer ahead of the peer it would
+    /// otherwise remove, and counts it only then.
+    #[test_log::test]
+    fn the_pressure_removal_prefers_a_lossy_peer() {
+        let _nn_guard = NnLatticeOverrideGuard;
+        crate::ring::set_nn_lattice_enabled(true);
+        let my_loc = Location::new(0.5);
+        let peers: Vec<(Location, PeerKeyLocation)> = [0.502, 0.498, 0.520, 0.480, 0.540]
+            .into_iter()
+            .map(|loc| (Location::new(loc), PeerKeyLocation::random()))
+            .collect();
+        let mut nb: BTreeMap<Location, Vec<Connection>> = BTreeMap::new();
+        for (loc, peer) in &peers {
+            nb.entry(*loc)
+                .or_default()
+                .push(Connection::new(peer.clone()));
+        }
+        let at_time = Instant::now();
+        let remove_with = |lossy: Vec<std::net::SocketAddr>| {
+            let quality = std::sync::Arc::new(crate::ring::link_quality::LinkQuality::new());
+            let mut tm = loss_manager(5, 200);
+            tm.set_link_quality(quality.clone());
+            tm.set_lossy_peers(lossy);
+            let report_time = at_time - SOURCE_RAMP_UP_DURATION - Duration::from_secs(30);
+            for (i, (_, peer)) in peers.iter().enumerate() {
+                let src = AttributionSource::Peer(peer.clone());
+                // Distinct usage, so the choice without loss is well defined.
+                let amount = 1000.0 * (i + 1) as f64;
+                for seconds in 1..600u64 {
+                    let t = report_time - Duration::from_secs(600 - seconds);
+                    tm.meter
+                        .report(&src, ResourceType::InboundBandwidthBytes, amount, t);
+                }
+                tm.source_creation_times.insert(src, report_time);
+            }
+            let adj = tm.select_connections_to_remove(
+                &ResourceType::InboundBandwidthBytes,
+                at_time,
+                &Some(my_loc),
+                &nb,
+            );
+            let TopologyAdjustment::RemoveConnections(removed) = adj else {
+                panic!("expected a removal under resource pressure, got {adj:?}");
+            };
+            (removed[0].clone(), lossy_victims(&quality))
+        };
+        let (natural, counted) = remove_with(Vec::new());
+        assert_eq!(counted, 0);
+        let other = peers[2..]
+            .iter()
+            .map(|(_, peer)| peer)
+            .find(|peer| **peer != natural)
+            .expect("three removable peers")
+            .clone();
+        assert_eq!(
+            remove_with(vec![other.socket_addr().expect("an address")]),
+            (other, 1),
+            "the lossy peer is removed, and counted"
+        );
+        assert_eq!(
+            remove_with(vec![natural.socket_addr().expect("an address")]),
+            (natural, 0),
+            "the preference did not change the choice"
+        );
+    }
+
+    /// Over `max_connections`, `adjust_topology`'s fallback drop takes the
+    /// lossy peer and counts it; when the peer it takes anyway is the lossy
+    /// one, it is not counted.
+    #[test_log::test]
+    fn the_over_max_drop_prefers_a_lossy_peer_and_counts_it() {
+        let _nn_guard = NnLatticeOverrideGuard;
+        crate::ring::set_nn_lattice_enabled(true);
+        let my_loc = Location::new(0.5);
+        let nb = ring_of_ten(my_loc);
+        let clean = select_fallback_peer_to_drop(true, &nb, &Some(my_loc), &[]).expect("a victim");
+        let (far_peer, far) = [-0.41, 0.3]
+            .into_iter()
+            .map(|offset| peer_at(&nb, at(my_loc, offset)))
+            .find(|(peer, _)| *peer != clean)
+            .expect("two candidates, one clean choice");
+        let quality = std::sync::Arc::new(crate::ring::link_quality::LinkQuality::new());
+        let mut tm = loss_manager(5, 8);
+        tm.set_link_quality(quality.clone());
+        tm.set_lossy_peers(vec![far]);
+        match tm.adjust_topology(&nb, &Some(my_loc), Instant::now(), 10) {
+            TopologyAdjustment::RemoveConnections(peers) => assert_eq!(peers, vec![far_peer]),
+            other @ (TopologyAdjustment::AddConnections(_)
+            | TopologyAdjustment::SwapConnection { .. }
+            | TopologyAdjustment::NoChange) => panic!("expected the over-max drop, got {other:?}"),
+        }
+        assert_eq!(lossy_victims(&quality), 1);
+
+        // The peer the drop takes anyway is the lossy one: dropped, not
+        // counted, since the preference changed nothing.
+        let clean_addr = clean.socket_addr().expect("an address");
+        let quality = std::sync::Arc::new(crate::ring::link_quality::LinkQuality::new());
+        let mut tm = loss_manager(5, 8);
+        tm.set_link_quality(quality.clone());
+        tm.set_lossy_peers(vec![clean_addr]);
+        match tm.adjust_topology(&nb, &Some(my_loc), Instant::now(), 10) {
+            TopologyAdjustment::RemoveConnections(peers) => assert_eq!(peers, vec![clean]),
+            other @ (TopologyAdjustment::AddConnections(_)
+            | TopologyAdjustment::SwapConnection { .. }
+            | TopologyAdjustment::NoChange) => panic!("expected the over-max drop, got {other:?}"),
+        }
+        assert_eq!(lossy_victims(&quality), 0);
+    }
+
+    /// The over-max fallback drop takes a persistently lossy peer ahead of a
+    /// cleaner one that would leave a smaller gap, but a lossy protected edge
+    /// changes nothing.
+    #[test_log::test]
+    fn the_fallback_drop_prefers_a_lossy_peer_but_not_a_protected_one() {
+        let my_loc = Location::new(0.5);
+        let nb = ring_of_ten(my_loc);
+        let clean = select_fallback_peer_to_drop(true, &nb, &Some(my_loc), &[]).expect("a victim");
+        // A long link that the clean choice did not pick.
+        let (far_peer, far) = [-0.41, 0.3]
+            .into_iter()
+            .map(|offset| peer_at(&nb, at(my_loc, offset)))
+            .find(|(peer, _)| *peer != clean)
+            .expect("two candidates, one clean choice");
+        let lossy =
+            select_fallback_peer_to_drop(true, &nb, &Some(my_loc), &[far]).expect("a victim");
+        assert_eq!(lossy, far_peer);
+
+        let (_, nearest) = peer_at(&nb, at(my_loc, 0.01));
+        let dropped =
+            select_fallback_peer_to_drop(true, &nb, &Some(my_loc), &[nearest]).expect("a victim");
+        assert_eq!(dropped, clean, "a lossy protected edge is not preferred");
     }
 }
 

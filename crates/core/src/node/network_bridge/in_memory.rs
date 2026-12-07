@@ -40,6 +40,9 @@ pub struct NetworkStats {
     pub messages_delivered: u64,
     /// Messages dropped due to message loss rate
     pub messages_dropped_loss: u64,
+    /// Messages dropped due to one end's own lossy link
+    /// (`FaultConfig::node_loss_rates`)
+    pub messages_dropped_node_loss: u64,
     /// Messages dropped due to network partitions
     pub messages_dropped_partition: u64,
     /// Messages dropped due to crashed nodes
@@ -61,6 +64,7 @@ impl NetworkStats {
     /// Returns the total number of dropped messages.
     pub fn total_dropped(&self) -> u64 {
         self.messages_dropped_loss
+            + self.messages_dropped_node_loss
             + self.messages_dropped_partition
             + self.messages_dropped_crash
             + self.messages_dropped_quic_datagram
@@ -303,6 +307,7 @@ mod tests {
             messages_sent: 100,
             messages_delivered: 80,
             messages_dropped_loss: 10,
+            messages_dropped_node_loss: 0,
             messages_dropped_partition: 5,
             messages_dropped_crash: 5,
             messages_dropped_quic_datagram: 0,

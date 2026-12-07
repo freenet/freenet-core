@@ -454,6 +454,7 @@ Upgrade telemetry
 - `quic_churned_fallback_*` is a separate prefix so `quic_fallback_*` sums exclude it; `FALLBACK_CHURN_WINDOW` must outlast a UDP idle timeout (`the_churn_window_outlasts_a_udp_idle_timeout`).
 - Record each data count where the path decides it, into `QuicPathStats` and `QuicDataCounters` together; tests never read the global `TRANSPORT_METRICS`. No key may share a family prefix (`no_key_is_under_another_family`).
 - Shadow = total minus carried loss is recorded in one `record_path_loss` call under one lock (bug-prevention exception).
+- `PathReport::report` also feeds each tick's sent/lost packets and smoothed RTT, per peer, into the node's `ring::link_quality::LinkQuality` (`QuicSettings::link_quality`, per node, never the process-global metrics, so simulations stay separate). The final report is stamped with the last tick's time. Routing and topology read it (ring.md, "PACKET LOSS"); a change to what `PathStats` counts changes routing.
 - The dark-path rule closes ONLY data-carrying paths with no UDP session; others only count (`a_path_without_data_is_not_closed_by_a_dark_spell`).
 
 Upgrade driver (`quic/upgrade/driver.rs`)

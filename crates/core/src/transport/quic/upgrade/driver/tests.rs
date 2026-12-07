@@ -335,7 +335,8 @@ async fn data_path_with(
     let (pair, client, server) = handshake(network, on_threads, None).await;
     let time = pair.time.clone();
     let (peer, peer_inbound) = QuicPath::with_limits(client, time.clone(), peer_limits);
-    let (ours, controls) = QuicPath::with_budget(server, time.clone(), limits, budget, data, None);
+    let (ours, controls) =
+        QuicPath::with_budget(server, time.clone(), limits, budget, data, None, None);
     DataPath {
         time,
         _pair: pair,
