@@ -316,9 +316,12 @@ jobs:
       # script, so it needs the same pinned cargo-audit as the watch.
       - name: Install cargo-audit for the RustSec watch self-test
         uses: taiki-e/install-action@v2
+        timeout-minutes: 5
         with:
           tool: cargo-audit@0.23.0
+          fallback: none
       - name: Self-test RustSec watch gating
+        timeout-minutes: 5
         run: bash scripts/rustsec-watch_test.sh
 
       # #6564 hybrid release signing: the placeholder-key release refusal, and

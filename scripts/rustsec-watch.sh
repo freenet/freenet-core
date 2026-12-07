@@ -21,7 +21,7 @@
 # advisory database cannot turn the watch into a silent green.
 #
 # Env: RUSTSEC_FORK_MAP overrides the map file; RUSTSEC_TODAY overrides the
-# date (tests). Exit: 0 ok, 1 findings, 2 usage, 3 tooling/config failure.
+# date (tests); RUSTSEC_AUDIT_ARGS adds cargo-audit flags (tests). Exit: 0 ok, 1 findings, 2 usage, 3 tooling/config failure.
 set -euo pipefail
 
 mode="${1:-}"
@@ -63,7 +63,10 @@ fork_lock() {
 # other failure (no DB, parse error) fails the job.
 audit() {
   local rc=0
-  cargo audit --file "$1" --json >"$2" 2>"$2.err" || rc=$?
+  # RUSTSEC_AUDIT_ARGS: extra cargo-audit flags (the self-test passes
+  # --no-fetch after fetching the advisory database once). Unquoted on purpose.
+  # shellcheck disable=SC2086
+  cargo audit ${RUSTSEC_AUDIT_ARGS:-} --file "$1" --json >"$2" 2>"$2.err" || rc=$?
   if [ "$rc" -gt 1 ] || ! jq -e '.vulnerabilities.list' "$2" >/dev/null 2>&1; then
     cat "$2.err"; die "cargo audit failed to run on $1 (exit $rc)"
   fi

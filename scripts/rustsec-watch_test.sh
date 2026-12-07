@@ -10,6 +10,24 @@ tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 fail=0
 
+# Fetch the advisory database once, with retries, and run every case offline,
+# so a network failure is reported as one and not as a gating regression.
+fetched=0
+for attempt in 1 2 3; do
+  if cargo audit --file "$here/rustsec-watch-fixture.lock" --json >/dev/null 2>"$tmp/fetch.err" \
+     || [ "$?" -eq 1 ]; then
+    fetched=1; break
+  fi
+  echo "advisory database fetch attempt $attempt failed; retrying" >&2
+  sleep $((attempt * 10))
+done
+if [ "$fetched" -ne 1 ]; then
+  echo "FAIL - could not fetch the RustSec advisory database (network or cargo-audit problem, not a gating regression):"
+  sed 's/^/       /' "$tmp/fetch.err" | tail -10
+  exit 1
+fi
+export RUSTSEC_AUDIT_ARGS=--no-fetch
+
 pkg() { printf '[[package]]\nname = "%s"\nversion = "%s"\nsource = "registry+https://github.com/rust-lang/crates.io-index"\n\n' "$1" "$2"; }
 
 # make_repo <dir> <name> <version>: a git repo with the watch, its fixture,
