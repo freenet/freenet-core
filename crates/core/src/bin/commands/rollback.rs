@@ -25,10 +25,12 @@
 //! DEPLOY WATCH (accepted tradeoff): an OOM-kill (SIGKILL/137) of the
 //! probationary version during the probation window counts toward rollback.
 //! This is intentional — a real memory-regression OOM is exactly the kind of
-//! bad release we want to roll back. But the production peer cap is 2 GB
-//! (`MemoryMax=2G`), so a legitimately memory-heavy-but-fine release could be
-//! OOM-killed on a capped peer and rolled back. After deploying a release that
-//! changes the memory profile, watch the 2 GB-capped peers for rollback churn
+//! bad release we want to roll back. But production peers are capped by the
+//! unit's `MemoryMax` (3/4 of RAM between 2 and 4 GiB, see
+//! `service::linux::unit_memory_max`; 2 GiB on units written before that), so
+//! a legitimately memory-heavy-but-fine release could be OOM-killed on a
+//! capped peer and rolled back. After deploying a release that changes the memory
+//! profile, watch the capped peers for rollback churn
 //! and bump the cap (or fix the regression) rather than letting good releases
 //! bounce. The probation window is short (until first 60s-healthy boot), so a
 //! release that survives its first minute on a capped peer is not affected.

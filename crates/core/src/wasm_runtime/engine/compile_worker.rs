@@ -43,7 +43,8 @@
 //! once a minute while compiles go unchecked, the `compile_isolation_degraded`
 //! gauge, and a banner on the node's status page. The probe judges the node at
 //! the larger of its current memory and 1.5 GiB, so `enforce` needs a service
-//! `MemoryMax` of at least 4 GiB, or none. At runtime, a compile refused for want
+//! memory limit of about 2.34 GiB or more (1.5 GiB plus the 624 MiB worker
+//! floor within 90% of the limit), or none. At runtime, a compile refused for want
 //! of headroom raises its own gauge (`compile_isolation_refusing_for_memory`) and
 //! banner, which say that isolation is on and compiles are refused for now (cleared
 //! by the next grant), and logs at most once a minute; in `enforce` it is refused

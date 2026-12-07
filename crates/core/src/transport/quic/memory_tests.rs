@@ -50,7 +50,8 @@ const SETTLE: Duration = Duration::from_secs(30);
 /// still running, and the baseline would not be one.
 const SETTLE_DRIFT_BYTES: isize = 1024;
 
-/// The settings of a node with 2 GiB of memory (the shipped `MemoryMax`), at
+/// The settings of a node with 2 GiB of memory (the `MemoryMax` of older
+/// service units, and of small hosts), at
 /// a window of 268,435 bytes: the window such a node had at 200 connections
 /// before windows were set per path from the buffer budget, which the
 /// measurements' figures were taken at. A data path's window now moves from

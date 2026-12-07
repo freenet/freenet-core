@@ -395,8 +395,8 @@ pub(crate) fn interest_delta_cache_budget_bytes() -> usize {
 /// instead of depending on the test machine's own RAM.
 ///
 /// Resolved budgets: 512 MiB host → 4 MiB (floor); 1 GiB → 8 MiB; 2 GiB (the
-/// shipped `MemoryMax=2G`, which most peers report) → 16 MiB; anything larger →
-/// 16 MiB (ceiling).
+/// `MemoryMax=2G` of older service units and of small hosts) → 16 MiB;
+/// anything larger → 16 MiB (ceiling).
 pub(crate) fn interest_delta_budget_for(total_ram: usize) -> usize {
     (total_ram / INTEREST_DELTA_CACHE_RAM_DIVISOR).clamp(
         INTEREST_DELTA_CACHE_MIN_BYTES,
@@ -9277,7 +9277,11 @@ mod tests {
                 ),
                 ("512 MiB host", 512 * MIB, 4 * MIB),
                 ("1 GiB host (the OS-query fallback)", 1024 * MIB, 8 * MIB),
-                ("2 GiB peer (shipped MemoryMax=2G)", 2048 * MIB, 16 * MIB),
+                (
+                    "2 GiB peer (older units' MemoryMax=2G)",
+                    2048 * MIB,
+                    16 * MIB,
+                ),
                 (
                     "7600 MiB gateway",
                     7600 * MIB,

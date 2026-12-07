@@ -101,7 +101,8 @@ pub(crate) use error::{
     DELEGATE_UNREGISTER_HOSTED, DELEGATE_UNREGISTER_NOT_LOCAL, RuntimeInnerError, RuntimeResult,
 };
 pub use mock_state_storage::MockStateStorage;
-#[cfg(test)]
+// Linux: the compile worker sizes against the same min(MemTotal, cgroup).
+#[cfg(any(test, target_os = "linux"))]
 pub(crate) use module_cache::combine_ram_limits;
 pub use module_cache::default_module_cache_budget_bytes;
 pub(crate) use module_cache::{

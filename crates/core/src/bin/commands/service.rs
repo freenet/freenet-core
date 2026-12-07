@@ -590,6 +590,12 @@ pub(crate) use linux::{
     SYSTEM_UNIT_FILE_MODE, copy_regular_file_nofollow, ensure_regular_file_readable_for_euid,
     write_regular_file_nofollow,
 };
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) use linux::{
+    generate_system_service_file_with_memory_max, generate_user_service_file_with_memory_max,
+};
+#[cfg(all(test, target_os = "linux"))]
+use linux::{host_unit_memory_max, unit_memory_max};
 
 #[cfg(target_os = "macos")]
 pub use macos::generate_wrapper_script;
@@ -1620,6 +1626,77 @@ mod tests {
         assert_ne!(legacy_migration, cli_symlinks);
     }
 
+    /// `unit_memory_max` at its boundaries: 2 GiB floor (also for unknown
+    /// RAM), 3/4 of RAM in between rounded down to 128 MiB, 4 GiB ceiling.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn unit_memory_max_is_three_quarters_of_ram_between_2g_and_4g() {
+        const GIB: u64 = 1 << 30;
+        const MIB: u64 = 1 << 20;
+        // Unreadable meminfo: the value units had before.
+        assert_eq!(unit_memory_max(None), "2048M");
+        assert_eq!(unit_memory_max(Some(0)), "2048M");
+        assert_eq!(unit_memory_max(Some(GIB)), "2048M");
+        assert_eq!(unit_memory_max(Some(2 * GIB)), "2048M");
+        // 2.67 GiB: where 3/4 of RAM reaches the floor.
+        assert_eq!(unit_memory_max(Some(8 * GIB / 3)), "2048M");
+        assert_eq!(unit_memory_max(Some(3 * GIB)), "2304M");
+        assert_eq!(unit_memory_max(Some(4 * GIB)), "3072M");
+        // A few MiB of MemTotal drift does not move the value.
+        assert_eq!(unit_memory_max(Some(4 * GIB + 7 * MIB / 3)), "3072M");
+        assert_eq!(unit_memory_max(Some(4 * GIB - 5 * MIB)), "2944M");
+        assert_eq!(unit_memory_max(Some(4 * GIB + 200 * MIB)), "3200M");
+        // 5.33 GiB: where 3/4 of RAM reaches the ceiling.
+        assert_eq!(unit_memory_max(Some(16 * GIB / 3)), "3968M");
+        assert_eq!(unit_memory_max(Some(16 * GIB / 3 + 4)), "4096M");
+        assert_eq!(unit_memory_max(Some(16 * GIB)), "4096M");
+        assert_eq!(unit_memory_max(Some(u64::MAX)), "4096M");
+    }
+
+    /// Both units `freenet service install` writes set this host's
+    /// `unit_memory_max`, once, in `[Service]`.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn test_systemd_units_set_the_host_memory_max() {
+        let binary_path = PathBuf::from("/usr/local/bin/freenet");
+        let log_dir = PathBuf::from("/home/test/.local/state/freenet");
+        let expected = format!("MemoryMax={}", host_unit_memory_max());
+        let units = [
+            ("user", generate_user_service_file(&binary_path, &log_dir)),
+            (
+                "system",
+                generate_system_service_file(
+                    &binary_path,
+                    &log_dir,
+                    "freenet",
+                    &PathBuf::from("/home/freenet"),
+                ),
+            ),
+        ];
+        for (kind, unit) in units {
+            let lines: Vec<&str> = unit
+                .lines()
+                .filter(|l| l.starts_with("MemoryMax="))
+                .collect();
+            assert_eq!(lines, vec![expected.as_str()], "{kind} unit MemoryMax");
+            // Section headers are whole lines; comments also mention them.
+            let mut section = "";
+            let mut found_in = None;
+            for line in unit.lines() {
+                if line.starts_with('[') && line.ends_with(']') {
+                    section = line;
+                } else if line == expected {
+                    found_in = Some(section);
+                }
+            }
+            assert_eq!(
+                found_in,
+                Some("[Service]"),
+                "{kind} unit: MemoryMax must be in [Service]"
+            );
+        }
+    }
+
     #[test]
     #[cfg(target_os = "linux")]
     fn test_systemd_user_service_file_generation() {
@@ -1648,7 +1725,7 @@ mod tests {
 
         // Verify resource limits are set
         assert!(service_content.contains("LimitNOFILE=65536"));
-        assert!(service_content.contains("MemoryMax=2G"));
+        assert!(service_content.contains(&format!("MemoryMax={}", host_unit_memory_max())));
         assert!(service_content.contains("CPUQuota=200%"));
         assert_oom_policy_in_service_section(&service_content);
 

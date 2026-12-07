@@ -48,15 +48,23 @@ impl Default for IsolationConfig {
     }
 }
 
+/// The memory limit a worker is sized against: the smaller of the cgroup
+/// limit and physical RAM (a service limit above the RAM the host has is not
+/// memory a worker can use), whichever of them is readable. Neither readable:
+/// an effectively unbounded figure, as before.
+fn memory_limit_from(cgroup_max: Option<u64>, mem_total: Option<u64>) -> u64 {
+    let to_usize = |v: u64| usize::try_from(v).unwrap_or(usize::MAX);
+    crate::wasm_runtime::combine_ram_limits(mem_total.map(to_usize), cgroup_max.map(to_usize))
+        .map_or(u64::MAX / 4, |v| v as u64)
+}
+
 fn host_limits_now() -> HostLimits {
     let cg = caps::read_own_limits();
-    let memory_limit = cg.memory_max.unwrap_or_else(|| {
-        std::fs::read_to_string("/proc/meminfo")
-            .ok()
-            .as_deref()
-            .and_then(caps::parse_mem_total)
-            .unwrap_or(u64::MAX / 4)
-    });
+    let mem_total = std::fs::read_to_string("/proc/meminfo")
+        .ok()
+        .as_deref()
+        .and_then(caps::parse_mem_total);
+    let memory_limit = memory_limit_from(cg.memory_max, mem_total);
     let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
     // Current anonymous resident memory, not the lifetime peak and not the file
     // pages (a mapped database file is reclaimable cache, not memory a worker
@@ -618,9 +626,9 @@ impl Isolation {
                 available,
                 floor = inner.policy.data_floor,
                 "not enough memory is left under the service limit to check a module: new \
-                 contract code is being refused until the node's memory falls (enforce needs \
-                 MemoryMax of at least 4 GiB, or none). See the \
-                 compile_isolation_refusing_for_memory gauge"
+                 contract code is being refused for now and accepted again once the node's \
+                 memory falls. See the compile_isolation_refusing_for_memory gauge and the \
+                 node status page"
             );
         }
     }
@@ -1147,5 +1155,28 @@ mod requirement_tests {
         assert_eq!(requirement_mib(1024 * 100), 125);
         assert_eq!(requirement_mib(1024 * 100 + 1), 126);
         assert_eq!(requirement_mib(u64::MAX), u32::MAX);
+    }
+}
+
+#[cfg(test)]
+mod memory_limit_tests {
+    use super::memory_limit_from;
+
+    const GIB: u64 = 1 << 30;
+
+    /// A service limit above physical RAM is sized against the RAM: a 4G unit
+    /// on a 3 GiB host gives workers 3 GiB to work in, not 4.
+    #[test]
+    fn the_limit_is_the_smaller_of_cgroup_and_physical_ram() {
+        assert_eq!(memory_limit_from(Some(4 * GIB), Some(3 * GIB)), 3 * GIB);
+        assert_eq!(memory_limit_from(Some(2 * GIB), Some(16 * GIB)), 2 * GIB);
+        assert_eq!(memory_limit_from(Some(4 * GIB), Some(4 * GIB)), 4 * GIB);
+    }
+
+    #[test]
+    fn whichever_is_readable_is_used() {
+        assert_eq!(memory_limit_from(None, Some(8 * GIB)), 8 * GIB);
+        assert_eq!(memory_limit_from(Some(4 * GIB), None), 4 * GIB);
+        assert_eq!(memory_limit_from(None, None), u64::MAX / 4);
     }
 }

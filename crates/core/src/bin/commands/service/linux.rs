@@ -1347,8 +1347,90 @@ fn install_system_service() -> Result<()> {
     Ok(())
 }
 
+/// The `MemoryMax=` value the service units set for a host with `mem_total`
+/// bytes of physical RAM: 3/4 of it, at least 2 GiB and at most 4 GiB,
+/// rounded down to a multiple of 128 MiB. Unknown RAM gets 2 GiB. The rounding
+/// keeps the value, and so the unit's bytes, stable when `MemTotal` moves by a
+/// few MiB across kernel updates.
+///
+/// 4 GiB leaves room for `compile-isolation`'s bounded worker beside the
+/// node. The 3/4 share keeps the limit below physical RAM on hosts under
+/// 5.33 GiB, so a runaway node is stopped inside its own cgroup instead of
+/// by the kernel's global OOM killer, which may pick another process. The
+/// 2 GiB floor is the value units had before, so small hosts are unchanged.
+///
+/// Pure, so the updater renders the same value as the installer on the same
+/// host and the unit's sidecar hash stays stable.
+#[cfg(target_os = "linux")]
+pub(crate) fn unit_memory_max(mem_total: Option<u64>) -> String {
+    const MIB: u64 = 1 << 20;
+    const STEP: u64 = 128 * MIB;
+    const FLOOR: u64 = 2 << 30;
+    const CEILING: u64 = 4 << 30;
+    let bytes = mem_total.map_or(FLOOR, |total| (total / 4 * 3).clamp(FLOOR, CEILING));
+    format!("{}M", bytes / STEP * STEP / MIB)
+}
+
+/// Physical RAM from `/proc/meminfo` `MemTotal`, in bytes. Deliberately not
+/// the cgroup limit: the updater runs inside the service's own cgroup, so
+/// reading the limit would make each unit reproduce the previous one's value.
+#[cfg(target_os = "linux")]
+fn host_mem_total_bytes() -> Option<u64> {
+    let meminfo = std::fs::read_to_string("/proc/meminfo").ok()?;
+    parse_mem_total_bytes(&meminfo)
+}
+
+/// `MemTotal` (KiB) from `/proc/meminfo` text, in bytes.
+#[cfg(target_os = "linux")]
+fn parse_mem_total_bytes(meminfo: &str) -> Option<u64> {
+    meminfo
+        .lines()
+        .find_map(|l| l.strip_prefix("MemTotal:"))?
+        .split_whitespace()
+        .next()?
+        .parse::<u64>()
+        .ok()?
+        .checked_mul(1024)
+}
+
+/// [`unit_memory_max`] for this host.
+#[cfg(target_os = "linux")]
+pub(crate) fn host_unit_memory_max() -> String {
+    unit_memory_max(host_mem_total_bytes())
+}
+
+/// The user unit for this host: what `freenet service install` writes and
+/// what the updater compares the installed unit against. Both go through
+/// here, so they render the same `MemoryMax` on the same host.
 #[cfg(target_os = "linux")]
 pub fn generate_user_service_file(binary_path: &Path, log_dir: &Path) -> String {
+    generate_user_service_file_with_memory_max(binary_path, log_dir, &host_unit_memory_max())
+}
+
+/// The system unit for this host; see [`generate_user_service_file`].
+#[cfg(target_os = "linux")]
+pub fn generate_system_service_file(
+    binary_path: &Path,
+    log_dir: &Path,
+    username: &str,
+    home_dir: &Path,
+) -> String {
+    generate_system_service_file_with_memory_max(
+        binary_path,
+        log_dir,
+        username,
+        home_dir,
+        &host_unit_memory_max(),
+    )
+}
+
+/// The user unit with `MemoryMax={memory_max}`.
+#[cfg(target_os = "linux")]
+pub(crate) fn generate_user_service_file_with_memory_max(
+    binary_path: &Path,
+    log_dir: &Path,
+    memory_max: &str,
+) -> String {
     format!(
         r#"[Unit]
 Description=Freenet Node
@@ -1614,8 +1696,12 @@ SyslogIdentifier=freenet
 # Resource limits to prevent runaway resource consumption
 # File descriptors needed for network connections
 LimitNOFILE=65536
-# Memory limit (2GB soft limit for user service)
-MemoryMax=2G
+# Memory limit (hard): 3/4 of this host's RAM, at least 2G and at most 4G
+# (unit_memory_max). `compile-isolation` runs a bounded worker beside the node
+# and needs headroom under it: below about 2.34 GiB its startup check fails and
+# compiles are not bounded; above that, while headroom is short, `enforce`
+# refuses new contract code for the moment.
+MemoryMax={memory_max}
 # CPU quota (200% = 2 cores max)
 CPUQuota=200%
 # Do not stop the unit when a process other than the main process is
@@ -1635,12 +1721,14 @@ WantedBy=default.target
     )
 }
 
+/// The system unit with `MemoryMax={memory_max}`.
 #[cfg(target_os = "linux")]
-pub fn generate_system_service_file(
+pub(crate) fn generate_system_service_file_with_memory_max(
     binary_path: &Path,
     log_dir: &Path,
     username: &str,
     home_dir: &Path,
+    memory_max: &str,
 ) -> String {
     format!(
         r#"[Unit]
@@ -1831,8 +1919,12 @@ SyslogIdentifier=freenet
 # Resource limits to prevent runaway resource consumption
 # File descriptors needed for network connections
 LimitNOFILE=65536
-# Memory limit (2GB soft limit)
-MemoryMax=2G
+# Memory limit (hard): 3/4 of this host's RAM, at least 2G and at most 4G
+# (unit_memory_max). `compile-isolation` runs a bounded worker beside the node
+# and needs headroom under it: below about 2.34 GiB its startup check fails and
+# compiles are not bounded; above that, while headroom is short, `enforce`
+# refuses new contract code for the moment.
+MemoryMax={memory_max}
 # CPU quota (200% = 2 cores max)
 CPUQuota=200%
 # Do not stop the unit when a process other than the main process is
@@ -1970,11 +2062,77 @@ pub(super) fn service_logs(error_only: bool) -> Result<()> {
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
+    use super::{
+        LingerAction, generate_system_service_file, generate_system_service_file_with_memory_max,
+        generate_user_service_file, generate_user_service_file_with_memory_max, linger_action,
+        parse_mem_total_bytes, unit_memory_max,
+    };
     use std::path::Path;
 
-    use super::{
-        LingerAction, generate_system_service_file, generate_user_service_file, linger_action,
-    };
+    #[test]
+    fn mem_total_parses_kib_and_refuses_what_it_cannot_read() {
+        assert_eq!(
+            parse_mem_total_bytes("MemTotal:       16331752 kB\nMemFree: 1 kB\n"),
+            Some(16_331_752 * 1024)
+        );
+        assert_eq!(
+            parse_mem_total_bytes("MemFree: 1 kB\nMemTotal: 4 kB\n"),
+            Some(4096)
+        );
+        assert_eq!(parse_mem_total_bytes(""), None);
+        assert_eq!(parse_mem_total_bytes("MemFree: 1 kB\n"), None);
+        assert_eq!(parse_mem_total_bytes("MemTotal:\n"), None);
+        assert_eq!(parse_mem_total_bytes("MemTotal: lots kB\n"), None);
+        assert_eq!(parse_mem_total_bytes("MemTotal: -5 kB\n"), None);
+        // KiB * 1024 overflowing u64 is refused, not wrapped.
+        assert_eq!(
+            parse_mem_total_bytes(&format!("MemTotal: {} kB\n", u64::MAX / 1000)),
+            None
+        );
+        // Unreadable meminfo renders the old 2 GiB.
+        assert_eq!(unit_memory_max(parse_mem_total_bytes("")), "2048M");
+    }
+
+    /// The value passed in is the value written, once, in `[Service]`, for
+    /// both units; independent of the host this test runs on.
+    #[test]
+    fn the_given_memory_max_lands_once_in_service() {
+        let bin = Path::new("/usr/local/bin/freenet");
+        let log_dir = Path::new("/tmp/logs");
+        for value in ["2048M", "3072M", "4096M"] {
+            let units = [
+                (
+                    "user",
+                    generate_user_service_file_with_memory_max(bin, log_dir, value),
+                ),
+                (
+                    "system",
+                    generate_system_service_file_with_memory_max(
+                        bin,
+                        log_dir,
+                        "freenet",
+                        Path::new("/home/freenet"),
+                        value,
+                    ),
+                ),
+            ];
+            for (kind, unit) in units {
+                let mut section = "";
+                let found: Vec<(&str, &str)> = unit
+                    .lines()
+                    .filter_map(|line| {
+                        if line.starts_with('[') && line.ends_with(']') {
+                            section = line;
+                            None
+                        } else {
+                            line.strip_prefix("MemoryMax=").map(|v| (section, v))
+                        }
+                    })
+                    .collect();
+                assert_eq!(found, vec![("[Service]", value)], "{kind} unit");
+            }
+        }
+    }
 
     /// Policy pin (issue #4073): a system service never lingers (it starts at
     /// boot regardless), a user service enables lingering by default so it
