@@ -31,15 +31,16 @@ name: Trial - free runners
 #   Windows/macOS jobs). Build time here is therefore a cold build, slower
 #   than a moved job with a warm cache would be. Compare test results and
 #   nextest run times, not job wall-clock.
-# - `test_unit` uses `debug = "line-tables-only"` for workspace crates,
-#   `debug = false` for dependencies, `-Wl,--compress-debug-sections=zlib`,
-#   `-Wl,--no-fork`, `-Wl,--thread-count=2`, and `CARGO_BUILD_JOBS=2` on
-#   `Compile tests` (keeps file:line panic backtraces). Without this, linking
-#   87 test binaries in parallel with mold's default background `--fork`
-#   exceeded ubuntu-24.04's 16 GB RAM (0 swap) / ~75 GB free disk and crashed
-#   the runner VM during `Compile tests` (jobs 146352273573 and 146375338780).
-#   A real move to `ubuntu-24.04` must carry the same tuning into `ci.yml`
-#   and `ci-cache-warm.yml`.
+# - `test_unit` uses `debug = "line-tables-only"` and `codegen-units = 4` for
+#   workspace crates, `debug = false` for dependencies,
+#   `-Wl,--compress-debug-sections=zlib`, `-Wl,--no-fork`, `-Wl,--thread-count=2`,
+#   and `CARGO_BUILD_JOBS=1` on `Compile tests` (keeps file:line panic
+#   backtraces). Without this, compiling/linking `libfreenet`, `freenet --lib
+#   --test`, and 87 test binaries in parallel exceeded ubuntu-24.04's 16 GB RAM
+#   (0 swap) and crashed the runner VM during `Compile tests` (jobs
+#   146352273573, 146375338780, and 146389593699). A real move to
+#   `ubuntu-24.04` must carry the same tuning into `ci.yml` and
+#   `ci-cache-warm.yml`.
 # - The job timeouts are longer than the real ones to leave room for that cold
 #   build. Step timeouts keep hung steps bounded; in `test_unit`, build, compile,
 #   and test step timeouts fit inside the job timeout so `TRIAL FAILED` still
@@ -99,8 +100,9 @@ jobs:
           tool: cargo-nextest
           fallback: none
 
-      # Trim dev DWARF size so 87 test binaries fit comfortably in ubuntu-24.04's
-      # 16 GB RAM and ~75 GB free disk while keeping file:line backtraces.
+      # Trim dev DWARF size and LLVM CGU count so compiling libfreenet, unit
+      # tests, and 87 test binaries fits in ubuntu-24.04's 16 GB RAM (0 swap)
+      # and ~75 GB free disk while keeping file:line backtraces.
       - name: Configure lean dev debuginfo
         timeout-minutes: 2
         run: |
@@ -110,6 +112,7 @@ jobs:
 
           [profile.dev]
           debug = "line-tables-only"
+          codegen-units = 4
 
           [profile.dev.package."*"]
           debug = false
@@ -128,15 +131,16 @@ jobs:
           du -sh target apps/freenet-ping/contracts/ping/target 2>/dev/null || true
 
       # Compiled in its own step so the test step timeouts bound test time only.
-      # Cap Cargo jobs to 2 so parallel rustc/mold links across 87 test binaries
-      # stay within ubuntu-24.04's 16 GB RAM (0 swap).
+      # Cap Cargo jobs to 1 so libfreenet and freenet --lib --test (each
+      # saturating 4 vCPUs via codegen-units=4) do not overlap in RAM on a
+      # 16 GB / 0-swap runner.
       - name: Compile tests
         id: compile
         if: steps.build.outcome == 'success'
         continue-on-error: true
         timeout-minutes: 35
         env:
-          CARGO_BUILD_JOBS: "2"
+          CARGO_BUILD_JOBS: "1"
         run: |
           cargo nextest run --workspace --exclude freenet-ping-types \
             --no-default-features \
