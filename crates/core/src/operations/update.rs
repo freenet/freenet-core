@@ -951,7 +951,7 @@ pub(crate) async fn update_contract(
             ..
         }) => state,
         Ok(other) => {
-            tracing::trace!(?other, %key, "Unexpected get response while preparing update summary");
+            tracing::trace!(%other, %key, "Unexpected get response while preparing update summary");
             None
         }
         Err(err) => {

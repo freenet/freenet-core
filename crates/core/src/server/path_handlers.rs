@@ -2439,9 +2439,11 @@ fn describe_host_callback_result(result: &Option<HostCallbackResult>) -> String 
     match result {
         None => "no response".to_string(),
         Some(HostCallbackResult::NewId { id }) => format!("NewId({id:?})"),
-        Some(HostCallbackResult::Result { result: Ok(_), .. }) => {
-            "Result(Ok(HostResponse))".to_string()
-        }
+        // `HostResponse`'s Display names the variant and key, never the state.
+        Some(HostCallbackResult::Result {
+            result: Ok(response),
+            ..
+        }) => format!("Result(Ok({response}))"),
         Some(HostCallbackResult::Result { result: Err(e), .. }) => format!("Result(Err({e}))"),
         Some(HostCallbackResult::SubscriptionChannel { key, .. }) => {
             format!("SubscriptionChannel({key})")
@@ -3882,6 +3884,41 @@ fn state_hash_path(instance_id: &ContractInstanceId) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #6601: an unexpected node response is described in the ERROR log and
+    /// in the client-visible `error_cause`. Neither may carry the state.
+    #[test]
+    fn unexpected_node_response_description_has_no_state() {
+        use freenet_stdlib::client_api::{ContractResponse, HostResponse};
+        use freenet_stdlib::prelude::{
+            CodeHash, ContractInstanceId, ContractKey, State, UpdateData,
+        };
+
+        let key = ContractKey::from_id_and_code(
+            ContractInstanceId::new([7u8; 32]),
+            CodeHash::new([0u8; 32]),
+        );
+        // `UpdateData` derives `Debug`, which prints every byte, so this is
+        // the response the old `{other:?}` turned into a multi-megabyte line.
+        let response = HostResponse::ContractResponse(ContractResponse::UpdateNotification {
+            key,
+            update: UpdateData::State(State::from(vec![0xCDu8; 1_000_000])),
+        });
+        let described = describe_host_callback_result(&Some(HostCallbackResult::Result {
+            id: crate::client_events::ClientId::next(),
+            result: Ok(response),
+            delegate_origin: None,
+        }));
+        assert!(
+            described.len() < 300,
+            "description is {} bytes: state leaked",
+            described.len()
+        );
+        assert!(
+            described.contains(&key.to_string()),
+            "description should still name the contract: {described}"
+        );
+    }
 
     /// Builds a pair (sender, receiver) suitable for capturing what
     /// `ensure_contract_cached` emits on the client-connection channel.
