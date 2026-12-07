@@ -208,6 +208,7 @@ use parking_lot::Mutex;
 use quinn::FrameStats;
 use quinn::congestion::{Controller, ControllerFactory, ControllerMetrics};
 
+use self::floor_gate::{FloorCounts, FloorGate};
 use self::loss_gate::{GateVerdicts, LossGate};
 use super::QuicCloser;
 use super::config::{MAX_UDP_PAYLOAD, QuicRateLimit};
@@ -422,20 +423,70 @@ impl SendAborts {
 /// UDP transport does.
 pub(crate) const INITIAL_WINDOW_DATAGRAMS: u64 = 32;
 
-/// Builds [`CappedCubic`] controllers around Cubic, capped by `rate`.
+/// Which loss filter sits between [`CappedCubic`] and Cubic.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum LossFilter {
+    /// [`LossGate`]: a loss counts only with a queue or a high loss share.
+    #[default]
+    Gate,
+    /// [`FloorGate`]: the measured random-loss floor is not passed on
+    /// (#6641). Chosen per connection by `quic-floor-gate-percent`
+    /// ([`floor_selected`]).
+    Floor,
+}
+
+/// Whether a connection runs [`FloorGate`]: a hash of this node's transport
+/// key and the peer's address falls in the first `percent` of 100 buckets.
+/// Each end decides for what it sends, so the two ends of one connection may
+/// differ. The address, as the node identifies a peer by it (#5940 decision
+/// 7), keeps one peer's connections on one choice while it keeps its address.
+/// Nothing is selected at 0, and everything at 100 or above.
+pub(crate) fn floor_selected(
+    own: &crate::transport::TransportPublicKey,
+    remote: std::net::SocketAddr,
+    percent: u8,
+) -> bool {
+    if percent == 0 {
+        return false;
+    }
+    if percent >= 100 {
+        return true;
+    }
+    let remote = crate::transport::normalize_mapped_addr(remote);
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"freenet-quic-floor-gate-v1");
+    hasher.update(own.as_bytes());
+    match remote.ip() {
+        std::net::IpAddr::V4(ip) => hasher.update(&ip.octets()),
+        std::net::IpAddr::V6(ip) => hasher.update(&ip.octets()),
+    };
+    hasher.update(&remote.port().to_be_bytes());
+    let mut first = [0u8; 8];
+    hasher.finalize_xof().fill(&mut first);
+    u64::from_be_bytes(first) % 100 < u64::from(percent)
+}
+
+/// Builds [`CappedCubic`] controllers around Cubic behind a loss filter,
+/// capped by `rate`.
 #[derive(Debug)]
 pub(crate) struct CappedCubicFactory {
     cubic: Arc<quinn::congestion::CubicConfig>,
     rate: QuicRateLimit,
+    filter: LossFilter,
 }
 
 impl CappedCubicFactory {
     pub(crate) fn new(rate: QuicRateLimit) -> Self {
+        Self::with_filter(rate, LossFilter::Gate)
+    }
+
+    pub(crate) fn with_filter(rate: QuicRateLimit, filter: LossFilter) -> Self {
         let mut cubic = quinn::congestion::CubicConfig::default();
         cubic.initial_window(INITIAL_WINDOW_DATAGRAMS * u64::from(MAX_UDP_PAYLOAD));
         Self {
             cubic: Arc::new(cubic),
             rate,
+            filter,
         }
     }
 }
@@ -453,11 +504,11 @@ impl ControllerFactory for CappedCubicFactory {
         if self.rate.without_loss_gate {
             return Box::new(CappedCubic::new(cubic, self.rate.clone(), current_mtu));
         }
-        Box::new(CappedCubic::new(
-            Box::new(LossGate::new(cubic)),
-            self.rate.clone(),
-            current_mtu,
-        ))
+        let filtered: Box<dyn Controller> = match self.filter {
+            LossFilter::Gate => Box::new(LossGate::new(cubic)),
+            LossFilter::Floor => Box::new(FloorGate::new(cubic, now, current_mtu)),
+        };
+        Box::new(CappedCubic::new(filtered, self.rate.clone(), current_mtu))
     }
 }
 
@@ -703,17 +754,30 @@ impl CappedCubic {
             .map(|gate| gate.verdicts())
     }
 
+    /// FloorGate's decision counts, if the wrapped controller is one.
+    pub(crate) fn floor_counts(&self) -> Option<Arc<FloorCounts>> {
+        self.inner
+            .clone_box()
+            .into_any()
+            .downcast::<FloorGate>()
+            .ok()
+            .map(|floor| floor.counts())
+    }
+
     /// The record of acknowledgements every clone shares.
     pub(crate) fn ack_progress(&self) -> AckProgress {
         AckProgress(self.state.clone())
     }
 
     /// The wrapped controller's name for telemetry: `cubic_gate` for the
-    /// loss gate, `cubic` for plain Cubic, `other` otherwise.
+    /// loss gate, `cubic_floor` for FloorGate, `cubic` for plain Cubic,
+    /// `other` otherwise.
     pub(crate) fn controller_name(&self) -> &'static str {
         let inner = self.inner.clone_box().into_any();
         if inner.is::<LossGate>() {
             "cubic_gate"
+        } else if inner.is::<FloorGate>() {
+            "cubic_floor"
         } else if inner.is::<quinn::congestion::Cubic>() {
             "cubic"
         } else {
@@ -2382,6 +2446,7 @@ fn stall_close_message(udp_fallback: bool) -> &'static str {
     }
 }
 
+pub(crate) mod floor_gate;
 pub(crate) mod loss_gate;
 
 #[cfg(test)]
@@ -2475,6 +2540,9 @@ pub(crate) struct PathReport {
     /// The loss gate's verdict counts and those already reported; `None` when
     /// the connection's controller has no gate.
     gate: Option<(Arc<GateVerdicts>, [u64; loss_gate::GATE_VERDICTS])>,
+    /// FloorGate's decision counts and those already reported; `None` when
+    /// the connection's controller is not FloorGate.
+    floor: Option<(Arc<FloorCounts>, [u64; floor_gate::FLOOR_COUNTS])>,
     gate_window: crate::transport::metrics::PathGateWindow,
     /// When the path's time was last reported, in the time source's
     /// nanoseconds.
@@ -2506,15 +2574,24 @@ impl PathReport {
         carrying: Carrying,
     ) -> Self {
         let stats = connection.stats();
-        let gate = connection
+        let capped = connection
             .congestion_state()
             .into_any()
             .downcast::<CappedCubic>()
-            .ok()
+            .ok();
+        let gate = capped
+            .as_ref()
             .and_then(|capped| capped.gate_verdicts())
             .map(|verdicts| {
                 let seen = verdicts.read();
                 (verdicts, seen)
+            });
+        let floor = capped
+            .as_ref()
+            .and_then(|capped| capped.floor_counts())
+            .map(|counts| {
+                let seen = counts.read();
+                (counts, seen)
             });
         Self {
             timed_at: built_at,
@@ -2527,6 +2604,7 @@ impl PathReport {
             loss: PathLoss::of(&stats),
             window: crate::transport::metrics::PathLossWindow::new(node),
             gate,
+            floor,
             gate_window: crate::transport::metrics::PathGateWindow::new(node),
             connection,
             node,
@@ -2645,6 +2723,13 @@ impl PathReport {
                 std::array::from_fn(|i| now[i].saturating_sub(seen[i]));
             *seen = now;
             self.node.record_gate(&mut self.gate_window, delta);
+        }
+        if let Some((counts, seen)) = &mut self.floor {
+            let now = counts.read();
+            let delta: [u64; floor_gate::FLOOR_COUNTS] =
+                std::array::from_fn(|i| now[i].saturating_sub(seen[i]));
+            *seen = now;
+            self.node.record_floor(delta);
         }
         #[cfg(test)]
         if self.panic_once_bucketed && self.window.is_bucketed() {

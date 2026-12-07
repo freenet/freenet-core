@@ -1750,6 +1750,38 @@ quic_gate_ended_queue_<bucket> (see the telemetry keys above). Do not raise
 the threshold, add a threshold cap or a windowed min RTT without lab cells
 for jitter, AQM and shallow queues: each was tried and broke one of them.
 
+QUIC FloorGate (quic/recycle/floor_gate.rs, #6641; on the share of
+connections `quic-floor-gate-percent` selects, default 10%, the rest run the
+loss gate): measures the path's random-loss floor p0 and does not pass that
+much loss to Cubic. Mechanism:
+- Rounds one smoothed RTT wide (at least 10 ms) are judged FINAL_LAG_RTTS (2)
+  after they close, once they hold at least 4 RTT samples. A round is empty
+  when its median RTT is within thr = clamp(5% of min RTT, 2 ms, 4 ms) of the
+  lowest round median in the last 10 s (round medians, not the minimum
+  sample, so jitter that moves every sample does not read as a queue).
+- p0 is a decayed (0.97 per empty round) loss share over empty rounds, used
+  once 100 packets are counted, capped at 6%, dropped after 10 s with no empty
+  round. A round excuses at most p0 x sent + 3 sqrt(p0 x sent) lost packets;
+  the rest pass to Cubic.
+- Policer veto: losses sitting at the top of the window (Mann-Whitney z >= 3.5
+  over the last 384 samples, at least 8 lost and 16 delivered) hold p0 at 0
+  for 20 s.
+- Queue-correlation cap: when losses sit in high-RTT rounds (z >= 3.0 over
+  ~1500 error-diffused samples, at least 8 rounds and 8 lost), p0 is capped
+  to the loss share of the lowest 25% of packets by round median, and is 0
+  when those hold fewer than 100 packets. This is what keeps an AQM's drops
+  (CoDel, PIE) from reading as a random floor.
+- Persistent congestion, ECN marks (lost_bytes 0) and a loss from a round no
+  longer kept always pass whole.
+Lab results and residuals (Reno-style competitor, no real-path validation;
+untested: FloorGate vs FloorGate, different RTTs, reordering, ACK
+compression): #6641 and the PR that added it. Selection is per connection
+and per direction (BLAKE3 of own key and remote address), so the two ends of
+a connection may run different filters. Telemetry: controller `cubic_floor`,
+`floor_<label>` in a transfer's gate_verdicts and `floor_p0_ppm`, node-wide
+`quic_floor_<label>`. Each FloorGate's state is bounded by MAX_STATE_BYTES
+and charged per connection in QUIC_CONNECTION_CHARGE_BYTES.
+
 QUIC memory: every connection starts with a 16 KiB receive window and 4 uni
 streams (`config::INITIAL_RECEIVE_WINDOW_BYTES`, `INITIAL_UNI_STREAMS`): quinn
 cannot take a grant back. A path that takes data raises

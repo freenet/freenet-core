@@ -43,6 +43,9 @@ pub(crate) struct PathFigures {
     pub(crate) acks: Option<AckCounts>,
     /// `None` if the controller is not a gate.
     pub(crate) gate: Option<[u64; recycle::loss_gate::GATE_VERDICTS]>,
+    /// FloorGate's decision counts and `p0` (parts per million) at its latest
+    /// loss event; `None` if the controller is not FloorGate.
+    pub(crate) floor: Option<([u64; recycle::floor_gate::FLOOR_COUNTS], u64)>,
     pub(crate) controller: &'static str,
 }
 
@@ -106,6 +109,10 @@ impl FiguresSource {
                 .as_ref()
                 .and_then(|capped| capped.gate_verdicts())
                 .map(|verdicts| verdicts.read()),
+            floor: capped
+                .as_ref()
+                .and_then(|capped| capped.floor_counts())
+                .map(|counts| (counts.read(), counts.p0_ppm())),
             controller: capped
                 .as_ref()
                 .map_or("other", |capped| capped.controller_name()),
@@ -322,7 +329,16 @@ impl TransferWatch {
                             ((*label).to_string(), end.saturating_sub(*start))
                         })
                         .collect(),
-                    _ => Vec::new(),
+                    _ => match (start.floor, end.floor) {
+                        (Some((start, _)), Some((end, _))) => recycle::floor_gate::FLOOR_LABELS
+                            .iter()
+                            .zip(start.iter().zip(end.iter()))
+                            .map(|(label, (start, end))| {
+                                (format!("floor_{label}"), end.saturating_sub(*start))
+                            })
+                            .collect(),
+                        _ => Vec::new(),
+                    },
                 };
                 QuicTransferSide::Send(QuicSendDetail {
                     controller: end.controller.to_string(),
@@ -354,6 +370,7 @@ impl TransferWatch {
                         .saturating_sub(start.stream_data_blocked_sent),
                     source_wait_ms: source_wait.map(ms64),
                     gate_verdicts,
+                    floor_p0_ppm: end.floor.map(|(_, p0)| p0),
                 })
             }
             TransferDirection::Receive => {
@@ -513,6 +530,7 @@ mod tests {
                 window_sum: 10 * scale * 20_000,
             }),
             gate: Some([scale, 2 * scale, 0, 0, 0, 9 * scale]),
+            floor: None,
             controller: "cubic_gate",
         }
     }

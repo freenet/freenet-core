@@ -53,7 +53,8 @@ impl QuicEndpoint {
     ) -> Result<QuicConnection, QuicConnectError> {
         let peer = PeerKey::of(expected)?;
         let tls = self.identity.client_tls_for(&peer, config::Alpn::Native)?;
-        let config = config::client_config(Arc::new(tls), self.native_transport.clone());
+        let transport = self.transport_for(addr, &self.native_transport, true);
+        let config = config::client_config(Arc::new(tls), transport);
         self.connect_with(addr, config, peer).await
     }
 

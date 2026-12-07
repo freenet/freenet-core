@@ -338,6 +338,7 @@ pub(in crate::transport::quic) fn settings() -> QuicSettings {
         rate_limit: Default::default(),
         hello_version: None,
         link_quality: None,
+        floor_gate_percent: 0,
     }
 }
 
@@ -2387,6 +2388,7 @@ fn the_initial_window_is_the_floor_for_the_memory() {
             rate_limit: Default::default(),
             hello_version: None,
             link_quality: None,
+            floor_gate_percent: 0,
         }
         .window_bytes()
     };
@@ -2406,6 +2408,7 @@ fn the_initial_window_is_the_floor_for_the_memory() {
             rate_limit: Default::default(),
             hello_version: None,
             link_quality: None,
+            floor_gate_percent: 0,
         }
         .initial_receive_window()
     };
@@ -2438,6 +2441,7 @@ fn windows_never_exceed_the_reassembly_allowance() {
                 rate_limit: Default::default(),
                 hello_version: None,
                 link_quality: None,
+                floor_gate_percent: 0,
             };
             let window = settings.window_bytes();
             assert!(window <= CAP, "{memory_limit} B: window {window} > {CAP}");

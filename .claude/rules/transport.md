@@ -465,12 +465,19 @@ Upgrade driver (`quic/upgrade/driver.rs`)
 
 QuicSocket / config
 - `QuicSocket::receive` reads the ingress queue only and NEVER returns an error (quinn's driver stops on one). Send: with a cap `try_take` first (short -> WouldBlock, nothing charged; socket WouldBlock returns the take); other send errors are counted and reported as sent. `UdpPoller` is Ready only if the socket can send AND `poll_admit(1200)`.
-- `config.rs` pins every quinn/rustls value. Must hold: `grease_quic_bit(false)` (demux depends on it), version 1, key exchange groups X25519MLKEM768 first then ring's classical groups (`hybrid_kx.rs`; keep the classical ones while older releases exist, and never add aws-lc-rs for it), MTU 1200, no MTU discovery/GSO/migration/NEW_TOKEN (Retry only), one ALPN per attempt (`freenet-quic/1` upgrade, `/2` native), Cubic behind `recycle::loss_gate::LossGate` (`without_loss_gate` is test-only).
+- `config.rs` pins every quinn/rustls value. Must hold: `grease_quic_bit(false)` (demux depends on it), version 1, key exchange groups X25519MLKEM768 first then ring's classical groups (`hybrid_kx.rs`; keep the classical ones while older releases exist, and never add aws-lc-rs for it), MTU 1200, no MTU discovery/GSO/migration/NEW_TOKEN (Retry only), one ALPN per attempt (`freenet-quic/1` upgrade, `/2` native), Cubic behind `recycle::loss_gate::LossGate`, or behind `recycle::floor_gate::FloorGate` on the connections `quic-floor-gate-percent` selects (`without_loss_gate` is test-only).
 - Reset, token and CID keys come from OS entropy, NEVER GlobalRng; quinn's `rng_seed` and CID nonces stay on GlobalRng. CIDs (`quic/cid.rs`) carry a keyed BLAKE3 MAC; do not use quinn's hashed generator (spoofable).
 - `accept` never awaits the handshake (`QuicIncoming::establish`); QUIC integration tests use the `bounded` watchdog.
 
 QUIC loss gate (`quic/recycle/loss_gate.rs`)
 - Min RTT is NEVER forgotten (a windowed minimum makes the gate's own queue the baseline). Do NOT raise the queue threshold, add a cap or a windowed min RTT without lab cells for jitter, AQM and shallow queues (#6185, #6183): each was tried and broke one.
+
+QUIC FloorGate (`quic/recycle/floor_gate.rs`, #6641)
+- Chosen per connection by each end for its own sending (`recycle::floor_selected`: BLAKE3 of own key and remote address, `quic-floor-gate-percent`, default `floor_gate::DEFAULT_ROLLOUT_PERCENT` 10). 0 is the off switch and runs the loss gate everywhere, not plain Cubic. A bad value reads as the default with a WARN.
+- FloorGate deliberately uses windowed round medians (10 s), unlike the loss gate's never-forgotten min RTT: its own standing queue is bounded by excusing only the measured floor `p0` per round, never more than `p0 * sent + 3 sqrt(p0 * sent)`. Persistent congestion, ECN marks (no lost bytes) and a loss from a round no longer kept ALWAYS pass whole.
+- The policer veto and the queue-correlation cap are what stop it treating a policer or an AQM as random loss. Do NOT remove either, or change a constant, without the lab rows (`scripts/lab_floor_regression.sh` on `lab/floor-gate-regression`) and each scenario test in `floor_gate/tests.rs` re-mutated.
+- Decisions are counted where they are made (`FloorCounts`), reported per transfer (`floor_*` in `gate_verdicts`, `floor_p0_ppm`) and node-wide (`quic_floor_<label>`).
+- State is bounded by `floor_gate::MAX_STATE_BYTES`, charged in `QUIC_CONNECTION_CHARGE_BYTES`. Clones of a FloorGate share its state (quinn clones the controller on every `congestion_state()` read).
 
 QUIC memory (`quic/config.rs`, `quic::memory_tests`)
 - Keep initial windows small (quinn cannot take a grant back). Windows grow only on CONTIGUOUS delivery (`RangeMirror::prefix`), at most doubling, within `budget::MAX_WINDOW_BYTES` and `MAX_INBOUND_STREAM_BYTES_PER_CONNECTION` (`windows_never_exceed_the_reassembly_allowance`); room comes from others' debt, NEVER by taking credit back.
