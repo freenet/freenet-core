@@ -1594,6 +1594,23 @@ mod tests {
         entry.count_lossy_interval(window + 1);
         entry.count_lossy_interval(2 * window + 1);
         assert_eq!(entry.lossy_intervals, 2);
+        // The same chain when each lossy tick is the first sample in its
+        // window, so `record` must forget before it counts.
+        let sparse = LinkQuality::new();
+        // One large lossy tick gives the verdict its evidence and counts
+        // window 0.
+        sparse.record(links[0], 2_000, 60, Duration::from_millis(50), 0);
+        for k in 0..4u64 {
+            sparse.record(
+                links[0],
+                200,
+                10,
+                Duration::from_millis(50),
+                (k + 1) * PERSISTENCE.as_nanos() as u64,
+            );
+            let loss = sparse.peer(&links[0]).unwrap();
+            assert_eq!(loss.lossy_intervals, 1, "{k}: {loss:?}");
+        }
         // Silent for PERSISTENCE of ring time: no verdict, while its evidence
         // (still above the bar) would keep it priced.
         let mut at = until;
