@@ -13,12 +13,15 @@ fail=0
 pkg() { printf '[[package]]\nname = "%s"\nversion = "%s"\nsource = "registry+https://github.com/rust-lang/crates.io-index"\n\n' "$1" "$2"; }
 
 # make_repo <dir> <name> <version>: a git repo with the watch, its fixture,
-# the real baseline, and a Cargo.lock holding the one crate.
+# a test baseline (one curve25519-dalek 4.1.3 entry expiring 2027-03-01,
+# independent of the real baseline), and a Cargo.lock holding the one crate.
 make_repo() {
-  mkdir -p "$1/scripts"
-  cp "$here/rustsec-watch.sh" "$here/rustsec-watch-fixture.lock" "$here/rustsec-baseline.tsv" "$1/scripts/"
-  { echo 'version = 3'; echo; pkg "$2" "$3"; } >"$1/Cargo.lock"
-  git -C "$1" init -q
+  mkdir -p "$1/scripts" \
+    && cp "$here/rustsec-watch.sh" "$here/rustsec-watch-fixture.lock" "$1/scripts/" \
+    && printf 'RUSTSEC-2026-0620\tcurve25519-dalek\t4.1.3\thttps://example.invalid/track\t2027-03-01\n' >"$1/scripts/rustsec-baseline.tsv" \
+    && { echo 'version = 3'; echo; pkg "$2" "$3"; } >"$1/Cargo.lock" \
+    && git -C "$1" init -q \
+    || { echo "FAIL - setup of $1"; exit 1; }
 }
 
 # run_case <label> <want-exit> <want-line-regex> <name> <version> [env...]
@@ -39,12 +42,12 @@ run_case() {
 # The WASM runtime gates: a wasmtime advisory fails the scheduled run.
 run_case wasmtime_advisory_gates 1 '^::error::NEW gating advisory RUSTSEC-2026-0633 wasmtime 48\.0\.10 ' wasmtime 48.0.10
 
-# A baselined advisory is tolerated until its expiry, then fails. The first
+# A baselined advisory is tolerated through its expiry date, then fails. The first
 # case checks the advisory itself rather than the exit code, so a later,
 # unrelated advisory against the same old version cannot turn this test red.
 d="$tmp/baselined_curve25519_tolerated"
 make_repo "$d" curve25519-dalek 4.1.3
-out="$(cd "$d" && scripts/rustsec-watch.sh scheduled 2>&1)"
+out="$(cd "$d" && RUSTSEC_TODAY=2027-03-01 scripts/rustsec-watch.sh scheduled 2>&1)"
 if grep -qE '^known: RUSTSEC-2026-0620 curve25519-dalek 4\.1\.3' <<<"$out" && ! grep -q '^::error::.*RUSTSEC-2026-0620' <<<"$out"; then
   echo "ok   - baselined_curve25519_tolerated"
 else
@@ -52,7 +55,7 @@ else
   printf '%s\n' "$out" | tail -15 | sed 's/^/       /'
   fail=1
 fi
-run_case baselined_curve25519_expires 1 'RUSTSEC-2026-0620' curve25519-dalek 4.1.3 RUSTSEC_TODAY=2027-03-02
+run_case baselined_curve25519_expires 1 '^::error::baseline entry for RUSTSEC-2026-0620 curve25519-dalek 4\.1\.3 EXPIRED on 2027-03-01' curve25519-dalek 4.1.3 RUSTSEC_TODAY=2027-03-02
 
 # The gating set covers the runtime's interpreter, compiler and allocator,
 # and not crates outside the sandbox.
