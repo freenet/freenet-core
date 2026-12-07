@@ -462,6 +462,21 @@ fn bounded_update_next(
     next
 }
 
+/// Whether a child exit takes the probation path: a non-graceful exit other
+/// than "already running" (43), "update needed" (42, handled on its own) or a
+/// port conflict, while an unexpired probation marker exists (#4073, #6667).
+pub(super) fn is_probation_crash(
+    exit_code: i32,
+    is_port_conflict: bool,
+    probation_live: bool,
+) -> bool {
+    exit_code != 0
+        && exit_code != WRAPPER_EXIT_ALREADY_RUNNING
+        && exit_code != WRAPPER_EXIT_UPDATE_NEEDED
+        && !is_port_conflict
+        && probation_live
+}
+
 /// The wrapper-log line for a non-graceful exit during update probation.
 /// Exit 46 (the update-check task died, #5974) is not a crash for the
 /// rollback, so it is not logged as one.
@@ -482,15 +497,13 @@ pub(super) fn probation_stop_log_line(exit_code: i32) -> String {
 /// crash it can download a release). It does not claim the daily retry: the
 /// probation update path never has.
 ///
-/// It runs after every exit 46 while a probation marker exists. The wrapper's
-/// gate checks only that a marker exists, not its age or version, and a 46
-/// never reaches the stale-marker cleanup in `rollback::handle_post_stop_at`
-/// (that runs only for a crash). So a release that exits 46 before it commits
-/// keeps its marker, and this repeats on every restart until the wrapper
-/// gives up (never, if each run lasts 300 s or more, since that resets the
-/// failure count), not for at most an hour. What bounds the GitHub and download
-/// cost is the updater's own limits: the install poll bucket, the daily
-/// download budget (#5799) and the install cooldown.
+/// It runs after every exit 46 while an unexpired probation marker exists
+/// ([`is_probation_crash`]). The run itself clears a marker for another
+/// version (`rollback::handle_post_stop_at`, any stop status, #6667), and the
+/// gate ignores one past `PROBATION_MAX_AGE_SECS`, so a release that exits 46
+/// before it commits repeats this for at most about an hour. What bounds the
+/// GitHub and download cost meanwhile is the updater's own limits: the install
+/// poll bucket, the daily download budget (#5799) and the install cooldown.
 fn probation_update_after_task_end(
     exe_path: &Path,
     log_dir: &Path,
@@ -1674,8 +1687,10 @@ fn run_wrapper_loop(
         // crash exits the watchdog never produces — panics (101), signal deaths
         // (surfaced as exit code 1 here), and early-startup errors (1) — so a
         // freshly-installed version that crash-loops on one of those still rolls
-        // back. Gated on an existing probation marker so an ordinary crash of a
-        // committed version never spawns an updater subprocess. Forwarding the
+        // back. Gated on an unexpired probation marker so an ordinary crash of
+        // a committed version never spawns an updater subprocess (an expired
+        // one is ignored here, #6667; one for another version is cleared by
+        // the `freenet update` this starts). Forwarding the
         // exit code lets `freenet update` classify and count the crash locally
         // (no GitHub call); if it rolled the binary back, re-exec the wrapper so
         // the restored binary runs.
@@ -1686,11 +1701,11 @@ fn run_wrapper_loop(
         // `freenet update` (which finds no marker -> Proceed). Both are safe; the
         // in-process gate just avoids an unnecessary subprocess in the common
         // committed-crash case where we have the marker check in hand.
-        let probation_crash = exit_code != 0
-            && exit_code != WRAPPER_EXIT_ALREADY_RUNNING
-            && exit_code != WRAPPER_EXIT_UPDATE_NEEDED
-            && !is_port_conflict
-            && super::super::rollback::read_probation().is_some();
+        let probation_crash = is_probation_crash(
+            exit_code,
+            is_port_conflict,
+            super::super::rollback::read_unexpired_probation().is_some(),
+        );
         //
         // Exit 46 (the update-check task died, #5974) also reaches this block,
         // but `freenet update` does not count it as a crash: it takes the

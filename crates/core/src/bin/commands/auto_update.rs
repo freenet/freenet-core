@@ -69,8 +69,8 @@ pub const EXIT_CODE_UPDATE_NEEDED: i32 = 42;
 /// If the panic comes only after 300 s or more of runtime, every run resets
 /// the in-process wrapper's failure count, so the count never reaches 3: the
 /// wrapper never gives up, restarts the node after its initial backoff each
-/// time, and runs `freenet update` for a 46 only while a probation marker
-/// exists.
+/// time, and runs `freenet update` for a 46 only while an unexpired
+/// probation marker exists.
 ///
 /// Not in the systemd unit's `SuccessExitStatus`, so the journal shows a
 /// failure; that list does not change the start limit, which counts every

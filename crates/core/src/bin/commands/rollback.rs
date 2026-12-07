@@ -118,8 +118,12 @@
 //!   binary). The known-bad pin is persisted BEFORE the restore; if it can't
 //!   be persisted the restore is abandoned (no restore-then-loop oscillation).
 //! * Marker is age-bounded: a probation older than [`PROBATION_MAX_AGE_SECS`]
-//!   is treated as stale (committed) so a never-cleared marker cannot roll back
-//!   a long-healthy version much later (GC discipline, AGENTS.md).
+//!   ([`probation_expired`]) is treated as stale (committed) so a never-cleared
+//!   marker cannot roll back a long-healthy version much later (GC discipline,
+//!   AGENTS.md). Every post-stop run clears a stale marker whatever the stop
+//!   status, and re-stamps one dated in the future so it cannot stay fresh
+//!   forever; every reader, including the in-process wrapper's gate, ignores an
+//!   expired one (#6667).
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -614,10 +618,8 @@ pub(crate) fn prepare_known_good_for_install_at(
         // so the CURRENT binary is the real known-good. Without this, the next
         // update would carry forward the stale older blob/label and a later
         // rollback would skip over the actual immediately-previous good version.
-        let fresh_enough =
-            now_unix().saturating_sub(existing.installed_at_unix) <= PROBATION_MAX_AGE_SECS;
         if existing.new_version == current_version
-            && fresh_enough
+            && !probation_expired(&existing, now_unix())
             && dir.join(KNOWN_GOOD_BINARY_FILE).exists()
         {
             return Ok((
@@ -692,6 +694,10 @@ pub(crate) fn begin_probation_at(
 
 /// Read the current probation marker, if any. A missing or unparseable marker
 /// is reported as "no probation" (we cannot safely act on a corrupt marker).
+///
+/// Test-only: production code that decides whether probation is ACTIVE reads
+/// [`read_unexpired_probation`] instead (#6667).
+#[cfg(test)]
 pub(crate) fn read_probation() -> Option<ProbationState> {
     read_probation_at(state_dir()?.as_path())
 }
@@ -699,6 +705,43 @@ pub(crate) fn read_probation() -> Option<ProbationState> {
 pub(crate) fn read_probation_at(dir: &Path) -> Option<ProbationState> {
     let raw = std::fs::read_to_string(dir.join(PROBATION_FILE)).ok()?;
     serde_json::from_str(&raw).ok()
+}
+
+/// Whether a marker is more than [`PROBATION_MAX_AGE_SECS`] old. The one age
+/// test every reader of the marker uses (#6667). A future-dated marker (clock
+/// stepped back after the install) is NOT expired, so it keeps rollback
+/// protection; [`handle_post_stop_at`] re-stamps it so it cannot stay fresh
+/// forever.
+pub(crate) fn probation_expired(state: &ProbationState, now_unix_secs: u64) -> bool {
+    now_unix_secs.saturating_sub(state.installed_at_unix) > PROBATION_MAX_AGE_SECS
+}
+
+/// How far ahead of the clock an install time must be before
+/// [`handle_post_stop_at`] treats it as implausible and re-stamps it to now.
+///
+/// A day, not a minute: ordinary RTC, timezone and dual-boot skew (up to about
+/// 14 h) must keep the real install time, so the marker stays live through the
+/// skew and has its correct age once NTP corrects the clock. Re-stamping such
+/// a marker to the skewed "now" would make it read as hours old after the
+/// correction and end probation early. Residual: a clock more than a day
+/// behind (an RTC reset to 1970 on a board with none) is re-stamped, and can
+/// lose rollback once NTP corrects it; the crash count is kept, so a loop that
+/// reaches the threshold before the clock syncs still rolls back.
+const PROBATION_RESTAMP_AHEAD_SECS: u64 = 24 * 3600;
+
+/// The probation marker, unless it has expired ([`probation_expired`]).
+///
+/// The in-process wrapper's probation gate reads this (#6667). It does not
+/// check the version: the wrapper's own version is not the stopped binary's
+/// when its post-update re-exec failed. The `freenet update` the gate starts
+/// runs the on-disk binary, and [`handle_post_stop_at`] clears a marker for
+/// another version there, on every stop status.
+pub(crate) fn read_unexpired_probation() -> Option<ProbationState> {
+    read_unexpired_probation_at(state_dir()?.as_path())
+}
+
+pub(crate) fn read_unexpired_probation_at(dir: &Path) -> Option<ProbationState> {
+    read_probation_at(dir).filter(|state| !probation_expired(state, now_unix()))
 }
 
 fn write_probation_at(dir: &Path, state: &ProbationState) -> Result<()> {
@@ -1848,40 +1891,50 @@ pub(crate) fn handle_post_stop_at(
     status: &str,
     current_version: &str,
 ) -> PostStopOutcome {
+    // Stale-marker GC runs BEFORE the crash classification, on every stop
+    // status (#6667): the in-process wrapper starts this run whenever an
+    // unexpired marker exists, so a stale marker kept by a not-a-crash stop
+    // would send every later stop down the probation path.
+    let mut marker = read_probation_at(dir);
+    if let Some(state) = &mut marker {
+        let now = now_unix();
+        // A marker for a different version than the one that just stopped is
+        // stale (e.g. an external install changed the binary). GC discipline
+        // (S5): one past the max age means the version has been around far
+        // longer than any boot-wedge would survive, so a much-later transient
+        // crash must not roll it back.
+        //
+        // A failed unlink is tolerable HERE, unlike in `commit_probation_at`:
+        // nothing is announced, and the next stop re-reads the marker and takes
+        // this same branch again, so the removal effectively retries. Reporting
+        // it would need an output channel this process does not have — see #5244.
+        if state.new_version != current_version || probation_expired(state, now) {
+            let _retried_next_stop = remove_probation_at(dir);
+            return PostStopOutcome::Proceed;
+        }
+        // An install time implausibly far ahead of the clock (a corrupt value,
+        // or a clock reset by more than a day) is re-stamped to now, keeping the
+        // crash count and rollback target: protection lasts at most one more max
+        // age, not forever. Best effort; a failed write is retried on the next
+        // stop. See PROBATION_RESTAMP_AHEAD_SECS for why the bar is a day.
+        if state.installed_at_unix > now.saturating_add(PROBATION_RESTAMP_AHEAD_SECS) {
+            state.installed_at_unix = now;
+            let _retried_next_stop = write_probation_at(dir, state);
+        }
+    }
+
     // A clean or voluntary-update stop is never a crash: run the normal flow
     // (which, for a real update-needed 42, performs the forward update).
     if classify_stop(status) == StopClass::NotCrash {
         return PostStopOutcome::Proceed;
     }
 
-    let Some(mut state) = read_probation_at(dir) else {
+    let Some(mut state) = marker else {
         // Crash of a version that is NOT on probation (e.g. a long-running,
         // committed version hit a transient fault): let the caller run the
         // ordinary update flow (#4549 self-heal), don't roll back.
         return PostStopOutcome::Proceed;
     };
-
-    if state.new_version != current_version {
-        // The marker describes a different version than the one that just
-        // stopped — stale (e.g. an external install changed the binary). Drop
-        // it and fall through to the normal flow rather than acting on it.
-        //
-        // A failed unlink is tolerable HERE, unlike in `commit_probation_at`:
-        // nothing is announced, and the next stop re-reads the marker and takes
-        // this same branch again, so the removal effectively retries. Reporting
-        // it would need an output channel this process does not have — see #5244.
-        let _retried_next_stop = remove_probation_at(dir);
-        return PostStopOutcome::Proceed;
-    }
-
-    // GC discipline (S5): a marker older than the max age means the version has
-    // been around far longer than any boot-wedge would survive. Treat as
-    // committed/stale so a much-later transient crash can't trigger a rollback.
-    if now_unix().saturating_sub(state.installed_at_unix) > PROBATION_MAX_AGE_SECS {
-        // Same as above: not announced, and re-attempted on the next stop.
-        let _retried_next_stop = remove_probation_at(dir);
-        return PostStopOutcome::Proceed;
-    }
 
     // In probation and the probationary version crashed without committing →
     // count it. Persist FIRST (local, no network) so the count survives even if
@@ -2722,6 +2775,280 @@ pub(crate) mod tests {
             PostStopOutcome::Proceed
         );
         assert!(read_probation_at(dir).is_none());
+    }
+
+    /// Sets the marker's `installed_at_unix` in a temp dir set up by
+    /// [`setup_probation`].
+    fn set_installed_at(dir: &Path, installed_at_unix: u64) {
+        let mut state = read_probation_at(dir).unwrap();
+        state.installed_at_unix = installed_at_unix;
+        write_probation_at(dir, &state).unwrap();
+    }
+
+    #[test]
+    fn not_a_crash_stop_clears_a_marker_for_another_version() {
+        // #6667: the in-process wrapper gates its probation `freenet update` on
+        // the marker existing, so a stale marker must be cleared on a
+        // not-a-crash stop too, or every such stop keeps taking that path.
+        for status in ["0", "2", "42", "44", "46"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path();
+            setup_probation(dir, "0.2.84", "0.2.83");
+            assert_eq!(
+                handle_post_stop_at(dir, status, "0.2.99"),
+                PostStopOutcome::Proceed,
+                "status {status}"
+            );
+            assert!(read_probation_at(dir).is_none(), "status {status}");
+        }
+    }
+
+    #[test]
+    fn not_a_crash_stop_clears_an_aged_out_marker() {
+        for status in ["0", "2", "42", "44", "46"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path();
+            setup_probation(dir, "0.2.84", "0.2.83");
+            set_installed_at(dir, now_unix() - PROBATION_MAX_AGE_SECS - 60);
+            assert_eq!(
+                handle_post_stop_at(dir, status, "0.2.84"),
+                PostStopOutcome::Proceed,
+                "status {status}"
+            );
+            assert!(read_probation_at(dir).is_none(), "status {status}");
+        }
+    }
+
+    #[test]
+    fn not_a_crash_stop_keeps_a_current_marker() {
+        // A clean stop during live probation must not end probation: the
+        // marker, and its crash count, are kept for the next crash.
+        for status in ["0", "2", "42", "44", "46"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path();
+            setup_probation(dir, "0.2.84", "0.2.83");
+            let before = read_probation_at(dir).unwrap();
+            assert_eq!(
+                handle_post_stop_at(dir, status, "0.2.84"),
+                PostStopOutcome::Proceed,
+                "status {status}"
+            );
+            assert_eq!(read_probation_at(dir), Some(before), "status {status}");
+        }
+    }
+
+    #[test]
+    fn future_dated_marker_still_rolls_back_a_crash_loop() {
+        // #6667 review: a clock stepped back by more than the max age after an
+        // install must not drop rollback for a release that crash-loops.
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let live = setup_probation(dir, "0.2.84", "0.2.83");
+        set_installed_at(dir, now_unix().saturating_add(2 * PROBATION_MAX_AGE_SECS));
+        for expected in 1..ROLLBACK_CRASH_THRESHOLD {
+            assert_eq!(
+                handle_post_stop_at(dir, "101", "0.2.84"),
+                PostStopOutcome::CrashRecorded {
+                    crash_count: expected
+                }
+            );
+        }
+        assert!(matches!(
+            handle_post_stop_at(dir, "101", "0.2.84"),
+            PostStopOutcome::RolledBack { .. }
+        ));
+        assert_eq!(std::fs::read(&live).unwrap(), b"GOOD-BINARY");
+    }
+
+    #[test]
+    fn marker_far_in_the_future_is_restamped_not_permanently_fresh() {
+        // #6667: an install time more than a day ahead of the clock (a reset
+        // clock, or a corrupt value such as u64::MAX) is re-stamped to now on the
+        // first post-stop run, whatever the status, keeping the crash count.
+        // It then expires PROBATION_MAX_AGE_SECS later instead of never.
+        for status in ["101", "0", "46"] {
+            for ahead in [
+                PROBATION_RESTAMP_AHEAD_SECS + 60,
+                u64::MAX.saturating_sub(now_unix()),
+            ] {
+                let tmp = tempfile::tempdir().unwrap();
+                let dir = tmp.path();
+                setup_probation(dir, "0.2.84", "0.2.83");
+                let mut state = read_probation_at(dir).unwrap();
+                state.crash_count = 1;
+                state.installed_at_unix = now_unix().saturating_add(ahead);
+                write_probation_at(dir, &state).unwrap();
+
+                let before = now_unix();
+                handle_post_stop_at(dir, status, "0.2.84");
+                let after = now_unix();
+                let state = read_probation_at(dir).expect("marker kept");
+                assert!(
+                    (before..=after).contains(&state.installed_at_unix),
+                    "status {status}, ahead {ahead}: re-stamped to now"
+                );
+                let count = if status == "101" { 2 } else { 1 };
+                assert_eq!(state.crash_count, count, "status {status}, ahead {ahead}");
+            }
+        }
+    }
+
+    #[test]
+    fn restamped_marker_expires_after_max_age() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        setup_probation(dir, "0.2.84", "0.2.83");
+        set_installed_at(dir, u64::MAX);
+        handle_post_stop_at(dir, "0", "0.2.84");
+        let stamped = read_probation_at(dir).unwrap();
+        assert!(!probation_expired(&stamped, now_unix()));
+        assert!(probation_expired(
+            &stamped,
+            stamped.installed_at_unix + PROBATION_MAX_AGE_SECS + 1
+        ));
+        // Time passing (simulated by back-dating) ends it on the next stop.
+        set_installed_at(
+            dir,
+            stamped
+                .installed_at_unix
+                .saturating_sub(PROBATION_MAX_AGE_SECS + 60),
+        );
+        assert_eq!(
+            handle_post_stop_at(dir, "101", "0.2.84"),
+            PostStopOutcome::Proceed
+        );
+        assert!(read_probation_at(dir).is_none());
+    }
+
+    #[test]
+    fn clock_skew_under_a_day_keeps_the_real_install_time() {
+        // #6667 review: a clock some hours behind (RTC, timezone or dual-boot
+        // skew) must not re-stamp the marker. It stays live through the skew,
+        // and once the clock corrects it has its true age, so a crash loop
+        // still rolls back.
+        for skew in [300, 5 * 3600, PROBATION_RESTAMP_AHEAD_SECS - 60] {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path();
+            let live = setup_probation(dir, "0.2.84", "0.2.83");
+            let installed_at = now_unix().saturating_add(skew);
+            set_installed_at(dir, installed_at);
+            assert_eq!(
+                handle_post_stop_at(dir, "101", "0.2.84"),
+                PostStopOutcome::CrashRecorded { crash_count: 1 },
+                "skew {skew}"
+            );
+            assert_eq!(
+                read_probation_at(dir).unwrap().installed_at_unix,
+                installed_at,
+                "skew {skew}: not re-stamped"
+            );
+
+            // The clock corrects forward to the install time: model it by
+            // moving the marker back by the same skew.
+            set_installed_at(dir, installed_at.saturating_sub(skew));
+            assert!(read_unexpired_probation_at(dir).is_some(), "skew {skew}");
+            for expected in 2..ROLLBACK_CRASH_THRESHOLD {
+                assert_eq!(
+                    handle_post_stop_at(dir, "101", "0.2.84"),
+                    PostStopOutcome::CrashRecorded {
+                        crash_count: expected
+                    },
+                    "skew {skew}"
+                );
+            }
+            assert!(
+                matches!(
+                    handle_post_stop_at(dir, "101", "0.2.84"),
+                    PostStopOutcome::RolledBack { .. }
+                ),
+                "skew {skew}"
+            );
+            assert_eq!(std::fs::read(&live).unwrap(), b"GOOD-BINARY");
+        }
+    }
+
+    #[test]
+    fn wrapper_gate_predicate_ignores_only_an_expired_marker() {
+        // #6667: what the in-process wrapper's probation gate reads.
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        assert!(read_unexpired_probation_at(dir).is_none(), "no marker");
+
+        setup_probation(dir, "0.2.84", "0.2.83");
+        assert!(read_unexpired_probation_at(dir).is_some(), "current marker");
+
+        // Inside the max age is live and past it is not (margins of 60 s or
+        // more against the real clock; exact boundaries are asserted below).
+        // A future-dated marker stays live: a clock step must not drop
+        // rollback, and the post-stop run re-stamps it.
+        let now = now_unix();
+        set_installed_at(dir, now.saturating_sub(PROBATION_MAX_AGE_SECS - 60));
+        assert!(read_unexpired_probation_at(dir).is_some(), "inside max age");
+        set_installed_at(dir, now.saturating_sub(PROBATION_MAX_AGE_SECS + 60));
+        assert!(read_unexpired_probation_at(dir).is_none(), "past max age");
+        set_installed_at(dir, now.saturating_add(PROBATION_MAX_AGE_SECS + 60));
+        assert!(read_unexpired_probation_at(dir).is_some(), "far future");
+        set_installed_at(dir, u64::MAX);
+        assert!(read_unexpired_probation_at(dir).is_some(), "u64::MAX");
+        set_installed_at(dir, 0);
+        assert!(read_unexpired_probation_at(dir).is_none(), "epoch");
+        // Reading never removes the marker: the wrapper is read-only.
+        assert!(read_probation_at(dir).is_some());
+
+        let state = read_probation_at(dir).unwrap();
+        let at = |t| ProbationState {
+            installed_at_unix: t,
+            ..state.clone()
+        };
+        assert!(!probation_expired(
+            &at(1_000),
+            1_000 + PROBATION_MAX_AGE_SECS
+        ));
+        assert!(probation_expired(
+            &at(1_000),
+            1_000 + PROBATION_MAX_AGE_SECS + 1
+        ));
+        assert!(!probation_expired(
+            &at(1_001 + PROBATION_MAX_AGE_SECS),
+            1_000
+        ));
+        // A clock reading of 0 (`now_unix` on a pre-epoch clock) does not panic.
+        assert!(!probation_expired(&at(u64::MAX), 0));
+    }
+
+    #[test]
+    fn wrapper_probation_gate_uses_the_unexpired_predicate() {
+        // #6667: the wrapper decided probation from the marker's existence
+        // alone. Pin its gate to the shared predicate. Scraped from another
+        // file, so this test's own literals cannot satisfy it.
+        let src = include_str!("service/wrapper.rs");
+        let start = src
+            .match_indices("let probation_crash = ")
+            .find(|(i, _)| {
+                let line_start = src[..*i].rfind('\n').map_or(0, |n| n + 1);
+                src[line_start..*i].trim().is_empty()
+            })
+            .map(|(i, _)| i)
+            .expect("wrapper.rs: `let probation_crash =` not found at statement position");
+        let stmt: String = src[start..start + src[start..].find(';').expect("statement end")]
+            .split_whitespace()
+            .collect();
+        // The decision itself is unit-tested through `is_probation_crash`
+        // (`commands::service::tests`); this pins that the loop calls it with
+        // the unexpired-marker predicate and nothing else.
+        assert_eq!(
+            stmt,
+            "letprobation_crash=is_probation_crash(exit_code,is_port_conflict,\
+             super::super::rollback::read_unexpired_probation().is_some(),)",
+            "the wrapper's probation gate must be is_probation_crash over \
+             read_unexpired_probation (#6667)"
+        );
+        for raw in ["rollback::read_probation()", "read_probation_at("] {
+            assert!(
+                !src.contains(raw),
+                "wrapper.rs must not read the probation marker without the expiry check (#6667)"
+            );
+        }
     }
 
     #[test]

@@ -4164,6 +4164,28 @@ echo "RC=$?"
         }
     }
 
+    /// #6667: the wrapper's probation gate. Graceful, already-running,
+    /// update-needed and port-conflict exits never take the probation path;
+    /// any other exit does only while an unexpired marker exists.
+    #[test]
+    fn probation_crash_gate_needs_a_crash_exit_and_a_live_marker() {
+        for code in [0, WRAPPER_EXIT_UPDATE_NEEDED, WRAPPER_EXIT_ALREADY_RUNNING] {
+            assert!(!is_probation_crash(code, false, true), "exit {code}");
+        }
+        assert!(!is_probation_crash(1, true, true), "port conflict");
+        let task_end = crate::commands::auto_update::EXIT_CODE_UPDATE_TASK_ENDED;
+        for code in [1, 45, 101, 134, task_end] {
+            assert!(
+                is_probation_crash(code, false, true),
+                "exit {code}, live marker"
+            );
+            assert!(
+                !is_probation_crash(code, false, false),
+                "exit {code}, no live marker"
+            );
+        }
+    }
+
     /// #5974: exit 46 (the update-check task died) is not a crash for the
     /// rollback, so the probation log line must not call it one.
     #[test]
