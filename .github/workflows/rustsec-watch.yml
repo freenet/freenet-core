@@ -1,13 +1,14 @@
 name: RustSec watch
 
-# Advisory watch for the QUIC/TLS stack (scripts/rustsec-watch.sh). Replaces the
+# Advisory watch for the QUIC/TLS stack and the WASM runtime
+# (scripts/rustsec-watch.sh). Replaces the
 # old audit.yml, which was disabled in 2024 (its triggers were commented out
 # after it went red on advisories nobody was assigned to fix) and used
 # rustsec/audit-check, which cannot see advisories filed against the upstream
 # quinn crates behind the freenet-quinn fork.
 #
 #   schedule / push to main / manual: fail on a vulnerability or unsound
-#       advisory against a QUIC/TLS stack crate (in Cargo.lock or in the
+#       advisory against a QUIC/TLS stack or WASM runtime crate (in Cargo.lock or in the
 #       fork's upstream crates, scripts/rustsec-fork-upstream.map) that is not
 #       in scripts/rustsec-baseline.tsv, or whose baseline entry has expired.
 #       Advisories on other crates are listed in the log but do not fail the
@@ -52,6 +53,7 @@ concurrency:
 
 jobs:
   audit:
+    # Name kept as is: it is the check context other tooling refers to.
     name: Audit QUIC/TLS stack
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -70,7 +72,7 @@ jobs:
         if: github.event_name == 'pull_request'
         run: scripts/rustsec-watch.sh pr "origin/${{ github.base_ref }}"
 
-      - name: Audit (QUIC/TLS stack)
+      - name: Audit (QUIC/TLS stack and WASM runtime)
         if: github.event_name != 'pull_request'
         run: scripts/rustsec-watch.sh scheduled
 
@@ -98,7 +100,7 @@ jobs:
           fi
       - uses: ./.github/actions/river-dev-notify
         with:
-          message: "RustSec watch failed (QUIC/TLS stack advisory) - ${{ github.repository }} - ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+          message: "RustSec watch failed (QUIC/TLS stack or WASM runtime advisory) - ${{ github.repository }} - ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
           bot-config: ${{ secrets.RIVER_DEV_BOT_CONFIG }}
           room-id: ${{ secrets.RIVER_DEV_ROOM_ID }}
           gateway-url: ${{ secrets.RIVER_GATEWAY_URL }}

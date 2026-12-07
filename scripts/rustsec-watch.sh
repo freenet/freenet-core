@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# RustSec advisory watch for the QUIC/TLS stack.
+# RustSec advisory watch for the QUIC/TLS stack and the WASM runtime.
 #
 # Usage: scripts/rustsec-watch.sh scheduled
 #        scripts/rustsec-watch.sh pr <base-ref>      (e.g. origin/main)
@@ -35,8 +35,12 @@ trap 'rm -rf "$work"' EXIT
 
 die() { echo "::error::$*"; exit 3; }
 
-# Crates whose advisories matter to the transport/TLS path.
-stack_re='^(quinn|quinn-proto|quinn-udp|freenet-quinn|freenet-quinn-proto|rustls|rustls-webpki|webpki|webpki-roots|rustls-pki-types|rustls-native-certs|rustls-pemfile|rustls-platform-verifier|tokio-rustls|ring|aws-lc-rs|aws-lc-sys|rcgen|ed25519-dalek|curve25519-dalek|x509-parser|spki|der)$'
+# Crates whose advisories gate the run: the transport/TLS path, plus the
+# WASM runtime that executes untrusted contract and delegate code (wasmtime,
+# Cranelift, its register allocator and the Pulley interpreter; an advisory
+# there is a sandbox advisory; before this was added, wasmtime advisories were
+# listed as "not gating" and the run stayed green).
+stack_re='^(wasmtime|wasmtime-[a-z0-9-]+|cranelift-[a-z0-9-]+|wasmparser|pulley-[a-z0-9-]+|regalloc2|quinn|quinn-proto|quinn-udp|freenet-quinn|freenet-quinn-proto|rustls|rustls-webpki|webpki|webpki-roots|rustls-pki-types|rustls-native-certs|rustls-pemfile|rustls-platform-verifier|tokio-rustls|ring|aws-lc-rs|aws-lc-sys|rcgen|ed25519-dalek|curve25519-dalek|x509-parser|spki|der)$'
 
 # fork_lock <lockfile> <mapfile> <out>: writes a lockfile with the upstream
 # crate for each freenet-quinn* package in <lockfile>. Returns 1 if there are none.

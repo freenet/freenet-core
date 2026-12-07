@@ -5,3 +5,4 @@
 # expiry that is still present, and warns about an entry that no longer
 # matches (delete it). An entry needs a tracking link and an expiry; renew an
 # expiry only with a stated reason in the PR.
+RUSTSEC-2026-0620	curve25519-dalek	4.1.3	https://github.com/freenet/freenet-core/issues/6696	2027-03-01
