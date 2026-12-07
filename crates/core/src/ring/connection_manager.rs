@@ -989,7 +989,7 @@ impl ConnectionManager {
             location_for_peer: Arc::new(RwLock::new(BTreeMap::new())),
             pending_reservations: Arc::new(RwLock::new(BTreeMap::new())),
             #[cfg(any(test, feature = "testing", feature = "simulation_tests"))]
-            preseeded: Arc::new(DashMap::new()),
+            preseeded: Arc::new(crate::util::compact_dashmap()),
             next_reservation_token: Arc::new(AtomicU64::new(1)),
             topology_manager,
             own_location: own_location.into(),
