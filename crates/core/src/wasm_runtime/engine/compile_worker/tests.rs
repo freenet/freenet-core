@@ -383,6 +383,7 @@ mod process {
         let i = Isolation::build(
             &IsolationConfig {
                 mode,
+                explicit: true,
                 isolate_delegates: hosted,
                 accepted_dir: None,
                 consume_fuel: false,
@@ -716,6 +717,116 @@ mod process {
         assert_eq!(m.snapshot().telemetry().compile_isolation_degraded, 0);
     }
 
+    /// A probe failure under the default mode is logged once, at warning level,
+    /// however many compiles then go unchecked; a mode the operator chose keeps
+    /// the error. The gauge and the node status are set either way.
+    #[test]
+    fn a_degraded_default_warns_once_and_a_chosen_mode_logs_an_error() {
+        let _status = STATUS_FLAG.lock().unwrap_or_else(|e| e.into_inner());
+        let run = |explicit: bool| {
+            let metrics = Arc::new(CompileMetrics::default());
+            let i = Isolation::build(
+                &IsolationConfig {
+                    mode: CompileIsolationMode::Enforce,
+                    explicit,
+                    ..IsolationConfig::default()
+                },
+                engine_id(),
+                Some(Launcher::missing_for_tests()),
+                small_policy(),
+                limits(),
+                metrics.clone(),
+            );
+            let v = verdict_cache();
+            let code = valid();
+            let (logs, guard) = crate::util::test_log_capture::install();
+            i.probe();
+            for _ in 0..3 {
+                assert!(i.admit(&hash(&code), &code, CodeKind::Contract, &v).is_ok());
+            }
+            drop(guard);
+            assert!(i.is_degraded());
+            assert_eq!(metrics.snapshot().telemetry().compile_isolation_degraded, 1);
+            assert!(crate::node::network_status::compile_isolation_degraded());
+            assert_eq!(count(&metrics, Outcome::Degraded), 4);
+            let logs = logs.lock().unwrap().clone();
+            let at = |level: &str| {
+                logs.iter()
+                    .filter(|l| l.starts_with(level) && l.contains("compile isolation"))
+                    .count()
+            };
+            (at("WARN"), at("ERROR"), logs)
+        };
+        let (warn, error, logs) = run(false);
+        assert_eq!((warn, error), (1, 0), "default mode: {logs:?}");
+        let (warn, error, logs) = run(true);
+        assert_eq!((warn, error), (0, 1), "chosen mode: {logs:?}");
+    }
+
+    /// A binary that never registered the worker entry point (a program
+    /// embedding the library) cannot start a worker. The default mode then runs
+    /// as `off` without a probe; a chosen mode is degraded without starting
+    /// anything.
+    #[test]
+    fn without_the_worker_entry_point_the_default_runs_as_off() {
+        use super::super::isolation::{WithoutEntryPoint, without_entry_point};
+        use CompileIsolationMode::{DryRun, Enforce, Off};
+        for mode in [Off, DryRun, Enforce] {
+            for explicit in [false, true] {
+                assert_eq!(
+                    without_entry_point(mode, explicit, true),
+                    WithoutEntryPoint::Unchanged
+                );
+            }
+        }
+        assert_eq!(
+            without_entry_point(Off, true, false),
+            WithoutEntryPoint::Unchanged
+        );
+        for mode in [DryRun, Enforce] {
+            assert_eq!(
+                without_entry_point(mode, false, false),
+                WithoutEntryPoint::RunAsOff
+            );
+            assert_eq!(
+                without_entry_point(mode, true, false),
+                WithoutEntryPoint::Degraded
+            );
+        }
+
+        let _status = STATUS_FLAG.lock().unwrap_or_else(|e| e.into_inner());
+        let node = |explicit: bool| {
+            let metrics = Arc::new(CompileMetrics::default());
+            let i = Isolation::for_node_with_entry(
+                None,
+                &IsolationConfig {
+                    mode: CompileIsolationMode::Enforce,
+                    explicit,
+                    ..IsolationConfig::default()
+                },
+                engine_id(),
+                metrics.clone(),
+                false,
+            );
+            (i, metrics)
+        };
+        let v = verdict_cache();
+        let code = valid();
+
+        let (i, metrics) = node(false);
+        assert!(!i.is_degraded());
+        assert_eq!(count(&metrics, Outcome::ProbeFailed), 0);
+        assert!(i.admit(&hash(&code), &code, CodeKind::Contract, &v).is_ok());
+        // Off: the compile is not counted at all, not even as unchecked.
+        assert_eq!(count(&metrics, Outcome::Degraded), 0);
+        assert_eq!(metrics.snapshot().telemetry().compile_isolation_degraded, 0);
+
+        let (i, metrics) = node(true);
+        assert!(i.is_degraded());
+        assert_eq!(count(&metrics, Outcome::ProbeFailed), 1);
+        assert_eq!(metrics.snapshot().telemetry().compile_isolation_degraded, 1);
+    }
+
     /// Less than the floor under the service limit means no worker can ever run:
     /// that is a probe failure, not a node that refuses every new contract.
     #[test]
@@ -774,7 +885,7 @@ mod process {
     fn too_little_memory_under_the_service_limit_is_a_transient_refusal_and_is_reported() {
         let _status = STATUS_FLAG.lock().unwrap_or_else(|e| e.into_inner());
         // The startup-probe test leaves the process-wide fail-open flag set.
-        crate::node::network_status::set_compile_isolation_degraded(false);
+        crate::node::network_status::set_compile_isolation_degraded(false, false);
         crate::node::network_status::set_compile_isolation_refusing_for_memory(false);
         let rss = Arc::new(std::sync::atomic::AtomicU64::new(GIB * 8 / 5));
         let rss2 = rss.clone();

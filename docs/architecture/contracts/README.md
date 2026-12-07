@@ -118,9 +118,20 @@ limits are a network-wide acceptance rule: a change to one is a rolling-upgrade
 event. The walk is a coarse pre-filter and not a cost bound: it keeps out
 modules whose shape is far outside anything real, and is loose enough never to
 refuse a real artifact. A single compile still runs on the contract-handling
-path. With `compile-isolation` on, a hard-capped worker process (CPU time,
-memory and wall time limits) judges each module first, and that is what bounds
-the cost of a module the walk lets through.
+path. With `compile-isolation` at its default, `enforce` (Linux), a
+hard-capped worker process (CPU time, memory and wall time limits) judges each
+module first, and that is what bounds the cost of a module the walk lets
+through. It needs a service memory limit of about 2.34 GiB or more, or none;
+under a smaller limit the node compiles without the bound and reports itself
+degraded: the `compile_isolation_degraded` gauge in either case; under the
+default, one warning in the log; when the operator chose the mode, an error
+once a minute and a status page banner. A `config.toml`
+holds the key only when the operator chose a mode, so a later default applies
+to everyone else; a saved `off` from a release before config format 2, when
+`off` was the default, is read as unset. A mode set through
+`FREENET_COMPILE_ISOLATION` or `--compile-isolation` is written to config.toml
+and counts as a choice from then on, so that node does not follow a later
+default change until the key is removed.
 
 ## Memory Management
 

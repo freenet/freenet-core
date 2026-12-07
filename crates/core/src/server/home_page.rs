@@ -419,12 +419,24 @@ mod tests {
 
     #[test]
     fn compile_isolation_banners_say_exactly_what_is_happening() {
-        // Startup fail-open: compiles run unchecked.
+        // Startup fail-open of a mode the operator chose: compiles run
+        // unchecked, and the page warns.
         let mut snap = base_snapshot();
         snap.compile_isolation_degraded = true;
+        snap.compile_isolation_explicit = true;
         let html = build_status_card(&Some(snap));
         assert!(html.contains("compiled without its CPU and memory limits"));
         assert!(!html.contains("short of memory"));
+
+        // The same under the default mode: no banner (the gauge records it).
+        let mut snap = base_snapshot();
+        snap.compile_isolation_degraded = true;
+        snap.compile_isolation_explicit = false;
+        let html = build_status_card(&Some(snap));
+        assert!(
+            !html.contains("Compile isolation"),
+            "a degraded default must not show as a warning"
+        );
 
         // Runtime headroom shortage: isolation is on and compiles are refused.
         let mut snap = base_snapshot();
@@ -469,6 +481,7 @@ mod tests {
             ban_list: Default::default(),
             hosting: Default::default(),
             compile_isolation_degraded: false,
+            compile_isolation_explicit: false,
             compile_isolation_refusing_for_memory: false,
         }
     }

@@ -177,10 +177,12 @@ pub fn build_status_card(snap: &Option<network_status::NetworkStatusSnapshot>) -
         }
     };
 
-    // Contract-compile isolation was requested but is not running: the node
+    // Contract-compile isolation the operator chose is not running: the node
     // compiles contract code without its hard limits. Said on the page so it is
-    // not found only in a log.
-    let health_banner = if snap.compile_isolation_degraded {
+    // not found only in a log. A node that cannot run the DEFAULT mode (a small
+    // or unreadable memory limit) gets no banner: it asked for nothing, and the
+    // `compile_isolation_degraded` gauge and one log warning still record it.
+    let health_banner = if snap.compile_isolation_degraded && snap.compile_isolation_explicit {
         format!(
             r#"{health_banner}<div class="health-banner health-degraded">
                     <span class="health-icon">&#x26A0;</span>

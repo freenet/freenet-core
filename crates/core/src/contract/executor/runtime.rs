@@ -620,7 +620,8 @@ impl Executor<Runtime> {
             // `default_wasmtime_cache_size_bytes_for_dir`.
             wasmtime_cache_dir: Some(wasmtime_cache_dir),
             wasmtime_cache_size_bytes,
-            compile_isolation: config.compile_isolation,
+            compile_isolation: config.compile_isolation_mode(),
+            compile_isolation_explicit: config.compile_isolation.is_some(),
             // On a hosted node delegate code is covered like contract code.
             compile_isolation_delegates: config.ws_api.hosted_mode,
             compile_metrics: op_manager
