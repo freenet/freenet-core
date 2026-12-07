@@ -697,8 +697,10 @@ pub(crate) fn begin_probation_at(
 /// is reported as "no probation" (we cannot safely act on a corrupt marker).
 ///
 /// Test-only: production code that decides whether probation is ACTIVE reads
-/// [`read_unexpired_probation`] instead (#6667).
-#[cfg(test)]
+/// [`read_unexpired_probation`] instead (#6667). Its one caller is a
+/// `#[cfg(unix)]` test in `auto_update.rs`, so it is gated the same way or the
+/// Windows test build fails on dead code.
+#[cfg(all(test, unix))]
 pub(crate) fn read_probation() -> Option<ProbationState> {
     read_probation_at(state_dir()?.as_path())
 }
