@@ -155,8 +155,11 @@ same directory as the rollback state above), listing the binary it applies to.
 The post-exit update reads that and installs nothing. Any start of the node
 without the flag removes this binary's entry before it even parses its
 arguments, so dropping the flag takes effect at the next start, even one that
-fails. (A macOS app launch is the one start that is not scanned this way; its
-node updates the record once it is running.) A dirty build is recorded too, since it never updates itself. A
+fails. Two starts are not recognised that early: a macOS app launch, and a
+start where a flag's value spells a subcommand (`--id update network`). For
+those the entry is removed once the node holds its port, so a start of that
+kind that fails before then leaves it in place. A dirty build, which never
+updates itself, is also recorded once it holds its port. A
 `freenet update` you run yourself, or `freenet update --force`, ignores the
 record. If a stale record ever holds a node back, delete the file.
 

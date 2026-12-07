@@ -58,10 +58,12 @@ state directory (`auto_update::AUTO_UPDATE_OPT_OUT_FILE`, #6664). It lists the
 binaries whose node runs with auto-update disabled (the flag or a dirty build).
 A node writes its entry only once it holds its client API port, and any
 flagless node start (`network`, `local`, bare `freenet`) removes it before
-argument parsing (a macOS app launch, which runs the wrapper, is not scanned:
-there the running node reconciles it late, like every node does). That ordering matters in both directions: a start that loses
-to a running node (exit 43) must not write, and a start that clap rejects
-(exit 2) must still clear. Only a supervisor-run update without `--force`
+argument parsing. Two starts are not recognised that early, a macOS app launch
+and a flag value that spells a subcommand (`--id update network`); for those
+the running node reconciles the entry once it holds its port, like every node
+does. That ordering matters in both directions: a start that loses to a
+running node (exit 43) must not write, and a start that clap rejects (exit 2)
+must still clear. Only a supervisor-run update without `--force`
 honours the record; an absent, unreadable or corrupt record means not opted
 out. To clear a stale one, delete the file.
 

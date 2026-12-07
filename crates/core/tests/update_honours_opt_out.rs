@@ -20,7 +20,7 @@
 
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Output, Stdio};
+use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// The binary Cargo built for this test run (see `update_command_is_not_mute.rs`
@@ -47,6 +47,18 @@ const REFUSED: &str = "auto-update is disabled";
 /// "nothing to do". The cooldown deferral exits with it too, so the exit code
 /// alone never distinguishes refused from proceeded.
 const ALREADY_UP_TO_DATE: i32 = 2;
+
+/// What a node logs (INFO, to its log dir) right after its late write of the
+/// record. Waiting for it, rather than for the record to reach the expected
+/// state, is what lets a test see a WRONG late write: the record's final
+/// state is fixed by the time this line exists.
+const RECONCILED: &str = "Auto-update opt-out record reconciled";
+
+/// A node start that lost one of its ports to another process: the client
+/// API port taken before the existing-process check (which then exits 43) or
+/// either port taken before the node binds it.
+const ALREADY_RUNNING: i32 = 43;
+const ADDRESS_IN_USE: &str = "Address already in use";
 
 fn state_dir(home: &Path) -> PathBuf {
     home.join(".local/state/freenet")
@@ -454,27 +466,81 @@ fn process_listens_on(_pid: u32, _port: u16) -> bool {
     true
 }
 
-/// Wait until `node` itself holds its client API `port`. Panics if it exits
-/// first.
-fn wait_until_listening(node: &mut NodeGuard, port: u16) {
-    let alive = |node: &mut NodeGuard| {
+/// Wait until `node` itself holds its client API `port`, or return how it
+/// exited if it exits first.
+fn wait_until_listening(node: &mut NodeGuard, port: u16) -> Result<(), ExitStatus> {
+    let until = Instant::now() + Duration::from_secs(90);
+    loop {
         if let Some(status) = node.0.try_wait().expect("poll node") {
-            panic!("the node exited ({status}) before holding its port");
+            return Err(status);
         }
-    };
-    wait_until("the node holds its port", Duration::from_secs(90), || {
-        alive(node);
         let up = TcpStream::connect(("127.0.0.1", port)).is_ok()
             && process_listens_on(node.0.id(), port);
-        alive(node);
-        up
-    });
+        if let Some(status) = node.0.try_wait().expect("poll node") {
+            return Err(status);
+        }
+        if up {
+            return Ok(());
+        }
+        assert!(
+            Instant::now() < until,
+            "timed out waiting for the node's port"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Everything the node under `home` wrote: its stderr files and its logs.
+fn node_output(home: &Path) -> String {
+    let mut text = String::new();
+    for dir in [home.to_path_buf(), home.join("logs")] {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.filter_map(Result::ok) {
+            let path = entry.path();
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            if name.ends_with(".log") || name.ends_with(".stderr") {
+                text.push_str(&String::from_utf8_lossy(
+                    &std::fs::read(&path).unwrap_or_default(),
+                ));
+            }
+        }
+    }
+    text
+}
+
+/// Start a node under `home` and wait until it holds its client API port.
+/// The ports are picked a moment before the node binds them, so another
+/// process can take one first. Only in that case, recognised by how the start
+/// failed, is the start retried, once, with fresh ports; any other early exit
+/// fails the test, so a real regression cannot be retried away.
+fn start_node(home: &Path, before: &[&str]) -> NodeGuard {
+    for attempt in 0..2 {
+        let ws_port = reserve_tcp_port();
+        let mut node = NodeGuard(
+            node_command(home, before, ws_port, &format!("node-{attempt}"))
+                .spawn()
+                .expect("start the node"),
+        );
+        let Err(status) = wait_until_listening(&mut node, ws_port) else {
+            return node;
+        };
+        let text = node_output(home);
+        let lost_a_port = status.code() == Some(ALREADY_RUNNING) || text.contains(ADDRESS_IN_USE);
+        if attempt == 0 && lost_a_port {
+            eprintln!("{before:?}: the node lost a port to another process ({status}); retrying");
+            continue;
+        }
+        panic!("{before:?}: the node exited ({status}) before holding its port:\n{text}");
+    }
+    unreachable!("the second attempt returns or panics")
 }
 
 /// The command for an isolated gateway node under `home`, with `before` placed
 /// ahead of the arguments (an optional subcommand and anything else), using
 /// `ws_port` for its client API. No gateway-index fetch, no internet.
-fn node_command(home: &Path, before: &[&str], ws_port: u16) -> Command {
+fn node_command(home: &Path, before: &[&str], ws_port: u16, name: &str) -> Command {
     let dir = home.join("node");
     std::fs::create_dir_all(&dir).expect("node dir");
     arm_github_cooldown(home);
@@ -499,7 +565,9 @@ fn node_command(home: &Path, before: &[&str], ws_port: u16) -> Command {
         .arg("--log-dir")
         .arg(home.join("logs"))
         .stdout(Stdio::null())
-        .stderr(Stdio::null());
+        .stderr(
+            std::fs::File::create(home.join(format!("{name}.stderr"))).expect("node stderr file"),
+        );
     cmd
 }
 
@@ -511,20 +579,20 @@ fn wait_until(what: &str, deadline: Duration, mut done: impl FnMut() -> bool) {
     }
 }
 
-/// Start a node and wait until it holds its client API port, after which it
-/// writes the record. Then wait until the record says what a node with
-/// `expect_listed` should leave, and return the running node.
-fn run_node_until_recorded(home: &Path, before: &[&str], expect_listed: bool) -> NodeGuard {
-    let ws_port = reserve_tcp_port();
-    let mut node = NodeGuard(
-        node_command(home, before, ws_port)
-            .spawn()
-            .expect("start the node"),
+/// Start a node and wait until it has made its late write of the record, so
+/// the record is in its final state for that node. Returns the running node.
+fn run_node_until_reconciled(home: &Path, before: &[&str]) -> NodeGuard {
+    let mut node = start_node(home, before);
+    wait_until(
+        "the node reconciles the record",
+        Duration::from_secs(30),
+        || {
+            if let Some(status) = node.0.try_wait().expect("poll node") {
+                panic!("{before:?}: the node exited ({status}) before reconciling the record");
+            }
+            node_output(home).contains(RECONCILED)
+        },
     );
-    wait_until_listening(&mut node, ws_port);
-    wait_until("the record is reconciled", Duration::from_secs(10), || {
-        listed_exes(home).contains(&this_binary()) == expect_listed
-    });
     node
 }
 
@@ -538,7 +606,7 @@ fn a_running_node_with_the_flag_records_it() {
         &["--disable-auto-update"],
     ] {
         let home = tempfile::tempdir().expect("tempdir");
-        let _node = run_node_until_recorded(home.path(), before, true);
+        let _node = run_node_until_reconciled(home.path(), before);
         assert_eq!(listed_exes(home.path()), [this_binary()], "{before:?}");
     }
 }
@@ -554,7 +622,7 @@ fn a_node_without_the_flag_clears_only_its_own_entry() {
     for before in [&["network"][..], &[]] {
         let home = tempfile::tempdir().expect("tempdir");
         write_marker(home.path(), &marker_for(&[&other, &this_binary()]));
-        let _node = run_node_until_recorded(home.path(), before, dirty);
+        let _node = run_node_until_reconciled(home.path(), before);
         let listed = listed_exes(home.path());
         assert!(
             listed.contains(&other),
@@ -637,11 +705,19 @@ fn version_and_help_requests_leave_the_record_alone() {
 /// kept for a dirty one, which never self-updates.
 #[test]
 fn a_node_start_the_early_scan_misses_is_reconciled_by_the_running_node() {
-    let dirty = binary_is_dirty();
+    if binary_is_dirty() {
+        // A dirty build writes its own entry back, so the late clear this
+        // test is about never happens; the clean-build CI run covers it.
+        eprintln!("SKIPPED: the binary under test is a dirty build, which keeps its entry");
+        return;
+    }
     let home = tempfile::tempdir().expect("tempdir");
     write_marker(home.path(), &marker_for(&[&this_binary()]));
-    let _node = run_node_until_recorded(home.path(), &["--id", "update", "network"], dirty);
-    assert_eq!(listed_exes(home.path()).contains(&this_binary()), dirty);
+    let _node = run_node_until_reconciled(home.path(), &["--id", "update", "network"]);
+    assert!(
+        listed_exes(home.path()).is_empty(),
+        "the running node must clear the entry the early scan left"
+    );
 }
 
 /// M2 (review of #6671): a second start with the flag that loses the port to a
@@ -651,25 +727,34 @@ fn a_node_start_the_early_scan_misses_is_reconciled_by_the_running_node() {
 #[test]
 fn a_start_that_loses_the_port_does_not_record_the_opt_out() {
     let running_home = tempfile::tempdir().expect("tempdir");
-    let ws_port = reserve_tcp_port();
-    let mut running = NodeGuard(
-        node_command(running_home.path(), &["network"], ws_port)
-            .spawn()
-            .expect("start the running node"),
-    );
-    wait_until_listening(&mut running, ws_port);
+    let _running = run_node_until_reconciled(running_home.path(), &["network"]);
+    let ws_port = node_output(running_home.path())
+        .lines()
+        .find_map(|line| {
+            line.split_once("HTTP client API listening on 127.0.0.1:")
+                .and_then(|(_, port)| port.trim().parse::<u16>().ok())
+        })
+        .expect("the running node logs its client API port");
 
     let second_home = tempfile::tempdir().expect("tempdir");
-    let out = node_command(
-        second_home.path(),
-        &["network", "--disable-auto-update"],
-        ws_port,
-    )
-    .output()
-    .expect("start the second node");
+    let mut second = NodeGuard(
+        node_command(
+            second_home.path(),
+            &["network", "--disable-auto-update"],
+            ws_port,
+            "second",
+        )
+        .spawn()
+        .expect("start the second node"),
+    );
+    let mut status = None;
+    wait_until("the second start exits", Duration::from_secs(60), || {
+        status = second.0.try_wait().expect("poll the second node");
+        status.is_some()
+    });
     assert_eq!(
-        out.status.code(),
-        Some(43),
+        status.and_then(|s| s.code()),
+        Some(ALREADY_RUNNING),
         "the second start must lose to the running node"
     );
     assert!(

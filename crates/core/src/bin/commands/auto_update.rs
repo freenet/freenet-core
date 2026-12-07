@@ -195,9 +195,11 @@ pub(crate) const UPDATE_FAILURES_FILE: &str = "update_failures";
 /// - **Removed early.** Before argument parsing, any start of a node (`network`,
 ///   `local`, or no subcommand) whose arguments do not contain
 ///   `--disable-auto-update` removes this binary's entry. A start that then
-///   fails, even one clap rejects, can never leave a stale opt-out behind. A
-///   macOS app launch (Finder adds its own arguments) is not scanned; its
-///   node reconciles late like every node.
+///   fails, even one clap rejects, can never leave a stale opt-out behind.
+///   Two starts are not recognised this early (a macOS app launch, which
+///   Finder gives its own arguments, and a flag value that spells a
+///   subcommand); their node reconciles late like every node, so one of them
+///   that fails before holding its port leaves the entry in place.
 /// - **Written late.** Only once a network node has bound its client API port,
 ///   so a second start that loses to a running node (exit 43) never writes.
 ///   Written when auto-update is disabled for the node
@@ -264,6 +266,18 @@ pub(crate) fn record_auto_update_opt_out_at(
     exe: &std::path::Path,
     disabled: bool,
 ) -> Result<()> {
+    // Clearing a record that is not there is the common case (every flagless
+    // start, before argument parsing), so it touches no lock and creates no
+    // directory. Anything at the path, even a dangling link or a directory,
+    // goes through the locked removal below.
+    if !disabled
+        && matches!(
+            fs::symlink_metadata(dir.join(AUTO_UPDATE_OPT_OUT_FILE)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound
+        )
+    {
+        return Ok(());
+    }
     super::rollback::with_record_lock(dir, || {
         let path = dir.join(AUTO_UPDATE_OPT_OUT_FILE);
         let exe = canonical_exe(exe);
@@ -354,8 +368,11 @@ pub(crate) fn record_auto_update_opt_out(disabled: bool) {
 ///   other spelling (`--disable-auto-update=false`, which clap rejects because
 ///   the flag takes no value) does not, so such a start still clears, and a
 ///   node that really is opted out writes its entry back once it runs;
-/// - the help and version flags (`-h`, `--help`, `-v`, `--version`) start no
-///   node, so they leave the record alone;
+/// - the help flags (`-h`, `--help`) start no node anywhere, so they leave
+///   the record alone. The version flags (`-v`, `--version`) do so only when
+///   no subcommand follows them: `freenet -v` and `freenet network -v` print
+///   the version, but `freenet -v network` runs a node, because the `network`
+///   and `local` arms use their own arguments and drop the top-level ones;
 /// - otherwise the FIRST argument that names a subcommand decides: `network`
 ///   or `local` start a node, any other (`update`, `service`, `help`, ...)
 ///   does not, and none at all is the bare `freenet` node start. A flag value
@@ -372,21 +389,23 @@ pub(crate) fn is_node_start_without_opt_out(
         .map(|a| a.to_string_lossy())
         .take_while(|a| a.as_ref() != "--")
         .collect();
-    let opt_out_or_info = |a: &str| {
-        matches!(
-            a,
-            "--disable-auto-update" | "-h" | "--help" | "-v" | "--version"
-        )
+    let names_subcommand = |a: &str| a == "help" || subcommands.iter().any(|s| s == a);
+    let first_subcommand = args.iter().position(|a| names_subcommand(a));
+    let opt_out_or_info = |at: usize, a: &str| match a {
+        "--disable-auto-update" | "-h" | "--help" => true,
+        "-v" | "--version" => !matches!(first_subcommand, Some(sub) if sub > at),
+        _ => false,
     };
-    if args.iter().any(|a| opt_out_or_info(a)) {
+    if args
+        .iter()
+        .enumerate()
+        .any(|(at, a)| opt_out_or_info(at, a))
+    {
         return false;
     }
-    match args
-        .iter()
-        .find(|a| subcommands.iter().any(|s| s == a.as_ref()) || a.as_ref() == "help")
-    {
+    match first_subcommand {
         None => true,
-        Some(sub) => matches!(sub.as_ref(), "network" | "local"),
+        Some(sub) => matches!(args[sub].as_ref(), "network" | "local"),
     }
 }
 
@@ -6704,6 +6723,28 @@ mod auto_update_opt_out_tests {
         assert!(!record(dir).exists(), "clearing nothing creates nothing");
     }
 
+    /// Clearing when there is no record does no I/O: no lock file and no
+    /// state directory appear.
+    #[test]
+    fn clearing_nothing_creates_no_directory_or_lock() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("not-yet-created");
+        let exe = binary(tmp.path(), "freenet");
+        record_auto_update_opt_out_at(&dir, &exe, false).unwrap();
+        assert!(
+            !dir.exists(),
+            "clearing nothing must not create the state dir"
+        );
+        let empty = tmp.path().join("empty");
+        fs::create_dir(&empty).unwrap();
+        record_auto_update_opt_out_at(&empty, &exe, false).unwrap();
+        assert_eq!(
+            fs::read_dir(&empty).unwrap().count(),
+            0,
+            "clearing nothing must not take the record lock"
+        );
+    }
+
     /// A start the pre-parse scan does not recognise skips the early clear;
     /// the running node's late write with the flag off must then clear it.
     #[test]
@@ -6862,6 +6903,10 @@ mod auto_update_opt_out_tests {
             // After `--` nothing is an option.
             &["network", "--", "--disable-auto-update"],
             &["--", "--version"],
+            // A version flag before the subcommand is dropped: a node runs.
+            &["-v", "network"],
+            &["--version", "network"],
+            &["-v", "local"],
             // `-V` is not this CLI's version flag.
             &["network", "-V"],
         ] {
@@ -6883,6 +6928,10 @@ mod auto_update_opt_out_tests {
             &["network", "-v"],
             &["--help"],
             &["network", "-h"],
+            // Help is honoured wherever it appears.
+            &["-h", "network"],
+            &["--help", "local"],
+            &["network", "--version"],
             &["update"],
             &["update", "--force"],
             &["service", "install"],

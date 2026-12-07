@@ -299,6 +299,11 @@ async fn run_network(config: Config) -> anyhow::Result<()> {
         build_info::GIT_DIRTY,
         config.disable_auto_update,
     ));
+    tracing::info!(
+        disable_auto_update = config.disable_auto_update,
+        dirty_build = !build_info::GIT_DIRTY.is_empty(),
+        "Auto-update opt-out record reconciled (#6664)"
+    );
 
     // Register the freenet:// link handler for a managed install whose
     // registration is missing or stale (#5726). This is how installs that
