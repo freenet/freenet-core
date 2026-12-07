@@ -86,11 +86,27 @@ pub(crate) mod broadcast_coverage;
 mod broken_invariants;
 mod connection_backoff;
 mod connection_manager;
+
 pub(crate) mod contract_ban_list;
 pub(crate) mod contract_exec_metrics;
 pub(crate) mod delta_incompat;
 /// Shadow-mode detector for repairs that never converge (see the module docs).
 pub(crate) mod futile_repair;
+
+/// How often a peer probes a gateway for its version (#3677), unless its
+/// `NodeConfig` sets another interval.
+///
+/// The same in test builds. It was 10 s under `cfg(test)`, 1440 times the
+/// production rate, which made every lib-test simulation behave unlike the
+/// field. A probe from a peer with no connection to the gateway opens a new
+/// connection, which a gateway with a full ring holds outside it, and at a
+/// full transient budget each such probe closed another peer's connection.
+/// With QUIC-native gateway joins the close is seen, so that peer's next
+/// probe 10 s later closed another. In the saturated one-address simulation
+/// probes started 27 of 33 evictions on seed 5 (#6626). A test that needs
+/// probes sets an interval (`SimNetwork::with_gateway_version_probe_interval`).
+pub(crate) const GATEWAY_VERSION_PROBE_INTERVAL: Duration = Duration::from_secs(4 * 3600);
+
 pub(crate) use connection_manager::{
     ConnectionManager, ObservedAddrOutcome, TransientRefusal, TransientTtlOutcome,
 };
@@ -436,6 +452,11 @@ pub(crate) struct Ring {
     /// Whether this peer is a gateway or not. This will affect behavior of the node when acquiring
     /// and dropping connections.
     pub(crate) is_gateway: bool,
+    /// How often this peer probes a gateway for its version
+    /// (`NodeConfig::gateway_version_probe_interval`).
+    gateway_version_probe_interval: Duration,
+    /// Gateway version probes this peer has started.
+    gateway_version_probes: std::sync::atomic::AtomicU64,
     /// Shared connection backoff tracker for all connection failure types.
     connection_backoff: Arc<parking_lot::Mutex<ConnectionBackoff>>,
     /// Per-contract backoff for contract-directed CONNECT attempts.
@@ -925,6 +946,10 @@ impl Ring {
             event_register: Box::new(event_register),
             op_manager: RwLock::new(None),
             is_gateway,
+            gateway_version_probe_interval: config
+                .gateway_version_probe_interval
+                .unwrap_or(GATEWAY_VERSION_PROBE_INTERVAL),
+            gateway_version_probes: std::sync::atomic::AtomicU64::new(0),
             connection_backoff: Arc::new(Mutex::new(ConnectionBackoff::new())),
             contract_connect_backoff: Mutex::new(HashMap::new()),
             time_source,
@@ -1172,6 +1197,19 @@ impl Ring {
 
     pub fn is_gateway(&self) -> bool {
         self.is_gateway
+    }
+
+    /// How often this peer probes a gateway for its version.
+    #[cfg(test)]
+    pub(crate) fn gateway_version_probe_interval(&self) -> Duration {
+        self.gateway_version_probe_interval
+    }
+
+    /// Gateway version probes this peer has started.
+    #[cfg(test)]
+    pub(crate) fn gateway_version_probes(&self) -> u64 {
+        self.gateway_version_probes
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     pub fn open_connections(&self) -> usize {
@@ -6339,12 +6377,8 @@ impl Ring {
         // Results are never dropped after connecting: the transport has no close
         // message, so a dropped link would sit dead on the far end until its
         // idle timeout. See `LatticeProbeScheduler`.
-        /// How often to probe a gateway for version discovery (#3677).
-        #[cfg(not(test))]
-        const GATEWAY_VERSION_PROBE_INTERVAL: Duration = Duration::from_secs(4 * 3600);
-        #[cfg(test)]
-        const GATEWAY_VERSION_PROBE_INTERVAL: Duration = Duration::from_secs(10);
         const GATEWAY_PROBE_JITTER_FACTOR: f64 = 0.2;
+        let probe_interval = self.gateway_version_probe_interval;
 
         // Deferred swap drops: (addr, queued_at) using time_source for
         // deterministic simulation support.
@@ -6412,8 +6446,7 @@ impl Ring {
 
         // Gateway version probe: random initial delay to prevent thundering herd.
         // The loop guard (`!is_gateway`) ensures gateways never probe themselves.
-        let initial_probe_delay_secs =
-            GlobalRng::random_u64() % GATEWAY_VERSION_PROBE_INTERVAL.as_secs();
+        let initial_probe_delay_secs = GlobalRng::random_u64() % probe_interval.as_secs().max(1);
         let mut next_gateway_probe =
             self.time_source.now() + Duration::from_secs(initial_probe_delay_secs);
 
@@ -6772,6 +6805,8 @@ impl Ring {
                 let gw_index =
                     GlobalRng::random_u64() as usize % op_manager.configured_gateways.len();
                 let gateway = &op_manager.configured_gateways[gw_index];
+                self.gateway_version_probes
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
                 if let Err(e) =
                     crate::operations::connect::gateway_version_probe(gateway, &op_manager).await
@@ -6783,7 +6818,7 @@ impl Ring {
                     );
                 }
 
-                let base_secs = GATEWAY_VERSION_PROBE_INTERVAL.as_secs() as f64;
+                let base_secs = probe_interval.as_secs() as f64;
                 let jitter_range = base_secs * GATEWAY_PROBE_JITTER_FACTOR;
                 let uniform_01 = (GlobalRng::random_u64() as f64) / (u64::MAX as f64);
                 let jittered_secs = base_secs + jitter_range * (2.0 * uniform_01 - 1.0);
