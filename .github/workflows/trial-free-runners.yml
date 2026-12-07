@@ -32,12 +32,14 @@ name: Trial - free runners
 #   than a moved job with a warm cache would be. Compare test results and
 #   nextest run times, not job wall-clock.
 # - `test_unit` uses `debug = "line-tables-only"` for workspace crates,
-#   `debug = false` for dependencies, and `-Wl,--compress-debug-sections=zlib`
-#   (matching nova's dev config; keeps file:line panic backtraces). Default
-#   uncompressed `debug = 2` across 87 test binaries wedged the 16 GB RAM /
-#   ~75 GB free-disk `ubuntu-24.04` runner VM during `Compile tests` (job
-#   146352273573). A real move to `ubuntu-24.04` must carry the same profile
-#   tuning into `ci.yml` and `ci-cache-warm.yml`.
+#   `debug = false` for dependencies, `-Wl,--compress-debug-sections=zlib`,
+#   `-Wl,--no-fork`, `-Wl,--thread-count=2`, and `CARGO_BUILD_JOBS=2` on
+#   `Compile tests` (keeps file:line panic backtraces). Without this, linking
+#   87 test binaries in parallel with mold's default background `--fork`
+#   exceeded ubuntu-24.04's 16 GB RAM (0 swap) / ~75 GB free disk and crashed
+#   the runner VM during `Compile tests` (jobs 146352273573 and 146375338780).
+#   A real move to `ubuntu-24.04` must carry the same tuning into `ci.yml`
+#   and `ci-cache-warm.yml`.
 # - The job timeouts are longer than the real ones to leave room for that cold
 #   build. Step timeouts keep hung steps bounded; in `test_unit`, build, compile,
 #   and test step timeouts fit inside the job timeout so `TRIAL FAILED` still
@@ -71,7 +73,7 @@ jobs:
       CARGO_TARGET_DIR: ${{ github.workspace }}/target
       RUST_MIN_STACK: 268435456
       CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
-      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C link-arg=-fuse-ld=mold -C link-arg=-Wl,--compress-debug-sections=zlib
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C link-arg=-fuse-ld=mold -C link-arg=-Wl,--compress-debug-sections=zlib -C link-arg=-Wl,--no-fork -C link-arg=-Wl,--thread-count=2
       FREENET_BACKOFF_BASE_SECS: "5"
 
     steps:
@@ -126,11 +128,15 @@ jobs:
           du -sh target apps/freenet-ping/contracts/ping/target 2>/dev/null || true
 
       # Compiled in its own step so the test step timeouts bound test time only.
+      # Cap Cargo jobs to 2 so parallel rustc/mold links across 87 test binaries
+      # stay within ubuntu-24.04's 16 GB RAM (0 swap).
       - name: Compile tests
         id: compile
         if: steps.build.outcome == 'success'
         continue-on-error: true
         timeout-minutes: 35
+        env:
+          CARGO_BUILD_JOBS: "2"
         run: |
           cargo nextest run --workspace --exclude freenet-ping-types \
             --no-default-features \
@@ -182,6 +188,9 @@ jobs:
           df -h / || true
           free -h || true
           du -sh target ~/.cargo apps/freenet-ping/contracts/ping/target 2>/dev/null || true
+          if [ -r /sys/fs/cgroup/memory.peak ]; then
+            echo "cgroup memory.peak: $(( $(cat /sys/fs/cgroup/memory.peak) / 1048576 )) MiB"
+          fi
           if dmesg_out=$(sudo -n dmesg 2>&1); then
             printf '%s\n' "$dmesg_out" | grep -i -E '\boom|out of memory|killed process' | tail -n 10 || true
           else
