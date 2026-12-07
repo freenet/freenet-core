@@ -589,7 +589,12 @@ pub async fn wait_for_ring_join(
 /// the same host.
 fn is_observed_address(addr: &str) -> bool {
     match addr.parse::<std::net::SocketAddr>() {
-        Ok(a) => !a.ip().is_loopback() && !a.ip().is_unspecified(),
+        Ok(a) => {
+            // `to_canonical` folds an IPv4-mapped IPv6 address
+            // (`::ffff:127.0.0.1`) to IPv4 so its loopback is rejected too.
+            let ip = a.ip().to_canonical();
+            !ip.is_loopback() && !ip.is_unspecified()
+        }
         // Not a socket address at all: nothing to compare across nights.
         Err(_) => false,
     }
@@ -1037,6 +1042,8 @@ pub(crate) mod tests {
             "127.0.0.1:32177",
             "[::1]:32177",
             "0.0.0.0:32177",
+            "[::]:32177",
+            "[::ffff:127.0.0.1]:32177",
             "nonsense",
         ] {
             assert!(!is_observed_address(fallback), "{fallback}");

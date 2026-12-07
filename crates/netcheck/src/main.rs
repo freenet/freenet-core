@@ -125,7 +125,8 @@ pub struct GetArgs {
     /// at least one ring connection, not just the gateway handshake. One
     /// budget, counted from the node's start, covers both the wait for the
     /// node's websocket API to answer and the wait for a ring connection (the
-    /// last poll can run up to 5 s past it). Missing it ends the run before
+    /// last poll can start up to one poll interval past it and run up to 5 s, so
+    /// about 7.5 s of overshoot). Missing it ends the run before
     /// any GET and leaves a failed `join` record in the report saying why. If
     /// the node was seen running with an empty ring, the record is under
     /// dimension `ring` and the night is a `fail`, treated as a network

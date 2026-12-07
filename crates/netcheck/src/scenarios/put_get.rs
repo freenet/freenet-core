@@ -520,7 +520,8 @@ async fn get_phase(
 
     // One budget for the whole join, counted from the node's start: the wait
     // for its API and the wait for a ring connection share it, so the join
-    // cannot take longer than `--join-timeout-secs` (plus one poll).
+    // cannot take longer than `--join-timeout-secs`, plus up to one poll interval
+    // and one poll (about 7.5 s).
     let join_timeout = Duration::from_secs(args.join_timeout_secs);
     let join_started = Instant::now();
     let join_deadline = join_started + join_timeout;
@@ -619,8 +620,8 @@ pub const JOIN_OP: &str = "join";
 /// `dimension_secs`, and not a retention window, so a failure is hard.
 pub const JOIN_DIMENSION: &str = "ring";
 /// The dimension of a failed join that is the harness's: the getter node did
-/// not start, its API did not answer, or it stopped answering while the join
-/// was awaited. `emit` publishes such a night as `error`, since it says
+/// not start, its API did not answer, its API connection dropped, or it never
+/// gave a clean empty-ring answer during the wait. `emit` publishes such a night as `error`, since it says
 /// nothing about whether a fresh peer could have joined.
 pub const JOIN_HARNESS_DIMENSION: &str = "getter";
 
