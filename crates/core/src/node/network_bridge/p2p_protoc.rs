@@ -55,6 +55,12 @@ mod broadcast_coalescer;
 mod connection_lifecycle;
 mod connection_map;
 mod dispatch;
+mod ghost_sweep;
+#[cfg(any(test, feature = "testing"))]
+pub use ghost_sweep::GhostRemovalTotals;
+pub(crate) use ghost_sweep::ghost_removal_totals;
+#[cfg(any(test, feature = "testing"))]
+pub use ghost_sweep::ghost_ring_entries_removed_this_thread;
 mod hosting_coalescer;
 mod identity;
 #[cfg(all(test, not(feature = "simulation_tests")))]
@@ -826,6 +832,9 @@ pub(in crate::node) struct P2pConnManager {
     /// Native connections kept beside a UDP entry until they carry a frame
     /// from the peer (see [`HeldNative`]). Keyed by the entry's address.
     held_native: HashMap<SocketAddr, HeldNative>,
+    /// Ring entries with no transport, and the UDP fallbacks owed to them
+    /// (`ghost_sweep`, #6666).
+    ghost_sweep: ghost_sweep::GhostSweep,
     conn_event_tx: Option<Sender<ConnEvent>>,
     key_pair: TransportKeypair,
     listening_ip: IpAddr,
@@ -1692,6 +1701,7 @@ impl P2pConnManager {
             connections,
             addr_by_pub_key: identity::KeyIndex::default(),
             held_native: HashMap::new(),
+            ghost_sweep: ghost_sweep::GhostSweep::default(),
             conn_event_tx: None,
             key_pair,
             listening_ip: listener_ip,
@@ -1893,6 +1903,7 @@ impl P2pConnManager {
             connections,
             addr_by_pub_key,
             held_native,
+            ghost_sweep,
             conn_event_tx: _,
             key_pair,
             listening_ip,
@@ -2000,6 +2011,7 @@ impl P2pConnManager {
             connections,
             addr_by_pub_key,
             held_native,
+            ghost_sweep,
             conn_event_tx: Some(conn_event_tx.clone()),
             key_pair,
             listening_ip,
@@ -2240,6 +2252,13 @@ impl P2pConnManager {
                     .await;
                 }
                 zombie_sweep_state.report(Instant::now());
+
+                // Ring entries with no transport (see `ghost_sweep`, #6666).
+                // Inline on this task, which owns the dial state it reads.
+                // Timed at the tick, not after the zombie sweep's awaits, so
+                // two sweeps are a full tick apart.
+                ctx.sweep_ghost_ring_entries(&mut state, last_stats_log)
+                    .await;
 
                 // Periodic cleanup of pending_op_results: remove entries where the
                 // receiver has been dropped (closed sender). This is a safety net for
@@ -8684,6 +8703,7 @@ pub(crate) mod tests {
             include_str!("p2p_protoc/broadcast.rs"),
             include_str!("p2p_protoc/dispatch.rs"),
             include_str!("p2p_protoc/connection_lifecycle.rs"),
+            include_str!("p2p_protoc/ghost_sweep.rs"),
         ]
         .join("\n")
     }
@@ -8899,10 +8919,32 @@ pub(crate) mod tests {
         let [branch] = ordinary[..] else {
             panic!("exactly one site fails awaiting callbacks via fail_awaiting_connection()");
         };
+        // The slot is released through `release_failed_dial`, which prunes the
+        // in-transit connection when the address has no ring entry and, for a
+        // ring entry with no transport (#6666), releases only the reservation
+        // and leaves the entry to the ghost sweep.
         assert!(
-            branch.contains("prune_in_transit_connection(peer_addr)"),
-            "#4145 SITE 6: the connect-command-drop branch must prune the in-transit \
+            branch.contains("self.release_failed_dial(peer_addr,"),
+            "#4145 SITE 6: the connect-command-drop branch must release the in-transit \
              connection slot so the dropped attempt does not leak a reservation."
+        );
+        const GHOST: &str = include_str!("p2p_protoc/ghost_sweep.rs");
+        let release = GHOST
+            .split_once("pub(super) fn release_failed_dial(")
+            .expect("release_failed_dial")
+            .1;
+        let release = &release[..release
+            .find("\n    }\n")
+            .expect("end of release_failed_dial")];
+        let prune = release
+            .find("cm.prune_in_transit_connection(addr);")
+            .expect("release_failed_dial prunes an address with no ring entry");
+        let reserve = release
+            .find("cm.release_pending_reservation(addr);")
+            .expect("release_failed_dial releases a ghost's reservation");
+        assert!(
+            release[..prune].contains("if !cm.is_in_ring(addr)") && prune < reserve,
+            "the bare in-transit prune is reached only for an address with no ring entry"
         );
         // Must NOT record backoff on this local-contention path.
         assert!(

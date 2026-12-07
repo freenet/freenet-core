@@ -29692,3 +29692,149 @@ fn test_streamed_put_does_not_stop_at_an_under_connected_relay() {
         control.nearest_node_distance
     );
 }
+
+/// What [`run_ghost_sim`] injects.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GhostRun {
+    /// Nothing.
+    Clean,
+    /// A ring entry with no transport.
+    Ghost,
+    /// The same entry, marked preseeded so the sweep leaves it: a control
+    /// for whether the entry's presence, rather than its removal, moves the
+    /// connection counts.
+    BlockedGhost,
+}
+
+/// One run for [`test_ghost_ring_entry_is_reaped_in_a_running_network`]: a
+/// gateway and four nodes form a ring for 90 s; then `run`'s entry, if any,
+/// is added to one node; the run goes on for 450 s. Returns every node's
+/// final connection count, whether the ring still holds the injected
+/// address, and the ghost removals counted on this thread, by cause.
+fn run_ghost_sim(
+    run: GhostRun,
+) -> (
+    BTreeMap<String, usize>,
+    bool,
+    freenet::dev_tool::GhostRemovalTotals,
+) {
+    use freenet::dev_tool::NodeLabel;
+    const SEED: u64 = 0x6666_0601_0001;
+    let ghost: SocketAddr = "10.66.66.66:6666".parse().unwrap();
+    setup_deterministic_state(SEED);
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .start_paused(true)
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let mut sim = SimNetwork::new("ghost-ring-entry", 1, 4, 7, 3, 10, 2, SEED).await;
+        let time = sim.virtual_time().clone();
+        let driver = tokio::spawn(async move {
+            let start = tokio::time::Instant::now();
+            loop {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+                time.advance_to(start.elapsed().as_nanos() as u64);
+            }
+        });
+        let _handles = sim
+            .start_with_rand_gen::<rand::rngs::SmallRng>(SEED, 0, 0)
+            .await;
+        tokio::time::sleep(Duration::from_secs(90)).await;
+        // Regular node labels start after the gateways (one here).
+        let node = NodeLabel::node("ghost-ring-entry", 1);
+        let removed_before = freenet::dev_tool::ghost_ring_entries_removed_this_thread();
+        if run != GhostRun::Clean {
+            assert!(
+                sim.add_ring_entry_without_transport(&node, ghost),
+                "premise: the ghost is in the node's ring"
+            );
+        }
+        if run == GhostRun::BlockedGhost {
+            assert!(
+                sim.mark_ring_entry_preseeded(&node, ghost),
+                "premise: marked"
+            );
+        }
+        // Mid-run, where the ghost run's counts have been seen to differ
+        // from the clean run's; printed, to compare with the control.
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        let mid: BTreeMap<String, usize> = sim
+            .all_node_addresses()
+            .keys()
+            .filter_map(|label| Some((format!("{label:?}"), sim.connection_count(label)?)))
+            .collect();
+        eprintln!(
+            "ghost sim mid-run ({}): {mid:?}",
+            match run {
+                GhostRun::Clean => "clean",
+                GhostRun::Ghost => "ghost",
+                GhostRun::BlockedGhost => "blocked ghost",
+            }
+        );
+        // Long enough for a link the perturbation cycles to come back
+        // (gateway <-> node-3 is re-linked between 150 s and 210 s).
+        tokio::time::sleep(Duration::from_secs(390)).await;
+        let counts = sim
+            .all_node_addresses()
+            .keys()
+            .filter_map(|label| Some((format!("{label:?}"), sim.connection_count(label)?)))
+            .collect();
+        let held = sim.ring_holds(&node, ghost);
+        let after = freenet::dev_tool::ghost_ring_entries_removed_this_thread();
+        let removed = freenet::dev_tool::GhostRemovalTotals {
+            by_sweep: after.by_sweep - removed_before.by_sweep,
+            after_dial_failed: after.after_dial_failed - removed_before.after_dial_failed,
+            on_replace: after.on_replace - removed_before.on_replace,
+        };
+        driver.abort();
+        (counts, held, removed)
+    })
+}
+
+/// #6666: a ring entry with no transport injected into a running network is
+/// removed, and the network ends with the same connection
+/// counts as a clean run of the same seed. The clean run removes nothing, so
+/// the sweep does not touch healthy entries. On this seed traffic routed to
+/// the ghost dials it and the dial fails, so it is removed on the failed
+/// dial (the sweep's own path is covered by the `connection_lifecycle` unit
+/// tests). A control run injects the same
+/// entry marked preseeded (so the sweep keeps it), to tell an effect of the
+/// entry's presence from one of its removal.
+#[test_log::test]
+fn test_ghost_ring_entry_is_reaped_in_a_running_network() {
+    let started = std::time::Instant::now();
+    let (clean_counts, _, clean_removed) = run_ghost_sim(GhostRun::Clean);
+    assert_eq!(
+        clean_removed.total(),
+        0,
+        "a clean run removes no ring entry"
+    );
+    let (clean_counts2, _, _) = run_ghost_sim(GhostRun::Clean);
+    assert_eq!(
+        clean_counts, clean_counts2,
+        "premise: a clean run is reproducible, so a difference below is the ghost's"
+    );
+    let (counts, held, removed) = run_ghost_sim(GhostRun::Ghost);
+    assert!(!held, "the injected ghost is removed");
+    assert_eq!(
+        removed,
+        freenet::dev_tool::GhostRemovalTotals {
+            after_dial_failed: 1,
+            ..Default::default()
+        },
+        "exactly the injected ghost is removed, after a UDP dial to it failed"
+    );
+    assert_eq!(
+        counts, clean_counts,
+        "connection counts match the clean run"
+    );
+    let (blocked_counts, blocked_held, blocked_removed) = run_ghost_sim(GhostRun::BlockedGhost);
+    assert!(blocked_held, "control: the preseeded entry is kept");
+    assert_eq!(blocked_removed.total(), 0, "control: nothing removed");
+    eprintln!(
+        "ghost sim: clean {clean_counts:?}, ghost {counts:?}, blocked ghost {blocked_counts:?}, \
+         wall {:?}",
+        started.elapsed()
+    );
+}

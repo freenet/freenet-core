@@ -612,6 +612,12 @@ async fn append_contracts(
 /// (`p2p_protoc.rs`). Both peers' addresses are already registered with the
 /// network (`register_address_network`), so the in-memory socket delivers.
 ///
+/// Until then the entry has no transport, which is what the ghost sweep
+/// (`p2p_protoc/ghost_sweep.rs`, #6666) removes. Each injected address is
+/// therefore marked with `ConnectionManager::mark_preseeded`, and the sweep
+/// leaves it alone for the whole run. Nothing outside the simulation harness
+/// marks an address.
+///
 /// It deliberately does NOT pre-register the subscriber's interest/subscription
 /// for any contract. Broadcast fan-out (`get_broadcast_targets_update`)
 /// enumerates the proximity cache of advertised co-hosts (Source 1; the
@@ -646,6 +652,10 @@ async fn apply_preseeded_connections(
         // double-injection is harmless. The bool return signals "just crossed
         // the readiness threshold", which we don't need here.
         let _ = op_manager.ring.add_connection(loc, peer_id, false).await;
+        // The entry has no transport until first use, which the ghost sweep
+        // would otherwise remove after 30 to about 60 s (#6666).
+        #[cfg(any(test, feature = "testing", feature = "simulation_tests"))]
+        op_manager.ring.connection_manager.mark_preseeded(addr);
         tracing::debug!(
             "preseed_connections: injected direct connection {} -> {peer} (@ {loc})",
             op_manager

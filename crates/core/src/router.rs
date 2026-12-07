@@ -1482,6 +1482,16 @@ pub(crate) struct RouterSnapshotInfo {
     pub link_loss_priced_decisions_total: Option<u64>,
     #[serde(default)]
     pub link_loss_changed_picks_total: Option<u64>,
+    /// Ring entries with no transport removed through the full prune path
+    /// (#6666), by any cause. Appended last with `serde(default)`.
+    #[serde(default)]
+    pub ghost_ring_entries_removed_total: Option<u64>,
+    /// The part of `ghost_ring_entries_removed_total` removed by the periodic
+    /// sweep (nothing dialled the entry); the rest followed a failed UDP
+    /// dial or a connection under another key promoted at the entry's
+    /// address. Appended last with `serde(default)`.
+    #[serde(default)]
+    pub ghost_ring_entries_removed_by_sweep_total: Option<u64>,
 }
 
 /// Plain-data lognormality check for one hierarchical log stage (#4485).
@@ -4394,6 +4404,8 @@ impl Router {
             link_loss_evicted_total: None,
             link_loss_priced_decisions_total: None,
             link_loss_changed_picks_total: None,
+            ghost_ring_entries_removed_total: None,
+            ghost_ring_entries_removed_by_sweep_total: None,
         }
     }
 

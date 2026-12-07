@@ -1,5 +1,7 @@
 //! Zombie-transport sweep for [`P2pConnManager`]: which transports that were
 //! never promoted to the ring the event loop collects, and when (#5654).
+//! The reverse case, a ring entry with no transport, is `ghost_sweep.rs`
+//! (#6666).
 //!
 //! A transport the ring never promoted is normally collected once it is old
 //! enough. A peer that cannot join the ring still routes through its gateway
