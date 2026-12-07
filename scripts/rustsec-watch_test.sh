@@ -15,6 +15,7 @@ pkg() { printf '[[package]]\nname = "%s"\nversion = "%s"\nsource = "registry+htt
 # make_repo <dir> <name> <version>: a git repo with the watch, its fixture,
 # a test baseline (one curve25519-dalek 4.1.3 entry expiring 2027-03-01,
 # independent of the real baseline), and a Cargo.lock holding the one crate.
+# shellcheck disable=SC2015 # the "|| fail" is meant to catch a failure in any step of the chain
 make_repo() {
   mkdir -p "$1/scripts" \
     && cp "$here/rustsec-watch.sh" "$here/rustsec-watch-fixture.lock" "$1/scripts/" \
