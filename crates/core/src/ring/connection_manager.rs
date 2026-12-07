@@ -593,6 +593,13 @@ pub(crate) struct ConnectionManager {
     pending_reservations: Arc<RwLock<BTreeMap<SocketAddr, PendingReservationEntry>>>,
     /// Monotonic token allocator for `pending_reservations` entries.
     next_reservation_token: Arc<AtomicU64>,
+    /// Addresses whose ring entry a simulation injected with no transport
+    /// (`apply_preseeded_connections`, #4233), so the ghost sweep leaves them
+    /// for the transport made on first use (#6666). Written only by the
+    /// simulation harness, and compiled only into test and simulation
+    /// builds. Cleared when the entry is pruned.
+    #[cfg(any(test, feature = "testing", feature = "simulation_tests"))]
+    preseeded: Arc<DashMap<SocketAddr, ()>>,
     /// Mapping from socket address to location for established and in-progress connections.
     /// Entries are added by `add_connection` (established) and `record_pending_location`
     /// (speculative, during `should_accept`). Removed by `prune_connection` and
@@ -981,6 +988,8 @@ impl ConnectionManager {
             connections_by_location: Arc::new(RwLock::new(BTreeMap::new())),
             location_for_peer: Arc::new(RwLock::new(BTreeMap::new())),
             pending_reservations: Arc::new(RwLock::new(BTreeMap::new())),
+            #[cfg(any(test, feature = "testing", feature = "simulation_tests"))]
+            preseeded: Arc::new(crate::util::compact_dashmap()),
             next_reservation_token: Arc::new(AtomicU64::new(1)),
             topology_manager,
             own_location: own_location.into(),
@@ -3459,6 +3468,10 @@ impl ConnectionManager {
         self.connected_since.write().remove(&addr);
         // Health tracking
         self.peer_health.lock().remove_peer(addr);
+        // A simulation's preseed mark belongs to the entry just pruned, not
+        // to whatever is connected at this address next (#6666).
+        #[cfg(any(test, feature = "testing", feature = "simulation_tests"))]
+        self.preseeded.remove(&addr);
     }
 
     /// Test-only: push a raw [`Connection`] straight into
@@ -3672,6 +3685,32 @@ impl ConnectionManager {
             return Instant::now().duration_since(*created) <= PENDING_RESERVATION_TTL;
         }
         false
+    }
+
+    /// Record that a simulation injected the ring entry at `addr` with no
+    /// transport (#4233). Simulation harness only.
+    #[cfg(any(test, feature = "testing", feature = "simulation_tests"))]
+    pub(crate) fn mark_preseeded(&self, addr: SocketAddr) {
+        self.preseeded.insert(addr, ());
+    }
+
+    /// Whether [`Self::mark_preseeded`] recorded `addr`.
+    #[cfg(any(test, feature = "testing", feature = "simulation_tests"))]
+    pub(crate) fn is_preseeded(&self, addr: SocketAddr) -> bool {
+        self.preseeded.contains_key(&addr)
+    }
+
+    /// Whether a CONNECT holds a pending reservation for exactly `addr` that
+    /// is younger than `PENDING_RESERVATION_TTL`. Unlike
+    /// [`Self::has_connection_or_pending`] it ignores established entries, so
+    /// the ghost sweep can ask about an address that has one (#6666).
+    pub(crate) fn has_fresh_pending_reservation(&self, addr: SocketAddr) -> bool {
+        self.pending_reservations
+            .read()
+            .get(&addr)
+            .is_some_and(|(_loc, created, _token)| {
+                Instant::now().duration_since(*created) <= PENDING_RESERVATION_TTL
+            })
     }
 
     pub(crate) fn inject_reservation(

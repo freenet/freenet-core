@@ -372,6 +372,11 @@ pub mod dev_tool {
     #[cfg(any(test, feature = "testing"))]
     pub use crate::operations::relay_admission::put_underconnected_forward_total_this_thread;
 
+    // Test hook: ring entries with no transport removed (#6666), counted on
+    // the calling thread.
+    #[cfg(any(test, feature = "testing"))]
+    pub use crate::node::{GhostRemovalTotals, ghost_ring_entries_removed_this_thread};
+
     // Test hook: connection identity decisions since process start, by kind
     // (labels as in the `conn_identity_*` telemetry). Never reset.
     #[cfg(any(test, feature = "testing"))]

@@ -3532,7 +3532,8 @@ impl SimNetwork {
     /// Only the ring `Connection`/`Location` state is injected (via
     /// [`Ring::add_connection`](crate::ring::Ring::add_connection) at node
     /// startup). The underlying transport connection is materialized lazily on
-    /// first send, and each subscriber's interest/subscription is registered
+    /// first send (until then the entry is marked preseeded, so the ghost
+    /// sweep of #6666 leaves it), and each subscriber's interest/subscription is registered
     /// organically when it runs its real `Subscribe` op (which now routes
     /// directly to the host over the injected connection). So the genuine
     /// subscribe + interest + broadcast machinery is exercised unchanged; only
@@ -4049,6 +4050,38 @@ impl SimNetwork {
         self.connection_managers
             .get(label)
             .map(|cm| cm.connection_count())
+    }
+
+    /// Add a ring entry at `addr` to `label`'s ring with no transport behind
+    /// it, under a fresh key, as an upstream skew leaves one (#6666). Returns
+    /// whether the ring holds it afterwards.
+    pub fn add_ring_entry_without_transport(&self, label: &NodeLabel, addr: SocketAddr) -> bool {
+        self.connection_managers.get(label).is_some_and(|cm| {
+            cm.add_connection(
+                Location::from_address(&addr),
+                addr,
+                crate::transport::TransportKeypair::new().public().clone(),
+                false,
+            );
+            cm.is_in_ring(addr)
+        })
+    }
+
+    /// Mark `label`'s ring entry at `addr` as preseeded, so the ghost sweep
+    /// leaves it (a control for a test that injects one).
+    #[cfg(any(test, feature = "testing", feature = "simulation_tests"))]
+    pub fn mark_ring_entry_preseeded(&self, label: &NodeLabel, addr: SocketAddr) -> bool {
+        self.connection_managers.get(label).is_some_and(|cm| {
+            cm.mark_preseeded(addr);
+            cm.is_preseeded(addr)
+        })
+    }
+
+    /// Whether `label`'s ring holds an entry at exactly `addr`.
+    pub fn ring_holds(&self, label: &NodeLabel, addr: SocketAddr) -> bool {
+        self.connection_managers
+            .get(label)
+            .is_some_and(|cm| cm.is_in_ring(addr))
     }
 
     /// Returns the number of pending reservations (including stale ones) for a node.

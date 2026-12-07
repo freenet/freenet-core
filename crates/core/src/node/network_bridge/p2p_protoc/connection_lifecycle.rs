@@ -702,6 +702,11 @@ impl P2pConnManager {
             // farther non-lattice link next tick. See
             // connection_manager.rs::{admits_lattice_edge_over_cap, LATTICE_OVERMAX_SLACK}.
             let current = connection_manager.connection_count();
+            // Not exempt for an address the ring holds, though its ring entry
+            // can be a ghost that predates this unidentified inbound
+            // transport: the sweep leaves an entry with a transport alone,
+            // and only `handle_successful_connection` replaces it (#6666;
+            // this path does not, see #6686).
             if connection_manager.refuses_connection_at_cap(loc) {
                 tracing::warn!(
                     tx = ?tx,
@@ -1124,7 +1129,13 @@ impl P2pConnManager {
             let connection_manager = &self.bridge.op_manager.ring.connection_manager;
             let current = connection_manager.connection_count();
             let loc = Location::from_address(&peer_addr);
-            if connection_manager.refuses_connection_at_cap(loc) {
+            // An address the ring holds is exempt: with no transport here
+            // (the existing-connection branch above returned otherwise), its
+            // entry is a ghost, and a connection here is promoted in that
+            // entry's place, so the dial adds no slot (#6666).
+            let ghost_here = connection_manager.is_in_ring(peer_addr);
+            debug_assert!(!ghost_here || !self.connections.contains_key(&peer_addr));
+            if !ghost_here && connection_manager.refuses_connection_at_cap(loc) {
                 tracing::info!(
                     tx = %tx,
                     remote = %peer_addr,
@@ -1289,12 +1300,10 @@ impl P2pConnManager {
             // Prune the phantom in-transit reservation (connection-manager side
             // effect; needs the live ring). We intentionally do NOT record peer
             // backoff: this is LOCAL channel contention, not a remote connection
-            // failure — backoff would wrongly delay a legitimate retry.
-            self.bridge
-                .op_manager
-                .ring
-                .connection_manager
-                .prune_in_transit_connection(peer_addr);
+            // failure — backoff would wrongly delay a legitimate retry. A
+            // ghost is left to the ghost sweep (#6666); no dial ran, so no
+            // fallback is owed.
+            self.release_failed_dial(peer_addr, false, tokio::time::Instant::now());
             // Fail/clear the awaiting-connection state (callbacks + tx maps).
             state.native_pending.remove(&peer_addr);
             fail_awaiting_connection(state, peer_addr, tx, transient).await;
@@ -1796,8 +1805,10 @@ impl P2pConnManager {
                 //   the last dial, so its requesters take the ordinary failure
                 //   path below (in-transit release, failed address,
                 //   diagnostics, backoff).
+                let mut beside_udp_failed = false;
                 if !native {
                     if let Some(beside) = state.udp_beside_native.remove(&peer_addr) {
+                        beside_udp_failed = true;
                         let connected = self.connections.contains_key(&peer_addr);
                         let native_pending = state.native_pending.contains(&peer_addr);
                         tracing::info!(
@@ -1869,6 +1880,8 @@ impl P2pConnManager {
                 let transport_live = self.connections.contains_key(&peer_addr);
                 debug_assert!(!(native && transport_live));
 
+                let failed_at = tokio::time::Instant::now();
+                let mut ghost = false;
                 if transport_live {
                     self.bridge
                         .op_manager
@@ -1877,12 +1890,28 @@ impl P2pConnManager {
                         .release_pending_reservation(peer_addr);
                 } else if !(native && state.udp_beside_native.contains_key(&peer_addr)) {
                     // A UDP dial beside this native one still holds the
-                    // in-transit slot; it releases it when it ends.
-                    self.bridge
-                        .op_manager
-                        .ring
-                        .connection_manager
-                        .prune_in_transit_connection(peer_addr);
+                    // in-transit slot; it releases it when it ends. A ring
+                    // entry here with no transport (a ghost) is not dropped
+                    // with the bare in-transit prune, which skips the
+                    // disconnect cleanup: see `release_failed_dial` (#6666).
+                    if !native && !beside_udp_failed {
+                        // A UDP dial that was not the one beside a native
+                        // dial: the owed fallback (if any) has now run.
+                        self.ghost_sweep.fallback_ran(peer_addr);
+                    }
+                    ghost = self.release_failed_dial(peer_addr, native, failed_at);
+                } else if self
+                    .bridge
+                    .op_manager
+                    .ring
+                    .connection_manager
+                    .is_in_ring(peer_addr)
+                {
+                    // A native dial to a ghost failed while a UDP dial beside
+                    // it is still running. The connect op's own UDP fallback
+                    // is owed all the same: the beside dial failing must not
+                    // let the ghost be removed before it runs (#6666).
+                    self.ghost_sweep.owe_fallback(peer_addr, failed_at);
                 }
 
                 // Only record transport-level failures (NAT traversal, timeout, I/O)
@@ -2004,6 +2033,15 @@ impl P2pConnManager {
                             })
                             .ok();
                     }
+                }
+
+                // A UDP dial to a ghost failed: remove it now, through the
+                // full disconnect cleanup, unless something still blocks it
+                // (a native dial's owed fallback, another dial). After the
+                // callbacks, so the dial state they clear no longer blocks it.
+                if ghost && !native {
+                    self.remove_ghost_after_failed_dial(state, peer_addr, failed_at)
+                        .await;
                 }
             }
         }
@@ -3018,8 +3056,17 @@ impl P2pConnManager {
                 // re-checked in add_connection; the over-max topology prune sheds a
                 // farther non-lattice link next tick. See
                 // connection_manager.rs::{admits_lattice_edge_over_cap, LATTICE_OVERMAX_SLACK}.
+                // An entry the ring already holds at this exact address has
+                // no transport of its own (this connection is the only one
+                // here). Under another key it is removed first, so the cap
+                // check below counts the ring as it will be; under this key
+                // the promotion is a net-zero relocation, as `add_connection`
+                // treats it, so the cap check does not count it (#6666).
+                let same_key_held = connection_manager.is_in_ring(peer_addr)
+                    && self.replace_ring_entry_at(peer_addr, peer.pub_key()).await;
+                let connection_manager = &self.bridge.op_manager.ring.connection_manager;
                 let current = connection_manager.connection_count();
-                if connection_manager.refuses_connection_at_cap(loc) {
+                if !same_key_held && connection_manager.refuses_connection_at_cap(loc) {
                     tracing::warn!(
                         %peer_addr,
                         current_connections = current,
@@ -3060,8 +3107,9 @@ impl P2pConnManager {
                 if outcome.added {
                     crate::node::network_status::record_bootstrap_promoted_to_ring();
                 }
-                // The ring holds no entry for the address here: the reservation
-                // prune above removes one, so an add is a new entry.
+                // The ring holds no entry for the address here under another
+                // key (`replace_ring_entry_at` above removed it), so an add
+                // is a new entry or this peer's own relocation.
                 if outcome.added {
                     self.tell_transport_peer_identity(peer_addr, peer.pub_key());
                 }
@@ -3742,7 +3790,7 @@ fn notify_connection_task(
 /// (UDP, QUIC-native, or UDP-beside-native). Early returns in
 /// `handle_connect_peer` must not release a pending reservation owned by an
 /// in-flight dial.
-fn has_in_flight_dial(state: &EventListenerState, addr: &SocketAddr) -> bool {
+pub(super) fn has_in_flight_dial(state: &EventListenerState, addr: &SocketAddr) -> bool {
     state.awaiting_connection.contains_key(addr)
         || state.native_pending.contains(addr)
         || state.udp_beside_native.contains_key(addr)

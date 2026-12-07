@@ -2307,6 +2307,7 @@ impl Ring {
                 );
                 snapshot.put_underconnected_forward_total =
                     Some(crate::operations::relay_admission::put_underconnected_forward_total());
+                crate::node::ghost_removal_totals().fill_router_snapshot(&mut snapshot);
             }
 
             // Packet loss on this node's links (`link_quality`).

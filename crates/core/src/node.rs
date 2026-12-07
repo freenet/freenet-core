@@ -115,6 +115,12 @@ pub(crate) use op_state_manager::{
 };
 
 mod network_bridge;
+// Ghost ring-entry removals (#6666), for the router snapshot and tests.
+#[cfg(any(test, feature = "testing"))]
+pub use network_bridge::p2p_protoc::GhostRemovalTotals;
+pub(crate) use network_bridge::p2p_protoc::ghost_removal_totals;
+#[cfg(any(test, feature = "testing"))]
+pub use network_bridge::p2p_protoc::ghost_ring_entries_removed_this_thread;
 
 /// Where an applied contract update came from (#5062). Re-exported because
 /// `operations::update` has to name it to declare its provenance, and
