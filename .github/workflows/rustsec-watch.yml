@@ -31,6 +31,7 @@ on:
       - scripts/rustsec-watch-fixture.lock
       - scripts/rustsec-baseline.tsv
       - scripts/rustsec-fork-upstream.map
+      - scripts/rustsec-watch_test.sh
       - .github/workflows/rustsec-watch.yml
   pull_request:
     paths:
@@ -39,6 +40,7 @@ on:
       - scripts/rustsec-watch-fixture.lock
       - scripts/rustsec-baseline.tsv
       - scripts/rustsec-fork-upstream.map
+      - scripts/rustsec-watch_test.sh
       - .github/workflows/rustsec-watch.yml
   workflow_dispatch:
 
@@ -67,6 +69,9 @@ jobs:
           # Pinned: the script parses cargo-audit's JSON, and its self-test
           # fails the run if the shape changes.
           tool: cargo-audit@0.23.0
+
+      - name: Self-test (which findings gate)
+        run: scripts/rustsec-watch_test.sh
 
       - name: Audit (pull request, new advisories only)
         if: github.event_name == 'pull_request'
