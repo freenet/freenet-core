@@ -326,8 +326,9 @@ would usually reconnect to that same peer. link_loss_victims_total counts
 only the choices the preference changed. With half or more of the measured
 links lossy, or fewer than 4 measured, the loss is taken as this node's own
 link and no link is preferred. A link with no sample for 10 min of ring
-time (plus up to one maintenance tick) has no verdict. Eviction from the
-table is by ring time without a sample, then least evidence.
+time (plus up to one maintenance tick) has no verdict. Windows count only
+in order (a late sample stamped in an earlier window adds none). Eviction
+from the table is by ring time without a sample, then least evidence.
 
 WHEN touching the router:
   → router/golden_replay.rs pins routing decisions bit for bit to the last

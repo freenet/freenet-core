@@ -7845,9 +7845,28 @@ mod link_loss_tick_tests {
             "the previous pass's time is replaced before it is read"
         );
         // Nothing else writes or shadows it before the call: only its
-        // initial `let mut`.
-        let writes = body[..call].matches("prev_bandwidth_tick =").count();
-        assert_eq!(writes, 1, "prev_bandwidth_tick is written before the call");
+        // initial `let mut`. Comment lines are skipped; any `=`, `op=` or
+        // type annotation after the name is a write.
+        let writes: Vec<&str> = body[..call]
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.starts_with("//"))
+            .filter(|line| {
+                line.match_indices("prev_bandwidth_tick").any(|(i, name)| {
+                    let rest = line[i + name.len()..].trim_start();
+                    rest.starts_with('=') && !rest.starts_with("==")
+                        || rest.starts_with(':')
+                        || ["+=", "-=", "*=", "/="]
+                            .iter()
+                            .any(|op| rest.starts_with(op))
+                })
+            })
+            .collect();
+        assert_eq!(writes.len(), 1, "{writes:?}");
+        assert!(
+            writes[0].starts_with("let mut prev_bandwidth_tick"),
+            "{writes:?}"
+        );
     }
 
     /// `n` connections around `my_loc`, the per-side nearest close in and

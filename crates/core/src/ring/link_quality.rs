@@ -48,8 +48,10 @@
 //! with the same half-life as the estimate) are left out; past that a queued
 //! tick counts. The share is of packets, not ticks: a peer whose transfers
 //! are queued and lossy while its idle keepalive ticks are clean would
-//! otherwise have every transfer tick left out under a cap on ticks. On Wi-Fi, cellular or satellite paths, and on any path whose
-//! jitter exceeds half its base round trip, loss and a raised round trip come
+//! otherwise have every transfer tick left out under a cap on ticks.
+//!
+//! On Wi-Fi, cellular or satellite paths, and on any path whose jitter
+//! exceeds half its base round trip, loss and a raised round trip come
 //! together, and so would a peer that delays acknowledgements while dropping
 //! packets. Without the cap the filter would remove every lossy tick on such
 //! a path and the estimate would stay at the prior. With it at least half of
@@ -118,7 +120,8 @@
 //! of different paths are never compared (eviction is by ring time without a
 //! sample too), so a late report or a transport clock restarted by an
 //! endpoint rebuild cannot age or evict other entries. A path whose own clock
-//! went back stops decaying until its clock passes its last sample.
+//! went back stops decaying, and keeps its lossy windows, until its clock
+//! passes its last sample.
 //!
 //! # Common mode
 //!
@@ -253,8 +256,9 @@ pub(crate) const MIN_LINKS_FOR_BASELINE: usize = 4;
 /// Peers tracked per connection the node may hold: the table holds the current
 /// connections and peers recently disconnected, kept so a lossy peer that
 /// reconnects soon is not taken as clean. Past the cap the entries longest
-/// without a sample (ring time, [`LinkQuality::age_idle`]) are dropped, a
-/// batch of a sixteenth at a time, and counted
+/// without a sample (ring time, [`LinkQuality::age_idle`]), then those with
+/// the least evidence, are dropped, a batch of a sixteenth at a time, and
+/// counted
 /// ([`LossDecisionCounters::evicted`]).
 const TRACKED_PEERS_PER_CONNECTION: usize = 16;
 
@@ -291,8 +295,9 @@ pub(crate) struct PeerLoss {
     /// samples, each gap counted up to [`MAX_COUNTED_GAP`], so time spent
     /// disconnected does not count.
     pub lossy_observed: Duration,
-    /// Distinct [`LOSSY_INTERVAL`] windows since then with a tick that lost
-    /// at least [`LOSSY_EXIT`] of its packets.
+    /// Distinct [`LOSSY_INTERVAL`] windows with a tick that lost at least
+    /// [`LOSSY_EXIT`] of its packets, forgotten once the latest is
+    /// [`PERSISTENCE`] old.
     pub lossy_intervals: u32,
     /// When the last sample arrived, in the transport's clock.
     pub updated_nanos: u64,
@@ -380,7 +385,10 @@ impl Entry {
 
     fn count_lossy_interval(&mut self, now_nanos: u64) {
         let interval = now_nanos / LOSSY_INTERVAL.as_nanos() as u64;
-        if self.last_lossy_interval != Some(interval) {
+        // Only a later window adds: a late sample stamped in an earlier
+        // window (a final report, or a second path to the same address)
+        // would otherwise count a window twice.
+        if self.last_lossy_interval.is_none_or(|last| interval > last) {
             self.last_lossy_interval = Some(interval);
             self.lossy_intervals = self.lossy_intervals.saturating_add(1);
         }
@@ -606,7 +614,7 @@ impl LinkQuality {
         tracing::info!(
             removed,
             cap = self.cap,
-            "Link-quality table full: dropped the peers longest without a sample"
+            "Link-quality table full: dropped the peers longest without a sample, then least measured"
         );
     }
 
@@ -1548,20 +1556,43 @@ mod tests {
             quality.view(&links).persistently_lossy().is_empty(),
             "{quiet:?}"
         );
-        // A lossy window every 10 minutes never adds up to three.
+        // A lossy window every 10 minutes never adds up to three, through
+        // `record`: 50-packet ticks losing 5% keep the estimate over the line
+        // without counting a window (under MIN_WINDOW_TICK_PACKETS), and one
+        // 200-packet tick every 10 minutes counts one.
+        let quality = LinkQuality::new();
+        let mut at = 0;
+        let mut tick = 0u64;
+        let mut most_windows = 0;
+        while at < 2_700 * SEC {
+            let (sent, lost) = if tick % 300 == 150 {
+                (200, 10)
+            } else {
+                (50, 3)
+            };
+            quality.record(links[0], sent, lost, Duration::from_millis(50), at);
+            most_windows = most_windows.max(quality.peer(&links[0]).unwrap().lossy_intervals);
+            for link in &links[1..] {
+                quality.record(*link, 500, 1, Duration::from_millis(50), at);
+            }
+            at += 2 * SEC;
+            tick += 1;
+        }
+        let chained = quality.peer(&links[0]).unwrap();
+        assert!(chained.lossy_observed >= PERSISTENCE, "{chained:?}");
+        assert_eq!(most_windows, 1, "{chained:?}");
+        assert!(quality.view(&links).persistently_lossy().is_empty());
+        // Windows counted in order, then a late sample stamped in an earlier
+        // one: it adds nothing.
         let (quality, until) = setup();
         let mut entry = *quality.peers.get(&links[0]).unwrap();
-        entry.lossy_intervals = 1;
-        entry.last_lossy_interval = Some(0);
+        entry.lossy_intervals = 0;
+        entry.last_lossy_interval = None;
         let window = LOSSY_INTERVAL.as_nanos() as u64;
-        for k in 1..=3 {
-            entry.forget_stale_lossy_windows(5 * k * window);
-            entry.count_lossy_interval(5 * k * window);
-            assert_eq!(entry.lossy_intervals, 1, "{k}");
-        }
-        // A window within PERSISTENCE of the last one still adds.
-        entry.forget_stale_lossy_windows(17 * window);
-        entry.count_lossy_interval(17 * window);
+        entry.count_lossy_interval(window);
+        entry.count_lossy_interval(2 * window);
+        entry.count_lossy_interval(window + 1);
+        entry.count_lossy_interval(2 * window + 1);
         assert_eq!(entry.lossy_intervals, 2);
         // Silent for PERSISTENCE of ring time: no verdict, while its evidence
         // (still above the bar) would keep it priced.
@@ -1610,16 +1641,22 @@ mod tests {
             "{evicted:?}"
         );
 
-        // All sampled since the last pass: the measured ones are kept.
+        // All sampled since the last pass: exactly the sixteen least
+        // measured go, whatever the map's iteration order (a random pick of
+        // sixteen would keep all 240 measured ones with odds of about 1 in
+        // 10^28).
         let quality = LinkQuality::for_max_connections(1);
-        let measured: Vec<SocketAddr> = (1..=8).map(addr).collect();
+        let thin = cap / 16;
+        for port in 1..=thin as u16 {
+            quality.record(addr(port), 1, 0, Duration::from_millis(50), SEC);
+        }
+        let measured: Vec<SocketAddr> = (thin as u16 + 1..=cap as u16).map(addr).collect();
         for link in &measured {
             quality.record(*link, 50_000, 0, Duration::from_millis(50), SEC);
         }
-        for port in 9..=(cap as u16 + 1) {
-            quality.record(addr(port), 1, 0, Duration::from_millis(50), SEC);
-        }
+        quality.record(addr(cap as u16 + 1), 1, 0, Duration::from_millis(50), SEC);
         assert!(measured.iter().all(|link| quality.peer(link).is_some()));
+        assert!((1..=thin as u16).all(|port| quality.peer(&addr(port)).is_none()));
     }
 
     /// Every counter and view field reaches its own snapshot field.
