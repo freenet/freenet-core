@@ -63,9 +63,9 @@
 //! - under half: every queued tick is left out, including real loss that
 //!   comes only with a raised round trip (interference on a busy Wi-Fi path
 //!   that raises it on one tick in five);
-//! - a queued tick larger than the path's recent traffic (a bulk transfer on
-//!   a path that was carrying only keepalives) is counted in part, including
-//!   loss the transfer's own queue caused. On a new path nothing is left out
+//! - a queued tick larger than the path's recent traffic is counted whole,
+//!   so part of a bulk transfer on a path that was carrying only keepalives
+//!   is counted, including loss the transfer's own queue caused. On a new path nothing is left out
 //!   until the minimum round trip is known.
 //!
 //! `queue_ticks_excluded` and the router's `link_loss_changed_picks_total`
@@ -111,8 +111,10 @@
 //! is kept but fades: a lossy peer back within minutes keeps most of its
 //! history, one back after an hour much less, and one that never comes back
 //! stops being priced or judged. An entry with no sample for [`PERSISTENCE`]
-//! of ring time stops being persistently lossy, and lossy windows older than
-//! [`PERSISTENCE`] are forgotten, so the verdict needs recent loss. Timestamps
+//! of ring time (plus up to one maintenance tick: the first pass after a
+//! sample does not count) stops being persistently lossy, and the lossy
+//! windows are forgotten once the latest is [`PERSISTENCE`] old, so the
+//! verdict needs recent loss. Timestamps
 //! of different paths are never compared (eviction is by ring time without a
 //! sample too), so a late report or a transport clock restarted by an
 //! endpoint rebuild cannot age or evict other entries. A path whose own clock
@@ -360,18 +362,24 @@ impl Entry {
         }
     }
 
-    fn count_lossy_interval(&mut self, now_nanos: u64) {
+    /// Forget the lossy windows once the latest is [`PERSISTENCE`] old, on
+    /// every sample: the verdict needs recent loss, so one long transfer that
+    /// lost packets stops counting once its loss is that old, whether or not
+    /// the path is still sending.
+    fn forget_stale_lossy_windows(&mut self, now_nanos: u64) {
         let interval = now_nanos / LOSSY_INTERVAL.as_nanos() as u64;
-        // Windows older than PERSISTENCE are forgotten: the verdict needs
-        // recent loss, so one long transfer that lost packets stops counting
-        // once its loss is that old.
         let stale = PERSISTENCE.as_nanos() as u64 / LOSSY_INTERVAL.as_nanos() as u64;
         if self
             .last_lossy_interval
-            .is_some_and(|last| interval.saturating_sub(last) > stale)
+            .is_some_and(|last| interval.saturating_sub(last) >= stale)
         {
             self.lossy_intervals = 0;
+            self.last_lossy_interval = None;
         }
+    }
+
+    fn count_lossy_interval(&mut self, now_nanos: u64) {
+        let interval = now_nanos / LOSSY_INTERVAL.as_nanos() as u64;
         if self.last_lossy_interval != Some(interval) {
             self.last_lossy_interval = Some(interval);
             self.lossy_intervals = self.lossy_intervals.saturating_add(1);
@@ -508,6 +516,7 @@ impl LinkQuality {
             && lost >= MIN_WINDOW_TICK_LOSSES
             && lost as f64 >= LOSSY_EXIT * sent as f64;
         let loss = entry.posterior();
+        entry.forget_stale_lossy_windows(now_nanos);
         // Observed lossy time and windows are kept against the lossy line
         // alone; the comparison with the node's baseline is made when a view
         // is taken (`LossView`), so a link that has been over the line for a
@@ -576,14 +585,19 @@ impl LinkQuality {
     fn evict_oldest(&self) {
         // Longest without a sample first, in ring time: transport timestamps
         // of different paths are not comparable (module docs).
-        let mut ages: Vec<(u64, SocketAddr)> = self
+        // Among entries equally idle (all sampled since the last pass), the
+        // least evidence goes first, so a burst of new addresses evicts each
+        // other before the live connections routing has measured.
+        let mut ages: Vec<(u64, f64, SocketAddr)> = self
             .peers
             .iter()
-            .map(|entry| (entry.value().idle_nanos, *entry.key()))
+            .map(|entry| (entry.value().idle_nanos, entry.value().sent, *entry.key()))
             .collect();
-        ages.sort_unstable_by_key(|(idle, _)| std::cmp::Reverse(*idle));
+        ages.sort_unstable_by(|(a_idle, a_sent, _), (b_idle, b_sent, _)| {
+            b_idle.cmp(a_idle).then(a_sent.total_cmp(b_sent))
+        });
         let mut removed = 0u64;
-        for (_, addr) in ages.into_iter().take(self.cap / 16) {
+        for (_, _, addr) in ages.into_iter().take(self.cap / 16) {
             if self.peers.remove(&addr).is_some() {
                 removed += 1;
             }
@@ -1131,7 +1145,8 @@ mod tests {
                 .1;
             assert!(loss.lossy_since_nanos.is_some(), "the burst is lossy");
             assert!(loss.lossy_observed >= PERSISTENCE, "{loss:?}");
-            assert_eq!(loss.lossy_intervals, 1, "{loss:?}");
+            // The burst's one window, forgotten once ten minutes old.
+            assert_eq!(loss.lossy_intervals, 0, "{loss:?}");
             assert!(view.persistently_lossy().is_empty());
         }
         assert_eq!(run(After::Busy).persistently_lossy(), vec![links[0]]);
@@ -1475,6 +1490,20 @@ mod tests {
         let after = quality.peer(&peer).unwrap().evidence;
         let expected = 25_000.0 * 0.5f64.powf(60.0 / 900.0);
         assert!((after - expected).abs() < 50.0, "{after} vs {expected}");
+
+        // A sample that uses only part of the idle time leaves the rest.
+        let quality = LinkQuality::new();
+        quality.record(peer, 100_000, 0, Duration::from_millis(50), 0);
+        quality.age_idle(Duration::from_secs(60)); // sampled: untouched
+        quality.age_idle(Duration::from_secs(1_800));
+        quality.record(peer, 0, 0, Duration::from_millis(50), 900 * SEC);
+        let quartered = quality.peer(&peer).unwrap().evidence;
+        assert!((quartered - 25_000.0).abs() < 50.0, "{quartered}");
+        // 2,460 s since the first sample, 1,800 of it already decayed.
+        quality.record(peer, 0, 0, Duration::from_millis(50), 2_460 * SEC);
+        let after = quality.peer(&peer).unwrap().evidence;
+        let expected = 25_000.0 * 0.5f64.powf(660.0 / 900.0);
+        assert!((after - expected).abs() < 50.0, "{after} vs {expected}");
     }
 
     /// The verdict needs recent loss: windows older than PERSISTENCE are
@@ -1493,16 +1522,46 @@ mod tests {
             assert_eq!(quality.view(&links).persistently_lossy(), vec![links[0]]);
             (quality, until)
         };
-        // Two lossy windows long ago, then one now: not three recent ones.
+        // A transfer of a few minutes that lost packets in three windows,
+        // then only keepalives on the same path: the estimate stays over the
+        // line (decay keeps the ratio), but its windows go stale.
+        let quality = LinkQuality::new();
+        let mut at = 0;
+        while at < 300 * SEC {
+            quality.record(links[0], 500, 25, Duration::from_millis(50), at);
+            for link in &links[1..] {
+                quality.record(*link, 500, 1, Duration::from_millis(50), at);
+            }
+            at += 2 * SEC;
+        }
+        while at < 1_500 * SEC {
+            quality.record(links[0], 5, 0, Duration::from_millis(50), at);
+            for link in &links[1..] {
+                quality.record(*link, 500, 1, Duration::from_millis(50), at);
+            }
+            at += 2 * SEC;
+        }
+        let quiet = quality.peer(&links[0]).unwrap();
+        assert!(quiet.loss >= LOSSY_EXIT, "{quiet:?}");
+        assert!(quiet.lossy_observed >= PERSISTENCE, "{quiet:?}");
+        assert!(
+            quality.view(&links).persistently_lossy().is_empty(),
+            "{quiet:?}"
+        );
+        // A lossy window every 10 minutes never adds up to three.
         let (quality, until) = setup();
         let mut entry = *quality.peers.get(&links[0]).unwrap();
-        entry.lossy_intervals = 2;
+        entry.lossy_intervals = 1;
         entry.last_lossy_interval = Some(0);
         let window = LOSSY_INTERVAL.as_nanos() as u64;
-        entry.count_lossy_interval(20 * window);
-        assert_eq!(entry.lossy_intervals, 1);
+        for k in 1..=3 {
+            entry.forget_stale_lossy_windows(5 * k * window);
+            entry.count_lossy_interval(5 * k * window);
+            assert_eq!(entry.lossy_intervals, 1, "{k}");
+        }
         // A window within PERSISTENCE of the last one still adds.
-        entry.count_lossy_interval(23 * window);
+        entry.forget_stale_lossy_windows(17 * window);
+        entry.count_lossy_interval(17 * window);
         assert_eq!(entry.lossy_intervals, 2);
         // Silent for PERSISTENCE of ring time: no verdict, while its evidence
         // (still above the bar) would keep it priced.
@@ -1520,7 +1579,8 @@ mod tests {
     }
 
     /// Eviction drops the entries longest without a sample in ring time,
-    /// whatever their transport timestamps say.
+    /// whatever their transport timestamps say; among entries equally idle,
+    /// those with the least evidence.
     #[test]
     fn eviction_follows_ring_time_without_a_sample() {
         let quality = LinkQuality::for_max_connections(1);
@@ -1549,6 +1609,17 @@ mod tests {
             evicted.iter().all(|i| (*i as usize) <= cap / 2),
             "{evicted:?}"
         );
+
+        // All sampled since the last pass: the measured ones are kept.
+        let quality = LinkQuality::for_max_connections(1);
+        let measured: Vec<SocketAddr> = (1..=8).map(addr).collect();
+        for link in &measured {
+            quality.record(*link, 50_000, 0, Duration::from_millis(50), SEC);
+        }
+        for port in 9..=(cap as u16 + 1) {
+            quality.record(addr(port), 1, 0, Duration::from_millis(50), SEC);
+        }
+        assert!(measured.iter().all(|link| quality.peer(link).is_some()));
     }
 
     /// Every counter and view field reaches its own snapshot field.

@@ -317,8 +317,8 @@ of different paths are never compared). Router::loss_cost adds, never excludes:
     unrecognised); the table is still filled and reported
 Topology reads the same table (LossView): links lossy for 10 min of observed
 time (gaps over 10 s not counted) with losses in >= 3 distinct 2-minute
-windows (a tick counts only from 100 packets sent and 3 lost; a window
-more than 10 min before the next is forgotten), over 1% (exit 0.6%) and
+windows (a tick counts only from 100 packets sent and 3 lost; the windows
+are forgotten once the latest is 10 min old), over 1% (exit 0.6%) and
 over 2x the baseline, are preferred as the victim of a drop or swap topology
 makes for its own reasons (never a protected nearest-neighbour edge). Loss
 alone never starts a replacement: one aimed at the lossy peer's location
@@ -326,7 +326,8 @@ would usually reconnect to that same peer. link_loss_victims_total counts
 only the choices the preference changed. With half or more of the measured
 links lossy, or fewer than 4 measured, the loss is taken as this node's own
 link and no link is preferred. A link with no sample for 10 min of ring
-time has no verdict.
+time (plus up to one maintenance tick) has no verdict. Eviction from the
+table is by ring time without a sample, then least evidence.
 
 WHEN touching the router:
   → router/golden_replay.rs pins routing decisions bit for bit to the last

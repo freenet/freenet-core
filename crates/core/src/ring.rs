@@ -7844,6 +7844,10 @@ mod link_loss_tick_tests {
             call < replaced,
             "the previous pass's time is replaced before it is read"
         );
+        // Nothing else writes or shadows it before the call: only its
+        // initial `let mut`.
+        let writes = body[..call].matches("prev_bandwidth_tick =").count();
+        assert_eq!(writes, 1, "prev_bandwidth_tick is written before the call");
     }
 
     /// `n` connections around `my_loc`, the per-side nearest close in and
