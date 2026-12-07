@@ -126,11 +126,11 @@ cut -f1-3 "$work/other.tsv" | sed 's/^/  /'
 awk -F'\t' -v re="$stack_re" '$2 ~ re' "$work/all.tsv" >"$work/stack.tsv"
 grep -vE '^(#|$)' "$baseline" >"$work/baseline.tsv" || true
 status=0
-echo "== QUIC/TLS stack: $(wc -l <"$work/stack.tsv") finding(s), $(wc -l <"$work/baseline.tsv") baseline entr(ies)"
+echo "== gating crates (QUIC/TLS stack, WASM runtime): $(wc -l <"$work/stack.tsv") finding(s), $(wc -l <"$work/baseline.tsv") baseline entr(ies)"
 while IFS=$'\t' read -r id name ver kind label title; do
   entry="$(awk -F'\t' -v i="$id" -v n="$name" -v v="$ver" '$1==i && $2==n && $3==v' "$work/baseline.tsv" | head -1)"
   if [ -z "$entry" ]; then
-    echo "::error::NEW stack advisory $id $name $ver ($kind, $label): $title"; status=1; continue
+    echo "::error::NEW gating advisory $id $name $ver ($kind, $label): $title"; status=1; continue
   fi
   expires="$(cut -f5 <<<"$entry")"; track="$(cut -f4 <<<"$entry")"
   if [[ ! "$expires" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ || -z "$track" ]]; then
