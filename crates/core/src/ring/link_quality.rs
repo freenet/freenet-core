@@ -1267,7 +1267,8 @@ mod tests {
         let peer = addr(1);
         record_steady(&quality, peer, 30, 0, 60 * SEC);
         let before = quality.peer(&peer).unwrap();
-        let behind = CLOCK_RESTART_GAP.as_nanos() as u64;
+        // A literal, not the constant, so the test does not follow it.
+        let behind = 10 * SEC;
         quality.record(peer, 100, 3, Duration::from_millis(50), 60 * SEC - behind);
         let after = quality.peer(&peer).unwrap();
         assert_eq!(after.updated_nanos, before.updated_nanos);
@@ -1297,7 +1298,8 @@ mod tests {
         let last = at - 2 * SEC;
         assert_eq!(quality.view(&links).persistently_lossy(), vec![links[0]]);
         // Control: a late report stamped just inside the gap.
-        let late = last - CLOCK_RESTART_GAP.as_nanos() as u64;
+        // A literal, not the constant, so the test does not follow it.
+        let late = last - 10 * SEC;
         quality.record(links[0], 5, 0, Duration::from_millis(50), late);
         assert_eq!(quality.view(&links).persistently_lossy(), vec![links[0]]);
         // The clock restarts: the next sample is stamped 2 s.
