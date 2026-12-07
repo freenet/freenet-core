@@ -508,8 +508,8 @@ pub(crate) const QUIC_MEMORY_DIVISOR: usize = 8;
 /// ([`quic_buffer_budget_for`]), over the fixed charge plus the floor grant
 /// (`budget::floor_grant`) of one data path. Every connection is counted as a
 /// data path, which is what each becomes once all pairs carry data; a shadow
-/// path costs less (`QUIC_SHADOW_CONNECTION_CHARGE_BYTES`). 48 at 1 GiB, 80 at 2 GiB, 161 at
-/// 4 GiB, 323 at 8 GiB. It
+/// path costs less (`QUIC_SHADOW_CONNECTION_CHARGE_BYTES`). 40 at 1 GiB, 69 at 2 GiB, 139 at
+/// 4 GiB, 278 at 8 GiB. It
 /// is not monotonic across 2 GiB: the floor window doubles at
 /// `budget::SMALL_HOST_MEMORY`, so just under 2 GiB it is about 96. The node's
 /// connection limit is lowered to it while this node may carry QUIC data

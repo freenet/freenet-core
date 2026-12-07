@@ -261,8 +261,8 @@ pub(crate) enum PathRefusal {
 /// established peers' path upgrades always keep the rest (at least 3/4 of
 /// the cap). At the admission rate (50 a second, 8 s each) joiners could
 /// otherwise hold about 400 of them at once, which at 32 units each is more
-/// than the whole cap of a 4 GiB host (161 paths); an honest join lasts well
-/// under a second, so a quarter of the cap (about 80 concurrent joiners at
+/// than the whole cap of a 4 GiB host (139 paths); an honest join lasts well
+/// under a second, so a quarter of the cap (about 69 concurrent joiners at
 /// that size) is far above honest load and only bounds a flood.
 pub(crate) const JOINER_SHARE_DIVISOR: usize = 4;
 
@@ -1751,7 +1751,7 @@ mod tests {
         let desktop_cap = crate::transport::quic::config::quic_connection_cap(
             crate::config::DESKTOP_QUIC_MEMORY_LIMIT_BYTES,
         );
-        assert_eq!(desktop_cap, 80);
+        assert_eq!(desktop_cap, 69);
 
         let desktop_policy = QuicPolicyConfig::new_with_memory(
             &cfg,

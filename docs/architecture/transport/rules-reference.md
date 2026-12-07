@@ -1829,11 +1829,11 @@ counted as a data path) while the node may carry data
 quic-max-paths not 0; `Config::connection_limit`, applied in `NodeConfig::new`,
 never below min-number-of-connections; the configured value is kept, so
 config.toml is unchanged). Desktop peers cap effective QUIC memory at 2 GiB
-(`DESKTOP_QUIC_MEMORY_LIMIT_BYTES`, cap 80 >= the 64 peer default, never raising
-a smaller host). Cap 48 / 80 / 161 / 323 / 300 at 1 / 2 / 4 / 8 GiB / the 7600
+(`DESKTOP_QUIC_MEMORY_LIMIT_BYTES`, cap 69 >= the 64 peer default, never raising
+a smaller host). Cap 40 / 69 / 139 / 278 / 258 at 1 / 2 / 4 / 8 GiB / the 7600
 MiB gateway (not monotonic across 2 GiB, where the floor window doubles: about
-96 just under it), so the gateway default 200 is lowered below about 5 GiB and
-the regular peer default 64 is lowered below about 1.33 GiB; QUIC then holds at
+81 just under it), so the gateway default 200 is lowered below about 5.75 GiB
+and the regular peer default 64 is lowered below about 1.6 GiB; QUIC then holds at
 most an eighth of effective QUIC memory (128 MiB at 1 GiB).
 A lowered default logs INFO, a lowered explicit setting WARN, and a limit
 min-number-of-connections holds above the cap WARN, lowered or not.

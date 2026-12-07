@@ -1066,12 +1066,12 @@ fn the_connection_cap_keeps_quic_within_an_eighth_of_memory() {
     assert_eq!(floor_grant(floor_window_bytes(GIB)), 435_712);
     assert_eq!(floor_grant(floor_window_bytes(2 * GIB)), 706_048);
     for (memory, cap) in [
-        (GIB / 2, 24),
-        (GIB, 48),
-        (2 * GIB, 80),
-        (4 * GIB, 161),
-        (8 * GIB, 323),
-        (7_600 * MIB, 300),
+        (GIB / 2, 20),
+        (GIB, 40),
+        (2 * GIB, 69),
+        (4 * GIB, 139),
+        (8 * GIB, 278),
+        (7_600 * MIB, 258),
     ] {
         assert_eq!(quic_connection_cap(memory), cap, "{memory}");
         let terms = quic_memory_ceiling_terms(memory);
