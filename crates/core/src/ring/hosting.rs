@@ -166,17 +166,6 @@ impl DiskBudgetDebounce {
             .unwrap_or(proposed)
             .min(self.installed)
     }
-
-    /// Raise stale pre-prune readings in the window up to `new_floor` after a
-    /// compile-cache reclamation pass frees disk space, so a transient dip
-    /// right after reclamation still receives the full confirmation window.
-    fn lift_window_floor(&mut self, new_floor: u64) {
-        if let Some(w) = &mut self.window {
-            for slot in w.iter_mut() {
-                *slot = (*slot).max(new_floor);
-            }
-        }
-    }
 }
 
 /// Current cost-eviction eligibility by state-size bucket. Class order is
@@ -1330,12 +1319,16 @@ impl HostingManager {
             cap,
         );
         let non_state_disk = stats.wasm_bytes.saturating_add(stats.compile_cache_bytes);
+        let unfloored_state_ceiling = disk_budget.saturating_sub(non_state_disk);
         let floor = cache::MIN_STATE_DISK_FLOOR_BYTES.min(disk_budget);
-        let raw_state_ceiling = disk_budget.saturating_sub(non_state_disk).max(floor);
+        let raw_state_ceiling = unfloored_state_ceiling.max(floor);
 
         // If an explicit operator `--max-hosting-storage` cap is smaller than
-        // the disk headroom, pruning the compile cache cannot raise `effective`.
-        if raw_state_ceiling >= configured_state_cap {
+        // the unfloored disk headroom, pruning the compile cache cannot raise
+        // `effective` or relieve disk admission. Using the unfloored headroom
+        // ensures even `--max-hosting-storage <= 16 MiB` still unwedges
+        // `admit_state_write` when `non_state_disk >= disk_budget`.
+        if unfloored_state_ceiling >= configured_state_cap {
             return CompileCachePruneOutcome::default();
         }
 
@@ -1416,21 +1409,7 @@ impl HostingManager {
     /// [`DISK_BUDGET_SHRINK_WINDOW`] consecutive readings (3 ticks / ~3 min) so
     /// transient host free-disk dips do not bulk-evict hosted contracts. Initial
     /// post-seed sizing and upward recoveries apply immediately.
-    #[cfg(test)]
     pub(crate) fn recompute_effective_budget(&self, available: u64) -> Option<u64> {
-        self.recompute_effective_budget_after_reclaim(available, 0)
-    }
-
-    /// Same as [`Self::recompute_effective_budget`], except when `reclaimed_bytes > 0`
-    /// it lifts stale pre-prune slots in `DiskBudgetDebounce` using the REAL
-    /// post-prune `available` and `stats` before observing `raw_effective` (avoiding
-    /// any synthetic `available + bytes_freed` assumption on separate mounts or
-    /// CoW snapshots).
-    pub(crate) fn recompute_effective_budget_after_reclaim(
-        &self,
-        available: u64,
-        reclaimed_bytes: u64,
-    ) -> Option<u64> {
         let (used, non_state_disk) = {
             let guard = self.disk_tracker.read();
             let tracker = guard.as_ref()?;
@@ -1456,13 +1435,7 @@ impl HostingManager {
         let floor = cache::MIN_STATE_DISK_FLOOR_BYTES.min(disk_budget);
         let state_disk_ceiling = disk_budget.saturating_sub(non_state_disk).max(floor);
         let raw_effective = configured_state_cap.min(state_disk_ceiling);
-        let effective = {
-            let mut debounce = self.disk_budget_debounce.lock();
-            if reclaimed_bytes > 0 {
-                debounce.lift_window_floor(raw_effective);
-            }
-            debounce.observe(raw_effective)
-        };
+        let effective = self.disk_budget_debounce.lock().observe(raw_effective);
         self.hosting_cache.write().set_budget_bytes(effective);
         Some(effective)
     }
@@ -9307,14 +9280,13 @@ mod tests {
     }
 
     /// Direct unit tests for `DiskBudgetDebounce`: ring-buffer wrap across >3
-    /// downward steps, equality reset, partial recovery, and decisive
-    /// `lift_window_floor` behavior (fails if `lift_window_floor` is removed).
+    /// downward steps, equality reset, and partial recovery below `installed`.
     #[test]
-    fn disk_budget_debounce_ring_wrap_partial_recovery_and_lift_floor() {
+    fn disk_budget_debounce_ring_wrap_and_partial_recovery() {
         let mut d = DiskBudgetDebounce::default();
         assert_eq!(d.observe(1000), 1000);
 
-        // Ring-buffer wrap across 6 varying downward readings:
+        // Ring-buffer wrap across 5 varying downward readings:
         // [1000,1000,1000] -> push 800 => [800,1000,1000] max 1000
         assert_eq!(d.observe(800), 1000);
         // push 600 => [800,600,1000] max 1000
@@ -9331,13 +9303,9 @@ mod tests {
         assert_eq!(d.observe(100), 400);
         assert_eq!(d.observe(100), 400);
 
-        // Decisive `lift_window_floor`: window is [100, 100, 400], cursor = 2.
-        // Without lifting, observing 250 gives [100, 100, 250] -> installed = 250,
-        // and then TWO low dips (50, 50) would overwrite cursor 0 and 1 -> [50, 50, 250]
-        // and on the 2nd tick (after cursor wraps over 250!) drop straight to 50!
-        // With `lift_window_floor(250)`, all slots lift to >= 250, so observing 250
-        // followed by two dips (50, 50) STILL holds 250 and only drops on the 3rd dip.
-        d.lift_window_floor(250);
+        // Partial recovery below `installed` (250 < 400) lands in the newest
+        // slot, installs 250, and still requires 3 subsequent lower ticks to
+        // drop below 250.
         assert_eq!(d.observe(250), 250);
         assert_eq!(d.observe(50), 250);
         assert_eq!(d.observe(50), 250);
@@ -9428,10 +9396,7 @@ mod tests {
         );
 
         let post_eff = manager
-            .recompute_effective_budget_after_reclaim(
-                100 * MIB + pruned.bytes_freed,
-                pruned.bytes_freed,
-            )
+            .recompute_effective_budget(100 * MIB + pruned.bytes_freed)
             .unwrap();
         assert!(
             post_eff >= 80 * MIB,
@@ -9527,10 +9492,7 @@ mod tests {
             pruned.files_removed > 0 && pruned.bytes_freed >= 80 * MIB,
             "confirmed admission wedge with state <= 16 MiB must reclaim compile cache, got {pruned:?}"
         );
-        manager.recompute_effective_budget_after_reclaim(
-            50 * MIB + pruned.bytes_freed,
-            pruned.bytes_freed,
-        );
+        manager.recompute_effective_budget(50 * MIB + pruned.bytes_freed);
         assert!(
             manager
                 .admit_state_write(&make_contract_key(2), 10 * MIB)

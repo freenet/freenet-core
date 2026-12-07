@@ -99,6 +99,13 @@ pub(crate) const MIN_RUNTIME_COMPILE_CACHE_FLOOR_BYTES: u64 =
 /// modules from recompile/delete thrashing.
 pub(crate) const COMPILE_CACHE_PRUNE_MIN_AGE: Duration = Duration::from_secs(5 * 60);
 
+/// Maximum age of a wasmtime `.wip-*` lock/temp file before it is treated as
+/// an abandoned crash remnant rather than an active in-flight write or
+/// recompression (30 minutes, matching `wasmtime-internal-cache`'s
+/// `default_optimizing_compression_task_timeout`). Bounds the `.wip-*`
+/// exemption so an orphaned `.wip-*` file cannot permanently pin an artifact.
+pub(crate) const COMPILE_CACHE_WIP_LOCK_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+
 /// Maximum clock skew in the future tolerated before treating a compile-cache
 /// artifact as stale/corrupt and eligible for pruning (24 hours, matching
 /// `wasmtime-internal-cache`'s `allowed_clock_drift_for_files_from_future`).
@@ -796,7 +803,7 @@ impl DiskUsageTracker {
         min_age: Duration,
         now: SystemTime,
     ) -> CompileCachePruneOutcome {
-        let effective_floor = floor_bytes.min(target_bytes);
+        let effective_target = target_bytes.max(floor_bytes);
         let modules_dir = self.paths.wasmtime_cache_dir.join("modules");
         // Never follow a symlinked `modules/` directory.
         let Ok(modules_meta) = std::fs::symlink_metadata(&modules_dir) else {
@@ -842,9 +849,23 @@ impl DiskUsageTracker {
                     continue;
                 };
                 if let Some((prefix, _)) = name.split_once(".wip-") {
-                    let stem = prefix.strip_suffix(".stats").unwrap_or(prefix);
-                    if !stem.is_empty() {
-                        active_wip_stems.insert(stem.to_string());
+                    // Only treat a `.wip-*` companion as an active lock while
+                    // its mtime is within `COMPILE_CACHE_WIP_LOCK_TIMEOUT` (and
+                    // not far in the future); stale crash remnants must not
+                    // permanently pin an artifact.
+                    let is_active_lock = std::fs::symlink_metadata(&path)
+                        .and_then(|m| m.modified())
+                        .is_ok_and(|mtime| match now.duration_since(mtime) {
+                            Ok(age) => age <= COMPILE_CACHE_WIP_LOCK_TIMEOUT,
+                            Err(future_err) => {
+                                future_err.duration() <= COMPILE_CACHE_FUTURE_DRIFT_TOLERANCE
+                            }
+                        });
+                    if is_active_lock {
+                        let stem = prefix.strip_suffix(".stats").unwrap_or(prefix);
+                        if !stem.is_empty() {
+                            active_wip_stems.insert(stem.to_string());
+                        }
                     }
                     continue;
                 }
@@ -907,7 +928,7 @@ impl DiskUsageTracker {
             }
         }
 
-        if live_module_bytes <= target_bytes {
+        if live_module_bytes <= effective_target {
             return CompileCachePruneOutcome {
                 skipped_recent,
                 ..CompileCachePruneOutcome::default()
@@ -928,12 +949,12 @@ impl DiskUsageTracker {
         let mut saw_concurrent_not_found = false;
 
         for entry in eligible {
-            if remaining_live_bytes <= target_bytes {
+            if remaining_live_bytes <= effective_target {
                 break;
             }
             let stats_size = entry.stats_path.as_ref().map_or(0, |(_, s)| *s);
             let entry_total = entry.mod_size.saturating_add(stats_size);
-            if remaining_live_bytes.saturating_sub(entry_total) < effective_floor {
+            if remaining_live_bytes.saturating_sub(entry_total) < floor_bytes {
                 // Skip artifacts whose deletion would breach the retention floor;
                 // a smaller eligible artifact behind it may still fit safely.
                 continue;
@@ -941,6 +962,7 @@ impl DiskUsageTracker {
             if let Err(err) = std::fs::remove_file(&entry.mod_path) {
                 if err.kind() == std::io::ErrorKind::NotFound {
                     saw_concurrent_not_found = true;
+                    remaining_live_bytes = remaining_live_bytes.saturating_sub(entry.mod_size);
                 }
                 tracing::debug!(
                     path = %entry.mod_path.display(),
@@ -2347,12 +2369,21 @@ mod tests {
         std::fs::write(&orphan_stats, vec![0u8; 37]).unwrap();
         set_mtime(&orphan_stats, now - Duration::from_secs(7200));
 
+        // Active `.wip-*` lock (2 min old <= 30 min timeout) MUST protect its target stem.
         let wip_target = cur_ver.join("recompresshash");
         let wip_file = cur_ver.join("recompresshash.wip-1234-1");
         std::fs::write(&wip_target, vec![0u8; 4096]).unwrap();
         std::fs::write(&wip_file, vec![0u8; 4096]).unwrap();
         set_mtime(&wip_target, now - Duration::from_secs(7200));
-        set_mtime(&wip_file, now - Duration::from_secs(7200));
+        set_mtime(&wip_file, now - Duration::from_secs(120));
+
+        // Stale `.wip-*` remnant (3 h old > 30 min timeout) must NOT permanently pin its target.
+        let stale_wip_target = cur_ver.join("stalewiphash");
+        let stale_wip_file = cur_ver.join("stalewiphash.wip-9999-1");
+        std::fs::write(&stale_wip_target, vec![0u8; 4096]).unwrap();
+        std::fs::write(&stale_wip_file, vec![0u8; 4096]).unwrap();
+        set_mtime(&stale_wip_target, now - Duration::from_secs(10800));
+        set_mtime(&stale_wip_file, now - Duration::from_secs(10800));
 
         // Artifact 0 (far-future > 24 h corrupt mtime): treated as oldest (UNIX_EPOCH).
         let art_far_future = cur_ver.join("farfuturehash");
@@ -2410,22 +2441,28 @@ mod tests {
         });
         tracker.seed(std::iter::empty());
 
-        // Live module bytes = 8 mods (32768) + 5 stats (185) = 32953.
-        // Request target = 32953 - 10000 = 22953 -> must delete art_far_future (4096),
-        // art_old_ver (4096+37), and art_mid (4096+37) = exact 12362 bytes.
-        let target = 22953;
+        // Live module bytes = 9 mods (36864) + 5 stats (185) = 37049.
+        // Request target = 37049 - 14000 = 23049 -> must delete art_far_future (4096),
+        // stale_wip_target (4096, because its 3h-old .wip-* lock expired!),
+        // art_old_ver (4096+37), and art_mid (4096+37) = exact 16458 bytes.
+        let target = 23049;
         let outcome = tracker.prune_compile_cache_to(target, 0, COMPILE_CACHE_PRUNE_MIN_AGE, now);
-        assert_eq!(outcome.files_removed, 3);
+        assert_eq!(outcome.files_removed, 4);
         assert_eq!(
             outcome.skipped_recent, 4,
             "hot-via-stats, hot-via-mod, active-wip target, and near-future must be skipped"
         );
-        assert_eq!(outcome.bytes_freed, 4096 + (4096 + 37) + (4096 + 37));
+        assert_eq!(outcome.bytes_freed, 4096 + 4096 + (4096 + 37) + (4096 + 37));
 
         assert!(
             !art_far_future.exists(),
             "far-future >24h artifact pruned first"
         );
+        assert!(
+            !stale_wip_target.exists(),
+            "artifact with expired >30m .wip-* lock must still be prunable"
+        );
+        assert!(stale_wip_file.exists(), ".wip-* file itself left untouched");
         assert!(!art_old_ver.exists(), "oldest compiler-dir artifact pruned");
         assert!(!art_old_ver_stats.exists(), "companion .stats removed");
         assert!(!art_mid.exists(), "third-oldest artifact pruned");
@@ -2606,6 +2643,10 @@ mod tests {
             );
         }
         assert!(!rw_art.exists(), "writable artifact must still be pruned");
+        assert!(
+            rw_ver.join("linkedart").symlink_metadata().is_ok(),
+            "symlinked artifact entry itself must never be unlinked"
+        );
         assert!(victim.exists(), "symlinked targets must never be deleted");
     }
 }

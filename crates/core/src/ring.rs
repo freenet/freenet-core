@@ -3869,10 +3869,7 @@ impl Ring {
                 available
             };
             ring.hosting_manager
-                .recompute_effective_budget_after_reclaim(
-                    post_available,
-                    reclaim_outcome.bytes_freed,
-                );
+                .recompute_effective_budget(post_available);
         }
     }
 
@@ -8392,10 +8389,8 @@ mod k_closest_source_tests {
             "post-reclaim free-space re-read must go through the simulation gate"
         );
         assert!(
-            code.contains(
-                "ring.hosting_manager.recompute_effective_budget_after_reclaim(post_available,reclaim_outcome.bytes_freed);"
-            ),
-            "recompute_effective_budget_after_reclaim must run after offload_blocking"
+            code.contains("ring.hosting_manager.recompute_effective_budget(post_available);"),
+            "recompute_effective_budget must run after offload_blocking with post_available"
         );
     }
 
@@ -8444,8 +8439,7 @@ mod k_closest_source_tests {
             .filter(|line| !line.trim_start().starts_with("//"))
             .flat_map(|line| line.chars())
             .filter(|c| !c.is_whitespace())
-            .collect::<String>()
-            .replace(",)", ")");
+            .collect();
         for needle in [
             // the call, with the hosting facts in the right order
             concat!(
