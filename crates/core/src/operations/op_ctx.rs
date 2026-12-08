@@ -514,6 +514,15 @@ pub(crate) trait RetryDriver {
         OPERATION_TTL
     }
 
+    /// Whether a timed-out attempt is blamed on its hop. `false` for an
+    /// attempt whose timeout this driver cut short for its own reasons, so a
+    /// hop is not recorded as failing for a deadline it was never given
+    /// (GET after a lost-route wait, #6637). Asked once per attempt, with
+    /// the timeout the attempt was given.
+    fn blames_timed_out_hop(&self, _attempt_timeout: std::time::Duration) -> bool {
+        true
+    }
+
     /// Hard ceiling for one streaming attempt (the `StreamCeiling` timeout).
     /// Defaults to [`crate::operations::STREAMING_ATTEMPT_TIMEOUT_CAP`]. A
     /// driver whose retries share one wall-clock budget (PUT) returns what is
@@ -880,6 +889,7 @@ pub(crate) async fn drive_retry_loop<D: RetryDriver>(
         let attempt_started = tokio::time::Instant::now();
 
         let attempt_timeout = driver.attempt_timeout();
+        let blames_timeout = driver.blames_timed_out_hop(attempt_timeout);
         // Read once per attempt: the ceiling the streaming path enforces and
         // the one the timeout log reports are the same value.
         let stream_ceiling = driver.streaming_attempt_ceiling();
@@ -1034,6 +1044,7 @@ pub(crate) async fn drive_retry_loop<D: RetryDriver>(
                 // run: a hop dispatched near the deadline, or whose dispatch
                 // had not returned, did not stall it (#5657).
                 let blamed = hop_record
+                    .filter(|_| blames_timeout)
                     .filter(|(_, dispatched_at)| {
                         crate::operations::route_attempt::hop_had_budget_share(
                             attempt_started,

@@ -713,6 +713,15 @@ struct UnreachableJoiners {
     counts: UnreachableJoinerCounts,
 }
 
+/// The most silence closes [`ConnectionManager`] remembers (#6637). Read
+/// only by a GET just woken by the close, so a few recent entries suffice.
+const SILENT_CLOSES_MAX: usize = 256;
+
+/// How long a recorded silence close counts (#6637). A GET reads it as soon
+/// as the close orphans its attempt, so this only has to cover the event
+/// loop delivering that.
+const SILENT_CLOSE_FRESH: Duration = Duration::from_secs(10);
+
 #[derive(Clone)]
 pub(crate) struct ConnectionManager {
     /// Pending connection reservations, keyed by socket address.
@@ -727,6 +736,14 @@ pub(crate) struct ConnectionManager {
     unreachable_joiners: Arc<Mutex<UnreachableJoiners>>,
     /// Monotonic token allocator for `pending_reservations` entries.
     next_reservation_token: Arc<AtomicU64>,
+    /// Peers whose connection was recently closed because they went silent
+    /// ([`crate::tracing::DisconnectReason::is_peer_silence`]), with when
+    /// (#6637). Read by a client GET whose first hop dropped, to tell a peer
+    /// cut off for silence (worth waiting for) from one that left or that
+    /// this node dropped. Bounded: at most [`SILENT_CLOSES_MAX`] entries,
+    /// oldest replaced first, and an entry older than [`SILENT_CLOSE_FRESH`]
+    /// is ignored.
+    silent_closes: Arc<Mutex<std::collections::VecDeque<(SocketAddr, tokio::time::Instant)>>>,
     /// Addresses whose ring entry a simulation injected with no transport
     /// (`apply_preseeded_connections`, #4233), so the ghost sweep leaves them
     /// for the transport made on first use (#6666). Written only by the
@@ -1126,6 +1143,7 @@ impl ConnectionManager {
             #[cfg(any(test, feature = "testing", feature = "simulation_tests"))]
             preseeded: Arc::new(crate::util::compact_dashmap()),
             next_reservation_token: Arc::new(AtomicU64::new(1)),
+            silent_closes: Arc::new(Mutex::new(std::collections::VecDeque::new())),
             topology_manager,
             own_location: own_location.into(),
             own_addr: Arc::new(Mutex::new(
@@ -2922,6 +2940,33 @@ impl ConnectionManager {
         if let Some(mut entry) = self.transient_connections.get_mut(&addr) {
             entry.held = true;
         }
+    }
+
+    /// Record why the connection to `addr` was closed: for the peer's
+    /// silence or not (#6637). A close for another reason clears an earlier
+    /// silence record, so a later close at the same address is read as what
+    /// it was. See the `silent_closes` field.
+    pub(crate) fn record_close(&self, addr: SocketAddr, for_silence: bool) {
+        let mut closes = self.silent_closes.lock();
+        closes.retain(|(seen, _)| *seen != addr);
+        if !for_silence {
+            return;
+        }
+        if closes.len() >= SILENT_CLOSES_MAX {
+            closes.pop_front();
+        }
+        // tokio's clock, like the GET driver that reads this: paused and
+        // advanced by the simulation runtime, so deterministic there.
+        closes.push_back((addr, tokio::time::Instant::now()));
+    }
+
+    /// Whether the connection to `addr` was closed for silence within the
+    /// last [`SILENT_CLOSE_FRESH`] (#6637).
+    pub(crate) fn closed_for_silence(&self, addr: SocketAddr) -> bool {
+        self.silent_closes
+            .lock()
+            .iter()
+            .any(|(seen, at)| *seen == addr && at.elapsed() <= SILENT_CLOSE_FRESH)
     }
 
     /// Drops a transient connection and returns its metadata, if it existed.
@@ -6848,6 +6893,62 @@ mod tests {
         assert_eq!(cm.cleanup_expired_transients(), 0);
         assert!(cm.drop_transient(make_addr(8001)).is_some());
         assert_eq!(cm.transient_count(), 0);
+    }
+
+    // ============ Silence-close record (#6637) ============
+
+    /// A silence close is read back within `SILENT_CLOSE_FRESH`, inclusive,
+    /// and not a moment after.
+    #[tokio::test(start_paused = true)]
+    async fn a_silence_close_is_fresh_for_exactly_its_window() {
+        let cm = make_connection_manager(Some(make_addr(8000)), 5, 20, false);
+        let addr = make_addr(9001);
+        cm.record_close(addr, true);
+        tokio::time::advance(SILENT_CLOSE_FRESH).await;
+        assert!(cm.closed_for_silence(addr), "fresh at the window's end");
+        tokio::time::advance(Duration::from_millis(1)).await;
+        assert!(!cm.closed_for_silence(addr), "stale past the window");
+        assert!(!cm.closed_for_silence(make_addr(9002)), "never closed");
+    }
+
+    /// A close for another reason clears an earlier silence record at the
+    /// same address, and a repeated record replaces the earlier entry.
+    #[tokio::test(start_paused = true)]
+    async fn a_later_close_replaces_the_silence_record_at_its_address() {
+        let cm = make_connection_manager(Some(make_addr(8000)), 5, 20, false);
+        let addr = make_addr(9001);
+        cm.record_close(addr, true);
+        cm.record_close(addr, false);
+        assert!(
+            !cm.closed_for_silence(addr),
+            "a later non-silence close wins"
+        );
+        cm.record_close(addr, true);
+        tokio::time::advance(SILENT_CLOSE_FRESH).await;
+        cm.record_close(addr, true);
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert!(
+            cm.closed_for_silence(addr),
+            "re-recording restarts the window"
+        );
+        assert_eq!(cm.silent_closes.lock().len(), 1, "one entry per address");
+    }
+
+    /// The record holds at most `SILENT_CLOSES_MAX` entries, dropping the
+    /// oldest first.
+    #[tokio::test(start_paused = true)]
+    async fn the_silence_record_is_bounded_oldest_out_first() {
+        let cm = make_connection_manager(Some(make_addr(8000)), 5, 20, false);
+        let addrs: Vec<_> = (0..=SILENT_CLOSES_MAX)
+            .map(|i| make_addr(10_000 + i as u16))
+            .collect();
+        for addr in &addrs {
+            cm.record_close(*addr, true);
+        }
+        assert_eq!(cm.silent_closes.lock().len(), SILENT_CLOSES_MAX);
+        assert!(!cm.closed_for_silence(addrs[0]), "the oldest is dropped");
+        assert!(cm.closed_for_silence(addrs[1]));
+        assert!(cm.closed_for_silence(addrs[SILENT_CLOSES_MAX]));
     }
 
     // ============ Basic ConnectionManager tests ============

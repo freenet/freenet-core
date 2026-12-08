@@ -568,6 +568,7 @@ async fn drive_client_get_inner(
         first_hop_pin: None,
         pinned_only: false,
         first_hops: Default::default(),
+        lost_route: LostRouteWait::for_client_get(),
     };
 
     let (loop_result, streaming_assembly) = drive_get_with_assembly_retry(
@@ -995,6 +996,75 @@ async fn drive_client_get_inner(
 /// that keeps stalling does not absorb the rest of the retry budget.
 const FALLBACK_MAX_ASKS_PER_PEER: usize = 2;
 
+/// The time from a client GET's start by which a GET that lost a route
+/// (#6637) has finished its retry loop: the wait for the lost peer and the
+/// one attempt after it both end by then (see
+/// [`GetRetryDriver::await_lost_route`]). Four `OPERATION_TTL`s
+/// (`MAX_RETRIES + 1`), the longest a GET whose every attempt timed out
+/// already takes, so the wait does not make a GET's retry loop outlast one
+/// whose hops all stall. Assembling a streamed reply comes after the loop and
+/// has its own timeouts, as it does for any GET.
+///
+/// Why a GET waits at all: a native path to a peer that stops answering is
+/// closed by the dark-path rule (`transport/quic/recycle.rs`) about 30-40 s
+/// into the silence, rather than kept until quinn's idle timeout as a UDP
+/// session is. A GET whose first hop is a contract's only host then gets
+/// `PeerDisconnected` instead of a 60 s timeout, and its remaining attempts
+/// go to peers whose own paths to that host are closing too; each answers
+/// NotFound once its forward is cut. The retries are spent before the host
+/// is back, and the client is told the contract does not exist. Over UDP the
+/// timed-out first attempt is retried on the same host, which answers once it
+/// recovers.
+const LOST_ROUTE_WAIT_BUDGET: std::time::Duration =
+    OPERATION_TTL.saturating_mul(MAX_RETRIES as u32 + 1);
+
+/// The time kept back from [`LOST_ROUTE_WAIT_BUDGET`] for the one attempt
+/// that follows the wait: the wait ends this long before the deadline at the
+/// latest, so that attempt has at least this long.
+const LOST_ROUTE_ATTEMPT_RESERVE: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// The least time an attempt after the wait may have: once less than this is
+/// left before the deadline, `advance` ends the GET rather than send an
+/// attempt that would be cut off before a reply could come back (#6637).
+const LOST_ROUTE_MIN_ATTEMPT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// How often a GET waiting for a lost route checks whether the peer is a
+/// routing candidate again. A local check of the ring; nothing is sent.
+const LOST_ROUTE_POLL: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// A GET's lost routes (#6637): first hops whose connection was closed for
+/// silence (`ConnectionManager::closed_for_silence`: the dark-path rule, a
+/// QUIC stall, or the UDP idle timeout) while they held an attempt. Such a
+/// peer gave no verdict, and may be the contract's host, unreachable for now.
+/// A peer that closed the connection itself, or that this node dropped
+/// (eviction, shutdown), is not a lost route: it ends the attempt as before. `Default` is a GET that never waits (a
+/// sub-op GET); [`LostRouteWait::for_client_get`] one that may.
+#[derive(Default)]
+struct LostRouteWait {
+    /// The lost peers, as they were when lost. Matched again by public key,
+    /// so a peer that re-links from another address is still found.
+    peers: Vec<PeerKeyLocation>,
+    /// When the GET's retry loop must be over if it waits:
+    /// [`LOST_ROUTE_WAIT_BUDGET`] after a client GET starts. `None`: never
+    /// wait.
+    deadline: Option<tokio::time::Instant>,
+    /// Set by the one wait a GET may make, so it never waits twice.
+    waited: bool,
+    /// Once the GET has waited, the attempt after the wait (and any attempt
+    /// after that) times out by `deadline`, through
+    /// [`RetryDriver::attempt_timeout`].
+    attempts_end_by: Option<tokio::time::Instant>,
+}
+
+impl LostRouteWait {
+    fn for_client_get() -> Self {
+        Self {
+            deadline: Some(tokio::time::Instant::now() + LOST_ROUTE_WAIT_BUDGET),
+            ..Self::default()
+        }
+    }
+}
+
 struct GetRetryDriver<'a> {
     op_manager: &'a OpManager,
     instance_id: ContractInstanceId,
@@ -1071,8 +1141,9 @@ struct GetRetryDriver<'a> {
     /// how long the fallback keeps retrying, not what the peer did. A local
     /// infra retry (a callback dropped on this node) does not count.
     asked_hops: Vec<(SocketAddr, usize)>,
-    /// Set by `advance` once its own guesses have run out, and never cleared.
-    /// From then on `advance` chooses every attempt's first hop itself (see
+    /// Set by `advance` once its own guesses have run out, or by
+    /// `await_lost_route` after a wait (#6637), and never cleared. From then
+    /// on `advance` chooses every attempt's first hop itself (see
     /// `fallback_target`), a peer that connects later included, and a hop
     /// given `FALLBACK_MAX_ASKS_PER_PEER` attempts is a first-hop exclusion
     /// too (see `first_hop_exclusions`).
@@ -1089,6 +1160,10 @@ struct GetRetryDriver<'a> {
     /// Where each attempt of this GET was forwarded and how it ended, for the
     /// one rate-limited INFO line emitted when the search ends NotFound.
     first_hops: super::first_hops_log::FirstHopsLog,
+    /// First hops that went silent with an attempt and then dropped their
+    /// connection, and the wait for them once the retries run out (#6637).
+    /// See [`GetRetryDriver::await_lost_route`].
+    lost_route: LostRouteWait,
 }
 
 /// Terminal value for the GET driver.
@@ -1382,6 +1457,14 @@ impl RetryDriver for GetRetryDriver<'_> {
     fn advance(&mut self) -> AdvanceOutcome {
         // A pin is chosen for one attempt: the one this call sets up.
         self.first_hop_pin = None;
+        // After a lost-route wait (#6637) the GET ends by its deadline: no
+        // attempt that could not get a reply back before it.
+        if let Some(end) = self.lost_route.attempts_end_by
+            && end.saturating_duration_since(tokio::time::Instant::now()) < LOST_ROUTE_MIN_ATTEMPT
+        {
+            self.exhaustion_reason = Some(crate::tracing::GetExhaustionReason::RetryBudget);
+            return AdvanceOutcome::Exhausted;
+        }
         if self.pinned_only {
             // A pinned-only GET's budget is its one target, so its give-up is
             // reported as the retry budget being spent.
@@ -1450,6 +1533,42 @@ impl RetryDriver for GetRetryDriver<'_> {
         }
     }
 
+    fn on_attempt_peer_disconnected(&mut self, hop: &PeerKeyLocation) {
+        // Only a peer cut off for silence is worth waiting for (#6637); see
+        // `LostRouteWait`.
+        let Some(addr) = hop.socket_addr() else {
+            return;
+        };
+        if self
+            .op_manager
+            .ring
+            .connection_manager
+            .closed_for_silence(addr)
+            && !self
+                .lost_route
+                .peers
+                .iter()
+                .any(|lost| lost.pub_key() == hop.pub_key())
+        {
+            self.lost_route.peers.push(hop.clone());
+        }
+    }
+
+    fn blames_timed_out_hop(&self, attempt_timeout: std::time::Duration) -> bool {
+        // An attempt cut short by the GET's own deadline (#6637) says nothing
+        // against a hop that could have answered within a full attempt.
+        attempt_timeout >= OPERATION_TTL
+    }
+
+    fn attempt_timeout(&self) -> std::time::Duration {
+        match self.lost_route.attempts_end_by {
+            Some(end) => {
+                OPERATION_TTL.min(end.saturating_duration_since(tokio::time::Instant::now()))
+            }
+            None => OPERATION_TTL,
+        }
+    }
+
     fn retry_failure_label(&mut self) -> AttemptFailure {
         if std::mem::take(&mut self.last_reply_wrong_key) {
             AttemptFailure::WrongReply
@@ -1499,6 +1618,153 @@ impl RetryDriver for GetRetryDriver<'_> {
 }
 
 impl GetRetryDriver<'_> {
+    /// Called once the retry loop has exhausted (#6637). Returns `true` to run
+    /// one more attempt, `false` to let the GET end as it would have.
+    ///
+    /// A client GET that lost a route (see [`LostRouteWait`]) to a peer that
+    /// has had fewer than [`FALLBACK_MAX_ASKS_PER_PEER`] attempts waits,
+    /// sending nothing, for that peer to be a routing candidate again (looked
+    /// up by public key). If it comes back, the next attempt is pinned to it.
+    /// If it has not come back [`LOST_ROUTE_ATTEMPT_RESERVE`] before the
+    /// deadline, the next attempt goes to the peer the ordinary fallback
+    /// would pick (`fallback_target`): the host may be reachable through
+    /// another peer even when this node has no link to it. With no such peer
+    /// the GET ends. Either way that attempt, and any after it, times out by
+    /// the deadline.
+    ///
+    /// A GET waits at most once, and every attempt after the wait ends by
+    /// the deadline, so a lost route adds at most one wait and never takes
+    /// the GET past [`LOST_ROUTE_WAIT_BUDGET`]. A GET that lost no route, a
+    /// sub-op GET, and a GET that exhausts with less than the reserve left
+    /// return `false` at once.
+    async fn await_lost_route(&mut self) -> bool {
+        let Some(deadline) = self.lost_route.deadline else {
+            return false;
+        };
+        if self.lost_route.waited {
+            return false;
+        }
+        let mut eligible: Vec<PeerKeyLocation> = self
+            .lost_route
+            .peers
+            .iter()
+            .filter(|lost| {
+                let asks = lost.socket_addr().and_then(|addr| {
+                    self.asked_hops
+                        .iter()
+                        .find(|(asked, _)| *asked == addr)
+                        .map(|(_, asks)| *asks)
+                });
+                asks.unwrap_or(0) < FALLBACK_MAX_ASKS_PER_PEER
+            })
+            .cloned()
+            .collect();
+        if eligible.is_empty() {
+            return false;
+        }
+        let Some(wait_until) = deadline.checked_sub(LOST_ROUTE_ATTEMPT_RESERVE) else {
+            return false;
+        };
+        if tokio::time::Instant::now() >= wait_until {
+            return false;
+        }
+        self.lost_route.waited = true;
+        let wait_started = tokio::time::Instant::now();
+        loop {
+            // A peer back at another address (a NAT rebinding) may already
+            // have had its asks, or answered NotFound, there before the
+            // retries ran out. It has had its say: stop waiting for it, and
+            // never pin it (the relay's pick asserts a pin is not excluded).
+            let excluded = self.first_hop_exclusions();
+            let current_addr = |lost: &PeerKeyLocation| {
+                self.op_manager
+                    .ring
+                    .connection_manager
+                    .get_peer_by_pub_key(lost.pub_key())
+                    .and_then(|current| current.socket_addr())
+            };
+            eligible.retain(|lost| {
+                current_addr(lost).is_none_or(|addr| {
+                    let asks_there = self
+                        .asked_hops
+                        .iter()
+                        .find(|(asked, _)| *asked == addr)
+                        .map_or(0, |(_, asks)| *asks);
+                    !excluded.contains(&addr) && asks_there < FALLBACK_MAX_ASKS_PER_PEER
+                })
+            });
+            if eligible.is_empty() {
+                tracing::info!(
+                    instance_id = %self.instance_id,
+                    waited_ms = wait_started.elapsed().as_millis() as u64,
+                    "GET: a first hop cut off for silence came back and already \
+                     answered; not waiting (#6637)"
+                );
+                return false;
+            }
+            let back = eligible.iter().find_map(|lost| {
+                let addr = current_addr(lost)?;
+                first_hop_candidate(self.op_manager, &self.instance_id, addr)
+                    .map(|peer| (peer, addr))
+            });
+            if let Some((peer, addr)) = back {
+                // Every GET waiting on this peer sees it within one poll;
+                // spread their attempts over another (#6637).
+                let jitter = LOST_ROUTE_POLL
+                    .mul_f64(crate::config::GlobalRng::random_range::<f64, _>(0.0..1.0));
+                tokio::time::sleep(jitter).await;
+                tracing::info!(
+                    %addr,
+                    instance_id = %self.instance_id,
+                    waited_ms = wait_started.elapsed().as_millis() as u64,
+                    "GET: a first hop cut off for silence is back; asking it again \
+                     (#6637)"
+                );
+                self.current_target = peer;
+                self.first_hop_pin = Some(addr);
+                break;
+            }
+            let now = tokio::time::Instant::now();
+            if now >= wait_until {
+                // The host may be reachable through another peer. That attempt
+                // goes where the ordinary fallback would send it: a second
+                // chance for a peer asked once, else the closest peer never
+                // asked. Never a third attempt on one peer.
+                let Some((peer, addr)) = self.fallback_target() else {
+                    tracing::info!(
+                        instance_id = %self.instance_id,
+                        lost = eligible.len(),
+                        waited_ms = wait_started.elapsed().as_millis() as u64,
+                        "GET: a first hop cut off for silence is not back and no \
+                         other peer is left to ask (#6637)"
+                    );
+                    return false;
+                };
+                tracing::info!(
+                    %addr,
+                    instance_id = %self.instance_id,
+                    lost = eligible.len(),
+                    waited_ms = wait_started.elapsed().as_millis() as u64,
+                    "GET: a first hop cut off for silence is not back; one more \
+                     attempt through another peer before giving up (#6637)"
+                );
+                self.current_target = peer;
+                self.first_hop_pin = Some(addr);
+                break;
+            }
+            tokio::time::sleep(LOST_ROUTE_POLL.min(wait_until - now)).await;
+        }
+        // Every attempt from here on is past the GET's own guesses: a peer
+        // that had its two attempts is a first-hop exclusion, so when the pin
+        // above is no longer a candidate the relay does not pick it either,
+        // unless it is the only candidate left (exclusions that cover every
+        // candidate are ignored).
+        self.guesses_exhausted = true;
+        self.lost_route.attempts_end_by = Some(deadline);
+        self.exhaustion_reason = None;
+        true
+    }
+
     /// The peer the next attempt goes to once this driver's own guesses have
     /// run out (#5660), pinned for the loopback relay so the router's ranking
     /// cannot reorder it. Left to the router, a holder that timed out once
@@ -2070,6 +2336,13 @@ async fn drive_get_with_assembly_retry(
                         includes_contract,
                         total_size,
                     });
+                }
+                // A first hop that dropped its connection before replying gave
+                // no verdict: give it one more attempt if it comes back within
+                // the GET's budget (#6637).
+                if driver.await_lost_route().await {
+                    attempt_tx = driver.new_attempt_tx();
+                    continue;
                 }
                 break RetryLoopOutcome::Exhausted(cause);
             }
@@ -3587,6 +3860,7 @@ fn sub_op_driver<'a>(
         first_hop_pin,
         pinned_only,
         first_hops: Default::default(),
+        lost_route: LostRouteWait::default(),
     }
 }
 
@@ -8461,6 +8735,7 @@ mod tests {
             first_hop_pin: None,
             pinned_only: false,
             first_hops: Default::default(),
+            lost_route: LostRouteWait::default(),
         };
 
         assert!(
@@ -12048,6 +12323,7 @@ mod route_attempt_driver_tests {
             first_hop_pin: None,
             pinned_only: false,
             first_hops: Default::default(),
+            lost_route: LostRouteWait::for_client_get(),
         }
     }
 
@@ -13336,6 +13612,126 @@ mod route_attempt_driver_tests {
             };
             assert_eq!(failed_addrs(&op_manager), expected, "{label}");
         }
+    }
+
+    /// #6637: an attempt after a lost-route wait times out by the GET's
+    /// deadline, so it may be cut short of a full attempt. Its timeout is not
+    /// blamed on the hop, which was never given a full attempt.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_timeout_cut_short_by_the_lost_route_deadline_is_not_blamed() {
+        let (op_manager, rx, peers, _guards) = op_manager_with_peers("get-cut-short", 3).await;
+        let instance_id = ContractInstanceId::new([68u8; 32]);
+        let hop = peers[1].clone();
+        serve_attempts(
+            op_manager.clone(),
+            rx,
+            crate::message::TransactionType::Get,
+            move |i, msg, _| {
+                if i == 0 {
+                    Step {
+                        hop: None,
+                        answer: Answer::NeverWithHopAfter(
+                            std::time::Duration::from_secs(1),
+                            hop.clone(),
+                        ),
+                    }
+                } else {
+                    Step {
+                        hop: None,
+                        answer: Answer::Reply(not_found(msg, instance_id)),
+                    }
+                }
+            },
+        );
+        let client_tx = Transaction::new::<GetMsg>();
+        let mut driver = client_driver(&op_manager, client_tx, instance_id, peers[0].clone());
+        driver.lost_route.attempts_end_by =
+            Some(tokio::time::Instant::now() + std::time::Duration::from_secs(20));
+        let _outcome = run(&op_manager, client_tx, &mut driver).await;
+        drop(driver);
+        assert_eq!(failed_addrs(&op_manager), Vec::<SocketAddr>::new());
+    }
+
+    /// #6637: after the wait, a peer that had its two attempts is in
+    /// `first_hop_exclusions`, which the relay's pick skips when the pinned
+    /// peer is no longer a candidate (unless every candidate is excluded).
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn after_the_wait_a_peer_with_both_attempts_is_a_first_hop_exclusion() {
+        let (op_manager, _rx, peers, _guards) = op_manager_with_peers("get-wait-excl", 3).await;
+        let instance_id = ContractInstanceId::new([70u8; 32]);
+        let client_tx = Transaction::new::<GetMsg>();
+        let mut driver = client_driver(&op_manager, client_tx, instance_id, peers[0].clone());
+        // The lost peer (asked once) is connected, so the wait finds it at
+        // once; another peer already had both attempts.
+        driver.asked_hops = vec![(addr(&peers[1]), 1), (addr(&peers[2]), 2)];
+        driver.lost_route.peers = vec![peers[1].clone()];
+        assert!(
+            !driver.first_hop_exclusions().contains(&addr(&peers[2])),
+            "premise: before the guesses run out, asks alone do not exclude"
+        );
+        assert!(driver.await_lost_route().await, "the GET waits");
+        assert_eq!(driver.first_hop_pin(), Some(addr(&peers[1])));
+        assert!(
+            driver.first_hop_exclusions().contains(&addr(&peers[2])),
+            "a peer with both attempts is excluded after the wait"
+        );
+    }
+
+    /// #6637: once less than `LOST_ROUTE_MIN_ATTEMPT` is left before the
+    /// deadline of a GET that waited, `advance` ends the GET rather than send
+    /// an attempt that would be cut off at once; with more left it goes on.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn advance_ends_a_get_too_close_to_its_lost_route_deadline() {
+        let (op_manager, _rx, peers, _guards) = op_manager_with_peers("get-floor", 4).await;
+        let instance_id = ContractInstanceId::new([69u8; 32]);
+        for (left, ends) in [
+            (
+                LOST_ROUTE_MIN_ATTEMPT - std::time::Duration::from_millis(1),
+                true,
+            ),
+            (
+                LOST_ROUTE_MIN_ATTEMPT + std::time::Duration::from_secs(10),
+                false,
+            ),
+        ] {
+            let client_tx = Transaction::new::<GetMsg>();
+            let mut driver = client_driver(&op_manager, client_tx, instance_id, peers[0].clone());
+            driver.lost_route.attempts_end_by = Some(tokio::time::Instant::now() + left);
+            let ended = matches!(driver.advance(), AdvanceOutcome::Exhausted);
+            assert_eq!(ended, ends, "{left:?} left");
+        }
+    }
+
+    /// #6637, the production wiring: `Ring::prune_connection` records a
+    /// close for the peer's silence, and only that, before the GET reads it.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn ring_prune_records_only_a_close_for_silence() {
+        use crate::transport::QuicPathEnd;
+        let (op_manager, _rx, peers, _guards) = op_manager_with_peers("get-prune-record", 3).await;
+        let cm = &op_manager.ring.connection_manager;
+        let peer_id =
+            |peer: &PeerKeyLocation| crate::node::PeerId::new(peer.pub_key().clone(), addr(peer));
+        op_manager
+            .ring
+            .prune_connection(
+                peer_id(&peers[0]),
+                crate::tracing::DisconnectReason::Explicit(
+                    QuicPathEnd::NotAcknowledging.label().into(),
+                ),
+            )
+            .await;
+        op_manager
+            .ring
+            .prune_connection(
+                peer_id(&peers[1]),
+                crate::tracing::DisconnectReason::Explicit(
+                    QuicPathEnd::ClosedByPeer.label().into(),
+                ),
+            )
+            .await;
+        assert!(cm.closed_for_silence(addr(&peers[0])), "dark-path close");
+        assert!(!cm.closed_for_silence(addr(&peers[1])), "the peer closed");
+        assert!(!cm.closed_for_silence(addr(&peers[2])), "never closed");
     }
 
     /// The one stream-failure classification (#5657), exhaustively: every
@@ -15088,6 +15484,15 @@ mod route_attempt_driver_tests {
         }
     }
 
+    /// The address a peer rejoins from with `RingSetup::rejoin_on_new_addr`.
+    fn rebound_addr(original: SocketAddr) -> SocketAddr {
+        SocketAddr::new(original.ip(), original.port() ^ 0x4000)
+    }
+
+    /// How long a `SilentDisconnect` peer holds an attempt before its
+    /// connection drops: the dark-path close measured in the #6637 sim.
+    const SILENT_DISCONNECT_AFTER: std::time::Duration = std::time::Duration::from_secs(30);
+
     /// One ring peer's answer to one attempt, in the scripted-ring tests.
     #[derive(Clone, Copy, Debug)]
     enum Scripted {
@@ -15098,6 +15503,18 @@ mod route_attempt_driver_tests {
         /// The connection drops: the peer leaves the ring and the waiter wakes
         /// with `PeerDisconnected`.
         Disconnect,
+        /// Hold the attempt silently for `SILENT_DISCONNECT_AFTER`, then close
+        /// the connection for silence, as the dark-path rule does (#6637).
+        SilentDisconnect,
+        /// `SilentDisconnect` after the given time instead: a peer whose
+        /// silence began before the request.
+        SilentDisconnectAfter(std::time::Duration),
+        /// `SilentDisconnect`, and the peer does not rejoin this time.
+        SilentDisconnectForGood,
+        /// Hold the attempt for `SILENT_DISCONNECT_AFTER`, then drop the
+        /// connection for a reason other than silence (this node evicted the
+        /// peer, or it left).
+        LateDrop,
         /// The callback is dropped on this node: a `NotificationError`, which
         /// the retry loop retries on the same peer.
         DropCallback,
@@ -15126,6 +15543,15 @@ mod route_attempt_driver_tests {
         /// With `sub_op_target`: ask only the target, as
         /// `start_pinned_sub_op_get` does.
         pinned_only: bool,
+        /// A peer that answers `SilentDisconnect` rejoins the ring this long
+        /// after it dropped, with its own location and key (#6637). `None`:
+        /// it stays off the ring.
+        rejoins_after: Option<std::time::Duration>,
+        /// With `rejoins_after`: the peer rejoins from a different address
+        /// (a NAT rebinding), with the same key.
+        rejoin_on_new_addr: bool,
+        /// With `rejoins_after`: a peer, by ring order, that never rejoins.
+        stays_away: Option<usize>,
     }
 
     /// The outcome of a scripted-ring GET.
@@ -15138,6 +15564,8 @@ mod route_attempt_driver_tests {
         /// The first hop the retry loop pinned for every attempt, in order.
         pins: Vec<Option<SocketAddr>>,
         exhausted: Option<crate::tracing::GetExhaustionReason>,
+        /// Virtual time from the GET's start to its outcome.
+        elapsed: std::time::Duration,
         op_manager: Arc<OpManager>,
         instance_id: ContractInstanceId,
     }
@@ -15220,6 +15648,9 @@ mod route_attempt_driver_tests {
         let pins_seen = pins.clone();
         let ring_order = order.clone();
         let mut asks = vec![0usize; peers];
+        let rejoins_after = setup.rejoins_after;
+        let rejoin_on_new_addr = setup.rejoin_on_new_addr;
+        let stays_away = setup.stays_away;
         serve_attempts(
             op_manager.clone(),
             rx,
@@ -15241,9 +15672,10 @@ mod route_attempt_driver_tests {
                         ));
                     }
                 }
+                // A peer that rejoined from another address answers as itself.
                 let i = ring_order
                     .iter()
-                    .position(|a| *a == peer_addr)
+                    .position(|a| *a == peer_addr || rebound_addr(*a) == peer_addr)
                     .expect("a ring peer");
                 let answers = &script[i];
                 let scripted = answers[asks[i].min(answers.len() - 1)];
@@ -15258,6 +15690,60 @@ mod route_attempt_driver_tests {
                             .connection_manager
                             .prune_alive_connection(peer_addr);
                         Answer::PeerDisconnected
+                    }
+                    Scripted::SilentDisconnect
+                    | Scripted::SilentDisconnectAfter(_)
+                    | Scripted::SilentDisconnectForGood
+                    | Scripted::LateDrop => {
+                        let (after, for_silence) = match scripted {
+                            Scripted::SilentDisconnectAfter(after) => (after, true),
+                            Scripted::LateDrop => (SILENT_DISCONNECT_AFTER, false),
+                            Scripted::SilentDisconnect | Scripted::SilentDisconnectForGood => {
+                                (SILENT_DISCONNECT_AFTER, true)
+                            }
+                            Scripted::Stall
+                            | Scripted::NotFound
+                            | Scripted::Found
+                            | Scripted::Disconnect
+                            | Scripted::DropCallback
+                            | Scripted::StallTransient => unreachable!(),
+                        };
+                        let rejoins = rejoins_after.filter(|_| {
+                            stays_away != Some(i)
+                                && !matches!(scripted, Scripted::SilentDisconnectForGood)
+                        });
+                        // The connection is pruned, and a silence close
+                        // recorded, just before the waiter wakes, as
+                        // `Ring::prune_connection` does before it wakes the
+                        // orphaned transaction.
+                        let pruner = view.clone();
+                        let rejoining = peer.clone();
+                        tokio::spawn(async move {
+                            tokio::time::sleep(after - std::time::Duration::from_millis(1)).await;
+                            let pruned = pruner
+                                .ring
+                                .connection_manager
+                                .prune_alive_connection(peer_addr);
+                            pruner
+                                .ring
+                                .connection_manager
+                                .record_close(peer_addr, for_silence);
+                            if let (Some(delay), Some(location)) = (rejoins, pruned) {
+                                tokio::time::sleep(delay).await;
+                                let at = if rejoin_on_new_addr {
+                                    rebound_addr(peer_addr)
+                                } else {
+                                    peer_addr
+                                };
+                                assert!(pruner.ring.connection_manager.add_connection(
+                                    location,
+                                    at,
+                                    rejoining.pub_key().clone(),
+                                    false,
+                                ));
+                            }
+                        });
+                        Answer::PeerDisconnectedAfter(after)
                     }
                     Scripted::DropCallback => Answer::DropWaiter,
                     Scripted::StallTransient => {
@@ -15315,7 +15801,9 @@ mod route_attempt_driver_tests {
             }
             None => driver_as_client(&op_manager, client_tx, instance_id),
         };
+        let started = tokio::time::Instant::now();
         let (outcome, _) = run(&op_manager, client_tx, &mut driver).await;
+        let elapsed = started.elapsed();
         let hops = hops.lock().clone();
         let pins = pins.lock().clone();
         ScriptedRun {
@@ -15324,9 +15812,598 @@ mod route_attempt_driver_tests {
             hops,
             pins,
             exhausted: driver.exhaustion_reason,
+            elapsed,
             op_manager,
             instance_id,
         }
+    }
+
+    /// #6637: the GET's first hop is the contract's only host. It goes silent
+    /// with the first attempt and its connection is then closed (the native
+    /// dark-path rule). Every other peer answers NotFound, so the retries run
+    /// out while the host is away. It rejoins well after that, inside the
+    /// GET's budget: the GET must wait for it and ask it again, pinned,
+    /// rather than report NotFound. Before the fix the GET exhausted at once.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_get_waits_for_a_first_hop_that_went_silent_and_dropped() {
+        use Scripted as S;
+        let rejoin = std::time::Duration::from_secs(120);
+        let ScriptedRun {
+            done,
+            order,
+            hops,
+            pins,
+            exhausted,
+            elapsed,
+            ..
+        } = run_scripted_ring(
+            "get-lost-route-back",
+            vec![
+                vec![S::SilentDisconnect, S::Found],
+                vec![S::NotFound],
+                vec![S::NotFound],
+            ],
+            RingSetup {
+                rejoins_after: Some(rejoin),
+                ..RingSetup::default()
+            },
+        )
+        .await;
+        assert_eq!(
+            hops.first(),
+            Some(&order[0]),
+            "premise: the host is asked first"
+        );
+        assert!(
+            done,
+            "the host that came back must be asked again: {hops:?}"
+        );
+        assert_eq!(hops.last(), Some(&order[0]), "{hops:?}");
+        assert_eq!(
+            pins.last(),
+            Some(&Some(order[0])),
+            "the last attempt is pinned to the host that came back: {pins:?}"
+        );
+        assert!(
+            elapsed >= SILENT_DISCONNECT_AFTER + rejoin - std::time::Duration::from_secs(1),
+            "premise: the GET outlasted the host's absence ({elapsed:?})"
+        );
+        assert_eq!(
+            exhausted, None,
+            "a GET that found the contract has no exhaustion reason"
+        );
+        assert_eq!(
+            hops.iter().filter(|h| **h == order[0]).count(),
+            2,
+            "the lost host is asked exactly once more: {hops:?}"
+        );
+        assert_eq!(
+            hops.len(),
+            4,
+            "the wait sends nothing: the host, the two others, and the host again: {hops:?}"
+        );
+    }
+
+    /// #6637: a host that re-links from another address (a NAT rebinding) is
+    /// still the lost peer: it is matched by key, and the retry goes to its
+    /// new address.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_get_finds_a_lost_first_hop_that_came_back_on_a_new_address() {
+        use Scripted as S;
+        let ScriptedRun {
+            done,
+            order,
+            hops,
+            pins,
+            ..
+        } = run_scripted_ring(
+            "get-lost-route-rebound",
+            vec![
+                vec![S::SilentDisconnect, S::Found],
+                vec![S::NotFound],
+                vec![S::NotFound],
+            ],
+            RingSetup {
+                rejoins_after: Some(std::time::Duration::from_secs(60)),
+                rejoin_on_new_addr: true,
+                ..RingSetup::default()
+            },
+        )
+        .await;
+        let moved = rebound_addr(order[0]);
+        assert!(done, "the host answers at its new address: {hops:?}");
+        assert_eq!(
+            pins.last(),
+            Some(&Some(moved)),
+            "the retry is pinned to the host's new address: {pins:?} {hops:?}"
+        );
+    }
+
+    /// #6637, the issue's own shape: the silent host is the only ring peer
+    /// and never comes back. The GET waits until the reserve, finds no other
+    /// peer to ask, and ends there without sending another attempt.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_get_whose_only_peer_never_comes_back_ends_at_the_reserve() {
+        use Scripted as S;
+        let ScriptedRun {
+            done,
+            hops,
+            exhausted,
+            elapsed,
+            ..
+        } = run_scripted_ring(
+            "get-lost-route-only-peer",
+            vec![vec![S::SilentDisconnect]],
+            RingSetup::default(),
+        )
+        .await;
+        assert!(!done);
+        assert_eq!(hops.len(), 1, "no attempt after the wait: {hops:?}");
+        assert_eq!(
+            elapsed,
+            LOST_ROUTE_WAIT_BUDGET - LOST_ROUTE_ATTEMPT_RESERVE,
+            "the GET waited until the reserve, then ended"
+        );
+        assert!(exhausted.is_some(), "the GET ends exhausted");
+    }
+
+    /// #6637, the bound: a lost first hop that never comes back is waited for
+    /// until `LOST_ROUTE_ATTEMPT_RESERVE` before the GET's budget; then one
+    /// attempt goes where the ordinary fallback would send it, and the GET
+    /// ends exhausted by the budget.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_get_ends_by_its_budget_when_a_lost_first_hop_never_comes_back() {
+        use Scripted as S;
+        let ScriptedRun {
+            done,
+            order,
+            hops,
+            pins,
+            elapsed,
+            ..
+        } = run_scripted_ring(
+            "get-lost-route-gone",
+            vec![
+                vec![S::SilentDisconnect],
+                vec![S::NotFound],
+                vec![S::Stall],
+                vec![S::Stall],
+            ],
+            RingSetup::default(),
+        )
+        .await;
+        assert!(!done);
+        assert_eq!(
+            hops.iter().filter(|h| **h == order[0]).count(),
+            1,
+            "a peer that never came back is not asked again: {hops:?}"
+        );
+        // The retries reach three of the four peers; the attempt after the
+        // wait goes to the one never asked, not a third time to a stalled one.
+        // Premise: both stalling peers already had their two attempts (else
+        // the second-chance rule would rightly pick one of them).
+        for stalled in &order[2..] {
+            if hops[..hops.len() - 1].contains(stalled) {
+                assert_eq!(
+                    hops[..hops.len() - 1]
+                        .iter()
+                        .filter(|h| *h == stalled)
+                        .count(),
+                    FALLBACK_MAX_ASKS_PER_PEER,
+                    "premise: an asked stalling peer had both attempts: {hops:?}"
+                );
+            }
+        }
+        let never_asked_before = order
+            .iter()
+            .find(|peer| !hops[..hops.len() - 1].contains(peer))
+            .copied();
+        assert_eq!(
+            pins.last(),
+            Some(&never_asked_before),
+            "the attempt after the wait goes to the peer never asked: {pins:?} {hops:?}"
+        );
+        assert!(
+            hops.iter().all(
+                |peer| hops.iter().filter(|h| *h == peer).count() <= FALLBACK_MAX_ASKS_PER_PEER
+            ),
+            "no peer is asked more than its two attempts: {hops:?}"
+        );
+        // The attempt after the wait goes to a stalling peer and is cut at the
+        // budget: had no attempt been sent, the GET would end at the reserve.
+        assert_eq!(
+            elapsed, LOST_ROUTE_WAIT_BUDGET,
+            "one attempt after the wait, timed out by the budget"
+        );
+    }
+
+    /// #6637: a peer that rejoins just before the reserve is still asked, and
+    /// that attempt is cut at the budget: the stalled re-ask times out by
+    /// `LOST_ROUTE_WAIT_BUDGET`, not a full `OPERATION_TTL` later.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn the_attempt_after_the_wait_times_out_by_the_budget() {
+        use Scripted as S;
+        let rejoin = LOST_ROUTE_WAIT_BUDGET
+            - LOST_ROUTE_ATTEMPT_RESERVE
+            - SILENT_DISCONNECT_AFTER
+            - std::time::Duration::from_secs(2);
+        let ScriptedRun {
+            done,
+            order,
+            hops,
+            elapsed,
+            ..
+        } = run_scripted_ring(
+            "get-lost-route-late",
+            vec![
+                vec![S::SilentDisconnect, S::Stall],
+                vec![S::NotFound],
+                vec![S::NotFound],
+            ],
+            RingSetup {
+                rejoins_after: Some(rejoin),
+                ..RingSetup::default()
+            },
+        )
+        .await;
+        assert!(!done);
+        assert_eq!(
+            hops.iter().filter(|h| **h == order[0]).count(),
+            2,
+            "premise: the host came back in time and was asked: {hops:?}"
+        );
+        assert!(
+            elapsed <= LOST_ROUTE_WAIT_BUDGET,
+            "the re-ask is cut at the budget: {elapsed:?}"
+        );
+    }
+
+    /// #6637: the host comes back, is asked again after the wait, and goes
+    /// silent and drops again: it has had its two attempts, so the GET ends
+    /// there with no third attempt on it. (The wait-once flag itself is
+    /// pinned by `a_get_with_two_lost_routes_still_waits_only_once`.)
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_get_does_not_wait_again_for_a_host_it_asked_after_the_wait() {
+        use Scripted as S;
+        let ScriptedRun {
+            done,
+            order,
+            hops,
+            elapsed,
+            ..
+        } = run_scripted_ring(
+            "get-lost-route-once",
+            vec![
+                vec![S::SilentDisconnect],
+                vec![S::NotFound],
+                vec![S::NotFound],
+            ],
+            RingSetup {
+                rejoins_after: Some(std::time::Duration::from_secs(10)),
+                ..RingSetup::default()
+            },
+        )
+        .await;
+        assert!(!done);
+        assert_eq!(
+            hops.iter().filter(|h| **h == order[0]).count(),
+            2,
+            "the host is asked once after the wait, then not again: {hops:?}"
+        );
+        assert!(
+            elapsed < LOST_ROUTE_WAIT_BUDGET - LOST_ROUTE_ATTEMPT_RESERVE,
+            "no second wait: {elapsed:?}"
+        );
+    }
+
+    /// #6637: a peer whose connection dropped for a reason other than
+    /// silence (it left, or this node dropped it) is not a lost route: the
+    /// GET ends at exhaustion as before, without waiting.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_get_does_not_wait_for_a_first_hop_that_dropped_at_once() {
+        use Scripted as S;
+        let ScriptedRun { done, elapsed, .. } = run_scripted_ring(
+            "get-lost-route-quick-drop",
+            vec![vec![S::Disconnect], vec![S::NotFound], vec![S::NotFound]],
+            RingSetup::default(),
+        )
+        .await;
+        assert!(!done);
+        assert!(
+            elapsed < std::time::Duration::from_secs(1),
+            "a quick drop is not waited for: {elapsed:?}"
+        );
+    }
+
+    /// #6637: the same for a peer dropped late in the attempt, when the
+    /// close was not for silence (this node evicted it, or it shut down): no
+    /// wait, whatever its timing.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_get_does_not_wait_for_a_first_hop_dropped_late_not_for_silence() {
+        use Scripted as S;
+        let ScriptedRun {
+            done,
+            hops,
+            elapsed,
+            ..
+        } = run_scripted_ring(
+            "get-lost-route-late-drop",
+            vec![vec![S::LateDrop], vec![S::NotFound], vec![S::NotFound]],
+            RingSetup {
+                rejoins_after: Some(std::time::Duration::from_secs(10)),
+                ..RingSetup::default()
+            },
+        )
+        .await;
+        assert!(!done);
+        assert_eq!(hops.len(), 3, "no attempt after exhaustion: {hops:?}");
+        assert!(
+            elapsed < SILENT_DISCONNECT_AFTER + std::time::Duration::from_secs(1),
+            "a drop not for silence is not waited for: {elapsed:?}"
+        );
+    }
+
+    /// #6637: a peer whose silence began before the request is closed soon
+    /// after it. That is still a silence close, so the GET waits for it.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_get_waits_for_a_first_hop_cut_off_for_silence_soon_after_the_request() {
+        use Scripted as S;
+        let ScriptedRun {
+            done,
+            order,
+            pins,
+            exhausted,
+            ..
+        } = run_scripted_ring(
+            "get-lost-route-early-close",
+            vec![
+                vec![
+                    S::SilentDisconnectAfter(std::time::Duration::from_secs(1)),
+                    S::Found,
+                ],
+                vec![S::NotFound],
+                vec![S::NotFound],
+            ],
+            RingSetup {
+                rejoins_after: Some(std::time::Duration::from_secs(60)),
+                ..RingSetup::default()
+            },
+        )
+        .await;
+        assert!(done, "the host that came back answers");
+        assert_eq!(pins.last(), Some(&Some(order[0])), "{pins:?}");
+        assert_eq!(exhausted, None);
+    }
+
+    /// #6637: a host that came back at a new address and already answered
+    /// NotFound there before the retries ran out has had its say: the GET
+    /// does not wait for it (and never pins it, which the relay's pick
+    /// forbids for an excluded peer).
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_get_does_not_wait_for_a_rebound_host_that_already_answered() {
+        use Scripted as S;
+        let ScriptedRun {
+            done,
+            order,
+            hops,
+            elapsed,
+            ..
+        } = run_scripted_ring(
+            "get-lost-route-rebound-answered",
+            vec![vec![S::SilentDisconnect, S::NotFound], vec![S::NotFound]],
+            RingSetup {
+                rejoins_after: Some(std::time::Duration::from_millis(1)),
+                rejoin_on_new_addr: true,
+                ..RingSetup::default()
+            },
+        )
+        .await;
+        assert!(!done);
+        let moved = rebound_addr(order[0]);
+        assert_eq!(
+            hops.iter().filter(|h| **h == moved).count(),
+            1,
+            "premise and outcome: asked once at its new address: {hops:?}"
+        );
+        // Exactly when the last NotFound came in: a wait, or an attempt
+        // pinned to the excluded host, would end the GET later.
+        assert_eq!(
+            elapsed, SILENT_DISCONNECT_AFTER,
+            "no wait for a host that already answered"
+        );
+    }
+
+    /// #6637, the common case is unchanged: a GET whose every peer answered
+    /// NotFound lost no route, so it ends at once, without waiting.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_get_that_lost_no_route_does_not_wait_at_exhaustion() {
+        use Scripted as S;
+        let ScriptedRun { done, elapsed, .. } = run_scripted_ring(
+            "get-lost-route-none",
+            vec![vec![S::NotFound], vec![S::NotFound], vec![S::NotFound]],
+            RingSetup::default(),
+        )
+        .await;
+        assert!(!done);
+        assert!(
+            elapsed < std::time::Duration::from_secs(1),
+            "no lost route, no wait: {elapsed:?}"
+        );
+    }
+
+    /// #6637: a lost peer that came back before the retries ran out and was
+    /// asked again by the ordinary fallback has had its two attempts, so the
+    /// GET does not wait for it at exhaustion. Here it stalls on that second
+    /// attempt, so it never answers NotFound, and it is back in the ring:
+    /// the recheck at its current address stops the wait (the pre-filter for
+    /// a peer still away is pinned by
+    /// `a_get_does_not_wait_for_a_lost_peer_that_had_both_attempts`).
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_get_does_not_wait_for_a_lost_peer_that_already_had_its_second_attempt() {
+        use Scripted as S;
+        let ScriptedRun {
+            done,
+            order,
+            hops,
+            elapsed,
+            ..
+        } = run_scripted_ring(
+            "get-lost-route-asked-twice",
+            vec![vec![S::SilentDisconnect, S::Stall], vec![S::NotFound]],
+            RingSetup {
+                rejoins_after: Some(std::time::Duration::from_millis(1)),
+                ..RingSetup::default()
+            },
+        )
+        .await;
+        assert!(!done);
+        assert_eq!(
+            hops.iter().filter(|h| **h == order[0]).count(),
+            2,
+            "premise: the fallback re-asked the lost peer before exhaustion: {hops:?}"
+        );
+        // The GET ends the moment the re-ask times out and the last peer
+        // answers NotFound. Without the asks checks the GET would wait, find
+        // the peer at once and pin a third attempt to it, a peer that is also
+        // a first-hop exclusion (the relay pick's `debug_assert` fires in
+        // debug builds); the GET would then end later than this.
+        assert_eq!(
+            elapsed,
+            SILENT_DISCONNECT_AFTER + OPERATION_TTL,
+            "no wait after the peer's second attempt"
+        );
+    }
+
+    /// #6637: a lost peer that already had its two attempts (it was cut off
+    /// for silence twice) is not waited for while it is away: waiting could
+    /// only end in finding it has had its say.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_get_does_not_wait_for_a_lost_peer_that_had_both_attempts() {
+        use Scripted as S;
+        let ScriptedRun {
+            done,
+            order,
+            hops,
+            elapsed,
+            ..
+        } = run_scripted_ring(
+            "get-lost-route-two-silences",
+            vec![
+                vec![S::SilentDisconnect, S::SilentDisconnectForGood],
+                vec![S::NotFound],
+            ],
+            RingSetup {
+                rejoins_after: Some(std::time::Duration::from_millis(1)),
+                ..RingSetup::default()
+            },
+        )
+        .await;
+        assert!(!done);
+        assert_eq!(
+            hops.iter().filter(|h| **h == order[0]).count(),
+            2,
+            "premise: the peer was asked twice, and cut off both times: {hops:?}"
+        );
+        assert_eq!(
+            elapsed,
+            SILENT_DISCONNECT_AFTER * 2,
+            "the GET ends at the second close, without waiting for the peer"
+        );
+    }
+
+    /// #6637: a GET waits once even with two lost peers. Both go silent and
+    /// drop; the first back is asked and answers NotFound. The second is
+    /// still eligible by its asks, but the GET has had its wait and ends.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_get_with_two_lost_routes_still_waits_only_once() {
+        use Scripted as S;
+        let ScriptedRun {
+            done,
+            hops,
+            elapsed,
+            ..
+        } = run_scripted_ring(
+            "get-lost-route-two-once",
+            vec![
+                vec![S::SilentDisconnect, S::NotFound],
+                vec![S::SilentDisconnect, S::NotFound],
+                vec![S::NotFound],
+            ],
+            RingSetup {
+                rejoins_after: Some(std::time::Duration::from_secs(60)),
+                ..RingSetup::default()
+            },
+        )
+        .await;
+        assert!(!done);
+        assert_eq!(
+            hops.len(),
+            4,
+            "three attempts, then one after the single wait: {hops:?}"
+        );
+        assert!(
+            elapsed < 2 * SILENT_DISCONNECT_AFTER + std::time::Duration::from_secs(60),
+            "the GET did not wait for the second lost peer: {elapsed:?}"
+        );
+    }
+
+    /// #6637: of two lost peers, the first lost never comes back; that does
+    /// not keep the GET from asking the second, which does.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_get_asks_whichever_lost_first_hop_comes_back() {
+        use Scripted as S;
+        let ScriptedRun {
+            done,
+            order,
+            hops,
+            pins,
+            ..
+        } = run_scripted_ring(
+            "get-lost-route-two",
+            vec![
+                vec![S::SilentDisconnect, S::Found],
+                vec![S::SilentDisconnect, S::Found],
+                vec![S::NotFound],
+            ],
+            RingSetup {
+                rejoins_after: Some(std::time::Duration::from_secs(60)),
+                stays_away: Some(0),
+                ..RingSetup::default()
+            },
+        )
+        .await;
+        assert!(done, "the lost peer that came back answers: {hops:?}");
+        assert_eq!(
+            pins.last(),
+            Some(&Some(order[1])),
+            "the last attempt is pinned to the peer that came back: {pins:?}"
+        );
+    }
+
+    /// #6637: the wait is for client GETs. A sub-op GET (no deadline) ends at
+    /// exhaustion as before, so a lost route cannot hold up the operation
+    /// that spawned it.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_sub_op_get_does_not_wait_for_a_lost_first_hop() {
+        use Scripted as S;
+        let ScriptedRun { done, elapsed, .. } = run_scripted_ring(
+            "get-lost-route-sub-op",
+            vec![
+                vec![S::SilentDisconnect],
+                vec![S::NotFound],
+                vec![S::NotFound],
+            ],
+            RingSetup {
+                sub_op_target: Some(0),
+                ..RingSetup::default()
+            },
+        )
+        .await;
+        assert!(!done);
+        assert!(
+            elapsed < SILENT_DISCONNECT_AFTER + std::time::Duration::from_secs(1),
+            "a sub-op GET does not wait: {elapsed:?}"
+        );
     }
 
     /// A holder that timed out once keeps its second chance when the driver's
@@ -18039,6 +19116,7 @@ mod code_hash_first_get_tests {
             first_hop_pin: None,
             pinned_only: false,
             first_hops: Default::default(),
+            lost_route: LostRouteWait::default(),
         };
         let mut assembly = AssemblyOutcome::default();
         let mut failed_header = None;
