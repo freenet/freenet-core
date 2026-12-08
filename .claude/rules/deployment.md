@@ -72,7 +72,9 @@ counting a crash of a process that an install replaced while it ran. It only
 protects upgrades FROM a version that writes it; a missing, unknown,
 overwritten or unconsumable record counts the crash as before; and it is a
 hint, never authoritative: never use it to add a count, roll back, or decide
-anything else.
+anything else. Unlike the opt-out record it IS written by a start that later
+loses with exit 43 (it is written first so an early crash still finds one);
+that only drops the protection for the running instance, which then counts.
 
 There are THREE ways the gate is controlled, not two. The third is BUILD-TIME
 and is the easiest to set by accident:

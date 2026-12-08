@@ -1923,6 +1923,18 @@ pub(crate) const INVOCATION_ID_ENV_VAR: &str = "INVOCATION_ID";
 /// (#6700). Without it, a crash of the old process counts against the new
 /// version's probation. Written with [`atomic_write_record`] (unique temporary
 /// names) because two units sharing a state directory may both write it.
+///
+/// Two departures from the sibling records, both deliberate and both failing
+/// toward counting the crash:
+/// - It is written as the first act of `freenet network`, BEFORE the node
+///   learns whether it holds its port, so that a crash anywhere in startup
+///   finds a record. A duplicate start that loses with exit 43 therefore
+///   replaces the running instance's record (unlike the #6664 opt-out record,
+///   which a losing start must not write). The running instance's later crash
+///   then finds no matching record and is counted, as before #6700.
+/// - Removing it, at start and when the post-stop run consumes it, does not
+///   take the record lock. Every interleaving of two units sharing a state
+///   directory ends with a missing or non-matching record, which counts.
 const RUNNING_NODE_FILE: &str = "running_node.json";
 
 /// The contents of [`RUNNING_NODE_FILE`].
@@ -1955,8 +1967,12 @@ fn is_invocation_id(id: &str) -> bool {
 /// many times within one unit run, so every node it starts carries the same
 /// ID, and a record left by an earlier node would be indistinguishable from
 /// one written by the node that just stopped. Those supervisors write nothing
-/// and keep the pre-#6700 behaviour. The match is exact: `systemd-run` or any
-/// other `systemd*` parent does not qualify.
+/// and keep the pre-#6700 behaviour. The match is on the parent's process
+/// name, exactly `systemd`: a parent named `systemd-run` or any other
+/// `systemd*` name does not qualify. (A node started BY `systemd-run` has the
+/// manager as its parent and does qualify; its transient unit has no
+/// `ExecStopPost`, so the record is never read, and the next qualifying start
+/// removes it.)
 pub(crate) fn should_record_running_node(
     invocation_id: Option<&str>,
     parent_name: Option<&str>,
@@ -1965,7 +1981,9 @@ pub(crate) fn should_record_running_node(
 }
 
 /// A process name as read from `/proc/<pid>/comm`: the file ends in one
-/// newline, which is not part of the name.
+/// newline, which is not part of the name. Only the Linux parent lookup reads
+/// `/proc`; the tests exercise it on every platform.
+#[cfg(any(target_os = "linux", test))]
 fn parse_comm(raw: &str) -> &str {
     raw.strip_suffix('\n').unwrap_or(raw)
 }
