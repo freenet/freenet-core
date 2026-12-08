@@ -2387,6 +2387,9 @@ impl P2pConnManager {
 
                             match peer_connection {
                                 Some(peer_connection) => {
+                                    // Any outbound message sent over a connection claims it
+                                    // away from version-probe-only ownership (#6703).
+                                    state.claim_probe_only_link(target_addr);
                                     // Short timeout avoids head-of-line blocking: if
                                     // the channel doesn't drain within 500ms the peer
                                     // is congested/dead, so we drop the message and
@@ -2750,6 +2753,7 @@ impl P2pConnManager {
                             const SEND_TIMEOUT: std::time::Duration =
                                 std::time::Duration::from_millis(500);
                             if let Some(peer_connection) = ctx.connections.get(&target_addr) {
+                                state.claim_probe_only_link(target_addr);
                                 match tokio::time::timeout(
                                     SEND_TIMEOUT,
                                     peer_connection.sender.reserve(),
@@ -2830,6 +2834,7 @@ impl P2pConnManager {
                             const SEND_TIMEOUT: std::time::Duration =
                                 std::time::Duration::from_millis(500);
                             if let Some(peer_connection) = ctx.connections.get(&target_addr) {
+                                state.claim_probe_only_link(target_addr);
                                 match tokio::time::timeout(
                                     SEND_TIMEOUT,
                                     peer_connection.sender.reserve(),
@@ -3087,7 +3092,37 @@ impl P2pConnManager {
                                     );
                                 }
                             }
+                            NodeEvent::ProbeGatewayVersion {
+                                gateway,
+                                tx,
+                                callback,
+                            } => {
+                                ctx.probe_gateway_version(
+                                    gateway,
+                                    tx,
+                                    Box::new(callback),
+                                    &handshake_cmd_sender,
+                                    &mut state,
+                                )
+                                .await?;
+                            }
+                            NodeEvent::DropProbeGatewayLink { addr, done } => {
+                                ctx.drop_probe_gateway_link(
+                                    addr,
+                                    &mut state,
+                                    &handshake_cmd_sender,
+                                )
+                                .await;
+                                // The sender waits on this with a timeout.
+                                if done.try_send(()).is_err() {
+                                    tracing::debug!(
+                                        peer_addr = %addr,
+                                        "Probe gateway link handled after its sender stopped waiting"
+                                    );
+                                }
+                            }
                             NodeEvent::DropAllConnections => {
+                                state.clear_probe_only_links();
                                 let all_addrs: Vec<SocketAddr> =
                                     ctx.connections.keys().copied().collect();
                                 tracing::warn!(
@@ -3687,6 +3722,8 @@ trait ConnectResultSender: Send {
         &mut self,
         result: crate::message::ConnectResult,
     ) -> Pin<Box<dyn Future<Output = Result<(), ()>> + Send + '_>>;
+
+    fn is_closed(&self) -> bool;
 }
 
 impl ConnectResultSender for mpsc::Sender<crate::message::ConnectResult> {
@@ -3695,6 +3732,10 @@ impl ConnectResultSender for mpsc::Sender<crate::message::ConnectResult> {
         result: crate::message::ConnectResult,
     ) -> Pin<Box<dyn Future<Output = Result<(), ()>> + Send + '_>> {
         async move { self.send(result).await.map_err(|_| ()) }.boxed()
+    }
+
+    fn is_closed(&self) -> bool {
+        mpsc::Sender::is_closed(self)
     }
 }
 
@@ -3847,6 +3888,8 @@ async fn fail_awaiting_connection(
 ) {
     // (2) drain both maps in lock-step.
     let pending_txs = state.awaiting_connection_txs.remove(&peer_addr);
+    state.probe_only_dials.remove(&peer_addr);
+    state.awaiting_promote.remove(&peer_addr);
 
     // (1) fail every awaiting callback — never leave one parked.
     if let Some(callbacks) = state.awaiting_connection.remove(&peer_addr) {
@@ -3893,6 +3936,25 @@ struct EventListenerState {
     awaiting_connection:
         crate::util::DecisionHashMap<SocketAddr, Vec<Box<dyn ConnectResultSender>>>,
     awaiting_connection_txs: HashMap<SocketAddr, Vec<Transaction>>,
+    /// Addresses whose in-flight dial in `awaiting_connection` was started
+    /// exclusively by `probe_gateway_version` and has not been joined by any
+    /// other caller (#6703).
+    probe_only_dials: HashSet<SocketAddr>,
+    /// Addresses whose in-flight `transient = true` dial in `awaiting_connection`
+    /// has been joined by a non-transient (`transient = false`) requester, so
+    /// `handle_successful_connection` must promote the connection into the ring
+    /// (#6703).
+    awaiting_promote: HashSet<SocketAddr>,
+    /// Connections (`addr -> connection_id`) opened exclusively by a gateway
+    /// version probe and not claimed by any other caller (#6703).
+    /// `drop_probe_gateway_link` only drops connections still recorded here.
+    ///
+    /// Bounded by the number of configured gateways (`O(|gateways|)`). Entries
+    /// are cleaned by `drop_probe_gateway_link` (on teardown, ring/reservation
+    /// claim, or stale `connection_id` mismatch), `TransportClosed`,
+    /// `handle_connect_peer` reuse, outbound traffic (`claim_probe_only_link`),
+    /// and `DropAllConnections` (`clear_probe_only_links`).
+    probe_only_links: HashMap<SocketAddr, u64>,
     /// Addresses whose pending dial (`awaiting_connection`) is a QUIC-native
     /// one. Removed when that dial ends.
     native_pending: HashSet<SocketAddr>,
@@ -3969,6 +4031,18 @@ impl ReplySources {
 }
 
 impl EventListenerState {
+    /// Claim `addr` away from version-probe-only ownership when another caller
+    /// sends outbound traffic over the connection (#6703).
+    pub(super) fn claim_probe_only_link(&mut self, addr: SocketAddr) {
+        self.probe_only_links.remove(&addr);
+    }
+
+    /// Clear all version-probe-only ownership entries when dropping every
+    /// connection (`NodeEvent::DropAllConnections`, #6703).
+    pub(super) fn clear_probe_only_links(&mut self) {
+        self.probe_only_links.clear();
+    }
+
     fn new() -> Self {
         Self {
             pending_from_executor: HashSet::new(),
@@ -3979,6 +4053,9 @@ impl EventListenerState {
             reply_sources: HashMap::new(),
             last_pending_op_cleanup: Instant::now(),
             awaiting_connection_txs: HashMap::new(),
+            probe_only_dials: HashSet::new(),
+            awaiting_promote: HashSet::new(),
+            probe_only_links: HashMap::new(),
             native_pending: HashSet::new(),
             udp_beside_native: HashMap::new(),
             beside_udp_connected: HashSet::new(),

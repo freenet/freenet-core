@@ -68,6 +68,18 @@ fail() {
     pgrep -fl 'freenet|Freenet' >&2 || true
     echo "--- ~/Library/Logs/freenet ---" >&2
     ls -la "$LOG_DIR" >&2 2>/dev/null || true
+    # The node's own logs: the wrapper log above only says the node died
+    # or stalled, not why (#6692). A missing file just fails the cat/tail,
+    # which `|| true` tolerates.
+    for f in "$LOG_DIR"/freenet.error*.log "$LOG_DIR"/freenet.error.log.last \
+        "$LOG_DIR"/wrapper-stuck-status.json; do
+        echo "--- $(basename "$f") ---" >&2
+        cat "$f" >&2 2>/dev/null || true
+    done
+    for f in "$LOG_DIR"/freenet.[0-9]*.log; do
+        echo "--- $(basename "$f") (last 200 lines) ---" >&2
+        tail -n 200 "$f" >&2 2>/dev/null || true
+    done
     echo "--- unified log (last 10m, Freenet + LaunchServices) ---" >&2
     log show --last 10m --style compact \
         --predicate 'process CONTAINS[c] "freenet" OR eventMessage CONTAINS[c] "org.freenet" OR eventMessage CONTAINS[c] "Freenet.app"' \

@@ -237,9 +237,11 @@ retries = 0
 # retries = 0. It is a lib test, so in CI it runs only in the Unit & Integration
 # job, built with that job's features; the `simulation_tests,testing` build's
 # timings do not apply. Measured on nova in the CI unit build: 98 to 120 s alone
-# and 203 s in a full `--lib` run. In the `simulation_tests,testing` build at load
-# average 34 on 16 cores it was killed at 240 s once and took 339 s once. Cap:
-# 600 s.
+# and 203 s in a full `--lib` run. After the version probe moved to its
+# production interval (#6626) it took 310 s alone at load average 30 on 16
+# cores; simulated join times rose only from 65-100 s to 90-125 s, so most of
+# that is load. In the `simulation_tests,testing` build it took 229 s at load
+# average 30. Cap: 600 s.
 [[profile.ci.overrides]]
 filter = "test(joiners_behind_one_address_recover_from_saturation_on_udp_gateway_joins)"
 slow-timeout = { period = "300s", terminate-after = 2 }
@@ -274,9 +276,32 @@ retries = 0
 [[profile.ci.overrides]]
 filter = "binary(quic_breaker_windows)"
 retries = 0
+
+# #6703 short-interval gateway version probe simulations on virtual time with
+# fixed seeds: deterministic, so retries waste runner time on real failures or
+# hide regressions. `native_gateway_version_probes_at_short_interval_bound_evictions`
+# runs 24 joiners through saturation plus 120 s of 10 s probing (measured 104-159 s
+# wall-clock locally in debug builds; `gateway_version_probes_do_not_promote_into_unsaturated_gateway_ring`
+# measured 14 s), so a 300 s period gives headroom on contended CI runners.
+[[profile.ci.overrides]]
+filter = "test(native_gateway_version_probes_at_short_interval_bound_evictions) | test(gateway_version_probes_do_not_promote_into_unsaturated_gateway_ring)"
+slow-timeout = { period = "300s", terminate-after = 2 }
+retries = 0
 # #6138 the QUIC data ramp over a 26 h virtual day: 772 s alone on nova and
 # 1536 s beside other simulations, against the profile's 1800 s cap. The
 # nightly step runs one test at a time, but give it room.
 [[profile.nightly.overrides]]
 filter = "test(test_quic_data_ramp_turns_on_every_pair_within_a_day)"
 slow-timeout = { period = "1200s", terminate-after = 2 }
+
+# #6664 opt-out tests start real nodes that bind a client API port and a UDP
+# network port chosen a moment earlier. Each start verifies the listener it
+# reaches is its own, so a stolen port can only fail a test, never pass one;
+# running the file's tests one at a time keeps them from stealing each
+# other's. Default-profile overrides also apply to every other profile.
+[test-groups]
+opt-out-nodes = { max-threads = 1 }
+
+[[profile.default.overrides]]
+filter = "binary(update_honours_opt_out)"
+test-group = "opt-out-nodes"

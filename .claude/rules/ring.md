@@ -601,6 +601,26 @@ shared handle_peer_interests_hashes helper):
     downstream map is still load-bearing for UPDATE forwarding through chain
     hops; the fix is fetch-then-register, not never-register and not
     repair-or-drop.
+  → admit-before-register: the downstream subscriber is registered only for a
+    contract that is in the hosting cache. finalize_host_subscribe fetches,
+    admits (ensure_subscribed_contract_hosted, which returns the pending
+    formation or an UnadmittedCause: lane overload, cannot host, evicted),
+    then registers; the registration itself re-checks hosting under the
+    hosting-cache lock that eviction takes (add_downstream_subscriber_if_hosted),
+    so a contract evicted since admission gains no subscriber. A refused
+    admission registers nothing and the requester gets the fetch-failure
+    answer, so its next renewal retries. A local-hit SUBSCRIBE requires state
+    AND code (has_contract_for_relay treats state without code as Missing and
+    the request routes onward). The relay GET paths register a subscribe=true
+    requester through the same hosted-only call, after the hosting step; that
+    check is on hosting, not code. Never add a downstream subscriber through
+    ring.add_downstream_subscriber (test-only); pins in subscribe/tests.rs and
+    the GET and subscribe drivers forbid it.
+  → in_use_unhosted_contracts (router snapshot and OTLP) gauges contracts with a
+    downstream subscriber that are not in the hosting cache, and
+    subscribe_unadmitted_{lane_overload,cannot_host,evicted}_total count
+    requests that ended unregistered. The gauge should read 0; a persistent
+    non-zero value means a registration path bypassed admission.
 ```
 
 ### Cleanup Exemptions Must Be Bounded
@@ -774,6 +794,25 @@ WRONG: gateway/early relays accepting regardless of distance to the target.
 WHY:   the connection lands wherever the request passed through, so the
        joiner's gap-targeted desired_location is ignored.
 See: RelayState::handle_request in operations/connect.rs
+
+EXCEPTION (#6247): a joiner no acceptor can reach. The FIRST hop (the joiner
+is its upstream and it holds a transport at the joiner's address) takes the
+joiner itself, away from the target, once the joiner has
+UNREACHABLE_JOINER_MIN_REPORTS (3) failed-acceptor reports within 10 minutes,
+counted across the joiner's transactions and only for ConnectFailed reports
+naming an acceptor whose answer this relay passed upstream, one report per
+answer (RelayedAcceptors, RelayState::accept_unreachable_joiner). Any node
+can be a first hop; on a gateway it is the common case. Not counted for a
+joiner that is already this node's ring peer. Without it, a joiner behind a NAT
+that drops every peer's hole punch ends with zero ring connections while its
+gateway has room. Admission is ConnectionManager::
+should_accept_unreachable_joiner: no topology filter, but at most 3/4 of
+max_connections (open + pending), 2 per source (IPv4 address or IPv6 /48;
+loopback exempt), max_connections/10 admissions per 10 minutes, blocklist.
+Do not raise the report threshold without evidence that stranded joiners
+produce more reports (the observed case produced about 5 before its gateway
+dropped it), and do not widen this to non-first hops: most joiners fail some
+punches and still connect elsewhere, which the rate and fill bounds absorb.
 ```
 
 ## Common Patterns

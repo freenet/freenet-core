@@ -504,6 +504,165 @@ impl P2pConnManager {
         true
     }
 
+    /// Open a transient transport connection to `gateway` solely to learn its
+    /// protocol version during the transport handshake (#3677, #6703), without
+    /// sending a `ConnectMsg::Request` or promoting the connection into either
+    /// peer's ring.
+    ///
+    /// Skips dialing (and replies `Err(None)` on `callback`) when `callback` is
+    /// already closed (caller cancelled), this node is a gateway, `gateway` has
+    /// no socket address, the gateway is already in the ring or has a pending
+    /// ring reservation, an open transport already exists (by address or public
+    /// key), a native upgrade is held (`held_native`), or a dial is already in
+    /// flight (the existing dial will run the transport handshake on its own).
+    pub(super) async fn probe_gateway_version(
+        &mut self,
+        gateway: PeerKeyLocation,
+        tx: Transaction,
+        mut callback: Box<dyn ConnectResultSender>,
+        handshake_commands: &HandshakeCommandSender,
+        state: &mut EventListenerState,
+    ) -> anyhow::Result<()> {
+        if callback.is_closed() {
+            tracing::debug!(%tx, "probe_gateway_version: caller already cancelled; skipping");
+            return Ok(());
+        }
+        let Some(addr) = gateway.socket_addr() else {
+            // Fresh capacity-1 channel owned solely by this caller; single send cannot block.
+            if callback.send_result(Err(None)).await.is_err() {
+                tracing::debug!(%tx, "probe_gateway_version: callback dropped before skip reply");
+            }
+            return Ok(());
+        };
+        let cm = &self.bridge.op_manager.ring.connection_manager;
+        if cm.is_gateway()
+            || cm.has_connection_or_pending(addr)
+            || self.connections.contains_key(&addr)
+            || self
+                .connection_entry_by_pub_key(gateway.pub_key())
+                .is_some()
+            || self.held_native.contains_key(&addr)
+            || has_in_flight_dial(state, &addr)
+            || state.awaiting_connection_txs.contains_key(&addr)
+        {
+            tracing::debug!(
+                %tx,
+                gateway = %addr,
+                "probe_gateway_version: gateway already connected or dial in flight; skipping"
+            );
+            // Fresh capacity-1 channel owned solely by this caller; single send cannot block.
+            if callback.send_result(Err(None)).await.is_err() {
+                tracing::debug!(
+                    %tx,
+                    gateway = %addr,
+                    "probe_gateway_version: callback dropped before skip reply"
+                );
+            }
+            return Ok(());
+        }
+        self.handle_connect_peer(
+            gateway,
+            callback,
+            tx,
+            handshake_commands,
+            state,
+            true,
+            crate::transport::NatAttemptOrigin::Gateway,
+            crate::operations::connect::native::DialTransport::Udp,
+        )
+        .await?;
+        if state.awaiting_connection.contains_key(&addr) {
+            state.probe_only_dials.insert(addr);
+        }
+        Ok(())
+    }
+
+    /// Drop a non-ring gateway connection opened exclusively by a version probe
+    /// (#6703), unless another caller claimed or promoted it, the gateway has
+    /// entered the ring or has a pending ring reservation, a native upgrade is
+    /// held, or another caller is actively dialing or awaiting replies on it.
+    pub(super) async fn drop_probe_gateway_link(
+        &mut self,
+        addr: SocketAddr,
+        state: &mut EventListenerState,
+        handshake_cmd_sender: &HandshakeCommandSender,
+    ) -> bool {
+        let Some(&owned_conn_id) = state.probe_only_links.get(&addr) else {
+            tracing::debug!(
+                peer_addr = %addr,
+                "Probe gateway link is not owned by a version probe - keeping it"
+            );
+            return false;
+        };
+        if self
+            .connections
+            .get(&addr)
+            .is_none_or(|entry| entry.connection_id != owned_conn_id)
+        {
+            state.probe_only_links.remove(&addr);
+            tracing::debug!(
+                peer_addr = %addr,
+                "Probe gateway link already gone or replaced - ignoring"
+            );
+            return false;
+        }
+        let ring = &self.bridge.op_manager.ring;
+        if ring.connection_manager.has_connection_or_pending(addr) {
+            state.probe_only_links.remove(&addr);
+            tracing::debug!(
+                peer_addr = %addr,
+                "Probe gateway link is in ring or has a pending reservation - keeping it"
+            );
+            return false;
+        }
+        if has_in_flight_dial(state, &addr)
+            || state.awaiting_connection_txs.contains_key(&addr)
+            || self.held_native.contains_key(&addr)
+        {
+            tracing::debug!(
+                peer_addr = %addr,
+                "Probe gateway link has an active dial or held native upgrade - keeping it"
+            );
+            return false;
+        }
+        let has_active_tx = ring.live_tx_tracker.has_active_transaction_for(addr, |tx| {
+            state
+                .pending_op_results
+                .get(tx)
+                .is_some_and(|sender| !sender.is_closed())
+        }) || state
+            .pending_op_results
+            .iter()
+            .filter(|(_, sender)| !sender.is_closed())
+            .any(|(tx, _)| {
+                state
+                    .reply_sources
+                    .get(tx)
+                    .is_some_and(|rs| rs.peers.contains(&addr))
+            });
+        if has_active_tx {
+            tracing::debug!(
+                peer_addr = %addr,
+                "Probe gateway link has an active transaction - keeping it"
+            );
+            return false;
+        }
+        state.probe_only_links.remove(&addr);
+        if let Some(entry) = self.connections.get_mut(&addr) {
+            // A handshake-only version probe intentionally closes the link
+            // before exchanging an application frame; mark `frame_seen` so
+            // `remove_connection` does not record a failed native gateway join
+            // cooldown (#6703).
+            entry.frame_seen = true;
+        }
+        self.drop_connection_by_addr(
+            addr,
+            handshake_cmd_sender,
+            crate::tracing::DisconnectReason::Explicit("gateway_version_probe".into()),
+        )
+        .await
+    }
+
     /// Drop a zombie transport connection using non-blocking sends to the handshake
     /// driver. This prevents a deadlock where the event loop blocks sending
     /// DropConnection commands while the handshake driver blocks sending
@@ -735,7 +894,12 @@ impl P2pConnManager {
                 .bridge
                 .op_manager
                 .ring
-                .add_connection_reporting(loc, PeerId::new(key.clone(), peer_addr), true)
+                .add_connection_reporting_with_tx(
+                    loc,
+                    PeerId::new(key.clone(), peer_addr),
+                    true,
+                    tx,
+                )
                 .await;
             // Counted for a ConnectPeer only: a pending claim bound later
             // (`tx` is `None`) is a replacement, not a bootstrap promotion.
@@ -999,6 +1163,7 @@ impl P2pConnManager {
                         if promotion == Promotion::Promoted {
                             self.tell_transport_peer_identity(peer_addr, peer.pub_key());
                         }
+                        state.probe_only_links.remove(&peer_addr);
                         false
                     }
                 }
@@ -1211,6 +1376,14 @@ impl P2pConnManager {
 
         match state.awaiting_connection.entry(peer_addr) {
             std::collections::hash_map::Entry::Occupied(mut callbacks) => {
+                // Another caller joined this in-flight dial, so it is no
+                // longer exclusive to a version probe; if this caller needs a
+                // ring connection (`!transient`), ensure establishment promotes
+                // the link even if the original dial was transient (#6703).
+                state.probe_only_dials.remove(&peer_addr);
+                if !transient {
+                    state.awaiting_promote.insert(peer_addr);
+                }
                 let txs_entry = state.awaiting_connection_txs.entry(peer_addr).or_default();
                 if !txs_entry.contains(&tx) {
                     txs_entry.push(tx);
@@ -1234,6 +1407,10 @@ impl P2pConnManager {
                 return Ok(());
             }
             std::collections::hash_map::Entry::Vacant(entry) => {
+                // Defensive cleanup: a fresh dial can never inherit stale
+                // probe-only or coalesced-promotion flags from a prior dial.
+                state.probe_only_dials.remove(&peer_addr);
+                state.awaiting_promote.remove(&peer_addr);
                 let txs_entry = state.awaiting_connection_txs.entry(peer_addr).or_default();
                 txs_entry.push(tx);
                 tracing::debug!(
@@ -1457,6 +1634,7 @@ impl P2pConnManager {
                     is_transient,
                     handshake_commands,
                     IdentitySource::Claimed,
+                    transaction,
                 )
                 .await?;
             }
@@ -1549,6 +1727,8 @@ impl P2pConnManager {
                             requesters = beside;
                         }
                         state.awaiting_connection_txs.remove(&peer_addr);
+                        state.probe_only_dials.remove(&peer_addr);
+                        state.awaiting_promote.remove(&peer_addr);
                         if let Some(callbacks) = state.awaiting_connection.remove(&peer_addr) {
                             requesters.extend(
                                 callbacks
@@ -1679,6 +1859,8 @@ impl P2pConnManager {
                             }
                         }
                         state.awaiting_connection_txs.remove(&peer_addr);
+                        state.probe_only_dials.remove(&peer_addr);
+                        state.awaiting_promote.remove(&peer_addr);
                         let mut requesters: Vec<_> = state
                             .awaiting_connection
                             .remove(&peer_addr)
@@ -1717,6 +1899,7 @@ impl P2pConnManager {
                     transient,
                     handshake_commands,
                     source,
+                    Some(transaction),
                 )
                 .await?;
                 // The native dial connected while the UDP dial beside it is
@@ -1988,6 +2171,8 @@ impl P2pConnManager {
                     .awaiting_connection_txs
                     .remove(&peer_addr)
                     .unwrap_or_default();
+                state.probe_only_dials.remove(&peer_addr);
+                state.awaiting_promote.remove(&peer_addr);
 
                 if let Some(callbacks) = state.awaiting_connection.remove(&peer_addr) {
                     tracing::debug!(
@@ -2092,6 +2277,7 @@ impl P2pConnManager {
             false,
             handshake_commands,
             IdentitySource::Proven,
+            None,
         )
         .await?;
         let outcome = self.bind_identity(remote_addr, &key, IdentitySource::Proven, Some(false));
@@ -2586,6 +2772,8 @@ impl P2pConnManager {
     ) -> anyhow::Result<()> {
         state.native_pending.clear();
         state.beside_udp_connected.clear();
+        state.probe_only_dials.clear();
+        state.awaiting_promote.clear();
         if state.awaiting_connection.is_empty() && state.udp_beside_native.is_empty() {
             return Ok(());
         }
@@ -2655,6 +2843,7 @@ impl P2pConnManager {
         is_transient: bool,
         handshake_commands: &HandshakeCommandSender,
         source: IdentitySource,
+        origin_tx: Option<Transaction>,
     ) -> anyhow::Result<()> {
         let mut broadcast_ready: Option<bool> = None;
         let connection_manager = &self.bridge.op_manager.ring.connection_manager;
@@ -2663,6 +2852,9 @@ impl P2pConnManager {
             .as_ref()
             .and_then(|p| p.socket_addr())
             .unwrap_or_else(|| connection.remote_addr());
+        let was_probe_only = state.probe_only_dials.remove(&peer_addr);
+        let promoted_by_coalesced = state.awaiting_promote.remove(&peer_addr);
+        let is_transient = is_transient && !promoted_by_coalesced;
 
         if is_transient && !connection_manager.try_register_transient(peer_addr, None) {
             tracing::warn!(
@@ -2945,6 +3137,7 @@ impl P2pConnManager {
             .awaiting_connection_txs
             .remove(&peer_addr)
             .unwrap_or_default();
+        let mut any_callback_delivered = false;
         if let Some(callbacks) = state.awaiting_connection.remove(&peer_addr) {
             // The callback expects the remote peer's address (not our own)
             let resolved_addr = peer_addr;
@@ -2967,7 +3160,9 @@ impl P2pConnManager {
                 )
                 .await
                 {
-                    Ok(Ok(())) => {}
+                    Ok(Ok(())) => {
+                        any_callback_delivered = true;
+                    }
                     Ok(Err(())) => {
                         tracing::debug!(
                             remote = %peer_addr,
@@ -3089,14 +3284,22 @@ impl P2pConnManager {
                 // doc tells operators to build read far worse than reality.
                 // Gated on `added` for the same reason as the `handle_connect_peer`
                 // site.
+                let is_connect_tx = |t: &Transaction| {
+                    *t != *Transaction::NULL
+                        && t.transaction_type() == crate::message::TransactionType::Connect
+                };
+                let connect_tx = origin_tx
+                    .filter(is_connect_tx)
+                    .or_else(|| pending_txs.iter().copied().find(is_connect_tx));
                 let outcome = self
                     .bridge
                     .op_manager
                     .ring
-                    .add_connection_reporting(
+                    .add_connection_reporting_with_tx(
                         loc,
                         PeerId::new(peer.pub_key().clone(), peer_addr),
                         true,
+                        connect_tx,
                     )
                     .await;
                 if outcome.added {
@@ -3336,6 +3539,33 @@ impl P2pConnManager {
         if let Some(ready) = broadcast_ready {
             self.handle_broadcast_ready_state(ready).await;
         }
+        if was_probe_only
+            && !promote_to_ring
+            && self.connections.contains_key(&peer_addr)
+            && !self
+                .bridge
+                .op_manager
+                .ring
+                .connection_manager
+                .has_connection_or_pending(peer_addr)
+        {
+            if !any_callback_delivered {
+                // The version probe timed out or was cancelled while its dial
+                // was in flight and no other caller coalesced onto it; close
+                // immediately without triggering native gateway cooldown (#6703).
+                if let Some(entry) = self.connections.get_mut(&peer_addr) {
+                    entry.frame_seen = true;
+                }
+                self.drop_connection_by_addr(
+                    peer_addr,
+                    handshake_commands,
+                    crate::tracing::DisconnectReason::Explicit("gateway_version_probe".into()),
+                )
+                .await;
+            } else {
+                state.probe_only_links.insert(peer_addr, conn_id);
+            }
+        }
         Ok(())
     }
 
@@ -3551,6 +3781,7 @@ impl P2pConnManager {
                 }
                 // Look up the connection directly by address
                 if let Some(entry) = self.remove_connection(remote_addr) {
+                    state.probe_only_links.remove(&remote_addr);
                     self.record_identity_teardown(remote_addr, &entry);
                     tracing::debug!(self_peer = %self.bridge.op_manager.ring.connection_manager.pub_key, peer = ?entry.pub_key(), socket_addr = %remote_addr, conn_map_size = self.connections.len(), "[CONN_TRACK] REMOVE: TransportClosed - removing from connections HashMap");
                     let prune_result = self
@@ -3640,6 +3871,8 @@ async fn fail_awaiting_connection_callbacks(state: &mut EventListenerState, addr
         }
     }
     state.awaiting_connection_txs.remove(&addr);
+    state.probe_only_dials.remove(&addr);
+    state.awaiting_promote.remove(&addr);
     // A UDP dial queued beside a native one for this address is a waiter
     // too: the budget has closed the address it was to connect. An inbound
     // native eviction thus fails our pending outbound's UDP waiters, as it

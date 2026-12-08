@@ -266,6 +266,27 @@ mod tests {
         ));
     }
 
+    /// An intro whose ephemeral key is a small-order point gets no reply,
+    /// even though its payload (a version and a key) is well formed.
+    #[test]
+    fn an_intro_with_a_small_order_ephemeral_key_gets_no_reply() {
+        use crate::transport::crypto::contributory_tests::{
+            intro_sealed_under_zero_key, small_order_encodings,
+        };
+        let gw = TransportKeypair::new();
+        let mut plain = vec![7u8; 24];
+        plain[..8].copy_from_slice(&version_cmp::PROTOC_VERSION);
+        for (i, point) in small_order_encodings().iter().enumerate() {
+            let vt = VirtualTime::new();
+            let mut r = responder(&vt);
+            let intro = intro_sealed_under_zero_key(point, &plain);
+            assert!(
+                matches!(r.respond(&gw.secret, &intro), Outcome::Invalid),
+                "encoding {i} must get no reply"
+            );
+        }
+    }
+
     /// Past 20 intros a second the responder drops without decrypting. A
     /// garbage intro is `Invalid` when it reaches the decrypt and
     /// `RateLimited` when it does not, so the outcome shows which.

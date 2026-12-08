@@ -153,7 +153,25 @@ What the split changes for anyone reading the series:
   120 s) comes on top. `duration_ms` covers only the time spent in either
   phase.
 - The getter's address, and so its ring location, changes every night. The
-  run line records both (`ephemeral_addr`, `ephemeral_location`).
+  run line records both (`ephemeral_addr`, `ephemeral_location`), also on a
+  night the getter could not join.
+- The getter's join is a record of its own (`op: "join"`), with how long it
+  took from the node's start, including the wait for its websocket API. That
+  wait and the ring join share one `--join-timeout-secs` budget.
+  When the getter was seen running with an empty ring and still has no ring
+  connection at the deadline, the record fails under dimension `ring`, with the
+  reason and the number of GETs not attempted, and the night is a `fail`: a
+  fresh peer that cannot join may be what a new user's node behind a
+  similar NAT would hit. When the
+  harness loses the getter instead (it did not start, or its API did not
+  answer), the record fails under dimension `getter` and the night is an
+  `error`. Either way no GET is recorded that night, so the retention
+  windows' success rates do not count it.
+  The getter never joined on 2026-12-01 and 2026-12-07. On both nights every
+  hole punch to a NATed acceptor went unanswered, which is consistent with
+  the endpoint-dependent NAT problem in #6247; the mechanism is not
+  confirmed. Compare `ephemeral_addr` across nights before reading a join
+  failure as a change in the network.
 - The PUTs are recorded in the manifest before the GETs run, whatever they
   find, and a manifest that cannot be written no longer ends the night early:
   the GETs still run, and the run fails afterwards so the gap in later

@@ -482,6 +482,39 @@ pub(crate) enum QuicPathEnd {
 }
 
 impl QuicPathEnd {
+    /// Every variant, so a disconnect label can be read back
+    /// (`DisconnectReason::is_peer_silence`). A variant missing here reads
+    /// as not silence: a GET then ends as it did before #6637.
+    pub(crate) const ALL: [Self; 10] = [
+        Self::Stalled,
+        Self::NotAcknowledging,
+        Self::SendAborts,
+        Self::PeerOverBudget,
+        Self::RefusedData,
+        Self::PeerRefusedData,
+        Self::ReceiveTaskPanicked,
+        Self::ClosedByPeer,
+        Self::ClosedLocally,
+        Self::Lost,
+    ];
+
+    /// Whether the path ended because the peer went silent, so the peer may
+    /// be back once it is reachable again (#6637): not a close the peer
+    /// chose, a reset, or one this node decided on.
+    pub(crate) fn is_peer_silence(self) -> bool {
+        match self {
+            Self::Stalled | Self::NotAcknowledging => true,
+            Self::SendAborts
+            | Self::PeerOverBudget
+            | Self::RefusedData
+            | Self::PeerRefusedData
+            | Self::ReceiveTaskPanicked
+            | Self::ClosedByPeer
+            | Self::ClosedLocally
+            | Self::Lost => false,
+        }
+    }
+
     /// The disconnect label. None contains "timeout", "limit", "pruned" or
     /// "unresponsive", which `DisconnectReason` parses as other reasons.
     pub(crate) fn label(self) -> &'static str {

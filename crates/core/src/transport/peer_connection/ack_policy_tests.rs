@@ -1953,6 +1953,111 @@ async fn fragment_declaring_the_maximum_length_is_admitted() {
     );
 }
 
+/// The UDP sweep ends a stream below its minimum progress rate with that
+/// reason: never idle (a fragment every 4 s) but far under the floor for its
+/// declared length, it is evicted as `EvictedBelowRate` soon after the grace
+/// period, and a consumer holding it sees `BelowMinimumRate`, not
+/// `Cancelled`.
+#[tokio::test(start_paused = true)]
+async fn the_sweep_ends_a_stream_below_its_floor_with_that_reason() {
+    use super::streaming::{MAX_STREAM_TOTAL_BYTES, STREAM_PROGRESS_GRACE, StreamError};
+    use crate::transport::metrics::InboundStreamOutcome as O;
+    let mut e = single(CAPABLE);
+    let id = StreamId::next();
+    feed(&mut e, fragment(id, MAX_STREAM_TOTAL_BYTES, 1)).await;
+    let consumer = e.conn.streaming_registry.get(id).expect("registered");
+    let start = tokio::time::Instant::now();
+    let mut n = 1;
+    while e.conn.inbound_outcomes[O::EvictedBelowRate as usize] == 0 {
+        assert!(
+            start.elapsed() <= STREAM_PROGRESS_GRACE + Duration::from_secs(10),
+            "not evicted soon after the grace period"
+        );
+        tokio::time::advance(Duration::from_secs(4)).await;
+        n += 1;
+        feed(&mut e, fragment(id, MAX_STREAM_TOTAL_BYTES, n)).await;
+        e.conn.sweep_inbound_streams();
+    }
+    assert!(start.elapsed() >= STREAM_PROGRESS_GRACE);
+    assert_eq!(e.conn.inbound_outcomes[O::EvictedIdle as usize], 0);
+    assert!(!e.conn.streaming_handles.contains_key(&id));
+    assert!(e.conn.streaming_registry.get(id).is_none());
+    assert_eq!(
+        consumer.assemble().await,
+        Err(StreamError::BelowMinimumRate)
+    );
+}
+
+/// The floor's leniency on UDP, at literal rates so a stricter floor cannot
+/// rescale them: the design's floor for a 32 MiB stream is 32 MiB / 8 h,
+/// about 1,165 B/s. A stream at 1,223 B/s (1.05 times that) from admission
+/// (full fragments, each within the consumer's gap), with its remainder sent
+/// before its age limit, is never ended by the sweep and assembles whole;
+/// one at 1,107 B/s (0.95 times) is ended below its floor about 600 s in.
+#[tokio::test(start_paused = true)]
+async fn an_honest_udp_stream_just_above_the_floor_completes() {
+    use super::streaming::{StreamError, max_inbound_stream_age};
+    use super::streaming_buffer::FRAGMENT_PAYLOAD_SIZE;
+    use crate::transport::metrics::InboundStreamOutcome as O;
+    for (rate, completes) in [(1223.0f64, true), (1107.0, false)] {
+        let mut e = single(CAPABLE);
+        let id = StreamId::next();
+        let total: u64 = 32 * 1024 * 1024;
+        let fragments = total.div_ceil(FRAGMENT_PAYLOAD_SIZE as u64) as u32;
+        let piece = |n: u32| {
+            let left = total - u64::from(n - 1) * FRAGMENT_PAYLOAD_SIZE as u64;
+            fragment_with(
+                id,
+                total,
+                n,
+                bytes::Bytes::from(vec![7u8; left.min(FRAGMENT_PAYLOAD_SIZE as u64) as usize]),
+            )
+        };
+        let paced = max_inbound_stream_age(total) - Duration::from_secs(30);
+        let start = tokio::time::Instant::now();
+        feed(&mut e, piece(1)).await;
+        let consumer = e.conn.streaming_registry.get(id).expect("registered");
+        let mut n = 1;
+        let mut ended_at = None;
+        while start.elapsed() < paced {
+            tokio::time::advance(Duration::from_millis(500)).await;
+            let due = (rate * start.elapsed().as_secs_f64()) as u64;
+            while u64::from(n) * (FRAGMENT_PAYLOAD_SIZE as u64) < due {
+                n += 1;
+                feed(&mut e, piece(n)).await;
+            }
+            e.conn.sweep_inbound_streams();
+            if e.conn.inbound_outcomes[O::EvictedBelowRate as usize] > 0 {
+                ended_at = Some(start.elapsed());
+                break;
+            }
+        }
+        assert_eq!(e.conn.inbound_outcomes[O::EvictedIdle as usize], 0);
+        if completes {
+            assert_eq!(ended_at, None, "rate {rate}");
+            for n in n + 1..=fragments {
+                feed(&mut e, piece(n)).await;
+            }
+            e.conn.sweep_inbound_streams();
+            assert_eq!(e.conn.inbound_outcomes[O::EvictedBelowRate as usize], 0);
+            assert_eq!(
+                consumer.assemble().await.map(|d| d.len()),
+                Ok(total as usize)
+            );
+        } else {
+            let at = ended_at.expect("ended below the floor");
+            assert!(
+                at >= Duration::from_secs(580) && at <= Duration::from_secs(630),
+                "{at:?}"
+            );
+            assert_eq!(
+                consumer.assemble().await,
+                Err(StreamError::BelowMinimumRate)
+            );
+        }
+    }
+}
+
 /// A refused stream stays refused: a later fragment declaring a valid length
 /// creates no state, since its earlier fragments were already dropped.
 #[tokio::test(start_paused = true)]

@@ -440,6 +440,50 @@ emitted. **Seed a new field to a NON-DEFAULT value** in
 `config::tests::config_with_every_field_seeded` — an `Option` left `None`
 emits no key and is invisible to both.
 
+### WHEN a release stops writing a default-valued key: bump `config-format`
+
+`config.toml` carries `config-format` (`config::CONFIG_FORMAT`; a file
+without it is `LEGACY_CONFIG_FORMAT`, 1). It exists because releases before it
+wrote every key, so a saved value equal to the old default could not be told
+apart from an operator's choice (format 2 made `compile-isolation` written
+only when chosen, and reads a format-1 `off` as unset; format 3,
+`PRESENCE_CONFIG_FORMAT`, does the same for every key, see the next section).
+
+  - Bump `CONFIG_FORMAT` when a release stops writing a key whose saved value
+    was only the default. Since format 3 no key is written as a default, so
+    this should be rare.
+  - Key the migration on a FIXED bound naming the formats that wrote the
+    ambiguous value (`== LEGACY_CONFIG_FORMAT`, or `< PRESENCE_CONFIG_FORMAT`
+    for "every format that wrote every key"), never on the moving
+    `< CONFIG_FORMAT`: the next bump would otherwise reinterpret files that
+    already tell a choice apart.
+  - A release from before format 2 drops `config-format` when it rewrites the
+    file, so a rollback and re-upgrade reads the file as format 1 again. Say
+    what that does to your migration where you document it.
+
+### WHEN changing a setting's default
+
+From `config::PRESENCE_CONFIG_FORMAT` (3, #6675) `build()` writes a setting to
+`config.toml` only when it was chosen (present in the file, or from the CLI or
+environment with a value other than the default) or the file cannot parse
+without it. A missing setting takes the default of whichever release reads the
+file, so a new default reaches every node whose file was written in format 3
+or later, and a rolled-back release runs its own defaults. You need nothing
+more for those.
+
+  - Files below format 3 (every file a release before it wrote, and every file
+    an older release rewrites after a rollback, since it drops
+    `config-format`) hold every setting. A setting there holding TODAY's
+    default reads as unset and is left out of the rewrite; one holding an OLD
+    default reads as a choice. If your change makes a value such files hold
+    stop being the default, add a `config::STALE_DEFAULTS` entry keyed on
+    `ctx.format < PRESENCE_CONFIG_FORMAT` (and the role, if the old default
+    depended on it).
+  - If the new default depends on the role or on another setting, it is not
+    the serde default: list it in `config::resolved_defaults`.
+    `a_fresh_node_writes_only_required_and_derived_settings` fails until you
+    do, because the node then writes it.
+
 ### NEVER change the key an EXISTING field is written under
 
 Not in the same release you start accepting the new one. Crash-loop

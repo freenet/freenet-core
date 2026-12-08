@@ -34,7 +34,7 @@ Driver entry points:
 
 | Op | Entry points |
 |----|--------------|
-| CONNECT | `connect/op_ctx_task.rs::start_client_connect` (`ClientConnectKind::{Standard, LatticeProbe, VersionProbe, Bootstrap}`), `start_client_connect_counted`, `start_relay_connect` |
+| CONNECT | `connect/op_ctx_task.rs::start_client_connect` (`ClientConnectKind::{Standard, LatticeProbe, Bootstrap}`), `start_client_connect_counted`, `start_relay_connect`; `connect.rs::gateway_version_probe` uses `NodeEvent::ProbeGatewayVersion` (handshake-only transient dial) |
 | GET | `get/op_ctx_task.rs::start_client_get`, `start_relay_get`, `start_sub_op_get`, `start_delegate_sub_op_get`, `start_targeted_sub_op_get`, `start_pinned_sub_op_get` |
 | PUT | `put/op_ctx_task.rs::start_client_put`, `start_relay_put`, `start_relay_put_streaming` |
 | UPDATE | `update/op_ctx_task.rs::start_client_update`, `start_relay_request_update`, `start_relay_broadcast_to`, `start_relay_request_update_streaming`, `start_relay_broadcast_to_streaming` |
@@ -149,6 +149,29 @@ WHEN adding or changing a site where a GET/PUT/SUBSCRIBE attempt resolves
     fallback re-asks each peer at most once. A local infra retry (a
     callback dropped on this node, within `MAX_INFRA_RETRIES`) does not
     count as an attempt on the peer; one beyond that budget does.
+  → A client GET whose first hop's connection was closed for silence while
+    it held an attempt (#6637) does not end when its retries run out.
+    "Closed for silence" is recorded at the one prune site,
+    `Ring::prune_connection`, from `DisconnectReason::is_peer_silence` (the
+    native dark-path and stall closes, the UDP idle timeout) and read back
+    with `ConnectionManager::closed_for_silence`; a peer that closed the
+    connection itself or that this node dropped is not waited for.
+    `GetRetryDriver::await_lost_route` waits once, sending nothing, until
+    that peer (matched by public key, so a NAT rebinding still matches) is a
+    `first_hop_candidate` again and pins one more attempt to it, unless at
+    its current address it is a first-hop exclusion or has had
+    `FALLBACK_MAX_ASKS_PER_PEER` attempts, in which case it stops waiting
+    for it. If it is not back `LOST_ROUTE_ATTEMPT_RESERVE` before
+    `LOST_ROUTE_WAIT_BUDGET` (four `OPERATION_TTL`s from the GET's start),
+    one attempt goes to the peer `fallback_target` picks (never a peer's
+    third attempt), or the GET ends if there is none. Attempts after the
+    wait time out by the budget (`attempt_timeout`); such a cut-short
+    timeout is not blamed on its hop (`blames_timed_out_hop`), and `advance`
+    ends the GET once less than `LOST_ROUTE_MIN_ATTEMPT` is left. Sub-op
+    GETs never wait. This is what lets a GET survive the native dark-path
+    rule closing the path to a silent single host: its other retries go to
+    peers whose paths to that host are closing too, and each answers
+    NotFound once its forward is cut.
   → Every router label carries its routing-dataset source (#5648): the
     recorder passes its `AttemptOrigin` to the sink, and relay-observed
     events (recorder relay labels, legacy relay `SuccessUntimed`,
@@ -449,6 +472,19 @@ drivers. The source-scrape pin tests
 `crates/core/src/operations/get/op_ctx_task.rs` cover GET. Equivalent
 pin tests should be added if a relay driver in another op grows a
 post-forward contract-handling step.
+
+Exception: the SUBSCRIBE local hit (`drive_relay_subscribe`, a relay that
+already holds the contract's state and code). It runs
+`finalize_host_subscribe_local` BEFORE the `Subscribed` reply: one
+contract-handler query on the relay lane, the hosting-cache admission, and,
+for a new subscriber, the handler read in `flush_pending_broadcast_on_interest`.
+A `Subscribed` reply must mean the requester is registered, and registration
+requires the contract to be hosted, so admission and registration cannot
+follow the reply. Everything else (the interest broadcast and the hosting
+announcement, via `PendingFormation::complete`) still runs after the reply.
+The forwarded and recovery SUBSCRIBE paths fetch, admit and register before
+their reply for the same reason. Do not add other contract-handling work to
+the pre-reply part of this arm.
 
 The originator (`drive_client_get_inner`, `drive_client_put_inner`,
 etc.) and sub-op drivers must STILL cache before completing to the

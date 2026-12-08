@@ -756,6 +756,20 @@ pub(crate) struct RouterSnapshotInfo {
     /// elsewhere). Populated by `Ring` on the snapshot cadence; `None` until the
     /// ring is built. Per-node aggregate scalar (current gauge, not monotonic).
     pub phantom_in_use_contracts: Option<u64>,
+    /// Contracts with a downstream subscriber that are not in the hosting
+    /// cache. A node registers a downstream subscriber only for a contract it
+    /// hosts, so this should read 0. Per-node current gauge, populated by
+    /// `Ring` on the snapshot cadence.
+    pub in_use_unhosted_contracts: Option<u64>,
+    /// Relayed SUBSCRIBEs that registered no downstream subscriber, by cause,
+    /// at most one per request: the contract-handler lane was overloaded, the
+    /// node could not host the contract (state or code missing or
+    /// mismatched), or the contract was evicted during the registration.
+    /// Monotonic per-node counters, populated by `Ring` on the snapshot
+    /// cadence.
+    pub subscribe_unadmitted_overload_total: Option<u64>,
+    pub subscribe_unadmitted_cannot_host_total: Option<u64>,
+    pub subscribe_unadmitted_evicted_total: Option<u64>,
     /// Terminal advertisement-consult counters (hosting redesign piece C,
     /// #4646; exported to central telemetry per #4658), populated by `Ring`
     /// from the per-node `network_status` singleton on the snapshot cadence.
@@ -1103,6 +1117,9 @@ pub(crate) struct RouterSnapshotInfo {
     /// `None` until the ring's snapshot task populates them.
     pub stream_recv_aborts_inactivity_total: Option<u64>,
     pub stream_recv_aborts_cancelled_total: Option<u64>,
+    /// Receiver aborts for a stream below its minimum progress rate; recorded
+    /// in transport `StreamHandle::assemble`, like `*_inactivity_total`.
+    pub stream_recv_aborts_below_min_rate_total: Option<u64>,
     pub stream_recv_aborts_claim_timeout_total: Option<u64>,
     pub stream_recv_aborts_deserialize_total: Option<u64>,
     pub stream_send_aborts_cwnd_total: Option<u64>,
@@ -1131,11 +1148,13 @@ pub(crate) struct RouterSnapshotInfo {
     pub relayed_subscribes_total: Option<u64>,
     pub relayed_updates_total: Option<u64>,
     /// Connect-event emission counters (aggregate precursor to retiring the
-    /// per-event `connect_connected` / `connect_rejected` firehose), populated by
-    /// `Ring` on the snapshot cadence. The per-event emission is NOT retired yet
-    /// (a downstream dashboard likely still consumes it — see the increment-site
-    /// TODO); these additive counters make a future retirement net-negative.
-    /// Monotonic lifetime totals. `None` until the ring's snapshot task populates.
+    /// per-event `connect_connected` / `connect_rejected` stream), populated by
+    /// `Ring` on the snapshot cadence. Since #6707, `connect_accepts_emitted`
+    /// counts newly established ring connections rather than `ConnectMsg::Response`
+    /// messages, so expect a step-down across that release boundary. The
+    /// per-event emission is NOT retired yet (a downstream dashboard still
+    /// consumes it; see the increment-site TODO). Monotonic lifetime totals.
+    /// `None` until the ring's snapshot task populates.
     pub connect_accepts_emitted: Option<u64>,
     pub connect_rejects_emitted: Option<u64>,
     /// Bootstrap-acceptance-churn counters (#4787): a restarted node's
@@ -4153,6 +4172,10 @@ impl Router {
             notifications_dropped_channel_closed: None,
             notifications_no_local_subscriber: None,
             phantom_in_use_contracts: None,
+            in_use_unhosted_contracts: None,
+            subscribe_unadmitted_overload_total: None,
+            subscribe_unadmitted_cannot_host_total: None,
+            subscribe_unadmitted_evicted_total: None,
             // Terminal advertisement-consult counters (piece C, #4646),
             // populated by Ring from the network_status singleton on the
             // snapshot cadence (#4658).
@@ -4286,6 +4309,7 @@ impl Router {
             // network_status singleton on the snapshot cadence (Group B).
             stream_recv_aborts_inactivity_total: None,
             stream_recv_aborts_cancelled_total: None,
+            stream_recv_aborts_below_min_rate_total: None,
             stream_recv_aborts_claim_timeout_total: None,
             stream_recv_aborts_deserialize_total: None,
             stream_send_aborts_cwnd_total: None,
