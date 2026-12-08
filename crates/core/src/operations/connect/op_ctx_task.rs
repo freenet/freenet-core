@@ -113,11 +113,6 @@ pub(crate) enum ClientConnectKind {
     /// where the first hop may not be in `connection_manager` or
     /// `configured_gateways` and must be registered for unconnected outbound dialing.
     Bootstrap,
-    /// Periodic gateway version probe (#3677). Never treated as a bootstrap
-    /// join: it runs outside the bootstrap pacer (and is skipped while this
-    /// peer has no connection), so a probe that hears nothing does not count
-    /// toward redialling the gateway link.
-    VersionProbe,
     /// Route-to-self nearest-neighbor lattice probe (`Ring::connection_maintenance`),
     /// issued in scheduler `generation`: an acceptor that is not a lattice edge
     /// is reported as a probe miss for that generation
@@ -235,9 +230,8 @@ pub(crate) async fn start_client_connect_counted(
 ) -> Result<usize, OpError> {
     // Count this CONNECT toward the connection_maintenance acquisition throttle.
     // `start_client_connect` is the single entry for every *self-initiated*
-    // (originator) CONNECT — ring acquisition (`Ring::acquire_new`), gateway
-    // joins (`join_ring_request`), and version probes (`gateway_version_probe`)
-    // all route through here — so registering once here keeps the throttle's
+    // (originator) CONNECT (ring acquisition `Ring::acquire_new` and gateway
+    // joins `join_ring_request`), so registering once here keeps the throttle's
     // storm-safety cap honest across all of them. Relayed CONNECTs go through
     // `start_relay_connect` and are deliberately NOT counted (#4348). Registered
     // before the first send below so it precedes any reply or completion.
@@ -4119,18 +4113,244 @@ mod driver_timing_tests {
         let gateway = peer(24868);
         let gateway_addr = gateway.socket_addr().unwrap();
         let script = scripted_gateway(op_execution, |_| None);
-        for kind in [
-            ClientConnectKind::VersionProbe,
-            ClientConnectKind::VersionProbe,
-            ClientConnectKind::Standard,
-        ] {
-            connect_once(&op_manager, &gateway, kind).await;
+        for _ in 0..2 {
+            super::super::gateway_version_probe(&gateway, &op_manager)
+                .await
+                .expect("silent version probe exits cleanly on timeout");
         }
+        connect_once(&op_manager, &gateway, ClientConnectKind::Standard).await;
         assert!(
             !drops_link(&mut events, gateway_addr),
             "a probe's silence redialled the gateway link"
         );
         script.abort();
+    }
+
+    /// `gateway_version_probe` (#6703) probes via a handshake-only transient
+    /// transport dial (`NodeEvent::ProbeGatewayVersion`) without issuing a
+    /// `ConnectMsg::Request`, immediately drops the transient link via
+    /// `NodeEvent::DropProbeGatewayLink` once the handshake completes, skips
+    /// when the gateway is already in the ring or has a pending reservation,
+    /// bounds an unresponsive gateway by `GATEWAY_VERSION_PROBE_TIMEOUT`, and
+    /// triggers best-effort teardown if cancelled mid-flight.
+    #[tokio::test(start_paused = true)]
+    async fn gateway_version_probe_handshake_only_drop_timeout_and_cancel() {
+        let (op_manager, mut events, mut op_execution) =
+            unaddressed_op_manager("version-probe-handshake-only").await;
+        let gateway = peer(24868);
+        let gateway_addr = gateway.socket_addr().unwrap();
+
+        // Case 1: Successful handshake emits ProbeGatewayVersion (zero
+        // ConnectMsg::Request on op_execution) followed by DropProbeGatewayLink.
+        let probe_handle = tokio::spawn({
+            let op_manager = op_manager.clone();
+            let gateway = gateway.clone();
+            async move { super::super::gateway_version_probe(&gateway, &op_manager).await }
+        });
+        let probe_ev = tokio::time::timeout(Duration::from_secs(1), events.recv())
+            .await
+            .expect("ProbeGatewayVersion emitted")
+            .expect("channel open");
+        let Either::Right(NodeEvent::ProbeGatewayVersion {
+            gateway: ev_gw,
+            callback,
+            ..
+        }) = probe_ev
+        else {
+            panic!("expected ProbeGatewayVersion, got {probe_ev:?}");
+        };
+        assert_eq!(ev_gw.socket_addr(), Some(gateway_addr));
+        callback
+            .send(Ok((gateway_addr, None)))
+            .await
+            .expect("deliver handshake success");
+        let drop_ev = tokio::time::timeout(Duration::from_secs(1), events.recv())
+            .await
+            .expect("DropProbeGatewayLink emitted after handshake")
+            .expect("channel open");
+        let Either::Right(NodeEvent::DropProbeGatewayLink { addr, done }) = drop_ev else {
+            panic!("expected DropProbeGatewayLink, got {drop_ev:?}");
+        };
+        assert_eq!(addr, gateway_addr);
+        done.try_send(()).expect("signal drop done");
+        probe_handle.await.expect("join").expect("probe returns Ok");
+        assert!(
+            op_execution.try_recv().is_err(),
+            "handshake-only version probe must not send ConnectMsg::Request"
+        );
+        assert!(
+            !op_manager
+                .gateway_backoff
+                .lock()
+                .is_in_backoff(gateway_addr),
+            "version probe must not stamp gateway backoff"
+        );
+
+        // Case 2: Dial skipped/failed (Err(None)) does not queue DropProbeGatewayLink.
+        let probe_handle = tokio::spawn({
+            let op_manager = op_manager.clone();
+            let gateway = gateway.clone();
+            async move { super::super::gateway_version_probe(&gateway, &op_manager).await }
+        });
+        let probe_ev = tokio::time::timeout(Duration::from_secs(1), events.recv())
+            .await
+            .expect("ProbeGatewayVersion emitted")
+            .expect("channel open");
+        let Either::Right(NodeEvent::ProbeGatewayVersion { callback, .. }) = probe_ev else {
+            panic!("expected ProbeGatewayVersion, got {probe_ev:?}");
+        };
+        callback
+            .send(Err(None))
+            .await
+            .expect("deliver skipped/failed dial");
+        probe_handle
+            .await
+            .expect("join")
+            .expect("probe returns Ok on skipped dial");
+        assert!(
+            events.try_recv().is_err(),
+            "skipped/failed probe dial must not emit DropProbeGatewayLink"
+        );
+
+        // Case 3: Silent gateway hits GATEWAY_VERSION_PROBE_TIMEOUT (~20s)
+        // and queues DropProbeGatewayLink without DropStaleGatewayLink.
+        let start = Instant::now();
+        let probe_handle = tokio::spawn({
+            let op_manager = op_manager.clone();
+            let gateway = gateway.clone();
+            async move { super::super::gateway_version_probe(&gateway, &op_manager).await }
+        });
+        let probe_ev = tokio::time::timeout(Duration::from_secs(1), events.recv())
+            .await
+            .expect("ProbeGatewayVersion emitted")
+            .expect("channel open");
+        let Either::Right(NodeEvent::ProbeGatewayVersion {
+            callback: held_callback,
+            ..
+        }) = probe_ev
+        else {
+            panic!("expected ProbeGatewayVersion, got {probe_ev:?}");
+        };
+        let drop_ev = tokio::time::timeout(
+            super::super::GATEWAY_VERSION_PROBE_TIMEOUT + Duration::from_secs(2),
+            events.recv(),
+        )
+        .await
+        .expect("DropProbeGatewayLink emitted after timeout")
+        .expect("channel open");
+        assert!(
+            held_callback.is_closed(),
+            "probe receiver must already be closed before DropProbeGatewayLink is handled on timeout"
+        );
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed >= super::super::GATEWAY_VERSION_PROBE_TIMEOUT
+                && elapsed < super::super::GATEWAY_VERSION_PROBE_TIMEOUT + Duration::from_secs(2),
+            "silent probe must exit at GATEWAY_VERSION_PROBE_TIMEOUT ({:?}), got {elapsed:?}",
+            super::super::GATEWAY_VERSION_PROBE_TIMEOUT
+        );
+        let Either::Right(NodeEvent::DropProbeGatewayLink { addr, done }) = drop_ev else {
+            panic!("expected DropProbeGatewayLink after timeout, got {drop_ev:?}");
+        };
+        assert_eq!(addr, gateway_addr);
+        done.try_send(()).expect("signal drop done");
+        probe_handle
+            .await
+            .expect("join")
+            .expect("timed out probe returns Ok");
+        assert!(
+            events.try_recv().is_err(),
+            "timed out probe must not emit DropStaleGatewayLink or extra events"
+        );
+
+        // Case 3b: Dropped callback (Ok(None)) does not emit DropProbeGatewayLink.
+        let probe_handle = tokio::spawn({
+            let op_manager = op_manager.clone();
+            let gateway = gateway.clone();
+            async move { super::super::gateway_version_probe(&gateway, &op_manager).await }
+        });
+        let probe_ev = tokio::time::timeout(Duration::from_secs(1), events.recv())
+            .await
+            .expect("ProbeGatewayVersion emitted")
+            .expect("channel open");
+        let Either::Right(NodeEvent::ProbeGatewayVersion { callback, .. }) = probe_ev else {
+            panic!("expected ProbeGatewayVersion, got {probe_ev:?}");
+        };
+        drop(callback);
+        probe_handle
+            .await
+            .expect("join")
+            .expect("probe returns Ok when callback closes");
+        assert!(
+            events.try_recv().is_err(),
+            "closed probe callback must not emit DropProbeGatewayLink"
+        );
+
+        // Case 4: Cancelling the probe mid-flight queues best-effort
+        // DropProbeGatewayLink via its RAII cleanup guard.
+        let probe_handle = tokio::spawn({
+            let op_manager = op_manager.clone();
+            let gateway = gateway.clone();
+            async move { super::super::gateway_version_probe(&gateway, &op_manager).await }
+        });
+        let probe_ev = tokio::time::timeout(Duration::from_secs(1), events.recv())
+            .await
+            .expect("ProbeGatewayVersion emitted")
+            .expect("channel open");
+        let Either::Right(NodeEvent::ProbeGatewayVersion {
+            callback: held_callback,
+            ..
+        }) = probe_ev
+        else {
+            panic!("expected ProbeGatewayVersion, got {probe_ev:?}");
+        };
+        probe_handle.abort();
+        assert!(
+            probe_handle.await.is_err(),
+            "aborted probe task must report cancellation"
+        );
+        assert!(
+            held_callback.is_closed(),
+            "probe receiver must be closed before cancellation DropProbeGatewayLink is handled"
+        );
+        let cancel_drop = tokio::time::timeout(Duration::from_secs(1), events.recv())
+            .await
+            .expect("DropProbeGatewayLink emitted on cancellation")
+            .expect("channel open");
+        assert!(
+            matches!(
+                cancel_drop,
+                Either::Right(NodeEvent::DropProbeGatewayLink { addr, .. }) if addr == gateway_addr
+            ),
+            "cancellation must emit DropProbeGatewayLink for gateway, got {cancel_drop:?}"
+        );
+
+        // Case 5: Pending ring reservation AND established ring connection both
+        // skip ProbeGatewayVersion altogether.
+        let cm = &op_manager.ring.connection_manager;
+        assert!(cm.should_accept(Location::from_address(&gateway_addr), gateway_addr));
+        super::super::gateway_version_probe(&gateway, &op_manager)
+            .await
+            .expect("pending reservation probe returns Ok immediately");
+        assert!(
+            events.try_recv().is_err(),
+            "probe must skip when gateway has a pending ring reservation"
+        );
+        cm.release_pending_reservation(gateway_addr);
+
+        assert!(cm.add_connection(
+            Location::from_address(&gateway_addr),
+            gateway_addr,
+            gateway.pub_key().clone(),
+            true,
+        ));
+        super::super::gateway_version_probe(&gateway, &op_manager)
+            .await
+            .expect("ring gateway probe returns Ok immediately");
+        assert!(
+            events.try_recv().is_err(),
+            "probe must skip when gateway is already in ring"
+        );
     }
 
     /// What the scripted event loop saw.

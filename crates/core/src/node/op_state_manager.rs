@@ -4794,16 +4794,10 @@ mod tests {
             holder.public().clone(),
             false,
         ));
-        crate::operations::subscribe::register_downstream_subscriber(
-            &op_manager,
+        op_manager.ring.add_downstream_subscriber(
             &key,
-            holder_addr,
-            Some(holder.public()),
-            None,
-            &crate::message::Transaction::new::<crate::operations::subscribe::SubscribeMsg>(),
-            "",
-        )
-        .await;
+            crate::ring::interest::PeerKey::from(holder.public().clone()),
+        );
         assert!(
             op_manager
                 .build_reconcile_inputs(&key)

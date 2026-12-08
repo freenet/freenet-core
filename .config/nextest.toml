@@ -286,6 +286,17 @@ retries = 0
 [[profile.ci.overrides]]
 filter = "binary(quic_breaker_windows)"
 retries = 0
+
+# #6703 short-interval gateway version probe simulations on virtual time with
+# fixed seeds: deterministic, so retries waste runner time on real failures or
+# hide regressions. `native_gateway_version_probes_at_short_interval_bound_evictions`
+# runs 24 joiners through saturation plus 120 s of 10 s probing (measured 104-159 s
+# wall-clock locally in debug builds; `gateway_version_probes_do_not_promote_into_unsaturated_gateway_ring`
+# measured 14 s), so a 300 s period gives headroom on contended CI runners.
+[[profile.ci.overrides]]
+filter = "test(native_gateway_version_probes_at_short_interval_bound_evictions) | test(gateway_version_probes_do_not_promote_into_unsaturated_gateway_ring)"
+slow-timeout = { period = "300s", terminate-after = 2 }
+retries = 0
 # #6138 the QUIC data ramp over a 26 h virtual day: 772 s alone on nova and
 # 1536 s beside other simulations, against the profile's 1800 s cap. The
 # nightly step runs one test at a time, but give it room.

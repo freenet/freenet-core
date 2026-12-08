@@ -76,7 +76,7 @@ Within ~30–60 minutes you should see:
 3. A `vX.Y.Z` git tag pushed on the release commit and a **draft** GitHub
    release created, which triggers `Build and Cross-Compile`.
 4. Cross-compile builds Linux musl + macOS (Intel + arm64) + Windows
-   (Authenticode-signed) + signed DMG and attaches all 14 artifacts to the
+   (Authenticode-signed) + signed DMG and attaches all 16 artifacts to the
    draft release.
 5. Still inside that job, in this order: **Gate A** (the blocking auto-update
    pre-flight, see "Release gates" below) → `freenet` and `fdev` published to
@@ -106,7 +106,7 @@ published.
 | `MATRIX_ACCESS_TOKEN` | release-announce.yml | Matrix job warns + skips. |
 | `RELEASE_AGENT_HMAC_NOVA` | gateway-update.yml, release-announce.yml | nova update + River announce fail (HTTP 401). |
 | `AZURE_CLIENT_ID`, `AZURE_TENANT_ID`, `AZURE_SUBSCRIPTION_ID` | cross-compile.yml `build-x86_64-windows` (Authenticode signing) | **Does NOT degrade gracefully — this one fails the release.** See "Windows code signing" below. |
-| `FREENET_RELEASE_SIGNING_KEY` | cross-compile.yml (`Sign SHA256SUMS.txt`) | **Fails the release** in `attach-to-release`, while it is still a draft. Clients (`REQUIRE_RELEASE_SIGNATURE = true`), Docker image builds, and gateway rollouts require a verified manifest signature and refuse an unsigned or mis-signed release. `scripts/install.sh` requires a 64-byte `SHA256SUMS.txt.sig` and verifies it with OpenSSL >= 3.0 (warning when OpenSSL >= 3.0 is unavailable, such as stock macOS LibreSSL); `scripts/install.ps1` requires a 64-byte `SHA256SUMS.txt.sig`, verifies it when OpenSSL >= 3.0 is on `PATH`, and verifies Windows Authenticode signatures. PEM-encoded ed25519 private key. Its public half has eight in-repo copies that must all change on rotation: `update.rs` `FREENET_RELEASE_PUBKEY` (the node's updater), the Ed25519 entry of `crates/core/src/bin/commands/update/release-keys/release-keyset.bin` (re-derive it and re-sign `release-keys/fixture/release` through the `verify-signing-key` job; see "Hybrid release signing" below), `docker/freenet-node/release-signing-key.der` and `docker/freenet-gateway/release-signing-key.der` (image builds), `RELEASE_PUBKEY_HEX` in `scripts/gateway-auto-update.sh` (gateway rollouts), `RELEASE_PUBKEY_HEX` in `scripts/install.sh` (Unix installer), `$releasePubkeyHex` in `scripts/install.ps1` (Windows installer), and `EXPECTED_PUBKEY_HEX` in `.github/workflows/cross-compile.yml` (dry-run verification); also sync the mirrored copies of `install.sh` and `install.ps1` in `freenet/web` (`hugo-site/static/`). Tests fail if the in-repo copies drift. |
+| `FREENET_RELEASE_SIGNING_KEY` | cross-compile.yml (`Sign SHA256SUMS.txt`) | **Fails the release** in `attach-to-release`, while it is still a draft. Clients (`REQUIRE_RELEASE_SIGNATURE = true`), Docker image builds, and gateway rollouts require a verified manifest signature and refuse an unsigned or mis-signed release. `scripts/install.sh` requires a 64-byte `SHA256SUMS.txt.sig` and verifies it with OpenSSL >= 3.0 (warning when OpenSSL >= 3.0 is unavailable, such as stock macOS LibreSSL); `scripts/install.ps1` requires a 64-byte `SHA256SUMS.txt.sig`, verifies it when OpenSSL >= 3.0 is on `PATH`, and verifies Windows Authenticode signatures. PEM-encoded ed25519 private key. Its public half has eight in-repo copies that must all change on rotation: `update.rs` `FREENET_RELEASE_PUBKEY` (the node's updater), the Ed25519 entry of `crates/core/src/bin/commands/update/release-keys/release-keyset.bin` (re-derive it and re-sign `release-keys/fixture/release` through the `verify-signing-key` job; see "Hybrid release signing" below), `docker/freenet-node/release-signing-key.der` (image builds and `.github/workflows/install-e2e.yml`) and `docker/freenet-gateway/release-signing-key.der` (image builds), `RELEASE_PUBKEY_HEX` in `scripts/gateway-auto-update.sh` (gateway rollouts), `RELEASE_PUBKEY_HEX` in `scripts/install.sh` (Unix installer), `$releasePubkeyHex` in `scripts/install.ps1` (Windows installer), and `EXPECTED_PUBKEY_HEX` in `.github/workflows/cross-compile.yml` (dry-run verification); also sync the mirrored copies of `install.sh` and `install.ps1` in `freenet/web` (`hugo-site/static/`). Tests fail if the in-repo copies drift. |
 
 To validate `FREENET_RELEASE_SIGNING_KEY` without cutting a release, run the
 `Build and Cross-Compile` workflow via `workflow_dispatch`: its
@@ -292,9 +292,11 @@ publish or Gate B run for it.
       explains).
 
 **What losing the Ed25519 release key means.** Without it there is no
-`SHA256SUMS.txt.sig`, and everything that verifies only `.sig` cannot install
-the release: nodes older than #6564, `scripts/install.sh`, `scripts/install.ps1`,
-`scripts/gateway-auto-update.sh` and the Docker image builds. Those need a new
+`SHA256SUMS.txt.sig`, and everything that verifies `.sig` fails closed:
+nodes older than #6564, `scripts/install.sh`, `scripts/install.ps1`,
+`scripts/gateway-auto-update.sh`, the Docker image builds, and
+`.github/workflows/install-e2e.yml` (which also passes `--expect release` to
+`verify-release`). Those need a new
 Ed25519 key (all the copies in the table above) and, for old nodes, a manual
 reinstall. Nodes since #6564 keep auto-updating through the recovery key set.
 
@@ -1117,7 +1119,7 @@ gh workflow run release.yml
             └─→ gh release create --draft (release exists but draft)
     cross-compile.yml: matrix builds + DMG sign/notarize
     cross-compile.yml: attach-to-release
-            └─→ uploads 14 artifacts
+            └─→ uploads 16 artifacts
             └─→ Gate A: auto-update pre-flight   ← BLOCKING
             └─→ cargo publish freenet            ← IRREVERSIBLE, and the first
             └─→ cargo publish fdev                 irreversible step in the run
@@ -1989,6 +1991,72 @@ Gate A does not have the case-2 failure mode: it runs a binary built from the
 same tree as the canary, so a reword there is self-consistent. Gate B is the
 only place an OLDER binary's log is read.
 
+## Cold-install E2E verification (macOS & Windows)
+
+`.github/workflows/install-e2e.yml` is a standing manual (`workflow_dispatch`)
+check that exercises the public cold-install paths on fresh `macos-latest` and
+`windows-latest` runners:
+
+- **macOS (`macos-install-e2e`)**: resolves `latest` once (or uses the pinned
+  tag) and downloads `Freenet.dmg` plus `SHA256SUMS.txt`, `.sig`, and `.sigset`
+  from GitHub Releases; verifies the Ed25519 manifest signature fail-closed with
+  OpenSSL 3+, the DMG SHA-256, Apple notarization (`xcrun stapler validate`) on
+  both the DMG and `Freenet.app`, `codesign --verify --deep --strict` pinned to
+  Team ID `R55ZESJCXG` with hardened runtime, Gatekeeper `Notarized Developer
+  ID` (`spctl`), universal `x86_64` + `arm64` binaries (`freenet-bin` and
+  `fdev`), hybrid `.sigset` via `freenet-bin verify-release --expect release`,
+  and exact `--version` match; boots a cold node twice with clean `HOME` and
+  `--disable-auto-update`, asserting live network connectivity, River HTTP 200
+  fetch, clean `SIGTERM` exit 0, and Peer ID persistence; runs
+  `https://freenet.org/install.sh` with `FREENET_NO_SERVICE=1` asserting Ed25519
+  verification and version match; and verifies the River desktop DMG (manifest
+  expiry when `latest`, SHA-256, notarization on DMG and `River.app`, pinned
+  `codesign` + Gatekeeper, and exact `river --version`).
+- **Windows (`windows-install-e2e`)**: resolves `latest` once (or uses the
+  pinned tag) and downloads `freenet.exe` plus `SHA256SUMS.txt`, `.sig`, and
+  `.sigset`; verifies Ed25519 `.sig` fail-closed with OpenSSL 3+, SHA-256,
+  Authenticode (`Valid`, RFC3161 timestamp, `CN=Freenet Project Inc` +
+  `O=Freenet Project Inc`), hybrid `.sigset` via `freenet.exe verify-release
+  --expect release`, and exact `--version` match; boots a cold node twice with isolated `--data-dir` and
+  `--config-dir` (plus `--disable-auto-update`) to confirm isolated state
+  creation, live network connectivity, River HTTP 200 fetch, and Peer ID
+  persistence; runs `https://freenet.org/install.ps1` under stock Windows
+  PowerShell 5.1 (`powershell.exe`, asserting Ed25519 verification and version
+  match) plus `freenet.exe service install`, HKCU Run registry + `service status`
+  registration checks, and `service uninstall --keep-data` cleanup; and verifies
+  the River desktop Windows installer and zip (SHA-256 against `SHA256SUMS.txt`,
+  plus manifest expiry and `windows-x86_64` zip hash cross-check when
+  `river_desktop_version=latest`, Authenticode `CN` + `O` on both the installer
+  and `river.exe`, strict zip allowlist + clean isolated execution, and exact
+  `river.exe --version`).
+
+Independent steps (`M2`/`M3` and `W2`/`W3`) use `if: ${{ !cancelled() }}` so
+diagnostics from every installer path are collected in a single run while still
+failing the job if any step fails. A failure isolated to `M3` or `W3` points to
+a River desktop artifact or `freenet.org` manifest issue rather than
+`freenet-core`.
+
+Run it before cutting a release to confirm the live public install paths and
+hosted web installers are healthy, and again right after a release publishes to
+verify the new `vX.Y.Z` artifacts end-to-end:
+
+```bash
+# Pre-release baseline against the current published latest release and live River manifest:
+gh workflow run install-e2e.yml --repo freenet/freenet-core --ref main
+
+# Post-release verification pinned to a specific published Freenet tag (v0.2.172+):
+gh workflow run install-e2e.yml --repo freenet/freenet-core --ref main \
+    --field freenet_release_tag=vX.Y.Z
+
+# Optional: pin a specific River desktop version instead of resolving from freenet.org:
+gh workflow run install-e2e.yml --repo freenet/freenet-core --ref main \
+    --field freenet_release_tag=vX.Y.Z \
+    --field river_desktop_version=0.1.8
+```
+
+This workflow downloads public GitHub Release URLs and live `https://freenet.org`
+installers, so it only tests published releases (not unpublished drafts).
+
 ## Post-release verification
 
 After the cascade completes, do these checks (or use the `freenet-release`
@@ -1996,7 +2064,7 @@ verification skill if you have it):
 
 1. <https://crates.io/crates/freenet> shows the new version.
 2. <https://github.com/freenet/freenet-core/releases/tag/vX.Y.Z> is
-   published (not draft) with 14 assets.
+   published (not draft) with 16 assets.
 3. `curl https://nova.locut.us/release-agent/version` returns the new version,
    and `systemctl is-active freenet-gateway freenet-gateway-2` on nova reports
    both units `active`. These are separate checks: the first confirms the
@@ -2014,6 +2082,9 @@ verification skill if you have it):
    it is red, read the job log before concluding anything: a red job can mean
    the fleet is stranded OR that the run was environmental (exit 75, quiet ⚠️
    Matrix message, re-run it). See "If Gate B fails" above.
+7. Run the standing cold-install check against the new tag
+   (`gh workflow run install-e2e.yml --repo freenet/freenet-core --ref main --field freenet_release_tag=vX.Y.Z`)
+   and confirm both `macOS cold install E2E` and `Windows cold install E2E` pass.
 
 [PR #4135]: https://github.com/freenet/freenet-core/pull/4135
 [river#241]: https://github.com/freenet/river/issues/241

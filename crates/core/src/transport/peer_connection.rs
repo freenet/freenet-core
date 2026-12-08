@@ -1828,7 +1828,9 @@ impl<S: super::Socket, T: TimeSource> PeerConnection<S, T> {
                             match self.remote_conn.transport_secret_key.decrypt(packet_data.data()) {
                                 Ok(_decrypted_intro) => {
                                     // Authenticated by asymmetric decryption (peer
-                                    // restart-detection path). Meter as a normal
+                                    // restart-detection path; success means the
+                                    // sender encrypted to our public key, it does
+                                    // not identify the sender). Meter as a normal
                                     // received packet — bytes still represent real
                                     // authenticated traffic on the wire (#3999).
                                     super::TRANSPORT_METRICS.record_packet_received(
