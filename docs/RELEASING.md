@@ -76,7 +76,7 @@ Within ~30–60 minutes you should see:
 3. A `vX.Y.Z` git tag pushed on the release commit and a **draft** GitHub
    release created, which triggers `Build and Cross-Compile`.
 4. Cross-compile builds Linux musl + macOS (Intel + arm64) + Windows
-   (Authenticode-signed) + signed DMG and attaches all 14 artifacts to the
+   (Authenticode-signed) + signed DMG and attaches all 16 artifacts to the
    draft release.
 5. Still inside that job, in this order: **Gate A** (the blocking auto-update
    pre-flight, see "Release gates" below) → `freenet` and `fdev` published to
@@ -106,7 +106,7 @@ published.
 | `MATRIX_ACCESS_TOKEN` | release-announce.yml | Matrix job warns + skips. |
 | `RELEASE_AGENT_HMAC_NOVA` | gateway-update.yml, release-announce.yml | nova update + River announce fail (HTTP 401). |
 | `AZURE_CLIENT_ID`, `AZURE_TENANT_ID`, `AZURE_SUBSCRIPTION_ID` | cross-compile.yml `build-x86_64-windows` (Authenticode signing) | **Does NOT degrade gracefully — this one fails the release.** See "Windows code signing" below. |
-| `FREENET_RELEASE_SIGNING_KEY` | cross-compile.yml (`Sign SHA256SUMS.txt`) | **Fails the release** in `attach-to-release`, while it is still a draft. Clients (`REQUIRE_RELEASE_SIGNATURE = true`), Docker image builds, and gateway rollouts require a verified manifest signature and refuse an unsigned or mis-signed release. `scripts/install.sh` requires a 64-byte `SHA256SUMS.txt.sig` and verifies it with OpenSSL >= 3.0 (warning when OpenSSL >= 3.0 is unavailable, such as stock macOS LibreSSL); `scripts/install.ps1` requires a 64-byte `SHA256SUMS.txt.sig`, verifies it when OpenSSL >= 3.0 is on `PATH`, and verifies Windows Authenticode signatures. PEM-encoded ed25519 private key. Its public half has eight in-repo copies that must all change on rotation: `update.rs` `FREENET_RELEASE_PUBKEY` (the node's updater), the Ed25519 entry of `crates/core/src/bin/commands/update/release-keys/release-keyset.bin` (re-derive it and re-sign `release-keys/fixture/release` through the `verify-signing-key` job; see "Hybrid release signing" below), `docker/freenet-node/release-signing-key.der` and `docker/freenet-gateway/release-signing-key.der` (image builds), `RELEASE_PUBKEY_HEX` in `scripts/gateway-auto-update.sh` (gateway rollouts), `RELEASE_PUBKEY_HEX` in `scripts/install.sh` (Unix installer), `$releasePubkeyHex` in `scripts/install.ps1` (Windows installer), and `EXPECTED_PUBKEY_HEX` in `.github/workflows/cross-compile.yml` (dry-run verification); also sync the mirrored copies of `install.sh` and `install.ps1` in `freenet/web` (`hugo-site/static/`). Tests fail if the in-repo copies drift. |
+| `FREENET_RELEASE_SIGNING_KEY` | cross-compile.yml (`Sign SHA256SUMS.txt`) | **Fails the release** in `attach-to-release`, while it is still a draft. Clients (`REQUIRE_RELEASE_SIGNATURE = true`), Docker image builds, and gateway rollouts require a verified manifest signature and refuse an unsigned or mis-signed release. `scripts/install.sh` requires a 64-byte `SHA256SUMS.txt.sig` and verifies it with OpenSSL >= 3.0 (warning when OpenSSL >= 3.0 is unavailable, such as stock macOS LibreSSL); `scripts/install.ps1` requires a 64-byte `SHA256SUMS.txt.sig`, verifies it when OpenSSL >= 3.0 is on `PATH`, and verifies Windows Authenticode signatures. PEM-encoded ed25519 private key. Its public half has eight in-repo copies that must all change on rotation: `update.rs` `FREENET_RELEASE_PUBKEY` (the node's updater), the Ed25519 entry of `crates/core/src/bin/commands/update/release-keys/release-keyset.bin` (re-derive it and re-sign `release-keys/fixture/release` through the `verify-signing-key` job; see "Hybrid release signing" below), `docker/freenet-node/release-signing-key.der` (image builds and `.github/workflows/install-e2e.yml`) and `docker/freenet-gateway/release-signing-key.der` (image builds), `RELEASE_PUBKEY_HEX` in `scripts/gateway-auto-update.sh` (gateway rollouts), `RELEASE_PUBKEY_HEX` in `scripts/install.sh` (Unix installer), `$releasePubkeyHex` in `scripts/install.ps1` (Windows installer), and `EXPECTED_PUBKEY_HEX` in `.github/workflows/cross-compile.yml` (dry-run verification); also sync the mirrored copies of `install.sh` and `install.ps1` in `freenet/web` (`hugo-site/static/`). Tests fail if the in-repo copies drift. |
 
 To validate `FREENET_RELEASE_SIGNING_KEY` without cutting a release, run the
 `Build and Cross-Compile` workflow via `workflow_dispatch`: its
@@ -1117,7 +1117,7 @@ gh workflow run release.yml
             └─→ gh release create --draft (release exists but draft)
     cross-compile.yml: matrix builds + DMG sign/notarize
     cross-compile.yml: attach-to-release
-            └─→ uploads 14 artifacts
+            └─→ uploads 16 artifacts
             └─→ Gate A: auto-update pre-flight   ← BLOCKING
             └─→ cargo publish freenet            ← IRREVERSIBLE, and the first
             └─→ cargo publish fdev                 irreversible step in the run
@@ -1995,26 +1995,41 @@ only place an OLDER binary's log is read.
 check that exercises the public cold-install paths on fresh `macos-latest` and
 `windows-latest` runners:
 
-- **macOS (`macos-install-e2e`)**: downloads `Freenet.dmg` plus `SHA256SUMS.txt`,
-  `.sig`, and `.sigset` from GitHub Releases; verifies the Ed25519 manifest
-  signature with OpenSSL 3+, the DMG SHA-256, Apple notarization (`xcrun stapler
-  validate`), `codesign --verify --deep --strict`, Gatekeeper (`spctl`), and the
-  hybrid `.sigset` via `freenet-bin verify-release`; boots a cold node from a
-  clean `HOME`, waits for live network connectivity, fetches River over HTTP,
-  and verifies Peer ID persistence across a clean `SIGTERM` restart; runs
-  `https://freenet.org/install.sh` with `FREENET_NO_SERVICE=1`; and verifies the
-  River desktop DMG (SHA-256, notarization, codesign, Gatekeeper, `--version`).
-- **Windows (`windows-install-e2e`)**: downloads `freenet.exe` plus
-  `SHA256SUMS.txt`, `.sig`, and `.sigset`; verifies SHA-256, Authenticode
-  (`Valid`, RFC3161 timestamp, `CN=Freenet Project Inc`), `.sig` (when OpenSSL
-  3+ is present), and hybrid `.sigset` via `freenet.exe verify-release`; boots a
-  cold node twice with isolated `LOCALAPPDATA`/`APPDATA` to confirm live network
-  connectivity, River HTTP fetch, and Peer ID persistence; runs
-  `https://freenet.org/install.ps1` plus `freenet.exe service install`,
-  `service status`, and `service uninstall`; and verifies the River desktop
-  Windows installer and zip (SHA-256 against `SHA256SUMS.txt` and
-  `https://freenet.org/river/update/stable/manifest.json`, Authenticode on both
-  the installer and `river.exe`, and `river.exe --version`).
+- **macOS (`macos-install-e2e`)**: resolves `latest` once (or uses the pinned
+  tag) and downloads `Freenet.dmg` plus `SHA256SUMS.txt`, `.sig`, and `.sigset`
+  from GitHub Releases; verifies the Ed25519 manifest signature fail-closed with
+  OpenSSL 3+, the DMG SHA-256, Apple notarization (`xcrun stapler validate`) on
+  both the DMG and `Freenet.app`, `codesign --verify --deep --strict` pinned to
+  Team ID `R55ZESJCXG` with hardened runtime, Gatekeeper `Notarized Developer
+  ID` (`spctl`), universal `x86_64` + `arm64` binaries (`freenet-bin` and
+  `fdev`), hybrid `.sigset` via `freenet-bin verify-release --expect release`,
+  and exact `--version` match; boots a cold node twice with clean `HOME` and
+  `--disable-auto-update`, asserting live network connectivity, River HTTP 200
+  fetch, clean `SIGTERM` exit 0, and Peer ID persistence; runs
+  `https://freenet.org/install.sh` with `FREENET_NO_SERVICE=1` asserting Ed25519
+  verification and version match; and verifies the River desktop DMG (manifest
+  expiry when `latest`, SHA-256, notarization on DMG and `River.app`, pinned
+  `codesign` + Gatekeeper, and exact `river --version`).
+- **Windows (`windows-install-e2e`)**: resolves `latest` once (or uses the
+  pinned tag) and downloads `freenet.exe` plus `SHA256SUMS.txt`, `.sig`, and
+  `.sigset`; verifies Ed25519 `.sig` fail-closed with OpenSSL 3+, SHA-256,
+  Authenticode (`Valid`, RFC3161 timestamp, `CN=Freenet Project Inc`), hybrid
+  `.sigset` via `freenet.exe verify-release --expect release`, and exact
+  `--version` match; boots a cold node twice with isolated `--data-dir` and
+  `--config-dir` (plus `--disable-auto-update`) to confirm isolated state
+  creation, live network connectivity, River HTTP 200 fetch, and Peer ID
+  persistence; runs `https://freenet.org/install.ps1` (asserting Ed25519
+  verification and version match) plus `freenet.exe service install`, HKCU Run
+  registry + `service status` registration checks, and `service uninstall`
+  cleanup; and verifies the River desktop Windows installer and zip (SHA-256
+  against `SHA256SUMS.txt`, plus manifest expiry and `windows-x86_64` zip hash
+  cross-check when `river_desktop_version=latest`, Authenticode on both the
+  installer and `river.exe`, clean isolated execution, and exact `river.exe
+  --version`).
+
+Independent steps (`M2`/`M3` and `W2`/`W3`) use `if: ${{ !cancelled() }}` so
+diagnostics from every installer path are collected in a single run while still
+failing the job if any step fails.
 
 Run it before cutting a release to confirm the live public install paths and
 hosted web installers are healthy, and again right after a release publishes to
@@ -2044,7 +2059,7 @@ verification skill if you have it):
 
 1. <https://crates.io/crates/freenet> shows the new version.
 2. <https://github.com/freenet/freenet-core/releases/tag/vX.Y.Z> is
-   published (not draft) with 14 assets.
+   published (not draft) with 16 assets.
 3. `curl https://nova.locut.us/release-agent/version` returns the new version,
    and `systemctl is-active freenet-gateway freenet-gateway-2` on nova reports
    both units `active`. These are separate checks: the first confirms the
