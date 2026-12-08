@@ -149,7 +149,9 @@ pub(crate) const SHRINK_PACE_MIN_FREE_DISK_BYTES: u64 = 1024 * 1024 * 1024;
 pub(crate) const WRITE_ADMISSION_HEADROOM_BYTES: u64 = 64 * 1024 * 1024;
 
 // A paced shrink converges under a constant writer only while the admission
-// headroom re-based at each recompute is smaller than the step shed per sweep.
+// headroom re-based at each recompute is smaller than the step shed per sweep,
+// and the shed bytes have been deleted by then (see the admission comment in
+// `recompute_effective_budget` for when deletion lags).
 const _: () = assert!(WRITE_ADMISSION_HEADROOM_BYTES < SHRINK_PACE_MIN_STEP_BYTES);
 
 /// The state budget to install this sweep: `target`, raised so that at most
