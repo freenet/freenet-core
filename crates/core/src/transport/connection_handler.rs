@@ -1116,10 +1116,10 @@ pub(in crate::transport) fn gateway_quic_restart(
     })
 }
 
-/// Assemble the handle from the UDP transport's parts. Outbound connect and
-/// expected-inbound registration share one expected-IP set: the tracker is a
-/// view of the connector's set. With `restart`, the listener also ends when
-/// the gateway should restart to restore QUIC ([`listener_liveness`]).
+/// Assemble the handle from the UDP transport's parts: the outbound handler
+/// is the connector and the inbound handler the acceptor. With `restart`, the
+/// listener also ends when the gateway should restart to restore QUIC
+/// ([`listener_liveness`]).
 pub(crate) fn udp_transport_handle<S: Socket>(
     outbound: OutboundConnectionHandler<S>,
     inbound: InboundConnectionHandler<S>,
@@ -1785,7 +1785,7 @@ impl<S: Socket> super::OutboundConnector for OutboundConnectionHandler<S> {
         origin: NatAttemptOrigin,
     ) -> Pin<Box<dyn Future<Output = super::PendingConnection> + Send + '_>> {
         // The inherent `connect` takes `&mut self` but mutates nothing; a
-        // clone shares the queue and the expected-IP set.
+        // clone shares the send queue.
         let mut handler = self.clone();
         Box::pin(async move {
             let pending = OutboundConnectionHandler::<S>::connect_with_origin(

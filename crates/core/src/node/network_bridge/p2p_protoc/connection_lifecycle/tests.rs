@@ -8469,7 +8469,7 @@ fn joiners_behind_one_address_recover_from_saturation(
             let run = join_behind_one_address(name, seed, 24, 8, 10, unmarked, joined_within);
             assert!(
                 run.evicted > 0,
-                "[{name} seed {seed}] the budget was never reached; the run would be vacuous"
+                "[{name} seed {seed}] the gateway's transient budget was never reached (no eviction)"
             );
             let Some(joined_after) = run.joined_after else {
                 panic!(
