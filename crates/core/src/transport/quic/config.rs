@@ -384,12 +384,11 @@ pub(crate) const QUIC_ACK_WAIT_BYTES: usize = 384;
 /// | ACK-only tail ([`QUIC_ACK_TAIL_BYTES`]) | 245,760 |
 /// | receive side at the initial window: unread credit and the staging cap (`budget::receive_charge` of [`INITIAL_RECEIVE_WINDOW_BYTES`]) | 49,152 |
 /// | acknowledgement waits, (`path::ACK_WAITS_WITHOUT_PERMIT` + [`STREAMED_SEND_LIMIT`]) x [`QUIC_ACK_WAIT_BYTES`] | 43,008 |
-/// | FloorGate's state, on a connection `quic-floor-gate-percent` selects (`recycle::floor_gate::FLOOR_GATE_STATE_BYTES`) | 268,288 |
-/// | **total** | **1,220,608 (1,192 KiB)** |
+/// | **total** | **952,320 (930 KiB)** |
 ///
-/// FloorGate's state is charged to every connection, selected or not: which
-/// connections it runs on follows a hash, so the share is not a bound, and at
-/// `quic-floor-gate-percent = 100` every connection holds it.
+/// FloorGate's state is not in this charge: it is held only by the
+/// connections that run FloorGate, at most the node's pool of slots, which is
+/// paid for out of the buffer budget ([`quic_window_budget_for`]).
 ///
 /// A data path's receive side at its own window is in its buffer-budget
 /// charge (`budget`); this term covers every connection, a shadow path
@@ -413,8 +412,7 @@ pub(crate) const QUIC_CONNECTION_CHARGE_BYTES: usize = QUIC_CONNECTION_FIXED_BYT
     + super::recycle::SEND_ABORT_LIMIT as usize * QUIC_STOPPED_ENTRY_BYTES
     + QUIC_ACK_TAIL_BYTES
     + super::budget::receive_charge(INITIAL_RECEIVE_WINDOW_BYTES) as usize
-    + (super::path::ACK_WAITS_WITHOUT_PERMIT + STREAMED_SEND_LIMIT as usize) * QUIC_ACK_WAIT_BYTES
-    + super::recycle::floor_gate::FLOOR_GATE_STATE_BYTES;
+    + (super::path::ACK_WAITS_WITHOUT_PERMIT + STREAMED_SEND_LIMIT as usize) * QUIC_ACK_WAIT_BYTES;
 
 /// What one shadow path (no data, `QuicPathLimits::SHADOW`) may hold, from what
 /// it GRANTS the peer, not from what an honest peer sends: the fixed state and
@@ -496,6 +494,31 @@ pub(crate) fn quic_buffer_budget_for(memory_limit: usize) -> usize {
     memory_limit / QUIC_BUFFER_BUDGET_DIVISOR
 }
 
+/// The FloorGate slots of a node with `memory_limit` bytes that selects
+/// `floor_percent` of its connections (`recycle::floor_gate::floor_slots_for`
+/// at [`quic_connection_cap`]): how many connections may run FloorGate at
+/// once.
+pub(crate) fn quic_floor_slots(memory_limit: usize, floor_percent: u8) -> usize {
+    super::recycle::floor_gate::floor_slots_for(quic_connection_cap(memory_limit), floor_percent)
+}
+
+/// What the FloorGate slots of [`quic_floor_slots`] may hold:
+/// `recycle::floor_gate::FLOOR_GATE_STATE_BYTES` each.
+pub(crate) fn quic_floor_pool_bytes(memory_limit: usize, floor_percent: u8) -> usize {
+    quic_floor_slots(memory_limit, floor_percent)
+        .saturating_mul(super::recycle::floor_gate::FLOOR_GATE_STATE_BYTES)
+}
+
+/// The part of the buffer budget ([`quic_buffer_budget_for`]) the data
+/// paths' windows grow into: the budget less the FloorGate pool
+/// ([`quic_floor_pool_bytes`]), which is paid for out of it. The node's QUIC
+/// memory bound is unchanged by FloorGate, and at `quic-floor-gate-percent`
+/// 0 nothing is taken.
+pub(crate) fn quic_window_budget_for(memory_limit: usize, floor_percent: u8) -> usize {
+    quic_buffer_budget_for(memory_limit)
+        .saturating_sub(quic_floor_pool_bytes(memory_limit, floor_percent))
+}
+
 /// The share of the node's memory QUIC may hold at [`quic_connection_cap`]
 /// connections, as a divisor: one eighth. Checked against the room the
 /// caches and the hosting budget leave
@@ -508,8 +531,8 @@ pub(crate) const QUIC_MEMORY_DIVISOR: usize = 8;
 /// ([`quic_buffer_budget_for`]), over the fixed charge plus the floor grant
 /// (`budget::floor_grant`) of one data path. Every connection is counted as a
 /// data path, which is what each becomes once all pairs carry data; a shadow
-/// path costs less (`QUIC_SHADOW_CONNECTION_CHARGE_BYTES`). 40 at 1 GiB, 69 at 2 GiB, 139 at
-/// 4 GiB, 278 at 8 GiB. It
+/// path costs less (`QUIC_SHADOW_CONNECTION_CHARGE_BYTES`). 48 at 1 GiB, 80 at 2 GiB, 161 at
+/// 4 GiB, 323 at 8 GiB. It
 /// is not monotonic across 2 GiB: the floor window doubles at
 /// `budget::SMALL_HOST_MEMORY`, so just under 2 GiB it is about 96. The node's
 /// connection limit is lowered to it while this node may carry QUIC data

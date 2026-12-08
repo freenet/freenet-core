@@ -667,6 +667,175 @@ fn handshake_and_one_mib_stream_on_virtual_time() {
     })
 }
 
+/// The congestion controller a connection runs, by its telemetry name.
+fn controller_of(conn: &QuicConnection) -> &'static str {
+    conn.inner()
+        .congestion_state()
+        .into_any()
+        .downcast::<super::recycle::CappedCubic>()
+        .expect("the acknowledgement-counting controller")
+        .controller_name()
+}
+
+/// [`settings`] with `quic-floor-gate-percent` at `percent`.
+fn floor_settings(percent: u8) -> QuicSettings {
+    QuicSettings {
+        floor_gate_percent: percent,
+        ..settings()
+    }
+}
+
+/// `quic-floor-gate-percent` chooses the controller on both ends of an
+/// upgrade connection: at 100 the client's `connect` and the server's
+/// accept both run FloorGate, at 0 both run the loss gate.
+#[test]
+fn the_floor_gate_percent_chooses_the_controller_on_connect_and_accept() {
+    bounded(|| async move {
+        for (percent, name) in [(100u8, "cubic_floor"), (0, "cubic_gate")] {
+            let _seed = GlobalRng::seed_guard(SEED);
+            let net = crate::transport::test_net::subnet();
+            let pair = pair_with(
+                &format!("quic-floor-choice-{percent}"),
+                net.addr(1),
+                net.addr(2),
+                None,
+                floor_settings(percent),
+            )
+            .await;
+            let (received, client, server) = pair
+                .transfer(payload(64 * 1024), Duration::from_secs(60))
+                .await;
+            assert_eq!(received.len(), 64 * 1024);
+            assert_eq!(controller_of(&client), name, "connect at {percent}%");
+            assert_eq!(controller_of(&server), name, "accept at {percent}%");
+        }
+    })
+}
+
+/// The same on a native connection: the dialler's native transport and the
+/// native waiter's accept follow the percent.
+#[test]
+fn the_floor_gate_percent_chooses_the_controller_on_a_native_connection() {
+    bounded(|| async move {
+        for (percent, name) in [(100u8, "cubic_floor"), (0, "cubic_gate")] {
+            let _seed = GlobalRng::seed_guard(SEED);
+            let net = crate::transport::test_net::subnet();
+            let pair = pair_with(
+                &format!("quic-floor-native-{percent}"),
+                net.addr(1),
+                net.addr(2),
+                None,
+                floor_settings(percent),
+            )
+            .await;
+            let _permit = pair
+                .b
+                .allow_native_peer_for_test(pair.a_addr, pair.a_keys.public())
+                .expect("room");
+            let (a, b, b_addr, b_key) = (
+                pair.a.clone(),
+                pair.b.clone(),
+                pair.b_addr,
+                pair.b_keys.public().clone(),
+            );
+            let (client, server) = drive(&pair.time, Duration::from_secs(60), async move {
+                tokio::join!(a.dial_native_for_test(b_addr, &b_key), async {
+                    let attempt = b.accept().await.expect("an attempt");
+                    assert!(attempt.is_native());
+                    attempt.establish().await
+                })
+            })
+            .await;
+            let (client, server) = (client.expect("client"), server.expect("server"));
+            assert_eq!(controller_of(&client), name, "native dial at {percent}%");
+            assert_eq!(controller_of(&server), name, "native accept at {percent}%");
+            // The native dial takes the native FloorGate transport (its own
+            // initial RTT), not the upgrade one, when selected.
+            let core: &EndpointCore = &pair.a;
+            let chosen = core.transport_for(pair.b_addr, &core.native_transport, true);
+            let expected = if percent == 100 {
+                &core.floor.native_transport
+            } else {
+                &core.native_transport
+            };
+            assert!(
+                Arc::ptr_eq(&chosen, expected),
+                "native transport at {percent}%"
+            );
+            let upgrade = core.transport_for(pair.b_addr, &core.transport, false);
+            assert!(!Arc::ptr_eq(&upgrade, &chosen), "upgrade and native differ");
+        }
+    })
+}
+
+/// A gateway's admitted joiner runs the controller the gateway's percent
+/// chooses: the joiner's server config is cloned from the admission config
+/// and must take the FloorGate transport when selected.
+#[test]
+fn the_floor_gate_percent_chooses_the_controller_of_a_gateway_joiner() {
+    bounded(|| async move {
+        for (percent, name) in [(100u8, "cubic_floor"), (0, "cubic_gate")] {
+            let _seed = GlobalRng::seed_guard(SEED);
+            let net = crate::transport::test_net::subnet();
+            let pair = pair_with(
+                &format!("quic-floor-joiner-{percent}"),
+                net.addr(1),
+                net.addr(2),
+                None,
+                floor_settings(percent),
+            )
+            .await;
+            assert!(enable_admission(&pair.b, pair.time.clone()));
+            let (dialled, joined) = native_dial_to_gateway(
+                &pair.time,
+                &pair.a,
+                &pair.b,
+                pair.b_addr,
+                pair.b_keys.public(),
+                Duration::from_secs(30),
+            )
+            .await;
+            let _client = dialled.expect("the client connects");
+            let server = joined
+                .expect("an admitted joiner")
+                .expect("the handshake proves a key");
+            assert_eq!(controller_of(&server), name, "joiner at {percent}%");
+        }
+    })
+}
+
+/// A selected connection that finds the node's FloorGate pool empty runs
+/// the loss gate, and the refusal is counted; the other end, with its own
+/// pool, still runs FloorGate.
+#[test]
+fn a_selected_connection_with_no_free_slot_runs_the_loss_gate() {
+    bounded(|| async move {
+        let _seed = GlobalRng::seed_guard(SEED);
+        let net = crate::transport::test_net::subnet();
+        let pair = pair_with(
+            "quic-floor-pool-empty",
+            net.addr(1),
+            net.addr(2),
+            None,
+            floor_settings(100),
+        )
+        .await;
+        let pool = pair.a.floor.slots.clone();
+        assert_eq!(
+            pool.capacity(),
+            config::quic_floor_slots(settings().memory_limit, 100)
+        );
+        let held: Vec<_> = std::iter::from_fn(|| pool.try_take()).collect();
+        assert_eq!(held.len(), pool.capacity());
+        let refused = pool.refused();
+        let (_, client, server) = pair.transfer(payload(1024), Duration::from_secs(60)).await;
+        assert_eq!(controller_of(&client), "cubic_gate");
+        assert_eq!(pool.refused(), refused + 1);
+        assert_eq!(controller_of(&server), "cubic_floor");
+        drop(held);
+    })
+}
+
 /// A peer stays on the demux allow-set exactly as long as its QUIC
 /// connection: on both sides it is allowed while the connection is open and
 /// removed once the connection has ended, here by the client dropping its

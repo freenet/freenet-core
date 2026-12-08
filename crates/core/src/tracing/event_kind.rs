@@ -1882,7 +1882,8 @@ impl Default for QuicTransferSide {
 #[cfg_attr(test, derive(arbitrary::Arbitrary))]
 pub struct QuicSendDetail {
     /// The congestion controller: `cubic_gate` (`CappedCubic` around the
-    /// loss gate), `cubic` (`CappedCubic` around plain Cubic) or `other`.
+    /// loss gate), `cubic_floor` (around FloorGate), `cubic` (`CappedCubic`
+    /// around plain Cubic) or `other`.
     pub controller: String,
     /// Congestion window (after our cap) at the start, the lowest seen at an
     /// acknowledgement batch while the transfer ran, the batch-weighted mean,
@@ -1923,8 +1924,9 @@ pub struct QuicSendDetail {
     /// or FloorGate's counts as `floor_<label>` (`floor_excused`,
     /// `floor_passed`, ...). Empty for plain Cubic. Connection.
     pub gate_verdicts: Vec<(String, u64)>,
-    /// FloorGate's random-loss floor `p0` at its latest loss event, in parts
-    /// per million, read when the transfer ended. `None` unless the
+    /// FloorGate's random-loss floor `p0` as of its latest judged round or
+    /// loss event (rounds are judged about once per RTT while
+    /// acknowledgements arrive), in parts per million, read when the transfer ended. `None` unless the
     /// controller is FloorGate. Defaulted, so JSON from before it decodes.
     /// Connection.
     #[serde(default)]

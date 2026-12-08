@@ -31,6 +31,7 @@
 //! | `quic_streams_sampled_paths`, `quic_streams_open_ge_<n>`, `quic_streams_peak_max` | per path and period, the peak of inbound streams read at once: the paths sampled, those whose peak reached each level, and the highest peak |
 //! | `quic_gate_loss_<verdict>` | congestion events by the loss gate's verdict (`recycle::loss_gate`): passed to Cubic as `queue`, `share` (loss share above the ceiling), `persistent`, `ecn` (a congestion mark), `no_sample`, or `ignored` as random loss; summed over the node's paths up to each path's last tick. Over a path's life they sum to its `quic_congestion_events`; within one period they can differ by the events between the two reads of a tick |
 //! | `quic_floor_<label>` | FloorGate's decisions (`recycle::floor_gate`, on the connections `quic-floor-gate-percent` selects), summed over the node's paths up to each path's last tick: loss events `excused` in full, `partial`ly excused, `passed` with no budget left, `untouched` (persistent congestion, an ECN mark, a round no longer kept); `veto` (policer veto fired), `qcorr_cap` (the queue-correlation cap lowered the floor for a loss event); `empty_rounds` and `busy_rounds` judged. The first four sum to the FloorGate paths' `quic_congestion_events` over their lives |
+//! | `quic_floor_pool_full` | connections selected for FloorGate that found the node's pool of FloorGate slots (`floor_gate::FloorSlots`) full and ran the loss gate instead |
 //! | `quic_gate_ended_queue_<bucket>` | paths that ended in the period after at least 20 gate verdicts, by the share of them passed as `queue`: `lt_10pct`, `lt_50pct`, `ge_50pct`. A path whose losses mostly read as a queue runs as plain Cubic, whether the queue is real or jitter |
 //! | `quic_carried_dark_episode_<label>` | the same, for the episodes of paths that carried data when the episode ended: a subset of `quic_dark_episode_<label>`, counted by the same decision |
 //! | `quic_dark_episode_<label>` | dark episodes on QUIC paths (`recycle::AckWatch`: packets outstanding, nothing acknowledged and nothing heard) by how they ended: `recovered_lt_5s`, `lt_10s`, `lt_30s`, `lt_120s`, `recovered_ge_120s`, `unrecovered` (the path closed, or nothing was outstanding any more), `cap_held` (the egress cap held this side's sends, so darkness could no longer be told), `closed_at_window` (the dark-path rule closed a path that carries data and has no UDP session, a native path). A path that carries no data, and since 0.2.159 a data path with a UDP session (`recycle::DARK_CLOSES_WITH_UDP`), is never closed by that rule, so its episodes run to their end (a data path with a UDP session counts the close the rule would have made in `quic_stall_would_close_dark`); read at the watch's 2 s ticks |
@@ -642,6 +643,7 @@ pub(crate) struct QuicDataCounters {
     streams: Mutex<StreamsOpenCounts>,
     send_resets: AtomicU64,
     path_ms: AtomicU64,
+    floor_pool_full: AtomicU64,
     send_resets_reached: [AtomicU64; QUIC_SEND_RESET_LEVELS.len()],
     send_resets_path_max: AtomicU64,
     budget_bytes: AtomicU64,
@@ -689,6 +691,7 @@ impl QuicDataCounters {
             streams: Mutex::new(StreamsOpenCounts::default()),
             send_resets: zero(),
             path_ms: zero(),
+            floor_pool_full: zero(),
             send_resets_reached: std::array::from_fn(|_| zero()),
             send_resets_path_max: zero(),
             budget_bytes: zero(),
@@ -976,6 +979,12 @@ impl QuicDataCounters {
         }
     }
 
+    /// A connection selected for FloorGate found the slot pool full
+    /// (`floor_gate::FloorSlots::try_take`).
+    pub(crate) fn record_floor_pool_full(&self) {
+        self.floor_pool_full.fetch_add(1, Ordering::Relaxed);
+    }
+
     /// A path was up for `ms` more milliseconds (`recycle::PathReport`).
     pub(crate) fn record_path_time(&self, ms: u64) {
         self.path_ms.fetch_add(ms, Ordering::Relaxed);
@@ -1135,6 +1144,7 @@ impl QuicDataCounters {
             streams_open_max: streams.max,
             send_resets: get(&self.send_resets),
             path_ms: get(&self.path_ms),
+            floor_pool_full: get(&self.floor_pool_full),
             send_resets_reached: self.send_resets_reached.iter().map(get).collect(),
             send_resets_path_max: get(&self.send_resets_path_max),
             budget_bytes: self.budget_bytes.load(Ordering::Relaxed),
@@ -1241,6 +1251,10 @@ pub struct QuicDataSnapshot {
     pub streams_open_max: u32,
     pub send_resets: u64,
     pub path_ms: u64,
+    /// Connections selected for FloorGate that found the slot pool full.
+    /// Defaulted, so JSON from before it decodes.
+    #[serde(default)]
+    pub floor_pool_full: u64,
     /// By `QUIC_SEND_RESET_LEVELS`.
     pub send_resets_reached: Vec<u64>,
     pub send_resets_path_max: u64,
@@ -1358,6 +1372,7 @@ impl QuicDataSnapshot {
             streams_open_max,
             send_resets,
             path_ms,
+            floor_pool_full,
             send_resets_reached,
             send_resets_path_max,
             budget_bytes,
@@ -1583,6 +1598,7 @@ impl QuicDataSnapshot {
             ("quic_streams_peak_max", u64::from(*streams_open_max)),
             ("quic_send_resets", *send_resets),
             ("quic_path_ms", *path_ms),
+            ("quic_floor_pool_full", *floor_pool_full),
             ("quic_send_resets_path_max", *send_resets_path_max),
             ("quic_budget_bytes", *budget_bytes),
             ("quic_budget_charged_bytes", *budget_charged),
@@ -1653,6 +1669,7 @@ impl QuicDataSnapshot {
             streams_open_max: _,
             send_resets,
             path_ms,
+            floor_pool_full,
             send_resets_reached,
             send_resets_path_max: _,
             budget_bytes: _,
@@ -1718,6 +1735,7 @@ impl QuicDataSnapshot {
                 u64::from(*streams_open_paths_sampled),
                 *send_resets,
                 *path_ms,
+                *floor_pool_full,
                 *window_grew,
                 *window_grow_refused,
                 *window_shrank,

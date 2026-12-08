@@ -208,7 +208,7 @@ use parking_lot::Mutex;
 use quinn::FrameStats;
 use quinn::congestion::{Controller, ControllerFactory, ControllerMetrics};
 
-use self::floor_gate::{FloorCounts, FloorGate};
+use self::floor_gate::{FloorCounts, FloorGate, FloorSlots};
 use self::loss_gate::{GateVerdicts, LossGate};
 use super::QuicCloser;
 use super::config::{MAX_UDP_PAYLOAD, QuicRateLimit};
@@ -424,23 +424,25 @@ impl SendAborts {
 pub(crate) const INITIAL_WINDOW_DATAGRAMS: u64 = 32;
 
 /// Which loss filter sits between [`CappedCubic`] and Cubic.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Default)]
 pub(crate) enum LossFilter {
     /// [`LossGate`]: a loss counts only with a queue or a high loss share.
     #[default]
     Gate,
     /// [`FloorGate`]: the measured random-loss floor is not passed on
     /// (#6641). Chosen per connection by `quic-floor-gate-percent`
-    /// ([`floor_selected`]).
-    Floor,
+    /// ([`floor_selected`]), while the node's pool has a slot; without
+    /// one the connection runs [`LossGate`].
+    Floor(Arc<FloorSlots>),
 }
 
 /// Whether a connection runs [`FloorGate`]: a hash of this node's transport
-/// key and the peer's address falls in the first `percent` of 100 buckets.
-/// Each end decides for what it sends, so the two ends of one connection may
-/// differ. The address, as the node identifies a peer by it (#5940 decision
-/// 7), keeps one peer's connections on one choice while it keeps its address.
-/// Nothing is selected at 0, and everything at 100 or above.
+/// key and the peer's address (IP and port) falls in the first `percent` of
+/// 100 buckets. Each end decides for what it sends, so the two ends of one
+/// connection may differ. The choice is stable while the peer keeps its
+/// address; a NAT rebinding that changes the port can change it for that
+/// peer's next connection. Nothing is selected at 0, and everything at 100
+/// or above.
 pub(crate) fn floor_selected(
     own: &crate::transport::TransportPublicKey,
     remote: std::net::SocketAddr,
@@ -504,9 +506,13 @@ impl ControllerFactory for CappedCubicFactory {
         if self.rate.without_loss_gate {
             return Box::new(CappedCubic::new(cubic, self.rate.clone(), current_mtu));
         }
-        let filtered: Box<dyn Controller> = match self.filter {
+        let filtered: Box<dyn Controller> = match &self.filter {
             LossFilter::Gate => Box::new(LossGate::new(cubic)),
-            LossFilter::Floor => Box::new(FloorGate::new(cubic, now, current_mtu)),
+            LossFilter::Floor(slots) => match slots.try_take() {
+                Some(slot) => Box::new(FloorGate::new(cubic, now, current_mtu, slot)),
+                // The pool is full: the loss gate, counted by the pool.
+                None => Box::new(LossGate::new(cubic)),
+            },
         };
         Box::new(CappedCubic::new(filtered, self.rate.clone(), current_mtu))
     }

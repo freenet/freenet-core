@@ -3140,11 +3140,11 @@ pub struct NetworkArgs {
     ///
     /// While this node carries data on QUIC (`transport-quic` prefer with a
     /// data share above 0), it is lowered to what QUIC's per-connection memory
-    /// fits in an eighth of the node's effective QUIC memory limit (about 40 at
-    /// 1 GiB, 69 at 2 GiB, 139 at 4 GiB; desktop peers cap effective QUIC
+    /// fits in an eighth of the node's effective QUIC memory limit (about 48 at
+    /// 1 GiB, 80 at 2 GiB, 161 at 4 GiB; desktop peers cap effective QUIC
     /// memory at 2 GiB so 64 is kept on >=2 GiB machines while explicit values
-    /// above 69 are capped at 69; gateways and hosted-mode servers scale with
-    /// full RAM, keeping 200 from about 5.75 GiB up), with a line in the log, but
+    /// above 80 are capped at 80; gateways and hosted-mode servers scale with
+    /// full RAM, keeping 200 from about 5 GiB up), with a line in the log, but
     /// never below min-number-of-connections. The configured value is kept.
     #[arg(long = "max-number-of-connections", env = "MAX_NUMBER_OF_CONNECTIONS")]
     #[serde(
@@ -3837,11 +3837,10 @@ impl NetworkApiConfig {
             rate_limit: Default::default(),
             hello_version: None,
             link_quality: None,
-            // FloorGate's state is charged per connection only in the
-            // data-carrying bound (`QUIC_CONNECTION_CHARGE_BYTES`); the
-            // shadow charge does not include it. So it runs only while the
-            // node may carry QUIC data, which is also when the connection
-            // limit is lowered to fit that charge.
+            // FloorGate's slot pool is paid for out of the QUIC buffer
+            // budget (`quic::config::quic_window_budget_for`), which is in
+            // the data-carrying memory bound only; the shadow bound has no
+            // budget. So it runs only while the node may carry QUIC data.
             floor_gate_percent: if crate::transport::quic::upgrade::policy::may_carry_data(self) {
                 self.quic_floor_gate_percent()
             } else {
@@ -11413,11 +11412,9 @@ shutdown-drain-secs = 42
         }
     }
 
-    /// `quic-floor-gate-percent` (#6641) survives a bare restart as written;
-    /// unset or anything but a whole number from 0 to 100 reads as the
-    /// default share, and 0 turns FloorGate off.
-    /// FloorGate runs only on a node that may carry QUIC data: its state is
-    /// charged only in the data-carrying per-connection bound.
+    /// FloorGate runs only on a node that may carry QUIC data: its slot pool
+    /// is paid for out of the QUIC buffer budget, which only data paths
+    /// draw on.
     #[tokio::test]
     async fn quic_floor_gate_runs_only_while_the_node_may_carry_data() {
         let temp_dir = tempfile::tempdir().unwrap();
@@ -11442,6 +11439,9 @@ shutdown-drain-secs = 42
         assert_eq!(percent(&cfg), 0, "shadow carries no data");
     }
 
+    /// `quic-floor-gate-percent` (#6641) survives a bare restart as written;
+    /// unset or anything but a whole number from 0 to 100 reads as the
+    /// default share, and 0 turns FloorGate off.
     #[tokio::test]
     async fn quic_floor_gate_percent_survives_a_bare_build_and_bad_values_read_as_the_default() {
         use crate::transport::quic::recycle::floor_gate::DEFAULT_ROLLOUT_PERCENT;
@@ -11490,7 +11490,7 @@ shutdown-drain-secs = 42
         let at = |max, min, data, memory| connection_limit_for(max, min, data, memory);
         // The regular-peer default (64) at each host size, with data.
         for (memory, max) in [
-            (GIB, 40),
+            (GIB, 48),
             (2 * GIB, DEFAULT_MAX_CONNECTIONS),
             (4 * GIB, DEFAULT_MAX_CONNECTIONS),
             (8 * GIB, DEFAULT_MAX_CONNECTIONS),
@@ -11510,9 +11510,9 @@ shutdown-drain-secs = 42
         }
         // The gateway default (200) at each host size, with data.
         for (memory, max) in [
-            (GIB, 40),
-            (2 * GIB, 69),
-            (4 * GIB, 139),
+            (GIB, 48),
+            (2 * GIB, 80),
+            (4 * GIB, 161),
             (8 * GIB, DEFAULT_GATEWAY_MAX_CONNECTIONS),
             (7_600 * 1024 * 1024, DEFAULT_GATEWAY_MAX_CONNECTIONS),
         ] {
@@ -11533,7 +11533,7 @@ shutdown-drain-secs = 42
         assert_eq!(at(200, 25, false, GIB).lowered_from, None);
         // A setting below the cap is kept; one above it is lowered.
         assert_eq!(at(30, 25, true, GIB).max, 30);
-        assert_eq!(at(1000, 25, true, 8 * GIB).max, 278);
+        assert_eq!(at(1000, 25, true, 8 * GIB).max, 323);
         assert_eq!(at(1000, 25, true, 8 * GIB).lowered_from, Some(1000));
         // min-number-of-connections is a floor, on a small host or set high.
         assert_eq!(at(200, 25, true, GIB / 2).max, 25);
@@ -11541,12 +11541,12 @@ shutdown-drain-secs = 42
         assert_eq!(at(200, 60, true, GIB).lowered_from, Some(200));
         // A floor above the setting does not raise it.
         assert_eq!(at(20, 25, true, GIB / 2).max, 20);
-        // Above the cap with nothing lowered (max = min = 60 at 1 GiB, cap 40):
+        // Above the cap with nothing lowered (max = min = 60 at 1 GiB, cap 48):
         // still reported, so it is warned about.
         let held = at(60, 60, true, GIB);
         assert_eq!(
             (held.max, held.lowered_from, held.cap),
-            (60, None, Some(40))
+            (60, None, Some(48))
         );
         assert!(held.above_cap());
         assert!(!at(200, 25, true, GIB).above_cap(), "lowered to the cap");
@@ -11581,7 +11581,7 @@ shutdown-drain-secs = 42
             cfg.network_api.quic_data_percent = percent.map(str::to_string);
             cfg.network_api.quic_max_paths = None;
             let limit = cfg.network_api.connection_limit_with_memory(GIB);
-            let expected = if lowered { 40 } else { DEFAULT_MAX_CONNECTIONS };
+            let expected = if lowered { 48 } else { DEFAULT_MAX_CONNECTIONS };
             assert_eq!(limit.max, expected, "{mode} {percent:?}");
             assert_eq!(
                 cfg.network_api.max_connections, DEFAULT_MAX_CONNECTIONS,
@@ -11597,7 +11597,7 @@ shutdown-drain-secs = 42
             DEFAULT_MAX_CONNECTIONS
         );
         cfg.network_api.quic_max_paths = Some("10".to_string());
-        assert_eq!(cfg.network_api.connection_limit_with_memory(GIB).max, 40);
+        assert_eq!(cfg.network_api.connection_limit_with_memory(GIB).max, 48);
     }
 
     /// The node runs with the lowered limit, and `quic-max-paths` follows it:

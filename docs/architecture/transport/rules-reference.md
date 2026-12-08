@@ -1758,14 +1758,20 @@ much loss to Cubic. Mechanism:
   after they close, once they hold at least 4 RTT samples. A round is empty
   when its median RTT is within thr = clamp(5% of min RTT, 2 ms, 4 ms) of the
   lowest round median in the last 10 s (round medians, not the minimum
-  sample, so jitter that moves every sample does not read as a queue).
+  sample, so jitter that moves every sample does not read as a queue) AND
+  within LONG_SLACK (10 ms) of the lowest round median the connection has
+  ever seen, so a queue that builds and stays flat does not become the
+  baseline. A queue already standing at the connection's first round is not
+  detected; its drops read as random loss, bounded by the 6% cap and the
+  per-round budget.
 - p0 is a decayed (0.97 per empty round) loss share over empty rounds, used
-  once 100 packets are counted, capped at 6%, dropped after 10 s with no empty
-  round. A round excuses at most p0 x sent + 3 sqrt(p0 x sent) lost packets;
-  the rest pass to Cubic.
+  once 100 packets are counted, capped at 6%. After 10 s with no empty round
+  p0 is 0 and the totals start again at the next empty round. A round
+  excuses at most min(p0 x sent + 3 sqrt(p0 x sent), 2 p0 x sent + 1) lost
+  packets; the rest pass to Cubic.
 - Policer veto: losses sitting at the top of the window (Mann-Whitney z >= 3.5
   over the last 384 samples, at least 8 lost and 16 delivered) hold p0 at 0
-  for 20 s.
+  for 20 s; nothing is learned while it holds.
 - Queue-correlation cap: when losses sit in high-RTT rounds (z >= 3.0 over
   ~1500 error-diffused samples, at least 8 rounds and 8 lost), p0 is capped
   to the loss share of the lowest 25% of packets by round median, and is 0
@@ -1779,11 +1785,19 @@ compression): #6641 and the PR that added it. Selection is per connection
 and per direction (BLAKE3 of own key and remote address), so the two ends of
 a connection may run different filters. Telemetry: controller `cubic_floor`,
 `floor_<label>` in a transfer's gate_verdicts and `floor_p0_ppm`, node-wide
-`quic_floor_<label>`. Each FloorGate's state is bounded by FLOOR_GATE_STATE_BYTES
-and charged per connection in QUIC_CONNECTION_CHARGE_BYTES. That charge is the
-data-carrying bound, so FloorGate runs only while the node may carry QUIC data
-(`may_carry_data`); a shadow node, or one with a data share of 0, runs the loss
-gate everywhere, and the shadow charge does not include FloorGate's state.
+`quic_floor_<label>` and `quic_floor_pool_full`. Each FloorGate's state is
+bounded by FLOOR_GATE_STATE_BYTES and held only by connections that run it.
+A node-wide pool of slots (`floor_gate::FloorSlots`,
+`quic::config::quic_floor_slots`: twice the selected share of the QUIC
+connection cap, at most the cap) bounds how many do; a selected connection
+that finds the pool full runs the loss gate. The pool is paid for out of the
+buffer budget (`quic_window_budget_for`: memory / 16 less the pool, at most a
+quarter of it), so QUIC_CONNECTION_CHARGE_BYTES and the connection cap are
+unchanged and percent 0 costs nothing. The budget exists only while the node
+may carry QUIC data (`may_carry_data`), so a shadow node, or one with a data
+share of 0, runs the loss gate everywhere. The regression lab rows are
+`scripts/lab_floor_regression.sh` on the `lab/floor-gate-regression` branch
+(not on main).
 
 QUIC memory: every connection starts with a 16 KiB receive window and 4 uni
 streams (`config::INITIAL_RECEIVE_WINDOW_BYTES`, `INITIAL_UNI_STREAMS`): quinn
@@ -1821,9 +1835,7 @@ memory <= data paths x (QUIC_CONNECTION_CHARGE_BYTES + floor grant) + budget.
 The fixed charge includes the acknowledgement waits a path's dropped sends
 leave (`path::ACK_WAITS_WITHOUT_PERMIT` 64 + STREAMED_SEND_LIMIT 48, each
 QUIC_ACK_WAIT_BYTES 384 B: task, boxed stopped() future and map entry,
-measured 296 B), and FloorGate's state (floor_gate::FLOOR_GATE_STATE_BYTES,
-268,288 B, charged to every connection since which ones run it follows a
-hash), 1,220,608 B in all.
+measured 296 B), 952,320 B in all.
 Data paths are bounded by the connection limit, which is lowered to the QUIC
 connection cap (`quic::config::quic_connection_cap`: an eighth of effective QUIC
 memory, less the budget, over fixed charge + floor grant, every connection
@@ -1832,11 +1844,11 @@ counted as a data path) while the node may carry data
 quic-max-paths not 0; `Config::connection_limit`, applied in `NodeConfig::new`,
 never below min-number-of-connections; the configured value is kept, so
 config.toml is unchanged). Desktop peers cap effective QUIC memory at 2 GiB
-(`DESKTOP_QUIC_MEMORY_LIMIT_BYTES`, cap 69 >= the 64 peer default, never raising
-a smaller host). Cap 40 / 69 / 139 / 278 / 258 at 1 / 2 / 4 / 8 GiB / the 7600
+(`DESKTOP_QUIC_MEMORY_LIMIT_BYTES`, cap 80 >= the 64 peer default, never raising
+a smaller host). Cap 48 / 80 / 161 / 323 / 300 at 1 / 2 / 4 / 8 GiB / the 7600
 MiB gateway (not monotonic across 2 GiB, where the floor window doubles: about
-81 just under it), so the gateway default 200 is lowered below about 5.75 GiB
-and the regular peer default 64 is lowered below about 1.6 GiB; QUIC then holds at
+96 just under it), so the gateway default 200 is lowered below about 5 GiB and
+the regular peer default 64 is lowered below about 1.33 GiB; QUIC then holds at
 most an eighth of effective QUIC memory (128 MiB at 1 GiB).
 A lowered default logs INFO, a lowered explicit setting WARN, and a limit
 min-number-of-connections holds above the cap WARN, lowered or not.
@@ -2840,7 +2852,7 @@ Sending (QuicPath::send_short_bounded / send_stream_bounded /
   on a closed connection) and closes the connection past
   recycle::SEND_ABORT_LIMIT (4096) with close code SEND_ABORT_LIMIT (M6).
   The fixed charge per connection (config::QUIC_CONNECTION_CHARGE_BYTES,
-  1,192 KiB) takes the map at that worst case, 4096 x QUIC_STOPPED_ENTRY_BYTES
+  930 KiB) takes the map at that worst case, 4096 x QUIC_STOPPED_ENTRY_BYTES
   (104 B, an upper bound: 88 B with quinn 0.11.12, 0 B with
   freenet-quinn). Polling stopped() only after finish() would not
   avoid the entries: a writer blocked on connection credit must still race

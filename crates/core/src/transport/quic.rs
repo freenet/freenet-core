@@ -694,20 +694,28 @@ impl QuicEndpoint {
         let sources: Arc<dyn QuicSources> = socket.clone();
         let transport = Arc::new(config::transport_config(settings, &time));
         let native_transport = Arc::new(config::native_client_transport_config(settings, &time));
+        // At most this many connections run FloorGate at once; the pool's
+        // memory comes out of the buffer budget (`quic_window_budget_for`).
+        let slots = recycle::floor_gate::FloorSlots::new(config::quic_floor_slots(
+            settings.memory_limit,
+            settings.floor_gate_percent,
+        ));
         let floor = Arc::new(FloorTransports {
             transport: Arc::new(config::transport_config_with(
                 settings,
                 &time,
-                recycle::LossFilter::Floor,
+                recycle::LossFilter::Floor(slots.clone()),
             )),
             native_transport: Arc::new(config::native_client_transport_config_with(
                 settings,
                 &time,
-                recycle::LossFilter::Floor,
+                recycle::LossFilter::Floor(slots.clone()),
             )),
             percent: settings.floor_gate_percent,
             own: keypair.public().clone(),
+            slots,
         });
+        let floor_gate_slots = floor.slots.capacity();
         let clock = config::system_clock(time.clone());
         let server = Arc::new(config::server_config(
             Arc::new(refusing),
@@ -759,7 +767,8 @@ impl QuicEndpoint {
             }),
         }??;
         let buffer_budget = budget::QuicBudget::new(
-            config::quic_buffer_budget_for(settings.memory_limit) as u64,
+            config::quic_window_budget_for(settings.memory_limit, settings.floor_gate_percent)
+                as u64,
             settings.window_bytes(),
             &super::TRANSPORT_METRICS.quic_data,
         );
@@ -767,6 +776,7 @@ impl QuicEndpoint {
             %local_addr,
             floor_window_bytes = settings.window_bytes(),
             buffer_budget_bytes = buffer_budget.total(),
+            floor_gate_slots,
             "QUIC endpoint built; a data path's windows grow from the floor within the buffer budget"
         );
         Ok(Self {
@@ -1358,12 +1368,14 @@ struct GatewayAdmission {
 }
 
 /// The transport settings of connections that run FloorGate
-/// (`recycle::floor_gate`), and the share of connections that do.
+/// (`recycle::floor_gate`), the share of connections selected for it, and
+/// the pool of slots that bounds how many run it at once.
 struct FloorTransports {
     transport: Arc<quinn::TransportConfig>,
     native_transport: Arc<quinn::TransportConfig>,
     percent: u8,
     own: TransportPublicKey,
+    slots: Arc<recycle::floor_gate::FloorSlots>,
 }
 
 impl EndpointCore {

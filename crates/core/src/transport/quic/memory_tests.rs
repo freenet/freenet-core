@@ -1029,8 +1029,8 @@ fn quic_memory_figures_match_the_locked_versions() {
 }
 
 /// The fixed charge per connection is the sum the buffer-budget design gives
-/// (1,192 KiB: the `stopped` map at the reset limit's worst case, the
-/// acknowledgement waits and FloorGate's state), and the budget for what scales with the windows is
+/// (930 KiB, the `stopped` map at the reset limit's worst case and the
+/// acknowledgement waits), and the budget for what scales with the windows is
 /// a sixteenth of node memory. A change to
 /// any term moves the first figure, so the design's connection caps are
 /// re-derived with it.
@@ -1041,12 +1041,41 @@ fn the_fixed_charge_and_the_buffer_budget_match_the_design() {
         super::recycle::SEND_ABORT_LIMIT as usize * QUIC_STOPPED_ENTRY_BYTES,
         416 * 1024
     );
-    assert_eq!(QUIC_CONNECTION_CHARGE_BYTES, 1_220_608);
-    assert_eq!(super::recycle::floor_gate::FLOOR_GATE_STATE_BYTES, 268_288);
+    assert_eq!(QUIC_CONNECTION_CHARGE_BYTES, 952_320);
     const MIB: usize = 1024 * 1024;
     assert_eq!(quic_buffer_budget_for(1024 * MIB), 64 * MIB);
     assert_eq!(quic_buffer_budget_for(2048 * MIB), 128 * MIB);
     assert_eq!(quic_buffer_budget_for(7600 * MIB), 475 * MIB);
+}
+
+/// The FloorGate pool is paid for out of the buffer budget: nothing at
+/// percent 0, at most a quarter of the budget even at 100, so the windows
+/// keep most of it, and the node's QUIC memory bound does not move.
+#[test]
+fn the_floor_gate_pool_comes_out_of_the_buffer_budget() {
+    use super::config::{
+        quic_buffer_budget_for, quic_connection_cap, quic_floor_pool_bytes, quic_floor_slots,
+        quic_window_budget_for,
+    };
+    const MIB: usize = 1024 * 1024;
+    const GIB: usize = 1024 * MIB;
+    for memory in [GIB / 2, GIB, 2 * GIB, 4 * GIB, 8 * GIB, 7_600 * MIB] {
+        let budget = quic_buffer_budget_for(memory);
+        assert_eq!(quic_window_budget_for(memory, 0), budget, "{memory}");
+        assert_eq!(quic_floor_pool_bytes(memory, 0), 0);
+        for percent in [10u8, 50, 100] {
+            let pool = quic_floor_pool_bytes(memory, percent);
+            assert!(pool > 0);
+            assert!(
+                pool <= budget / 4,
+                "{memory} at {percent}%: {pool} of {budget}"
+            );
+            assert_eq!(quic_window_budget_for(memory, percent), budget - pool);
+            assert!(quic_floor_slots(memory, percent) <= quic_connection_cap(memory));
+        }
+    }
+    // The default 10% at 1 GiB: 10 slots of the 48-connection cap.
+    assert_eq!(quic_floor_slots(GIB, 10), 10);
 }
 
 /// The QUIC connection cap and the memory it bounds (#5940 buffer budget):
@@ -1066,12 +1095,12 @@ fn the_connection_cap_keeps_quic_within_an_eighth_of_memory() {
     assert_eq!(floor_grant(floor_window_bytes(GIB)), 435_712);
     assert_eq!(floor_grant(floor_window_bytes(2 * GIB)), 706_048);
     for (memory, cap) in [
-        (GIB / 2, 20),
-        (GIB, 40),
-        (2 * GIB, 69),
-        (4 * GIB, 139),
-        (8 * GIB, 278),
-        (7_600 * MIB, 258),
+        (GIB / 2, 24),
+        (GIB, 48),
+        (2 * GIB, 80),
+        (4 * GIB, 161),
+        (8 * GIB, 323),
+        (7_600 * MIB, 300),
     ] {
         assert_eq!(quic_connection_cap(memory), cap, "{memory}");
         let terms = quic_memory_ceiling_terms(memory);

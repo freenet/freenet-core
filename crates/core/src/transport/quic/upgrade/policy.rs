@@ -261,8 +261,8 @@ pub(crate) enum PathRefusal {
 /// established peers' path upgrades always keep the rest (at least 3/4 of
 /// the cap). At the admission rate (50 a second, 8 s each) joiners could
 /// otherwise hold about 400 of them at once, which at 32 units each is more
-/// than the whole cap of a 4 GiB host (139 paths); an honest join lasts well
-/// under a second, so a quarter of the cap (about 69 concurrent joiners at
+/// than the whole cap of a 4 GiB host (161 paths); an honest join lasts well
+/// under a second, so a quarter of the cap (about 80 concurrent joiners at
 /// that size) is far above honest load and only bounds a flood.
 pub(crate) const JOINER_SHARE_DIVISOR: usize = 4;
 
@@ -1451,16 +1451,9 @@ mod tests {
         assert_eq!(Arc::strong_count(&permits.0), baseline, "back to baseline");
         assert_eq!(permits.in_use(), 0);
 
-        // Some joiners, then paths until fewer units are left than a
-        // promotion needs (`PATH_PERMIT_UNITS - JOINER_PERMIT_UNITS`). The
-        // joiner count is derived from the unit sizes, which follow the
-        // connection charge.
-        let need = PATH_PERMIT_UNITS - JOINER_PERMIT_UNITS;
-        let total = 8 * PATH_PERMIT_UNITS;
-        let count = (1..=total / JOINER_SHARE_DIVISOR / JOINER_PERMIT_UNITS)
-            .find(|j| (total - j * JOINER_PERMIT_UNITS) % PATH_PERMIT_UNITS < need)
-            .expect("a joiner count that leaves no room to promote");
-        let mut joiners = (0..count)
+        // Three joiners, then paths until 22 units are left: promotion
+        // needs 27 more (59 - 32), which is not there.
+        let mut joiners = (0..3)
             .map(|_| permits.try_acquire_joiner().expect("a joiner"))
             .collect::<Vec<_>>();
         let mut paths = Vec::new();
@@ -1472,16 +1465,13 @@ mod tests {
             .unwrap()
             .promote()
             .expect_err("no room for the difference");
-        assert_eq!(permits.joiners_in_use(), count, "kept its charge");
-        assert_eq!(
-            Arc::strong_count(&permits.0),
-            baseline + count + paths.len()
-        );
+        assert_eq!(permits.joiners_in_use(), 3, "kept its charge");
+        assert_eq!(Arc::strong_count(&permits.0), baseline + 3 + paths.len());
         drop(paths.pop());
         let path = joiner.promote().expect("promotes once there is room");
         assert_eq!(
             (permits.joiners_in_use(), permits.in_use()),
-            (count - 1, paths.len() + 1)
+            (2, paths.len() + 1)
         );
         drop(joiners);
         drop((path, paths));
@@ -1761,7 +1751,7 @@ mod tests {
         let desktop_cap = crate::transport::quic::config::quic_connection_cap(
             crate::config::DESKTOP_QUIC_MEMORY_LIMIT_BYTES,
         );
-        assert_eq!(desktop_cap, 69);
+        assert_eq!(desktop_cap, 80);
 
         let desktop_policy = QuicPolicyConfig::new_with_memory(
             &cfg,
