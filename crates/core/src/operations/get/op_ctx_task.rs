@@ -1876,8 +1876,15 @@ async fn resolve_originator_code_hash(
                         .await;
                     }
                     #[cfg(any(test, feature = "testing"))]
-                    assembly_fault_injection::ASSEMBLY_RETRY_COUNT
-                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    {
+                        assembly_fault_injection::ASSEMBLY_RETRY_COUNT
+                            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        op_manager
+                            .ring
+                            .relay_code_hash_streams
+                            .get_assembly_retries
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
                     assembly.error = Some(e.message);
                     *failed_header = Some((key, fallback_stream_id, true, fallback_total_size));
                     *attempt_tx = driver.new_attempt_tx();
@@ -2171,8 +2178,15 @@ async fn drive_get_with_assembly_retry(
                             .await;
                         }
                         #[cfg(any(test, feature = "testing"))]
-                        assembly_fault_injection::ASSEMBLY_RETRY_COUNT
-                            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        {
+                            assembly_fault_injection::ASSEMBLY_RETRY_COUNT
+                                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            op_manager
+                                .ring
+                                .relay_code_hash_streams
+                                .get_assembly_retries
+                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        }
                         assembly.error = Some(e.message);
                         failed_header = Some((key, stream_id, includes_contract, total_size));
                         attempt_tx = driver.new_attempt_tx();
@@ -5270,6 +5284,7 @@ const _: () = assert!(PIPED_CODE_WAIT.as_millis() < FETCH_CODE_TIMEOUT.as_millis
 /// code hash, as for any code stream.
 #[allow(clippy::too_many_arguments)]
 async fn serve_piped_code_stream<CB>(
+    op_manager: &OpManager,
     conn_manager: &CB,
     ctx: &mut crate::operations::op_ctx::OpCtx,
     incoming_tx: Transaction,
@@ -5315,7 +5330,16 @@ async fn serve_piped_code_stream<CB>(
             error = %err,
             "FetchCode responder: pipe of this relay's code stream failed"
         );
+        return;
     }
+    #[cfg(any(test, feature = "testing"))]
+    op_manager
+        .ring
+        .relay_code_hash_streams
+        .code_served_stream
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    #[cfg(not(any(test, feature = "testing")))]
+    let _ = op_manager;
 }
 
 /// Handle a single-hop inbound `GetMsg::FetchCode` request (#5707), bounded by
@@ -5400,13 +5424,8 @@ where
                         Some(code)
                     }
                     Some(PipedCode::Stream { stream, total_size }) => {
-                        #[cfg(any(test, feature = "testing"))]
-                        op_manager
-                            .ring
-                            .relay_code_hash_streams
-                            .code_served_stream
-                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         serve_piped_code_stream(
+                            &op_manager,
                             &conn_manager,
                             &mut ctx,
                             incoming_tx,
@@ -5985,6 +6004,11 @@ struct PipedCodeHashCopy {
     cached: CacheOutcome,
     /// The key the body carried, when it was for the requested contract.
     payload_key: Option<ContractKey>,
+    /// The body was usable but the downstream did not supply valid code (it
+    /// refused, sent code that does not match the hash, or the fetch failed in
+    /// transit). Neither credited nor blamed: a holder may refuse for its
+    /// outbound budget, and a refusal is not told apart from bad bytes.
+    code_unavailable: bool,
 }
 
 /// Assemble the relay's held half of a piped code-hash stream and cache it
@@ -6021,6 +6045,7 @@ async fn cache_piped_code_hash_stream(
         forward_outcome: crate::ring::ForwardedGetOutcome::Found,
         cached: CacheOutcome::default(),
         payload_key: None,
+        code_unavailable: false,
     };
     let bytes = match handle.assemble().await {
         Ok(bytes) => bytes,
@@ -6092,6 +6117,9 @@ async fn cache_piped_code_hash_stream(
                 error = %err.message,
                 "GET relay (code-hash): no code for the piped body; keeping no local copy"
             );
+            // A refusal and wrong code bytes carry the same cause, and a holder
+            // may refuse for its outbound budget, so neither is blamed.
+            copy.code_unavailable = true;
             return copy;
         }
     };
@@ -7866,6 +7894,9 @@ where
                          upstream's claim time out cleanly rather than sending a contradictory \
                          NotFound"
                     );
+                    // Nothing will read the claimed stream now. This records
+                    // no route event: the failure is on the upstream side.
+                    handle.cancel();
                     return Ok(());
                 }
 
@@ -7896,6 +7927,9 @@ where
                 }
                 if copy.body_rejected {
                     recorder.record_attempt(Some(&peer), AttemptFailure::WrongReply, true);
+                } else if copy.code_unavailable {
+                    // The body went upstream, but this node could not complete
+                    // the contract: no timed success for the downstream.
                 } else {
                     let outcome = relay_stream_route_outcome(
                         copy.stream_assembled,
@@ -20224,6 +20258,10 @@ mod code_hash_first_get_tests {
                 ),
                 "a failed pipe must not be followed by a contradictory NotFound"
             );
+            assert!(
+                in_handle.is_cancelled(),
+                "nothing reads the claimed stream after a failed pipe, so it is cancelled"
+            );
             drop((in_handle, held_open));
         }
 
@@ -20466,6 +20504,9 @@ mod code_hash_first_get_tests {
             .await
             .unwrap();
             tokio::task::yield_now().await;
+            let wrong_before = op_manager
+                .ring
+                .wrong_reply_route_failure_count(crate::node::network_status::OpType::Get);
             let asked = tokio::time::Instant::now();
             cb.send(crate::node::WaiterReply::Reply(NetMessage::from(
                 GetMsg::CodeResponse {
@@ -20523,8 +20564,38 @@ mod code_hash_first_get_tests {
                 "{what}: no subscriber for a contract the relay does not hold"
             );
             assert_eq!(op_manager.piped_code.len(), 0);
+            let window =
+                crate::operations::route_attempt::driver_test_support::failure_window(&op_manager);
+            assert!(
+                !window.contains(&(Some(downstream), 0.0)),
+                "{what}: a downstream that did not supply the code is not credited: {window:?}"
+            );
+            assert_eq!(
+                op_manager
+                    .ring
+                    .wrong_reply_route_failure_count(crate::node::network_status::OpType::Get),
+                wrong_before,
+                "{what}: a failed code fetch blames nobody"
+            );
             drop(held_open);
         }
+    }
+
+    /// #6606: the originator's own loopback relay never pipes a code-hash
+    /// stream, even to a code-hash-capable address: the client driver
+    /// resolves the code itself, and piping to itself would leave nothing to
+    /// answer its `FetchCode`.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn the_originator_loopback_never_pipes_a_code_hash_stream() {
+        let (op_manager, _rx, peers, _guards, _store) =
+            op_manager_with_peers_and_store("relay-codehash-pipe-loopback-6606", 1).await;
+        let upstream = peers[0].socket_addr().unwrap();
+        op_manager
+            .ring
+            .connection_manager
+            .record_remote_version(upstream, Some(CODE_HASH_FIRST_MIN_VERSION));
+        assert!(relay_pipes_code_hash_stream(&op_manager, false, upstream));
+        assert!(!relay_pipes_code_hash_stream(&op_manager, true, upstream));
     }
 
     /// #6606: when the relay's own code fetch is answered with a code STREAM,

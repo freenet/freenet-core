@@ -11223,6 +11223,11 @@ mod tests {
             c.code_served_stream
                 .load(std::sync::atomic::Ordering::Relaxed)
         });
+        let requester_retries = result.node_rings.get(&requester).map(|ring| {
+            ring.relay_code_hash_streams
+                .get_assembly_retries
+                .load(std::sync::atomic::Ordering::Relaxed)
+        });
         let got = result
             .node_storages
             .get(&requester)
@@ -11240,6 +11245,14 @@ mod tests {
         assert!(
             piped > 0,
             "the relays must have piped the body, not assembled it"
+        );
+        // A broken fork would still pass the checks above if the requester's
+        // retry then got the code from the relay's cache, so the GET must also
+        // have succeeded on its first code-hash attempt.
+        assert_eq!(
+            requester_retries,
+            Some(0),
+            "the requester's GET must not need an assembly retry"
         );
         assert!(
             code_served_stream > 0,

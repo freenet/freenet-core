@@ -14012,5 +14012,10 @@ pub(crate) struct RelayCodeHashStreamCounts {
     /// `FetchCode`s this node answered from its own code fetch for a body it
     /// piped (`get::piped_code`), by the form of the code it had.
     pub(crate) code_served_inline: std::sync::atomic::AtomicU64,
+    /// Counted once the fork's pipe was handed to the transport.
     pub(crate) code_served_stream: std::sync::atomic::AtomicU64,
+    /// GET attempts this node retried as originator after a code-hash or
+    /// stream assembly failure (the per-node twin of the process-global
+    /// `ASSEMBLY_RETRY_COUNT`).
+    pub(crate) get_assembly_retries: std::sync::atomic::AtomicU64,
 }
