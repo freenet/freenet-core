@@ -81,19 +81,19 @@ jobs:
           mkdir -p "$APP_DIR"
           ditto "$MOUNT_DIR/Freenet.app" "$APP_DIR/Freenet.app"
           ls -la "$APP_DIR/Freenet.app/Contents/MacOS/"
-          file "$APP_DIR/Freenet.app/Contents/MacOS/freenet"
+          file "$APP_DIR/Freenet.app/Contents/MacOS/freenet-bin"
           if [ -f "$APP_DIR/Freenet.app/Contents/MacOS/fdev" ]; then
             file "$APP_DIR/Freenet.app/Contents/MacOS/fdev"
             "$APP_DIR/Freenet.app/Contents/MacOS/fdev" --version
           fi
-          "$APP_DIR/Freenet.app/Contents/MacOS/freenet" --version
+          "$APP_DIR/Freenet.app/Contents/MacOS/freenet-bin" --version
 
       - name: M1b - Cold start Freenet from Freenet.app, connect, fetch River, restart
         shell: bash
         run: |
           set -euo pipefail
           WORK="$RUNNER_TEMP/freenet-dmg-e2e"
-          BIN="$WORK/Applications/Freenet.app/Contents/MacOS/freenet"
+          BIN="$WORK/Applications/Freenet.app/Contents/MacOS/freenet-bin"
           FRESH_HOME="$WORK/fresh-home"
           mkdir -p "$FRESH_HOME"
 
