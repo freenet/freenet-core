@@ -134,10 +134,18 @@ pub(crate) const SHRINK_PACE_MIN_STEP_BYTES: u64 = 128 * 1024 * 1024;
 /// let it fill.
 pub(crate) const SHRINK_PACE_MIN_FREE_DISK_BYTES: u64 = 1024 * 1024 * 1024;
 
-/// Room over current disk usage that pre-write admission allows while a shrink
-/// is being paced (256 MiB): writes keep working, and the paced eviction sheds
-/// lower-value state to make room for them.
-pub(crate) const SHRINK_PACE_ADMISSION_HEADROOM_BYTES: u64 = 256 * 1024 * 1024;
+/// Room over the disk budget that pre-write admission allows while the data-dir
+/// mount has at least [`SHRINK_PACE_MIN_FREE_DISK_BYTES`] free (64 MiB, above
+/// the 50 MiB state size limit so any single state fits).
+///
+/// Without it a node whose state has filled its budget refuses every fresh PUT,
+/// growing UPDATE and new code blob, its own client's included: eviction sheds
+/// down to the budget, the gate refuses anything that would pass it, and nothing
+/// evicts to make room for a refused write. With it the write lands and the next
+/// eviction sheds the lowest-value copies instead. During a paced shrink it is
+/// measured from current usage; it stays below [`SHRINK_PACE_MIN_STEP_BYTES`],
+/// so the shrink still converges under a constant writer.
+pub(crate) const WRITE_ADMISSION_HEADROOM_BYTES: u64 = 64 * 1024 * 1024;
 
 /// The state budget to install this sweep: `target`, raised so that at most
 /// one pace step of hosted state is shed per sweep when `target` is below what
@@ -183,15 +191,13 @@ fn hold_restored_state_until_paced<T: TimeSource>(cache: &mut HostingCache<T>) -
     if restored <= configured {
         return None;
     }
-    {
-        tracing::info!(
-            restored_bytes = restored,
-            configured_budget_bytes = configured,
-            "Hosted state restored from storage exceeds the configured budget; \
-             shedding the excess gradually, lowest-value contracts first"
-        );
-        cache.set_budget_bytes(restored);
-    }
+    tracing::info!(
+        restored_bytes = restored,
+        configured_budget_bytes = configured,
+        "Hosted state restored from storage exceeds the configured budget; \
+         shedding the excess gradually, lowest-value contracts first"
+    );
+    cache.set_budget_bytes(restored);
     Some(configured)
 }
 
@@ -1044,15 +1050,15 @@ pub(crate) struct HostingManager {
     max_hosting_disk_bytes: AtomicU64,
 
     /// Last aggregate disk budget computed by [`Self::recompute_effective_budget`]
-    /// (#4683, admission gate live since #4702). The WASM admission gate and
-    /// the dashboard read this.
+    /// (#4683). The dashboard reads this.
     disk_budget_bytes: AtomicU64,
 
-    /// Ceiling for state writes and growing UPDATEs. Equal to
-    /// `disk_budget_bytes` except during a paced shrink, when it is current
-    /// usage plus [`SHRINK_PACE_ADMISSION_HEADROOM_BYTES`] so the node's own
-    /// writes keep working while it is still above its new budget.
-    state_admission_budget_bytes: AtomicU64,
+    /// Ceiling the pre-write admission gates (state writes, growing UPDATEs,
+    /// new code blobs) check against (admission live since #4702). The disk
+    /// budget plus [`WRITE_ADMISSION_HEADROOM_BYTES`] while the mount has room,
+    /// measured from current usage during a paced shrink; the disk budget
+    /// itself when free disk is short.
+    write_admission_budget_bytes: AtomicU64,
 
     /// Budget the startup hold ([`hold_restored_state_until_paced`]) deferred,
     /// or 0 when no hold is active. Cleared by the first disk recompute; until
@@ -1135,7 +1141,7 @@ impl HostingManager {
             disk_pct_bits: AtomicU64::new(DEFAULT_HOSTING_DISK_PCT.to_bits()),
             max_hosting_disk_bytes: AtomicU64::new(DEFAULT_MAX_HOSTING_DISK_BYTES),
             disk_budget_bytes: AtomicU64::new(u64::MAX),
-            state_admission_budget_bytes: AtomicU64::new(u64::MAX),
+            write_admission_budget_bytes: AtomicU64::new(u64::MAX),
             startup_hold_target: AtomicU64::new(0),
             disk_budget_debounce: parking_lot::Mutex::new(DiskBudgetDebounce::default()),
             observations: parking_lot::Mutex::new(HostingObservations::new()),
@@ -1454,8 +1460,13 @@ impl HostingManager {
             .peek_if_observed(raw_effective);
 
         let confirmed_state_squeeze = projected_debounced < target_state;
+        let admission_budget = if available >= SHRINK_PACE_MIN_FREE_DISK_BYTES {
+            disk_budget.saturating_add(WRITE_ADMISSION_HEADROOM_BYTES)
+        } else {
+            disk_budget
+        };
         let confirmed_admission_wedge =
-            stats.total_bytes >= disk_budget && projected_debounced <= raw_effective;
+            stats.total_bytes >= admission_budget && projected_debounced <= raw_effective;
         if !confirmed_state_squeeze && !confirmed_admission_wedge {
             return CompileCachePruneOutcome::default();
         }
@@ -1556,27 +1567,34 @@ impl HostingManager {
             cache.set_budget_bytes(installed);
             (installed, held_bytes)
         };
-        // While a shrink is being paced the node still holds more than the new
-        // disk budget, so admitting against that budget would refuse every
-        // fresh PUT and growing UPDATE (the user's own included) until the
-        // shrink finished. Admit against current usage plus headroom instead:
-        // the disk is not filling, and the paced eviction sheds what is
-        // admitted, lowest value first. Only a cap-driven shrink is paced, so
-        // this never relaxes admission while free disk is what is short. WASM
-        // blobs are not shed by the state eviction, so their gate keeps the
-        // real disk budget. Keyed on the held bytes, not on
+        // Admission. Eviction keeps state at its budget, so a gate at the
+        // disk budget itself would refuse every write once state fills it, and
+        // nothing evicts to make room for a refused write. While the mount has
+        // room, admit [`WRITE_ADMISSION_HEADROOM_BYTES`] past the budget: the
+        // write lands and eviction sheds the lowest-value copies, so total use
+        // stays within one headroom of the budget. During a paced shrink the
+        // node holds more than the budget, so the headroom is measured from
+        // current usage, re-based each sweep and smaller than the pace step,
+        // so the shrink still converges. Keyed on the held bytes, not on
         // `installed > effective`: the last step installs the target itself
         // while the node still holds more than it until that sweep sheds the
-        // remainder.
+        // remainder. Code blobs share the gate: they are not shed themselves,
+        // but they lower the state ceiling, so state is shed for them. With
+        // free disk short the gate is the budget itself.
         let shrinking = pace && held_bytes > effective;
-        let state_admission_budget = if shrinking {
-            disk_budget.max(used.saturating_add(SHRINK_PACE_ADMISSION_HEADROOM_BYTES))
+        let write_admission_budget = if available >= SHRINK_PACE_MIN_FREE_DISK_BYTES {
+            let base = if shrinking {
+                disk_budget.max(used)
+            } else {
+                disk_budget
+            };
+            base.saturating_add(WRITE_ADMISSION_HEADROOM_BYTES)
         } else {
             disk_budget
         };
         self.disk_budget_bytes.store(disk_budget, Ordering::Relaxed);
-        self.state_admission_budget_bytes
-            .store(state_admission_budget, Ordering::Relaxed);
+        self.write_admission_budget_bytes
+            .store(write_admission_budget, Ordering::Relaxed);
         Some(installed)
     }
 
@@ -1666,7 +1684,7 @@ impl HostingManager {
         if !tracker.is_seeded() {
             return Ok(());
         }
-        let budget = self.state_admission_budget_bytes.load(Ordering::Relaxed);
+        let budget = self.write_admission_budget_bytes.load(Ordering::Relaxed);
         tracker.admit_state_write(key, new_size, budget)
     }
 
@@ -1690,7 +1708,7 @@ impl HostingManager {
         if !tracker.is_seeded() {
             return Ok(());
         }
-        let budget = self.state_admission_budget_bytes.load(Ordering::Relaxed);
+        let budget = self.write_admission_budget_bytes.load(Ordering::Relaxed);
         tracker.admit_state_update(key, new_size, budget)
     }
 
@@ -1708,7 +1726,7 @@ impl HostingManager {
         if !tracker.is_seeded() {
             return Ok(());
         }
-        let budget = self.disk_budget_bytes.load(Ordering::Relaxed);
+        let budget = self.write_admission_budget_bytes.load(Ordering::Relaxed);
         tracker.admit_wasm_write(blob_len, budget)
     }
 
@@ -9205,7 +9223,7 @@ mod tests {
     ///
     /// 1. An explicit value far ABOVE the RAM-scaled default's 1 GiB clamp
     ///    survives the 60s recompute, bounded only by the disk budget — and the
-    ///    32 GiB `--max-hosting-disk` default still caps it, which is why the
+    ///    disk cap still caps it, which is why the
     ///    help text tells an operator to keep the state budget below the disk
     ///    budget rather than assume the flag alone is the limit.
     /// 2. Raising it does NOT move the contract-COUNT limit, in either
@@ -9244,7 +9262,8 @@ mod tests {
         assert_eq!(donor.hosting_budget_bytes(), 20 * GIB);
 
         // (1b) The same kind of contribution under the DEFAULT disk cap is
-        // capped at 32 GiB — the disk budget, not the state flag, is the limit.
+        // capped at the 32 GiB server default disk cap: the disk budget, not
+        // the state flag, is the limit.
         let capped = HostingManager::new(100 * GIB);
         capped.configure_disk_budget(0.5, DEFAULT_MAX_HOSTING_DISK_BYTES);
         capped.seed_disk_tracker_for_test([(make_contract_key(2), GIB)]);
@@ -9341,8 +9360,10 @@ mod tests {
             disk_budget.saturating_sub(non_state),
             "effective state budget must equal disk_budget - (wasm_bytes + compile_cache_bytes)"
         );
-        // Any state total <= eff must pass admit_state_write against disk_budget,
-        // while headroom + 1 rejects (exact zero dead-band boundary).
+        // Any state total <= eff must pass admit_state_write. Admission then
+        // allows exactly WRITE_ADMISSION_HEADROOM_BYTES more (the mount has
+        // 1 GiB free), which the next eviction sheds back to eff, and refuses
+        // one byte past that.
         let headroom = eff.saturating_sub(stats.state_bytes);
         assert!(
             manager
@@ -9352,9 +9373,21 @@ mod tests {
         );
         assert!(
             manager
-                .admit_state_write(&make_contract_key(2), headroom + 1)
+                .admit_state_write(
+                    &make_contract_key(2),
+                    headroom + WRITE_ADMISSION_HEADROOM_BYTES
+                )
+                .is_ok(),
+            "admission allows the write headroom past the budget"
+        );
+        assert!(
+            manager
+                .admit_state_write(
+                    &make_contract_key(2),
+                    headroom + WRITE_ADMISSION_HEADROOM_BYTES + 1
+                )
                 .is_err(),
-            "headroom + 1 must cross disk_budget, confirming zero dead-band"
+            "one byte past budget + write headroom is refused"
         );
 
         // Explicit `--max-hosting-storage` smaller than `disk_budget - non_state` still caps `eff`.
@@ -10980,9 +11013,9 @@ mod shrink_pacing_tests {
     use freenet_stdlib::prelude::{CodeHash, ContractInstanceId, ContractKey};
 
     use super::{
-        AccessType, HostingCause, HostingManager, SHRINK_PACE_ADMISSION_HEADROOM_BYTES,
-        SHRINK_PACE_DIVISOR, SHRINK_PACE_MIN_FREE_DISK_BYTES, SHRINK_PACE_MIN_STEP_BYTES,
-        paced_state_budget, shrink_may_be_paced,
+        AccessType, HostingCause, HostingManager, SHRINK_PACE_DIVISOR,
+        SHRINK_PACE_MIN_FREE_DISK_BYTES, SHRINK_PACE_MIN_STEP_BYTES,
+        WRITE_ADMISSION_HEADROOM_BYTES, paced_state_budget, shrink_may_be_paced,
     };
     use crate::contract::storages::{HostingMetadata, Storage};
 
@@ -11011,6 +11044,17 @@ mod shrink_pacing_tests {
     /// builds it: the cap from config, the hosted set from the persisted
     /// hosting metadata via the production `load_from_storage`.
     async fn restored_node(dir: &tempfile::TempDir, count: u32, cap: u64) -> HostingManager {
+        restored_node_with_caps(dir, count, cap, cap).await
+    }
+
+    /// As [`restored_node`], with the state cap (`max-hosting-storage`) and
+    /// the disk cap (`max-hosting-disk`) set separately.
+    async fn restored_node_with_caps(
+        dir: &tempfile::TempDir,
+        count: u32,
+        state_cap: u64,
+        disk_cap: u64,
+    ) -> HostingManager {
         let storage = Storage::new(dir.path()).await.expect("create storage");
         let now_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -11024,12 +11068,89 @@ mod shrink_pacing_tests {
                 .store_hosting_metadata(&key(i), meta)
                 .expect("store hosting metadata");
         }
-        let manager = HostingManager::new(cap);
-        manager.configure_disk_budget(0.5, cap);
+        let manager = HostingManager::new(state_cap);
+        manager.configure_disk_budget(0.5, disk_cap);
         manager
             .load_from_storage(&storage, |_| Some(CodeHash::new(CODE)))
             .expect("load must succeed");
         manager
+    }
+
+    /// Recompute once with plenty of free disk and assert the installed budget
+    /// is one pace step down from the restored bytes, not the target.
+    fn assert_first_recompute_is_paced(manager: &HostingManager, target: u64, why: &str) {
+        manager.seed_disk_tracker_for_test(
+            manager
+                .hosting_contract_keys()
+                .into_iter()
+                .map(|k| (k, CONTRACT_BYTES)),
+        );
+        let held = held_bytes(manager);
+        let installed = manager
+            .recompute_effective_budget(100 * GIB)
+            .expect("seeded tracker");
+        assert_eq!(
+            installed,
+            paced_state_budget(target, held, true),
+            "{why}: the shrink must be paced (installed {installed}, target {target}, held {held})"
+        );
+        assert!(installed > target, "{why}: one step, not the whole excess");
+    }
+
+    /// `max-hosting-storage` alone binds: the disk budget (half of about
+    /// 104 GiB) is far under a 1 TiB disk cap, so only the state cap makes
+    /// this a cap-driven shrink.
+    #[tokio::test]
+    async fn a_shrink_driven_by_the_state_cap_alone_is_paced() {
+        let dir = crate::util::tests::get_temp_dir();
+        let manager = restored_node_with_caps(&dir, 400, GIB, 1024 * GIB).await;
+        assert_first_recompute_is_paced(&manager, GIB, "state cap binds, disk cap does not");
+    }
+
+    /// `max-hosting-disk` alone binds: the state cap (1 TiB) is far above the
+    /// disk-derived state ceiling, so only the disk cap makes this a
+    /// cap-driven shrink.
+    #[tokio::test]
+    async fn a_shrink_driven_by_the_disk_cap_alone_is_paced() {
+        let dir = crate::util::tests::get_temp_dir();
+        let manager = restored_node_with_caps(&dir, 400, 1024 * GIB, GIB).await;
+        assert_first_recompute_is_paced(&manager, GIB, "disk cap binds, state cap does not");
+    }
+
+    /// Both production loaders (redb and sqlite) must hold a restored set
+    /// above its budget, or a write before the first sweep sheds the excess
+    /// in one pass. The sqlite build does not run this module, so pin the call
+    /// in both loader bodies from the source.
+    #[test]
+    fn both_loaders_hold_a_restored_set_above_its_budget() {
+        let src = include_str!("hosting.rs");
+        // Production code only: stop at this module, so the pin cannot match
+        // its own literals below.
+        let prod = &src[..src
+            .find("mod shrink_pacing_tests {")
+            .expect("this module is in hosting.rs")];
+        let sig = "    pub fn load_from_storage<F>(";
+        let async_sig = "    pub async fn load_from_storage<F>(";
+        let call = "if let Some(target) = hold_restored_state_until_paced(&mut cache) {";
+        let mut bodies = 0;
+        for start in prod
+            .match_indices(sig)
+            .chain(prod.match_indices(async_sig))
+            .map(|(i, _)| i)
+        {
+            let body = &prod[start..];
+            let end = body
+                .find("\n    }\n")
+                .expect("a method body ends with a closing brace at method indent");
+            let body = &body[..end];
+            let called = body.lines().any(|l| l.trim_start().starts_with(call));
+            assert!(
+                called,
+                "a load_from_storage body does not hold restored state:\n{body}"
+            );
+            bodies += 1;
+        }
+        assert_eq!(bodies, 2, "expected the redb and the sqlite loader");
     }
 
     #[test]
@@ -11183,14 +11304,21 @@ mod shrink_pacing_tests {
             );
             assert!(
                 manager
-                    .admit_state_write(&key(20_001), SHRINK_PACE_ADMISSION_HEADROOM_BYTES + MIB)
+                    .admit_state_write(&key(20_001), WRITE_ADMISSION_HEADROOM_BYTES + MIB)
                     .is_err(),
                 "admission while shrinking is bounded by the headroom (sweep {sweeps})"
             );
+            // New contract code too: a PUT or GET of a contract whose code is
+            // not stored yet must not fail for the whole shrink.
             assert!(
-                manager.admit_wasm_write(MIB).is_err(),
-                "WASM blobs are not shed by the state eviction, so their gate keeps \
-                 the real disk budget (sweep {sweeps})"
+                manager.admit_wasm_write(MIB).is_ok(),
+                "a new code blob must be admitted while the shrink is paced (sweep {sweeps})"
+            );
+            assert!(
+                manager
+                    .admit_wasm_write(WRITE_ADMISSION_HEADROOM_BYTES + MIB)
+                    .is_err(),
+                "code admission while shrinking is bounded by the headroom (sweep {sweeps})"
             );
             let held_before: std::collections::HashSet<ContractKey> =
                 manager.hosting_contract_keys().into_iter().collect();
@@ -11222,6 +11350,87 @@ mod shrink_pacing_tests {
             sweeps >= 5,
             "a 4x excess must take several sweeps, took {sweeps}"
         );
+        // Once the shrink is done the node sits at its cap, where it must
+        // still take new writes (see the test below for why), and admission
+        // must be back on the budget, not on usage from the shrink.
+        let installed = manager
+            .recompute_effective_budget(available)
+            .expect("seeded tracker");
+        assert_eq!(installed, cap, "the shrink is over: the cap is installed");
+        assert!(
+            manager
+                .admit_state_write(&key(20_002), CONTRACT_BYTES)
+                .is_ok(),
+            "a node that finished its shrink must still admit a fresh PUT"
+        );
+        let room = (cap + WRITE_ADMISSION_HEADROOM_BYTES).saturating_sub(held_bytes(&manager));
+        assert!(
+            manager.admit_state_write(&key(20_003), room + 1).is_err(),
+            "after the shrink admission is the budget plus headroom again"
+        );
+    }
+
+    /// A node whose state has filled its budget must still take new writes,
+    /// its own client's included, and shed lower-value copies for them.
+    /// Without admission headroom the gate refused anything that would pass
+    /// the budget and nothing evicted to make room, so every fresh PUT,
+    /// growing UPDATE and new code blob failed once a cap bound.
+    #[tokio::test]
+    async fn a_node_full_to_its_cap_admits_a_write_and_sheds_an_unsubscribed_copy() {
+        let dir = crate::util::tests::get_temp_dir();
+        let cap = GIB;
+        // 102 contracts of 10 MiB: 1020 MiB held, 4 MiB under the cap.
+        let manager = restored_node(&dir, 102, cap).await;
+        manager.seed_disk_tracker_for_test(
+            manager
+                .hosting_contract_keys()
+                .into_iter()
+                .map(|k| (k, CONTRACT_BYTES)),
+        );
+        let installed = manager
+            .recompute_effective_budget(100 * GIB)
+            .expect("seeded tracker");
+        assert_eq!(installed, cap, "not shrinking: the cap is installed");
+        let before: std::collections::HashSet<ContractKey> =
+            manager.hosting_contract_keys().into_iter().collect();
+
+        // The user's own PUT of a new contract, with new code.
+        let mine = key(30_000);
+        assert!(
+            manager.admit_wasm_write(MIB).is_ok(),
+            "new contract code must be admitted at the cap"
+        );
+        assert!(
+            manager.admit_state_write(&mine, CONTRACT_BYTES).is_ok(),
+            "a fresh PUT must be admitted at the cap"
+        );
+        assert!(
+            manager
+                .admit_state_write(&mine, 2 * WRITE_ADMISSION_HEADROOM_BYTES)
+                .is_err(),
+            "admission past the cap is bounded by the headroom"
+        );
+        manager.record_contract_access(
+            mine,
+            CONTRACT_BYTES,
+            AccessType::Put,
+            HostingCause::ClientPut,
+        );
+        manager.add_client_subscription(mine.id(), crate::client_events::ClientId::next());
+        manager.record_state_write(&mine, CONTRACT_BYTES);
+        manager.sweep_expired_hosting();
+
+        assert!(
+            manager.is_hosting_contract(&mine),
+            "the user's own contract must be kept"
+        );
+        assert!(held_bytes(&manager) <= cap, "the cap still holds");
+        let after: std::collections::HashSet<ContractKey> =
+            manager.hosting_contract_keys().into_iter().collect();
+        assert!(
+            before.difference(&after).next().is_some(),
+            "an unsubscribed copy must have been shed to make room"
+        );
     }
 
     #[tokio::test]
@@ -11246,6 +11455,7 @@ mod shrink_pacing_tests {
             manager.admit_state_write(&key(20_000), MIB).is_err(),
             "a full disk must not relax admission"
         );
+        assert!(manager.admit_wasm_write(MIB).is_err(), "nor code admission");
         manager.sweep_expired_hosting();
         assert!(held_bytes(&manager) <= cap);
     }
@@ -11277,7 +11487,8 @@ mod shrink_pacing_tests {
         );
         assert!(
             manager.admit_state_write(&key(20_000), MIB).is_err(),
-            "a free-disk drop must not relax admission"
+            "a free-disk drop is not paced, so admission is not measured from \
+             current usage: the node is above its budget plus headroom"
         );
         manager.sweep_expired_hosting();
         assert!(held_bytes(&manager) <= installed);

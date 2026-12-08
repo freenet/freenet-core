@@ -1847,7 +1847,7 @@ mod tests {
     /// The database size is injected at 40 GiB. Each gate is probed at its
     /// exact admit/refuse boundary computed from the figure WITHOUT it, so
     /// charging any part of it to any gate turns an admit into a refusal. (The
-    /// eviction-budget side, where the 32 GiB cap matters, is
+    /// eviction-budget side, where the disk cap matters, is
     /// `measured_db_size_does_not_change_the_eviction_budget` in `hosting.rs`.)
     #[test]
     fn reported_gauges_never_enter_the_budget_or_admission() {

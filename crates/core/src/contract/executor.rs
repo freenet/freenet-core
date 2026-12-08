@@ -3256,8 +3256,8 @@ mod tests {
                 "free-DISK threshold below which a hosting shrink is not paced",
             ),
             (
-                "SHRINK_PACE_ADMISSION_HEADROOM_BYTES",
-                "DISK admission headroom while a hosting shrink is paced, not memory",
+                "WRITE_ADMISSION_HEADROOM_BYTES",
+                "DISK pre-write admission headroom over the hosting disk budget, not memory",
             ),
             (
                 "DEFAULT_MAX_TOTAL_SNAPSHOT_BYTES",
