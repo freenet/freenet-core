@@ -1633,8 +1633,11 @@ impl GetRetryDriver<'_> {
     /// the deadline.
     ///
     /// A GET waits at most once, and every attempt after the wait ends by
-    /// the deadline, so a lost route adds at most one wait and never takes
-    /// the GET past [`LOST_ROUTE_WAIT_BUDGET`]. A GET that lost no route, a
+    /// the deadline, so a lost route adds at most one wait and never sends
+    /// an attempt past [`LOST_ROUTE_WAIT_BUDGET`]. Assembling a streamed
+    /// reply whose header arrived in time runs after the retry loop
+    /// (`drive_get_with_assembly_retry`) and is bounded by the stream's own
+    /// limits, not by this deadline. A GET that lost no route, a
     /// sub-op GET, and a GET that exhausts with less than the reserve left
     /// return `false` at once.
     async fn await_lost_route(&mut self) -> bool {
@@ -2155,8 +2158,15 @@ async fn resolve_originator_code_hash(
                         .await;
                     }
                     #[cfg(any(test, feature = "testing"))]
-                    assembly_fault_injection::ASSEMBLY_RETRY_COUNT
-                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    {
+                        assembly_fault_injection::ASSEMBLY_RETRY_COUNT
+                            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        op_manager
+                            .ring
+                            .relay_code_hash_streams
+                            .get_assembly_retries
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
                     assembly.error = Some(e.message);
                     *failed_header = Some((key, fallback_stream_id, true, fallback_total_size));
                     *attempt_tx = driver.new_attempt_tx();
@@ -2457,8 +2467,15 @@ async fn drive_get_with_assembly_retry(
                             .await;
                         }
                         #[cfg(any(test, feature = "testing"))]
-                        assembly_fault_injection::ASSEMBLY_RETRY_COUNT
-                            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        {
+                            assembly_fault_injection::ASSEMBLY_RETRY_COUNT
+                                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            op_manager
+                                .ring
+                                .relay_code_hash_streams
+                                .get_assembly_retries
+                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        }
                         assembly.error = Some(e.message);
                         failed_header = Some((key, stream_id, includes_contract, total_size));
                         attempt_tx = driver.new_attempt_tx();
@@ -4793,11 +4810,44 @@ fn extract_code_and_params(
 /// On the relay path (`relay_deadline.is_some()`), stream assembly is also
 /// bounded by `relay_deadline` so a slow-loris code stream cannot overrun the
 /// hop budget.
-async fn fetch_remote_code_once_with_deadline(
+///
+/// `publish`, when given, receives the reply as soon as it arrives: inline
+/// code once its hash is checked, or the code stream once its length is
+/// checked, before it is assembled (#6606). A relay uses this for the code of
+/// a body it piped, so its `FetchCode` responder can serve the upstream from
+/// the same transfer.
+async fn fetch_remote_code_publishing(
     op_manager: &OpManager,
     peer_addr: SocketAddr,
     code_hash: CodeHash,
     relay_deadline: Option<tokio::time::Instant>,
+    publish: Option<&crate::operations::get::piped_code::PipedCodeSlot>,
+) -> Result<Arc<ContractCode<'static>>, AssemblyFailure> {
+    let result = fetch_remote_code_publishing_inner(
+        op_manager,
+        peer_addr,
+        code_hash,
+        relay_deadline,
+        publish,
+    )
+    .await;
+    if result.is_err() {
+        if let Some(slot) = publish {
+            // A published code stream that failed to assemble or to match the
+            // hash must not be handed to a later `FetchCode`: its fork would
+            // carry a cancelled or wrong stream behind a success header.
+            slot.publish(crate::operations::get::piped_code::PipedCode::Unavailable);
+        }
+    }
+    result
+}
+
+async fn fetch_remote_code_publishing_inner(
+    op_manager: &OpManager,
+    peer_addr: SocketAddr,
+    code_hash: CodeHash,
+    relay_deadline: Option<tokio::time::Instant>,
+    publish: Option<&crate::operations::get::piped_code::PipedCodeSlot>,
 ) -> Result<Arc<ContractCode<'static>>, AssemblyFailure> {
     let now = op_manager.ring.time_source.now();
     let fetch_deadline = now + FETCH_CODE_TIMEOUT;
@@ -4981,6 +5031,12 @@ async fn fetch_remote_code_once_with_deadline(
                     total_fragments: None,
                 });
             }
+            if let Some(slot) = publish {
+                slot.publish(crate::operations::get::piped_code::PipedCode::Stream {
+                    stream: handle.clone(),
+                    total_size,
+                });
+            }
             // The WASM download of a cold GET is part of the gateway's wait.
             let progress = crate::util::get_progress::AssemblyProgress::for_current_scope();
             let assemble_fut = assemble_noting_progress(
@@ -5068,7 +5124,15 @@ async fn fetch_remote_code_once_with_deadline(
             total_fragments: None,
         });
     }
-    Ok(Arc::new(ContractCode::from(raw_bytes)))
+    let code = Arc::new(ContractCode::from(raw_bytes));
+    if let Some(slot) = publish {
+        // A stream already published stays published: its waiters have
+        // forked it. An inline reply is published here.
+        slot.publish_if_pending(crate::operations::get::piped_code::PipedCode::Inline(
+            code.clone(),
+        ));
+    }
+    Ok(code)
 }
 
 /// Resolve and cryptographically verify a `ContractContainer` from `(key, params)`
@@ -5098,45 +5162,87 @@ async fn resolve_code_hash_contract_with_deadline(
     // Reject forged `(key, params)` immediately before any disk read or remote
     // `FetchCode` round-trip.
     if !crate::operations::put::verify_key_matches_params(&key, &params) {
-        return Err(AssemblyFailure {
-            message: format!("code-hash GET params do not derive expected instance id for {key}"),
-            cause: StreamAbortCause::PayloadInvalid,
-            peer_caused: true,
-            fragments_received: None,
-            total_fragments: None,
-        });
+        return Err(params_mismatch_failure(&key));
     }
+    let code = obtain_code_with_deadline(
+        op_manager,
+        peer_addr,
+        *key.code_hash(),
+        priority,
+        relay_deadline,
+        None,
+    )
+    .await?;
+    verify_and_cache_code_hash_contract(op_manager, &key, params, code)
+}
 
-    let code_hash = *key.code_hash();
+fn params_mismatch_failure(key: &ContractKey) -> AssemblyFailure {
+    AssemblyFailure {
+        message: format!("code-hash GET params do not derive expected instance id for {key}"),
+        cause: StreamAbortCause::PayloadInvalid,
+        peer_caused: true,
+        fragments_received: None,
+        total_fragments: None,
+    }
+}
+
+/// The WASM for `code_hash`: local code first, else one `FetchCode` pull from
+/// `peer_addr` (#5707). The flag is true when the code was fetched. Fetched
+/// code is NOT cached here: the caller caches it once it is known to belong
+/// to a verified contract, so a forged header cannot make this node hold
+/// code of the peer's choosing. `publish`, when given, receives the code or
+/// the code stream as soon as it is known ([`fetch_remote_code_publishing`]).
+async fn obtain_code_with_deadline(
+    op_manager: &OpManager,
+    peer_addr: SocketAddr,
+    code_hash: CodeHash,
+    priority: crate::contract::Priority,
+    relay_deadline: Option<tokio::time::Instant>,
+    publish: Option<&crate::operations::get::piped_code::PipedCodeSlot>,
+) -> Result<(Arc<ContractCode<'static>>, bool), AssemblyFailure> {
     if let crate::node::LocalCodeLookup::Hit(local_code) =
         op_manager.lookup_local_code(code_hash, priority).await
     {
-        return reconstruct_and_verify_container(&key, params, local_code).map_err(|reason| {
-            AssemblyFailure {
-                message: format!("code-hash GET verification failed for {key}: {reason}"),
-                cause: StreamAbortCause::PayloadInvalid,
-                peer_caused: true,
-                fragments_received: None,
-                total_fragments: None,
-            }
-        });
+        if let Some(slot) = publish {
+            slot.publish(crate::operations::get::piped_code::PipedCode::Inline(
+                local_code.clone(),
+            ));
+        }
+        return Ok((local_code, false));
     }
-
     let fetched =
-        fetch_remote_code_once_with_deadline(op_manager, peer_addr, code_hash, relay_deadline)
+        fetch_remote_code_publishing(op_manager, peer_addr, code_hash, relay_deadline, publish)
             .await?;
-    let container =
-        reconstruct_and_verify_container(&key, params, fetched.clone()).map_err(|reason| {
-            AssemblyFailure {
-                message: format!("fetched code verification failed for {key}: {reason}"),
-                cause: StreamAbortCause::PayloadInvalid,
-                peer_caused: true,
-                fragments_received: None,
-                total_fragments: None,
-            }
-        })?;
-    op_manager.cache_recent_code(fetched);
-    Ok(container)
+    Ok((fetched, true))
+}
+
+/// [`verify_code_hash_contract`], then caching code that was fetched for it.
+fn verify_and_cache_code_hash_contract(
+    op_manager: &OpManager,
+    key: &ContractKey,
+    params: Parameters<'static>,
+    (code, fetched): (Arc<ContractCode<'static>>, bool),
+) -> Result<ContractContainer, AssemblyFailure> {
+    let contract = verify_code_hash_contract(key, params, code.clone())?;
+    if fetched {
+        op_manager.cache_recent_code(code);
+    }
+    Ok(contract)
+}
+
+/// Rebuild the container from `(key, params, code)` and verify it derives `key`.
+fn verify_code_hash_contract(
+    key: &ContractKey,
+    params: Parameters<'static>,
+    code: Arc<ContractCode<'static>>,
+) -> Result<ContractContainer, AssemblyFailure> {
+    reconstruct_and_verify_container(key, params, code).map_err(|reason| AssemblyFailure {
+        message: format!("code-hash GET verification failed for {key}: {reason}"),
+        cause: StreamAbortCause::PayloadInvalid,
+        peer_caused: true,
+        fragments_received: None,
+        total_fragments: None,
+    })
 }
 
 /// Claim and assemble a `GetMsg::ResponseCodeHashStreaming` payload (#5707).
@@ -5452,6 +5558,80 @@ impl Drop for CodeFetchDedupGuard {
     }
 }
 
+/// How long the `FetchCode` responder waits for this relay's own code fetch
+/// to receive a reply when it piped the requester a code-hash body and holds
+/// no code (#6606). Below `FETCH_CODE_TIMEOUT`, the requester's wait for the
+/// reply header, so a reply sent at the end of it can still be claimed.
+const PIPED_CODE_WAIT: std::time::Duration = std::time::Duration::from_secs(8);
+// The requester's whole `FetchCode` reply wait is `FETCH_CODE_TIMEOUT`; the
+// responder must answer inside it, with room for the reply to travel.
+const _: () = assert!(PIPED_CODE_WAIT.as_millis() < FETCH_CODE_TIMEOUT.as_millis());
+
+/// Send `requester` a `CodeResponseStreaming` header and pipe it a fork of
+/// the code stream this relay's own code fetch is receiving (#6606). The fork
+/// replays the stream from its start, so this works whether the transfer has
+/// just begun or is nearly done. The requester verifies the bytes against the
+/// code hash, as for any code stream.
+#[allow(clippy::too_many_arguments)]
+async fn serve_piped_code_stream<CB>(
+    op_manager: &OpManager,
+    conn_manager: &CB,
+    ctx: &mut crate::operations::op_ctx::OpCtx,
+    incoming_tx: Transaction,
+    code_hash: CodeHash,
+    requester: SocketAddr,
+    stream: &crate::transport::IncomingStream,
+    total_size: u64,
+) where
+    CB: NetworkBridge + Clone + Send + 'static,
+{
+    let sid = StreamId::next();
+    let header = NetMessage::from(GetMsg::CodeResponseStreaming {
+        id: incoming_tx,
+        code_hash,
+        stream_id: sid,
+        total_size,
+    });
+    let embedded = bincode::serialize(&header).ok().map(bytes::Bytes::from);
+    if let Err(err) = ctx.send_fire_and_forget(requester, header).await {
+        tracing::debug!(
+            tx = %incoming_tx,
+            %code_hash,
+            target = %requester,
+            error = %err,
+            "FetchCode responder: failed to send piped CodeResponseStreaming header"
+        );
+        return;
+    }
+    if let Err(err) = conn_manager
+        .pipe_stream(
+            requester,
+            sid,
+            stream.fork(),
+            embedded,
+            crate::node::OutboundStreamKind::GetRelay,
+        )
+        .await
+    {
+        tracing::debug!(
+            tx = %incoming_tx,
+            %code_hash,
+            target = %requester,
+            error = %err,
+            "FetchCode responder: pipe of this relay's code stream failed"
+        );
+        return;
+    }
+    #[cfg(any(test, feature = "testing"))]
+    op_manager
+        .ring
+        .relay_code_hash_streams
+        .code_served_stream
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    #[cfg(not(any(test, feature = "testing")))]
+    let _ = op_manager;
+}
+
 /// Handle a single-hop inbound `GetMsg::FetchCode` request (#5707), bounded by
 /// `active_relay_get_txs` deduplication and `relay_driver_admission`. Replies
 /// with inline `CodeResponse` (or `None` if absent) or `CodeResponseStreaming`
@@ -5513,7 +5693,44 @@ where
             .await
         {
             crate::node::LocalCodeLookup::Hit(c) => Some(c),
-            crate::node::LocalCodeLookup::Miss | crate::node::LocalCodeLookup::Overloaded => None,
+            crate::node::LocalCodeLookup::Miss => {
+                // This node may have piped the requester a code-hash body
+                // without holding its code (#6606): answer from its own
+                // fetch of that code, never by fetching on the requester's
+                // behalf.
+                use crate::operations::get::piped_code::PipedCode;
+                match op_manager
+                    .piped_code
+                    .wait_for_code(code_hash, upstream_addr, PIPED_CODE_WAIT)
+                    .await
+                {
+                    Some(PipedCode::Inline(code)) => {
+                        #[cfg(any(test, feature = "testing"))]
+                        op_manager
+                            .ring
+                            .relay_code_hash_streams
+                            .code_served_inline
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        Some(code)
+                    }
+                    Some(PipedCode::Stream { stream, total_size }) => {
+                        serve_piped_code_stream(
+                            &op_manager,
+                            &conn_manager,
+                            &mut ctx,
+                            incoming_tx,
+                            code_hash,
+                            upstream_addr,
+                            &stream,
+                            total_size,
+                        )
+                        .await;
+                        return;
+                    }
+                    Some(PipedCode::Pending | PipedCode::Unavailable) | None => None,
+                }
+            }
+            crate::node::LocalCodeLookup::Overloaded => None,
         };
         match code {
             None => {
@@ -5932,7 +6149,10 @@ fn relay_get_hosting_cause(originator_loopback: bool) -> crate::ring::HostingCau
 /// into `Terminal::InlineFound` before `drive_relay_get_inner`'s main outcome
 /// match (#5707), so forwarding-before-caching, existence proofs, and
 /// downstream subscriber registration stay centralized in the single
-/// `InlineFound` arm.
+/// `InlineFound` arm. A `StreamingCodeHash` reaches this only for an upstream
+/// that cannot take a code-hash reply; otherwise the relay pipes it
+/// (`relay_pipes_code_hash_stream`, #6606), because assembling here is bounded
+/// by `relay_deadline`.
 async fn resolve_relay_code_hash_outcome(
     op_manager: &OpManager,
     incoming_tx: Transaction,
@@ -6031,6 +6251,200 @@ async fn resolve_relay_code_hash_outcome(
         | AttemptOutcome::Retry
         | AttemptOutcome::Unexpected) => Ok(other),
     }
+}
+
+/// Whether a relay pipes a downstream `ResponseCodeHashStreaming` reply
+/// upstream as it arrives, instead of assembling the whole body first (#6606).
+///
+/// Piping needs an upstream that takes a code-hash reply: the relay forwards
+/// the same `GetCodeHashStreamingPayload` bytes under a fresh stream id. An
+/// older upstream needs the full contract in a legacy `ResponseStreaming`,
+/// which can only be built from the assembled body, so it keeps the
+/// assemble-then-forward path (`resolve_relay_code_hash_outcome`), whose
+/// `relay_deadline` still bounds the body: a path through such an upstream
+/// keeps the #6606 limit until it updates. The `originator_loopback` term is
+/// defensive: a loopback relay forwards fire-and-forget and returns before any
+/// reply is classified, so the originator receives the stream itself.
+///
+/// Why piping matters: assembling first must finish inside the hop's
+/// `relay_deadline` (12 s..=57 s), so a body that takes longer to arrive
+/// failed every relay on the path. A 50 MB state at about 1 MB/s takes 50 s
+/// per hop, and the release soak's 50 MB GET failed as NotFound for exactly
+/// this (#6606).
+fn relay_pipes_code_hash_stream(
+    op_manager: &OpManager,
+    originator_loopback: bool,
+    upstream_addr: SocketAddr,
+) -> bool {
+    !originator_loopback
+        && op_manager
+            .ring
+            .connection_manager
+            .supports_code_hash_first(upstream_addr)
+}
+
+/// What a relay's best-effort local copy of a piped code-hash stream came to
+/// (#6606). Mirrors the bookkeeping of the legacy `ResponseStreaming` arm.
+struct PipedCodeHashCopy {
+    stream_assembled: bool,
+    /// The body arrived but was unusable: undecodable, for another contract,
+    /// or failing verification. The downstream is blamed, never credited.
+    body_rejected: bool,
+    forward_outcome: crate::ring::ForwardedGetOutcome,
+    cached: CacheOutcome,
+    /// The key the body carried, when it was for the requested contract.
+    payload_key: Option<ContractKey>,
+    /// The body was usable but the downstream did not supply valid code (it
+    /// refused, sent code that does not match the hash, or the fetch failed in
+    /// transit). Neither credited nor blamed: a holder may refuse for its
+    /// outbound budget, and a refusal is not told apart from bad bytes.
+    code_unavailable: bool,
+}
+
+/// Assemble the relay's held half of a piped code-hash stream and cache it
+/// locally (#6606). Runs AFTER the pipe started, so nothing here delays the
+/// upstream; a failure only means this node keeps no copy.
+///
+/// The code is obtained only once the body is in, from local storage or from
+/// `peer_addr`, the downstream that sent the stream, as every code-hash
+/// requester did before #6606. Asking while the body streams would be refused
+/// by the downstream's outbound budget whenever the body is over its
+/// per-source cap, which a 50 MB body is on most hosts. The reply goes to
+/// `code_slot` as soon as it arrives, so the upstream's own `FetchCode` is
+/// served from this one transfer.
+///
+/// Like the body, the code transfer is bounded only by the stream's fragment
+/// gap, not by a deadline: a downstream that sends slowly keeps this driver
+/// (and its relay admission permit) for as long as it keeps sending.
+#[allow(clippy::too_many_arguments)]
+async fn cache_piped_code_hash_stream(
+    op_manager: &OpManager,
+    tx: Transaction,
+    handle: &crate::transport::IncomingStream,
+    peer_addr: SocketAddr,
+    instance_id: &ContractInstanceId,
+    header_key: ContractKey,
+    code_slot: &crate::operations::get::piped_code::PipedCodeSlot,
+    hosting_cause: crate::ring::HostingCause,
+    subscribe: bool,
+    demand_origin: crate::ring::DemandOrigin,
+) -> PipedCodeHashCopy {
+    let mut copy = PipedCodeHashCopy {
+        stream_assembled: false,
+        body_rejected: false,
+        forward_outcome: crate::ring::ForwardedGetOutcome::Found,
+        cached: CacheOutcome::default(),
+        payload_key: None,
+        code_unavailable: false,
+    };
+    let bytes = match handle.assemble().await {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            handle.cancel();
+            tracing::warn!(
+                tx = %tx,
+                %instance_id,
+                error = %e,
+                "GET relay (code-hash): stream assembly failed for local cache (pipe already sent)"
+            );
+            copy.forward_outcome = crate::ring::ForwardedGetOutcome::SendFailure;
+            return copy;
+        }
+    };
+    copy.stream_assembled = true;
+    let payload: GetCodeHashStreamingPayload = match bincode::deserialize(&bytes) {
+        Ok(payload) => payload,
+        Err(e) => {
+            tracing::warn!(
+                tx = %tx,
+                %instance_id,
+                error = %e,
+                "GET relay (code-hash): failed to deserialize piped payload for local cache"
+            );
+            copy.body_rejected = true;
+            copy.forward_outcome = crate::ring::ForwardedGetOutcome::WrongReply;
+            return copy;
+        }
+    };
+    if payload.key.id() != instance_id || payload.key.code_hash() != header_key.code_hash() {
+        tracing::warn!(
+            tx = %tx,
+            requested = %instance_id,
+            payload_key = %payload.key,
+            "GET relay (code-hash): piped payload names another contract; not caching it \
+             and not crediting the peer"
+        );
+        copy.body_rejected = true;
+        copy.forward_outcome = crate::ring::ForwardedGetOutcome::WrongReply;
+        return copy;
+    }
+    if !crate::operations::put::verify_key_matches_params(&payload.key, &payload.params) {
+        tracing::warn!(
+            tx = %tx,
+            contract = %payload.key,
+            "GET relay (code-hash): piped payload params do not derive the contract id"
+        );
+        copy.body_rejected = true;
+        copy.forward_outcome = crate::ring::ForwardedGetOutcome::WrongReply;
+        return copy;
+    }
+    let (code, fetched) = match obtain_code_with_deadline(
+        op_manager,
+        peer_addr,
+        *payload.key.code_hash(),
+        crate::contract::Priority::NetworkRelay,
+        None,
+        Some(code_slot),
+    )
+    .await
+    {
+        Ok(code) => code,
+        Err(err) => {
+            // The body was forwarded intact; only this node's copy is lost.
+            tracing::debug!(
+                tx = %tx,
+                contract = %payload.key,
+                error = %err.message,
+                "GET relay (code-hash): no code for the piped body; keeping no local copy"
+            );
+            // A refusal and wrong code bytes carry the same cause, and a holder
+            // may refuse for its outbound budget, so neither is blamed.
+            copy.code_unavailable = true;
+            return copy;
+        }
+    };
+    let contract =
+        match reconstruct_and_verify_container(&payload.key, payload.params, code.clone()) {
+            Ok(contract) => contract,
+            Err(reason) => {
+                tracing::warn!(
+                    tx = %tx,
+                    contract = %payload.key,
+                    %reason,
+                    "GET relay (code-hash): piped payload failed verification; not caching it"
+                );
+                copy.body_rejected = true;
+                copy.forward_outcome = crate::ring::ForwardedGetOutcome::WrongReply;
+                return copy;
+            }
+        };
+    if fetched {
+        op_manager.cache_recent_code(code);
+    }
+    copy.payload_key = Some(payload.key);
+    copy.cached = cache_contract_locally(
+        op_manager,
+        instance_id,
+        payload.key,
+        payload.state,
+        Some(contract),
+        false,
+        hosting_cause,
+        subscribe,
+        demand_origin,
+    )
+    .await;
+    copy
 }
 
 /// Fewest bytes a streamed reply must carry before a relay trusts its arrival
@@ -7029,22 +7443,54 @@ where
 
         // Classify the reply.
         let (attempt_outcome, reply_for_another_key) = classify_checked(&instance_id, reply);
-        let attempt_outcome = match resolve_relay_code_hash_outcome(
-            op_manager,
-            incoming_tx,
-            &instance_id,
-            peer_addr,
-            attempt_outcome,
-            relay_deadline,
-        )
-        .await
+        // A streamed code-hash reply is piped upstream as it arrives (#6606)
+        // when the upstream can take a code-hash reply: see the
+        // `StreamingCodeHash` arm below. Only otherwise is it resolved here,
+        // which assembles the whole body within `relay_deadline` before
+        // anything goes upstream.
+        #[cfg(any(test, feature = "testing"))]
+        if !originator_loopback
+            && matches!(
+                attempt_outcome,
+                AttemptOutcome::Terminal(Terminal::StreamingCodeHash { .. })
+            )
         {
-            Ok(outcome) => outcome,
-            Err(err) => {
-                recorder.record_attempt(Some(&peer), AttemptFailure::SendFailure, err.peer_caused);
-                last_forward_outcome = crate::ring::ForwardedGetOutcome::SendFailure;
-                new_visited.mark_visited(peer_addr);
-                continue;
+            op_manager
+                .ring
+                .relay_code_hash_streams
+                .received
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        let pipe_code_hash_stream =
+            relay_pipes_code_hash_stream(op_manager, originator_loopback, upstream_addr)
+                && matches!(
+                    attempt_outcome,
+                    AttemptOutcome::Terminal(Terminal::StreamingCodeHash { .. })
+                );
+        let attempt_outcome = if pipe_code_hash_stream {
+            attempt_outcome
+        } else {
+            match resolve_relay_code_hash_outcome(
+                op_manager,
+                incoming_tx,
+                &instance_id,
+                peer_addr,
+                attempt_outcome,
+                relay_deadline,
+            )
+            .await
+            {
+                Ok(outcome) => outcome,
+                Err(err) => {
+                    recorder.record_attempt(
+                        Some(&peer),
+                        AttemptFailure::SendFailure,
+                        err.peer_caused,
+                    );
+                    last_forward_outcome = crate::ring::ForwardedGetOutcome::SendFailure;
+                    new_visited.mark_visited(peer_addr);
+                    continue;
+                }
             }
         };
         // Terminal-consult telemetry is NOT recorded here: attributing a Found
@@ -7448,7 +7894,9 @@ where
                 //    so the held `handle` can still assemble. On error, log
                 //    and continue — the pipe already succeeded. The returned
                 //    bool (state-present-after) gates Step 7's registration.
-                let mut payload_for_another_key = false;
+                // An unusable body (another contract, or undecodable) blames
+                // the downstream instead of crediting it.
+                let mut body_rejected = false;
                 let mut stream_forward_outcome = crate::ring::ForwardedGetOutcome::Found;
                 let assembly_result = handle.assemble().await;
                 // First fragment to last, as the stream's own buffer recorded
@@ -7468,7 +7916,7 @@ where
                                 "GET relay: streamed payload key differs from the requested \
                                  key; not caching it and not crediting the peer"
                             );
-                            payload_for_another_key = true;
+                            body_rejected = true;
                             stream_forward_outcome = crate::ring::ForwardedGetOutcome::WrongReply;
                             false
                         }
@@ -7521,6 +7969,7 @@ where
                                 error = %e,
                                 "GET relay: failed to deserialize streamed payload for local cache"
                             );
+                            body_rejected = true;
                             stream_forward_outcome = crate::ring::ForwardedGetOutcome::WrongReply;
                             false
                         }
@@ -7541,7 +7990,7 @@ where
                 // ── Step 4: Record the relay route event for the downstream
                 //    peer that served the stream: a failure if the body named
                 //    another contract, otherwise it behaved correctly.
-                if payload_for_another_key {
+                if body_rejected {
                     recorder.record_attempt(Some(&peer), AttemptFailure::WrongReply, true);
                 } else {
                     // A fully assembled stream is a transfer-speed sample for
@@ -7592,11 +8041,221 @@ where
 
                 return Ok(());
             }
-            AttemptOutcome::Terminal(
-                Terminal::InlineCodeHash { .. } | Terminal::StreamingCodeHash { .. },
-            ) => {
-                // Defensive: `resolve_relay_code_hash_outcome` normalizes both
-                // variants before this match; log and advance rather than panic.
+            AttemptOutcome::Terminal(Terminal::StreamingCodeHash {
+                key,
+                stream_id,
+                total_size,
+                hop_count: downstream_hop_count,
+            }) => {
+                // Reached only when `pipe_code_hash_stream` held above: the
+                // upstream takes a code-hash reply, so the body is piped on
+                // as it arrives (#6606), like the legacy `ResponseStreaming`
+                // arm. Assembling it first had to finish inside
+                // `relay_deadline`, which a large body cannot.
+                tracing::info!(
+                    tx = %incoming_tx,
+                    %instance_id,
+                    contract = %key,
+                    target = %peer,
+                    %stream_id,
+                    total_size,
+                    phase = "relay_streaming_forward",
+                    "GET relay: downstream returned ResponseCodeHashStreaming — piping stream upstream"
+                );
+
+                // ── Step 1: Claim the inbound stream, bounded by
+                //    `relay_deadline` (#5829). Only the claim is bounded: the
+                //    transfer itself runs past the deadline through the pipe.
+                let claim_timeout = relay_deadline
+                    .saturating_duration_since(op_manager.ring.time_source.now())
+                    .min(STREAM_CLAIM_TIMEOUT);
+                if claim_timeout.is_zero() {
+                    tracing::warn!(
+                        tx = %incoming_tx,
+                        %stream_id,
+                        target = %peer,
+                        "GET relay (code-hash): relay budget exhausted before stream claim; advancing"
+                    );
+                    last_forward_outcome = crate::ring::ForwardedGetOutcome::Timeout;
+                    new_visited.mark_visited(peer_addr);
+                    continue;
+                }
+                let handle = match op_manager
+                    .orphan_stream_registry()
+                    .claim_or_wait(peer_addr, stream_id, claim_timeout)
+                    .await
+                {
+                    Ok(h) => h,
+                    Err(OrphanStreamError::AlreadyClaimed) => {
+                        // Dedup: another task owns this stream. Not a routing
+                        // failure (see the legacy streaming arm).
+                        tracing::debug!(
+                            tx = %incoming_tx,
+                            %stream_id,
+                            "GET relay (code-hash): inbound stream already claimed (dedup), skipping"
+                        );
+                        return Ok(());
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            tx = %incoming_tx,
+                            %stream_id,
+                            target = %peer,
+                            error = %e,
+                            "GET relay (code-hash): orphan stream claim failed; advancing to next peer"
+                        );
+                        // Same labelling as the legacy streaming arm's claim.
+                        let is_timeout = matches!(e, OrphanStreamError::Timeout);
+                        let blame = stream_failure_is_peer_caused(&StreamFailure::Claim(e))
+                            && !(is_timeout && claim_timeout < GET_RELAY_MIN_FORWARD_BUDGET);
+                        recorder.record_attempt(Some(&peer), AttemptFailure::SendFailure, blame);
+                        last_forward_outcome = if is_timeout {
+                            crate::ring::ForwardedGetOutcome::Timeout
+                        } else {
+                            crate::ring::ForwardedGetOutcome::SendFailure
+                        };
+                        new_visited.mark_visited(peer_addr);
+                        continue;
+                    }
+                };
+
+                // ── Step 2: Open the slot the upstream's `FetchCode` is
+                //    answered from when this node holds no code (`piped_code`).
+                //    The upstream asks once the body is in; this node's own
+                //    code fetch, made after the body too, fills the slot.
+                //    Fetching while the body streams would be refused by the
+                //    downstream's outbound budget whenever the body is over
+                //    its per-source cap.
+                let code_slot = op_manager.piped_code.open(*key.code_hash(), upstream_addr);
+
+                // ── Step 3: Fork, send the header, pipe. Re-key with a FRESH
+                //    outbound stream id per hop (#4307).
+                let outbound_sid = StreamId::next();
+                let forked = handle.fork();
+                // The size the pipe will actually send, so header and body
+                // cannot disagree.
+                let total_size = handle.total_bytes();
+                let header_net = NetMessage::from(GetMsg::ResponseCodeHashStreaming {
+                    id: incoming_tx,
+                    instance_id,
+                    stream_id: outbound_sid,
+                    key,
+                    total_size,
+                    hop_count: downstream_hop_count,
+                });
+                // Embedded in fragment #1 (fix #2757).
+                let embedded = bincode::serialize(&header_net).ok().map(bytes::Bytes::from);
+
+                // Counted per node, not in `RELAY_GET_STREAMING_FORWARD_COUNT`,
+                // which counts the legacy `ResponseStreaming` forward only.
+                #[cfg(any(test, feature = "testing"))]
+                op_manager
+                    .ring
+                    .relay_code_hash_streams
+                    .piped
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+
+                if op_manager
+                    .op_ctx(incoming_tx)
+                    .send_fire_and_forget(upstream_addr, header_net)
+                    .await
+                    .is_err()
+                {
+                    // Nothing will read the claimed stream now.
+                    handle.cancel();
+                    return Err(OpError::NotificationError);
+                }
+
+                // Do NOT `?` a pipe failure: the header already went upstream,
+                // and a NotFound now would contradict it (see the legacy arm).
+                let kind = crate::node::OutboundStreamKind::GetRelay;
+                if let Err(e) = conn_manager
+                    .pipe_stream(upstream_addr, outbound_sid, forked, embedded, kind)
+                    .await
+                {
+                    tracing::warn!(
+                        tx = %incoming_tx,
+                        %upstream_addr,
+                        %outbound_sid,
+                        error = %e,
+                        "GET relay (code-hash): pipe_stream failed AFTER the \
+                         ResponseCodeHashStreaming header already went upstream; letting the \
+                         upstream's claim time out cleanly rather than sending a contradictory \
+                         NotFound"
+                    );
+                    // Nothing will read the claimed stream now. This records
+                    // no route event: the failure is on the upstream side.
+                    handle.cancel();
+                    return Ok(());
+                }
+
+                if consult_active {
+                    crate::operations::record_terminal_consult_outcome(true);
+                }
+
+                // ── Step 4: Best-effort local copy, after the pipe started.
+                let copy = cache_piped_code_hash_stream(
+                    op_manager,
+                    incoming_tx,
+                    &handle,
+                    peer_addr,
+                    &instance_id,
+                    key,
+                    &code_slot,
+                    hosting_cause,
+                    subscribe,
+                    demand_origin,
+                )
+                .await;
+                drop(code_slot);
+                if let Some(payload_key) = copy.payload_key
+                    && copy.cached.accepted_remote
+                    && is_existence_proof(&instance_id, &payload_key, reply_instance_id.as_ref())
+                {
+                    recorder.contract_exists();
+                }
+                if copy.body_rejected {
+                    recorder.record_attempt(Some(&peer), AttemptFailure::WrongReply, true);
+                } else if copy.code_unavailable {
+                    // The body went upstream, but this node could not complete
+                    // the contract: no timed success for the downstream.
+                } else {
+                    let outcome = relay_stream_route_outcome(
+                        copy.stream_assembled,
+                        reply_latency,
+                        total_size,
+                        handle.arrival_span().unwrap_or_default(),
+                    );
+                    crate::operations::record_relay_route_event(
+                        op_manager,
+                        peer.clone(),
+                        crate::ring::Location::from(&instance_id),
+                        outcome,
+                        crate::node::network_status::OpType::Get,
+                    );
+                }
+                op_manager.ring.record_forwarded_get_outcome(
+                    &instance_id,
+                    was_hosted_before_forward,
+                    copy.forward_outcome,
+                );
+                // register-after-state (step 10 §1a), as in the legacy arm.
+                if subscribe && copy.cached.local_copy {
+                    crate::operations::subscribe::register_downstream_subscriber_if_hosted(
+                        op_manager,
+                        &key,
+                        upstream_addr,
+                        None,
+                        &incoming_tx,
+                        " (relay, piped code-hash GET response)",
+                    )
+                    .await;
+                }
+                return Ok(());
+            }
+            AttemptOutcome::Terminal(Terminal::InlineCodeHash { .. }) => {
+                // Defensive: `resolve_relay_code_hash_outcome` normalizes this
+                // variant before this match; log and advance rather than panic.
                 tracing::warn!(
                     tx = %incoming_tx,
                     %instance_id,
@@ -8075,7 +8734,7 @@ mod tests {
             .find("reply_key_matches_request(&instance_id, &payload.key)")
             .expect("the relay compares the streamed payload's key");
         let stream_credit = relay[payload_cmp..]
-            .find("if payload_for_another_key {")
+            .find("if body_rejected {")
             .map(|i| payload_cmp + i)
             .expect("the streaming credit is decided by the payload comparison");
         assert!(
@@ -9127,13 +9786,14 @@ mod tests {
     fn existence_proofs_read_accepted_remote_state_only() {
         let src = production_source();
         let relay = code_only(extract_fn_body(src, "async fn drive_relay_get_inner<CB>("));
-        // Relay inline arm and relay stream-forward arm.
+        // Relay inline arm, relay stream-forward arm, and the piped
+        // code-hash arm (#6606).
         assert_eq!(
             relay
                 .matches("cached.accepted_remote&&is_existence_proof(")
                 .count(),
-            2,
-            "both relay cache arms must gate the existence proof on accepted_remote"
+            3,
+            "every relay cache arm must gate the existence proof on accepted_remote"
         );
         // Relay loopback arm: the stored flag IS accepted_remote, and the proof
         // is gated on it.
@@ -9296,8 +9956,9 @@ mod tests {
     }
 
     /// A `subscribe=true` GET registers its requester as a downstream
-    /// subscriber only for a contract this node hosts: all three relay sites go
-    /// through the hosted-only registration.
+    /// subscriber only for a contract this node hosts: all four relay sites
+    /// (the loopback piggyback, the inline Found, the streamed Found, and the
+    /// piped code-hash copy of #6606) go through the hosted-only registration.
     #[test]
     fn get_relay_registers_downstream_subscribers_only_for_hosted_contracts() {
         let src = code_only(production_source());
@@ -9308,8 +9969,8 @@ mod tests {
         assert_eq!(
             src.matches("subscribe::register_downstream_subscriber_if_hosted(")
                 .count(),
-            3,
-            "the three relay registration sites must use the hosted-only registration"
+            4,
+            "the four relay registration sites must use the hosted-only registration"
         );
     }
 
@@ -11090,10 +11751,11 @@ mod tests {
     /// propagating the pipe error would bubble to `drive_relay_get` and send
     /// a compensating `Response{NotFound}` to that SAME upstream — a
     /// contradictory double-signal that stalls it ~60s on `claim_or_wait`.
-    /// The arm therefore logs and `return Ok(())` instead. This invariant is
-    /// hard to exercise behaviourally (the mock bridge's `pipe_stream` can't
-    /// fail), so pin the SHAPE: a future refactor flipping `return Ok(())`
+    /// The arm therefore logs and `return Ok(())` instead. This pins the
+    /// SHAPE of the legacy arm: a future refactor flipping `return Ok(())`
     /// to `?`/`return Err(..)`/a NotFound send here would silently regress.
+    /// (The code-hash pipe arm's equivalent is exercised behaviourally with
+    /// `MockNetworkBridge::fail_pipe_to`.)
     #[test]
     fn relay_streaming_arm_pipe_failure_returns_ok_without_notfound() {
         let src = production_source();
@@ -11977,18 +12639,23 @@ mod tests {
             .match_indices("recorder.contract_exists();")
             .map(|(at, _)| at)
             .collect();
+        // The legacy stream's two stores, and the piped code-hash arm's
+        // store, which runs inside `cache_piped_code_hash_stream` (#6606).
         assert_eq!(
             proofs.len(),
-            2,
-            "both streaming stores settle pending NotFounds"
+            3,
+            "every streaming store settles pending NotFounds"
         );
         for at in proofs {
-            let store = streaming_arm[..at]
-                .rfind("cache_contract_locally(")
+            let store = ["cache_contract_locally(", "cache_piped_code_hash_stream("]
+                .iter()
+                .filter_map(|needle| streaming_arm[..at].rfind(needle))
+                .max()
                 .expect("a store precedes each streaming contract_exists()");
             assert!(
                 streaming_arm[store..at].contains("if stored")
-                    || streaming_arm[store..at].contains("if cached.accepted_remote"),
+                    || streaming_arm[store..at].contains("if cached.accepted_remote")
+                    || streaming_arm[store..at].contains("&& copy.cached.accepted_remote"),
                 "existence proof requires state this node stored: each streaming \
                  contract_exists() must be gated on its store's result"
             );
@@ -14340,6 +15007,56 @@ mod route_attempt_driver_tests {
             store.lock().is_none(),
             "nothing is cached under the payload's key"
         );
+    }
+
+    /// A legacy streamed reply whose bytes do not decode: the relay labels the
+    /// sender `WrongReply` (#6606 extended the label to this case) and caches
+    /// nothing.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn relay_streamed_undecodable_payload_is_labelled_wrong_reply() {
+        let label = "get-relay-stream-undecodable";
+        let (op_manager, rx, store, upstream, greedy, host, _guards) =
+            relay_fixture(label, true).await;
+        let instance_id = coded_id();
+        let (greedy_addr, host_addr) = (addr(&greedy), addr(&host));
+        let stream_id = StreamId::next();
+        let garbage = vec![0xFFu8; 512];
+        let handle = crate::transport::peer_connection::streaming::StreamHandle::new(
+            stream_id,
+            garbage.len() as u64,
+        );
+        handle
+            .push_fragment(1, bytes::Bytes::from(garbage))
+            .expect("the fragment is accepted");
+        op_manager
+            .orphan_stream_registry()
+            .register_test_orphan(host_addr, stream_id, handle);
+        serve_attempts(
+            op_manager.clone(),
+            rx,
+            crate::message::TransactionType::Get,
+            move |_, msg, target| {
+                let answer = if !is_request(msg) {
+                    Answer::DropWaiter
+                } else if target == Some(greedy_addr) {
+                    Answer::Reply(not_found(msg, instance_id))
+                } else if target == Some(host_addr) {
+                    Answer::Reply(streaming_header_with_code(msg, instance_id, stream_id))
+                } else {
+                    Answer::Never
+                };
+                Step { hop: None, answer }
+            },
+        );
+        run_relay(&op_manager, &upstream).await;
+        assert_eq!(
+            op_manager
+                .ring
+                .wrong_reply_route_failure_count(crate::node::network_status::OpType::Get),
+            1,
+            "the sender of an undecodable body is labelled WrongReply"
+        );
+        assert!(store.lock().is_none(), "nothing is cached");
     }
 
     /// A remote reply whose state equals the copy this node already holds is
@@ -19435,6 +20152,107 @@ mod code_hash_first_get_tests {
         ));
     }
 
+    /// #6606: a relay pipes a code-hash body without holding its code, so the
+    /// upstream's `FetchCode` that follows the body may miss locally. The
+    /// responder then answers from the relay's own fetch of that code
+    /// (`piped_code`): a code stream is piped to the requester as a fork,
+    /// under a fresh stream id. It never fetches on the requester's behalf:
+    /// with no slot for this requester it answers "no code" at once, and a
+    /// slot opened for another upstream answers nobody else.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn fetch_code_miss_is_answered_from_the_relay_s_own_code_fetch() {
+        use crate::operations::get::piped_code::PipedCode;
+        let (op_manager, mut rx, peers, _guards, _store) =
+            op_manager_with_peers_and_store("code-hash-resp-piped-6606", 2).await;
+        let requester = peers[0].socket_addr().unwrap();
+        let other_upstream = peers[1].socket_addr().unwrap();
+        let (_c, key, code) = clean_contract(73);
+        let code_hash = *key.code_hash();
+        op_manager.contract_code_cache.invalidate(&code_hash);
+        let bridge = MockNetworkBridge::new();
+        let probe = bridge.clone();
+
+        let none_reply_to = |rx: &mut tokio::sync::mpsc::Receiver<_>, tx: Transaction| {
+            let (_cb, msg, target): (_, NetMessage, _) = rx.try_recv().expect("an immediate reply");
+            assert_eq!(target, Some(requester));
+            assert!(
+                matches!(
+                    msg,
+                    NetMessage::V1(NetMessageV1::Get(GetMsg::CodeResponse { id, code: None, .. }))
+                        if id == tx
+                ),
+                "got {msg:?}"
+            );
+        };
+
+        // No slot: "no code" at once, and no request goes anywhere else.
+        let tx = Transaction::new::<GetMsg>();
+        start_code_fetch_responder(op_manager.clone(), bridge.clone(), tx, code_hash, requester)
+            .await
+            .unwrap();
+        tokio::task::yield_now().await;
+        none_reply_to(&mut rx, tx);
+        assert!(
+            rx.try_recv().is_err(),
+            "the responder fetches nothing itself"
+        );
+
+        // A slot for another upstream does not answer this requester.
+        let other_slot = op_manager.piped_code.open(code_hash, other_upstream);
+        other_slot.publish(PipedCode::Inline(code.clone()));
+        let tx = Transaction::new::<GetMsg>();
+        start_code_fetch_responder(op_manager.clone(), bridge.clone(), tx, code_hash, requester)
+            .await
+            .unwrap();
+        tokio::task::yield_now().await;
+        none_reply_to(&mut rx, tx);
+        drop(other_slot);
+
+        // The relay's own fetch is receiving the code as a stream: the
+        // requester gets a header naming a fresh stream id, and a fork of that
+        // stream is piped to it. The request arrives first and waits.
+        let slot = op_manager.piped_code.open(code_hash, requester);
+        let tx = Transaction::new::<GetMsg>();
+        start_code_fetch_responder(op_manager.clone(), bridge.clone(), tx, code_hash, requester)
+            .await
+            .unwrap();
+        tokio::task::yield_now().await;
+        assert!(rx.try_recv().is_err(), "it waits for the relay's own fetch");
+        let code_sid = StreamId::next();
+        let total = code.data().len() as u64;
+        let stream = crate::transport::IncomingStream::from(
+            crate::transport::peer_connection::streaming::StreamHandle::new_quic(code_sid, total),
+        );
+        slot.publish(PipedCode::Stream {
+            stream,
+            total_size: total,
+        });
+        let (_cb, msg, target) = tokio::time::timeout(std::time::Duration::from_secs(1), rx.recv())
+            .await
+            .expect("header timeout")
+            .expect("header");
+        assert_eq!(target, Some(requester));
+        let NetMessage::V1(NetMessageV1::Get(GetMsg::CodeResponseStreaming {
+            id,
+            code_hash: sent_hash,
+            stream_id,
+            total_size,
+        })) = msg
+        else {
+            panic!("expected CodeResponseStreaming, got {msg:?}");
+        };
+        assert_eq!((id, sent_hash, total_size), (tx, code_hash, total));
+        assert_ne!(stream_id, code_sid, "re-keyed per hop");
+        tokio::task::yield_now().await;
+        assert_eq!(
+            probe.piped_streams(),
+            vec![(requester, stream_id)],
+            "a fork of the relay's code stream is piped to the requester"
+        );
+        drop(slot);
+        assert_eq!(op_manager.piped_code.len(), 0);
+    }
+
     /// Unit test for #5829: `relay_get_round_trip_timeout` is strictly
     /// increasing with `forwarded_htl` up to `max_hops_to_live - 1`, clamps
     /// oversized wire HTLs, and never reaches `OPERATION_TTL`.
@@ -20072,6 +20890,1349 @@ mod code_hash_first_get_tests {
             })) if id == tx
         ));
         driver.await.expect("driver join").expect("driver ok");
+    }
+
+    /// Builds a QUIC stream handle for `payload` with only its first half
+    /// delivered, registered as an orphan from `from`, so a relay's claim
+    /// succeeds at once while the rest of the body is still in flight.
+    fn register_half_delivered_stream(
+        op_manager: &OpManager,
+        from: SocketAddr,
+        payload: &[u8],
+    ) -> (
+        StreamId,
+        crate::transport::peer_connection::streaming::StreamHandle,
+    ) {
+        let sid = StreamId::next();
+        let handle = crate::transport::peer_connection::streaming::StreamHandle::new_quic(
+            sid,
+            payload.len() as u64,
+        );
+        handle.quic_source().expect("quic source").set_path(
+            crate::transport::peer_connection::streaming::QuicSourcePath {
+                rtt: Arc::new(crate::transport::peer_connection::streaming::PathRtt::new(
+                    std::time::Duration::from_millis(800),
+                )),
+                idle: std::time::Duration::from_secs(300),
+                throttle: None,
+            },
+        );
+        let half = payload.len() / 2;
+        handle
+            .push_fragment(1, bytes::Bytes::copy_from_slice(&payload[..half]))
+            .expect("push first half");
+        op_manager
+            .orphan_stream_registry()
+            .register_test_orphan(from, sid, handle.clone());
+        (sid, handle)
+    }
+
+    /// Regression test for #6606: a relay whose upstream takes code-hash
+    /// replies must PIPE a downstream `ResponseCodeHashStreaming` body
+    /// upstream as it arrives, not assemble all of it first. Assembling first
+    /// had to finish inside the hop's `relay_deadline` (12 s here, at most
+    /// 57 s), so a 50 MB state at about 1 MB/s failed every relay on the path
+    /// and the GET ended as NotFound for a contract that existed (release soak
+    /// step 4b, 0.2.172 and 0.2.174).
+    ///
+    /// The body here is half delivered when the header arrives and the rest
+    /// only after the relay's whole budget has passed. The relay must send the
+    /// header upstream and start the pipe promptly, keep going past its
+    /// deadline, and never answer NotFound.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn relay_pipes_code_hash_stream_without_assembling_within_relay_deadline() {
+        use crate::message::MessageStats;
+
+        let (op_manager, mut rx, peers, _guards, _store) =
+            op_manager_with_peers_and_store("relay-get-codehash-pipe-6606", 1).await;
+        let upstream_addr: SocketAddr = "127.0.0.1:25321".parse().unwrap();
+        op_manager.ring.connection_manager.record_remote_version(
+            upstream_addr,
+            Some(crate::node::CODE_HASH_FIRST_MIN_VERSION),
+        );
+        let downstream_addr = peers[0].socket_addr().unwrap();
+        let (_container, key, code) = clean_contract(66);
+        let instance_id = *key.id();
+        // The relay holds the code, so no FetchCode round trip is needed.
+        op_manager.cache_recent_code(code.clone());
+        let payload = bincode::serialize(&GetCodeHashStreamingPayload {
+            key,
+            // Enough for more than 25 transport fragments.
+            state: WrappedState::new(vec![
+                7u8;
+                26 * crate::transport::peer_connection::streaming_buffer::FRAGMENT_PAYLOAD_SIZE
+            ]),
+            params: Parameters::from(vec![66]),
+        })
+        .unwrap();
+
+        let bridge = MockNetworkBridge::new();
+        let bridge_probe = bridge.clone();
+        let tx = super::route_attempt_driver_tests::tx_without_bloom_false_positive(
+            &op_manager,
+            upstream_addr,
+        );
+        let om_for_task = op_manager.clone();
+        let driver = tokio::spawn(async move {
+            drive_relay_get_inner(
+                &om_for_task,
+                &bridge,
+                tx,
+                instance_id,
+                1, // 12 s relay budget
+                upstream_addr,
+                false,
+                VisitedPeers::new(&tx),
+                true,
+                false,
+            )
+            .await
+        });
+
+        let mut held_open = Vec::new();
+        let (fwd_cb, _fwd_msg, fwd_target) =
+            tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                loop {
+                    let item = rx.recv().await.expect("channel open");
+                    if item.1.id() == &tx {
+                        return item;
+                    }
+                    held_open.push(item.0);
+                }
+            })
+            .await
+            .expect("forwarded GET arrives");
+        assert_eq!(fwd_target, Some(downstream_addr));
+
+        // The body arrives one fragment a second, so the whole of it takes
+        // about twice the relay's 12 s budget: a slow but live transfer,
+        // like the 50 MB soak GET at about 1 MB/s.
+        // Chunks are transport fragments: the buffer numbers fragments by
+        // `FRAGMENT_PAYLOAD_SIZE`.
+        let chunks: Vec<&[u8]> = payload
+            .chunks(crate::transport::peer_connection::streaming_buffer::FRAGMENT_PAYLOAD_SIZE)
+            .collect();
+        let chunk_count = chunks.len();
+        assert!(
+            chunk_count > 25,
+            "the body must take more than 25 s to arrive"
+        );
+        let in_sid = StreamId::next();
+        let in_handle = crate::transport::peer_connection::streaming::StreamHandle::new_quic(
+            in_sid,
+            payload.len() as u64,
+        );
+        in_handle.quic_source().expect("quic source").set_path(
+            crate::transport::peer_connection::streaming::QuicSourcePath {
+                rtt: Arc::new(crate::transport::peer_connection::streaming::PathRtt::new(
+                    std::time::Duration::from_millis(100),
+                )),
+                idle: std::time::Duration::from_secs(30),
+                throttle: None,
+            },
+        );
+        in_handle
+            .push_fragment(1, bytes::Bytes::copy_from_slice(chunks[0]))
+            .expect("push first chunk");
+        op_manager.orphan_stream_registry().register_test_orphan(
+            downstream_addr,
+            in_sid,
+            in_handle.clone(),
+        );
+        let started = tokio::time::Instant::now();
+        fwd_cb
+            .send(crate::node::WaiterReply::Reply(NetMessage::from(
+                GetMsg::ResponseCodeHashStreaming {
+                    id: tx,
+                    instance_id,
+                    key,
+                    stream_id: in_sid,
+                    total_size: payload.len() as u64,
+                    hop_count: 3,
+                },
+            )))
+            .await
+            .expect("send downstream header");
+
+        // The header must go upstream promptly, with the body still half
+        // missing: the relay does not wait for the body.
+        let (_hdr_cb, hdr_msg, hdr_target) = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            async {
+                loop {
+                    let item = rx.recv().await.expect("channel open");
+                    if item.1.id() == &tx {
+                        return item;
+                    }
+                    held_open.push(item.0);
+                }
+            },
+        )
+        .await
+        .expect(
+            "relay must forward the code-hash header upstream before the body completes (#6606)",
+        );
+        assert_eq!(hdr_target, Some(upstream_addr));
+        let out_sid = match hdr_msg {
+            NetMessage::V1(NetMessageV1::Get(GetMsg::ResponseCodeHashStreaming {
+                id,
+                instance_id: hdr_instance,
+                key: hdr_key,
+                stream_id,
+                total_size,
+                hop_count,
+            })) => {
+                assert_eq!(id, tx);
+                assert_eq!(hdr_instance, instance_id);
+                assert_eq!(hdr_key, key);
+                assert_eq!(total_size, payload.len() as u64);
+                assert_eq!(hop_count, 3, "the storer's hop count is carried upstream");
+                assert_ne!(stream_id, in_sid, "each hop re-keys the stream (#4307)");
+                stream_id
+            }
+            other => panic!("expected ResponseCodeHashStreaming upstream, got {other:?}"),
+        };
+        assert_eq!(
+            bridge_probe.piped_streams(),
+            vec![(upstream_addr, out_sid)],
+            "the body must be piped upstream under the header's stream id"
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "header and pipe must not wait for the body"
+        );
+        // Fragment #1 carries the header for an upstream that sees fragments
+        // before the header (#2757). It must be THIS hop's header.
+        let piped = bridge_probe.piped_stream_records().remove(0);
+        let embedded: NetMessage = bincode::deserialize(
+            piped
+                .metadata
+                .as_ref()
+                .expect("the pipe embeds the header in fragment #1"),
+        )
+        .expect("embedded header decodes");
+        assert!(
+            matches!(
+                embedded,
+                NetMessage::V1(NetMessageV1::Get(GetMsg::ResponseCodeHashStreaming {
+                    id,
+                    stream_id,
+                    total_size,
+                    key: embedded_key,
+                    ..
+                })) if id == tx
+                    && stream_id == out_sid
+                    && total_size == payload.len() as u64
+                    && embedded_key == key
+            ),
+            "embedded header must name this hop's stream, got {embedded:?}"
+        );
+
+        // Deliver all but the last chunk, one a second, so the transfer runs
+        // well past the relay's budget: the pipe must survive it (no cancel,
+        // nothing more upstream, in particular no NotFound).
+        for (i, chunk) in chunks.iter().enumerate().take(chunk_count - 1).skip(1) {
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            in_handle
+                .push_fragment(i as u32 + 1, bytes::Bytes::copy_from_slice(chunk))
+                .expect("push chunk");
+        }
+        assert!(
+            started.elapsed() > GET_RELAY_TERMINAL_BUDGET + std::time::Duration::from_secs(8),
+            "the transfer must outlast the relay budget for this test to mean anything"
+        );
+        assert!(
+            !in_handle.is_cancelled(),
+            "relay_deadline must not cancel a stream that is being piped"
+        );
+        while let Ok(item) = rx.try_recv() {
+            assert!(
+                item.1.id() != &tx,
+                "nothing more may go upstream for this GET, got {:?}",
+                item.1
+            );
+            held_open.push(item.0);
+        }
+
+        // The relay is still waiting on the body for its local copy: it
+        // neither gave up at its deadline nor skipped the copy.
+        assert!(
+            !driver.is_finished(),
+            "the relay must keep running past its deadline while the body arrives"
+        );
+
+        // The last chunk arrives; the relay finishes its local copy.
+        in_handle
+            .push_fragment(
+                chunk_count as u32,
+                bytes::Bytes::copy_from_slice(chunks[chunk_count - 1]),
+            )
+            .expect("push last chunk");
+        tokio::time::timeout(std::time::Duration::from_secs(5), driver)
+            .await
+            .expect("relay finishes once the body is complete")
+            .expect("driver join")
+            .expect("driver ok");
+        while let Ok(item) = rx.try_recv() {
+            assert!(
+                !matches!(
+                    &item.1,
+                    NetMessage::V1(NetMessageV1::Get(GetMsg::Response {
+                        result: GetMsgResult::NotFound,
+                        ..
+                    }))
+                ),
+                "a piped GET must never also answer NotFound"
+            );
+        }
+        // What the pipe carries upstream is the downstream body, unchanged.
+        let carried = piped
+            .inbound
+            .assemble()
+            .await
+            .expect("piped body assembles");
+        assert_eq!(carried, payload, "the upstream must receive the exact body");
+        // And the relay kept its own copy once the body was in.
+        assert!(
+            op_manager.ring.is_hosting_contract(&key),
+            "the relay caches the piped contract locally"
+        );
+        drop(held_open);
+    }
+
+    /// #6606: an upstream that predates code-hash-first replies cannot decode
+    /// a piped code-hash body, so the relay must NOT pipe it. It keeps the
+    /// assemble-then-forward path and answers with a legacy Found.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn relay_does_not_pipe_code_hash_stream_to_an_older_upstream() {
+        use crate::message::MessageStats;
+
+        let (op_manager, mut rx, peers, _guards, _store) =
+            op_manager_with_peers_and_store("relay-get-codehash-legacy-up-6606", 1).await;
+        let downstream_addr = peers[0].socket_addr().unwrap();
+        let legacy_upstream: SocketAddr = "127.0.0.1:25323".parse().unwrap();
+        let (_container, key, code) = clean_contract(67);
+        let instance_id = *key.id();
+        op_manager.cache_recent_code(code.clone());
+        let payload = bincode::serialize(&GetCodeHashStreamingPayload {
+            key,
+            state: WrappedState::new(vec![5u8; 4096]),
+            params: Parameters::from(vec![67]),
+        })
+        .unwrap();
+
+        let bridge = MockNetworkBridge::new();
+        let bridge_probe = bridge.clone();
+        let tx = super::route_attempt_driver_tests::tx_without_bloom_false_positive(
+            &op_manager,
+            legacy_upstream,
+        );
+        let om_for_task = op_manager.clone();
+        let driver = tokio::spawn(async move {
+            drive_relay_get_inner(
+                &om_for_task,
+                &bridge,
+                tx,
+                instance_id,
+                1,
+                legacy_upstream,
+                false,
+                VisitedPeers::new(&tx),
+                true,
+                false,
+            )
+            .await
+        });
+        let mut held_open = Vec::new();
+        let (fwd_cb, _fwd_msg, _) =
+            tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                loop {
+                    let item = rx.recv().await.expect("channel open");
+                    if item.1.id() == &tx {
+                        return item;
+                    }
+                    held_open.push(item.0);
+                }
+            })
+            .await
+            .expect("forwarded GET arrives");
+
+        let in_sid = StreamId::next();
+        let in_handle = crate::transport::peer_connection::streaming::StreamHandle::new(
+            in_sid,
+            payload.len() as u64,
+        );
+        in_handle
+            .push_fragment(1, bytes::Bytes::from(payload.clone()))
+            .unwrap();
+        op_manager.orphan_stream_registry().register_test_orphan(
+            downstream_addr,
+            in_sid,
+            in_handle.clone(),
+        );
+        fwd_cb
+            .send(crate::node::WaiterReply::Reply(NetMessage::from(
+                GetMsg::ResponseCodeHashStreaming {
+                    id: tx,
+                    instance_id,
+                    key,
+                    stream_id: in_sid,
+                    total_size: payload.len() as u64,
+                    hop_count: 1,
+                },
+            )))
+            .await
+            .expect("send downstream header");
+
+        let (_cb, up_msg, up_target) =
+            tokio::time::timeout(std::time::Duration::from_secs(15), async {
+                loop {
+                    let (cb, msg, target) = rx.recv().await.expect("channel open");
+                    assert!(
+                        !matches!(
+                            msg,
+                            NetMessage::V1(NetMessageV1::Get(GetMsg::FetchCode { .. }))
+                        ),
+                        "a relay holding the code must not fetch it"
+                    );
+                    if msg.id() == &tx {
+                        return (cb, msg, target);
+                    }
+                    held_open.push(cb);
+                }
+            })
+            .await
+            .expect("relay answers upstream");
+        assert_eq!(up_target, Some(legacy_upstream));
+        assert!(
+            bridge_probe.piped_streams().is_empty(),
+            "no pipe may start toward an older upstream"
+        );
+        assert!(
+            matches!(
+                up_msg,
+                NetMessage::V1(NetMessageV1::Get(GetMsg::Response {
+                    result: GetMsgResult::Found { .. },
+                    ..
+                }))
+            ),
+            "a legacy upstream gets the assembled legacy Found, got {up_msg:?}"
+        );
+        driver.await.expect("driver join").expect("driver ok");
+        drop(held_open);
+    }
+
+    /// Starts a relay for a fresh GET toward `upstream` (which takes code-hash
+    /// replies), waits for its forwarded request, and answers it with a
+    /// `ResponseCodeHashStreaming` header for `in_sid`. Returns the driver,
+    /// its bridge, the GET's transaction, and waiter callbacks to keep alive.
+    #[allow(clippy::too_many_arguments)]
+    async fn start_relay_with_code_hash_stream(
+        op_manager: &Arc<OpManager>,
+        rx: &mut tokio::sync::mpsc::Receiver<crate::node::OpExecutionPayload>,
+        bridge: MockNetworkBridge,
+        upstream: SocketAddr,
+        key: ContractKey,
+        in_sid: StreamId,
+        total_size: u64,
+        subscribe: bool,
+    ) -> (
+        tokio::task::JoinHandle<Result<(), OpError>>,
+        Transaction,
+        Vec<tokio::sync::mpsc::Sender<crate::node::WaiterReply>>,
+    ) {
+        use crate::message::MessageStats;
+        op_manager
+            .ring
+            .connection_manager
+            .record_remote_version(upstream, Some(crate::node::CODE_HASH_FIRST_MIN_VERSION));
+        let instance_id = *key.id();
+        let tx = super::route_attempt_driver_tests::tx_without_bloom_false_positive(
+            op_manager, upstream,
+        );
+        let om = op_manager.clone();
+        let driver = tokio::spawn(async move {
+            drive_relay_get_inner(
+                &om,
+                &bridge,
+                tx,
+                instance_id,
+                1,
+                upstream,
+                false,
+                VisitedPeers::new(&tx),
+                true,
+                subscribe,
+            )
+            .await
+        });
+        let mut held_open = Vec::new();
+        let fwd_cb = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                let (cb, msg, _) = rx.recv().await.expect("channel open");
+                if msg.id() == &tx {
+                    return cb;
+                }
+                held_open.push(cb);
+            }
+        })
+        .await
+        .expect("forwarded GET arrives");
+        fwd_cb
+            .send(crate::node::WaiterReply::Reply(NetMessage::from(
+                GetMsg::ResponseCodeHashStreaming {
+                    id: tx,
+                    instance_id,
+                    key,
+                    stream_id: in_sid,
+                    total_size,
+                    hop_count: 1,
+                },
+            )))
+            .await
+            .expect("send downstream header");
+        held_open.push(fwd_cb);
+        (driver, tx, held_open)
+    }
+
+    /// #6606 pipe path, beyond the happy path:
+    /// - the relay lacks the code: the header goes upstream at once, with no
+    ///   `FetchCode` while the body streams (asking then would be refused by
+    ///   a holder whose body is over its per-source cap). It asks the
+    ///   downstream for the code once the body is in, for its own copy, and
+    ///   the upstream's `FetchCode` is answered from that same fetch;
+    /// - `pipe_stream` fails after the header went upstream: no contradictory
+    ///   NotFound follows, and the relay stops without waiting for the body;
+    /// - the body fails verification (params that do not derive the key): the
+    ///   downstream is labelled `WrongReply`, never credited, and nothing is
+    ///   cached.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn relay_code_hash_pipe_without_code_and_failure_paths() {
+        use crate::message::MessageStats;
+
+        // Case 1: no code at the relay; pipe first, fetch after the body.
+        {
+            let (op_manager, mut rx, peers, _guards, _store) =
+                op_manager_with_peers_and_store("relay-codehash-pipe-nocode-6606", 2).await;
+            let downstream = peers[0].socket_addr().unwrap();
+            // A connected upstream, so its subscription can be registered.
+            let upstream = peers[1].socket_addr().unwrap();
+            let (_c, key, code) = clean_contract(68);
+            op_manager.contract_code_cache.invalidate(key.code_hash());
+            let payload = bincode::serialize(&GetCodeHashStreamingPayload {
+                key,
+                state: WrappedState::new(vec![3u8; 4096]),
+                params: Parameters::from(vec![68]),
+            })
+            .unwrap();
+            let (in_sid, in_handle) =
+                register_half_delivered_stream(&op_manager, downstream, &payload);
+            let bridge = MockNetworkBridge::new();
+            let probe = bridge.clone();
+            // The downstream's header overstates the size; the relay forwards
+            // the size of the stream it actually pipes.
+            let (driver, tx, mut held_open) = start_relay_with_code_hash_stream(
+                &op_manager,
+                &mut rx,
+                bridge,
+                upstream,
+                key,
+                in_sid,
+                payload.len() as u64 + 1000,
+                true,
+            )
+            .await;
+            let (header, target) =
+                tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                    loop {
+                        let (cb, msg, target) = rx.recv().await.expect("channel open");
+                        assert!(
+                            !matches!(
+                                msg,
+                                NetMessage::V1(NetMessageV1::Get(GetMsg::FetchCode { .. }))
+                            ),
+                            "no FetchCode may go out before the header"
+                        );
+                        if msg.id() == &tx {
+                            return (msg, target);
+                        }
+                        held_open.push(cb);
+                    }
+                })
+                .await
+                .expect("header goes upstream while the body is half in");
+            assert_eq!(target, Some(upstream));
+            assert!(
+                matches!(
+                    header,
+                    NetMessage::V1(NetMessageV1::Get(GetMsg::ResponseCodeHashStreaming {
+                        total_size,
+                        ..
+                    })) if total_size == payload.len() as u64
+                ),
+                "the header carries the piped stream's size: {header:?}"
+            );
+            assert_eq!(probe.piped_streams().len(), 1);
+
+            // Nothing asks for the code while the body is half in.
+            for _ in 0..10 {
+                tokio::task::yield_now().await;
+            }
+            while let Ok((cb, msg, _)) = rx.try_recv() {
+                assert!(
+                    !matches!(
+                        msg,
+                        NetMessage::V1(NetMessageV1::Get(GetMsg::FetchCode { .. }))
+                    ),
+                    "no FetchCode while the body streams: {msg:?}"
+                );
+                held_open.push(cb);
+            }
+
+            // The rest of the body arrives; only now does the relay ask the
+            // downstream for the code, for its own copy.
+            let half = payload.len() / 2;
+            in_handle
+                .push_fragment(2, bytes::Bytes::copy_from_slice(&payload[half..]))
+                .unwrap();
+            let (cb, msg, target) =
+                tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                    loop {
+                        let item = rx.recv().await.expect("channel open");
+                        if matches!(
+                            item.1,
+                            NetMessage::V1(NetMessageV1::Get(GetMsg::FetchCode { .. }))
+                        ) {
+                            return item;
+                        }
+                        held_open.push(item.0);
+                    }
+                })
+                .await
+                .expect("the relay fetches the code after the body");
+            assert_eq!(target, Some(downstream));
+            let NetMessage::V1(NetMessageV1::Get(GetMsg::FetchCode { id, code_hash })) = msg else {
+                unreachable!()
+            };
+            // The upstream's own FetchCode arrives while the relay's fetch is
+            // still unanswered: it waits for that fetch and sends none of its
+            // own.
+            let upstream_tx = Transaction::new::<GetMsg>();
+            start_code_fetch_responder(
+                op_manager.clone(),
+                MockNetworkBridge::new(),
+                upstream_tx,
+                code_hash,
+                upstream,
+            )
+            .await
+            .unwrap();
+            tokio::task::yield_now().await;
+            assert!(
+                rx.try_recv().is_err(),
+                "the upstream's FetchCode waits and starts no fetch"
+            );
+            cb.send(crate::node::WaiterReply::Reply(NetMessage::from(
+                GetMsg::CodeResponse {
+                    id,
+                    code_hash,
+                    code: Some(code.data().to_vec()),
+                },
+            )))
+            .await
+            .expect("deliver CodeResponse");
+            let (_cb, reply, target) =
+                tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                    loop {
+                        let item = rx.recv().await.expect("channel open");
+                        if item.1.id() == &upstream_tx {
+                            return item;
+                        }
+                        held_open.push(item.0);
+                    }
+                })
+                .await
+                .expect("the upstream is answered");
+            assert_eq!(target, Some(upstream));
+            assert!(
+                matches!(
+                    reply,
+                    NetMessage::V1(NetMessageV1::Get(GetMsg::CodeResponse { code: Some(ref c), .. }))
+                        if c.as_slice() == code.data()
+                ),
+                "the upstream gets the code from the relay's own fetch: {reply:?}"
+            );
+            driver.await.expect("join").expect("driver ok");
+            assert_eq!(
+                op_manager.piped_code.len(),
+                0,
+                "the slot ends with the driver"
+            );
+            assert!(
+                op_manager.ring.is_hosting_contract(&key),
+                "the relay keeps a verified copy"
+            );
+            assert!(
+                matches!(
+                    op_manager
+                        .lookup_local_code(
+                            *key.code_hash(),
+                            crate::contract::Priority::NetworkRelay
+                        )
+                        .await,
+                    crate::node::LocalCodeLookup::Hit(_)
+                ),
+                "the fetched code is cached once its contract verifies"
+            );
+            assert!(
+                op_manager.ring.has_downstream_subscribers(&key),
+                "a subscribing upstream is registered once the relay holds the state"
+            );
+            assert!(
+                crate::operations::route_attempt::driver_test_support::failure_window(&op_manager)
+                    .contains(&(Some(downstream), 0.0)),
+                "the downstream that sent a usable body is credited: {:?}",
+                crate::operations::route_attempt::driver_test_support::failure_window(&op_manager)
+            );
+            drop(held_open);
+        }
+
+        // Case 2: the pipe fails after the header went upstream.
+        {
+            let (op_manager, mut rx, peers, _guards, _store) =
+                op_manager_with_peers_and_store("relay-codehash-pipe-fail-6606", 1).await;
+            let downstream = peers[0].socket_addr().unwrap();
+            let upstream: SocketAddr = "127.0.0.1:25332".parse().unwrap();
+            let (_c, key, code) = clean_contract(69);
+            op_manager.cache_recent_code(code);
+            let payload = bincode::serialize(&GetCodeHashStreamingPayload {
+                key,
+                state: WrappedState::new(vec![4u8; 4096]),
+                params: Parameters::from(vec![69]),
+            })
+            .unwrap();
+            let (in_sid, in_handle) =
+                register_half_delivered_stream(&op_manager, downstream, &payload);
+            let bridge = MockNetworkBridge::new();
+            bridge.fail_pipe_to(upstream);
+            let (driver, tx, mut held_open) = start_relay_with_code_hash_stream(
+                &op_manager,
+                &mut rx,
+                bridge,
+                upstream,
+                key,
+                in_sid,
+                payload.len() as u64,
+                false,
+            )
+            .await;
+            tokio::time::timeout(std::time::Duration::from_secs(2), driver)
+                .await
+                .expect("a failed pipe ends the relay without waiting for the body")
+                .expect("join")
+                .expect("driver ok");
+            let mut upstream_msgs = Vec::new();
+            while let Ok((cb, msg, target)) = rx.try_recv() {
+                if msg.id() == &tx {
+                    upstream_msgs.push((msg, target));
+                }
+                held_open.push(cb);
+            }
+            assert_eq!(upstream_msgs.len(), 1, "only the header: {upstream_msgs:?}");
+            assert!(
+                matches!(
+                    upstream_msgs[0].0,
+                    NetMessage::V1(NetMessageV1::Get(GetMsg::ResponseCodeHashStreaming { .. }))
+                ),
+                "a failed pipe must not be followed by a contradictory NotFound"
+            );
+            assert!(
+                in_handle.is_cancelled(),
+                "nothing reads the claimed stream after a failed pipe, so it is cancelled"
+            );
+            drop((in_handle, held_open));
+        }
+
+        // Case 3: an unusable body blames the downstream and is not cached:
+        // params that do not derive the key, bytes that do not decode, and a
+        // body for another contract.
+        let (_c, key, code) = clean_contract(70);
+        let (_c2, other_key, _) = clean_contract(72);
+        let bodies: [(&str, Vec<u8>); 3] = [
+            (
+                "params mismatch",
+                bincode::serialize(&GetCodeHashStreamingPayload {
+                    key,
+                    state: WrappedState::new(vec![5u8; 4096]),
+                    // Not the params `key` was derived from.
+                    params: Parameters::from(vec![71]),
+                })
+                .unwrap(),
+            ),
+            ("undecodable", vec![0xFFu8; 4096]),
+            (
+                "another contract",
+                bincode::serialize(&GetCodeHashStreamingPayload {
+                    key: other_key,
+                    state: WrappedState::new(vec![5u8; 4096]),
+                    params: Parameters::from(vec![72]),
+                })
+                .unwrap(),
+            ),
+        ];
+        for (what, payload) in bodies {
+            let (op_manager, mut rx, peers, _guards, _store) =
+                op_manager_with_peers_and_store("relay-codehash-pipe-badbody-6606", 2).await;
+            let downstream = peers[0].socket_addr().unwrap();
+            // A connected, subscribing upstream: it must not be registered
+            // as a subscriber of a contract the relay does not hold.
+            let upstream = peers[1].socket_addr().unwrap();
+            op_manager.cache_recent_code(code.clone());
+            let in_sid = StreamId::next();
+            let in_handle = crate::transport::peer_connection::streaming::StreamHandle::new(
+                in_sid,
+                payload.len() as u64,
+            );
+            in_handle
+                .push_fragment(1, bytes::Bytes::from(payload.clone()))
+                .unwrap();
+            op_manager.orphan_stream_registry().register_test_orphan(
+                downstream,
+                in_sid,
+                in_handle.clone(),
+            );
+            let before = op_manager
+                .ring
+                .wrong_reply_route_failure_count(crate::node::network_status::OpType::Get);
+            let (driver, _tx, held_open) = start_relay_with_code_hash_stream(
+                &op_manager,
+                &mut rx,
+                MockNetworkBridge::new(),
+                upstream,
+                key,
+                in_sid,
+                payload.len() as u64,
+                true,
+            )
+            .await;
+            tokio::time::timeout(std::time::Duration::from_secs(5), driver)
+                .await
+                .expect("relay finishes")
+                .expect("join")
+                .expect("driver ok");
+            assert!(
+                !op_manager.ring.has_downstream_subscribers(&key)
+                    && !op_manager.ring.has_downstream_subscribers(&other_key),
+                "{what}: no subscriber is registered for an unusable body"
+            );
+            assert_eq!(
+                op_manager
+                    .ring
+                    .wrong_reply_route_failure_count(crate::node::network_status::OpType::Get),
+                before + 1,
+                "{what}: the downstream is labelled WrongReply"
+            );
+            assert!(
+                !op_manager.ring.is_hosting_contract(&key)
+                    && !op_manager.ring.is_hosting_contract(&other_key),
+                "{what}: an unusable body is not cached"
+            );
+            let window =
+                crate::operations::route_attempt::driver_test_support::failure_window(&op_manager);
+            assert!(
+                !window.contains(&(Some(downstream), 0.0)),
+                "{what}: the downstream is never credited a success: {window:?}"
+            );
+            drop(held_open);
+        }
+    }
+
+    /// #6606: the relay's code fetch publishes the code stream to its slot
+    /// before assembling it. When the assembled bytes turn out not to match
+    /// the hash, the slot must stop offering that stream at once, while the
+    /// driver (and so the slot) is still alive: a `FetchCode` arriving then
+    /// would otherwise get a success header over a stream that fails.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_code_stream_that_fails_the_hash_check_is_withdrawn_from_its_slot() {
+        use crate::message::MessageStats;
+        let (op_manager, mut rx, peers, _guards, _store) =
+            op_manager_with_peers_and_store("piped-code-withdrawn-6606", 2).await;
+        let downstream = peers[0].socket_addr().unwrap();
+        let upstream = peers[1].socket_addr().unwrap();
+        let (_c, _key, code) = clean_contract(78);
+        let code_hash = *code.hash();
+        let slot = op_manager.piped_code.open(code_hash, upstream);
+        let om = op_manager.clone();
+        let fetch = tokio::spawn(async move {
+            let result =
+                fetch_remote_code_publishing(&om, downstream, code_hash, None, Some(&slot)).await;
+            (result, slot)
+        });
+        let mut held_open = Vec::new();
+        let (cb, msg, _) = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                let item = rx.recv().await.expect("channel open");
+                if matches!(
+                    item.1,
+                    NetMessage::V1(NetMessageV1::Get(GetMsg::FetchCode { .. }))
+                ) {
+                    return item;
+                }
+                held_open.push(item.0);
+            }
+        })
+        .await
+        .expect("FetchCode dispatched");
+        let wrong = vec![0x5Au8; 2048];
+        let sid = StreamId::next();
+        let handle = crate::transport::peer_connection::streaming::StreamHandle::new(
+            sid,
+            wrong.len() as u64,
+        );
+        handle
+            .push_fragment(1, bytes::Bytes::from(wrong.clone()))
+            .unwrap();
+        op_manager
+            .orphan_stream_registry()
+            .register_test_orphan(downstream, sid, handle);
+        cb.send(crate::node::WaiterReply::Reply(NetMessage::from(
+            GetMsg::CodeResponseStreaming {
+                id: *msg.id(),
+                code_hash,
+                stream_id: sid,
+                total_size: wrong.len() as u64,
+            },
+        )))
+        .await
+        .expect("deliver CodeResponseStreaming");
+        let (result, slot) = tokio::time::timeout(std::time::Duration::from_secs(5), fetch)
+            .await
+            .expect("the fetch ends")
+            .expect("join");
+        assert!(result.is_err(), "the bytes do not match the hash");
+        assert!(
+            op_manager
+                .piped_code
+                .wait_for_code(code_hash, upstream, std::time::Duration::from_millis(10))
+                .await
+                .is_none(),
+            "a stream that failed its hash check is not offered, though its slot is open"
+        );
+        drop((slot, held_open));
+    }
+
+    /// #6606: the relay's own code fetch fails after it piped the body (the
+    /// downstream refuses the code, or sends bytes that do not match the
+    /// hash). The upstream's `FetchCode`, waiting on that fetch, is answered
+    /// "no code" at once rather than at the end of `PIPED_CODE_WAIT`; the
+    /// relay caches neither the code nor the contract, and registers no
+    /// subscriber for a contract it does not hold.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn relay_code_hash_pipe_whose_code_fetch_fails_releases_the_upstream() {
+        use crate::message::MessageStats;
+        let cases: [(&str, Option<Vec<u8>>); 2] = [
+            ("refused", None),
+            ("wrong bytes", Some(vec![0u8, 97, 115, 109, 9, 9, 9, 9])),
+        ];
+        for (what, answer) in cases {
+            let (op_manager, mut rx, peers, _guards, _store) =
+                op_manager_with_peers_and_store("relay-codehash-pipe-codefail-6606", 2).await;
+            let downstream = peers[0].socket_addr().unwrap();
+            let upstream = peers[1].socket_addr().unwrap();
+            let (_c, key, _code) = clean_contract(77);
+            op_manager.contract_code_cache.invalidate(key.code_hash());
+            let payload = bincode::serialize(&GetCodeHashStreamingPayload {
+                key,
+                state: WrappedState::new(vec![8u8; 4096]),
+                params: Parameters::from(vec![77]),
+            })
+            .unwrap();
+            let (in_sid, in_handle) =
+                register_half_delivered_stream(&op_manager, downstream, &payload);
+            let (driver, _tx, mut held_open) = start_relay_with_code_hash_stream(
+                &op_manager,
+                &mut rx,
+                MockNetworkBridge::new(),
+                upstream,
+                key,
+                in_sid,
+                payload.len() as u64,
+                true,
+            )
+            .await;
+            let half = payload.len() / 2;
+            in_handle
+                .push_fragment(2, bytes::Bytes::copy_from_slice(&payload[half..]))
+                .unwrap();
+            let (cb, msg, _) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                loop {
+                    let item = rx.recv().await.expect("channel open");
+                    if matches!(
+                        item.1,
+                        NetMessage::V1(NetMessageV1::Get(GetMsg::FetchCode { .. }))
+                    ) {
+                        return item;
+                    }
+                    held_open.push(item.0);
+                }
+            })
+            .await
+            .expect("the relay fetches the code after the body");
+            let NetMessage::V1(NetMessageV1::Get(GetMsg::FetchCode { id, code_hash })) = msg else {
+                unreachable!()
+            };
+            let upstream_tx = Transaction::new::<GetMsg>();
+            start_code_fetch_responder(
+                op_manager.clone(),
+                MockNetworkBridge::new(),
+                upstream_tx,
+                code_hash,
+                upstream,
+            )
+            .await
+            .unwrap();
+            tokio::task::yield_now().await;
+            let wrong_before = op_manager
+                .ring
+                .wrong_reply_route_failure_count(crate::node::network_status::OpType::Get);
+            let asked = tokio::time::Instant::now();
+            cb.send(crate::node::WaiterReply::Reply(NetMessage::from(
+                GetMsg::CodeResponse {
+                    id,
+                    code_hash,
+                    code: answer,
+                },
+            )))
+            .await
+            .expect("deliver CodeResponse");
+            let (_cb, reply, target) =
+                tokio::time::timeout(std::time::Duration::from_secs(20), async {
+                    loop {
+                        let item = rx.recv().await.expect("channel open");
+                        if item.1.id() == &upstream_tx {
+                            return item;
+                        }
+                        held_open.push(item.0);
+                    }
+                })
+                .await
+                .expect("the upstream is answered");
+            assert_eq!(target, Some(upstream));
+            assert!(
+                matches!(
+                    reply,
+                    NetMessage::V1(NetMessageV1::Get(GetMsg::CodeResponse { code: None, .. }))
+                ),
+                "{what}: the upstream is told there is no code: {reply:?}"
+            );
+            assert!(
+                asked.elapsed() < std::time::Duration::from_secs(1),
+                "{what}: answered when the relay's fetch failed, not at the end of the wait: {:?}",
+                asked.elapsed()
+            );
+            driver.await.expect("join").expect("driver ok");
+            assert!(
+                matches!(
+                    op_manager
+                        .lookup_local_code(
+                            *key.code_hash(),
+                            crate::contract::Priority::NetworkRelay
+                        )
+                        .await,
+                    crate::node::LocalCodeLookup::Miss
+                ),
+                "{what}: no code is cached"
+            );
+            assert!(
+                !op_manager.ring.is_hosting_contract(&key),
+                "{what}: no copy is kept"
+            );
+            assert!(
+                !op_manager.ring.has_downstream_subscribers(&key),
+                "{what}: no subscriber for a contract the relay does not hold"
+            );
+            assert_eq!(op_manager.piped_code.len(), 0);
+            let window =
+                crate::operations::route_attempt::driver_test_support::failure_window(&op_manager);
+            assert!(
+                !window.contains(&(Some(downstream), 0.0)),
+                "{what}: a downstream that did not supply the code is not credited: {window:?}"
+            );
+            assert_eq!(
+                op_manager
+                    .ring
+                    .wrong_reply_route_failure_count(crate::node::network_status::OpType::Get),
+                wrong_before,
+                "{what}: a failed code fetch blames nobody"
+            );
+            drop(held_open);
+        }
+    }
+
+    /// #6606: the originator's own loopback relay never pipes a code-hash
+    /// stream, even to a code-hash-capable address: the client driver
+    /// resolves the code itself, and piping to itself would leave nothing to
+    /// answer its `FetchCode`.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn the_originator_loopback_never_pipes_a_code_hash_stream() {
+        let (op_manager, _rx, peers, _guards, _store) =
+            op_manager_with_peers_and_store("relay-codehash-pipe-loopback-6606", 1).await;
+        let upstream = peers[0].socket_addr().unwrap();
+        op_manager
+            .ring
+            .connection_manager
+            .record_remote_version(upstream, Some(CODE_HASH_FIRST_MIN_VERSION));
+        assert!(relay_pipes_code_hash_stream(&op_manager, false, upstream));
+        assert!(!relay_pipes_code_hash_stream(&op_manager, true, upstream));
+    }
+
+    /// #6606: when the relay's own code fetch is answered with a code STREAM,
+    /// the upstream's `FetchCode` is answered by piping a fork of that stream
+    /// (under a fresh id) while it is still arriving, not after the relay has
+    /// assembled it. No second fetch goes to the downstream.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn relay_code_hash_pipe_serves_its_code_stream_to_the_upstream() {
+        use crate::message::MessageStats;
+        let (op_manager, mut rx, peers, _guards, _store) =
+            op_manager_with_peers_and_store("relay-codehash-pipe-codestream-6606", 2).await;
+        let downstream = peers[0].socket_addr().unwrap();
+        let upstream = peers[1].socket_addr().unwrap();
+        let (_c, key, code) = clean_contract(76);
+        op_manager.contract_code_cache.invalidate(key.code_hash());
+        let payload = bincode::serialize(&GetCodeHashStreamingPayload {
+            key,
+            state: WrappedState::new(vec![7u8; 4096]),
+            params: Parameters::from(vec![76]),
+        })
+        .unwrap();
+        let (in_sid, in_handle) = register_half_delivered_stream(&op_manager, downstream, &payload);
+        let bridge = MockNetworkBridge::new();
+        let probe = bridge.clone();
+        let (driver, _tx, mut held_open) = start_relay_with_code_hash_stream(
+            &op_manager,
+            &mut rx,
+            bridge,
+            upstream,
+            key,
+            in_sid,
+            payload.len() as u64,
+            false,
+        )
+        .await;
+        let half = payload.len() / 2;
+        in_handle
+            .push_fragment(2, bytes::Bytes::copy_from_slice(&payload[half..]))
+            .unwrap();
+        let (cb, msg, target) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                let item = rx.recv().await.expect("channel open");
+                if matches!(
+                    item.1,
+                    NetMessage::V1(NetMessageV1::Get(GetMsg::FetchCode { .. }))
+                ) {
+                    return item;
+                }
+                held_open.push(item.0);
+            }
+        })
+        .await
+        .expect("the relay fetches the code after the body");
+        assert_eq!(target, Some(downstream));
+        let NetMessage::V1(NetMessageV1::Get(GetMsg::FetchCode { id, code_hash })) = msg else {
+            unreachable!()
+        };
+
+        // The downstream answers with a code stream that has not fully
+        // arrived yet.
+        let code_bytes = code.data().to_vec();
+        let code_sid = StreamId::next();
+        let code_handle = crate::transport::peer_connection::streaming::StreamHandle::new(
+            code_sid,
+            code_bytes.len() as u64,
+        );
+        op_manager.orphan_stream_registry().register_test_orphan(
+            downstream,
+            code_sid,
+            code_handle.clone(),
+        );
+        cb.send(crate::node::WaiterReply::Reply(NetMessage::from(
+            GetMsg::CodeResponseStreaming {
+                id,
+                code_hash,
+                stream_id: code_sid,
+                total_size: code_bytes.len() as u64,
+            },
+        )))
+        .await
+        .expect("deliver CodeResponseStreaming");
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+
+        // The upstream asks while the code is still arriving.
+        let upstream_tx = Transaction::new::<GetMsg>();
+        start_code_fetch_responder(
+            op_manager.clone(),
+            probe.clone(),
+            upstream_tx,
+            code_hash,
+            upstream,
+        )
+        .await
+        .unwrap();
+        let (_cb, reply, target) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let item = rx.recv().await.expect("channel open");
+                assert!(
+                    !matches!(
+                        item.1,
+                        NetMessage::V1(NetMessageV1::Get(GetMsg::FetchCode { .. }))
+                    ),
+                    "no second fetch goes to the downstream"
+                );
+                if item.1.id() == &upstream_tx {
+                    return item;
+                }
+                held_open.push(item.0);
+            }
+        })
+        .await
+        .expect("the upstream is answered before the code has arrived");
+        assert_eq!(target, Some(upstream));
+        let NetMessage::V1(NetMessageV1::Get(GetMsg::CodeResponseStreaming {
+            stream_id,
+            total_size,
+            ..
+        })) = reply
+        else {
+            panic!("expected CodeResponseStreaming, got {reply:?}");
+        };
+        assert_eq!(total_size, code_bytes.len() as u64);
+        assert_ne!(stream_id, code_sid);
+        tokio::task::yield_now().await;
+        assert!(
+            probe.piped_streams().contains(&(upstream, stream_id)),
+            "a fork of the relay's code stream is piped upstream: {:?}",
+            probe.piped_streams()
+        );
+
+        // The code finishes arriving; the relay keeps a verified copy.
+        code_handle
+            .push_fragment(1, bytes::Bytes::from(code_bytes))
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(10), driver)
+            .await
+            .expect("relay finishes")
+            .expect("join")
+            .expect("driver ok");
+        assert!(op_manager.ring.is_hosting_contract(&key));
+        assert_eq!(op_manager.piped_code.len(), 0);
+        drop(held_open);
+    }
+
+    /// #6606 pipe path, before anything is piped:
+    /// - the downstream's header arrives but its stream never does: the claim
+    ///   is bounded by `relay_deadline` (12 s at `htl = 1`), not by
+    ///   `STREAM_CLAIM_TIMEOUT` (60 s), and the relay then answers NotFound;
+    /// - the header cannot be sent upstream: the claimed stream is cancelled,
+    ///   since nothing will read it.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn relay_code_hash_pipe_claim_is_bounded_and_a_failed_header_cancels_it() {
+        use crate::message::MessageStats;
+
+        // Missing stream.
+        {
+            let (op_manager, mut rx, peers, _guards, _store) =
+                op_manager_with_peers_and_store("relay-codehash-pipe-noclaim-6606", 1).await;
+            let upstream: SocketAddr = "127.0.0.1:25334".parse().unwrap();
+            let (_c, key, _code) = clean_contract(74);
+            let started = tokio::time::Instant::now();
+            let (driver, tx, mut held_open) = start_relay_with_code_hash_stream(
+                &op_manager,
+                &mut rx,
+                MockNetworkBridge::new(),
+                upstream,
+                key,
+                StreamId::next(),
+                4096,
+                false,
+            )
+            .await;
+            let reply = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+                loop {
+                    let (cb, msg, target) = rx.recv().await.expect("channel open");
+                    if msg.id() == &tx && target == Some(upstream) {
+                        return msg;
+                    }
+                    held_open.push(cb);
+                }
+            })
+            .await
+            .expect("the relay answers within its deadline");
+            let elapsed = started.elapsed();
+            assert!(
+                matches!(
+                    reply,
+                    NetMessage::V1(NetMessageV1::Get(GetMsg::Response {
+                        result: GetMsgResult::NotFound,
+                        ..
+                    }))
+                ),
+                "got {reply:?}"
+            );
+            assert!(
+                elapsed >= std::time::Duration::from_secs(11)
+                    && elapsed <= std::time::Duration::from_secs(13),
+                "the claim ends at relay_deadline, not at STREAM_CLAIM_TIMEOUT: {elapsed:?}"
+            );
+            driver.await.expect("join").expect("driver ok");
+            let _ = peers;
+            drop(held_open);
+        }
+
+        // Header send fails.
+        {
+            let (op_manager, mut rx, peers, _guards, _store) =
+                op_manager_with_peers_and_store("relay-codehash-pipe-nohdr-6606", 1).await;
+            let downstream = peers[0].socket_addr().unwrap();
+            let upstream: SocketAddr = "127.0.0.1:25335".parse().unwrap();
+            let (_c, key, _code) = clean_contract(75);
+            let payload = bincode::serialize(&GetCodeHashStreamingPayload {
+                key,
+                state: WrappedState::new(vec![6u8; 4096]),
+                params: Parameters::from(vec![75]),
+            })
+            .unwrap();
+            let (in_sid, in_handle) =
+                register_half_delivered_stream(&op_manager, downstream, &payload);
+            let bridge = MockNetworkBridge::new();
+            let probe = bridge.clone();
+            let (driver, _tx, held_open) = start_relay_with_code_hash_stream(
+                &op_manager,
+                &mut rx,
+                bridge,
+                upstream,
+                key,
+                in_sid,
+                payload.len() as u64,
+                false,
+            )
+            .await;
+            // Nothing can be sent any more.
+            drop(rx);
+            let result = tokio::time::timeout(std::time::Duration::from_secs(5), driver)
+                .await
+                .expect("the relay stops")
+                .expect("join");
+            assert!(
+                result.is_err(),
+                "a failed header send is an error: {result:?}"
+            );
+            assert!(in_handle.is_cancelled(), "the claimed stream is cancelled");
+            assert!(probe.piped_streams().is_empty(), "nothing is piped");
+            assert_eq!(op_manager.piped_code.len(), 0);
+            drop(held_open);
+        }
     }
 
     /// Regression test for #5829: on a relay hop, missing streams on
@@ -21717,4 +23878,15 @@ mod code_hash_first_get_tests {
             "state_changed=false post-write decline must not queue EvictContract"
         );
     }
+}
+
+/// [`fetch_remote_code_publishing`] with nothing to publish.
+#[cfg(test)]
+async fn fetch_remote_code_once_with_deadline(
+    op_manager: &OpManager,
+    peer_addr: SocketAddr,
+    code_hash: CodeHash,
+    relay_deadline: Option<tokio::time::Instant>,
+) -> Result<Arc<ContractCode<'static>>, AssemblyFailure> {
+    fetch_remote_code_publishing(op_manager, peer_addr, code_hash, relay_deadline, None).await
 }

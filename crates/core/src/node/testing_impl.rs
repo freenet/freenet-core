@@ -11152,4 +11152,198 @@ mod tests {
         );
         assert!(delivered(&[0x02, 1]), "the legacy datagram is delivered");
     }
+
+    /// Regression test for #6606 at the network level: a large state GET
+    /// whose body takes longer to cross one hop than any relay's
+    /// `relay_deadline` (57 s at most). Every node's uplink is capped at
+    /// 48 KiB/s, so a 3 MiB incompressible state needs about 64 s per hop.
+    /// Before the fix every relay assembled the code-hash body within its
+    /// deadline before forwarding, so the GET could only succeed when the
+    /// requester asked the holder directly. Now relays pipe the body.
+    ///
+    /// The test also requires that some relay received a code-hash stream
+    /// (whether it then piped or assembled it), so a run in which the
+    /// requester reached a holder directly, or every hop used the legacy
+    /// reply, does not count as passing. The counts are read from this
+    /// simulation's own rings, so other tests in the process cannot add to
+    /// them.
+    ///
+    /// The code module is padded to 256 KiB, so the holder streams it in reply
+    /// to `FetchCode` and it takes about 5 s to cross a hop. The relay's own
+    /// code fetch is therefore still arriving when the requester, a moment
+    /// behind it on the body, asks the relay for the code, and the relay
+    /// answers by piping a fork of its incoming code stream
+    /// (`get::piped_code`). The test requires that this happened
+    /// (`code_served_stream`), through real transport. With a small module
+    /// the relay's fetch finishes first and the requester is served from the
+    /// relay's code cache instead, which this assertion would not see.
+    #[test]
+    fn large_get_body_outlasting_relay_deadline_succeeds_through_relays_6606() {
+        use crate::simulation::FaultConfig;
+        const SEED: u64 = 0xDE1A_0008_FACE_B00C;
+        const STATE_BYTES: usize = 3 << 20;
+        const CAP_BYTES_PER_SEC: usize = 48 * 1024;
+        let network = "large-get-relay-pipe-6606";
+        crate::config::set_logger(None, None, None);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        crate::config::GlobalRng::set_seed(SEED);
+        let mut sim = rt.block_on(async {
+            let mut sim = SimNetwork::new(network, 1, 6, 7, 3, 3, 2, SEED).await;
+            sim.with_streaming_threshold(1024);
+            sim
+        });
+        // The CI workflow sets FREENET_BACKOFF_BASE_SECS=5, which changes when
+        // peers join and so which peers end up holding the code. With it, both
+        // relays on the GET path already held the code and answered the
+        // requester from their own store, so the fork path was never taken.
+        // Pin the production base so the topology is the same everywhere.
+        sim.with_connect_backoff_base(crate::ring::PeerConnectionBackoff::DEFAULT_BASE_INTERVAL);
+        sim.with_fault_injection(
+            FaultConfig::builder()
+                .fixed_latency(Duration::from_millis(40))
+                .build(),
+        );
+        for label in labels_in_order(&sim) {
+            sim.with_node_total_bandwidth_limit(&label, CAP_BYTES_PER_SEC);
+        }
+        // Incompressible: wire zstd would shrink a repeating pattern to
+        // nearly nothing and the body would cross every hop at once.
+        let mut x: u64 = 0x5EED_6606 | 1;
+        let mut state = Vec::with_capacity(STATE_BYTES + 8);
+        while state.len() < STATE_BYTES {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            state.extend_from_slice(&x.to_le_bytes());
+        }
+        state.truncate(STATE_BYTES);
+        // Valid WASM without debug sections: holders send code-hash replies
+        // only for such code (`relay_send_found`), and the arbitrary bytes of
+        // `create_test_contract` would make every hop use the legacy
+        // `ResponseStreaming`, which relays already piped before #6606.
+        // A custom section (not a debug one) pads the module to 256 KiB, so
+        // it is streamed and its transfer outlasts the requester's lag behind
+        // the relay.
+        const PAD: usize = 256 * 1024;
+        let mut module = vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
+        let name = b"pad";
+        let section_len = 1 + name.len() + PAD;
+        module.push(0x00);
+        let mut n = section_len;
+        loop {
+            let byte = (n & 0x7f) as u8;
+            n >>= 7;
+            if n == 0 {
+                module.push(byte);
+                break;
+            }
+            module.push(byte | 0x80);
+        }
+        module.push(name.len() as u8);
+        module.extend_from_slice(name);
+        module.extend(std::iter::repeat_n(0xA5u8, PAD));
+        assert!(crate::contract::wasm_is_valid_without_debug_sections(&module).is_ok());
+        let contract = ContractContainer::Wasm(ContractWasmAPIVersion::V1(WrappedContract::new(
+            Arc::new(ContractCode::from(module)),
+            Parameters::from(vec![0xB6]),
+        )));
+        let key = contract.key();
+        let requester = NodeLabel::node(network, 5);
+        let operations = vec![
+            ScheduledOperation::new(
+                NodeLabel::gateway(network, 0),
+                SimOperation::Put {
+                    contract,
+                    state: state.clone(),
+                    subscribe: false,
+                },
+            ),
+            ScheduledOperation::new(
+                requester.clone(),
+                SimOperation::Get {
+                    contract_id: *key.id(),
+                    return_contract_code: false,
+                    subscribe: false,
+                },
+            ),
+        ];
+        let result = sim.run_controlled_simulation(
+            SEED,
+            operations,
+            Duration::from_secs(1500),
+            Duration::from_secs(900),
+        );
+        // Per node, so tests sharing the process cannot add to them. Only
+        // the GET produces code-hash streams, and a relay's count excludes
+        // the originator's loopback, so `received > 0` means the body crossed
+        // a relay rather than being served from a copy the PUT left at the
+        // requester.
+        let count = |pick: fn(&crate::ring::RelayCodeHashStreamCounts) -> u64| -> u64 {
+            result
+                .node_rings
+                .values()
+                .map(|ring| pick(&ring.relay_code_hash_streams))
+                .sum()
+        };
+        let received = count(|c| c.received.load(std::sync::atomic::Ordering::Relaxed));
+        let piped = count(|c| c.piped.load(std::sync::atomic::Ordering::Relaxed));
+        let piping_relays = result
+            .node_rings
+            .values()
+            .filter(|ring| {
+                ring.relay_code_hash_streams
+                    .piped
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                    > 0
+            })
+            .count();
+        let code_served_stream = count(|c| {
+            c.code_served_stream
+                .load(std::sync::atomic::Ordering::Relaxed)
+        });
+        let code_served_inline = count(|c| {
+            c.code_served_inline
+                .load(std::sync::atomic::Ordering::Relaxed)
+        });
+        let requester_retries = result.node_rings.get(&requester).map(|ring| {
+            ring.relay_code_hash_streams
+                .get_assembly_retries
+                .load(std::sync::atomic::Ordering::Relaxed)
+        });
+        let got = result
+            .node_storages
+            .get(&requester)
+            .and_then(|s| s.get_stored_state(&key))
+            .map(|s| s.as_ref() == state.as_slice());
+        assert!(
+            received > 0,
+            "a relay must receive a code-hash stream for this test to mean anything"
+        );
+        assert_eq!(
+            got,
+            Some(true),
+            "the requester must receive the full state through relays (#6606)"
+        );
+        assert!(
+            piped > 0,
+            "the relays must have piped the body, not assembled it"
+        );
+        // A broken fork would still pass the checks above if the requester's
+        // retry then got the code from the relay's cache, so the GET must also
+        // have succeeded on its first code-hash attempt.
+        assert_eq!(
+            requester_retries,
+            Some(0),
+            "the requester's GET must not need an assembly retry"
+        );
+        assert!(
+            code_served_stream > 0,
+            "a relay must have served its upstream a fork of its own code stream \
+             (piping relays: {piping_relays}, received: {received}, piped: {piped}, \
+             served inline: {code_served_inline})"
+        );
+    }
 }

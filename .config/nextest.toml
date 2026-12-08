@@ -31,6 +31,15 @@ slow-timeout = { period = "300s", terminate-after = 2 }
 filter = "test(test_evicted_contracts_keep_no_interest_records)"
 slow-timeout = { period = "300s", terminate-after = 2 }
 
+# #6606: a 7-node simulation moving a 3 MiB state across relays whose uplinks
+# are capped at 48 KiB/s, so the body outlasts every relay deadline. 154-198s
+# wall-clock alone on nova, over the default 120s period. No retries: the run
+# is deterministic (fixed seed), so a retry could only hide a regression.
+[[profile.ci.overrides]]
+filter = "test(large_get_body_outlasting_relay_deadline_succeeds_through_relays_6606)"
+slow-timeout = { period = "300s", terminate-after = 2 }
+retries = 0
+
 # #6237 merge-budget sims (non_settling_contract_is_bounded_by_merge_budget and
 # its _streaming variant): a 12-node / 2-gateway Turmoil simulation of 300
 # iterations with a quarter of contracts made non-settling, each run alone in a

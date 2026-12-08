@@ -8,6 +8,7 @@
 
 mod first_hops_log;
 pub(crate) mod op_ctx_task;
+pub(crate) mod piped_code;
 
 use freenet_stdlib::prelude::*;
 

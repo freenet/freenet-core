@@ -87,8 +87,10 @@ WHEN adding or changing a site where a GET/PUT/SUBSCRIBE attempt resolves
     shortened below `GET_RELAY_MIN_FORWARD_BUDGET` or capped by
     `relay_deadline`, skipped because the relay budget expired, or cancelled
     by `relay_deadline` during relay-side assembly, the peer is not blamed.
-    The relay's failures after a successful claim label nothing, as before
-    #5657.
+    After a successful claim, a relay labels a downstream `WrongReply` when
+    the streamed body it piped or assembled is unusable (undecodable, for
+    another contract, or failing verification); its other failures after the
+    claim label nothing, as before #5657.
   → A relay that fully assembled a piped GET stream records a TIMED
     `Success` for the downstream peer (`relay_stream_route_outcome`, #6643)
     when the stream has at least `RELAY_SAMPLE_MIN_PAYLOAD` bytes and a
@@ -296,6 +298,13 @@ bytes handed to `send_stream` and released when the transport drops them, so the
 memory bound holds whatever the peer does. How long one response is held is
 bounded on QUIC paths only (`QuicPath::stream_deadlines`). A response at or
 below the streaming threshold, and every other outbound send, is not budgeted.
+A body can be over `P` on its own, so a source holding one is refused further
+budgeted replies until it drains. Code-hash requesters therefore ask for the
+code (`FetchCode`) only after the body is in, never while it streams (#6606).
+That covers a response a node ORIGINATES. A relay that pipes a downstream stream
+upstream (`pipe_stream`, for `ResponseStreaming` and, since #6606,
+`ResponseCodeHashStreaming`) does not charge this budget: the bytes are bounded by
+the inbound reassembly allowance of the connection they arrive on.
 On production `RuntimePool` nodes, `OpManager::lookup_local_code` checks the
 shared `contract_code_cache` lock-free and offloads cold `.wasm` disk reads via
 `tokio::task::spawn_blocking`, keeping code-hash resolution off the serial
@@ -568,6 +577,18 @@ MUST:
   - Handle stream cancellation gracefully
 
 DON'T:
+  - Make a relay assemble a streamed reply before forwarding it. A GET
+    relay's `relay_deadline` (12 s..=57 s) may bound the stream CLAIM, never
+    the body transfer: a 50 MB state at ~1 MB/s needs ~50 s per hop. The
+    code-hash reply (`ResponseCodeHashStreaming`) was assembled first until
+    #6606, which made every multi-hop 50 MB GET fail as NotFound; it is now
+    piped like `ResponseStreaming` whenever the upstream takes code-hash
+    replies and the relay is not the originator's loopback
+    (`relay_pipes_code_hash_stream`). The relay does not fetch the code
+    first: it fetches it after the body, for its own copy, and its
+    `FetchCode` responder answers the upstream from that same fetch
+    (`get::piped_code`), piping a fork of the code stream. The responder
+    never fetches on a requester's behalf
   - Buffer entire payload in memory (defeats streaming purpose)
   - Forget to claim orphan streams when fragments arrive first
 ```
