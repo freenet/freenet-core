@@ -934,6 +934,104 @@ mod tests {
         );
     }
 
+    #[test]
+    fn has_running_service_process_ignores_self_and_cli_commands() {
+        assert!(!has_running_service_process(&[], 4242));
+
+        let only_self = vec![(
+            4242u32,
+            "\"C:\\Users\\me\\AppData\\Local\\Freenet\\bin\\freenet.exe\" service status"
+                .to_string(),
+        )];
+        assert!(!has_running_service_process(&only_self, 4242));
+
+        let installer_and_cli = vec![
+            (
+                4242u32,
+                "\"C:\\bin\\freenet.exe\" service status".to_string(),
+            ),
+            (
+                5000u32,
+                "\"C:\\Users\\me\\Downloads\\freenet.exe\"".to_string(),
+            ),
+            (5001u32, "\"C:\\bin\\freenet.exe\" update".to_string()),
+            // Unreadable CommandLine (e.g. another user) yields an empty string.
+            (5002u32, String::new()),
+        ];
+        assert!(!has_running_service_process(&installer_and_cli, 4242));
+
+        let with_wrapper = vec![
+            (
+                4242u32,
+                "\"C:\\bin\\freenet.exe\" service status".to_string(),
+            ),
+            (
+                6000u32,
+                "\"C:\\bin\\freenet.exe\" service run-wrapper".to_string(),
+            ),
+        ];
+        assert!(has_running_service_process(&with_wrapper, 4242));
+
+        let with_node = vec![(7000u32, "\"C:\\bin\\freenet.exe\" network".to_string())];
+        assert!(has_running_service_process(&with_node, 4242));
+        // Defensive: never report our own PID even if its command line looked like a node.
+        assert!(!has_running_service_process(&with_node, 7000));
+    }
+
+    #[test]
+    fn tasklist_csv_has_other_freenet_excludes_current_pid() {
+        assert!(!tasklist_csv_has_other_freenet("", 4242));
+
+        let only_self = "\"freenet.exe\",\"4242\",\"Console\",\"1\",\"12,345 K\"\r\n";
+        assert!(!tasklist_csv_has_other_freenet(only_self, 4242));
+
+        let other_images = "\"notepad.exe\",\"9999\",\"Console\",\"1\",\"5,000 K\"\r\n\
+                            \"freenet-helper.exe\",\"8888\",\"Console\",\"1\",\"5,000 K\"\r\n";
+        assert!(!tasklist_csv_has_other_freenet(other_images, 4242));
+
+        let no_tasks = "INFO: No tasks are running which match the specified criteria.\r\n";
+        assert!(!tasklist_csv_has_other_freenet(no_tasks, 4242));
+
+        let with_other = "\"freenet.exe\",\"4242\",\"Console\",\"1\",\"12,345 K\"\r\n\
+                          \"FREENET.EXE\",\"9999\",\"Console\",\"1\",\"64,000 K\"\r\n";
+        assert!(tasklist_csv_has_other_freenet(with_other, 4242));
+
+        let malformed = "\"freenet.exe\",\"not-a-pid\",\"Console\"\r\n\r\n";
+        assert!(!tasklist_csv_has_other_freenet(malformed, 4242));
+    }
+
+    #[test]
+    fn system_service_start_command_uses_full_path_and_quotes_when_needed() {
+        assert_eq!(
+            system_service_start_command(Path::new("/home/alice/.local/bin/freenet")),
+            "sudo /home/alice/.local/bin/freenet service start --system"
+        );
+        assert_eq!(
+            system_service_command(Path::new("/home/alice/.local/bin/freenet"), "install"),
+            "sudo /home/alice/.local/bin/freenet service install --system"
+        );
+        assert_eq!(
+            system_service_start_command(Path::new("/home/alice smith/.local/bin/freenet")),
+            "sudo '/home/alice smith/.local/bin/freenet' service start --system"
+        );
+        assert_eq!(
+            system_service_start_command(Path::new("/home/o'brien/.local/bin/freenet")),
+            "sudo '/home/o'\\''brien/.local/bin/freenet' service start --system"
+        );
+        assert_eq!(
+            system_service_start_command(Path::new("/tmp/$HOME;id/freenet")),
+            "sudo '/tmp/$HOME;id/freenet' service start --system"
+        );
+        assert_eq!(
+            system_service_start_command(Path::new("")),
+            "sudo '' service start --system"
+        );
+        assert_eq!(
+            system_service_start_command(Path::new("-weird")),
+            "sudo -- -weird service start --system"
+        );
+    }
+
     /// Flock-level regression test for the dup-tray bug observed in
     /// phase-1 smoke test 2026-04-22. Uses a dedicated path inside a
     /// temp directory instead of `~/Library/Caches/Freenet/wrapper.lock`
