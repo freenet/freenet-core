@@ -4151,31 +4151,28 @@ mod driver_timing_tests {
             .await
             .expect("ProbeGatewayVersion emitted")
             .expect("channel open");
-        match probe_ev {
-            Either::Right(NodeEvent::ProbeGatewayVersion {
-                gateway: ev_gw,
-                callback,
-                ..
-            }) => {
-                assert_eq!(ev_gw.socket_addr(), Some(gateway_addr));
-                callback
-                    .send(Ok((gateway_addr, None)))
-                    .await
-                    .expect("deliver handshake success");
-            }
-            other => panic!("expected ProbeGatewayVersion, got {other:?}"),
-        }
+        let Either::Right(NodeEvent::ProbeGatewayVersion {
+            gateway: ev_gw,
+            callback,
+            ..
+        }) = probe_ev
+        else {
+            panic!("expected ProbeGatewayVersion, got {probe_ev:?}");
+        };
+        assert_eq!(ev_gw.socket_addr(), Some(gateway_addr));
+        callback
+            .send(Ok((gateway_addr, None)))
+            .await
+            .expect("deliver handshake success");
         let drop_ev = tokio::time::timeout(Duration::from_secs(1), events.recv())
             .await
             .expect("DropProbeGatewayLink emitted after handshake")
             .expect("channel open");
-        match drop_ev {
-            Either::Right(NodeEvent::DropProbeGatewayLink { addr, done }) => {
-                assert_eq!(addr, gateway_addr);
-                done.try_send(()).expect("signal drop done");
-            }
-            other => panic!("expected DropProbeGatewayLink, got {other:?}"),
-        }
+        let Either::Right(NodeEvent::DropProbeGatewayLink { addr, done }) = drop_ev else {
+            panic!("expected DropProbeGatewayLink, got {drop_ev:?}");
+        };
+        assert_eq!(addr, gateway_addr);
+        done.try_send(()).expect("signal drop done");
         probe_handle.await.expect("join").expect("probe returns Ok");
         assert!(
             op_execution.try_recv().is_err(),
@@ -4199,15 +4196,13 @@ mod driver_timing_tests {
             .await
             .expect("ProbeGatewayVersion emitted")
             .expect("channel open");
-        match probe_ev {
-            Either::Right(NodeEvent::ProbeGatewayVersion { callback, .. }) => {
-                callback
-                    .send(Err(None))
-                    .await
-                    .expect("deliver skipped/failed dial");
-            }
-            other => panic!("expected ProbeGatewayVersion, got {other:?}"),
-        }
+        let Either::Right(NodeEvent::ProbeGatewayVersion { callback, .. }) = probe_ev else {
+            panic!("expected ProbeGatewayVersion, got {probe_ev:?}");
+        };
+        callback
+            .send(Err(None))
+            .await
+            .expect("deliver skipped/failed dial");
         probe_handle
             .await
             .expect("join")
@@ -4229,9 +4224,12 @@ mod driver_timing_tests {
             .await
             .expect("ProbeGatewayVersion emitted")
             .expect("channel open");
-        let held_callback = match probe_ev {
-            Either::Right(NodeEvent::ProbeGatewayVersion { callback, .. }) => callback,
-            other => panic!("expected ProbeGatewayVersion, got {other:?}"),
+        let Either::Right(NodeEvent::ProbeGatewayVersion {
+            callback: held_callback,
+            ..
+        }) = probe_ev
+        else {
+            panic!("expected ProbeGatewayVersion, got {probe_ev:?}");
         };
         let drop_ev = tokio::time::timeout(
             super::super::GATEWAY_VERSION_PROBE_TIMEOUT + Duration::from_secs(2),
@@ -4251,13 +4249,11 @@ mod driver_timing_tests {
             "silent probe must exit at GATEWAY_VERSION_PROBE_TIMEOUT ({:?}), got {elapsed:?}",
             super::super::GATEWAY_VERSION_PROBE_TIMEOUT
         );
-        match drop_ev {
-            Either::Right(NodeEvent::DropProbeGatewayLink { addr, done }) => {
-                assert_eq!(addr, gateway_addr);
-                done.try_send(()).expect("signal drop done");
-            }
-            other => panic!("expected DropProbeGatewayLink after timeout, got {other:?}"),
-        }
+        let Either::Right(NodeEvent::DropProbeGatewayLink { addr, done }) = drop_ev else {
+            panic!("expected DropProbeGatewayLink after timeout, got {drop_ev:?}");
+        };
+        assert_eq!(addr, gateway_addr);
+        done.try_send(()).expect("signal drop done");
         probe_handle
             .await
             .expect("join")
@@ -4277,12 +4273,10 @@ mod driver_timing_tests {
             .await
             .expect("ProbeGatewayVersion emitted")
             .expect("channel open");
-        match probe_ev {
-            Either::Right(NodeEvent::ProbeGatewayVersion { callback, .. }) => {
-                drop(callback);
-            }
-            other => panic!("expected ProbeGatewayVersion, got {other:?}"),
-        }
+        let Either::Right(NodeEvent::ProbeGatewayVersion { callback, .. }) = probe_ev else {
+            panic!("expected ProbeGatewayVersion, got {probe_ev:?}");
+        };
+        drop(callback);
         probe_handle
             .await
             .expect("join")
@@ -4303,9 +4297,12 @@ mod driver_timing_tests {
             .await
             .expect("ProbeGatewayVersion emitted")
             .expect("channel open");
-        let held_callback = match probe_ev {
-            Either::Right(NodeEvent::ProbeGatewayVersion { callback, .. }) => callback,
-            other => panic!("expected ProbeGatewayVersion, got {other:?}"),
+        let Either::Right(NodeEvent::ProbeGatewayVersion {
+            callback: held_callback,
+            ..
+        }) = probe_ev
+        else {
+            panic!("expected ProbeGatewayVersion, got {probe_ev:?}");
         };
         probe_handle.abort();
         assert!(
