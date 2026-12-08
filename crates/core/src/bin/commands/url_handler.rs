@@ -1381,6 +1381,28 @@ pub fn unregister_for_uninstall() {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SystemUnregisterPlan {
+    Skip,
+    Direct,
+    DropPrivileges,
+}
+
+#[cfg(target_os = "linux")]
+fn plan_system_unregister(uid: u32, current_euid: u32) -> SystemUnregisterPlan {
+    if uid == 0 {
+        return SystemUnregisterPlan::Skip;
+    }
+    if current_euid == uid {
+        return SystemUnregisterPlan::Direct;
+    }
+    if current_euid == 0 {
+        return SystemUnregisterPlan::DropPrivileges;
+    }
+    SystemUnregisterPlan::Skip
+}
+
 /// Unregister the `freenet://` link handler for the non-root service user when
 /// uninstalling a Linux `--system` service (which typically runs as root via
 /// `sudo`). Spawns a child dropped to `(uid, gid)` with `HOME` set to `home` so
@@ -1389,16 +1411,14 @@ pub fn unregister_for_uninstall() {
 /// uninstall.
 #[cfg(target_os = "linux")]
 pub fn unregister_for_system_uninstall(uid: u32, gid: u32, home: &Path) {
-    if uid == 0 {
-        return;
-    }
     let current_euid = unsafe { libc::geteuid() };
-    if current_euid == uid {
-        unregister_for_uninstall();
-        return;
-    }
-    if current_euid != 0 {
-        return;
+    match plan_system_unregister(uid, current_euid) {
+        SystemUnregisterPlan::Skip => return,
+        SystemUnregisterPlan::Direct => {
+            unregister_for_uninstall();
+            return;
+        }
+        SystemUnregisterPlan::DropPrivileges => {}
     }
     let Ok(exe) = std::env::current_exe() else {
         return;
@@ -1814,6 +1834,29 @@ mod tests {
         assert_eq!(
             register_mode_for_command(false),
             RegisterMode::UserRequested
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn plan_system_unregister_handles_privilege_drop_boundaries() {
+        use SystemUnregisterPlan::*;
+        assert_eq!(plan_system_unregister(0, 0), Skip, "never target uid 0");
+        assert_eq!(plan_system_unregister(0, 1000), Skip, "never target uid 0");
+        assert_eq!(
+            plan_system_unregister(1000, 0),
+            DropPrivileges,
+            "root drops privileges to non-root service user"
+        );
+        assert_eq!(
+            plan_system_unregister(1000, 1000),
+            Direct,
+            "matching non-root user unregisters directly"
+        );
+        assert_eq!(
+            plan_system_unregister(1000, 1001),
+            Skip,
+            "unrelated non-root user cannot drop to another user"
         );
     }
 
