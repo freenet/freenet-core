@@ -134,6 +134,7 @@ impl<ER> Builder<ER> {
             self.contracts,
             self.contract_subscribers,
             self.config.advertise_seeded_hosts,
+            self.config.tier0_count_cap_override,
         )
         .await?;
 
@@ -279,6 +280,7 @@ impl<ER> Builder<ER> {
             self.contracts,
             self.contract_subscribers,
             self.config.advertise_seeded_hosts,
+            self.config.tier0_count_cap_override,
         )
         .await?;
 
@@ -423,6 +425,7 @@ impl<ER> Builder<ER> {
             self.contracts,
             self.contract_subscribers,
             self.config.advertise_seeded_hosts,
+            self.config.tier0_count_cap_override,
         )
         .await?;
 
@@ -485,6 +488,7 @@ async fn append_contracts(
     contracts: Vec<(ContractContainer, WrappedState, super::SeedMode)>,
     _contract_subscribers: HashMap<ContractKey, Vec<PeerKeyLocation>>,
     advertise_seeded_hosts: bool,
+    tier0_count_cap_override: Option<(u64, bool)>,
 ) -> anyhow::Result<()> {
     use crate::contract::ContractHandlerEvent;
     for (contract, state, mode) in contracts {
@@ -577,6 +581,11 @@ async fn append_contracts(
         }
         // Note: contract_subscribers is ignored in the new model.
         // Neighbor hosting handles peer-to-peer awareness for update propagation.
+    }
+    if let Some((cap, hold_existing)) = tier0_count_cap_override {
+        op_manager
+            .ring
+            .configure_tier0_count_cap_for_test(cap, hold_existing);
     }
     Ok(())
 }

@@ -821,6 +821,17 @@ impl ControlledSimulationResult {
             .unwrap_or(0)
     }
 
+    /// Hosting snapshot for `label`'s node at the end of the run (`None` when
+    /// the node never published its Ring).
+    pub fn node_hosting_snapshot(
+        &self,
+        label: &NodeLabel,
+    ) -> Option<crate::node::network_status::HostingSnapshot> {
+        self.node_rings
+            .get(label)
+            .map(|ring| ring.dashboard_hosting_snapshot())
+    }
+
     /// Number of contracts `label`'s node had a downstream subscriber for while
     /// not hosting them, at the end of the run (0 is correct). `None` when the
     /// node never published its Ring. See
@@ -1864,6 +1875,10 @@ pub struct SimNetwork {
     /// the capability-derived default, so a test can force cache pressure with a
     /// tiny budget and observe demand-driven eviction (#4642 piece A).
     hosting_budget_override: Option<u64>,
+    /// Optional Tier-0 (unsubscribed) hosted-contract count bound override
+    /// `(cap, hold_existing)` for every node this network builds
+    /// ([`SimNetwork::with_tier0_count_cap`]).
+    tier0_count_cap_override: Option<(u64, bool)>,
     /// Transient connection budget (`--transient-budget`) for every node this
     /// network builds, when set ([`SimNetwork::with_transient_budget`]).
     transient_budget_override: Option<usize>,
@@ -2088,6 +2103,7 @@ impl SimNetwork {
             plumtree_floor_override: None,
             hosting_clock: None,
             hosting_budget_override: None,
+            tier0_count_cap_override: None,
             transient_budget_override: None,
             connect_backoff_base_override: None,
             gateway_version_probe_interval_override: None,
@@ -3238,6 +3254,22 @@ impl SimNetwork {
         self
     }
 
+    /// Override the Tier-0 (unsubscribed) hosted-contract count bound on every
+    /// node this network builds. When `hold_existing` is true, each node holds
+    /// its startup-seeded Tier-0 count through `STARTUP_SHRINK_GRACE` and then
+    /// paces down toward `cap` on each 60 s maintenance sweep, mirroring an
+    /// upgraded node restoring an over-bound set from storage.
+    pub fn with_tier0_count_cap(&mut self, cap: u64, hold_existing: bool) -> &mut Self {
+        self.tier0_count_cap_override = Some((cap, hold_existing));
+        for (builder, _) in self.gateways.iter_mut() {
+            builder.config.tier0_count_cap_override = Some((cap, hold_existing));
+        }
+        for (builder, _) in self.nodes.iter_mut() {
+            builder.config.tier0_count_cap_override = Some((cap, hold_existing));
+        }
+        self
+    }
+
     /// Make `Self::run_controlled_simulation` wait
     /// for the ring to form before firing any scheduled operation: the
     /// controlled-event client blocks until at least `min_fraction` of this
@@ -4233,6 +4265,7 @@ impl SimNetwork {
             if let Some(budget) = self.hosting_budget_override {
                 std::sync::Arc::make_mut(&mut config.config).max_hosting_storage = budget;
             }
+            config.tier0_count_cap_override = self.tier0_count_cap_override;
             if let Some(budget) = self.transient_budget_override {
                 config.transient_budget = budget;
             }
@@ -4362,6 +4395,7 @@ impl SimNetwork {
             if let Some(budget) = self.hosting_budget_override {
                 std::sync::Arc::make_mut(&mut config.config).max_hosting_storage = budget;
             }
+            config.tier0_count_cap_override = self.tier0_count_cap_override;
             if let Some(budget) = self.transient_budget_override {
                 config.transient_budget = budget;
             }

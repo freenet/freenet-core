@@ -28,8 +28,8 @@ use tokio::time::Instant;
 
 use super::decision::{
     DecisionItem, PostEvictionCostHistory, RESOURCE_AXIS_COUNT, ResourceAxis, ResourceVec,
-    SubscriptionTier, evaluate_offer, item_net_score, plan_evictions, sanitize_resource_vec,
-    within_capacities,
+    SUBSCRIPTION_TIER_COUNT, SubscriptionTier, evaluate_offer, item_net_score, plan_evictions,
+    sanitize_resource_vec, within_capacities,
 };
 use super::estimators::{AltRetrievabilityEstimator, ReadRatePriors, ReadRateState};
 use super::observation::{EvictionObservation, EvictionObservationReason};
@@ -38,6 +38,39 @@ use crate::ring::interest::PeerKey;
 use crate::tracing::event_kind::{STATE_SIZE_BUCKET_COUNT, state_size_bucket};
 use crate::util::time_source::TimeSource;
 use crate::wasm_runtime::read_total_ram_bytes;
+
+/// Default hard ceiling on unsubscribed (Tier 0) hosted contracts, derived as
+/// half of [`crate::ring::interest::MAX_CACHED_INTEREST_HASHES_PER_PEER`]
+/// (`16,384 / 2 = 8,192`).
+///
+/// Sits strictly below both protocol cliffs:
+/// - `MAX_CACHED_INTEREST_HASHES_PER_PEER` (`16,384`): above this, peers drop
+///   our cached interest-hash set and every digest heartbeat falls back to a
+///   full `InterestsRequest` exchange. Leaving half the digest table as
+///   headroom accommodates subscribed (Tier 1/2) contracts without tripping
+///   that cliff.
+/// - `MAX_ADVERTISED_CONTRACTS_PER_NEIGHBOR` (`65,536`): above this, neighbors
+///   truncate our host advertisements.
+///
+/// Subscribed (Tier 1/2) copies are never counted against this axis and never
+/// evicted by it.
+pub const DEFAULT_MAX_TIER0_HOSTED_CONTRACTS: u64 =
+    (crate::ring::interest::MAX_CACHED_INTEREST_HASHES_PER_PEER / 2) as u64;
+
+const _: () = assert!(
+    DEFAULT_MAX_TIER0_HOSTED_CONTRACTS == 8_192,
+    "Tier-0 count bound should be 8,192 (half of the 16,384-hash digest cliff)"
+);
+const _: () = assert!(
+    (DEFAULT_MAX_TIER0_HOSTED_CONTRACTS as usize)
+        < crate::ring::interest::MAX_CACHED_INTEREST_HASHES_PER_PEER,
+    "Tier-0 count bound must stay below the 16,384-hash digest cliff"
+);
+const _: () = assert!(
+    (DEFAULT_MAX_TIER0_HOSTED_CONTRACTS as usize)
+        < crate::node::neighbor_hosting::MAX_ADVERTISED_CONTRACTS_PER_NEIGHBOR,
+    "Tier-0 count bound must stay below the 65,536 advertisement cap"
+);
 
 /// Lower clamp for the default hosting disk budget (128 MiB).
 ///
@@ -260,14 +293,17 @@ impl ContractCostSnapshot {
 /// Point-in-time unified solver diagnostics for OTel gauges, dashboard, and tests.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct UnifiedHostingDiagnostics {
-    /// Latest Lagrangian dual shadow prices `[disk, mem, cpu, bw, msgs]`.
+    /// Latest Lagrangian dual shadow prices `[disk, mem, cpu, bw, msgs, tier0_count]`.
     pub shadow_prices: ResourceVec,
-    /// Active 5-axis resource ceilings `[disk, mem, cpu, bw, msgs]`.
+    /// Active 6-axis resource ceilings `[disk, mem, cpu, bw, msgs, tier0_count]`.
     pub capacities: ResourceVec,
     /// Latest aggregate ongoing cost rates `[cpu_us/s, bw_B/s, msgs/s]`.
     pub cost_usage: [f64; 3],
     /// Monotonic evictions attributed to each dominant `ResourceAxis`.
     pub evictions_by_axis: [u64; RESOURCE_AXIS_COUNT],
+    /// Monotonic evictions partitioned by victim `SubscriptionTier`
+    /// `[Unsubscribed, DownstreamSubscribed, LocalSubscribed]`.
+    pub evictions_by_tier: [u64; SUBSCRIPTION_TIER_COUNT],
     /// Number of `!was_hosted` forwarded-GET samples seen by `P_alt(d)`.
     pub alt_retrievability_samples: u64,
     /// Prequential Brier skill score of `P_alt(d)` (`None` until enough samples).
@@ -338,6 +374,16 @@ pub(crate) struct HostingCacheStats {
     pub resident_overhead_budget_bytes: u64,
     /// Counted resident-overhead memory currently held by hosted contracts (bytes).
     pub resident_overhead_bytes: u64,
+    /// Currently installed Tier-0 (unsubscribed) hosted-contract count ceiling.
+    pub tier0_count_cap: u64,
+    /// Monotonic evictions driven by `ResourceAxis::Tier0ContractCount`.
+    pub tier0_count_evictions_total: u64,
+    /// Monotonic evictions whose victim was Tier 0 (`Unsubscribed`).
+    pub evictions_tier0_total: u64,
+    /// Monotonic evictions whose victim was Tier 1 (`DownstreamSubscribed`).
+    pub evictions_tier1_total: u64,
+    /// Monotonic evictions whose victim was Tier 2 (`LocalSubscribed`).
+    pub evictions_tier2_total: u64,
     /// Monotonic evictions partitioned by dominant binding [`ResourceAxis`].
     pub evictions_by_axis: [u64; RESOURCE_AXIS_COUNT],
     /// Monotonic eviction victims by reason row x state-size bucket.
@@ -665,10 +711,14 @@ pub struct HostingCache<T: TimeSource> {
     tracked_cost_totals: [f64; 3],
     /// Latest aggregate ongoing cost usage `[cpu_us/s, fanout_bw_B/s, update_msgs/s]`.
     last_cost_usage: [f64; 3],
-    /// Latest Lagrangian dual shadow prices across the 5 axes.
+    /// Installed Tier-0 (unsubscribed) hosted-contract count ceiling (Axis 5).
+    tier0_count_cap: u64,
+    /// Latest Lagrangian dual shadow prices across the 6 axes.
     last_shadow_prices: ResourceVec,
     /// Monotonic evictions partitioned by dominant binding `ResourceAxis`.
     evictions_by_axis: [u64; RESOURCE_AXIS_COUNT],
+    /// Monotonic evictions partitioned by victim `SubscriptionTier`.
+    evictions_by_tier: [u64; SUBSCRIPTION_TIER_COUNT],
     /// Empirical-Bayes Gamma priors for read-rate estimation.
     read_rate_priors: ReadRatePriors,
     /// Monotone PAV estimator for `P_alt(d) = P(GET succeeds | !hosted, d)`.
@@ -707,8 +757,10 @@ impl<T: TimeSource> HostingCache<T> {
             ],
             tracked_cost_totals: [0.0; 3],
             last_cost_usage: [0.0; 3],
+            tier0_count_cap: DEFAULT_MAX_TIER0_HOSTED_CONTRACTS,
             last_shadow_prices: [0.0; RESOURCE_AXIS_COUNT],
             evictions_by_axis: [0; RESOURCE_AXIS_COUNT],
+            evictions_by_tier: [0; SUBSCRIPTION_TIER_COUNT],
             read_rate_priors: ReadRatePriors::default(),
             alt_retrievability: AltRetrievabilityEstimator::new(),
             post_eviction_costs: PostEvictionCostHistory::new(),
@@ -737,7 +789,7 @@ impl<T: TimeSource> HostingCache<T> {
             self.eviction_victim_bytes[reason_row][bucket].saturating_add(size_bytes);
     }
 
-    /// 5-axis capacity vector `[disk, resident_mem, cpu_us/s, fanout_bw_B/s, update_msgs/s]`.
+    /// 6-axis capacity vector `[disk, resident_mem, cpu_us/s, fanout_bw_B/s, update_msgs/s, tier0_count]`.
     #[inline]
     fn capacities_vec(&self) -> ResourceVec {
         [
@@ -746,6 +798,7 @@ impl<T: TimeSource> HostingCache<T> {
             self.cost_capacities[0],
             self.cost_capacities[1],
             self.cost_capacities[2],
+            self.tier0_count_cap as f64,
         ]
     }
 
@@ -806,6 +859,7 @@ impl<T: TimeSource> HostingCache<T> {
             capacities: self.capacities_vec(),
             cost_usage: self.last_cost_usage,
             evictions_by_axis: self.evictions_by_axis,
+            evictions_by_tier: self.evictions_by_tier,
             alt_retrievability_samples: self.alt_retrievability.sample_count(),
             alt_retrievability_skill: self.alt_retrievability.brier_skill(),
             read_rate_priors: self.read_rate_priors,
@@ -839,12 +893,18 @@ impl<T: TimeSource> HostingCache<T> {
             let loss_weight = self.alt_retrievability.loss_weight(dist);
             let benefit = lambda * loss_weight;
             let resident_bytes = HOSTED_ENTRY_BYTES.saturating_add(entry.interest_bytes);
+            let tier0_slot_cost = if tier == SubscriptionTier::Unsubscribed {
+                1.0
+            } else {
+                0.0
+            };
             let costs = sanitize_resource_vec([
                 entry.size_bytes as f64,
                 resident_bytes as f64,
                 entry.last_cost_rates[0],
                 entry.last_cost_rates[1],
                 entry.last_cost_rates[2],
+                tier0_slot_cost,
             ]);
             let is_protected = protected == Some(key)
                 || (protect_subscribed && tier != SubscriptionTier::Unsubscribed);
@@ -865,6 +925,12 @@ impl<T: TimeSource> HostingCache<T> {
     /// O(1) check whether every finite capacity ceiling currently has headroom
     /// (allowing `run_unified_eviction` to skip building `DecisionItem`s and
     /// scanning the hosted set in the common slack case).
+    ///
+    /// Uses `self.contracts.len()` as a conservative upper bound on the Tier-0
+    /// count: whenever total hosted contracts fit within `tier0_count_cap`,
+    /// Tier-0 count is guaranteed to fit too. Nodes hosting more than
+    /// `tier0_count_cap` total contracts fall through to the exact per-tier
+    /// count in `plan_evictions`.
     #[inline]
     fn aggregate_within_capacities(&self, capacities: &ResourceVec) -> bool {
         let usage = [
@@ -873,6 +939,7 @@ impl<T: TimeSource> HostingCache<T> {
             self.tracked_cost_totals[0],
             self.tracked_cost_totals[1],
             self.tracked_cost_totals[2],
+            self.contracts.len() as f64,
         ];
         within_capacities(&usage, capacities)
     }
@@ -912,6 +979,7 @@ impl<T: TimeSource> HostingCache<T> {
             current_bytes = self.current_bytes,
             budget_bytes = self.budget_bytes,
             contract_count = self.contracts.len(),
+            tier0_count_cap = self.tier0_count_cap,
             resident_overhead_bytes = self.resident_overhead_bytes(),
             resident_overhead_budget_bytes = self.resident_overhead_budget_bytes,
             victim_count = plan.victims.len(),
@@ -920,6 +988,7 @@ impl<T: TimeSource> HostingCache<T> {
             shadow_cpu = plan.shadow_prices[ResourceAxis::UpdateCpuMicrosPerSec.index()],
             shadow_bw = plan.shadow_prices[ResourceAxis::FanoutBandwidthBytesPerSec.index()],
             shadow_msgs = plan.shadow_prices[ResourceAxis::UpdateMsgRatePerSec.index()],
+            shadow_tier0_count = plan.shadow_prices[ResourceAxis::Tier0ContractCount.index()],
             "unified hosting decision shedding contracts under resource pressure"
         );
 
@@ -929,7 +998,8 @@ impl<T: TimeSource> HostingCache<T> {
                 continue;
             };
             let (local, downstream) = sub_snapshot.get(&key).copied().unwrap_or((0, 0));
-            let was_in_use = local > 0 || downstream > 0;
+            let victim_tier = SubscriptionTier::from_counts(local, downstream);
+            let was_in_use = victim_tier != SubscriptionTier::Unsubscribed;
 
             self.current_bytes = self.current_bytes.saturating_sub(entry.size_bytes);
             self.interest_bytes_total = self
@@ -956,6 +1026,8 @@ impl<T: TimeSource> HostingCache<T> {
             self.budget_evictions_total = self.budget_evictions_total.saturating_add(1);
             self.evictions_by_axis[dom_axis.index()] =
                 self.evictions_by_axis[dom_axis.index()].saturating_add(1);
+            self.evictions_by_tier[victim_tier.index()] =
+                self.evictions_by_tier[victim_tier.index()].saturating_add(1);
 
             let victim_row = if was_in_use {
                 1
@@ -1055,6 +1127,7 @@ impl<T: TimeSource> HostingCache<T> {
             prev_cpu,
             prev_bw,
             prev_msgs,
+            1.0,
         ]);
 
         // O(1) §5.4 single-item feasibility guard.
@@ -1065,8 +1138,9 @@ impl<T: TimeSource> HostingCache<T> {
         }
 
         // O(1) slack fast path: if aggregate usage + candidate fits on all hard
-        // axes and every soft axis where `candidate` has positive cost, admit
-        // immediately without allocating or scanning the hosted set.
+        // axes (using `self.contracts.len()` as a conservative upper bound on
+        // Tier-0 count) and every soft axis where `candidate` has positive cost,
+        // admit immediately without allocating or scanning the hosted set.
         let disk_ok = !capacities[0].is_finite()
             || capacities[0] < 0.0
             || (self.current_bytes as f64 + cand_costs[0]) <= capacities[0];
@@ -1078,7 +1152,11 @@ impl<T: TimeSource> HostingCache<T> {
             let cap = capacities[i + 2];
             c <= 0.0 || !cap.is_finite() || cap < 0.0 || (self.tracked_cost_totals[i] + c) <= cap
         });
-        if disk_ok && mem_ok && soft_ok {
+        let tier0_count_ok = !capacities[ResourceAxis::Tier0ContractCount.index()].is_finite()
+            || capacities[ResourceAxis::Tier0ContractCount.index()] < 0.0
+            || (self.contracts.len() as f64 + cand_costs[ResourceAxis::Tier0ContractCount.index()])
+                <= capacities[ResourceAxis::Tier0ContractCount.index()];
+        if disk_ok && mem_ok && soft_ok && tier0_count_ok {
             return true;
         }
 
@@ -1534,6 +1612,30 @@ impl<T: TimeSource> HostingCache<T> {
         self.budget_bytes = budget_bytes;
     }
 
+    /// Currently installed Tier-0 (unsubscribed) hosted-contract count ceiling.
+    pub(crate) fn tier0_count_cap(&self) -> u64 {
+        self.tier0_count_cap
+    }
+
+    /// Overwrite the installed Tier-0 (unsubscribed) hosted-contract count ceiling.
+    pub(crate) fn set_tier0_count_cap(&mut self, cap: u64) {
+        self.tier0_count_cap = cap;
+    }
+
+    /// Exact count of currently hosted Tier-0 (unsubscribed) contracts.
+    pub(crate) fn count_tier0<G>(&self, subscriber_counts: G) -> u64
+    where
+        G: Fn(&ContractKey) -> (usize, usize),
+    {
+        self.contracts
+            .keys()
+            .filter(|k| {
+                let (local, downstream) = subscriber_counts(k);
+                SubscriptionTier::from_counts(local, downstream) == SubscriptionTier::Unsubscribed
+            })
+            .count() as u64
+    }
+
     /// Get the resident-overhead memory budget in bytes.
     #[allow(dead_code)]
     pub fn resident_overhead_budget_bytes(&self) -> u64 {
@@ -1588,6 +1690,14 @@ impl<T: TimeSource> HostingCache<T> {
             contract_count: self.contracts.len() as u64,
             budget_evictions_total: self.budget_evictions_total,
             subscribed_evictions_total: self.subscribed_evictions_total,
+            tier0_count_cap: self.tier0_count_cap,
+            tier0_count_evictions_total: self.evictions_by_axis
+                [ResourceAxis::Tier0ContractCount.index()],
+            evictions_tier0_total: self.evictions_by_tier[SubscriptionTier::Unsubscribed.index()],
+            evictions_tier1_total: self.evictions_by_tier
+                [SubscriptionTier::DownstreamSubscribed.index()],
+            evictions_tier2_total: self.evictions_by_tier
+                [SubscriptionTier::LocalSubscribed.index()],
             evictions_by_axis: self.evictions_by_axis,
             eviction_victim_counts: self.eviction_victim_counts,
             eviction_victim_bytes: self.eviction_victim_bytes,
@@ -1659,6 +1769,7 @@ impl<T: TimeSource> HostingCache<T> {
                     v.last_cost_rates[0],
                     v.last_cost_rates[1],
                     v.last_cost_rates[2],
+                    1.0,
                 ]);
                 let net_score = item_net_score(benefit, &costs, &self.last_shadow_prices);
                 HostingContractScore {
@@ -2605,5 +2716,110 @@ mod tests {
         // After 1 half-life (4 days), 40 -> 20 msgs/s <= 25 ceiling: re-offer admitted under slack.
         time.advance_time(Duration::from_secs(4 * 24 * 3600));
         assert!(cache.would_admit_offer(&storm, 100, None, &|_| (0, 0)));
+    }
+
+    #[test]
+    fn tier0_count_bound_enforces_unsubscribed_only_and_tracks_victim_tiers() {
+        let (mut cache, _time) = make_cache(10_000_000);
+        cache.set_tier0_count_cap(2);
+
+        // Four subscribed contracts (2 local, 2 downstream) must NOT count
+        // against the Tier-0 bound of 2 and must never be evicted by it.
+        let sub_local_a = make_key(1);
+        let sub_local_b = make_key(2);
+        let sub_down_a = make_key(3);
+        let sub_down_b = make_key(4);
+        let subs = |k: &ContractKey| -> (usize, usize) {
+            if *k == sub_local_a || *k == sub_local_b {
+                (1, 0)
+            } else if *k == sub_down_a || *k == sub_down_b {
+                (0, 1)
+            } else {
+                (0, 0)
+            }
+        };
+        for k in [sub_local_a, sub_local_b, sub_down_a, sub_down_b] {
+            let res = cache.record_access(k, 100, AccessType::Put, 1, subs);
+            assert!(res.admitted && res.evicted.is_empty());
+        }
+
+        // Two Tier-0 contracts fit cleanly under cap=2 (even though total len=6 > 2).
+        let t0_hot = make_key(10);
+        let t0_warm = make_key(11);
+        assert!(cache.would_admit_offer(&t0_hot, 100, None, &subs));
+        cache.record_access(t0_hot, 100, AccessType::Get, 1, subs);
+        cache.touch(&t0_hot);
+        cache.touch(&t0_hot);
+        assert!(cache.would_admit_offer(&t0_warm, 100, None, &subs));
+        cache.record_access(t0_warm, 100, AccessType::Get, 1, subs);
+        cache.touch(&t0_warm);
+
+        assert_eq!(cache.len(), 6);
+        assert_eq!(cache.count_tier0(subs), 2);
+        assert_eq!(cache.stats().tier0_count_evictions_total, 0);
+
+        // At cap=2, a cold transit Offer (0 reads) cannot beat either read incumbent.
+        let t0_cold_offer = make_key(12);
+        assert!(
+            !cache.would_admit_offer(&t0_cold_offer, 100, None, &subs),
+            "cold transit offer must be declined when Tier-0 count is at cap with hotter incumbents"
+        );
+
+        // An Unconditional Tier-0 insert sheds the weaker Tier-0 incumbent (`t0_warm`),
+        // keeping `t0_hot` and all 4 subscribed contracts intact.
+        let t0_uncond = make_key(13);
+        let res = cache.record_access(t0_uncond, 100, AccessType::Put, 1, subs);
+        assert!(res.admitted);
+        assert_eq!(res.evicted.len(), 1);
+        assert_eq!(res.evicted[0].0, t0_warm);
+        assert_eq!(
+            res.eviction_observations[0].reason,
+            EvictionObservationReason::Tier0ContractCount
+        );
+        assert_eq!(cache.count_tier0(subs), 2);
+        for k in [
+            sub_local_a,
+            sub_local_b,
+            sub_down_a,
+            sub_down_b,
+            t0_hot,
+            t0_uncond,
+        ] {
+            assert!(cache.contains(&k));
+        }
+
+        let stats = cache.stats();
+        assert_eq!(stats.tier0_count_evictions_total, 1);
+        assert_eq!(stats.evictions_tier0_total, 1);
+        assert_eq!(stats.evictions_tier1_total, 0);
+        assert_eq!(stats.evictions_tier2_total, 0);
+        assert!(
+            cache.unified_diagnostics().shadow_prices[ResourceAxis::Tier0ContractCount.index()]
+                > 0.0
+        );
+
+        // Now force hard DiskBytes overflow to evict 1 downstream-subscribed (Tier 1)
+        // and 1 local-subscribed (Tier 2) contract, verifying all 3 victim tiers
+        // are counted separately and sum to `budget_evictions_total`.
+        // Currently 6 contracts x 100 bytes = 600 bytes (2 Tier 0, 2 Tier 1, 2 Tier 2).
+        // Set disk cap to 100 bytes -> sheds 2 Tier 0, 2 Tier 1, and 1 Tier 2.
+        cache.set_budget_for_test(100);
+        let evicted = cache.sweep_unified(subs, &ContractCostSnapshot::default(), None);
+        assert_eq!(evicted.len(), 5);
+        let final_stats = cache.stats();
+        assert_eq!(final_stats.evictions_tier0_total, 3); // 1 from Tier0Count + 2 from Disk
+        assert_eq!(final_stats.evictions_tier1_total, 2);
+        assert_eq!(final_stats.evictions_tier2_total, 1);
+        assert_eq!(
+            final_stats.evictions_tier0_total
+                + final_stats.evictions_tier1_total
+                + final_stats.evictions_tier2_total,
+            final_stats.budget_evictions_total
+        );
+        assert_eq!(
+            final_stats.evictions_tier1_total + final_stats.evictions_tier2_total,
+            final_stats.subscribed_evictions_total
+        );
+        assert_eq!(final_stats.tier0_count_evictions_total, 1);
     }
 }

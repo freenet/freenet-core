@@ -3414,7 +3414,7 @@ mod tests {
             contracts: vec![mk_hosted_entry("A", false)],
             resident_overhead_budget_bytes: 100 * 1024 * 1024,
             resident_overhead_bytes: 30 * 1024 * 1024,
-            evictions_by_axis: [0, 7, 3, 2, 1],
+            evictions_by_axis: [0, 7, 3, 2, 1, 0],
             offer_declined_total: 5,
             alt_retrievability_samples: 40,
             alt_retrievability_skill: Some(0.18),

@@ -1810,31 +1810,37 @@ pub fn build_hosting_card(snap: &Option<network_status::NetworkStatusSnapshot>) 
         h.evictions_by_axis[crate::ring::ResourceAxis::FanoutBandwidthBytesPerSec.index()],
     )
     .saturating_add(h.evictions_by_axis[crate::ring::ResourceAxis::UpdateMsgRatePerSec.index()]);
+    let tier0_count_evictions =
+        h.evictions_by_axis[crate::ring::ResourceAxis::Tier0ContractCount.index()];
     let alt_skill_display = match h.alt_retrievability_skill {
         Some(skill) => format!("{skill:+.2} ({} obs)", h.alt_retrievability_samples),
         None => format!("warming up ({} obs)", h.alt_retrievability_samples),
     };
     let active_shadow_axes = h.shadow_prices.iter().filter(|&&p| p > 0.0).count();
     let shadow_tooltip = format!(
-        "Lagrangian dual shadow prices [disk={:.3e}, mem={:.3e}, cpu={:.3e}, bw={:.3e}, msgs={:.3e}]. \
-         All zero when all 5 ceilings have headroom.",
+        "Lagrangian dual shadow prices [disk={:.3e}, mem={:.3e}, cpu={:.3e}, bw={:.3e}, msgs={:.3e}, tier0_count={:.3e}]. \
+         Victim tiers [unsub={}, down_sub={}, local_sub={}]. All shadow prices zero when all 6 ceilings have headroom.",
         h.shadow_prices[0],
         h.shadow_prices[1],
         h.shadow_prices[2],
         h.shadow_prices[3],
         h.shadow_prices[4],
+        h.shadow_prices[5],
+        h.evictions_by_tier[crate::ring::SubscriptionTier::Unsubscribed.index()],
+        h.evictions_by_tier[crate::ring::SubscriptionTier::DownstreamSubscribed.index()],
+        h.evictions_by_tier[crate::ring::SubscriptionTier::LocalSubscribed.index()],
     );
 
     format!(
         r##"<div class="card">
             <div class="card-header"><h2>Unified hosting decision</h2></div>
-            <p class="empty" style="margin: 0.2rem 0.9rem 0.4rem; font-size: 0.82rem; color: var(--text-muted, #888);">Retention uses one unified 5-axis optimization decision across contract state bytes on disk, the memory hosted contracts hold in RAM, and ongoing update work (CPU, fan-out bandwidth, and update message rate). When all ceilings have headroom, zero contracts are evicted. Under pressure, unsubscribed contracts are ranked by expected retrievability loss minus shadow-priced resource cost, while subscribed contracts stay protected in higher priority tiers.</p>
+            <p class="empty" style="margin: 0.2rem 0.9rem 0.4rem; font-size: 0.82rem; color: var(--text-muted, #888);">Retention uses one unified 6-axis optimization decision across contract state bytes on disk, the memory hosted contracts hold in RAM, ongoing update work (CPU, fan-out bandwidth, and update message rate), and the Tier-0 (unsubscribed) contract count bound. When all ceilings have headroom, zero contracts are evicted. Under pressure, unsubscribed contracts are ranked by expected retrievability loss minus shadow-priced resource cost, while subscribed contracts stay protected in higher priority tiers and are never counted against the Tier-0 count bound.</p>
             {binding}
             <div class="g-verdict-row">
                 <div class="g-norms">
                     <div class="g-norm" title="{state_tooltip}"><div class="g-norm-label">Contract state</div><div class="g-norm-value">{used} / {budget} ({pct:.0}%)</div></div>
                     <div class="g-norm"><div class="g-norm-label">Headroom</div><div class="g-norm-value">{headroom}</div></div>
-                    <div class="g-norm"><div class="g-norm-label">Hosted</div><div class="g-norm-value">{count}</div></div>
+                    <div class="g-norm" title="Total hosted contracts ({tier0_count} unsubscribed / {tier0_cap} Tier-0 bound; {tier0_count_evictions} count-bound evictions)."><div class="g-norm-label">Hosted</div><div class="g-norm-value">{count}</div></div>
                     <div class="g-norm" title="{shadow_tooltip}"><div class="g-norm-label">Evictions ({active_shadow_axes} tight)</div><div class="g-norm-value">{budget_evictions}</div></div>
                     <div class="g-norm" title="Evictions of a contract that had been read at least twice while this node held it."><div class="g-norm-label">Evicted w/ demand</div><div class="g-norm-value">{recently_read}</div></div>
                 </div>
@@ -1871,6 +1877,9 @@ pub fn build_hosting_card(snap: &Option<network_status::NetworkStatusSnapshot>) 
         pct = used_pct,
         headroom = format_bytes(headroom),
         count = h.contract_count,
+        tier0_count = h.tier0_contract_count,
+        tier0_cap = h.tier0_count_cap,
+        tier0_count_evictions = tier0_count_evictions,
         shadow_tooltip = html_escape(&shadow_tooltip),
         active_shadow_axes = active_shadow_axes,
         budget_evictions = h.budget_evictions_total,

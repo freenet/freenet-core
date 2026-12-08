@@ -180,7 +180,7 @@ pub(crate) use hosting::{DEFAULT_MAX_HOSTING_DISK_BYTES, DESKTOP_DEFAULT_MAX_HOS
 /// snapshot, re-exported so `router` sizes its wire arrays from the same
 /// definition the bucketing code uses.
 pub(crate) use hosting::{GENUINE_ACCESS_RECENCY_BUCKETS, READ_COUNT_HIST_BUCKETS};
-pub use hosting::{RESOURCE_AXIS_COUNT, ResourceAxis};
+pub use hosting::{RESOURCE_AXIS_COUNT, ResourceAxis, SUBSCRIPTION_TIER_COUNT, SubscriptionTier};
 /// The aggregate disk-usage tracker's mount-availability probe and directory
 /// walk, re-exported so the wasmtime on-disk compile-cache startup sizing
 /// (`wasm_runtime::runtime::default_wasmtime_cache_size_bytes_for_dir`, #5014)
@@ -2218,6 +2218,36 @@ impl Ring {
                     ),
             );
             snapshot.hosting_subscribed_evictions_total = Some(hosting.subscribed_evictions_total);
+            snapshot.hosting_tier0_count_cap = Some(hosting.tier0_count_cap);
+            snapshot.hosting_tier0_count_evictions_total =
+                Some(hosting.tier0_count_evictions_total);
+            snapshot.hosting_evictions_tier0_total = Some(hosting.evictions_tier0_total);
+            snapshot.hosting_evictions_tier1_total = Some(hosting.evictions_tier1_total);
+            snapshot.hosting_evictions_tier2_total = Some(hosting.evictions_tier2_total);
+            snapshot.hosting_offer_declined_total = Some(ring.hosting_offer_declined_total());
+            snapshot.hosting_tier0_contract_count = Some(ring.hosting_tier0_contract_count());
+            {
+                let diag = ring.hosting_manager.unified_diagnostics();
+                let clean = |v: f64| if v.is_finite() && v >= 0.0 { v } else { 0.0 };
+                snapshot.hosting_shadow_price_disk = Some(clean(
+                    diag.shadow_prices[hosting::ResourceAxis::DiskBytes.index()],
+                ));
+                snapshot.hosting_shadow_price_mem = Some(clean(
+                    diag.shadow_prices[hosting::ResourceAxis::ResidentMemBytes.index()],
+                ));
+                snapshot.hosting_shadow_price_cpu = Some(clean(
+                    diag.shadow_prices[hosting::ResourceAxis::UpdateCpuMicrosPerSec.index()],
+                ));
+                snapshot.hosting_shadow_price_bw = Some(clean(
+                    diag.shadow_prices[hosting::ResourceAxis::FanoutBandwidthBytesPerSec.index()],
+                ));
+                snapshot.hosting_shadow_price_msgs = Some(clean(
+                    diag.shadow_prices[hosting::ResourceAxis::UpdateMsgRatePerSec.index()],
+                ));
+                snapshot.hosting_shadow_price_tier0_count = Some(clean(
+                    diag.shadow_prices[hosting::ResourceAxis::Tier0ContractCount.index()],
+                ));
+            }
             snapshot.hosting_resident_overhead_budget_bytes =
                 Some(hosting.resident_overhead_budget_bytes);
             snapshot.hosting_resident_overhead_bytes = Some(hosting.resident_overhead_bytes);
@@ -4260,6 +4290,18 @@ impl Ring {
         self.hosting_manager.offer_declined_total()
     }
 
+    /// Exact count of currently hosted Tier-0 (unsubscribed) contracts.
+    pub(crate) fn hosting_tier0_contract_count(&self) -> u64 {
+        self.hosting_manager.tier0_contract_count()
+    }
+
+    /// Test/sim helper: override the target Tier-0 count bound on this node's
+    /// hosting manager.
+    pub fn configure_tier0_count_cap_for_test(&self, cap: u64, hold_existing: bool) {
+        self.hosting_manager
+            .configure_tier0_count_cap_for_test(cap, hold_existing);
+    }
+
     #[cfg(test)]
     pub(crate) fn trigger_cost_eviction_for_test(&self, key: &ContractKey) -> usize {
         let mut snap = hosting::ContractCostSnapshot {
@@ -5744,6 +5786,7 @@ impl Ring {
         let raw_disk_budget = self.hosting_manager.disk_budget_bytes();
         let disk_budget_bytes = (raw_disk_budget != u64::MAX).then_some(raw_disk_budget);
         let offer_declined_total = self.hosting_manager.offer_declined_total();
+        let tier0_contract_count = self.hosting_manager.tier0_contract_count();
 
         ns::HostingSnapshot {
             budget_bytes: stats.budget_bytes,
@@ -5761,7 +5804,10 @@ impl Ring {
             disk_budget_bytes,
             resident_overhead_budget_bytes: stats.resident_overhead_budget_bytes,
             resident_overhead_bytes: stats.resident_overhead_bytes,
+            tier0_count_cap: stats.tier0_count_cap,
+            tier0_contract_count,
             evictions_by_axis: stats.evictions_by_axis,
+            evictions_by_tier: diag.evictions_by_tier,
             shadow_prices: diag.shadow_prices,
             offer_declined_total,
             alt_retrievability_samples: diag.alt_retrievability_samples,
@@ -13412,8 +13458,9 @@ mod hosting_stats_mirror_source_tests {
         "exported via OTel unified hosting gauges and local dashboard rather than extending RouterSnapshotInfo bincode fields",
     )];
 
-    /// Every field on `HostingCacheStats` (16 fields after #6636 unified solver).
-    const EXPECTED_HOSTING_CACHE_STATS_FIELDS: usize = 16;
+    /// Every field on `HostingCacheStats` (21 fields after #6636 unified solver
+    /// + Tier-0 count bound & victim-tier telemetry).
+    const EXPECTED_HOSTING_CACHE_STATS_FIELDS: usize = 21;
 
     fn production_source() -> &'static str {
         const FULL: &str = include_str!("ring.rs");

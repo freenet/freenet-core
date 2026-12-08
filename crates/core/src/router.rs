@@ -1511,6 +1511,54 @@ pub(crate) struct RouterSnapshotInfo {
     /// address. Appended last with `serde(default)`.
     #[serde(default)]
     pub ghost_ring_entries_removed_by_sweep_total: Option<u64>,
+    /// Cumulative passive transit hosting offers declined by the unified
+    /// decision without displacing subscribed or higher-value incumbents
+    /// (#4735, #6636). Appended last with `serde(default)`: the event log is
+    /// bincode, so field order is wire order.
+    #[serde(default)]
+    pub hosting_offer_declined_total: Option<u64>,
+    /// Currently installed Tier-0 (unsubscribed) hosted-contract count ceiling
+    /// (`DEFAULT_MAX_TIER0_HOSTED_CONTRACTS` = 8,192 in steady state; higher
+    /// while an over-bound node paces down). Appended last with `serde(default)`.
+    #[serde(default)]
+    pub hosting_tier0_count_cap: Option<u64>,
+    /// Current count of unsubscribed (Tier 0) hosted contracts counted against
+    /// `hosting_tier0_count_cap`. Subscribed (Tier 1/2) copies are excluded.
+    /// Appended last with `serde(default)`.
+    #[serde(default)]
+    pub hosting_tier0_contract_count: Option<u64>,
+    /// Monotonic evictions whose dominant binding resource axis was
+    /// `ResourceAxis::Tier0ContractCount`. Appended last with `serde(default)`.
+    #[serde(default)]
+    pub hosting_tier0_count_evictions_total: Option<u64>,
+    /// Monotonic unified hosting evictions partitioned by victim subscription
+    /// tier: Tier 0 (`Unsubscribed`), Tier 1 (`DownstreamSubscribed`), and
+    /// Tier 2 (`LocalSubscribed`). Their sum equals
+    /// `hosting_budget_evictions_total`; Tier 1 + Tier 2 equals
+    /// `hosting_subscribed_evictions_total`. Appended last with `serde(default)`.
+    #[serde(default)]
+    pub hosting_evictions_tier0_total: Option<u64>,
+    #[serde(default)]
+    pub hosting_evictions_tier1_total: Option<u64>,
+    #[serde(default)]
+    pub hosting_evictions_tier2_total: Option<u64>,
+    /// Latest Lagrangian dual shadow price for each of the 6 unified hosting
+    /// resource axes (`DiskBytes`, `ResidentMemBytes`, `UpdateCpuMicrosPerSec`,
+    /// `FanoutBandwidthBytesPerSec`, `UpdateMsgRatePerSec`,
+    /// `Tier0ContractCount`). All 0.0 when every ceiling has headroom.
+    /// Appended last with `serde(default)`.
+    #[serde(default)]
+    pub hosting_shadow_price_disk: Option<f64>,
+    #[serde(default)]
+    pub hosting_shadow_price_mem: Option<f64>,
+    #[serde(default)]
+    pub hosting_shadow_price_cpu: Option<f64>,
+    #[serde(default)]
+    pub hosting_shadow_price_bw: Option<f64>,
+    #[serde(default)]
+    pub hosting_shadow_price_msgs: Option<f64>,
+    #[serde(default)]
+    pub hosting_shadow_price_tier0_count: Option<f64>,
 }
 
 /// Plain-data lognormality check for one hierarchical log stage (#4485).
@@ -4430,6 +4478,19 @@ impl Router {
             link_loss_changed_picks_total: None,
             ghost_ring_entries_removed_total: None,
             ghost_ring_entries_removed_by_sweep_total: None,
+            hosting_offer_declined_total: None,
+            hosting_tier0_count_cap: None,
+            hosting_tier0_contract_count: None,
+            hosting_tier0_count_evictions_total: None,
+            hosting_evictions_tier0_total: None,
+            hosting_evictions_tier1_total: None,
+            hosting_evictions_tier2_total: None,
+            hosting_shadow_price_disk: None,
+            hosting_shadow_price_mem: None,
+            hosting_shadow_price_cpu: None,
+            hosting_shadow_price_bw: None,
+            hosting_shadow_price_msgs: None,
+            hosting_shadow_price_tier0_count: None,
         }
     }
 

@@ -1485,6 +1485,21 @@ fn register_ring_metrics(meter: &opentelemetry::metrics::Meter, sources: RingSou
         })
         .build();
 
+    let _hosting_evictions_by_tier = meter
+        .u64_observable_counter("freenet.hosting.evictions_by_tier")
+        .with_description("Unified hosting evictions partitioned by victim subscription tier")
+        .with_callback(move |observer| {
+            if let Some(u) = (sources.unified_hosting)() {
+                for tier in crate::ring::SubscriptionTier::ALL {
+                    observer.observe(
+                        u.evictions_by_tier[tier.index()],
+                        &[KeyValue::new("tier", tier.as_str())],
+                    );
+                }
+            }
+        })
+        .build();
+
     let _hosting_offer_declined = meter
         .u64_observable_counter("freenet.hosting.offer_declined")
         .with_description("Passive transit hosting offers declined without displacing incumbents")
@@ -2166,8 +2181,9 @@ mod tests {
         }
         fn unified() -> Option<crate::node::network_status::OtelUnifiedHostingSnapshot> {
             Some(crate::node::network_status::OtelUnifiedHostingSnapshot {
-                shadow_prices: [0.0, 0.0, 0.0, 0.0, 0.0],
-                evictions_by_axis: [1, 0, 0, 0, 0],
+                shadow_prices: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                evictions_by_axis: [1, 0, 0, 0, 0, 2],
+                evictions_by_tier: [3, 0, 0],
                 offer_declined_total: 2,
                 alt_retrievability_samples: 30,
                 alt_retrievability_skill: Some(0.15),
@@ -3182,6 +3198,7 @@ mod tests {
             "freenet.node.contracts.hosted.bytes",
             "freenet.hosting.shadow_price",
             "freenet.hosting.evictions",
+            "freenet.hosting.evictions_by_tier",
             "freenet.hosting.offer_declined",
             "freenet.hosting.alt_retrievability.skill",
             "freenet.hosting.alt_retrievability.samples",
@@ -3298,17 +3315,25 @@ mod tests {
             ("freenet.node.contracts.hosted", "reason=local_client"),
             ("freenet.node.contracts.hosted", "reason=downstream"),
             ("freenet.node.contracts.hosted", "reason=subscribed"),
-            // Every unified 5-axis hosting label (#6636).
+            // Every unified 6-axis hosting label (#6636 + Tier-0 count bound).
             ("freenet.hosting.shadow_price", "axis=disk_bytes"),
             ("freenet.hosting.shadow_price", "axis=resident_mem_bytes"),
             ("freenet.hosting.shadow_price", "axis=update_cpu_us_s"),
             ("freenet.hosting.shadow_price", "axis=fanout_bw_bytes_s"),
             ("freenet.hosting.shadow_price", "axis=update_msgs_s"),
+            ("freenet.hosting.shadow_price", "axis=tier0_contract_count"),
             ("freenet.hosting.evictions", "axis=disk_bytes"),
             ("freenet.hosting.evictions", "axis=resident_mem_bytes"),
             ("freenet.hosting.evictions", "axis=update_cpu_us_s"),
             ("freenet.hosting.evictions", "axis=fanout_bw_bytes_s"),
             ("freenet.hosting.evictions", "axis=update_msgs_s"),
+            ("freenet.hosting.evictions", "axis=tier0_contract_count"),
+            ("freenet.hosting.evictions_by_tier", "tier=unsubscribed"),
+            (
+                "freenet.hosting.evictions_by_tier",
+                "tier=downstream_subscribed",
+            ),
+            ("freenet.hosting.evictions_by_tier", "tier=local_subscribed"),
             ("freenet.node.contracts.hosted", "reason=local_access"),
             ("freenet.node.contracts.hosted", "reason=abandoned"),
             ("freenet.node.contracts.hosted", "reason=restored"),
