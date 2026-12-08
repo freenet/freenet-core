@@ -13738,6 +13738,15 @@ fn run_get_retry_single_host(network_name: &str, silence: SingleHostSilence) {
         )
         .await
     });
+    // Whether the requester re-links to the host before its GET ends depends
+    // on connect backoff: peers whose dials to the host failed during the
+    // silence back off from it once it recovers, and the host's CONNECT
+    // requests route around them. With the production 30 s base the re-link
+    // can miss the GET's wait, which then falls back through another peer, so
+    // the NativeLong arm's "back" branch is not reached. The Simulation job
+    // leaves FREENET_BACKOFF_BASE_SECS unset and other jobs set it to 5, so
+    // without a pin this test meant different things in different jobs.
+    sim.with_connect_backoff_base(Duration::from_secs(5));
     let native_trace = sim.native_wire_trace();
     let logs_handle = sim.event_logs_handle();
     let gateway_addr = sim
