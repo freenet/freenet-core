@@ -2480,8 +2480,7 @@ Setup admission: before deciding Native, the acceptor admits the setup
   at the dial's answer, which can come before the setup ends (a UDP
   connection beside it or from the joiner, a transient-budget refusal) or
   never (a native request queued behind a stalled UDP dial); an
-  accept never dispatched (the retry branches drop one when they forward)
-  or a failed dispatch drops it and releases it. The source is the address
+  accept never dispatched or a failed dispatch drops it and releases it. The source is the address
   the CONNECT carries, which the joiner or a relay on its path chooses, so
   the per-source cap bounds honest crowding (one host, one CGNAT line), not
   a sender that forges addresses; what holds either way is the node cap,
