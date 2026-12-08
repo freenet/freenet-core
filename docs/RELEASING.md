@@ -2015,9 +2015,9 @@ check that exercises the public cold-install paths on fresh `macos-latest` and
 - **Windows (`windows-install-e2e`)**: resolves `latest` once (or uses the
   pinned tag) and downloads `freenet.exe` plus `SHA256SUMS.txt`, `.sig`, and
   `.sigset`; verifies Ed25519 `.sig` fail-closed with OpenSSL 3+, SHA-256,
-  Authenticode (`Valid`, RFC3161 timestamp, `CN=Freenet Project Inc`), hybrid
-  `.sigset` via `freenet.exe verify-release --expect release`, and exact
-  `--version` match; boots a cold node twice with isolated `--data-dir` and
+  Authenticode (`Valid`, RFC3161 timestamp, `CN=Freenet Project Inc` +
+  `O=Freenet Project Inc`), hybrid `.sigset` via `freenet.exe verify-release
+  --expect release`, and exact `--version` match; boots a cold node twice with isolated `--data-dir` and
   `--config-dir` (plus `--disable-auto-update`) to confirm isolated state
   creation, live network connectivity, River HTTP 200 fetch, and Peer ID
   persistence; runs `https://freenet.org/install.ps1` under stock Windows

@@ -175,7 +175,16 @@ jobs:
           echo "=== Mounting Freenet.dmg ==="
           MOUNT_DIR="$WORK/mnt"
           mkdir -p "$MOUNT_DIR"
-          hdiutil attach Freenet.dmg -nobrowse -noautoopen -readonly -mountpoint "$MOUNT_DIR"
+          attached=0
+          for attempt in 1 2 3; do
+            if hdiutil attach Freenet.dmg -nobrowse -noautoopen -readonly -mountpoint "$MOUNT_DIR"; then
+              attached=1
+              break
+            fi
+            echo "hdiutil attach attempt ${attempt} failed; retrying..."
+            sleep 2
+          done
+          test "$attached" -eq 1
           trap 'hdiutil detach "$MOUNT_DIR" -force 2>/dev/null || true' EXIT
           ls -la "$MOUNT_DIR"
 
@@ -265,12 +274,13 @@ jobs:
           stop_node_cleanly() {
             if [ -n "$NODE_PID" ]; then
               kill -TERM "$NODE_PID" 2>/dev/null || true
-              for _ in $(seq 1 30); do
+              # Match Freenet's 30s shutdown-drain-secs + 15s teardown headroom (TimeoutStopSec=45).
+              for _ in $(seq 1 90); do
                 kill -0 "$NODE_PID" 2>/dev/null || break
                 sleep 0.5
               done
               if kill -0 "$NODE_PID" 2>/dev/null; then
-                echo "::error::Node pid $NODE_PID did not exit on SIGTERM within 15s"
+                echo "::error::Node pid $NODE_PID did not exit on SIGTERM within 45s"
                 kill -KILL "$NODE_PID" 2>/dev/null || true
                 wait "$NODE_PID" 2>/dev/null || true
                 NODE_PID=""
@@ -510,7 +520,16 @@ jobs:
 
           MOUNT_DIR="$WORK/mnt"
           mkdir -p "$MOUNT_DIR"
-          hdiutil attach "River-${VER}.dmg" -nobrowse -noautoopen -readonly -mountpoint "$MOUNT_DIR"
+          attached=0
+          for attempt in 1 2 3; do
+            if hdiutil attach "River-${VER}.dmg" -nobrowse -noautoopen -readonly -mountpoint "$MOUNT_DIR"; then
+              attached=1
+              break
+            fi
+            echo "hdiutil attach attempt ${attempt} failed; retrying..."
+            sleep 2
+          done
+          test "$attached" -eq 1
           trap 'hdiutil detach "$MOUNT_DIR" -force 2>/dev/null || true' EXIT
           ls -la "$MOUNT_DIR"
 
@@ -535,9 +554,15 @@ jobs:
           [ "$spctl_rc" -eq 0 ]
           grep -qxF "source=Notarized Developer ID" <<< "$spctl_out"
 
-          river_ver_out=$("$MOUNT_DIR/River.app/Contents/MacOS/river" --version)
-          echo "$river_ver_out"
-          reported_river_ver=$(printf '%s\n' "$river_ver_out" | awk '{print $2}' | sed 's/^v//; s/+.*//')
+          river_bin="$MOUNT_DIR/River.app/Contents/MacOS/river"
+          river_archs=$(lipo -archs "$river_bin")
+          echo "river archs: ${river_archs}"
+          grep -qw 'x86_64' <<< "$river_archs"
+          grep -qw 'arm64' <<< "$river_archs"
+
+          river_ver_out=$("$river_bin" --version)
+          printf '%s\n' "$river_ver_out"
+          reported_river_ver=$(printf '%s\n' "$river_ver_out" | sed -nE '1s/^river[[:space:]]+v?([^[:space:]+]+).*/\1/p')
           if [ "$reported_river_ver" != "$VER" ]; then
             echo "::error::river --version mismatch: expected ${VER}, got '${reported_river_ver}' (raw: ${river_ver_out})"
             exit 1
@@ -570,15 +595,18 @@ jobs:
           function Download-WithRetry {
             param([string]$Uri, [string]$OutFile)
             for ($attempt = 1; $attempt -le 3; $attempt++) {
+              $protoRejected = $false
               try {
                 $resp = Invoke-WebRequest -Uri $Uri -OutFile $OutFile -TimeoutSec 180 -PassThru
                 $finalUri = $resp.BaseResponse.RequestMessage.RequestUri
-                if ($finalUri -and $finalUri.Scheme -ne "https") {
-                  throw "Refusing non-HTTPS redirect target for ${Uri}: $finalUri"
+                if (-not $finalUri -or $finalUri.Scheme -ne "https") {
+                  $protoRejected = $true
+                  Remove-Item -LiteralPath $OutFile -Force -ErrorAction SilentlyContinue
+                  throw "Refusing non-HTTPS or unknown redirect target for ${Uri}: $finalUri"
                 }
                 return
               } catch {
-                if ($attempt -eq 3) { throw }
+                if ($protoRejected -or $attempt -eq 3) { throw }
                 Write-Host "Download failed (attempt $attempt) for ${Uri}: $_; retrying..."
                 Start-Sleep -Seconds 3
               }
@@ -856,15 +884,18 @@ jobs:
 
           $ps1Path = Join-Path $env:RUNNER_TEMP "freenet-install.ps1"
           for ($attempt = 1; $attempt -le 3; $attempt++) {
+            $protoRejected = $false
             try {
               $resp = Invoke-WebRequest -Uri "https://freenet.org/install.ps1" -OutFile $ps1Path -TimeoutSec 60 -PassThru
               $finalUri = $resp.BaseResponse.RequestMessage.RequestUri
-              if ($finalUri -and $finalUri.Scheme -ne "https") {
-                throw "Refusing non-HTTPS redirect target for install.ps1: $finalUri"
+              if (-not $finalUri -or $finalUri.Scheme -ne "https") {
+                $protoRejected = $true
+                Remove-Item -LiteralPath $ps1Path -Force -ErrorAction SilentlyContinue
+                throw "Refusing non-HTTPS or unknown redirect target for install.ps1: $finalUri"
               }
               break
             } catch {
-              if ($attempt -eq 3) { throw }
+              if ($protoRejected -or $attempt -eq 3) { throw }
               Write-Host "install.ps1 download failed (attempt $attempt): $_; retrying..."
               Start-Sleep -Seconds 3
             }
@@ -884,6 +915,12 @@ jobs:
           }
           if ($installLog -notmatch 'Release manifest signature verified\.') {
             throw "install.ps1 did not verify the Ed25519 release manifest signature"
+          }
+          if ($installLog -notmatch 'Authenticode signature verified for freenet\.exe\.') {
+            throw "install.ps1 did not verify Authenticode signature for freenet.exe"
+          }
+          if ($installLog -notmatch 'Authenticode signature verified for fdev\.exe\.') {
+            throw "install.ps1 did not verify Authenticode signature for fdev.exe"
           }
 
           $verOut = (& "$installDir\freenet.exe" --version | Out-String).Trim()
@@ -986,15 +1023,18 @@ jobs:
           function Download-WithRetry {
             param([string]$Uri, [string]$OutFile)
             for ($attempt = 1; $attempt -le 3; $attempt++) {
+              $protoRejected = $false
               try {
                 $resp = Invoke-WebRequest -Uri $Uri -OutFile $OutFile -TimeoutSec 180 -PassThru
                 $finalUri = $resp.BaseResponse.RequestMessage.RequestUri
-                if ($finalUri -and $finalUri.Scheme -ne "https") {
-                  throw "Refusing non-HTTPS redirect target for ${Uri}: $finalUri"
+                if (-not $finalUri -or $finalUri.Scheme -ne "https") {
+                  $protoRejected = $true
+                  Remove-Item -LiteralPath $OutFile -Force -ErrorAction SilentlyContinue
+                  throw "Refusing non-HTTPS or unknown redirect target for ${Uri}: $finalUri"
                 }
                 return
               } catch {
-                if ($attempt -eq 3) { throw }
+                if ($protoRejected -or $attempt -eq 3) { throw }
                 Write-Host "Download failed (attempt $attempt) for ${Uri}: $_; retrying..."
                 Start-Sleep -Seconds 3
               }
@@ -1069,6 +1109,11 @@ jobs:
           }
           $riverExe = $riverExes[0]
           Assert-AuthenticodeFreenet -Path $riverExe.FullName -Label "river.exe"
+          $bareExeHash = (Get-FileHash -Path (Join-Path $work "River-$ver-windows-x86_64.exe") -Algorithm SHA256).Hash.ToLower()
+          $zipExeHash = (Get-FileHash -Path $riverExe.FullName -Algorithm SHA256).Hash.ToLower()
+          if ($bareExeHash -ne $zipExeHash) {
+            throw "River-$ver-windows-x86_64.exe ($bareExeHash) does not match river.exe inside zip ($zipExeHash)"
+          }
 
           # Copy only the Authenticode-verified river.exe into a clean directory
           # before invoking it (avoids DLL sideloading from extracted archives),
@@ -1086,14 +1131,19 @@ jobs:
             Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
             throw "river.exe --version timed out after 30s"
           }
-          $riverVerOut = (Get-Content $verStdout -Raw -ErrorAction SilentlyContinue)
+          # Parameterless WaitForExit drains redirected stdout/stderr handles before reading.
+          $p.WaitForExit()
+          $riverVerOut = if (Test-Path -LiteralPath $verStdout) { (Get-Content -LiteralPath $verStdout -Raw) } else { "" }
           if ($riverVerOut) { $riverVerOut = $riverVerOut.Trim() }
           Write-Host "river.exe --version (exit $($p.ExitCode)): $riverVerOut"
           if ($p.ExitCode -ne 0) {
-            if (Test-Path $verStderr) { Get-Content $verStderr | Out-Host }
+            if (Test-Path -LiteralPath $verStderr) { Get-Content -LiteralPath $verStderr | Out-Host }
             throw "river.exe --version failed with exit code $($p.ExitCode)"
           }
-          $reportedRiverVer = (($riverVerOut -split '\s+')[1] -replace '^v', '' -split '\+')[0]
+          if ($riverVerOut -notmatch '(?m)^river\s+v?([^\s+]+)') {
+            throw "Could not parse river.exe --version output: '$riverVerOut'"
+          }
+          $reportedRiverVer = $Matches[1]
           if ($reportedRiverVer -ne $ver) {
             throw "river.exe --version mismatch: expected $ver, got '$reportedRiverVer' (raw: $riverVerOut)"
           }
