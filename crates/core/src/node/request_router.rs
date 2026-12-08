@@ -44,6 +44,39 @@ pub enum RequestResource {
     },
 }
 
+/// Compact, payload-free rendering for logs: operation kind, contract
+/// key/instance and payload byte length. The derived `Debug` prints every
+/// payload byte as a decimal list (~4.5 log bytes per state byte), so never
+/// format a `RequestResource` with `?` at INFO or above (#6601).
+impl std::fmt::Display for RequestResource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            RequestResource::Get {
+                key,
+                return_contract_code,
+                subscribe,
+            } => write!(
+                f,
+                "GET instance={key} return_contract_code={return_contract_code} subscribe={subscribe}"
+            ),
+            RequestResource::Put {
+                key,
+                state,
+                subscribe,
+                ..
+            } => write!(
+                f,
+                "PUT key={key} state_bytes={} subscribe={subscribe}",
+                state.size()
+            ),
+            RequestResource::Subscribe { key } => write!(f, "SUBSCRIBE instance={key}"),
+            RequestResource::Update {
+                key, update_data, ..
+            } => write!(f, "UPDATE key={key} payload_bytes={}", update_data.size()),
+        }
+    }
+}
+
 impl Hash for RequestResource {
     fn hash<H: Hasher>(&self, state: &mut H) {
         match self {
@@ -362,7 +395,7 @@ impl RequestRouter {
 
                     info!(
                         transaction = %new_tx,
-                        resource = ?resource,
+                        resource = %resource,
                         client = %client_id,
                         request = %request_id,
                         "Created new operation after detecting completed transaction"
@@ -382,7 +415,7 @@ impl RequestRouter {
 
                 debug!(
                     transaction = %existing_tx,
-                    resource = ?resource,
+                    resource = %resource,
                     client = %client_id,
                     request = %request_id,
                     "Reusing existing operation - client added to waiters"
@@ -415,7 +448,7 @@ impl RequestRouter {
 
                 info!(
                     transaction = %new_tx,
-                    resource = ?resource,
+                    resource = %resource,
                     client = %client_id,
                     request = %request_id,
                     "Created new operation - starting network request"
@@ -473,7 +506,7 @@ impl RequestRouter {
 
             debug!(
                 transaction = %tx,
-                resource = ?resource,
+                resource = %resource,
                 "Operation completed - cleaned up routing state"
             );
         }
@@ -1376,5 +1409,72 @@ mod tests {
         assert!(router.state.resource_to_transaction.is_empty());
         assert!(router.state.transaction_to_resource.is_empty());
         assert!(router.state.transaction_waiters.is_empty());
+    }
+    /// #6601: the INFO "Created new operation" line used to Debug-format the
+    /// whole `RequestResource`, writing ~4.5 log bytes per state byte (a 50 MB
+    /// UPDATE produced a 228 MB line). The emitted line must stay small.
+    #[tokio::test]
+    async fn new_operation_log_does_not_contain_payload() {
+        let (captured, guard) = crate::util::test_log_capture::install();
+        let router = RequestRouter::new();
+        let key = create_test_contract_key();
+
+        let big = vec![0xABu8; 1_000_000];
+        let update = DeduplicatedRequest::Update {
+            key,
+            update_data: freenet_stdlib::prelude::UpdateData::State(
+                freenet_stdlib::prelude::State::from(big.clone()),
+            ),
+            related_contracts: create_test_related_contracts(),
+            client_id: create_test_client_id(),
+            request_id: RequestId::new(),
+        };
+        let put = DeduplicatedRequest::Put {
+            key,
+            contract: create_test_contract(),
+            related_contracts: create_test_related_contracts(),
+            state: WrappedState::new(big),
+            subscribe: false,
+            blocking_subscribe: false,
+            client_id: create_test_client_id(),
+            request_id: RequestId::new(),
+        };
+        router.route_request(update).await.unwrap();
+        router.route_request(put).await.unwrap();
+
+        drop(guard);
+        let lines: Vec<String> = captured
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|l| l.contains("Created new operation"))
+            .cloned()
+            .collect();
+        assert_eq!(lines.len(), 2, "expected two log lines, got {lines:?}");
+        for l in &lines {
+            assert!(
+                l.len() < 1_000,
+                "log line is {} bytes: payload leaked",
+                l.len()
+            );
+        }
+        assert!(lines.iter().any(|l| l.contains("payload_bytes=1000000")));
+        assert!(lines.iter().any(|l| l.contains("state_bytes=1000000")));
+    }
+
+    #[test]
+    fn request_resource_display_has_no_payload() {
+        let r = RequestResource::Update {
+            key: create_test_contract_key(),
+            update_data: freenet_stdlib::prelude::UpdateData::State(
+                freenet_stdlib::prelude::State::from(vec![0xCDu8; 10_000]),
+            ),
+            related_contracts: create_test_related_contracts(),
+        };
+        let shown = r.to_string();
+        assert!(shown.starts_with("UPDATE key="));
+        assert!(shown.contains("payload_bytes=10000"));
+        assert!(shown.len() < 300, "{shown}");
+        assert!(!shown.contains("205, 205"));
     }
 }

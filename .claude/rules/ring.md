@@ -633,6 +633,7 @@ CORRECT:
 
 **Audit targets:**
 - All `prune_connection` / `drop_connection` call sites — verify all related maps are cleaned up
+- `remove_ghost`, `release_failed_dial` and `replace_ring_entry_at` (`p2p_protoc/ghost_sweep.rs`, #6666) — the paths that remove a ring entry with no transport (`replace_ring_entry_at` calls `prune_ghost` directly and skips the `GhostBlocker` checks by design: the arriving connection owns the address): verify they still go through `Ring::prune_connection` plus the caller-side cleanup (orphaned transactions, unready broadcast, peer-state forget), act on the exact address only, and that every `GhostBlocker` still ends on its own
 - All `retain()` / sweep loops: verify exemption conditions are bounded (TTL, absolute age, or a lifecycle event)
 - `ConnectionManager` fields — verify each map has a documented cleanup owner
 
@@ -773,6 +774,25 @@ WRONG: gateway/early relays accepting regardless of distance to the target.
 WHY:   the connection lands wherever the request passed through, so the
        joiner's gap-targeted desired_location is ignored.
 See: RelayState::handle_request in operations/connect.rs
+
+EXCEPTION (#6247): a joiner no acceptor can reach. The FIRST hop (the joiner
+is its upstream and it holds a transport at the joiner's address) takes the
+joiner itself, away from the target, once the joiner has
+UNREACHABLE_JOINER_MIN_REPORTS (3) failed-acceptor reports within 10 minutes,
+counted across the joiner's transactions and only for ConnectFailed reports
+naming an acceptor whose answer this relay passed upstream, one report per
+answer (RelayedAcceptors, RelayState::accept_unreachable_joiner). Any node
+can be a first hop; on a gateway it is the common case. Not counted for a
+joiner that is already this node's ring peer. Without it, a joiner behind a NAT
+that drops every peer's hole punch ends with zero ring connections while its
+gateway has room. Admission is ConnectionManager::
+should_accept_unreachable_joiner: no topology filter, but at most 3/4 of
+max_connections (open + pending), 2 per source (IPv4 address or IPv6 /48;
+loopback exempt), max_connections/10 admissions per 10 minutes, blocklist.
+Do not raise the report threshold without evidence that stranded joiners
+produce more reports (the observed case produced about 5 before its gateway
+dropped it), and do not widen this to non-first hops: most joiners fail some
+punches and still connect elsewhere, which the rate and fill bounds absorb.
 ```
 
 ## Common Patterns

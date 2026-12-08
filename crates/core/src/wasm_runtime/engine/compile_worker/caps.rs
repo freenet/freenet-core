@@ -12,7 +12,11 @@ use std::path::Path;
 
 /// CPU time one module may use in the worker, all threads summed. It is a
 /// little over 2.5 times the most any contract or delegate artifact in use
-/// needed, measured in a debug-profile test binary on a loaded host.
+/// needed, measured in a debug-profile test binary on a loaded host. That
+/// measurement was at `OptLevel::None`. `OptLevel::Speed` (#6688) cost 3-16%
+/// more compile CPU on deployed artifacts and up to about 25% more on synthetic
+/// modules shaped against the compile limits, the costliest of which took 11 s
+/// (release build, x86-64, loaded host; aarch64 not measured).
 pub(crate) const DEFAULT_CPU_MS: u64 = 30_000;
 /// Wall time one module may take in the worker, at one core or more. 60 s is
 /// also the node's operation time limit, so a longer wait could not help a
@@ -22,7 +26,10 @@ pub(crate) const DEFAULT_WALL_MS: u64 = 60_000;
 /// writable memory any contract or delegate artifact in use needed to compile.
 /// A start with less headroom than this is not attempted, because an artifact
 /// that nodes carry could then be refused for want of memory the node could
-/// have spared.
+/// have spared. Measured at `OptLevel::None`. At `OptLevel::Speed` (#6688), peak
+/// VmData with 4 compile threads was about 6-16% lower on deployed artifacts and
+/// within 1% on synthetic modules shaped against the compile limits (the
+/// largest, 366 MiB, inside this floor).
 pub(crate) const DEFAULT_DATA_FLOOR_BYTES: u64 = 624 << 20;
 /// The most memory one worker is ever given.
 pub(crate) const DEFAULT_DATA_CEILING_BYTES: u64 = 1 << 30;

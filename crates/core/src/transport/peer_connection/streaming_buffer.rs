@@ -171,6 +171,9 @@ pub struct LockFreeStreamBuffer<T: TimeSource = RealTime> {
     /// In production, this is `RealTime` which delegates to tokio.
     /// In tests, this can be `VirtualTime` for deterministic timing.
     time_source: T,
+    /// The transport ended the stream below its minimum progress rate
+    /// ([`Self::mark_below_floor`]).
+    below_floor: std::sync::atomic::AtomicBool,
     /// Time the first fragment was stored, in `time_source` nanoseconds, or
     /// [`UNSET_NANOS`] before any. Read with `arrival_span`.
     first_stored_nanos: AtomicU64,
@@ -235,6 +238,7 @@ impl<T: TimeSource> LockFreeStreamBuffer<T> {
             time_source,
             first_stored_nanos: AtomicU64::new(UNSET_NANOS),
             completed_nanos: AtomicU64::new(UNSET_NANOS),
+            below_floor: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -531,6 +535,19 @@ impl<T: TimeSource> LockFreeStreamBuffer<T> {
         Some(std::time::Duration::from_nanos(
             completed.saturating_sub(first),
         ))
+    }
+
+    /// Record that the transport ended this stream below its minimum
+    /// progress rate (`streaming::StreamHandle::end_below_floor`). Seen by
+    /// every handle on the buffer, forks included.
+    pub(crate) fn mark_below_floor(&self) {
+        self.below_floor.store(true, Ordering::Release);
+        self.data_available.notify(usize::MAX);
+    }
+
+    /// Whether [`Self::mark_below_floor`] was called.
+    pub(crate) fn is_below_floor(&self) -> bool {
+        self.below_floor.load(Ordering::Acquire)
     }
 
     /// Test-only first half of [`Self::insert`]: the fragment becomes readable

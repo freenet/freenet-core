@@ -356,6 +356,15 @@ fn budget_limits(force: bool, supervised: bool) -> bool {
     supervised && !force
 }
 
+/// Whether this run must install nothing because the operator opted out of
+/// auto-update (#6664). Only a run a supervisor started after the node stopped
+/// (it passes the node's stop status, even empty) is refused: an operator's
+/// own `freenet update`, the tray's "Check for Updates" and `--force` always
+/// proceed. `opted_out` is read only for a run that could be refused.
+fn opt_out_refuses(force: bool, supervised: bool, opted_out: impl FnOnce() -> bool) -> bool {
+    supervised && !force && opted_out()
+}
+
 /// Hold `version` without counting a failure because the node's download
 /// budget is spent (#5799), say so even under `--quiet`, and exit as "already
 /// up to date": the supervisor restarts the current binary, whose triggers
@@ -645,6 +654,36 @@ impl UpdateCommand {
                     std::process::exit(EXIT_CODE_ALREADY_UP_TO_DATE);
                 }
             }
+        }
+
+        // #6664: a node started with `--disable-auto-update` must not be
+        // updated by the run its supervisor starts after it exits. Checked
+        // AFTER the crash-loop rollback above on purpose: restoring the
+        // previous binary is not an update, and it protects the node. Exits
+        // before any network call or state write, as "already up to date",
+        // which every supervisor already treats as nothing to do.
+        if opt_out_refuses(
+            self.force,
+            rollback::post_stop_status_present(),
+            super::auto_update::auto_update_opted_out,
+        ) {
+            // The node records the opt-out for the flag or a dirty build; this
+            // is the same binary, so its own build says which can apply.
+            let why = if env!("GIT_DIRTY").is_empty() {
+                "it was started with --disable-auto-update"
+            } else {
+                "it was started with --disable-auto-update or is a modified build"
+            };
+            stderr_line!(
+                "Freenet {current_version}: auto-update is disabled for this binary ({why}), \
+                 so the update run after the node stopped installs nothing. Run `freenet \
+                 update` yourself to update it (#6664)."
+            );
+            tracing::warn!(
+                version = current_version,
+                "Post-exit update skipped: auto-update is disabled on this node (#6664)"
+            );
+            std::process::exit(EXIT_CODE_ALREADY_UP_TO_DATE);
         }
 
         if !self.quiet {
@@ -6082,6 +6121,72 @@ done
         let meter = run.find("let meter = match updater_meter_at(").unwrap();
         let assets = run.find("match fetch_release_assets(&latest_tag").unwrap();
         assert!(meter < assets);
+    }
+
+    /// #6664: only a run the supervisor started after the node stopped,
+    /// without `--force`, on an opted-out node, installs nothing. The opt-out
+    /// record is not even read for a manual or forced run.
+    #[test]
+    fn only_a_supervised_run_on_an_opted_out_node_is_refused() {
+        assert!(
+            opt_out_refuses(false, true, || true),
+            "supervised, opted out"
+        );
+        assert!(
+            !opt_out_refuses(false, true, || false),
+            "supervised, not opted out"
+        );
+        for (force, supervised, case) in [
+            (false, false, "manual or tray"),
+            (true, true, "--force under a supervisor"),
+            (true, false, "manual --force"),
+        ] {
+            assert!(
+                !opt_out_refuses(force, supervised, || panic!("{case}: record read")),
+                "{case}"
+            );
+        }
+    }
+
+    /// #6664: the opt-out check sits after the crash-loop rollback (which is
+    /// not an update and must still run) and before the first GitHub request.
+    #[test]
+    fn the_opt_out_check_follows_rollback_and_precedes_any_request() {
+        let src = include_str!("update.rs").replace("\r\n", "\n");
+        let production = src
+            .split_once(concat!("#[cfg(test)]\n", "mod tests {"))
+            .expect("test module")
+            .0;
+        let at = production
+            .find("\n    async fn run_async(")
+            .expect("run_async");
+        let body = &production[at..];
+        let body = &body[..body.find("\n    }\n").expect("end of run_async")];
+        // Code lines only, so a commented-out call cannot satisfy the pin.
+        let code: String = body
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let pos = |needle: &str| {
+            code.find(needle)
+                .unwrap_or_else(|| panic!("run_async no longer contains `{needle}`"))
+        };
+        let rollback = pos("rollback::handle_post_stop(&status, current_version)");
+        let check = pos("if opt_out_refuses(");
+        let probe = pos("probe_latest_tag(self.force");
+        assert!(
+            rollback < check,
+            "the opt-out check must not pre-empt rollback"
+        );
+        assert!(
+            check < probe,
+            "the opt-out check must precede the GitHub probe"
+        );
+        let refusal = &code[check..probe];
+        assert!(refusal.contains("rollback::post_stop_status_present()"));
+        assert!(refusal.contains("super::auto_update::auto_update_opted_out"));
+        assert!(refusal.contains("std::process::exit(EXIT_CODE_ALREADY_UP_TO_DATE);"));
     }
 
     /// Only a run the supervisor started after the node stopped, without

@@ -1777,7 +1777,7 @@ async fn process_open_request(
                                     client_id = %client_id,
                                     request_id = %request_id,
                                     contract = %key,
-                                    "Unexpected contract handler response for SUBSCRIBE WASM check: {unexpected:?}"
+                                    "Unexpected contract handler response for SUBSCRIBE WASM check: {unexpected}"
                                 );
                                 return Err(Error::Node(format!(
                                     "Cannot subscribe to contract {key}: \

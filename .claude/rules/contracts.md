@@ -63,7 +63,16 @@ rolling-upgrade event.
 A refusal is remembered per shared backend engine by `CompileVerdictCache` (keyed
 by the code hash, 24 h, time from the node's `TimeSource`, text cut to
 `MAX_DIAGNOSTIC_BYTES`), so repeated requests for the same bytes are answered
-without scanning. Only refusals are remembered: a compile failure that is not a
+without scanning. In `RuntimePool` (network and hosted modes), contracts and
+delegates use separate `wasmtime::Engine` instances on 64-bit hosts with
+sufficient address space (#6690): contracts stay on the 256 MiB / 64 KiB
+`Bounded` engine, while the single serialized `PooledDelegateRunner` uses a
+4 GiB / 32 MiB `GuardElided` engine with `DELEGATE_STORE_REFRESH_THRESHOLD = 1`.
+The two engines share one cloned `wasmtime::Cache` and one `compile_worker`
+`MemoryBudget`, have separate `CompileVerdictCache` instances and
+`<engine_id>.bin` accepted-modules files, and MUST NEVER share a `ModuleCache`
+(using a `Module` compiled by one `Engine` in another `Engine`'s `Store` is
+invalid). Only refusals are remembered: a compile failure that is not a
 property of the bytes is reported (`WasmError::Compile`), never cached, and never
 classified as a bad module. Compile sites call `classify_compile_result`, which
 maps a refusal to the permanent `ContractExecError::InvalidModule`. Nothing yet
@@ -77,10 +86,11 @@ contract-handling path (a cache miss in `prepare_contract_call` or
 `prepare_delegate_call`; the offload to a blocking thread does not free that
 path, which waits for the result) and is not covered by the guest wall-clock
 backstop. The limits above apply to contract code on every node and to delegate
-code on hosted nodes only (other delegates are not checked). They are a coarse pre-filter and not a cost bound. With
-`compile-isolation` on, a hard-capped worker process (CPU time, memory and wall
-time limits) judges each module before the node compiles it, and that is what
-bounds a module the pre-filter lets through (`compile_worker/caps.rs`).
+code on hosted nodes only (other delegates are not checked). They are a coarse
+pre-filter and not a cost bound. With `compile-isolation` at its default,
+`enforce` (Linux), a hard-capped worker process (CPU time, memory and wall time
+limits) judges each module before the node compiles it, and that is what bounds
+a module the pre-filter lets through (`compile_worker/caps.rs`).
 
 Adding a limit means adding its field to `ModuleShape`, a case to `limit_cases()`
 and a new entry in `engine/reference_shapes.json` for each reference module.

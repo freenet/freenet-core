@@ -363,19 +363,30 @@ pub(crate) fn auto_update_state() -> Option<serde_json::Value> {
     AUTO_UPDATE_STATE.read().clone()
 }
 
-/// Set when the node was asked to bound contract compiles with a worker process
-/// but cannot (the startup probe failed): it compiles unchecked, and the status
-/// page and telemetry say so.
+/// Set when compile isolation is on but cannot run (the startup probe failed):
+/// the node compiles contract code without a bounded worker process, and
+/// telemetry says so.
 static COMPILE_ISOLATION_DEGRADED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
+/// Whether the operator chose the compile isolation mode, rather than the node
+/// running the default. The status page warns about a degraded mode only when
+/// it was chosen.
+static COMPILE_ISOLATION_EXPLICIT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 #[cfg(target_os = "linux")]
-pub(crate) fn set_compile_isolation_degraded(degraded: bool) {
+pub(crate) fn set_compile_isolation_degraded(degraded: bool, explicit: bool) {
+    COMPILE_ISOLATION_EXPLICIT.store(explicit, std::sync::atomic::Ordering::Relaxed);
     COMPILE_ISOLATION_DEGRADED.store(degraded, std::sync::atomic::Ordering::Relaxed);
 }
 
 pub(crate) fn compile_isolation_degraded() -> bool {
     COMPILE_ISOLATION_DEGRADED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub(crate) fn compile_isolation_explicit() -> bool {
+    COMPILE_ISOLATION_EXPLICIT.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Set while compile isolation is running but compiles are being refused
@@ -950,6 +961,10 @@ pub struct StreamAbortStats {
     /// Like `recv_inactivity`, recorded in transport `StreamHandle::assemble`
     /// and therefore AGGREGATED across GET + PUT + UPDATE inbound streams.
     pub recv_cancelled: u64,
+    /// Receiver aborts: the stream's bytes arrived below its minimum progress
+    /// rate. Like `recv_inactivity`, recorded in transport
+    /// `StreamHandle::assemble` and AGGREGATED across GET + PUT + UPDATE.
+    pub recv_below_min_rate: u64,
     /// Receiver aborts: no inbound stream was ever claimed (claim timed out).
     /// GET-fetch-only: recorded in the GET originator's
     /// `assemble_and_cache_stream`, so PUT/UPDATE streams are not included.
@@ -980,6 +995,7 @@ pub struct StreamAbortStats {
 pub struct StreamAbortSnapshot {
     pub recv_inactivity: u64,
     pub recv_cancelled: u64,
+    pub recv_below_min_rate: u64,
     pub recv_claim_timeout: u64,
     pub recv_deserialize: u64,
     pub send_cwnd: u64,
@@ -1004,11 +1020,13 @@ pub struct RelayedOpStats {
 }
 
 /// Count of connect telemetry events this node EMITTED to the collector, added
-/// so the per-event `connect_connected` / `connect_rejected` firehose (~92k
-/// events / 18 min) can eventually be replaced by these aggregate snapshot
-/// counters. The per-event emission is NOT retired yet — a downstream dashboard
-/// likely still consumes the per-event stream — see the `TODO(follow-up)` at the
-/// increment site. Per-node monotonic totals.
+/// so the per-event `connect_connected` / `connect_rejected` stream can
+/// eventually be replaced by these aggregate snapshot counters. Since #6707,
+/// `accepts_emitted` counts newly established ring connections (`connect_connected`)
+/// rather than `ConnectMsg::Response` messages, so it drops across that release
+/// boundary. The per-event emission is NOT retired yet (a downstream dashboard
+/// still consumes it; see the `TODO(follow-up)` at the increment site). Per-node
+/// monotonic totals.
 #[derive(Default)]
 pub struct ConnectEmitStats {
     pub accepts_emitted: u64,
@@ -1628,6 +1646,22 @@ pub fn record_stream_recv_abort_cancelled(received: Option<u32>, total: Option<u
     }
 }
 
+/// Record a receiver stream-assembly abort: the stream's bytes arrived below
+/// its minimum progress rate. Called from the transport
+/// `StreamHandle::assemble` site, like the inactivity abort, so it counts
+/// once per consumer that assembled the stream (a stream read only through
+/// a pipe is not counted); the per-stream decision count is the transport's
+/// `EvictedBelowRate`.
+pub fn record_stream_recv_abort_below_min_rate(received: Option<u32>, total: Option<u32>) {
+    if let Some(status) = status_cell() {
+        if let Ok(mut s) = status.write() {
+            s.stream_abort_stats.recv_below_min_rate =
+                s.stream_abort_stats.recv_below_min_rate.saturating_add(1);
+            bump_stream_frac(&mut s.stream_abort_stats, received, total);
+        }
+    }
+}
+
 /// Record a receiver stream abort: no inbound stream was ever claimed (the
 /// claim timed out); zero fragments observed.
 pub fn record_stream_recv_abort_claim_timeout() {
@@ -1672,6 +1706,7 @@ pub fn stream_abort_counts() -> Option<StreamAbortSnapshot> {
     Some(StreamAbortSnapshot {
         recv_inactivity: a.recv_inactivity,
         recv_cancelled: a.recv_cancelled,
+        recv_below_min_rate: a.recv_below_min_rate,
         recv_claim_timeout: a.recv_claim_timeout,
         recv_deserialize: a.recv_deserialize,
         send_cwnd: a.send_cwnd,
@@ -1735,8 +1770,8 @@ pub fn relayed_op_counts() -> Option<(u64, u64, u64, u64)> {
     Some((r.gets, r.puts, r.subscribes, r.updates))
 }
 
-/// Record that a `connect_connected` telemetry event was emitted to the
-/// collector (aggregate precursor to retiring the per-event firehose).
+/// Record that a `connect_connected` telemetry event (a newly established ring
+/// connection since #6707) was emitted to the collector.
 pub fn record_connect_accept_emitted() {
     if let Some(status) = status_cell() {
         if let Ok(mut s) = status.write() {
@@ -2247,9 +2282,12 @@ pub struct NetworkStatusSnapshot {
     /// orders. Drives the "Demand-driven eviction" card. Read from the
     /// canonical hosting cache via the provider closure — no mirrored counter.
     pub hosting: HostingSnapshot,
-    /// Contract-compile isolation was requested but is not running (the startup
-    /// probe failed); contract code is compiled without the worker's limits.
+    /// Contract-compile isolation is on but not running (the startup probe
+    /// failed); contract code is compiled without the worker's limits.
     pub compile_isolation_degraded: bool,
+    /// Whether the operator chose the compile isolation mode. A degraded
+    /// default is not shown as a warning on the status page.
+    pub compile_isolation_explicit: bool,
     /// Compile isolation is running, but compiles are being refused transiently
     /// because too little memory is left under the service limit.
     pub compile_isolation_refusing_for_memory: bool,
@@ -2778,6 +2816,7 @@ fn snapshot_at(now: Instant) -> Option<NetworkStatusSnapshot> {
         ban_list,
         hosting,
         compile_isolation_degraded: compile_isolation_degraded(),
+        compile_isolation_explicit: compile_isolation_explicit(),
         compile_isolation_refusing_for_memory: compile_isolation_refusing_for_memory(),
         // Read straight from the queue's gauge — no provider registration and
         // no mirrored counter to keep in sync (#4917).

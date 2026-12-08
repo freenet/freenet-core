@@ -290,6 +290,29 @@ async fn run_network(config: Config) -> anyhow::Result<()> {
         .await
         .with_context(|| "failed to start HTTP/WebSocket client API")?;
 
+    // #6664: record for the `freenet update` a supervisor runs after this node
+    // exits whether auto-update is disabled here (the operator's flag or a
+    // dirty build), now that this node holds its client API port. Written no
+    // earlier: a second start that loses to a running node (exit 43) must not
+    // change the running node's record.
+    let recorded = commands::auto_update::record_auto_update_opt_out(auto_update_is_disabled(
+        build_info::GIT_DIRTY,
+        config.disable_auto_update,
+    ));
+    if recorded {
+        tracing::info!(
+            disable_auto_update = config.disable_auto_update,
+            dirty_build = !build_info::GIT_DIRTY.is_empty(),
+            "Auto-update opt-out record reconciled (#6664)"
+        );
+    } else {
+        tracing::warn!(
+            disable_auto_update = config.disable_auto_update,
+            dirty_build = !build_info::GIT_DIRTY.is_empty(),
+            "Auto-update opt-out record could not be updated; the reason is on stderr (#6664)"
+        );
+    }
+
     // Register the freenet:// link handler for a managed install whose
     // registration is missing or stale (#5726). This is how installs that
     // predate the handler get it: the auto-updater replaces the binary but
@@ -2199,6 +2222,9 @@ fn run_node(config_args: ConfigArgs) -> anyhow::Result<()> {
         // Same reason: the empty-gateways.toml warning (#5552) is recorded by
         // `build()`, which then overwrites the file.
         config.log_ignored_empty_gateways_file();
+        // Same reason: a legacy `compile-isolation = "off"` read as the default,
+        // or a failed config.toml rewrite, is recorded by `build()`.
+        config.log_config_file_notes();
         // UDP-only tuning keys are accepted-and-ignored once legacy UDP is removed.
         config.log_udp_only_settings();
         // The logger is needed before this info which is why it's here instead of above
@@ -2284,6 +2310,21 @@ fn freenet_main() -> anyhow::Result<()> {
     let argv: Vec<_> = std::env::args_os().collect();
     let app_launch = cfg!(target_os = "macos") && commands::service::is_macos_app_launch(&argv);
     let parser = <Cli as clap::CommandFactory>::command();
+    // #6664: a node start without `--disable-auto-update` clears this binary's
+    // auto-update opt-out record BEFORE parsing, so a start clap rejects (an
+    // argument only a newer release knows, exit 2) cannot leave the record in
+    // place for the post-exit `freenet update` to honour. The record is
+    // written only later, by a running node (`run_network`).
+    if !app_launch {
+        let subcommands: Vec<String> = parser
+            .get_subcommands()
+            .flat_map(|c| std::iter::once(c.get_name()).chain(c.get_all_aliases()))
+            .map(str::to_string)
+            .collect();
+        if commands::auto_update::is_node_start_without_opt_out(&argv, &subcommands) {
+            commands::auto_update::record_auto_update_opt_out(false);
+        }
+    }
     let matches = if app_launch {
         parser.get_matches_from(argv.iter().take(1))
     } else {
@@ -3163,6 +3204,147 @@ mod tests {
         // A dirty/dev build still disables regardless of the flag (#3245).
         assert!(auto_update_is_disabled("src/main.rs", false));
         assert!(auto_update_is_disabled("src/main.rs", true));
+    }
+
+    /// The production half of this file, code lines only, so a commented-out
+    /// call cannot satisfy a pin (#6664).
+    fn production_code() -> String {
+        let src = include_str!("freenet.rs").replace("\r\n", "\n");
+        src.split_once(concat!("#[cfg(test)]\n", "mod tests {"))
+            .expect("test module")
+            .0
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// The body of the top-level `fn` whose signature starts with `sig`.
+    fn top_level_body(code: &str, sig: &str) -> String {
+        let at = code
+            .find(&format!("\n{sig}"))
+            .unwrap_or_else(|| panic!("`{sig}` not found"));
+        let body = &code[at + 1..];
+        body[..body.find("\n}\n").expect("end of fn")].to_string()
+    }
+
+    /// #6664: a running node writes the auto-update opt-out record only after
+    /// it holds its client API port, so a second start that exits 43 never
+    /// changes it; and it bases the record on `auto_update_is_disabled`, so a
+    /// dirty build (which never self-updates) records it too.
+    #[test]
+    fn the_opt_out_record_is_written_by_the_node_once_it_holds_its_port() {
+        let code = production_code();
+        let run = top_level_body(&code, "async fn run_network(config: Config)");
+        let pos = |needle: &str| {
+            run.find(needle)
+                .unwrap_or_else(|| panic!("run_network no longer contains `{needle}`"))
+        };
+        let existing = pos("check_for_existing_process(&config)?;");
+        let bound = pos("serve_client_api(config.ws_api.clone())");
+        let write =
+            pos("commands::auto_update::record_auto_update_opt_out(auto_update_is_disabled(");
+        assert!(
+            existing < bound && bound < write,
+            "the write must follow the port"
+        );
+        assert_eq!(
+            run.matches("record_auto_update_opt_out(").count(),
+            1,
+            "one write site in run_network"
+        );
+        let call = &run[write..write + run[write..].find(';').expect("end of call")];
+        let call: String = call.split_whitespace().collect();
+        assert!(
+            call.contains(
+                "auto_update_is_disabled(build_info::GIT_DIRTY,config.disable_auto_update,)"
+            ),
+            "the record must follow the same decision as the node's own check: {call}"
+        );
+        // The dirty-build half of that decision.
+        assert!(super::auto_update_is_disabled("-dirty", false));
+        assert!(!super::auto_update_is_disabled("", false));
+
+        // And nowhere else writes it: the early path only ever clears.
+        let main = top_level_body(&code, "fn freenet_main()");
+        let clear = main
+            .find("commands::auto_update::record_auto_update_opt_out(false);")
+            .expect("freenet_main clears the record for a flagless node start");
+        let parse = main.find("parser.get_matches()").expect("parse");
+        assert!(
+            clear < parse,
+            "the clear must run before clap can reject the arguments"
+        );
+        assert_eq!(
+            code.matches("record_auto_update_opt_out(").count(),
+            2,
+            "exactly the early clear and the late write"
+        );
+    }
+
+    /// The pre-parse classifier against the CLI's real subcommands: a typo'd
+    /// or future argument still counts as a node start, and the subcommands
+    /// that start no node are recognised by their real names (#6664).
+    #[test]
+    fn the_pre_parse_node_start_check_uses_the_real_subcommands() {
+        let mut parser = <super::Cli as clap::CommandFactory>::command();
+        // Built, so clap's generated `help` argument is listed too.
+        parser.build();
+        let subs: Vec<String> = parser
+            .get_subcommands()
+            .flat_map(|c| std::iter::once(c.get_name()).chain(c.get_all_aliases()))
+            .map(str::to_string)
+            .collect();
+        let argv = |args: &[&str]| -> Vec<std::ffi::OsString> {
+            std::iter::once("freenet")
+                .chain(args.iter().copied())
+                .map(Into::into)
+                .collect()
+        };
+        let starts = |args: &[&str]| {
+            super::commands::auto_update::is_node_start_without_opt_out(&argv(args), &subs)
+        };
+        assert!(starts(&[]));
+        assert!(starts(&["network"]));
+        assert!(starts(&["local"]));
+        assert!(starts(&["network", "--not-a-flag-yet"]));
+        assert!(!starts(&["network", "--disable-auto-update"]));
+        assert!(!starts(&["--disable-auto-update", "network"]));
+        // The help and version flags print and exit, so they must leave the
+        // record alone. Their spellings come from the real CLI, so renaming
+        // one (or adding a short form) fails here until the scan knows it.
+        let mut info_flags = Vec::new();
+        for id in ["help", "version"] {
+            let arg = parser
+                .get_arguments()
+                .find(|a| a.get_id() == id)
+                .unwrap_or_else(|| panic!("the CLI has no `{id}` argument"));
+            if let Some(short) = arg.get_short() {
+                info_flags.push(format!("-{short}"));
+            }
+            if let Some(long) = arg.get_long() {
+                info_flags.push(format!("--{long}"));
+            }
+        }
+        assert!(info_flags.contains(&"-v".to_string()), "{info_flags:?}");
+        for flag in &info_flags {
+            assert!(!starts(&[flag]), "`{flag}` starts no node");
+            assert!(
+                !starts(&["network", flag]),
+                "`network {flag}` starts no node"
+            );
+        }
+        for sub in [
+            "update",
+            "service",
+            "uninstall",
+            "open",
+            "secrets",
+            "verify-release",
+        ] {
+            assert!(subs.iter().any(|s| s == sub), "`{sub}` is a subcommand");
+            assert!(!starts(&[sub]), "`{sub}` starts no node");
+        }
     }
 
     #[test]

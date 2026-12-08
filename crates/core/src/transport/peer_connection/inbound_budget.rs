@@ -133,6 +133,11 @@ impl Liveness {
 struct Charge {
     /// Bytes charged: the declared length plus the stream's overhead.
     bytes: u64,
+    /// The length the charge was taken for, the total its progress floor
+    /// paces (only UDP charges are swept against it, in `take_expired`):
+    /// a UDP stream's declared length; for a compressed QUIC stream, its
+    /// uncompressed length plus the bytes it may hold pending decompression.
+    declared: u64,
     admitted_nanos: u64,
     /// Age after which the stream is evicted however much traffic it gets.
     max_age_nanos: u64,
@@ -162,6 +167,8 @@ pub(super) enum EvictionReason {
     Idle,
     /// Older than its age limit.
     Age,
+    /// Below its minimum progress rate (`streaming::stream_below_floor`).
+    BelowRate,
 }
 
 /// Memory a stream costs beyond its payload bytes, charged with them.
@@ -409,6 +416,7 @@ impl InboundStreamBudget {
             key,
             Charge {
                 bytes,
+                declared,
                 admitted_nanos: now_nanos,
                 max_age_nanos: u64::try_from(max_age.as_nanos()).unwrap_or(u64::MAX),
                 last_progress_nanos: now_nanos,
@@ -464,8 +472,10 @@ impl InboundStreamBudget {
     }
 
     /// The UDP connection's streams to evict, with the reason: incomplete
-    /// streams idle (no new data) for longer than `idle`, or admitted longer
-    /// ago than their own age limit, whatever their traffic. Complete streams
+    /// streams idle (no new data) for longer than `idle`, admitted longer
+    /// ago than their own age limit, whatever their traffic, or below their
+    /// minimum progress rate (`streaming::stream_below_floor`, paced over
+    /// the same horizon as on QUIC). Complete streams
     /// are never evicted (only their consumers still hold them). Charges of
     /// a QUIC path are left alone: the path evicts its own streams by a timer
     /// per stream.
@@ -507,6 +517,12 @@ impl InboundStreamBudget {
                 EvictionReason::Idle
             } else if age > charge.max_age_nanos {
                 EvictionReason::Age
+            } else if super::streaming::stream_below_floor(
+                charge.declared,
+                received,
+                Duration::from_nanos(age),
+            ) {
+                EvictionReason::BelowRate
             } else {
                 continue;
             };
@@ -816,8 +832,13 @@ mod tests {
         let mut budget = budget(8, u64::MAX);
         let idle = Duration::from_secs(30);
         let max_age = Duration::from_secs(600);
-        let (_t1, l1) = task();
-        let (_t2, l2) = task();
+        let (t1, l1) = task();
+        let (t2, l2) = task();
+        // Each holds its whole 1-byte length, so neither is below its
+        // progress floor (`stream_below_floor`); see
+        // `a_stream_below_its_progress_floor_is_evicted`.
+        t1.report(1);
+        t2.report(1);
         let quiet = StreamId::next_transport_internal();
         let busy = StreamId::next_transport_internal();
         budget.charge(InboundKey::Udp(quiet), 1, 0, max_age, l1);
@@ -848,6 +869,46 @@ mod tests {
     }
 
     const IDLE: Duration = Duration::from_secs(30);
+
+    /// A stream that keeps arriving (so never idle) but at half its minimum
+    /// progress rate is evicted as `BelowRate` once the floor is passed, a
+    /// grace period after admission; one at 1.05 times the floor pace from
+    /// admission is not, through to its age limit. The rates are literals
+    /// (the design's floor for 64 MiB is 64 MiB / 8 h, about 2,330 B/s), so
+    /// a stricter floor cannot rescale them.
+    #[test]
+    fn a_stream_below_its_progress_floor_is_evicted() {
+        use super::super::streaming::STREAM_PROGRESS_GRACE;
+        let total: u64 = 64 * 1024 * 1024;
+        let max_age = super::super::streaming::max_inbound_stream_age(total);
+        let mut budget = budget(8, u64::MAX);
+        let (slow_token, slow) = task();
+        let (honest_token, honest) = task();
+        let slow_id = StreamId::next_transport_internal();
+        let honest_id = StreamId::next_transport_internal();
+        budget.charge(InboundKey::Udp(slow_id), total, 0, max_age, slow);
+        budget.charge(InboundKey::Udp(honest_id), total, 0, max_age, honest);
+        // 1.05 and 0.5 times 2,330 B/s.
+        let (honest_rate, slow_rate) = (2447.0f64, 1165.0f64);
+        let mut evicted = Vec::new();
+        let mut t = 0u64;
+        while t + 5 <= max_age.as_secs() {
+            t += 5;
+            honest_token.report((honest_rate * t as f64) as u64);
+            slow_token.report((slow_rate * t as f64) as u64);
+            budget.note_progress(InboundKey::Udp(slow_id), t * SECS);
+            budget.note_progress(InboundKey::Udp(honest_id), t * SECS);
+            for (id, reason) in budget.take_expired(t * SECS, IDLE) {
+                evicted.push((id, reason, t));
+            }
+        }
+        assert_eq!(evicted.len(), 1, "{evicted:?}");
+        let (id, reason, at) = evicted[0];
+        assert_eq!((id, reason), (slow_id, EvictionReason::BelowRate));
+        // Half the floor pace from admission: below at twice the grace.
+        let grace = STREAM_PROGRESS_GRACE.as_secs();
+        assert!(at >= 2 * grace && at <= 2 * grace + 5, "{at}");
+    }
 
     /// A complete stream is never evicted, however long its consumers hold it.
     #[test]

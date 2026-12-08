@@ -96,7 +96,19 @@ impl AcceptedModules {
 
     /// Open the set stored in `dir` for `stamp`. Files for other engine identities
     /// in `dir` are deleted. Any problem leaves the set empty.
+    #[cfg(test)]
     pub(crate) fn open(dir: &Path, stamp: Stamp) -> Self {
+        Self::open_keeping(dir, stamp, &[stamp.engine_compat_id])
+    }
+
+    /// Open the set stored in `dir` for `stamp`, keeping `.bin` files for every
+    /// engine identity listed in `keep_engine_ids` (plus `stamp.engine_compat_id`)
+    /// while deleting `.bin` files for any older/unrelated engine identities.
+    ///
+    /// Used when a node runs two active engines (contracts and delegates with
+    /// distinct memory-reservation settings, #6690) so neither engine deletes the
+    /// other's accepted-modules file on startup.
+    pub(crate) fn open_keeping(dir: &Path, stamp: Stamp, keep_engine_ids: &[u64]) -> Self {
         drop(std::fs::create_dir_all(dir));
         #[cfg(unix)]
         {
@@ -106,12 +118,19 @@ impl AcceptedModules {
                 std::fs::Permissions::from_mode(0o700),
             ));
         }
-        let path = dir.join(file_name(stamp.engine_compat_id));
+        let own_name = file_name(stamp.engine_compat_id);
+        let path = dir.join(&own_name);
+        let keep_names: Vec<String> = keep_engine_ids
+            .iter()
+            .copied()
+            .chain(std::iter::once(stamp.engine_compat_id))
+            .map(file_name)
+            .collect();
         if let Ok(entries) = std::fs::read_dir(dir) {
             for e in entries.flatten() {
                 let name = e.file_name();
                 let name = name.to_string_lossy();
-                if name.ends_with(".bin") && name != file_name(stamp.engine_compat_id) {
+                if name.ends_with(".bin") && !keep_names.iter().any(|k| k == name.as_ref()) {
                     drop(std::fs::remove_file(e.path()));
                 }
             }
@@ -566,6 +585,53 @@ mod tests {
             (b.len(), b.requirement_mib(&h(2)), b.requirement_mib(&h(3))),
             (3, Some(0), Some(800))
         );
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn open_keeping_preserves_both_active_engines_and_prunes_stale_files() {
+        let d = dir("keeping");
+        let contract_id = 0x1111u64;
+        let delegate_id = 0x2222u64;
+        let stale_id = 0x9999u64;
+        let contract_stamp = Stamp {
+            engine_compat_id: contract_id,
+            caps_digest: [1; 16],
+        };
+        let delegate_stamp = Stamp {
+            engine_compat_id: delegate_id,
+            caps_digest: [2; 16],
+        };
+        let stale_stamp = Stamp {
+            engine_compat_id: stale_id,
+            caps_digest: [3; 16],
+        };
+
+        let stale = AcceptedModules::open(&d, stale_stamp);
+        stale.insert(h(9), 100);
+        drop(stale);
+
+        let c = AcceptedModules::open_keeping(&d, contract_stamp, &[contract_id, delegate_id]);
+        c.insert(h(1), 650);
+        drop(c);
+
+        let del = AcceptedModules::open_keeping(&d, delegate_stamp, &[contract_id, delegate_id]);
+        del.insert(h(2), 700);
+        drop(del);
+
+        // Simulated restart: contract opens first passing only `[delegate_id]`
+        // (verifying `open_keeping` always keeps `stamp.engine_compat_id` as
+        // well as `keep_engine_ids`), then delegate opens second.
+        let c2 = AcceptedModules::open_keeping(&d, contract_stamp, &[delegate_id]);
+        let del2 = AcceptedModules::open_keeping(&d, delegate_stamp, &[contract_id]);
+        assert!(d.join(file_name(contract_id)).exists());
+        assert!(d.join(file_name(delegate_id)).exists());
+        assert!(
+            !d.join(file_name(stale_id)).exists(),
+            "stale engine file must still be pruned"
+        );
+        assert_eq!(c2.requirement_mib(&h(1)), Some(650));
+        assert_eq!(del2.requirement_mib(&h(2)), Some(700));
         std::fs::remove_dir_all(&d).unwrap();
     }
 }

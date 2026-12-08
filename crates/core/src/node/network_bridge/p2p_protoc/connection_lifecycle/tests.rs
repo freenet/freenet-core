@@ -160,6 +160,26 @@ impl Harness {
         adjust: impl FnOnce(&mut crate::node::NodeConfig),
         ring_is_gateway: bool,
     ) -> Self {
+        Self::build_with_register(
+            id,
+            adjust,
+            ring_is_gateway,
+            crate::tracing::DynamicRegister::new(vec![]),
+        )
+        .await
+    }
+
+    /// As [`Self::new`], with the ring's events going to `register`.
+    async fn with_register(id: &str, register: crate::tracing::DynamicRegister) -> Self {
+        Self::build_with_register(id, |_| {}, true, register).await
+    }
+
+    async fn build_with_register(
+        id: &str,
+        adjust: impl FnOnce(&mut crate::node::NodeConfig),
+        ring_is_gateway: bool,
+        register: crate::tracing::DynamicRegister,
+    ) -> Self {
         let config_args = crate::config::ConfigArgs {
             id: Some(id.to_string()),
             mode: Some(crate::contract::OperationMode::Local),
@@ -186,7 +206,7 @@ impl Harness {
                 notification_tx,
                 ops_ch_channel,
                 &node_config,
-                crate::tracing::DynamicRegister::new(vec![]),
+                register,
                 connection_manager,
                 result_router_tx,
                 &task_monitor,
@@ -313,6 +333,7 @@ impl Harness {
                 transient,
                 &self.handshake,
                 IdentitySource::Dialled,
+                None,
             )
             .await
             .expect("handle_successful_connection");
@@ -1872,6 +1893,7 @@ fn zombie_sweep_reap_of_a_native_transport_closes_it_for_the_remote() {
                     true,
                     &h.handshake,
                     IdentitySource::Dialled,
+                    None,
                 )
                 .await
                 .expect("handle_successful_connection");
@@ -2611,6 +2633,7 @@ impl Harness {
                 false,
                 &self.handshake,
                 IdentitySource::Dialled,
+                None,
             )
             .await
             .expect("handle_successful_connection");
@@ -2636,6 +2659,7 @@ impl Harness {
                 true,
                 &self.handshake,
                 IdentitySource::Claimed,
+                None,
             )
             .await
             .expect("handle_successful_connection");
@@ -7991,6 +8015,7 @@ async fn handle_successful_connection_gateway_transient_promotion_consumes_reser
             true,
             &h_cap.handshake,
             IdentitySource::Dialled,
+            None,
         )
         .await
         .expect("handle_successful_connection at cap");
@@ -8284,6 +8309,100 @@ join_liveness_test! {
     every_node_joins_the_ring_with_one_slot_per_peer_seed_2: 2,
 }
 
+/// The probe interval each non-gateway peer of a small network holds, and the
+/// gateway version probes it started in a 150 s run, with `interval` given to
+/// `SimNetwork::with_gateway_version_probe_interval`, or with the default.
+fn gateway_version_probes(name: &'static str, interval: Option<Duration>) -> Vec<(Duration, u64)> {
+    use crate::node::testing_impl::SimNetwork;
+    const SEED: u64 = 0x6626_0001;
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let mut sim = rt.block_on(SimNetwork::new(name, 1, 4, 7, 3, 10, 2, SEED));
+    if let Some(interval) = interval {
+        sim.with_gateway_version_probe_interval(interval);
+    }
+    let result = sim.run_controlled_simulation(
+        SEED,
+        Vec::new(),
+        Duration::from_secs(150),
+        Duration::from_secs(90),
+    );
+    assert!(
+        result.turmoil_result.is_ok(),
+        "[{name}] simulation must complete: {:?}",
+        result.turmoil_result.err()
+    );
+    assert_eq!(result.node_rings.len(), 5, "[{name}] every node started");
+    result
+        .node_rings
+        .iter()
+        .filter(|(label, _)| !label.is_gateway())
+        .map(|(_, ring)| {
+            (
+                ring.gateway_version_probe_interval(),
+                ring.gateway_version_probes(),
+            )
+        })
+        .collect()
+}
+
+/// A simulation probes the gateway for its version at the production
+/// interval (4 h) unless the test asks for another, and then probes at that
+/// one (#6626).
+///
+/// Simulations ran the probe every 10 s, 1440 times the production rate.
+/// Each probe from a peer with no connection to the gateway opens one, which
+/// the gateway holds outside its ring, so at a full transient budget each
+/// probe closed another peer's connection; with QUIC-native gateway joins that
+/// peer sees the close, and its own probe 10 s later closed the next. In the
+/// saturated one-address simulation (24 joiners, budget 8) probes started 27
+/// of 33 evictions on seed 5, and the chain decided how long the ring took to
+/// form.
+///
+/// The interval each peer's `Ring` holds is the check on the default: the
+/// simulation builds its nodes through `NodeConfig::new` and leaves the
+/// interval alone unless the test sets one. The probe counts corroborate it:
+/// at 4 h, with a start offset drawn from the whole interval, a 150 s run
+/// sees no probe on this seed (each peer has about a 1% chance of one), and
+/// with the old 10 s default every peer here probed. The run with an interval
+/// set checks that the setting reaches the probe loop.
+#[test]
+fn gateway_version_probes_run_at_the_production_interval_unless_set() {
+    assert!(
+        crate::ring::GATEWAY_VERSION_PROBE_INTERVAL >= Duration::from_secs(3600),
+        "the production probe interval is hours, not seconds"
+    );
+    let default = gateway_version_probes("gw-probe-default", None);
+    assert!(
+        default
+            .iter()
+            .all(|(interval, _)| *interval == crate::ring::GATEWAY_VERSION_PROBE_INTERVAL),
+        "a default simulation runs the probe at the production interval \
+         (interval and probes per peer: {default:?})"
+    );
+    assert!(
+        default.iter().all(|(_, probes)| *probes == 0),
+        "a default simulation probed the gateway (interval and probes per peer: {default:?})"
+    );
+    let set = gateway_version_probes("gw-probe-10s", Some(Duration::from_secs(10)));
+    assert!(
+        set.iter()
+            .all(|(interval, _)| *interval == Duration::from_secs(10)),
+        "the interval set on the network reaches every peer (interval and probes per peer: {set:?})"
+    );
+    // Measured [1, 1, 1, 7]: the maintenance loop awaits each probe's
+    // CONNECT, so one slow probe holds a peer past the interval. Every peer
+    // probes, and the network more than once per peer.
+    assert!(
+        set.iter().all(|(_, probes)| *probes >= 1)
+            && set.iter().map(|(_, probes)| probes).sum::<u64>() > set.len() as u64,
+        "with a 10 s interval every peer probes in 150 s, and some more than once \
+         (interval and probes per peer: {set:?})"
+    );
+}
+
 /// How long `nodes` joiners behind one address need to all get into a ring
 /// whose gateway holds `budget` transient connections, on the production
 /// connect-failure backoff, when an eviction is silent (UDP gateway joins).
@@ -8296,9 +8415,11 @@ join_liveness_test! {
 /// round for every round needed (`2 * rounds - 1`) and adds the 3 s the
 /// controlled-event client waits before it starts: 363 s for 24 and 8.
 ///
-/// This is a bound read off the retry schedule and checked against the seeds
-/// of the UDP saturation test, not a proof: nothing stops a joiner being
-/// evicted a third time.
+/// The native saturation tests use the same bound: with the gateway version
+/// probe at its production interval their joiners are evicted at most once,
+/// as over UDP. This is a bound read off the retry schedule and checked
+/// against the seeds of both saturation tests, not a proof: nothing stops a
+/// joiner being evicted a third time.
 fn join_time_budget(nodes: usize, budget: usize) -> Duration {
     use crate::ring::PeerConnectionBackoff;
     use crate::util::backoff::ExponentialBackoff;
@@ -8325,11 +8446,8 @@ fn join_time_budget(nodes: usize, budget: usize) -> Duration {
 /// changed with every recent change to the join path (#6576, #6618, #6625),
 /// and a single seed chosen to meet a premise stopped meeting it each time.
 ///
-/// The UDP variant bounds the join time with [`join_time_budget`], as main
-/// did. The native variant's fixed window and missing total eviction bound
-/// stand in for it until #6626 (an evicted native joiner re-dials and evicts
-/// the next) is fixed; after that it should get the derived bound and a total
-/// eviction bound again.
+/// Both variants bound the join time with [`join_time_budget`] and bound the
+/// total evictions.
 ///
 /// Every node gets the same transient budget, so the total is summed over
 /// every node; the most evictions of one joiner are read at the gateway.
@@ -8338,9 +8456,9 @@ fn join_time_budget(nodes: usize, budget: usize) -> Duration {
 /// and `simulation_tests,testing`) take different trajectories, so each
 /// variant's doc gives both, in that order. Only the CI unit build's figures
 /// matter for CI: these are lib tests, which only the Unit & Integration job
-/// runs. Measured at 4e39cdee3 (main 9d1d496ec, after #6625 and #6627) and
-/// again at 7b1df67b0 (main fcdc9788d, after #6625, #6633 and #6634), with the same figures, each test under its own network
-/// name as it runs now, unless a commit is named.
+/// runs. Measured on main d2b157cea with the gateway version probe at its
+/// production interval (#6626), each test under its own network name as it
+/// runs now.
 fn joiners_behind_one_address_recover_from_saturation(
     name: &'static str,
     seeds: &[u64],
@@ -8372,8 +8490,8 @@ fn joiners_behind_one_address_recover_from_saturation(
             assert!(
                 run.most_evictions_of_one_joiner <= most_evictions_of_one_joiner,
                 "[{name} seed {seed}] one joiner was evicted {} times (bound \
-                 {most_evictions_of_one_joiner}); an evicted joiner that re-dials and evicts \
-                 the next is #6626",
+                 {most_evictions_of_one_joiner}); a chain of evictions, each closed peer \
+                 dialling back in and closing the next, is #6626",
                 run.most_evictions_of_one_joiner
             );
             if let Some(evictions) = evictions {
@@ -8390,26 +8508,37 @@ fn joiners_behind_one_address_recover_from_saturation(
         .collect()
 }
 
-/// No bound on total evictions; a bound on the evictions of one joiner. With
-/// native gateway joins an eviction closes the joiner's connection, so it
-/// re-dials after its backoff and evicts the next unpromoted joiner while the
-/// budget stays full (#6626), and the tail has moved with unrelated changes:
-/// seed 2 went from 155 s, 43 evictions, at most 3 of one joiner, to 215 s,
-/// 69, 4 after #6576, and to 905 s, 287, 16 after #6618 in the CI build.
-/// Now, seeds 1 to 4 join in 35 s with 9 to 14 evictions and at most 1 of one
-/// joiner, and seed 5 in 100 s, 33, 2; in the other build seeds 1 to 3 take
-/// 35 s, seed 4 215 s, 64, 4 and seed 5 175 s, 61, 4. The window is the one
-/// used when a single seed took 500 s. The per-joiner bound of 12 is three
-/// times the most seen now (4), so the #6618-era storm (16 of one joiner)
-/// fails. Premise: at max_connections 20 every one of these seeds joins in
-/// 10 s in both builds, so each saturated run must take longer than 20 s; the
-/// fastest takes 35 s.
+/// The same bounds as the UDP variant below: every node joins within
+/// [`join_time_budget`] (363 s for 24 joiners and a budget of 8), at most 20
+/// transient evictions over all nodes, and at most 4 of one joiner.
 ///
-/// One test per seed, so they run in parallel: five saturated runs in one
-/// test took 196 s of wall time in the CI build, close to the 240 s the CI
-/// profile allows a test. One seed takes 16 to 41 s in the CI build (seed 5
-/// the longest) at load average 16 on 16 cores, and up to 130 s (seed 4) in
-/// the other build at load average 30.
+/// With native gateway joins an eviction closes the connection and the peer
+/// sees it. While simulations probed the gateway for its version every 10 s
+/// (production: 4 h), each probe from a peer with no gateway connection
+/// opened one and, at the full budget, closed another peer's, whose own probe
+/// 10 s later closed the next. That chain is #6626: seed 2 took 905 s with
+/// 287 evictions, 16 of one joiner, and these tests could only check liveness.
+/// At the production probe interval seeds 1 to 5 join in 70, 35, 45, 65 and
+/// 35 s with 9 to 12 evictions and at most 1 of one joiner in the CI build,
+/// and in 65, 35, 45, 65 and 95 s with 9 to 12 and at most 1 in the other.
+/// Each run takes 16 to 53 s of wall time in the CI build. Putting the 10 s
+/// interval back fails seed 5 in the CI build (33 evictions); the other seeds
+/// then evict 9 to 14 times, so the eviction bound is a coarse guard, and
+/// `gateway_version_probes_run_at_the_production_interval_unless_set` is the
+/// one that pins the interval.
+///
+/// These runs end once every node has a ring connection. Run on for 900 s,
+/// with every joiner still below its connection threshold and dialing, seeds
+/// 1 and 5 evicted no more after the first 115 s, also with the gateway's own
+/// ring held full (`with_gateway_max_connections(2)`), which keeps a new
+/// connection there transient: an evicted joiner's next dial does not start a
+/// chain of its own (measured for #6626, not pinned here).
+///
+/// Premise: the shape is saturated, so every run must take longer than 20 s.
+/// Unsaturated, at max_connections 20, every seed joins in 10 s. Evictions do
+/// not tell the two apart: the unsaturated runs also evict 10 to 12 times.
+///
+/// One test per seed, so they run in parallel.
 macro_rules! saturation_native_test {
     ($($test:ident: $seed:expr),+ $(,)?) => {$(
         #[test]
@@ -8419,9 +8548,9 @@ macro_rules! saturation_native_test {
                 concat!("one-address-saturated-", stringify!($test)),
                 &[seed],
                 false,
-                Duration::from_secs(1500),
-                None,
-                12,
+                join_time_budget(24, 8),
+                Some(20),
+                4,
             );
             assert!(
                 joined[0] > Duration::from_secs(20),
@@ -8442,26 +8571,23 @@ saturation_native_test! {
 }
 
 /// Today's production join path until gateways are marked native, over seeds
-/// 1 to 5 in one test, because its premise is over the set (120 s of wall
-/// time in the CI build; see `.config/nextest.toml` for its cap). Over UDP an
-/// eviction is silent, so evictions stay few: 6 to 8 per run and at most 1 of
-/// one joiner in the CI build, 6 to 15 and at most 2 in the other. The bounds
-/// per run (30 and 4) are twice the most seen in either build. Seeds 1 to 5
-/// joined in 100, 70, 85, 65 and 90 s, or 225, 220, 85, 100 and 90 s, inside
-/// [`join_time_budget`] (363 s for 24 joiners and a budget of 8), which bounds
-/// the join as on main: over UDP an eviction is silent, so #6626 does not
-/// apply.
+/// 1 to 5 in one test, because its premise is over the set (see
+/// `.config/nextest.toml` for its cap). Over UDP an eviction is silent, so
+/// evictions stay few: 7 to 9 per run and at most 1 of one joiner in both
+/// builds, against bounds of 20 and 4. Seeds 1 to 5 joined in 105, 90, 95,
+/// 95 and 125 s in the CI build, and 105, 90, 100, 65 and 100 s in the other,
+/// inside [`join_time_budget`] (363 s for 24 joiners and a budget of 8).
 ///
 /// Saturation does not always slow a UDP-joined ring: unsaturated, at
-/// max_connections 20, these seeds join in 60 to 70 s in both builds, because
-/// UDP gateway joins are slow anyway, and saturated seeds 2 and 4 joined in 70
-/// and 65 s in the CI build. So the premise is over the set: at least two
-/// seeds must take longer than 75 s. No unsaturated run does (70 s at most);
-/// in the CI build three saturated seeds do, the second slowest at 90 s, and
-/// in the other build all five. Join times move in 5 s steps, so this premise
-/// is one step from the unsaturated side and does not by itself tell a
-/// saturated run from an unsaturated one; what keeps a run from being
-/// vacuous is that every seed must evict (`evicted > 0`, checked per run).
+/// max_connections 20, these seeds join in 60 to 70 s, because UDP gateway
+/// joins are slow anyway, and saturated seed 4 joined in 65 s in the other
+/// build. So the premise is over the set: at least two seeds must take longer
+/// than 75 s. No unsaturated run does (70 s at most); in the CI build all five
+/// saturated seeds do, in the other four. Join times move in 5 s steps, so
+/// this premise is one step from the unsaturated side. Evictions do not tell
+/// the shapes apart either (the unsaturated runs evict 7 to 9 times), so the
+/// premise is the only check that the run is the saturated shape, and a weak
+/// one.
 #[test]
 fn joiners_behind_one_address_recover_from_saturation_on_udp_gateway_joins() {
     let joined = joiners_behind_one_address_recover_from_saturation(
@@ -8469,7 +8595,7 @@ fn joiners_behind_one_address_recover_from_saturation_on_udp_gateway_joins() {
         &[1, 2, 3, 4, 5],
         true,
         join_time_budget(24, 8),
-        Some(30),
+        Some(20),
         4,
     );
     let slow = joined
@@ -8511,5 +8637,1171 @@ async fn removing_a_connection_forgets_its_remote_version() {
         cm.remote_version(other),
         Some((0, 2, 172)),
         "an address with no entry is untouched"
+    );
+}
+
+// ---- Ring entries with no transport ("ghosts", #6666) ----
+
+/// The ring's disconnect events, as `(peer address, reason)`.
+#[derive(Clone, Default)]
+struct DisconnectRecorder(Arc<std::sync::Mutex<Vec<(SocketAddr, String)>>>);
+
+impl DisconnectRecorder {
+    fn for_addr(&self, addr: SocketAddr) -> Vec<String> {
+        self.0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(a, _)| *a == addr)
+            .map(|(_, reason)| reason.clone())
+            .collect()
+    }
+}
+
+impl crate::tracing::NetEventRegister for DisconnectRecorder {
+    fn register_events<'a>(
+        &'a self,
+        events: Either<crate::tracing::NetEventLog<'a>, Vec<crate::tracing::NetEventLog<'a>>>,
+    ) -> futures::future::BoxFuture<'a, ()> {
+        let events = match events {
+            Either::Left(event) => vec![event],
+            Either::Right(events) => events,
+        };
+        for event in events {
+            if let crate::tracing::EventKind::Disconnected { from, reason, .. } = &event.kind {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .push((from.socket_addr(), format!("{reason:?}")));
+            }
+        }
+        Box::pin(async {})
+    }
+
+    fn notify_of_time_out(
+        &mut self,
+        _tx: Transaction,
+        _op_type: &str,
+        _target_peer: Option<String>,
+    ) -> futures::future::BoxFuture<'_, ()> {
+        Box::pin(async {})
+    }
+
+    fn trait_clone(&self) -> Box<dyn crate::tracing::NetEventRegister> {
+        Box::new(self.clone())
+    }
+}
+
+/// A harness whose ring reports disconnects to the returned recorder, with
+/// its own address set (a disconnect event names this node).
+async fn ghost_harness(id: &str) -> (Harness, DisconnectRecorder) {
+    let recorder = DisconnectRecorder::default();
+    let h = Harness::with_register(
+        id,
+        crate::tracing::DynamicRegister::new(vec![Box::new(recorder.clone())]),
+    )
+    .await;
+    h.mgr
+        .bridge
+        .op_manager
+        .ring
+        .connection_manager
+        .set_own_addr_local_for_test("100.64.0.1:31337".parse().unwrap());
+    (h, recorder)
+}
+
+/// As [`ghost_harness`], with `adjust` applied to the node config and the
+/// ring a gateway's if `ring_is_gateway`.
+async fn ghost_harness_with(
+    id: &str,
+    adjust: impl FnOnce(&mut crate::node::NodeConfig),
+    ring_is_gateway: bool,
+) -> (Harness, DisconnectRecorder) {
+    let recorder = DisconnectRecorder::default();
+    let h = Harness::build_with_register(
+        id,
+        adjust,
+        ring_is_gateway,
+        crate::tracing::DynamicRegister::new(vec![Box::new(recorder.clone())]),
+    )
+    .await;
+    h.mgr
+        .bridge
+        .op_manager
+        .ring
+        .connection_manager
+        .set_own_addr_local_for_test("100.64.0.1:31337".parse().unwrap());
+    (h, recorder)
+}
+
+/// A ring entry at `addr` with no transport, as an upstream skew leaves one.
+fn add_ghost(h: &Harness, addr: SocketAddr) -> TransportPublicKey {
+    let peer = key();
+    let cm = &h.mgr.bridge.op_manager.ring.connection_manager;
+    assert!(cm.add_connection(Location::from_address(&addr), addr, peer.clone(), false));
+    assert!(cm.is_in_ring(addr), "premise: in the ring");
+    assert!(
+        !h.mgr.connections.contains_key(&addr),
+        "premise: no transport"
+    );
+    peer
+}
+
+fn in_ring(h: &Harness, addr: SocketAddr) -> bool {
+    h.mgr
+        .bridge
+        .op_manager
+        .ring
+        .connection_manager
+        .is_in_ring(addr)
+}
+
+async fn ghost_sweep_at(h: &mut Harness, now: Instant) {
+    h.mgr.sweep_ghost_ring_entries(&mut h.state, now).await;
+}
+
+/// Two sweeps far enough apart to remove an unblocked ghost.
+async fn two_ghost_sweeps(h: &mut Harness, t0: Instant) {
+    ghost_sweep_at(h, t0).await;
+    ghost_sweep_at(h, t0 + ghost_sweep::GHOST_CONFIRM_AFTER).await;
+}
+
+/// A UDP dial to `addr` failed with a transport error.
+fn udp_dial_failed(peer: &TransportPublicKey, addr: SocketAddr) -> HandshakeEvent {
+    HandshakeEvent::OutboundFailed {
+        transaction: Transaction::new::<ConnectMsg>(),
+        peer: PeerKeyLocation::new(peer.clone(), addr),
+        error: ConnectionError::TransportError("hole punch failed".into()),
+        transient: false,
+        transport: crate::operations::connect::native::DialTransport::Udp,
+        native_outcome: None,
+        origin: crate::transport::NatAttemptOrigin::ConnectJoiner,
+    }
+}
+
+/// A native dial to `addr` failed; its UDP fallback is owed.
+fn native_dial_failed(peer: &TransportPublicKey, addr: SocketAddr) -> HandshakeEvent {
+    HandshakeEvent::OutboundFailed {
+        transaction: Transaction::new::<ConnectMsg>(),
+        peer: PeerKeyLocation::new(peer.clone(), addr),
+        error: ConnectionError::FailedConnectOp,
+        transient: false,
+        transport: crate::operations::connect::native::DialTransport::native_now(),
+        native_outcome: Some(crate::transport::NativeSetupOutcome::TimedOut),
+        origin: crate::transport::NatAttemptOrigin::ConnectJoiner,
+    }
+}
+
+/// #6666: a ghost nothing routes to is kept by one sweep and removed by a
+/// second one GHOST_CONFIRM_AFTER later, through the full disconnect
+/// cleanup: its tracked transaction is pruned (and its driver woken), a
+/// disconnect event is logged, its transient slot is freed and the ring
+/// count drops. On main nothing ever removed it.
+#[tokio::test]
+async fn a_ghost_nothing_routes_to_is_removed_after_two_sweeps_through_the_full_prune() {
+    let (mut h, disconnects) = ghost_harness("ghost-swept").await;
+    let addr: SocketAddr = "100.64.66.1:6601".parse().unwrap();
+    add_ghost(&h, addr);
+    let cm = h.mgr.bridge.op_manager.ring.connection_manager.clone();
+    assert!(
+        cm.try_register_transient(addr, None),
+        "premise: a transient slot"
+    );
+    let tracker = h.mgr.bridge.op_manager.ring.live_tx_tracker.clone();
+    tracker.add_transaction(addr, Transaction::new::<ConnectMsg>());
+    let before = h_count(&h);
+    let removals_before = ghost_removals();
+    let global_before = crate::node::ghost_removal_totals();
+
+    let t0 = Instant::now();
+    ghost_sweep_at(&mut h, t0).await;
+    assert!(in_ring(&h, addr), "one sweep does not remove it");
+    ghost_sweep_at(
+        &mut h,
+        t0 + ghost_sweep::GHOST_CONFIRM_AFTER - Duration::from_secs(1),
+    )
+    .await;
+    assert!(in_ring(&h, addr), "not before the wait");
+
+    ghost_sweep_at(&mut h, t0 + ghost_sweep::GHOST_CONFIRM_AFTER).await;
+    assert!(!in_ring(&h, addr), "removed");
+    assert_eq!(h_count(&h), before - 1, "slot freed");
+    assert!(cm.get_peer_by_addr(addr).is_none(), "no location left");
+    assert!(!cm.is_transient(addr), "transient slot freed");
+    assert!(
+        !tracker.has_live_connection(addr),
+        "its transaction was handed to the orphan path"
+    );
+    assert_eq!(
+        disconnects.for_addr(addr),
+        vec![format!(
+            "{:?}",
+            crate::tracing::DisconnectReason::Explicit("no_transport".into())
+        )],
+        "disconnect logged once"
+    );
+    assert_eq!(h.mgr.ghost_sweep.removed_total(), 1);
+    let removals = ghost_removals();
+    assert_eq!(removals.by_sweep, removals_before.by_sweep + 1, "by sweep");
+    assert_eq!(removals.total(), removals_before.total() + 1);
+    // Other tests in this process move the global totals too.
+    assert!(crate::node::ghost_removal_totals().by_sweep > global_before.by_sweep);
+}
+
+/// #6666: an entry with a live transport is never touched by the sweep.
+#[tokio::test]
+async fn the_ghost_sweep_never_touches_an_entry_with_a_transport() {
+    let (mut h, disconnects) = ghost_harness("ghost-live").await;
+    let addr: SocketAddr = "100.64.66.2:6602".parse().unwrap();
+    let peer = key();
+    h.dial(addr, &peer).await;
+    assert!(in_ring(&h, addr), "premise");
+    let t0 = Instant::now();
+    for i in 0..4 {
+        ghost_sweep_at(&mut h, t0 + ghost_sweep::GHOST_CONFIRM_AFTER * i).await;
+    }
+    assert!(in_ring(&h, addr));
+    assert!(h.mgr.connections.contains_key(&addr));
+    assert!(disconnects.for_addr(addr).is_empty());
+}
+
+/// #6666: an entry whose dial is in flight (mid-handshake) is never removed,
+/// however long the dial runs, and is removed once the dial has ended without
+/// a connection and the address has been seen idle twice.
+#[tokio::test]
+async fn the_ghost_sweep_never_touches_an_entry_whose_dial_is_in_flight() {
+    let (mut h, disconnects) = ghost_harness("ghost-mid-handshake").await;
+    let addr: SocketAddr = "100.64.66.3:6603".parse().unwrap();
+    let peer = add_ghost(&h, addr);
+    let mut result = pending_connect_peer(&mut h, PeerKeyLocation::new(peer.clone(), addr)).await;
+    assert!(result.try_recv().is_err(), "premise: the dial is pending");
+    assert!(
+        has_in_flight_dial(&h.state, &addr),
+        "premise: the dial is in flight"
+    );
+    let t0 = Instant::now();
+    for i in 0..4 {
+        ghost_sweep_at(&mut h, t0 + ghost_sweep::GHOST_CONFIRM_AFTER * i).await;
+    }
+    assert!(in_ring(&h, addr), "kept while the handshake runs");
+    assert!(disconnects.for_addr(addr).is_empty());
+
+    // The dial ends without a connection: the entry is removed.
+    h.handshake_event(udp_dial_failed(&peer, addr)).await;
+    assert!(!has_in_flight_dial(&h.state, &addr), "the dial ended");
+    assert!(!in_ring(&h, addr), "removed once the dial ended");
+    assert_eq!(disconnects.for_addr(addr).len(), 1);
+}
+
+/// #6666: a pending reservation (a CONNECT expecting this address) blocks
+/// removal, and its expiry ends the block.
+#[tokio::test]
+async fn the_ghost_sweep_never_touches_an_entry_with_a_pending_reservation() {
+    let (mut h, _disconnects) = ghost_harness("ghost-reserved").await;
+    let addr: SocketAddr = "100.64.66.4:6604".parse().unwrap();
+    add_ghost(&h, addr);
+    let cm = h.mgr.bridge.op_manager.ring.connection_manager.clone();
+    cm.inject_reservation(
+        addr,
+        Location::from_address(&addr),
+        tokio::time::Instant::now(),
+    );
+    let t0 = Instant::now();
+    for i in 0..4 {
+        ghost_sweep_at(&mut h, t0 + ghost_sweep::GHOST_CONFIRM_AFTER * i).await;
+    }
+    assert!(
+        in_ring(&h, addr),
+        "kept while a CONNECT holds a reservation"
+    );
+    cm.release_pending_reservation(addr);
+    two_ghost_sweeps(&mut h, t0 + ghost_sweep::GHOST_CONFIRM_AFTER * 5).await;
+    assert!(!in_ring(&h, addr), "removed once the reservation is gone");
+}
+
+/// #6666: a reservation older than `PENDING_RESERVATION_TTL` (a CONNECT that
+/// never released it) does not block removal.
+#[tokio::test]
+async fn a_stale_reservation_does_not_keep_a_ghost() {
+    let (mut h, disconnects) = ghost_harness("ghost-stale-reservation").await;
+    let addr: SocketAddr = "100.64.66.14:6614".parse().unwrap();
+    add_ghost(&h, addr);
+    let cm = h.mgr.bridge.op_manager.ring.connection_manager.clone();
+    let created = tokio::time::Instant::now()
+        .checked_sub(Duration::from_secs(61))
+        .expect("the clock is past a minute");
+    cm.inject_reservation(addr, Location::from_address(&addr), created);
+    assert!(
+        cm.has_connection_or_pending(addr),
+        "premise: the reservation is held"
+    );
+    assert!(
+        !cm.has_fresh_pending_reservation(addr),
+        "premise: and stale"
+    );
+    two_ghost_sweeps(&mut h, Instant::now()).await;
+    assert!(!in_ring(&h, addr), "removed despite the stale reservation");
+    assert_eq!(disconnects.for_addr(addr).len(), 1);
+}
+
+/// #6666: a ghost whose key is bound to a transport at another address that
+/// is not in the ring (a promotion of the same peer may be pending) is kept.
+/// Once that transport is in the ring, the ghost is a stale copy of a peer
+/// that holds its slot elsewhere and is removed, and the live entry and the
+/// peer's state are kept.
+#[tokio::test]
+async fn the_ghost_sweep_keeps_an_entry_whose_key_awaits_promotion_elsewhere() {
+    let (mut h, disconnects) = ghost_harness("ghost-key-elsewhere").await;
+    let ghost: SocketAddr = "100.64.66.5:6605".parse().unwrap();
+    let live: SocketAddr = "100.64.67.5:6605".parse().unwrap();
+    let peer = add_ghost(&h, ghost);
+    h.dial(live, &peer).await;
+    let cm = h.mgr.bridge.op_manager.ring.connection_manager.clone();
+    // The transport at `live` is bound to the key but not in the ring, as
+    // before a promotion.
+    cm.prune_in_transit_connection(live);
+    assert_eq!(
+        h.mgr.addr_by_pub_key.get(&peer),
+        Some(&live),
+        "premise: key bound"
+    );
+    assert!(!in_ring(&h, live), "premise: not in the ring");
+    let t0 = Instant::now();
+    for i in 0..4 {
+        ghost_sweep_at(&mut h, t0 + ghost_sweep::GHOST_CONFIRM_AFTER * i).await;
+    }
+    assert!(
+        in_ring(&h, ghost),
+        "kept while the promotion may be pending"
+    );
+    assert!(disconnects.for_addr(ghost).is_empty());
+}
+
+/// #6666 (L4): the key's transport at another address is in the ring, but
+/// that ring entry is recorded under another key. The peer does not hold its
+/// slot there, so its promotion may still be pending: the ghost is kept.
+#[tokio::test]
+async fn the_ghost_sweep_keeps_an_entry_whose_key_is_bound_where_the_ring_holds_another_key() {
+    let (mut h, disconnects) = ghost_harness("ghost-key-ring-mismatch").await;
+    let ghost: SocketAddr = "100.64.66.29:6629".parse().unwrap();
+    let live: SocketAddr = "100.64.67.29:6629".parse().unwrap();
+    let peer = add_ghost(&h, ghost);
+    h.dial(live, &peer).await;
+    let cm = h.mgr.bridge.op_manager.ring.connection_manager.clone();
+    cm.prune_alive_connection(live);
+    let stranger = key();
+    assert!(cm.add_connection(Location::from_address(&live), live, stranger.clone(), false));
+    assert_eq!(
+        h.mgr.addr_by_pub_key.get(&peer),
+        Some(&live),
+        "premise: key bound"
+    );
+    assert_eq!(
+        h.ring_key_at(live).as_ref(),
+        Some(&stranger),
+        "premise: another key"
+    );
+    two_ghost_sweeps(&mut h, Instant::now()).await;
+    assert!(in_ring(&h, ghost), "kept");
+    assert!(disconnects.for_addr(ghost).is_empty());
+}
+
+/// #6666: a ghost whose key is bound to a transport that IS in the ring at
+/// another address (the peer moved address) holds a second slot for one
+/// peer. It is removed; the live entry, its transport and the peer's state
+/// are kept.
+#[tokio::test]
+async fn the_ghost_sweep_removes_a_stale_copy_of_a_peer_in_the_ring_elsewhere() {
+    let (mut h, disconnects) = ghost_harness("ghost-key-in-ring").await;
+    let ghost: SocketAddr = "100.64.66.15:6615".parse().unwrap();
+    let live: SocketAddr = "100.64.67.15:6615".parse().unwrap();
+    let peer = add_ghost(&h, ghost);
+    h.dial(live, &peer).await;
+    assert_eq!(
+        h.mgr.addr_by_pub_key.get(&peer),
+        Some(&live),
+        "premise: key bound"
+    );
+    assert!(in_ring(&h, live), "premise: in the ring");
+    two_ghost_sweeps(&mut h, Instant::now()).await;
+    assert!(!in_ring(&h, ghost), "the stale copy is removed");
+    assert_eq!(disconnects.for_addr(ghost).len(), 1);
+    assert_eq!(h.ring_key_at(live).as_ref(), Some(&peer), "live entry kept");
+    assert!(h.mgr.connections.contains_key(&live), "transport kept");
+    assert_eq!(h.mgr.addr_by_pub_key.get(&peer), Some(&live), "key kept");
+    assert!(disconnects.for_addr(live).is_empty());
+}
+
+/// #6666: removing a ghost acts on its own address only. A live neighbour in
+/// the same /24 (one location) keeps its entry, transport and transactions.
+#[tokio::test]
+async fn removing_a_ghost_leaves_a_neighbour_in_the_same_24_alone() {
+    let (mut h, disconnects) = ghost_harness("ghost-same-24").await;
+    let live: SocketAddr = "100.64.66.10:6606".parse().unwrap();
+    let ghost: SocketAddr = "100.64.66.200:6607".parse().unwrap();
+    assert_eq!(
+        Location::from_address(&live),
+        Location::from_address(&ghost),
+        "premise: one location"
+    );
+    let live_key = key();
+    h.dial(live, &live_key).await;
+    add_ghost(&h, ghost);
+    let tracker = h.mgr.bridge.op_manager.ring.live_tx_tracker.clone();
+    tracker.add_transaction(live, Transaction::new::<ConnectMsg>());
+
+    two_ghost_sweeps(&mut h, Instant::now()).await;
+    assert!(!in_ring(&h, ghost), "the ghost is removed");
+    assert_eq!(
+        h.ring_key_at(live).as_ref(),
+        Some(&live_key),
+        "neighbour kept"
+    );
+    assert!(h.mgr.connections.contains_key(&live));
+    assert!(tracker.has_live_connection(live), "neighbour's tx kept");
+    assert!(disconnects.for_addr(live).is_empty());
+    assert_eq!(disconnects.for_addr(ghost).len(), 1);
+}
+
+/// #6666: a native dial to a ghost fails and its UDP fallback is owed. The
+/// ghost is not removed, and its tracked transaction is not orphaned, while
+/// the fallback is owed or in flight. On main the failure dropped the entry
+/// at once with the bare in-transit prune: no disconnect event, the
+/// transaction left tracked.
+#[tokio::test]
+async fn a_ghost_is_kept_while_its_native_dials_udp_fallback_is_owed() {
+    let (mut h, disconnects) = ghost_harness("ghost-fallback-owed").await;
+    let addr: SocketAddr = "100.64.66.8:6608".parse().unwrap();
+    let peer = add_ghost(&h, addr);
+    let tracker = h.mgr.bridge.op_manager.ring.live_tx_tracker.clone();
+    tracker.add_transaction(addr, Transaction::new::<ConnectMsg>());
+
+    // Taken before the handler stamps the failure, so `t0 + FALLBACK_OWED_FOR`
+    // is no later than the end of the owed window.
+    let t0 = Instant::now();
+    h.handshake_event(native_dial_failed(&peer, addr)).await;
+    assert!(in_ring(&h, addr), "the native failure does not remove it");
+    // Sweeps inside the owed window.
+    ghost_sweep_at(&mut h, t0).await;
+    ghost_sweep_at(
+        &mut h,
+        t0 + ghost_sweep::FALLBACK_OWED_FOR - Duration::from_secs(1),
+    )
+    .await;
+    assert!(in_ring(&h, addr), "kept while the fallback is owed");
+    // The fallback is issued and runs past the window.
+    let mut result = pending_connect_peer(&mut h, PeerKeyLocation::new(peer.clone(), addr)).await;
+    assert!(
+        result.try_recv().is_err(),
+        "premise: the fallback is in flight"
+    );
+    for i in 1..4 {
+        ghost_sweep_at(&mut h, t0 + ghost_sweep::GHOST_CONFIRM_AFTER * i).await;
+    }
+    assert!(in_ring(&h, addr), "kept while the fallback runs");
+    assert!(
+        tracker.has_live_connection(addr),
+        "transaction not orphaned"
+    );
+    assert!(disconnects.for_addr(addr).is_empty());
+}
+
+/// #6666: a native dial to a ghost failed and its fallback was never issued.
+/// The sweep removes the ghost, completely, once the owed window has passed.
+#[tokio::test]
+async fn a_ghost_whose_fallback_is_never_issued_is_removed_by_the_sweep() {
+    let (mut h, disconnects) = ghost_harness("ghost-fallback-never").await;
+    let addr: SocketAddr = "100.64.66.9:6609".parse().unwrap();
+    let peer = add_ghost(&h, addr);
+    h.handshake_event(native_dial_failed(&peer, addr)).await;
+    // Taken after the handler stamped the failure, so the owed window has
+    // ended by `t0 + FALLBACK_OWED_FOR`.
+    let t0 = Instant::now();
+    assert!(in_ring(&h, addr));
+    two_ghost_sweeps(&mut h, t0 + ghost_sweep::FALLBACK_OWED_FOR).await;
+    assert!(!in_ring(&h, addr), "removed after the window");
+    assert_eq!(
+        disconnects.for_addr(addr).len(),
+        1,
+        "with a disconnect event"
+    );
+}
+
+/// #6666: a UDP dial to a ghost fails. The ghost is removed at once, as on
+/// main, but through the full cleanup: on main the bare in-transit prune
+/// logged no disconnect and left its transaction tracked.
+#[tokio::test]
+async fn a_failed_udp_dial_removes_a_ghost_through_the_full_prune() {
+    let _scope = crate::node::network_status::ScopedStatus::new();
+    crate::node::network_status::init(31337, Default::default(), "test".to_string());
+    let (mut h, disconnects) = ghost_harness("ghost-udp-failed").await;
+    let addr: SocketAddr = "100.64.66.11:6611".parse().unwrap();
+    let peer = add_ghost(&h, addr);
+    let tracker = h.mgr.bridge.op_manager.ring.live_tx_tracker.clone();
+    tracker.add_transaction(addr, Transaction::new::<ConnectMsg>());
+
+    h.handshake_event(udp_dial_failed(&peer, addr)).await;
+    assert!(!in_ring(&h, addr), "removed at once");
+    assert_eq!(disconnects.for_addr(addr).len(), 1, "disconnect logged");
+    assert!(!tracker.has_live_connection(addr), "transaction orphaned");
+    assert!(
+        h.state.peer_backoff.is_in_backoff(addr),
+        "failure still recorded"
+    );
+}
+
+/// #6666: a native dial to a ghost fails, then its UDP fallback fails too.
+/// The UDP failure is the fallback that was owed, so nothing is owed any more
+/// and the ghost is removed at once, through the full prune.
+#[tokio::test]
+async fn a_failed_udp_fallback_removes_its_ghost_at_once() {
+    let _scope = crate::node::network_status::ScopedStatus::new();
+    crate::node::network_status::init(31337, Default::default(), "test".to_string());
+    let (mut h, disconnects) = ghost_harness("ghost-udp-failed-owed").await;
+    let addr: SocketAddr = "100.64.66.12:6612".parse().unwrap();
+    let peer = add_ghost(&h, addr);
+    h.handshake_event(native_dial_failed(&peer, addr)).await;
+    assert!(
+        in_ring(&h, addr),
+        "premise: kept while the fallback is owed"
+    );
+    let before = ghost_removals();
+    let global_before = crate::node::ghost_removal_totals();
+    h.handshake_event(udp_dial_failed(&peer, addr)).await;
+    assert!(!in_ring(&h, addr), "removed when the fallback failed");
+    assert_eq!(disconnects.for_addr(addr).len(), 1);
+    let after = ghost_removals();
+    assert_eq!(after.after_dial_failed, before.after_dial_failed + 1);
+    assert_eq!(after.total(), before.total() + 1);
+    assert!(
+        crate::node::ghost_removal_totals().after_dial_failed > global_before.after_dial_failed
+    );
+}
+
+/// #6666 (M1): a native dial to a ghost fails while a UDP dial beside it is
+/// still running. The connect op's own UDP fallback is owed all the same, so
+/// when the beside dial then fails, the ghost is kept for the fallback, and
+/// the sweep removes it once the owed window has passed.
+#[tokio::test]
+async fn a_failed_beside_udp_dial_keeps_a_ghost_whose_fallback_is_owed() {
+    let _scope = crate::node::network_status::ScopedStatus::new();
+    crate::node::network_status::init(31337, Default::default(), "test".to_string());
+    let (mut h, disconnects) = ghost_harness("ghost-beside-owed").await;
+    let addr: SocketAddr = "100.64.66.16:6616".parse().unwrap();
+    let key = add_ghost(&h, addr);
+    let peer = PeerKeyLocation::new(key, addr);
+    let tracker = h.mgr.bridge.op_manager.ring.live_tx_tracker.clone();
+    tracker.add_transaction(addr, Transaction::new::<ConnectMsg>());
+    let _native = pending_connect_peer_over(
+        &mut h,
+        peer.clone(),
+        crate::operations::connect::native::DialTransport::native_now(),
+    )
+    .await;
+    let _udp = pending_connect_peer_over(
+        &mut h,
+        peer.clone(),
+        crate::operations::connect::native::DialTransport::Udp,
+    )
+    .await;
+    assert!(
+        h.state.udp_beside_native.contains_key(&addr),
+        "premise: the UDP dial is beside the native one"
+    );
+    let t0 = Instant::now();
+    h.handshake_event(beside::failed(&peer, true)).await;
+    assert!(in_ring(&h, addr), "the native failure does not remove it");
+    h.handshake_event(beside::failed(&peer, false)).await;
+    assert!(
+        !has_in_flight_dial(&h.state, &addr),
+        "premise: both dials ended"
+    );
+    assert!(
+        in_ring(&h, addr),
+        "kept: the connect op's fallback is still owed"
+    );
+    assert!(
+        tracker.has_live_connection(addr),
+        "transaction not orphaned"
+    );
+    assert!(disconnects.for_addr(addr).is_empty());
+    ghost_sweep_at(&mut h, t0).await;
+    ghost_sweep_at(
+        &mut h,
+        t0 + ghost_sweep::FALLBACK_OWED_FOR - Duration::from_secs(1),
+    )
+    .await;
+    assert!(in_ring(&h, addr), "kept inside the owed window");
+    let after = Instant::now();
+    two_ghost_sweeps(&mut h, after + ghost_sweep::FALLBACK_OWED_FOR).await;
+    assert!(!in_ring(&h, addr), "removed by the sweep after the window");
+    assert_eq!(disconnects.for_addr(addr).len(), 1);
+}
+
+/// #6666: the event loop runs the ghost sweep on its stats tick, inline on
+/// the event-loop task (no spawned task, so nothing to register with the
+/// background-task monitor): the sweep reads the loop's own dial state.
+#[test]
+fn the_event_loop_runs_the_ghost_sweep_on_the_stats_tick() {
+    const SOURCE: &str = include_str!("../../p2p_protoc.rs");
+    let signature = "async fn run_event_listener_with_transport(";
+    let start = SOURCE.find(signature).expect("event-loop function renamed");
+    let tests_at = SOURCE
+        .find("\n#[cfg(test)]\npub(crate) mod tests")
+        .expect("tests");
+    let body = &SOURCE[start..tests_at];
+    let tick = body
+        .find("if last_stats_log.elapsed() > STATS_LOG_INTERVAL {")
+        .expect("stats tick");
+    let call = "ctx.sweep_ghost_ring_entries(&mut state, last_stats_log)";
+    let at = body[tick..]
+        .match_indices(call)
+        .map(|(i, _)| tick + i)
+        .find(|i| {
+            let line_start = body[..*i].rfind('\n').map_or(0, |n| n + 1);
+            body[line_start..*i].trim().is_empty()
+        })
+        .expect("the stats tick calls the ghost sweep at statement position");
+    let tick_end = body[tick..]
+        .find("} else if zombie_sweep_state.slice_due(")
+        .map(|i| tick + i)
+        .expect("end of the stats tick");
+    assert!(at < tick_end, "the ghost sweep runs inside the stats tick");
+    assert!(
+        !body[tick..tick_end].contains("GlobalExecutor::spawn"),
+        "the ghost sweep runs inline, not in a spawned task"
+    );
+}
+
+/// #6666: a ghost the sweep has already seen once fails a native dial. The
+/// failure restarts its wait, so the next sweep (GHOST_CONFIRM_AFTER after
+/// the first sighting, after the owed window has passed) keeps it: a sighting
+/// from before a dial says nothing about what that dial left behind.
+#[tokio::test]
+async fn a_native_dial_failure_restarts_a_ghosts_wait() {
+    let (mut h, disconnects) = ghost_harness("ghost-seen-then-native").await;
+    let addr: SocketAddr = "100.64.66.13:6613".parse().unwrap();
+    let peer = add_ghost(&h, addr);
+    let t0 = Instant::now();
+    ghost_sweep_at(&mut h, t0).await;
+    h.handshake_event(native_dial_failed(&peer, addr)).await;
+    ghost_sweep_at(&mut h, t0 + ghost_sweep::GHOST_CONFIRM_AFTER).await;
+    assert!(in_ring(&h, addr), "kept: the failure restarted its wait");
+    assert!(disconnects.for_addr(addr).is_empty());
+    ghost_sweep_at(&mut h, t0 + ghost_sweep::GHOST_CONFIRM_AFTER * 2).await;
+    assert!(!in_ring(&h, addr), "removed at the following sweep");
+}
+
+/// #6666: `remove_ghost` re-reads the ring by exact address: an address that
+/// is no longer in the ring (an earlier removal's awaits ran, or a neighbour
+/// shares its location) is not pruned and logs no disconnect.
+#[tokio::test]
+async fn remove_ghost_does_nothing_for_an_address_not_in_the_ring() {
+    let (mut h, disconnects) = ghost_harness("ghost-not-in-ring").await;
+    let ghost: SocketAddr = "100.64.66.17:6617".parse().unwrap();
+    let neighbour: SocketAddr = "100.64.66.18:6618".parse().unwrap();
+    add_ghost(&h, neighbour);
+    assert!(!in_ring(&h, ghost), "premise");
+    let before = h_count(&h);
+    assert!(
+        !h.mgr
+            .remove_ghost(false, ghost, ghost_sweep::GhostCause::Sweep, Instant::now())
+            .await
+    );
+    assert_eq!(h_count(&h), before);
+    assert!(in_ring(&h, neighbour), "the /24 neighbour is untouched");
+    assert!(disconnects.for_addr(ghost).is_empty());
+    assert!(disconnects.for_addr(neighbour).is_empty());
+}
+
+/// #6666: one sweep removes at most `MAX_GHOST_REMOVALS_PER_SWEEP`; the rest
+/// go at the next one.
+#[tokio::test]
+async fn one_sweep_removes_at_most_the_cap_and_the_next_takes_the_rest() {
+    let (mut h, disconnects) = ghost_harness_with(
+        "ghost-cap",
+        |config| {
+            config.min_number_conn = Some(1);
+            config.max_number_conn = Some(64);
+        },
+        true,
+    )
+    .await;
+    let addrs: Vec<SocketAddr> = (0..21u16)
+        .map(|i| SocketAddr::from(([100, 64, 68, i as u8 + 1], 6700 + i)))
+        .collect();
+    for addr in &addrs {
+        add_ghost(&h, *addr);
+    }
+    let gone = |h: &Harness| addrs.iter().filter(|a| !in_ring(h, **a)).count();
+    let t0 = Instant::now();
+    ghost_sweep_at(&mut h, t0).await;
+    assert_eq!(gone(&h), 0);
+    ghost_sweep_at(&mut h, t0 + ghost_sweep::GHOST_CONFIRM_AFTER).await;
+    assert_eq!(gone(&h), ghost_sweep::MAX_GHOST_REMOVALS_PER_SWEEP);
+    ghost_sweep_at(&mut h, t0 + ghost_sweep::GHOST_CONFIRM_AFTER * 2).await;
+    assert_eq!(gone(&h), 21, "the next sweep takes the rest");
+    for addr in &addrs {
+        assert_eq!(disconnects.for_addr(*addr).len(), 1, "{addr}");
+    }
+}
+
+/// #6666: an entry marked preseeded by the simulation harness is never
+/// removed: its transport is made on first use.
+#[tokio::test]
+async fn the_ghost_sweep_leaves_a_preseeded_entry() {
+    let (mut h, disconnects) = ghost_harness("ghost-preseeded").await;
+    let addr: SocketAddr = "100.64.66.19:6619".parse().unwrap();
+    add_ghost(&h, addr);
+    h.mgr
+        .bridge
+        .op_manager
+        .ring
+        .connection_manager
+        .mark_preseeded(addr);
+    let t0 = Instant::now();
+    for i in 0..4 {
+        ghost_sweep_at(&mut h, t0 + ghost_sweep::GHOST_CONFIRM_AFTER * i).await;
+    }
+    assert!(in_ring(&h, addr));
+    assert!(disconnects.for_addr(addr).is_empty());
+}
+
+/// A harness whose ring is full (`max_connections` 2) with a ghost at
+/// `ghost` under `ghost_key` and one other entry.
+async fn ghost_at_cap(
+    id: &str,
+    ghost: SocketAddr,
+) -> (Harness, DisconnectRecorder, TransportPublicKey) {
+    let (h, disconnects) = ghost_harness_with(
+        id,
+        |config| {
+            config.min_number_conn = Some(1);
+            config.max_number_conn = Some(2);
+        },
+        true,
+    )
+    .await;
+    let ghost_key = add_ghost(&h, ghost);
+    add_ghost(&h, "100.64.69.1:6901".parse().unwrap());
+    let cm = &h.mgr.bridge.op_manager.ring.connection_manager;
+    assert_eq!(cm.connection_count(), 2, "premise: at the cap");
+    assert!(
+        cm.refuses_connection_at_cap(Location::from_address(&ghost)),
+        "premise: the cap refuses a new slot"
+    );
+    (h, disconnects, ghost_key)
+}
+
+/// Ghost removals on this thread, by cause.
+fn ghost_removals() -> crate::node::GhostRemovalTotals {
+    crate::node::ghost_ring_entries_removed_this_thread()
+}
+
+/// #6666: at `max_connections`, the same peer connecting again at its
+/// ghost's address is promoted as a net-zero relocation, as on main: no
+/// disconnect event, its tracked transaction stays, and no ghost is counted. On main-with-the-sweep the
+/// ghost counted at the promotion gate, so the working connection was closed.
+#[tokio::test]
+async fn at_the_cap_a_connection_to_a_ghosts_address_replaces_it() {
+    let ghost: SocketAddr = "100.64.66.20:6620".parse().unwrap();
+    let (mut h, disconnects, ghost_key) = ghost_at_cap("ghost-cap-revive", ghost).await;
+    let tracker = h.mgr.bridge.op_manager.ring.live_tx_tracker.clone();
+    tracker.add_transaction(ghost, Transaction::new::<ConnectMsg>());
+    let before = ghost_removals();
+    h.handshake_event(
+        Arrival::OutboundUdp.event(&PeerKeyLocation::new(ghost_key.clone(), ghost), false),
+    )
+    .await;
+    assert!(
+        h.mgr.connections.contains_key(&ghost),
+        "the connection is kept"
+    );
+    assert_eq!(
+        h.ring_key_at(ghost).as_ref(),
+        Some(&ghost_key),
+        "in the ring"
+    );
+    assert_eq!(h_count(&h), 2, "no slot added");
+    assert!(disconnects.for_addr(ghost).is_empty());
+    assert!(
+        tracker.has_live_connection(ghost),
+        "its transaction is kept"
+    );
+    assert_eq!(ghost_removals(), before, "not counted as a ghost");
+}
+
+/// #6666 (round 2, M1): at `max_connections`, a DIFFERENT peer connecting at
+/// a ghost's address replaces the ghost through the full prune: the ghost's
+/// disconnect is logged, its transactions are orphaned, its neighbour state
+/// is forgotten and the removal is counted. The node does not go over the
+/// cap. With the round-1 cap exemption, `add_connection`'s relocation
+/// dropped the ghost with none of that cleanup.
+#[tokio::test]
+async fn at_the_cap_another_peer_at_a_ghosts_address_replaces_it_through_the_full_prune() {
+    let ghost: SocketAddr = "100.64.66.21:6621".parse().unwrap();
+    let (mut h, disconnects, ghost_key) = ghost_at_cap("ghost-cap-other", ghost).await;
+    let tracker = h.mgr.bridge.op_manager.ring.live_tx_tracker.clone();
+    let ghosts_tx = Transaction::new::<ConnectMsg>();
+    tracker.add_transaction(ghost, ghosts_tx);
+    let hosted = seed_neighbour_hosting(&h, &ghost_key);
+    let before = ghost_removals();
+    let other = key();
+    assert_ne!(other, ghost_key);
+    h.handshake_event(
+        Arrival::OutboundUdp.event(&PeerKeyLocation::new(other.clone(), ghost), false),
+    )
+    .await;
+    assert!(
+        h.mgr.connections.contains_key(&ghost),
+        "the connection is kept"
+    );
+    assert_eq!(
+        h.ring_key_at(ghost).as_ref(),
+        Some(&other),
+        "it took the slot"
+    );
+    assert_eq!(h_count(&h), 2, "not over the cap");
+    assert_eq!(
+        disconnects.for_addr(ghost),
+        vec![format!(
+            "{:?}",
+            crate::tracing::DisconnectReason::Explicit("no_transport".into())
+        )],
+        "the ghost's disconnect is logged"
+    );
+    assert!(
+        !tracker
+            .prune_transactions_from_peer(ghost)
+            .contains(&ghosts_tx),
+        "the ghost's transaction is orphaned"
+    );
+    assert!(
+        !neighbour_hosts(&h, &ghost_key, &hosted),
+        "the ghost's neighbour state is forgotten"
+    );
+    let after = ghost_removals();
+    assert_eq!(after.on_replace, before.on_replace + 1, "counted");
+    assert_eq!(after.total(), before.total() + 1);
+}
+
+/// #6666: a different peer's connection replacing a ghost orphans every
+/// transaction tracked at the address, including its own dial's: the tracker
+/// cannot tell them from the ghost's, and an orphaned driver retries.
+#[tokio::test]
+async fn replacing_a_ghost_orphans_every_transaction_at_its_address() {
+    let ghost: SocketAddr = "100.64.66.23:6623".parse().unwrap();
+    let (mut h, _disconnects, _ghost_key) = ghost_at_cap("ghost-cap-own-tx", ghost).await;
+    let tracker = h.mgr.bridge.op_manager.ring.live_tx_tracker.clone();
+    let ghosts_tx = Transaction::new::<ConnectMsg>();
+    tracker.add_transaction(ghost, ghosts_tx);
+    let other = key();
+    let pkl = PeerKeyLocation::new(other.clone(), ghost);
+    let _result = pending_connect_peer(&mut h, pkl.clone()).await;
+    let own_txs = h
+        .state
+        .awaiting_connection_txs
+        .get(&ghost)
+        .cloned()
+        .unwrap_or_default();
+    assert!(!own_txs.is_empty(), "premise: the dial's transaction waits");
+    for tx in &own_txs {
+        tracker.add_transaction(ghost, *tx);
+    }
+    h.handshake_event(Arrival::OutboundUdp.event(&pkl, false))
+        .await;
+    assert_eq!(h.ring_key_at(ghost).as_ref(), Some(&other), "promoted");
+    let still = tracker.prune_transactions_from_peer(ghost);
+    assert!(!still.contains(&ghosts_tx), "the ghost's is orphaned");
+    for tx in &own_txs {
+        assert!(!still.contains(tx), "the dial's is orphaned too");
+    }
+}
+
+/// #6666 (round 3): a different peer at a ghost's address, refused at the
+/// cap even after the ghost is removed. The ghost's removal stands (its
+/// disconnect is logged once and its transaction orphaned), and the arriving
+/// connection is dropped without entering the ring.
+#[tokio::test]
+async fn a_promotion_refused_after_replacing_a_ghost_keeps_the_ghosts_cleanup() {
+    let ghost: SocketAddr = "100.64.66.30:6630".parse().unwrap();
+    let (mut h, disconnects, _ghost_key) = ghost_at_cap("ghost-cap-refused", ghost).await;
+    let cm = h.mgr.bridge.op_manager.ring.connection_manager.clone();
+    // A third entry past the cap, so the ring stays full without the ghost.
+    let extra: SocketAddr = "100.64.69.4:6904".parse().unwrap();
+    cm.insert_raw_connection_for_test(
+        Location::from_address(&extra),
+        PeerKeyLocation::new(key(), extra),
+    );
+    let tracker = h.mgr.bridge.op_manager.ring.live_tx_tracker.clone();
+    let ghosts_tx = Transaction::new::<ConnectMsg>();
+    tracker.add_transaction(ghost, ghosts_tx);
+    h.handshake_event(Arrival::OutboundUdp.event(&PeerKeyLocation::new(key(), ghost), false))
+        .await;
+    assert!(
+        !in_ring(&h, ghost),
+        "the arriving connection is not promoted"
+    );
+    assert!(
+        !h.mgr.connections.contains_key(&ghost),
+        "the arriving connection is dropped"
+    );
+    assert_eq!(h_count(&h), 2, "the ghost's slot is freed");
+    assert_eq!(
+        disconnects.for_addr(ghost).len(),
+        1,
+        "the ghost's disconnect is logged once"
+    );
+    assert!(
+        !tracker
+            .prune_transactions_from_peer(ghost)
+            .contains(&ghosts_tx),
+        "the ghost's transaction is orphaned"
+    );
+}
+
+/// #6666 (round 3, M1): the same peer reconnecting at its ghost's address
+/// while the ring is over the cap. The promotion is a net-zero relocation,
+/// so it is not refused, and the entry is never dropped without its
+/// disconnect cleanup. With round 2's drop-before-check, the entry was
+/// dropped, the promotion then refused, and the refusal's prune found no
+/// entry: no disconnect event, no unready broadcast.
+#[tokio::test]
+async fn over_the_cap_the_same_peer_at_its_ghosts_address_is_relocated_not_refused() {
+    let ghost: SocketAddr = "100.64.66.32:6632".parse().unwrap();
+    let (mut h, disconnects, ghost_key) = ghost_at_cap("ghost-over-cap-same", ghost).await;
+    let extra: SocketAddr = "100.64.69.6:6906".parse().unwrap();
+    h.mgr
+        .bridge
+        .op_manager
+        .ring
+        .connection_manager
+        .insert_raw_connection_for_test(
+            Location::from_address(&extra),
+            PeerKeyLocation::new(key(), extra),
+        );
+    assert_eq!(h_count(&h), 3, "premise: over the cap");
+    h.handshake_event(
+        Arrival::OutboundUdp.event(&PeerKeyLocation::new(ghost_key.clone(), ghost), false),
+    )
+    .await;
+    assert!(h.mgr.connections.contains_key(&ghost), "not refused");
+    assert_eq!(
+        h.ring_key_at(ghost).as_ref(),
+        Some(&ghost_key),
+        "in the ring"
+    );
+    assert_eq!(h_count(&h), 3, "no slot added or lost");
+    assert!(disconnects.for_addr(ghost).is_empty());
+}
+
+/// #6666 (round 3): the same peer reconnecting at its ghost's address with
+/// the entry's location mapping lost, at the cap. The cap check does not
+/// count it, so the connection is kept; `add_connection` finds no mapping to
+/// relocate and leaves the entry as it was, which the transport now backs
+/// under the same key (as on main).
+#[tokio::test]
+async fn at_the_cap_the_same_peer_with_no_location_mapping_is_promoted() {
+    let ghost: SocketAddr = "100.64.66.31:6631".parse().unwrap();
+    let (mut h, disconnects) = ghost_harness_with(
+        "ghost-cap-same-unmapped",
+        |config| {
+            config.min_number_conn = Some(1);
+            config.max_number_conn = Some(2);
+        },
+        true,
+    )
+    .await;
+    let ghost_key = key();
+    let cm = h.mgr.bridge.op_manager.ring.connection_manager.clone();
+    cm.insert_raw_connection_for_test(
+        Location::from_address(&ghost),
+        PeerKeyLocation::new(ghost_key.clone(), ghost),
+    );
+    add_ghost(&h, "100.64.69.5:6905".parse().unwrap());
+    assert!(
+        cm.get_configured_location_for_peer(ghost).is_none(),
+        "premise"
+    );
+    assert_eq!(cm.connection_count(), 2, "premise: at the cap");
+    h.handshake_event(
+        Arrival::OutboundUdp.event(&PeerKeyLocation::new(ghost_key.clone(), ghost), false),
+    )
+    .await;
+    assert!(h.mgr.connections.contains_key(&ghost), "kept");
+    assert_eq!(h.ring_key_at(ghost).as_ref(), Some(&ghost_key), "promoted");
+    assert_eq!(h_count(&h), 2, "one slot");
+    assert!(disconnects.for_addr(ghost).is_empty());
+}
+
+/// #6666 (round 2, M2): a ghost whose location mapping was lost (the
+/// no-mapping branch of `ConnectionManager::prune_connection`) at
+/// `max_connections`: a connection at its address is promoted cleanly. With
+/// the round-1 cap exemption the gate was bypassed and `add_connection`,
+/// finding no mapping to relocate, refused it, leaving a transport that was
+/// neither promoted nor dropped beside the ghost, which then blocked both
+/// sweeps for good.
+#[tokio::test]
+async fn at_the_cap_a_connection_to_a_ghost_with_no_location_mapping_is_promoted() {
+    let ghost: SocketAddr = "100.64.66.24:6624".parse().unwrap();
+    let (mut h, disconnects) = ghost_harness_with(
+        "ghost-cap-unmapped",
+        |config| {
+            config.min_number_conn = Some(1);
+            config.max_number_conn = Some(2);
+        },
+        true,
+    )
+    .await;
+    let ghost_key = key();
+    let cm = h.mgr.bridge.op_manager.ring.connection_manager.clone();
+    cm.insert_raw_connection_for_test(
+        Location::from_address(&ghost),
+        PeerKeyLocation::new(ghost_key.clone(), ghost),
+    );
+    add_ghost(&h, "100.64.69.2:6902".parse().unwrap());
+    assert!(cm.is_in_ring(ghost), "premise: in the ring");
+    assert!(
+        cm.get_configured_location_for_peer(ghost).is_none(),
+        "premise: no location mapping"
+    );
+    assert_eq!(cm.connection_count(), 2, "premise: at the cap");
+    let other = key();
+    h.handshake_event(
+        Arrival::OutboundUdp.event(&PeerKeyLocation::new(other.clone(), ghost), false),
+    )
+    .await;
+    assert!(
+        h.mgr.connections.contains_key(&ghost),
+        "the connection is kept"
+    );
+    assert_eq!(
+        h.ring_key_at(ghost).as_ref(),
+        Some(&other),
+        "promoted in the ghost's place"
+    );
+    assert_eq!(h_count(&h), 2, "not over the cap");
+    assert_eq!(
+        disconnects.for_addr(ghost).len(),
+        1,
+        "the ghost's disconnect"
+    );
+}
+
+/// #6666: at `max_connections`, the dial pre-flight check lets a dial to a
+/// ghost's address go ahead: it can only be promoted after replacing the
+/// ghost. An address in the ring that has a transport is not exempt.
+#[tokio::test]
+async fn at_the_cap_a_dial_to_a_ghosts_address_is_not_refused() {
+    let ghost: SocketAddr = "100.64.66.22:6622".parse().unwrap();
+    let (mut h, _disconnects, ghost_key) = ghost_at_cap("ghost-cap-dial", ghost).await;
+    let mut result = pending_connect_peer(&mut h, PeerKeyLocation::new(ghost_key, ghost)).await;
+    assert!(result.try_recv().is_err(), "the dial is not refused");
+    assert!(
+        has_in_flight_dial(&h.state, &ghost),
+        "the dial is in flight"
+    );
+    // Control: an address the ring does not hold is still refused.
+    let fresh: SocketAddr = "100.64.70.1:7001".parse().unwrap();
+    let mut refused = pending_connect_peer(&mut h, PeerKeyLocation::new(key(), fresh)).await;
+    assert!(
+        matches!(refused.try_recv(), Ok(Err(_))),
+        "a new address is refused at the cap"
+    );
+}
+
+/// #6666: at `max_connections`, a dial to an address in the ring that has
+/// a transport is not let through as if it were a ghost's. Today the
+/// existing-connection branch of `handle_connect_peer` answers it before
+/// the pre-flight check is reached, so the pre-flight's own
+/// `!connections.contains_key` term is a second guard this test cannot
+/// isolate; it pins the observable outcome.
+#[tokio::test]
+async fn at_the_cap_a_dial_to_an_address_with_a_transport_is_not_treated_as_a_ghost() {
+    let (mut h, _disconnects) = ghost_harness_with(
+        "ghost-cap-live",
+        |config| {
+            config.min_number_conn = Some(1);
+            config.max_number_conn = Some(2);
+        },
+        true,
+    )
+    .await;
+    let live: SocketAddr = "100.64.66.25:6625".parse().unwrap();
+    let live_key = key();
+    h.dial(live, &live_key).await;
+    add_ghost(&h, "100.64.69.3:6903".parse().unwrap());
+    let cm = h.mgr.bridge.op_manager.ring.connection_manager.clone();
+    assert!(cm.is_in_ring(live), "premise: in the ring");
+    assert!(
+        h.mgr.connections.contains_key(&live),
+        "premise: a transport"
+    );
+    assert!(
+        cm.refuses_connection_at_cap(Location::from_address(&live)),
+        "premise: at the cap"
+    );
+    // A fresh key at the live address, so the dial is not short-circuited
+    // as a reuse of the open connection by key.
+    let mut refused = pending_connect_peer(&mut h, PeerKeyLocation::new(key(), live)).await;
+    assert!(
+        matches!(refused.try_recv(), Ok(Err(_))),
+        "an address with a transport is not exempt"
+    );
+}
+
+/// #6666: a preseed mark belongs to the entry it was set on: pruning the
+/// entry clears it, so a later ghost at the same address is collected.
+#[tokio::test]
+async fn pruning_a_preseeded_entry_clears_its_mark() {
+    let (h, _disconnects) = ghost_harness("ghost-preseed-cleared").await;
+    let addr: SocketAddr = "100.64.66.26:6626".parse().unwrap();
+    add_ghost(&h, addr);
+    let cm = h.mgr.bridge.op_manager.ring.connection_manager.clone();
+    cm.mark_preseeded(addr);
+    cm.prune_alive_connection(addr);
+    assert!(!cm.is_preseeded(addr), "the mark went with the entry");
+}
+
+/// #6666: a preseeded entry elsewhere does not shield a real ghost: the
+/// sweep removes the ghost and keeps the preseeded entry.
+#[tokio::test]
+async fn the_ghost_sweep_removes_a_real_ghost_beside_a_preseeded_entry() {
+    let (mut h, disconnects) = ghost_harness("ghost-beside-preseeded").await;
+    let preseeded: SocketAddr = "100.64.66.27:6627".parse().unwrap();
+    let ghost: SocketAddr = "100.64.66.28:6628".parse().unwrap();
+    add_ghost(&h, preseeded);
+    h.mgr
+        .bridge
+        .op_manager
+        .ring
+        .connection_manager
+        .mark_preseeded(preseeded);
+    add_ghost(&h, ghost);
+    two_ghost_sweeps(&mut h, Instant::now()).await;
+    assert!(!in_ring(&h, ghost), "the ghost is removed");
+    assert_eq!(disconnects.for_addr(ghost).len(), 1);
+    assert!(in_ring(&h, preseeded), "the preseeded entry is kept");
+    assert!(disconnects.for_addr(preseeded).is_empty());
+}
+
+/// #6666: the router snapshot's ghost fields come from the by-cause totals:
+/// the total is their sum and the by-sweep field is the sweep's part.
+#[test]
+fn the_router_snapshot_reports_ghost_totals_by_cause() {
+    let totals = crate::node::GhostRemovalTotals {
+        by_sweep: 3,
+        after_dial_failed: 5,
+        on_replace: 7,
+    };
+    let mut snapshot = crate::router::Router::new(&[]).snapshot();
+    totals.fill_router_snapshot(&mut snapshot);
+    assert_eq!(snapshot.ghost_ring_entries_removed_total, Some(15));
+    assert_eq!(snapshot.ghost_ring_entries_removed_by_sweep_total, Some(3));
+    let ring_src = include_str!("../../../../ring.rs");
+    assert!(
+        ring_src
+            .contains("crate::node::ghost_removal_totals().fill_router_snapshot(&mut snapshot);"),
+        "ring.rs fills the snapshot's ghost fields from the totals"
     );
 }

@@ -47,6 +47,18 @@ fn soft_dimensions(scenario: &str) -> &'static [&'static str] {
     }
 }
 
+/// Dimensions whose failure is the harness's own, per scenario: the check
+/// could not take its measurement, so the night says nothing about the
+/// network. Such a failure publishes as `error`, unless a hard failure
+/// elsewhere in the run already makes it a `fail`.
+fn harness_dimensions(scenario: &str) -> &'static [&'static str] {
+    if scenario == put_get::SCENARIO {
+        &[put_get::JOIN_HARNESS_DIMENSION]
+    } else {
+        &[]
+    }
+}
+
 #[derive(Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Verdict {
@@ -150,16 +162,23 @@ pub fn parse_report(input: &str) -> ParsedReport {
 
 pub fn verdict(scenario: &str, ops: &[OpReport], exit_code: i32) -> Verdict {
     let soft = soft_dimensions(scenario);
-    let (mut hard, mut degraded) = (0usize, 0usize);
+    let harness = harness_dimensions(scenario);
+    let (mut hard, mut degraded, mut harness_failed) = (0usize, 0usize, 0usize);
     for op in ops.iter().filter(|o| !o.ok) {
         if soft.contains(&op.age.as_str()) {
             degraded += 1;
+        } else if harness.contains(&op.age.as_str()) {
+            harness_failed += 1;
         } else {
             hard += 1;
         }
     }
     if hard > 0 {
         Verdict::Fail
+    } else if harness_failed > 0 {
+        // The measurement was not taken, so a soft failure alongside it
+        // cannot describe the night either.
+        Verdict::Error
     } else if degraded > 0 {
         Verdict::Degraded
     } else if exit_code != 0 {
@@ -431,6 +450,30 @@ mod tests {
         let ops = [op("get", "0h", true)];
         assert_eq!(verdict(put_get::SCENARIO, &ops, 0), Verdict::Pass);
         assert_eq!(verdict(put_get::SCENARIO, &[], 1), Verdict::Error);
+    }
+
+    /// A getter that could not take the measurement is an `error`; one that
+    /// ran and could not join is a `fail`. A failed PUT still makes the night
+    /// a `fail` whatever the getter did.
+    #[test]
+    fn a_harness_join_failure_is_an_error_and_a_network_one_a_failure() {
+        let harness = op(put_get::JOIN_OP, put_get::JOIN_HARNESS_DIMENSION, false);
+        let network = op(put_get::JOIN_OP, put_get::JOIN_DIMENSION, false);
+        assert_eq!(
+            verdict(put_get::SCENARIO, std::slice::from_ref(&harness), 1),
+            Verdict::Error
+        );
+        assert_eq!(verdict(put_get::SCENARIO, &[network], 1), Verdict::Fail);
+        assert_eq!(
+            verdict(
+                put_get::SCENARIO,
+                &[harness.clone(), op("put", "0h", false)],
+                1
+            ),
+            Verdict::Fail
+        );
+        // Another scenario reusing the label does not inherit the exemption.
+        assert_eq!(verdict("update_propagation", &[harness], 1), Verdict::Fail);
     }
 
     /// A scenario nobody has classified must not inherit another's leniency.

@@ -554,8 +554,15 @@ pub struct RuntimeConfig {
     /// mount, instead of pinning a flat constant or a RAM-only figure.
     pub wasmtime_cache_size_bytes: Option<u64>,
     /// How the node bounds the compile of contract code (config
-    /// `compile-isolation`). Default `off`: the compile path is unchanged.
+    /// `compile-isolation`, whose default is `enforce`). This struct's own
+    /// `Default` is `off`, so tests and simulations that build a
+    /// `RuntimeConfig` directly keep the unchanged compile path; production
+    /// sets it from the node config.
     pub compile_isolation: crate::config::CompileIsolationMode,
+    /// Whether the operator chose `compile_isolation` (CLI flag, environment or
+    /// config.toml) rather than taking the default. Decides how loudly a node
+    /// that cannot run isolation says so.
+    pub compile_isolation_explicit: bool,
     /// Whether delegate code is covered too when enforcing (set on hosted nodes).
     pub compile_isolation_delegates: bool,
     /// Where the compile counters are published; `None` keeps them private to
@@ -596,7 +603,7 @@ pub struct RuntimeConfig {
 /// one room-contract blob — share a single entry. A node hosting hundreds of
 /// contracts does not need hundreds of entries.
 ///
-/// Measured directly on the production gateway (nova,
+/// Measured directly on the production gateway at `OptLevel::None` (nova,
 /// `~freenet/.local/share/freenet/wasmtime-cache`, 2026-07-28): **418 artifacts,
 /// 198.8 MiB total, mean 487 KiB, p50 397 KiB, p90 811 KiB, max 1.70 MiB**,
 /// against **185 live `*.wasm` blobs** in the contracts dir (entries outlive blob
@@ -1073,6 +1080,7 @@ impl Default for RuntimeConfig {
             wasmtime_cache_dir: None,
             wasmtime_cache_size_bytes: None,
             compile_isolation: crate::config::CompileIsolationMode::Off,
+            compile_isolation_explicit: false,
             compile_isolation_delegates: false,
             compile_metrics: None,
             #[cfg(all(test, target_os = "linux"))]
@@ -1189,6 +1197,16 @@ impl Runtime {
     /// Get a clone of the backend engine for sharing with other runtimes.
     pub(crate) fn clone_backend_engine(&self) -> BackendEngine {
         self.engine.clone_backend_engine()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn contract_modules_for_tests(&self) -> &SharedModuleCache<CodeHash> {
+        &self.contract_modules
+    }
+
+    #[cfg(test)]
+    pub(crate) fn delegate_modules_for_tests(&self) -> &SharedModuleCache<CodeHash> {
+        &self.delegate_modules
     }
 
     /// Set the state storage backend read by the delegate
@@ -1385,20 +1403,22 @@ impl Runtime {
         )
     }
 
-    /// Build a runtime that shares compiled module caches AND the backend engine
-    /// with other runtimes.
+    /// Build a runtime that shares a compiled module cache AND the corresponding
+    /// backend engine with peer executors.
     ///
     /// Used by `RuntimePool` to avoid duplicating compiled WASM modules across
-    /// pool executors. Each executor gets its own Store (runtime state:
-    /// memories, globals, instances), but all share the same backend engine
-    /// (compiler) and module cache.
+    /// contract pool executors while keeping `PooledDelegateRunner` on its own
+    /// delegate backend engine and isolated delegate module cache (#6690). Each
+    /// executor gets its own Store (runtime state: memories, globals,
+    /// instances), while executors that share a module cache share one backend
+    /// engine (compiler).
     ///
     /// # Safety requirement
     ///
     /// All runtimes sharing a module cache MUST use the same backend engine.
     /// Compiled modules store references to the compiling Engine's internal data
     /// structures. Using a Module compiled by one Engine in a Store backed by a
-    /// different Engine causes SIGSEGV.
+    /// different Engine causes errors or undefined behavior.
     // Each parameter is a distinct shared resource the pool wires through
     // explicitly; bundling them into a struct just to satisfy the lint
     // would obscure which executor sees which cache.

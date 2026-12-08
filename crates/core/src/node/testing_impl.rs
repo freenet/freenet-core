@@ -1860,6 +1860,9 @@ pub struct SimNetwork {
     /// Base interval of every node's connect-failure backoff, when set
     /// ([`SimNetwork::with_connect_backoff_base`]).
     connect_backoff_base_override: Option<Duration>,
+    /// How often every node probes a gateway for its version, when set
+    /// ([`SimNetwork::with_gateway_version_probe_interval`]).
+    gateway_version_probe_interval_override: Option<Duration>,
     /// Per-node capture slots for the live `Arc<Ring>`, populated by
     /// `run_controlled_simulation` so governance sim tests can read each
     /// node's `contract_ban_list` after the simulation completes. Keyed by
@@ -2077,6 +2080,7 @@ impl SimNetwork {
             hosting_budget_override: None,
             transient_budget_override: None,
             connect_backoff_base_override: None,
+            gateway_version_probe_interval_override: None,
             shared_rings: HashMap::new(),
             node_port_override,
             quic_datagram_drops: Vec::new(),
@@ -3165,6 +3169,30 @@ impl SimNetwork {
         self
     }
 
+    /// Have every node this network builds probe a gateway for its version
+    /// every `interval` (with the probe's jitter), in place of the production
+    /// interval (`ring::GATEWAY_VERSION_PROBE_INTERVAL`, 4 h), so a run of a
+    /// few minutes sees probes. Call before `start*`.
+    ///
+    /// # Panics
+    ///
+    /// If `interval` is under 1 s: the probe loop works in whole seconds, so
+    /// a shorter interval would run as a 1 s period with no jitter.
+    pub fn with_gateway_version_probe_interval(&mut self, interval: Duration) -> &mut Self {
+        assert!(
+            interval >= Duration::from_secs(1),
+            "gateway version probe interval must be at least 1 s, got {interval:?}"
+        );
+        self.gateway_version_probe_interval_override = Some(interval);
+        for (builder, _) in self.gateways.iter_mut() {
+            builder.config.gateway_version_probe_interval = Some(interval);
+        }
+        for (builder, _) in self.nodes.iter_mut() {
+            builder.config.gateway_version_probe_interval = Some(interval);
+        }
+        self
+    }
+
     /// Give every node this network builds `base` as the base interval of its
     /// connect-failure backoff, in place of `FREENET_BACKOFF_BASE_SECS` (which
     /// the CI workflow sets to 5 s). A test whose outcome depends on how long
@@ -3532,7 +3560,8 @@ impl SimNetwork {
     /// Only the ring `Connection`/`Location` state is injected (via
     /// [`Ring::add_connection`](crate::ring::Ring::add_connection) at node
     /// startup). The underlying transport connection is materialized lazily on
-    /// first send, and each subscriber's interest/subscription is registered
+    /// first send (until then the entry is marked preseeded, so the ghost
+    /// sweep of #6666 leaves it), and each subscriber's interest/subscription is registered
     /// organically when it runs its real `Subscribe` op (which now routes
     /// directly to the host over the injected connection). So the genuine
     /// subscribe + interest + broadcast machinery is exercised unchanged; only
@@ -4051,6 +4080,38 @@ impl SimNetwork {
             .map(|cm| cm.connection_count())
     }
 
+    /// Add a ring entry at `addr` to `label`'s ring with no transport behind
+    /// it, under a fresh key, as an upstream skew leaves one (#6666). Returns
+    /// whether the ring holds it afterwards.
+    pub fn add_ring_entry_without_transport(&self, label: &NodeLabel, addr: SocketAddr) -> bool {
+        self.connection_managers.get(label).is_some_and(|cm| {
+            cm.add_connection(
+                Location::from_address(&addr),
+                addr,
+                crate::transport::TransportKeypair::new().public().clone(),
+                false,
+            );
+            cm.is_in_ring(addr)
+        })
+    }
+
+    /// Mark `label`'s ring entry at `addr` as preseeded, so the ghost sweep
+    /// leaves it (a control for a test that injects one).
+    #[cfg(any(test, feature = "testing", feature = "simulation_tests"))]
+    pub fn mark_ring_entry_preseeded(&self, label: &NodeLabel, addr: SocketAddr) -> bool {
+        self.connection_managers.get(label).is_some_and(|cm| {
+            cm.mark_preseeded(addr);
+            cm.is_preseeded(addr)
+        })
+    }
+
+    /// Whether `label`'s ring holds an entry at exactly `addr`.
+    pub fn ring_holds(&self, label: &NodeLabel, addr: SocketAddr) -> bool {
+        self.connection_managers
+            .get(label)
+            .is_some_and(|cm| cm.is_in_ring(addr))
+    }
+
     /// Returns the number of pending reservations (including stale ones) for a node.
     pub fn reserved_connections_count(&self, label: &NodeLabel) -> Option<usize> {
         self.connection_managers
@@ -4166,6 +4227,9 @@ impl SimNetwork {
                 config.transient_budget = budget;
             }
             config.connect_backoff_base = self.connect_backoff_base_override;
+            if let Some(interval) = self.gateway_version_probe_interval_override {
+                config.gateway_version_probe_interval = Some(interval);
+            }
             // Pinned to the release's own shares, like the QUIC mode and data
             // share above: a default simulation runs the native connect
             // configuration production runs. Pinned to the constants (not left
@@ -4292,6 +4356,9 @@ impl SimNetwork {
                 config.transient_budget = budget;
             }
             config.connect_backoff_base = self.connect_backoff_base_override;
+            if let Some(interval) = self.gateway_version_probe_interval_override {
+                config.gateway_version_probe_interval = Some(interval);
+            }
             // Pinned like the gateway site above: the release's native shares.
             config.native_connect_override = Some(SIM_NATIVE_CONNECT_PERCENT);
             config.native_gateway_join_override = Some(SIM_NATIVE_GATEWAY_JOIN_PERCENT);
@@ -8825,8 +8892,6 @@ mod tests {
     }
 
     /// `Connected` events the gateway logged for a peer other than `node2`.
-    /// The gateway logs a joiner it accepts before it knows the joiner's
-    /// address, so an unknown address counts.
     fn gateway_accepted(
         connected: &[(Option<SocketAddr>, Option<SocketAddr>)],
         gateway: SocketAddr,

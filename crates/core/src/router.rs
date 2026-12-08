@@ -1103,6 +1103,9 @@ pub(crate) struct RouterSnapshotInfo {
     /// `None` until the ring's snapshot task populates them.
     pub stream_recv_aborts_inactivity_total: Option<u64>,
     pub stream_recv_aborts_cancelled_total: Option<u64>,
+    /// Receiver aborts for a stream below its minimum progress rate; recorded
+    /// in transport `StreamHandle::assemble`, like `*_inactivity_total`.
+    pub stream_recv_aborts_below_min_rate_total: Option<u64>,
     pub stream_recv_aborts_claim_timeout_total: Option<u64>,
     pub stream_recv_aborts_deserialize_total: Option<u64>,
     pub stream_send_aborts_cwnd_total: Option<u64>,
@@ -1131,11 +1134,13 @@ pub(crate) struct RouterSnapshotInfo {
     pub relayed_subscribes_total: Option<u64>,
     pub relayed_updates_total: Option<u64>,
     /// Connect-event emission counters (aggregate precursor to retiring the
-    /// per-event `connect_connected` / `connect_rejected` firehose), populated by
-    /// `Ring` on the snapshot cadence. The per-event emission is NOT retired yet
-    /// (a downstream dashboard likely still consumes it — see the increment-site
-    /// TODO); these additive counters make a future retirement net-negative.
-    /// Monotonic lifetime totals. `None` until the ring's snapshot task populates.
+    /// per-event `connect_connected` / `connect_rejected` stream), populated by
+    /// `Ring` on the snapshot cadence. Since #6707, `connect_accepts_emitted`
+    /// counts newly established ring connections rather than `ConnectMsg::Response`
+    /// messages, so expect a step-down across that release boundary. The
+    /// per-event emission is NOT retired yet (a downstream dashboard still
+    /// consumes it; see the increment-site TODO). Monotonic lifetime totals.
+    /// `None` until the ring's snapshot task populates.
     pub connect_accepts_emitted: Option<u64>,
     pub connect_rejects_emitted: Option<u64>,
     /// Bootstrap-acceptance-churn counters (#4787): a restarted node's
@@ -1482,6 +1487,16 @@ pub(crate) struct RouterSnapshotInfo {
     pub link_loss_priced_decisions_total: Option<u64>,
     #[serde(default)]
     pub link_loss_changed_picks_total: Option<u64>,
+    /// Ring entries with no transport removed through the full prune path
+    /// (#6666), by any cause. Appended last with `serde(default)`.
+    #[serde(default)]
+    pub ghost_ring_entries_removed_total: Option<u64>,
+    /// The part of `ghost_ring_entries_removed_total` removed by the periodic
+    /// sweep (nothing dialled the entry); the rest followed a failed UDP
+    /// dial or a connection under another key promoted at the entry's
+    /// address. Appended last with `serde(default)`.
+    #[serde(default)]
+    pub ghost_ring_entries_removed_by_sweep_total: Option<u64>,
 }
 
 /// Plain-data lognormality check for one hierarchical log stage (#4485).
@@ -4276,6 +4291,7 @@ impl Router {
             // network_status singleton on the snapshot cadence (Group B).
             stream_recv_aborts_inactivity_total: None,
             stream_recv_aborts_cancelled_total: None,
+            stream_recv_aborts_below_min_rate_total: None,
             stream_recv_aborts_claim_timeout_total: None,
             stream_recv_aborts_deserialize_total: None,
             stream_send_aborts_cwnd_total: None,
@@ -4394,6 +4410,8 @@ impl Router {
             link_loss_evicted_total: None,
             link_loss_priced_decisions_total: None,
             link_loss_changed_picks_total: None,
+            ghost_ring_entries_removed_total: None,
+            ghost_ring_entries_removed_by_sweep_total: None,
         }
     }
 

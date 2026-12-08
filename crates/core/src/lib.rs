@@ -116,10 +116,12 @@ pub fn mark_process_start() {
     node::network_status::mark_process_start();
 }
 
+pub use wasm_runtime::engine::compile_worker::run_compile_worker_if_requested;
 #[cfg(target_os = "linux")]
 #[doc(hidden)]
-pub use wasm_runtime::engine::compile_worker::production_worker_accepts_for_tests;
-pub use wasm_runtime::engine::compile_worker::run_compile_worker_if_requested;
+pub use wasm_runtime::engine::compile_worker::{
+    production_worker_accepts_delegate_for_tests, production_worker_accepts_for_tests,
+};
 
 /// Exports to build a running local node.
 pub mod local_node {
@@ -371,6 +373,11 @@ pub mod dev_tool {
     // (the process-wide total is shared with every concurrent simulation).
     #[cfg(any(test, feature = "testing"))]
     pub use crate::operations::relay_admission::put_underconnected_forward_total_this_thread;
+
+    // Test hook: ring entries with no transport removed (#6666), counted on
+    // the calling thread.
+    #[cfg(any(test, feature = "testing"))]
+    pub use crate::node::{GhostRemovalTotals, ghost_ring_entries_removed_this_thread};
 
     // Test hook: connection identity decisions since process start, by kind
     // (labels as in the `conn_identity_*` telemetry). Never reset.

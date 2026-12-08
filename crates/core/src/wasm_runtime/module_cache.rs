@@ -844,8 +844,9 @@ impl ModuleCacheMetrics {
 /// Lower clamp for the default contract-module cache budget (64 MiB).
 ///
 /// Even a tiny VPS should be able to hold a healthy working set of compiled
-/// modules; at the measured ~0.7-1.5 MiB per module this still caches tens of
-/// contracts. Below this the cache would thrash on a normal node.
+/// modules; at ~0.6-4.2 MiB per module (see [`default_module_cache_budget_bytes`])
+/// this still caches 15 to 100 contracts. Below this the cache would thrash on a
+/// normal node.
 pub const MIN_DEFAULT_MODULE_CACHE_BUDGET_BYTES: usize = 64 * 1024 * 1024;
 
 /// Upper clamp for the default contract-module cache budget (4 GiB).
@@ -856,7 +857,8 @@ pub const MIN_DEFAULT_MODULE_CACHE_BUDGET_BYTES: usize = 64 * 1024 * 1024;
 ///   to thousands of contracts and, post-#4404 placement migration, also
 ///   carries a sizeable *interest* set on contracts it doesn't hold (the #4441
 ///   incident saw ~85 such phantom-interest contracts on technic). At the
-///   measured ~1.5 MiB per compiled module, the previous 384 MiB ceiling held
+///   ~1.5 MiB per compiled module measured in #4452 (at `OptLevel::None`; see
+///   [`default_module_cache_budget_bytes`] for current sizes), the previous 384 MiB ceiling held
 ///   only ~256 modules and 1.5 GiB (#4481) held ~1000 — but a busy production
 ///   gateway can carry far more: a ~2652-contract gateway needs ~4 GiB and
 ///   thrashed at the 1.5 GiB ceiling (~7 evict-and-recompiles/min), each
@@ -930,10 +932,11 @@ const FALLBACK_TOTAL_RAM_BYTES: usize = 1024 * 1024 * 1024;
 /// `FREENET_MODULE_CACHE_BUDGET_BYTES` env / `module-cache-budget-bytes` config
 /// field always overrides this default when set.
 ///
-/// A representative compiled contract module measures roughly 0.7-1.5 MiB when
-/// serialized (`Module::serialize().len()`) under the backend's `OptLevel::None`
-/// — see `test_compiled_module_size_is_in_expected_range` in
-/// `wasm_runtime/tests/cache.rs`, which measures and logs the real size.
+/// Compiled sizes (`Module::serialize().len()`, the backend's `OptLevel::Speed`,
+/// wasmtime 48, measured in #6688): River's chat delegate about 3.1 MiB and room
+/// contract about 4.2 MiB, a web container about 0.6 MiB. The test contract is
+/// measured and logged by `test_compiled_module_size_is_in_expected_range` in
+/// `wasm_runtime/tests/cache.rs`.
 pub fn default_module_cache_budget_bytes() -> usize {
     let total_ram = read_total_ram_bytes().unwrap_or(FALLBACK_TOTAL_RAM_BYTES);
     budget_for_ram(total_ram)

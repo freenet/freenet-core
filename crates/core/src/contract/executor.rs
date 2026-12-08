@@ -2985,9 +2985,9 @@ mod tests {
             ),
             (
                 "VERDICT_CACHE_MAX_BYTES",
-                "the compile-refusal cache at its entry capacity, under 2 MiB at any \
-                 host size (4,096 entries, each cut to a few hundred bytes), so there is \
-                 no host-size scaling to sum; pinned by \
+                "the compile-refusal cache at its entry capacity, under 2 MiB per backend \
+                 engine (contract + delegate, 4,096 entries each cut to a few hundred \
+                 bytes), so there is no host-size scaling to sum; pinned by \
                  the_largest_entry_fits_the_byte_bound",
             ),
             (
@@ -3658,6 +3658,31 @@ mod tests {
                 "COMPILE_CACHE_PRUNE_HEADROOM_BYTES",
                 "on-disk hysteresis headroom trimmed when reclaiming the wasmtime compile cache \
                  under sustained tight disk (ring::hosting::disk_usage), not resident memory",
+            ),
+            (
+                "WASM_MEMORY_RESERVATION_BYTES",
+                "per-instance virtual address space reservation for bounded contract wasmtime \
+                 memories (PROT_NONE / MEM_RESERVE, zero physical/resident memory charge; \
+                 accessible memory is capped by ResourceLimiter and retired RSS is budgeted by \
+                 store_arena_budget_for)",
+            ),
+            (
+                "WASM_MEMORY_GUARD_BYTES",
+                "per-instance virtual guard region (64 KiB PROT_NONE) for bounded contract \
+                 wasmtime memories; virtual address space only, zero resident memory charge",
+            ),
+            (
+                "DELEGATE_MEMORY_RESERVATION_BYTES",
+                "per-instance 4 GiB virtual address space reservation for guard-elided delegate \
+                 wasmtime memories (PROT_NONE / MEM_RESERVE, zero resident/commit charge; \
+                 accessible memory stays capped at 256 MiB and the Store refreshes after every \
+                 call via DELEGATE_STORE_REFRESH_THRESHOLD = 1, #6690)",
+            ),
+            (
+                "DELEGATE_MEMORY_GUARD_BYTES",
+                "per-instance 32 MiB virtual pre/post guard region (PROT_NONE / PAGE_NOACCESS) \
+                 for guard-elided delegate wasmtime memories; virtual address space only, zero \
+                 resident memory charge (#6690)",
             ),
         ];
 
