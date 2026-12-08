@@ -49,6 +49,7 @@ test.describe("routing page", () => {
     page,
   }) => {
     await page.goto(`${origin}/`, { waitUntil: "domcontentloaded" });
+    await page.locator("#dash-tab-diagnostics").click();
     const link = page.locator('a[href="/routing"]').first();
     await expect(link).toBeVisible();
     await link.click();

@@ -393,6 +393,60 @@ mod tests {
         assert!(body(Some(false)).await.contains("/permission/apps"));
         assert!(body(None).await.contains("/permission/apps"));
     }
+
+    #[test]
+    fn homepage_defaults_to_apps_tab_with_diagnostics_panel_hidden() {
+        let _lock = crate::node::network_status::lock_global_state_for_test();
+        crate::node::network_status::init(31355, Default::default(), "0.2.174".to_string());
+        let mut snap = crate::node::network_status::get_snapshot().expect("snapshot initialized");
+        snap.open_connections = 1;
+        snap.elapsed_secs = 60;
+        let html = homepage_html_for(Some(snap), false);
+        let apps_tab = html
+            .find(r#"id="dash-tab-apps""#)
+            .expect("Apps tab button present");
+        let diag_tab = html
+            .find(r#"id="dash-tab-diagnostics""#)
+            .expect("Diagnostics tab button present");
+        assert!(apps_tab < diag_tab, "Apps tab must precede Diagnostics tab");
+
+        let apps_panel = html
+            .find(r#"id="dash-panel-apps""#)
+            .expect("Apps panel present");
+        let diag_panel = html
+            .find(r#"id="dash-panel-diagnostics""#)
+            .expect("Diagnostics panel present");
+        assert!(
+            apps_panel < diag_panel,
+            "Apps panel must precede Diagnostics panel"
+        );
+
+        let apps_slice = &html[apps_panel..diag_panel];
+        let diag_slice = &html[diag_panel..];
+        assert!(
+            apps_slice.contains("Freenet Links")
+                && apps_slice.contains("River Chat")
+                && apps_slice.contains("Apps and permissions"),
+            "Freenet Links, River Chat, and Apps and permissions must live inside the default Apps panel"
+        );
+        assert!(
+            diag_slice.contains("Connection Status")
+                && diag_slice.contains("Network Peers")
+                && diag_slice.contains("Data Transfer")
+                && diag_slice.contains("Subscribed Contracts")
+                && diag_slice.contains("Operations")
+                && diag_slice.contains(r#"href="/routing""#),
+            "Diagnostics cards must live inside the Diagnostics panel"
+        );
+        assert!(
+            !apps_slice.contains("Connection Status") && !apps_slice.contains("Network Peers"),
+            "Diagnostics cards must not leak into the default Apps panel"
+        );
+        assert!(
+            html[diag_panel..diag_panel + 120].contains("hidden"),
+            "Diagnostics panel must be hidden by default in initial HTML"
+        );
+    }
     // Explicit imports from submodules (not re-exported from root).
     use super::assets::JS;
     use super::cards::{

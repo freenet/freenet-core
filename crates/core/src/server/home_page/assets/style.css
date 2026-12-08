@@ -1959,6 +1959,62 @@ table.sortable thead th.sort-desc::after {
   margin-top: 1.1rem;
 }
 
+/* Top-level dashboard views (Apps default, Diagnostics secondary). Lives
+ * outside <main> so auto-refresh swaps never disturb focus or tab state. */
+.dash-nav {
+  max-width: 800px;
+  margin: 1rem auto 0;
+  padding: 0 1rem;
+  display: flex;
+  gap: 0.5rem;
+  border-bottom: 1px solid var(--border-color);
+}
+.dash-nav + main {
+  margin-top: 1rem;
+}
+.dash-tab {
+  font-family: var(--font-sans);
+  font-size: 0.9rem;
+  font-weight: 500;
+  color: var(--text-secondary);
+  background: transparent;
+  border: none;
+  border-bottom: 2px solid transparent;
+  padding: 0.55rem 0.9rem;
+  margin-bottom: -1px;
+  cursor: pointer;
+  border-radius: var(--radius-sm) var(--radius-sm) 0 0;
+}
+.dash-tab:hover {
+  color: var(--text-primary);
+  background: color-mix(in srgb, var(--fn-accent) 8%, transparent);
+}
+.dash-tab:focus-visible {
+  outline: 2px solid var(--fn-focus);
+  outline-offset: -2px;
+}
+.dash-tab.dash-tab-active {
+  color: var(--accent-light);
+  border-bottom-color: var(--accent-primary);
+  font-weight: 600;
+}
+.dash-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 1rem;
+}
+.dash-panel[hidden] {
+  display: none;
+}
+/* Pre-paint and swap-safe panel visibility keyed off <html>, matching
+ * data-theme so /#diagnostics never flashes Apps on load or refresh. */
+:root[data-dash-tab='diagnostics'] #dash-panel-apps {
+  display: none;
+}
+:root[data-dash-tab='diagnostics'] #dash-panel-diagnostics {
+  display: flex;
+}
+
 /* Honour reduced motion: the spinner, row fade-ins and toast slide are
  * decoration, and the data they accompany is all still there without them. */
 @media (prefers-reduced-motion: reduce) {

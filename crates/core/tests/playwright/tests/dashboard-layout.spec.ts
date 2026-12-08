@@ -38,19 +38,21 @@ test.describe("dashboard responsive layout", () => {
     page,
   }) => {
     await page.setViewportSize({ width: 320, height: 800 });
-    await page.goto(dashboardUrl!, { waitUntil: "domcontentloaded" });
+    for (const url of [dashboardUrl!, `${dashboardUrl!}#diagnostics`]) {
+      await page.goto(url, { waitUntil: "domcontentloaded" });
 
-    const { scrollWidth, clientWidth } = await page.evaluate(() => ({
-      scrollWidth: document.documentElement.scrollWidth,
-      clientWidth: document.documentElement.clientWidth,
-    }));
-    // Tables are exempt by design: `.table-wrap` sets `overflow-x: auto`, so
-    // they scroll INSIDE their own box. What must never happen is the whole
-    // document scrolling.
-    expect(
-      scrollWidth,
-      `document scrolls horizontally: scrollWidth ${scrollWidth} > clientWidth ${clientWidth}`,
-    ).toBeLessThanOrEqual(clientWidth);
+      const { scrollWidth, clientWidth } = await page.evaluate(() => ({
+        scrollWidth: document.documentElement.scrollWidth,
+        clientWidth: document.documentElement.clientWidth,
+      }));
+      // Tables are exempt by design: `.table-wrap` sets `overflow-x: auto`, so
+      // they scroll INSIDE their own box. What must never happen is the whole
+      // document scrolling.
+      expect(
+        scrollWidth,
+        `document scrolls horizontally on ${url}: scrollWidth ${scrollWidth} > clientWidth ${clientWidth}`,
+      ).toBeLessThanOrEqual(clientWidth);
+    }
   });
 
   // 768px, not 320px, is where the responsive rules actually bite, and picking
