@@ -169,6 +169,7 @@ jobs:
           test "$p1" = "$p2"
 
       - name: M2 - Test install.sh on macOS
+        if: always()
         shell: bash
         run: |
           set -euo pipefail
@@ -181,13 +182,17 @@ jobs:
 
           echo "=== Running curl -fsSL https://freenet.org/install.sh | FREENET_NO_SERVICE=1 sh ==="
           t0=$(python3 -c 'import time; print(time.time())')
-          HOME="$SH_HOME" SHELL=/bin/zsh sh -c 'curl -fsSL https://freenet.org/install.sh | FREENET_NO_SERVICE=1 sh'
+          # Resolve version via web redirect (not rate-limited) in case shared runner IP hits api.github.com 403
+          LATEST_VER=$(curl -fsSLI -o /dev/null -w '%{url_effective}' https://github.com/freenet/freenet-core/releases/latest | sed -E 's|.*/tag/v?||')
+          echo "Resolved latest version via redirect: $LATEST_VER"
+          HOME="$SH_HOME" SHELL=/bin/zsh FREENET_VERSION="$LATEST_VER" sh -c 'curl -fsSL https://freenet.org/install.sh | FREENET_NO_SERVICE=1 sh'
           t1=$(python3 -c 'import time; print(time.time())')
           python3 -c "print(f'TIMING mac_install_sh_s={round($t1-$t0, 2)}')"
           "$SH_HOME/.local/bin/freenet" --version
           "$SH_HOME/.local/bin/fdev" --version
 
       - name: M3 - Verify River desktop DMG on macOS
+        if: always()
         shell: bash
         run: |
           set -euo pipefail
@@ -278,14 +283,6 @@ jobs:
               Write-Host "TIMING win_run${runId}_http_ready_s=$([math]::Round($sw2.Elapsed.TotalSeconds, 2))"
               if (-not $ready) { throw "HTTP 7509 failed to start on run $runId" }
 
-              $dash = (Invoke-WebRequest -Uri "http://127.0.0.1:7509/" -UseBasicParsing -TimeoutSec 10).Content
-              if ($dash -match 'id="peer-id"[^>]*>([^<]+)<') {
-                $peerId = $Matches[1]
-              } else {
-                throw "Could not extract peer-id from dashboard"
-              }
-              Write-Host "win_run${runId}_peer_id=$peerId"
-
               $conn = $false
               for ($i = 0; $i -lt 45; $i++) {
                 $d = (Invoke-WebRequest -Uri "http://127.0.0.1:7509/" -UseBasicParsing -TimeoutSec 5).Content
@@ -296,6 +293,14 @@ jobs:
                 Start-Sleep -Seconds 2
               }
               Write-Host "TIMING win_run${runId}_connected=$conn elapsed_s=$([math]::Round($sw2.Elapsed.TotalSeconds, 2))"
+
+              $dash = (Invoke-WebRequest -Uri "http://127.0.0.1:7509/" -UseBasicParsing -TimeoutSec 10).Content
+              if ($dash -match 'id="peer-id"[^>]*>([^<]+)<') {
+                $peerId = $Matches[1]
+              } else {
+                throw "Could not extract peer-id from dashboard"
+              }
+              Write-Host "win_run${runId}_peer_id=$peerId"
 
               $swR = [System.Diagnostics.Stopwatch]::StartNew()
               try {
