@@ -2006,13 +2006,42 @@ table.sortable thead th.sort-desc::after {
 .dash-panel[hidden] {
   display: none;
 }
-/* Pre-paint and swap-safe panel visibility keyed off <html>, matching
+/* Pre-paint and swap-safe panel and tab styling keyed off <html>, matching
  * data-theme so /#diagnostics never flashes Apps on load or refresh. */
 :root[data-dash-tab='diagnostics'] #dash-panel-apps {
   display: none;
 }
 :root[data-dash-tab='diagnostics'] #dash-panel-diagnostics {
   display: flex;
+}
+:root[data-dash-tab='diagnostics'] #dash-tab-apps {
+  color: var(--text-secondary);
+  border-bottom-color: transparent;
+  font-weight: 500;
+}
+:root[data-dash-tab='diagnostics'] #dash-tab-diagnostics {
+  color: var(--accent-light);
+  border-bottom-color: var(--accent-primary);
+  font-weight: 600;
+}
+.dash-status-notice {
+  margin-bottom: 0;
+  flex-wrap: wrap;
+}
+.dash-status-link {
+  margin-left: auto;
+  color: inherit;
+  text-decoration: underline;
+  white-space: nowrap;
+}
+@media (max-width: 768px) {
+  .dash-nav {
+    margin: 0.75rem auto 0;
+    padding: 0 0.5rem;
+  }
+  .dash-nav + main {
+    margin-top: 0.75rem;
+  }
 }
 
 /* Honour reduced motion: the spinner, row fade-ins and toast slide are

@@ -1,7 +1,10 @@
 //! Homepage served at `/` when a user navigates to their local Freenet node.
 //!
-//! Renders a card-based dashboard showing connection status, peers, subscriptions,
-//! and operation stats. Styled to match the global telemetry dashboard.
+//! Renders a tabbed dashboard with an Apps view (Freenet links, data import,
+//! and app permissions) as the default tab and node diagnostics (connection
+//! status, peers, data transfer, hosting decisions, ban list, subscriptions,
+//! and operation stats) under the Diagnostics tab. Styled to match the global
+//! telemetry dashboard.
 
 mod assets;
 mod cards;
@@ -200,6 +203,63 @@ fn homepage_html() -> String {
     homepage_html_for(network_status::get_snapshot(), false)
 }
 
+/// Compact connection/health notice shown at the top of the default Apps tab
+/// only when the node needs attention (starting up, connecting, degraded,
+/// compile-isolation warning, or trouble). Returns an empty string when the
+/// node is healthy so the default view stays focused on apps.
+fn apps_status_notice(snap: &Option<network_status::NetworkStatusSnapshot>) -> String {
+    let (class, icon, text) = match snap {
+        None => ("health-connecting", "&#x231B;", "Starting up..."),
+        Some(s) => match s.health {
+            network_status::HealthLevel::Healthy => {
+                if s.compile_isolation_degraded && s.compile_isolation_explicit {
+                    (
+                        "health-degraded",
+                        "&#x26A0;",
+                        "Compile isolation is requested but not running on this node",
+                    )
+                } else if s.compile_isolation_refusing_for_memory {
+                    (
+                        "health-degraded",
+                        "&#x26A0;",
+                        "Node is short of memory under its service limit",
+                    )
+                } else {
+                    return String::new();
+                }
+            }
+            network_status::HealthLevel::Connecting => (
+                "health-connecting",
+                "&#x231B;",
+                "Connecting to the network...",
+            ),
+            network_status::HealthLevel::Degraded => {
+                let detail = if s.gateway_only_persisting {
+                    "Only connected to gateways: no peer-to-peer connections yet"
+                } else {
+                    "Connected, but NAT traversal is failing"
+                };
+                ("health-degraded", "&#x26A0;", detail)
+            }
+            network_status::HealthLevel::Trouble => {
+                let has_version_mismatch = s
+                    .failures
+                    .iter()
+                    .any(|f| f.reason_html.contains("Version mismatch"));
+                let detail = if has_version_mismatch {
+                    "Version mismatch: update required"
+                } else {
+                    "Unable to connect: check firewall and network settings"
+                };
+                ("health-trouble", "&#x2716;", detail)
+            }
+        },
+    };
+    format!(
+        r##"<div class="health-banner {class} dash-status-notice" id="dash-status-notice" role="status"><span class="health-icon">{icon}</span><span>{text}</span><a class="dash-status-link" href="#diagnostics">View diagnostics</a></div>"##
+    )
+}
+
 /// The "Apps and permissions" card. Empty on a hosted node, which does not
 /// serve `/permission/apps`.
 fn apps_card(hosted: bool) -> &'static str {
@@ -300,6 +360,7 @@ fn homepage_html_for(snap: Option<network_status::NetworkStatusSnapshot>, hosted
         ban_list_card = ban_list_card,
         contracts_card = contracts_card,
         ops_card = ops_card,
+        apps_status_notice = apps_status_notice(&snap),
         apps_card = apps_card(hosted),
     )
 }
@@ -394,14 +455,28 @@ mod tests {
         assert!(body(None).await.contains("/permission/apps"));
     }
 
+    /// Verifies emitted homepage markup only: Apps tab and panel precede
+    /// Diagnostics, diagnostic cards live inside the hidden Diagnostics panel,
+    /// initial ARIA/roving-tabindex attributes are set, healthy nodes omit the
+    /// status notice on Apps while trouble nodes surface a link to Diagnostics,
+    /// and hosted mode omits Apps and permissions. Interactive tab switching,
+    /// auto-refresh restoration, and layout are guarded by Playwright
+    /// (`dashboard-tabs.spec.ts` and `dashboard-layout.spec.ts`).
     #[test]
     fn homepage_defaults_to_apps_tab_with_diagnostics_panel_hidden() {
-        let _lock = crate::node::network_status::lock_global_state_for_test();
-        crate::node::network_status::init(31355, Default::default(), "0.2.174".to_string());
-        let mut snap = crate::node::network_status::get_snapshot().expect("snapshot initialized");
-        snap.open_connections = 1;
-        snap.elapsed_secs = 60;
-        let html = homepage_html_for(Some(snap), false);
+        let make_healthy_snap = || {
+            let mut snap = base_snapshot();
+            snap.health = HealthLevel::Healthy;
+            snap.open_connections = 1;
+            snap.elapsed_secs = 60;
+            snap
+        };
+        let html = homepage_html_for(Some(make_healthy_snap()), false);
+
+        assert!(
+            html.contains(r#"<div class="dash-nav" role="tablist""#),
+            "tablist container must use a div rather than overriding <nav>"
+        );
         let apps_tab = html
             .find(r#"id="dash-tab-apps""#)
             .expect("Apps tab button present");
@@ -409,6 +484,21 @@ mod tests {
             .find(r#"id="dash-tab-diagnostics""#)
             .expect("Diagnostics tab button present");
         assert!(apps_tab < diag_tab, "Apps tab must precede Diagnostics tab");
+
+        let apps_tab_line = extract_element_line(&html, r#"id="dash-tab-apps""#);
+        let diag_tab_line = extract_element_line(&html, r#"id="dash-tab-diagnostics""#);
+        assert!(
+            apps_tab_line.contains(r#"aria-selected="true""#)
+                && apps_tab_line.contains(r#"tabindex="0""#)
+                && apps_tab_line.contains(r#"aria-controls="dash-panel-apps""#),
+            "Apps tab must start selected and focusable: {apps_tab_line}"
+        );
+        assert!(
+            diag_tab_line.contains(r#"aria-selected="false""#)
+                && diag_tab_line.contains(r#"tabindex="-1""#)
+                && diag_tab_line.contains(r#"aria-controls="dash-panel-diagnostics""#),
+            "Diagnostics tab must start unselected with roving tabindex -1: {diag_tab_line}"
+        );
 
         let apps_panel = html
             .find(r#"id="dash-panel-apps""#)
@@ -421,13 +511,30 @@ mod tests {
             "Apps panel must precede Diagnostics panel"
         );
 
+        let apps_panel_line = extract_element_line(&html, r#"id="dash-panel-apps""#);
+        let diag_panel_line = extract_element_line(&html, r#"id="dash-panel-diagnostics""#);
+        assert!(
+            !apps_panel_line.contains("hidden"),
+            "Apps panel must not start hidden: {apps_panel_line}"
+        );
+        assert!(
+            diag_panel_line.contains("hidden"),
+            "Diagnostics panel must start hidden in initial HTML: {diag_panel_line}"
+        );
+
         let apps_slice = &html[apps_panel..diag_panel];
         let diag_slice = &html[diag_panel..];
         assert!(
             apps_slice.contains("Freenet Links")
                 && apps_slice.contains("River Chat")
+                && apps_slice.contains("Import your data")
+                && apps_slice.contains("import-open-btn")
                 && apps_slice.contains("Apps and permissions"),
-            "Freenet Links, River Chat, and Apps and permissions must live inside the default Apps panel"
+            "Freenet Links, Import your data, and Apps and permissions must live inside the default Apps panel"
+        );
+        assert!(
+            !apps_slice.contains(r#"id="dash-status-notice""#),
+            "Healthy node must not show a status notice banner on the default Apps tab"
         );
         assert!(
             diag_slice.contains("Connection Status")
@@ -442,9 +549,29 @@ mod tests {
             !apps_slice.contains("Connection Status") && !apps_slice.contains("Network Peers"),
             "Diagnostics cards must not leak into the default Apps panel"
         );
+
+        // Hosted mode keeps Apps first without Apps and permissions, and keeps Diagnostics hidden.
+        let hosted_html = homepage_html_for(Some(make_healthy_snap()), true);
+        let h_apps = hosted_html.find(r#"id="dash-panel-apps""#).unwrap();
+        let h_diag = hosted_html.find(r#"id="dash-panel-diagnostics""#).unwrap();
+        assert!(hosted_html[h_apps..h_diag].contains("Freenet Links"));
+        assert!(!hosted_html[h_apps..h_diag].contains("Apps and permissions"));
         assert!(
-            html[diag_panel..diag_panel + 120].contains("hidden"),
-            "Diagnostics panel must be hidden by default in initial HTML"
+            extract_element_line(&hosted_html, r#"id="dash-panel-diagnostics""#).contains("hidden")
+        );
+
+        // Trouble state surfaces a compact notice on the Apps tab linking to #diagnostics.
+        let mut trouble_snap = make_healthy_snap();
+        trouble_snap.health = HealthLevel::Trouble;
+        let trouble_html = homepage_html_for(Some(trouble_snap), false);
+        let t_apps = trouble_html.find(r#"id="dash-panel-apps""#).unwrap();
+        let t_diag = trouble_html.find(r#"id="dash-panel-diagnostics""#).unwrap();
+        let t_apps_slice = &trouble_html[t_apps..t_diag];
+        assert!(
+            t_apps_slice.contains(r#"id="dash-status-notice""#)
+                && t_apps_slice.contains("Unable to connect")
+                && t_apps_slice.contains(r##"href="#diagnostics""##),
+            "Trouble node must show a compact notice linking to #diagnostics on the Apps tab"
         );
     }
     // Explicit imports from submodules (not re-exported from root).

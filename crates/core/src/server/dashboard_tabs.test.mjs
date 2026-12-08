@@ -14,7 +14,10 @@ const source = fs.readFileSync(jsPath, 'utf8');
 
 const begin = source.indexOf('/* dash-tab:BEGIN');
 const end = source.indexOf('/* dash-tab:END */');
-assert.ok(begin !== -1 && end !== -1 && end > begin, 'dash-tab markers present');
+assert.ok(
+  begin !== -1 && end !== -1 && end > begin,
+  'dash-tab markers present',
+);
 
 const snippet = source.slice(begin, end);
 const ctx = vm.createContext({});
@@ -24,16 +27,26 @@ const { normalizeDashboardTab, resolveDashboardTab } = ctx;
 assert.equal(typeof normalizeDashboardTab, 'function');
 assert.equal(typeof resolveDashboardTab, 'function');
 
+// normalizeDashboardTab strictly allowlists 'apps' and 'diagnostics'.
+assert.equal(normalizeDashboardTab('apps'), 'apps');
+assert.equal(normalizeDashboardTab('diagnostics'), 'diagnostics');
+assert.equal(normalizeDashboardTab('advanced'), null);
+assert.equal(normalizeDashboardTab(''), null);
+assert.equal(normalizeDashboardTab(null), null);
+assert.equal(normalizeDashboardTab(42), null);
+
 // Default with no hash and no stored choice is Apps.
 assert.equal(resolveDashboardTab('', null), 'apps');
 assert.equal(resolveDashboardTab('', undefined), 'apps');
+assert.equal(resolveDashboardTab(null, null), 'apps');
+assert.equal(resolveDashboardTab(123, 456), 'apps');
 assert.equal(resolveDashboardTab('#', ''), 'apps');
 
-// Recognised hashes override stored state in both directions.
+// Recognised hashes override stored state in both directions (case-insensitive).
 assert.equal(resolveDashboardTab('#diagnostics', 'apps'), 'diagnostics');
 assert.equal(resolveDashboardTab('#DIAGNOSTICS', 'apps'), 'diagnostics');
-assert.equal(resolveDashboardTab('#advanced', 'apps'), 'diagnostics');
 assert.equal(resolveDashboardTab('#apps', 'diagnostics'), 'apps');
+assert.equal(resolveDashboardTab('#APPS', 'diagnostics'), 'apps');
 
 // Unknown hash falls back to stored choice, then default 'apps'.
 assert.equal(resolveDashboardTab('#unknown', 'diagnostics'), 'diagnostics');
@@ -42,8 +55,9 @@ assert.equal(resolveDashboardTab('#unknown', null), 'apps');
 
 // Stored choice is honoured when hash is empty, ignoring bogus values.
 assert.equal(resolveDashboardTab('', 'diagnostics'), 'diagnostics');
-assert.equal(resolveDashboardTab('', 'advanced'), 'diagnostics');
+assert.equal(resolveDashboardTab('', 'DIAGNOSTICS'), 'diagnostics');
 assert.equal(resolveDashboardTab('', 'apps'), 'apps');
+assert.equal(resolveDashboardTab('', 'APPS'), 'apps');
 assert.equal(resolveDashboardTab('', 'garbage'), 'apps');
 
 console.log('dashboard_tabs.test.mjs: all assertions passed');

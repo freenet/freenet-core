@@ -38,8 +38,12 @@ test.describe("dashboard responsive layout", () => {
     page,
   }) => {
     await page.setViewportSize({ width: 320, height: 800 });
-    for (const url of [dashboardUrl!, `${dashboardUrl!}#diagnostics`]) {
+    for (const [url, panelSel] of [
+      [dashboardUrl!, "#dash-panel-apps"],
+      [`${dashboardUrl!}#diagnostics`, "#dash-panel-diagnostics"],
+    ]) {
       await page.goto(url, { waitUntil: "domcontentloaded" });
+      await expect(page.locator(panelSel)).toBeVisible();
 
       const { scrollWidth, clientWidth } = await page.evaluate(() => ({
         scrollWidth: document.documentElement.scrollWidth,
@@ -65,7 +69,10 @@ test.describe("dashboard responsive layout", () => {
     page,
   }) => {
     await page.setViewportSize({ width: 768, height: 900 });
-    await page.goto(dashboardUrl!, { waitUntil: "domcontentloaded" });
+    await page.goto(`${dashboardUrl!}#diagnostics`, {
+      waitUntil: "domcontentloaded",
+    });
+    await expect(page.locator("#dash-panel-diagnostics")).toBeVisible();
 
     await page.evaluate(() => {
       if (document.querySelector(".g-norms")) return;
@@ -80,22 +87,36 @@ test.describe("dashboard responsive layout", () => {
       document.querySelector("main")!.appendChild(grid);
     });
 
-    const columnCounts = await page.evaluate(() =>
-      [...document.querySelectorAll(".g-norms")].map(
-        (n) => getComputedStyle(n).gridTemplateColumns.split(" ").length,
-      ),
+    const grids = await page.evaluate(() =>
+      [...document.querySelectorAll(".g-norms")].map((n) => {
+        const raw = getComputedStyle(n).gridTemplateColumns.trim();
+        return {
+          raw,
+          cols: raw.split(/\s+/).length,
+          width: Math.round(n.getBoundingClientRect().width),
+        };
+      }),
     );
     expect(
-      columnCounts.length,
+      grids.length,
       "no .g-norms grids on the page — this test has stopped covering anything",
     ).toBeGreaterThan(0);
     // The 768px breakpoint asks for three. Five ~130px columns is too dense
     // for labels like "CONTRACT-CAP REJECTS", and five is exactly what the
-    // dead-cascade bug produced here.
-    for (const cols of columnCounts) {
+    // dead-cascade bug produced here. Require resolved pixel tracks (never a
+    // hidden element's unresolved `repeat(...)` string).
+    for (const g of grids) {
       expect(
-        cols,
-        `a stat grid resolved to ${cols} columns at 768px wide`,
+        g.width,
+        `a .g-norms grid rendered with zero width (hidden?): ${g.raw}`,
+      ).toBeGreaterThan(0);
+      expect(
+        g.raw,
+        `expected resolved pixel tracks, got unresolved ${g.raw}`,
+      ).not.toMatch(/repeat\(/);
+      expect(
+        g.cols,
+        `a stat grid resolved to ${g.cols} columns at 768px wide (${g.raw})`,
       ).toBeLessThanOrEqual(3);
     }
   });
@@ -104,7 +125,10 @@ test.describe("dashboard responsive layout", () => {
     page,
   }) => {
     await page.setViewportSize({ width: 1440, height: 1000 });
-    await page.goto(dashboardUrl!, { waitUntil: "domcontentloaded" });
+    await page.goto(`${dashboardUrl!}#diagnostics`, {
+      waitUntil: "domcontentloaded",
+    });
+    await expect(page.locator("#dash-panel-diagnostics")).toBeVisible();
 
     /* Build the structure rather than depending on the node having hosting
        data. The hosting card only renders these rows once the node is hosting
@@ -172,6 +196,11 @@ test.describe("dashboard responsive layout", () => {
     ).toBeGreaterThan(0);
 
     for (const g of sole) {
+      expect(
+        g.parentWidth,
+        "sole stat grid parent has zero width (hidden Diagnostics panel?)",
+      ).toBeGreaterThan(0);
+      expect(g.width, "sole stat grid has zero width").toBeGreaterThan(0);
       // `.g-verdict-row` reserves `minmax(280px, 0.85fr) 2fr` for a verdict box
       // beside a stat grid. Where the verdict box is absent, the grid was
       // stranded in track 1 at 280px of a 726px row, wrapping five tiles onto

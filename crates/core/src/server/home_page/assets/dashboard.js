@@ -86,7 +86,7 @@ function dashTabSet(value) {
  * verbatim by `dashboard_tabs.test.mjs`. A recognised URL hash always wins
  * over stored session state so deep links like `/#diagnostics` open directly. */
 function normalizeDashboardTab(value) {
-  if (value === 'diagnostics' || value === 'advanced') return 'diagnostics';
+  if (value === 'diagnostics') return 'diagnostics';
   if (value === 'apps') return 'apps';
   return null;
 }
@@ -1176,6 +1176,7 @@ document.addEventListener('DOMContentLoaded', function () {
     var appsPanel = document.getElementById('dash-panel-apps');
     var diagPanel = document.getElementById('dash-panel-diagnostics');
     if (!appsPanel || !diagPanel) return;
+    var prev = document.documentElement.getAttribute('data-dash-tab');
     var resolved = normalizeDashboardTab(tab) || 'apps';
     document.documentElement.setAttribute('data-dash-tab', resolved);
     appsPanel.hidden = resolved !== 'apps';
@@ -1186,11 +1187,12 @@ document.addEventListener('DOMContentLoaded', function () {
         var active = btn.getAttribute('data-dash-tab') === resolved;
         btn.classList.toggle('dash-tab-active', active);
         btn.setAttribute('aria-selected', active ? 'true' : 'false');
+        btn.setAttribute('tabindex', active ? '0' : '-1');
       });
     if (options && options.persist) {
       dashTabSet(resolved);
     }
-    if (options && options.updateHash) {
+    if (options && options.updateHash && prev !== resolved) {
       var targetHash = '#' + resolved;
       if (window.location.hash !== targetHash && window.history) {
         try {
@@ -1207,8 +1209,14 @@ document.addEventListener('DOMContentLoaded', function () {
     applyDashboardTab(tab, { persist: false, updateHash: false });
   }
 
+  var initialHashTab = normalizeDashboardTab(
+    window.location.hash.replace(/^#/, '').toLowerCase(),
+  );
   var initialDashTab = resolveDashboardTab(window.location.hash, dashTabGet());
-  applyDashboardTab(initialDashTab, { persist: false, updateHash: false });
+  applyDashboardTab(initialDashTab, {
+    persist: initialHashTab !== null,
+    updateHash: false,
+  });
   if (
     document.getElementById('dash-panel-apps') &&
     window.history &&
@@ -1226,11 +1234,12 @@ document.addEventListener('DOMContentLoaded', function () {
   }
 
   window.addEventListener('hashchange', function () {
-    var fromHash = normalizeDashboardTab(
-      window.location.hash.replace(/^#/, '').toLowerCase(),
-    );
+    var raw = window.location.hash.replace(/^#/, '').toLowerCase();
+    var fromHash = normalizeDashboardTab(raw);
     if (fromHash) {
       applyDashboardTab(fromHash, { persist: true, updateHash: false });
+    } else if (raw === '') {
+      applyDashboardTab('apps', { persist: true, updateHash: false });
     } else {
       restoreDashboardTab();
     }
@@ -1243,6 +1252,14 @@ document.addEventListener('DOMContentLoaded', function () {
         : null;
     if (fromState) {
       applyDashboardTab(fromState, { persist: true, updateHash: false });
+      return;
+    }
+    var raw = window.location.hash.replace(/^#/, '').toLowerCase();
+    var fromHash = normalizeDashboardTab(raw);
+    if (fromHash) {
+      applyDashboardTab(fromHash, { persist: true, updateHash: false });
+    } else if (raw === '') {
+      applyDashboardTab('apps', { persist: true, updateHash: false });
     } else {
       restoreDashboardTab();
     }
@@ -1251,17 +1268,30 @@ document.addEventListener('DOMContentLoaded', function () {
   var dashNav = document.querySelector('.dash-nav');
   if (dashNav) {
     dashNav.addEventListener('keydown', function (ev) {
-      if (ev.key !== 'ArrowLeft' && ev.key !== 'ArrowRight') return;
+      if (
+        ev.key !== 'ArrowLeft' &&
+        ev.key !== 'ArrowRight' &&
+        ev.key !== 'Home' &&
+        ev.key !== 'End'
+      ) {
+        return;
+      }
       var tabs = Array.prototype.slice.call(
         dashNav.querySelectorAll('.dash-tab[data-dash-tab]'),
       );
       var idx = tabs.indexOf(document.activeElement);
       if (idx === -1 || tabs.length === 0) return;
       ev.preventDefault();
-      var next =
-        ev.key === 'ArrowRight'
-          ? tabs[(idx + 1) % tabs.length]
-          : tabs[(idx - 1 + tabs.length) % tabs.length];
+      var next;
+      if (ev.key === 'Home') {
+        next = tabs[0];
+      } else if (ev.key === 'End') {
+        next = tabs[tabs.length - 1];
+      } else if (ev.key === 'ArrowRight') {
+        next = tabs[(idx + 1) % tabs.length];
+      } else {
+        next = tabs[(idx - 1 + tabs.length) % tabs.length];
+      }
       next.focus();
       applyDashboardTab(next.getAttribute('data-dash-tab'), {
         persist: true,

@@ -45,26 +45,93 @@ test.describe("dashboard top-level tabs", () => {
     await expect(page.locator("#dash-panel-diagnostics")).toBeHidden();
   });
 
-  test("switching to Diagnostics updates hash, survives 5s refresh, and Back returns to Apps", async ({
+  test("switching to Diagnostics updates hash, survives 5s refresh (DOM hidden + ARIA), and Back/Forward work", async ({
     page,
   }) => {
     await page.goto(`${origin}/`, { waitUntil: "domcontentloaded" });
-    await page.locator("#dash-tab-diagnostics").click();
+    // Clicking the already-active Apps tab on `/` must not push a redundant `#apps` entry.
+    await page.locator("#dash-tab-apps").click();
+    await expect(page).toHaveURL(`${origin}/`);
 
+    await page.locator("#dash-tab-diagnostics").click();
     await expect(page).toHaveURL(`${origin}/#diagnostics`);
     await expect(page.locator("#dash-panel-diagnostics")).toBeVisible();
     await expect(page.locator("#dash-panel-apps")).toBeHidden();
 
     await nextSwap(page);
+    // Assert DOM `hidden` and ARIA attributes directly so this proves
+    // `restoreDashboardTab()` ran after `<main>` innerHTML swap (not just CSS).
     await expect(page.locator("#dash-panel-diagnostics")).toBeVisible();
+    await expect(page.locator("#dash-panel-diagnostics")).not.toHaveAttribute(
+      "hidden",
+      "",
+    );
     await expect(page.locator("#dash-panel-apps")).toBeHidden();
+    await expect(page.locator("#dash-panel-apps")).toHaveAttribute(
+      "hidden",
+      "",
+    );
+    await expect(page.locator("#dash-tab-diagnostics")).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+    await expect(page.locator("#dash-tab-diagnostics")).toHaveAttribute(
+      "tabindex",
+      "0",
+    );
+    await expect(page.locator("#dash-tab-apps")).toHaveAttribute(
+      "aria-selected",
+      "false",
+    );
+    await expect(page.locator("#dash-tab-apps")).toHaveAttribute(
+      "tabindex",
+      "-1",
+    );
 
     await page.goBack();
     await expect(page.locator("#dash-panel-apps")).toBeVisible();
     await expect(page.locator("#dash-panel-diagnostics")).toBeHidden();
+
+    await page.goForward();
+    await expect(page.locator("#dash-panel-diagnostics")).toBeVisible();
+    await expect(page.locator("#dash-panel-apps")).toBeHidden();
+
+    await page.locator("#dash-tab-apps").click();
+    await expect(page).toHaveURL(`${origin}/#apps`);
+    await expect(page.locator("#dash-panel-apps")).toBeVisible();
+    await expect(page.locator("#dash-panel-diagnostics")).toBeHidden();
   });
 
-  test("deep-linking to /#diagnostics opens Diagnostics directly", async ({
+  test("keyboard ArrowLeft/ArrowRight/Home/End switch tabs with roving tabindex", async ({
+    page,
+  }) => {
+    await page.goto(`${origin}/`, { waitUntil: "domcontentloaded" });
+    const appsTab = page.locator("#dash-tab-apps");
+    const diagTab = page.locator("#dash-tab-diagnostics");
+
+    await appsTab.focus();
+    await page.keyboard.press("ArrowRight");
+    await expect(diagTab).toBeFocused();
+    await expect(diagTab).toHaveAttribute("aria-selected", "true");
+    await expect(diagTab).toHaveAttribute("tabindex", "0");
+    await expect(appsTab).toHaveAttribute("tabindex", "-1");
+    await expect(page.locator("#dash-panel-diagnostics")).toBeVisible();
+
+    await page.keyboard.press("ArrowLeft");
+    await expect(appsTab).toBeFocused();
+    await expect(appsTab).toHaveAttribute("aria-selected", "true");
+    await expect(page.locator("#dash-panel-apps")).toBeVisible();
+
+    await page.keyboard.press("End");
+    await expect(diagTab).toBeFocused();
+    await expect(page.locator("#dash-panel-diagnostics")).toBeVisible();
+
+    await page.keyboard.press("Home");
+    await expect(appsTab).toBeFocused();
+    await expect(page.locator("#dash-panel-apps")).toBeVisible();
+  });
+
+  test("deep-linking to /#diagnostics opens Diagnostics directly and persists across subpage return", async ({
     page,
   }) => {
     await page.goto(`${origin}/#diagnostics`, {
@@ -76,9 +143,15 @@ test.describe("dashboard top-level tabs", () => {
     );
     await expect(page.locator("#dash-panel-diagnostics")).toBeVisible();
     await expect(page.locator("#dash-panel-apps")).toBeHidden();
+
+    await page.goto(`${origin}/`, { waitUntil: "domcontentloaded" });
+    await expect(page.locator("#dash-panel-diagnostics")).toBeVisible();
+    await expect(page.locator("#dash-panel-apps")).toBeHidden();
   });
 
-  test("tab switching works when sessionStorage throws", async ({ page }) => {
+  test("tab switching works both ways when sessionStorage throws", async ({
+    page,
+  }) => {
     await page.addInitScript(() => {
       Object.defineProperty(window, "sessionStorage", {
         get() {
@@ -92,5 +165,9 @@ test.describe("dashboard top-level tabs", () => {
     await page.locator("#dash-tab-diagnostics").click();
     await expect(page.locator("#dash-panel-diagnostics")).toBeVisible();
     await expect(page.locator("#dash-panel-apps")).toBeHidden();
+
+    await page.locator("#dash-tab-apps").click();
+    await expect(page.locator("#dash-panel-apps")).toBeVisible();
+    await expect(page.locator("#dash-panel-diagnostics")).toBeHidden();
   });
 });

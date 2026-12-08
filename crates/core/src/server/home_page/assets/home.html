@@ -32,13 +32,14 @@
 
     <div class="version-banner" id="version-mismatch-banner" data-asset-version="{asset_version}" role="alert" hidden></div>
 
-    <nav class="dash-nav" role="tablist" aria-label="Dashboard views">
-        <button class="dash-tab dash-tab-active" id="dash-tab-apps" type="button" role="tab" data-dash-tab="apps" aria-controls="dash-panel-apps" aria-selected="true">Apps</button>
-        <button class="dash-tab" id="dash-tab-diagnostics" type="button" role="tab" data-dash-tab="diagnostics" aria-controls="dash-panel-diagnostics" aria-selected="false">Diagnostics</button>
-    </nav>
+    <div class="dash-nav" role="tablist" aria-label="Dashboard views">
+        <button class="dash-tab dash-tab-active" id="dash-tab-apps" type="button" role="tab" tabindex="0" data-dash-tab="apps" aria-controls="dash-panel-apps" aria-selected="true">Apps</button>
+        <button class="dash-tab" id="dash-tab-diagnostics" type="button" role="tab" tabindex="-1" data-dash-tab="diagnostics" aria-controls="dash-panel-diagnostics" aria-selected="false">Diagnostics</button>
+    </div>
 
     <main>
         <div class="dash-panel" id="dash-panel-apps" role="tabpanel" aria-labelledby="dash-tab-apps">
+            {apps_status_notice}
             <div class="card">
                 <h2>Freenet Links</h2>
                 <ul class="app-list">
