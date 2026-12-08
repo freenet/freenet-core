@@ -8241,11 +8241,10 @@ where
                 );
                 // register-after-state (step 10 §1a), as in the legacy arm.
                 if subscribe && copy.cached.local_copy {
-                    crate::operations::subscribe::register_downstream_subscriber(
+                    crate::operations::subscribe::register_downstream_subscriber_if_hosted(
                         op_manager,
                         &key,
                         upstream_addr,
-                        None,
                         None,
                         &incoming_tx,
                         " (relay, piped code-hash GET response)",
@@ -9957,8 +9956,9 @@ mod tests {
     }
 
     /// A `subscribe=true` GET registers its requester as a downstream
-    /// subscriber only for a contract this node hosts: all three relay sites go
-    /// through the hosted-only registration.
+    /// subscriber only for a contract this node hosts: all four relay sites
+    /// (the loopback piggyback, the inline Found, the streamed Found, and the
+    /// piped code-hash copy of #6606) go through the hosted-only registration.
     #[test]
     fn get_relay_registers_downstream_subscribers_only_for_hosted_contracts() {
         let src = code_only(production_source());
@@ -9969,8 +9969,8 @@ mod tests {
         assert_eq!(
             src.matches("subscribe::register_downstream_subscriber_if_hosted(")
                 .count(),
-            3,
-            "the three relay registration sites must use the hosted-only registration"
+            4,
+            "the four relay registration sites must use the hosted-only registration"
         );
     }
 
