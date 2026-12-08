@@ -1633,8 +1633,11 @@ impl GetRetryDriver<'_> {
     /// the deadline.
     ///
     /// A GET waits at most once, and every attempt after the wait ends by
-    /// the deadline, so a lost route adds at most one wait and never takes
-    /// the GET past [`LOST_ROUTE_WAIT_BUDGET`]. A GET that lost no route, a
+    /// the deadline, so a lost route adds at most one wait and never sends
+    /// an attempt past [`LOST_ROUTE_WAIT_BUDGET`]. Assembling a streamed
+    /// reply whose header arrived in time runs after the retry loop
+    /// (`drive_get_with_assembly_retry`) and is bounded by the stream's own
+    /// limits, not by this deadline. A GET that lost no route, a
     /// sub-op GET, and a GET that exhausts with less than the reserve left
     /// return `false` at once.
     async fn await_lost_route(&mut self) -> bool {
