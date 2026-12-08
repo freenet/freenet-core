@@ -311,7 +311,19 @@ slow-timeout = { period = "1200s", terminate-after = 2 }
 # other's. Default-profile overrides also apply to every other profile.
 [test-groups]
 opt-out-nodes = { max-threads = 1 }
+# #6712 loopback `test-network` tests spawn real nodes via `freenet-test-network`,
+# which creates run directories with 1-second timestamp granularity (`!exists()`
+# check) and binds loopback ports via `UdpSocket::bind("127.0.0.1:0")` without an
+# in-process port-retry loop (even for TCP `ws_port`). Serializing them prevents
+# same-second temp-dir collisions and reduces port races in both local and CI
+# nextest runs; `[profile.ci]`'s `retries = 2` is intentionally retained here to
+# absorb `freenet-test-network`'s lack of an in-process port-retry loop.
+test-network-nodes = { max-threads = 1 }
 
 [[profile.default.overrides]]
 filter = "binary(update_honours_opt_out)"
 test-group = "opt-out-nodes"
+
+[[profile.default.overrides]]
+filter = "binary(gateway_inbound_identity) | binary(test_network_integration) | binary(connection_cap) | binary(diagnose_connectivity)"
+test-group = "test-network-nodes"
