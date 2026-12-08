@@ -821,6 +821,16 @@ impl ControlledSimulationResult {
             .unwrap_or(0)
     }
 
+    /// Number of contracts `label`'s node had a downstream subscriber for while
+    /// not hosting them, at the end of the run (0 is correct). `None` when the
+    /// node never published its Ring. See
+    /// [`Ring::in_use_unhosted_count`](crate::ring::Ring::in_use_unhosted_count).
+    pub fn node_in_use_unhosted_count(&self, label: &NodeLabel) -> Option<u64> {
+        self.node_rings
+            .get(label)
+            .map(|ring| ring.in_use_unhosted_count())
+    }
+
     /// Number of active network subscription leases `label`'s node held at the
     /// end of the run. Returns 0 if the node never published its Ring. See
     /// [`Ring::active_subscription_count`](crate::ring::Ring::active_subscription_count).

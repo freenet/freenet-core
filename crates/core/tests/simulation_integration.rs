@@ -25903,12 +25903,15 @@ fn test_quic_native_broken_acceptor_is_rescued_and_others_stay_native() {
 /// second: at least one must reach three rescues, and at least one must
 /// decide native after its second rescue, so a rule that demotes a node on its
 /// second rescue fails here. Measured in the `simulation_tests,testing`
-/// build, at 7b1df67b0 under this test's network name: 0114 node 7 made 4 rescues and 5 native decisions; 0103 node 4,
-/// 0107 node 3 and 0108 node 2 made 3, with 2, 1 and 1 native decisions after
-/// the second.
+/// build, under this test's network name, re-swept for the subscribe
+/// admission change (seeds 0x0059_40A5_0100..=0x0117 x nodes 2..=9, 192 runs;
+/// the timing change moved the earlier pairs): 12 runs made 3 rescues, five of
+/// them with a native decision after the second. 0102 node 5, 010D node 3 and
+/// 0110 node 8 made 3 rescues with 1 native decision after the second; 0100
+/// node 7 made 3 with none.
 ///
 /// What this does NOT cover: a native decision after the third rescue (none
-/// of 384 swept runs had one: the mesh has settled by then), so a "demote on
+/// of the swept runs had one: the mesh has settled by then), so a "demote on
 /// the third rescue" rule passes here. `rescues_in_either_role_never_turn_
 /// native_off` (connection lifecycle) covers that at the state level: ten
 /// rescues with distinct peers per round, as acceptor, as joiner, from a
@@ -25916,10 +25919,10 @@ fn test_quic_native_broken_acceptor_is_rescued_and_others_stay_native() {
 #[test_log::test]
 fn test_quic_native_broken_acceptor_keeps_deciding_native() {
     const PINNED: [(u64, usize); 4] = [
-        (0x0059_40A5_0114, 7),
-        (0x0059_40A5_0103, 4),
-        (0x0059_40A5_0107, 3),
-        (0x0059_40A5_0108, 2),
+        (0x0059_40A5_0102, 5),
+        (0x0059_40A5_010D, 3),
+        (0x0059_40A5_0110, 8),
+        (0x0059_40A5_0100, 7),
     ];
     let runs = broken_acceptor_runs("native-broken-acceptor-pinned", PINNED);
     let rescues: Vec<usize> = runs.iter().map(|r| r.rescues).collect();
@@ -30215,4 +30218,114 @@ fn test_connect_connected_not_emitted_when_acceptor_dial_fails() {
             "gateway ring connections must emit connect_connected with ConnectionType::Gateway"
         );
     });
+}
+
+/// A peer that subscribes to more contracts than a node's hosting budget holds
+/// must never leave that node with a downstream subscriber for a contract that
+/// is not in its hosting cache (`Ring::in_use_unhosted_count` stays 0), and its
+/// subscribes keep succeeding at the network baseline. A node registers a
+/// downstream subscriber only for a contract it hosts.
+///
+/// The deterministic simulation does not produce the refusal cases or the
+/// eviction between admission and registration; the unit tests in
+/// `operations/subscribe.rs` and `operations/subscribe/op_ctx_task.rs` cover
+/// them. This test is a regression guard under cache pressure and renewals.
+#[test]
+fn test_subscribe_under_tight_budget_leaves_no_in_use_unhosted_contract() {
+    use freenet::dev_tool::{NodeLabel, ScheduledOperation, SimOperation};
+
+    const NETWORK: &str = "sub-admit-before-register";
+    const SEED: u64 = 0x6D21_0001_CAFE;
+    const CONTRACTS: u8 = 10;
+
+    setup_deterministic_state(SEED);
+    let rt = create_runtime();
+
+    let gateway = NodeLabel::gateway(NETWORK, 0);
+    let subscriber = NodeLabel::node(NETWORK, 1);
+    let contracts: Vec<_> = (0..CONTRACTS)
+        .map(|i| SimOperation::create_test_contract(120 + i))
+        .collect();
+
+    let sim = rt.block_on(async {
+        let mut sim = SimNetwork::new(NETWORK, 1, 3, 7, 3, 10, 2, SEED).await;
+        // Holds a few 64-byte test states, so there are more subscribed
+        // contracts than the budget fits.
+        sim.with_hosting_budget(256);
+        sim.with_controlled_op_interval(Duration::from_secs(45));
+        sim
+    });
+
+    let mut ops = Vec::new();
+    for (i, c) in contracts.iter().enumerate() {
+        ops.push(ScheduledOperation::new(
+            gateway.clone(),
+            SimOperation::Put {
+                contract: c.clone(),
+                state: SimOperation::create_test_state(120 + i as u8),
+                subscribe: false,
+            },
+        ));
+    }
+    for c in &contracts {
+        ops.push(ScheduledOperation::new(
+            subscriber.clone(),
+            SimOperation::Subscribe {
+                contract_id: *c.key().id(),
+            },
+        ));
+    }
+    let logs_handle = sim.event_logs_handle();
+    // Run well past several 8-minute subscription lease renewals.
+    let result = sim.run_controlled_simulation(
+        SEED,
+        ops,
+        Duration::from_secs(3600),
+        Duration::from_secs(1500),
+    );
+    assert!(
+        result.turmoil_result.is_ok(),
+        "sim failed: {:?}",
+        result.turmoil_result.err()
+    );
+
+    let (successes, failures) = rt.block_on(async {
+        let logs = logs_handle.lock().await;
+        let (mut successes, mut failures) = (0u64, 0u64);
+        for log in logs.iter() {
+            match log.kind.subscribe_outcome() {
+                Some(true) => successes += 1,
+                Some(false) => failures += 1,
+                None => {}
+            }
+        }
+        (successes, failures)
+    });
+    let total = successes + failures;
+    assert!(
+        total >= CONTRACTS as u64,
+        "scenario sanity: expected at least {CONTRACTS} subscribe outcomes, saw {total}"
+    );
+    assert!(
+        successes as f64 / total as f64 >= 0.7,
+        "subscribe success rate {successes}/{total} is below the 70% baseline"
+    );
+
+    let labels = result.captured_node_labels();
+    assert_eq!(labels.len(), 4, "every peer must have published its Ring");
+    let subscribed_somewhere: usize = labels
+        .iter()
+        .map(|l| result.node_subscription_count(l))
+        .sum();
+    assert!(
+        subscribed_somewhere > 0,
+        "scenario sanity: the subscriptions must have landed"
+    );
+    for label in &labels {
+        assert_eq!(
+            result.node_in_use_unhosted_count(label),
+            Some(0),
+            "{label}: a contract with a downstream subscriber must be in the hosting cache"
+        );
+    }
 }

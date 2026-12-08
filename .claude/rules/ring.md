@@ -601,6 +601,26 @@ shared handle_peer_interests_hashes helper):
     downstream map is still load-bearing for UPDATE forwarding through chain
     hops; the fix is fetch-then-register, not never-register and not
     repair-or-drop.
+  → admit-before-register: the downstream subscriber is registered only for a
+    contract that is in the hosting cache. finalize_host_subscribe fetches,
+    admits (ensure_subscribed_contract_hosted, which returns the pending
+    formation or an UnadmittedCause: lane overload, cannot host, evicted),
+    then registers; the registration itself re-checks hosting under the
+    hosting-cache lock that eviction takes (add_downstream_subscriber_if_hosted),
+    so a contract evicted since admission gains no subscriber. A refused
+    admission registers nothing and the requester gets the fetch-failure
+    answer, so its next renewal retries. A local-hit SUBSCRIBE requires state
+    AND code (has_contract_for_relay treats state without code as Missing and
+    the request routes onward). The relay GET paths register a subscribe=true
+    requester through the same hosted-only call, after the hosting step; that
+    check is on hosting, not code. Never add a downstream subscriber through
+    ring.add_downstream_subscriber (test-only); pins in subscribe/tests.rs and
+    the GET and subscribe drivers forbid it.
+  → in_use_unhosted_contracts (router snapshot and OTLP) gauges contracts with a
+    downstream subscriber that are not in the hosting cache, and
+    subscribe_unadmitted_{lane_overload,cannot_host,evicted}_total count
+    requests that ended unregistered. The gauge should read 0; a persistent
+    non-zero value means a registration path bypassed admission.
 ```
 
 ### Cleanup Exemptions Must Be Bounded

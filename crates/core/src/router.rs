@@ -756,6 +756,20 @@ pub(crate) struct RouterSnapshotInfo {
     /// elsewhere). Populated by `Ring` on the snapshot cadence; `None` until the
     /// ring is built. Per-node aggregate scalar (current gauge, not monotonic).
     pub phantom_in_use_contracts: Option<u64>,
+    /// Contracts with a downstream subscriber that are not in the hosting
+    /// cache. A node registers a downstream subscriber only for a contract it
+    /// hosts, so this should read 0. Per-node current gauge, populated by
+    /// `Ring` on the snapshot cadence.
+    pub in_use_unhosted_contracts: Option<u64>,
+    /// Relayed SUBSCRIBEs that registered no downstream subscriber, by cause,
+    /// at most one per request: the contract-handler lane was overloaded, the
+    /// node could not host the contract (state or code missing or
+    /// mismatched), or the contract was evicted during the registration.
+    /// Monotonic per-node counters, populated by `Ring` on the snapshot
+    /// cadence.
+    pub subscribe_unadmitted_overload_total: Option<u64>,
+    pub subscribe_unadmitted_cannot_host_total: Option<u64>,
+    pub subscribe_unadmitted_evicted_total: Option<u64>,
     /// Terminal advertisement-consult counters (hosting redesign piece C,
     /// #4646; exported to central telemetry per #4658), populated by `Ring`
     /// from the per-node `network_status` singleton on the snapshot cadence.
@@ -4158,6 +4172,10 @@ impl Router {
             notifications_dropped_channel_closed: None,
             notifications_no_local_subscriber: None,
             phantom_in_use_contracts: None,
+            in_use_unhosted_contracts: None,
+            subscribe_unadmitted_overload_total: None,
+            subscribe_unadmitted_cannot_host_total: None,
+            subscribe_unadmitted_evicted_total: None,
             // Terminal advertisement-consult counters (piece C, #4646),
             // populated by Ring from the network_status singleton on the
             // snapshot cadence (#4658).
