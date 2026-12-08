@@ -33,13 +33,18 @@ The backend is designed for executing untrusted WASM code:
 - Restricted I/O (explicit imports/exports only)
 
 **Wasmtime Defense-in-Depth:**
-- Explicit bounds checks on every memory access (the per-instance
-  reservation is sized to the limiter cap, so guard-page-based check
-  elimination is intentionally disabled — see "Memory Management")
-- One-page guard region as a backstop for tiny-offset overruns
+- Explicit bounds checks with Spectre guards (`select_spectre_guard`) on every
+  contract memory access (contracts keep a 256 MiB reservation so guard-page
+  elimination is disabled)
+- Hardware guard-page bounds checking on delegates (on 64-bit hosts with
+  sufficient `RLIMIT_AS`, the single serialized delegate executor uses
+  wasmtime's 4 GiB reservation + 32 MiB pre/post guards with a 1-instance Store
+  refresh threshold; accesses past accessible length trap on `PROT_NONE` /
+  `PAGE_NOACCESS` pages, while offsets > 32 MiB and bulk memory ops keep
+  explicit bounds checks with `select_spectre_guard`, including
+  GHSA-2w65-gj86-pqc2 in wasmtime 48.0.11)
 - Stack overflow guard pages
 - Memory zeroing between instantiations
-- Spectre mitigations for memory bounds checks
 - Written in Rust (memory safety guarantees)
 
 ### Cranelift Compiler Security
@@ -92,16 +97,36 @@ pass (GHSA-pv4f-cfmc-gph7, LICM) affected fuel accounting only; it is fixed in
 48.0.11, and fuel is off by default (preemption uses epoch interruption). This
 is a judgement from the advisory record, not a proof.
 
-The 256 MiB linear-memory reservation (#3990) is kept although it forces an
-explicit bounds check on every memory access: removing the checks needs a 4 GiB
-reservation per instance, and a Store keeps the reservations of up to
-`STORE_REFRESH_THRESHOLD` (500) instances (fewer when instances hold much
-memory, since a Store is also refreshed at a byte bound), so that is up to about
-2 TiB of address space per Store. Measured on compute loops, the 4 GiB
-reservation would save a further 5-37% of guest CPU (median about 21%; about 29%
-on the River chat delegate). A 32 MiB guard region with the 256 MiB reservation
-showed no consistent difference. A larger reservation for delegates only is
-tracked in #6690.
+The 256 MiB linear-memory reservation (#3990) is kept for contracts although it
+forces an explicit bounds check on every memory access: removing the checks
+needs a 4 GiB reservation per instance, and a contract Store keeps the
+reservations of up to `STORE_REFRESH_THRESHOLD` (500) instances (fewer when
+instances hold much memory, since a Store is also refreshed at a byte bound),
+which would be up to about 2 TiB of address space per Store across up to 16
+contract Stores.
+
+Delegates run on a single serialized executor (`PooledDelegateRunner`) in
+network and hosted modes, so on 64-bit hosts (all 64-bit Windows and macOS
+hosts, and other 64-bit Unix hosts whose `RLIMIT_AS` is unlimited or at least
+64 GiB), the delegate executor uses a separate `Engine` with wasmtime's
+default 4 GiB reservation + 32 MiB pre/post guard (`4.0625 GiB` VA per instance,
+zero physical/swap/overcommit charge) paired with a 1-instance Store refresh
+threshold (`DELEGATE_STORE_REFRESH_THRESHOLD = 1`, #6690). Peak delegate VA is
+4.06 GiB active and 0 GiB idle (8.12 GiB transiently during a single
+overlapping wall-clock timeout handoff with a live epoch ticker, < 1.6% of a
+39-bit ARM64 kernel's 512 GiB VA; repeated timeouts under hung blocking host
+I/O or a dead epoch ticker can hold additional abandoned Stores until their
+blocking threads unwind). Single-executor local mode (`freenet local`,
+`Executor::from_config_local`) shares one `Bounded` (256 MiB / 64 KiB) engine
+between contracts and delegates and does not enable the 4 GiB reservation.
+Measured on x86-64 (wasmtime 48.0.11, `OptLevel::Speed`), this saves ~29% guest
+CPU on River's 200-member chat delegate notification (446-453 ms -> 316-318 ms,
+#6688), ~24% delegate compile CPU, and ~22% compiled delegate code size
+(3.16 MiB -> 2.48 MiB). On 32-bit hosts, Unix variants without `RLIMIT_AS`
+(such as OpenBSD), non-macOS Unix containers with `RLIMIT_AS < 64 GiB`, or when
+the delegate compile-worker startup probe fails on Linux, delegates fail closed
+to the 256 MiB / 64 KiB contract engine. Both engines share one cloned
+`wasmtime::Cache` and one compile-worker `MemoryBudget`.
 
 ### Acceptance rule
 
@@ -137,18 +162,19 @@ default change until the key is removed.
 
 ### On-Demand Instance Allocation
 
-Uses wasmtime's on-demand allocation — each instance gets its own
-mmap'd memory region, allocated at instantiation. The per-instance
-reservation is bounded to `DEFAULT_MAX_MEMORY_PAGES * WASM_PAGE_SIZE`
-(256 MiB) instead of wasmtime's 4 GiB default; the trailing guard
-region is a single wasm page (64 KiB). This keeps virtual memory
-manageable on low-RAM hosts (#3986 — Pi 4 4 GB triggers `mmap failed
-to reserve` after a few concurrent contract instantiations under
-default tuning). The `ResourceLimiter` on `HostState` is the source
-of truth for the cap: it rejects any `memory.grow` past
-`DEFAULT_MAX_MEMORY_PAGES`, including the implicit grow-from-zero at
-instantiation. See `crates/core/src/wasm_runtime/engine/wasmtime_engine.rs`
-(`create_engine`) for the configuration.
+Uses wasmtime's on-demand allocation: each instance gets its own mmap'd memory
+region, allocated at instantiation. For contracts, the per-instance reservation
+is bounded to `DEFAULT_MAX_MEMORY_PAGES * WASM_PAGE_SIZE` (256 MiB) instead of
+wasmtime's 4 GiB default, with a single wasm page (64 KiB) guard region,
+keeping virtual memory manageable on 39-bit ARM64 and low-RAM hosts across up
+to 16 contract Stores (#3986). The single serialized delegate executor uses a
+separate 4 GiB / 32 MiB guard-elided `Engine` with a 1-instance Store refresh
+threshold on 64-bit hosts with sufficient `RLIMIT_AS` (#6690), falling back to
+256 MiB / 64 KiB otherwise. In both configurations, the `ResourceLimiter` on
+`HostState` is the source of truth for the accessible-memory cap: it rejects
+any `memory.grow` past `DEFAULT_MAX_MEMORY_PAGES` (256 MiB), including the
+implicit grow-from-zero at instantiation. See
+`crates/core/src/wasm_runtime/engine/wasmtime_engine.rs` for the configuration.
 
 ### Compact Code Generation (Cranelift)
 

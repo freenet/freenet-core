@@ -9,11 +9,13 @@
 use std::io::{Read, Write};
 
 use super::protocol::{
-    self, Caps, FLAG_CONSUME_FUEL, Identity, PROTOCOL_VERSION, Response, Status,
+    self, Caps, FLAG_CONSUME_FUEL, FLAG_LARGE_MEMORY_RESERVATION, Identity, KNOWN_FLAGS_MASK,
+    PROTOCOL_VERSION, Response, Status,
 };
 use crate::wasm_runtime::engine::compile_limits::{self, CompileRefusal};
 use crate::wasm_runtime::engine::wasmtime_engine::{
-    WasmtimeEngine, WorkerCompile, WorkerEngine, compile_and_classify, engine_compat_id,
+    MemoryReservation, WasmtimeEngine, WorkerCompile, WorkerEngine, compile_and_classify,
+    engine_compat_id,
 };
 
 /// First argument of the node binary that selects worker mode.
@@ -274,6 +276,16 @@ pub(crate) fn run_worker(expected_parent: i32) -> ! {
     if header.version != PROTOCOL_VERSION {
         reply(Status::VersionMismatch, "protocol version");
     }
+    if header.identity.flags & !KNOWN_FLAGS_MASK != 0 {
+        reply(Status::VersionMismatch, "unknown identity flags");
+    }
+    #[cfg(not(target_pointer_width = "64"))]
+    if header.identity.flags & FLAG_LARGE_MEMORY_RESERVATION != 0 {
+        reply(
+            Status::VersionMismatch,
+            "guard-elided reservation requires 64-bit",
+        );
+    }
     let code = match protocol::read_wasm(&mut stdin, header.wasm_len) {
         Ok(c) => c,
         Err(_) => std::process::exit(5),
@@ -286,8 +298,14 @@ pub(crate) fn run_worker(expected_parent: i32) -> ! {
         fault::run(fault, &header.caps, &code);
     }
 
-    let engine = match WasmtimeEngine::create_worker_engine(
+    let reservation = if header.identity.flags & FLAG_LARGE_MEMORY_RESERVATION != 0 {
+        MemoryReservation::GuardElided
+    } else {
+        MemoryReservation::Bounded
+    };
+    let engine = match WasmtimeEngine::create_worker_engine_with_reservation(
         header.identity.flags & FLAG_CONSUME_FUEL != 0,
+        reservation,
     ) {
         Ok(e) => e,
         Err(e) => reply(Status::InternalError, &format!("engine: {e}")),
