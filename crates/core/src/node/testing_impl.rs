@@ -11120,6 +11120,12 @@ mod tests {
             sim.with_streaming_threshold(1024);
             sim
         });
+        // The CI workflow sets FREENET_BACKOFF_BASE_SECS=5, which changes when
+        // peers join and so which peers end up holding the code. With it, both
+        // relays on the GET path already held the code and answered the
+        // requester from their own store, so the fork path was never taken.
+        // Pin the production base so the topology is the same everywhere.
+        sim.with_connect_backoff_base(crate::ring::PeerConnectionBackoff::DEFAULT_BASE_INTERVAL);
         sim.with_fault_injection(
             FaultConfig::builder()
                 .fixed_latency(Duration::from_millis(40))
