@@ -6546,7 +6546,8 @@ mod driver_timing_tests {
     /// `NEAR_TERMINUS_DISTANCE` of `desired_location` with two closer
     /// neighbors. Blocks local acceptance on the initial forward by
     /// pre-reserving the joiner's address, then releases that reservation
-    /// before injecting `retry_trigger` (`Rejected` or `ConnectFailed`).
+    /// before injecting the trigger returned by `make_trigger` (`Rejected` or
+    /// `ConnectFailed`).
     /// Uses a seeded RNG and a fresh `OpManager` per trial so repeated
     /// failures never poison `acceptor_reliability` or
     /// `connect_forward_estimator`. When the retry's `handle_request`
@@ -6725,7 +6726,7 @@ mod driver_timing_tests {
             for _ in 0..5 {
                 tokio::task::yield_now().await;
             }
-            while let Ok((_, extra_msg, extra_target)) = op_execution.try_recv() {
+            if let Ok((_, extra_msg, extra_target)) = op_execution.try_recv() {
                 panic!(
                     "unexpected extra outbound message on retry: {extra_msg:?} -> {extra_target:?}"
                 );
@@ -6743,6 +6744,10 @@ mod driver_timing_tests {
                 tokio::task::yield_now().await;
                 tokio::time::advance(Duration::from_millis(10)).await;
             }
+            assert!(
+                !op_manager.active_relay_connect_txs.contains_key(&tx),
+                "driver must exit and unregister tx after reply channel closes"
+            );
             if hit_both {
                 break;
             }
@@ -6892,7 +6897,7 @@ mod driver_timing_tests {
             for _ in 0..5 {
                 tokio::task::yield_now().await;
             }
-            while let Ok((_, extra_msg, extra_target)) = op_execution.try_recv() {
+            if let Ok((_, extra_msg, extra_target)) = op_execution.try_recv() {
                 panic!(
                     "{label}: accept-only retry must not emit fallback {extra_msg:?} -> {extra_target:?}"
                 );
@@ -6909,9 +6914,116 @@ mod driver_timing_tests {
                 tokio::task::yield_now().await;
                 tokio::time::advance(Duration::from_millis(10)).await;
             }
+            assert!(
+                !op_manager.active_relay_connect_txs.contains_key(&tx),
+                "{label}: driver must exit after reply channel closes"
+            );
         }
 
-        // 2. `(false, false)` on ConnectFailed propagates ConnectFailed upstream.
+        // 2. Deterministic `(true, false)` forward-only on ConnectFailed:
+        //    outside NEAR_TERMINUS_DISTANCE with 2 closer neighbors, verifies
+        //    retry forwards to the second neighbor without emitting fallback.
+        {
+            let (op_manager, _events, mut op_execution) =
+                op_manager_with_channels("relay-connect-failed-forward-only").await;
+            let own_loc = op_manager
+                .ring
+                .connection_manager
+                .own_location()
+                .location()
+                .expect("addressed op_manager has own location");
+            let desired_location = Location::new((own_loc.as_f64() + 0.10).rem_euclid(1.0));
+            let own_dist = own_loc.distance(desired_location).as_f64();
+            let mut two_neighbors = Vec::new();
+            for port in 25500..27000u16 {
+                let candidate = peer(port);
+                let addr = candidate.socket_addr().unwrap();
+                let loc = Location::from_address(&addr);
+                if loc.distance(desired_location).as_f64() < own_dist {
+                    assert!(op_manager.ring.connection_manager.add_connection(
+                        loc,
+                        addr,
+                        candidate.pub_key().clone(),
+                        false,
+                    ));
+                    two_neighbors.push(addr);
+                    if two_neighbors.len() == 2 {
+                        break;
+                    }
+                }
+            }
+            assert_eq!(two_neighbors.len(), 2, "expected two closer neighbors");
+            let joiner = peer(25292);
+            let tx = Transaction::new::<ConnectMsg>();
+            let payload = super::ConnectRequest {
+                desired_location,
+                joiner,
+                ttl: 6,
+                visited: crate::operations::VisitedPeers::new(&tx),
+                uphill_budget: 0,
+                native_offer: None,
+            };
+            super::start_relay_connect(op_manager.clone(), tx, payload, upstream)
+                .await
+                .unwrap();
+            let (reply_tx, first_msg, first_target) =
+                tokio::time::timeout(Duration::from_secs(1), op_execution.recv())
+                    .await
+                    .expect("initial forward")
+                    .expect("channel open");
+            let first_target = first_target.expect("initial forward target");
+            assert!(two_neighbors.contains(&first_target));
+            assert!(matches!(
+                first_msg,
+                NetMessage::V1(NetMessageV1::Connect(ConnectMsg::Request { .. }))
+            ));
+            reply_tx
+                .send(WaiterReply::Reply(NetMessage::V1(NetMessageV1::Connect(
+                    ConnectMsg::ConnectFailed {
+                        id: tx,
+                        failed_acceptor_addr: first_target,
+                    },
+                ))))
+                .await
+                .unwrap();
+            let (_, retry_msg, retry_target) =
+                tokio::time::timeout(Duration::from_secs(1), op_execution.recv())
+                    .await
+                    .expect("ConnectFailed forward-only retry emits Request")
+                    .expect("channel open");
+            let retry_target = retry_target.expect("retry forward target");
+            assert!(two_neighbors.contains(&retry_target) && retry_target != first_target);
+            assert!(matches!(
+                retry_msg,
+                NetMessage::V1(NetMessageV1::Connect(ConnectMsg::Request { .. }))
+            ));
+            for _ in 0..5 {
+                tokio::task::yield_now().await;
+            }
+            if let Ok((_, extra_msg, extra_target)) = op_execution.try_recv() {
+                panic!(
+                    "ConnectFailed forward-only retry must not emit extra {extra_msg:?} -> {extra_target:?}"
+                );
+            }
+            assert!(
+                op_manager.active_relay_connect_txs.contains_key(&tx),
+                "driver must stay active after ConnectFailed forward-only retry"
+            );
+            drop(reply_tx);
+            for _ in 0..50 {
+                if !op_manager.active_relay_connect_txs.contains_key(&tx) {
+                    break;
+                }
+                tokio::task::yield_now().await;
+                tokio::time::advance(Duration::from_millis(10)).await;
+            }
+            assert!(
+                !op_manager.active_relay_connect_txs.contains_key(&tx),
+                "driver must exit after reply channel closes"
+            );
+        }
+
+        // 3. `(false, false)` on ConnectFailed propagates ConnectFailed upstream.
         let (op_manager, _events, mut op_execution) =
             op_manager_with_channels("relay-connect-failed-propagate").await;
         let own_loc = op_manager
@@ -6995,5 +7107,9 @@ mod driver_timing_tests {
             tokio::task::yield_now().await;
             tokio::time::advance(Duration::from_millis(10)).await;
         }
+        assert!(
+            !op_manager.active_relay_connect_txs.contains_key(&tx),
+            "driver must exit after reply channel closes"
+        );
     }
 }
