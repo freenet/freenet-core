@@ -979,7 +979,7 @@ impl StreamHandle {
                     stream_id = %self.stream_id.0,
                     total_bytes = self.total_bytes,
                     received_bytes = self.buffer.received_bytes(),
-                    "Stream assembly ended: the QUIC path ended it below its minimum progress rate"
+                    "Stream assembly ended: the transport ended it below its minimum progress rate"
                 );
                 crate::node::network_status::record_stream_recv_abort_below_min_rate(
                     received, total,
