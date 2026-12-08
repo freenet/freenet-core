@@ -1020,11 +1020,13 @@ pub struct RelayedOpStats {
 }
 
 /// Count of connect telemetry events this node EMITTED to the collector, added
-/// so the per-event `connect_connected` / `connect_rejected` firehose (~92k
-/// events / 18 min) can eventually be replaced by these aggregate snapshot
-/// counters. The per-event emission is NOT retired yet — a downstream dashboard
-/// likely still consumes the per-event stream — see the `TODO(follow-up)` at the
-/// increment site. Per-node monotonic totals.
+/// so the per-event `connect_connected` / `connect_rejected` stream can
+/// eventually be replaced by these aggregate snapshot counters. Since #6707,
+/// `accepts_emitted` counts newly established ring connections (`connect_connected`)
+/// rather than `ConnectMsg::Response` messages, so it drops across that release
+/// boundary. The per-event emission is NOT retired yet (a downstream dashboard
+/// still consumes it; see the `TODO(follow-up)` at the increment site). Per-node
+/// monotonic totals.
 #[derive(Default)]
 pub struct ConnectEmitStats {
     pub accepts_emitted: u64,
@@ -1768,8 +1770,8 @@ pub fn relayed_op_counts() -> Option<(u64, u64, u64, u64)> {
     Some((r.gets, r.puts, r.subscribes, r.updates))
 }
 
-/// Record that a `connect_connected` telemetry event was emitted to the
-/// collector (aggregate precursor to retiring the per-event firehose).
+/// Record that a `connect_connected` telemetry event (a newly established ring
+/// connection since #6707) was emitted to the collector.
 pub fn record_connect_accept_emitted() {
     if let Some(status) = status_cell() {
         if let Ok(mut s) = status.write() {

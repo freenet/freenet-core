@@ -1428,12 +1428,32 @@ impl Ring {
     }
 
     /// Local monotonic milliseconds elapsed since `tx` was first seen on this
+    /// node, or `None` if `tx` was never recorded locally (#6707).
+    pub(crate) fn tx_elapsed_ms_opt(&self, tx: Transaction) -> Option<u64> {
+        self.live_tx_tracker
+            .tx_elapsed(tx, self.time_source.now())
+            .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+    }
+
+    /// Local monotonic milliseconds elapsed since `tx` was first seen on this
     /// node, or `0` if `tx` was never recorded (for example a local-cache hit
     /// or an unsolicited response).
     pub(crate) fn tx_elapsed_ms(&self, tx: Transaction) -> u64 {
-        self.live_tx_tracker
-            .tx_elapsed(tx, self.time_source.now())
-            .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+        self.tx_elapsed_ms_opt(tx).unwrap_or(0)
+    }
+
+    /// Whether `addr` matches one of this node's configured gateways
+    /// (normalized for IPv4-mapped IPv6 addresses). Per-node and DST-safe.
+    pub(crate) fn is_configured_gateway_addr(&self, addr: SocketAddr) -> bool {
+        let norm = crate::transport::normalize_mapped_addr(addr);
+        let om = self.op_manager.read().as_ref().and_then(Weak::upgrade);
+        om.is_some_and(|om| {
+            om.configured_gateways.iter().any(|gw| {
+                gw.socket_addr()
+                    .map(crate::transport::normalize_mapped_addr)
+                    == Some(norm)
+            })
+        })
     }
 
     /// Check if a contract-directed CONNECT is currently in backoff.
@@ -2363,8 +2383,10 @@ impl Ring {
             }
 
             // Connect-event emission counters (firehose-retirement precursor).
-            // Additive aggregate for a future net-negative retirement of the
-            // per-event `connect_connected` / `connect_rejected` firehose.
+            // Since #6707, `connect_connected` (`connect_accepts_emitted`)
+            // counts established ring additions rather than ConnectMsg::Response
+            // messages, so `connect_accepts_emitted` drops across that release
+            // boundary.
             if let Some((accepts, rejects)) = crate::node::network_status::connect_emit_counts() {
                 snapshot.connect_accepts_emitted = Some(accepts);
                 snapshot.connect_rejects_emitted = Some(rejects);
@@ -4359,6 +4381,20 @@ impl Ring {
         peer: PeerId,
         was_reserved: bool,
     ) -> AddConnectionOutcome {
+        self.add_connection_reporting_with_tx(loc, peer, was_reserved, None)
+            .await
+    }
+
+    /// [`Ring::add_connection_reporting`], attaching the originating CONNECT
+    /// transaction when available so `ConnectEvent::Connected` telemetry
+    /// carries transaction context and local monotonic `elapsed_ms` (#6707).
+    pub async fn add_connection_reporting_with_tx(
+        &self,
+        loc: Location,
+        peer: PeerId,
+        was_reserved: bool,
+        tx: Option<Transaction>,
+    ) -> AddConnectionOutcome {
         tracing::info!(
             peer = %peer,
             peer_location = %loc,
@@ -4371,10 +4407,10 @@ impl Ring {
 
         let addr = peer.socket_addr();
         let pub_key = peer.pub_key().clone();
-        let added = self
-            .connection_manager
-            .add_connection(loc, addr, pub_key, was_reserved);
-        if !added {
+        let add_result =
+            self.connection_manager
+                .add_connection_detailed(loc, addr, pub_key, was_reserved);
+        if !add_result.is_added() {
             tracing::warn!(
                 peer = %peer,
                 peer_location = %loc,
@@ -4393,8 +4429,25 @@ impl Ring {
         if let Some(own_loc) = self.connection_manager.own_location().location() {
             crate::node::network_status::set_own_location(own_loc.as_f64());
         }
-        // ConnectEvent::Connected telemetry is emitted by the CONNECT state
-        // machine with proper transaction context; not duplicated here (#3578).
+        // #6707: emit ConnectEvent::Connected here once the transport
+        // connection is actually established and added to the ring (not on
+        // ConnectMsg::Response before dialing). Emitted on `AddedNew` and
+        // `ReplacedKey` (atomic under `connections_by_location`), skipped on
+        // `UpdatedSamePeer` so relocations/re-adds do not duplicate.
+        // Only CONNECT transactions are attached: non-CONNECT dials (e.g.
+        // `RingPeerNoTransport` for GET/PUT/UPDATE/SUBSCRIBE) must not carry
+        // that operation's tx_id into `connect_connected`.
+        if add_result.is_new_peer() {
+            let connect_tx = tx.filter(|t| {
+                *t != *Transaction::NULL
+                    && t.transaction_type() == crate::message::TransactionType::Connect
+            });
+            if let Some(event) =
+                crate::tracing::NetEventLog::connected(connect_tx.as_ref(), self, &peer)
+            {
+                self.register_events(either::Either::Left(event)).await;
+            }
+        }
         self.refresh_density_request_cache();
 
         let is_ready = self.connection_manager.is_self_ready();

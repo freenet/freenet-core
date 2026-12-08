@@ -541,6 +541,35 @@ impl EventKind {
         }
     }
 
+    /// The acceptor's address if this is a `ConnectEvent::ResponseReceived`
+    /// event with a known acceptor address; `None` otherwise.
+    #[allow(clippy::wildcard_enum_match_arm)]
+    pub fn connect_response_received_acceptor_addr(&self) -> Option<std::net::SocketAddr> {
+        match self {
+            EventKind::Connect(ConnectEvent::ResponseReceived { acceptor, .. }) => {
+                acceptor.socket_addr()
+            }
+            _ => None,
+        }
+    }
+
+    /// `(is_gateway, elapsed_ms)` if this is a `ConnectEvent::Connected` event;
+    /// `None` otherwise.
+    #[allow(clippy::wildcard_enum_match_arm)]
+    pub fn connect_connected_meta(&self) -> Option<(bool, Option<u64>)> {
+        match self {
+            EventKind::Connect(ConnectEvent::Connected {
+                connection_type,
+                elapsed_ms,
+                ..
+            }) => Some((
+                matches!(connection_type, ConnectionType::Gateway),
+                *elapsed_ms,
+            )),
+            _ => None,
+        }
+    }
+
     /// Returns the contract instance id if this is an UnsubscribeReceived event.
     #[allow(clippy::wildcard_enum_match_arm)]
     pub fn unsubscribe_received_instance_id(&self) -> Option<&ContractInstanceId> {
@@ -715,13 +744,13 @@ pub(crate) enum ConnectEvent {
         /// Type of connection (direct, relayed, gateway).
         connection_type: ConnectionType,
         /// Smoothed RTT to the peer in milliseconds, if available.
-        /// This is measured via the transport layer's RTT estimation.
+        /// Currently `None` on ring-add emissions (`NetEventLog::connected`).
         latency_ms: Option<u64>,
         /// Number of open connections this peer has after this connection.
         /// Helps identify if a peer is having widespread connectivity issues.
         this_peer_connection_count: usize,
-        /// The peer that initiated the connection (joiner).
-        /// Helps trace connection establishment patterns.
+        /// The peer that initiated the connection (joiner), when known.
+        /// Currently `None` on ring-add emissions (`NetEventLog::connected`).
         initiated_by: Option<PeerId>,
     },
     /// Connection process finished (legacy event - see RequestSent/RequestReceived/ResponseReceived for detailed tracking).

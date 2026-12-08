@@ -8892,8 +8892,6 @@ mod tests {
     }
 
     /// `Connected` events the gateway logged for a peer other than `node2`.
-    /// The gateway logs a joiner it accepts before it knows the joiner's
-    /// address, so an unknown address counts.
     fn gateway_accepted(
         connected: &[(Option<SocketAddr>, Option<SocketAddr>)],
         gateway: SocketAddr,

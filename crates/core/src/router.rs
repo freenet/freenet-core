@@ -1134,11 +1134,13 @@ pub(crate) struct RouterSnapshotInfo {
     pub relayed_subscribes_total: Option<u64>,
     pub relayed_updates_total: Option<u64>,
     /// Connect-event emission counters (aggregate precursor to retiring the
-    /// per-event `connect_connected` / `connect_rejected` firehose), populated by
-    /// `Ring` on the snapshot cadence. The per-event emission is NOT retired yet
-    /// (a downstream dashboard likely still consumes it — see the increment-site
-    /// TODO); these additive counters make a future retirement net-negative.
-    /// Monotonic lifetime totals. `None` until the ring's snapshot task populates.
+    /// per-event `connect_connected` / `connect_rejected` stream), populated by
+    /// `Ring` on the snapshot cadence. Since #6707, `connect_accepts_emitted`
+    /// counts newly established ring connections rather than `ConnectMsg::Response`
+    /// messages, so expect a step-down across that release boundary. The
+    /// per-event emission is NOT retired yet (a downstream dashboard still
+    /// consumes it; see the increment-site TODO). Monotonic lifetime totals.
+    /// `None` until the ring's snapshot task populates.
     pub connect_accepts_emitted: Option<u64>,
     pub connect_rejects_emitted: Option<u64>,
     /// Bootstrap-acceptance-churn counters (#4787): a restarted node's
