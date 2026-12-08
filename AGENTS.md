@@ -300,9 +300,9 @@ cascade to fire automatically.
   used only if the release key material is lost (`docs/RELEASING.md`,
   "Recovery signing" and "Rotation after a loss").
 - `SHA256SUMS.txt.sig`: the raw Ed25519 signature, for nodes older than #6564,
-  `scripts/install.sh`, `scripts/install.ps1`, `scripts/gateway-auto-update.sh`
-  and the Docker builds. Keep it published and correct: rolling back to a
-  pre-#6564 release means Ed25519-only checks.
+  `scripts/install.sh`, `scripts/install.ps1`, `scripts/gateway-auto-update.sh`,
+  the Docker builds, and `.github/workflows/install-e2e.yml`. Keep it published
+  and correct: rolling back to a pre-#6564 release means Ed25519-only checks.
 
 **Main refuses every release until the key ceremony is done.** While
 `release-keys/PLACEHOLDER-KEYS-DO-NOT-RELEASE` exists or a committed key set is
@@ -322,7 +322,7 @@ Rules that are easy to break:
 Rotating the Ed25519 key means updating the secret AND every copy of the public
 key: the baked-in `FREENET_RELEASE_PUBKEY`, the Ed25519 entry of
 `release-keyset.bin` (re-derive it, then re-sign `release-keys/fixture/release`
-through the `verify-signing-key` job), `docker/freenet-node/release-signing-key.der`,
+through the `verify-signing-key` job), `docker/freenet-node/release-signing-key.der` (also read by `.github/workflows/install-e2e.yml`),
 `docker/freenet-gateway/release-signing-key.der`, `RELEASE_PUBKEY_HEX` in
 `scripts/gateway-auto-update.sh`, `RELEASE_PUBKEY_HEX` in `scripts/install.sh`,
 `$releasePubkeyHex` in `scripts/install.ps1`, and `EXPECTED_PUBKEY_HEX` in

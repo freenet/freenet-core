@@ -292,9 +292,11 @@ publish or Gate B run for it.
       explains).
 
 **What losing the Ed25519 release key means.** Without it there is no
-`SHA256SUMS.txt.sig`, and everything that verifies only `.sig` cannot install
-the release: nodes older than #6564, `scripts/install.sh`, `scripts/install.ps1`,
-`scripts/gateway-auto-update.sh` and the Docker image builds. Those need a new
+`SHA256SUMS.txt.sig`, and everything that verifies `.sig` fails closed:
+nodes older than #6564, `scripts/install.sh`, `scripts/install.ps1`,
+`scripts/gateway-auto-update.sh`, the Docker image builds, and
+`.github/workflows/install-e2e.yml` (which also passes `--expect release` to
+`verify-release`). Those need a new
 Ed25519 key (all the copies in the table above) and, for old nodes, a manual
 reinstall. Nodes since #6564 keep auto-updating through the recovery key set.
 
@@ -2018,18 +2020,21 @@ check that exercises the public cold-install paths on fresh `macos-latest` and
   `--version` match; boots a cold node twice with isolated `--data-dir` and
   `--config-dir` (plus `--disable-auto-update`) to confirm isolated state
   creation, live network connectivity, River HTTP 200 fetch, and Peer ID
-  persistence; runs `https://freenet.org/install.ps1` (asserting Ed25519
-  verification and version match) plus `freenet.exe service install`, HKCU Run
-  registry + `service status` registration checks, and `service uninstall`
-  cleanup; and verifies the River desktop Windows installer and zip (SHA-256
-  against `SHA256SUMS.txt`, plus manifest expiry and `windows-x86_64` zip hash
-  cross-check when `river_desktop_version=latest`, Authenticode on both the
-  installer and `river.exe`, clean isolated execution, and exact `river.exe
-  --version`).
+  persistence; runs `https://freenet.org/install.ps1` under stock Windows
+  PowerShell 5.1 (`powershell.exe`, asserting Ed25519 verification and version
+  match) plus `freenet.exe service install`, HKCU Run registry + `service status`
+  registration checks, and `service uninstall --keep-data` cleanup; and verifies
+  the River desktop Windows installer and zip (SHA-256 against `SHA256SUMS.txt`,
+  plus manifest expiry and `windows-x86_64` zip hash cross-check when
+  `river_desktop_version=latest`, Authenticode `CN` + `O` on both the installer
+  and `river.exe`, strict zip allowlist + clean isolated execution, and exact
+  `river.exe --version`).
 
 Independent steps (`M2`/`M3` and `W2`/`W3`) use `if: ${{ !cancelled() }}` so
 diagnostics from every installer path are collected in a single run while still
-failing the job if any step fails.
+failing the job if any step fails. A failure isolated to `M3` or `W3` points to
+a River desktop artifact or `freenet.org` manifest issue rather than
+`freenet-core`.
 
 Run it before cutting a release to confirm the live public install paths and
 hosted web installers are healthy, and again right after a release publishes to

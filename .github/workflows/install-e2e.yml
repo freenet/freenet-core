@@ -26,7 +26,7 @@ on:
   workflow_dispatch:
     inputs:
       freenet_release_tag:
-        description: 'Freenet release tag to verify (e.g. v0.2.174, or "latest")'
+        description: 'Freenet release tag to verify (e.g. v0.2.174 [v0.2.172+], or "latest")'
         required: false
         type: string
         default: "latest"
@@ -83,8 +83,17 @@ jobs:
           if [ "$FREENET_RELEASE_TAG" = "latest" ]; then
             effective_url=$(curl "${CURL_OPTS[@]}" -I -o /dev/null -w '%{url_effective}' \
               "https://github.com/freenet/freenet-core/releases/latest")
-            RESOLVED_TAG="${effective_url##*/}"
-            RESOLVED_TAG="${RESOLVED_TAG%%[?#]*}"
+            clean_url="${effective_url%%[?#]*}"
+            clean_url="${clean_url%/}"
+            case "$clean_url" in
+              https://github.com/freenet/freenet-core/releases/tag/*)
+                RESOLVED_TAG="${clean_url#https://github.com/freenet/freenet-core/releases/tag/}"
+                ;;
+              *)
+                echo "::error::Unexpected redirect URL for latest release: $effective_url"
+                exit 1
+                ;;
+            esac
             echo "Resolved latest Freenet release tag via redirect: $RESOLVED_TAG"
           else
             RESOLVED_TAG="$FREENET_RELEASE_TAG"
@@ -148,8 +157,20 @@ jobs:
           echo "actual=$actual"
           test "$expected" = "$actual"
 
-          echo "=== Stapler validation on Freenet.dmg ==="
+          echo "=== Stapler, codesign, and Gatekeeper validation on Freenet.dmg ==="
           xcrun stapler validate Freenet.dmg
+          codesign --verify --strict --verbose=2 Freenet.dmg
+          dmg_cs_rc=0
+          dmg_cs_info=$(codesign --display --verbose=4 Freenet.dmg 2>&1) || dmg_cs_rc=$?
+          printf '%s\n' "$dmg_cs_info"
+          [ "$dmg_cs_rc" -eq 0 ]
+          grep -qxF "TeamIdentifier=${APPLE_TEAM_ID}" <<< "$dmg_cs_info"
+          grep -qxF "Authority=${APPLE_SIGNING_AUTHORITY}" <<< "$dmg_cs_info"
+          dmg_spctl_rc=0
+          dmg_spctl_out=$(spctl --assess --type open --context context:primary-signature --verbose=4 Freenet.dmg 2>&1) || dmg_spctl_rc=$?
+          printf '%s\n' "$dmg_spctl_out"
+          [ "$dmg_spctl_rc" -eq 0 ]
+          grep -qxF "source=Notarized Developer ID" <<< "$dmg_spctl_out"
 
           echo "=== Mounting Freenet.dmg ==="
           MOUNT_DIR="$WORK/mnt"
@@ -166,14 +187,18 @@ jobs:
           echo "=== Checking stapler, codesign identity, and Gatekeeper (spctl) on Freenet.app ==="
           xcrun stapler validate "$MOUNT_DIR/Freenet.app"
           codesign --verify --deep --strict --verbose=2 "$MOUNT_DIR/Freenet.app"
-          cs_info=$(codesign --display --verbose=4 "$MOUNT_DIR/Freenet.app" 2>&1)
+          cs_rc=0
+          cs_info=$(codesign --display --verbose=4 "$MOUNT_DIR/Freenet.app" 2>&1) || cs_rc=$?
           printf '%s\n' "$cs_info"
+          [ "$cs_rc" -eq 0 ]
           grep -qxF "TeamIdentifier=${APPLE_TEAM_ID}" <<< "$cs_info"
           grep -qxF "Authority=${APPLE_SIGNING_AUTHORITY}" <<< "$cs_info"
           grep -qE '^CodeDirectory .*flags=.*\(runtime\)' <<< "$cs_info"
 
-          spctl_out=$(spctl --assess --type execute --verbose=4 "$MOUNT_DIR/Freenet.app" 2>&1)
+          spctl_rc=0
+          spctl_out=$(spctl --assess --type execute --verbose=4 "$MOUNT_DIR/Freenet.app" 2>&1) || spctl_rc=$?
           printf '%s\n' "$spctl_out"
+          [ "$spctl_rc" -eq 0 ]
           grep -qxF "source=Notarized Developer ID" <<< "$spctl_out"
 
           echo "=== Copying Freenet.app to clean Applications dir ==="
@@ -188,23 +213,25 @@ jobs:
               echo "::error::Missing expected executable ${bin_name} inside Freenet.app"
               exit 1
             fi
-            arch_info=$(file "$bin_path")
-            printf '%s\n' "$arch_info"
-            grep -q 'x86_64' <<< "$arch_info"
-            grep -q 'arm64' <<< "$arch_info"
+            archs=$(lipo -archs "$bin_path")
+            echo "${bin_name} archs: ${archs}"
+            grep -qw 'x86_64' <<< "$archs"
+            grep -qw 'arm64' <<< "$archs"
           done
 
           echo "=== Verifying hybrid signature set (.sigset) with shipped freenet-bin ==="
           "$APP_DIR/Freenet.app/Contents/MacOS/freenet-bin" verify-release "$WORK" --expect release
 
           freenet_ver_out=$("$APP_DIR/Freenet.app/Contents/MacOS/freenet-bin" --version)
-          echo "$freenet_ver_out"
-          reported_ver=$(printf '%s\n' "$freenet_ver_out" | awk '{print $2}' | sed 's/^v//; s/+.*//')
+          printf '%s\n' "$freenet_ver_out"
+          reported_ver=$(printf '%s\n' "$freenet_ver_out" | sed -n 's/^Freenet version: v*\([^[:space:]]*\).*/\1/p' | head -n1 | sed 's/+.*//')
           if [ "$reported_ver" != "$EXPECTED_VER_BASE" ]; then
             echo "::error::freenet-bin --version mismatch: expected ${EXPECTED_VER_BASE}, got '${reported_ver}' (raw: ${freenet_ver_out})"
             exit 1
           fi
-          "$APP_DIR/Freenet.app/Contents/MacOS/fdev" --version
+          fdev_ver_out=$("$APP_DIR/Freenet.app/Contents/MacOS/fdev" --version)
+          printf '%s\n' "$fdev_ver_out"
+          grep -qE '^Freenet Development Tool [0-9]+\.[0-9]+\.[0-9]+' <<< "$fdev_ver_out"
 
       - name: M1b - Cold start Freenet from Freenet.app, connect, fetch River, restart
         shell: bash
@@ -347,6 +374,12 @@ jobs:
           }
 
           start_and_check 1
+          isolated_count=$(find "$FRESH_HOME" -type f | wc -l | tr -d '[:space:]')
+          if [ "$isolated_count" -eq 0 ]; then
+            echo "::error::Expected isolated HOME ($FRESH_HOME) to contain node state after run 1"
+            exit 1
+          fi
+          echo "Verified isolated HOME populated (${isolated_count} files)"
           sleep 1
           start_and_check 2
 
@@ -397,8 +430,8 @@ jobs:
 
           t0=$(python3 -c 'import time; print(time.time())')
           curl --proto '=https' --tlsv1.2 -fsSL --retry 3 --retry-all-errors --connect-timeout 15 --max-time 180 \
-            https://freenet.org/install.sh \
-            | HOME="$SH_HOME" SHELL=/bin/zsh FREENET_NO_SERVICE=1 sh 2>&1 \
+            -o "$SH_HOME/install.sh" https://freenet.org/install.sh
+          HOME="$SH_HOME" SHELL=/bin/zsh FREENET_NO_SERVICE=1 sh < "$SH_HOME/install.sh" 2>&1 \
             | tee "$SH_HOME/install.log"
           t1=$(python3 -c 'import time; print(time.time())')
           python3 -c 'import sys; print(f"TIMING mac_install_sh_s={round(float(sys.argv[2])-float(sys.argv[1]), 2)}")' "$t0" "$t1"
@@ -409,9 +442,15 @@ jobs:
           fi
 
           installed_ver=$("$SH_HOME/.local/bin/freenet" --version)
-          echo "$installed_ver"
-          "$SH_HOME/.local/bin/fdev" --version
-          reported_ver=$(printf '%s\n' "$installed_ver" | awk '{print $2}' | sed 's/^v//; s/+.*//')
+          printf '%s\n' "$installed_ver"
+          fdev_ver=$("$SH_HOME/.local/bin/fdev" --version)
+          printf '%s\n' "$fdev_ver"
+          grep -qE '^Freenet Development Tool [0-9]+\.[0-9]+\.[0-9]+' <<< "$fdev_ver"
+          reported_ver=$(printf '%s\n' "$installed_ver" | sed -n 's/^Freenet version: v*\([^[:space:]]*\).*/\1/p' | head -n1 | sed 's/+.*//')
+          if ! [[ "$reported_ver" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]]; then
+            echo "::error::Could not parse semver from freenet --version output: ${installed_ver}"
+            exit 1
+          fi
           if [ -n "$EXPECTED_VER_BASE" ] && [ "$reported_ver" != "$EXPECTED_VER_BASE" ]; then
             echo "::error::Expected installed freenet version ${EXPECTED_VER_BASE}, got '${reported_ver}' (raw: ${installed_ver})"
             exit 1
@@ -456,6 +495,19 @@ jobs:
           test "$expected" = "$actual"
 
           xcrun stapler validate "River-${VER}.dmg"
+          codesign --verify --strict --verbose=2 "River-${VER}.dmg"
+          dmg_cs_rc=0
+          dmg_cs_info=$(codesign --display --verbose=4 "River-${VER}.dmg" 2>&1) || dmg_cs_rc=$?
+          printf '%s\n' "$dmg_cs_info"
+          [ "$dmg_cs_rc" -eq 0 ]
+          grep -qxF "TeamIdentifier=${APPLE_TEAM_ID}" <<< "$dmg_cs_info"
+          grep -qxF "Authority=${APPLE_SIGNING_AUTHORITY}" <<< "$dmg_cs_info"
+          dmg_spctl_rc=0
+          dmg_spctl_out=$(spctl --assess --type open --context context:primary-signature --verbose=4 "River-${VER}.dmg" 2>&1) || dmg_spctl_rc=$?
+          printf '%s\n' "$dmg_spctl_out"
+          [ "$dmg_spctl_rc" -eq 0 ]
+          grep -qxF "source=Notarized Developer ID" <<< "$dmg_spctl_out"
+
           MOUNT_DIR="$WORK/mnt"
           mkdir -p "$MOUNT_DIR"
           hdiutil attach "River-${VER}.dmg" -nobrowse -noautoopen -readonly -mountpoint "$MOUNT_DIR"
@@ -469,14 +521,18 @@ jobs:
 
           xcrun stapler validate "$MOUNT_DIR/River.app"
           codesign --verify --deep --strict --verbose=2 "$MOUNT_DIR/River.app"
-          cs_info=$(codesign --display --verbose=4 "$MOUNT_DIR/River.app" 2>&1)
+          cs_rc=0
+          cs_info=$(codesign --display --verbose=4 "$MOUNT_DIR/River.app" 2>&1) || cs_rc=$?
           printf '%s\n' "$cs_info"
+          [ "$cs_rc" -eq 0 ]
           grep -qxF "TeamIdentifier=${APPLE_TEAM_ID}" <<< "$cs_info"
           grep -qxF "Authority=${APPLE_SIGNING_AUTHORITY}" <<< "$cs_info"
           grep -qE '^CodeDirectory .*flags=.*\(runtime\)' <<< "$cs_info"
 
-          spctl_out=$(spctl --assess --type execute --verbose=4 "$MOUNT_DIR/River.app" 2>&1)
+          spctl_rc=0
+          spctl_out=$(spctl --assess --type execute --verbose=4 "$MOUNT_DIR/River.app" 2>&1) || spctl_rc=$?
           printf '%s\n' "$spctl_out"
+          [ "$spctl_rc" -eq 0 ]
           grep -qxF "source=Notarized Developer ID" <<< "$spctl_out"
 
           river_ver_out=$("$MOUNT_DIR/River.app/Contents/MacOS/river" --version)
@@ -515,7 +571,11 @@ jobs:
             param([string]$Uri, [string]$OutFile)
             for ($attempt = 1; $attempt -le 3; $attempt++) {
               try {
-                Invoke-WebRequest -Uri $Uri -OutFile $OutFile -TimeoutSec 180
+                $resp = Invoke-WebRequest -Uri $Uri -OutFile $OutFile -TimeoutSec 180 -PassThru
+                $finalUri = $resp.BaseResponse.RequestMessage.RequestUri
+                if ($finalUri -and $finalUri.Scheme -ne "https") {
+                  throw "Refusing non-HTTPS redirect target for ${Uri}: $finalUri"
+                }
                 return
               } catch {
                 if ($attempt -eq 3) { throw }
@@ -539,7 +599,7 @@ jobs:
                   if (-not $loc) { throw "Missing Location header on $latestUrl" }
                   $resolved = ([System.Uri]::new([System.Uri]$latestUrl, $loc)).AbsoluteUri
                   $clean = ($resolved -split '[?#]')[0].TrimEnd('/')
-                  if ($clean -notmatch '/releases/tag/([^/]+)$') {
+                  if ($clean -cnotmatch '^https://github\.com/freenet/freenet-core/releases/tag/([^/]+)\z') {
                     throw "Unexpected redirect URL: $resolved"
                   }
                   return $Matches[1]
@@ -579,7 +639,8 @@ jobs:
             Write-Host "$Label Authenticode: Status=$($sig.Status) Subject=$($sig.SignerCertificate.Subject) Timestamper=$($null -ne $sig.TimeStamperCertificate)"
             if ($sig.Status -ne "Valid") { throw "$Label Authenticode status not Valid: $($sig.Status)" }
             if (-not $sig.TimeStamperCertificate) { throw "$Label Authenticode missing RFC3161 timestamp" }
-            if ($sig.SignerCertificate.Subject -notmatch '(^|,\s*)CN=Freenet Project Inc(,|$)') {
+            $rdns = @($sig.SignerCertificate.SubjectName.Format($true) -split "`r?`n" | ForEach-Object { $_.Trim() })
+            if (-not ($rdns -ccontains 'CN=Freenet Project Inc') -or -not ($rdns -ccontains 'O=Freenet Project Inc')) {
               throw "$Label unexpected signer: $($sig.SignerCertificate.Subject)"
             }
           }
@@ -623,7 +684,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "OpenSSL Ed25519 verification failed for SHA256SUMS.txt.sig" }
 
           $actual = (Get-FileHash -Path "freenet.exe" -Algorithm SHA256).Hash.ToLower()
-          $hashMatches = @(Get-Content "SHA256SUMS.txt" | Where-Object { $_ -match '^\S+\s+\*?freenet\.exe$' } | ForEach-Object { ($_ -split '\s+')[0].ToLower() })
+          $hashMatches = @(Get-Content "SHA256SUMS.txt" | Where-Object { $_ -cmatch '^\S+\s+\*?freenet\.exe$' } | ForEach-Object { ($_ -split '\s+')[0].ToLower() })
           if ($hashMatches.Count -ne 1 -or $hashMatches[0] -notmatch '^[0-9a-f]{64}$') {
             throw "Expected exactly 1 valid SHA-256 hash for freenet.exe in SHA256SUMS.txt, found $($hashMatches.Count)"
           }
@@ -641,7 +702,10 @@ jobs:
           $verOut = (& "$work\freenet.exe" --version | Out-String).Trim()
           if ($LASTEXITCODE -ne 0) { throw "freenet.exe --version failed with exit code $LASTEXITCODE" }
           Write-Host $verOut
-          $reportedVer = (($verOut -split '\s+')[1] -replace '^v', '' -split '\+')[0]
+          if ($verOut -notmatch '(?m)^Freenet version:\s*v?([^\s+]+)') {
+            throw "Could not parse Freenet version from freenet.exe --version output: $verOut"
+          }
+          $reportedVer = $Matches[1]
           if ($reportedVer -ne $expectedVerBase) {
             throw "freenet.exe --version mismatch: expected $expectedVerBase, got '$reportedVer' (raw: $verOut)"
           }
@@ -658,7 +722,7 @@ jobs:
             $outLog = Join-Path $work "node_${runId}_out.log"
             $errLog = Join-Path $work "node_${runId}_err.log"
             $proc = Start-Process -FilePath "$work\freenet.exe" `
-              -ArgumentList @("network", "--data-dir", $freshData, "--config-dir", $freshConfig, "--disable-auto-update") `
+              -ArgumentList @("network", "--data-dir", "`"$freshData`"", "--config-dir", "`"$freshConfig`"", "--disable-auto-update") `
               -NoNewWindow -PassThru -RedirectStandardOutput $outLog -RedirectStandardError $errLog
             $failed = $false
             try {
@@ -717,11 +781,12 @@ jobs:
                     break
                   }
                   $lastRiverErr = "HTTP $($r.StatusCode), length $($r.Content.Length)"
+                  Write-Host "River fetch attempt $attempt returned $lastRiverErr on run ${runId}"
                 } catch {
                   $lastRiverErr = "$_"
-                  Write-Host "River fetch attempt $attempt failed on run ${runId}: $lastRiverErr; retrying..."
-                  Start-Sleep -Seconds 3
+                  Write-Host "River fetch attempt $attempt failed on run ${runId}: $lastRiverErr"
                 }
+                if ($attempt -lt 3) { Start-Sleep -Seconds 3 }
               }
               if (-not $riverOk) { throw "River web contract fetch failed on run ${runId}: $lastRiverErr" }
               return $peerId
@@ -792,7 +857,11 @@ jobs:
           $ps1Path = Join-Path $env:RUNNER_TEMP "freenet-install.ps1"
           for ($attempt = 1; $attempt -le 3; $attempt++) {
             try {
-              Invoke-WebRequest -Uri "https://freenet.org/install.ps1" -OutFile $ps1Path -TimeoutSec 60
+              $resp = Invoke-WebRequest -Uri "https://freenet.org/install.ps1" -OutFile $ps1Path -TimeoutSec 60 -PassThru
+              $finalUri = $resp.BaseResponse.RequestMessage.RequestUri
+              if ($finalUri -and $finalUri.Scheme -ne "https") {
+                throw "Refusing non-HTTPS redirect target for install.ps1: $finalUri"
+              }
               break
             } catch {
               if ($attempt -eq 3) { throw }
@@ -801,8 +870,10 @@ jobs:
             }
           }
 
+          # Execute install.ps1 under stock Windows PowerShell 5.1 (powershell.exe),
+          # which is the built-in shell where Windows 10/11 users run `irm ... | iex`.
           $sw = [System.Diagnostics.Stopwatch]::StartNew()
-          $installLines = @(& pwsh -NoProfile -File $ps1Path 2>&1)
+          $installLines = @(& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $ps1Path 2>&1)
           $installRc = $LASTEXITCODE
           $installLines | Out-Host
           $installLog = ($installLines | Out-String)
@@ -818,7 +889,10 @@ jobs:
           $verOut = (& "$installDir\freenet.exe" --version | Out-String).Trim()
           if ($LASTEXITCODE -ne 0) { throw "freenet.exe --version failed with exit code $LASTEXITCODE" }
           Write-Host $verOut
-          $reportedVer = (($verOut -split '\s+')[1] -replace '^v', '' -split '\+')[0]
+          if ($verOut -notmatch '(?m)^Freenet version:\s*v?([^\s+]+)') {
+            throw "Could not parse Freenet version from freenet.exe --version output: $verOut"
+          }
+          $reportedVer = $Matches[1]
           if ($expectedVerBase -and $reportedVer -ne $expectedVerBase) {
             throw "Expected installed freenet version $expectedVerBase, got '$reportedVer' (raw: $verOut)"
           }
@@ -827,11 +901,16 @@ jobs:
           }
           $parsedVer = [version]$Matches[1]
 
-          & "$installDir\fdev.exe" --version
+          $fdevVerOut = (& "$installDir\fdev.exe" --version | Out-String).Trim()
           if ($LASTEXITCODE -ne 0) { throw "fdev.exe --version failed with exit code $LASTEXITCODE" }
+          Write-Host $fdevVerOut
+          if ($fdevVerOut -notmatch '^Freenet Development Tool [0-9]+\.[0-9]+\.[0-9]+') {
+            throw "Unexpected fdev.exe --version output: $fdevVerOut"
+          }
 
           Write-Host "=== Testing freenet.exe service install / status / uninstall ==="
           $runKeyPath = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"
+          $expectedRunVal = "`"$installDir\freenet.exe`" service run-wrapper"
           & "$installDir\freenet.exe" service install
           if ($LASTEXITCODE -ne 0) { throw "freenet.exe service install failed with exit code $LASTEXITCODE" }
 
@@ -839,8 +918,8 @@ jobs:
           try {
             $runVal = (Get-ItemProperty -Path $runKeyPath -Name "Freenet" -ErrorAction Stop).Freenet
             Write-Host "HKCU Run entry after install: $runVal"
-            if ($runVal -notlike "*$installDir\freenet.exe*") {
-              throw "HKCU Run Freenet entry does not point to ${installDir}\freenet.exe: $runVal"
+            if ($runVal -ine $expectedRunVal) {
+              throw "HKCU Run Freenet entry mismatch: expected '$expectedRunVal', got '$runVal'"
             }
 
             $statusOut = (& "$installDir\freenet.exe" service status 2>&1 | Out-String).Trim()
@@ -866,7 +945,7 @@ jobs:
             $tryFailed = $true
             throw
           } finally {
-            & "$installDir\freenet.exe" service uninstall
+            & "$installDir\freenet.exe" service uninstall --keep-data
             $uninstallRc = $LASTEXITCODE
             if ($uninstallRc -ne 0) {
               if ($tryFailed) {
@@ -882,10 +961,17 @@ jobs:
             throw "HKCU Run Freenet entry still present after service uninstall: $($postProp.Freenet)"
           }
           $postStatusOut = (& "$installDir\freenet.exe" service status 2>&1 | Out-String).Trim()
-          Write-Host "service status after uninstall (exit $LASTEXITCODE): $postStatusOut"
+          $postStatusCode = $LASTEXITCODE
+          Write-Host "service status after uninstall (exit $postStatusCode): $postStatusOut"
+          if ($postStatusCode -ne 3) {
+            throw "Expected service status exit code 3 after uninstall, got $postStatusCode"
+          }
           if ($postStatusOut -notmatch 'Freenet autostart is not registered\.') {
             throw "service status after uninstall did not report unregistered: $postStatusOut"
           }
+          # Reset $LASTEXITCODE so GitHub Actions' pwsh runner epilogue does not
+          # exit with the expected code 3 from the final unregistered status check.
+          $global:LASTEXITCODE = 0
 
       - name: W3 - Verify River desktop artifacts on Windows
         if: ${{ !cancelled() }}
@@ -901,7 +987,11 @@ jobs:
             param([string]$Uri, [string]$OutFile)
             for ($attempt = 1; $attempt -le 3; $attempt++) {
               try {
-                Invoke-WebRequest -Uri $Uri -OutFile $OutFile -TimeoutSec 180
+                $resp = Invoke-WebRequest -Uri $Uri -OutFile $OutFile -TimeoutSec 180 -PassThru
+                $finalUri = $resp.BaseResponse.RequestMessage.RequestUri
+                if ($finalUri -and $finalUri.Scheme -ne "https") {
+                  throw "Refusing non-HTTPS redirect target for ${Uri}: $finalUri"
+                }
                 return
               } catch {
                 if ($attempt -eq 3) { throw }
@@ -917,7 +1007,8 @@ jobs:
             Write-Host "$Label Authenticode: Status=$($sig.Status) Subject=$($sig.SignerCertificate.Subject) Timestamper=$($null -ne $sig.TimeStamperCertificate)"
             if ($sig.Status -ne "Valid") { throw "$Label Authenticode status not Valid: $($sig.Status)" }
             if (-not $sig.TimeStamperCertificate) { throw "$Label Authenticode missing RFC3161 timestamp" }
-            if ($sig.SignerCertificate.Subject -notmatch '(^|,\s*)CN=Freenet Project Inc(,|$)') {
+            $rdns = @($sig.SignerCertificate.SubjectName.Format($true) -split "`r?`n" | ForEach-Object { $_.Trim() })
+            if (-not ($rdns -ccontains 'CN=Freenet Project Inc') -or -not ($rdns -ccontains 'O=Freenet Project Inc')) {
               throw "$Label unexpected signer: $($sig.SignerCertificate.Subject)"
             }
           }
@@ -950,7 +1041,7 @@ jobs:
 
           foreach ($fname in @("River-$ver-windows-x86_64.exe", "River-$ver-windows-x86_64.zip")) {
             $actual = (Get-FileHash -Path $fname -Algorithm SHA256).Hash.ToLower()
-            $hashMatches = @(Get-Content "SHA256SUMS.txt" | Where-Object { $_ -match "^\S+\s+\*?$([regex]::Escape($fname))$" } | ForEach-Object { ($_ -split '\s+')[0].ToLower() })
+            $hashMatches = @(Get-Content "SHA256SUMS.txt" | Where-Object { $_ -cmatch "^\S+\s+\*?$([regex]::Escape($fname))$" } | ForEach-Object { ($_ -split '\s+')[0].ToLower() })
             if ($hashMatches.Count -ne 1 -or $hashMatches[0] -notmatch '^[0-9a-f]{64}$') {
               throw "Expected exactly 1 valid SHA-256 hash for $fname in SHA256SUMS.txt, found $($hashMatches.Count)"
             }
@@ -965,29 +1056,36 @@ jobs:
           Assert-AuthenticodeFreenet -Path (Join-Path $work "River-$ver-windows-x86_64.exe") -Label "River installer"
 
           Expand-Archive -Path "River-$ver-windows-x86_64.zip" -DestinationPath "river-zip" -Force
-          $zipFiles = @(Get-ChildItem -Path "river-zip" -File -Recurse)
-          $unexpectedBinaries = @($zipFiles | Where-Object {
-            $_.Name -ne "river.exe" -and $_.Extension -in @(".exe", ".dll", ".bat", ".cmd", ".ps1", ".com", ".scr")
+          $zipFiles = @(Get-ChildItem -Path "river-zip" -File -Force -Recurse)
+          $unexpectedFiles = @($zipFiles | Where-Object {
+            $_.Name -ine "river.exe" -and $_.Extension -notin @(".txt", ".md")
           })
-          if ($unexpectedBinaries.Count -gt 0) {
-            throw "Unexpected executable/DLL files in River zip: $($unexpectedBinaries.FullName -join ', ')"
+          if ($unexpectedFiles.Count -gt 0) {
+            throw "Unexpected files in River zip (only river.exe and .txt/.md docs allowed): $($unexpectedFiles.FullName -join ', ')"
           }
-          $riverExe = $zipFiles | Where-Object { $_.Name -eq "river.exe" } | Select-Object -First 1
-          if (-not $riverExe) { throw "river.exe not found in zip" }
+          $riverExes = @($zipFiles | Where-Object { $_.Name -ieq "river.exe" })
+          if ($riverExes.Count -ne 1) {
+            throw "Expected exactly 1 river.exe in zip, found $($riverExes.Count)"
+          }
+          $riverExe = $riverExes[0]
           Assert-AuthenticodeFreenet -Path $riverExe.FullName -Label "river.exe"
 
           # Copy only the Authenticode-verified river.exe into a clean directory
           # before invoking it (avoids DLL sideloading from extracted archives),
-          # and run via Start-Process -Wait because GUI-subsystem binaries do not
-          # populate $LASTEXITCODE when invoked directly with '&' in PowerShell.
+          # and run via Start-Process with a bounded WaitForExit because
+          # GUI-subsystem binaries do not populate $LASTEXITCODE under '&'.
           $isolatedDir = Join-Path $work "river-isolated"
           New-Item -ItemType Directory -Path $isolatedDir -Force | Out-Null
           $isolatedRiver = Join-Path $isolatedDir "river.exe"
           Copy-Item -LiteralPath $riverExe.FullName -Destination $isolatedRiver -Force
           $verStdout = Join-Path $work "river_ver_out.txt"
           $verStderr = Join-Path $work "river_ver_err.txt"
-          $p = Start-Process -FilePath $isolatedRiver -ArgumentList "--version" -NoNewWindow -Wait -PassThru `
+          $p = Start-Process -FilePath $isolatedRiver -ArgumentList "--version" -NoNewWindow -PassThru `
             -RedirectStandardOutput $verStdout -RedirectStandardError $verStderr
+          if (-not $p.WaitForExit(30000)) {
+            Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+            throw "river.exe --version timed out after 30s"
+          }
           $riverVerOut = (Get-Content $verStdout -Raw -ErrorAction SilentlyContinue)
           if ($riverVerOut) { $riverVerOut = $riverVerOut.Trim() }
           Write-Host "river.exe --version (exit $($p.ExitCode)): $riverVerOut"
