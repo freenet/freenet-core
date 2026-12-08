@@ -4662,6 +4662,24 @@ impl HostingManager {
 
         let total_loaded = loaded + migrated;
         self.hold_restored_state(&mut cache);
+        let restored_bytes = cache.current_bytes();
+        drop(cache);
+
+        // If migration restored rows that lacked HOSTING_METADATA_TABLE
+        // entries when ReDb::new ran (for example after a crash between
+        // synchronous metadata removal and async STATE_TABLE deletion), raise
+        // any lowered compaction-marker held baseline back up to `restored_bytes`
+        // so future evictions of these rows still lift the marker (#5853).
+        if migrated > 0 {
+            if let Err(e) = storage.raise_compaction_marker_held_bytes(restored_bytes) {
+                tracing::warn!(
+                    error = %e,
+                    migrated_legacy = migrated,
+                    restored_bytes,
+                    "Failed to raise compaction marker held baseline after migrating state"
+                );
+            }
+        }
 
         if migrated > 0 || migration_failures > 0 {
             tracing::info!(
@@ -4669,13 +4687,13 @@ impl HostingManager {
                 migrated_legacy = migrated,
                 migration_failures = migration_failures,
                 total_contracts = total_loaded,
-                total_bytes = cache.current_bytes(),
+                total_bytes = restored_bytes,
                 "Loaded hosting cache from storage (with legacy migration)"
             );
         } else {
             tracing::info!(
                 loaded_contracts = total_loaded,
-                total_bytes = cache.current_bytes(),
+                total_bytes = restored_bytes,
                 "Loaded hosting cache from storage"
             );
         }
@@ -7362,6 +7380,71 @@ mod tests {
             manager.phantom_in_use_count(),
             0,
             "client-subscription-only phantoms are out of scope for this gauge"
+        );
+    }
+
+    /// Regression for #5853 startup ordering: if a node crashed between
+    /// synchronous `HOSTING_METADATA_TABLE` removal and async `STATE_TABLE`
+    /// deletion, `ReDb::new` may have refreshed `settled_held_bytes` down to
+    /// the remaining metadata sum on `NotWorthwhile` before `load_from_storage`
+    /// resurrected those rows. Migrating them back must raise the marker's
+    /// held baseline so later real eviction still lifts the marker.
+    #[cfg(feature = "redb")]
+    #[tokio::test]
+    async fn load_from_storage_raises_compaction_marker_held_bytes_when_migrating() {
+        use freenet_stdlib::prelude::WrappedState;
+
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let storage = crate::contract::storages::ReDb::new(temp_dir.path())
+            .await
+            .unwrap();
+
+        let kept = make_contract_key(90);
+        let resurrected = make_contract_key(91);
+
+        // `kept` has both state and metadata (500 bytes).
+        storage
+            .store_state_sync(&kept, WrappedState::new(vec![0x11; 500]))
+            .unwrap();
+        storage
+            .store_hosting_metadata(
+                &kept,
+                crate::contract::storages::HostingMetadata::new(
+                    1_700_000_000_000,
+                    1,
+                    500,
+                    **kept.code_hash(),
+                    false,
+                ),
+            )
+            .unwrap();
+
+        // `resurrected` still has state (1500 bytes) but lost its metadata row
+        // before a crash.
+        storage
+            .store_state_sync(&resurrected, WrappedState::new(vec![0x22; 1500]))
+            .unwrap();
+
+        // Simulate `ReDb::new` having refreshed the marker down to 500 bytes.
+        storage.test_set_compaction_marker(20_000, Some(500));
+
+        let manager = HostingManager::new(DEFAULT_HOSTING_BUDGET_BYTES);
+        let loaded = manager
+            .load_from_storage(&storage, |id| {
+                if *id == *resurrected.id() {
+                    Some(*resurrected.code_hash())
+                } else if *id == *kept.id() {
+                    Some(*kept.code_hash())
+                } else {
+                    None
+                }
+            })
+            .unwrap();
+        assert_eq!(loaded, 2);
+        assert_eq!(
+            storage.test_compaction_marker_held_bytes(),
+            Some(2_000),
+            "migrating resurrected rows must raise settled_held_bytes to restored total"
         );
     }
 
