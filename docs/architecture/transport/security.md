@@ -58,7 +58,7 @@ Alice                                                Bob
 
 ✅ **Authentication**
 - AEAD tags on every packet (128-bit)
-- Intro packets prove possession of private key
+- Intro packets decrypt only under the recipient's private key; a non-contributory X25519 shared secret is refused (RFC 7748 section 6.1)
 - Failed authentication → packet dropped
 
 ✅ **Integrity**
