@@ -11093,11 +11093,15 @@ mod tests {
     /// simulation's own rings, so other tests in the process cannot add to
     /// them.
     ///
-    /// The code is the minimal 8-byte module, so every `FetchCode` is
-    /// answered inline and never budgeted. A relay answering one from its own
-    /// code fetch, including by piping the code stream, is covered by
-    /// `fetch_code_miss_is_answered_from_the_relay_s_own_code_fetch` and
-    /// `relay_code_hash_pipe_without_code_and_failure_paths`.
+    /// The code module is padded to 256 KiB, so the holder streams it in reply
+    /// to `FetchCode` and it takes about 5 s to cross a hop. The relay's own
+    /// code fetch is therefore still arriving when the requester, a moment
+    /// behind it on the body, asks the relay for the code, and the relay
+    /// answers by piping a fork of its incoming code stream
+    /// (`get::piped_code`). The test requires that this happened
+    /// (`code_served_stream`), through real transport. With a small module
+    /// the relay's fetch finishes first and the requester is served from the
+    /// relay's code cache instead, which this assertion would not see.
     #[test]
     fn large_get_body_outlasting_relay_deadline_succeeds_through_relays_6606() {
         use crate::simulation::FaultConfig;
@@ -11139,10 +11143,30 @@ mod tests {
         // only for such code (`relay_send_found`), and the arbitrary bytes of
         // `create_test_contract` would make every hop use the legacy
         // `ResponseStreaming`, which relays already piped before #6606.
+        // A custom section (not a debug one) pads the module to 256 KiB, so
+        // it is streamed and its transfer outlasts the requester's lag behind
+        // the relay.
+        const PAD: usize = 256 * 1024;
+        let mut module = vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
+        let name = b"pad";
+        let section_len = 1 + name.len() + PAD;
+        module.push(0x00);
+        let mut n = section_len;
+        loop {
+            let byte = (n & 0x7f) as u8;
+            n >>= 7;
+            if n == 0 {
+                module.push(byte);
+                break;
+            }
+            module.push(byte | 0x80);
+        }
+        module.push(name.len() as u8);
+        module.extend_from_slice(name);
+        module.extend(std::iter::repeat_n(0xA5u8, PAD));
+        assert!(crate::contract::wasm_is_valid_without_debug_sections(&module).is_ok());
         let contract = ContractContainer::Wasm(ContractWasmAPIVersion::V1(WrappedContract::new(
-            Arc::new(ContractCode::from(vec![
-                0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
-            ])),
+            Arc::new(ContractCode::from(module)),
             Parameters::from(vec![0xB6]),
         )));
         let key = contract.key();
@@ -11185,6 +11209,20 @@ mod tests {
         };
         let received = count(|c| c.received.load(std::sync::atomic::Ordering::Relaxed));
         let piped = count(|c| c.piped.load(std::sync::atomic::Ordering::Relaxed));
+        let piping_relays = result
+            .node_rings
+            .values()
+            .filter(|ring| {
+                ring.relay_code_hash_streams
+                    .piped
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                    > 0
+            })
+            .count();
+        let code_served_stream = count(|c| {
+            c.code_served_stream
+                .load(std::sync::atomic::Ordering::Relaxed)
+        });
         let got = result
             .node_storages
             .get(&requester)
@@ -11202,6 +11240,11 @@ mod tests {
         assert!(
             piped > 0,
             "the relays must have piped the body, not assembled it"
+        );
+        assert!(
+            code_served_stream > 0,
+            "a relay must have served its upstream a fork of its own code stream \
+             (piping relays: {piping_relays}, received: {received}, piped: {piped})"
         );
     }
 }

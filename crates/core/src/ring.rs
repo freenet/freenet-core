@@ -14009,4 +14009,8 @@ pub(crate) mod candidate_log_wiring_tests {
 pub(crate) struct RelayCodeHashStreamCounts {
     pub(crate) received: std::sync::atomic::AtomicU64,
     pub(crate) piped: std::sync::atomic::AtomicU64,
+    /// `FetchCode`s this node answered from its own code fetch for a body it
+    /// piped (`get::piped_code`), by the form of the code it had.
+    pub(crate) code_served_inline: std::sync::atomic::AtomicU64,
+    pub(crate) code_served_stream: std::sync::atomic::AtomicU64,
 }
