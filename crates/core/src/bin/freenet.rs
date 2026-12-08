@@ -2387,6 +2387,13 @@ fn freenet_main() -> anyhow::Result<()> {
             rt.block_on(commands::secrets_cmd::run(cfg))
         }
         Some(Command::Network { mut config }) => {
+            // #6700: record this process's version for the post-stop `freenet
+            // update` of the same systemd unit run, which is the binary ON DISK
+            // and so not this one once an install replaces it. Written first,
+            // before anything that can fail, so the record exists for as much
+            // of this process's life as possible. A no-op unless systemd
+            // started this process directly (see `should_record_running_node`).
+            commands::rollback::record_running_node(build_info::VERSION);
             config.mode = Some(OperationMode::Network);
             // `--disable-auto-update` placed BEFORE the subcommand lands in the
             // top-level `cli.config`, which this arm otherwise discards. Merge it
@@ -3529,6 +3536,27 @@ mod tests {
                 "`{arm}` must take the override from quic_ignore_crash_breaker_from"
             );
         }
+    }
+
+    /// #6700: the `network` arm, the one the systemd units start, records the
+    /// running version for its post-stop run, as its first statement. Without the call the post-stop
+    /// run never knows the stopped process's version, so a crash of a process
+    /// an install replaced is charged to the new version again. Line comments
+    /// are stripped first, so a commented-out call does not satisfy this.
+    #[test]
+    fn the_network_arm_records_the_running_version_for_the_post_stop_run() {
+        let src = strip_line_comments(include_str!("freenet.rs"));
+        let prod = production_region(&src);
+        let arm = braced_block(prod, "Some(Command::Network { mut config }) => {");
+        // The FIRST statement, not merely present: everything before it is time
+        // this process can crash without a record, and a crash then is counted
+        // against whatever version is installed.
+        assert!(
+            squeeze(arm).starts_with(&squeeze(
+                "commands::rollback::record_running_node(build_info::VERSION);"
+            )),
+            "record_running_node must be the first statement of the `network` arm (#6700)"
+        );
     }
 
     /// The subcommand's own value wins; the top-level one only fills a gap.
