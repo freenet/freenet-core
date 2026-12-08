@@ -4229,7 +4229,7 @@ mod driver_timing_tests {
             .await
             .expect("ProbeGatewayVersion emitted")
             .expect("channel open");
-        let _held_callback = match probe_ev {
+        let held_callback = match probe_ev {
             Either::Right(NodeEvent::ProbeGatewayVersion { callback, .. }) => callback,
             other => panic!("expected ProbeGatewayVersion, got {other:?}"),
         };
@@ -4240,6 +4240,10 @@ mod driver_timing_tests {
         .await
         .expect("DropProbeGatewayLink emitted after timeout")
         .expect("channel open");
+        assert!(
+            held_callback.is_closed(),
+            "probe receiver must already be closed before DropProbeGatewayLink is handled on timeout"
+        );
         let elapsed = start.elapsed();
         assert!(
             elapsed >= super::super::GATEWAY_VERSION_PROBE_TIMEOUT
@@ -4299,7 +4303,7 @@ mod driver_timing_tests {
             .await
             .expect("ProbeGatewayVersion emitted")
             .expect("channel open");
-        let _held_callback = match probe_ev {
+        let held_callback = match probe_ev {
             Either::Right(NodeEvent::ProbeGatewayVersion { callback, .. }) => callback,
             other => panic!("expected ProbeGatewayVersion, got {other:?}"),
         };
@@ -4307,6 +4311,10 @@ mod driver_timing_tests {
         assert!(
             probe_handle.await.is_err(),
             "aborted probe task must report cancellation"
+        );
+        assert!(
+            held_callback.is_closed(),
+            "probe receiver must be closed before cancellation DropProbeGatewayLink is handled"
         );
         let cancel_drop = tokio::time::timeout(Duration::from_secs(1), events.recv())
             .await

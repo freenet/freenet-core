@@ -9159,8 +9159,7 @@ fn test_gateway_version_probe_fires() {
         let logs = logs_handle.lock().await;
         // Count distinct Connect transactions, not raw events. Each CONNECT op
         // emits multiple log entries (sent/received/accepted) that share a Tx.
-        // Counting unique Tx values gives us the number of *operations*, which
-        // is what the probe code path actually generates.
+        // Counting unique Tx values gives us the number of *operations*.
         let mut seen = std::collections::HashSet::new();
         for log in logs.iter() {
             if log.kind.variant_name() == "Connect" {

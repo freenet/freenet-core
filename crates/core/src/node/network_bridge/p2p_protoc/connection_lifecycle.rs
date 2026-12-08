@@ -1408,6 +1408,10 @@ impl P2pConnManager {
                 return Ok(());
             }
             std::collections::hash_map::Entry::Vacant(entry) => {
+                // Defensive cleanup: a fresh dial can never inherit stale
+                // probe-only or coalesced-promotion flags from a prior dial.
+                state.probe_only_dials.remove(&peer_addr);
+                state.awaiting_promote.remove(&peer_addr);
                 let txs_entry = state.awaiting_connection_txs.entry(peer_addr).or_default();
                 txs_entry.push(tx);
                 tracing::debug!(
@@ -1726,6 +1730,8 @@ impl P2pConnManager {
                             requesters = beside;
                         }
                         state.awaiting_connection_txs.remove(&peer_addr);
+                        state.probe_only_dials.remove(&peer_addr);
+                        state.awaiting_promote.remove(&peer_addr);
                         if let Some(callbacks) = state.awaiting_connection.remove(&peer_addr) {
                             requesters.extend(
                                 callbacks
@@ -1856,6 +1862,8 @@ impl P2pConnManager {
                             }
                         }
                         state.awaiting_connection_txs.remove(&peer_addr);
+                        state.probe_only_dials.remove(&peer_addr);
+                        state.awaiting_promote.remove(&peer_addr);
                         let mut requesters: Vec<_> = state
                             .awaiting_connection
                             .remove(&peer_addr)
@@ -3534,7 +3542,16 @@ impl P2pConnManager {
         if let Some(ready) = broadcast_ready {
             self.handle_broadcast_ready_state(ready).await;
         }
-        if was_probe_only && !promote_to_ring && self.connections.contains_key(&peer_addr) {
+        if was_probe_only
+            && !promote_to_ring
+            && self.connections.contains_key(&peer_addr)
+            && !self
+                .bridge
+                .op_manager
+                .ring
+                .connection_manager
+                .has_connection_or_pending(peer_addr)
+        {
             if !any_callback_delivered {
                 // The version probe timed out or was cancelled while its dial
                 // was in flight and no other caller coalesced onto it; close

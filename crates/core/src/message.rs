@@ -969,10 +969,11 @@ pub(crate) enum NodeEvent {
         tx: Transaction,
         callback: tokio::sync::mpsc::Sender<ConnectResult>,
     },
-    /// Drop a non-ring gateway link opened for a periodic version probe (#6703),
-    /// unless the gateway is now in the ring, has a pending ring reservation, or
-    /// another caller is actively dialing or awaiting replies on it. `done` is
-    /// signalled either way.
+    /// Drop a non-ring gateway link opened exclusively by a periodic version
+    /// probe (#6703), unless another caller claimed or promoted it, the gateway
+    /// is now in the ring or has a pending ring reservation, a native upgrade
+    /// is held, or another caller is actively dialing or awaiting replies on
+    /// it. `done` is signalled either way.
     DropProbeGatewayLink {
         addr: SocketAddr,
         done: tokio::sync::mpsc::Sender<()>,

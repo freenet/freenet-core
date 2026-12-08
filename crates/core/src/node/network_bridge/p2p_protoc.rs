@@ -2754,6 +2754,7 @@ impl P2pConnManager {
                             const SEND_TIMEOUT: std::time::Duration =
                                 std::time::Duration::from_millis(500);
                             if let Some(peer_connection) = ctx.connections.get(&target_addr) {
+                                state.probe_only_links.remove(&target_addr);
                                 match tokio::time::timeout(
                                     SEND_TIMEOUT,
                                     peer_connection.sender.reserve(),
@@ -2834,6 +2835,7 @@ impl P2pConnManager {
                             const SEND_TIMEOUT: std::time::Duration =
                                 std::time::Duration::from_millis(500);
                             if let Some(peer_connection) = ctx.connections.get(&target_addr) {
+                                state.probe_only_links.remove(&target_addr);
                                 match tokio::time::timeout(
                                     SEND_TIMEOUT,
                                     peer_connection.sender.reserve(),

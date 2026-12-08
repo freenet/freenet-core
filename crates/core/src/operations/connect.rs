@@ -2987,13 +2987,14 @@ async fn drop_probe_gateway_link(
 /// Both QUIC-native (`Hello` exchange, via `report_peer_version()` /
 /// `signal_urgent_update()`, or `signal_version_mismatch()` on
 /// `VersionIncompatible`) and legacy UDP (`AckConnectionV2` via
-/// `report_peer_version()`, or `AckError` via `signal_version_mismatch()`)
-/// exchange version info during the transport handshake before any application
-/// message is sent. Probing at the transport layer skips `ConnectMsg::Request`
-/// (so unsaturated or lattice-active gateways never promote the prober into
-/// their ring) and closes the probe-only transient link as soon as the
-/// handshake finishes, freeing the gateway's transient slot in ~1 RTT over
-/// QUIC-native instead of holding it until the zombie sweep.
+/// `report_peer_version()`, or `SymmetricMessage::ack_error` via
+/// `signal_version_mismatch()`) exchange version info during the transport
+/// handshake before any application message is sent. Probing at the transport
+/// layer skips `ConnectMsg::Request` (so unsaturated or lattice-active gateways
+/// never promote the prober into their ring) and closes the probe-only
+/// transient link as soon as the handshake finishes, freeing the gateway's
+/// transient slot in ~1 RTT over QUIC-native instead of holding it until the
+/// zombie sweep.
 ///
 /// Called periodically from `Ring::connection_maintenance`. Skips dialing when
 /// the gateway is already connected or has a pending dial.
@@ -3011,6 +3012,15 @@ pub(crate) async fn gateway_version_probe(
         return Ok(());
     }
 
+    // Declare `cleanup` BEFORE `rx` so Rust's reverse-declaration drop order
+    // closes `rx` before `ProbeLinkCleanupGuard::drop` queues
+    // `DropProbeGatewayLink` on cancellation (#6703).
+    let mut cleanup = ProbeLinkCleanupGuard {
+        op_manager,
+        gateway_addr,
+        armed: false,
+    };
+
     let tx = Transaction::new::<ConnectMsg>();
     let (callback, mut rx) = tokio::sync::mpsc::channel(1);
     op_manager
@@ -3020,12 +3030,7 @@ pub(crate) async fn gateway_version_probe(
             callback,
         })
         .await?;
-
-    let mut cleanup = ProbeLinkCleanupGuard {
-        op_manager,
-        gateway_addr,
-        armed: true,
-    };
+    cleanup.armed = true;
 
     let connected_addr = match tokio::time::timeout(GATEWAY_VERSION_PROBE_TIMEOUT, rx.recv()).await
     {
@@ -3041,6 +3046,11 @@ pub(crate) async fn gateway_version_probe(
             Some(gateway_addr)
         }
     };
+    // Close `rx` BEFORE disarming and queuing `DropProbeGatewayLink` so an
+    // in-flight dial completing after timeout sees `callback.is_closed()` and
+    // tears down the probe-only connection immediately instead of delivering to
+    // an abandoned receiver (#6703).
+    drop(rx);
     cleanup.armed = false;
 
     if let Some(addr) = connected_addr {
