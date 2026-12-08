@@ -1103,6 +1103,9 @@ pub(crate) struct RouterSnapshotInfo {
     /// `None` until the ring's snapshot task populates them.
     pub stream_recv_aborts_inactivity_total: Option<u64>,
     pub stream_recv_aborts_cancelled_total: Option<u64>,
+    /// Receiver aborts for a stream below its minimum progress rate; recorded
+    /// in transport `StreamHandle::assemble`, like `*_inactivity_total`.
+    pub stream_recv_aborts_below_min_rate_total: Option<u64>,
     pub stream_recv_aborts_claim_timeout_total: Option<u64>,
     pub stream_recv_aborts_deserialize_total: Option<u64>,
     pub stream_send_aborts_cwnd_total: Option<u64>,
@@ -4286,6 +4289,7 @@ impl Router {
             // network_status singleton on the snapshot cadence (Group B).
             stream_recv_aborts_inactivity_total: None,
             stream_recv_aborts_cancelled_total: None,
+            stream_recv_aborts_below_min_rate_total: None,
             stream_recv_aborts_claim_timeout_total: None,
             stream_recv_aborts_deserialize_total: None,
             stream_send_aborts_cwnd_total: None,

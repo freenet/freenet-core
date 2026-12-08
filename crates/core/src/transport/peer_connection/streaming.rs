@@ -72,6 +72,14 @@ pub(crate) enum QuicSourceEnd {
     /// The stream passed its age limit (`inbound_stream_age_limit`).
     /// Consumers see [`StreamError::Cancelled`].
     Age,
+    /// The stream fell below its minimum progress rate
+    /// ([`stream_below_floor`]). Consumers see
+    /// [`StreamError::BelowMinimumRate`].
+    BelowMinimumRate,
+    /// The same, after this node's own budget throttled the path during the
+    /// stream's life. Consumers see [`StreamError::ThrottledBelowRate`],
+    /// which is not blamed on the peer.
+    ThrottledBelowRate,
     /// Any other end: truncated, overlong, reset or refused, the consumers
     /// gone, the reader's task ended or panicked, or the path or connection
     /// closed. Consumers see [`StreamError::Cancelled`].
@@ -82,6 +90,8 @@ impl QuicSourceEnd {
     fn error(self) -> StreamError {
         match self {
             QuicSourceEnd::Idle => StreamError::InactivityTimeout,
+            QuicSourceEnd::BelowMinimumRate => StreamError::BelowMinimumRate,
+            QuicSourceEnd::ThrottledBelowRate => StreamError::ThrottledBelowRate,
             QuicSourceEnd::Age | QuicSourceEnd::Ended => StreamError::Cancelled,
         }
     }
@@ -302,6 +312,72 @@ pub(crate) fn max_inbound_stream_age(total_bytes: u64) -> std::time::Duration {
         .max(MIN_INBOUND_STREAM_AGE)
 }
 
+/// Time from a stream's admission during which no minimum progress rate
+/// applies ([`stream_below_floor`]): start-up (path round trips, congestion
+/// window growth) is not limited by the sender.
+pub(crate) const STREAM_PROGRESS_GRACE: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// The time the progress floor ([`stream_below_floor`]) paces a stream's
+/// declared length over: the QUIC age ceiling (`quic::path::inbound::
+/// STREAM_AGE_LIMIT`), the longest any inbound stream is kept. Pacing every
+/// stream over it, rather than over its own first age limit, leaves honest
+/// streams a wide margin however a connection shares its rate between them
+/// or this node throttles it, and still makes a stream that holds its
+/// charge deliver its bytes.
+pub(crate) const STREAM_PROGRESS_HORIZON: std::time::Duration =
+    std::time::Duration::from_secs(2 * 60 * 60);
+
+/// After [`STREAM_PROGRESS_GRACE`], a stream must keep at least
+/// `1 / STREAM_PROGRESS_AGE_MULTIPLE` of the pace that would deliver it over
+/// [`STREAM_PROGRESS_HORIZON`]: `total / 8 h`, about 5.75 KB/s for a
+/// `MAX_STREAM_TOTAL_BYTES` stream. In production telemetry (2026-12-07,
+/// 39,800 completed QUIC receives from 965 peers) every one finished at
+/// least 54 times faster than this floor requires.
+pub(crate) const STREAM_PROGRESS_AGE_MULTIPLE: u32 = 4;
+
+/// How long after its admission a stream of `total_bytes` that has received
+/// `received_bytes` may go before it is below its minimum progress rate:
+/// [`STREAM_PROGRESS_GRACE`] plus the time `received_bytes` covers at the
+/// floor pace ([`STREAM_PROGRESS_AGE_MULTIPLE`] times slower than delivering
+/// `total_bytes` over [`STREAM_PROGRESS_HORIZON`]). `Duration::MAX` for an
+/// empty stream.
+pub(crate) fn stream_progress_deadline(
+    total_bytes: u64,
+    received_bytes: u64,
+) -> std::time::Duration {
+    if total_bytes == 0 {
+        return std::time::Duration::MAX;
+    }
+    let covered = STREAM_PROGRESS_HORIZON
+        .as_nanos()
+        .saturating_mul(u128::from(STREAM_PROGRESS_AGE_MULTIPLE))
+        .saturating_mul(u128::from(received_bytes))
+        / u128::from(total_bytes);
+    // Under the simulation idle-timeout accommodation, at least its (long)
+    // idle threshold, as the age limit is: virtual time can jump past the
+    // grace period while a task waits on blocking work.
+    STREAM_PROGRESS_GRACE
+        .max(super::streaming_handle_idle_timeout())
+        .saturating_add(std::time::Duration::from_nanos(
+            u64::try_from(covered).unwrap_or(u64::MAX),
+        ))
+}
+
+/// Whether a stream is below its minimum progress rate: `elapsed` since its
+/// admission has reached [`stream_progress_deadline`] for the bytes it has
+/// received. Both transports enforce it on every inbound stream, so
+/// assembling consumers, relays piping a stream on, and streams nobody has
+/// claimed yet are all covered: the UDP sweep
+/// (`inbound_budget::InboundStreamBudget::take_expired`) and the QUIC reader
+/// (`quic::path::inbound::BodyReader`).
+pub(crate) fn stream_below_floor(
+    total_bytes: u64,
+    received_bytes: u64,
+    elapsed: std::time::Duration,
+) -> bool {
+    elapsed >= stream_progress_deadline(total_bytes, received_bytes)
+}
+
 /// Why a declared stream length was refused. See [`check_declared_stream_length`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum StreamLengthRejection {
@@ -333,6 +409,13 @@ pub enum StreamError {
     InvalidFragment { message: String },
     /// No fragments arrived within the inactivity timeout.
     InactivityTimeout,
+    /// The stream's bytes arrived more slowly than its minimum progress
+    /// rate ([`stream_progress_deadline`]).
+    BelowMinimumRate,
+    /// Below its minimum progress rate, ended by a QUIC path that this
+    /// node's own budget throttled during the stream's life, so the
+    /// shortfall may be this node's rather than the sender's.
+    ThrottledBelowRate,
 }
 
 impl std::fmt::Display for StreamError {
@@ -346,6 +429,13 @@ impl std::fmt::Display for StreamError {
             StreamError::InactivityTimeout => {
                 write!(f, "no fragments received within inactivity timeout")
             }
+            StreamError::BelowMinimumRate => {
+                write!(f, "stream fell below its minimum progress rate")
+            }
+            StreamError::ThrottledBelowRate => write!(
+                f,
+                "stream fell below its minimum progress rate while this node throttled its path"
+            ),
         }
     }
 }
@@ -735,7 +825,14 @@ impl StreamHandle {
     /// prevents operations from hanging forever when the sending peer's
     /// connection dies mid-transfer. A QUIC-fed stream ([`Self::new_quic`])
     /// also ends as soon as its reader records why it stopped
-    /// (`InactivityTimeout` for idle, `Cancelled` otherwise).
+    /// (`InactivityTimeout` for idle, `BelowMinimumRate` or
+    /// `ThrottledBelowRate` below its progress floor, `Cancelled` otherwise).
+    ///
+    /// A UDP-fed stream the sweep ended below its minimum progress rate
+    /// ([`stream_below_floor`]) returns [`StreamError::BelowMinimumRate`].
+    /// Each consumer that fails so counts once in `recv_below_min_rate`
+    /// (`network_status`); the transport's `EvictedBelowRate` counts the
+    /// decision, once per stream.
     pub async fn assemble(&self) -> Result<Vec<u8>, StreamError> {
         self.assemble_inner(|| {}).await
     }
@@ -762,8 +859,20 @@ impl StreamHandle {
                 return Err(self.quic_source_ended(reason));
             }
 
+            // The transport ended the stream below its minimum progress rate
+            // (`end_below_floor`), which sets the flag before `cancelled`:
+            // reading `cancelled` first means a cancel from that end always
+            // finds the flag, so the reason reaches clones and forks alike.
+            let cancelled = self.sync.read().cancelled;
+            if self.buffer.is_below_floor() {
+                if let Some(data) = self.buffer.assemble() {
+                    return Ok(data);
+                }
+                return Err(self.below_floor_ended());
+            }
+
             // Check cancelled state
-            if self.sync.read().cancelled {
+            if cancelled {
                 // Aggregate receiver-abort counter (Group B telemetry). Recorded
                 // here so BOTH the GET originator and relay receive paths are
                 // covered; the GET originator classifies the per-op cause from
@@ -807,6 +916,9 @@ impl StreamHandle {
                     // Re-check before declaring timeout. The listener is created
                     // before the checks above, so this is a last check rather than
                     // the fix for a missed notification (#5785).
+                    if self.buffer.is_below_floor() && self.buffer.assemble().is_none() {
+                        return Err(self.below_floor_ended());
+                    }
                     if self.sync.read().cancelled {
                         crate::node::network_status::record_stream_recv_abort_cancelled(
                             Some(self.buffer.inserted_count() as u32),
@@ -862,6 +974,17 @@ impl StreamHandle {
                 );
                 crate::node::network_status::record_stream_recv_abort_inactivity(received, total);
             }
+            StreamError::BelowMinimumRate | StreamError::ThrottledBelowRate => {
+                tracing::warn!(
+                    stream_id = %self.stream_id.0,
+                    total_bytes = self.total_bytes,
+                    received_bytes = self.buffer.received_bytes(),
+                    "Stream assembly ended: the QUIC path ended it below its minimum progress rate"
+                );
+                crate::node::network_status::record_stream_recv_abort_below_min_rate(
+                    received, total,
+                );
+            }
             StreamError::Cancelled
             | StreamError::NotFound
             | StreamError::InvalidFragment { .. } => {
@@ -869,6 +992,34 @@ impl StreamHandle {
             }
         }
         error
+    }
+}
+
+impl StreamHandle {
+    /// End the stream because it fell below its minimum progress rate
+    /// ([`stream_below_floor`]): every clone and fork then reports
+    /// [`StreamError::BelowMinimumRate`] once the fragments already here are
+    /// read, and no fragment is accepted after it. Called by the UDP
+    /// transport's sweep; a QUIC-fed stream's reader records
+    /// [`QuicSourceEnd::BelowMinimumRate`] instead.
+    pub(crate) fn end_below_floor(&self) {
+        self.buffer.mark_below_floor();
+        self.cancel();
+    }
+
+    /// Count and report the end of a stream the transport ended below its
+    /// minimum progress rate.
+    fn below_floor_ended(&self) -> StreamError {
+        let received = Some(self.buffer.inserted_count() as u32);
+        let total = Some(self.buffer.total_fragments() as u32);
+        tracing::warn!(
+            stream_id = %self.stream_id.0,
+            total_bytes = self.total_bytes,
+            received_bytes = self.buffer.received_bytes(),
+            "Stream assembly ended: the stream fell below its minimum progress rate"
+        );
+        crate::node::network_status::record_stream_recv_abort_below_min_rate(received, total);
+        StreamError::BelowMinimumRate
     }
 }
 
@@ -977,6 +1128,22 @@ impl StreamingInboundStream {
     /// Returns the poll result when one applies, with the listener cleared.
     #[allow(clippy::type_complexity)]
     fn recheck(&mut self, next_idx: u32) -> Option<Poll<Option<Result<Bytes, StreamError>>>> {
+        // Ended below its minimum progress rate: as for a QUIC source end
+        // below, the fragments already here are still read first.
+        if self.handle.buffer.is_below_floor() {
+            if let Some(data) = self.try_get_fragment(next_idx) {
+                self.listener = None;
+                self.next_fragment = next_idx + 1;
+                self.bytes_read += data.len() as u64;
+                return Some(Poll::Ready(Some(Ok(data))));
+            }
+            if self.reached_end(next_idx) {
+                self.listener = None;
+                return Some(Poll::Ready(None));
+            }
+            self.listener = None;
+            return Some(Poll::Ready(Some(Err(StreamError::BelowMinimumRate))));
+        }
         if self.handle.sync.read().cancelled {
             self.listener = None;
             return Some(Poll::Ready(Some(Err(StreamError::Cancelled))));
@@ -1019,8 +1186,12 @@ impl Stream for StreamingInboundStream {
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let next_idx = self.next_fragment;
 
-        // Check cancelled state (per-handle, independent for forks)
-        if self.handle.sync.read().cancelled {
+        // Check cancelled state (per-handle, independent for forks). A
+        // stream the transport ended below its minimum progress rate is also
+        // cancelled; `recheck` reports that reason, after the fragments
+        // already here. The flag is set before the cancel, so it is read
+        // second.
+        if self.handle.sync.read().cancelled && !self.handle.buffer.is_below_floor() {
             return Poll::Ready(Some(Err(StreamError::Cancelled)));
         }
 
@@ -2245,6 +2416,159 @@ mod tests {
             handle.fork().assemble().await.unwrap().len(),
             total as usize
         );
+    }
+
+    /// The counters a stream end records, read in a private scope.
+    fn abort_counts() -> crate::node::network_status::StreamAbortSnapshot {
+        crate::node::network_status::stream_abort_counts().expect("scoped tracker")
+    }
+
+    /// A stream the transport ends below its minimum progress rate reports
+    /// `BelowMinimumRate` to an assembling consumer, a clone and a fork,
+    /// counted once per consumer as `recv_below_min_rate` and as nothing
+    /// else; a consumer reading the stream piece by piece (a relay's pipe),
+    /// from a fork or from the ended handle itself, gets the fragments
+    /// already here first, then the same error. Both
+    /// transports: the UDP sweep's `end_below_floor`, and a QUIC reader's
+    /// source end.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_stream_ended_below_its_floor_reports_it_to_every_consumer() {
+        use super::super::streaming_buffer::FRAGMENT_PAYLOAD_SIZE;
+        for quic in [false, true] {
+            let _scope = crate::node::network_status::ScopedStatus::new();
+            crate::node::network_status::init(31341, Default::default(), "test".to_string());
+            let total = (FRAGMENT_PAYLOAD_SIZE * 4) as u64;
+            let handle = if quic {
+                quic_handle_on_path(total, std::time::Duration::from_millis(50))
+            } else {
+                StreamHandle::new(make_stream_id(), total)
+            };
+            let fork = handle.fork();
+            let mut piped = handle.fork().stream();
+            // Read from the ended handle itself (cancelled, unlike a fork).
+            let mut same = handle.stream();
+            handle
+                .push_fragment(1, Bytes::from(vec![1u8; FRAGMENT_PAYLOAD_SIZE]))
+                .unwrap();
+            let consumers = {
+                let (a, b) = (handle.clone(), fork.clone());
+                tokio::spawn(async move { tokio::join!(a.assemble(), b.assemble()) })
+            };
+            tokio::task::yield_now().await;
+            if quic {
+                handle.end_quic_source(QuicSourceEnd::BelowMinimumRate);
+            } else {
+                handle.end_below_floor();
+            }
+            let (a, b) = consumers.await.unwrap();
+            assert_eq!(a, Err(StreamError::BelowMinimumRate), "quic={quic}");
+            assert_eq!(b, Err(StreamError::BelowMinimumRate), "quic={quic}");
+            let next = std::time::Duration::from_secs(60);
+            assert_eq!(
+                tokio::time::timeout(next, piped.next())
+                    .await
+                    .expect("not left waiting")
+                    .map(|r| r.map(|b| b.len())),
+                Some(Ok(FRAGMENT_PAYLOAD_SIZE)),
+                "quic={quic}: what arrived is still read"
+            );
+            assert_eq!(
+                tokio::time::timeout(next, piped.next())
+                    .await
+                    .expect("not left waiting"),
+                Some(Err(StreamError::BelowMinimumRate)),
+                "quic={quic}"
+            );
+            assert_eq!(
+                tokio::time::timeout(next, same.next())
+                    .await
+                    .expect("not left waiting")
+                    .map(|r| r.map(|b| b.len())),
+                Some(Ok(FRAGMENT_PAYLOAD_SIZE)),
+                "quic={quic}: the ended handle's own reader"
+            );
+            assert_eq!(
+                tokio::time::timeout(next, same.next())
+                    .await
+                    .expect("not left waiting"),
+                Some(Err(StreamError::BelowMinimumRate)),
+                "quic={quic}: the ended handle's own reader"
+            );
+            let counts = abort_counts();
+            assert_eq!(counts.recv_below_min_rate, 2, "quic={quic}");
+            assert_eq!(counts.recv_inactivity, 0, "quic={quic}");
+            assert_eq!(counts.recv_cancelled, 0, "quic={quic}");
+        }
+    }
+
+    /// A stream that completed before the floor end still assembles.
+    #[tokio::test(start_paused = true)]
+    async fn a_complete_stream_assembles_after_a_floor_end() {
+        let handle = StreamHandle::new(make_stream_id(), 10);
+        handle.push_fragment(1, Bytes::from(vec![3u8; 10])).unwrap();
+        handle.end_below_floor();
+        assert_eq!(handle.assemble().await.map(|d| d.len()), Ok(10));
+    }
+
+    /// The floor's arithmetic, with its boundaries: nothing in the grace
+    /// period (a stream with no progress since admission is below at exactly
+    /// the grace period, not a second before); then the time the received
+    /// bytes cover at a quarter of the pace that delivers the stream over
+    /// [`STREAM_PROGRESS_HORIZON`], so a stream exactly at that pace sits on
+    /// the boundary, one at 1.05 times it from admission is never below, and
+    /// one at its age-limit pace is far inside it.
+    #[test]
+    fn stream_progress_floor_boundaries() {
+        use std::time::Duration;
+        let total = MAX_STREAM_TOTAL_BYTES;
+        let horizon = STREAM_PROGRESS_HORIZON;
+        let second = Duration::from_secs(1);
+        assert_eq!(STREAM_PROGRESS_HORIZON, Duration::from_secs(2 * 60 * 60));
+        assert_eq!(stream_progress_deadline(total, 0), STREAM_PROGRESS_GRACE);
+        assert!(!stream_below_floor(
+            total,
+            0,
+            STREAM_PROGRESS_GRACE - second
+        ));
+        assert!(stream_below_floor(total, 0, STREAM_PROGRESS_GRACE));
+        assert_eq!(
+            stream_progress_deadline(total, total),
+            STREAM_PROGRESS_GRACE + horizon * STREAM_PROGRESS_AGE_MULTIPLE
+        );
+        // About 5.75 KB/s for a maximum-size stream.
+        let per_minute = total / (4 * 120);
+        let covers = stream_progress_deadline(total, per_minute) - STREAM_PROGRESS_GRACE;
+        assert!(
+            covers.abs_diff(Duration::from_secs(60)) < second,
+            "{covers:?}"
+        );
+        let floor_bytes = |t: Duration| {
+            (u128::from(total) * t.as_nanos()
+                / (horizon.as_nanos() * u128::from(STREAM_PROGRESS_AGE_MULTIPLE)))
+                as u64
+        };
+        // Exactly at the floor pace, `t` after the grace period: on the
+        // boundary, below a second later.
+        for t in [Duration::from_secs(60), Duration::from_secs(3000)] {
+            let bytes = floor_bytes(t) + 1;
+            let at = STREAM_PROGRESS_GRACE + t;
+            assert!(!stream_below_floor(total, bytes, at - second), "{t:?}");
+            assert!(stream_below_floor(total, bytes, at + second), "{t:?}");
+        }
+        // At 1.05 times the floor pace from admission, and at the stream's
+        // age-limit pace, never below, to the age ceiling.
+        let age = max_inbound_stream_age(total);
+        for secs in [1u64, 31, 600, 3000, age.as_secs(), horizon.as_secs()] {
+            let elapsed = Duration::from_secs(secs);
+            let slow = floor_bytes(elapsed) * 105 / 100;
+            assert!(!stream_below_floor(total, slow, elapsed), "{secs}");
+            let paced = (u128::from(total) * elapsed.as_nanos() / age.as_nanos()) as u64;
+            assert!(
+                !stream_below_floor(total, paced.min(total), elapsed),
+                "{secs}"
+            );
+        }
+        assert_eq!(stream_progress_deadline(0, 0), Duration::MAX);
     }
 
     /// A QUIC-fed handle whose reader set its path: round trip `rtt`, idle

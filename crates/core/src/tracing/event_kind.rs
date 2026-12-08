@@ -1276,6 +1276,8 @@ pub(crate) enum StreamAbortCause {
     /// The assembled payload was structurally invalid (key mismatch, missing
     /// state, or a bad fragment reported by the transport).
     PayloadInvalid,
+    /// A claimed stream's bytes arrived below its minimum progress rate.
+    BelowMinimumRate,
 }
 
 impl StreamAbortCause {
@@ -1287,6 +1289,7 @@ impl StreamAbortCause {
             StreamAbortCause::Cancelled => "cancelled",
             StreamAbortCause::Deserialize => "deserialize",
             StreamAbortCause::PayloadInvalid => "payload_invalid",
+            StreamAbortCause::BelowMinimumRate => "below_minimum_rate",
         }
     }
 }
