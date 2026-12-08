@@ -147,6 +147,10 @@ pub(crate) const SHRINK_PACE_MIN_FREE_DISK_BYTES: u64 = 1024 * 1024 * 1024;
 /// so the shrink still converges under a constant writer.
 pub(crate) const WRITE_ADMISSION_HEADROOM_BYTES: u64 = 64 * 1024 * 1024;
 
+// A paced shrink converges under a constant writer only while the admission
+// headroom re-based at each recompute is smaller than the step shed per sweep.
+const _: () = assert!(WRITE_ADMISSION_HEADROOM_BYTES < SHRINK_PACE_MIN_STEP_BYTES);
+
 /// The state budget to install this sweep: `target`, raised so that at most
 /// one pace step of hosted state is shed per sweep when `target` is below what
 /// the node holds.
@@ -202,6 +206,10 @@ const NO_STARTUP_HOLD: u64 = u64::MAX;
 /// compile cache are subtracted from the disk cap. A write during the grace
 /// still evicts at the held budget (one contract per write at most, ranked
 /// without subscription tiers); the grace defers the bulk shed, not that.
+///
+/// One lease is a heuristic: subscriptions a delegate restores can take longer
+/// to re-register, and until they do their contracts rank as unsubscribed
+/// (#6733).
 pub(crate) const STARTUP_SHRINK_GRACE: Duration = SUBSCRIPTION_LEASE_DURATION;
 
 /// Startup guard for a paced shrink: when the state restored from storage
@@ -4005,6 +4013,8 @@ impl HostingManager {
     /// held bytes fit. A no-op once a disk recompute has run (it clears the
     /// hold and paces from its own target), so this only matters when no
     /// recompute ever runs: a sqlite build, or a tracker that never seeds.
+    /// It does not read free disk: on that path there is no disk tracker to
+    /// read it from, so it always paces.
     fn pace_down_startup_hold<T: TimeSource>(&self, cache: &mut HostingCache<T>) {
         let target = self.startup_hold_target.load(Ordering::Relaxed);
         if target == NO_STARTUP_HOLD || self.in_startup_grace() {

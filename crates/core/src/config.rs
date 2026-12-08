@@ -179,7 +179,8 @@ pub struct ConfigArgs {
     /// state below the disk budget. A value above the profile's default disk
     /// cap leaves an unset `--max-hosting-disk` at 32 GiB, as on releases
     /// before the 5 GiB desktop default, and that 32 GiB is then saved to
-    /// `config.toml` as the disk cap.
+    /// `config.toml` as the disk cap; to return to the default later, remove
+    /// both `max-hosting-storage` and `max-hosting-disk` from the file.
     #[arg(long, env = "MAX_HOSTING_STORAGE")]
     pub max_hosting_storage: Option<u64>,
 
@@ -1294,7 +1295,8 @@ impl ConfigArgs {
             }
             self.log_level.get_or_insert(cfg.log_level);
             // #4565 / #6636 upgrade migration: skip merging `cfg.max_hosting_storage`
-            // when it matches the legacy 1 GiB flat sentinel, the 32 GiB default, or
+            // when it matches the legacy 1 GiB flat sentinel, the 32 GiB default (on
+            // a gateway or hosted server; see below for a desktop peer), or
             // `cfg.max_hosting_disk`, so upgrading or raising `--max-hosting-disk` on
             // an existing node is never silently pinned to the previous cap. Explicit
             // operator overrides smaller than `max_hosting_disk` still persist across
@@ -2338,8 +2340,7 @@ pub struct Config {
     /// `--max-hosting-disk` unless the operator sets an explicit cap.
     #[serde(
         default = "default_max_hosting_storage",
-        rename = "max-hosting-storage",
-        skip_serializing_if = "is_default_hosting_budget"
+        rename = "max-hosting-storage"
     )]
     pub max_hosting_storage: u64,
     /// Fraction (0.0-1.0) of the data-dir mount's Freenet-reachable capacity
@@ -2919,10 +2920,10 @@ fn default_max_blocking_threads() -> usize {
 
 /// Serde fallback for a `config.toml` with no `max-hosting-storage` key.
 ///
-/// Resolves to [`crate::ring::default_hosting_budget_bytes`]. The file merge in
-/// `ConfigArgs::build` ignores it ([`is_default_hosting_budget`]), and with no
-/// explicit `--max-hosting-storage` the state cap defaults to the node's
-/// resolved `max_hosting_disk`.
+/// Resolves to [`crate::ring::default_hosting_budget_bytes`] (32 GiB). The file
+/// merge in `ConfigArgs::build` takes the key only when it is a choice (see
+/// `storage_is_default` there), and with no explicit `--max-hosting-storage`
+/// the state cap defaults to the node's resolved `max_hosting_disk`.
 fn default_max_hosting_storage() -> u64 {
     crate::ring::default_hosting_budget_bytes()
 }
@@ -2950,15 +2951,6 @@ fn default_max_hosting_disk() -> u64 {
 /// source of truth shared with the sizing math.
 fn default_hosting_mem_share() -> f64 {
     crate::ring::DEFAULT_RESIDENT_OVERHEAD_MEM_SHARE
-}
-
-/// `skip_serializing_if` predicate for [`Config::max_hosting_storage`]: true
-/// at the gateway and hosted-server default of 32 GiB. Since config format 3
-/// (#6675) the file writer omits a setting by whether it was chosen
-/// (`resolved_defaults`), so this only shapes a serialization that bypasses
-/// that writer; a chosen 32 GiB is still written to `config.toml`.
-fn is_default_hosting_budget(v: &u64) -> bool {
-    *v == default_max_hosting_storage()
 }
 
 /// Default per-user secret-storage quota (4 MiB). Resolves to
@@ -3423,7 +3415,9 @@ fn render_config_toml(config: &Config, file_values: &toml::Table) -> std::io::Re
         // It is labelled as a file below `PRESENCE_CONFIG_FORMAT`, which is
         // what it is: every setting, defaults included. Format 2, not 1: from
         // format 2 `compile-isolation` is written only when chosen, as here,
-        // so a chosen `off` is not read as the format-1 default.
+        // so a chosen `off` is not read as the format-1 default. Every hosting
+        // cap is written here too; a `max-hosting-storage` equal to the disk
+        // cap still reads back as the default.
         Err(_) => {
             let mut legacy = config.clone();
             legacy.config_format = PRESENCE_CONFIG_FORMAT - 1;
@@ -3592,8 +3586,9 @@ impl Config {
                 "config.toml holds max-hosting-disk = {} (32 GiB), written \
                  automatically by a release before config format {PRESENCE_CONFIG_FORMAT}, \
                  when 32 GiB was every node's default, so it is read as unset. This node \
-                 now hosts at most {} bytes of network contracts (the desktop default is \
-                 {} bytes), and sheds any excess gradually. To host more, pass \
+                 now uses at most {} bytes of disk for hosting (contract state, code and \
+                 compile cache; the desktop default is {} bytes), and sheds any excess \
+                 gradually. To host more, pass \
                  --max-hosting-disk <bytes>, set MAX_HOSTING_DISK, or set \
                  max-hosting-disk in the file",
                 crate::ring::LEGACY_DEFAULT_MAX_HOSTING_DISK_BYTES,
@@ -12576,6 +12571,35 @@ shutdown-drain-secs = 42
                 "gateway={is_gateway}: an explicit 5 GiB state cap must survive a restart"
             );
         }
+    }
+
+    /// A chosen 32 GiB `max-hosting-storage` under a different disk cap is
+    /// written by the real file writer and survives a flagless restart. The
+    /// field used to be skipped at exactly 32 GiB when serialized, so the
+    /// choice was lost and the state cap followed the disk cap.
+    #[tokio::test]
+    async fn a_chosen_32_gib_state_cap_is_written_and_survives_a_restart() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let dir = tempfile::tempdir().unwrap();
+        let mut first = clap_bare_args(dir.path());
+        first.max_hosting_storage = Some(32 * GIB);
+        first.max_hosting_disk = Some(64 * GIB);
+        let built = first.build().await.unwrap();
+        assert_eq!(
+            (built.max_hosting_disk, built.max_hosting_storage),
+            (64 * GIB, 32 * GIB)
+        );
+        let written = std::fs::read_to_string(dir.path().join("config.toml")).unwrap();
+        assert!(
+            written.contains("max-hosting-storage"),
+            "a chosen state cap must be written:\n{written}"
+        );
+        let rebuilt = clap_bare_args(dir.path()).build().await.unwrap();
+        assert_eq!(
+            (rebuilt.max_hosting_disk, rebuilt.max_hosting_storage),
+            (64 * GIB, 32 * GIB),
+            "a chosen 32 GiB state cap must survive a flagless restart"
+        );
     }
 
     #[tokio::test]

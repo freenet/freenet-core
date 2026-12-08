@@ -8756,6 +8756,36 @@ mod k_closest_source_tests {
         );
     }
 
+    /// The hosting budget's write admission is re-based on current usage at
+    /// each recompute, and the shrink converges under a steady writer only if
+    /// every re-base follows a shed (`HostingManager::recompute_effective_budget`).
+    /// So each maintenance tick must run the eviction sweep before the
+    /// recompute. Comment lines are dropped, so a commented-out call fails.
+    #[test]
+    fn the_maintenance_tick_sheds_before_it_recomputes_the_budget() {
+        let src = production_source();
+        let body = extract_fn_body(
+            src,
+            "async fn sweep_get_subscription_cache(ring: Arc<Self>, interval_duration: Duration) {",
+        );
+        let code: String = body
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("//"))
+            .flat_map(|line| line.chars())
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        let sweep_at = code
+            .find("ring.sweep_expired_get_subscriptions();")
+            .expect("the tick runs the eviction sweep");
+        let recompute_at = code
+            .find("ring.hosting_manager.recompute_effective_budget(post_available);")
+            .expect("the tick recomputes the hosting budget");
+        assert!(
+            sweep_at < recompute_at,
+            "the eviction sweep must run before recompute_effective_budget in each tick"
+        );
+    }
+
     /// In a simulation the sweep's free-space figure is the fixed fallback and
     /// the real read is never made; outside one it is the real read.
     #[test]
