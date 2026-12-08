@@ -506,6 +506,67 @@ impl P2pConnManager {
         true
     }
 
+    /// Drop a non-ring gateway connection opened for a version probe (#6703),
+    /// unless the gateway has entered the ring or another caller is actively
+    /// dialing or awaiting replies on it.
+    pub(super) async fn drop_probe_gateway_link(
+        &mut self,
+        addr: SocketAddr,
+        state: &mut EventListenerState,
+        handshake_cmd_sender: &HandshakeCommandSender,
+    ) -> bool {
+        let ring = &self.bridge.op_manager.ring;
+        if ring.connection_manager.is_in_ring(addr) {
+            tracing::debug!(
+                peer_addr = %addr,
+                "Probe gateway link is a ring connection - keeping it"
+            );
+            return false;
+        }
+        if state.awaiting_connection.contains_key(&addr)
+            || state.awaiting_connection_txs.contains_key(&addr)
+            || state.native_pending.contains(&addr)
+            || state.udp_beside_native.contains_key(&addr)
+        {
+            tracing::debug!(
+                peer_addr = %addr,
+                "Probe gateway link has a pending dial - keeping it"
+            );
+            return false;
+        }
+        let has_active_tx = ring
+            .live_tx_tracker
+            .has_active_transaction_for(addr, |tx| state.pending_op_results.contains_key(tx))
+            || state.pending_op_results.keys().any(|tx| {
+                state
+                    .reply_sources
+                    .get(tx)
+                    .is_some_and(|rs| rs.peers.contains(&addr))
+            });
+        if has_active_tx {
+            tracing::debug!(
+                peer_addr = %addr,
+                "Probe gateway link has an active transaction - keeping it"
+            );
+            return false;
+        }
+        if !self
+            .drop_connection_by_addr(
+                addr,
+                handshake_cmd_sender,
+                crate::tracing::DisconnectReason::Explicit("gateway_version_probe".into()),
+            )
+            .await
+        {
+            tracing::debug!(
+                peer_addr = %addr,
+                "Probe gateway link already gone - ignoring"
+            );
+            return false;
+        }
+        true
+    }
+
     /// Drop a zombie transport connection using non-blocking sends to the handshake
     /// driver. This prevents a deadlock where the event loop blocks sending
     /// DropConnection commands while the handshake driver blocks sending

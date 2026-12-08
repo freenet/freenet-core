@@ -3088,6 +3088,21 @@ impl P2pConnManager {
                                     );
                                 }
                             }
+                            NodeEvent::DropProbeGatewayLink { addr, done } => {
+                                ctx.drop_probe_gateway_link(
+                                    addr,
+                                    &mut state,
+                                    &handshake_cmd_sender,
+                                )
+                                .await;
+                                // The sender waits on this with a timeout.
+                                if done.try_send(()).is_err() {
+                                    tracing::debug!(
+                                        peer_addr = %addr,
+                                        "Probe gateway link handled after its sender stopped waiting"
+                                    );
+                                }
+                            }
                             NodeEvent::DropAllConnections => {
                                 let all_addrs: Vec<SocketAddr> =
                                     ctx.connections.keys().copied().collect();

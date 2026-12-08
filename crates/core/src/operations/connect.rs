@@ -2895,6 +2895,10 @@ pub(crate) fn resolve_probe_gateway_addr(
     })
 }
 
+/// Maximum time a periodic gateway version probe waits for a gateway reply
+/// before releasing its non-ring probe link (#6703).
+const GATEWAY_VERSION_PROBE_TIMEOUT: Duration = Duration::from_secs(15);
+
 /// Initiate a CONNECT to a gateway for version discovery (#3677).
 ///
 /// Skips `should_accept()` so the probe runs even when the ring is full.
@@ -2918,7 +2922,7 @@ pub(crate) async fn gateway_version_probe(
         op_manager,
         own,
         desired_location,
-        None,
+        Some(GATEWAY_VERSION_PROBE_TIMEOUT),
         op_ctx_task::ClientConnectKind::VersionProbe,
     )
     .await

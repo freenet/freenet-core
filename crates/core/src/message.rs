@@ -959,6 +959,13 @@ pub(crate) enum NodeEvent {
         addr: SocketAddr,
         done: tokio::sync::mpsc::Sender<()>,
     },
+    /// Drop a non-ring gateway link opened for a periodic version probe (#6703),
+    /// unless the gateway is now in the ring or another caller is actively
+    /// dialing or awaiting replies on it. `done` is signalled either way.
+    DropProbeGatewayLink {
+        addr: SocketAddr,
+        done: tokio::sync::mpsc::Sender<()>,
+    },
     /// Drop all connections (ring + transient). Used after suspend/resume
     /// to force fresh transport reconnection to gateways.
     DropAllConnections,
@@ -1130,6 +1137,9 @@ impl Display for NodeEvent {
             }
             NodeEvent::DropStaleGatewayLink { addr, .. } => {
                 write!(f, "DropStaleGatewayLink (from {addr})")
+            }
+            NodeEvent::DropProbeGatewayLink { addr, .. } => {
+                write!(f, "DropProbeGatewayLink (from {addr})")
             }
             NodeEvent::DropAllConnections => {
                 write!(f, "DropAllConnections")

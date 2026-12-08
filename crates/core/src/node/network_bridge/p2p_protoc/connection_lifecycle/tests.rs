@@ -8609,6 +8609,270 @@ fn joiners_behind_one_address_recover_from_saturation_on_udp_gateway_joins() {
     );
 }
 
+/// Native gateway joins with a short gateway version probe interval (10 s)
+/// against a saturated transient budget (8) and a gateway whose own ring is
+/// held full (`max_connections = 2`), followed by 120 s of sustained probing
+/// after every peer joins (#6703).
+///
+/// Without #6703's fix, every non-gateway peer without a gateway ring link
+/// holds a gateway transient slot for ~2 minutes per probe, turning short
+/// probes into the #6626 eviction chain. With the fix, each probe drops its
+/// non-ring gateway link as soon as it completes, keeping transient evictions
+/// bounded even when probes fire every 10 s.
+#[test]
+fn native_gateway_version_probes_at_short_interval_bound_evictions() {
+    use crate::node::testing_impl::{NodeLabel, SimNetwork};
+    use crate::ring::PeerConnectionBackoff;
+
+    const NAME: &str = "one-address-saturated-native-short-probe";
+    const SEED: u64 = 5;
+    const NODES: usize = 24;
+    const BUDGET: usize = 8;
+    let allowed = join_time_budget(NODES, BUDGET);
+    let post_join = Duration::from_secs(120);
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let mut sim = rt.block_on(SimNetwork::new(NAME, 1, NODES, 7, 3, 10, 2, SEED));
+    sim.with_start_backoff(Duration::ZERO);
+    sim.with_transient_budget(BUDGET);
+    sim.with_gateway_max_connections(2);
+    sim.with_gateway_version_probe_interval(Duration::from_secs(10));
+    sim.with_connect_backoff_base(PeerConnectionBackoff::DEFAULT_BASE_INTERVAL);
+    sim.wait_for_join_convergence_before_ops(1.0, allowed);
+
+    let result = sim.run_controlled_simulation(
+        SEED,
+        Vec::new(),
+        allowed + post_join + Duration::from_secs(60),
+        post_join,
+    );
+    assert!(
+        result.turmoil_result.is_ok(),
+        "[{NAME}] simulation must complete: {:?}",
+        result.turmoil_result.err()
+    );
+    assert_eq!(
+        result.node_rings.len(),
+        NODES + 1,
+        "[{NAME}] every node started"
+    );
+
+    let gateway = NodeLabel::gateway(NAME, 0);
+    let gw_cm = &result
+        .node_rings
+        .get(&gateway)
+        .expect("the gateway started")
+        .connection_manager;
+    let evicted = gw_cm.transient_evictions();
+    let evicted_by_all: u64 = result
+        .node_rings
+        .values()
+        .map(|ring| ring.connection_manager.transient_evictions())
+        .sum();
+    let most_evictions_of_one_joiner = gw_cm.max_transient_evictions_of_one_victim();
+    let probes_total: u64 = result
+        .node_rings
+        .iter()
+        .filter(|(label, _)| !label.is_gateway())
+        .map(|(_, ring)| ring.gateway_version_probes())
+        .sum();
+    let mut unconnected: Vec<NodeLabel> = result
+        .node_rings
+        .iter()
+        .filter(|(label, ring)| {
+            !label.is_gateway() && ring.connection_manager.connection_count() == 0
+        })
+        .map(|(label, _)| label.clone())
+        .collect();
+    unconnected.sort_by_key(|label| label.to_string());
+
+    assert!(
+        probes_total >= 48,
+        "[{NAME}] premise: peers must actually probe the gateway repeatedly during the run \
+         (observed {probes_total} probes)"
+    );
+    assert!(
+        evicted > 0,
+        "[{NAME}] premise: gateway transient budget must be reached during saturated join \
+         (observed {evicted} gateway evictions, {probes_total} probes)"
+    );
+    assert!(
+        result.join_convergence.as_ref().is_some_and(|c| c.reached),
+        "[{NAME}] not every node joined within {allowed:?}; unconnected={unconnected:?}, \
+         evicted={evicted}, evicted_by_all={evicted_by_all}, \
+         most_one={most_evictions_of_one_joiner}, probes={probes_total}"
+    );
+    assert!(
+        unconnected.is_empty(),
+        "[{NAME}] nodes with no ring connection at end: {unconnected:?}"
+    );
+    assert!(
+        most_evictions_of_one_joiner <= 4,
+        "[{NAME}] one joiner was evicted {most_evictions_of_one_joiner} times (bound 4; \
+         gateway evictions={evicted}, all={evicted_by_all}, probes={probes_total}); \
+         short-interval probes triggered an eviction chain (#6703)"
+    );
+    assert!(
+        evicted_by_all <= 20,
+        "[{NAME}] {evicted_by_all} transient evictions over all nodes, {evicted} at gateway \
+         (bound 20; most_one={most_evictions_of_one_joiner}, probes={probes_total}); \
+         probes held gateway transient slots (#6703)"
+    );
+}
+
+/// `P2pConnManager::drop_probe_gateway_link` (#6703) drops an idle non-ring
+/// gateway connection, ignores stale `live_tx_tracker` entries with no live
+/// waiter, and keeps the link whenever the gateway is in the ring, has a
+/// pending dial, or has an active transaction waiter on `live_tx_tracker` or
+/// `reply_sources`.
+#[tokio::test]
+async fn drop_probe_gateway_link_drops_idle_transient_and_keeps_ring_or_active_tx() {
+    let mut h = Harness::with_non_gateway_ring("drop-probe-link-guards").await;
+    let addr: SocketAddr = "203.0.113.249:6550".parse().unwrap();
+    let gw = PeerKeyLocation::new(key(), addr);
+
+    // 1. Idle non-ring transient connection is dropped.
+    h.establish(addr, Some(gw.clone()), true).await;
+    assert!(h.mgr.connections.contains_key(&addr));
+    assert_eq!(h.ring_key_at(addr), None, "premise: transient, not in ring");
+    assert!(
+        h.mgr
+            .drop_probe_gateway_link(addr, &mut h.state, &h.handshake)
+            .await,
+        "idle non-ring gateway link must be dropped"
+    );
+    assert!(
+        !h.mgr.connections.contains_key(&addr),
+        "connection removed from map"
+    );
+
+    // 2. Re-establish transient link; stale live_tx_tracker entry NOT in
+    // pending_op_results must not block dropping.
+    h.establish(addr, Some(gw.clone()), true).await;
+    let stale_tx = Transaction::new::<crate::operations::connect::ConnectMsg>();
+    h.mgr
+        .bridge
+        .op_manager
+        .ring
+        .live_tx_tracker
+        .add_transaction(addr, stale_tx);
+    assert!(
+        h.mgr
+            .drop_probe_gateway_link(addr, &mut h.state, &h.handshake)
+            .await,
+        "stale live_tx_tracker entry without pending waiter must not block drop"
+    );
+    assert!(!h.mgr.connections.contains_key(&addr));
+
+    // 3. Active transaction in pending_op_results + live_tx_tracker keeps link.
+    h.establish(addr, Some(gw.clone()), true).await;
+    let active_tx = Transaction::new::<crate::operations::connect::ConnectMsg>();
+    let (waiter_tx, _waiter_rx) = mpsc::channel(1);
+    h.state.pending_op_results.insert(active_tx, waiter_tx);
+    h.mgr
+        .bridge
+        .op_manager
+        .ring
+        .live_tx_tracker
+        .add_transaction(addr, active_tx);
+    assert!(
+        !h.mgr
+            .drop_probe_gateway_link(addr, &mut h.state, &h.handshake)
+            .await,
+        "active live_tx_tracker waiter must keep link"
+    );
+    assert!(h.mgr.connections.contains_key(&addr));
+    h.mgr
+        .bridge
+        .op_manager
+        .ring
+        .live_tx_tracker
+        .remove_finished_transaction(active_tx);
+
+    // 4. Active transaction in pending_op_results + reply_sources keeps link
+    // even if live_tx_tracker was rebound away from addr.
+    h.state
+        .reply_sources
+        .entry(active_tx)
+        .or_insert_with(|| ReplySources {
+            peers: HashSet::new(),
+            last_sent: Instant::now(),
+        })
+        .peers
+        .insert(addr);
+    assert!(
+        !h.mgr
+            .drop_probe_gateway_link(addr, &mut h.state, &h.handshake)
+            .await,
+        "active reply_sources waiter must keep link"
+    );
+    assert!(h.mgr.connections.contains_key(&addr));
+    h.state.pending_op_results.remove(&active_tx);
+    h.state.reply_sources.remove(&active_tx);
+
+    // 5. Pending dial in awaiting_connection_txs keeps link.
+    let dial_tx = Transaction::new::<crate::operations::connect::ConnectMsg>();
+    h.state.awaiting_connection_txs.insert(addr, vec![dial_tx]);
+    assert!(
+        !h.mgr
+            .drop_probe_gateway_link(addr, &mut h.state, &h.handshake)
+            .await,
+        "pending dial in awaiting_connection_txs must keep link"
+    );
+    assert!(h.mgr.connections.contains_key(&addr));
+    h.state.awaiting_connection_txs.remove(&addr);
+
+    // 6. Pending dial in udp_beside_native keeps link.
+    let (cb_tx, _cb_rx) = mpsc::channel(1);
+    h.state
+        .udp_beside_native
+        .insert(addr, vec![(dial_tx, Box::new(cb_tx))]);
+    assert!(
+        !h.mgr
+            .drop_probe_gateway_link(addr, &mut h.state, &h.handshake)
+            .await,
+        "pending dial in udp_beside_native must keep link"
+    );
+    assert!(h.mgr.connections.contains_key(&addr));
+    h.state.udp_beside_native.remove(&addr);
+
+    // 7. Pending dial in native_pending keeps link.
+    h.state.native_pending.insert(addr);
+    assert!(
+        !h.mgr
+            .drop_probe_gateway_link(addr, &mut h.state, &h.handshake)
+            .await,
+        "pending dial in native_pending must keep link"
+    );
+    assert!(h.mgr.connections.contains_key(&addr));
+    h.state.native_pending.remove(&addr);
+
+    // 8. Ring connection is never dropped.
+    assert!(
+        h.mgr
+            .bridge
+            .op_manager
+            .ring
+            .connection_manager
+            .add_connection(
+                crate::ring::Location::from_address(&addr),
+                addr,
+                gw.pub_key().clone(),
+                true,
+            )
+    );
+    assert!(
+        !h.mgr
+            .drop_probe_gateway_link(addr, &mut h.state, &h.handshake)
+            .await,
+        "ring connection must never be dropped"
+    );
+    assert!(h.mgr.connections.contains_key(&addr));
+}
+
 /// Removing a connection entry forgets the peer's recorded protocol version,
 /// so the `ConnectionManager` mirror holds one entry per open connection
 /// rather than one per address ever connected (#5082). An address with no

@@ -256,11 +256,17 @@ pub(crate) async fn start_client_connect_counted(
     // where `ObservedAddress` is never delivered (e.g. if the transport
     // prematurely fills in the joiner's address, preventing emission).
     let started_without_address = op_manager.ring.connection_manager.get_own_addr().is_none();
-    let ttl = op_manager
-        .ring
-        .max_hops_to_live
-        .max(1)
-        .min(u8::MAX as usize) as u8;
+    let ttl = if kind == ClientConnectKind::VersionProbe {
+        // Version probes only need the gateway's transport handshake version
+        // (#6703); TTL 0 keeps the request from forwarding past the gateway.
+        0
+    } else {
+        op_manager
+            .ring
+            .max_hops_to_live
+            .max(1)
+            .min(u8::MAX as usize) as u8
+    };
     let target_connections = op_manager.ring.connection_manager.min_connections;
 
     let failed_addrs = op_manager.ring.connection_manager.recently_failed_addrs();
@@ -371,6 +377,9 @@ pub(crate) async fn start_client_connect_counted(
     let outcome = outcome.map(|_| connected);
 
     op_manager.release_pending_op_slot(tx).await;
+    if kind == ClientConnectKind::VersionProbe {
+        drop_probe_gateway_link(op_manager, tx, gateway_addr).await;
+    }
     outcome
 }
 
@@ -431,6 +440,43 @@ async fn drop_dead_gateway_link(
 
 /// Bound on waiting for the event loop to drop a dead gateway link.
 const STALE_LINK_DROP_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Release a non-ring gateway link after a periodic version probe finishes
+/// (#6703), so the gateway does not hold a transient slot until the zombie
+/// sweep. Never drops a ring connection or a link with another active dial
+/// or transaction (checked on the event loop).
+async fn drop_probe_gateway_link(
+    op_manager: &OpManager,
+    tx: Transaction,
+    gateway_addr: SocketAddr,
+) {
+    if op_manager.ring.connection_manager.is_in_ring(gateway_addr) {
+        return;
+    }
+    let (done, mut dropped) = mpsc::channel(1);
+    if let Err(e) = op_manager.try_notify_node_event(NodeEvent::DropProbeGatewayLink {
+        addr: gateway_addr,
+        done,
+    }) {
+        tracing::debug!(
+            %tx,
+            gateway = %gateway_addr,
+            error = %e,
+            "connect driver: could not queue drop of probe gateway link"
+        );
+        return;
+    }
+    if tokio::time::timeout(STALE_LINK_DROP_WAIT, dropped.recv())
+        .await
+        .is_err()
+    {
+        tracing::debug!(
+            %tx,
+            gateway = %gateway_addr,
+            "connect driver: probe gateway link drop not confirmed in time; continuing"
+        );
+    }
+}
 
 /// Inner driver loop. Drains `receiver` until `target_connections`
 /// acceptors are connected, a Rejected arrives (after which the dials already
@@ -1001,6 +1047,14 @@ async fn drive_client_connect(
 
         match connect_msg {
             ConnectMsg::Response { payload, .. } => {
+                if kind == ClientConnectKind::VersionProbe {
+                    tracing::debug!(
+                        tx = %tx,
+                        gateway = %gateway_addr,
+                        "connect driver: version probe received gateway Response; completing without dialing"
+                    );
+                    return Ok(ClientConnectEnd::Finished);
+                }
                 if let Some(event) = NetEventLog::connect_response_received(
                     &tx,
                     &op_manager.ring,
@@ -1187,6 +1241,15 @@ async fn drive_client_connect(
                 desired_location: dl,
                 ..
             } => {
+                if kind == ClientConnectKind::VersionProbe {
+                    tracing::debug!(
+                        tx = %tx,
+                        gateway = %gateway_addr,
+                        desired_location = %dl,
+                        "connect driver: version probe received gateway Rejected; completing without backoff"
+                    );
+                    return Ok(ClientConnectEnd::Finished);
+                }
                 tracing::info!(
                     tx = %tx,
                     desired_location = %dl,
@@ -1276,6 +1339,14 @@ async fn drive_client_connect(
                         observed_address = %address,
                         "connect driver: ignoring ObservedAddress (invalid/unroutable, remote peer/gateway, non-global downgrade, or connected/configured drift guard)"
                     ),
+                }
+                if kind == ClientConnectKind::VersionProbe {
+                    tracing::debug!(
+                        tx = %tx,
+                        gateway = %gateway_addr,
+                        "connect driver: version probe received ObservedAddress; completing"
+                    );
+                    return Ok(ClientConnectEnd::Finished);
                 }
             }
             other @ ConnectMsg::Request { .. } | other @ ConnectMsg::ConnectFailed { .. } => {
@@ -9596,5 +9667,247 @@ mod driver_timing_tests {
             ));
             drop(reply_tx2);
         }
+    }
+
+    /// A gateway version probe (#6703) sends TTL 0, exits on the first gateway
+    /// reply without dialing acceptors or stamping reject backoff, and queues
+    /// `NodeEvent::DropProbeGatewayLink` after `TransactionCompleted` when the
+    /// gateway is not in the ring (and skips it when the gateway is in the ring).
+    #[tokio::test(start_paused = true)]
+    async fn version_probe_uses_ttl_zero_exits_on_first_reply_and_drops_non_ring_gateway_link() {
+        let (op_manager, mut events, mut op_execution) =
+            unaddressed_op_manager("version-probe-ttl0-drop").await;
+        let gateway = peer(24870);
+        let gateway_addr = gateway.socket_addr().unwrap();
+        let acceptor = peer(24871);
+
+        // Drain notification events concurrently and reply to DropProbeGatewayLink
+        // while preserving event order.
+        let recorded = Arc::new(parking_lot::Mutex::new(Vec::<String>::new()));
+        let recorded_bg = recorded.clone();
+        let event_task = tokio::spawn(async move {
+            while let Some(ev) = events.recv().await {
+                if let Either::Right(node_ev) = ev {
+                    if let NodeEvent::TransactionCompleted(tx) = node_ev {
+                        recorded_bg.lock().push(format!("completed:{tx}"));
+                    } else if let NodeEvent::DropProbeGatewayLink { addr, done } = node_ev {
+                        recorded_bg.lock().push(format!("drop_probe:{addr}"));
+                        done.try_send(()).expect("done channel has capacity");
+                    } else if let NodeEvent::ConnectPeer { peer, .. } = node_ev {
+                        recorded_bg
+                            .lock()
+                            .push(format!("connect_peer:{:?}", peer.socket_addr()));
+                    } else if let NodeEvent::DropStaleGatewayLink { addr, done } = node_ev {
+                        recorded_bg.lock().push(format!("drop_stale:{addr}"));
+                        done.try_send(()).expect("done channel has capacity");
+                    }
+                }
+            }
+        });
+
+        // Case 1: Gateway replies Rejected. Probe sends TTL 0, exits quickly
+        // without stamping gateway or location backoff, and queues
+        // DropProbeGatewayLink AFTER TransactionCompleted.
+        let tx_rej = Transaction::new::<ConnectMsg>();
+        let desired = Location::new(0.42);
+        let own = op_manager.ring.connection_manager.own_location();
+        let start = Instant::now();
+        let probe_handle = tokio::spawn({
+            let op_manager = op_manager.clone();
+            let gateway = gateway.clone();
+            async move {
+                super::start_client_connect(
+                    tx_rej,
+                    gateway,
+                    gateway_addr,
+                    &op_manager,
+                    own,
+                    desired,
+                    Some(Duration::from_secs(60)),
+                    ClientConnectKind::VersionProbe,
+                )
+                .await
+            }
+        });
+        let (reply_tx, sent_msg, sent_target) =
+            tokio::time::timeout(Duration::from_secs(1), op_execution.recv())
+                .await
+                .expect("probe request sent")
+                .expect("channel open");
+        assert_eq!(sent_target, Some(gateway_addr));
+        match sent_msg {
+            NetMessage::V1(NetMessageV1::Connect(ConnectMsg::Request { id, payload })) => {
+                assert_eq!(id, tx_rej);
+                assert_eq!(payload.ttl, 0, "version probe must send TTL 0");
+            }
+            other => panic!("expected ConnectMsg::Request, got {other:?}"),
+        }
+        reply_tx
+            .send(WaiterReply::Reply(NetMessage::V1(NetMessageV1::Connect(
+                ConnectMsg::Rejected {
+                    id: tx_rej,
+                    desired_location: desired,
+                },
+            ))))
+            .await
+            .expect("send Rejected");
+        probe_handle
+            .await
+            .expect("join")
+            .expect("probe succeeds on Rejected");
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "probe must exit promptly on Rejected without waiting for overall_timeout"
+        );
+        assert!(
+            !op_manager
+                .gateway_backoff
+                .lock()
+                .is_in_backoff(gateway_addr),
+            "version probe Rejected must not stamp gateway backoff"
+        );
+        assert!(
+            !op_manager.ring.is_in_connection_backoff(desired),
+            "version probe Rejected must not stamp location backoff"
+        );
+
+        let log1: Vec<String> = std::mem::take(&mut *recorded.lock());
+        let completed_pos = log1
+            .iter()
+            .position(|s| s == &format!("completed:{tx_rej}"))
+            .expect("TransactionCompleted emitted");
+        let drop_pos = log1
+            .iter()
+            .position(|s| s == &format!("drop_probe:{gateway_addr}"))
+            .expect("DropProbeGatewayLink emitted for non-ring gateway");
+        assert!(
+            completed_pos < drop_pos,
+            "TransactionCompleted must precede DropProbeGatewayLink, log={log1:?}"
+        );
+        assert!(
+            !log1.iter().any(|s| s.starts_with("drop_stale:")),
+            "version probe must not emit DropStaleGatewayLink, log={log1:?}"
+        );
+
+        // Case 2: Gateway replies Response. Probe exits promptly without dialing
+        // the acceptor and still drops the non-ring gateway link.
+        let tx_resp = Transaction::new::<ConnectMsg>();
+        let own = op_manager.ring.connection_manager.own_location();
+        let start = Instant::now();
+        let probe_handle = tokio::spawn({
+            let op_manager = op_manager.clone();
+            let gateway = gateway.clone();
+            async move {
+                super::start_client_connect(
+                    tx_resp,
+                    gateway,
+                    gateway_addr,
+                    &op_manager,
+                    own,
+                    desired,
+                    Some(Duration::from_secs(60)),
+                    ClientConnectKind::VersionProbe,
+                )
+                .await
+            }
+        });
+        let (reply_tx, _, _) = tokio::time::timeout(Duration::from_secs(1), op_execution.recv())
+            .await
+            .expect("probe request sent")
+            .expect("channel open");
+        reply_tx
+            .send(WaiterReply::Reply(NetMessage::V1(NetMessageV1::Connect(
+                ConnectMsg::Response {
+                    id: tx_resp,
+                    payload: ConnectResponse {
+                        acceptor: acceptor.clone(),
+                        native_decision: None,
+                    },
+                },
+            ))))
+            .await
+            .expect("send Response");
+        probe_handle
+            .await
+            .expect("join")
+            .expect("probe succeeds on Response");
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "probe must exit promptly on Response"
+        );
+        let log2: Vec<String> = std::mem::take(&mut *recorded.lock());
+        assert!(
+            !log2.iter().any(|s| s.starts_with("connect_peer:")),
+            "version probe must not dial acceptors on Response, log={log2:?}"
+        );
+        assert!(
+            log2.iter()
+                .any(|s| s == &format!("drop_probe:{gateway_addr}")),
+            "DropProbeGatewayLink emitted after Response, log={log2:?}"
+        );
+
+        // Case 3: Gateway replies ObservedAddress while gateway IS in ring.
+        // ObservedAddress is applied, probe exits promptly, and DropProbeGatewayLink
+        // is NOT emitted.
+        assert!(op_manager.ring.connection_manager.add_connection(
+            Location::from_address(&gateway_addr),
+            gateway_addr,
+            gateway.pub_key().clone(),
+            true,
+        ));
+        let observed: SocketAddr = "198.51.100.77:31337".parse().unwrap();
+        let tx_obs = Transaction::new::<ConnectMsg>();
+        let own = op_manager.ring.connection_manager.own_location();
+        let start = Instant::now();
+        let probe_handle = tokio::spawn({
+            let op_manager = op_manager.clone();
+            let gateway = gateway.clone();
+            async move {
+                super::start_client_connect(
+                    tx_obs,
+                    gateway,
+                    gateway_addr,
+                    &op_manager,
+                    own,
+                    desired,
+                    Some(Duration::from_secs(60)),
+                    ClientConnectKind::VersionProbe,
+                )
+                .await
+            }
+        });
+        let (reply_tx, _, _) = tokio::time::timeout(Duration::from_secs(1), op_execution.recv())
+            .await
+            .expect("probe request sent")
+            .expect("channel open");
+        reply_tx
+            .send(WaiterReply::Reply(NetMessage::V1(NetMessageV1::Connect(
+                ConnectMsg::ObservedAddress {
+                    id: tx_obs,
+                    address: observed,
+                },
+            ))))
+            .await
+            .expect("send ObservedAddress");
+        probe_handle
+            .await
+            .expect("join")
+            .expect("probe succeeds on ObservedAddress");
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "probe must exit promptly on ObservedAddress"
+        );
+        assert_eq!(
+            op_manager.ring.connection_manager.get_own_addr(),
+            Some(observed),
+            "version probe still applies ObservedAddress"
+        );
+        let log3: Vec<String> = std::mem::take(&mut *recorded.lock());
+        assert!(
+            !log3.iter().any(|s| s.starts_with("drop_probe:")),
+            "version probe must not emit DropProbeGatewayLink for a ring gateway, log={log3:?}"
+        );
+
+        event_task.abort();
     }
 }
