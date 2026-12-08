@@ -961,6 +961,10 @@ pub struct StreamAbortStats {
     /// Like `recv_inactivity`, recorded in transport `StreamHandle::assemble`
     /// and therefore AGGREGATED across GET + PUT + UPDATE inbound streams.
     pub recv_cancelled: u64,
+    /// Receiver aborts: the stream's bytes arrived below its minimum progress
+    /// rate. Like `recv_inactivity`, recorded in transport
+    /// `StreamHandle::assemble` and AGGREGATED across GET + PUT + UPDATE.
+    pub recv_below_min_rate: u64,
     /// Receiver aborts: no inbound stream was ever claimed (claim timed out).
     /// GET-fetch-only: recorded in the GET originator's
     /// `assemble_and_cache_stream`, so PUT/UPDATE streams are not included.
@@ -991,6 +995,7 @@ pub struct StreamAbortStats {
 pub struct StreamAbortSnapshot {
     pub recv_inactivity: u64,
     pub recv_cancelled: u64,
+    pub recv_below_min_rate: u64,
     pub recv_claim_timeout: u64,
     pub recv_deserialize: u64,
     pub send_cwnd: u64,
@@ -1639,6 +1644,22 @@ pub fn record_stream_recv_abort_cancelled(received: Option<u32>, total: Option<u
     }
 }
 
+/// Record a receiver stream-assembly abort: the stream's bytes arrived below
+/// its minimum progress rate. Called from the transport
+/// `StreamHandle::assemble` site, like the inactivity abort, so it counts
+/// once per consumer that assembled the stream (a stream read only through
+/// a pipe is not counted); the per-stream decision count is the transport's
+/// `EvictedBelowRate`.
+pub fn record_stream_recv_abort_below_min_rate(received: Option<u32>, total: Option<u32>) {
+    if let Some(status) = status_cell() {
+        if let Ok(mut s) = status.write() {
+            s.stream_abort_stats.recv_below_min_rate =
+                s.stream_abort_stats.recv_below_min_rate.saturating_add(1);
+            bump_stream_frac(&mut s.stream_abort_stats, received, total);
+        }
+    }
+}
+
 /// Record a receiver stream abort: no inbound stream was ever claimed (the
 /// claim timed out); zero fragments observed.
 pub fn record_stream_recv_abort_claim_timeout() {
@@ -1683,6 +1704,7 @@ pub fn stream_abort_counts() -> Option<StreamAbortSnapshot> {
     Some(StreamAbortSnapshot {
         recv_inactivity: a.recv_inactivity,
         recv_cancelled: a.recv_cancelled,
+        recv_below_min_rate: a.recv_below_min_rate,
         recv_claim_timeout: a.recv_claim_timeout,
         recv_deserialize: a.recv_deserialize,
         send_cwnd: a.send_cwnd,

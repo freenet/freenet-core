@@ -2975,6 +2975,20 @@ Inbound adapter: a Stream's payload goes into an ordinary StreamHandle,
     In simulation each stream's last armed timer stays in VirtualTime's
     pending wakeups until its deadline (VirtualSleep has no drop
     deregistration); the timer is replaced only when it fires.
+  → Progress floor (streaming::STREAM_PROGRESS_GRACE /
+    STREAM_PROGRESS_HORIZON / STREAM_PROGRESS_AGE_MULTIPLE): after a 30
+    s grace from admission an incomplete stream must have received at
+    least `declared * (t - grace) / (4 * 2 h)` bytes (about 5.75 KB/s
+    for a maximum-size stream; a compressed QUIC stream's wire bytes are
+    measured against its uncompressed length). Below it the transport
+    ends the stream (UDP: the inbound-stream sweep,
+    `EvictionReason::BelowRate`; QUIC: the reader timer), counted
+    `EvictedBelowRate`, and consumers see
+    `StreamError::BelowMinimumRate`. If this node's budget is throttling
+    the QUIC connection AT the cut it is counted `ThrottledBelowRate`
+    and GET does not blame the sending hop. Exempt once every byte is
+    read. Under simulation the grace becomes the 24 h idle timeout, so
+    the floor is off there.
   → Refused ids are NOT remembered: a stopped QUIC stream cannot deliver
     more bytes, and a new QUIC stream with that id carries the whole
     stream. A Stream id already held on the path is refused
@@ -3387,7 +3401,8 @@ Path recycling (quic/recycle.rs, #5940 step M6): besides the send-reset
     its streams round-robin, so a per-stream rate fails honest streams on a
     busy connection; the connection's rate does not. Invariant: to keep
     streams open past their first age a peer must keep its connection
-    delivering at the floor, 32 KiB/s, and 2 h ends even that. The bound
+    delivering at the age-extension rate, 32 KiB/s, and 2 h ends even that
+    (distinct from the per-stream progress floor above). The bound
     is per connection, not per stream: one stream at 32 KiB/s keeps every
     other stream of its connection, so holding a peer's charged streams
     (up to about 170 MB) costs it 32 KiB/s on average, as on main, where

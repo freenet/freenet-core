@@ -302,6 +302,9 @@ labelled_counters! {
         /// consumer that has not let go. Nothing evicts one. Read it as a
         /// consumer that is slow to take what it was given.
         CompleteChargePastAge => "complete_charge_past_age",
+        /// Evicted: below its minimum progress rate
+        /// (`peer_connection::streaming::stream_below_floor`).
+        EvictedBelowRate => "evicted_below_rate",
     }
 }
 
@@ -3794,6 +3797,9 @@ impl TransportMetrics {
             inbound_stream_complete_charge_past_age: get32(
                 &self.inbound_stream_outcomes[InboundStreamOutcome::CompleteChargePastAge as usize],
             ),
+            inbound_stream_evicted_below_rate: get32(
+                &self.inbound_stream_outcomes[InboundStreamOutcome::EvictedBelowRate as usize],
+            ),
             nat_attempts_connect_joiner: get32(&attempts[NatAttemptOrigin::ConnectJoiner as usize]),
             nat_attempts_connect_acceptor: get32(
                 &attempts[NatAttemptOrigin::ConnectAcceptor as usize],
@@ -4569,6 +4575,7 @@ pub struct TransportSnapshot {
     pub inbound_stream_evicted_age: u32,
     pub inbound_stream_stream_id_on_both_paths: u32,
     pub inbound_stream_complete_charge_past_age: u32,
+    pub inbound_stream_evicted_below_rate: u32,
     /// Outbound NAT traversals started during the period, by
     /// [`NatAttemptOrigin`] (the field suffix is its label). They sum to
     /// `nat_traversal_attempts`, up to a snapshot race.
@@ -4964,6 +4971,7 @@ impl TransportSnapshot {
             inbound_stream_evicted_age,
             inbound_stream_stream_id_on_both_paths,
             inbound_stream_complete_charge_past_age,
+            inbound_stream_evicted_below_rate,
             nat_attempts_connect_joiner,
             nat_attempts_connect_acceptor,
             nat_attempts_gateway,
@@ -5163,6 +5171,7 @@ impl TransportSnapshot {
         self.inbound_stream_evicted_age = inbound_stream_evicted_age;
         self.inbound_stream_stream_id_on_both_paths = inbound_stream_stream_id_on_both_paths;
         self.inbound_stream_complete_charge_past_age = inbound_stream_complete_charge_past_age;
+        self.inbound_stream_evicted_below_rate = inbound_stream_evicted_below_rate;
         self.nat_attempts_connect_joiner = nat_attempts_connect_joiner;
         self.nat_attempts_connect_acceptor = nat_attempts_connect_acceptor;
         self.nat_attempts_gateway = nat_attempts_gateway;
@@ -5513,6 +5522,7 @@ struct SnapshotExtras {
     pub inbound_stream_evicted_age: u32,
     pub inbound_stream_stream_id_on_both_paths: u32,
     pub inbound_stream_complete_charge_past_age: u32,
+    pub inbound_stream_evicted_below_rate: u32,
     /// Outbound NAT traversals started during the period, by
     /// [`NatAttemptOrigin`] (the field suffix is its label). They sum to
     /// `nat_traversal_attempts`, up to a snapshot race.
@@ -5726,6 +5736,7 @@ impl SnapshotExtras {
             || self.inbound_stream_evicted_age != 0
             || self.inbound_stream_stream_id_on_both_paths != 0
             || self.inbound_stream_complete_charge_past_age != 0
+            || self.inbound_stream_evicted_below_rate != 0
             || self.nat_attempts_connect_joiner != 0
             || self.nat_attempts_connect_acceptor != 0
             || self.nat_attempts_gateway != 0
@@ -7503,6 +7514,7 @@ mod tests {
             InboundStreamOutcome::StreamIdOnBothPaths => {
                 snap.inbound_stream_stream_id_on_both_paths
             }
+            InboundStreamOutcome::EvictedBelowRate => snap.inbound_stream_evicted_below_rate,
             InboundStreamOutcome::CompleteChargePastAge => {
                 snap.inbound_stream_complete_charge_past_age
             }
@@ -8648,6 +8660,7 @@ mod tests {
             "inbound_stream_evicted_age",
             "inbound_stream_stream_id_on_both_paths",
             "inbound_stream_complete_charge_past_age",
+            "inbound_stream_evicted_below_rate",
             "nat_attempts_connect_joiner",
             "nat_attempts_connect_acceptor",
             "nat_attempts_gateway",

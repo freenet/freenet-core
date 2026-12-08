@@ -2298,6 +2298,7 @@ impl Ring {
             if let Some(a) = crate::node::network_status::stream_abort_counts() {
                 snapshot.stream_recv_aborts_inactivity_total = Some(a.recv_inactivity);
                 snapshot.stream_recv_aborts_cancelled_total = Some(a.recv_cancelled);
+                snapshot.stream_recv_aborts_below_min_rate_total = Some(a.recv_below_min_rate);
                 snapshot.stream_recv_aborts_claim_timeout_total = Some(a.recv_claim_timeout);
                 snapshot.stream_recv_aborts_deserialize_total = Some(a.recv_deserialize);
                 snapshot.stream_send_aborts_cwnd_total = Some(a.send_cwnd);
