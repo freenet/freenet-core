@@ -175,6 +175,14 @@ Running all tests?
 
 Running specific integration test?
   → Use: cargo test -p freenet --test simulation_integration
+
+Running loopback `test-network` integration tests?
+  → Use: cargo nextest run -p freenet --features test-network --test gateway_inbound_identity --test test_network_integration
+  → Rules for `freenet-test-network` real-process tests:
+    - Always use a real-time Tokio runtime (`flavor = "multi_thread"` or default `#[tokio::test]`), NEVER `start_paused = true`.
+    - Pin `.backend(Backend::Local)` for loopback tests, reuse `.binary(FreenetBinary::Path(PathBuf::from(env!("CARGO_BIN_EXE_freenet"))))`, and pass `.extra_args_all(["--disable-auto-update", "--ws-api-address", "127.0.0.1"])` (so the WS API binds IPv4 loopback directly instead of silently degrading to `[::1]`-only when `127.0.0.1` collides).
+    - Serialize multi-test binaries with `#[serial_test::serial]` for plain `cargo test` safety, set `FREENET_LOG_TO_STDERR=1` when running so child logs land in `peer.log`, and call `network.dump_logs(None)` before failing after `build()`.
+    - Because `test_unit` in `.github/workflows/ci.yml` compiles with `freenet/test-network`, keep any new non-ignored `test-network` binary in sync across `ci.yml` (parallel `Test` exclusion + serial loopback step) and `.config/nextest.toml` (`test-network-nodes`).
 ```
 
 ### Cross-test interference is invisible to CI — only plain `cargo test` can see it

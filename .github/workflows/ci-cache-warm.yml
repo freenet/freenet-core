@@ -120,7 +120,7 @@ jobs:
           export PATH="$PWD/target/debug:$PATH"
           make -C apps/freenet-ping -f run-ping.mk build
 
-      # The three test invocations of ci.yml test_unit, compiled but not run.
+      # The test invocations of ci.yml test_unit, compiled but not run.
       - name: Compile tests
         env:
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
@@ -128,7 +128,7 @@ jobs:
         run: |
           cargo nextest run --workspace --exclude freenet-ping-types \
             --no-default-features \
-            --features trace,websocket,redb,wasmtime-backend,testing,freenet/quic-panic-injection \
+            --features trace,websocket,redb,wasmtime-backend,testing,freenet/quic-panic-injection,freenet/test-network \
             --profile ci --no-run
           cargo nextest run -p freenet-ping-app \
             --features testing --profile ci --no-run
