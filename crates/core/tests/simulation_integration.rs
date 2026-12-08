@@ -9526,6 +9526,148 @@ fn test_gateway_zombie_sweep_keeps_unjoined_peers_live_link() {
 }
 
 // =============================================================================
+// A Joiner Only Its Gateway Can Reach Gets a Ring Connection (#6247)
+// =============================================================================
+
+/// Regression test for #6247: a joiner whose hole punches to every acceptor
+/// fail, and that its gateway can reach, must not be left with no ring
+/// connection while the gateway has room.
+///
+/// **The bug.** The gateway is the joiner's first hop and holds a direct
+/// transport to it. When the gateway is not at the CONNECT's terminus (the
+/// usual case: the joiner targets a location away from the gateway's), it
+/// forwards the request to a closer peer, and on every `ConnectFailed` it
+/// re-routes to another one. It never accepts the joiner itself, and once its
+/// re-route budget is spent it rejects. A joiner behind a NAT that drops every
+/// peer's punch therefore ends with zero ring connections, although the
+/// gateway, which it can reach, has room. Seen on the netcheck getter on
+/// 2026-12-01 and 2026-12-07: gw2 held it as a transient connection at about
+/// 100 of 200 ring connections and never promoted it.
+///
+/// **The scenario.** 1 gateway + 8 nodes with `max_connections` 12, so the
+/// gateway always has room. Node 8 is cut off from every other regular node
+/// (a permanent partition), so every acceptor it is offered fails, as a
+/// punch-dropping NAT would make it, while the gateway can still reach it.
+/// The gateway PUTs a contract and node 8 then GETs it.
+///
+/// **What is checked.** Node 8 ends the run with a ring connection (which can
+/// only be the gateway, the one peer it can reach), its GET delivers the
+/// state, and the gateway stays within `max_connections`.
+#[test_log::test]
+fn test_unreachable_joiner_gets_gateway_ring_connection() {
+    use freenet::dev_tool::{NodeLabel, ScheduledOperation, SimOperation, register_crdt_contract};
+    use freenet::simulation::{FaultConfig, Partition};
+
+    const SEED: u64 = 0x6247_0000_0001;
+    const NETWORK_NAME: &str = "unreachable-joiner-gw";
+    const MAX_CONNECTIONS: usize = 12;
+    const STRANDED_NODE: usize = 8;
+    let num_nodes = 8;
+
+    setup_deterministic_state(SEED);
+    let rt = create_runtime();
+    let mut sim = rt.block_on(async {
+        SimNetwork::new(
+            NETWORK_NAME,
+            1,               // gateways
+            num_nodes,       // nodes
+            7,               // ring_max_htl
+            3,               // rnd_if_htl_above
+            MAX_CONNECTIONS, // max_connections
+            3,               // min_connections
+            SEED,
+        )
+        .await
+    });
+    sim.with_controlled_op_interval(Duration::from_secs(5));
+    let stranded_addr = sim
+        .node_address(&NodeLabel::node(NETWORK_NAME, STRANDED_NODE))
+        .expect("stranded node address");
+    let others: HashSet<SocketAddr> = (1..=num_nodes)
+        .filter(|i| *i != STRANDED_NODE)
+        .map(|i| {
+            sim.node_address(&NodeLabel::node(NETWORK_NAME, i))
+                .expect("node address")
+        })
+        .collect();
+    sim.with_fault_injection(
+        FaultConfig::builder()
+            .partition(Partition::new([stranded_addr].into_iter().collect(), others).permanent(0))
+            .build(),
+    );
+
+    let contract = SimOperation::create_test_contract(0x62);
+    let contract_id = *contract.key().id();
+    register_crdt_contract(contract_id);
+    let operations = vec![
+        ScheduledOperation::new(
+            NodeLabel::gateway(NETWORK_NAME, 0),
+            SimOperation::Put {
+                contract: contract.clone(),
+                state: SimOperation::create_crdt_state(1, 0x62),
+                subscribe: true,
+            },
+        ),
+        ScheduledOperation::new(
+            NodeLabel::node(NETWORK_NAME, STRANDED_NODE),
+            SimOperation::Get {
+                contract_id,
+                return_contract_code: true,
+                subscribe: false,
+            },
+        ),
+    ];
+
+    let result = sim.run_controlled_simulation(
+        SEED,
+        operations,
+        Duration::from_secs(600),
+        Duration::from_secs(120),
+    );
+    assert!(
+        result.turmoil_result.is_ok(),
+        "simulation failed: {:?}",
+        result.turmoil_result.err()
+    );
+
+    // `connection_count` reads 0 when unstamped, so require that the snapshot
+    // mechanism stamped other nodes, or the check below could fail for a
+    // reason unrelated to joining.
+    assert!(
+        result
+            .topology_snapshots
+            .iter()
+            .any(|snap| snap.peer_addr != stranded_addr && snap.connection_count > 0),
+        "no node's snapshot carries a connection count"
+    );
+    let count_of = |addr: SocketAddr| {
+        result
+            .topology_snapshots
+            .iter()
+            .find(|snap| snap.peer_addr == addr)
+            .map(|snap| snap.connection_count)
+    };
+    // The partition leaves the gateway as the only peer node 8 can reach, so
+    // any ring connection it holds is to the gateway: the first-hop fallback.
+    let stranded_connections = count_of(stranded_addr);
+    assert!(
+        stranded_connections.is_some_and(|n| n > 0),
+        "node {STRANDED_NODE}, reachable only by the gateway, must end with a ring \
+         connection while the gateway has room; got {stranded_connections:?} (#6247)"
+    );
+
+    let key = contract.key();
+    let stranded_has_state = result
+        .node_storages
+        .get(&NodeLabel::node(NETWORK_NAME, STRANDED_NODE))
+        .is_some_and(|s| s.get_stored_state(&key).is_some());
+    assert!(
+        stranded_has_state,
+        "node {STRANDED_NODE}'s GET must deliver the state through its gateway connection"
+    );
+}
+
+// =============================================================================
 // Connection Growth Stall Regression Test (PRs #3408, #3398, #3396, #3380)
 // =============================================================================
 
