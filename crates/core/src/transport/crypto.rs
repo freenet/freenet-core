@@ -757,16 +757,16 @@ mod packet_type_tests {
 }
 
 #[cfg(test)]
-mod contributory_tests {
+pub(crate) mod contributory_tests {
     use super::*;
 
-    /// Small-order Curve25519 u-coordinates (RFC 7748 section 6.1): with any
-    /// of these as the ephemeral key, X25519 yields the all-zero shared secret.
-    /// The last two set the high bit, which X25519 ignores.
-    const SMALL_ORDER_POINTS: [[u8; 32]; 9] = {
-        let mut p = [[0u8; 32]; 9];
-        // 0
-        // 1
+    /// The small-order Curve25519 u-coordinates below 2^255 (RFC 7748
+    /// section 6.1): 0, 1, the two points of order 8, and p - 1, p, p + 1.
+    /// With any of them as the ephemeral key X25519 yields the all-zero
+    /// shared secret.
+    const SMALL_ORDER_U: [[u8; 32]; 7] = {
+        let mut p = [[0u8; 32]; 7];
+        // 0, then 1
         p[1][0] = 1;
         // order 8
         p[2] = [
@@ -788,16 +788,25 @@ mod contributory_tests {
             p[4 + i] = v;
             i += 1;
         }
-        // 0 and 1 with the high bit set
-        p[7][31] = 0x80;
-        p[8][0] = 1;
-        p[8][31] = 0x80;
         p
     };
 
+    /// Every encoding of a small-order point: each u-coordinate with bit 255
+    /// clear and set (X25519 ignores that bit, so both reach the same point).
+    pub(crate) fn small_order_encodings() -> Vec<[u8; 32]> {
+        SMALL_ORDER_U
+            .iter()
+            .flat_map(|u| {
+                let mut high = *u;
+                high[31] |= 0x80;
+                [*u, high]
+            })
+            .collect()
+    }
+
     /// An intro whose ephemeral key is `point`, sealed under the all-zero key
     /// that a small-order point produces.
-    fn intro_sealed_under_zero_key(point: &[u8; 32], payload: &[u8]) -> Vec<u8> {
+    pub(crate) fn intro_sealed_under_zero_key(point: &[u8; 32], payload: &[u8]) -> Vec<u8> {
         let cipher = ChaCha20Poly1305::new(&[0u8; 32].into());
         let ciphertext = cipher
             .encrypt(&Nonce::default(), payload)
@@ -811,12 +820,25 @@ mod contributory_tests {
     #[test]
     fn an_intro_with_a_small_order_ephemeral_key_is_refused() {
         let keypair = TransportKeypair::new();
-        for (i, point) in SMALL_ORDER_POINTS.iter().enumerate() {
+        let encodings = small_order_encodings();
+        assert_eq!(encodings.len(), 14);
+        for (i, point) in encodings.iter().enumerate() {
+            // The fixture really is small order: without this, a mistyped
+            // point would also fail to decrypt (under a non-zero key) and the
+            // assertion below would pass without the refusal.
+            assert!(
+                !keypair
+                    .secret
+                    .0
+                    .diffie_hellman(&PublicKey::from(*point))
+                    .was_contributory(),
+                "encoding {i} is not a small-order point"
+            );
             let packet = intro_sealed_under_zero_key(point, b"intro payload");
             assert_eq!(
                 keypair.secret.decrypt(&packet),
                 Err(DecryptionError::DecryptionFailed),
-                "small-order point {i} must not yield a usable shared secret"
+                "encoding {i} must not yield a usable shared secret"
             );
         }
     }

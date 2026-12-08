@@ -15,6 +15,8 @@ This file holds the rules, invariants and prohibitions, each with its reason. Th
 Handshake phase:
   → USE: X25519 key exchange + ChaCha20Poly1305
   → Keys: Ephemeral X25519 keypair per connection
+  → Refuse a non-contributory (all-zero) X25519 shared secret at every
+    key-exchange site (crypto.rs `decrypt`, quic/hybrid_kx.rs), RFC 7748 6.1
 
 Data phase:
   → USE: AES-128-GCM for all data packets
