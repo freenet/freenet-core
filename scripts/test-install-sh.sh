@@ -810,6 +810,258 @@ path_empty_rc=$(FREENET_INSTALL_SH_LIB=1 INSTALL="$INSTALL" sh -eu -c '
 ' >/dev/null 2>&1; echo $?)
 check_eq "check_path: returns 1 cleanly when PATH is empty" "0" "$path_empty_rc"
 
+# ── parse_tag_from_release_url & get_latest_version ────────────────────────
+
+got_tag=$(FREENET_INSTALL_SH_LIB=1 INSTALL="$INSTALL" sh -eu -c '
+    . "$INSTALL"
+    parse_tag_from_release_url "https://github.com/freenet/freenet-core/releases/tag/v0.2.174"
+')
+check_eq "parse_tag_from_release_url: strips leading v" "0.2.174" "$got_tag"
+
+got_tag_q=$(FREENET_INSTALL_SH_LIB=1 INSTALL="$INSTALL" sh -eu -c '
+    . "$INSTALL"
+    parse_tag_from_release_url "https://github.com/freenet/freenet-core/releases/tag/0.2.174-rc.1/?x=1#frag"
+')
+check_eq "parse_tag_from_release_url: strips query, fragment, trailing slash" "0.2.174-rc.1" "$got_tag_q"
+
+got_tag_cr=$(FREENET_INSTALL_SH_LIB=1 INSTALL="$INSTALL" sh -eu -c '
+    . "$INSTALL"
+    url=$(printf "https://github.com/freenet/freenet-core/releases/tag/v0.2.175\r")
+    parse_tag_from_release_url "$url"
+')
+check_eq "parse_tag_from_release_url: strips CR from HTTP Location header" "0.2.175" "$got_tag_cr"
+
+check_eq "parse_tag_from_release_url: rejects /releases/latest" "1" \
+    "$(run_lib_status "parse_tag_from_release_url 'https://github.com/freenet/freenet-core/releases/latest'")"
+check_eq "parse_tag_from_release_url: rejects unrelated repo" "1" \
+    "$(run_lib_status "parse_tag_from_release_url 'https://github.com/evil/freenet-core/releases/tag/v1.0.0'")"
+check_eq "parse_tag_from_release_url: rejects nested path" "1" \
+    "$(run_lib_status "parse_tag_from_release_url 'https://github.com/freenet/freenet-core/releases/tag/v0.2.174/extra'")"
+check_eq "parse_tag_from_release_url: rejects empty URL" "1" \
+    "$(run_lib_status "parse_tag_from_release_url ''")"
+
+# get_latest_version prefers redirect and does not call API when redirect succeeds.
+# shellcheck disable=SC2016
+got_redirect=$(FREENET_INSTALL_SH_LIB=1 INSTALL="$INSTALL" sh -eu -c '
+    . "$INSTALL"
+    has_cmd() { [ "$1" = "curl" ]; }
+    fetch_latest_version_redirect() { echo "0.2.174"; }
+    fetch_latest_version_api() { echo "SHOULD_NOT_CALL"; return 1; }
+    get_latest_version
+')
+check_eq "get_latest_version: prefers redirect over API" "0.2.174" "$got_redirect"
+
+# get_latest_version falls back to API when redirect returns empty.
+# shellcheck disable=SC2016
+got_fallback=$(FREENET_INSTALL_SH_LIB=1 INSTALL="$INSTALL" sh -eu -c '
+    . "$INSTALL"
+    has_cmd() { [ "$1" = "curl" ]; }
+    fetch_latest_version_redirect() { return 0; }
+    fetch_latest_version_api() { echo "0.2.173"; }
+    get_latest_version
+')
+check_eq "get_latest_version: falls back to API when redirect empty" "0.2.173" "$got_fallback"
+
+# get_latest_version fails closed when both redirect and API fail.
+# shellcheck disable=SC2016
+check_eq "get_latest_version: fails closed when redirect and API both empty" "1" \
+    "$(run_lib_status 'has_cmd() { [ "$1" = "curl" ]; }; fetch_latest_version_redirect() { return 0; }; fetch_latest_version_api() { return 0; }; get_latest_version')"
+
+# ── decide_linux_service_start_action ──────────────────────────────────────
+
+start_dec() {
+    FREENET_INSTALL_SH_LIB=1 INSTALL="$INSTALL" sh -eu -c '
+        . "$INSTALL"
+        decide_linux_service_start_action "$1" "$2"
+    ' _ "$1" "$2"
+}
+check_eq "start_action: fresh install (inactive) -> start"     "start"   "$(start_dec 0 0)"
+check_eq "start_action: fresh install (active) -> start"       "start"   "$(start_dec 0 1)"
+check_eq "start_action: upgrade (was active) -> restart"       "restart" "$(start_dec 1 1)"
+check_eq "start_action: upgrade (was stopped) -> none"         "none"    "$(start_dec 1 0)"
+
+# ── setup_service: auto-start, upgrade restart, and freenet:// registration ─
+
+SVC_LOG="$TEST_TMP/svc-calls.log"
+FAKE_SVC_BIN="$TEST_TMP/fake-svc-freenet"
+cat > "$FAKE_SVC_BIN" <<'EOF'
+#!/bin/sh
+printf 'BIN:%s\n' "$*" >> "$SVC_LOG"
+if [ "${FAKE_START_FAIL:-0}" = "1" ] && { [ "$2" = "start" ] || [ "$2" = "restart" ]; }; then
+    exit 1
+fi
+exit 0
+EOF
+chmod +x "$FAKE_SVC_BIN"
+
+run_setup_scenario() {
+    overrides=$1
+    sys_active=$2
+    usr_active=$3
+    : > "$SVC_LOG"
+    FREENET_INSTALL_SH_LIB=1 INSTALL="$INSTALL" SVC_LOG="$SVC_LOG" FAKE_SVC_BIN="$FAKE_SVC_BIN" sh -eu -c '
+        . "$INSTALL"
+        os="linux"
+        selinux_active() { return 1; }
+        sudo() {
+            printf "SUDO:%s\n" "$*" >> "$SVC_LOG"
+            # Strip optional -H -u <user> prefix before executing fake bin
+            if [ "$1" = "-H" ] && [ "$2" = "-u" ]; then
+                shift 3
+            fi
+            "$@"
+        }
+        '"$overrides"'
+        setup_service "$FAKE_SVC_BIN" 0 "'"$sys_active"'" "'"$usr_active"'"
+    ' >/dev/null 2>&1
+    cat "$SVC_LOG"
+}
+
+# 1. Fresh system service on desktop (xdg-open present): install, register url-handler as normal user, start
+# shellcheck disable=SC2016
+calls=$(run_setup_scenario '
+    is_root() { return 1; }
+    sudo_noninteractive_ok() { return 0; }
+    has_system_unit() { return 1; }
+    has_user_unit() { return 1; }
+    has_cmd() { case "$1" in sudo|xdg-open) return 0 ;; *) return 1 ;; esac; }
+' 0 0)
+expected=$(printf 'SUDO:%s service install --system\nBIN:service install --system\nBIN:service url-handler register --respect-opt-out\nSUDO:%s service start --system\nBIN:service start --system' "$FAKE_SVC_BIN" "$FAKE_SVC_BIN")
+check_eq "setup_service: fresh system desktop installs, registers url-handler, starts" "$expected" "$calls"
+
+# 2. Fresh system service on headless server (no xdg-open): skips url-handler, still starts
+# shellcheck disable=SC2016
+calls=$(run_setup_scenario '
+    is_root() { return 1; }
+    sudo_noninteractive_ok() { return 0; }
+    has_system_unit() { return 1; }
+    has_user_unit() { return 1; }
+    has_cmd() { case "$1" in sudo) return 0 ;; *) return 1 ;; esac; }
+' 0 0)
+expected=$(printf 'SUDO:%s service install --system\nBIN:service install --system\nSUDO:%s service start --system\nBIN:service start --system' "$FAKE_SVC_BIN" "$FAKE_SVC_BIN")
+check_eq "setup_service: fresh system headless skips url-handler and starts" "$expected" "$calls"
+
+# 3. Upgrade of ACTIVE system service: refreshes unit and restarts
+# shellcheck disable=SC2016
+calls=$(run_setup_scenario '
+    is_root() { return 1; }
+    sudo_noninteractive_ok() { return 0; }
+    has_system_unit() { return 0; }
+    has_user_unit() { return 1; }
+    existing_system_unit_user() { echo "alice"; }
+    should_refresh_system_unit() { echo "refresh"; }
+    has_cmd() { case "$1" in sudo) return 0 ;; *) return 1 ;; esac; }
+' 1 0)
+expected=$(printf 'SUDO:%s service install --system\nBIN:service install --system\nSUDO:%s service restart --system\nBIN:service restart --system' "$FAKE_SVC_BIN" "$FAKE_SVC_BIN")
+check_eq "setup_service: upgrade active system service restarts" "$expected" "$calls"
+
+# 4. Upgrade of STOPPED system service: refreshes unit and leaves stopped
+# shellcheck disable=SC2016
+calls=$(run_setup_scenario '
+    is_root() { return 1; }
+    sudo_noninteractive_ok() { return 0; }
+    has_system_unit() { return 0; }
+    has_user_unit() { return 1; }
+    existing_system_unit_user() { echo "alice"; }
+    should_refresh_system_unit() { echo "refresh"; }
+    has_cmd() { case "$1" in sudo) return 0 ;; *) return 1 ;; esac; }
+' 0 0)
+expected=$(printf 'SUDO:%s service install --system\nBIN:service install --system' "$FAKE_SVC_BIN")
+check_eq "setup_service: upgrade stopped system service stays stopped" "$expected" "$calls"
+
+# 5. Upgrade of system service owned by DIFFERENT user: touches nothing
+# shellcheck disable=SC2016
+calls=$(run_setup_scenario '
+    is_root() { return 1; }
+    sudo_noninteractive_ok() { return 0; }
+    has_system_unit() { return 0; }
+    has_user_unit() { return 1; }
+    existing_system_unit_user() { echo "alice"; }
+    existing_system_unit_binary() { echo "$FAKE_SVC_BIN"; }
+    should_refresh_system_unit() { echo "skip"; }
+    has_cmd() { case "$1" in sudo|xdg-open) return 0 ;; *) return 1 ;; esac; }
+' 1 0)
+check_eq "setup_service: different-user system unit is never restarted or touched" "" "$calls"
+
+# 6. Fresh user service: installs and starts
+# shellcheck disable=SC2016
+calls=$(run_setup_scenario '
+    is_root() { return 1; }
+    sudo_noninteractive_ok() { return 1; }
+    has_system_unit() { return 1; }
+    has_user_unit() { return 1; }
+    has_cmd() { return 1; }
+' 0 0)
+expected=$(printf 'BIN:service install\nBIN:service start')
+check_eq "setup_service: fresh user service installs and starts" "$expected" "$calls"
+
+# 7. Upgrade of ACTIVE user service: installs and restarts
+# shellcheck disable=SC2016
+calls=$(run_setup_scenario '
+    is_root() { return 1; }
+    sudo_noninteractive_ok() { return 1; }
+    has_system_unit() { return 1; }
+    has_user_unit() { return 0; }
+    has_cmd() { return 1; }
+' 0 1)
+expected=$(printf 'BIN:service install\nBIN:service restart')
+check_eq "setup_service: upgrade active user service restarts" "$expected" "$calls"
+
+# 8. Upgrade of STOPPED user service: installs and stays stopped
+# shellcheck disable=SC2016
+calls=$(run_setup_scenario '
+    is_root() { return 1; }
+    sudo_noninteractive_ok() { return 1; }
+    has_system_unit() { return 1; }
+    has_user_unit() { return 0; }
+    has_cmd() { return 1; }
+' 0 0)
+expected=$(printf 'BIN:service install')
+check_eq "setup_service: upgrade stopped user service stays stopped" "$expected" "$calls"
+
+# 9. Start failure (e.g. no systemd PID 1) does NOT abort install.sh
+# shellcheck disable=SC2016
+start_fail_rc=$(FAKE_START_FAIL=1 FREENET_INSTALL_SH_LIB=1 INSTALL="$INSTALL" SVC_LOG="$SVC_LOG" FAKE_SVC_BIN="$FAKE_SVC_BIN" sh -eu -c '
+    . "$INSTALL"
+    os="linux"
+    selinux_active() { return 1; }
+    is_root() { return 1; }
+    sudo_noninteractive_ok() { return 1; }
+    has_system_unit() { return 1; }
+    has_user_unit() { return 1; }
+    has_cmd() { return 1; }
+    setup_service "$FAKE_SVC_BIN" 0 0 0
+' >/dev/null 2>&1; echo $?)
+check_eq "setup_service: start failure warns without failing install" "0" "$start_fail_rc"
+
+# 10. Root install with SUDO_USER registers url-handler as SUDO_USER via sudo -H -u
+# shellcheck disable=SC2016
+calls=$(SUDO_USER=alice run_setup_scenario '
+    is_root() { return 0; }
+    sudo_noninteractive_ok() { return 1; }
+    has_system_unit() { return 1; }
+    has_user_unit() { return 1; }
+    has_cmd() { case "$1" in sudo|xdg-open) return 0 ;; *) return 1 ;; esac; }
+    sudo() {
+        printf "SUDO:%s\n" "$*" >> "$SVC_LOG"
+        if [ "$1" = "-u" ] && [ "$3" = "sh" ]; then
+            return 0
+        fi
+        if [ "$1" = "-H" ] && [ "$2" = "-u" ]; then
+            shift 3
+            "$@"
+        fi
+    }
+' 0 0)
+case "$calls" in
+    *"SUDO:-H -u alice $FAKE_SVC_BIN service url-handler register --respect-opt-out"*)
+        pass "setup_service: root install registers url-handler as SUDO_USER with -H"
+        ;;
+    *)
+        fail "setup_service: root install registers url-handler as SUDO_USER with -H" "calls were: $calls"
+        ;;
+esac
+
 echo
 if [ "$fails" -eq 0 ]; then
     echo "All install.sh smoke tests passed."

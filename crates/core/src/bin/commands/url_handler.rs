@@ -28,7 +28,7 @@
 //! OLD binary runs `freenet update`. So the only code that can register the
 //! handler for someone who installed before this existed is the NEW binary, on
 //! start: [`spawn_self_registration`]. It acts only when the running binary is
-//! the one a Freenet-managed install launches (the user systemd unit's
+//! the one a Freenet-managed install launches (the user or system systemd unit's
 //! `ExecStart`, or the Windows Run key), never after the user ran
 //! `freenet service url-handler unregister`, does nothing when the
 //! registration is already current, and can never fail or delay the node.
@@ -290,6 +290,7 @@ mod linux {
         pub home: PathBuf,
         pub data_home: PathBuf,
         pub config_home: PathBuf,
+        pub system_unit_path: PathBuf,
         pub path: OsString,
         pub helper_timeout: Duration,
     }
@@ -309,6 +310,7 @@ mod linux {
                     .unwrap_or_else(|| home.join(".local/share")),
                 config_home: absolute_env_dir("XDG_CONFIG_HOME")
                     .unwrap_or_else(|| home.join(".config")),
+                system_unit_path: PathBuf::from("/etc/systemd/system/freenet.service"),
                 path: std::env::var_os("PATH").unwrap_or_default(),
                 helper_timeout: HELPER_TIMEOUT,
                 home,
@@ -556,17 +558,28 @@ mod linux {
         Ok(removed)
     }
 
-    /// Whether `binary` is what the installed user unit runs. Compares
-    /// against the exact `ExecStart=` line `generate_user_service_file`
-    /// emits, so a hand-written unit, a system unit, a Docker entrypoint or a
-    /// test binary never qualifies.
+    /// Whether `binary` is what the installed user or system systemd unit runs
+    /// for this user. Compares against the exact `ExecStart=` line (and, for
+    /// the system unit, `Environment=HOME=...`) emitted by `service::linux`, so
+    /// a hand-written unit, another user's system unit, a Docker entrypoint, or
+    /// a test binary never qualifies.
     pub(super) fn is_managed_install(env: &LinuxEnv, binary: &Path) -> bool {
-        let unit = env.home.join(".config/systemd/user/freenet.service");
-        let Ok(content) = std::fs::read_to_string(unit) else {
-            return false;
-        };
-        let expected = format!("ExecStart={} network", binary.display());
-        content.lines().any(|line| line == expected)
+        let expected_exec = format!("ExecStart={} network", binary.display());
+        let user_unit = env.home.join(".config/systemd/user/freenet.service");
+        if let Ok(content) = std::fs::read_to_string(user_unit) {
+            if content.lines().any(|line| line == expected_exec) {
+                return true;
+            }
+        }
+        if let Ok(content) = std::fs::read_to_string(&env.system_unit_path) {
+            let expected_home = format!("Environment=HOME={}", env.home.display());
+            if content.lines().any(|line| line == expected_exec)
+                && content.lines().any(|line| line == expected_home)
+            {
+                return true;
+            }
+        }
+        false
     }
 
     #[cfg(test)]
@@ -618,6 +631,7 @@ mod linux {
                     env: LinuxEnv {
                         data_home: home.join(".local/share"),
                         config_home: home.join(".config"),
+                        system_unit_path: root.join("etc/systemd/system/freenet.service"),
                         path: bin.clone().into_os_string(),
                         helper_timeout: HELPER_TIMEOUT,
                         home,
@@ -890,6 +904,56 @@ mod linux {
             );
             std::fs::remove_file(&unit).unwrap();
             assert!(!is_managed_install(&f.env, Path::new(BIN)), "no unit");
+        }
+
+        #[test]
+        fn managed_install_matches_generated_system_unit_for_same_home_only() {
+            let f = Fixture::new(ALL);
+            let sys_dir = f.env.system_unit_path.parent().unwrap();
+            std::fs::create_dir_all(sys_dir).unwrap();
+            let log_dir = f.env.home.join(".local/state/freenet");
+
+            let generated = super::super::super::service::generate_system_service_file(
+                Path::new(BIN),
+                &log_dir,
+                "alice",
+                &f.env.home,
+            );
+            std::fs::write(&f.env.system_unit_path, &generated).unwrap();
+            assert!(
+                is_managed_install(&f.env, Path::new(BIN)),
+                "generated system unit matching binary and home"
+            );
+            assert!(
+                !is_managed_install(&f.env, Path::new("/tmp/target/debug/freenet")),
+                "wrong binary must not match system unit"
+            );
+
+            // A system unit belonging to a different user must not trigger
+            // registration for this user's home directory.
+            let other_user_unit = super::super::super::service::generate_system_service_file(
+                Path::new(BIN),
+                &log_dir,
+                "bob",
+                Path::new("/home/bob"),
+            );
+            std::fs::write(&f.env.system_unit_path, &other_user_unit).unwrap();
+            assert!(
+                !is_managed_install(&f.env, Path::new(BIN)),
+                "system unit for different HOME must not match"
+            );
+
+            // A hand-edited unit without matching ExecStart / Environment=HOME
+            // must not match.
+            std::fs::write(
+                &f.env.system_unit_path,
+                format!("[Service]\nExecStart={BIN} network --id x\n"),
+            )
+            .unwrap();
+            assert!(
+                !is_managed_install(&f.env, Path::new(BIN)),
+                "hand-edited system unit"
+            );
         }
     }
 }
@@ -1351,6 +1415,10 @@ pub enum UrlHandlerCommand {
         /// reads the right `ws-api-port`.
         #[arg(long)]
         config_dir: Option<PathBuf>,
+        /// Honor a prior `unregister` opt-out instead of clearing it (used by
+        /// installers).
+        #[arg(long, hide = true)]
+        respect_opt_out: bool,
     },
     /// Remove the freenet:// link handler registration, and stop the node
     /// from registering it again when it starts.
@@ -1360,7 +1428,10 @@ pub enum UrlHandlerCommand {
 impl UrlHandlerCommand {
     pub fn run(&self) -> Result<()> {
         match self {
-            UrlHandlerCommand::Register { config_dir } => {
+            UrlHandlerCommand::Register {
+                config_dir,
+                respect_opt_out,
+            } => {
                 // Absolute, without resolving symlinks (and without Windows'
                 // `\\?\` verbatim prefix that `canonicalize` adds).
                 let config_dir = match config_dir {
@@ -1368,12 +1439,19 @@ impl UrlHandlerCommand {
                     Some(dir) => anyhow::bail!("config dir {} does not exist", dir.display()),
                     None => None,
                 };
-                match register(RegisterMode::UserRequested, config_dir.as_deref())? {
+                let mode = if *respect_opt_out {
+                    RegisterMode::Install
+                } else {
+                    RegisterMode::UserRequested
+                };
+                match register(mode, config_dir.as_deref())? {
                     RegisterOutcome::Registered => {
                         println!("Registered freenet:// links to open with this binary.")
                     }
                     RegisterOutcome::AlreadyCurrent => {
-                        println!("The freenet:// link handler is already registered.")
+                        if !*respect_opt_out {
+                            println!("The freenet:// link handler is already registered.")
+                        }
                     }
                     RegisterOutcome::ForeignDefault(other) => println!(
                         "freenet:// links are set to open with another application ({other}); \

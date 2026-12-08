@@ -460,6 +460,27 @@ try {
         Verify-ExtractedVersion -BinaryPath $cmdGarbage -ExpectedVersion "0.2.170"
     }
 
+    # -- 6. Resolve-VersionFromReleaseUrl -----------------------------
+
+    Assert-Eq "release redirect: parses standard tag with leading v" "0.2.174" (
+        Resolve-VersionFromReleaseUrl -Url "https://github.com/freenet/freenet-core/releases/tag/v0.2.174"
+    )
+    Assert-Eq "release redirect: parses prerelease with query/fragment/slash" "0.2.174-rc.1" (
+        Resolve-VersionFromReleaseUrl -Url "https://github.com/freenet/freenet-core/releases/tag/0.2.174-rc.1/?a=1#top"
+    )
+    Assert-Eq "release redirect: rejects /releases/latest" $null (
+        Resolve-VersionFromReleaseUrl -Url "https://github.com/freenet/freenet-core/releases/latest"
+    )
+    Assert-Eq "release redirect: rejects unrelated repo" $null (
+        Resolve-VersionFromReleaseUrl -Url "https://github.com/evil/freenet-core/releases/tag/v1.0.0"
+    )
+    Assert-Eq "release redirect: rejects traversal/nested tag" $null (
+        Resolve-VersionFromReleaseUrl -Url "https://github.com/freenet/freenet-core/releases/tag/v0.2.174/extra"
+    )
+    Assert-Eq "release redirect: rejects empty string" $null (
+        Resolve-VersionFromReleaseUrl -Url ""
+    )
+
 } finally {
     if (Test-Path $tempRoot) {
         Remove-Item -Path $tempRoot -Recurse -Force -ErrorAction SilentlyContinue

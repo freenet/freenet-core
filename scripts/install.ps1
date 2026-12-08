@@ -72,6 +72,61 @@ function Resolve-ValidatedVersion {
     return $norm
 }
 
+# Extract a normalized version string from a GitHub release tag URL
+# (e.g. https://github.com/freenet/freenet-core/releases/tag/v0.2.174 -> 0.2.174).
+# Returns $null if the URL does not point at a strict-semver release tag.
+function Resolve-VersionFromReleaseUrl {
+    param([string]$Url)
+
+    if ([string]::IsNullOrWhiteSpace($Url)) {
+        return $null
+    }
+    $clean = ($Url.Trim() -replace '[\?#].*$', '').TrimEnd('/')
+    if ($clean -cmatch '^https://github\.com/freenet/freenet-core/releases/tag/v?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.]+)?(?:\+[0-9A-Za-z.-]+)?)$') {
+        return $Matches[1]
+    }
+    return $null
+}
+
+# Resolve the latest Freenet release version via GitHub's web redirect first
+# (avoids unauthenticated api.github.com 60 req/hr IP rate limits), falling
+# back to the REST API if redirect resolution fails.
+function Get-LatestFreenetVersion {
+    param(
+        [string]$LatestUrl = "https://github.com/freenet/freenet-core/releases/latest",
+        [string]$ApiUrl = "https://api.github.com/repos/freenet/freenet-core/releases/latest"
+    )
+
+    try {
+        [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.ServicePointManager]::SecurityProtocol -bor [System.Net.SecurityProtocolType]::Tls12
+    } catch {
+        # Best-effort on runtimes where ServicePointManager is obsolete/restricted.
+    }
+
+    try {
+        $req = [System.Net.HttpWebRequest]::Create($LatestUrl)
+        $req.Method = "HEAD"
+        $req.AllowAutoRedirect = $false
+        $req.UserAgent = "freenet-installer"
+        $req.Timeout = 15000
+        $resp = $req.GetResponse()
+        try {
+            $location = $resp.Headers["Location"]
+            $parsed = Resolve-VersionFromReleaseUrl -Url $location
+            if ($parsed) {
+                return (Resolve-ValidatedVersion -RawVersion $parsed)
+            }
+        } finally {
+            $resp.Close()
+        }
+    } catch {
+        # Fall back to the GitHub REST API below.
+    }
+
+    $release = Invoke-RestMethod -Uri $ApiUrl -Headers @{ "User-Agent" = "freenet-installer" }
+    return (Resolve-ValidatedVersion -RawVersion $release.tag_name)
+}
+
 # Verify SHA256SUMS.txt.sig against $PubkeyHex. Always requires a 64-byte
 # signature file. Returns $true when OpenSSL >= 3.0 cryptographically verified
 # the signature, or $false when OpenSSL >= 3.0 is not installed on PATH.
@@ -267,7 +322,6 @@ if ($PSVersionTable.PSVersion.Major -lt 5) {
 # -- Version resolution -----------------------------------------------
 
 $target = "x86_64-pc-windows-msvc"
-$githubApi = "https://api.github.com/repos/freenet/freenet-core/releases/latest"
 
 if ($env:FREENET_VERSION) {
     $version = Resolve-ValidatedVersion -RawVersion $env:FREENET_VERSION
@@ -275,8 +329,7 @@ if ($env:FREENET_VERSION) {
 } else {
     Write-Info "Fetching latest version..."
     try {
-        $release = Invoke-RestMethod -Uri $githubApi -Headers @{ "User-Agent" = "freenet-installer" }
-        $version = Resolve-ValidatedVersion -RawVersion $release.tag_name
+        $version = Get-LatestFreenetVersion
     } catch {
         Write-Err "Failed to fetch latest version from GitHub: $_"
     }
