@@ -6228,6 +6228,10 @@ impl Ring {
         // given back here, before the early return below for a connection the
         // ring never held.
         self.connection_manager.drop_transient(peer.socket_addr());
+        // Before the orphaned transactions are woken: a GET reads this when
+        // its first hop's drop reaches it (#6637).
+        self.connection_manager
+            .record_close(peer.socket_addr(), reason.is_peer_silence());
         let orphaned_transactions = self
             .live_tx_tracker
             .prune_transactions_from_peer(peer.socket_addr());

@@ -385,8 +385,8 @@ pub(crate) use self::quic::native::setup::{
 };
 pub(crate) use self::quic::upgrade::driver::NativeDial;
 pub(crate) use self::quic::{QuicAvailability, QuicAvailabilityWatch};
-// For the node's test that pins each end's disconnect label.
-#[cfg(test)]
+// The disconnect labels: pinned by the node's test of each end's label, and
+// read by `DisconnectReason::is_peer_silence` (#6637).
 pub(crate) use self::boundary::QuicPathEnd;
 pub(crate) use self::boundary::{
     CloseReason, GatewayQuicRestart, InboundAcceptor, InboundExpectations, InboundStreamRegistry,

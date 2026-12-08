@@ -13653,17 +13653,17 @@ fn test_get_retry_reaches_single_host_after_one_timeout() {
 /// silence begins in this shape, `dark_close_bound` puts the latest at about
 /// 67-74 s) rather than kept to quinn's idle timeout as a UDP session is. So
 /// the host is silent here for about 15 s (10 s after the GET), short of the
-/// first dark close, and no link to it closes (asserted): an ~80 s silence
-/// (the UDP arm's) closes every path to the host and the GET ends NotFound
-/// before the host returns: the dark-path rule closing every path, tracked
-/// in #6637. The requester's GET records no timeout here, so the
+/// first dark close, and no link to it closes (asserted). An ~80 s silence
+/// (the UDP arm's) closes every path to the host, and the GET then has to
+/// wait for the host to come back and re-link (#6637). The requester's GET
+/// records no timeout here, so the
 /// timeout premise of the UDP arm is not asserted; which mechanism ends the
 /// first attempt is not pinned. What this pins, on a network that formed
 /// native connections: the requester's one GET outlasts the 5 s operation
 /// spacing (it is still running when the next filler starts), the host
 /// handles it, and it succeeds (red if the host never recovers). The
 /// long-silence case is
-/// `test_get_after_a_long_native_silence_is_not_found_then_succeeds_once_relinked`.
+/// `test_get_after_a_long_native_silence_waits_for_the_host_to_relink`.
 #[test_log::test]
 fn test_get_reaches_single_host_after_it_goes_silent_on_native_connects() {
     run_get_retry_single_host(
@@ -13673,16 +13673,17 @@ fn test_get_reaches_single_host_after_it_goes_silent_on_native_connects() {
 }
 
 /// The single host silent for the UDP arm's ~75 s on native connects: long
-/// enough for the dark-path rule to close every path to it. Pins what happens
-/// today, which is not necessarily the behaviour wanted: the GET issued in
-/// the silence ends NotFound, the requester's link to the host drops between
-/// the two GETs and is back before the second, and a GET from the same
-/// requester after the host recovers succeeds (#6637). If #6637 is fixed so
-/// that the GET in the silence reaches the host once it returns, this test
-/// goes red on the NotFound; that is the fix showing, not a regression, and
-/// the test should then assert the GET succeeds.
+/// enough for the dark-path rule to close every path to it, including the
+/// requester's own, while the GET holds it (#6637). Every other peer's path
+/// to the host is closing too, so the GET's retries all end NotFound before
+/// the host is back. The GET must then wait for its lost first hop to
+/// re-link and ask it again, and succeed, as the UDP arm does; before #6637
+/// it ended NotFound. Asserted: the GET issued in the silence succeeds and
+/// one of its attempts was handled by the host after it recovered, the
+/// requester's link to the host drops while that GET runs and is back before
+/// it ends.
 #[test_log::test]
-fn test_get_after_a_long_native_silence_is_not_found_then_succeeds_once_relinked() {
+fn test_get_after_a_long_native_silence_waits_for_the_host_to_relink() {
     run_get_retry_single_host("get-single-host-native-long", SingleHostSilence::NativeLong);
 }
 
@@ -13821,17 +13822,9 @@ fn run_get_retry_single_host(network_name: &str, silence: SingleHostSilence) {
         SimOperation::RecoverNode,
     ));
     if silence == SingleHostSilence::NativeLong {
-        // About 2 virtual minutes for the network to link to the host again,
-        // then the same requester asks again.
+        // About 2 virtual minutes of traffic while the host rejoins and the
+        // requester's GET waits for it (#6637).
         operations.extend((0..24).map(|_| filler_get()));
-        operations.push(ScheduledOperation::new(
-            requester.clone(),
-            SimOperation::Get {
-                contract_id,
-                return_contract_code: true,
-                subscribe: false,
-            },
-        ));
     }
 
     // Room for the join barrier at its bound, every operation 5 s apart and
@@ -13976,39 +13969,32 @@ fn run_get_retry_single_host(network_name: &str, silence: SingleHostSilence) {
         freenet::tracing::summarize_client_get_outcomes(&group).total() > 0
     });
     let outcomes: Vec<&str> = own_gets.iter().map(|g| g.0).collect();
-    let expected: &[&str] = match silence {
-        SingleHostSilence::UdpTimeout | SingleHostSilence::NativeShort => &["success"],
-        SingleHostSilence::NativeLong => &["not_found", "success"],
-    };
-    assert_eq!(
-        outcomes, expected,
-        "the requester's client GET outcomes, in order"
-    );
+    // Every arm, the long native silence included since #6637: one client
+    // GET, and it succeeds.
+    assert_eq!(outcomes, ["success"], "the requester's client GET outcomes");
     let (first_started, first_ended) = (own_gets[0].1, own_gets[0].2);
     let first_attempts = &own_gets[0].3;
-    if silence != SingleHostSilence::NativeLong {
-        // The GET met the silence: it was issued after the crash and its
-        // ClientTerminal came after the next filler started, 5 s later with
-        // the host still silent; and the host itself handled one of its
-        // attempts, which it can only do once it has recovered.
-        let next_filler = filler_starts
-            .iter()
-            .map(|(_, started)| *started)
-            .filter(|started| *started > first_started)
-            .min()
-            .expect("a filler runs after the requester's GET");
-        assert!(
-            first_ended > next_filler,
-            "premise: the requester's GET outlasted the 5 s operation spacing, so it met the \
-             silent host"
-        );
-        assert!(
-            logs.iter()
-                .any(|l| first_attempts.contains(&l.tx) && l.peer_id.socket_addr() == host_addr),
-            "premise: one of the GET's attempts ({} of them) reached the host after it recovered",
-            first_attempts.len()
-        );
-    }
+    // The GET met the silence: it was issued after the crash and its
+    // ClientTerminal came after the next filler started, 5 s later with
+    // the host still silent; and the host itself handled one of its
+    // attempts, which it can only do once it has recovered.
+    let next_filler = filler_starts
+        .iter()
+        .map(|(_, started)| *started)
+        .filter(|started| *started > first_started)
+        .min()
+        .expect("a filler runs after the requester's GET");
+    assert!(
+        first_ended > next_filler,
+        "premise: the requester's GET outlasted the 5 s operation spacing, so it met the \
+         silent host"
+    );
+    assert!(
+        logs.iter()
+            .any(|l| first_attempts.contains(&l.tx) && l.peer_id.socket_addr() == host_addr),
+        "premise: one of the GET's attempts ({} of them) reached the host after it recovered",
+        first_attempts.len()
+    );
     if silence == SingleHostSilence::NativeShort {
         assert!(
             !link_events.iter().any(|(kind, at)| {
@@ -14019,25 +14005,25 @@ fn run_get_retry_single_host(network_name: &str, silence: SingleHostSilence) {
         );
     }
     if silence == SingleHostSilence::NativeLong {
-        // The link to the host closes after the first GET starts and is back
-        // before the second starts.
-        let second_started = own_gets[1].1;
+        // The requester's link to the host closes while the first GET runs
+        // (the dark-path rule), and is back before that GET ends: the GET
+        // waited for the re-link rather than ending NotFound (#6637).
         let last_down = link_events
             .iter()
-            .filter(|(kind, at)| *kind == "down" && *at > first_started && *at < second_started)
+            .filter(|(kind, at)| *kind == "down" && *at > first_started && *at < first_ended)
             .map(|(_, at)| *at)
             .max()
             .unwrap_or_else(|| {
                 panic!(
-                    "the requester's link to the host must drop between the two GETs: \
-                     {link_events:?}"
+                    "premise: the requester's link to the host must drop while the first \
+                     GET runs: {link_events:?}"
                 )
             });
         assert!(
             link_events
                 .iter()
-                .any(|(kind, at)| *kind == "up" && *at > last_down && *at < second_started),
-            "the link must be back before the second GET: {link_events:?}"
+                .any(|(kind, at)| *kind == "up" && *at > last_down && *at < first_ended),
+            "the link must be back before the first GET ends: {link_events:?}"
         );
     }
 
