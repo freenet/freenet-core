@@ -459,21 +459,26 @@ only when chosen, and reads a format-1 `off` as unset).
 
 ### WHEN changing a setting's default
 
-`build()` still writes every setting, so rollback can parse the file, and
-records each one that holds a default in the file's `[config-defaults]` table
-(`config::CONFIG_DEFAULTS_TABLE`, #6675). A recorded setting whose value is
-unchanged reads as unset, so a new default reaches every node whose file was
-written after the table existed. You need nothing more for those.
+From `config::PRESENCE_CONFIG_FORMAT` (3, #6675) `build()` writes a setting to
+`config.toml` only when it was chosen (present in the file, or from the CLI or
+environment with a value other than the default) or the file cannot parse
+without it. A missing setting takes the default of whichever release reads the
+file, so a new default reaches every node whose file was written in format 3
+or later, and a rolled-back release runs its own defaults. You need nothing
+more for those.
 
-  - Files from before the table (and files an older release rewrote) have no
-    record. A setting there holding TODAY's default is recorded on the next
-    rewrite; one holding an OLD default reads as a choice. If your change
-    makes a value such files hold stop being the default, add a
-    `config::STALE_DEFAULTS` entry keyed on the exact format (and role) that
-    wrote it.
+  - Files below format 3 (every file a release before it wrote, and every file
+    an older release rewrites after a rollback, since it drops
+    `config-format`) hold every setting. A setting there holding TODAY's
+    default reads as unset and is left out of the rewrite; one holding an OLD
+    default reads as a choice. If your change makes a value such files hold
+    stop being the default, add a `config::STALE_DEFAULTS` entry keyed on
+    `ctx.format < PRESENCE_CONFIG_FORMAT` (and the role, if the old default
+    depended on it).
   - If the new default depends on the role or on another setting, it is not
     the serde default: list it in `config::resolved_defaults`.
-    `every_written_key_is_recorded_required_or_listed` fails until you do.
+    `a_fresh_node_writes_only_required_and_derived_settings` fails until you
+    do, because the node then writes it.
 
 ### NEVER change the key an EXISTING field is written under
 
