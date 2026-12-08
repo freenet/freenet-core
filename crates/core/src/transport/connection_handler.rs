@@ -245,7 +245,7 @@ const GW_INTRO_DEMOTE_AFTER: u32 = 32;
 const GW_DEMOTED_LOW_TOKEN_INTERVAL: Duration = Duration::from_secs(1);
 /// Window over which [`GW_INTRO_DEMOTE_AFTER`] is counted.
 const GW_INTRO_COUNT_WINDOW: Duration = Duration::from_secs(10);
-/// Most groups whose decrypt count is tracked at once (~50 B each, <1 MB).
+/// Most groups whose decrypt count is tracked at once.
 /// The least recently charged group is forgotten at the limit, which only
 /// resets that group's count.
 const GW_MAX_TRACKED_INTRO_GROUPS: usize = 16_384;
@@ -3233,7 +3233,7 @@ impl<S: Socket, T: TimeSource> UdpPacketsListener<S, T> {
                                         // restarted and is attempting to reconnect (possibly reusing
                                         // an existing NAT hole). Tearing down the stale session
                                         // lets the new handshake proceed. Rate-limited to 1/sec per
-                                        // IP:port to prevent asymmetric decryption DoS.
+                                        // IP:port to bound asymmetric decryption work.
                                         let restart_intro = if self.is_gateway {
                                             gateway_restart = self.gateway_restart_candidate(remote_addr, &packet_data);
                                             None
@@ -5157,8 +5157,8 @@ impl HandshakeSendFailures {
 /// `is_transient`; that predicate is for established connections.
 ///
 /// Inbound (gateway) failures log at `info!`: an unauthenticated intro with a
-/// spoofed source address can trigger them, limited only by the gateway's
-/// global intro decrypt rate, so they must not flood the warn level.
+/// source address that has not authenticated can trigger them, limited only
+/// by the gateway's global intro decrypt rate, so they stay below warn level.
 fn handshake_send_failed(
     remote_addr: SocketAddr,
     direction: &'static str,
@@ -6306,7 +6306,7 @@ pub mod mock_transport {
     }
 
     /// Deliver `data` to the socket at `to` as if sent from `from`, which
-    /// need not be a registered address (a spoofed source).
+    /// need not be a registered address (an unauthenticated source).
     #[cfg(test)]
     pub(crate) fn inject_datagram(
         channels: &Channels,

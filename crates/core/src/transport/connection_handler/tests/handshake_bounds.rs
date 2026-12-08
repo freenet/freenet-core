@@ -489,7 +489,7 @@ fn method_body_stops_at_the_methods_closing_brace() {
 }
 
 /// Listener-level tests: a real gateway listener on virtual time, fed
-/// datagrams from any source address (spoofed ones included).
+/// datagrams from any source address, authenticated or not.
 mod listener {
     use super::*;
     use crate::transport::crypto::PACKET_TYPE_INTRO;
