@@ -3421,17 +3421,8 @@ impl P2pConnManager {
                         // a QUIC path while it is unpromoted (the upgrade
                         // starts only at promotion, which takes the
                         // connection out of this pool).
-                        // Also exclude transients that already hold a fresh
-                        // pending ring reservation (bounded by
-                        // `PENDING_RESERVATION_TTL`, 60 s): a joiner just
-                        // admitted by the first-hop fallback (#6247, #6735)
-                        // or terminus accept is awaiting `ExpectPeerConnection`
-                        // on the event loop, and evicting it in that window
-                        // would drop its transport and burn its admission slot.
-                        let victim = cm.oldest_held_transient(|addr| {
-                            self.held_native.contains_key(&addr)
-                                || cm.has_fresh_pending_reservation(addr)
-                        });
+                        let victim =
+                            cm.oldest_held_transient(|addr| self.held_native.contains_key(&addr));
                         if let Some(victim) = victim {
                             cm.record_transient_eviction(victim);
                             self.drop_connection_by_addr(

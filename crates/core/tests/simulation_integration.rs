@@ -9668,8 +9668,10 @@ fn test_unreachable_joiner_gets_gateway_ring_connection() {
 /// `max_connections`).
 ///
 /// Shape: 1 gateway (`max_connections = 12`, fallback ceiling 9) and 7 regular
-/// nodes (`max_connections = 3`, `min_connections = 3`) behind one address
-/// (loopback in sim), UDP gateway joins. `should_accept` stops accepting once
+/// nodes (`max_connections = 3`, `min_connections = 3`) on loopback (note:
+/// loopback exempts `UNREACHABLE_JOINER_PER_SOURCE = 2`; on a real non-loopback
+/// CGNAT IPv4 address the gateway admits at most 2 peers per source), UDP
+/// gateway joins. `should_accept` stops accepting once
 /// `open + 1 >= max_connections`, so regular peers saturate at 2 connections
 /// (`PEER_MAX_CONNECTIONS - 1`). Nodes 1..=6 start at t = 0 and fill their
 /// caps; node 7 starts at t = 60 s when every early peer is full and the

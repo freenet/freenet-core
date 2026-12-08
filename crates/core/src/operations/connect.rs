@@ -581,24 +581,18 @@ pub(crate) trait RelayContext {
     /// address must be known before acceptance decisions can be made.
     fn should_accept(&self, joiner: &KnownPeerKeyLocation) -> bool;
 
-    /// Whether to accept a joiner this node reaches directly after repeated
-    /// failed-acceptor reports (`ConnectFailed`, #6247) or downstream
-    /// rejections (`Rejected`, #6735)
+    /// Cause-tagged first-hop fallback admission check for a joiner this node
+    /// reaches directly after repeated failed-acceptor reports
+    /// (`ConnectFailed`, #6247) or downstream rejections (`Rejected`, #6735)
     /// ([`RelayState::accept_unreachable_joiner`] /
     /// [`RelayState::accept_rejected_joiner`]). Skips the topology filter
     /// of [`Self::should_accept`] and keeps its hard limits; see
     /// `ConnectionManager::should_accept_first_hop_fallback`.
-    fn should_accept_unreachable_joiner(&self, joiner: &KnownPeerKeyLocation) -> bool;
-
-    /// Cause-tagged first-hop fallback admission check (#6247, #6735).
-    /// Defaults to [`Self::should_accept_unreachable_joiner`] for test mocks.
     fn should_accept_first_hop_fallback(
         &self,
         joiner: &KnownPeerKeyLocation,
-        _cause: FirstHopFallbackCause,
-    ) -> bool {
-        self.should_accept_unreachable_joiner(joiner)
-    }
+        cause: FirstHopFallbackCause,
+    ) -> bool;
 
     /// Records a first-hop fallback failure report (`ConnectFailed` or
     /// `Rejected`) for the joiner at `joiner_addr` and returns its reports in
@@ -1124,13 +1118,15 @@ impl RelayState {
     /// with non-degenerate routing budgets and no relayed `Response`) is
     /// recorded against the joiner across its transactions; once the joiner
     /// has `UNREACHABLE_JOINER_MIN_REPORTS` reports in the window, this node
-    /// accepts it itself if [`RelayContext::should_accept_unreachable_joiner`]
+    /// accepts it itself if [`RelayContext::should_accept_first_hop_fallback`]
     /// admits it.
     ///
     /// `backed` is the caller's proof that the failure came from a real
     /// downstream interaction: on `ConnectFailed`, a relayed acceptor answer
     /// backs one report; on `Rejected`, a real (non-synthetic) downstream
-    /// `Rejected` with `initial_ttl >= 2`, `initial_uphill_budget > 0`, and no
+    /// `Rejected` with `initial_ttl >= max_ttl.min(MIN_REJECTED_FALLBACK_TTL)`
+    /// (and `>= 2`), `initial_uphill_budget >= MIN_REJECTED_FALLBACK_UPHILL_BUDGET`,
+    /// `initial_visited_bits <= MAX_REJECTED_FALLBACK_VISITED_BITS`, and no
     /// relayed `Response` backs at most one report per failed transaction.
     ///
     /// Only the first hop does this: the node that filled in the joiner's
@@ -1846,10 +1842,6 @@ impl RelayContext for RelayEnv<'_> {
             .ring
             .connection_manager
             .should_accept(location, addr)
-    }
-
-    fn should_accept_unreachable_joiner(&self, joiner: &KnownPeerKeyLocation) -> bool {
-        self.should_accept_first_hop_fallback(joiner, FirstHopFallbackCause::UnreachableAcceptor)
     }
 
     fn should_accept_first_hop_fallback(
@@ -5555,7 +5547,11 @@ mod tests {
             self.accept
         }
 
-        fn should_accept_unreachable_joiner(&self, _joiner: &KnownPeerKeyLocation) -> bool {
+        fn should_accept_first_hop_fallback(
+            &self,
+            _joiner: &KnownPeerKeyLocation,
+            _cause: FirstHopFallbackCause,
+        ) -> bool {
             self.accept_unreachable
         }
 

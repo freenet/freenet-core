@@ -1,16 +1,15 @@
 //! # Lock Ordering
 //!
-//! To prevent deadlocks, all `RwLock`-protected fields in [`ConnectionManager`] **must** be
+//! To prevent deadlocks, nested locks in [`ConnectionManager`] **must** be
 //! acquired in the following order whenever multiple locks are held simultaneously:
 //!
-//! 0. `unreachable_joiners` (nested above `location_for_peer`, `connections_by_location`,
-//!    and `pending_reservations` in `should_accept_first_hop_fallback`; never acquired
-//!    while holding any of those locks)
+//! 0. `unreachable_joiners` (`Mutex`, nested above `location_for_peer`,
+//!    `connections_by_location`, and `pending_reservations` in
+//!    `should_accept_first_hop_fallback`; never acquired while holding any of
+//!    those locks)
 //! 1. `location_for_peer`
 //! 2. `connections_by_location`
-//! 3. `pending_reservations` (also acquired under `transient_order` via
-//!    `oldest_held_transient` -> `has_fresh_pending_reservation`; nothing acquires
-//!    `transient_order` while holding `pending_reservations`)
+//! 3. `pending_reservations`
 //! 4. `own_addr` (nested under `connections_by_location` in `apply_observed_address`
 //!    and `prune_connection` -> `forget_pruned_peer`; never acquires any lock above)
 //!
@@ -674,7 +673,7 @@ type PendingReservationEntry = (Location, Instant, u64);
 /// The source unit of the first-hop fallback per-source bound
 /// ([`UNREACHABLE_JOINER_PER_SOURCE`]): an IPv4 address (IPv4-mapped IPv6
 /// included) or an IPv6 /48.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum JoinerSource {
     V4(u32),
     V6Prefix48(u64),
@@ -704,6 +703,10 @@ pub(crate) enum FirstHopFallbackCause {
 /// Outcome counts of the first-hop fallback admission (#6247, #6735),
 /// cumulative since start, so how often each path fires and which bound
 /// refuses can be read from the log line every decision emits.
+///
+/// Both paths share one per-joiner report counter, so `admitted_unreachable`
+/// and `admitted_rejected` reflect the threshold-crossing event that triggered
+/// admission.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct UnreachableJoinerCounts {
     pub admitted: u64,
@@ -731,6 +734,11 @@ struct UnreachableJoiners {
     reports: std::collections::HashMap<SocketAddr, (u32, Instant)>,
     /// Start of the current admission rate window and total admissions in it.
     rate_window: Option<(Instant, usize)>,
+    /// Admissions in the current `rate_window` attributed to
+    /// [`FirstHopFallbackCause::RepeatedRejected`] (#6735). Capped at
+    /// `(rate_cap / 2).max(1)` so saturation waves cannot starve
+    /// `#6247` (`UnreachableAcceptor`) joiners of the shared window.
+    rejected_admitted_in_window: usize,
     /// Per-source admissions in the current `rate_window` (non-loopback only;
     /// cleared when `rate_window` rolls over). Stops one IPv4 or IPv6 /48 from
     /// burning the gateway's entire global rate cap by repeatedly admitting and
@@ -1611,17 +1619,26 @@ impl ConnectionManager {
             // Prefer evicting the oldest entry from the largest non-loopback
             // source (when any source holds multiple entries) so one host
             // cycling ephemeral ports cannot evict honest joiners' reports.
-            let mut per_source: std::collections::HashMap<JoinerSource, usize> =
-                std::collections::HashMap::new();
-            for addr in reports.keys() {
+            // Uses a BTreeMap (ordered by JoinerSource) and breaks ties by
+            // oldest entry timestamp for deterministic eviction.
+            let mut per_source: BTreeMap<JoinerSource, (usize, Instant)> = BTreeMap::new();
+            for (addr, (_, last)) in reports.iter() {
                 if !addr.ip().to_canonical().is_loopback() {
-                    *per_source.entry(JoinerSource::of(*addr)).or_insert(0) += 1;
+                    per_source
+                        .entry(JoinerSource::of(*addr))
+                        .and_modify(|(count, oldest)| {
+                            *count += 1;
+                            if *last < *oldest {
+                                *oldest = *last;
+                            }
+                        })
+                        .or_insert((1, *last));
                 }
             }
             let dominant_source = per_source
                 .into_iter()
-                .filter(|(_, count)| *count > 1)
-                .max_by_key(|(_, count)| *count)
+                .filter(|(_, (count, _))| *count > 1)
+                .max_by(|(_, (c1, old1)), (_, (c2, old2))| c1.cmp(c2).then_with(|| old2.cmp(old1)))
                 .map(|(src, _)| src);
             let victim = match dominant_source {
                 Some(src) => reports
@@ -1644,7 +1661,7 @@ impl ConnectionManager {
         1
     }
 
-    /// Cumulative outcome counts of [`Self::should_accept_unreachable_joiner`].
+    /// Cumulative outcome counts of [`Self::should_accept_first_hop_fallback`].
     #[cfg(test)]
     pub fn unreachable_joiner_counts(&self) -> UnreachableJoinerCounts {
         self.unreachable_joiners.lock().counts
@@ -1698,6 +1715,10 @@ impl ConnectionManager {
         let ceiling = self.max_connections * UNREACHABLE_JOINER_FILL_NUMERATOR
             / UNREACHABLE_JOINER_FILL_DENOMINATOR;
         let rate_cap = (self.max_connections / UNREACHABLE_JOINER_ADMISSIONS_DIVISOR).max(1);
+        // Reserve half of `rate_cap` for #6247 (`UnreachableAcceptor`) whenever
+        // `rate_cap >= 2` so #6735 (`RepeatedRejected`) saturation waves cannot
+        // starve strict-NAT joiners of the shared window.
+        let rejected_rate_cap = (rate_cap / 2).max(1);
         let source = JoinerSource::of(addr);
         let loopback = addr.ip().to_canonical().is_loopback();
 
@@ -1720,6 +1741,11 @@ impl ConnectionManager {
         });
         let admitted_in_window = if window_active {
             state.rate_window.map_or(0, |(_, n)| n)
+        } else {
+            0
+        };
+        let rejected_admitted_in_window = if window_active {
+            state.rejected_admitted_in_window
         } else {
             0
         };
@@ -1760,7 +1786,10 @@ impl ConnectionManager {
                 || source_admitted_in_window >= UNREACHABLE_JOINER_PER_SOURCE
             {
                 UnreachableVerdict::Source
-            } else if admitted_in_window >= rate_cap {
+            } else if admitted_in_window >= rate_cap
+                || (cause == FirstHopFallbackCause::RepeatedRejected
+                    && rejected_admitted_in_window >= rejected_rate_cap)
+            {
                 UnreachableVerdict::Rate
             } else {
                 pending.insert(addr, (location, now, token));
@@ -1786,7 +1815,11 @@ impl ConnectionManager {
                     }
                 } else {
                     state.source_admissions.clear();
+                    state.rejected_admitted_in_window = 0;
                     state.rate_window = Some((now, 1));
+                }
+                if cause == FirstHopFallbackCause::RepeatedRejected {
+                    state.rejected_admitted_in_window += 1;
                 }
                 if !loopback {
                     *state.source_admissions.entry(source).or_insert(0) += 1;
@@ -8481,6 +8514,125 @@ mod tests {
             UNREACHABLE_JOINER_MIN_REPORTS,
             "port-cycling flood from one source must not evict another source's reports"
         );
+
+        // Same fair eviction across IPv6 /64s within one /48 prefix.
+        let cm_v6 = make_connection_manager(Some(make_addr(9991)), 1, 40, true);
+        let honest_v6: SocketAddr = "[2001:db8:a:1::1]:1000".parse().unwrap();
+        assert_eq!(cm_v6.record_unreachable_joiner_report(honest_v6), 1);
+        assert_eq!(cm_v6.record_unreachable_joiner_report(honest_v6), 2);
+        tokio::time::advance(Duration::from_secs(5)).await;
+        for subnet in 0..(UNREACHABLE_JOINER_MAX_TRACKED + 20) {
+            let noisy_v6: SocketAddr = format!("[2001:db8:b:{subnet:x}::1]:1000").parse().unwrap();
+            cm_v6.record_unreachable_joiner_report(noisy_v6);
+        }
+        assert_eq!(
+            cm_v6.record_unreachable_joiner_report(honest_v6),
+            UNREACHABLE_JOINER_MIN_REPORTS,
+            "IPv6 /48 cycling /64s must not evict another /48's reports"
+        );
+    }
+
+    /// #6735: loopback and IPv4-mapped loopback stay exempt from `source_admissions`
+    /// past `UNREACHABLE_JOINER_PER_SOURCE` (so multi-node loopback sims work),
+    /// while an IPv6 /48 cycling disconnects across distinct /64s is capped at 2.
+    #[tokio::test(start_paused = true)]
+    async fn unreachable_joiner_source_rate_cap_exempts_loopback_and_groups_ipv6_48() {
+        // max_connections = 60 -> ceiling = 45, global rate_cap = 6, rejected_rate_cap = 3.
+        let cm = make_connection_manager(Some(make_addr(9992)), 1, 60, true);
+        for port in [1001u16, 1002, 1003] {
+            let addr = make_addr(port);
+            assert!(
+                cm.should_accept_first_hop_fallback(
+                    Location::from_address(&addr),
+                    addr,
+                    FirstHopFallbackCause::RepeatedRejected,
+                ),
+                "loopback admission #{port} must be exempt from per-source window cap"
+            );
+        }
+        // IPv4-mapped loopback also stays exempt past UNREACHABLE_JOINER_PER_SOURCE.
+        for port in [2001u16, 2002, 2003] {
+            let addr: SocketAddr = format!("[::ffff:127.0.0.1]:{port}").parse().unwrap();
+            assert!(
+                cm.should_accept_first_hop_fallback(
+                    Location::from_address(&addr),
+                    addr,
+                    FirstHopFallbackCause::UnreachableAcceptor,
+                ),
+                "IPv4-mapped loopback admission #{port} must be exempt from per-source window cap"
+            );
+        }
+
+        // IPv6 /48 cycling disconnects across distinct /64s is capped at 2 per window.
+        let cm_v6 = make_connection_manager(Some(make_addr(9993)), 1, 60, true);
+        for s in [1u16, 2] {
+            let addr: SocketAddr = format!("[2001:db8:42:{s}::1]:1000").parse().unwrap();
+            assert!(cm_v6.should_accept_first_hop_fallback(
+                Location::from_address(&addr),
+                addr,
+                FirstHopFallbackCause::RepeatedRejected,
+            ));
+            cm_v6.clear_pending_reservations_for(&[addr]);
+            cm_v6.location_for_peer.write().remove(&addr);
+        }
+        let third_v6: SocketAddr = "[2001:db8:42:3::1]:1000".parse().unwrap();
+        assert!(!cm_v6.should_accept_first_hop_fallback(
+            Location::from_address(&third_v6),
+            third_v6,
+            FirstHopFallbackCause::RepeatedRejected,
+        ));
+        assert_eq!(cm_v6.unreachable_joiner_counts().refused_source, 1);
+    }
+
+    /// #6735: `RepeatedRejected` is capped at `(rate_cap / 2).max(1)` per
+    /// window so saturation traffic cannot starve #6247 (`UnreachableAcceptor`)
+    /// joiners of the shared window.
+    #[tokio::test(start_paused = true)]
+    async fn first_hop_fallback_reserves_half_of_rate_cap_for_unreachable_acceptors() {
+        // max_connections = 40 -> global rate_cap = 4, rejected_rate_cap = 2.
+        let cm = make_connection_manager(Some(make_addr(9994)), 1, 40, true);
+        for i in 1u8..=2 {
+            let addr = public_addr(15, i, 1000);
+            assert!(cm.should_accept_first_hop_fallback(
+                Location::from_address(&addr),
+                addr,
+                FirstHopFallbackCause::RepeatedRejected,
+            ));
+        }
+        // 3rd RepeatedRejected from a fresh source must hit the sub-cap.
+        let third_rej = public_addr(15, 3, 1000);
+        assert!(!cm.should_accept_first_hop_fallback(
+            Location::from_address(&third_rej),
+            third_rej,
+            FirstHopFallbackCause::RepeatedRejected,
+        ));
+        assert_eq!(cm.unreachable_joiner_counts().refused_rate, 1);
+
+        // #6247 UnreachableAcceptor still has the remaining 2 slots of rate_cap = 4.
+        for i in 4u8..=5 {
+            let addr = public_addr(15, i, 1000);
+            assert!(cm.should_accept_first_hop_fallback(
+                Location::from_address(&addr),
+                addr,
+                FirstHopFallbackCause::UnreachableAcceptor,
+            ));
+        }
+        // 5th total admission hits the global rate_cap.
+        let sixth = public_addr(15, 6, 1000);
+        assert!(!cm.should_accept_first_hop_fallback(
+            Location::from_address(&sixth),
+            sixth,
+            FirstHopFallbackCause::UnreachableAcceptor,
+        ));
+        assert_eq!(cm.unreachable_joiner_counts().refused_rate, 2);
+
+        // Window rollover resets rejected_admitted_in_window too.
+        tokio::time::advance(UNREACHABLE_JOINER_REPORT_WINDOW + Duration::from_secs(1)).await;
+        assert!(cm.should_accept_first_hop_fallback(
+            Location::from_address(&third_rej),
+            third_rej,
+            FirstHopFallbackCause::RepeatedRejected,
+        ));
     }
 
     /// Regression for the `add_connection` atomicity refactor's cap-bypass

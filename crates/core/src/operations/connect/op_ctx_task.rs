@@ -1870,19 +1870,37 @@ async fn dispatch_relay_forward(
     }
 }
 
+/// Minimum clamped initial `ttl` required for a first-hop `Rejected` fallback
+/// report (#6735).
+///
+/// `RelayState::forward_to_peer` decrements `state.request.ttl` by 1 on every
+/// forward including retries, and downstream uphill routing requires `ttl >= 2`.
+/// Requiring `initial_ttl >= max_ttl.min(MIN_REJECTED_FALLBACK_TTL)` (and `>= 2`)
+/// ensures even the first hop's second retry (`ttl - 3`) hands hop 2 `ttl >= 2`
+/// on standard rings (`max_hops_to_live = 7..=10`), while still working on
+/// smaller configured test rings.
+pub(crate) const MIN_REJECTED_FALLBACK_TTL: u8 = 5;
+
+/// Minimum clamped initial `uphill_budget` required for a first-hop `Rejected`
+/// fallback report (#6735). Honest joiners always originate with
+/// `DEFAULT_UPHILL_BUDGET` (8); requiring at least half prevents crippled
+/// requests from forcing downstream `UphillBudgetExhausted` on an unsaturated ring.
+pub(crate) const MIN_REJECTED_FALLBACK_UPHILL_BUDGET: u8 = DEFAULT_UPHILL_BUDGET / 2;
+
 /// Maximum incoming `VisitedPeers` bloom-filter set bits allowed for a
 /// first-hop `Rejected` fallback report (#6735).
 ///
 /// Each marked address sets up to 4 bits (`NUM_HASHES = 4` in a 512-bit
 /// bloom). A freshly bootstrapping joiner with zero ring connections marks
-/// only its own address (if known), its target gateway, and at most a handful
-/// of recently failed acceptors (`<= 6` addresses = `<= 24` bits). Excluding
-/// denser incoming filters prevents both (a) already-connected peers with
-/// `6..min_connections` peers in `initial_join_procedure` from burning gateway
-/// fallback capacity on routine `Rejected` replies, and (b) crafted
-/// near-saturated bloom filters from forcing `NoUphillPeers` rejections on an
-/// unsaturated ring (at 24/512 bits, false-positive rate is ~1 in 207,000).
-pub(crate) const MAX_REJECTED_FALLBACK_VISITED_BITS: u32 = 24;
+/// its own address (if known), its target gateway, and any recently failed
+/// dials (e.g., stale cached peers on restart plus a few failed punches; up to
+/// ~10 addresses = `<= 40` bits). Excluding denser incoming filters prevents
+/// both (a) already-connected peers with `>= 10` connections in
+/// `initial_join_procedure` from burning gateway fallback capacity on routine
+/// `Rejected` replies, and (b) crafted near-saturated bloom filters from
+/// forcing `NoUphillPeers` rejections on an unsaturated ring (measured
+/// false-positive rate in `visited_peers.rs` is ~1 in 8,400 at 10 peers).
+pub(crate) const MAX_REJECTED_FALLBACK_VISITED_BITS: u32 = 40;
 
 async fn drive_relay_connect(
     op_manager: &Arc<OpManager>,
@@ -1925,13 +1943,13 @@ async fn drive_relay_connect_with_env<'a, C: super::RelayContext + 'a>(
     // Snapshot the clamped initial budgets and incoming visited-filter density
     // before forwarding mutates `state.request`, so the first-hop `Rejected`
     // fallback (#6735) ignores requests crippled to force an immediate
-    // downstream rejection (hop 2 needs `ttl >= 2` to route uphill, so hop 1
-    // requires `ttl >= max_ttl.min(3)` and `>= 2`), requests with
-    // `uphill_budget == 0`, or requests carrying a dense `visited` bloom
-    // filter (either a well-connected peer in `initial_join_procedure` or a
-    // crafted filter).
+    // downstream rejection (hop 2 needs `ttl >= 2` to route uphill even after
+    // first-hop retries, so hop 1 requires `ttl >= max_ttl.min(MIN_REJECTED_FALLBACK_TTL)`
+    // and `>= 2`, plus `uphill_budget >= MIN_REJECTED_FALLBACK_UPHILL_BUDGET`),
+    // or requests carrying a dense `visited` bloom filter (either a
+    // well-connected peer in `initial_join_procedure` or a crafted filter).
     let initial_ttl = request.ttl;
-    let min_rejected_ttl = max_ttl.min(3);
+    let min_rejected_ttl = max_ttl.min(MIN_REJECTED_FALLBACK_TTL);
     let initial_uphill_budget = request.uphill_budget;
     let initial_visited_bits = request.visited.set_bits();
 
@@ -2407,18 +2425,20 @@ async fn drive_relay_connect_with_env<'a, C: super::RelayContext + 'a>(
                     // one real (non-synthetic) downstream `Rejected` arrived,
                     // no `Response` was already relayed in this transaction,
                     // the request carried non-degenerate routing budgets
-                    // (`ttl >= max_ttl.min(3)` and `>= 2`, `uphill_budget > 0`),
+                    // (`ttl >= max_ttl.min(MIN_REJECTED_FALLBACK_TTL)` and `>= 2`,
+                    // `uphill_budget >= MIN_REJECTED_FALLBACK_UPHILL_BUDGET`),
                     // and its incoming `visited` bloom filter was sparse
                     // (`<= MAX_REJECTED_FALLBACK_VISITED_BITS`). Reuses every
                     // #6719 admission bound (first hop only, not already a ring
                     // peer of this node, 3 reports in 10 min, 3/4 fill ceiling,
                     // 2 per IPv4/IPv6-/48 source live and per window,
-                    // max_connections/10 per 10 min, blocklist).
+                    // max_connections/10 per 10 min with half reserved for
+                    // #6247, blocklist).
                     let rejected_backed = saw_downstream_rejected
                         && !relayed_any_response
                         && initial_ttl >= min_rejected_ttl
                         && initial_ttl >= 2
-                        && initial_uphill_budget > 0
+                        && initial_uphill_budget >= MIN_REJECTED_FALLBACK_UPHILL_BUDGET
                         && initial_visited_bits <= MAX_REJECTED_FALLBACK_VISITED_BITS;
                     if let Some(accept) = state.accept_rejected_joiner(&env, rejected_backed) {
                         tracing::info!(
@@ -2460,6 +2480,11 @@ async fn drive_relay_connect_with_env<'a, C: super::RelayContext + 'a>(
                         tx = %incoming_tx,
                         %upstream_addr,
                         failed_peer = ?failed_peer,
+                        rejected_backed,
+                        saw_downstream_rejected,
+                        initial_ttl,
+                        initial_uphill_budget,
+                        initial_visited_bits,
                         "CONNECT relay: forwarding rejection upstream (no retry peers)"
                     );
                     // This branch is reached by re-running the SAME
@@ -3424,7 +3449,7 @@ mod tests {
             "!relayed_any_response",
             "initial_ttl>=min_rejected_ttl",
             "initial_ttl>=2",
-            "initial_uphill_budget>0",
+            "initial_uphill_budget>=MIN_REJECTED_FALLBACK_UPHILL_BUDGET",
             "initial_visited_bits<=MAX_REJECTED_FALLBACK_VISITED_BITS",
         ] {
             assert!(
@@ -7912,11 +7937,12 @@ mod driver_timing_tests {
             self.inner.should_accept(joiner)
         }
 
-        fn should_accept_unreachable_joiner(
+        fn should_accept_first_hop_fallback(
             &self,
             joiner: &crate::ring::KnownPeerKeyLocation,
+            cause: crate::ring::FirstHopFallbackCause,
         ) -> bool {
-            self.inner.should_accept_unreachable_joiner(joiner)
+            self.inner.should_accept_first_hop_fallback(joiner, cause)
         }
 
         fn record_unreachable_joiner_report(&self, joiner_addr: SocketAddr) -> u32 {
@@ -10296,8 +10322,73 @@ mod driver_timing_tests {
         );
     }
 
+    /// Shared `RelayContext` wrapper that refuses normal `should_accept` (e.g.,
+    /// Kleinberg refusal on a far joiner) while delegating everything else,
+    /// including `should_accept_first_hop_fallback` with its exact `cause`.
+    struct RefuseNormalAcceptEnv<'a>(super::RelayEnv<'a>);
+
+    impl super::super::RelayContext for RefuseNormalAcceptEnv<'_> {
+        fn self_location(&self) -> &PeerKeyLocation {
+            self.0.self_location()
+        }
+        fn should_accept(&self, _joiner: &crate::ring::KnownPeerKeyLocation) -> bool {
+            false
+        }
+        fn should_accept_first_hop_fallback(
+            &self,
+            joiner: &crate::ring::KnownPeerKeyLocation,
+            cause: crate::ring::FirstHopFallbackCause,
+        ) -> bool {
+            self.0.should_accept_first_hop_fallback(joiner, cause)
+        }
+        fn record_unreachable_joiner_report(&self, joiner_addr: SocketAddr) -> u32 {
+            self.0.record_unreachable_joiner_report(joiner_addr)
+        }
+        fn select_next_hop(
+            &self,
+            desired_location: Location,
+            visited: &crate::operations::VisitedPeers,
+            scope: &super::super::ScopeFilter,
+            recency: &std::collections::HashMap<PeerKeyLocation, tokio::time::Instant>,
+            estimator: &super::super::ConnectForwardEstimator,
+        ) -> Option<PeerKeyLocation> {
+            self.0
+                .select_next_hop(desired_location, visited, scope, recency, estimator)
+        }
+        fn select_uphill_hop(
+            &self,
+            desired_location: Location,
+            visited: &crate::operations::VisitedPeers,
+            scope: &super::super::ScopeFilter,
+            recency: &std::collections::HashMap<PeerKeyLocation, tokio::time::Instant>,
+        ) -> Option<PeerKeyLocation> {
+            self.0
+                .select_uphill_hop(desired_location, visited, scope, recency)
+        }
+        fn native_readiness(&self) -> super::super::native::NativeReadiness {
+            self.0.native_readiness()
+        }
+        fn holds_transport_to(&self, joiner: &PeerKeyLocation) -> bool {
+            self.0.holds_transport_to(joiner)
+        }
+        fn admit_native_setup(
+            &self,
+            joiner: &PeerKeyLocation,
+        ) -> Result<super::super::native::SetupTicket, super::super::native::SetupAdmissionRefusal>
+        {
+            self.0.admit_native_setup(joiner)
+        }
+        fn native_setup_room(
+            &self,
+            joiner: &PeerKeyLocation,
+        ) -> Result<(), super::super::native::SetupAdmissionRefusal> {
+            self.0.native_setup_room(joiner)
+        }
+    }
+
     /// #6735: the `Rejected` first-hop fallback must NOT count or accept on:
-    /// (1) degenerate routing budgets (`ttl < 2` or `uphill_budget == 0`),
+    /// (1) degenerate routing budgets (`ttl < min_rejected_ttl` or
+    ///     `uphill_budget < MIN_REJECTED_FALLBACK_UPHILL_BUDGET`),
     /// (2) synthetic `Rejected` retries (`PeerDisconnected` with no real downstream
     ///     `Rejected`),
     /// (3) a transaction that already relayed a `Response` upstream and later
@@ -10327,72 +10418,10 @@ mod driver_timing_tests {
         }
 
         // (1a) ttl = 1 (crippled to force downstream TtlExhausted) must not count.
-        // Drive with a wrapper where normal `should_accept` refuses (e.g. Kleinberg
-        // refusal on a far joiner) so the `ttl == 0` terminus falls straight into
-        // `!retry_forwarded && !retry_accepted` and genuinely exercises our
-        // `initial_ttl >= 2` guard.
+        // Drive with `RefuseNormalAcceptEnv` so the `ttl == 0` terminus falls
+        // straight into `!retry_forwarded && !retry_accepted` and exercises the
+        // `initial_ttl` guard.
         {
-            struct RefuseNormalAcceptEnv<'a>(super::RelayEnv<'a>);
-            impl super::super::RelayContext for RefuseNormalAcceptEnv<'_> {
-                fn self_location(&self) -> &PeerKeyLocation {
-                    self.0.self_location()
-                }
-                fn should_accept(&self, _joiner: &crate::ring::KnownPeerKeyLocation) -> bool {
-                    false
-                }
-                fn should_accept_unreachable_joiner(
-                    &self,
-                    joiner: &crate::ring::KnownPeerKeyLocation,
-                ) -> bool {
-                    self.0.should_accept_unreachable_joiner(joiner)
-                }
-                fn record_unreachable_joiner_report(&self, joiner_addr: SocketAddr) -> u32 {
-                    self.0.record_unreachable_joiner_report(joiner_addr)
-                }
-                fn select_next_hop(
-                    &self,
-                    desired_location: Location,
-                    visited: &crate::operations::VisitedPeers,
-                    scope: &super::super::ScopeFilter,
-                    recency: &std::collections::HashMap<PeerKeyLocation, tokio::time::Instant>,
-                    estimator: &super::super::ConnectForwardEstimator,
-                ) -> Option<PeerKeyLocation> {
-                    self.0
-                        .select_next_hop(desired_location, visited, scope, recency, estimator)
-                }
-                fn select_uphill_hop(
-                    &self,
-                    desired_location: Location,
-                    visited: &crate::operations::VisitedPeers,
-                    scope: &super::super::ScopeFilter,
-                    recency: &std::collections::HashMap<PeerKeyLocation, tokio::time::Instant>,
-                ) -> Option<PeerKeyLocation> {
-                    self.0
-                        .select_uphill_hop(desired_location, visited, scope, recency)
-                }
-                fn native_readiness(&self) -> super::super::native::NativeReadiness {
-                    self.0.native_readiness()
-                }
-                fn holds_transport_to(&self, joiner: &PeerKeyLocation) -> bool {
-                    self.0.holds_transport_to(joiner)
-                }
-                fn admit_native_setup(
-                    &self,
-                    joiner: &PeerKeyLocation,
-                ) -> Result<
-                    super::super::native::SetupTicket,
-                    super::super::native::SetupAdmissionRefusal,
-                > {
-                    self.0.admit_native_setup(joiner)
-                }
-                fn native_setup_room(
-                    &self,
-                    joiner: &PeerKeyLocation,
-                ) -> Result<(), super::super::native::SetupAdmissionRefusal> {
-                    self.0.native_setup_room(joiner)
-                }
-            }
-
             let tx = Transaction::new::<ConnectMsg>();
             let payload = super::ConnectRequest {
                 desired_location: desired,
@@ -10723,9 +10752,15 @@ mod driver_timing_tests {
         };
 
         // 1. Existing ring peer is never counted or admitted (run all
-        // UNREACHABLE_JOINER_MIN_REPORTS transactions so this is non-vacuous:
-        // deleting the location_for_peer skip would reach threshold and fail).
+        // UNREACHABLE_JOINER_MIN_REPORTS transactions with an open transport
+        // so `unreachable_joiner_gate` passes and deleting the
+        // `location_for_peer` skip in `record_unreachable_joiner_report` would
+        // reach `should_accept_first_hop_fallback` and increment `refused_known`).
         let existing_peer = closer[0];
+        op_manager
+            .ring
+            .connection_manager
+            .note_transport_open(existing_peer);
         let existing_joiner = PeerKeyLocation::with_unknown_addr(
             crate::transport::TransportKeypair::new().public().clone(),
         );
@@ -10905,84 +10940,17 @@ mod driver_timing_tests {
 
     /// #6735: exercises the exact snapshot boundary conditions for
     /// `rejected_backed`:
-    /// - `(initial_ttl = 2, initial_uphill_budget = 1)` is refused (off-by-one
-    ///   protection: hop 2 receives `ttl = 1` and cannot route uphill).
-    /// - `(initial_ttl = 3, initial_uphill_budget = 1)` is accepted at
-    ///   threshold even after forwarding decrements `state.request.ttl` to `0`.
-    /// - A dense incoming `visited` bloom filter (`> MAX_REJECTED_FALLBACK_VISITED_BITS`,
-    ///   modeling an already-connected peer in `initial_join_procedure` or a
-    ///   crafted filter) is refused.
+    /// - `initial_ttl = MIN_REJECTED_FALLBACK_TTL - 1` (4) is refused.
+    /// - `initial_uphill_budget = MIN_REJECTED_FALLBACK_UPHILL_BUDGET - 1` (3) is refused.
+    /// - Exact `MAX_REJECTED_FALLBACK_VISITED_BITS + 1` (41 bits) is refused.
+    /// - Exact lower boundary `(ttl = 5, uphill_budget = 4, visited = 40 bits)`
+    ///   is accepted, INCLUDING on an uphill-only hop where forwarding
+    ///   decrements `state.request.uphill_budget` from `4` down to `3`
+    ///   (proving the check uses the snapshotted `initial_uphill_budget`, not
+    ///   the post-forward `state.request.uphill_budget`).
     /// - `admitted_rejected` increments separately from `admitted_unreachable`.
     #[tokio::test(start_paused = true)]
     async fn drive_relay_connect_rejected_fallback_boundaries_and_visited_density() {
-        struct RefuseNormalAcceptEnv<'a>(super::RelayEnv<'a>);
-        impl super::super::RelayContext for RefuseNormalAcceptEnv<'_> {
-            fn self_location(&self) -> &PeerKeyLocation {
-                self.0.self_location()
-            }
-            fn should_accept(&self, _joiner: &crate::ring::KnownPeerKeyLocation) -> bool {
-                false
-            }
-            fn should_accept_unreachable_joiner(
-                &self,
-                joiner: &crate::ring::KnownPeerKeyLocation,
-            ) -> bool {
-                self.0.should_accept_unreachable_joiner(joiner)
-            }
-            fn should_accept_first_hop_fallback(
-                &self,
-                joiner: &crate::ring::KnownPeerKeyLocation,
-                cause: crate::ring::FirstHopFallbackCause,
-            ) -> bool {
-                self.0.should_accept_first_hop_fallback(joiner, cause)
-            }
-            fn record_unreachable_joiner_report(&self, joiner_addr: SocketAddr) -> u32 {
-                self.0.record_unreachable_joiner_report(joiner_addr)
-            }
-            fn select_next_hop(
-                &self,
-                desired_location: Location,
-                visited: &crate::operations::VisitedPeers,
-                scope: &super::super::ScopeFilter,
-                recency: &std::collections::HashMap<PeerKeyLocation, tokio::time::Instant>,
-                estimator: &super::super::ConnectForwardEstimator,
-            ) -> Option<PeerKeyLocation> {
-                self.0
-                    .select_next_hop(desired_location, visited, scope, recency, estimator)
-            }
-            fn select_uphill_hop(
-                &self,
-                desired_location: Location,
-                visited: &crate::operations::VisitedPeers,
-                scope: &super::super::ScopeFilter,
-                recency: &std::collections::HashMap<PeerKeyLocation, tokio::time::Instant>,
-            ) -> Option<PeerKeyLocation> {
-                self.0
-                    .select_uphill_hop(desired_location, visited, scope, recency)
-            }
-            fn native_readiness(&self) -> super::super::native::NativeReadiness {
-                self.0.native_readiness()
-            }
-            fn holds_transport_to(&self, joiner: &PeerKeyLocation) -> bool {
-                self.0.holds_transport_to(joiner)
-            }
-            fn admit_native_setup(
-                &self,
-                joiner: &PeerKeyLocation,
-            ) -> Result<
-                super::super::native::SetupTicket,
-                super::super::native::SetupAdmissionRefusal,
-            > {
-                self.0.admit_native_setup(joiner)
-            }
-            fn native_setup_room(
-                &self,
-                joiner: &PeerKeyLocation,
-            ) -> Result<(), super::super::native::SetupAdmissionRefusal> {
-                self.0.native_setup_room(joiner)
-            }
-        }
-
         let (op_manager, mut _events, mut op_execution, desired, _closer) =
             first_hop_rejected_fixture("first-hop-rejected-boundaries", 20, None, 3).await;
         let joiner_addr: SocketAddr = "192.0.2.80:40001".parse().unwrap();
@@ -11013,16 +10981,12 @@ mod driver_timing_tests {
             desired: Location,
             joiner: &PeerKeyLocation,
             joiner_addr: SocketAddr,
-            (ttl, uphill_budget, extra_visited): (u8, u8, usize),
-        ) -> ConnectMsg {
+            (ttl, uphill_budget, exact_visited_bits): (u8, u8, usize),
+        ) -> (ConnectMsg, usize) {
             let tx = Transaction::new::<ConnectMsg>();
-            let mut visited = crate::operations::VisitedPeers::new(&tx);
-            for i in 0..extra_visited {
-                let addr: SocketAddr = format!("198.51.100.{}:{}", (i % 250) + 1, 30000 + i)
-                    .parse()
-                    .unwrap();
-                visited.mark_visited(addr);
-            }
+            let visited =
+                crate::operations::VisitedPeers::with_exact_set_bits(&tx, exact_visited_bits);
+            assert_eq!(visited.set_bits() as usize, exact_visited_bits);
             let payload = super::ConnectRequest {
                 desired_location: desired,
                 joiner: joiner.clone(),
@@ -11039,6 +11003,7 @@ mod driver_timing_tests {
                 .await
             });
             let mut waiter: Option<mpsc::Sender<WaiterReply>> = None;
+            let mut forwards = 0usize;
             let terminal = loop {
                 let (reply_tx, msg, target) =
                     tokio::time::timeout(Duration::from_secs(1), op_execution.recv())
@@ -11051,6 +11016,7 @@ mod driver_timing_tests {
                 match cmsg {
                     ConnectMsg::ObservedAddress { .. } => {}
                     ConnectMsg::Request { .. } => {
+                        forwards += 1;
                         if waiter.is_none() {
                             waiter = Some(reply_tx);
                         }
@@ -11079,56 +11045,130 @@ mod driver_timing_tests {
                 }
             };
             driver.await.unwrap().unwrap();
-            terminal
+            (terminal, forwards)
         }
 
-        // 1. initial_ttl = 2 must be refused (hop 2 would receive ttl = 1).
-        let msg = drive_custom(
+        // 1. initial_ttl = MIN_REJECTED_FALLBACK_TTL - 1 (4) must be refused.
+        let (msg, forwards) = drive_custom(
             &op_manager,
             &mut op_execution,
             desired,
             &joiner,
             joiner_addr,
-            (2, 1, 0),
+            (
+                super::MIN_REJECTED_FALLBACK_TTL - 1,
+                super::DEFAULT_UPHILL_BUDGET,
+                0,
+            ),
+        )
+        .await;
+        assert!(forwards >= 1, "premise: ttl=4 must forward downstream");
+        assert!(
+            matches!(msg, ConnectMsg::Rejected { .. }),
+            "ttl below MIN_REJECTED_FALLBACK_TTL must not back Rejected fallback, got {msg:?}"
+        );
+
+        // 2. initial_uphill_budget = MIN_REJECTED_FALLBACK_UPHILL_BUDGET - 1 (3) must be refused.
+        let (msg, forwards) = drive_custom(
+            &op_manager,
+            &mut op_execution,
+            desired,
+            &joiner,
+            joiner_addr,
+            (7, super::MIN_REJECTED_FALLBACK_UPHILL_BUDGET - 1, 0),
+        )
+        .await;
+        assert!(forwards >= 1, "premise: uphill=3 must forward downstream");
+        assert!(
+            matches!(msg, ConnectMsg::Rejected { .. }),
+            "uphill below MIN_REJECTED_FALLBACK_UPHILL_BUDGET must not back Rejected fallback, got {msg:?}"
+        );
+
+        // 3. Exact MAX_REJECTED_FALLBACK_VISITED_BITS + 1 (41 bits) must be refused.
+        let (msg, forwards) = drive_custom(
+            &op_manager,
+            &mut op_execution,
+            desired,
+            &joiner,
+            joiner_addr,
+            (
+                7,
+                super::DEFAULT_UPHILL_BUDGET,
+                super::MAX_REJECTED_FALLBACK_VISITED_BITS as usize + 1,
+            ),
         )
         .await;
         assert!(
-            matches!(msg, ConnectMsg::Rejected { .. }),
-            "ttl=2 must not back Rejected fallback, got {msg:?}"
+            forwards >= 1,
+            "premise: 41-bit filter must still forward downstream"
         );
-
-        // 2. Dense incoming visited bloom filter (10 peers -> ~38 bits > 24) must be refused.
-        let msg = drive_custom(
-            &op_manager,
-            &mut op_execution,
-            desired,
-            &joiner,
-            joiner_addr,
-            (7, 8, 10),
-        )
-        .await;
         assert!(
             matches!(msg, ConnectMsg::Rejected { .. }),
-            "dense visited bloom filter must not back Rejected fallback, got {msg:?}"
+            "visited filter at MAX+1 bits must not back Rejected fallback, got {msg:?}"
         );
 
-        // 3. Exact lower boundary (initial_ttl = 3, initial_uphill_budget = 1) with
-        // sparse visited filter (2 peers <= 8 bits) must be accepted even though
-        // 3 forwards decrement state.request.ttl all the way to 0.
-        let msg = drive_custom(
-            &op_manager,
-            &mut op_execution,
-            desired,
+        // 4. Exact lower boundary (ttl = 5, uphill_budget = 4, visited = 40 bits)
+        // must be accepted on an uphill-only hop (where forwarding decrements
+        // state.request.uphill_budget from 4 to 3, proving the snapshot is checked).
+        let (uphill_om, mut _uphill_events, mut uphill_exec, uphill_desired, _) =
+            first_hop_rejected_fixture("first-hop-rejected-uphill-boundary", 20, None, 0).await;
+        let uphill_own_loc = uphill_om
+            .ring
+            .connection_manager
+            .own_location()
+            .location()
+            .unwrap();
+        let uphill_own_dist = uphill_own_loc.distance(uphill_desired).as_f64();
+        let mut added_uphill = false;
+        for second in 1u8..=250 {
+            let addr: SocketAddr = format!("198.53.{second}.1:31337").parse().unwrap();
+            let loc = Location::from_address(&addr);
+            if loc.distance(uphill_desired).as_f64() > uphill_own_dist {
+                assert!(uphill_om.ring.connection_manager.add_connection(
+                    loc,
+                    addr,
+                    crate::transport::TransportKeypair::new().public().clone(),
+                    false,
+                ));
+                added_uphill = true;
+                break;
+            }
+        }
+        assert!(added_uphill, "fixture must find one uphill ring peer");
+        assert!(
+            uphill_om
+                .ring
+                .connection_manager
+                .try_register_transient(joiner_addr, None)
+        );
+        for _ in 1..crate::ring::UNREACHABLE_JOINER_MIN_REPORTS {
+            uphill_om
+                .ring
+                .connection_manager
+                .record_unreachable_joiner_report(joiner_addr);
+        }
+        let (msg, forwards) = drive_custom(
+            &uphill_om,
+            &mut uphill_exec,
+            uphill_desired,
             &joiner,
             joiner_addr,
-            (3, 1, 2),
+            (
+                super::MIN_REJECTED_FALLBACK_TTL,
+                super::MIN_REJECTED_FALLBACK_UPHILL_BUDGET,
+                super::MAX_REJECTED_FALLBACK_VISITED_BITS as usize,
+            ),
         )
         .await;
+        assert_eq!(
+            forwards, 1,
+            "premise: single uphill peer forwards once and decrements uphill_budget"
+        );
         assert!(
             matches!(msg, ConnectMsg::Response { .. }),
-            "lower boundary (ttl=3, uphill=1, sparse visited) must admit, got {msg:?}"
+            "exact lower boundary (ttl=5, uphill=4, visited=40 bits) on uphill hop must admit, got {msg:?}"
         );
-        let counts = op_manager
+        let counts = uphill_om
             .ring
             .connection_manager
             .unreachable_joiner_counts();

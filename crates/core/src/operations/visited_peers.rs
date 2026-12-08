@@ -155,6 +155,17 @@ impl VisitedPeers {
     pub(crate) fn set_bits(&self) -> u32 {
         self.bits.iter().map(|b| b.count_ones()).sum()
     }
+
+    /// Test helper: construct a `VisitedPeers` with exactly `bit_count` bits
+    /// set (clamped to `BLOOM_BITS`), for testing exact bloom-density boundaries.
+    #[cfg(test)]
+    pub(crate) fn with_exact_set_bits(tx: &Transaction, bit_count: usize) -> Self {
+        let mut filter = Self::new(tx);
+        for bit in 0..bit_count.min(BLOOM_BITS) {
+            filter.bits[bit / 8] |= 1 << (bit % 8);
+        }
+        filter
+    }
     /// Creates a new empty bloom filter using the transaction ID as hash key.
     ///
     /// The transaction ID is used to derive hash keys, ensuring that:
