@@ -554,8 +554,15 @@ pub struct RuntimeConfig {
     /// mount, instead of pinning a flat constant or a RAM-only figure.
     pub wasmtime_cache_size_bytes: Option<u64>,
     /// How the node bounds the compile of contract code (config
-    /// `compile-isolation`). Default `off`: the compile path is unchanged.
+    /// `compile-isolation`, whose default is `enforce`). This struct's own
+    /// `Default` is `off`, so tests and simulations that build a
+    /// `RuntimeConfig` directly keep the unchanged compile path; production
+    /// sets it from the node config.
     pub compile_isolation: crate::config::CompileIsolationMode,
+    /// Whether the operator chose `compile_isolation` (CLI flag, environment or
+    /// config.toml) rather than taking the default. Decides how loudly a node
+    /// that cannot run isolation says so.
+    pub compile_isolation_explicit: bool,
     /// Whether delegate code is covered too when enforcing (set on hosted nodes).
     pub compile_isolation_delegates: bool,
     /// Where the compile counters are published; `None` keeps them private to
@@ -1073,6 +1080,7 @@ impl Default for RuntimeConfig {
             wasmtime_cache_dir: None,
             wasmtime_cache_size_bytes: None,
             compile_isolation: crate::config::CompileIsolationMode::Off,
+            compile_isolation_explicit: false,
             compile_isolation_delegates: false,
             compile_metrics: None,
             #[cfg(all(test, target_os = "linux"))]

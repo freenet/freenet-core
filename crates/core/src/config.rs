@@ -252,8 +252,8 @@ pub struct ConfigArgs {
     #[arg(long, env = "FREENET_MODULE_CACHE_BUDGET_BYTES")]
     pub module_cache_budget_bytes: Option<usize>,
 
-    /// Bound the CPU time and memory of compiling contract code: `off`
-    /// (default), `dry-run` or `enforce`. In `dry-run` a hard-capped helper
+    /// Bound the CPU time and memory of compiling contract code: `off`,
+    /// `dry-run` or `enforce` (default). In `dry-run` a hard-capped helper
     /// process checks a module on a thread of its own while the normal compile
     /// proceeds without waiting for it, and the node logs what it would refuse
     /// (a module is skipped when another dry-run check is running or memory is
@@ -262,7 +262,10 @@ pub struct ConfigArgs {
     /// `--hosted-mode`. `enforce` needs a service memory limit of about 2.34 GiB
     /// or more (or none): on a smaller limit the node cannot spare a worker
     /// beside its own memory, the startup check marks isolation degraded, and
-    /// compiles are not checked. Linux only; other platforms ignore it.
+    /// compiles are not checked. Linux only; other platforms ignore it. A value
+    /// set here or through the environment is written to config.toml and counts
+    /// as a choice from then on: the node does not follow a later change of the
+    /// default until the key is removed from the file.
     #[arg(long, env = "FREENET_COMPILE_ISOLATION", value_enum)]
     pub compile_isolation: Option<CompileIsolationMode>,
 
@@ -933,6 +936,9 @@ impl ConfigArgs {
         // Local mode may have written (#5798). Carries the address family
         // forward.
         let mut dropped_persisted_network_loopback: Option<IpAddr> = None;
+        // Set when the merge below reads a format-1 `compile-isolation = "off"`
+        // as the old default; reported by `Config::log_config_file_notes`.
+        let mut compile_isolation_legacy_off = false;
 
         // Captured BEFORE the merge below, because the merge folds a PERSISTED
         // `allowed-source-cidrs` back into `self` and `build()` then persists
@@ -1268,7 +1274,15 @@ impl ConfigArgs {
                 self.module_cache_budget_bytes
                     .get_or_insert(cfg.module_cache_budget_bytes);
             }
-            self.compile_isolation.get_or_insert(cfg.compile_isolation);
+            // See `file_compile_isolation` for why a legacy `off` is unset.
+            let (file_compile_isolation, legacy_off) =
+                file_compile_isolation(cfg.compile_isolation, cfg.config_format, CONFIG_FORMAT);
+            // Only when nothing else chose a mode: a CLI flag or environment
+            // value makes the file's value irrelevant.
+            compile_isolation_legacy_off = legacy_off && self.compile_isolation.is_none();
+            if let Some(mode) = file_compile_isolation {
+                self.compile_isolation.get_or_insert(mode);
+            }
             self.shutdown_drain_secs
                 .get_or_insert(cfg.shutdown_drain_secs);
             self.max_blocking_threads
@@ -1689,7 +1703,7 @@ impl ConfigArgs {
             dropped_persisted_address: dropped_persisted_wildcard
                 .filter(|persisted| *persisted != ws_api_address),
         };
-        let this = Config {
+        let mut this = Config {
             mode,
             peer_id,
             network_api: NetworkApiConfig {
@@ -1896,11 +1910,14 @@ impl ConfigArgs {
                 );
                 crate::wasm_runtime::default_module_cache_budget_bytes_for_profile(profile)
             }),
-            compile_isolation: self.compile_isolation.unwrap_or_default(),
+            compile_isolation: self.compile_isolation,
+            config_format: CONFIG_FORMAT,
             shutdown_drain_secs: self
                 .shutdown_drain_secs
                 .unwrap_or_else(default_shutdown_drain_secs),
             disable_auto_update: self.disable_auto_update,
+            compile_isolation_legacy_off,
+            persist_failed: None,
             telemetry: TelemetryConfig {
                 enabled: self.telemetry.enabled,
                 endpoint: self
@@ -1980,11 +1997,28 @@ impl ConfigArgs {
             // directory scan from ever picking a leftover up as a candidate
             // config file if a rename is interrupted before cleanup.
             let tmp_path = config_path.with_extension(format!("{}.toml.tmp", std::process::id()));
-            let mut file = File::create(&tmp_path)?;
-            file.write_all(new_config_toml.as_bytes())?;
-            file.sync_all()?;
-            drop(file);
-            std::fs::rename(&tmp_path, &config_path)?;
+            let write = || -> std::io::Result<()> {
+                let mut file = File::create(&tmp_path)?;
+                file.write_all(new_config_toml.as_bytes())?;
+                file.sync_all()?;
+                drop(file);
+                std::fs::rename(&tmp_path, &config_path)
+            };
+            match write() {
+                Ok(()) => {}
+                // A first write still fails the build: with no config.toml the
+                // node would start from nothing on every boot.
+                Err(e) if current.is_none() => return Err(e.into()),
+                // Rewriting an existing file is not worth refusing to start
+                // over (a read-only config dir or file): the node runs with the
+                // config resolved above, and the file is rewritten on a later
+                // start that can write it.
+                // Recorded, not logged: no subscriber exists yet.
+                Err(e) => {
+                    let _cleanup = std::fs::remove_file(&tmp_path);
+                    this.persist_failed = Some(e.to_string());
+                }
+            }
         }
 
         Ok(this)
@@ -2206,10 +2240,31 @@ pub struct Config {
     pub module_cache_budget_bytes: usize,
 
     /// How the node bounds the compile of contract code (`off`, `dry-run`,
-    /// `enforce`). See [`CompileIsolationMode`]. A release that does not know
-    /// the key ignores it.
-    #[serde(default, rename = "compile-isolation")]
-    pub compile_isolation: CompileIsolationMode,
+    /// `enforce`), as the operator chose it. `None` means no choice was made:
+    /// the node runs [`CompileIsolationMode::default`] (see
+    /// [`Config::compile_isolation_mode`]) and `config.toml` carries no key, so
+    /// a later release's default applies to it. A release that does not know
+    /// the key ignores it, and one that does but finds it missing uses its own
+    /// default.
+    #[serde(
+        default,
+        rename = "compile-isolation",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub compile_isolation: Option<CompileIsolationMode>,
+
+    /// The `config.toml` layout this file was written in. A file without the
+    /// key was written by a release before it existed and reads as
+    /// [`LEGACY_CONFIG_FORMAT`]; this release writes [`CONFIG_FORMAT`]. It
+    /// tells a value a release wrote on the operator's behalf apart from one
+    /// the operator chose (see [`file_compile_isolation`]). An older release
+    /// ignores the key and drops it when it rewrites the file, so after a
+    /// rollback to such a release and an upgrade back the file reads as
+    /// format 1 again: an `off` chosen in config.toml is then read as the old
+    /// default (with a warning naming the file), while an `off` from the CLI
+    /// flag or the environment is not affected.
+    #[serde(default = "legacy_config_format", rename = "config-format")]
+    pub config_format: u32,
 
     /// Whether to write the local append-only diagnostic event log
     /// (`_EVENT_LOG`). Resolved in [`ConfigArgs::build`], where the operation
@@ -2288,6 +2343,19 @@ pub struct Config {
     /// (web.freenet.org) needs it (#4690).
     #[serde(skip)]
     pub disable_auto_update: bool,
+
+    /// Set on the boot where a format-1 `compile-isolation = "off"` was read
+    /// as the old default (see [`file_compile_isolation`]). Recorded, NOT
+    /// logged: `build()` runs before the tracing subscriber is installed, so
+    /// [`Config::log_config_file_notes`] reports it.
+    #[serde(skip)]
+    pub compile_isolation_legacy_off: bool,
+
+    /// Why rewriting an existing config.toml failed on this boot, if it did:
+    /// the node runs with the resolved config and the file is left as it was.
+    /// Recorded for [`Config::log_config_file_notes`], like the field above.
+    #[serde(skip)]
+    pub persist_failed: Option<String>,
 }
 
 /// Default graceful-shutdown drain window.
@@ -2737,7 +2805,67 @@ fn default_module_cache_budget_bytes() -> usize {
     crate::wasm_runtime::default_module_cache_budget_bytes()
 }
 
+/// The `config.toml` layout a file without a `config-format` key was written
+/// in: every release before the key existed.
+pub const LEGACY_CONFIG_FORMAT: u32 = 1;
+
+/// The `config.toml` layout this release writes. Format 2: `compile-isolation`
+/// is written only when the operator chose a mode.
+///
+/// Bump it when a release stops writing a key whose value was only the
+/// default, and key the migration for that key on the exact format that wrote
+/// it (as [`file_compile_isolation`] does for format 1), never on "older than
+/// `CONFIG_FORMAT`", so a later bump does not reinterpret files that already
+/// distinguish a choice from a default.
+pub const CONFIG_FORMAT: u32 = 2;
+
+const fn legacy_config_format() -> u32 {
+    LEGACY_CONFIG_FORMAT
+}
+
+/// The `compile-isolation` mode a config.toml of format `file_format`
+/// contributes to a release writing `current_format`, and whether a saved
+/// `off` was read as unset.
+///
+/// Every release before config format 2 wrote `compile-isolation` whether or
+/// not the operator chose it, and its default was `off`. An `off` in a format-1
+/// file is therefore the old default rather than a choice, and reads as unset,
+/// so the node takes today's default. `ConfigArgs::build` then rewrites the file
+/// in the current format without the key, so an `off` set after that is kept.
+/// `dry-run` and `enforce` were never defaults and are kept from any format.
+///
+/// The rule matches format 1 exactly, never "older than the current format":
+/// a later format bump must not turn a format-2 `off`, which was a choice,
+/// back into the default.
+///
+/// Known gap: a release from before format 2 ignores `config-format` and drops
+/// it when it rewrites the file, and writes `compile-isolation = "off"` itself.
+/// After a rollback to such a release and an upgrade back, an `off` chosen in
+/// config.toml reads as the old default again (with the note
+/// [`Config::log_config_file_notes`] logs). An `off` from the CLI flag or the
+/// environment is not affected.
+fn file_compile_isolation(
+    saved: Option<CompileIsolationMode>,
+    file_format: u32,
+    current_format: u32,
+) -> (Option<CompileIsolationMode>, bool) {
+    match saved {
+        Some(CompileIsolationMode::Off)
+            if file_format == LEGACY_CONFIG_FORMAT && file_format < current_format =>
+        {
+            (None, true)
+        }
+        other => (other, false),
+    }
+}
+
 impl Config {
+    /// The compile isolation mode the node runs: the operator's choice, else
+    /// the default ([`CompileIsolationMode::Enforce`]).
+    pub fn compile_isolation_mode(&self) -> CompileIsolationMode {
+        self.compile_isolation.unwrap_or_default()
+    }
+
     pub fn transport_keypair(&self) -> &TransportKeypair {
         self.secrets.transport_keypair()
     }
@@ -2828,6 +2956,51 @@ impl Config {
                  --skip-load-from-network (the network's gateway list is not fetched and \
                  gateways.toml is not rewritten) or use `freenet local` (a single node \
                  with no network)"
+            );
+        }
+    }
+
+    /// Report what `build()` decided about config.toml on this boot: a
+    /// format-1 `compile-isolation = "off"` read as the old default, and a
+    /// rewrite of the file that failed.
+    ///
+    /// **Call this AFTER [`set_logger`]**, for the same reason as
+    /// [`Config::log_client_api_exposure`]: `build()` runs with no subscriber,
+    /// so it records these on the config and this replays them. The legacy-off
+    /// note normally fires on one boot (the file is rewritten without the key),
+    /// so it is the operator's only notice that the mode changed. When the
+    /// rewrite fails, the file stays format 1 and both notes repeat on every
+    /// boot, which is accurate: the mode is re-derived from that file each time.
+    ///
+    /// The legacy-off note is INFO, not WARN: every release since `off` was
+    /// first written wrote it whether or not the operator chose it, so it fires
+    /// on nearly every upgraded node and is not a sign of a problem.
+    pub fn log_config_file_notes(&self) {
+        let config_file = self.config_dir().join("config.toml");
+        if self.compile_isolation_legacy_off {
+            let now = if cfg!(target_os = "linux") {
+                "This node now follows the default (enforce), which bounds contract \
+                 compiles when the host has room for the worker."
+            } else {
+                "The default is enforce, which has no effect on this platform (Linux \
+                 only)."
+            };
+            tracing::info!(
+                config_file = %config_file.display(),
+                "config.toml holds compile-isolation = \"off\" written automatically by a \
+                 release before config format 2, when off was the default, so it is read \
+                 as unset. {now} To keep off, pass --compile-isolation off, set \
+                 FREENET_COMPILE_ISOLATION=off, or put config-format = 2 and \
+                 compile-isolation = \"off\" in the file"
+            );
+        }
+        if let Some(error) = &self.persist_failed {
+            tracing::warn!(
+                config_file = %config_file.display(),
+                %error,
+                "could not rewrite config.toml; running with the resolved configuration \
+                 and leaving the file as it is, so a setting given only on this start is \
+                 not kept for the next one"
             );
         }
     }
@@ -4637,17 +4810,22 @@ pub enum OtelAuthMode {
 
 /// How a node bounds the CPU time and memory of compiling contract code.
 ///
-/// `off` is the DEFAULT: compiles behave as before this option existed.
-/// `dry-run` runs the bounded compile check beside every compile and records
-/// what it would have decided, without changing any outcome. `enforce` refuses
-/// code the check refuses. Linux only; other platforms behave as `off`.
+/// `enforce` is the DEFAULT: contract code is compiled in a bounded worker
+/// process first, and code the check refuses is refused. `dry-run` runs the
+/// bounded compile check beside every compile and records what it would have
+/// decided, without changing any outcome. `off` compiles without the check.
+/// Linux only; other platforms behave as `off`.
+///
+/// `enforce` needs a service memory limit of about 2.34 GiB or more, or none.
+/// Under a smaller limit the startup probe marks isolation degraded and the
+/// node compiles without the check (see `wasm_runtime::engine::compile_worker`).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
 #[serde(rename_all = "kebab-case")]
 #[clap(rename_all = "kebab-case")]
 pub enum CompileIsolationMode {
-    #[default]
     Off,
     DryRun,
+    #[default]
     Enforce,
 }
 
@@ -10536,6 +10714,428 @@ shutdown-drain-secs = 42
         }
     }
 
+    /// `compile-isolation` defaults to `enforce`, and a mode counts as chosen
+    /// only when it was set: unset everywhere, the setting is `None` and the
+    /// built config runs `enforce`. `off`, `dry-run` and `enforce` stay
+    /// selectable from config.toml, the CLI flag and the environment.
+    #[tokio::test]
+    async fn compile_isolation_defaults_to_enforce_and_every_mode_stays_selectable() {
+        assert_eq!(
+            CompileIsolationMode::default(),
+            CompileIsolationMode::Enforce
+        );
+
+        // A config.toml without the key.
+        let without_key = || {
+            let mut table: toml::Table = toml::from_str(RELEASED_CONFIG_TOML).unwrap();
+            table.remove("compile-isolation");
+            table.remove("compile_isolation");
+            table
+        };
+        let unset: Config = toml::from_str(&toml::to_string(&without_key()).unwrap()).unwrap();
+        assert_eq!(unset.compile_isolation, None);
+        assert_eq!(
+            unset.compile_isolation_mode(),
+            CompileIsolationMode::Enforce
+        );
+        assert_eq!(unset.config_format, LEGACY_CONFIG_FORMAT);
+
+        let modes = [
+            ("off", CompileIsolationMode::Off),
+            ("dry-run", CompileIsolationMode::DryRun),
+            ("enforce", CompileIsolationMode::Enforce),
+        ];
+        for (text, want) in modes {
+            let mut table = without_key();
+            table.insert("compile-isolation".into(), toml::Value::String(text.into()));
+            let cfg: Config = toml::from_str(&toml::to_string(&table).unwrap()).unwrap();
+            assert_eq!(cfg.compile_isolation, Some(want), "config.toml `{text}`");
+
+            let args = <ConfigArgs as clap::Parser>::try_parse_from([
+                "freenet",
+                "--compile-isolation",
+                text,
+            ])
+            .unwrap_or_else(|e| panic!("--compile-isolation {text}: {e}"));
+            assert_eq!(
+                args.compile_isolation,
+                Some(want),
+                "--compile-isolation {text}"
+            );
+        }
+
+        // The environment: `compile_isolation_env_var_selects_each_mode`.
+
+        // Built with nothing set: enforce, not recorded as a choice, and not
+        // written to config.toml. Built with a mode: that mode, written.
+        for mode in [
+            None,
+            Some(CompileIsolationMode::Off),
+            Some(CompileIsolationMode::DryRun),
+            Some(CompileIsolationMode::Enforce),
+        ] {
+            let temp_dir = tempfile::tempdir().unwrap();
+            let mut args = clap_bare_args(temp_dir.path());
+            args.compile_isolation = mode;
+            let built = args.build().await.unwrap();
+            assert_eq!(built.compile_isolation, mode);
+            assert_eq!(built.compile_isolation_mode(), mode.unwrap_or_default());
+            assert_eq!(built.config_format, CONFIG_FORMAT);
+            let file: toml::Table = toml::from_str(
+                &std::fs::read_to_string(temp_dir.path().join("config.toml")).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(
+                file.contains_key("compile-isolation"),
+                mode.is_some(),
+                "{mode:?}: the key is written only for a chosen mode"
+            );
+        }
+    }
+
+    const COMPILE_ISOLATION_CHILD_ENV: &str = "FREENET_TEST_COMPILE_ISOLATION_EXPECT";
+    const COMPILE_ISOLATION_CHILD_TEST: &str =
+        "config::tests::compile_isolation_env_var_selects_each_mode";
+
+    /// FREENET_COMPILE_ISOLATION selects each mode, and an unset variable is
+    /// no choice. The variable is set only in a child process (a re-exec of
+    /// the test binary filtered to this test), so no test in this process sees
+    /// it. The child also builds the config and checks what is written back.
+    #[tokio::test]
+    async fn compile_isolation_env_var_selects_each_mode() {
+        if let Some(expect) = std::env::var_os(COMPILE_ISOLATION_CHILD_ENV) {
+            let want = match expect.to_str() {
+                Some("unset") => None,
+                Some("off") => Some(CompileIsolationMode::Off),
+                Some("dry-run") => Some(CompileIsolationMode::DryRun),
+                Some("enforce") => Some(CompileIsolationMode::Enforce),
+                other => panic!("unexpected {other:?}"),
+            };
+            let parsed = <ConfigArgs as clap::Parser>::try_parse_from(["freenet"]).unwrap();
+            assert_eq!(parsed.compile_isolation, want);
+            let temp_dir = tempfile::tempdir().unwrap();
+            let mut args = clap_bare_args(temp_dir.path());
+            args.compile_isolation = parsed.compile_isolation;
+            let built = args.build().await.unwrap();
+            assert_eq!(built.compile_isolation, want);
+            let file = std::fs::read_to_string(temp_dir.path().join("config.toml")).unwrap();
+            let file: toml::Table = toml::from_str(&file).unwrap();
+            assert_eq!(
+                file.get("compile-isolation").and_then(|v| v.as_str()),
+                want.map(|_| expect.to_str().unwrap())
+            );
+            return;
+        }
+        let exe = if cfg!(target_os = "linux") {
+            std::path::PathBuf::from("/proc/self/exe")
+        } else {
+            std::env::current_exe().expect("test binary path")
+        };
+        for value in ["unset", "off", "dry-run", "enforce"] {
+            let mut cmd = std::process::Command::new(&exe);
+            cmd.args(["--exact", "--test-threads=1", COMPILE_ISOLATION_CHILD_TEST])
+                .env(COMPILE_ISOLATION_CHILD_ENV, value);
+            if value == "unset" {
+                cmd.env_remove("FREENET_COMPILE_ISOLATION");
+            } else {
+                cmd.env("FREENET_COMPILE_ISOLATION", value);
+            }
+            let output = cmd.output().expect("re-exec the test binary");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                output.status.success(),
+                "FREENET_COMPILE_ISOLATION={value}: child failed.\nstdout:\n{stdout}\nstderr:\n{stderr}"
+            );
+            // libtest exits 0 when its filter matches nothing: fail closed on a
+            // rename.
+            assert!(
+                stdout.contains("1 passed"),
+                "the child must have run {COMPILE_ISOLATION_CHILD_TEST}.\nstdout:\n{stdout}"
+            );
+        }
+    }
+
+    /// Only an `off` from a format-1 file reads as unset. A later format bump
+    /// must not reach back: a format-2 (or format-3) `off` was written only
+    /// because the operator chose it.
+    #[test]
+    fn only_a_format_1_off_reads_as_the_old_default() {
+        use CompileIsolationMode::{DryRun, Enforce, Off};
+        // Today, and under hypothetical later formats 3 and 4.
+        for current in [CONFIG_FORMAT, 3, 4] {
+            assert_eq!(
+                file_compile_isolation(Some(Off), LEGACY_CONFIG_FORMAT, current),
+                (None, true),
+                "format-1 off, current {current}"
+            );
+            for file in CONFIG_FORMAT..=current {
+                assert_eq!(
+                    file_compile_isolation(Some(Off), file, current),
+                    (Some(Off), false),
+                    "format-{file} off is a choice, current {current}"
+                );
+            }
+            for file in LEGACY_CONFIG_FORMAT..=current {
+                for mode in [DryRun, Enforce] {
+                    assert_eq!(
+                        file_compile_isolation(Some(mode), file, current),
+                        (Some(mode), false)
+                    );
+                }
+                assert_eq!(file_compile_isolation(None, file, current), (None, false));
+            }
+        }
+    }
+
+    /// Reading a format-1 `off` as the default logs one info line naming the
+    /// file and how to keep `off`. A mode from the CLI makes the file value
+    /// irrelevant, so there is nothing to report.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_legacy_off_read_as_the_default_is_logged_once_with_how_to_keep_off() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let path = temp_dir.path().join("config.toml");
+        clap_bare_args(temp_dir.path()).build().await.unwrap();
+        let write_legacy_off = || {
+            let mut file: toml::Table =
+                toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+            file.remove("config-format");
+            file.insert("compile-isolation".into(), "off".into());
+            std::fs::write(&path, toml::to_string(&file).unwrap()).unwrap();
+        };
+        let notes = |logs: &[String]| {
+            logs.iter()
+                .filter(|l| l.starts_with("INFO") && l.contains("before config format 2"))
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+
+        // `build()` itself logs nothing (it runs before the logger exists in
+        // the binary) and records the decision instead.
+        write_legacy_off();
+        let (logs, guard) = crate::util::test_log_capture::install();
+        let migrated = clap_bare_args(temp_dir.path()).build().await.unwrap();
+        drop(guard);
+        assert!(
+            notes(&logs.lock().unwrap()).is_empty(),
+            "build() must not log this: production has no subscriber yet"
+        );
+        assert!(migrated.compile_isolation_legacy_off);
+
+        // The replay after the logger reports it once, naming the file and how to
+        // keep `off`.
+        let (logs, guard) = crate::util::test_log_capture::install();
+        migrated.log_config_file_notes();
+        drop(guard);
+        let logs = logs.lock().unwrap().clone();
+        let noted = notes(&logs);
+        assert_eq!(noted.len(), 1, "{logs:?}");
+        for needle in [
+            "config.toml",
+            "--compile-isolation off",
+            "FREENET_COMPILE_ISOLATION=off",
+            "config-format = 2",
+            "enforce",
+            if cfg!(target_os = "linux") {
+                "now follows the default"
+            } else {
+                "no effect on this platform"
+            },
+        ] {
+            assert!(noted[0].contains(needle), "`{needle}` in {:?}", noted[0]);
+        }
+
+        // Migrated: the next start has nothing to report.
+        let steady = clap_bare_args(temp_dir.path()).build().await.unwrap();
+        assert!(!steady.compile_isolation_legacy_off);
+        let (logs, guard) = crate::util::test_log_capture::install();
+        steady.log_config_file_notes();
+        drop(guard);
+        let steady_logs = logs.lock().unwrap().clone();
+        assert!(steady_logs.is_empty(), "{steady_logs:?}");
+
+        // A chosen mode on the command line wins over the file: nothing to say.
+        write_legacy_off();
+        let mut args = clap_bare_args(temp_dir.path());
+        args.compile_isolation = Some(CompileIsolationMode::DryRun);
+        assert!(!args.build().await.unwrap().compile_isolation_legacy_off);
+    }
+
+    /// A failed rewrite is reported after the logger, and only then.
+    #[test]
+    fn a_failed_config_rewrite_is_reported_by_the_post_logger_notes() {
+        let mut cfg: Config = toml::from_str(RELEASED_CONFIG_TOML).unwrap();
+        cfg.persist_failed = Some("read-only file system".into());
+        let (logs, guard) = crate::util::test_log_capture::install();
+        cfg.log_config_file_notes();
+        drop(guard);
+        let logs = logs.lock().unwrap().clone();
+        assert!(
+            logs.iter().any(|l| l.starts_with("WARN")
+                && l.contains("could not rewrite config.toml")
+                && l.contains("read-only file system")),
+            "{logs:?}"
+        );
+    }
+
+    /// The config.toml notes must be CALLED from `run_node`, at statement
+    /// position, after `set_logger`: `build()` only records them, and the
+    /// legacy-off note fires on one boot.
+    #[test]
+    fn config_file_notes_are_reported_after_the_logger_in_run_node() {
+        let main_src = include_str!("bin/freenet.rs");
+        let run_node = extract_fn_body(
+            main_src,
+            "fn run_node(config_args: ConfigArgs) -> anyhow::Result<()>",
+        );
+        let at_statement = |needle: &str| {
+            run_node
+                .match_indices(needle)
+                .find(|(i, _)| {
+                    let line_start = run_node[..*i].rfind('\n').map_or(0, |n| n + 1);
+                    run_node[line_start..*i].trim().is_empty()
+                })
+                .map(|(i, _)| i)
+                .unwrap_or_else(|| {
+                    panic!("run_node does not call `{needle}` at statement position")
+                })
+        };
+        let logger = at_statement("freenet::config::set_logger(");
+        let report = at_statement("config.log_config_file_notes();");
+        let node = at_statement("run(config).await");
+        assert!(
+            logger < report && report < node,
+            "log_config_file_notes must run after set_logger (or its warnings have no \
+             subscriber) and before the node starts"
+        );
+    }
+
+    /// In local mode (no gateways.toml save), a config.toml rewrite that fails
+    /// because the dir and file are read-only must not stop the node starting:
+    /// the legacy `off` is still read as the default, the node runs with the
+    /// resolved config, the failure is recorded, and the file is left as it
+    /// was. Covers the config.toml rewrite only.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn local_mode_tolerates_a_config_toml_rewrite_failure_in_a_read_only_dir() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp_dir = tempfile::tempdir().unwrap();
+        let path = temp_dir.path().join("config.toml");
+        clap_bare_args(temp_dir.path()).build().await.unwrap();
+        let mut file: toml::Table =
+            toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        file.remove("config-format");
+        file.insert("compile-isolation".into(), "off".into());
+        let legacy = toml::to_string(&file).unwrap();
+        std::fs::write(&path, &legacy).unwrap();
+        let set_mode = |p: &std::path::Path, mode: u32| {
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode)).unwrap()
+        };
+        set_mode(&path, 0o444);
+        set_mode(temp_dir.path(), 0o555);
+        // Root ignores the modes, and then there is nothing to test.
+        let writable = std::fs::File::create(temp_dir.path().join("probe")).is_ok();
+        let built = clap_bare_args(temp_dir.path()).build().await;
+        let after = std::fs::read_to_string(&path).unwrap();
+        set_mode(temp_dir.path(), 0o755);
+        set_mode(&path, 0o644);
+        if writable {
+            return;
+        }
+        let built = built.expect("a read-only config dir must not fail the build");
+        assert!(
+            built.persist_failed.is_some(),
+            "the failed rewrite is recorded for the post-logger report"
+        );
+        assert_eq!(built.compile_isolation, None);
+        assert_eq!(
+            built.compile_isolation_mode(),
+            CompileIsolationMode::Enforce
+        );
+        assert_eq!(after, legacy, "the file is left as it was");
+    }
+
+    /// Every release before config format 2 wrote `compile-isolation = "off"`
+    /// (the old default) whether or not the operator chose it. Such a file is
+    /// read as unset, so the node takes today's default, and is rewritten
+    /// without the key. An `off` chosen after that is kept across restarts, and
+    /// a legacy `dry-run` or `enforce` (never a default) is kept.
+    #[tokio::test]
+    async fn a_legacy_saved_off_is_the_old_default_and_a_new_off_sticks() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let path = temp_dir.path().join("config.toml");
+        let read =
+            || -> toml::Table { toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap() };
+        // Write the file as an older release left it: the key set, no format.
+        let write_legacy = |mode: &str| {
+            let mut file = read();
+            file.remove("config-format");
+            file.insert("compile-isolation".into(), toml::Value::String(mode.into()));
+            std::fs::write(&path, toml::to_string(&file).unwrap()).unwrap();
+        };
+        clap_bare_args(temp_dir.path()).build().await.unwrap();
+
+        write_legacy("off");
+        let built = clap_bare_args(temp_dir.path()).build().await.unwrap();
+        assert_eq!(built.compile_isolation, None);
+        assert_eq!(
+            built.compile_isolation_mode(),
+            CompileIsolationMode::Enforce
+        );
+        let file = read();
+        assert!(!file.contains_key("compile-isolation"), "{file:?}");
+        assert_eq!(
+            file.get("config-format").and_then(|v| v.as_integer()),
+            Some(i64::from(CONFIG_FORMAT))
+        );
+        // Restarting changes nothing.
+        let again = clap_bare_args(temp_dir.path()).build().await.unwrap();
+        assert_eq!(again.compile_isolation, None);
+
+        // The operator now chooses `off` (here on the command line); it is
+        // written in format 2 and kept by a bare restart.
+        let mut args = clap_bare_args(temp_dir.path());
+        args.compile_isolation = Some(CompileIsolationMode::Off);
+        args.build().await.unwrap();
+        assert_eq!(
+            read().get("compile-isolation").and_then(|v| v.as_str()),
+            Some("off")
+        );
+        let restarted = clap_bare_args(temp_dir.path()).build().await.unwrap();
+        assert_eq!(restarted.compile_isolation, Some(CompileIsolationMode::Off));
+        assert_eq!(
+            restarted.compile_isolation_mode(),
+            CompileIsolationMode::Off
+        );
+
+        // A legacy `dry-run` or `enforce` was a choice and is kept.
+        for (text, want) in [
+            ("dry-run", CompileIsolationMode::DryRun),
+            ("enforce", CompileIsolationMode::Enforce),
+        ] {
+            write_legacy(text);
+            let built = clap_bare_args(temp_dir.path()).build().await.unwrap();
+            assert_eq!(built.compile_isolation, Some(want), "legacy `{text}`");
+            let file = read();
+            assert_eq!(
+                file.get("compile-isolation").and_then(|v| v.as_str()),
+                Some(text)
+            );
+            assert_eq!(
+                file.get("config-format").and_then(|v| v.as_integer()),
+                Some(i64::from(CONFIG_FORMAT)),
+                "legacy `{text}` is rewritten in the current format"
+            );
+            let migrated = std::fs::read(&path).unwrap();
+            clap_bare_args(temp_dir.path()).build().await.unwrap();
+            assert_eq!(
+                std::fs::read(&path).unwrap(),
+                migrated,
+                "legacy `{text}`: a second start leaves the file byte-identical"
+            );
+        }
+    }
+
     /// When explicitly enabled, hosted mode resolves to `true` and survives a
     /// TOML round-trip (so it works from a config file, not just the CLI flag).
     #[tokio::test]
@@ -11828,6 +12428,18 @@ shutdown-drain-secs = 42
         );
     }
 
+    /// With no config.toml yet, a failed write still fails the build: a node
+    /// that cannot keep its config would start from nothing on every boot.
+    #[tokio::test]
+    async fn a_failed_first_write_of_config_toml_fails_the_build() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let config_path = temp_dir.path().join("config.toml");
+        std::fs::create_dir(config_path.with_extension(format!("{}.toml.tmp", std::process::id())))
+            .unwrap();
+        assert!(clap_bare_args(temp_dir.path()).build().await.is_err());
+        assert!(!config_path.exists());
+    }
+
     #[tokio::test]
     async fn persisting_config_never_truncates_existing_file_on_temp_write_failure() {
         // The config.toml write path must go through a temp file + rename
@@ -11856,9 +12468,20 @@ shutdown-drain-secs = 42
         args.network_api.total_bandwidth_limit = Some(123_456_789);
         let result = args.build().await;
 
+        // A failed REWRITE of an existing file does not fail the build: the
+        // node runs with the resolved config and logs a warning (a read-only
+        // config dir must not stop a node from starting). A failed first write
+        // still fails the build.
+        let built =
+            result.expect("a failed rewrite of an existing config.toml must not fail build()");
         assert!(
-            result.is_err(),
-            "build() must surface the forced temp-file write failure, not silently succeed"
+            built.persist_failed.is_some(),
+            "the failure must be recorded for `log_config_file_notes`, or it is silent"
+        );
+        assert_eq!(
+            built.network_api.total_bandwidth_limit,
+            Some(123_456_789),
+            "the node runs with the resolved config"
         );
 
         let after = std::fs::read_to_string(&config_path).unwrap();
@@ -12371,7 +12994,10 @@ shutdown-drain-secs = 42
             per_user_inactive_ttl_secs: 1_234_567,
             inactive_user_sweep_interval_secs: 7_200,
             module_cache_budget_bytes: 987_654_321,
-            compile_isolation: CompileIsolationMode::DryRun,
+            // `off` written in the current format: the one value that must
+            // survive here and is dropped from a legacy file.
+            compile_isolation: Some(CompileIsolationMode::Off),
+            config_format: CONFIG_FORMAT,
             // Non-default on purpose: the seed is Local mode, where the #4968
             // default is ON, so `Some(false)` fails this test if the merge
             // drops the field (it would come back as `None`).
@@ -12392,6 +13018,8 @@ shutdown-drain-secs = 42
             },
             shutdown_drain_secs: 77,
             disable_auto_update: true, // #[serde(skip)] — see destructure below
+            compile_isolation_legacy_off: false, // #[serde(skip)] per-boot record
+            persist_failed: None,      // #[serde(skip)] per-boot record
         }
     }
 
@@ -12443,6 +13071,7 @@ shutdown-drain-secs = 42
             inactive_user_sweep_interval_secs,
             module_cache_budget_bytes,
             compile_isolation,
+            config_format,
             enable_event_log,
             telemetry,
             otel,
@@ -12451,6 +13080,10 @@ shutdown-drain-secs = 42
             // at build() time, intentionally not persisted, so it does not
             // round-trip through config.toml (#4690).
             disable_auto_update: _,
+            // #[serde(skip)] per-boot records of what build() did with the file,
+            // replayed by `log_config_file_notes`; not config.
+            compile_isolation_legacy_off: _,
+            persist_failed: _,
         } = rebuilt;
 
         assert_eq!(mode, seed.mode, "mode");
@@ -12491,6 +13124,7 @@ shutdown-drain-secs = 42
             compile_isolation, seed.compile_isolation,
             "compile_isolation"
         );
+        assert_eq!(config_format, CONFIG_FORMAT, "config_format");
         assert_eq!(
             enable_event_log, seed.enable_event_log,
             "enable_event_log (#4968) — an explicit setting must survive the \

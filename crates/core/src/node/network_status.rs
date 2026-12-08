@@ -363,19 +363,30 @@ pub(crate) fn auto_update_state() -> Option<serde_json::Value> {
     AUTO_UPDATE_STATE.read().clone()
 }
 
-/// Set when the node was asked to bound contract compiles with a worker process
-/// but cannot (the startup probe failed): it compiles unchecked, and the status
-/// page and telemetry say so.
+/// Set when compile isolation is on but cannot run (the startup probe failed):
+/// the node compiles contract code without a bounded worker process, and
+/// telemetry says so.
 static COMPILE_ISOLATION_DEGRADED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
+/// Whether the operator chose the compile isolation mode, rather than the node
+/// running the default. The status page warns about a degraded mode only when
+/// it was chosen.
+static COMPILE_ISOLATION_EXPLICIT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 #[cfg(target_os = "linux")]
-pub(crate) fn set_compile_isolation_degraded(degraded: bool) {
+pub(crate) fn set_compile_isolation_degraded(degraded: bool, explicit: bool) {
+    COMPILE_ISOLATION_EXPLICIT.store(explicit, std::sync::atomic::Ordering::Relaxed);
     COMPILE_ISOLATION_DEGRADED.store(degraded, std::sync::atomic::Ordering::Relaxed);
 }
 
 pub(crate) fn compile_isolation_degraded() -> bool {
     COMPILE_ISOLATION_DEGRADED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub(crate) fn compile_isolation_explicit() -> bool {
+    COMPILE_ISOLATION_EXPLICIT.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Set while compile isolation is running but compiles are being refused
@@ -2247,9 +2258,12 @@ pub struct NetworkStatusSnapshot {
     /// orders. Drives the "Demand-driven eviction" card. Read from the
     /// canonical hosting cache via the provider closure — no mirrored counter.
     pub hosting: HostingSnapshot,
-    /// Contract-compile isolation was requested but is not running (the startup
-    /// probe failed); contract code is compiled without the worker's limits.
+    /// Contract-compile isolation is on but not running (the startup probe
+    /// failed); contract code is compiled without the worker's limits.
     pub compile_isolation_degraded: bool,
+    /// Whether the operator chose the compile isolation mode. A degraded
+    /// default is not shown as a warning on the status page.
+    pub compile_isolation_explicit: bool,
     /// Compile isolation is running, but compiles are being refused transiently
     /// because too little memory is left under the service limit.
     pub compile_isolation_refusing_for_memory: bool,
@@ -2778,6 +2792,7 @@ fn snapshot_at(now: Instant) -> Option<NetworkStatusSnapshot> {
         ban_list,
         hosting,
         compile_isolation_degraded: compile_isolation_degraded(),
+        compile_isolation_explicit: compile_isolation_explicit(),
         compile_isolation_refusing_for_memory: compile_isolation_refusing_for_memory(),
         // Read straight from the queue's gauge — no provider registration and
         // no mirrored counter to keep in sync (#4917).

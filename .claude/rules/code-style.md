@@ -440,6 +440,23 @@ emitted. **Seed a new field to a NON-DEFAULT value** in
 `config::tests::config_with_every_field_seeded` — an `Option` left `None`
 emits no key and is invisible to both.
 
+### WHEN a release stops writing a default-valued key: bump `config-format`
+
+`config.toml` carries `config-format` (`config::CONFIG_FORMAT`; a file
+without it is `LEGACY_CONFIG_FORMAT`, 1). It exists because releases before it
+wrote every key, so a saved value equal to the old default could not be told
+apart from an operator's choice (format 2 made `compile-isolation` written
+only when chosen, and reads a format-1 `off` as unset).
+
+  - Bump `CONFIG_FORMAT` when a release stops writing a key whose saved value
+    was only the default.
+  - Key the migration on the EXACT format that wrote the ambiguous value
+    (`== LEGACY_CONFIG_FORMAT`), never on `< CONFIG_FORMAT`: the next bump
+    would otherwise reinterpret files that already tell a choice apart.
+  - A release from before format 2 drops `config-format` when it rewrites the
+    file, so a rollback and re-upgrade reads the file as format 1 again. Say
+    what that does to your migration where you document it.
+
 ### NEVER change the key an EXISTING field is written under
 
 Not in the same release you start accepting the new one. Crash-loop

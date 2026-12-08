@@ -2632,6 +2632,7 @@ impl WasmtimeEngine {
             test_seam,
             &IsolationConfig {
                 mode: config.compile_isolation,
+                explicit: config.compile_isolation_explicit,
                 isolate_delegates: config.compile_isolation_delegates,
                 accepted_dir,
                 consume_fuel: config.enable_metering,
@@ -2651,6 +2652,7 @@ impl WasmtimeEngine {
             .unwrap_or_else(|| Arc::new(CompileMetrics::default()));
         Arc::new(Isolation::inert(
             config.compile_isolation,
+            config.compile_isolation_explicit,
             config.compile_isolation_delegates,
             metrics,
         ))

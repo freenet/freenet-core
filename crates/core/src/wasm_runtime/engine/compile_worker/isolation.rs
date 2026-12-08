@@ -29,6 +29,10 @@ use crate::wasm_runtime::engine::wasmtime_engine::compile_concurrency;
 #[derive(Debug, Clone)]
 pub(crate) struct IsolationConfig {
     pub mode: CompileIsolationMode,
+    /// Whether the operator chose `mode` rather than taking the default. A
+    /// node that cannot run isolation it was explicitly asked for logs an error
+    /// once a minute; one that cannot run the default logs one warning.
+    pub explicit: bool,
     /// Whether delegate code is covered in `enforce` mode (hosted mode).
     pub isolate_delegates: bool,
     /// Where to keep the accepted-modules file; `None` keeps it in memory only.
@@ -41,10 +45,40 @@ impl Default for IsolationConfig {
     fn default() -> Self {
         Self {
             mode: CompileIsolationMode::Off,
+            explicit: false,
             isolate_delegates: false,
             accepted_dir: None,
             consume_fuel: false,
         }
+    }
+}
+
+/// What a node gets when the compile-worker entry point is not registered in
+/// its binary ([`super::run_compile_worker_if_requested`] never ran): the
+/// worker is a re-exec of the node's own binary, so in a binary that never
+/// calls the entry point (a program embedding the library) it cannot start.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum WithoutEntryPoint {
+    /// The entry point is registered, or the mode is `off`: nothing changes.
+    Unchanged,
+    /// The default mode: run as `off`, without the startup probe, and say so
+    /// once at info level. The embedder did not ask for isolation.
+    RunAsOff,
+    /// An explicitly requested mode: skip the probe (it would start this
+    /// binary as a worker) and report isolation as degraded, as a failed probe
+    /// does.
+    Degraded,
+}
+
+pub(super) fn without_entry_point(
+    mode: CompileIsolationMode,
+    explicit: bool,
+    registered: bool,
+) -> WithoutEntryPoint {
+    match (mode, registered, explicit) {
+        (CompileIsolationMode::Off, _, _) | (_, true, _) => WithoutEntryPoint::Unchanged,
+        (_, false, false) => WithoutEntryPoint::RunAsOff,
+        (_, false, true) => WithoutEntryPoint::Degraded,
     }
 }
 
@@ -135,6 +169,7 @@ pub(crate) struct Isolation(Arc<Inner>);
 
 struct Inner {
     mode: CompileIsolationMode,
+    explicit: bool,
     isolate_delegates: bool,
     launcher: Option<Launcher>,
     /// Cleared by a failed startup probe: isolation is then off for the run.
@@ -244,6 +279,48 @@ impl Isolation {
         engine_id: u64,
         metrics: Arc<CompileMetrics>,
     ) -> Self {
+        Self::for_node_with_entry(
+            test_seam,
+            config,
+            engine_id,
+            metrics,
+            super::worker_entry_registered(),
+        )
+    }
+
+    /// [`Isolation::for_node`] with whether the worker entry point is
+    /// registered in this binary passed in, so tests can decide it.
+    pub(super) fn for_node_with_entry(
+        test_seam: Option<(Launcher, Policy)>,
+        config: &IsolationConfig,
+        engine_id: u64,
+        metrics: Arc<CompileMetrics>,
+        entry_registered: bool,
+    ) -> Self {
+        // A test seam supplies its own worker, so the entry point is not needed.
+        let plan = if test_seam.is_some() {
+            WithoutEntryPoint::Unchanged
+        } else {
+            without_entry_point(config.mode, config.explicit, entry_registered)
+        };
+        let run_as_off;
+        let config = if plan == WithoutEntryPoint::RunAsOff {
+            static NOTED: AtomicBool = AtomicBool::new(false);
+            if !NOTED.swap(true, Ordering::Relaxed) {
+                tracing::info!(
+                    "this binary does not register the compile worker entry point \
+                     (run_compile_worker_if_requested), so contract code is compiled \
+                     without a bounded worker process"
+                );
+            }
+            run_as_off = IsolationConfig {
+                mode: CompileIsolationMode::Off,
+                ..config.clone()
+            };
+            &run_as_off
+        } else {
+            config
+        };
         // A test seam also fixes the host's limits: the test process's own
         // cgroup and resident memory say nothing about the case under test.
         let limits: LimitsSource = if test_seam.is_some() {
@@ -259,6 +336,8 @@ impl Isolation {
         let (launcher, policy) = match (config.mode, test_seam) {
             (CompileIsolationMode::Off, _) => (None, Policy::default()),
             (_, Some((launcher, policy))) => (Some(launcher), policy),
+            // No launcher: the probe fails without starting anything.
+            (_, None) if plan == WithoutEntryPoint::Degraded => (None, Policy::default()),
             (_, None) => (Launcher::production(), Policy::default()),
         };
         let this = Self::build(config, engine_id, launcher, policy, limits, metrics);
@@ -288,6 +367,7 @@ impl Isolation {
         let max_workers = policy.max_gate.min(compile_concurrency()).max(1);
         Self(Arc::new(Inner {
             mode: config.mode,
+            explicit: config.explicit,
             isolate_delegates: config.isolate_delegates,
             launcher,
             available: AtomicBool::new(true),
@@ -373,15 +453,17 @@ impl Isolation {
             inner.available.store(false, Ordering::Relaxed);
             inner.metrics.count(Outcome::ProbeFailed);
             inner.metrics.set_degraded(true);
-            crate::node::network_status::set_compile_isolation_degraded(true);
+            crate::node::network_status::set_compile_isolation_degraded(true, inner.explicit);
             self.note_degraded();
         }
     }
 
-    /// Isolation is requested but not running: say so at error level at most once
-    /// a minute (it is called on startup and on every compile that goes
-    /// unchecked), count the unchecked compile, and leave the gauge and the node
-    /// status set.
+    /// Isolation is on but not running: count the unchecked compile and leave
+    /// the gauge set (it is called on startup and on every compile that goes
+    /// unchecked). A mode the operator chose is reported at error level at most
+    /// once a minute, and the status page shows a banner. The default mode is
+    /// reported once, at warning level, with no banner: the node was not asked
+    /// for it, and the gauge keeps showing it.
     fn note_degraded(&self) {
         let inner = &self.0;
         inner.metrics.count(Outcome::Degraded);
@@ -390,6 +472,20 @@ impl Isolation {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let now = inner.time.now();
+        if !inner.explicit {
+            if last.is_none() {
+                *last = Some(now);
+                tracing::warn!(
+                    mode = ?inner.mode,
+                    "compile isolation (on by default) cannot run on this node (the startup \
+                     probe failed, the service memory limit could not be read, or too little \
+                     memory is left under the service limit): contract code is compiled \
+                     without a bounded worker process. The compile_isolation_degraded gauge \
+                     keeps showing this"
+                );
+            }
+            return;
+        }
         if last.is_none_or(|t| now.duration_since(t) >= DEGRADED_LOG_EVERY) {
             *last = Some(now);
             tracing::error!(

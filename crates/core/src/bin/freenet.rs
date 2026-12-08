@@ -2222,6 +2222,9 @@ fn run_node(config_args: ConfigArgs) -> anyhow::Result<()> {
         // Same reason: the empty-gateways.toml warning (#5552) is recorded by
         // `build()`, which then overwrites the file.
         config.log_ignored_empty_gateways_file();
+        // Same reason: a legacy `compile-isolation = "off"` read as the default,
+        // or a failed config.toml rewrite, is recorded by `build()`.
+        config.log_config_file_notes();
         // UDP-only tuning keys are accepted-and-ignored once legacy UDP is removed.
         config.log_udp_only_settings();
         // The logger is needed before this info which is why it's here instead of above
