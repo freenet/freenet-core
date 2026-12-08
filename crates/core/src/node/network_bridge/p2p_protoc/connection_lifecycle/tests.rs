@@ -9273,6 +9273,204 @@ async fn cancelled_in_flight_probe_dial_drops_connection_on_establishment_withou
     );
 }
 
+/// End-to-end test of the `probe_only_links` ownership state machine (#6703)
+/// without manually seeding `probe_only_links`: verifies automatic insertion
+/// after `probe_gateway_version` + `handle_successful_connection` with a live
+/// callback, normal teardown via `drop_probe_gateway_link`, cleanup on
+/// `TransportClosed`, claiming via `handle_connect_peer` reuse, claiming via
+/// `claim_probe_only_link` (outbound sends), stale `connection_id` mismatch on
+/// replacement, and `clear_probe_only_links` (`DropAllConnections`).
+#[tokio::test]
+async fn probe_ownership_lifecycle_insert_claim_close_and_drop() {
+    let mut h = Harness::with_non_gateway_ring("probe-ownership-lifecycle").await;
+    let addr: SocketAddr = "203.0.113.243:6556".parse().unwrap();
+    h.use_addr(addr);
+    let gw = PeerKeyLocation::new(key(), addr);
+
+    // Helper: run probe_gateway_version -> handle_successful_connection with a
+    // live callback, asserting automatic insertion into `probe_only_links`.
+    async fn open_probe_link(h: &mut Harness, gw: &PeerKeyLocation, addr: SocketAddr) -> u64 {
+        let tx = Transaction::new::<crate::operations::connect::ConnectMsg>();
+        let (cb_tx, mut cb_rx) = mpsc::channel(1);
+        h.mgr
+            .probe_gateway_version(gw.clone(), tx, Box::new(cb_tx), &h.handshake, &mut h.state)
+            .await
+            .expect("probe_gateway_version");
+        assert!(matches!(
+            h.handshake_rx.try_recv(),
+            Ok(HandshakeCommand::Connect {
+                transient: true,
+                gateway_join: true,
+                ..
+            })
+        ));
+        h.mgr
+            .handle_successful_connection(
+                Some(gw.clone()),
+                Box::new(IdleConnection::new(addr)),
+                &mut h.state,
+                None,
+                true,
+                &h.handshake,
+                IdentitySource::Proven,
+                None,
+            )
+            .await
+            .expect("handle_successful_connection");
+        assert!(matches!(cb_rx.try_recv(), Ok(Ok((a, None))) if a == addr));
+        let conn_id = h.mgr.connections.get(&addr).expect("open").connection_id;
+        assert_eq!(
+            h.state.probe_only_links.get(&addr),
+            Some(&conn_id),
+            "delivered probe dial must automatically register in probe_only_links"
+        );
+        conn_id
+    }
+
+    // 1. Happy path: probe establishes -> auto-registered -> drop_probe_gateway_link drops it.
+    let _conn_id = open_probe_link(&mut h, &gw, addr).await;
+    assert!(
+        h.mgr
+            .drop_probe_gateway_link(addr, &mut h.state, &h.handshake)
+            .await,
+        "auto-registered probe link must be dropped"
+    );
+    assert!(!h.mgr.connections.contains_key(&addr));
+    assert!(!h.state.probe_only_links.contains_key(&addr));
+    assert!(matches!(
+        h.handshake_rx.try_recv(),
+        Ok(HandshakeCommand::DropConnection { addr: dropped }) if dropped == addr
+    ));
+
+    // 2. TransportClosed clears probe_only_links.
+    let conn_id = open_probe_link(&mut h, &gw, addr).await;
+    h.mgr
+        .handle_transport_event(
+            Some(ConnEvent::TransportClosed {
+                remote_addr: addr,
+                error: crate::transport::TransportError::ConnectionClosed(addr),
+                connection_id: conn_id,
+                reason: crate::tracing::DisconnectReason::Timeout,
+            }),
+            &mut h.state,
+            &h.handshake,
+        )
+        .await
+        .expect("TransportClosed");
+    assert!(!h.mgr.connections.contains_key(&addr));
+    assert!(
+        !h.state.probe_only_links.contains_key(&addr),
+        "TransportClosed must remove probe_only_links entry"
+    );
+    while h.handshake_rx.try_recv().is_ok() {}
+    h.state.peer_backoff.record_success(addr);
+
+    // 3. Outbound send claim (`claim_probe_only_link`) clears probe_only_links
+    // and prevents drop_probe_gateway_link from dropping the link.
+    let _conn_id = open_probe_link(&mut h, &gw, addr).await;
+    h.state.claim_probe_only_link(addr);
+    assert!(!h.state.probe_only_links.contains_key(&addr));
+    assert!(
+        !h.mgr
+            .drop_probe_gateway_link(addr, &mut h.state, &h.handshake)
+            .await,
+        "claimed link must not be dropped by probe cleanup"
+    );
+    assert!(h.mgr.connections.contains_key(&addr));
+    h.mgr
+        .drop_connection_by_addr(
+            addr,
+            &h.handshake,
+            crate::tracing::DisconnectReason::Explicit("test_cleanup".into()),
+        )
+        .await;
+    while h.handshake_rx.try_recv().is_ok() {}
+
+    // 4. Stale connection_id mismatch: if a newer connection replaces the probe
+    // link at `addr`, drop_probe_gateway_link clears the stale entry and spares
+    // the replacement connection.
+    let old_conn_id = open_probe_link(&mut h, &gw, addr).await;
+    h.mgr
+        .handle_successful_connection(
+            Some(gw.clone()),
+            Box::new(IdleConnection::new(addr)),
+            &mut h.state,
+            None,
+            true,
+            &h.handshake,
+            IdentitySource::Dialled,
+            None,
+        )
+        .await
+        .expect("replacement connection");
+    let new_conn_id = h.mgr.connections.get(&addr).expect("open").connection_id;
+    assert_ne!(old_conn_id, new_conn_id);
+    assert!(
+        !h.mgr
+            .drop_probe_gateway_link(addr, &mut h.state, &h.handshake)
+            .await,
+        "stale probe conn_id must not drop a replacement connection"
+    );
+    assert!(h.mgr.connections.contains_key(&addr));
+    assert!(!h.state.probe_only_links.contains_key(&addr));
+    h.mgr
+        .drop_connection_by_addr(
+            addr,
+            &h.handshake,
+            crate::tracing::DisconnectReason::Explicit("test_cleanup".into()),
+        )
+        .await;
+    while h.handshake_rx.try_recv().is_ok() {}
+
+    // 5. clear_probe_only_links (DropAllConnections) clears ownership.
+    let _conn_id = open_probe_link(&mut h, &gw, addr).await;
+    h.state.clear_probe_only_links();
+    assert!(h.state.probe_only_links.is_empty());
+    assert!(
+        !h.mgr
+            .drop_probe_gateway_link(addr, &mut h.state, &h.handshake)
+            .await,
+        "cleared probe_only_links must prevent drop"
+    );
+    h.mgr
+        .drop_connection_by_addr(
+            addr,
+            &h.handshake,
+            crate::tracing::DisconnectReason::Explicit("test_cleanup".into()),
+        )
+        .await;
+    while h.handshake_rx.try_recv().is_ok() {}
+
+    // 6. Existing-connection reuse in handle_connect_peer promotes the link,
+    // clears probe_only_links, and spares it from drop_probe_gateway_link.
+    let _conn_id = open_probe_link(&mut h, &gw, addr).await;
+    let join_tx = Transaction::new::<crate::operations::connect::ConnectMsg>();
+    let (join_cb, mut join_rx) = mpsc::channel(1);
+    h.mgr
+        .handle_connect_peer(
+            gw.clone(),
+            Box::new(join_cb),
+            join_tx,
+            &h.handshake,
+            &mut h.state,
+            false,
+            crate::transport::NatAttemptOrigin::ConnectJoiner,
+            crate::operations::connect::native::DialTransport::Udp,
+        )
+        .await
+        .expect("handle_connect_peer reuse");
+    assert!(matches!(join_rx.try_recv(), Ok(Ok((a, None))) if a == addr));
+    assert!(!h.state.probe_only_links.contains_key(&addr));
+    assert_eq!(h.ring_key_at(addr), Some(gw.pub_key().clone()));
+    assert!(
+        !h.mgr
+            .drop_probe_gateway_link(addr, &mut h.state, &h.handshake)
+            .await,
+        "promoted link must not be dropped"
+    );
+    assert!(h.mgr.connections.contains_key(&addr));
+}
+
 /// `P2pConnManager::drop_probe_gateway_link` (#6703) drops an idle non-ring
 /// gateway connection without triggering native `gateway_link_closed` cooldown,
 /// ignores stale `live_tx_tracker`/`reply_sources` entries and closed waiters,

@@ -2390,7 +2390,7 @@ impl P2pConnManager {
                                 Some(peer_connection) => {
                                     // Any outbound message sent over a connection claims it
                                     // away from version-probe-only ownership (#6703).
-                                    state.probe_only_links.remove(&target_addr);
+                                    state.claim_probe_only_link(target_addr);
                                     // Short timeout avoids head-of-line blocking: if
                                     // the channel doesn't drain within 500ms the peer
                                     // is congested/dead, so we drop the message and
@@ -2754,7 +2754,7 @@ impl P2pConnManager {
                             const SEND_TIMEOUT: std::time::Duration =
                                 std::time::Duration::from_millis(500);
                             if let Some(peer_connection) = ctx.connections.get(&target_addr) {
-                                state.probe_only_links.remove(&target_addr);
+                                state.claim_probe_only_link(target_addr);
                                 match tokio::time::timeout(
                                     SEND_TIMEOUT,
                                     peer_connection.sender.reserve(),
@@ -2835,7 +2835,7 @@ impl P2pConnManager {
                             const SEND_TIMEOUT: std::time::Duration =
                                 std::time::Duration::from_millis(500);
                             if let Some(peer_connection) = ctx.connections.get(&target_addr) {
-                                state.probe_only_links.remove(&target_addr);
+                                state.claim_probe_only_link(target_addr);
                                 match tokio::time::timeout(
                                     SEND_TIMEOUT,
                                     peer_connection.sender.reserve(),
@@ -3123,7 +3123,7 @@ impl P2pConnManager {
                                 }
                             }
                             NodeEvent::DropAllConnections => {
-                                state.probe_only_links.clear();
+                                state.clear_probe_only_links();
                                 let all_addrs: Vec<SocketAddr> =
                                     ctx.connections.keys().copied().collect();
                                 tracing::warn!(
@@ -3951,6 +3951,12 @@ struct EventListenerState {
     /// Connections (`addr -> connection_id`) opened exclusively by a gateway
     /// version probe and not claimed by any other caller (#6703).
     /// `drop_probe_gateway_link` only drops connections still recorded here.
+    ///
+    /// Bounded by the number of configured gateways (`O(|gateways|)`). Entries
+    /// are cleaned by `drop_probe_gateway_link` (on teardown, ring/reservation
+    /// claim, or stale `connection_id` mismatch), `TransportClosed`,
+    /// `handle_connect_peer` reuse, outbound traffic (`claim_probe_only_link`),
+    /// and `DropAllConnections` (`clear_probe_only_links`).
     probe_only_links: HashMap<SocketAddr, u64>,
     /// Addresses whose pending dial (`awaiting_connection`) is a QUIC-native
     /// one. Removed when that dial ends.
@@ -4028,6 +4034,18 @@ impl ReplySources {
 }
 
 impl EventListenerState {
+    /// Claim `addr` away from version-probe-only ownership when another caller
+    /// sends outbound traffic over the connection (#6703).
+    pub(super) fn claim_probe_only_link(&mut self, addr: SocketAddr) {
+        self.probe_only_links.remove(&addr);
+    }
+
+    /// Clear all version-probe-only ownership entries when dropping every
+    /// connection (`NodeEvent::DropAllConnections`, #6703).
+    pub(super) fn clear_probe_only_links(&mut self) {
+        self.probe_only_links.clear();
+    }
+
     fn new(expected_inbound: Arc<dyn InboundExpectations>) -> Self {
         Self {
             expected_inbound,

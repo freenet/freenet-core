@@ -530,6 +530,7 @@ impl P2pConnManager {
             return Ok(());
         }
         let Some(addr) = gateway.socket_addr() else {
+            // Fresh capacity-1 channel owned solely by this caller; single send cannot block.
             if callback.send_result(Err(None)).await.is_err() {
                 tracing::debug!(%tx, "probe_gateway_version: callback dropped before skip reply");
             }
@@ -551,6 +552,7 @@ impl P2pConnManager {
                 gateway = %addr,
                 "probe_gateway_version: gateway already connected or dial in flight; skipping"
             );
+            // Fresh capacity-1 channel owned solely by this caller; single send cannot block.
             if callback.send_result(Err(None)).await.is_err() {
                 tracing::debug!(
                     %tx,

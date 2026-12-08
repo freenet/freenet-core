@@ -2998,6 +2998,14 @@ async fn drop_probe_gateway_link(
 ///
 /// Called periodically from `Ring::connection_maintenance`. Skips dialing when
 /// the gateway is already connected or has a pending dial.
+///
+/// # Cancellation safety
+///
+/// Cancellation-safe: `ProbeLinkCleanupGuard` is declared before the dial
+/// callback receiver `rx`, so dropping the future closes `rx` before queuing
+/// `NodeEvent::DropProbeGatewayLink`. If the dial is still in flight when
+/// cancelled, `handle_successful_connection` sees the closed callback and
+/// closes the probe-only link immediately on establishment.
 #[tracing::instrument(fields(peer = %op_manager.ring.connection_manager.pub_key), skip_all)]
 pub(crate) async fn gateway_version_probe(
     gateway: &PeerKeyLocation,
