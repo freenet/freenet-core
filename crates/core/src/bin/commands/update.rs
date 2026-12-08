@@ -606,6 +606,28 @@ impl UpdateCommand {
                     // Not a probation crash (clean/voluntary stop, no probation,
                     // or a stale marker): fall through to the normal update flow.
                 }
+                rollback::PostStopOutcome::NotChargedToProbation {
+                    stopped_version,
+                    probation_version,
+                } => {
+                    // #6700: the stopped process was the version an install
+                    // replaced while it ran, so its crash says nothing about
+                    // the version on probation. Said on stderr so the journal
+                    // shows why this crash left the probation count alone.
+                    stderr_line!(
+                        "Freenet: the node that stopped (status {status}) was {stopped_version}, \
+                         which {probation_version} replaced while it ran; not counting this stop \
+                         against {probation_version}'s post-update probation."
+                    );
+                    tracing::warn!(
+                        stopped_version = %stopped_version,
+                        probation_version = %probation_version,
+                        node_stop_status = %status,
+                        "Crash of a replaced process not charged to probation (#6700)"
+                    );
+                    // Then the normal update flow, as for any crash outside
+                    // probation.
+                }
                 rollback::PostStopOutcome::CrashRecorded { crash_count } => {
                     // Critical brick-safety signal: emit on stderr even under
                     // --quiet (the supervisor routes it to the journal/log).
