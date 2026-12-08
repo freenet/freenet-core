@@ -638,7 +638,7 @@ impl ConfigArgs {
 
     #[cfg(test)]
     fn read_config(dir: &Path) -> std::io::Result<Option<Config>> {
-        Self::read_config_with_meta(dir).map(|opt| opt.map(|(cfg, _)| cfg))
+        Self::read_config_with_meta(dir, CliRoles::default()).map(|opt| opt.map(|(cfg, _)| cfg))
     }
 
     /// Locate the configuration file in `dir`, preferring exact `config.toml`,
@@ -745,7 +745,10 @@ impl ConfigArgs {
     /// Reads the configuration file from `dir`, also reporting whether
     /// `max-number-of-connections` was explicitly present in the file (as
     /// opposed to populated by serde's field default).
-    fn read_config_with_meta(dir: &Path) -> std::io::Result<Option<(Config, bool)>> {
+    fn read_config_with_meta(
+        dir: &Path,
+        cli: CliRoles,
+    ) -> std::io::Result<Option<(Config, ConfigFileMeta)>> {
         match Self::locate_config_file(dir, true)? {
             Some((path, ext)) => {
                 tracing::debug!(path = ?path, "Reading configuration file");
@@ -763,31 +766,86 @@ impl ConfigArgs {
                         // line/column spans that a Value-level parse loses.
                         let mut table =
                             toml::from_str::<toml::Table>(&content).map_err(invalid_data)?;
-                        let max_connections_explicit =
-                            table.contains_key("max-number-of-connections");
                         let redundant = redundant_key_spellings(
                             CONFIG_KEY_SPELLINGS,
                             &path.display().to_string(),
                             |key| table.contains_key(key),
                             |key| table.get(key).map(|v| v.to_string()).unwrap_or_default(),
                         );
-                        let mut config = if redundant.is_empty() {
-                            toml::from_str::<Config>(&content).map_err(invalid_data)?
-                        } else {
-                            for (key, _) in redundant {
-                                table.remove(key);
+                        for (key, _) in &redundant {
+                            table.remove(*key);
+                        }
+                        // #6675: drop the settings that read as unset, so the
+                        // merge in `build` treats them as absent.
+                        let ctx = cli.context_for(&table);
+                        let legacy = ctx.format < PRESENCE_CONFIG_FORMAT;
+                        let unset = config_file_unset_keys(&table, &ctx);
+                        let without = |keys: &[String]| {
+                            let mut stripped = table.clone();
+                            for key in keys {
+                                stripped.remove(key);
                             }
-                            toml::Value::Table(table)
-                                .try_into::<Config>()
-                                .map_err(invalid_data)?
+                            stripped
                         };
+                        let parse_whole = redundant.is_empty() && unset.keys.is_empty();
+                        let mut read_fallback = None;
+                        let (mut config, table, unset) = if parse_whole {
+                            (
+                                toml::from_str::<Config>(&content).map_err(invalid_data)?,
+                                table,
+                                unset,
+                            )
+                        } else {
+                            let stripped = without(&unset.keys);
+                            match toml::Value::Table(stripped.clone()).try_into::<Config>() {
+                                Ok(config) => (config, stripped, unset),
+                                // Each key was checked to be optional on its
+                                // own, so this is not expected. If it happens,
+                                // unset only the stale defaults, which a
+                                // released node must not keep, and read every
+                                // other setting as set. `build` runs before the
+                                // logger exists, so the reason is recorded for
+                                // `Config::log_config_file_notes`.
+                                Err(error) => {
+                                    read_fallback = Some(error.to_string());
+                                    let stale_only = UnsetKeys {
+                                        keys: unset
+                                            .keys
+                                            .iter()
+                                            .filter(|k| {
+                                                unset
+                                                    .stale
+                                                    .iter()
+                                                    .any(|s| s == canonical_config_key(k))
+                                            })
+                                            .cloned()
+                                            .collect(),
+                                        stale: unset.stale.clone(),
+                                    };
+                                    let stripped = without(&stale_only.keys);
+                                    match toml::Value::Table(stripped.clone()).try_into::<Config>()
+                                    {
+                                        Ok(config) => (config, stripped, stale_only),
+                                        Err(_) => (
+                                            toml::Value::Table(table.clone())
+                                                .try_into::<Config>()
+                                                .map_err(invalid_data)?,
+                                            table,
+                                            UnsetKeys::none(),
+                                        ),
+                                    }
+                                }
+                            }
+                        };
+                        let mut meta = ConfigFileMeta::from_table(&table, legacy, unset);
+                        meta.read_fallback = read_fallback;
                         let secrets = Self::read_secrets(
                             config.secrets.transport_keypair_path.clone(),
                             config.secrets.nonce_path.clone(),
                             config.secrets.cipher_path.clone(),
                         )?;
                         config.secrets = secrets;
-                        Ok(Some((config, max_connections_explicit)))
+                        Ok(Some((config, meta)))
                     }
                     "json" => {
                         let mut file = File::open(&path)?;
@@ -835,10 +893,22 @@ impl ConfigArgs {
                                 rewritten = true;
                             }
                         }
-                        let max_connections_explicit = object.as_object().is_some_and(|map| {
-                            map.get("max-number-of-connections")
-                                .is_some_and(|v| !v.is_null())
-                        });
+                        // The node never writes config.json, so every key in
+                        // it is the operator's.
+                        let meta = ConfigFileMeta {
+                            values: object
+                                .as_object()
+                                .map(|map| {
+                                    map.iter()
+                                        .filter_map(|(k, v)| {
+                                            let v = toml::Value::try_from(v).ok()?;
+                                            Some((canonical_config_key(k).to_string(), v))
+                                        })
+                                        .collect()
+                                })
+                                .unwrap_or_default(),
+                            ..ConfigFileMeta::default()
+                        };
                         let mut config = if rewritten {
                             serde_json::from_value::<Config>(object)?
                         } else {
@@ -850,7 +920,7 @@ impl ConfigArgs {
                             config.secrets.cipher_path.clone(),
                         )?;
                         config.secrets = secrets;
-                        Ok(Some((config, max_connections_explicit)))
+                        Ok(Some((config, meta)))
                     }
                     ext => Err(std::io::Error::new(
                         std::io::ErrorKind::InvalidInput,
@@ -891,6 +961,10 @@ impl ConfigArgs {
         gateways_index: &str,
         fallback_gateways: &[(&str, &str)],
     ) -> anyhow::Result<Config> {
+        let cli_roles = CliRoles {
+            is_gateway: self.network_api.is_gateway,
+            hosted_mode: self.ws_api.hosted_mode,
+        };
         let cfg = if let Some(path) = self.config_paths.config_dir.as_ref() {
             if !path.exists() {
                 return Err(anyhow::Error::new(std::io::Error::new(
@@ -899,7 +973,7 @@ impl ConfigArgs {
                 )));
             }
 
-            Self::read_config_with_meta(path)?
+            Self::read_config_with_meta(path, cli_roles)?
         } else {
             // find default application dir to see if there is a config file
             let (config, data, is_temp_dir) = {
@@ -921,7 +995,7 @@ impl ConfigArgs {
             if is_temp_dir {
                 None
             } else {
-                Self::read_config_with_meta(&config)?.inspect(|_| {
+                Self::read_config_with_meta(&config, cli_roles)?.inspect(|_| {
                     tracing::debug!("Found configuration file in default directory");
                 })
             }
@@ -950,8 +1024,19 @@ impl ConfigArgs {
         // treatment; the grant that widens it has to match.
         let cidrs_granted_this_boot = self.ws_api.allowed_source_cidrs.clone();
 
+        // The settings config.toml set, so the rewrite below keeps the ones
+        // the node still runs with as choices (#6675).
+        let mut file_values = toml::Table::new();
+        let mut config_read_fallback = None;
+
         // merge the configuration from the file with the command line arguments
-        if let Some((cfg, max_connections_explicit)) = cfg {
+        if let Some((cfg, file_meta)) = cfg {
+            let max_connections_explicit =
+                file_meta.values.contains_key("max-number-of-connections");
+            // The sentinels below re-read a value released nodes wrote as their
+            // default. In a file of `PRESENCE_CONFIG_FORMAT` or later the node
+            // writes no defaults, so the same value there is a choice (#6675).
+            let file_legacy = file_meta.legacy;
             self.secrets.merge(cfg.secrets);
             self.mode.get_or_insert(cfg.mode);
             // GHSA-824h-7x5x-wfmf upgrade migration. `build()` persists the
@@ -1111,10 +1196,12 @@ impl ConfigArgs {
             let skip_persisted_max_connections = if !max_connections_explicit {
                 true
             } else if effective_is_gateway {
-                !cfg.is_gateway && cfg.network_api.max_connections == DEFAULT_MAX_CONNECTIONS
+                file_legacy
+                    && !cfg.is_gateway
+                    && cfg.network_api.max_connections == DEFAULT_MAX_CONNECTIONS
             } else {
-                let migrating_legacy = cfg.network_api.max_connections
-                    == LEGACY_DEFAULT_MAX_CONNECTIONS
+                let migrating_legacy = file_legacy
+                    && cfg.network_api.max_connections == LEGACY_DEFAULT_MAX_CONNECTIONS
                     && effective_min_connections <= DEFAULT_MAX_CONNECTIONS;
                 if migrating_legacy && self.network_api.max_connections.is_none() {
                     tracing::info!(
@@ -1262,25 +1349,33 @@ impl ConfigArgs {
                 crate::wasm_runtime::default_module_cache_budget_bytes_for_profile(
                     MemoryProfile::Desktop,
                 );
-            let is_old_auto_default = cfg.module_cache_budget_bytes
-                == OLD_AUTO_MODULE_CACHE_BUDGET_SENTINEL
-                || (effective_profile == MemoryProfile::Desktop
+            // Values 1 and 3 can be written defaults only in a file below
+            // `PRESENCE_CONFIG_FORMAT`; in a later file they are choices
+            // (#6675). Value 2 is also what an ABSENT key deserializes to, so
+            // it is re-derived for any file that does not set it.
+            let module_cache_key_set = file_meta.values.contains_key("module-cache-budget-bytes");
+            let is_old_auto_default = (file_legacy
+                && cfg.module_cache_budget_bytes == OLD_AUTO_MODULE_CACHE_BUDGET_SENTINEL)
+                || ((file_legacy || !module_cache_key_set)
+                    && effective_profile == MemoryProfile::Desktop
                     && cfg.module_cache_budget_bytes
                         == crate::wasm_runtime::default_module_cache_budget_bytes())
-                || (persisted_profile == MemoryProfile::Desktop
+                || (file_legacy
+                    && persisted_profile == MemoryProfile::Desktop
                     && effective_profile == MemoryProfile::Server
                     && cfg.module_cache_budget_bytes == desktop_auto_default);
             if !is_old_auto_default {
                 self.module_cache_budget_bytes
                     .get_or_insert(cfg.module_cache_budget_bytes);
             }
-            // See `file_compile_isolation` for why a legacy `off` is unset.
-            let (file_compile_isolation, legacy_off) =
-                file_compile_isolation(cfg.compile_isolation, cfg.config_format, CONFIG_FORMAT);
-            // Only when nothing else chose a mode: a CLI flag or environment
+            // A legacy `off` was read as unset (`STALE_DEFAULTS`; see
+            // `file_compile_isolation`), so `cfg` no longer holds it. Noted
+            // only when nothing else chose a mode: a CLI flag or environment
             // value makes the file's value irrelevant.
-            compile_isolation_legacy_off = legacy_off && self.compile_isolation.is_none();
-            if let Some(mode) = file_compile_isolation {
+            compile_isolation_legacy_off =
+                file_meta.stale.iter().any(|key| key == "compile-isolation")
+                    && self.compile_isolation.is_none();
+            if let Some(mode) = cfg.compile_isolation {
                 self.compile_isolation.get_or_insert(mode);
             }
             self.shutdown_drain_secs
@@ -1294,8 +1389,10 @@ impl ConfigArgs {
             if !cfg.telemetry.enabled {
                 self.telemetry.enabled = false;
             }
+            // The legacy endpoint is a written default only in a file below
+            // `PRESENCE_CONFIG_FORMAT` (#6675).
             if self.telemetry.endpoint.is_none()
-                && cfg.telemetry.endpoint != LEGACY_TELEMETRY_ENDPOINT
+                && !(file_legacy && cfg.telemetry.endpoint == LEGACY_TELEMETRY_ENDPOINT)
             {
                 self.telemetry
                     .endpoint
@@ -1326,6 +1423,8 @@ impl ConfigArgs {
             // Always emitted (non-Option in OtelConfig), so merge
             // unconditionally; the CLI value still wins via get_or_insert.
             self.otel.auth_mode.get_or_insert(cfg.otel.auth_mode);
+            config_read_fallback = file_meta.read_fallback;
+            file_values = file_meta.values;
         }
 
         // Validate the effective config (CLI + values merged from config.toml).
@@ -1917,6 +2016,7 @@ impl ConfigArgs {
                 .unwrap_or_else(default_shutdown_drain_secs),
             disable_auto_update: self.disable_auto_update,
             compile_isolation_legacy_off,
+            config_read_fallback,
             persist_failed: None,
             telemetry: TelemetryConfig {
                 enabled: self.telemetry.enabled,
@@ -1966,10 +2066,11 @@ impl ConfigArgs {
         // changed — e.g. the operator passed a new CLI flag — so config.toml
         // stays the source of truth (#4275). Comparing against the file's
         // current contents (written by the same serializer) keeps an unchanged
-        // restart a no-op, so operator hand-edits survive.
+        // restart a no-op, so operator hand-edits survive. Only chosen
+        // settings are written (#6675, `PRESENCE_CONFIG_FORMAT`), so a later
+        // release can change the defaults of the rest.
         let config_path = this.config_dir().join("config.toml");
-        let new_config_toml = toml::to_string(&this)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        let new_config_toml = render_config_toml(&this, &file_values)?;
         let current = std::fs::read_to_string(&config_path).ok();
         if current.as_deref() != Some(new_config_toml.as_str()) {
             tracing::info!(path = ?config_path, "Persisting configuration");
@@ -2053,6 +2154,8 @@ pub(crate) fn persist_total_bandwidth_limit(
     table.remove("total-bandwidth-limit");
     table.remove("bandwidth_limit");
     table.remove("bandwidth-limit");
+    // The key is now present, which marks it as the operator's choice in a
+    // file of `PRESENCE_CONFIG_FORMAT` or later (#6675).
 
     let persisted = limit.unwrap_or(0);
     let signed = i64::try_from(persisted).map_err(|_| {
@@ -2257,7 +2360,9 @@ pub struct Config {
     /// key was written by a release before it existed and reads as
     /// [`LEGACY_CONFIG_FORMAT`]; this release writes [`CONFIG_FORMAT`]. It
     /// tells a value a release wrote on the operator's behalf apart from one
-    /// the operator chose (see [`file_compile_isolation`]). An older release
+    /// the operator chose: for every setting from [`PRESENCE_CONFIG_FORMAT`]
+    /// on, and for `compile-isolation` (see [`file_compile_isolation`]) from
+    /// format 2. An older release
     /// ignores the key and drops it when it rewrites the file, so after a
     /// rollback to such a release and an upgrade back the file reads as
     /// format 1 again: an `off` chosen in config.toml is then read as the old
@@ -2350,6 +2455,12 @@ pub struct Config {
     /// [`Config::log_config_file_notes`] reports it.
     #[serde(skip)]
     pub compile_isolation_legacy_off: bool,
+
+    /// Set when config.toml did not parse with its default-valued settings
+    /// removed, so they were read as set (#6675): the parse error. Recorded
+    /// for [`Config::log_config_file_notes`], like the field above.
+    #[serde(skip)]
+    pub config_read_fallback: Option<String>,
 
     /// Why rewriting an existing config.toml failed on this boot, if it did:
     /// the node runs with the resolved config and the file is left as it was.
@@ -2809,15 +2920,19 @@ fn default_module_cache_budget_bytes() -> usize {
 /// in: every release before the key existed.
 pub const LEGACY_CONFIG_FORMAT: u32 = 1;
 
-/// The `config.toml` layout this release writes. Format 2: `compile-isolation`
-/// is written only when the operator chose a mode.
+/// The `config.toml` layout this release writes.
+///
+/// - Format 2 (never released): `compile-isolation` is written only when the
+///   operator chose a mode.
+/// - Format 3 ([`PRESENCE_CONFIG_FORMAT`]): every setting is written only when
+///   it was chosen (#6675).
 ///
 /// Bump it when a release stops writing a key whose value was only the
 /// default, and key the migration for that key on the exact format that wrote
 /// it (as [`file_compile_isolation`] does for format 1), never on "older than
 /// `CONFIG_FORMAT`", so a later bump does not reinterpret files that already
 /// distinguish a choice from a default.
-pub const CONFIG_FORMAT: u32 = 2;
+pub const CONFIG_FORMAT: u32 = 3;
 
 const fn legacy_config_format() -> u32 {
     LEGACY_CONFIG_FORMAT
@@ -2857,6 +2972,357 @@ fn file_compile_isolation(
         }
         other => (other, false),
     }
+}
+
+/// The first `config.toml` format in which a setting's presence means the
+/// operator chose it (#6675).
+///
+/// Before it, `ConfigArgs::build` wrote every setting, defaults included, and
+/// a written default read back as a choice on every later start, so a release
+/// that changed the default never reached the node. From this format the node
+/// writes a setting only when it was chosen (set in the file, or from the
+/// command line or the environment with a value other than the default) or
+/// when the file does not parse without it. A missing setting takes the
+/// default of whichever release reads the file, so a crash-loop rollback to an
+/// older release runs that release's defaults, not this one's.
+///
+/// The node also writes what it derived for itself and must keep: the data
+/// and secrets paths, and the network port it picked at random on the first
+/// start (`config::tests::WRITTEN_WITHOUT_A_CHOICE` lists them).
+///
+/// A file below this format, which includes one an older release rewrote after
+/// a rollback (it drops `config-format`), is read by the rules in
+/// [`config_file_unset_keys`] and rewritten in this format. Those rules cannot
+/// tell a choice equal to today's default from a written default, so such a
+/// choice is dropped: on the upgrade from a released file, and again after
+/// each rollback to a release before this format and upgrade back.
+pub const PRESENCE_CONFIG_FORMAT: u32 = 3;
+
+/// The roles and file format the rules in [`config_file_unset_keys`] depend
+/// on.
+#[derive(Clone, Copy, Debug)]
+struct ConfigFileContext {
+    /// The `config-format` of the file being read, or [`CONFIG_FORMAT`] when
+    /// classifying what this release writes.
+    format: u32,
+    /// The profile the node runs under now: the file's roles, overridden by
+    /// the command line.
+    effective_profile: MemoryProfile,
+    /// Whether the node runs as a gateway now.
+    effective_is_gateway: bool,
+}
+
+/// A value earlier releases wrote into `config.toml` as their default, which
+/// is no longer the default and so must read as unset rather than as a choice.
+///
+/// Key each entry on the exact file format (and role, if the old default
+/// depended on it) that wrote it: an entry that also matched files written
+/// after the default changed would discard a choice.
+struct StaleDefault {
+    /// The key as this release writes it.
+    key: &'static str,
+    /// Whether `value`, read from the file `table` with context `ctx`, is that
+    /// old default. `table` is there for a default that depended on another
+    /// setting.
+    matches: fn(value: &toml::Value, table: &toml::Table, ctx: &ConfigFileContext) -> bool,
+}
+
+/// Every [`StaleDefault`]. A release that changes a default which a release
+/// before [`PRESENCE_CONFIG_FORMAT`] wrote adds an entry here, keyed on
+/// `ctx.format < PRESENCE_CONFIG_FORMAT`; a default changed later needs none,
+/// because no file of a later format holds it unless someone chose it.
+const STALE_DEFAULTS: &[StaleDefault] = &[StaleDefault {
+    // See `file_compile_isolation`.
+    key: "compile-isolation",
+    matches: |value, _table, ctx| {
+        value.as_str() == Some("off")
+            && file_compile_isolation(Some(CompileIsolationMode::Off), ctx.format, CONFIG_FORMAT).1
+    },
+}];
+
+/// The keys a `config.toml` table reads as unset, so the node takes the
+/// current default for them (#6675).
+pub(crate) struct UnsetKeys {
+    /// Every such key, spelled as in the file.
+    keys: Vec<String>,
+    /// The subset matched by a [`StaleDefault`] entry: the value the node now
+    /// runs with differs from the one in the file.
+    stale: Vec<String>,
+}
+
+impl UnsetKeys {
+    fn none() -> Self {
+        Self {
+            keys: Vec::new(),
+            stale: Vec::new(),
+        }
+    }
+}
+
+/// What reading `config.toml` learned beyond the values it holds.
+#[derive(Debug, Default)]
+struct ConfigFileMeta {
+    /// The settings the file sets, keyed in the spelling the node writes,
+    /// leaving out the ones read as unset. A setting is written back as the
+    /// operator's choice only while the node still runs with this value
+    /// ([`render_config_toml`]).
+    values: toml::Table,
+    /// Whether the file is below [`PRESENCE_CONFIG_FORMAT`], so it holds
+    /// defaults written by a release, not only choices.
+    legacy: bool,
+    /// The keys read as unset because they held a [`StaleDefault`], in the
+    /// spelling the node writes.
+    stale: Vec<String>,
+    /// Why the file was read with fewer settings unset than the rules ask
+    /// (see `read_config_with_meta`), if it was.
+    read_fallback: Option<String>,
+}
+
+impl ConfigFileMeta {
+    fn from_table(table: &toml::Table, legacy: bool, unset: UnsetKeys) -> Self {
+        Self {
+            values: table
+                .iter()
+                .filter(|(k, _)| *k != CONFIG_FORMAT_KEY)
+                .map(|(k, v)| (canonical_config_key(k).to_string(), v.clone()))
+                .collect(),
+            legacy,
+            stale: unset.stale,
+            read_fallback: None,
+        }
+    }
+}
+
+/// The node roles the command line sets, which decide some defaults
+/// ([`resolved_defaults`]).
+#[derive(Clone, Copy, Debug, Default)]
+struct CliRoles {
+    is_gateway: bool,
+    hosted_mode: Option<bool>,
+}
+
+impl CliRoles {
+    /// The context for reading `table`, with the roles resolved the way the
+    /// merge in `ConfigArgs::build` resolves them: the file can turn the
+    /// gateway role on but not off, and a `hosted-mode` from the command line
+    /// wins.
+    fn context_for(self, table: &toml::Table) -> ConfigFileContext {
+        let format = table
+            .get(CONFIG_FORMAT_KEY)
+            .and_then(toml::Value::as_integer)
+            .and_then(|v| u32::try_from(v).ok())
+            .unwrap_or(LEGACY_CONFIG_FORMAT);
+        let file_gateway = config_key_spellings("is_gateway")
+            .iter()
+            .any(|k| table.get(*k).and_then(toml::Value::as_bool) == Some(true));
+        let file_hosted = table
+            .get("hosted-mode")
+            .and_then(toml::Value::as_bool)
+            .unwrap_or(false);
+        let is_gateway = self.is_gateway || file_gateway;
+        let hosted_mode = self.hosted_mode.unwrap_or(file_hosted);
+        ConfigFileContext {
+            format,
+            effective_profile: MemoryProfile::from_roles(is_gateway, hosted_mode),
+            effective_is_gateway: is_gateway,
+        }
+    }
+}
+
+/// Which keys of `table` read as unset.
+///
+/// - A key matching a [`StaleDefault`] entry: an old default.
+/// - In a file below [`PRESENCE_CONFIG_FORMAT`], which holds every setting
+///   whether chosen or not: a key whose value is the default this release
+///   would choose, as [`value_is_default`] decides. Its value is unchanged by
+///   reading it as unset, so this changes nothing on the start that does it;
+///   it keeps the key out of the rewritten file, so a later default change
+///   reaches it. A value an operator set to exactly today's default is read
+///   the same way: the node keeps running with it until the default changes.
+/// - From [`PRESENCE_CONFIG_FORMAT`] on, no other key: presence is a choice.
+///
+/// A key without which the file does not parse (a required field) is never
+/// unset.
+fn config_file_unset_keys(table: &toml::Table, ctx: &ConfigFileContext) -> UnsetKeys {
+    let mut unset = UnsetKeys {
+        keys: Vec::new(),
+        stale: Vec::new(),
+    };
+    for (key, value) in table {
+        if key == CONFIG_FORMAT_KEY {
+            continue;
+        }
+        let canonical = canonical_config_key(key);
+        if STALE_DEFAULTS
+            .iter()
+            .any(|stale| stale.key == canonical && (stale.matches)(value, table, ctx))
+        {
+            unset.keys.push(key.clone());
+            unset.stale.push(canonical.to_string());
+            continue;
+        }
+        if ctx.format >= PRESENCE_CONFIG_FORMAT {
+            continue;
+        }
+        let default = serde_default(table, key);
+        if default.is_some() && value_is_default(table, key, value, ctx, &default) {
+            unset.keys.push(key.clone());
+        }
+    }
+    unset
+}
+
+/// Whether `value`, held by `key` in the config table `table`, is the default
+/// this release would resolve for it.
+///
+/// For most keys that is the serde default (what [`Config`] deserializes when
+/// the key is absent). For a key whose default depends on the node's role or
+/// on another setting, [`resolved_defaults`] lists the values instead.
+fn value_is_default(
+    table: &toml::Table,
+    key: &str,
+    value: &toml::Value,
+    ctx: &ConfigFileContext,
+    serde_default: &Option<Option<toml::Value>>,
+) -> bool {
+    match resolved_defaults(canonical_config_key(key), table, ctx) {
+        Some(defaults) => defaults.contains(value),
+        None => serde_default.as_ref() == Some(&Some(value.clone())),
+    }
+}
+
+/// The defaults `ConfigArgs::build` resolves for a key whose default is not
+/// its serde default, or `None` for every other key.
+///
+/// Each entry must agree with what `build` does when the key is absent from
+/// `config.toml`. `config::tests::a_fresh_node_writes_only_required_and_derived_settings`
+/// fails for a key whose default is neither its serde default nor listed
+/// here, because the node then writes it.
+fn resolved_defaults(
+    key: &str,
+    table: &toml::Table,
+    ctx: &ConfigFileContext,
+) -> Option<Vec<toml::Value>> {
+    let int = |v: u64| toml::Value::Integer(i64::try_from(v).unwrap_or(i64::MAX));
+    match key {
+        // Its serde default is a free port picked at random, so comparing a
+        // saved port against it is a lottery: a match would drop the port and
+        // the node would come back on another one. A saved port is always kept.
+        "network-port" => Some(Vec::new()),
+        "max-number-of-connections" => {
+            let min_connections = table
+                .get("min-number-of-connections")
+                .and_then(toml::Value::as_integer)
+                .and_then(|v| usize::try_from(v).ok())
+                .unwrap_or(DEFAULT_MIN_CONNECTIONS);
+            let role_default = if ctx.effective_is_gateway {
+                DEFAULT_GATEWAY_MAX_CONNECTIONS
+            } else {
+                DEFAULT_MAX_CONNECTIONS
+            };
+            Some(vec![int(role_default.max(min_connections) as u64)])
+        }
+        "module-cache-budget-bytes" => Some(vec![int(
+            crate::wasm_runtime::default_module_cache_budget_bytes_for_profile(
+                ctx.effective_profile,
+            ) as u64,
+        )]),
+        // `build` defaults `max-hosting-storage` to `max-hosting-disk`.
+        "max-hosting-storage" => {
+            let mut defaults = vec![int(default_max_hosting_storage())];
+            if let Some(disk) = table.get("max-hosting-disk") {
+                defaults.push(disk.clone());
+            }
+            Some(defaults)
+        }
+        _ => None,
+    }
+}
+
+/// The value [`Config`] deserializes for `key` when `table` does not hold it:
+/// `Some(Some(value))`, `Some(None)` when that default is not written
+/// (`skip_serializing_if`), or `None` when the table does not parse without
+/// the key (a required field).
+fn serde_default(table: &toml::Table, key: &str) -> Option<Option<toml::Value>> {
+    let canonical = canonical_config_key(key);
+    let mut without = table.clone();
+    for spelling in config_key_spellings(canonical) {
+        without.remove(spelling);
+    }
+    let config: Config = toml::Value::Table(without).try_into().ok()?;
+    let written = toml::Value::try_from(&config).ok()?;
+    Some(written.get(canonical).cloned())
+}
+
+/// The spelling the node writes for `key`, per [`CONFIG_KEY_SPELLINGS`].
+fn canonical_config_key(key: &str) -> &str {
+    CONFIG_KEY_SPELLINGS
+        .iter()
+        .find(|group| group.contains(&key))
+        .map_or(key, |group| group[0])
+}
+
+/// Every spelling accepted for the key the node writes as `canonical`.
+fn config_key_spellings(canonical: &str) -> Vec<&str> {
+    CONFIG_KEY_SPELLINGS
+        .iter()
+        .find(|group| group[0] == canonical)
+        .map_or_else(|| vec![canonical], |group| group.to_vec())
+}
+
+/// The `config-format` key.
+const CONFIG_FORMAT_KEY: &str = "config-format";
+
+/// `config.toml` as `ConfigArgs::build` writes it (format
+/// [`PRESENCE_CONFIG_FORMAT`]): the settings of `config` that were chosen, and
+/// the ones without which the file does not parse.
+///
+/// `file_values` holds the settings the file set (keyed in the spelling the
+/// node writes), leaving out the ones it read as unset. One the node still
+/// runs with is kept whatever its value. One the merge in `build` replaced (a
+/// flag, or a migration re-deriving an old default) is judged like any other
+/// setting: written only when its value is not the default. That keeps a
+/// value from the command line or the environment on later starts without the
+/// flag, as before (#4275), keeps derived values such as the data paths and
+/// the network port, and never writes back a default a migration resolved.
+fn render_config_toml(config: &Config, file_values: &toml::Table) -> std::io::Result<String> {
+    let invalid = |e: &dyn std::fmt::Display| {
+        std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string())
+    };
+    let full: toml::Table = match toml::Table::try_from(config) {
+        Ok(full) => full,
+        // A value TOML's integers cannot hold (above `i64::MAX`, such as the
+        // `usize::MAX` streaming threshold simulations set) has no table form.
+        // Write the whole config as releases before format 3 did; no file
+        // holding such a value can be read back anyway.
+        // It is labelled as a file below `PRESENCE_CONFIG_FORMAT`, which is
+        // what it is: every setting, defaults included. Format 2, not 1: from
+        // format 2 `compile-isolation` is written only when chosen, as here,
+        // so a chosen `off` is not read as the format-1 default.
+        Err(_) => {
+            let mut legacy = config.clone();
+            legacy.config_format = PRESENCE_CONFIG_FORMAT - 1;
+            return toml::to_string(&legacy).map_err(|e| invalid(&e));
+        }
+    };
+    let ctx = ConfigFileContext {
+        format: CONFIG_FORMAT,
+        effective_profile: config.memory_profile(),
+        effective_is_gateway: config.is_gateway,
+    };
+    let mut written = toml::Table::new();
+    for (key, value) in &full {
+        if key == CONFIG_FORMAT_KEY || file_values.get(key) == Some(value) {
+            written.insert(key.clone(), value.clone());
+            continue;
+        }
+        let default = serde_default(&full, key);
+        let keep = default.is_none() || !value_is_default(&full, key, value, &ctx, &default);
+        if keep {
+            written.insert(key.clone(), value.clone());
+        }
+    }
+    toml::to_string(&written).map_err(|e| invalid(&e))
 }
 
 impl Config {
@@ -2990,8 +3456,17 @@ impl Config {
                 "config.toml holds compile-isolation = \"off\" written automatically by a \
                  release before config format 2, when off was the default, so it is read \
                  as unset. {now} To keep off, pass --compile-isolation off, set \
-                 FREENET_COMPILE_ISOLATION=off, or put config-format = 2 and \
+                 FREENET_COMPILE_ISOLATION=off, or put config-format = {CONFIG_FORMAT} and \
                  compile-isolation = \"off\" in the file"
+            );
+        }
+        if let Some(error) = &self.config_read_fallback {
+            tracing::warn!(
+                config_file = %config_file.display(),
+                %error,
+                "config.toml did not parse with its default-valued settings removed, so \
+                 they were read as set and the rewritten file keeps them; a later \
+                 release's new default does not reach them until they are deleted"
             );
         }
         if let Some(error) = &self.persist_failed {
@@ -5319,7 +5794,8 @@ pub struct WsApiExposure {
 /// True for any address [`resolve_ws_api_address`] could itself have produced,
 /// in this release or an earlier one: the two wildcards and the two loopbacks.
 ///
-/// This is the migration sentinel. `build()` persists the RESOLVED config, so a
+/// This is the migration sentinel. Releases before config format 3 persisted
+/// the RESOLVED config (#6675), so a
 /// `ws-api-address` in `config.toml` is just as likely to be this code's own
 /// past output as an operator's choice — and the two are indistinguishable by
 /// value. Treating the auto-derivable values as "not an operator choice" is
@@ -10862,14 +11338,16 @@ shutdown-drain-secs = 42
     #[test]
     fn only_a_format_1_off_reads_as_the_old_default() {
         use CompileIsolationMode::{DryRun, Enforce, Off};
-        // Today, and under hypothetical later formats 3 and 4.
-        for current in [CONFIG_FORMAT, 3, 4] {
+        // Today, and under hypothetical later formats.
+        for current in [CONFIG_FORMAT, CONFIG_FORMAT + 1, CONFIG_FORMAT + 2] {
             assert_eq!(
                 file_compile_isolation(Some(Off), LEGACY_CONFIG_FORMAT, current),
                 (None, true),
                 "format-1 off, current {current}"
             );
-            for file in CONFIG_FORMAT..=current {
+            // Format 2 is the first that wrote `compile-isolation` only when
+            // chosen.
+            for file in 2..=current {
                 assert_eq!(
                     file_compile_isolation(Some(Off), file, current),
                     (Some(Off), false),
@@ -10934,7 +11412,7 @@ shutdown-drain-secs = 42
             "config.toml",
             "--compile-isolation off",
             "FREENET_COMPILE_ISOLATION=off",
-            "config-format = 2",
+            &format!("config-format = {CONFIG_FORMAT}"),
             "enforce",
             if cfg!(target_os = "linux") {
                 "now follows the default"
@@ -11444,9 +11922,10 @@ shutdown-drain-secs = 42
     async fn legacy_telemetry_endpoint_re_derives_but_explicit_survives() {
         // (a) upgrade boot with the legacy endpoint persisted.
         let legacy_dir = tempfile::tempdir().unwrap();
-        clap_bare_args(legacy_dir.path()).build().await.unwrap();
+        let built = clap_bare_args(legacy_dir.path()).build().await.unwrap();
         let cfg_path = legacy_dir.path().join("config.toml");
-        let existing = std::fs::read_to_string(&cfg_path).unwrap();
+        // A released node's file, which held the endpoint (#6675).
+        let existing = toml::to_string(&released_file(&built)).unwrap();
         let legacy = existing.replace(DEFAULT_TELEMETRY_ENDPOINT, LEGACY_TELEMETRY_ENDPOINT);
         assert!(
             legacy.contains(LEGACY_TELEMETRY_ENDPOINT),
@@ -11459,12 +11938,17 @@ shutdown-drain-secs = 42
             "a persisted LEGACY telemetry endpoint must re-derive on upgrade, \
              otherwise this change reaches fresh installs only"
         );
+        let rewritten = std::fs::read_to_string(&cfg_path).unwrap();
+        assert!(
+            !rewritten.contains("telemetry-endpoint"),
+            "the re-derived default must not be written back as a choice (#6675):\n{rewritten}"
+        );
 
         // (b) an operator's own endpoint must not be clobbered by the sentinel.
         let custom_dir = tempfile::tempdir().unwrap();
-        clap_bare_args(custom_dir.path()).build().await.unwrap();
+        let built = clap_bare_args(custom_dir.path()).build().await.unwrap();
         let custom_path = custom_dir.path().join("config.toml");
-        let base = std::fs::read_to_string(&custom_path).unwrap();
+        let base = toml::to_string(&released_file(&built)).unwrap();
         let chosen = "http://otel.example.invalid:4318";
         std::fs::write(
             &custom_path,
@@ -12121,6 +12605,23 @@ shutdown-drain-secs = 42
             built_legacy.network_api.max_connections, LEGACY_DEFAULT_MAX_CONNECTIONS,
             "explicit CLI/env override of 200 must be honored"
         );
+        // The flag's 200 is written as a choice and survives a bare restart.
+        let kept = local_args(peer_dir.path()).build().await.unwrap();
+        assert_eq!(
+            kept.network_api.max_connections,
+            LEGACY_DEFAULT_MAX_CONNECTIONS
+        );
+        // A released node wrote 200 as its default, in a file without
+        // `config-format` (#6675): that 200 migrates.
+        let cfg_path = peer_dir.path().join("config.toml");
+        let current = std::fs::read_to_string(&cfg_path).unwrap();
+        let released: String = current
+            .lines()
+            .filter(|line| !line.starts_with(CONFIG_FORMAT_KEY))
+            .map(|line| format!("{line}\n"))
+            .collect();
+        assert_ne!(released, current, "premise: the file carried config-format");
+        std::fs::write(&cfg_path, released).unwrap();
         let migrated = local_args(peer_dir.path()).build().await.unwrap();
         assert_eq!(
             migrated.network_api.max_connections, DEFAULT_MAX_CONNECTIONS,
@@ -12162,9 +12663,9 @@ shutdown-drain-secs = 42
             .filter(|line| !line.trim_start().starts_with("max-number-of-connections"))
             .map(|line| format!("{line}\n"))
             .collect();
-        assert_ne!(
+        assert_eq!(
             stripped_toml, saved_gw_toml,
-            "saved gateway config.toml must contain max-number-of-connections"
+            "a gateway does not write its default max-number-of-connections (#6675)"
         );
         std::fs::write(min_gw_dir.path().join("config.toml"), stripped_toml).unwrap();
         let min_gw = local_args(min_gw_dir.path()).build().await.unwrap();
@@ -13019,6 +13520,7 @@ shutdown-drain-secs = 42
             shutdown_drain_secs: 77,
             disable_auto_update: true, // #[serde(skip)] — see destructure below
             compile_isolation_legacy_off: false, // #[serde(skip)] per-boot record
+            config_read_fallback: None, // #[serde(skip)] per-boot record
             persist_failed: None,      // #[serde(skip)] per-boot record
         }
     }
@@ -13083,6 +13585,7 @@ shutdown-drain-secs = 42
             // #[serde(skip)] per-boot records of what build() did with the file,
             // replayed by `log_config_file_notes`; not config.
             compile_isolation_legacy_off: _,
+            config_read_fallback: _,
             persist_failed: _,
         } = rebuilt;
 
@@ -13383,6 +13886,9 @@ shutdown-drain-secs = 42
                 base_args.network_api.location = Some(0.5);
             }
             let mut base = base_args.build().await.unwrap();
+            // A file a released node wrote: these sentinels are its old
+            // defaults only below `PRESENCE_CONFIG_FORMAT` (#6675).
+            base.config_format = LEGACY_CONFIG_FORMAT;
             let toml_str = match seed {
                 Some(v) => {
                     base.module_cache_budget_bytes = v;
@@ -13453,6 +13959,7 @@ shutdown-drain-secs = 42
             gw_args.network_api.public_port = Some(31337);
             gw_args.network_api.location = Some(0.5);
             let mut base = gw_args.build().await.unwrap();
+            base.config_format = LEGACY_CONFIG_FORMAT;
             base.module_cache_budget_bytes = 1_610_612_736;
             std::fs::write(
                 temp_dir.path().join("config.toml"),
@@ -16784,8 +17291,9 @@ shutdown-drain-secs = 42
         let persisted =
             std::fs::read_to_string(temp_dir.path().join("config.toml")).expect("config persisted");
         assert!(
-            persisted.contains(r#"ws-api-address = "::1""#),
-            "test premise: the loopback address must be persisted, got:\n{persisted}"
+            !persisted.contains("ws-api-address"),
+            "test premise: the re-derived loopback is the default, so it is not \
+             written and the old wildcard is gone (#6675), got:\n{persisted}"
         );
 
         // Boot 3: the operator applies the documented remedy.
@@ -17019,8 +17527,9 @@ shutdown-drain-secs = 42
         // how a log line gets tuned out.
         let rewritten = std::fs::read_to_string(dir.path().join("config.toml")).unwrap();
         assert!(
-            !rewritten.contains("dropped") && rewritten.contains(r#"network-address = "::""#),
-            "the migration boot must persist the re-derived address and nothing else: the \
+            !rewritten.contains("dropped") && !rewritten.contains("network-address"),
+            "the migration boot must drop the loopback, write no default in its place \
+             (#6675), and write nothing else: the \
              record is per-boot (`#[serde(skip)]`), and an older binary restored by \
              rollback must not meet a key it does not know:\n{rewritten}"
         );
@@ -17118,12 +17627,12 @@ shutdown-drain-secs = 42
         let path = dir.path().join("config.toml");
         let written = std::fs::read_to_string(&path).unwrap();
         assert!(written.contains(r#"mode = "local""#), "premise:\n{written}");
-        let legacy = written.replace(r#"network-address = "::""#, r#"network-address = "::1""#);
-        assert_ne!(
-            legacy, written,
-            "premise: network-address was not persisted"
-        );
-        std::fs::write(&path, legacy).unwrap();
+        // The old Local-mode writer persisted every setting (#6675), including
+        // the loopback address.
+        let mut legacy: toml::Table = toml::from_str(&written).unwrap();
+        legacy.remove(CONFIG_FORMAT_KEY);
+        legacy.insert("network-address".into(), toml::Value::String("::1".into()));
+        std::fs::write(&path, toml::to_string(&legacy).unwrap()).unwrap();
 
         let cfg = boot_network_address(dir.path(), OperationMode::Network, None, false).await;
         assert_eq!(cfg.network_api.address, default_listening_address());
@@ -17761,5 +18270,637 @@ shutdown-drain-secs = 42
         let sizing = make_args(broken_json.path()).tokio_runtime_sizing_for_cores(Some(20));
         assert!(sizing.is_desktop_profile);
         assert_eq!(sizing.worker_threads, 4);
+    }
+
+    // #6675: settings the node wrote as defaults must not read back as choices.
+
+    fn written_table(cfg: &Config) -> toml::Table {
+        let text = std::fs::read_to_string(cfg.config_dir().join("config.toml")).unwrap();
+        toml::from_str(&text).unwrap()
+    }
+
+    fn write_table(cfg: &Config, table: &toml::Table) {
+        std::fs::write(
+            cfg.config_dir().join("config.toml"),
+            toml::to_string(table).unwrap(),
+        )
+        .unwrap();
+    }
+
+    /// config.toml as every release before `PRESENCE_CONFIG_FORMAT` wrote it:
+    /// every setting, and no `config-format`.
+    fn released_file(cfg: &Config) -> toml::Table {
+        let mut table = toml::Table::try_from(cfg).unwrap();
+        table.remove(CONFIG_FORMAT_KEY);
+        table
+    }
+
+    async fn rebuild(args: ConfigArgs, index_url: &str) -> Config {
+        args.build_with_gateways_index(index_url)
+            .await
+            .expect("config build")
+    }
+
+    /// The bug: `build` wrote every default into config.toml, and the next
+    /// start read it back as the operator's choice, so a release changing a
+    /// default never reached a node that had started once.
+    #[tokio::test]
+    async fn a_fresh_node_does_not_write_its_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_server, index_url) = empty_gateways_index_server();
+        let cfg = rebuild(
+            ws_api_test_args(OperationMode::Network, dir.path()),
+            &index_url,
+        )
+        .await;
+        let table = written_table(&cfg);
+        for key in [
+            "transient-budget",
+            "congestion-control",
+            "min-number-of-connections",
+            "max-number-of-connections",
+        ] {
+            assert!(
+                !table.contains_key(key),
+                "`{key}` holds its default, so writing it would freeze it"
+            );
+        }
+        assert_eq!(
+            table.get(CONFIG_FORMAT_KEY),
+            Some(&toml::Value::Integer(i64::from(CONFIG_FORMAT)))
+        );
+    }
+
+    /// A setting in a file of the current format is a choice, whatever its
+    /// value, and is written back.
+    #[tokio::test]
+    async fn a_setting_in_the_file_is_kept_as_a_choice() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_server, index_url) = empty_gateways_index_server();
+        let args = || ws_api_test_args(OperationMode::Network, dir.path());
+        let first = rebuild(args(), &index_url).await;
+        let default_budget = first.network_api.transient_budget as i64;
+
+        let mut table = written_table(&first);
+        table.insert("transient-budget".into(), toml::Value::Integer(4321));
+        write_table(&first, &table);
+        let second = rebuild(args(), &index_url).await;
+        assert_eq!(second.network_api.transient_budget, 4321);
+        assert_eq!(
+            written_table(&second).get("transient-budget"),
+            Some(&toml::Value::Integer(4321))
+        );
+
+        // Equal to today's default, it is still a choice: writing a value is
+        // how an operator pins it against a later default change.
+        let mut table = written_table(&second);
+        table.insert(
+            "transient-budget".into(),
+            toml::Value::Integer(default_budget),
+        );
+        write_table(&second, &table);
+        let third = rebuild(args(), &index_url).await;
+        assert_eq!(
+            written_table(&third).get("transient-budget"),
+            Some(&toml::Value::Integer(default_budget))
+        );
+    }
+
+    /// Every config.toml a released node wrote holds every setting. Its first
+    /// rewrite drops the ones holding today's default, so they follow later
+    /// default changes, and keeps the rest. HostFat's file held
+    /// `transport-quic = "shadow"`; no release writes that key unless given a
+    /// value, so it is kept.
+    #[tokio::test]
+    async fn a_file_from_an_earlier_release_is_migrated_on_its_first_rewrite() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_server, index_url) = empty_gateways_index_server();
+        let args = || ws_api_test_args(OperationMode::Network, dir.path());
+        let first = rebuild(args(), &index_url).await;
+        let mut legacy = released_file(&first);
+        assert!(legacy.contains_key("transient-budget"), "premise");
+        legacy.insert(
+            "transport-quic".into(),
+            toml::Value::String("shadow".into()),
+        );
+        legacy.insert("streaming-threshold".into(), toml::Value::Integer(12345));
+        write_table(&first, &legacy);
+
+        let migrated = rebuild(args(), &index_url).await;
+        assert_eq!(
+            migrated.network_api.transport_quic.as_deref(),
+            Some("shadow")
+        );
+        assert_eq!(migrated.network_api.streaming_threshold, 12345);
+        assert_eq!(
+            migrated.network_api.transient_budget,
+            first.network_api.transient_budget
+        );
+        let table = written_table(&migrated);
+        assert!(!table.contains_key("transient-budget"));
+        assert!(!table.contains_key("congestion-control"));
+        assert_eq!(
+            table.get("transport-quic"),
+            Some(&toml::Value::String("shadow".into()))
+        );
+        assert_eq!(
+            table.get("streaming-threshold"),
+            Some(&toml::Value::Integer(12345))
+        );
+        assert_eq!(
+            table.get(CONFIG_FORMAT_KEY),
+            Some(&toml::Value::Integer(i64::from(CONFIG_FORMAT)))
+        );
+    }
+
+    /// A released gateway wrote `max-number-of-connections = 200`, its role's
+    /// default, which migrates away. One holding 64, the PEER default, was set
+    /// by someone, so the migration must judge it against the gateway default
+    /// and keep it.
+    #[tokio::test]
+    async fn a_role_dependent_default_is_judged_against_the_role() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_server, index_url) = empty_gateways_index_server();
+        let args = || {
+            let mut args = ws_api_test_args(OperationMode::Network, dir.path());
+            args.network_api.is_gateway = true;
+            args
+        };
+        let first = rebuild(args(), &index_url).await;
+        let legacy = released_file(&first);
+        assert_eq!(
+            legacy.get("max-number-of-connections"),
+            Some(&toml::Value::Integer(
+                DEFAULT_GATEWAY_MAX_CONNECTIONS as i64
+            ))
+        );
+        write_table(&first, &legacy);
+        let second = rebuild(args(), &index_url).await;
+        assert_eq!(
+            second.network_api.max_connections,
+            DEFAULT_GATEWAY_MAX_CONNECTIONS
+        );
+        assert!(!written_table(&second).contains_key("max-number-of-connections"));
+
+        let mut legacy = released_file(&second);
+        legacy.insert(
+            "max-number-of-connections".into(),
+            toml::Value::Integer(DEFAULT_MAX_CONNECTIONS as i64),
+        );
+        write_table(&second, &legacy);
+        let third = rebuild(args(), &index_url).await;
+        assert_eq!(third.network_api.max_connections, DEFAULT_MAX_CONNECTIONS);
+        assert_eq!(
+            written_table(&third).get("max-number-of-connections"),
+            Some(&toml::Value::Integer(DEFAULT_MAX_CONNECTIONS as i64))
+        );
+    }
+
+    /// Settings a fresh node in these tests writes although nobody chose them,
+    /// with why. Any other written setting, unless the file needs it to parse,
+    /// is a default the node froze (#6675).
+    const WRITTEN_WITHOUT_A_CHOICE: &[(&str, &str)] = &[
+        (
+            "network-port",
+            "chosen at random on the first start and kept, so the node's \
+             address (and any NAT mapping to it) stays the same",
+        ),
+        (
+            "transport_keypair",
+            "derived from the data directory; it points at this node's own key file",
+        ),
+        (
+            "cipher",
+            "derived from the data directory; it points at this node's own cipher file",
+        ),
+        ("log_dir", "derived from where the node was started"),
+        ("wasmtime_cache_dir", "derived from the data directory"),
+        // The three below are set on this test's command line, so they are
+        // choices, not defaults.
+        ("public_network_address", "set by the test's command line"),
+        ("public_port", "set by the test's command line"),
+        (
+            "hosted-mode",
+            "set by the test's command line for the hosted role",
+        ),
+    ];
+
+    /// Discovers settings a fresh node writes although they hold a default,
+    /// for each role. A new setting whose default is neither its serde default
+    /// nor listed in `resolved_defaults` fails here.
+    #[tokio::test]
+    async fn a_fresh_node_writes_only_required_and_derived_settings() {
+        let (_server, index_url) = empty_gateways_index_server();
+        let mut frozen = Vec::new();
+        for (role, is_gateway, hosted) in [
+            ("peer", false, None),
+            ("gateway", true, None),
+            ("hosted", false, Some(true)),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut args = ws_api_test_args(OperationMode::Network, dir.path());
+            args.network_api.is_gateway = is_gateway;
+            args.ws_api.hosted_mode = hosted;
+            let cfg = rebuild(args, &index_url).await;
+            let table = written_table(&cfg);
+            // Without these, every key could be skipped below as "required"
+            // because the table did not parse at all.
+            let _: Config = toml::Value::Table(table.clone())
+                .try_into()
+                .unwrap_or_else(|e| panic!("{role}: the written file must parse: {e}"));
+            assert!(table.contains_key("mode"), "{role}: {table:?}");
+            for key in table.keys() {
+                if key == CONFIG_FORMAT_KEY
+                    || WRITTEN_WITHOUT_A_CHOICE.iter().any(|(k, _)| k == key)
+                    || serde_default(&table, key).is_none()
+                    || (key == "is_gateway" && is_gateway)
+                {
+                    continue;
+                }
+                frozen.push(format!("{role}: {key} = {}", table[key]));
+            }
+        }
+        assert!(
+            frozen.is_empty(),
+            "a fresh node wrote these settings although nobody chose them:\n{}",
+            frozen.join("\n")
+        );
+    }
+
+    /// Leaving a default out of the file must resolve the value it would have
+    /// held: a fresh node and its first restart resolve the same config and
+    /// write the same file. A merge line that takes the serde default for an
+    /// absent key where `build` resolves something else fails here.
+    #[tokio::test]
+    async fn a_restart_changes_nothing() {
+        let (_server, index_url) = empty_gateways_index_server();
+        for (is_gateway, hosted) in [(false, None), (true, None), (false, Some(true))] {
+            let dir = tempfile::tempdir().unwrap();
+            let args = || {
+                let mut args = ws_api_test_args(OperationMode::Network, dir.path());
+                args.network_api.is_gateway = is_gateway;
+                args.ws_api.hosted_mode = hosted;
+                args
+            };
+            let first = rebuild(args(), &index_url).await;
+            let path = first.config_dir().join("config.toml");
+            let first_text = std::fs::read_to_string(&path).unwrap();
+            let second = rebuild(args(), &index_url).await;
+            assert_eq!(
+                toml::to_string(&second).unwrap(),
+                toml::to_string(&first).unwrap(),
+                "gateway={is_gateway} hosted={hosted:?}"
+            );
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), first_text);
+        }
+    }
+
+    /// Crash-loop rollback restores an earlier release. It must parse the
+    /// file (every left-out setting takes its default), and its rewrite, which
+    /// writes every setting and drops `config-format`, must migrate back to the
+    /// same config and file on the next upgrade.
+    #[tokio::test]
+    async fn a_rollback_rewrite_migrates_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_server, index_url) = empty_gateways_index_server();
+        let args = || ws_api_test_args(OperationMode::Network, dir.path());
+        let first = rebuild(args(), &index_url).await;
+        let path = first.config_dir().join("config.toml");
+        let text = std::fs::read_to_string(&path).unwrap();
+        let _: Config = toml::from_str(&text).expect("a file without its defaults must parse");
+        // An older release resolves the left-out settings to the same defaults
+        // (none changed between the two here) and writes all of them.
+        write_table(&first, &released_file(&first));
+
+        let upgraded = rebuild(args(), &index_url).await;
+        assert_eq!(
+            toml::to_string(&upgraded).unwrap(),
+            toml::to_string(&first).unwrap()
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+    }
+
+    /// A migration in `build` that replaces a released file's value with
+    /// today's default must not write that default back as a choice, or the
+    /// migration itself freezes it (#6675). A peer's pre-0.2.169 default of 200
+    /// connections is the case here.
+    #[tokio::test]
+    async fn a_value_a_migration_replaced_is_not_written_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_server, index_url) = empty_gateways_index_server();
+        let args = || ws_api_test_args(OperationMode::Network, dir.path());
+        let first = rebuild(args(), &index_url).await;
+        let mut legacy = released_file(&first);
+        legacy.insert(
+            "max-number-of-connections".into(),
+            toml::Value::Integer(LEGACY_DEFAULT_MAX_CONNECTIONS as i64),
+        );
+        write_table(&first, &legacy);
+        let migrated = rebuild(args(), &index_url).await;
+        assert_eq!(
+            migrated.network_api.max_connections,
+            DEFAULT_MAX_CONNECTIONS
+        );
+        assert!(!written_table(&migrated).contains_key("max-number-of-connections"));
+
+        // In a file of the current format, the node writes no default, so the
+        // same 200 is the operator's choice and stays.
+        let mut table = written_table(&migrated);
+        table.insert(
+            "max-number-of-connections".into(),
+            toml::Value::Integer(LEGACY_DEFAULT_MAX_CONNECTIONS as i64),
+        );
+        write_table(&migrated, &table);
+        let chosen = rebuild(args(), &index_url).await;
+        assert_eq!(
+            chosen.network_api.max_connections,
+            LEGACY_DEFAULT_MAX_CONNECTIONS
+        );
+        assert_eq!(
+            written_table(&chosen).get("max-number-of-connections"),
+            Some(&toml::Value::Integer(LEGACY_DEFAULT_MAX_CONNECTIONS as i64))
+        );
+    }
+
+    /// A released peer's file judged on a start that makes the node a gateway:
+    /// its peer default of 64 is a default for the role that wrote it, so the
+    /// node takes the gateway default and writes neither.
+    #[tokio::test]
+    async fn a_released_peer_file_started_as_a_gateway_takes_the_gateway_default() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_server, index_url) = empty_gateways_index_server();
+        let first = rebuild(
+            ws_api_test_args(OperationMode::Network, dir.path()),
+            &index_url,
+        )
+        .await;
+        let legacy = released_file(&first);
+        assert_eq!(
+            legacy.get("max-number-of-connections"),
+            Some(&toml::Value::Integer(DEFAULT_MAX_CONNECTIONS as i64)),
+            "premise"
+        );
+        write_table(&first, &legacy);
+        let mut args = ws_api_test_args(OperationMode::Network, dir.path());
+        args.network_api.is_gateway = true;
+        let gateway = rebuild(args, &index_url).await;
+        assert_eq!(
+            gateway.network_api.max_connections,
+            DEFAULT_GATEWAY_MAX_CONNECTIONS
+        );
+        assert!(!written_table(&gateway).contains_key("max-number-of-connections"));
+    }
+
+    /// A flag set to today's default is not written, so the node follows a
+    /// later default change like any setting nobody chose.
+    #[tokio::test]
+    async fn a_flag_equal_to_the_default_is_not_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_server, index_url) = empty_gateways_index_server();
+        let mut args = ws_api_test_args(OperationMode::Network, dir.path());
+        args.network_api.min_connections = Some(DEFAULT_MIN_CONNECTIONS);
+        let cfg = rebuild(args, &index_url).await;
+        assert!(!written_table(&cfg).contains_key("min-number-of-connections"));
+
+        let mut args = ws_api_test_args(OperationMode::Network, dir.path());
+        args.network_api.min_connections = Some(DEFAULT_MIN_CONNECTIONS + 1);
+        let cfg = rebuild(args, &index_url).await;
+        assert_eq!(
+            written_table(&cfg).get("min-number-of-connections"),
+            Some(&toml::Value::Integer(DEFAULT_MIN_CONNECTIONS as i64 + 1))
+        );
+    }
+
+    /// The settings a file must hold to parse. A release that gives one of
+    /// them a default stops writing it, and a crash-loop rollback to the
+    /// release before then cannot parse the file and stays down. Change this
+    /// list only after checking every release rollback can restore.
+    #[tokio::test]
+    async fn the_settings_a_file_needs_to_parse_stay_the_same() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_server, index_url) = empty_gateways_index_server();
+        let cfg = rebuild(
+            ws_api_test_args(OperationMode::Network, dir.path()),
+            &index_url,
+        )
+        .await;
+        let table = released_file(&cfg);
+        let mut required: Vec<&str> = table
+            .keys()
+            .filter(|key| serde_default(&table, key).is_none())
+            .map(String::as_str)
+            .collect();
+        required.sort_unstable();
+        assert_eq!(
+            required,
+            [
+                "config_dir",
+                "contracts_dir",
+                "data_dir",
+                "db_dir",
+                "delegates_dir",
+                "event_log",
+                "is_gateway",
+                "log_level",
+                "mode",
+                "secrets_dir",
+            ]
+        );
+    }
+
+    /// config.toml as v0.2.174 wrote it for a gateway, captured from the
+    /// released binary (paths and ports are replaced by the test's own). It
+    /// holds every default, including `compile-isolation = "off"`.
+    const V0_2_174_GATEWAY_CONFIG: &str = r#"
+mode = "network"
+network-address = "127.0.0.1"
+event_loop_channel_capacity = 2048
+transient-budget = 2048
+transient-ttl-secs = 30
+min-number-of-connections = 25
+max-number-of-connections = 200
+streaming-threshold = 65536
+ledbat-min-ssthresh = 102400
+congestion-control = "fixedrate"
+skip_load_from_network = true
+ws-api-address = "::1"
+ws-api-port = 37611
+token-ttl-seconds = 86400
+token-cleanup-interval-seconds = 300
+allowed-host = []
+allowed-source-cidrs = []
+hosted-mode = false
+per-user-op-rate-limit = 10
+per-user-op-burst = 500
+per-user-export-min-interval-secs = 10
+hosted-max-active-users = 0
+custom-domain-targets = []
+identity-handoff-origins = []
+log_level = "info"
+is_gateway = true
+hosting-disk-pct = 0.5
+hosting-mem-share = 0.125
+per-user-secret-quota = 4194304
+per-user-inactive-ttl = 2592000
+inactive-user-sweep-interval = 3600
+compile-isolation = "off"
+telemetry-enabled = true
+telemetry-endpoint = "http://telemetry.freenet.org:4318"
+transport-snapshot-interval-secs = 30
+reference-ping-enabled = false
+iface-tx-enabled = false
+otel-telemetry-enabled = false
+otel-auth-mode = "disabled"
+shutdown-drain-secs = 30
+"#;
+
+    #[tokio::test]
+    async fn a_file_written_by_v0_2_174_is_migrated() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_server, index_url) = empty_gateways_index_server();
+        let args = || ws_api_test_args(OperationMode::Network, dir.path());
+        let first = rebuild(args(), &index_url).await;
+        let mut released: toml::Table = toml::from_str(V0_2_174_GATEWAY_CONFIG).unwrap();
+        // This node's own paths, port and addresses, which the capture's
+        // machine-specific ones stood in for.
+        let own = released_file(&first);
+        for key in [
+            "network-port",
+            "public_network_address",
+            "public_port",
+            "transport_keypair",
+            "cipher",
+            "contracts_dir",
+            "delegates_dir",
+            "secrets_dir",
+            "db_dir",
+            "event_log",
+            "data_dir",
+            "config_dir",
+            "log_dir",
+            "wasmtime_cache_dir",
+        ] {
+            if let Some(value) = own.get(key) {
+                released.insert(key.into(), value.clone());
+            }
+        }
+        write_table(&first, &released);
+
+        let migrated = rebuild(args(), &index_url).await;
+        assert!(migrated.is_gateway);
+        assert!(migrated.compile_isolation_legacy_off);
+        assert_eq!(migrated.compile_isolation, None);
+        let table = written_table(&migrated);
+        assert_eq!(
+            table.get(CONFIG_FORMAT_KEY),
+            Some(&toml::Value::Integer(i64::from(CONFIG_FORMAT)))
+        );
+        for key in [
+            "compile-isolation",
+            "transient-budget",
+            "congestion-control",
+            "min-number-of-connections",
+            "max-number-of-connections",
+            "streaming-threshold",
+            "telemetry-endpoint",
+            "hosted-mode",
+            "shutdown-drain-secs",
+            "otel-auth-mode",
+        ] {
+            assert!(
+                !table.contains_key(key),
+                "`{key}` held v0.2.174's default and must not be written back"
+            );
+        }
+        // (`ws-api-port` is not here: `ConfigArgs::default()` sets it as if
+        // from the command line, which outranks the file.)
+        for key in ["is_gateway", "network-address"] {
+            assert!(table.contains_key(key), "`{key}` was set, so it stays");
+        }
+        let path = migrated.config_dir().join("config.toml");
+        let text = std::fs::read_to_string(&path).unwrap();
+        let again = rebuild(args(), &index_url).await;
+        assert!(!again.compile_isolation_legacy_off);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+    }
+
+    /// Simulations set the streaming threshold to `usize::MAX`, which TOML's
+    /// integers cannot hold. `build` must still succeed, writing the whole
+    /// config as before format 3, rather than fail every simulated node.
+    #[tokio::test]
+    async fn a_setting_above_the_toml_integer_range_does_not_fail_the_build() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_server, index_url) = empty_gateways_index_server();
+        let mut args = ws_api_test_args(OperationMode::Network, dir.path());
+        args.network_api.streaming_threshold = Some(usize::MAX);
+        args.compile_isolation = Some(CompileIsolationMode::Off);
+        let cfg = rebuild(args, &index_url).await;
+        assert_eq!(cfg.network_api.streaming_threshold, usize::MAX);
+        // The whole config is written, labelled as format 2: below the
+        // presence format, but not format 1, whose `off` reads as a default.
+        let text = std::fs::read_to_string(cfg.config_dir().join("config.toml")).unwrap();
+        assert!(text.contains(&format!("{CONFIG_FORMAT_KEY} = 2")), "{text}");
+        assert!(text.contains(r#"compile-isolation = "off""#), "{text}");
+        assert!(text.contains("transient-budget"), "every setting: {text}");
+    }
+
+    /// In a file of the presence format a value the merge used to treat as an
+    /// old written default is a choice, because the node writes no defaults
+    /// there (#6675).
+    #[tokio::test]
+    async fn an_old_default_value_in_a_current_file_is_a_choice() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_server, index_url) = empty_gateways_index_server();
+        let args = || ws_api_test_args(OperationMode::Network, dir.path());
+        let first = rebuild(args(), &index_url).await;
+        let old_cache: usize = 1_610_612_736;
+        let mut table = written_table(&first);
+        table.insert(
+            "telemetry-endpoint".into(),
+            LEGACY_TELEMETRY_ENDPOINT.into(),
+        );
+        table.insert(
+            "module-cache-budget-bytes".into(),
+            toml::Value::Integer(old_cache as i64),
+        );
+        write_table(&first, &table);
+        let chosen = rebuild(args(), &index_url).await;
+        assert_eq!(chosen.telemetry.endpoint, LEGACY_TELEMETRY_ENDPOINT);
+        assert_eq!(chosen.module_cache_budget_bytes, old_cache);
+
+        // The same values in a released file are its old defaults.
+        let mut legacy = written_table(&chosen);
+        legacy.remove(CONFIG_FORMAT_KEY);
+        write_table(&chosen, &legacy);
+        let migrated = rebuild(args(), &index_url).await;
+        assert_eq!(migrated.telemetry.endpoint, DEFAULT_TELEMETRY_ENDPOINT);
+        assert_ne!(migrated.module_cache_budget_bytes, old_cache);
+        let written = written_table(&migrated);
+        assert!(!written.contains_key("telemetry-endpoint"), "{written:?}");
+        assert!(
+            !written.contains_key("module-cache-budget-bytes"),
+            "{written:?}"
+        );
+    }
+
+    /// The dashboard saves the bandwidth limit into the file, which makes it a
+    /// choice even when it equals the default.
+    #[tokio::test]
+    async fn a_bandwidth_limit_saved_from_the_dashboard_is_a_choice() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_server, index_url) = empty_gateways_index_server();
+        let args = || ws_api_test_args(OperationMode::Network, dir.path());
+        let first = rebuild(args(), &index_url).await;
+        let path = first.config_dir().join("config.toml");
+        let default_limit = DEFAULT_PEER_TOTAL_BANDWIDTH_LIMIT;
+        assert!(!written_table(&first).contains_key("total_bandwidth_limit"));
+
+        persist_total_bandwidth_limit(&path, Some(default_limit as u64)).unwrap();
+        let second = rebuild(args(), &index_url).await;
+        assert_eq!(
+            second.network_api.total_bandwidth_limit,
+            Some(default_limit)
+        );
+        assert!(written_table(&second).contains_key("total_bandwidth_limit"));
     }
 }
