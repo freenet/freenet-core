@@ -9661,6 +9661,156 @@ fn test_unreachable_joiner_gets_gateway_ring_connection() {
     );
 }
 
+/// #6735: a late zero-connection joiner arriving into a saturated ring where
+/// every non-gateway relay is full must still be admitted by its first hop
+/// (gateway) once its CONNECTs are repeatedly `Rejected`, while the gateway
+/// itself has room below the first-hop fallback fill ceiling (3/4 of
+/// `max_connections`).
+///
+/// Shape: 1 gateway (`max_connections = 12`, fallback ceiling 9) and 7 regular
+/// nodes (`max_connections = 3`, `min_connections = 3`) behind one address
+/// (loopback in sim), UDP gateway joins. `should_accept` stops accepting once
+/// `open + 1 >= max_connections`, so regular peers saturate at 2 connections
+/// (`PEER_MAX_CONNECTIONS - 1`). Nodes 1..=6 start at t = 0 and fill their
+/// caps; node 7 starts at t = 60 s when every early peer is full and the
+/// gateway still has spare slots below its 3/4 fallback ceiling. Without the
+/// #6735 fix, every relay returns `Rejected` and the gateway forwards without
+/// taking the late joiner itself; with the fix, the gateway admits node 7 after
+/// `UNREACHABLE_JOINER_MIN_REPORTS` (3) rejected transactions.
+#[test]
+fn test_late_joiner_in_saturated_ring_gets_gateway_ring_connection() {
+    use freenet::dev_tool::{NodeLabel, ScheduledOperation, SimOperation, register_crdt_contract};
+
+    const SEED: u64 = 0x6735_0000_0001;
+    const NETWORK_NAME: &str = "saturated-late-joiner-gw";
+    const NUM_NODES: usize = 7;
+    const LATE_NODE: usize = 7;
+    const PEER_MAX_CONNECTIONS: usize = 3;
+    const PEER_ACCEPT_CAP: usize = PEER_MAX_CONNECTIONS - 1;
+    const GW_MAX_CONNECTIONS: usize = 12;
+    const LATE_START_DELAY: Duration = Duration::from_secs(60);
+    const LATE_JOIN_BUDGET: Duration = Duration::from_secs(120);
+
+    setup_deterministic_state(SEED);
+    let rt = create_runtime();
+    let mut sim = rt.block_on(async {
+        SimNetwork::new(
+            NETWORK_NAME,
+            1,                    // gateways
+            NUM_NODES,            // nodes
+            7,                    // ring_max_htl
+            3,                    // rnd_if_htl_above
+            PEER_MAX_CONNECTIONS, // max_connections
+            PEER_MAX_CONNECTIONS, // min_connections (early peers actively fill to cap)
+            SEED,
+        )
+        .await
+    });
+    sim.with_gateway_max_connections(GW_MAX_CONNECTIONS);
+    sim.with_unmarked_gateways();
+    sim.with_start_backoff(Duration::ZERO);
+    sim.with_controlled_op_interval(Duration::from_secs(5));
+    let late_label = NodeLabel::node(NETWORK_NAME, LATE_NODE);
+    let gw_label = NodeLabel::gateway(NETWORK_NAME, 0);
+    let late_addr = sim.node_address(&late_label).expect("late joiner address");
+    let gw_addr = sim.node_address(&gw_label).expect("gateway address");
+    let early_addrs: Vec<SocketAddr> = (1..LATE_NODE)
+        .map(|i| {
+            sim.node_address(&NodeLabel::node(NETWORK_NAME, i))
+                .expect("early node address")
+        })
+        .collect();
+    sim.with_node_start_delay(late_label.clone(), LATE_START_DELAY);
+    sim.wait_for_join_convergence_before_ops(1.0, LATE_START_DELAY + LATE_JOIN_BUDGET);
+
+    let contract = SimOperation::create_test_contract(0x67);
+    let contract_id = *contract.key().id();
+    register_crdt_contract(contract_id);
+    let operations = vec![
+        ScheduledOperation::new(
+            gw_label.clone(),
+            SimOperation::Put {
+                contract: contract.clone(),
+                state: SimOperation::create_crdt_state(1, 0x67),
+                subscribe: true,
+            },
+        ),
+        ScheduledOperation::new(
+            late_label.clone(),
+            SimOperation::Get {
+                contract_id,
+                return_contract_code: true,
+                subscribe: false,
+            },
+        ),
+    ];
+
+    let result = sim.run_controlled_simulation(
+        SEED,
+        operations,
+        LATE_START_DELAY + LATE_JOIN_BUDGET + Duration::from_secs(90),
+        Duration::from_secs(30),
+    );
+    assert!(
+        result.turmoil_result.is_ok(),
+        "simulation failed: {:?}",
+        result.turmoil_result.err()
+    );
+
+    let count_of = |addr: SocketAddr| {
+        result
+            .topology_snapshots
+            .iter()
+            .find(|snap| snap.peer_addr == addr)
+            .map(|snap| snap.connection_count)
+    };
+    let gw_conns = count_of(gw_addr).expect("gateway topology snapshot");
+    let late_conns = count_of(late_addr).unwrap_or(0);
+    let early_full = early_addrs
+        .iter()
+        .filter(|&&addr| count_of(addr).is_some_and(|n| n >= PEER_ACCEPT_CAP))
+        .count();
+
+    // Non-vacuity premise: every early peer is full at PEER_ACCEPT_CAP
+    // (`should_accept` stops accepting once `open + 1 >= max_connections`) and
+    // the gateway has >= 3 peers (so Kleinberg filter / forwarding is active)
+    // while still having free slots below GW_MAX_CONNECTIONS * 3 / 4.
+    assert_eq!(
+        early_full,
+        LATE_NODE - 1,
+        "premise: all early peers must saturate at accept cap {PEER_ACCEPT_CAP} \
+         (full={early_full}/{}; gw_conns={gw_conns}, late_conns={late_conns})",
+        LATE_NODE - 1,
+    );
+    assert!(
+        gw_conns >= 3 && gw_conns < GW_MAX_CONNECTIONS,
+        "premise: gateway must have >= 3 ring peers and free slots (gw_conns={gw_conns}, max={GW_MAX_CONNECTIONS})"
+    );
+    let convergence = result
+        .join_convergence
+        .as_ref()
+        .expect("join convergence recorded");
+    assert!(
+        convergence.reached && late_conns > 0,
+        "late joiner {late_label} must join within {LATE_JOIN_BUDGET:?} after starting at \
+         {LATE_START_DELAY:?} (reached={}, waited={:?}, late_conns={late_conns}, \
+         gw_conns={gw_conns}, early_full={early_full}/{}) (#6735)",
+        convergence.reached,
+        convergence.waited,
+        LATE_NODE - 1,
+    );
+
+    let key = contract.key();
+    let late_has_state = result
+        .node_storages
+        .get(&late_label)
+        .is_some_and(|s| s.get_stored_state(&key).is_some());
+    assert!(
+        late_has_state,
+        "late joiner {late_label}'s GET must deliver the state through its promoted gateway connection (#6735)"
+    );
+}
+
 // =============================================================================
 // Connection Growth Stall Regression Test (PRs #3408, #3398, #3396, #3380)
 // =============================================================================

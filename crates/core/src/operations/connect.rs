@@ -580,17 +580,18 @@ pub(crate) trait RelayContext {
     /// address must be known before acceptance decisions can be made.
     fn should_accept(&self, joiner: &KnownPeerKeyLocation) -> bool;
 
-    /// Whether to accept a joiner this node reaches directly but whose
-    /// acceptors could not reach it (#6247,
-    /// [`RelayState::accept_unreachable_joiner`]). Skips the topology filter
+    /// Whether to accept a joiner this node reaches directly after repeated
+    /// failed-acceptor reports (`ConnectFailed`, #6247) or downstream
+    /// rejections (`Rejected`, #6735)
+    /// ([`RelayState::accept_unreachable_joiner`]). Skips the topology filter
     /// of [`Self::should_accept`] and keeps its hard limits; see
     /// `ConnectionManager::should_accept_unreachable_joiner`.
     fn should_accept_unreachable_joiner(&self, joiner: &KnownPeerKeyLocation) -> bool;
 
-    /// Records a failed-acceptor report for the joiner at `joiner_addr` and
-    /// returns its reports in the current window, kept across the joiner's
-    /// transactions (#6247); see
-    /// `ConnectionManager::record_unreachable_joiner_report`.
+    /// Records a first-hop fallback failure report (`ConnectFailed` or
+    /// `Rejected`) for the joiner at `joiner_addr` and returns its reports in
+    /// the current window, kept across the joiner's transactions (#6247,
+    /// #6735); see `ConnectionManager::record_unreachable_joiner_report`.
     fn record_unreachable_joiner_report(&self, joiner_addr: SocketAddr) -> u32;
 
     /// Choose the next hop for the request, avoiding peers already visited
@@ -1096,30 +1097,37 @@ impl RelayState {
         self.reject_retries = self.reject_retries.saturating_add(1);
     }
 
-    /// The first hop's fallback for a joiner no acceptor can reach (#6247).
+    /// The first hop's fallback for a joiner that cannot reach an acceptor
+    /// (#6247) or whose downstream relays repeatedly reject it (#6735).
     ///
     /// A first hop that is not the CONNECT's terminus (a gateway, usually,
     /// for a joiner targeting a location away from it) forwards the request
-    /// and re-routes it after each `ConnectFailed`, and never accepts the
-    /// joiner itself. A joiner behind a NAT that drops every peer's hole punch
-    /// then ends with no ring connection, although this node, which it
-    /// reaches directly, may have room. So each `ConnectFailed` this node
-    /// receives for an acceptor whose answer it relayed to the joiner
-    /// (`backed`) is recorded against the joiner, across its transactions; once
-    /// the joiner has `UNREACHABLE_JOINER_MIN_REPORTS` reports in the window,
-    /// this node accepts it itself if
-    /// [`RelayContext::should_accept_unreachable_joiner`] admits it.
+    /// and re-routes it after each `ConnectFailed` or `Rejected`, and never
+    /// accepts the joiner itself. A joiner behind a NAT that drops every
+    /// peer's hole punch, or a late joiner arriving into a saturated ring
+    /// where every relay is full, then ends with no ring connection even
+    /// though this node, which it reaches directly, has room. So each backed
+    /// failure (`ConnectFailed` for an acceptor whose answer this relay passed
+    /// upstream, or a failed transaction that saw a real downstream `Rejected`
+    /// with non-degenerate routing budgets and no relayed `Response`) is
+    /// recorded against the joiner across its transactions; once the joiner
+    /// has `UNREACHABLE_JOINER_MIN_REPORTS` reports in the window, this node
+    /// accepts it itself if [`RelayContext::should_accept_unreachable_joiner`]
+    /// admits it.
     ///
-    /// `backed` is the caller's proof that a real acceptor answered: the joiner
-    /// sends `ConnectFailed` itself, so a report this node did not relay an
-    /// answer for is not counted, and one relayed answer backs one report.
+    /// `backed` is the caller's proof that the failure came from a real
+    /// downstream interaction: on `ConnectFailed`, a relayed acceptor answer
+    /// backs one report; on `Rejected`, a real (non-synthetic) downstream
+    /// `Rejected` with `initial_ttl >= 2`, `initial_uphill_budget > 0`, and no
+    /// relayed `Response` backs at most one report per failed transaction.
     ///
     /// Only the first hop does this: the node that filled in the joiner's
     /// address from the packet source (the joiner is its upstream) and holds a
     /// transport to it, so the connection exists already and only needs
-    /// promoting. A node further along never takes this path. Re-routing to
-    /// other acceptors continues as before; the joiner may still connect to
-    /// one of them.
+    /// promoting. A node further along never takes this path. On
+    /// `ConnectFailed`, re-routing to other acceptors continues as before; on
+    /// `Rejected`, this runs only after all normal retry/accept options are
+    /// exhausted, right before sending `Rejected` upstream.
     pub(crate) fn accept_unreachable_joiner<C: RelayContext>(
         &mut self,
         ctx: &C,

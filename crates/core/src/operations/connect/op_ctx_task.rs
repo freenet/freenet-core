@@ -1908,6 +1908,11 @@ async fn drive_relay_connect_with_env<'a, C: super::RelayContext + 'a>(
         .max(1)
         .min(u8::MAX as usize) as u8;
     request.ttl = request.ttl.min(max_ttl);
+    // Snapshot the clamped initial budgets before forwarding mutates
+    // `state.request`, so the first-hop `Rejected` fallback (#6735) ignores
+    // requests crippled to force an immediate downstream rejection.
+    let initial_ttl = request.ttl;
+    let initial_uphill_budget = request.uphill_budget;
 
     let mut state = RelayState {
         upstream_addr,
@@ -1926,6 +1931,15 @@ async fn drive_relay_connect_with_env<'a, C: super::RelayContext + 'a>(
     // backs one failed-acceptor report naming that acceptor (#6247,
     // `RelayState::accept_unreachable_joiner`).
     let mut relayed_acceptors = super::RelayedAcceptors::default();
+    // Whether this transaction already relayed any `Response` upstream (unlike
+    // `state.response_forwarded`, never cleared on `ConnectFailed`). Stops a
+    // transaction governed by `ConnectFailed` from also counting a subsequent
+    // re-route `Rejected` (#6735).
+    let mut relayed_any_response = false;
+    // Whether at least one real (non-synthetic) downstream `Rejected` arrived
+    // in this transaction (#6735). Unsent forwards and pre-response downstream
+    // disconnects feed synthetic retries and never back the first-hop fallback.
+    let mut saw_downstream_rejected = false;
 
     // Snapshot the estimator so the driver works on a stable read; the
     // `record_forward_outcome`-equivalent below writes back via the
@@ -2238,6 +2252,7 @@ async fn drive_relay_connect_with_env<'a, C: super::RelayContext + 'a>(
                 )
                 .await?;
                 state.response_forwarded = true;
+                relayed_any_response = true;
                 relayed_acceptors.relayed(relayed_acceptor);
                 pre_forward_budget = None;
                 active_connect_failed = None;
@@ -2264,6 +2279,7 @@ async fn drive_relay_connect_with_env<'a, C: super::RelayContext + 'a>(
                     }
                 } else {
                     pre_forward_budget = None;
+                    saw_downstream_rejected = true;
                 }
                 let failed_peer = state.forwarded_to.take();
                 state.forwarded_at = None;
@@ -2364,6 +2380,57 @@ async fn drive_relay_connect_with_env<'a, C: super::RelayContext + 'a>(
                     .await?;
                 }
                 if !retry_forwarded && !retry_accepted {
+                    // #6735: extend #6719's first-hop fallback to repeated
+                    // downstream `Rejected` answers (saturated relays). Counted
+                    // at most once per failed transaction, only when at least
+                    // one real (non-synthetic) downstream `Rejected` arrived,
+                    // no `Response` was already relayed in this transaction,
+                    // and the request carried non-degenerate routing budgets
+                    // (`ttl >= 2`, `uphill_budget > 0`). Reuses every #6719
+                    // admission bound (first hop only, not already a ring peer
+                    // of this node, 3 reports in 10 min, 3/4 fill ceiling, 2
+                    // per IPv4/IPv6-/48 source, max_connections/10 per 10 min,
+                    // blocklist).
+                    let rejected_backed = saw_downstream_rejected
+                        && !relayed_any_response
+                        && initial_ttl >= 2
+                        && initial_uphill_budget > 0;
+                    if let Some(accept) = state.accept_unreachable_joiner(&env, rejected_backed) {
+                        tracing::info!(
+                            tx = %incoming_tx,
+                            failed_peer = ?failed_peer,
+                            "CONNECT relay: accepting joiner locally at first hop after repeated rejections (#6735)"
+                        );
+                        if let Some(event) = NetEventLog::connect_response_sent(
+                            &incoming_tx,
+                            &op_manager.ring,
+                            accept.response.acceptor.clone(),
+                            accept.joiner.clone(),
+                        ) {
+                            op_manager.ring.register_events(Either::Left(event)).await;
+                        }
+                        let joiner_addr = accept.joiner.socket_addr();
+                        dispatch_expect_connection_from(
+                            op_manager,
+                            incoming_tx,
+                            accept.joiner,
+                            accept.response.native_decision,
+                            accept.native_arm,
+                            accept.native_admission,
+                        )
+                        .await?;
+                        trace_accept(upstream_addr, &accept.response, joiner_addr, true);
+                        let mut ctx = op_manager.op_ctx(incoming_tx);
+                        ctx.send_fire_and_forget(
+                            upstream_addr,
+                            NetMessage::V1(NetMessageV1::Connect(ConnectMsg::Response {
+                                id: incoming_tx,
+                                payload: accept.response,
+                            })),
+                        )
+                        .await?;
+                        return Ok(());
+                    }
                     tracing::debug!(
                         tx = %incoming_tx,
                         %upstream_addr,
@@ -3041,13 +3108,13 @@ mod tests {
         //    so the per-branch checks below are also required.
         let dispatch_sites = prod.matches("dispatch_expect_connection_from(").count();
         assert_eq!(
-            dispatch_sites, 4,
-            "expected exactly 4 `dispatch_expect_connection_from` call sites in \
+            dispatch_sites, 5,
+            "expected exactly 5 `dispatch_expect_connection_from` call sites in \
              the CONNECT relay driver (happy-path accept + `Rejected` retry-accept \
-             + `ConnectFailed` retry-accept + first-hop unreachable-joiner accept \
-             (#6247)), found {dispatch_sites}. If you added \
-             or removed an accept site, update this pin AND ensure the new site \
-             promotes the joiner — see #3838 / PR #3893."
+             + first-hop rejected-joiner accept (#6735) + `ConnectFailed` retry-accept \
+             + first-hop unreachable-joiner accept (#6247)), found {dispatch_sites}. \
+             If you added or removed an accept site, update this pin AND ensure the \
+             new site promotes the joiner — see #3838 / PR #3893."
         );
 
         // 2. Each retry-accept branch, anchored by its unique log message,
@@ -3062,6 +3129,10 @@ mod tests {
             (
                 "CONNECT relay: accepting locally after uphill rejection",
                 "`Rejected` retry-accept",
+            ),
+            (
+                "CONNECT relay: accepting joiner locally at first hop after repeated rejections (#6735)",
+                "first-hop rejected-joiner accept (#6735)",
             ),
             (
                 "CONNECT relay: accepting locally after ConnectFailed",
@@ -3243,6 +3314,98 @@ mod tests {
             backed < offer && offer < reroute,
             "the ConnectFailed arm must derive `backed`, then offer the first-hop \
              fallback, then re-route (#6247)"
+        );
+    }
+
+    /// #6735: the relay driver counts a `Rejected` toward the first-hop
+    /// fallback at most once per failed transaction (only in the terminal
+    /// `!retry_forwarded && !retry_accepted` branch before forwarding
+    /// `Rejected` upstream), gated on a real (non-synthetic) downstream
+    /// `Rejected`, no relayed `Response` in the transaction, and
+    /// non-degenerate initial routing budgets (`ttl >= 2`, `uphill_budget > 0`).
+    ///
+    /// FALSIFY: remove `saw_downstream_rejected = true;`, remove
+    /// `relayed_any_response = true;`, drop any clause of `rejected_backed`, or
+    /// move the `accept_unreachable_joiner` call after forwarding `Rejected`
+    /// upstream, and this fails.
+    #[test]
+    fn rejected_arm_counts_only_backed_reports_before_forwarding_rejected() {
+        const SOURCE: &str = include_str!("op_ctx_task.rs");
+        let prod_end = SOURCE
+            .find("\n#[cfg(test)]\n")
+            .expect("expected a `#[cfg(test)]` module in op_ctx_task.rs");
+        let prod = &SOURCE[..prod_end];
+
+        fn at_statement(region: &str, needle: &str) -> Option<usize> {
+            region.match_indices(needle).map(|(i, _)| i).find(|i| {
+                let line_start = region[..*i].rfind('\n').map_or(0, |n| n + 1);
+                region[line_start..*i].trim().is_empty()
+            })
+        }
+
+        let relay_fn = prod
+            .find("async fn drive_relay_connect_with_env<")
+            .expect("drive_relay_connect_with_env not found");
+        let relay = &prod[relay_fn..];
+
+        // Response arm marks relayed_any_response so a later re-route Rejected
+        // does not double-count a transaction already governed by ConnectFailed.
+        let response_arm = relay
+            .find("ConnectMsg::Response { payload, .. } => {")
+            .expect("relay Response arm not found");
+        let rejected_arm = relay[response_arm..]
+            .find("ConnectMsg::Rejected {")
+            .map(|o| response_arm + o)
+            .expect("relay Rejected arm not found");
+        let response_region = &relay[response_arm..rejected_arm];
+        assert!(
+            at_statement(response_region, "relayed_any_response = true;").is_some(),
+            "Response arm must set `relayed_any_response = true` (#6735)"
+        );
+
+        let obs_arm = relay[rejected_arm..]
+            .find("ConnectMsg::ObservedAddress {")
+            .map(|o| rejected_arm + o)
+            .expect("relay ObservedAddress arm not found after Rejected arm");
+        let arm = &relay[rejected_arm..obs_arm];
+        let saw_real = at_statement(arm, "saw_downstream_rejected = true;")
+            .expect("Rejected arm must mark `saw_downstream_rejected = true` on real replies");
+        let terminal = at_statement(arm, "if !retry_forwarded && !retry_accepted {")
+            .expect("Rejected arm terminal branch not found");
+        let terminal_region = &arm[terminal..];
+        let backed_decl = terminal_region
+            .find("let rejected_backed =")
+            .expect("terminal Rejected branch must derive `rejected_backed`");
+        let backed_stmt = &terminal_region[backed_decl
+            ..backed_decl
+                + terminal_region[backed_decl..]
+                    .find(';')
+                    .expect("rejected_backed statement end")];
+        let backed_flat: String = backed_stmt.split_whitespace().collect();
+        for clause in [
+            "saw_downstream_rejected",
+            "!relayed_any_response",
+            "initial_ttl>=2",
+            "initial_uphill_budget>0",
+        ] {
+            assert!(
+                backed_flat.contains(clause),
+                "`rejected_backed` must include `{clause}`, got `{backed_stmt}` (#6735)"
+            );
+        }
+        let offer = terminal_region
+            .find("state.accept_unreachable_joiner(&env, rejected_backed)")
+            .expect(
+                "terminal Rejected branch must offer first-hop fallback with `rejected_backed`",
+            );
+        let send_rejected = terminal_region
+            .find("NetMessage::V1(NetMessageV1::Connect(ConnectMsg::Rejected {")
+            .expect("terminal Rejected branch must forward Rejected upstream when not accepted");
+        assert!(
+            saw_real < terminal && backed_decl < offer && offer < send_rejected,
+            "Rejected arm must record real downstream rejection, then derive `rejected_backed` \
+             and offer the first-hop fallback inside `!retry_forwarded && !retry_accepted` \
+             before sending Rejected upstream (#6735)"
         );
     }
 
@@ -9816,5 +9979,863 @@ mod driver_timing_tests {
             ));
             drop(reply_tx2);
         }
+    }
+
+    /// Helper: build an `OpManager` for #6735 first-hop `Rejected` fallback
+    /// tests with custom `max_connections` and optional `blocked_addresses`,
+    /// populated with `closer_count` ring neighbors closer to `desired` than
+    /// `own_loc` (at distance > `NEAR_TERMINUS_DISTANCE` so initial forwards
+    /// never near-terminus accept).
+    async fn first_hop_rejected_fixture(
+        id: &str,
+        max_connections: usize,
+        blocked_addresses: Option<std::collections::HashSet<SocketAddr>>,
+        closer_count: usize,
+    ) -> (
+        Arc<OpManager>,
+        mpsc::Receiver<Either<NetMessage, NodeEvent>>,
+        mpsc::Receiver<(mpsc::Sender<WaiterReply>, NetMessage, Option<SocketAddr>)>,
+        Location,
+        Vec<SocketAddr>,
+    ) {
+        let config_args = crate::config::ConfigArgs {
+            id: Some(id.to_string()),
+            mode: Some(crate::contract::OperationMode::Local),
+            ..Default::default()
+        };
+        let mut config = config_args.build().await.expect("build Config");
+        config.network_api.blocked_addresses = blocked_addresses;
+        let mut node_config = crate::node::NodeConfig::new(config)
+            .await
+            .expect("build NodeConfig");
+        node_config.is_gateway = true;
+        node_config.max_number_conn = Some(max_connections);
+        node_config.min_number_conn = Some(1);
+        let (notification_rx, notification_tx) = crate::node::event_loop_notification_channel();
+        let (ops_ch_channel, ch_channel, _wait_for_event) =
+            crate::contract::contract_handler_channel();
+        let connection_manager = crate::ring::ConnectionManager::new(&node_config);
+        let (result_router_tx, result_router_rx) = mpsc::channel(100);
+        let task_monitor = crate::node::background_task_monitor::BackgroundTaskMonitor::new();
+        let op_manager = Arc::new(
+            OpManager::new(
+                notification_tx,
+                ops_ch_channel,
+                &node_config,
+                crate::tracing::DynamicRegister::new(vec![]),
+                connection_manager,
+                result_router_tx,
+                &task_monitor,
+            )
+            .expect("build OpManager"),
+        );
+        let own_addr: SocketAddr = "203.0.113.1:31337".parse().unwrap();
+        op_manager.ring.connection_manager.set_own_addr(own_addr);
+        let own_loc = op_manager
+            .ring
+            .connection_manager
+            .own_location()
+            .location()
+            .expect("own location");
+        let desired = Location::new((own_loc.as_f64() + 0.25).rem_euclid(1.0));
+        let own_dist = own_loc.distance(desired).as_f64();
+
+        let mut closer_addrs = Vec::new();
+        for second in 1u8..=250 {
+            if closer_addrs.len() >= closer_count {
+                break;
+            }
+            // Distinct /24 subnets so every peer has a distinct Location
+            // (routing_candidates picks one connection per Location).
+            let addr: SocketAddr = format!("198.52.{second}.1:31337").parse().unwrap();
+            let loc = Location::from_address(&addr);
+            if loc.distance(desired).as_f64() < own_dist {
+                let key = crate::transport::TransportKeypair::new().public().clone();
+                assert!(
+                    op_manager
+                        .ring
+                        .connection_manager
+                        .add_connection(loc, addr, key, false)
+                );
+                closer_addrs.push(addr);
+            }
+        }
+        assert_eq!(
+            closer_addrs.len(),
+            closer_count,
+            "fixture must find {closer_count} closer ring peers"
+        );
+        std::mem::forget((ch_channel, result_router_rx));
+        (
+            op_manager,
+            notification_rx.notifications_receiver,
+            notification_rx.op_execution_receiver,
+            desired,
+            closer_addrs,
+        )
+    }
+
+    /// Helper: run one `start_relay_connect` transaction where every forwarded
+    /// downstream hop replies with `ConnectMsg::Rejected`, returning the final
+    /// upstream reply (`Response` or `Rejected`) and whether `ExpectPeerConnection`
+    /// was dispatched for `joiner_addr`.
+    async fn run_all_rejected_tx(
+        op_manager: &Arc<OpManager>,
+        events: &mut mpsc::Receiver<Either<NetMessage, NodeEvent>>,
+        op_execution: &mut mpsc::Receiver<(
+            mpsc::Sender<WaiterReply>,
+            NetMessage,
+            Option<SocketAddr>,
+        )>,
+        desired_location: Location,
+        joiner: PeerKeyLocation,
+        upstream_addr: SocketAddr,
+        (ttl, uphill_budget): (u8, u8),
+    ) -> (ConnectMsg, bool, usize) {
+        let tx = Transaction::new::<ConnectMsg>();
+        let payload = super::ConnectRequest {
+            desired_location,
+            joiner: joiner.clone(),
+            ttl,
+            visited: crate::operations::VisitedPeers::new(&tx),
+            uphill_budget,
+            native_offer: None,
+        };
+        while events.try_recv().is_ok() {}
+        super::start_relay_connect(op_manager.clone(), tx, payload, upstream_addr)
+            .await
+            .expect("spawn relay connect");
+
+        let mut downstream_waiter: Option<mpsc::Sender<WaiterReply>> = None;
+        let mut forwards_rejected = 0usize;
+        let terminal_msg = loop {
+            let (reply_tx, msg, target) =
+                tokio::time::timeout(Duration::from_secs(1), op_execution.recv())
+                    .await
+                    .expect("expected relay outbound message")
+                    .expect("channel open");
+            let NetMessage::V1(NetMessageV1::Connect(cmsg)) = msg else {
+                panic!("unexpected non-CONNECT message: {msg:?}");
+            };
+            match cmsg {
+                ConnectMsg::ObservedAddress { .. } => {
+                    assert_eq!(target, Some(upstream_addr));
+                }
+                ConnectMsg::Request { .. } => {
+                    assert_ne!(target, Some(upstream_addr));
+                    // Only the initial forward installs a new waiter; retries
+                    // reuse the existing waiter via fire-and-forget.
+                    if downstream_waiter.is_none() {
+                        downstream_waiter = Some(reply_tx);
+                    }
+                    forwards_rejected += 1;
+                    downstream_waiter
+                        .as_ref()
+                        .unwrap()
+                        .send(WaiterReply::Reply(NetMessage::V1(NetMessageV1::Connect(
+                            ConnectMsg::Rejected {
+                                id: tx,
+                                desired_location,
+                            },
+                        ))))
+                        .await
+                        .expect("deliver downstream Rejected");
+                }
+                terminal @ (ConnectMsg::Response { .. } | ConnectMsg::Rejected { .. }) => {
+                    assert_eq!(target, Some(upstream_addr));
+                    break terminal;
+                }
+                other @ ConnectMsg::ConnectFailed { .. } => {
+                    panic!("unexpected outbound CONNECT message: {other:?}")
+                }
+            }
+        };
+
+        // Drain driver exit so no stale message leaks into the next tx.
+        for _ in 0..50 {
+            if !op_manager.active_relay_connect_txs.contains_key(&tx) {
+                break;
+            }
+            tokio::task::yield_now().await;
+            tokio::time::advance(Duration::from_millis(10)).await;
+        }
+        assert!(
+            !op_manager.active_relay_connect_txs.contains_key(&tx),
+            "relay driver must exit after terminal reply"
+        );
+        assert!(
+            op_execution.try_recv().is_err(),
+            "driver must not send a second terminal reply (e.g. Rejected after Response)"
+        );
+
+        let expected_addr = joiner.socket_addr().unwrap_or(upstream_addr);
+        let mut promoted = false;
+        while let Ok(ev) = events.try_recv() {
+            if matches!(
+                ev,
+                Either::Right(NodeEvent::ExpectPeerConnection { addr, .. }) if addr == expected_addr
+            ) {
+                promoted = true;
+            }
+        }
+        (terminal_msg, promoted, forwards_rejected)
+    }
+
+    /// #6735: a first hop with room counts at most ONE report per failed
+    /// transaction even when a single transaction hits `MAX_RELAY_REJECT_RETRIES`
+    /// (3 downstream rejections), forwards `Rejected` on transactions 1 and 2,
+    /// and promotes + responds with `ConnectMsg::Response` (no `Rejected`) on
+    /// transaction `UNREACHABLE_JOINER_MIN_REPORTS` (3).
+    #[tokio::test(start_paused = true)]
+    async fn drive_relay_connect_first_hop_accepts_joiner_after_repeated_rejected() {
+        let (op_manager, mut events, mut op_execution, desired, _closer) =
+            first_hop_rejected_fixture("first-hop-rejected-threshold", 20, None, 3).await;
+        let joiner_addr: SocketAddr = "192.0.2.10:40001".parse().unwrap();
+        let joiner = PeerKeyLocation::with_unknown_addr(
+            crate::transport::TransportKeypair::new().public().clone(),
+        );
+        assert!(
+            op_manager
+                .ring
+                .connection_manager
+                .try_register_transient(joiner_addr, None)
+        );
+
+        // Transactions 1 and 2: each exhausts 3 downstream forwards (initial +
+        // 2 retries), yet counts as only ONE report per transaction.
+        for attempt in 1..crate::ring::UNREACHABLE_JOINER_MIN_REPORTS {
+            let (msg, promoted, forwards) = run_all_rejected_tx(
+                &op_manager,
+                &mut events,
+                &mut op_execution,
+                desired,
+                joiner.clone(),
+                joiner_addr,
+                (7, super::DEFAULT_UPHILL_BUDGET),
+            )
+            .await;
+            assert_eq!(
+                forwards,
+                super::super::MAX_RELAY_REJECT_RETRIES + 1,
+                "premise: tx {attempt} must exhaust all 3 downstream forwards"
+            );
+            assert!(
+                matches!(msg, ConnectMsg::Rejected { .. }),
+                "tx {attempt} (below threshold) must still forward Rejected upstream, got {msg:?}"
+            );
+            assert!(!promoted, "tx {attempt} must not promote the joiner yet");
+        }
+
+        // Transaction 3 reaches UNREACHABLE_JOINER_MIN_REPORTS -> first hop
+        // promotes the joiner and sends Response (not Rejected) upstream.
+        let (msg, promoted, forwards) = run_all_rejected_tx(
+            &op_manager,
+            &mut events,
+            &mut op_execution,
+            desired,
+            joiner,
+            joiner_addr,
+            (7, super::DEFAULT_UPHILL_BUDGET),
+        )
+        .await;
+        assert_eq!(forwards, super::super::MAX_RELAY_REJECT_RETRIES + 1);
+        assert!(
+            matches!(msg, ConnectMsg::Response { .. }),
+            "tx 3 at threshold must accept locally with ConnectMsg::Response, got {msg:?}"
+        );
+        assert!(
+            promoted,
+            "first-hop Rejected fallback must dispatch ExpectPeerConnection before Response"
+        );
+        assert_eq!(
+            op_manager
+                .ring
+                .connection_manager
+                .unreachable_joiner_counts()
+                .admitted,
+            1
+        );
+    }
+
+    /// #6735: the `Rejected` first-hop fallback must NOT count or accept on:
+    /// (1) degenerate routing budgets (`ttl < 2` or `uphill_budget == 0`),
+    /// (2) synthetic `Rejected` retries (`PeerDisconnected` with no real downstream
+    ///     `Rejected`),
+    /// (3) a transaction that already relayed a `Response` upstream and later
+    ///     got `Rejected` on a `ConnectFailed` re-route (no double-count), or
+    /// (4) a non-first-hop relay (`joiner.socket_addr() != upstream_addr`).
+    #[tokio::test(start_paused = true)]
+    async fn drive_relay_connect_rejected_fallback_ignores_unbacked_and_non_first_hop() {
+        let (op_manager, mut events, mut op_execution, desired, _closer) =
+            first_hop_rejected_fixture("first-hop-rejected-guards", 20, None, 3).await;
+        let joiner_addr: SocketAddr = "192.0.2.20:40001".parse().unwrap();
+        let joiner = PeerKeyLocation::with_unknown_addr(
+            crate::transport::TransportKeypair::new().public().clone(),
+        );
+        assert!(
+            op_manager
+                .ring
+                .connection_manager
+                .try_register_transient(joiner_addr, None)
+        );
+
+        // Pre-seed to threshold - 1 so a single spurious count would trigger admission.
+        for _ in 1..crate::ring::UNREACHABLE_JOINER_MIN_REPORTS {
+            op_manager
+                .ring
+                .connection_manager
+                .record_unreachable_joiner_report(joiner_addr);
+        }
+
+        // (1a) ttl = 1 (crippled to force downstream TtlExhausted) must not count.
+        // Drive with a wrapper where normal `should_accept` refuses (e.g. Kleinberg
+        // refusal on a far joiner) so the `ttl == 0` terminus falls straight into
+        // `!retry_forwarded && !retry_accepted` and genuinely exercises our
+        // `initial_ttl >= 2` guard.
+        {
+            struct RefuseNormalAcceptEnv<'a>(super::RelayEnv<'a>);
+            impl super::super::RelayContext for RefuseNormalAcceptEnv<'_> {
+                fn self_location(&self) -> &PeerKeyLocation {
+                    self.0.self_location()
+                }
+                fn should_accept(&self, _joiner: &crate::ring::KnownPeerKeyLocation) -> bool {
+                    false
+                }
+                fn should_accept_unreachable_joiner(
+                    &self,
+                    joiner: &crate::ring::KnownPeerKeyLocation,
+                ) -> bool {
+                    self.0.should_accept_unreachable_joiner(joiner)
+                }
+                fn record_unreachable_joiner_report(&self, joiner_addr: SocketAddr) -> u32 {
+                    self.0.record_unreachable_joiner_report(joiner_addr)
+                }
+                fn select_next_hop(
+                    &self,
+                    desired_location: Location,
+                    visited: &crate::operations::VisitedPeers,
+                    scope: &super::super::ScopeFilter,
+                    recency: &std::collections::HashMap<PeerKeyLocation, tokio::time::Instant>,
+                    estimator: &super::super::ConnectForwardEstimator,
+                ) -> Option<PeerKeyLocation> {
+                    self.0
+                        .select_next_hop(desired_location, visited, scope, recency, estimator)
+                }
+                fn select_uphill_hop(
+                    &self,
+                    desired_location: Location,
+                    visited: &crate::operations::VisitedPeers,
+                    scope: &super::super::ScopeFilter,
+                    recency: &std::collections::HashMap<PeerKeyLocation, tokio::time::Instant>,
+                ) -> Option<PeerKeyLocation> {
+                    self.0
+                        .select_uphill_hop(desired_location, visited, scope, recency)
+                }
+                fn native_readiness(&self) -> super::super::native::NativeReadiness {
+                    self.0.native_readiness()
+                }
+                fn holds_transport_to(&self, joiner: &PeerKeyLocation) -> bool {
+                    self.0.holds_transport_to(joiner)
+                }
+                fn admit_native_setup(
+                    &self,
+                    joiner: &PeerKeyLocation,
+                ) -> Result<
+                    super::super::native::SetupTicket,
+                    super::super::native::SetupAdmissionRefusal,
+                > {
+                    self.0.admit_native_setup(joiner)
+                }
+                fn native_setup_room(
+                    &self,
+                    joiner: &PeerKeyLocation,
+                ) -> Result<(), super::super::native::SetupAdmissionRefusal> {
+                    self.0.native_setup_room(joiner)
+                }
+            }
+
+            let tx = Transaction::new::<ConnectMsg>();
+            let payload = super::ConnectRequest {
+                desired_location: desired,
+                joiner: joiner.clone(),
+                ttl: 1,
+                visited: crate::operations::VisitedPeers::new(&tx),
+                uphill_budget: super::DEFAULT_UPHILL_BUDGET,
+                native_offer: None,
+            };
+            let om = op_manager.clone();
+            let driver = tokio::spawn(async move {
+                super::drive_relay_connect_with_env(&om, tx, payload, joiner_addr, |o| {
+                    RefuseNormalAcceptEnv(super::RelayEnv::new(o))
+                })
+                .await
+            });
+            let terminal = loop {
+                let (reply_tx, msg, target) =
+                    tokio::time::timeout(Duration::from_secs(1), op_execution.recv())
+                        .await
+                        .expect("outbound")
+                        .expect("open");
+                let NetMessage::V1(NetMessageV1::Connect(cmsg)) = msg else {
+                    panic!("unexpected {msg:?}");
+                };
+                match cmsg {
+                    ConnectMsg::ObservedAddress { .. } => {}
+                    ConnectMsg::Request { .. } => {
+                        reply_tx
+                            .send(WaiterReply::Reply(NetMessage::V1(NetMessageV1::Connect(
+                                ConnectMsg::Rejected {
+                                    id: tx,
+                                    desired_location: desired,
+                                },
+                            ))))
+                            .await
+                            .unwrap();
+                    }
+                    other @ (ConnectMsg::Response { .. }
+                    | ConnectMsg::Rejected { .. }
+                    | ConnectMsg::ConnectFailed { .. })
+                        if target == Some(joiner_addr) =>
+                    {
+                        break other;
+                    }
+                    other @ (ConnectMsg::Response { .. }
+                    | ConnectMsg::Rejected { .. }
+                    | ConnectMsg::ConnectFailed { .. }) => panic!("unexpected {other:?}"),
+                }
+            };
+            driver.await.unwrap().unwrap();
+            assert!(
+                matches!(terminal, ConnectMsg::Rejected { .. }),
+                "ttl=1 must not trigger Rejected fallback, got {terminal:?}"
+            );
+        }
+
+        // (1b) uphill_budget = 0 must not count.
+        let (msg, promoted, _) = run_all_rejected_tx(
+            &op_manager,
+            &mut events,
+            &mut op_execution,
+            desired,
+            joiner.clone(),
+            joiner_addr,
+            (7, 0),
+        )
+        .await;
+        assert!(matches!(msg, ConnectMsg::Rejected { .. }) && !promoted);
+
+        // (2) Synthetic Rejected from PeerDisconnected (no real downstream Rejected)
+        // must not count even when every forward disconnects until retry cap.
+        {
+            let tx = Transaction::new::<ConnectMsg>();
+            let payload = super::ConnectRequest {
+                desired_location: desired,
+                joiner: joiner.clone(),
+                ttl: 7,
+                visited: crate::operations::VisitedPeers::new(&tx),
+                uphill_budget: super::DEFAULT_UPHILL_BUDGET,
+                native_offer: None,
+            };
+            super::start_relay_connect(op_manager.clone(), tx, payload, joiner_addr)
+                .await
+                .unwrap();
+            let terminal = loop {
+                let (reply_tx, msg, target) =
+                    tokio::time::timeout(Duration::from_secs(1), op_execution.recv())
+                        .await
+                        .expect("outbound")
+                        .expect("open");
+                let NetMessage::V1(NetMessageV1::Connect(cmsg)) = msg else {
+                    panic!("unexpected {msg:?}");
+                };
+                match cmsg {
+                    ConnectMsg::ObservedAddress { .. } => {}
+                    ConnectMsg::Request { .. } => {
+                        let peer_addr = target.expect("downstream target");
+                        reply_tx
+                            .send(WaiterReply::PeerDisconnected { peer: peer_addr })
+                            .await
+                            .unwrap();
+                    }
+                    other @ (ConnectMsg::Response { .. }
+                    | ConnectMsg::Rejected { .. }
+                    | ConnectMsg::ConnectFailed { .. }) => break other,
+                }
+            };
+            assert!(
+                matches!(terminal, ConnectMsg::Rejected { .. }),
+                "synthetic PeerDisconnected retries must not trigger Rejected fallback, got {terminal:?}"
+            );
+            for _ in 0..50 {
+                if !op_manager.active_relay_connect_txs.contains_key(&tx) {
+                    break;
+                }
+                tokio::task::yield_now().await;
+                tokio::time::advance(Duration::from_millis(10)).await;
+            }
+        }
+
+        // (3) Transaction that relayed a Response upstream (then ConnectFailed
+        // -> re-route -> Rejected): the final Rejected must NOT double-count.
+        // Use a fresh joiner at 1 report so ConnectFailed makes it 2, and a
+        // spurious Rejected count would push it to 3 and admit it.
+        {
+            let joiner2_addr: SocketAddr = "192.0.2.21:40001".parse().unwrap();
+            let joiner2 = PeerKeyLocation::with_unknown_addr(
+                crate::transport::TransportKeypair::new().public().clone(),
+            );
+            assert!(
+                op_manager
+                    .ring
+                    .connection_manager
+                    .try_register_transient(joiner2_addr, None)
+            );
+            assert_eq!(
+                op_manager
+                    .ring
+                    .connection_manager
+                    .record_unreachable_joiner_report(joiner2_addr),
+                1
+            );
+
+            let tx = Transaction::new::<ConnectMsg>();
+            let payload = super::ConnectRequest {
+                desired_location: desired,
+                joiner: joiner2,
+                ttl: 7,
+                visited: crate::operations::VisitedPeers::new(&tx),
+                uphill_budget: super::DEFAULT_UPHILL_BUDGET,
+                native_offer: None,
+            };
+            super::start_relay_connect(op_manager.clone(), tx, payload, joiner2_addr)
+                .await
+                .unwrap();
+
+            // Drain ObservedAddress + initial Request.
+            let waiter = loop {
+                let (reply_tx, msg, _) =
+                    tokio::time::timeout(Duration::from_secs(1), op_execution.recv())
+                        .await
+                        .unwrap()
+                        .unwrap();
+                match msg {
+                    NetMessage::V1(NetMessageV1::Connect(ConnectMsg::ObservedAddress {
+                        ..
+                    })) => {}
+                    NetMessage::V1(NetMessageV1::Connect(ConnectMsg::Request { .. })) => {
+                        break reply_tx;
+                    }
+                    other => panic!("unexpected {other:?}"),
+                }
+            };
+            let acceptor = peer(25990);
+            let acceptor_addr = acceptor.socket_addr().unwrap();
+            waiter
+                .send(WaiterReply::Reply(NetMessage::V1(NetMessageV1::Connect(
+                    ConnectMsg::Response {
+                        id: tx,
+                        payload: ConnectResponse {
+                            acceptor,
+                            native_decision: None,
+                        },
+                    },
+                ))))
+                .await
+                .unwrap();
+            let (_, resp, _) = tokio::time::timeout(Duration::from_secs(1), op_execution.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(matches!(
+                resp,
+                NetMessage::V1(NetMessageV1::Connect(ConnectMsg::Response { .. }))
+            ));
+
+            // Joiner reports ConnectFailed (report #2) -> mode (a) forwards
+            // ConnectFailed downstream; downstream answers with Rejected;
+            // all remaining retries also return Rejected. Must NOT double-count
+            // to 3 and accept!
+            waiter
+                .send(WaiterReply::Reply(NetMessage::V1(NetMessageV1::Connect(
+                    ConnectMsg::ConnectFailed {
+                        id: tx,
+                        failed_acceptor_addr: acceptor_addr,
+                    },
+                ))))
+                .await
+                .unwrap();
+            let (_, cf_fwd, _) = tokio::time::timeout(Duration::from_secs(1), op_execution.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(matches!(
+                cf_fwd,
+                NetMessage::V1(NetMessageV1::Connect(ConnectMsg::ConnectFailed { .. }))
+            ));
+            waiter
+                .send(WaiterReply::Reply(NetMessage::V1(NetMessageV1::Connect(
+                    ConnectMsg::Rejected {
+                        id: tx,
+                        desired_location: desired,
+                    },
+                ))))
+                .await
+                .unwrap();
+            let terminal = loop {
+                let (_, msg, target) =
+                    tokio::time::timeout(Duration::from_secs(1), op_execution.recv())
+                        .await
+                        .unwrap()
+                        .unwrap();
+                match msg {
+                    NetMessage::V1(NetMessageV1::Connect(ConnectMsg::Request { .. })) => {
+                        waiter
+                            .send(WaiterReply::Reply(NetMessage::V1(NetMessageV1::Connect(
+                                ConnectMsg::Rejected {
+                                    id: tx,
+                                    desired_location: desired,
+                                },
+                            ))))
+                            .await
+                            .unwrap();
+                    }
+                    NetMessage::V1(NetMessageV1::Connect(other))
+                        if target == Some(joiner2_addr) =>
+                    {
+                        break other;
+                    }
+                    other => panic!("unexpected {other:?}"),
+                }
+            };
+            assert!(
+                matches!(terminal, ConnectMsg::Rejected { .. }),
+                "re-route Rejected after relayed Response must not double-count to admit, got {terminal:?}"
+            );
+            assert_eq!(
+                op_manager
+                    .ring
+                    .connection_manager
+                    .unreachable_joiner_counts()
+                    .admitted,
+                0
+            );
+        }
+
+        // (4) Non-first-hop relay (known joiner != upstream_addr) never counts or accepts.
+        let non_first_hop_upstream: SocketAddr = "192.0.2.99:40001".parse().unwrap();
+        let known_joiner = PeerKeyLocation::new(
+            crate::transport::TransportKeypair::new().public().clone(),
+            joiner_addr,
+        );
+        for _ in 0..=crate::ring::UNREACHABLE_JOINER_MIN_REPORTS {
+            let (msg, promoted, _) = run_all_rejected_tx(
+                &op_manager,
+                &mut events,
+                &mut op_execution,
+                desired,
+                known_joiner.clone(),
+                non_first_hop_upstream,
+                (7, super::DEFAULT_UPHILL_BUDGET),
+            )
+            .await;
+            assert!(matches!(msg, ConnectMsg::Rejected { .. }) && !promoted);
+        }
+        assert_eq!(
+            op_manager
+                .ring
+                .connection_manager
+                .unreachable_joiner_counts()
+                .admitted,
+            0
+        );
+    }
+
+    /// #6735: a flood of repeated `Rejected` transactions cannot fill a gateway
+    /// or bypass any #6719 limit (already-connected ring peer, blocklist,
+    /// 2 per IPv4/IPv6-/48 source, `max_connections / 10` per 10-min window,
+    /// and 3/4 fill ceiling).
+    #[tokio::test(start_paused = true)]
+    async fn drive_relay_connect_rejected_fallback_enforces_flood_and_capacity_limits() {
+        let blocked_addr: SocketAddr = "192.0.2.50:40001".parse().unwrap();
+        let blocked: std::collections::HashSet<SocketAddr> = [blocked_addr].into_iter().collect();
+        // max_connections = 8 -> 3/4 fill ceiling = 6, rate cap = max(8/10, 1) = 1 per 10 min.
+        // Fixture inserts 3 closer ring peers (open = 3).
+        let (op_manager, mut events, mut op_execution, desired, closer) =
+            first_hop_rejected_fixture("first-hop-rejected-limits", 8, Some(blocked), 3).await;
+
+        let drive_to_threshold = |addr: SocketAddr| {
+            let om = op_manager.clone();
+            async move {
+                let joiner = PeerKeyLocation::with_unknown_addr(
+                    crate::transport::TransportKeypair::new().public().clone(),
+                );
+                let _ = om
+                    .ring
+                    .connection_manager
+                    .try_register_transient(addr, None);
+                // Seed threshold - 1 reports so the driven tx crosses the threshold.
+                for _ in 1..crate::ring::UNREACHABLE_JOINER_MIN_REPORTS {
+                    om.ring
+                        .connection_manager
+                        .record_unreachable_joiner_report(addr);
+                }
+                joiner
+            }
+        };
+
+        // 1. Existing ring peer is never counted or admitted.
+        let existing_peer = closer[0];
+        let existing_joiner = PeerKeyLocation::with_unknown_addr(
+            crate::transport::TransportKeypair::new().public().clone(),
+        );
+        let (msg, promoted, _) = run_all_rejected_tx(
+            &op_manager,
+            &mut events,
+            &mut op_execution,
+            desired,
+            existing_joiner,
+            existing_peer,
+            (7, super::DEFAULT_UPHILL_BUDGET),
+        )
+        .await;
+        assert!(matches!(msg, ConnectMsg::Rejected { .. }) && !promoted);
+
+        // 2. Blocklisted joiner is refused.
+        let blocked_joiner = drive_to_threshold(blocked_addr).await;
+        let (msg, promoted, _) = run_all_rejected_tx(
+            &op_manager,
+            &mut events,
+            &mut op_execution,
+            desired,
+            blocked_joiner,
+            blocked_addr,
+            (7, super::DEFAULT_UPHILL_BUDGET),
+        )
+        .await;
+        assert!(matches!(msg, ConnectMsg::Rejected { .. }) && !promoted);
+
+        // 3. First distinct joiner from source A is admitted (consumes rate cap = 1/10min).
+        let src_a_1: SocketAddr = "192.0.2.60:40001".parse().unwrap();
+        let joiner_a1 = drive_to_threshold(src_a_1).await;
+        let (msg, promoted, _) = run_all_rejected_tx(
+            &op_manager,
+            &mut events,
+            &mut op_execution,
+            desired,
+            joiner_a1,
+            src_a_1,
+            (7, super::DEFAULT_UPHILL_BUDGET),
+        )
+        .await;
+        assert!(matches!(msg, ConnectMsg::Response { .. }) && promoted);
+
+        // 4. Immediate flood from another source B hits the rate cap (1/10min) and is refused.
+        let src_b: SocketAddr = "192.0.2.61:40001".parse().unwrap();
+        let joiner_b = drive_to_threshold(src_b).await;
+        let (msg, promoted, _) = run_all_rejected_tx(
+            &op_manager,
+            &mut events,
+            &mut op_execution,
+            desired,
+            joiner_b,
+            src_b,
+            (7, super::DEFAULT_UPHILL_BUDGET),
+        )
+        .await;
+        assert!(matches!(msg, ConnectMsg::Rejected { .. }) && !promoted);
+        assert_eq!(
+            op_manager
+                .ring
+                .connection_manager
+                .unreachable_joiner_counts()
+                .refused_rate,
+            1
+        );
+
+        // Advance past the 10-min rate window and promote src_a_1 into open connections
+        // so its reservation doesn't expire.
+        assert!(op_manager.ring.connection_manager.add_connection(
+            Location::from_address(&src_a_1),
+            src_a_1,
+            crate::transport::TransportKeypair::new().public().clone(),
+            false,
+        ));
+        tokio::time::advance(Duration::from_secs(601)).await;
+
+        // 5. Second joiner from source A is admitted (same_source = 2).
+        let src_a_2: SocketAddr = "192.0.2.60:40002".parse().unwrap();
+        let joiner_a2 = drive_to_threshold(src_a_2).await;
+        let (msg, promoted, _) = run_all_rejected_tx(
+            &op_manager,
+            &mut events,
+            &mut op_execution,
+            desired,
+            joiner_a2,
+            src_a_2,
+            (7, super::DEFAULT_UPHILL_BUDGET),
+        )
+        .await;
+        assert!(matches!(msg, ConnectMsg::Response { .. }) && promoted);
+        assert!(op_manager.ring.connection_manager.add_connection(
+            Location::from_address(&src_a_2),
+            src_a_2,
+            crate::transport::TransportKeypair::new().public().clone(),
+            false,
+        ));
+        tokio::time::advance(Duration::from_secs(601)).await;
+
+        // 6. Third joiner from source A hits the per-source bound (2) and is refused.
+        let src_a_3: SocketAddr = "192.0.2.60:40003".parse().unwrap();
+        let joiner_a3 = drive_to_threshold(src_a_3).await;
+        let (msg, promoted, _) = run_all_rejected_tx(
+            &op_manager,
+            &mut events,
+            &mut op_execution,
+            desired,
+            joiner_a3,
+            src_a_3,
+            (7, super::DEFAULT_UPHILL_BUDGET),
+        )
+        .await;
+        assert!(matches!(msg, ConnectMsg::Rejected { .. }) && !promoted);
+        assert_eq!(
+            op_manager
+                .ring
+                .connection_manager
+                .unreachable_joiner_counts()
+                .refused_source,
+            1
+        );
+
+        // 7. Add 1 more open peer to reach 3/4 ceiling (open = 6 == 8 * 3 / 4);
+        // another distinct source is refused by the fill ceiling.
+        let filler: SocketAddr = "198.51.100.251:31337".parse().unwrap();
+        assert!(op_manager.ring.connection_manager.add_connection(
+            Location::from_address(&filler),
+            filler,
+            crate::transport::TransportKeypair::new().public().clone(),
+            false,
+        ));
+        let src_c: SocketAddr = "192.0.2.62:40001".parse().unwrap();
+        let joiner_c = drive_to_threshold(src_c).await;
+        let (msg, promoted, _) = run_all_rejected_tx(
+            &op_manager,
+            &mut events,
+            &mut op_execution,
+            desired,
+            joiner_c,
+            src_c,
+            (7, super::DEFAULT_UPHILL_BUDGET),
+        )
+        .await;
+        assert!(matches!(msg, ConnectMsg::Rejected { .. }) && !promoted);
+        assert_eq!(
+            op_manager
+                .ring
+                .connection_manager
+                .unreachable_joiner_counts()
+                .refused_ceiling,
+            1
+        );
     }
 }

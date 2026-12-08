@@ -1551,12 +1551,13 @@ impl ConnectionManager {
         }
     }
 
-    /// Records that an acceptor this node relayed for the joiner at `addr`
-    /// could not reach it, and returns the joiner's reports within
-    /// [`UNREACHABLE_JOINER_REPORT_WINDOW`] including this one (#6247). Kept
-    /// across the joiner's CONNECT transactions: a joiner that cannot be
-    /// reached by hole punching starts a new transaction after each one ends,
-    /// so one transaction rarely sees more than one failure.
+    /// Records a first-hop fallback failure report for the joiner at `addr`
+    /// (`ConnectFailed` for a relayed acceptor under #6247, or a failed
+    /// transaction that saw a real downstream `Rejected` under #6735), and
+    /// returns the joiner's reports within [`UNREACHABLE_JOINER_REPORT_WINDOW`]
+    /// including this one. Kept across the joiner's CONNECT transactions: a
+    /// stranded joiner starts a new transaction after each one ends, so one
+    /// transaction rarely sees more than one failure.
     pub fn record_unreachable_joiner_report(&self, addr: SocketAddr) -> u32 {
         // A joiner that is already a ring peer of this node is not stranded:
         // its maintenance CONNECTs fail punches like anyone's, and counting
@@ -1599,11 +1600,12 @@ impl ConnectionManager {
         self.unreachable_joiners.lock().counts
     }
 
-    /// Admission for a joiner this node can reach directly but that no
-    /// acceptor could reach (#6247), checked by the first hop of a CONNECT once
-    /// the joiner has [`UNREACHABLE_JOINER_MIN_REPORTS`] failed-acceptor
-    /// reports ([`Self::record_unreachable_joiner_report`]). Reserves a slot
-    /// like [`Self::should_accept_with_token`] on success.
+    /// Admission for a joiner this node can reach directly that no acceptor
+    /// could reach (#6247) or whose downstream relays repeatedly rejected it
+    /// (#6735), checked by the first hop of a CONNECT once the joiner has
+    /// [`UNREACHABLE_JOINER_MIN_REPORTS`] failure reports
+    /// ([`Self::record_unreachable_joiner_report`]). Reserves a slot like
+    /// [`Self::should_accept_with_token`] on success.
     ///
     /// It skips the topology filter (Kleinberg score, evaluator), whose refusal
     /// is what left such joiners with no ring connection at all, and keeps hard
