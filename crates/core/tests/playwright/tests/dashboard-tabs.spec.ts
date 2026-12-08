@@ -147,6 +147,16 @@ test.describe("dashboard top-level tabs", () => {
     await page.goto(`${origin}/`, { waitUntil: "domcontentloaded" });
     await expect(page.locator("#dash-panel-diagnostics")).toBeVisible();
     await expect(page.locator("#dash-panel-apps")).toBeHidden();
+
+    // Switching to Apps and hitting Back must return to the `/` entry stamped
+    // with Diagnostics rather than getting clobbered to Apps by `hashchange`.
+    await page.locator("#dash-tab-apps").click();
+    await expect(page).toHaveURL(`${origin}/#apps`);
+    await expect(page.locator("#dash-panel-apps")).toBeVisible();
+
+    await page.goBack();
+    await expect(page.locator("#dash-panel-diagnostics")).toBeVisible();
+    await expect(page.locator("#dash-panel-apps")).toBeHidden();
   });
 
   test("tab switching works both ways when sessionStorage throws", async ({

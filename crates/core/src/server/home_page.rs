@@ -256,7 +256,7 @@ fn apps_status_notice(snap: &Option<network_status::NetworkStatusSnapshot>) -> S
         },
     };
     format!(
-        r##"<div class="health-banner {class} dash-status-notice" id="dash-status-notice" role="status"><span class="health-icon">{icon}</span><span>{text}</span><a class="dash-status-link" href="#diagnostics">View diagnostics</a></div>"##
+        r##"<div class="health-banner {class} dash-status-notice" id="dash-status-notice"><span class="dash-status-body"><span class="health-icon" aria-hidden="true">{icon}</span><span>{text}</span></span><a class="dash-status-link" href="#diagnostics">View diagnostics</a></div>"##
     )
 }
 

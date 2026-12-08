@@ -1239,7 +1239,14 @@ document.addEventListener('DOMContentLoaded', function () {
     if (fromHash) {
       applyDashboardTab(fromHash, { persist: true, updateHash: false });
     } else if (raw === '') {
-      applyDashboardTab('apps', { persist: true, updateHash: false });
+      var fromState =
+        window.history && window.history.state && window.history.state.dashTab
+          ? normalizeDashboardTab(window.history.state.dashTab)
+          : null;
+      applyDashboardTab(fromState || 'apps', {
+        persist: true,
+        updateHash: false,
+      });
     } else {
       restoreDashboardTab();
     }
@@ -1268,6 +1275,7 @@ document.addEventListener('DOMContentLoaded', function () {
   var dashNav = document.querySelector('.dash-nav');
   if (dashNav) {
     dashNav.addEventListener('keydown', function (ev) {
+      if (ev.altKey || ev.ctrlKey || ev.metaKey || ev.shiftKey) return;
       if (
         ev.key !== 'ArrowLeft' &&
         ev.key !== 'ArrowRight' &&

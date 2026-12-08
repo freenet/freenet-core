@@ -2014,7 +2014,7 @@ table.sortable thead th.sort-desc::after {
 :root[data-dash-tab='diagnostics'] #dash-panel-diagnostics {
   display: flex;
 }
-:root[data-dash-tab='diagnostics'] #dash-tab-apps {
+:root[data-dash-tab='diagnostics'] #dash-tab-apps:not(:hover) {
   color: var(--text-secondary);
   border-bottom-color: transparent;
   font-weight: 500;
@@ -2027,6 +2027,13 @@ table.sortable thead th.sort-desc::after {
 .dash-status-notice {
   margin-bottom: 0;
   flex-wrap: wrap;
+}
+.dash-status-body {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  flex: 1 1 12rem;
+  min-width: 0;
 }
 .dash-status-link {
   margin-left: auto;
