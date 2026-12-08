@@ -1349,12 +1349,19 @@ impl ConfigArgs {
                 crate::wasm_runtime::default_module_cache_budget_bytes_for_profile(
                     MemoryProfile::Desktop,
                 );
-            let is_old_auto_default = cfg.module_cache_budget_bytes
-                == OLD_AUTO_MODULE_CACHE_BUDGET_SENTINEL
-                || (effective_profile == MemoryProfile::Desktop
+            // Values 1 and 3 can be written defaults only in a file below
+            // `PRESENCE_CONFIG_FORMAT`; in a later file they are choices
+            // (#6675). Value 2 is also what an ABSENT key deserializes to, so
+            // it is re-derived for any file that does not set it.
+            let module_cache_key_set = file_meta.values.contains_key("module-cache-budget-bytes");
+            let is_old_auto_default = (file_legacy
+                && cfg.module_cache_budget_bytes == OLD_AUTO_MODULE_CACHE_BUDGET_SENTINEL)
+                || ((file_legacy || !module_cache_key_set)
+                    && effective_profile == MemoryProfile::Desktop
                     && cfg.module_cache_budget_bytes
                         == crate::wasm_runtime::default_module_cache_budget_bytes())
-                || (persisted_profile == MemoryProfile::Desktop
+                || (file_legacy
+                    && persisted_profile == MemoryProfile::Desktop
                     && effective_profile == MemoryProfile::Server
                     && cfg.module_cache_budget_bytes == desktop_auto_default);
             if !is_old_auto_default {
@@ -1382,8 +1389,10 @@ impl ConfigArgs {
             if !cfg.telemetry.enabled {
                 self.telemetry.enabled = false;
             }
+            // The legacy endpoint is a written default only in a file below
+            // `PRESENCE_CONFIG_FORMAT` (#6675).
             if self.telemetry.endpoint.is_none()
-                && cfg.telemetry.endpoint != LEGACY_TELEMETRY_ENDPOINT
+                && !(file_legacy && cfg.telemetry.endpoint == LEGACY_TELEMETRY_ENDPOINT)
             {
                 self.telemetry
                     .endpoint
@@ -3287,10 +3296,12 @@ fn render_config_toml(config: &Config, file_values: &toml::Table) -> std::io::Re
         // Write the whole config as releases before format 3 did; no file
         // holding such a value can be read back anyway.
         // It is labelled as a file below `PRESENCE_CONFIG_FORMAT`, which is
-        // what it is: every setting, defaults included.
+        // what it is: every setting, defaults included. Format 2, not 1: from
+        // format 2 `compile-isolation` is written only when chosen, as here,
+        // so a chosen `off` is not read as the format-1 default.
         Err(_) => {
             let mut legacy = config.clone();
-            legacy.config_format = LEGACY_CONFIG_FORMAT;
+            legacy.config_format = PRESENCE_CONFIG_FORMAT - 1;
             return toml::to_string(&legacy).map_err(|e| invalid(&e));
         }
     };
@@ -13875,6 +13886,9 @@ shutdown-drain-secs = 42
                 base_args.network_api.location = Some(0.5);
             }
             let mut base = base_args.build().await.unwrap();
+            // A file a released node wrote: these sentinels are its old
+            // defaults only below `PRESENCE_CONFIG_FORMAT` (#6675).
+            base.config_format = LEGACY_CONFIG_FORMAT;
             let toml_str = match seed {
                 Some(v) => {
                     base.module_cache_budget_bytes = v;
@@ -13945,6 +13959,7 @@ shutdown-drain-secs = 42
             gw_args.network_api.public_port = Some(31337);
             gw_args.network_api.location = Some(0.5);
             let mut base = gw_args.build().await.unwrap();
+            base.config_format = LEGACY_CONFIG_FORMAT;
             base.module_cache_budget_bytes = 1_610_612_736;
             std::fs::write(
                 temp_dir.path().join("config.toml"),
@@ -18818,8 +18833,54 @@ shutdown-drain-secs = 30
         let (_server, index_url) = empty_gateways_index_server();
         let mut args = ws_api_test_args(OperationMode::Network, dir.path());
         args.network_api.streaming_threshold = Some(usize::MAX);
+        args.compile_isolation = Some(CompileIsolationMode::Off);
         let cfg = rebuild(args, &index_url).await;
         assert_eq!(cfg.network_api.streaming_threshold, usize::MAX);
+        // The whole config is written, labelled as format 2: below the
+        // presence format, but not format 1, whose `off` reads as a default.
+        let text = std::fs::read_to_string(cfg.config_dir().join("config.toml")).unwrap();
+        assert!(text.contains(&format!("{CONFIG_FORMAT_KEY} = 2")), "{text}");
+        assert!(text.contains(r#"compile-isolation = "off""#), "{text}");
+        assert!(text.contains("transient-budget"), "every setting: {text}");
+    }
+
+    /// In a file of the presence format a value the merge used to treat as an
+    /// old written default is a choice, because the node writes no defaults
+    /// there (#6675).
+    #[tokio::test]
+    async fn an_old_default_value_in_a_current_file_is_a_choice() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_server, index_url) = empty_gateways_index_server();
+        let args = || ws_api_test_args(OperationMode::Network, dir.path());
+        let first = rebuild(args(), &index_url).await;
+        let old_cache: usize = 1_610_612_736;
+        let mut table = written_table(&first);
+        table.insert(
+            "telemetry-endpoint".into(),
+            LEGACY_TELEMETRY_ENDPOINT.into(),
+        );
+        table.insert(
+            "module-cache-budget-bytes".into(),
+            toml::Value::Integer(old_cache as i64),
+        );
+        write_table(&first, &table);
+        let chosen = rebuild(args(), &index_url).await;
+        assert_eq!(chosen.telemetry.endpoint, LEGACY_TELEMETRY_ENDPOINT);
+        assert_eq!(chosen.module_cache_budget_bytes, old_cache);
+
+        // The same values in a released file are its old defaults.
+        let mut legacy = written_table(&chosen);
+        legacy.remove(CONFIG_FORMAT_KEY);
+        write_table(&chosen, &legacy);
+        let migrated = rebuild(args(), &index_url).await;
+        assert_eq!(migrated.telemetry.endpoint, DEFAULT_TELEMETRY_ENDPOINT);
+        assert_ne!(migrated.module_cache_budget_bytes, old_cache);
+        let written = written_table(&migrated);
+        assert!(!written.contains_key("telemetry-endpoint"), "{written:?}");
+        assert!(
+            !written.contains_key("module-cache-budget-bytes"),
+            "{written:?}"
+        );
     }
 
     /// The dashboard saves the bandwidth limit into the file, which makes it a
