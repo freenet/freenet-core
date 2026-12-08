@@ -313,6 +313,7 @@ mod linux {
                 config_home: absolute_env_dir("XDG_CONFIG_HOME")
                     .unwrap_or_else(|| home.join(".config")),
                 system_unit_path: PathBuf::from("/etc/systemd/system/freenet.service"),
+                // SAFETY: `libc::geteuid()` is a read-only POSIX syscall with no preconditions.
                 euid: unsafe { libc::geteuid() },
                 path: std::env::var_os("PATH").unwrap_or_default(),
                 helper_timeout: HELPER_TIMEOUT,
@@ -1411,6 +1412,7 @@ fn plan_system_unregister(uid: u32, current_euid: u32) -> SystemUnregisterPlan {
 /// uninstall.
 #[cfg(target_os = "linux")]
 pub fn unregister_for_system_uninstall(uid: u32, gid: u32, home: &Path) {
+    // SAFETY: `libc::geteuid()` is a read-only POSIX syscall with no preconditions.
     let current_euid = unsafe { libc::geteuid() };
     match plan_system_unregister(uid, current_euid) {
         SystemUnregisterPlan::Skip => return,
