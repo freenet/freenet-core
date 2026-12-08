@@ -67,6 +67,13 @@ must still clear. Only a supervisor-run update without `--force`
 honours the record; an absent, unreadable or corrupt record means not opted
 out. To clear a stale one, delete the file.
 
+A sibling record, `running_node.json` (#6700), lets the post-stop run skip
+counting a crash of a process that an install replaced while it ran. It only
+protects upgrades FROM a version that writes it; a missing, unknown,
+overwritten or unconsumable record counts the crash as before; and it is a
+hint, never authoritative: never use it to add a count, roll back, or decide
+anything else.
+
 There are THREE ways the gate is controlled, not two. The third is BUILD-TIME
 and is the easiest to set by accident:
 

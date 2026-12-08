@@ -103,7 +103,11 @@
 //!    start ([`record_running_node`]); the post-stop run of the same
 //!    invocation reads that record once, and does not count a crash of a
 //!    process that ran another version and started before the install
-//!    (#6700). With no matching record the crash is counted, as before.
+//!    (#6700). Three limits. It protects only upgrades FROM a version that
+//!    writes the record, i.e. one containing #6700. A missing, unknown,
+//!    overwritten, unreadable or unconsumable record counts the crash, as
+//!    before. And the record is a hint, never authoritative: nothing may use
+//!    it to ADD a count, roll back, or decide anything but this one skip.
 //! 4. **Pin**: a pinned version is refused by both the installer
 //!    (`commands::update`) and the node's update checks
 //!    (`commands::auto_update`) so we never loop update -> crash -> revert ->
@@ -271,10 +275,13 @@ pub(crate) enum PostStopOutcome {
     /// reached. The caller must NOT perform a normal update this cycle; the
     /// supervisor will restart the same (probationary) binary.
     CrashRecorded { crash_count: u32 },
-    /// A crash of a process that was already running when the probationary
-    /// version was installed over it (#6700): not counted, and the marker is
-    /// left as it was. The caller runs the normal update flow, as for any
-    /// crash outside probation.
+    /// A crash attributed to a process that predates the install of the
+    /// probationary version (#6700): its record names another version and a
+    /// start no later than the install. The attribution is inferred from that
+    /// record, and also covers a version that was itself on probation when a
+    /// newer one was installed over it. Not counted, and the marker is left as
+    /// it was. The caller exits exactly as after a recorded crash: no update
+    /// check and no install.
     NotChargedToProbation {
         stopped_version: String,
         probation_version: String,
@@ -1930,10 +1937,12 @@ pub(crate) struct RunningNodeRecord {
     pub started_at_unix: u64,
 }
 
-/// Whether `id` looks like a systemd invocation ID: 32 hex digits. Anything
-/// else is treated as no ID, so nothing is recorded or matched.
+/// Whether `id` looks like a systemd invocation ID: 32 LOWERCASE hex digits,
+/// the only form systemd writes (`sd_id128_to_string`). Anything else,
+/// including uppercase, is treated as no ID, so nothing is recorded or
+/// matched and the crash counts as before.
 fn is_invocation_id(id: &str) -> bool {
-    id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit())
+    id.len() == 32 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 /// Whether a node start should write [`RUNNING_NODE_FILE`]: only when systemd
@@ -1946,12 +1955,19 @@ fn is_invocation_id(id: &str) -> bool {
 /// many times within one unit run, so every node it starts carries the same
 /// ID, and a record left by an earlier node would be indistinguishable from
 /// one written by the node that just stopped. Those supervisors write nothing
-/// and keep the pre-#6700 behaviour.
+/// and keep the pre-#6700 behaviour. The match is exact: `systemd-run` or any
+/// other `systemd*` parent does not qualify.
 pub(crate) fn should_record_running_node(
     invocation_id: Option<&str>,
     parent_name: Option<&str>,
 ) -> bool {
     invocation_id.is_some_and(is_invocation_id) && parent_name == Some("systemd")
+}
+
+/// A process name as read from `/proc/<pid>/comm`: the file ends in one
+/// newline, which is not part of the name.
+fn parse_comm(raw: &str) -> &str {
+    raw.strip_suffix('\n').unwrap_or(raw)
 }
 
 /// The command name of this process's parent (`/proc/<ppid>/comm`), Linux only.
@@ -1960,7 +1976,7 @@ fn parent_process_name() -> Option<String> {
     {
         let ppid = std::os::unix::process::parent_id();
         let comm = std::fs::read_to_string(format!("/proc/{ppid}/comm")).ok()?;
-        Some(comm.trim_end_matches('\n').to_string())
+        Some(parse_comm(&comm).to_string())
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -1970,23 +1986,79 @@ fn parent_process_name() -> Option<String> {
 
 /// Record this `freenet network` process's version for the post-stop run of
 /// the same systemd unit run (#6700). A no-op unless
-/// [`should_record_running_node`] holds. Best effort: a missing record makes
-/// the post-stop run count a crash exactly as it did before this record
-/// existed, so a failed write can only fall back to that behaviour.
+/// [`should_record_running_node`] holds.
+///
+/// Best effort: a missing record makes the post-stop run count a crash
+/// exactly as it did before this record existed, so a failed write can only
+/// fall back to that behaviour. The failure goes to stderr (the journal under
+/// systemd) because this runs before the node installs its logger, where a
+/// `tracing` event would be dropped.
 pub fn record_running_node(version: &str) {
     let invocation_id = std::env::var(INVOCATION_ID_ENV_VAR).ok();
-    if !should_record_running_node(invocation_id.as_deref(), parent_process_name().as_deref()) {
-        return;
-    }
-    let (Some(dir), Some(invocation_id)) = (state_dir(), invocation_id) else {
+    let Some(dir) = state_dir() else {
         return;
     };
-    if let Err(e) = record_running_node_at(&dir, version, &invocation_id, now_unix()) {
-        tracing::warn!(
-            error = %e,
-            "Could not record the running node's version for the post-stop update run (#6700)"
+    if let Err(e) = record_running_node_with(
+        &dir,
+        version,
+        invocation_id.as_deref(),
+        parent_process_name().as_deref(),
+        now_unix(),
+    ) {
+        announce(
+            &mut std::io::stderr(),
+            &format!(
+                "Freenet {version}: could not record the running version for the update run \
+                 systemd starts after this node stops ({e:#}). A crash of this process after \
+                 a manual update will count against the newly installed version's \
+                 post-update probation (#6700). Check the permissions and free space on the \
+                 Freenet state directory."
+            ),
         );
     }
+}
+
+/// [`record_running_node`] with its inputs explicit. `Ok(false)` when this
+/// process does not qualify ([`should_record_running_node`]) and nothing was
+/// touched, `Ok(true)` when the record was written.
+///
+/// Any record already present is removed BEFORE the new one is written. It
+/// cannot be this process's own, and a record that a clean stop left behind
+/// (the unit's `ExecStopPost` skips statuses 0 and 43 and an operator stop,
+/// so nothing consumes it) must not outlive a start. Removing it first means
+/// that when the write fails, which a full disk does while an unlink still
+/// succeeds, the post-stop run finds no record and counts the crash, rather
+/// than a stale one that could match if systemd ever reused an invocation ID.
+/// A PID check against `$MAINPID` would also close that, but systemd does not
+/// set `$MAINPID` for `ExecStopPost` (measured on systemd 255), so it is not
+/// available where the record is read.
+pub(crate) fn record_running_node_with(
+    dir: &Path,
+    version: &str,
+    invocation_id: Option<&str>,
+    parent_name: Option<&str>,
+    now_unix_secs: u64,
+) -> Result<bool> {
+    let Some(invocation_id) =
+        invocation_id.filter(|_| should_record_running_node(invocation_id, parent_name))
+    else {
+        return Ok(false);
+    };
+    replace_running_node_record(dir, || {
+        record_running_node_at(dir, version, invocation_id, now_unix_secs)
+    })?;
+    Ok(true)
+}
+
+/// Remove any existing running-node record, then run `write`. Split out so a
+/// failed write is testable: the old record must be gone even then.
+fn replace_running_node_record(dir: &Path, write: impl FnOnce() -> Result<()>) -> Result<()> {
+    match std::fs::remove_file(dir.join(RUNNING_NODE_FILE)) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e).context("remove the previous running-node record"),
+    }
+    write()
 }
 
 pub(crate) fn record_running_node_at(
@@ -2010,7 +2082,12 @@ pub(crate) fn record_running_node_at(
 /// A missing, unreadable or corrupt record, a record from another unit run, or
 /// no invocation ID at all, all return `None`: the stopped process's version
 /// is unknown and the caller counts the stop as before. A matching record is
-/// removed (consumed), so it can describe at most one stop.
+/// removed (consumed), so it can describe at most one stop; if the removal
+/// fails this also returns `None`, because a record that cannot be consumed
+/// could be matched again.
+///
+/// The record is a hint, never authoritative: it can only stop a crash from
+/// being counted, and only under the two conditions in [`handle_post_stop_at`].
 pub(crate) fn take_running_node_record_at(
     dir: &Path,
     invocation_id: Option<&str>,
@@ -2022,7 +2099,7 @@ pub(crate) fn take_running_node_record_at(
     if record.invocation_id != invocation_id {
         return None;
     }
-    let _consumed = std::fs::remove_file(&path);
+    std::fs::remove_file(&path).ok()?;
     Some(record)
 }
 
@@ -2034,13 +2111,27 @@ pub(crate) fn take_running_node_record_at(
 /// made, so the crash count is recorded even when GitHub is unreachable.
 pub(crate) fn handle_post_stop(status: &str, current_version: &str) -> PostStopOutcome {
     match state_dir() {
-        Some(dir) => {
-            let invocation_id = std::env::var(INVOCATION_ID_ENV_VAR).ok();
-            let stopped = take_running_node_record_at(dir.as_path(), invocation_id.as_deref());
-            handle_post_stop_at(dir.as_path(), status, current_version, stopped.as_ref())
-        }
+        Some(dir) => handle_post_stop_with(
+            dir.as_path(),
+            std::env::var(INVOCATION_ID_ENV_VAR).ok().as_deref(),
+            status,
+            current_version,
+        ),
         None => PostStopOutcome::Proceed,
     }
+}
+
+/// [`handle_post_stop`] with the state dir and this run's invocation ID
+/// explicit: takes (consumes) the stopped process's record, on every stop
+/// status, then decides.
+pub(crate) fn handle_post_stop_with(
+    dir: &Path,
+    invocation_id: Option<&str>,
+    status: &str,
+    current_version: &str,
+) -> PostStopOutcome {
+    let stopped = take_running_node_record_at(dir, invocation_id);
+    handle_post_stop_at(dir, status, current_version, stopped.as_ref())
 }
 
 /// `stopped` is the record the stopped process wrote at start
@@ -2989,6 +3080,13 @@ pub(crate) mod tests {
             PostStopOutcome::Proceed
         );
         assert_eq!(read_probation_at(dir).unwrap().crash_count, 0);
+        // Control: the same inputs with a crash status reach the #6700 skip,
+        // so the clean stop above proceeded because it was clean, not because
+        // the record or the marker were unusable.
+        assert!(matches!(
+            handle_post_stop_at(dir, "101", "0.2.84", Some(&old)),
+            PostStopOutcome::NotChargedToProbation { .. }
+        ));
     }
 
     /// End to end through the record file: what the node writes at start is
@@ -3085,17 +3183,297 @@ pub(crate) mod tests {
             Some(INVOCATION),
             Some("systemd")
         ));
+        assert!(should_record_running_node(
+            Some(INVOCATION),
+            Some(parse_comm("systemd\n"))
+        ));
         for (id, parent) in [
             (None, Some("systemd")),
             (Some(""), Some("systemd")),
             (Some("not-an-invocation-id"), Some("systemd")),
+            (Some(INVALID_HEX_32.as_str()), Some("systemd")),
+            (Some(TOO_LONG_33.as_str()), Some("systemd")),
+            (Some(UPPERCASE.as_str()), Some("systemd")),
             (Some(INVOCATION), Some("sh")),
             (Some(INVOCATION), Some("bash")),
             (Some(INVOCATION), Some("freenet")),
+            (Some(INVOCATION), Some("systemd-run")),
+            (Some(INVOCATION), Some("systemd-shim")),
+            (Some(INVOCATION), Some("systemd\n")),
             (Some(INVOCATION), None),
         ] {
             assert!(!should_record_running_node(id, parent), "{id:?} {parent:?}");
         }
+        // `/proc/<pid>/comm` ends in exactly one newline.
+        assert_eq!(parse_comm("systemd\n"), "systemd");
+        assert_eq!(parse_comm("systemd"), "systemd");
+        assert_eq!(parse_comm("systemd-run\n"), "systemd-run");
+        assert_eq!(parse_comm("systemd\n\n"), "systemd\n");
+    }
+
+    /// 32 characters that are not all hex, 33 hex characters, and uppercase
+    /// hex. systemd writes lowercase only, so uppercase is rejected, which can
+    /// only fall back to counting.
+    static INVALID_HEX_32: std::sync::LazyLock<String> =
+        std::sync::LazyLock::new(|| "g".repeat(32));
+    static TOO_LONG_33: std::sync::LazyLock<String> =
+        std::sync::LazyLock::new(|| format!("{INVOCATION}0"));
+    static UPPERCASE: std::sync::LazyLock<String> =
+        std::sync::LazyLock::new(|| INVOCATION.to_ascii_uppercase());
+
+    /// The take path applies the same ID check: a record stored under a
+    /// malformed ID is never matched, even by the same malformed ID, and is
+    /// not consumed.
+    #[test]
+    fn a_malformed_invocation_id_never_matches_a_record() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        for id in [&*INVALID_HEX_32, &*TOO_LONG_33, &*UPPERCASE] {
+            record_running_node_at(dir, "0.2.83", id, 1).unwrap();
+            assert!(take_running_node_record_at(dir, Some(id)).is_none(), "{id}");
+            assert!(dir.join(RUNNING_NODE_FILE).exists(), "{id}: not consumed");
+        }
+    }
+
+    /// The node-start writer with its inputs explicit: it writes only for a
+    /// direct systemd child with a well-formed ID, and a qualifying start
+    /// removes an earlier record first, including one a clean stop left behind
+    /// under another ID.
+    #[test]
+    fn the_node_start_writer_records_only_a_direct_systemd_child() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let path = dir.join(RUNNING_NODE_FILE);
+        let other = "fedcba9876543210fedcba9876543210";
+
+        for (id, parent) in [
+            (None, Some("systemd")),
+            (Some(INVOCATION), Some("sh")),
+            (Some(INVOCATION), Some("systemd-run")),
+            (Some(UPPERCASE.as_str()), Some("systemd")),
+        ] {
+            assert!(!record_running_node_with(dir, "0.2.84", id, parent, 100).unwrap());
+            assert!(!path.exists(), "{id:?} {parent:?}");
+        }
+
+        // A start that does not qualify leaves an existing record alone.
+        record_running_node_at(dir, "0.2.83", other, 50).unwrap();
+        assert!(
+            !record_running_node_with(dir, "0.2.84", Some(INVOCATION), Some("sh"), 100).unwrap()
+        );
+        assert!(take_running_node_record_at(dir, Some(other)).is_some());
+
+        // A qualifying start replaces it.
+        record_running_node_at(dir, "0.2.83", other, 50).unwrap();
+        assert!(
+            record_running_node_with(dir, "0.2.84", Some(INVOCATION), Some("systemd"), 100)
+                .unwrap()
+        );
+        assert!(take_running_node_record_at(dir, Some(other)).is_none());
+        assert_eq!(
+            take_running_node_record_at(dir, Some(INVOCATION)),
+            Some(RunningNodeRecord {
+                version: "0.2.84".to_string(),
+                invocation_id: INVOCATION.to_string(),
+                started_at_unix: 100,
+            })
+        );
+    }
+
+    /// A start whose write fails (a full disk, where an unlink still succeeds)
+    /// leaves NO record, not the one an earlier process left behind.
+    #[test]
+    fn a_failed_write_at_start_leaves_no_stale_record() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let other = "fedcba9876543210fedcba9876543210";
+        record_running_node_at(dir, "0.2.83", other, 50).unwrap();
+        let result = replace_running_node_record(dir, || anyhow::bail!("disk full"));
+        assert!(result.is_err());
+        assert!(!dir.join(RUNNING_NODE_FILE).exists());
+        assert!(take_running_node_record_at(dir, Some(other)).is_none());
+    }
+
+    /// The record is written by one release and read by another, so its JSON
+    /// shape is fixed. Both directions against a literal.
+    #[test]
+    fn the_running_node_record_json_is_stable() {
+        let literal = r#"{"version":"0.2.83","invocation_id":"0123456789abcdef0123456789abcdef","started_at_unix":1700000000}"#;
+        let record = RunningNodeRecord {
+            version: "0.2.83".to_string(),
+            invocation_id: INVOCATION.to_string(),
+            started_at_unix: 1_700_000_000,
+        };
+        assert_eq!(serde_json::to_string(&record).unwrap(), literal);
+        assert_eq!(
+            serde_json::from_str::<RunningNodeRecord>(literal).unwrap(),
+            record
+        );
+    }
+
+    /// A record that matched but could not be removed is not used: it could be
+    /// matched again by a later stop, so the crash counts (fails closed).
+    #[cfg(unix)]
+    #[test]
+    fn a_record_that_cannot_be_consumed_is_not_used() {
+        use std::os::unix::fs::PermissionsExt;
+        // Root ignores directory permissions, so the unlink would succeed and
+        // the case cannot be set up.
+        // SAFETY: `geteuid` has no preconditions and cannot fail.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        setup_probation(dir, "0.2.84", "0.2.83");
+        let installed = read_probation_at(dir).unwrap().installed_at_unix;
+        record_running_node_at(dir, "0.2.83", INVOCATION, installed - 60).unwrap();
+
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let stopped = take_running_node_record_at(dir, Some(INVOCATION));
+        let outcome = handle_post_stop_at(dir, "101", "0.2.84", stopped.as_ref());
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        assert!(stopped.is_none(), "an unconsumable record must not be used");
+        assert!(dir.join(RUNNING_NODE_FILE).exists());
+        // The count write also fails in a read-only dir, so the crash reaches
+        // the counting path and is reported as unpersistable, never skipped.
+        assert!(
+            matches!(outcome, PostStopOutcome::RollbackUnavailable { .. }),
+            "{outcome:?}"
+        );
+    }
+
+    /// `handle_post_stop_with`, the path the post-stop run takes, end to end
+    /// through the record file with the invocation ID as a parameter.
+    #[test]
+    fn the_post_stop_path_reads_the_record_of_its_own_invocation() {
+        let other = "fedcba9876543210fedcba9876543210";
+
+        // Matching ID, old version: not charged.
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        setup_probation(dir, "0.2.84", "0.2.83");
+        let installed = read_probation_at(dir).unwrap().installed_at_unix;
+        record_running_node_at(dir, "0.2.83", INVOCATION, installed - 60).unwrap();
+        assert!(matches!(
+            handle_post_stop_with(dir, Some(INVOCATION), "101", "0.2.84"),
+            PostStopOutcome::NotChargedToProbation { .. }
+        ));
+        assert!(!dir.join(RUNNING_NODE_FILE).exists());
+
+        // Another invocation's record: counted.
+        record_running_node_at(dir, "0.2.83", other, installed - 60).unwrap();
+        assert_eq!(
+            handle_post_stop_with(dir, Some(INVOCATION), "101", "0.2.84"),
+            PostStopOutcome::CrashRecorded { crash_count: 1 }
+        );
+        // No ID at all: counted.
+        assert_eq!(
+            handle_post_stop_with(dir, None, "101", "0.2.84"),
+            PostStopOutcome::CrashRecorded { crash_count: 2 }
+        );
+
+        // The record is consumed on a clean stop too...
+        record_running_node_at(dir, "0.2.83", INVOCATION, installed - 60).unwrap();
+        assert_eq!(
+            handle_post_stop_with(dir, Some(INVOCATION), "0", "0.2.84"),
+            PostStopOutcome::Proceed
+        );
+        assert!(!dir.join(RUNNING_NODE_FILE).exists());
+
+        // ...and when there is no probation marker at all.
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        record_running_node_at(dir, "0.2.83", INVOCATION, 1).unwrap();
+        assert_eq!(
+            handle_post_stop_with(dir, Some(INVOCATION), "101", "0.2.84"),
+            PostStopOutcome::Proceed
+        );
+        assert!(!dir.join(RUNNING_NODE_FILE).exists());
+    }
+
+    /// The start-time bound is inclusive: a process of ANOTHER version that
+    /// started in the same second as the install is the replaced one.
+    #[test]
+    fn another_version_started_in_the_install_second_is_not_charged() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        setup_probation(dir, "0.2.84", "0.2.83");
+        let same_second = running_record(dir, "0.2.83", 0);
+        assert!(matches!(
+            handle_post_stop_at(dir, "101", "0.2.84", Some(&same_second)),
+            PostStopOutcome::NotChargedToProbation { .. }
+        ));
+        // One second later is after the install, so it counts.
+        let after = running_record(dir, "0.2.83", -1);
+        assert_eq!(
+            handle_post_stop_at(dir, "101", "0.2.84", Some(&after)),
+            PostStopOutcome::CrashRecorded { crash_count: 1 }
+        );
+    }
+
+    /// The record does not change the #6699 marker handling, which runs first.
+    #[test]
+    fn the_record_does_not_change_stale_expired_or_future_marker_handling() {
+        // A marker for another version than the binary on disk is stale:
+        // removed, and the stop proceeds, whatever the record says.
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        setup_probation(dir, "0.2.84", "0.2.83");
+        let old = running_record(dir, "0.2.83", 600);
+        assert_eq!(
+            handle_post_stop_at(dir, "101", "0.2.99", Some(&old)),
+            PostStopOutcome::Proceed
+        );
+        assert!(read_probation_at(dir).is_none());
+
+        // An expired marker: proceeds, removed.
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        setup_probation(dir, "0.2.84", "0.2.83");
+        let expired_at = now_unix() - PROBATION_MAX_AGE_SECS - 10;
+        set_installed_at(dir, expired_at);
+        let old = running_record(dir, "0.2.83", 600);
+        assert_eq!(
+            handle_post_stop_at(dir, "101", "0.2.84", Some(&old)),
+            PostStopOutcome::Proceed
+        );
+        assert!(read_probation_at(dir).is_none());
+
+        // A marker more than a day in the future is re-stamped to now before
+        // the record is compared, so a process started a minute ago is the
+        // replaced one.
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        setup_probation(dir, "0.2.84", "0.2.83");
+        set_installed_at(dir, now_unix() + PROBATION_RESTAMP_AHEAD_SECS + 3600);
+        let old = RunningNodeRecord {
+            version: "0.2.83".to_string(),
+            invocation_id: INVOCATION.to_string(),
+            started_at_unix: now_unix() - 60,
+        };
+        assert!(matches!(
+            handle_post_stop_at(dir, "101", "0.2.84", Some(&old)),
+            PostStopOutcome::NotChargedToProbation { .. }
+        ));
+        let marker = read_probation_at(dir).unwrap();
+        assert!(marker.installed_at_unix <= now_unix(), "re-stamped");
+        assert_eq!(marker.crash_count, 0);
+    }
+
+    /// N's own record dated BEFORE the install (the clock was behind when N
+    /// started, or stepped back): the versions match, so the crash counts.
+    #[test]
+    fn the_new_version_s_own_record_dated_before_the_install_still_counts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        setup_probation(dir, "0.2.84", "0.2.83");
+        let own_early = running_record(dir, "0.2.84", 3600);
+        assert_eq!(
+            handle_post_stop_at(dir, "101", "0.2.84", Some(&own_early)),
+            PostStopOutcome::CrashRecorded { crash_count: 1 }
+        );
     }
 
     #[test]

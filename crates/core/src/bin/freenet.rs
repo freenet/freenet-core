@@ -3536,7 +3536,7 @@ mod tests {
     }
 
     /// #6700: the `network` arm, the one the systemd units start, records the
-    /// running version for its post-stop run. Without the call the post-stop
+    /// running version for its post-stop run, as its first statement. Without the call the post-stop
     /// run never knows the stopped process's version, so a crash of a process
     /// an install replaced is charged to the new version again. Line comments
     /// are stripped first, so a commented-out call does not satisfy this.
@@ -3545,11 +3545,14 @@ mod tests {
         let src = strip_line_comments(include_str!("freenet.rs"));
         let prod = production_region(&src);
         let arm = braced_block(prod, "Some(Command::Network { mut config }) => {");
+        // The FIRST statement, not merely present: everything before it is time
+        // this process can crash without a record, and a crash then is counted
+        // against whatever version is installed.
         assert!(
-            squeeze(arm).contains(&squeeze(
+            squeeze(arm).starts_with(&squeeze(
                 "commands::rollback::record_running_node(build_info::VERSION);"
             )),
-            "the `network` arm must call record_running_node (#6700)"
+            "record_running_node must be the first statement of the `network` arm (#6700)"
         );
     }
 
