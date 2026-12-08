@@ -1329,11 +1329,9 @@ impl ConfigArgs {
             // `file_compile_isolation`), so `cfg` no longer holds it. Noted
             // only when nothing else chose a mode: a CLI flag or environment
             // value makes the file's value irrelevant.
-            compile_isolation_legacy_off = file_meta
-                .stale
-                .iter()
-                .any(|key| key == "compile-isolation")
-                && self.compile_isolation.is_none();
+            compile_isolation_legacy_off =
+                file_meta.stale.iter().any(|key| key == "compile-isolation")
+                    && self.compile_isolation.is_none();
             if let Some(mode) = cfg.compile_isolation {
                 self.compile_isolation.get_or_insert(mode);
             }
@@ -2022,7 +2020,7 @@ impl ConfigArgs {
         // stays the source of truth (#4275). Comparing against the file's
         // current contents (written by the same serializer) keeps an unchanged
         // restart a no-op, so operator hand-edits survive. The settings that
-        // hold a default are recorded as such (#6675, `CONFIG_DEFAULTS_TABLE`),
+        // hold a default are recorded as such (#6675, `CONFIG_DEFAULTS_KEY`),
         // so a later release can change them.
         let config_path = this.config_dir().join("config.toml");
         let new_config_toml = render_config_toml(&this, &file_explicit_keys)?;
@@ -2112,17 +2110,16 @@ pub(crate) fn persist_total_bandwidth_limit(
     // The operator chose this value, so it must not read as a default the node
     // wrote, even when it equals one (#6675).
     if let Some(record) = table
-        .get_mut(CONFIG_DEFAULTS_TABLE)
-        .and_then(toml::Value::as_table_mut)
+        .get_mut(CONFIG_DEFAULTS_KEY)
+        .and_then(toml::Value::as_array_mut)
     {
-        for key in [
-            "total_bandwidth_limit",
-            "total-bandwidth-limit",
-            "bandwidth_limit",
-            "bandwidth-limit",
-        ] {
-            record.remove(key);
-        }
+        record.retain(|entry| {
+            let key = entry
+                .as_str()
+                .and_then(|e| e.rsplit_once('='))
+                .map(|(key, _)| canonical_config_key(key));
+            !matches!(key, Some("total_bandwidth_limit" | "bandwidth_limit"))
+        });
     }
 
     let persisted = limit.unwrap_or(0);
@@ -2930,32 +2927,39 @@ fn file_compile_isolation(
     }
 }
 
-/// The table in `config.toml` recording the settings the node wrote as
+/// The key in `config.toml` recording the settings the node wrote as
 /// defaults, not as anyone's choice (#6675).
 ///
 /// `ConfigArgs::build` writes every setting to `config.toml`, defaults
 /// included. Before this table a written default read back as a choice on
 /// every later start, so a release that changed that default never reached
-/// the node. Each entry here holds the value the node wrote. While the setting
-/// at the top of the file still has that value, the next start reads it as
-/// unset and takes the current default, and the file is rewritten with that
-/// default. Editing the setting makes it a choice, because its value no longer
-/// matches the entry; so does deleting the entry.
+/// the node. Each entry is `"<key>=<fingerprint>"`, the fingerprint
+/// ([`config_value_fingerprint`]) of the value the node wrote. While the
+/// setting still has that value, the next start reads it as unset and takes
+/// the current default, and the file is rewritten with that default. Editing
+/// the setting makes it a choice, because its value no longer matches the
+/// entry; so does deleting the entry.
+///
+/// A fingerprint rather than the value, and a top-level array rather than a
+/// `[table]`, because of how people edit the file: a find-and-replace of a
+/// value would also rewrite a copy of it here, and a line appended after a
+/// trailing `[table]` header would land inside the table. Either would turn a
+/// choice into a recorded default without a word.
 ///
 /// The file stays complete, so the release that crash-loop rollback restores
-/// can still parse it. Releases without this table ignore it when they read
-/// the file and drop it when they rewrite it; such a file, like every file
-/// written before this table, is read by the rules in
+/// can still parse it. Releases without the record ignore the key when they
+/// read the file and drop it when they rewrite it; such a file, like every file
+/// written before the record, is read by the rules in
 /// [`config_file_unset_keys`] for a file with no record.
-pub(crate) const CONFIG_DEFAULTS_TABLE: &str = "config-defaults";
+pub(crate) const CONFIG_DEFAULTS_KEY: &str = "config-defaults";
 
-/// Written above [`CONFIG_DEFAULTS_TABLE`] so a person editing the file knows
-/// what the table does.
+/// Written above [`CONFIG_DEFAULTS_KEY`] so a person editing the file knows
+/// what it does.
 const CONFIG_DEFAULTS_COMMENT: &str = "\
 # The node wrote the settings listed below as defaults; nobody chose them.
-# While a setting above still has the value listed here, the node uses the
+# While such a setting keeps the value it was written with, the node uses the
 # current default for it, so a later release can change it. To keep a value
-# of your own, change the setting above, or delete its line below.
+# of your own, change the setting, or delete its line below.
 ";
 
 /// The roles and file format the rules in [`config_file_unset_keys`] depend
@@ -2987,19 +2991,14 @@ struct StaleDefault {
 }
 
 /// Every [`StaleDefault`]. A release that changes a default which releases
-/// before [`CONFIG_DEFAULTS_TABLE`] wrote adds an entry here; a default
+/// before [`CONFIG_DEFAULTS_KEY`] wrote adds an entry here; a default
 /// written after it is covered by the table and needs none.
 const STALE_DEFAULTS: &[StaleDefault] = &[StaleDefault {
     // See `file_compile_isolation`.
     key: "compile-isolation",
     matches: |value, ctx| {
         value.as_str() == Some("off")
-            && file_compile_isolation(
-                Some(CompileIsolationMode::Off),
-                ctx.format,
-                CONFIG_FORMAT,
-            )
-            .1
+            && file_compile_isolation(Some(CompileIsolationMode::Off), ctx.format, CONFIG_FORMAT).1
     },
 }];
 
@@ -3038,7 +3037,7 @@ impl ConfigFileMeta {
         Self {
             explicit: table
                 .keys()
-                .filter(|k| *k != CONFIG_FORMAT_KEY && *k != CONFIG_DEFAULTS_TABLE)
+                .filter(|k| *k != CONFIG_FORMAT_KEY && *k != CONFIG_DEFAULTS_KEY)
                 .map(|k| canonical_config_key(k).to_string())
                 .collect(),
             stale: unset.stale,
@@ -3085,7 +3084,7 @@ impl CliRoles {
 /// Which keys of `table` read as unset.
 ///
 /// - A key matching a [`StaleDefault`] entry: an old default.
-/// - With a [`CONFIG_DEFAULTS_TABLE`] record: a key whose value still equals
+/// - With a [`CONFIG_DEFAULTS_KEY`] record: a key whose value still equals
 ///   its entry.
 /// - Without one (every file written before the record, and every file a
 ///   release from before it rewrote): a key whose value is the default this
@@ -3099,13 +3098,13 @@ impl CliRoles {
 /// A key without which the file does not parse (a required field) is never
 /// unset.
 fn config_file_unset_keys(table: &toml::Table, ctx: &ConfigFileContext) -> UnsetKeys {
-    let record = table.get(CONFIG_DEFAULTS_TABLE).and_then(toml::Value::as_table);
+    let record = config_defaults_record(table);
     let mut unset = UnsetKeys {
         keys: Vec::new(),
         stale: Vec::new(),
     };
     for (key, value) in table {
-        if key == CONFIG_FORMAT_KEY || key == CONFIG_DEFAULTS_TABLE {
+        if key == CONFIG_FORMAT_KEY || key == CONFIG_DEFAULTS_KEY {
             continue;
         }
         let canonical = canonical_config_key(key);
@@ -3117,10 +3116,11 @@ fn config_file_unset_keys(table: &toml::Table, ctx: &ConfigFileContext) -> Unset
             unset.stale.push(canonical.to_string());
             continue;
         }
-        let is_default = match record {
-            Some(record) => config_key_spellings(canonical)
-                .iter()
-                .any(|spelling| record.get(*spelling) == Some(value)),
+        let is_default = match &record {
+            Some(record) => {
+                record.get(canonical).map(String::as_str)
+                    == Some(config_value_fingerprint(value).as_str())
+            }
             None => value_is_default(table, key, value, ctx),
         };
         if is_default && serde_default(table, key).is_some() {
@@ -3199,7 +3199,7 @@ fn resolved_defaults(
 fn serde_default(table: &toml::Table, key: &str) -> Option<Option<toml::Value>> {
     let canonical = canonical_config_key(key);
     let mut without = table.clone();
-    without.remove(CONFIG_DEFAULTS_TABLE);
+    without.remove(CONFIG_DEFAULTS_KEY);
     for spelling in config_key_spellings(canonical) {
         without.remove(spelling);
     }
@@ -3228,7 +3228,7 @@ fn config_key_spellings(canonical: &str) -> Vec<&str> {
 const CONFIG_FORMAT_KEY: &str = "config-format";
 
 /// `config.toml` as `ConfigArgs::build` writes it: every setting of `config`,
-/// then a [`CONFIG_DEFAULTS_TABLE`] recording each one that holds a default
+/// then a [`CONFIG_DEFAULTS_KEY`] recording each one that holds a default
 /// and was not set in the file (`explicit` holds the keys the file set, in the
 /// spelling the node writes).
 ///
@@ -3247,25 +3247,60 @@ fn render_config_toml(config: &Config, explicit: &HashSet<String>) -> std::io::R
         effective_profile: profile,
         effective_is_gateway: config.is_gateway,
     };
-    let mut record = toml::Table::new();
+    let mut entries = Vec::new();
     for (key, value) in &table {
         if key == CONFIG_FORMAT_KEY || explicit.contains(key.as_str()) {
             continue;
         }
         if value_is_default(&table, key, value, &ctx) && serde_default(&table, key).is_some() {
-            record.insert(key.clone(), value.clone());
+            let entry = toml::Value::String(format!("{key}={}", config_value_fingerprint(value)));
+            entries.push(format!("    {entry},\n"));
         }
     }
-    if record.is_empty() {
+    if entries.is_empty() {
         return Ok(body);
     }
-    let mut section = toml::Table::new();
-    section.insert(
-        CONFIG_DEFAULTS_TABLE.to_string(),
-        toml::Value::Table(record),
+    let record = format!(
+        "{CONFIG_DEFAULTS_COMMENT}{CONFIG_DEFAULTS_KEY} = [\n{}]\n",
+        entries.concat()
     );
-    let section = toml::to_string(&section).map_err(|e| invalid(&e))?;
-    Ok(format!("{body}\n{CONFIG_DEFAULTS_COMMENT}{section}"))
+    // A top-level key must come before the first `[table]` header, or it
+    // would belong to that table. `Config` writes none today.
+    let at = body
+        .match_indices('\n')
+        .map(|(i, _)| i + 1)
+        .find(|&i| body[i..].starts_with('['))
+        .unwrap_or(body.len());
+    Ok(format!("{}\n{record}{}", &body[..at], &body[at..]))
+}
+
+/// The record of a config.toml table: key (as the node writes it) to
+/// fingerprint, or `None` when the file has no record. Entries that do not
+/// parse are skipped.
+fn config_defaults_record(
+    table: &toml::Table,
+) -> Option<std::collections::HashMap<String, String>> {
+    let entries = table.get(CONFIG_DEFAULTS_KEY)?.as_array()?;
+    Some(
+        entries
+            .iter()
+            .filter_map(toml::Value::as_str)
+            .filter_map(|entry| entry.rsplit_once('='))
+            .map(|(key, fingerprint)| {
+                (
+                    canonical_config_key(key).to_string(),
+                    fingerprint.to_string(),
+                )
+            })
+            .collect(),
+    )
+}
+
+/// A short fingerprint of a config value, for [`CONFIG_DEFAULTS_KEY`]: the
+/// first 16 hex digits of the BLAKE3 hash of its TOML rendering.
+fn config_value_fingerprint(value: &toml::Value) -> String {
+    let hash = blake3::hash(value.to_string().as_bytes());
+    hash.to_hex()[..16].to_string()
 }
 
 impl Config {
@@ -18172,7 +18207,6 @@ shutdown-drain-secs = 42
         assert_eq!(sizing.worker_threads, 4);
     }
 
-
     // #6675: settings the node wrote as defaults must not read back as choices.
 
     fn written_table(cfg: &Config) -> toml::Table {
@@ -18188,12 +18222,24 @@ shutdown-drain-secs = 42
         .unwrap();
     }
 
-    fn record_of(table: &toml::Table) -> toml::Table {
-        table
-            .get(CONFIG_DEFAULTS_TABLE)
-            .and_then(toml::Value::as_table)
-            .cloned()
-            .unwrap_or_default()
+    fn record_of(table: &toml::Table) -> std::collections::HashMap<String, String> {
+        config_defaults_record(table).unwrap_or_default()
+    }
+
+    /// Records `key` in `table` as a default holding `value`.
+    fn record_default(table: &mut toml::Table, key: &str, value: &toml::Value) {
+        let mut record = record_of(table);
+        record.insert(key.to_string(), config_value_fingerprint(value));
+        let entries = record
+            .into_iter()
+            .map(|(k, f)| toml::Value::String(format!("{k}={f}")))
+            .collect();
+        table.insert(CONFIG_DEFAULTS_KEY.into(), toml::Value::Array(entries));
+    }
+
+    fn recorded(table: &toml::Table, key: &str) -> bool {
+        record_of(table).get(key).map(String::as_str)
+            == table.get(key).map(config_value_fingerprint).as_deref()
     }
 
     async fn rebuild(args: ConfigArgs, index_url: &str) -> Config {
@@ -18213,20 +18259,20 @@ shutdown-drain-secs = 42
         let args = || ws_api_test_args(OperationMode::Network, dir.path());
         let first = rebuild(args(), &index_url).await;
         let mut table = written_table(&first);
-        let record = record_of(&table);
-        for key in ["transient-budget", "congestion-control", "min-number-of-connections"] {
-            assert_eq!(
-                record.get(key),
-                table.get(key),
+        for key in [
+            "transient-budget",
+            "congestion-control",
+            "min-number-of-connections",
+        ] {
+            assert!(
+                recorded(&table, key),
                 "the node wrote `{key}` as a default, so it must be recorded as one"
             );
         }
 
         let old_default = toml::Value::Integer(4321);
         table.insert("transient-budget".into(), old_default.clone());
-        let mut record = record;
-        record.insert("transient-budget".into(), old_default);
-        table.insert(CONFIG_DEFAULTS_TABLE.into(), toml::Value::Table(record));
+        record_default(&mut table, "transient-budget", &old_default);
         write_table(&first, &table);
 
         let second = rebuild(args(), &index_url).await;
@@ -18237,11 +18283,12 @@ shutdown-drain-secs = 42
         let rewritten = written_table(&second);
         assert_eq!(
             rewritten.get("transient-budget"),
-            Some(&toml::Value::Integer(first.network_api.transient_budget as i64))
+            Some(&toml::Value::Integer(
+                first.network_api.transient_budget as i64
+            ))
         );
-        assert_eq!(
-            record_of(&rewritten).get("transient-budget"),
-            rewritten.get("transient-budget"),
+        assert!(
+            recorded(&rewritten, "transient-budget"),
             "the new default is recorded in turn"
         );
     }
@@ -18291,14 +18338,20 @@ shutdown-drain-secs = 42
         let args = || ws_api_test_args(OperationMode::Network, dir.path());
         let first = rebuild(args(), &index_url).await;
         let mut legacy = written_table(&first);
-        legacy.remove(CONFIG_DEFAULTS_TABLE);
+        legacy.remove(CONFIG_DEFAULTS_KEY);
         legacy.remove(CONFIG_FORMAT_KEY);
-        legacy.insert("transport-quic".into(), toml::Value::String("shadow".into()));
+        legacy.insert(
+            "transport-quic".into(),
+            toml::Value::String("shadow".into()),
+        );
         legacy.insert("streaming-threshold".into(), toml::Value::Integer(12345));
         write_table(&first, &legacy);
 
         let migrated = rebuild(args(), &index_url).await;
-        assert_eq!(migrated.network_api.transport_quic.as_deref(), Some("shadow"));
+        assert_eq!(
+            migrated.network_api.transport_quic.as_deref(),
+            Some("shadow")
+        );
         assert_eq!(migrated.network_api.streaming_threshold, 12345);
         assert_eq!(
             migrated.network_api.transient_budget,
@@ -18331,10 +18384,13 @@ shutdown-drain-secs = 42
         let first = rebuild(args(), &index_url).await;
         let mut table = written_table(&first);
         assert_eq!(
-            record_of(&table).get("max-number-of-connections"),
-            Some(&toml::Value::Integer(DEFAULT_GATEWAY_MAX_CONNECTIONS as i64))
+            table.get("max-number-of-connections"),
+            Some(&toml::Value::Integer(
+                DEFAULT_GATEWAY_MAX_CONNECTIONS as i64
+            ))
         );
-        table.remove(CONFIG_DEFAULTS_TABLE);
+        assert!(recorded(&table, "max-number-of-connections"));
+        table.remove(CONFIG_DEFAULTS_KEY);
         table.remove(CONFIG_FORMAT_KEY);
         table.insert(
             "max-number-of-connections".into(),
@@ -18349,7 +18405,31 @@ shutdown-drain-secs = 42
     /// Settings the node writes that may be left out of the record, with why.
     /// Every other written setting must be recorded on a fresh node (or be
     /// required to parse), or it is frozen at today's default (#6675).
-    const NOT_RECORDED: &[(&str, &str)] = &[];
+    const NOT_RECORDED: &[(&str, &str)] = &[
+        (
+            "network-port",
+            "chosen at random on the first start and kept, so the node's \
+             address (and any NAT mapping to it) stays the same",
+        ),
+        (
+            "transport_keypair",
+            "derived from the data directory; it points at this node's own key file",
+        ),
+        (
+            "cipher",
+            "derived from the data directory; it points at this node's own cipher file",
+        ),
+        ("log_dir", "derived from where the node was started"),
+        ("wasmtime_cache_dir", "derived from the data directory"),
+        // The three below are set on this test's command line, so they are
+        // choices, not defaults.
+        ("public_network_address", "set by the test's command line"),
+        ("public_port", "set by the test's command line"),
+        (
+            "hosted-mode",
+            "set by the test's command line for the hosted role",
+        ),
+    ];
 
     /// Discovers the settings a fresh node writes that the record misses, for
     /// each role. A new setting whose written default is neither its serde
@@ -18372,7 +18452,7 @@ shutdown-drain-secs = 42
             let record = record_of(&table);
             for key in table.keys() {
                 if key == CONFIG_FORMAT_KEY
-                    || key == CONFIG_DEFAULTS_TABLE
+                    || key == CONFIG_DEFAULTS_KEY
                     || record.contains_key(key)
                     || NOT_RECORDED.iter().any(|(k, _)| k == key)
                     || serde_default(&table, key).is_none()
@@ -18433,7 +18513,7 @@ shutdown-drain-secs = 42
         // ...and writes it back without the record or `config-format`.
         let mut rewritten: toml::Table = toml::from_str(&toml::to_string(&older).unwrap()).unwrap();
         rewritten.remove(CONFIG_FORMAT_KEY);
-        assert!(!rewritten.contains_key(CONFIG_DEFAULTS_TABLE));
+        assert!(!rewritten.contains_key(CONFIG_DEFAULTS_KEY));
         write_table(&first, &rewritten);
 
         let upgraded = rebuild(args(), &index_url).await;
@@ -18453,10 +18533,9 @@ shutdown-drain-secs = 42
         let path = first.config_dir().join("config.toml");
         // Stand-in for a release that wrote the limit as a recorded default.
         let mut table = written_table(&first);
-        table.insert("total_bandwidth_limit".into(), toml::Value::Integer(777_000));
-        let mut record = record_of(&table);
-        record.insert("total_bandwidth_limit".into(), toml::Value::Integer(777_000));
-        table.insert(CONFIG_DEFAULTS_TABLE.into(), toml::Value::Table(record));
+        let limit = toml::Value::Integer(777_000);
+        table.insert("total_bandwidth_limit".into(), limit.clone());
+        record_default(&mut table, "total_bandwidth_limit", &limit);
         write_table(&first, &table);
 
         persist_total_bandwidth_limit(&path, Some(777_000)).unwrap();
@@ -18471,12 +18550,18 @@ shutdown-drain-secs = 42
     async fn a_record_naming_a_required_setting_is_ignored_for_it() {
         let dir = tempfile::tempdir().unwrap();
         let (_server, index_url) = empty_gateways_index_server();
-        let cfg = rebuild(ws_api_test_args(OperationMode::Network, dir.path()), &index_url).await;
+        let cfg = rebuild(
+            ws_api_test_args(OperationMode::Network, dir.path()),
+            &index_url,
+        )
+        .await;
         let mut table = written_table(&cfg);
-        assert!(serde_default(&table, "mode").is_none(), "`mode` is required");
-        let mut record = toml::Table::new();
-        record.insert("mode".into(), table["mode"].clone());
-        table.insert(CONFIG_DEFAULTS_TABLE.into(), toml::Value::Table(record));
+        assert!(
+            serde_default(&table, "mode").is_none(),
+            "`mode` is required"
+        );
+        let mode = table["mode"].clone();
+        record_default(&mut table, "mode", &mode);
         let unset = config_file_unset_keys(&table, &CliRoles::default().context_for(&table));
         assert!(!unset.keys.iter().any(|k| k == "mode"));
     }
