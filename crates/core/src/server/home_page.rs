@@ -242,11 +242,7 @@ fn apps_status_notice(snap: &Option<network_status::NetworkStatusSnapshot>) -> S
                 ("health-degraded", "&#x26A0;", detail)
             }
             network_status::HealthLevel::Trouble => {
-                let has_version_mismatch = s
-                    .failures
-                    .iter()
-                    .any(|f| f.reason_html.contains("Version mismatch"));
-                let detail = if has_version_mismatch {
+                let detail = if cards::has_version_mismatch(s) {
                     "Version mismatch: update required"
                 } else {
                     "Unable to connect: check firewall and network settings"
@@ -572,6 +568,89 @@ mod tests {
                 && t_apps_slice.contains("Unable to connect")
                 && t_apps_slice.contains(r##"href="#diagnostics""##),
             "Trouble node must show a compact notice linking to #diagnostics on the Apps tab"
+        );
+    }
+
+    #[test]
+    fn apps_status_notice_covers_all_health_and_isolation_branches() {
+        // None snapshot -> starting up.
+        let none_html = apps_status_notice(&None);
+        assert!(none_html.contains("health-connecting") && none_html.contains("Starting up..."));
+
+        // Healthy with no alerts -> silent.
+        let mut healthy = base_snapshot();
+        healthy.health = HealthLevel::Healthy;
+        assert!(apps_status_notice(&Some(healthy)).is_empty());
+
+        // Boundary: compile_isolation_degraded true with explicit false must stay silent.
+        let mut implicit_degraded = base_snapshot();
+        implicit_degraded.health = HealthLevel::Healthy;
+        implicit_degraded.compile_isolation_degraded = true;
+        implicit_degraded.compile_isolation_explicit = false;
+        assert!(apps_status_notice(&Some(implicit_degraded)).is_empty());
+
+        // Healthy + explicit compile_isolation_degraded -> degraded warning.
+        let mut explicit_degraded = base_snapshot();
+        explicit_degraded.health = HealthLevel::Healthy;
+        explicit_degraded.compile_isolation_degraded = true;
+        explicit_degraded.compile_isolation_explicit = true;
+        let explicit_html = apps_status_notice(&Some(explicit_degraded));
+        assert!(
+            explicit_html.contains("health-degraded")
+                && explicit_html.contains("Compile isolation")
+        );
+
+        // Healthy + compile_isolation_refusing_for_memory -> degraded warning.
+        let mut mem_refusing = base_snapshot();
+        mem_refusing.health = HealthLevel::Healthy;
+        mem_refusing.compile_isolation_refusing_for_memory = true;
+        let mem_html = apps_status_notice(&Some(mem_refusing));
+        assert!(mem_html.contains("health-degraded") && mem_html.contains("short of memory"));
+
+        // Connecting -> connecting notice.
+        let mut connecting = base_snapshot();
+        connecting.health = HealthLevel::Connecting;
+        let conn_html = apps_status_notice(&Some(connecting));
+        assert!(
+            conn_html.contains("health-connecting")
+                && conn_html.contains("Connecting to the network...")
+        );
+
+        // Degraded (NAT traversal vs gateway-only).
+        let mut degraded_nat = base_snapshot();
+        degraded_nat.health = HealthLevel::Degraded;
+        degraded_nat.gateway_only_persisting = false;
+        let nat_html = apps_status_notice(&Some(degraded_nat));
+        assert!(nat_html.contains("health-degraded") && nat_html.contains("NAT traversal"));
+
+        let mut degraded_gw = base_snapshot();
+        degraded_gw.health = HealthLevel::Degraded;
+        degraded_gw.gateway_only_persisting = true;
+        let gw_html = apps_status_notice(&Some(degraded_gw));
+        assert!(
+            gw_html.contains("health-degraded") && gw_html.contains("Only connected to gateways")
+        );
+
+        // Trouble without and with a version mismatch failure.
+        let mut trouble_generic = base_snapshot();
+        trouble_generic.health = HealthLevel::Trouble;
+        let generic_html = apps_status_notice(&Some(trouble_generic));
+        assert!(
+            generic_html.contains("health-trouble") && generic_html.contains("Unable to connect")
+        );
+
+        let mut trouble_mismatch = base_snapshot();
+        trouble_mismatch.health = HealthLevel::Trouble;
+        trouble_mismatch
+            .failures
+            .push(crate::node::network_status::FailureSnapshot {
+                address: "10.0.0.1:31337".parse().unwrap(),
+                reason_html: "Version mismatch (peer expects 0.2.200)".to_string(),
+            });
+        let mismatch_html = apps_status_notice(&Some(trouble_mismatch));
+        assert!(
+            mismatch_html.contains("health-trouble")
+                && mismatch_html.contains("Version mismatch: update required")
         );
     }
     // Explicit imports from submodules (not re-exported from root).

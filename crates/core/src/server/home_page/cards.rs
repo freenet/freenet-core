@@ -108,6 +108,14 @@ fn build_get_success_line(snap: &network_status::NetworkStatusSnapshot) -> Strin
     )
 }
 
+/// Shared check for whether any recorded gateway failure is a version mismatch,
+/// used by both the Diagnostics status card and the Apps tab status notice.
+pub(super) fn has_version_mismatch(snap: &network_status::NetworkStatusSnapshot) -> bool {
+    snap.failures
+        .iter()
+        .any(|f| f.reason_html.contains("Version mismatch"))
+}
+
 pub fn build_status_card(snap: &Option<network_status::NetworkStatusSnapshot>) -> String {
     let Some(snap) = snap else {
         return r#"<div class="card">
@@ -159,11 +167,7 @@ pub fn build_status_card(snap: &Option<network_status::NetworkStatusSnapshot>) -
             </div>"#
             .to_string(),
         network_status::HealthLevel::Trouble => {
-            let has_version_mismatch = snap
-                .failures
-                .iter()
-                .any(|f| f.reason_html.contains("Version mismatch"));
-            let detail = if has_version_mismatch {
+            let detail = if has_version_mismatch(snap) {
                 "Version mismatch — update required"
             } else {
                 "Unable to connect — check firewall and network settings"
