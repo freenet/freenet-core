@@ -124,13 +124,6 @@ jobs:
             fi
             cat "$WORK/version_${run_id}.json"; echo ""
 
-            # Fetch dashboard and capture Peer ID
-            curl -sf http://127.0.0.1:7509/ >"$WORK/dash_${run_id}.html"
-            peer_id=$(python3 -c 'import re,sys; m=re.search(r"id=\"peer-id\"[^>]*>([^<]+)<", open(sys.argv[1]).read()); print(m.group(1) if m else "")' "$WORK/dash_${run_id}.html")
-            echo "run${run_id}_peer_id=$peer_id"
-            test -n "$peer_id"
-            echo "$peer_id" > "$WORK/peer_id_${run_id}.txt"
-
             # Wait up to 90s for peer connection on dashboard
             local conn=0
             for _ in $(seq 1 45); do
@@ -142,7 +135,14 @@ jobs:
             done
             local t2
             t2=$(python3 -c 'import time; print(time.time())')
-            python3 -c "print(f'TIMING run${run_id}_connected={conn} elapsed_s={round($t2-$t0, 2)}')"
+            python3 -c "print(f'TIMING run${run_id}_connected=$conn elapsed_s={round($t2-$t0, 2)}')"
+
+            # Fetch dashboard and capture Peer ID (after node initialized)
+            curl -sf http://127.0.0.1:7509/ >"$WORK/dash_${run_id}.html"
+            peer_id=$(python3 -c 'import re,sys; m=re.search(r"id=\"peer-id\"[^>]*>([^<]+)<", open(sys.argv[1]).read()); print(m.group(1) if m else "")' "$WORK/dash_${run_id}.html")
+            echo "run${run_id}_peer_id=$peer_id"
+            test -n "$peer_id" && test "$peer_id" != "?"
+            echo "$peer_id" > "$WORK/peer_id_${run_id}.txt"
 
             # Fetch River web contract via local node
             local t3
