@@ -884,6 +884,8 @@ got_api_403=$(FREENET_INSTALL_SH_LIB=1 INSTALL="$INSTALL" sh -eu -c '
     curl() { printf "{\"message\":\"API rate limit exceeded\"}\n"; return 22; }
     fetch_latest_version_api
 ')
+api_403_rc=$?
+check_eq "fetch_latest_version_api: exits 0 cleanly on 403 rate limit" "0" "$api_403_rc"
 check_eq "fetch_latest_version_api: returns empty cleanly on 403 rate limit" "" "$got_api_403"
 
 # get_latest_version prefers redirect and does not call API when redirect succeeds.
@@ -925,6 +927,9 @@ check_eq "linux_service_is_active: user calls systemctl --user is-active --quiet
     "$(run_lib_status 'has_cmd() { [ "$1" = "systemctl" ]; }; systemctl() { [ "$*" = "--user is-active --quiet freenet" ]; }; linux_service_is_active user')"
 check_eq "linux_service_is_active: returns 1 when systemctl missing" "1" \
     "$(run_lib_status 'has_cmd() { return 1; }; linux_service_is_active system')"
+# shellcheck disable=SC2016
+check_eq "linux_service_is_active: returns non-zero when unit inactive" "3" \
+    "$(run_lib_status 'has_cmd() { [ "$1" = "systemctl" ]; }; systemctl() { return 3; }; linux_service_is_active system')"
 
 # ── decide_linux_service_start_action ──────────────────────────────────────
 
@@ -1135,7 +1140,7 @@ restart_fail_out=$(FAKE_START_FAIL=1 FREENET_INSTALL_SH_LIB=1 INSTALL="$INSTALL"
     existing_system_unit_user() { echo "alice"; }
     should_refresh_system_unit() { echo "refresh"; }
     has_cmd() { case "$1" in sudo) return 0 ;; *) return 1 ;; esac; }
-    sudo() { [ "${1:-}" = "--" ] && shift; "$@"; }
+    sudo() { if [ "${1:-}" = "--" ]; then shift; fi; "$@"; }
     setup_service "$FAKE_SVC_BIN" 0 1 0
 ' 2>&1)
 restart_fail_rc=$?
@@ -1218,6 +1223,41 @@ calls=$(HOME="$OLD_HOME" XDG_DATA_HOME="" FAKE_OLD_BIN=1 run_setup_scenario '
 ' 0 0)
 expected=$(printf 'SUDO:-- %s service install --system\nBIN:service install --system\nBIN:service url-handler register --respect-opt-out\nSUDO:-- %s service start --system\nBIN:service start --system' "$FAKE_SVC_BIN" "$FAKE_SVC_BIN")
 check_eq "setup_service: pre-#6714 binary honors .url-handler-opt-out marker" "$expected" "$calls"
+
+# 12b. Root (SUDO_USER) pre-#6714 binary fallback: checks opt-out as SUDO_USER and registers
+# shellcheck disable=SC2016
+calls=$(SUDO_USER=alice FAKE_OLD_BIN=1 run_setup_scenario '
+    is_root() { return 0; }
+    sudo_noninteractive_ok() { return 1; }
+    has_system_unit() { return 1; }
+    has_user_unit() { return 1; }
+    has_cmd() { case "$1" in sudo|xdg-open) return 0 ;; *) return 1 ;; esac; }
+    sudo() {
+        printf "SUDO:%s\n" "$*" >> "$SVC_LOG"
+        if [ "$1" = "-u" ] && [ "$3" = "sh" ]; then
+            return 0
+        fi
+        if [ "$1" = "-H" ] && [ "$2" = "-u" ]; then
+            shift 3
+        fi
+        if [ "${1:-}" = "--" ]; then
+            shift
+        fi
+        if [ "$1" = "sh" ]; then
+            # Simulate no opt-out marker in SUDO_USER home
+            return 1
+        fi
+        "$@"
+    }
+' 0 0)
+case "$calls" in
+    *"SUDO:-H -u alice -- $FAKE_SVC_BIN service url-handler register --respect-opt-out"*"SUDO:-H -u alice -- $FAKE_SVC_BIN service url-handler register"*"BIN:service start --system"*)
+        pass "setup_service: root pre-#6714 binary falls back to register as SUDO_USER"
+        ;;
+    *)
+        fail "setup_service: root pre-#6714 binary falls back to register as SUDO_USER" "calls were: $calls"
+        ;;
+esac
 
 # 13. Fresh non-root sudo install failure falls back to user service and starts it
 # shellcheck disable=SC2016

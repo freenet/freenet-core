@@ -588,7 +588,7 @@ pub use linux::stop_and_remove_service;
 #[cfg(target_os = "linux")]
 pub(crate) use linux::{
     SYSTEM_UNIT_FILE_MODE, copy_regular_file_nofollow, ensure_regular_file_readable_for_euid,
-    system_service_user_account, write_regular_file_nofollow,
+    system_service_user_account, use_system_mode, write_regular_file_nofollow,
 };
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) use linux::{

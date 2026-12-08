@@ -510,21 +510,38 @@ try {
             try {
                 $client = $L.AcceptTcpClient()
                 try {
+                    $client.ReceiveTimeout = 2000
                     $stream = $client.GetStream()
                     $buf = New-Object byte[] 2048
-                    $null = $stream.Read($buf, 0, $buf.Length)
+                    $reqText = ""
+                    while ($reqText -notmatch "`r`n`r`n") {
+                        $n = $stream.Read($buf, 0, $buf.Length)
+                        if ($n -le 0) { break }
+                        $reqText += [System.Text.Encoding]::ASCII.GetString($buf, 0, $n)
+                    }
                     $bytes = [System.Text.Encoding]::ASCII.GetBytes($Resp)
                     $stream.Write($bytes, 0, $bytes.Length)
                     $stream.Flush()
                 } finally {
                     $client.Close()
                 }
+            } catch [System.Net.Sockets.SocketException] {
+                # Expected if the test stops the listener before a client connects.
+            } catch [System.ObjectDisposedException] {
+                # Expected if the listener is disposed during teardown.
             } finally {
                 $L.Stop()
             }
         }).AddArgument($listener).AddArgument($RawResponse) | Out-Null
         $handle = $ps.BeginInvoke()
         return @{ Port = $port; PS = $ps; Handle = $handle; Listener = $listener }
+    }
+
+    function Stop-OneShotHttpServer {
+        param($Srv)
+        try { $Srv.Listener.Stop() } catch {}
+        try { $Srv.PS.EndInvoke($Srv.Handle) | Out-Null } catch {}
+        $Srv.PS.Dispose()
     }
 
     $script:apiCalls = 0
@@ -548,8 +565,7 @@ try {
             Assert-Eq "Get-LatestFreenetVersion: 302 redirect resolves version" "0.2.174" $got
             Assert-Eq "Get-LatestFreenetVersion: 302 redirect skips REST API" 0 $script:apiCalls
         } finally {
-            $srv.PS.EndInvoke($srv.Handle) | Out-Null
-            $srv.PS.Dispose()
+            Stop-OneShotHttpServer $srv
         }
 
         # (b) Redirect to unrelated/invalid URL falls back to REST API.
@@ -562,8 +578,7 @@ try {
             Assert-Eq "Get-LatestFreenetVersion: invalid redirect falls back to API" "0.2.173" $got
             Assert-Eq "Get-LatestFreenetVersion: fallback invoked REST API once" 1 $script:apiCalls
         } finally {
-            $srv.PS.EndInvoke($srv.Handle) | Out-Null
-            $srv.PS.Dispose()
+            Stop-OneShotHttpServer $srv
         }
 
         # (c) HTTP 500 on redirect falls back to REST API.
@@ -575,24 +590,24 @@ try {
             Assert-Eq "Get-LatestFreenetVersion: HTTP 500 falls back to API" "0.2.172" $got
             Assert-Eq "Get-LatestFreenetVersion: HTTP 500 invoked REST API once" 1 $script:apiCalls
         } finally {
-            $srv.PS.EndInvoke($srv.Handle) | Out-Null
-            $srv.PS.Dispose()
+            Stop-OneShotHttpServer $srv
         }
 
-        # (d) Both redirect and API failing throws.
+        # (d) Both redirect and API failing throws the API error after falling back once.
         $srv = Invoke-OneShotHttpServer "HTTP/1.1 500 Internal Server Error`r`nContent-Length: 0`r`nConnection: close`r`n`r`n"
         try {
+            $script:apiCalls = 0
             $script:mockApiThrow = $true
-            $threw = $false
+            $errMsg = ""
             try {
                 $null = Get-LatestFreenetVersion -LatestUrl "http://127.0.0.1:$($srv.Port)/releases/latest" -ApiUrl "http://127.0.0.1:1/api"
             } catch {
-                $threw = $true
+                $errMsg = $_.Exception.Message
             }
-            Assert-Eq "Get-LatestFreenetVersion: throws when both redirect and API fail" $true $threw
+            Assert-Eq "Get-LatestFreenetVersion: both-fail attempted REST API once" 1 $script:apiCalls
+            Assert-Eq "Get-LatestFreenetVersion: throws API error when both fail" $true ($errMsg -like "*rate limit*")
         } finally {
-            $srv.PS.EndInvoke($srv.Handle) | Out-Null
-            $srv.PS.Dispose()
+            Stop-OneShotHttpServer $srv
         }
     } finally {
         Remove-Item Function:\Invoke-RestMethod -ErrorAction SilentlyContinue

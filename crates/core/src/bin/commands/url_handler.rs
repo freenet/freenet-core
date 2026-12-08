@@ -1510,7 +1510,6 @@ pub enum UrlHandlerCommand {
     },
 }
 
-#[cfg_attr(target_os = "macos", allow(dead_code))]
 fn register_mode_for_command(respect_opt_out: bool) -> RegisterMode {
     if respect_opt_out {
         RegisterMode::Install
@@ -1874,6 +1873,10 @@ mod tests {
             fn_body(linux, "pub(super) fn uninstall_service("),
             "super::super::url_handler::unregister_for_uninstall();"
         ));
+        assert!(called_at_statement(
+            fn_body(linux, "pub(super) fn uninstall_service("),
+            "super::super::url_handler::unregister_for_system_uninstall("
+        ));
         let windows = &include_str!("service/windows.rs").replace("\r\n", "\n");
         assert!(called_at_statement(
             fn_body(windows, "pub(super) fn install_service("),
@@ -1887,6 +1890,10 @@ mod tests {
         assert!(called_at_statement(
             fn_body(uninstall, "    pub fn run("),
             "super::url_handler::unregister_for_uninstall();"
+        ));
+        assert!(called_at_statement(
+            fn_body(uninstall, "    pub fn run("),
+            "super::url_handler::unregister_for_system_uninstall("
         ));
     }
 }

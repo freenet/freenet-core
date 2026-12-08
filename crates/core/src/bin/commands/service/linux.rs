@@ -1000,7 +1000,7 @@ pub(super) fn home_dir_for_user(username: &str) -> std::path::PathBuf {
 /// If `--system` is passed, use system mode. Otherwise auto-detect based on
 /// which service file exists, defaulting to user mode.
 #[cfg(target_os = "linux")]
-fn use_system_mode(system_flag: bool) -> bool {
+pub(crate) fn use_system_mode(system_flag: bool) -> bool {
     // Auto-detect: if only system service exists, use system mode
     system_flag || (has_system_service() && !has_user_service())
 }
