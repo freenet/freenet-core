@@ -11223,6 +11223,10 @@ mod tests {
             c.code_served_stream
                 .load(std::sync::atomic::Ordering::Relaxed)
         });
+        let code_served_inline = count(|c| {
+            c.code_served_inline
+                .load(std::sync::atomic::Ordering::Relaxed)
+        });
         let requester_retries = result.node_rings.get(&requester).map(|ring| {
             ring.relay_code_hash_streams
                 .get_assembly_retries
@@ -11257,7 +11261,8 @@ mod tests {
         assert!(
             code_served_stream > 0,
             "a relay must have served its upstream a fork of its own code stream \
-             (piping relays: {piping_relays}, received: {received}, piped: {piped})"
+             (piping relays: {piping_relays}, received: {received}, piped: {piped}, \
+             served inline: {code_served_inline})"
         );
     }
 }
