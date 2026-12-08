@@ -1840,6 +1840,10 @@ async fn drive_relay_connect(
     };
     let mut recency: HashMap<PeerKeyLocation, Instant> = HashMap::new();
     let mut forward_attempts: HashMap<PeerKeyLocation, ForwardAttempt> = HashMap::new();
+    // Acceptor answers this driver relayed upstream for the transaction; each
+    // backs one failed-acceptor report naming that acceptor (#6247,
+    // `RelayState::accept_unreachable_joiner`).
+    let mut relayed_acceptors = super::RelayedAcceptors::default();
 
     // Snapshot the estimator so the driver works on a stable read; the
     // `record_forward_outcome`-equivalent below writes back via the
@@ -2114,6 +2118,7 @@ async fn drive_relay_connect(
                     forwarded_from = ?state.forwarded_to,
                     "CONNECT relay: forwarding Response upstream"
                 );
+                let relayed_acceptor = payload.acceptor.socket_addr();
                 let mut ctx = op_manager.op_ctx(incoming_tx);
                 ctx.send_fire_and_forget(
                     upstream_addr,
@@ -2124,6 +2129,7 @@ async fn drive_relay_connect(
                 )
                 .await?;
                 state.response_forwarded = true;
+                relayed_acceptors.relayed(relayed_acceptor);
                 // Stay in the loop so a subsequent `ConnectFailed` can
                 // be re-routed downstream (legacy semantic). The driver
                 // exits naturally on TTL or channel closure.
@@ -2279,6 +2285,49 @@ async fn drive_relay_connect(
                 //       (mark failed acceptor visited, retry forward,
                 //       accept locally, or propagate ConnectFailed upstream).
                 let now = Instant::now();
+                // #6247: the first hop reaches the joiner directly, so once
+                // enough acceptors have failed to reach the joiner (counted
+                // across its transactions) it takes the joiner itself when it
+                // has room, instead of only re-routing until its budget runs
+                // out. Re-routing below continues either way.
+                let backed = relayed_acceptors.take_backing(failed_acceptor_addr);
+                let unreachable_accept =
+                    state.accept_unreachable_joiner(&RelayEnv::new(op_manager), backed);
+                if let Some(accept) = unreachable_accept {
+                    tracing::info!(
+                        tx = %incoming_tx,
+                        failed_acceptor = %failed_acceptor_addr,
+                        "CONNECT relay: accepting unreachable joiner locally at first hop"
+                    );
+                    if let Some(event) = NetEventLog::connect_response_sent(
+                        &incoming_tx,
+                        &op_manager.ring,
+                        accept.response.acceptor.clone(),
+                        accept.joiner.clone(),
+                    ) {
+                        op_manager.ring.register_events(Either::Left(event)).await;
+                    }
+                    let joiner_addr = accept.joiner.socket_addr();
+                    dispatch_expect_connection_from(
+                        op_manager,
+                        incoming_tx,
+                        accept.joiner,
+                        accept.response.native_decision,
+                        accept.native_arm,
+                        accept.native_admission,
+                    )
+                    .await?;
+                    trace_accept(upstream_addr, &accept.response, joiner_addr, true);
+                    let mut ctx = op_manager.op_ctx(incoming_tx);
+                    ctx.send_fire_and_forget(
+                        upstream_addr,
+                        NetMessage::V1(NetMessageV1::Connect(ConnectMsg::Response {
+                            id: incoming_tx,
+                            payload: accept.response,
+                        })),
+                    )
+                    .await?;
+                }
                 if state.response_forwarded {
                     if let Some(ref fwd) = state.forwarded_to {
                         if let Some(fwd_addr) = fwd.socket_addr() {
@@ -2767,16 +2816,17 @@ mod tests {
             .expect("expected a `#[cfg(test)]` module in op_ctx_task.rs");
         let prod = &SOURCE[..prod_end];
 
-        // 1. Exactly three accept sites, each pairing its `accept` with the
+        // 1. Exactly four accept sites, each pairing its `accept` with the
         //    promotion dispatch. The count is load-bearing: an added accept
-        //    branch without a matching dispatch would NOT raise this above 3,
+        //    branch without a matching dispatch would NOT raise this above 4,
         //    so the per-branch checks below are also required.
         let dispatch_sites = prod.matches("dispatch_expect_connection_from(").count();
         assert_eq!(
-            dispatch_sites, 3,
-            "expected exactly 3 `dispatch_expect_connection_from` call sites in \
+            dispatch_sites, 4,
+            "expected exactly 4 `dispatch_expect_connection_from` call sites in \
              the CONNECT relay driver (happy-path accept + `Rejected` retry-accept \
-             + `ConnectFailed` retry-accept), found {dispatch_sites}. If you added \
+             + `ConnectFailed` retry-accept + first-hop unreachable-joiner accept \
+             (#6247)), found {dispatch_sites}. If you added \
              or removed an accept site, update this pin AND ensure the new site \
              promotes the joiner — see #3838 / PR #3893."
         );
@@ -2797,6 +2847,10 @@ mod tests {
             (
                 "CONNECT relay: accepting locally after ConnectFailed",
                 "`ConnectFailed` retry-accept",
+            ),
+            (
+                "CONNECT relay: accepting unreachable joiner locally at first hop",
+                "first-hop unreachable-joiner accept (#6247)",
             ),
         ] {
             let anchor_pos = prod.find(anchor).unwrap_or_else(|| {
@@ -2882,6 +2936,94 @@ mod tests {
         assert!(
             happy_flat.contains(",accept.native_admission.take(),"),
             "the happy-path dispatch must pass `accept.native_admission.take()`: {happy_call}"
+        );
+    }
+
+    /// #6247: the relay driver counts a `ConnectFailed` toward the first-hop
+    /// fallback only when it names an acceptor whose answer this relay passed
+    /// upstream (each answer backing one report), and the `ConnectFailed` arm
+    /// offers the fallback before it re-routes.
+    ///
+    /// Slices of production code bounded by the arm anchors (the
+    /// ConnectFailed arm ends at the `Request` arm); each call is required at
+    /// statement position, so commenting one out fails the pin. The
+    /// per-answer matching itself is unit-tested on `RelayedAcceptors`.
+    /// FALSIFY: delete `relayed_acceptors.relayed(relayed_acceptor);` in the
+    /// Response arm, replace the `take_backing` derivation of `backed`, or move
+    /// the `accept_unreachable_joiner(` call after the
+    /// `if state.response_forwarded {` re-route, and this fails.
+    #[test]
+    fn connect_failed_arm_counts_only_backed_reports_before_rerouting() {
+        const SOURCE: &str = include_str!("op_ctx_task.rs");
+        let prod_end = SOURCE
+            .find("\n#[cfg(test)]\n")
+            .expect("expected a `#[cfg(test)]` module in op_ctx_task.rs");
+        let prod = &SOURCE[..prod_end];
+
+        fn at_statement(region: &str, needle: &str) -> Option<usize> {
+            region.match_indices(needle).map(|(i, _)| i).find(|i| {
+                let line_start = region[..*i].rfind('\n').map_or(0, |n| n + 1);
+                region[line_start..*i].trim().is_empty()
+            })
+        }
+
+        let relay_fn = prod
+            .find("async fn drive_relay_connect(")
+            .expect("drive_relay_connect not found");
+        let relay = &prod[relay_fn..];
+
+        // Response arm: each relayed answer is counted.
+        let response_arm = relay
+            .find("ConnectMsg::Response { payload, .. } => {")
+            .expect("relay Response arm not found");
+        let rejected_arm = relay[response_arm..]
+            .find("ConnectMsg::Rejected {")
+            .map(|o| response_arm + o)
+            .expect("relay Rejected arm not found after the Response arm");
+        let response_region = &relay[response_arm..rejected_arm];
+        let read = at_statement(
+            response_region,
+            "let relayed_acceptor = payload.acceptor.socket_addr();",
+        )
+        .expect("the relay Response arm no longer reads the relayed acceptor's address");
+        let recorded = at_statement(
+            response_region,
+            "relayed_acceptors.relayed(relayed_acceptor);",
+        )
+        .expect(
+            "the relay Response arm no longer records relayed acceptor answers; \
+                 a ConnectFailed must be backed by one before it counts (#6247)",
+        );
+        assert!(read < recorded);
+
+        // ConnectFailed arm: backing check, then the fallback, then re-route.
+        let cf_arm = relay
+            .find("ConnectMsg::ConnectFailed {\n                failed_acceptor_addr,")
+            .expect("relay ConnectFailed arm not found");
+        let cf_end = relay[cf_arm..]
+            .find("ConnectMsg::Request { .. } => {")
+            .map(|o| cf_arm + o)
+            .expect("relay Request arm not found after the ConnectFailed arm");
+        let arm = &relay[cf_arm..cf_end];
+        let backed = at_statement(
+            arm,
+            "let backed = relayed_acceptors.take_backing(failed_acceptor_addr);",
+        )
+        .expect("ConnectFailed arm no longer derives `backed` from relayed answers");
+        let offer = arm
+            .find("state.accept_unreachable_joiner(&RelayEnv::new(op_manager), backed)")
+            .expect("ConnectFailed arm no longer offers the first-hop fallback with `backed`");
+        let offer_line = arm[..offer].rfind('\n').map_or(0, |n| n + 1);
+        assert!(
+            !arm[offer_line..offer].trim_start().starts_with("//"),
+            "the first-hop fallback call is commented out"
+        );
+        let reroute = at_statement(arm, "if state.response_forwarded {")
+            .expect("ConnectFailed arm re-route not found");
+        assert!(
+            backed < offer && offer < reroute,
+            "the ConnectFailed arm must derive `backed`, then offer the first-hop \
+             fallback, then re-route (#6247)"
         );
     }
 
