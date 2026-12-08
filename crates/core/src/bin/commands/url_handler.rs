@@ -84,11 +84,12 @@ pub enum RegisterOutcome {
 #[cfg_attr(target_os = "macos", allow(dead_code))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RegisterMode {
-    /// `freenet service url-handler register`: the only mode that clears the
-    /// opt-out. Always re-checks the default handler.
+    /// `freenet service url-handler register` (without `--respect-opt-out`):
+    /// the only mode that clears the opt-out. Always re-checks the default handler.
     UserRequested,
-    /// `freenet service install` (also run by install.sh, the Windows setup
-    /// wizard and `service doctor`): honours the opt-out, always re-checks
+    /// `freenet service install`, `freenet service url-handler register --respect-opt-out`
+    /// (run by `install.sh` for `--system` desktop installs), the Windows setup
+    /// wizard, and `service doctor`: honours the opt-out, always re-checks
     /// the default handler.
     Install,
     /// The node starting: honours the opt-out, and on Linux only consults
@@ -291,6 +292,7 @@ mod linux {
         pub data_home: PathBuf,
         pub config_home: PathBuf,
         pub system_unit_path: PathBuf,
+        pub euid: u32,
         pub path: OsString,
         pub helper_timeout: Duration,
     }
@@ -311,6 +313,7 @@ mod linux {
                 config_home: absolute_env_dir("XDG_CONFIG_HOME")
                     .unwrap_or_else(|| home.join(".config")),
                 system_unit_path: PathBuf::from("/etc/systemd/system/freenet.service"),
+                euid: unsafe { libc::geteuid() },
                 path: std::env::var_os("PATH").unwrap_or_default(),
                 helper_timeout: HELPER_TIMEOUT,
                 home,
@@ -561,9 +564,15 @@ mod linux {
     /// Whether `binary` is what the installed user or system systemd unit runs
     /// for this user. Compares against the exact `ExecStart=` line (and, for
     /// the system unit, `Environment=HOME=...`) emitted by `service::linux`, so
-    /// a hand-written unit, another user's system unit, a Docker entrypoint, or
-    /// a test binary never qualifies.
+    /// a hand-written unit, another user's system unit, a root invocation
+    /// (`sudo -E`), a Docker entrypoint, or a test binary never qualifies.
     pub(super) fn is_managed_install(env: &LinuxEnv, binary: &Path) -> bool {
+        // Never self-register as UID 0 (e.g. `sudo -E freenet network`):
+        // writing into a desktop user's home as root leaves root-owned 0600
+        // desktop entries and mimeapps.list that the user cannot read or remove.
+        if env.euid == 0 {
+            return false;
+        }
         let expected_exec = format!("ExecStart={} network", binary.display());
         let user_unit = env.home.join(".config/systemd/user/freenet.service");
         if let Ok(content) = std::fs::read_to_string(user_unit) {
@@ -632,6 +641,7 @@ mod linux {
                         data_home: home.join(".local/share"),
                         config_home: home.join(".config"),
                         system_unit_path: root.join("etc/systemd/system/freenet.service"),
+                        euid: 1000,
                         path: bin.clone().into_os_string(),
                         helper_timeout: HELPER_TIMEOUT,
                         home,
@@ -908,7 +918,7 @@ mod linux {
 
         #[test]
         fn managed_install_matches_generated_system_unit_for_same_home_only() {
-            let f = Fixture::new(ALL);
+            let mut f = Fixture::new(ALL);
             let sys_dir = f.env.system_unit_path.parent().unwrap();
             std::fs::create_dir_all(sys_dir).unwrap();
             let log_dir = f.env.home.join(".local/state/freenet");
@@ -929,6 +939,27 @@ mod linux {
                 "wrong binary must not match system unit"
             );
 
+            // Running as root (e.g. `sudo -E`) must never qualify even when
+            // HOME and binary match the generated system unit.
+            f.env.euid = 0;
+            assert!(
+                !is_managed_install(&f.env, Path::new(BIN)),
+                "root euid must never self-register into a user's home"
+            );
+            f.env.euid = 1000;
+
+            // A non-matching user unit alongside a matching system unit must
+            // still fall through to the system unit and return true.
+            let user_unit_dir = f.env.home.join(".config/systemd/user");
+            std::fs::create_dir_all(&user_unit_dir).unwrap();
+            let user_unit = user_unit_dir.join("freenet.service");
+            std::fs::write(&user_unit, "[Service]\nExecStart=/other/bin network\n").unwrap();
+            assert!(
+                is_managed_install(&f.env, Path::new(BIN)),
+                "non-matching user unit should fall through to matching system unit"
+            );
+            std::fs::remove_file(&user_unit).unwrap();
+
             // A system unit belonging to a different user must not trigger
             // registration for this user's home directory.
             let other_user_unit = super::super::super::service::generate_system_service_file(
@@ -943,16 +974,29 @@ mod linux {
                 "system unit for different HOME must not match"
             );
 
-            // A hand-edited unit without matching ExecStart / Environment=HOME
-            // must not match.
+            // Exact ExecStart without Environment=HOME must not match.
             std::fs::write(
                 &f.env.system_unit_path,
-                format!("[Service]\nExecStart={BIN} network --id x\n"),
+                format!("[Service]\nExecStart={BIN} network\n"),
             )
             .unwrap();
             assert!(
                 !is_managed_install(&f.env, Path::new(BIN)),
-                "hand-edited system unit"
+                "system unit missing Environment=HOME must not match"
+            );
+
+            // Matching Environment=HOME with modified ExecStart must not match.
+            std::fs::write(
+                &f.env.system_unit_path,
+                format!(
+                    "[Service]\nEnvironment=HOME={}\nExecStart={BIN} network --id x\n",
+                    f.env.home.display()
+                ),
+            )
+            .unwrap();
+            assert!(
+                !is_managed_install(&f.env, Path::new(BIN)),
+                "hand-edited system unit ExecStart must not match"
             );
         }
     }
@@ -1337,6 +1381,42 @@ pub fn unregister_for_uninstall() {
     }
 }
 
+/// Unregister the `freenet://` link handler for the non-root service user when
+/// uninstalling a Linux `--system` service (which typically runs as root via
+/// `sudo`). Spawns a child dropped to `(uid, gid)` with `HOME` set to `home` so
+/// no files in the user's home directory are ever written as root, and passes
+/// `--no-opt-out` so a subsequent reinstall registers cleanly. Never fails the
+/// uninstall.
+#[cfg(target_os = "linux")]
+pub fn unregister_for_system_uninstall(uid: u32, gid: u32, home: &Path) {
+    if uid == 0 {
+        return;
+    }
+    let current_euid = unsafe { libc::geteuid() };
+    if current_euid == uid {
+        unregister_for_uninstall();
+        return;
+    }
+    if current_euid != 0 {
+        return;
+    }
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    use std::os::unix::process::CommandExt;
+    let status = std::process::Command::new(exe)
+        .args(["service", "url-handler", "unregister", "--no-opt-out"])
+        .uid(uid)
+        .gid(gid)
+        .env("HOME", home)
+        .env_remove("XDG_DATA_HOME")
+        .env_remove("XDG_CONFIG_HOME")
+        .status();
+    if let Err(e) = status {
+        eprintln!("Warning: could not remove the freenet:// link handler: {e:#}");
+    }
+}
+
 /// Whether the running binary belongs to a Freenet-managed install, so that
 /// registering it on start is appropriate.
 fn running_binary_is_managed() -> bool {
@@ -1422,7 +1502,21 @@ pub enum UrlHandlerCommand {
     },
     /// Remove the freenet:// link handler registration, and stop the node
     /// from registering it again when it starts.
-    Unregister,
+    Unregister {
+        /// Skip writing the opt-out marker (used by uninstallers so a later
+        /// reinstall registers cleanly).
+        #[arg(long, hide = true)]
+        no_opt_out: bool,
+    },
+}
+
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+fn register_mode_for_command(respect_opt_out: bool) -> RegisterMode {
+    if respect_opt_out {
+        RegisterMode::Install
+    } else {
+        RegisterMode::UserRequested
+    }
 }
 
 impl UrlHandlerCommand {
@@ -1439,11 +1533,7 @@ impl UrlHandlerCommand {
                     Some(dir) => anyhow::bail!("config dir {} does not exist", dir.display()),
                     None => None,
                 };
-                let mode = if *respect_opt_out {
-                    RegisterMode::Install
-                } else {
-                    RegisterMode::UserRequested
-                };
+                let mode = register_mode_for_command(*respect_opt_out);
                 match register(mode, config_dir.as_deref())? {
                     RegisterOutcome::Registered => {
                         println!("Registered freenet:// links to open with this binary.")
@@ -1457,11 +1547,13 @@ impl UrlHandlerCommand {
                         "freenet:// links are set to open with another application ({other}); \
                          left unchanged. Change it in your system's default-applications settings."
                     ),
-                    RegisterOutcome::Skipped(reason) => println!("Not registered: {reason}."),
+                    RegisterOutcome::Skipped(reason) => {
+                        println!("freenet:// link handler not registered: {reason}.")
+                    }
                 }
                 Ok(())
             }
-            UrlHandlerCommand::Unregister => {
+            UrlHandlerCommand::Unregister { no_opt_out } => {
                 if cfg!(target_os = "macos") {
                     println!(
                         "On macOS, Freenet.app itself receives freenet:// links (its Info.plist \
@@ -1470,20 +1562,24 @@ impl UrlHandlerCommand {
                     );
                     return Ok(());
                 }
-                // Marker FIRST: if removal fails halfway, the node still will
-                // not put the handler back, and a registration racing with
-                // this one sees the marker and undoes itself.
-                write_opt_out_marker()?;
+                if !*no_opt_out {
+                    // Marker FIRST: if removal fails halfway, the node still will
+                    // not put the handler back, and a registration racing with
+                    // this one sees the marker and undoes itself.
+                    write_opt_out_marker()?;
+                }
                 let removed = unregister()?;
                 if removed {
                     println!("Removed the freenet:// link handler.");
-                } else {
+                } else if !*no_opt_out {
                     println!("No Freenet freenet:// link handler was registered.");
                 }
-                println!(
-                    "Freenet will not register it again on start. Undo with \
-                     `freenet service url-handler register`."
-                );
+                if !*no_opt_out {
+                    println!(
+                        "Freenet will not register it again on start. Undo with \
+                         `freenet service url-handler register`."
+                    );
+                }
                 Ok(())
             }
         }
@@ -1651,6 +1747,75 @@ mod tests {
         .unwrap();
         assert_eq!(out, RegisterOutcome::Registered);
         assert!(!opted_out_at(&marker));
+    }
+
+    #[test]
+    fn url_handler_cli_parses_hidden_installer_flags_and_maps_modes() {
+        use clap::{CommandFactory, Parser};
+
+        #[derive(Parser)]
+        struct Wrapper {
+            #[command(subcommand)]
+            cmd: UrlHandlerCommand,
+        }
+
+        let reg_default = Wrapper::try_parse_from(["url-handler", "register"]).unwrap();
+        assert!(matches!(
+            reg_default.cmd,
+            UrlHandlerCommand::Register {
+                config_dir: None,
+                respect_opt_out: false
+            }
+        ));
+
+        let reg_install =
+            Wrapper::try_parse_from(["url-handler", "register", "--respect-opt-out"]).unwrap();
+        assert!(matches!(
+            reg_install.cmd,
+            UrlHandlerCommand::Register {
+                config_dir: None,
+                respect_opt_out: true
+            }
+        ));
+
+        let unreg_default = Wrapper::try_parse_from(["url-handler", "unregister"]).unwrap();
+        assert!(matches!(
+            unreg_default.cmd,
+            UrlHandlerCommand::Unregister { no_opt_out: false }
+        ));
+
+        let unreg_no_opt =
+            Wrapper::try_parse_from(["url-handler", "unregister", "--no-opt-out"]).unwrap();
+        assert!(matches!(
+            unreg_no_opt.cmd,
+            UrlHandlerCommand::Unregister { no_opt_out: true }
+        ));
+
+        let mut cmd = Wrapper::command();
+        let reg_help = cmd
+            .find_subcommand_mut("register")
+            .expect("register subcommand")
+            .render_help()
+            .to_string();
+        assert!(
+            !reg_help.contains("--respect-opt-out"),
+            "hidden installer flag should stay out of register --help"
+        );
+        let unreg_help = cmd
+            .find_subcommand_mut("unregister")
+            .expect("unregister subcommand")
+            .render_help()
+            .to_string();
+        assert!(
+            !unreg_help.contains("--no-opt-out"),
+            "hidden uninstaller flag should stay out of unregister --help"
+        );
+
+        assert_eq!(register_mode_for_command(true), RegisterMode::Install);
+        assert_eq!(
+            register_mode_for_command(false),
+            RegisterMode::UserRequested
+        );
     }
 
     #[test]

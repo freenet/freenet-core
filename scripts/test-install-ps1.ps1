@@ -9,6 +9,7 @@
 #      legacy pre-0.2.131 with and without verified ed25519 manifest, HashMismatch, real cmdlet)
 #   5. Verify-ExtractedVersion and Invoke-NativeCommand (matching, benign stderr under Stop,
 #      mismatching/replayed version, non-zero exit, unparseable output)
+#   6. Resolve-VersionFromReleaseUrl and Get-LatestFreenetVersion (redirect-first, API fallback)
 #
 # Usage:
 #   powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/test-install-ps1.ps1
@@ -460,7 +461,7 @@ try {
         Verify-ExtractedVersion -BinaryPath $cmdGarbage -ExpectedVersion "0.2.170"
     }
 
-    # -- 6. Resolve-VersionFromReleaseUrl -----------------------------
+    # -- 6. Resolve-VersionFromReleaseUrl & Get-LatestFreenetVersion ---
 
     Assert-Eq "release redirect: parses standard tag with leading v" "0.2.174" (
         Resolve-VersionFromReleaseUrl -Url "https://github.com/freenet/freenet-core/releases/tag/v0.2.174"
@@ -468,11 +469,23 @@ try {
     Assert-Eq "release redirect: parses prerelease with query/fragment/slash" "0.2.174-rc.1" (
         Resolve-VersionFromReleaseUrl -Url "https://github.com/freenet/freenet-core/releases/tag/0.2.174-rc.1/?a=1#top"
     )
+    Assert-Eq "release redirect: parses build metadata with surrounding whitespace" "0.2.174+build1" (
+        Resolve-VersionFromReleaseUrl -Url "  https://github.com/freenet/freenet-core/releases/tag/v0.2.174+build1`r`n"
+    )
     Assert-Eq "release redirect: rejects /releases/latest" $null (
         Resolve-VersionFromReleaseUrl -Url "https://github.com/freenet/freenet-core/releases/latest"
     )
     Assert-Eq "release redirect: rejects unrelated repo" $null (
         Resolve-VersionFromReleaseUrl -Url "https://github.com/evil/freenet-core/releases/tag/v1.0.0"
+    )
+    Assert-Eq "release redirect: rejects non-HTTPS URL" $null (
+        Resolve-VersionFromReleaseUrl -Url "http://github.com/freenet/freenet-core/releases/tag/v0.2.174"
+    )
+    Assert-Eq "release redirect: rejects double-v prefix" $null (
+        Resolve-VersionFromReleaseUrl -Url "https://github.com/freenet/freenet-core/releases/tag/vv0.2.174"
+    )
+    Assert-Eq "release redirect: rejects non-semver tag" $null (
+        Resolve-VersionFromReleaseUrl -Url "https://github.com/freenet/freenet-core/releases/tag/not-a-version"
     )
     Assert-Eq "release redirect: rejects traversal/nested tag" $null (
         Resolve-VersionFromReleaseUrl -Url "https://github.com/freenet/freenet-core/releases/tag/v0.2.174/extra"
@@ -480,6 +493,110 @@ try {
     Assert-Eq "release redirect: rejects empty string" $null (
         Resolve-VersionFromReleaseUrl -Url ""
     )
+    Assert-Eq "release redirect: rejects null" $null (
+        Resolve-VersionFromReleaseUrl -Url $null
+    )
+
+    # Loopback HTTP stub exercising Get-LatestFreenetVersion end-to-end on both
+    # Windows PowerShell 5.1 (.NET Framework) and PowerShell 7 (.NET Core).
+    function Invoke-OneShotHttpServer {
+        param([string]$RawResponse)
+        $listener = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
+        $listener.Start()
+        $port = $listener.LocalEndpoint.Port
+        $ps = [powershell]::Create()
+        $ps.AddScript({
+            param($L, $Resp)
+            try {
+                $client = $L.AcceptTcpClient()
+                try {
+                    $stream = $client.GetStream()
+                    $buf = New-Object byte[] 2048
+                    $null = $stream.Read($buf, 0, $buf.Length)
+                    $bytes = [System.Text.Encoding]::ASCII.GetBytes($Resp)
+                    $stream.Write($bytes, 0, $bytes.Length)
+                    $stream.Flush()
+                } finally {
+                    $client.Close()
+                }
+            } finally {
+                $L.Stop()
+            }
+        }).AddArgument($listener).AddArgument($RawResponse) | Out-Null
+        $handle = $ps.BeginInvoke()
+        return @{ Port = $port; PS = $ps; Handle = $handle; Listener = $listener }
+    }
+
+    $script:apiCalls = 0
+    $script:mockApiTag = "v0.2.173"
+    $script:mockApiThrow = $false
+    function Invoke-RestMethod {
+        param($Uri, $Headers)
+        $script:apiCalls++
+        if ($script:mockApiThrow) {
+            throw "HTTP 403 rate limit exceeded"
+        }
+        return [pscustomobject]@{ tag_name = $script:mockApiTag }
+    }
+
+    try {
+        # (a) Valid 302 redirect returns version directly without calling Invoke-RestMethod.
+        $srv = Invoke-OneShotHttpServer "HTTP/1.1 302 Found`r`nLocation: https://github.com/freenet/freenet-core/releases/tag/v0.2.174`r`nContent-Length: 0`r`nConnection: close`r`n`r`n"
+        try {
+            $script:apiCalls = 0
+            $got = Get-LatestFreenetVersion -LatestUrl "http://127.0.0.1:$($srv.Port)/releases/latest" -ApiUrl "http://127.0.0.1:1/unused"
+            Assert-Eq "Get-LatestFreenetVersion: 302 redirect resolves version" "0.2.174" $got
+            Assert-Eq "Get-LatestFreenetVersion: 302 redirect skips REST API" 0 $script:apiCalls
+        } finally {
+            $srv.PS.EndInvoke($srv.Handle) | Out-Null
+            $srv.PS.Dispose()
+        }
+
+        # (b) Redirect to unrelated/invalid URL falls back to REST API.
+        $srv = Invoke-OneShotHttpServer "HTTP/1.1 302 Found`r`nLocation: https://github.com/freenet/freenet-core/releases/latest`r`nContent-Length: 0`r`nConnection: close`r`n`r`n"
+        try {
+            $script:apiCalls = 0
+            $script:mockApiTag = "v0.2.173"
+            $script:mockApiThrow = $false
+            $got = Get-LatestFreenetVersion -LatestUrl "http://127.0.0.1:$($srv.Port)/releases/latest" -ApiUrl "http://127.0.0.1:1/api"
+            Assert-Eq "Get-LatestFreenetVersion: invalid redirect falls back to API" "0.2.173" $got
+            Assert-Eq "Get-LatestFreenetVersion: fallback invoked REST API once" 1 $script:apiCalls
+        } finally {
+            $srv.PS.EndInvoke($srv.Handle) | Out-Null
+            $srv.PS.Dispose()
+        }
+
+        # (c) HTTP 500 on redirect falls back to REST API.
+        $srv = Invoke-OneShotHttpServer "HTTP/1.1 500 Internal Server Error`r`nContent-Length: 0`r`nConnection: close`r`n`r`n"
+        try {
+            $script:apiCalls = 0
+            $script:mockApiTag = "0.2.172"
+            $got = Get-LatestFreenetVersion -LatestUrl "http://127.0.0.1:$($srv.Port)/releases/latest" -ApiUrl "http://127.0.0.1:1/api"
+            Assert-Eq "Get-LatestFreenetVersion: HTTP 500 falls back to API" "0.2.172" $got
+            Assert-Eq "Get-LatestFreenetVersion: HTTP 500 invoked REST API once" 1 $script:apiCalls
+        } finally {
+            $srv.PS.EndInvoke($srv.Handle) | Out-Null
+            $srv.PS.Dispose()
+        }
+
+        # (d) Both redirect and API failing throws.
+        $srv = Invoke-OneShotHttpServer "HTTP/1.1 500 Internal Server Error`r`nContent-Length: 0`r`nConnection: close`r`n`r`n"
+        try {
+            $script:mockApiThrow = $true
+            $threw = $false
+            try {
+                $null = Get-LatestFreenetVersion -LatestUrl "http://127.0.0.1:$($srv.Port)/releases/latest" -ApiUrl "http://127.0.0.1:1/api"
+            } catch {
+                $threw = $true
+            }
+            Assert-Eq "Get-LatestFreenetVersion: throws when both redirect and API fail" $true $threw
+        } finally {
+            $srv.PS.EndInvoke($srv.Handle) | Out-Null
+            $srv.PS.Dispose()
+        }
+    } finally {
+        Remove-Item Function:\Invoke-RestMethod -ErrorAction SilentlyContinue
+    }
 
 } finally {
     if (Test-Path $tempRoot) {

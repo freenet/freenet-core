@@ -1264,8 +1264,9 @@ fn install_user_service(no_linger: bool) -> Result<()> {
     }
     println!("Logs will be written to: {}", log_dir.display());
 
-    // A user service implies a desktop user; register freenet:// links.
-    // (A --system service is a headless server, so it does not.)
+    // Register freenet:// links for desktop environments (a no-op on headless
+    // servers without xdg-open). For `--system` desktop installs, install.sh
+    // and node self-registration handle registration as the non-root user.
     super::super::url_handler::register_for_install();
 
     Ok(())
@@ -2017,17 +2018,57 @@ pub fn stop_and_remove_service(system: bool) -> Result<bool> {
     Ok(true)
 }
 
+/// Parse the `User=` directive from a systemd unit file, returning `None` if
+/// absent or empty.
+#[cfg(target_os = "linux")]
+fn parse_unit_user(unit_contents: &str) -> Option<&str> {
+    unit_contents
+        .lines()
+        .map(str::trim)
+        .find_map(|line| line.strip_prefix("User="))
+        .map(str::trim)
+        .filter(|u| !u.is_empty())
+}
+
+/// Resolve the non-root `(uid, gid, home_dir)` of the Linux `--system` service
+/// user from `/etc/systemd/system/freenet.service` (falling back to
+/// `SUDO_USER`), so uninstalling a `--system` desktop install can clean up
+/// that user's `freenet://` handler without touching `/root`.
+#[cfg(target_os = "linux")]
+pub(crate) fn system_service_user_account() -> Option<(u32, u32, std::path::PathBuf)> {
+    let from_unit = std::fs::read_to_string(SYSTEM_SERVICE_PATH)
+        .ok()
+        .and_then(|c| parse_unit_user(&c).map(str::to_owned));
+    let username = from_unit.or_else(|| {
+        std::env::var("SUDO_USER")
+            .ok()
+            .map(|u| u.trim().to_owned())
+            .filter(|u| !u.is_empty())
+    })?;
+    if validate_service_username(&username).is_err() {
+        return None;
+    }
+    lookup_passwd_entry(&username)
+}
+
 #[cfg(target_os = "linux")]
 pub(super) fn uninstall_service(system: bool, purge: bool, keep_data: bool) -> Result<()> {
-    // Decided before removal: afterwards the user unit is gone, and the
-    // auto-detection would see only a system unit, if any.
+    // Decided before removal: afterwards the unit file is gone, so neither
+    // auto-detection nor reading `User=` from the system unit would work.
     let user_mode = !use_system_mode(system);
+    let system_account = if user_mode {
+        None
+    } else {
+        system_service_user_account()
+    };
     stop_and_remove_service(system)?;
 
     println!("Freenet service uninstalled.");
 
     if user_mode {
         super::super::url_handler::unregister_for_uninstall();
+    } else if let Some((uid, gid, home)) = system_account {
+        super::super::url_handler::unregister_for_system_uninstall(uid, gid, &home);
     }
 
     if super::purge::should_purge(purge, keep_data)? {
@@ -2102,9 +2143,26 @@ mod tests {
     use super::{
         LingerAction, generate_system_service_file, generate_system_service_file_with_memory_max,
         generate_user_service_file, generate_user_service_file_with_memory_max, linger_action,
-        parse_mem_total_bytes, unit_memory_max,
+        parse_mem_total_bytes, parse_unit_user, unit_memory_max,
     };
     use std::path::Path;
+
+    #[test]
+    fn parse_unit_user_extracts_generated_system_user() {
+        let unit = generate_system_service_file(
+            Path::new("/home/alice/.local/bin/freenet"),
+            Path::new("/home/alice/.local/state/freenet"),
+            "alice",
+            Path::new("/home/alice"),
+        );
+        assert_eq!(parse_unit_user(&unit), Some("alice"));
+        assert_eq!(parse_unit_user("[Service]\n# User=bob\n"), None);
+        assert_eq!(parse_unit_user("[Service]\nUser=\n"), None);
+        assert_eq!(
+            parse_unit_user("[Service]\n  User=carol  \n"),
+            Some("carol")
+        );
+    }
 
     #[test]
     fn mem_total_parses_kib_and_refuses_what_it_cannot_read() {

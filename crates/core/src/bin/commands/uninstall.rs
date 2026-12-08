@@ -19,13 +19,26 @@ pub struct UninstallCommand {
 
 impl UninstallCommand {
     pub fn run(&self) -> Result<()> {
-        // Step 1: Uninstall the service if installed (reuses service.rs logic)
+        // Step 1: Uninstall the service if installed (reuses service.rs logic).
+        // Capture the system service user before deleting the unit file so a
+        // desktop `--system` install cleans up its `freenet://` handler too.
+        #[cfg(target_os = "linux")]
+        let system_account = if self.system {
+            super::service::system_service_user_account()
+        } else {
+            None
+        };
         let service_removed = super::service::stop_and_remove_service(self.system)?;
         if service_removed {
             println!("Freenet service removed.");
         }
         if !self.system {
             super::url_handler::unregister_for_uninstall();
+        } else {
+            #[cfg(target_os = "linux")]
+            if let Some((uid, gid, home)) = system_account {
+                super::url_handler::unregister_for_system_uninstall(uid, gid, &home);
+            }
         }
 
         // Step 2: Determine whether to purge data

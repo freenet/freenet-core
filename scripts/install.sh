@@ -438,13 +438,14 @@ verify_manifest_signature() {
     fi
 }
 
-# Extract a version string from a GitHub release tag URL
+# Extract a strict-semver version string from a GitHub release tag URL
 # (e.g. https://github.com/freenet/freenet-core/releases/tag/v0.2.174 -> 0.2.174).
-# Prints nothing and returns 1 if the URL does not point at a release tag.
+# Prints nothing and returns 1 if the URL does not point at a semver release tag
+# so callers can fall back to the REST API.
 parse_tag_from_release_url() {
     raw_url=$1
     clean_url=$(printf '%s' "$raw_url" | tr -d '\r')
-    clean_url=${clean_url%%[\?#]*}
+    clean_url=${clean_url%%[?#]*}
     clean_url=${clean_url%/}
     case "$clean_url" in
         https://github.com/freenet/freenet-core/releases/tag/*)
@@ -452,7 +453,11 @@ parse_tag_from_release_url() {
             case "$tag" in
                 ''|*/*) return 1 ;;
             esac
-            printf '%s\n' "${tag#v}"
+            ver=${tag#v}
+            if ! LC_ALL=C FREENET_VER="$ver" awk 'BEGIN { exit (ENVIRON["FREENET_VER"] ~ /^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?(\+[0-9A-Za-z.-]+)?$/ ? 0 : 1) }'; then
+                return 1
+            fi
+            printf '%s\n' "$ver"
             return 0
             ;;
         *)
@@ -810,16 +815,53 @@ decide_linux_service_start_action() {
 # Register the freenet:// URL handler for the desktop user after a --system
 # service install (user service install already registers it inside the binary).
 # Skips silently on headless servers without xdg-open and honors any prior
-# `freenet service url-handler unregister` opt-out. Never fails the install.
+# `freenet service url-handler unregister` opt-out, including when running
+# against pre-#6714 binaries that predate `--respect-opt-out`. Never fails the install.
 register_linux_url_handler() {
     bin=$1
     has_cmd xdg-open || return 0
     if is_root; then
-        if [ -n "${SUDO_USER:-}" ] && has_cmd sudo; then
-            sudo -H -u "$SUDO_USER" "$bin" service url-handler register --respect-opt-out || true
+        if [ -z "${SUDO_USER:-}" ] || ! has_cmd sudo; then
+            return 0
+        fi
+        if reg_out=$(sudo -H -u "$SUDO_USER" -- "$bin" service url-handler register --respect-opt-out 2>&1); then
+            if [ -n "$reg_out" ]; then
+                printf '%s\n' "$reg_out"
+            fi
+        else
+            case "$reg_out" in
+                *"unexpected argument"*)
+                    # Older binary without --respect-opt-out: check opt-out markers
+                    # in SUDO_USER's home before registering.
+                    if ! sudo -H -u "$SUDO_USER" -- sh -c '[ -f "$HOME/.local/share/freenet/.url-handler-opt-out" ] || { [ -n "${XDG_DATA_HOME:-}" ] && [ -f "$XDG_DATA_HOME/freenet/.url-handler-opt-out" ]; }' 2>/dev/null; then
+                        sudo -H -u "$SUDO_USER" -- "$bin" service url-handler register || true
+                    fi
+                    ;;
+                *"unrecognized subcommand"*)
+                    ;;
+                *)
+                    ;;
+            esac
         fi
     else
-        "$bin" service url-handler register --respect-opt-out || true
+        if reg_out=$("$bin" service url-handler register --respect-opt-out 2>&1); then
+            if [ -n "$reg_out" ]; then
+                printf '%s\n' "$reg_out"
+            fi
+        else
+            case "$reg_out" in
+                *"unexpected argument"*)
+                    if [ ! -f "${HOME:-}/.local/share/freenet/.url-handler-opt-out" ] \
+                        && { [ -z "${XDG_DATA_HOME:-}" ] || [ ! -f "$XDG_DATA_HOME/freenet/.url-handler-opt-out" ]; }; then
+                        "$bin" service url-handler register || true
+                    fi
+                    ;;
+                *"unrecognized subcommand"*)
+                    ;;
+                *)
+                    ;;
+            esac
+        fi
     fi
 }
 
@@ -978,11 +1020,11 @@ setup_service() {
                 return
             fi
             info "Setting up a system service (requires sudo)..."
-            if sudo "$bin" service install --system; then
+            if sudo -- "$bin" service install --system; then
                 register_linux_url_handler "$bin"
                 start_action=$(decide_linux_service_start_action "$had_system_unit" "$system_was_active")
                 apply_linux_service_start "system" "$bin" "$start_action"
-            elif has_system_unit; then
+            elif [ "$had_system_unit" = "1" ]; then
                 # We picked "system" to REFRESH an existing system unit, but the
                 # sudo refresh failed (e.g. no passwordless sudo in a scripted
                 # rerun). Do NOT fall back to a user service - that would leave
@@ -1030,17 +1072,24 @@ setup_service() {
 # Print the post-install success blurb when the service is installed but not started.
 #   $1 = "system" or "user"
 #   $2 = absolute path to the installed freenet binary
+#   $3 = action verb ("start" or "restart", optional, defaults to "start")
 # The system start command uses the ABSOLUTE binary path: it runs under sudo,
 # whose secure_path typically excludes ~/.local/bin, so a bare `sudo freenet`
 # would fail with "command not found".
 print_service_success() {
     bin=$2
+    verb=${3:-start}
+    if [ "$verb" = "restart" ]; then
+        verb_cap="Restart"
+    else
+        verb_cap="Start"
+    fi
     echo ""
     if [ "$1" = "system" ]; then
-        success "System service installed! Start it with: sudo $bin service start --system"
-        echo "  (equivalently: sudo systemctl start freenet)"
+        success "System service installed! $verb_cap it with: sudo $bin service $verb --system"
+        echo "  (equivalently: sudo systemctl $verb freenet)"
     else
-        success "Service installed! Start it with: freenet service start"
+        success "Service installed! $verb_cap it with: freenet service $verb"
     fi
     echo "  Once running, open http://127.0.0.1:7509/ to view your Freenet dashboard."
 }
@@ -1069,8 +1118,8 @@ print_service_running() {
 }
 
 # Start or restart the Linux systemd service after `service install` succeeds,
-# falling back to manual start instructions if systemd cannot start the unit
-# (e.g. inside a container without PID 1 systemd). Never fails the install.
+# falling back to manual start/restart instructions if systemd cannot start the
+# unit (e.g. inside a container without PID 1 systemd). Never fails the install.
 #   $1 = "system" or "user"
 #   $2 = absolute path to the installed freenet binary
 #   $3 = start action ("start", "restart", or "none")
@@ -1080,7 +1129,7 @@ apply_linux_service_start() {
     start_action=$3
 
     if [ "$start_action" = "none" ]; then
-        print_service_success "$svc_mode" "$bin"
+        print_service_success "$svc_mode" "$bin" "start"
         return 0
     fi
 
@@ -1098,13 +1147,13 @@ apply_linux_service_start() {
                 return 0
             fi
         else
-            if sudo "$bin" service "$start_action" --system; then
+            if sudo -- "$bin" service "$start_action" --system; then
                 print_service_running "system" "$start_action"
                 return 0
             fi
         fi
         warn "Could not $start_action the system service automatically."
-        print_service_success "system" "$bin"
+        print_service_success "system" "$bin" "$start_action"
     else
         info "$verb Freenet user service..."
         if "$bin" service "$start_action"; then
@@ -1112,7 +1161,7 @@ apply_linux_service_start() {
             return 0
         fi
         warn "Could not $start_action the user service automatically."
-        print_service_success "user" "$bin"
+        print_service_success "user" "$bin" "$start_action"
     fi
 }
 

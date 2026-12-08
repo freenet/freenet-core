@@ -88,6 +88,18 @@ function Resolve-VersionFromReleaseUrl {
     return $null
 }
 
+# Ensure TLS 1.2 is enabled on older PowerShell 5.1 (.NET Framework) hosts
+# without overriding SystemDefault (0) on modern runtimes that support TLS 1.3.
+function Enable-Tls12IfLegacy {
+    try {
+        if ([int][System.Net.ServicePointManager]::SecurityProtocol -ne 0) {
+            [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.ServicePointManager]::SecurityProtocol -bor [System.Net.SecurityProtocolType]::Tls12
+        }
+    } catch {
+        # Best-effort on runtimes where ServicePointManager is obsolete/restricted.
+    }
+}
+
 # Resolve the latest Freenet release version via GitHub's web redirect first
 # (avoids unauthenticated api.github.com 60 req/hr IP rate limits), falling
 # back to the REST API if redirect resolution fails.
@@ -97,11 +109,7 @@ function Get-LatestFreenetVersion {
         [string]$ApiUrl = "https://api.github.com/repos/freenet/freenet-core/releases/latest"
     )
 
-    try {
-        [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.ServicePointManager]::SecurityProtocol -bor [System.Net.SecurityProtocolType]::Tls12
-    } catch {
-        # Best-effort on runtimes where ServicePointManager is obsolete/restricted.
-    }
+    Enable-Tls12IfLegacy
 
     try {
         $req = [System.Net.HttpWebRequest]::Create($LatestUrl)
@@ -112,9 +120,12 @@ function Get-LatestFreenetVersion {
         $resp = $req.GetResponse()
         try {
             $location = $resp.Headers["Location"]
-            $parsed = Resolve-VersionFromReleaseUrl -Url $location
-            if ($parsed) {
-                return (Resolve-ValidatedVersion -RawVersion $parsed)
+            if (-not [string]::IsNullOrWhiteSpace($location)) {
+                $resolvedUrl = ([System.Uri]::new([System.Uri]$LatestUrl, $location)).AbsoluteUri
+                $parsed = Resolve-VersionFromReleaseUrl -Url $resolvedUrl
+                if ($parsed) {
+                    return (Resolve-ValidatedVersion -RawVersion $parsed)
+                }
             }
         } finally {
             $resp.Close()
@@ -321,6 +332,7 @@ if ($PSVersionTable.PSVersion.Major -lt 5) {
 
 # -- Version resolution -----------------------------------------------
 
+Enable-Tls12IfLegacy
 $target = "x86_64-pc-windows-msvc"
 
 if ($env:FREENET_VERSION) {
