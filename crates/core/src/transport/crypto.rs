@@ -345,8 +345,12 @@ impl TransportSecretKey {
             .copy_from_slice(&data[PACKET_TYPE_SIZE..PACKET_TYPE_SIZE + X25519_PUBLIC_KEY_SIZE]);
         let ephemeral_public = PublicKey::from(ephemeral_bytes);
 
-        // Compute shared secret
+        // Compute shared secret, refusing an all-zero result (RFC 7748
+        // section 6.1), as the QUIC key exchange does (quic/hybrid_kx.rs).
         let shared_secret = self.0.diffie_hellman(&ephemeral_public);
+        if !shared_secret.was_contributory() {
+            return Err(DecryptionError::DecryptionFailed);
+        }
 
         // Use shared secret as ChaCha20Poly1305 key
         let cipher = ChaCha20Poly1305::new(shared_secret.as_bytes().into());
@@ -748,6 +752,81 @@ mod packet_type_tests {
                 "Decrypted data should match for size {}",
                 size
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod contributory_tests {
+    use super::*;
+
+    /// Small-order Curve25519 u-coordinates (RFC 7748 section 6.1): with any
+    /// of these as the ephemeral key, X25519 yields the all-zero shared secret.
+    /// The last two set the high bit, which X25519 ignores.
+    const SMALL_ORDER_POINTS: [[u8; 32]; 9] = {
+        let mut p = [[0u8; 32]; 9];
+        // 0
+        // 1
+        p[1][0] = 1;
+        // order 8
+        p[2] = [
+            0xe0, 0xeb, 0x7a, 0x7c, 0x3b, 0x41, 0xb8, 0xae, 0x16, 0x56, 0xe3, 0xfa, 0xf1, 0x9f,
+            0xc4, 0x6a, 0xda, 0x09, 0x8d, 0xeb, 0x9c, 0x32, 0xb1, 0xfd, 0x86, 0x62, 0x05, 0x16,
+            0x5f, 0x49, 0xb8, 0x00,
+        ];
+        p[3] = [
+            0x5f, 0x9c, 0x95, 0xbc, 0xa3, 0x50, 0x8c, 0x24, 0xb1, 0xd0, 0xb1, 0x55, 0x9c, 0x83,
+            0xef, 0x5b, 0x04, 0x44, 0x5c, 0xc4, 0x58, 0x1c, 0x8e, 0x86, 0xd8, 0x22, 0x4e, 0xdd,
+            0xd0, 0x9f, 0x11, 0x57,
+        ];
+        // p - 1, p, p + 1
+        let mut i = 0;
+        while i < 3 {
+            let mut v = [0xffu8; 32];
+            v[0] = 0xec + i as u8;
+            v[31] = 0x7f;
+            p[4 + i] = v;
+            i += 1;
+        }
+        // 0 and 1 with the high bit set
+        p[7][31] = 0x80;
+        p[8][0] = 1;
+        p[8][31] = 0x80;
+        p
+    };
+
+    /// An intro whose ephemeral key is `point`, sealed under the all-zero key
+    /// that a small-order point produces.
+    fn intro_sealed_under_zero_key(point: &[u8; 32], payload: &[u8]) -> Vec<u8> {
+        let cipher = ChaCha20Poly1305::new(&[0u8; 32].into());
+        let ciphertext = cipher
+            .encrypt(&Nonce::default(), payload)
+            .expect("encryption");
+        let mut packet = vec![PACKET_TYPE_INTRO];
+        packet.extend_from_slice(point);
+        packet.extend_from_slice(&ciphertext);
+        packet
+    }
+
+    #[test]
+    fn an_intro_with_a_small_order_ephemeral_key_is_refused() {
+        let keypair = TransportKeypair::new();
+        for (i, point) in SMALL_ORDER_POINTS.iter().enumerate() {
+            let packet = intro_sealed_under_zero_key(point, b"intro payload");
+            assert_eq!(
+                keypair.secret.decrypt(&packet),
+                Err(DecryptionError::DecryptionFailed),
+                "small-order point {i} must not yield a usable shared secret"
+            );
+        }
+    }
+
+    #[test]
+    fn an_intro_from_an_honest_ephemeral_key_still_decrypts() {
+        let keypair = TransportKeypair::new();
+        for _ in 0..64 {
+            let packet = keypair.public.encrypt(b"intro payload");
+            assert_eq!(keypair.secret.decrypt(&packet).unwrap(), b"intro payload");
         }
     }
 }
