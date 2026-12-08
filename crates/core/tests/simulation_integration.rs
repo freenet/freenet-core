@@ -12230,7 +12230,10 @@ fn test_bootstrap_acceptance_no_dead_zone() {
         for log in logs.iter() {
             if let Some(count) = log.kind.connect_peer_connection_count() {
                 peers_seen.insert(log.peer_id.clone());
-                if log.tx.created_at_ms() <= checkpoint_at_ms {
+                // Exclude Transaction::NULL (`created_at_ms() == 0`), which
+                // would otherwise pass `<= checkpoint_at_ms` for late tx-less
+                // ring additions (#6707).
+                if log.tx.created_at_ms() > 0 && log.tx.created_at_ms() <= checkpoint_at_ms {
                     let entry = max_count_by_peer.entry(log.peer_id.clone()).or_insert(0);
                     *entry = (*entry).max(count);
                 }
@@ -30047,13 +30050,34 @@ fn test_connect_connected_not_emitted_when_acceptor_dial_fails() {
             "connect_connected must NOT be emitted for a partitioned peer that never connected; got {phantom_connected:?}"
         );
 
-        let real_connected = logs
-            .iter()
-            .filter(|log| log.kind.is_connect_connected())
-            .count();
+        let mut direct_p2p_with_tx = 0usize;
+        let mut gateway_connected = 0usize;
+        for log in logs.iter() {
+            if let Some((this, other)) = log.kind.connect_connected_addrs() {
+                assert_ne!(
+                    this, other,
+                    "connect_connected must never emit a self-edge ({this})"
+                );
+                let (is_gateway, elapsed_ms) = log
+                    .kind
+                    .connect_connected_meta()
+                    .expect("connect_connected must carry meta");
+                if is_gateway {
+                    gateway_connected += 1;
+                } else if partitioned_peers.contains(&this) && partitioned_peers.contains(&other) {
+                    if log.tx.created_at_ms() > 0 && elapsed_ms.is_some() {
+                        direct_p2p_with_tx += 1;
+                    }
+                }
+            }
+        }
         assert!(
-            real_connected > 0,
-            "real established ring connections must still emit connect_connected"
+            direct_p2p_with_tx > 0,
+            "direct P2P ring connections among reachable peers must emit connect_connected with a non-NULL CONNECT tx and elapsed_ms"
+        );
+        assert!(
+            gateway_connected > 0,
+            "gateway ring connections must emit connect_connected with ConnectionType::Gateway"
         );
     });
 }

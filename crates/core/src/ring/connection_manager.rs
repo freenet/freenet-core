@@ -208,6 +208,33 @@ pub(crate) fn nn_lattice_enabled() -> bool {
     }
 }
 
+/// Atomic outcome of [`ConnectionManager::add_connection_detailed`] (#6707).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RingAddOutcome {
+    /// Connection was rejected (e.g. own address or capacity cap).
+    Rejected,
+    /// Address was not in the ring; inserted as a new ring peer.
+    AddedNew,
+    /// Address was in the ring under a different public key; replaced with the
+    /// new peer identity.
+    ReplacedKey,
+    /// Address was already in the ring under the same public key (idempotent
+    /// re-add or location relocation).
+    UpdatedSamePeer,
+}
+
+impl RingAddOutcome {
+    pub(crate) fn is_added(self) -> bool {
+        !matches!(self, Self::Rejected)
+    }
+
+    /// True when the ring gained a new peer identity (`AddedNew` or
+    /// `ReplacedKey`), false for same-peer relocation/re-add or rejection.
+    pub(crate) fn is_new_peer(self) -> bool {
+        matches!(self, Self::AddedNew | Self::ReplacedKey)
+    }
+}
+
 /// Minimum CONFIGURED `max_connections` at which the nearest-neighbor ring
 /// lattice (mechanisms 1-4) activates. Below this floor the feature disables
 /// itself. Anchored to [`Ring::DEFAULT_MIN_CONNECTIONS`].
@@ -3141,6 +3168,20 @@ impl ConnectionManager {
         pub_key: TransportPublicKey,
         was_reserved: bool,
     ) -> bool {
+        self.add_connection_detailed(loc, addr, pub_key, was_reserved)
+            .is_added()
+    }
+
+    /// Add a connection to the ring topology, atomically reporting whether the
+    /// peer is newly added, replaced an existing entry under a different public
+    /// key at `addr`, updated/relocated the same peer, or was rejected (#6707).
+    pub(crate) fn add_connection_detailed(
+        &self,
+        loc: Location,
+        addr: SocketAddr,
+        pub_key: TransportPublicKey,
+        was_reserved: bool,
+    ) -> RingAddOutcome {
         tracing::info!(
             addr = %addr,
             peer_location = %loc,
@@ -3163,7 +3204,7 @@ impl ConnectionManager {
             if was_reserved {
                 self.pending_reservations.write().remove(&addr);
             }
-            return false;
+            return RingAddOutcome::Rejected;
         }
         if was_reserved {
             self.pending_reservations.write().remove(&addr);
@@ -3208,7 +3249,7 @@ impl ConnectionManager {
         // same addr would over-count, never under-count — a spurious retryable
         // reject at worst, never a ceiling breach; on the real over-cap lattice
         // path `was_reserved` is reliably true.)
-        let count_after = {
+        let (count_after, outcome) = {
             let mut cbl = self.connections_by_location.write();
 
             // Relocation removal FIRST, tracking whether an established entry was
@@ -3277,7 +3318,7 @@ impl ConnectionManager {
                     if was_reserved {
                         self.pending_reservations.write().remove(&addr);
                     }
-                    return false;
+                    return RingAddOutcome::Rejected;
                 }
             }
 
@@ -3286,14 +3327,20 @@ impl ConnectionManager {
             // idempotent re-add of the exact same (location, addr, pub_key)
             // peer (using exact `Location::cmp` to match BTreeMap / Distance),
             // while resetting age on a true ring relocation or peer key change.
-            if let Some((prev_loc, prev_conn)) = removed_established {
-                if prev_loc.cmp(&loc) == std::cmp::Ordering::Equal
-                    && prev_conn.location.pub_key() == conn.location.pub_key()
-                {
-                    conn.connected_at = prev_conn.connected_at;
-                    conn.bytes_at_connect = prev_conn.bytes_at_connect;
+            let outcome = match removed_established {
+                None => RingAddOutcome::AddedNew,
+                Some((prev_loc, prev_conn)) => {
+                    if prev_conn.location.pub_key() == conn.location.pub_key() {
+                        if prev_loc.cmp(&loc) == std::cmp::Ordering::Equal {
+                            conn.connected_at = prev_conn.connected_at;
+                            conn.bytes_at_connect = prev_conn.bytes_at_connect;
+                        }
+                        RingAddOutcome::UpdatedSamePeer
+                    } else {
+                        RingAddOutcome::ReplacedKey
+                    }
                 }
-            }
+            };
             cbl.entry(loc).or_default().push(conn);
 
             // Count AFTER the insert, still under the same write guard. Because the
@@ -3309,7 +3356,7 @@ impl ConnectionManager {
                  region was bypassed (e.g. a new add site that inserts without it)",
                 self.max_connections,
             );
-            count_after
+            (count_after, outcome)
         };
 
         // Verify the insertion actually persisted — detect silent state corruption.
@@ -3354,7 +3401,7 @@ impl ConnectionManager {
         // Initialize health tracking for the new peer.
         self.peer_health.lock().init_peer(addr);
 
-        true
+        outcome
     }
 
     fn prune_connection(&self, addr: SocketAddr, is_alive: bool) -> Option<Location> {

@@ -333,6 +333,7 @@ impl Harness {
                 transient,
                 &self.handshake,
                 IdentitySource::Dialled,
+                None,
             )
             .await
             .expect("handle_successful_connection");
@@ -1892,6 +1893,7 @@ fn zombie_sweep_reap_of_a_native_transport_closes_it_for_the_remote() {
                     true,
                     &h.handshake,
                     IdentitySource::Dialled,
+                    None,
                 )
                 .await
                 .expect("handle_successful_connection");
@@ -2631,6 +2633,7 @@ impl Harness {
                 false,
                 &self.handshake,
                 IdentitySource::Dialled,
+                None,
             )
             .await
             .expect("handle_successful_connection");
@@ -2656,6 +2659,7 @@ impl Harness {
                 true,
                 &self.handshake,
                 IdentitySource::Claimed,
+                None,
             )
             .await
             .expect("handle_successful_connection");
@@ -8011,6 +8015,7 @@ async fn handle_successful_connection_gateway_transient_promotion_consumes_reser
             true,
             &h_cap.handshake,
             IdentitySource::Dialled,
+            None,
         )
         .await
         .expect("handle_successful_connection at cap");

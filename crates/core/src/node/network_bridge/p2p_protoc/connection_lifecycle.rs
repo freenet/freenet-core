@@ -1467,6 +1467,7 @@ impl P2pConnManager {
                     is_transient,
                     handshake_commands,
                     IdentitySource::Claimed,
+                    transaction,
                 )
                 .await?;
             }
@@ -1727,6 +1728,7 @@ impl P2pConnManager {
                     transient,
                     handshake_commands,
                     source,
+                    Some(transaction),
                 )
                 .await?;
                 // The native dial connected while the UDP dial beside it is
@@ -2102,6 +2104,7 @@ impl P2pConnManager {
             false,
             handshake_commands,
             IdentitySource::Proven,
+            None,
         )
         .await?;
         let outcome = self.bind_identity(remote_addr, &key, IdentitySource::Proven, Some(false));
@@ -2665,6 +2668,7 @@ impl P2pConnManager {
         is_transient: bool,
         handshake_commands: &HandshakeCommandSender,
         source: IdentitySource,
+        origin_tx: Option<Transaction>,
     ) -> anyhow::Result<()> {
         let mut broadcast_ready: Option<bool> = None;
         let connection_manager = &self.bridge.op_manager.ring.connection_manager;
@@ -3099,14 +3103,22 @@ impl P2pConnManager {
                 // doc tells operators to build read far worse than reality.
                 // Gated on `added` for the same reason as the `handle_connect_peer`
                 // site.
+                let is_connect_tx = |t: &Transaction| {
+                    *t != *Transaction::NULL
+                        && t.transaction_type() == crate::message::TransactionType::Connect
+                };
+                let connect_tx = origin_tx
+                    .filter(is_connect_tx)
+                    .or_else(|| pending_txs.iter().copied().find(is_connect_tx));
                 let outcome = self
                     .bridge
                     .op_manager
                     .ring
-                    .add_connection_reporting(
+                    .add_connection_reporting_with_tx(
                         loc,
                         PeerId::new(peer.pub_key().clone(), peer_addr),
                         true,
+                        connect_tx,
                     )
                     .await;
                 if outcome.added {

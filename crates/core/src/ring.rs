@@ -1446,17 +1446,14 @@ impl Ring {
     /// (normalized for IPv4-mapped IPv6 addresses). Per-node and DST-safe.
     pub(crate) fn is_configured_gateway_addr(&self, addr: SocketAddr) -> bool {
         let norm = crate::transport::normalize_mapped_addr(addr);
-        self.op_manager
-            .read()
-            .as_ref()
-            .and_then(|weak| weak.upgrade())
-            .is_some_and(|om| {
-                om.configured_gateways.iter().any(|gw| {
-                    gw.socket_addr()
-                        .map(crate::transport::normalize_mapped_addr)
-                        == Some(norm)
-                })
+        let om = self.op_manager.read().as_ref().and_then(Weak::upgrade);
+        om.is_some_and(|om| {
+            om.configured_gateways.iter().any(|gw| {
+                gw.socket_addr()
+                    .map(crate::transport::normalize_mapped_addr)
+                    == Some(norm)
             })
+        })
     }
 
     /// Check if a contract-directed CONNECT is currently in backoff.
@@ -2385,8 +2382,10 @@ impl Ring {
             }
 
             // Connect-event emission counters (firehose-retirement precursor).
-            // Additive aggregate for a future net-negative retirement of the
-            // per-event `connect_connected` / `connect_rejected` firehose.
+            // Since #6707, `connect_connected` (`connect_accepts_emitted`)
+            // counts established ring additions rather than ConnectMsg::Response
+            // messages, so `connect_accepts_emitted` drops across that release
+            // boundary.
             if let Some((accepts, rejects)) = crate::node::network_status::connect_emit_counts() {
                 snapshot.connect_accepts_emitted = Some(accepts);
                 snapshot.connect_rejects_emitted = Some(rejects);
@@ -4407,11 +4406,10 @@ impl Ring {
 
         let addr = peer.socket_addr();
         let pub_key = peer.pub_key().clone();
-        let was_in_ring = self.connection_manager.is_in_ring(addr);
-        let added = self
-            .connection_manager
-            .add_connection(loc, addr, pub_key, was_reserved);
-        if !added {
+        let add_result =
+            self.connection_manager
+                .add_connection_detailed(loc, addr, pub_key, was_reserved);
+        if !add_result.is_added() {
             tracing::warn!(
                 peer = %peer,
                 peer_location = %loc,
@@ -4432,12 +4430,19 @@ impl Ring {
         }
         // #6707: emit ConnectEvent::Connected here once the transport
         // connection is actually established and added to the ring (not on
-        // ConnectMsg::Response before dialing). Skip when `was_in_ring` so
-        // relocations/re-adds of an existing ring peer do not emit duplicates.
-        if !was_in_ring {
-            let event_tx = tx.unwrap_or(*Transaction::NULL);
+        // ConnectMsg::Response before dialing). Emitted on `AddedNew` and
+        // `ReplacedKey` (atomic under `connections_by_location`), skipped on
+        // `UpdatedSamePeer` so relocations/re-adds do not duplicate.
+        // Only CONNECT transactions are attached: non-CONNECT dials (e.g.
+        // `RingPeerNoTransport` for GET/PUT/UPDATE/SUBSCRIBE) must not carry
+        // that operation's tx_id into `connect_connected`.
+        if add_result.is_new_peer() {
+            let connect_tx = tx.filter(|t| {
+                *t != *Transaction::NULL
+                    && t.transaction_type() == crate::message::TransactionType::Connect
+            });
             if let Some(event) =
-                crate::tracing::NetEventLog::connected(&event_tx, self, &peer, tx.is_some())
+                crate::tracing::NetEventLog::connected(connect_tx.as_ref(), self, &peer)
             {
                 self.register_events(either::Either::Left(event)).await;
             }

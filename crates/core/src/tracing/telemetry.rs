@@ -1269,9 +1269,10 @@ impl NetEventRegister for TelemetryReporter {
                 }
                 // Aggregate connect-emission counts onto the periodic
                 // RouterSnapshot (`connect_accepts_emitted`/`_rejects_emitted`).
-                // This is the exact point the per-event `connect_connected` /
-                // `connect_rejected` firehose (~92k events / 18 min) is emitted
-                // to the collector.
+                // Since #6707, `connect_connected` is emitted once per newly
+                // established ring connection (not on ConnectMsg::Response
+                // messages before dialing), so `connect_accepts_emitted` drops
+                // across that release boundary to reflect real ring additions.
                 //
                 // TODO(follow-up): retire per-event connect_rejected/
                 // connect_connected once the dashboard reads the snapshot
