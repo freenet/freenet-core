@@ -79,6 +79,18 @@ pub(crate) enum UnadmittedCause {
     EvictedDuringRegistration,
 }
 
+impl UnadmittedCause {
+    /// Position in the per-cause counter arrays: `[lane overload, cannot
+    /// host, evicted during registration]`.
+    pub(crate) const fn index(self) -> usize {
+        match self {
+            Self::LaneOverload => 0,
+            Self::CannotHost => 1,
+            Self::EvictedDuringRegistration => 2,
+        }
+    }
+}
+
 /// Result of [`finalize_host_subscribe`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum HostFormation {
@@ -1429,7 +1441,15 @@ async fn ensure_subscribed_contract_hosted(
         Ok(crate::contract::ContractHandlerEvent::GetResponse {
             response: Err(err), ..
         }) => err.is_contract_queue_full(),
-        Err(_) | Ok(_) => false,
+        // Every other failure is not overload: the stored state and code
+        // check below decides what it means.
+        Err(
+            crate::contract::ContractError::ChannelDropped(_)
+            | crate::contract::ContractError::IOError(_)
+            | crate::contract::ContractError::FatalExecutorError { .. }
+            | crate::contract::ContractError::DebugWasmRejected { .. },
+        ) => false,
+        Ok(_) => false,
     };
     if overloaded {
         return Err(UnadmittedCause::LaneOverload);

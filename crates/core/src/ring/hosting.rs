@@ -3192,7 +3192,7 @@ impl HostingManager {
         &self,
         cause: crate::operations::subscribe::UnadmittedCause,
     ) {
-        self.subscribe_unadmitted[cause as usize].fetch_add(1, Ordering::Relaxed);
+        self.subscribe_unadmitted[cause.index()].fetch_add(1, Ordering::Relaxed);
     }
 
     /// Monotonic counts of such SUBSCRIBEs: `[lane overload, cannot host,
@@ -8094,6 +8094,128 @@ mod tests {
     // =========================================================================
     // Downstream Subscriber Limit Tests
     // =========================================================================
+
+    fn hosted_manager_with_clock(
+        seed: u8,
+    ) -> (
+        HostingManager,
+        crate::util::time_source::SharedMockTimeSource,
+        ContractKey,
+    ) {
+        let clock = crate::util::time_source::SharedMockTimeSource::new();
+        let manager = HostingManager::with_time_source(
+            DEFAULT_HOSTING_BUDGET_BYTES,
+            std::sync::Arc::new(clock.clone()),
+        );
+        let contract = make_contract_key(seed);
+        manager.record_contract_access(contract, 100, AccessType::Get, HostingCause::Other);
+        (manager, clock, contract)
+    }
+
+    /// The hosted-only insert registers nothing for a contract that is not in
+    /// the hosting cache.
+    #[test]
+    fn add_downstream_subscriber_if_hosted_refuses_an_unhosted_contract() {
+        let manager = HostingManager::new(DEFAULT_HOSTING_BUDGET_BYTES);
+        let contract = make_contract_key(70);
+        assert!(
+            manager
+                .add_downstream_subscriber_if_hosted(&contract, make_peer_key(1))
+                .is_none()
+        );
+        assert!(!manager.has_downstream_subscribers(&contract));
+    }
+
+    /// A renewal of a tracked peer returns `Renewal` and refreshes its lease.
+    #[test]
+    fn add_downstream_subscriber_if_hosted_renewal_refreshes_the_lease() {
+        let (manager, clock, contract) = hosted_manager_with_clock(71);
+        let peer = make_peer_key(2);
+        assert_eq!(
+            manager.add_downstream_subscriber_if_hosted(&contract, peer.clone()),
+            Some(AddSubscriberOutcome::NewAdd)
+        );
+        let first = manager.downstream_subscribers.get(&contract).unwrap()[&peer];
+        clock.advance_time(Duration::from_secs(60));
+        assert_eq!(
+            manager.add_downstream_subscriber_if_hosted(&contract, peer.clone()),
+            Some(AddSubscriberOutcome::Renewal)
+        );
+        let second = manager.downstream_subscribers.get(&contract).unwrap()[&peer];
+        assert!(second > first, "the renewal must refresh the lease");
+        assert_eq!(
+            manager.downstream_subscribers.get(&contract).unwrap().len(),
+            1
+        );
+    }
+
+    /// At the per-contract cap a new peer is rejected, while an already
+    /// tracked peer still renews.
+    #[test]
+    fn add_downstream_subscriber_if_hosted_enforces_the_cap() {
+        let (manager, _clock, contract) = hosted_manager_with_clock(72);
+        let peer_for = |i: usize| {
+            PeerKey(crate::transport::TransportPublicKey::from_bytes({
+                let mut bytes = [0u8; 32];
+                bytes[0] = (i & 0xFF) as u8;
+                bytes[1] = ((i >> 8) & 0xFF) as u8;
+                bytes
+            }))
+        };
+        for i in 0..MAX_DOWNSTREAM_SUBSCRIBERS_PER_CONTRACT {
+            assert_eq!(
+                manager.add_downstream_subscriber_if_hosted(&contract, peer_for(i)),
+                Some(AddSubscriberOutcome::NewAdd),
+                "peer {i} is within the cap"
+            );
+        }
+        assert_eq!(
+            manager.add_downstream_subscriber_if_hosted(
+                &contract,
+                peer_for(MAX_DOWNSTREAM_SUBSCRIBERS_PER_CONTRACT)
+            ),
+            Some(AddSubscriberOutcome::Rejected)
+        );
+        assert_eq!(
+            manager.downstream_subscribers.get(&contract).unwrap().len(),
+            MAX_DOWNSTREAM_SUBSCRIBERS_PER_CONTRACT
+        );
+        assert_eq!(
+            manager.add_downstream_subscriber_if_hosted(&contract, peer_for(0)),
+            Some(AddSubscriberOutcome::Renewal),
+            "a tracked peer still renews at the cap"
+        );
+    }
+
+    /// A new subscriber clears the abandonment marker; a renewal does not
+    /// need to.
+    #[test]
+    fn add_downstream_subscriber_if_hosted_new_add_clears_abandonment() {
+        let (manager, _clock, contract) = hosted_manager_with_clock(73);
+        let first = make_peer_key(3);
+        manager.add_downstream_subscriber_if_hosted(&contract, first.clone());
+        assert!(manager.remove_downstream_subscriber(&contract, &first));
+        assert!(
+            manager
+                .hosted_entry_for_test(&contract)
+                .expect("hosted")
+                .abandoned_at
+                .is_some(),
+            "precondition: losing the last subscriber records abandonment"
+        );
+        assert_eq!(
+            manager.add_downstream_subscriber_if_hosted(&contract, make_peer_key(4)),
+            Some(AddSubscriberOutcome::NewAdd)
+        );
+        assert!(
+            manager
+                .hosted_entry_for_test(&contract)
+                .expect("hosted")
+                .abandoned_at
+                .is_none(),
+            "a new subscriber re-enters active subscription"
+        );
+    }
 
     #[test]
     fn test_downstream_subscriber_limit_enforced() {

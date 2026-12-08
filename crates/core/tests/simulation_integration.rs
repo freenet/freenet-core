@@ -25910,12 +25910,15 @@ fn test_quic_native_broken_acceptor_is_rescued_and_others_stay_native() {
 /// second: at least one must reach three rescues, and at least one must
 /// decide native after its second rescue, so a rule that demotes a node on its
 /// second rescue fails here. Measured in the `simulation_tests,testing`
-/// build, at 7b1df67b0 under this test's network name: 0114 node 7 made 4 rescues and 5 native decisions; 0103 node 4,
-/// 0107 node 3 and 0108 node 2 made 3, with 2, 1 and 1 native decisions after
-/// the second.
+/// build, under this test's network name, re-swept for the subscribe
+/// admission change (seeds 0x0059_40A5_0100..=0x0117 x nodes 2..=9, 192 runs;
+/// the timing change moved the earlier pairs): 12 runs made 3 rescues, five of
+/// them with a native decision after the second. 0102 node 5, 010D node 3 and
+/// 0110 node 8 made 3 rescues with 1 native decision after the second; 0100
+/// node 7 made 3 with none.
 ///
 /// What this does NOT cover: a native decision after the third rescue (none
-/// of 384 swept runs had one: the mesh has settled by then), so a "demote on
+/// of the swept runs had one: the mesh has settled by then), so a "demote on
 /// the third rescue" rule passes here. `rescues_in_either_role_never_turn_
 /// native_off` (connection lifecycle) covers that at the state level: ten
 /// rescues with distinct peers per round, as acceptor, as joiner, from a
@@ -25923,10 +25926,10 @@ fn test_quic_native_broken_acceptor_is_rescued_and_others_stay_native() {
 #[test_log::test]
 fn test_quic_native_broken_acceptor_keeps_deciding_native() {
     const PINNED: [(u64, usize); 4] = [
-        (0x0059_40A5_0114, 7),
-        (0x0059_40A5_0103, 4),
-        (0x0059_40A5_0107, 3),
-        (0x0059_40A5_0108, 2),
+        (0x0059_40A5_0102, 5),
+        (0x0059_40A5_010D, 3),
+        (0x0059_40A5_0110, 8),
+        (0x0059_40A5_0100, 7),
     ];
     let runs = broken_acceptor_runs("native-broken-acceptor-pinned", PINNED);
     let rescues: Vec<usize> = runs.iter().map(|r| r.rescues).collect();
