@@ -42,6 +42,8 @@ use crate::util::backoff::{ExponentialBackoff, TrackedBackoff};
 use crate::util::time_source::{DynTimeSource, InstantTimeSrc, TimeSource};
 #[cfg(test)]
 pub(crate) use cache::DEFAULT_FANOUT_BANDWIDTH_CEILING_BYTES_PER_SEC;
+#[cfg(test)]
+pub(crate) use cache::DESKTOP_DEFAULT_MAX_HOSTING_DISK_BYTES;
 /// Fixed per-entry resident charge; re-exported for the `Ring` wiring tests (#5647).
 #[cfg(test)]
 pub(crate) use cache::HOSTED_ENTRY_BYTES;
@@ -66,8 +68,7 @@ pub(crate) use cache::{
 };
 pub(crate) use cache::{
     DEFAULT_HOSTING_DISK_PCT, DEFAULT_MAX_HOSTING_DISK_BYTES, DEFAULT_RESIDENT_OVERHEAD_MEM_SHARE,
-    DESKTOP_DEFAULT_MAX_HOSTING_DISK_BYTES, LEGACY_DEFAULT_MAX_HOSTING_DISK_BYTES,
-    default_max_hosting_disk_bytes_for_profile,
+    LEGACY_DEFAULT_MAX_HOSTING_DISK_BYTES, default_max_hosting_disk_bytes_for_profile,
 };
 pub(crate) use cache::{GENUINE_ACCESS_RECENCY_BUCKETS, READ_COUNT_HIST_BUCKETS};
 use cache::{HostingCache, HostingCacheStats, ReasonRow};

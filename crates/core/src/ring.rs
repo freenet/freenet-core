@@ -169,10 +169,13 @@ pub use hosting::{AdmissionPolicy, DemandOrigin};
 /// `hosting-disk-pct` / `max-hosting-disk` defaults from these so the operator-
 /// facing defaults and the in-code sizing math share one source of truth.
 pub(crate) use hosting::{
-    DEFAULT_HOSTING_DISK_PCT, DEFAULT_MAX_HOSTING_DISK_BYTES, DEFAULT_RESIDENT_OVERHEAD_MEM_SHARE,
-    DESKTOP_DEFAULT_MAX_HOSTING_DISK_BYTES, LEGACY_DEFAULT_MAX_HOSTING_DISK_BYTES,
-    default_max_hosting_disk_bytes_for_profile,
+    DEFAULT_HOSTING_DISK_PCT, DEFAULT_RESIDENT_OVERHEAD_MEM_SHARE,
+    LEGACY_DEFAULT_MAX_HOSTING_DISK_BYTES, default_max_hosting_disk_bytes_for_profile,
 };
+/// The per-profile values behind [`default_max_hosting_disk_bytes_for_profile`],
+/// named by `config` tests.
+#[cfg(test)]
+pub(crate) use hosting::{DEFAULT_MAX_HOSTING_DISK_BYTES, DESKTOP_DEFAULT_MAX_HOSTING_DISK_BYTES};
 /// Widths of the two hosted-set demand-signal histograms carried on the router
 /// snapshot, re-exported so `router` sizes its wire arrays from the same
 /// definition the bucketing code uses.

@@ -1296,7 +1296,7 @@ impl ConfigArgs {
             // operator overrides smaller than `max_hosting_disk` still persist across
             // flagless restarts.
             if cfg.max_hosting_storage != crate::ring::LEGACY_FLAT_HOSTING_BUDGET_BYTES
-                && !is_default_hosting_budget(&cfg.max_hosting_storage)
+                && cfg.max_hosting_storage != default_max_hosting_storage()
                 && cfg.max_hosting_storage != cfg.max_hosting_disk
             {
                 self.max_hosting_storage
@@ -1305,30 +1305,13 @@ impl ConfigArgs {
             // #4683 disk-budget sizing knobs — persisted, so merge them back from
             // the file (the #3890/#4275 silent-revert class).
             self.hosting_disk_pct.get_or_insert(cfg.hosting_disk_pct);
-            // `max-hosting-disk` IS always written to config.toml, so every node
-            // that ran 0.2.173 or earlier carries the old 32 GiB default there.
-            // Treat a persisted value that is merely some profile's auto-default
-            // as unset, so build() re-derives it for the node's EFFECTIVE
-            // profile: an upgrading desktop peer moves to the 5 GiB desktop
-            // default, and a desktop peer promoted to a gateway or hosted server
-            // does not stay pinned at the desktop 5 GiB. CLI/env values are
-            // parsed into `self` before this merge, so they still win. Accepted
-            // edge (same trade-off as the module-cache sentinel below): an
-            // operator who wrote exactly 34359738368 (32 GiB) into the file of a
-            // desktop peer is indistinguishable from an upgrading one and gets
-            // the desktop default; any other value is kept. The release notes
-            // say so.
-            let persisted_disk_profile =
-                MemoryProfile::from_roles(cfg.is_gateway, cfg.ws_api.hosted_mode);
-            let effective_disk_profile = MemoryProfile::from_roles(
-                self.network_api.is_gateway,
-                self.ws_api.hosted_mode.unwrap_or(false),
-            );
-            if !is_auto_default_max_hosting_disk(
-                cfg.max_hosting_disk,
-                persisted_disk_profile,
-                effective_disk_profile,
-            ) {
+            // Merged only when the file sets it: an absent key deserializes to
+            // the serde default (the old 32 GiB), which is not this node's
+            // default on a desktop peer (`resolved_defaults`). A legacy file's
+            // old 32 GiB on a desktop peer was already read as unset
+            // (`STALE_DEFAULTS`), as was any value equal to the node's own
+            // default in a file below `PRESENCE_CONFIG_FORMAT`.
+            if file_meta.values.contains_key("max-hosting-disk") {
                 self.max_hosting_disk.get_or_insert(cfg.max_hosting_disk);
             }
             self.hosting_mem_share.get_or_insert(cfg.hosting_mem_share);
@@ -2325,9 +2308,8 @@ pub struct Config {
     pub hosting_disk_pct: f64,
     /// Hard upper clamp in bytes for the aggregate disk budget (#4683, #6636).
     /// Default 5 GiB on a desktop peer, 32 GiB on a gateway or hosted server.
-    /// Persisted so an operator override survives restart; a persisted value
-    /// equal to a profile's auto-default is re-derived on the next build (see
-    /// `is_auto_default_max_hosting_disk`).
+    /// Written only when chosen (`PRESENCE_CONFIG_FORMAT`); a released file's
+    /// old 32 GiB default on a desktop peer reads as unset (`STALE_DEFAULTS`).
     #[serde(default = "default_max_hosting_disk", rename = "max-hosting-disk")]
     pub max_hosting_disk: u64,
     /// Deprecated no-op retained for 2 releases while `--hosting-mem-share` is
@@ -2901,34 +2883,13 @@ fn default_hosting_disk_pct() -> f64 {
 }
 
 /// Serde fallback for a `config.toml` with no `max-hosting-disk` key: the
-/// pre-0.2.174 default every node used, [`crate::ring::LEGACY_DEFAULT_MAX_HOSTING_DISK_BYTES`]
-/// (32 GiB). `ConfigArgs::build` treats it as unset and re-derives the default
-/// for the node's profile (see [`is_auto_default_max_hosting_disk`]).
+/// 32 GiB default of every release through 0.2.174
+/// ([`crate::ring::LEGACY_DEFAULT_MAX_HOSTING_DISK_BYTES`]). It is not this
+/// node's default on a desktop peer: `ConfigArgs::build` merges the key only
+/// when the file sets it, and [`resolved_defaults`] names the per-profile
+/// default.
 fn default_max_hosting_disk() -> u64 {
     crate::ring::LEGACY_DEFAULT_MAX_HOSTING_DISK_BYTES
-}
-
-/// True when a `max-hosting-disk` value read from `config.toml` is an
-/// auto-written default rather than an operator choice, so the file merge in
-/// `ConfigArgs::build` must leave it unset and let the node's effective profile
-/// pick the default:
-///
-/// 1. On a node that is a desktop peer NOW, the pre-0.2.174 32 GiB default that
-///    every node persisted (an upgrading desktop peer). A server keeps it, and
-///    it is the server default anyway.
-/// 2. Whatever profile's default the file was written under, when the node's
-///    role has changed since (a desktop peer promoted to gateway or hosted
-///    server must not stay at the desktop 5 GiB, nor a demoted server at 32 GiB).
-fn is_auto_default_max_hosting_disk(
-    persisted: u64,
-    persisted_profile: MemoryProfile,
-    effective_profile: MemoryProfile,
-) -> bool {
-    (effective_profile == MemoryProfile::Desktop
-        && persisted == crate::ring::LEGACY_DEFAULT_MAX_HOSTING_DISK_BYTES)
-        || (persisted_profile != effective_profile
-            && persisted
-                == crate::ring::default_max_hosting_disk_bytes_for_profile(persisted_profile))
 }
 
 /// Default fraction of the node's memory limit that hosted contracts may hold
@@ -2940,13 +2901,10 @@ fn default_hosting_mem_share() -> f64 {
 }
 
 /// `skip_serializing_if` predicate for [`Config::max_hosting_storage`]: true
-/// when the resolved value equals either profile's default disk cap (5 GiB
-/// desktop, 32 GiB server), so the auto-derived value is omitted from
-/// `config.toml` and restarts follow `max-hosting-disk`. Also used by the file
-/// merge to ignore such a value if an older release wrote one.
+/// when the resolved value equals the default 32 GiB cap so it is omitted from
+/// `config.toml`.
 fn is_default_hosting_budget(v: &u64) -> bool {
-    *v == crate::ring::DEFAULT_MAX_HOSTING_DISK_BYTES
-        || *v == crate::ring::DESKTOP_DEFAULT_MAX_HOSTING_DISK_BYTES
+    *v == default_max_hosting_storage()
 }
 
 /// Default per-user secret-storage quota (4 MiB). Resolves to
@@ -3097,14 +3055,34 @@ struct StaleDefault {
 /// before [`PRESENCE_CONFIG_FORMAT`] wrote adds an entry here, keyed on
 /// `ctx.format < PRESENCE_CONFIG_FORMAT`; a default changed later needs none,
 /// because no file of a later format holds it unless someone chose it.
-const STALE_DEFAULTS: &[StaleDefault] = &[StaleDefault {
-    // See `file_compile_isolation`.
-    key: "compile-isolation",
-    matches: |value, _table, ctx| {
-        value.as_str() == Some("off")
-            && file_compile_isolation(Some(CompileIsolationMode::Off), ctx.format, CONFIG_FORMAT).1
+const STALE_DEFAULTS: &[StaleDefault] = &[
+    StaleDefault {
+        // See `file_compile_isolation`.
+        key: "compile-isolation",
+        matches: |value, _table, ctx| {
+            value.as_str() == Some("off")
+                && file_compile_isolation(
+                    Some(CompileIsolationMode::Off),
+                    ctx.format,
+                    CONFIG_FORMAT,
+                )
+                .1
+        },
     },
-}];
+    StaleDefault {
+        // Every release before `PRESENCE_CONFIG_FORMAT` wrote the 32 GiB
+        // default into every file; a desktop peer's default is now 5 GiB.
+        // Gateways and hosted servers keep 32 GiB, which `resolved_defaults`
+        // already reads as their default.
+        key: "max-hosting-disk",
+        matches: |value, _table, ctx| {
+            ctx.format < PRESENCE_CONFIG_FORMAT
+                && ctx.effective_profile == MemoryProfile::Desktop
+                && value.as_integer()
+                    == i64::try_from(crate::ring::LEGACY_DEFAULT_MAX_HOSTING_DISK_BYTES).ok()
+        },
+    },
+];
 
 /// The keys a `config.toml` table reads as unset, so the node takes the
 /// current default for them (#6675).
@@ -3292,6 +3270,9 @@ fn resolved_defaults(
             crate::wasm_runtime::default_module_cache_budget_bytes_for_profile(
                 ctx.effective_profile,
             ) as u64,
+        )]),
+        "max-hosting-disk" => Some(vec![int(
+            crate::ring::default_max_hosting_disk_bytes_for_profile(ctx.effective_profile),
         )]),
         // `build` defaults `max-hosting-storage` to `max-hosting-disk`.
         "max-hosting-storage" => {
@@ -11875,9 +11856,9 @@ shutdown-drain-secs = 42
             "with no operator value, the budget must be the auto-derived default"
         );
 
-        // (1) The auto-derived value must be OMITTED from config.toml, so nothing
-        // is pinned for the next boot to inherit.
-        let serialized = toml::to_string(&cfg).unwrap();
+        // (1) The auto-derived value must be OMITTED from the config.toml the
+        // node writes, so nothing is pinned for the next boot to inherit.
+        let serialized = std::fs::read_to_string(temp_dir.path().join("config.toml")).unwrap();
         assert!(
             !serialized.contains("max-hosting-storage"),
             "the auto-derived budget must not be pinned into config.toml, got:\n{serialized}"
@@ -12093,21 +12074,24 @@ shutdown-drain-secs = 42
     }
 
     /// Desktop peers default to a 5 GiB aggregate disk cap, gateways and hosted
-    /// servers keep 32 GiB, and the upgrade path works: every 0.2.173-era
-    /// `config.toml` carries `max-hosting-disk = 34359738368` (always
-    /// persisted), which must re-derive on a desktop peer, or the new default
-    /// would only reach fresh installs. An explicit operator value survives,
-    /// a CLI value wins, and a role change re-derives the other profile's
-    /// default instead of pinning it. Runs `build()` twice per case, as a real
-    /// restart does, with the second build reading the file the first wrote.
+    /// servers keep 32 GiB. Every release through 0.2.174 wrote
+    /// `max-hosting-disk = 34359738368` into every `config.toml`, so a desktop
+    /// peer upgrading from one must read it as unset, or the new default would
+    /// only reach fresh installs. From `PRESENCE_CONFIG_FORMAT` on the key is
+    /// written only when chosen, so a chosen 32 GiB (or any value) survives,
+    /// and a rollback to a release that rewrites the old default migrates
+    /// again on the way back. Runs `build()` twice per case, as a restart
+    /// does, the second build reading the file the test wrote.
     #[tokio::test]
     async fn max_hosting_disk_default_is_per_profile_and_upgrades_from_the_old_default() {
         const GIB: u64 = 1024 * 1024 * 1024;
         let desktop_default = crate::ring::DESKTOP_DEFAULT_MAX_HOSTING_DISK_BYTES;
         let server_default = crate::ring::DEFAULT_MAX_HOSTING_DISK_BYTES;
+        let old_default = crate::ring::LEGACY_DEFAULT_MAX_HOSTING_DISK_BYTES;
         assert_eq!(desktop_default, 5 * GIB);
         assert_eq!(server_default, 32 * GIB);
-        assert_eq!(crate::ring::LEGACY_DEFAULT_MAX_HOSTING_DISK_BYTES, 32 * GIB);
+        assert_eq!(old_default, 32 * GIB);
+        let legacy_format = PRESENCE_CONFIG_FORMAT - 1;
 
         fn gateway(args: &mut ConfigArgs) {
             args.network_api.is_gateway = true;
@@ -12116,99 +12100,195 @@ shutdown-drain-secs = 42
             args.network_api.location = Some(0.5);
         }
 
-        /// Write a config.toml under `written_as_gateway` with `persisted` as
-        /// its `max-hosting-disk` (None: the key absent, as before #4702), then
-        /// rebuild under `now_gateway` with an optional CLI value. Returns the
-        /// rebuilt `(max_hosting_disk, max_hosting_storage)` and the file the
-        /// rebuild wrote back.
-        async fn restart(
+        struct Restart {
+            /// `max-hosting-disk` in the file; `None` leaves the key out.
             persisted: Option<u64>,
+            /// The file's `config-format`; `None` leaves the key out, as every
+            /// release before #6681 (and a rollback rewrite) does.
+            format: Option<u32>,
             written_as_gateway: bool,
             now_gateway: bool,
             cli: Option<u64>,
-        ) -> (u64, u64, String) {
+        }
+
+        /// Write a `config.toml` shaped like the given format's (see below),
+        /// then rebuild. Returns the rebuilt `(max_hosting_disk,
+        /// max_hosting_storage)` and the file the rebuild wrote.
+        async fn restart(r: Restart) -> (u64, u64, String) {
             let dir = tempfile::tempdir().unwrap();
             let mut first = clap_bare_args(dir.path());
-            if written_as_gateway {
+            if r.written_as_gateway {
                 gateway(&mut first);
             }
-            let mut base = first.build().await.unwrap();
-            let toml_str = match persisted {
-                Some(v) => {
-                    base.max_hosting_disk = v;
-                    toml::to_string(&base).unwrap()
-                }
-                None => toml::to_string(&base)
-                    .unwrap()
-                    .lines()
-                    .filter(|l| !l.trim_start().starts_with("max-hosting-disk"))
-                    .collect::<Vec<_>>()
-                    .join("\n"),
+            let base = first.build().await.unwrap();
+            // A file below `PRESENCE_CONFIG_FORMAT` holds every setting, minus
+            // `max-hosting-storage`, which those releases left out at its
+            // 32 GiB default. A later file holds what the node wrote: only
+            // choices and required settings.
+            let mut table = if matches!(r.format, Some(f) if f >= PRESENCE_CONFIG_FORMAT) {
+                let written = std::fs::read_to_string(dir.path().join("config.toml")).unwrap();
+                toml::from_str::<toml::Table>(&written).unwrap()
+            } else {
+                let mut full = toml::Table::try_from(&base).unwrap();
+                full.remove("max-hosting-storage");
+                full
             };
-            std::fs::write(dir.path().join("config.toml"), toml_str).unwrap();
+            match r.persisted {
+                Some(v) => {
+                    table.insert(
+                        "max-hosting-disk".into(),
+                        toml::Value::Integer(i64::try_from(v).unwrap()),
+                    );
+                }
+                None => {
+                    table.remove("max-hosting-disk");
+                }
+            }
+            match r.format {
+                Some(f) => {
+                    table.insert(CONFIG_FORMAT_KEY.into(), toml::Value::Integer(i64::from(f)));
+                }
+                None => {
+                    table.remove(CONFIG_FORMAT_KEY);
+                }
+            }
+            std::fs::write(
+                dir.path().join("config.toml"),
+                toml::to_string(&table).unwrap(),
+            )
+            .unwrap();
             let mut second = clap_bare_args(dir.path());
-            if now_gateway {
+            if r.now_gateway {
                 gateway(&mut second);
             }
-            second.max_hosting_disk = cli;
+            second.max_hosting_disk = r.cli;
             let cfg = second.build().await.unwrap();
             let written = std::fs::read_to_string(dir.path().join("config.toml")).unwrap();
             (cfg.max_hosting_disk, cfg.max_hosting_storage, written)
         }
+        let r = |persisted, format, written_as_gateway, now_gateway| Restart {
+            persisted,
+            format,
+            written_as_gateway,
+            now_gateway,
+            cli: None,
+        };
+        let writes_disk = |written: &str| {
+            written
+                .lines()
+                .any(|l| l.trim_start().starts_with("max-hosting-disk"))
+        };
 
-        // Fresh installs.
-        let (disk, storage, written) = restart(None, false, false, None).await;
+        // Fresh installs: the per-profile default, written nowhere.
+        let (disk, storage, written) = restart(r(None, Some(CONFIG_FORMAT), false, false)).await;
         assert_eq!(disk, desktop_default, "fresh desktop peer");
         assert_eq!(storage, desktop_default, "state cap follows the disk cap");
         assert!(
-            !written.contains("max-hosting-storage"),
-            "the auto-derived state cap must not be persisted, got:\n{written}"
+            !writes_disk(&written) && !written.contains("max-hosting-storage"),
+            "a default is not a choice and must not be written, got:\n{written}"
         );
-        let (disk, storage, _) = restart(None, true, true, None).await;
+        let (disk, storage, written) = restart(r(None, Some(CONFIG_FORMAT), true, true)).await;
         assert_eq!(disk, server_default, "fresh gateway keeps 32 GiB");
         assert_eq!(storage, server_default);
+        assert!(!writes_disk(&written), "got:\n{written}");
 
-        // The upgrade: a desktop peer whose file carries the old 32 GiB.
-        let (disk, storage, written) = restart(Some(32 * GIB), false, false, None).await;
-        assert_eq!(
-            disk, desktop_default,
-            "an upgrading desktop peer must adopt the 5 GiB default, not stay at 32 GiB"
-        );
-        assert_eq!(storage, desktop_default);
-        assert!(
-            written.contains(&format!("max-hosting-disk = {desktop_default}")),
-            "the rebuild must write the new default back, got:\n{written}"
-        );
-        // A gateway with the same file keeps 32 GiB (its default anyway).
-        let (disk, _, _) = restart(Some(32 * GIB), true, true, None).await;
+        // The upgrade: a desktop peer whose released file carries the old
+        // 32 GiB, with and without a `config-format` key.
+        for format in [None, Some(legacy_format)] {
+            let (disk, storage, written) =
+                restart(r(Some(old_default), format, false, false)).await;
+            assert_eq!(
+                disk, desktop_default,
+                "an upgrading desktop peer (format {format:?}) must adopt 5 GiB"
+            );
+            assert_eq!(storage, desktop_default);
+            assert!(
+                !writes_disk(&written),
+                "the migrated default must not be written back as a choice, got:\n{written}"
+            );
+        }
+        // A gateway with the same file keeps 32 GiB, its default anyway.
+        let (disk, _, written) = restart(r(Some(old_default), None, true, true)).await;
         assert_eq!(disk, server_default, "an upgrading gateway keeps 32 GiB");
+        assert!(!writes_disk(&written), "got:\n{written}");
+        // A legacy desktop file on a node promoted to gateway: 32 GiB.
+        let (disk, _, _) = restart(r(Some(old_default), None, false, true)).await;
+        assert_eq!(disk, server_default);
 
-        // Explicit operator values survive, on either profile.
-        let explicit = 20 * GIB;
-        let (disk, storage, _) = restart(Some(explicit), false, false, None).await;
-        assert_eq!(disk, explicit, "an explicit desktop value must survive");
-        assert_eq!(storage, explicit);
-        let (disk, _, _) = restart(Some(2 * GIB), true, true, None).await;
-        assert_eq!(disk, 2 * GIB, "an explicit gateway value must survive");
+        // Explicit values survive, on either profile, in either format.
+        for format in [None, Some(CONFIG_FORMAT)] {
+            let (disk, storage, written) = restart(r(Some(20 * GIB), format, false, false)).await;
+            assert_eq!(disk, 20 * GIB, "an explicit desktop value must survive");
+            assert_eq!(storage, 20 * GIB);
+            assert!(
+                writes_disk(&written),
+                "a choice is written, got:\n{written}"
+            );
+            let (disk, _, _) = restart(r(Some(2 * GIB), format, true, true)).await;
+            assert_eq!(disk, 2 * GIB, "an explicit gateway value must survive");
+        }
+        // The review's blocking case: a desktop operator who chose the old
+        // 32 GiB on this release keeps it across restarts.
+        let (disk, _, written) =
+            restart(r(Some(old_default), Some(CONFIG_FORMAT), false, false)).await;
+        assert_eq!(
+            disk, old_default,
+            "a 32 GiB chosen in a format-3 file is a choice, not the old default"
+        );
+        assert!(
+            writes_disk(&written),
+            "and it is written back, got:\n{written}"
+        );
 
         // A CLI value wins over the file, including over the old default.
-        let (disk, _, _) = restart(Some(32 * GIB), false, false, Some(40 * GIB)).await;
+        let (disk, _, _) = restart(Restart {
+            cli: Some(40 * GIB),
+            ..r(Some(old_default), None, false, false)
+        })
+        .await;
         assert_eq!(disk, 40 * GIB, "a CLI value must win");
 
-        // Role changes re-derive rather than pin the other profile's default.
-        let (disk, _, _) = restart(Some(desktop_default), false, true, None).await;
-        assert_eq!(
-            disk, server_default,
-            "a desktop peer promoted to gateway must not stay at the desktop 5 GiB"
-        );
         // A persisted `is-gateway = true` keeps the node a gateway even without
-        // the flag, so it keeps the server default. Demotion means editing the
-        // file to `is-gateway = false`, which is the desktop-upgrade case above.
-        let (disk, _, _) = restart(Some(server_default), true, false, None).await;
-        assert_eq!(
-            disk, server_default,
-            "a persisted gateway role stays a gateway and keeps 32 GiB"
-        );
+        // the flag, so it keeps the server default.
+        let (disk, _, _) = restart(r(Some(server_default), None, true, false)).await;
+        assert_eq!(disk, server_default);
+    }
+
+    /// An explicit `max-hosting-storage` survives a flagless restart on either
+    /// profile, including one equal to the desktop disk default (5 GiB) under
+    /// a larger disk cap: the value is only a default when it equals the
+    /// node's own `max-hosting-disk`.
+    #[tokio::test]
+    async fn an_explicit_max_hosting_storage_equal_to_the_desktop_default_survives() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let five = crate::ring::DESKTOP_DEFAULT_MAX_HOSTING_DISK_BYTES;
+        for is_gateway in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut first = clap_bare_args(dir.path());
+            if is_gateway {
+                first.network_api.is_gateway = true;
+                first.network_api.public_address = Some("1.2.3.4".parse().unwrap());
+                first.network_api.public_port = Some(31337);
+                first.network_api.location = Some(0.5);
+            } else {
+                first.max_hosting_disk = Some(20 * GIB);
+            }
+            first.max_hosting_storage = Some(five);
+            let built = first.build().await.unwrap();
+            assert_eq!(built.max_hosting_storage, five);
+            let mut second = clap_bare_args(dir.path());
+            if is_gateway {
+                second.network_api.is_gateway = true;
+                second.network_api.public_address = Some("1.2.3.4".parse().unwrap());
+                second.network_api.public_port = Some(31337);
+                second.network_api.location = Some(0.5);
+            }
+            let rebuilt = second.build().await.unwrap();
+            assert_eq!(
+                rebuilt.max_hosting_storage, five,
+                "gateway={is_gateway}: an explicit 5 GiB state cap must survive a restart"
+            );
+        }
     }
 
     #[tokio::test]
