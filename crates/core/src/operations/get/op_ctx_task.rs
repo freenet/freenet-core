@@ -20321,6 +20321,80 @@ mod code_hash_first_get_tests {
         }
     }
 
+    /// #6606: the relay's code fetch publishes the code stream to its slot
+    /// before assembling it. When the assembled bytes turn out not to match
+    /// the hash, the slot must stop offering that stream at once, while the
+    /// driver (and so the slot) is still alive: a `FetchCode` arriving then
+    /// would otherwise get a success header over a stream that fails.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_code_stream_that_fails_the_hash_check_is_withdrawn_from_its_slot() {
+        use crate::message::MessageStats;
+        let (op_manager, mut rx, peers, _guards, _store) =
+            op_manager_with_peers_and_store("piped-code-withdrawn-6606", 2).await;
+        let downstream = peers[0].socket_addr().unwrap();
+        let upstream = peers[1].socket_addr().unwrap();
+        let (_c, _key, code) = clean_contract(78);
+        let code_hash = *code.hash();
+        let slot = op_manager.piped_code.open(code_hash, upstream);
+        let om = op_manager.clone();
+        let fetch = tokio::spawn(async move {
+            let result =
+                fetch_remote_code_publishing(&om, downstream, code_hash, None, Some(&slot)).await;
+            (result, slot)
+        });
+        let mut held_open = Vec::new();
+        let (cb, msg, _) = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                let item = rx.recv().await.expect("channel open");
+                if matches!(
+                    item.1,
+                    NetMessage::V1(NetMessageV1::Get(GetMsg::FetchCode { .. }))
+                ) {
+                    return item;
+                }
+                held_open.push(item.0);
+            }
+        })
+        .await
+        .expect("FetchCode dispatched");
+        let wrong = vec![0x5Au8; 2048];
+        let sid = StreamId::next();
+        let handle = crate::transport::peer_connection::streaming::StreamHandle::new(
+            sid,
+            wrong.len() as u64,
+        );
+        handle
+            .push_fragment(1, bytes::Bytes::from(wrong.clone()))
+            .unwrap();
+        op_manager
+            .orphan_stream_registry()
+            .register_test_orphan(downstream, sid, handle);
+        cb.send(crate::node::WaiterReply::Reply(NetMessage::from(
+            GetMsg::CodeResponseStreaming {
+                id: *msg.id(),
+                code_hash,
+                stream_id: sid,
+                total_size: wrong.len() as u64,
+            },
+        )))
+        .await
+        .expect("deliver CodeResponseStreaming");
+        let (result, slot) = tokio::time::timeout(std::time::Duration::from_secs(5), fetch)
+            .await
+            .expect("the fetch ends")
+            .expect("join");
+        assert!(result.is_err(), "the bytes do not match the hash");
+        assert!(
+            op_manager
+                .piped_code
+                .wait_for_code(code_hash, upstream, std::time::Duration::from_millis(10))
+                .await
+                .is_none(),
+            "a stream that failed its hash check is not offered, though its slot is open"
+        );
+        drop((slot, held_open));
+    }
+
     /// #6606: the relay's own code fetch fails after it piped the body (the
     /// downstream refuses the code, or sends bytes that do not match the
     /// hash). The upstream's `FetchCode`, waiting on that fetch, is answered
