@@ -170,6 +170,8 @@ pub use hosting::{AdmissionPolicy, DemandOrigin};
 /// facing defaults and the in-code sizing math share one source of truth.
 pub(crate) use hosting::{
     DEFAULT_HOSTING_DISK_PCT, DEFAULT_MAX_HOSTING_DISK_BYTES, DEFAULT_RESIDENT_OVERHEAD_MEM_SHARE,
+    DESKTOP_DEFAULT_MAX_HOSTING_DISK_BYTES, LEGACY_DEFAULT_MAX_HOSTING_DISK_BYTES,
+    default_max_hosting_disk_bytes_for_profile,
 };
 /// Widths of the two hosted-set demand-signal histograms carried on the router
 /// snapshot, re-exported so `router` sizes its wire arrays from the same

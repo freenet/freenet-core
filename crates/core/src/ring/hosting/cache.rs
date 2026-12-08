@@ -62,9 +62,47 @@ const FALLBACK_TOTAL_RAM_BYTES: u64 = 1024 * 1024 * 1024;
 /// via `--hosting-disk-pct`.
 pub const DEFAULT_HOSTING_DISK_PCT: f64 = 0.5;
 
-/// Default hard upper clamp for the aggregate disk budget (#4683): 32 GiB.
+/// Default hard upper clamp for the aggregate disk budget (#4683) on a
+/// gateway or hosted-mode server (`MemoryProfile::Server`): 32 GiB.
 /// Operator-overridable via `--max-hosting-disk`.
+///
+/// Until 0.2.174 this was the default for EVERY node, and `config.toml`
+/// persists `max-hosting-disk`, so every install from that era carries this
+/// value; see [`LEGACY_DEFAULT_MAX_HOSTING_DISK_BYTES`].
 pub const DEFAULT_MAX_HOSTING_DISK_BYTES: u64 = 32 * 1024 * 1024 * 1024;
+
+/// Default hard upper clamp for the aggregate disk budget on a background
+/// desktop peer (`MemoryProfile::Desktop`): 5 GiB.
+///
+/// A desktop peer shares a user's own disk, and 32 GiB of contract state is
+/// enough to alarm someone who installed Freenet to chat. Dedicated gateways
+/// and hosted servers keep [`DEFAULT_MAX_HOSTING_DISK_BYTES`]: their operators
+/// provisioned the disk to serve the network. Operator-overridable via
+/// `--max-hosting-disk`. The 50%-of-reachable-disk share still applies below
+/// this cap.
+pub const DESKTOP_DEFAULT_MAX_HOSTING_DISK_BYTES: u64 = 5 * 1024 * 1024 * 1024;
+
+/// The `max-hosting-disk` value every node auto-persisted before the desktop
+/// default dropped to [`DESKTOP_DEFAULT_MAX_HOSTING_DISK_BYTES`] (32 GiB, the
+/// default since #4702).
+///
+/// Used ONLY as an upgrade-migration sentinel in `config::ConfigArgs::build`:
+/// a persisted file value equal to this on a desktop peer is treated as the
+/// old auto-written default, not an operator choice, so upgrading desktop
+/// peers adopt the new default. Kept separate from
+/// [`DEFAULT_MAX_HOSTING_DISK_BYTES`] so the sentinel stays put if the server
+/// default ever moves.
+pub const LEGACY_DEFAULT_MAX_HOSTING_DISK_BYTES: u64 = 32 * 1024 * 1024 * 1024;
+
+/// Default aggregate disk-budget cap for a node with the given memory profile.
+pub(crate) const fn default_max_hosting_disk_bytes_for_profile(
+    profile: crate::config::MemoryProfile,
+) -> u64 {
+    match profile {
+        crate::config::MemoryProfile::Desktop => DESKTOP_DEFAULT_MAX_HOSTING_DISK_BYTES,
+        crate::config::MemoryProfile::Server => DEFAULT_MAX_HOSTING_DISK_BYTES,
+    }
+}
 
 /// Minimum state-byte floor retained by `recompute_effective_budget` when
 /// non-state disk usage (`wasm_bytes + compile_cache_bytes`) alone approaches
