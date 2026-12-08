@@ -1989,6 +1989,54 @@ Gate A does not have the case-2 failure mode: it runs a binary built from the
 same tree as the canary, so a reword there is self-consistent. Gate B is the
 only place an OLDER binary's log is read.
 
+## Cold-install E2E verification (macOS & Windows)
+
+`.github/workflows/install-e2e.yml` is a standing manual (`workflow_dispatch`)
+check that exercises the public cold-install paths on fresh `macos-latest` and
+`windows-latest` runners:
+
+- **macOS (`macos-install-e2e`)**: downloads `Freenet.dmg` plus `SHA256SUMS.txt`,
+  `.sig`, and `.sigset` from GitHub Releases; verifies the Ed25519 manifest
+  signature with OpenSSL 3+, the DMG SHA-256, Apple notarization (`xcrun stapler
+  validate`), `codesign --verify --deep --strict`, Gatekeeper (`spctl`), and the
+  hybrid `.sigset` via `freenet-bin verify-release`; boots a cold node from a
+  clean `HOME`, waits for live network connectivity, fetches River over HTTP,
+  and verifies Peer ID persistence across a clean `SIGTERM` restart; runs
+  `https://freenet.org/install.sh` with `FREENET_NO_SERVICE=1`; and verifies the
+  River desktop DMG (SHA-256, notarization, codesign, Gatekeeper, `--version`).
+- **Windows (`windows-install-e2e`)**: downloads `freenet.exe` plus
+  `SHA256SUMS.txt`, `.sig`, and `.sigset`; verifies SHA-256, Authenticode
+  (`Valid`, RFC3161 timestamp, `CN=Freenet Project Inc`), `.sig` (when OpenSSL
+  3+ is present), and hybrid `.sigset` via `freenet.exe verify-release`; boots a
+  cold node twice with isolated `LOCALAPPDATA`/`APPDATA` to confirm live network
+  connectivity, River HTTP fetch, and Peer ID persistence; runs
+  `https://freenet.org/install.ps1` plus `freenet.exe service install`,
+  `service status`, and `service uninstall`; and verifies the River desktop
+  Windows installer and zip (SHA-256 against `SHA256SUMS.txt` and
+  `https://freenet.org/river/update/stable/manifest.json`, Authenticode on both
+  the installer and `river.exe`, and `river.exe --version`).
+
+Run it before cutting a release to confirm the live public install paths and
+hosted web installers are healthy, and again right after a release publishes to
+verify the new `vX.Y.Z` artifacts end-to-end:
+
+```bash
+# Pre-release baseline against the current published latest release and live River manifest:
+gh workflow run install-e2e.yml --repo freenet/freenet-core --ref main
+
+# Post-release verification pinned to a specific published Freenet tag (v0.2.172+):
+gh workflow run install-e2e.yml --repo freenet/freenet-core --ref main \
+    --field freenet_release_tag=vX.Y.Z
+
+# Optional: pin a specific River desktop version instead of resolving from freenet.org:
+gh workflow run install-e2e.yml --repo freenet/freenet-core --ref main \
+    --field freenet_release_tag=vX.Y.Z \
+    --field river_desktop_version=0.1.8
+```
+
+This workflow downloads public GitHub Release URLs and live `https://freenet.org`
+installers, so it only tests published releases (not unpublished drafts).
+
 ## Post-release verification
 
 After the cascade completes, do these checks (or use the `freenet-release`
@@ -2014,6 +2062,9 @@ verification skill if you have it):
    it is red, read the job log before concluding anything: a red job can mean
    the fleet is stranded OR that the run was environmental (exit 75, quiet ⚠️
    Matrix message, re-run it). See "If Gate B fails" above.
+7. Run the standing cold-install check against the new tag
+   (`gh workflow run install-e2e.yml --repo freenet/freenet-core --ref main --field freenet_release_tag=vX.Y.Z`)
+   and confirm both `macOS cold install E2E` and `Windows cold install E2E` pass.
 
 [PR #4135]: https://github.com/freenet/freenet-core/pull/4135
 [river#241]: https://github.com/freenet/river/issues/241

@@ -1,0 +1,722 @@
+name: Install E2E (macOS & Windows)
+
+# Standing cold end-to-end verification of the documented new-user install paths
+# on macOS and Windows (tracked in #6732, ported and hardened from draft #6706):
+#   - macOS: Freenet.dmg (Ed25519 manifest signature, SHA-256, hybrid .sigset
+#            via `freenet verify-release`, notarization staple, codesign,
+#            Gatekeeper spctl, cold node start, live network connect, River
+#            fetch, restart Peer ID persistence), https://freenet.org/install.sh,
+#            and River desktop DMG.
+#   - Windows: freenet.exe (SHA-256, Authenticode + timestamp + publisher,
+#              hybrid .sigset via `freenet verify-release`, cold node start,
+#              live network connect, River fetch, restart Peer ID persistence),
+#              https://freenet.org/install.ps1 + service install/status/uninstall,
+#              and River desktop installer + zip.
+#
+# Runs on manual dispatch (workflow_dispatch) for pre-release baseline checks
+# and post-release verification (see docs/RELEASING.md), and on PRs touching
+# this file.
+
+on:
+  workflow_dispatch:
+    inputs:
+      freenet_release_tag:
+        description: 'Freenet release tag to verify (e.g. v0.2.174, or "latest")'
+        required: false
+        type: string
+        default: "latest"
+      river_desktop_version:
+        description: 'River desktop version to verify (e.g. 0.1.8, or "latest" from freenet.org manifest)'
+        required: false
+        type: string
+        default: "latest"
+  pull_request:
+    paths:
+      - ".github/workflows/install-e2e.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  macos-install-e2e:
+    name: macOS cold install E2E
+    runs-on: macos-latest
+    timeout-minutes: 25
+    env:
+      FREENET_RELEASE_TAG: ${{ inputs.freenet_release_tag || 'latest' }}
+      RIVER_DESKTOP_VER: ${{ inputs.river_desktop_version || 'latest' }}
+    steps:
+      - name: Checkout release signing public key
+        uses: actions/checkout@v7
+        with:
+          sparse-checkout: docker/freenet-node/release-signing-key.der
+          sparse-checkout-cone-mode: false
+
+      - name: M1 - Download, verify signatures, and extract Freenet.dmg
+        shell: bash
+        run: |
+          set -euo pipefail
+          WORK="$RUNNER_TEMP/freenet-dmg-e2e"
+          mkdir -p "$WORK"
+          cd "$WORK"
+
+          if [ "$FREENET_RELEASE_TAG" = "latest" ]; then
+            BASE_URL="https://github.com/freenet/freenet-core/releases/latest/download"
+          elif [[ "$FREENET_RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.-]+)?$ ]]; then
+            BASE_URL="https://github.com/freenet/freenet-core/releases/download/${FREENET_RELEASE_TAG}"
+          else
+            echo "::error::Invalid freenet_release_tag: $FREENET_RELEASE_TAG (expected 'latest' or vX.Y.Z)"
+            exit 1
+          fi
+
+          CURL_OPTS=(--proto '=https' --tlsv1.2 -fsSL --retry 3 --retry-all-errors --connect-timeout 15 --max-time 180)
+
+          echo "=== Downloading Freenet.dmg and signed checksums from $BASE_URL ==="
+          t0=$(python3 -c 'import time; print(time.time())')
+          curl "${CURL_OPTS[@]}" -o Freenet.dmg "${BASE_URL}/Freenet.dmg"
+          curl "${CURL_OPTS[@]}" -o SHA256SUMS.txt "${BASE_URL}/SHA256SUMS.txt"
+          curl "${CURL_OPTS[@]}" -o SHA256SUMS.txt.sig "${BASE_URL}/SHA256SUMS.txt.sig"
+          curl "${CURL_OPTS[@]}" -o SHA256SUMS.txt.sigset "${BASE_URL}/SHA256SUMS.txt.sigset"
+          t1=$(python3 -c 'import time; print(time.time())')
+          python3 -c 'import sys; print(f"TIMING dmg_download_s={round(float(sys.argv[2])-float(sys.argv[1]), 2)}")' "$t0" "$t1"
+          ls -lh Freenet.dmg SHA256SUMS.txt SHA256SUMS.txt.sig SHA256SUMS.txt.sigset
+
+          echo "=== Verifying Ed25519 signature on SHA256SUMS.txt ==="
+          sig_size=$(wc -c < SHA256SUMS.txt.sig | tr -d '[:space:]')
+          if [ "$sig_size" -ne 64 ]; then
+            echo "::error::SHA256SUMS.txt.sig has invalid length (${sig_size} bytes, expected 64)"
+            exit 1
+          fi
+          OSSL=""
+          for cand in /opt/homebrew/opt/openssl@3/bin/openssl /usr/local/opt/openssl@3/bin/openssl "$(command -v openssl || true)"; do
+            if [ -n "$cand" ] && [ -x "$cand" ]; then
+              ver=$("$cand" version 2>/dev/null || true)
+              case "$ver" in
+                "OpenSSL "[3-9].*|"OpenSSL "[1-9][0-9].*)
+                  OSSL="$cand"
+                  echo "Using $OSSL ($ver)"
+                  break
+                  ;;
+              esac
+            fi
+          done
+          if [ -z "$OSSL" ]; then
+            echo "::error::OpenSSL >= 3.0 is required on macos-latest to verify SHA256SUMS.txt.sig"
+            exit 1
+          fi
+          "$OSSL" pkeyutl -verify -pubin -keyform DER \
+            -inkey "$GITHUB_WORKSPACE/docker/freenet-node/release-signing-key.der" \
+            -rawin -in SHA256SUMS.txt -sigfile SHA256SUMS.txt.sig
+
+          echo "=== Verifying SHA256 checksum ==="
+          matches=$(awk '{sub(/\r$/, "")} NF == 2 && ($2 == "Freenet.dmg" || $2 == "*Freenet.dmg" || $2 ~ /\/Freenet\.dmg$/) {print tolower($1)}' SHA256SUMS.txt)
+          match_count=$(printf '%s\n' "$matches" | grep -c . || true)
+          if [ "$match_count" -ne 1 ] || ! [[ "$matches" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "::error::Expected exactly 1 valid SHA-256 hash for Freenet.dmg in SHA256SUMS.txt, found $match_count"
+            exit 1
+          fi
+          expected="$matches"
+          actual=$(shasum -a 256 Freenet.dmg | awk '{print tolower($1)}')
+          echo "expected=$expected"
+          echo "actual=$actual"
+          test "$expected" = "$actual"
+
+          echo "=== Stapler validation on Freenet.dmg ==="
+          xcrun stapler validate Freenet.dmg
+
+          echo "=== Mounting Freenet.dmg ==="
+          MOUNT_DIR="$WORK/mnt"
+          mkdir -p "$MOUNT_DIR"
+          hdiutil attach Freenet.dmg -nobrowse -readonly -mountpoint "$MOUNT_DIR"
+          trap 'hdiutil detach "$MOUNT_DIR" -force 2>/dev/null || true' EXIT
+          ls -la "$MOUNT_DIR"
+
+          echo "=== Checking codesign and Gatekeeper (spctl) on Freenet.app ==="
+          codesign --verify --deep --strict --verbose=2 "$MOUNT_DIR/Freenet.app"
+          spctl --assess --type execute -vv "$MOUNT_DIR/Freenet.app"
+
+          echo "=== Copying Freenet.app to clean Applications dir ==="
+          APP_DIR="$WORK/Applications"
+          mkdir -p "$APP_DIR"
+          ditto "$MOUNT_DIR/Freenet.app" "$APP_DIR/Freenet.app"
+          ls -la "$APP_DIR/Freenet.app/Contents/MacOS/"
+          file "$APP_DIR/Freenet.app/Contents/MacOS/freenet-bin"
+          if [ -f "$APP_DIR/Freenet.app/Contents/MacOS/fdev" ]; then
+            file "$APP_DIR/Freenet.app/Contents/MacOS/fdev"
+            "$APP_DIR/Freenet.app/Contents/MacOS/fdev" --version
+          fi
+          "$APP_DIR/Freenet.app/Contents/MacOS/freenet-bin" --version
+
+          echo "=== Verifying hybrid signature set (.sigset) with shipped freenet-bin ==="
+          "$APP_DIR/Freenet.app/Contents/MacOS/freenet-bin" verify-release "$WORK"
+
+      - name: M1b - Cold start Freenet from Freenet.app, connect, fetch River, restart
+        shell: bash
+        run: |
+          set -euo pipefail
+          WORK="$RUNNER_TEMP/freenet-dmg-e2e"
+          BIN="$WORK/Applications/Freenet.app/Contents/MacOS/freenet-bin"
+          FRESH_HOME="$WORK/fresh-home"
+          mkdir -p "$FRESH_HOME"
+
+          NODE_PID=""
+          CURRENT_LOG=""
+          cleanup() {
+            local rc=$?
+            if [ -n "$NODE_PID" ] && kill -0 "$NODE_PID" 2>/dev/null; then
+              kill -TERM "$NODE_PID" 2>/dev/null || true
+              for _ in $(seq 1 20); do
+                kill -0 "$NODE_PID" 2>/dev/null || break
+                sleep 0.5
+              done
+              kill -KILL "$NODE_PID" 2>/dev/null || true
+              wait "$NODE_PID" 2>/dev/null || true
+            fi
+            if [ "$rc" -ne 0 ] && [ -n "$CURRENT_LOG" ] && [ -f "$CURRENT_LOG" ]; then
+              echo "=== Tail of $CURRENT_LOG ==="
+              tail -n 120 "$CURRENT_LOG" || true
+            fi
+          }
+          trap cleanup EXIT
+
+          stop_node() {
+            if [ -n "$NODE_PID" ]; then
+              kill -TERM "$NODE_PID" 2>/dev/null || true
+              for _ in $(seq 1 30); do
+                kill -0 "$NODE_PID" 2>/dev/null || break
+                sleep 0.5
+              done
+              if kill -0 "$NODE_PID" 2>/dev/null; then
+                echo "WARN: node pid $NODE_PID did not exit on SIGTERM within 15s; sending SIGKILL"
+                kill -KILL "$NODE_PID" 2>/dev/null || true
+              fi
+              wait "$NODE_PID" 2>/dev/null || true
+              NODE_PID=""
+            fi
+          }
+
+          start_and_check() {
+            local run_id="$1"
+            local t0 t1 t2 t3 t4
+            CURRENT_LOG="$WORK/node_${run_id}.log"
+            t0=$(python3 -c 'import time; print(time.time())')
+            HOME="$FRESH_HOME" "$BIN" network >"$CURRENT_LOG" 2>&1 &
+            NODE_PID=$!
+            echo "Started node run=${run_id} pid=${NODE_PID}"
+
+            local ready=0
+            for _ in $(seq 1 120); do
+              if ! kill -0 "$NODE_PID" 2>/dev/null; then
+                echo "::error::Node exited prematurely during HTTP startup on run ${run_id}"
+                exit 1
+              fi
+              if curl -sf http://127.0.0.1:7509/v1/version >"$WORK/version_${run_id}.json" 2>/dev/null; then
+                ready=1
+                break
+              fi
+              sleep 0.5
+            done
+            t1=$(python3 -c 'import time; print(time.time())')
+            python3 -c 'import sys; print(f"TIMING run{sys.argv[1]}_http_ready_s={round(float(sys.argv[3])-float(sys.argv[2]), 2)}")' "$run_id" "$t0" "$t1"
+            if [ "$ready" != "1" ]; then
+              echo "::error::Node HTTP 7509 failed to come up on run ${run_id}"
+              exit 1
+            fi
+            cat "$WORK/version_${run_id}.json"; echo ""
+
+            # Wait up to 120s for live peer connection on dashboard
+            local conn=0
+            for _ in $(seq 1 60); do
+              if ! kill -0 "$NODE_PID" 2>/dev/null; then
+                echo "::error::Node exited prematurely while waiting for peer connection on run ${run_id}"
+                exit 1
+              fi
+              if curl -sf http://127.0.0.1:7509/ | grep -qE "Connected to [1-9]"; then
+                conn=1
+                break
+              fi
+              sleep 2
+            done
+            t2=$(python3 -c 'import time; print(time.time())')
+            python3 -c 'import sys; print(f"TIMING run{sys.argv[1]}_connected={sys.argv[2]} elapsed_s={round(float(sys.argv[4])-float(sys.argv[3]), 2)}")' "$run_id" "$conn" "$t0" "$t2"
+            if [ "$conn" != "1" ]; then
+              echo "::error::Node did not connect to any peer within 120s on run ${run_id}"
+              exit 1
+            fi
+
+            # Fetch dashboard and capture Peer ID (after node connected)
+            curl -sf http://127.0.0.1:7509/ >"$WORK/dash_${run_id}.html"
+            peer_id=$(python3 -c 'import re,sys; m=re.search(r"id=\"peer-id\"[^>]*>([^<]+)<", open(sys.argv[1]).read()); print(m.group(1).strip() if m else "")' "$WORK/dash_${run_id}.html")
+            echo "run${run_id}_peer_id=$peer_id"
+            if [ -z "$peer_id" ] || [ "$peer_id" = "?" ]; then
+              echo "::error::Failed to extract valid peer-id from dashboard on run ${run_id}"
+              exit 1
+            fi
+            echo "$peer_id" > "$WORK/peer_id_${run_id}.txt"
+
+            # Fetch River web contract via local node (up to 3 attempts)
+            t3=$(python3 -c 'import time; print(time.time())')
+            local http_code="ERR"
+            for attempt in 1 2 3; do
+              http_code=$(curl -sS -o "$WORK/river_${run_id}.html" -w '%{http_code}' --max-time 60 \
+                "http://127.0.0.1:7509/v1/contract/web/raAqMhMG7KUpXBU2SxgCQ3Vh4PYjttxdSWd9ftV7RLv/" || echo "ERR")
+              if [ "$http_code" = "200" ] && [ -s "$WORK/river_${run_id}.html" ]; then
+                break
+              fi
+              echo "River fetch attempt ${attempt} returned http_code=${http_code}; retrying..."
+              sleep 3
+            done
+            t4=$(python3 -c 'import time; print(time.time())')
+            python3 -c 'import sys; print(f"TIMING run{sys.argv[1]}_river_http={sys.argv[2]} elapsed_s={round(float(sys.argv[4])-float(sys.argv[3]), 2)}")' "$run_id" "$http_code" "$t3" "$t4"
+            if [ "$http_code" != "200" ] || [ ! -s "$WORK/river_${run_id}.html" ]; then
+              echo "::error::River web contract fetch failed on run ${run_id} (http_code=${http_code})"
+              exit 1
+            fi
+            head -c 300 "$WORK/river_${run_id}.html" || true
+            echo ""
+
+            stop_node
+          }
+
+          start_and_check 1
+          sleep 1
+          start_and_check 2
+
+          p1=$(cat "$WORK/peer_id_1.txt")
+          p2=$(cat "$WORK/peer_id_2.txt")
+          echo "Peer ID persistence check: run1=$p1 run2=$p2"
+          if [ "$p1" != "$p2" ]; then
+            echo "::error::Peer ID changed across restart: run1=$p1 run2=$p2"
+            exit 1
+          fi
+
+      - name: M2 - Test install.sh on macOS
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          SH_HOME="$RUNNER_TEMP/mac-install-sh"
+          mkdir -p "$SH_HOME"
+          echo "=== OpenSSL on runner ==="
+          which openssl || true
+          openssl version || true
+          ls -la /opt/homebrew/opt/openssl@3/bin/openssl /usr/local/opt/openssl@3/bin/openssl 2>/dev/null || true
+
+          # Leave FREENET_VERSION unset for 'latest' so install.sh exercises its
+          # redirect-first latest-version resolution end-to-end.
+          if [ "$FREENET_RELEASE_TAG" = "latest" ]; then
+            unset FREENET_VERSION || true
+            echo "=== Running curl -fsSL https://freenet.org/install.sh | FREENET_NO_SERVICE=1 sh (latest) ==="
+          elif [[ "$FREENET_RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.-]+)?$ ]]; then
+            export FREENET_VERSION="${FREENET_RELEASE_TAG#v}"
+            echo "=== Running install.sh pinned to FREENET_VERSION=$FREENET_VERSION ==="
+          else
+            echo "::error::Invalid freenet_release_tag: $FREENET_RELEASE_TAG"
+            exit 1
+          fi
+
+          t0=$(python3 -c 'import time; print(time.time())')
+          HOME="$SH_HOME" SHELL=/bin/zsh FREENET_NO_SERVICE=1 sh -c \
+            'curl --proto "=https" --tlsv1.2 -fsSL --retry 3 --retry-all-errors https://freenet.org/install.sh | sh'
+          t1=$(python3 -c 'import time; print(time.time())')
+          python3 -c 'import sys; print(f"TIMING mac_install_sh_s={round(float(sys.argv[2])-float(sys.argv[1]), 2)}")' "$t0" "$t1"
+
+          installed_ver=$("$SH_HOME/.local/bin/freenet" --version)
+          echo "$installed_ver"
+          "$SH_HOME/.local/bin/fdev" --version
+          if [ -n "${FREENET_VERSION:-}" ]; then
+            case "$installed_ver" in
+              *"$FREENET_VERSION"*) ;;
+              *)
+                echo "::error::Expected installed freenet version $FREENET_VERSION, got: $installed_ver"
+                exit 1
+                ;;
+            esac
+          fi
+
+      - name: M3 - Verify River desktop DMG on macOS
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          WORK="$RUNNER_TEMP/river-dmg-e2e"
+          mkdir -p "$WORK"
+          cd "$WORK"
+
+          CURL_OPTS=(--proto '=https' --tlsv1.2 -fsSL --retry 3 --retry-all-errors --connect-timeout 15 --max-time 180)
+
+          if [ "$RIVER_DESKTOP_VER" = "latest" ]; then
+            curl "${CURL_OPTS[@]}" -o manifest.json "https://freenet.org/river/update/stable/manifest.json"
+            VER=$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d["version"])' manifest.json)
+            echo "Resolved River desktop version from stable manifest: $VER"
+          else
+            VER="$RIVER_DESKTOP_VER"
+          fi
+          if ! [[ "$VER" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Invalid River desktop version: $VER"
+            exit 1
+          fi
+
+          BASE="https://github.com/freenet/river/releases/download/river-desktop-v${VER}"
+          curl "${CURL_OPTS[@]}" -o "River-${VER}.dmg" "${BASE}/River-${VER}.dmg"
+          curl "${CURL_OPTS[@]}" -o SHA256SUMS.txt "${BASE}/SHA256SUMS.txt"
+
+          matches=$(awk -v f="River-${VER}.dmg" '{sub(/\r$/, "")} NF == 2 && ($2 == f || $2 == "*"f) {print tolower($1)}' SHA256SUMS.txt)
+          match_count=$(printf '%s\n' "$matches" | grep -c . || true)
+          if [ "$match_count" -ne 1 ] || ! [[ "$matches" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "::error::Expected exactly 1 valid SHA-256 hash for River-${VER}.dmg in SHA256SUMS.txt, found $match_count"
+            exit 1
+          fi
+          expected="$matches"
+          actual=$(shasum -a 256 "River-${VER}.dmg" | awk '{print tolower($1)}')
+          echo "River DMG checksum: expected=$expected actual=$actual"
+          test "$expected" = "$actual"
+
+          xcrun stapler validate "River-${VER}.dmg"
+          MOUNT_DIR="$WORK/mnt"
+          mkdir -p "$MOUNT_DIR"
+          hdiutil attach "River-${VER}.dmg" -nobrowse -readonly -mountpoint "$MOUNT_DIR"
+          trap 'hdiutil detach "$MOUNT_DIR" -force 2>/dev/null || true' EXIT
+          ls -la "$MOUNT_DIR"
+
+          codesign --verify --deep --strict --verbose=2 "$MOUNT_DIR/River.app"
+          spctl --assess --type execute -vv "$MOUNT_DIR/River.app"
+          "$MOUNT_DIR/River.app/Contents/MacOS/river" --version
+
+  windows-install-e2e:
+    name: Windows cold install E2E
+    runs-on: windows-latest
+    timeout-minutes: 25
+    env:
+      FREENET_RELEASE_TAG: ${{ inputs.freenet_release_tag || 'latest' }}
+      RIVER_DESKTOP_VER: ${{ inputs.river_desktop_version || 'latest' }}
+    steps:
+      - name: Checkout release signing public key
+        uses: actions/checkout@v7
+        with:
+          sparse-checkout: docker/freenet-node/release-signing-key.der
+          sparse-checkout-cone-mode: false
+
+      - name: W1 - Download, verify signatures, cold start freenet.exe, restart
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $false
+          $work = Join-Path $env:RUNNER_TEMP "freenet-win-e2e"
+          New-Item -ItemType Directory -Path $work -Force | Out-Null
+          Set-Location $work
+
+          function Download-WithRetry {
+            param([string]$Uri, [string]$OutFile)
+            for ($attempt = 1; $attempt -le 3; $attempt++) {
+              try {
+                Invoke-WebRequest -Uri $Uri -OutFile $OutFile -TimeoutSec 180
+                return
+              } catch {
+                if ($attempt -eq 3) { throw }
+                Write-Host "Download failed (attempt $attempt) for ${Uri}: $_; retrying..."
+                Start-Sleep -Seconds 3
+              }
+            }
+          }
+
+          function Assert-AuthenticodeFreenet {
+            param([string]$Path, [string]$Label)
+            $sig = Get-AuthenticodeSignature -FilePath $Path
+            Write-Host "$Label Authenticode: Status=$($sig.Status) Subject=$($sig.SignerCertificate.Subject) Timestamper=$($null -ne $sig.TimeStamperCertificate)"
+            if ($sig.Status -ne "Valid") { throw "$Label Authenticode status not Valid: $($sig.Status)" }
+            if (-not $sig.TimeStamperCertificate) { throw "$Label Authenticode missing RFC3161 timestamp" }
+            if ($sig.SignerCertificate.Subject -notmatch '(^|,\s*)CN=Freenet Project Inc(,|$)') {
+              throw "$Label unexpected signer: $($sig.SignerCertificate.Subject)"
+            }
+          }
+
+          $tag = $env:FREENET_RELEASE_TAG
+          if ($tag -eq "latest") {
+            $baseUrl = "https://github.com/freenet/freenet-core/releases/latest/download"
+          } elseif ($tag -match '^v[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.-]+)?$') {
+            $baseUrl = "https://github.com/freenet/freenet-core/releases/download/$tag"
+          } else {
+            throw "Invalid freenet_release_tag: $tag (expected 'latest' or vX.Y.Z)"
+          }
+
+          Write-Host "=== Downloading freenet.exe and signed checksums from $baseUrl ==="
+          $sw = [System.Diagnostics.Stopwatch]::StartNew()
+          Download-WithRetry -Uri "$baseUrl/freenet.exe" -OutFile "freenet.exe"
+          Download-WithRetry -Uri "$baseUrl/SHA256SUMS.txt" -OutFile "SHA256SUMS.txt"
+          Download-WithRetry -Uri "$baseUrl/SHA256SUMS.txt.sig" -OutFile "SHA256SUMS.txt.sig"
+          Download-WithRetry -Uri "$baseUrl/SHA256SUMS.txt.sigset" -OutFile "SHA256SUMS.txt.sigset"
+          $sw.Stop()
+          Write-Host "TIMING win_exe_download_s=$([math]::Round($sw.Elapsed.TotalSeconds, 2))"
+
+          $sigBytes = (Get-Item "SHA256SUMS.txt.sig").Length
+          if ($sigBytes -ne 64) {
+            throw "SHA256SUMS.txt.sig has invalid length ($sigBytes bytes, expected 64)"
+          }
+          $ossl = Get-Command openssl -ErrorAction SilentlyContinue
+          if ($ossl) {
+            $osslVer = & $ossl.Source version 2>$null
+            if ($osslVer -match '^OpenSSL ([3-9]|[1-9][0-9])\.(\d+)') {
+              Write-Host "Verifying SHA256SUMS.txt.sig with $($ossl.Source) ($osslVer)"
+              & $ossl.Source pkeyutl -verify -pubin -keyform DER `
+                -inkey (Join-Path $env:GITHUB_WORKSPACE "docker\freenet-node\release-signing-key.der") `
+                -rawin -in "SHA256SUMS.txt" -sigfile "SHA256SUMS.txt.sig"
+              if ($LASTEXITCODE -ne 0) { throw "OpenSSL Ed25519 verification failed for SHA256SUMS.txt.sig" }
+            }
+          }
+
+          $actual = (Get-FileHash -Path "freenet.exe" -Algorithm SHA256).Hash.ToLower()
+          $hashMatches = @(Get-Content "SHA256SUMS.txt" | Where-Object { $_ -match '^\S+\s+\*?freenet\.exe$' } | ForEach-Object { ($_ -split '\s+')[0].ToLower() })
+          if ($hashMatches.Count -ne 1 -or $hashMatches[0] -notmatch '^[0-9a-f]{64}$') {
+            throw "Expected exactly 1 valid SHA-256 hash for freenet.exe in SHA256SUMS.txt, found $($hashMatches.Count)"
+          }
+          $expected = $hashMatches[0]
+          Write-Host "freenet.exe SHA256: expected=$expected actual=$actual"
+          if ($expected -ne $actual) { throw "SHA256 mismatch for freenet.exe" }
+
+          Write-Host "=== Authenticode verification on freenet.exe ==="
+          Assert-AuthenticodeFreenet -Path (Join-Path $work "freenet.exe") -Label "freenet.exe"
+
+          & "$work\freenet.exe" --version
+          if ($LASTEXITCODE -ne 0) { throw "freenet.exe --version failed with exit code $LASTEXITCODE" }
+
+          Write-Host "=== Verifying hybrid signature set (.sigset) with shipped freenet.exe ==="
+          & "$work\freenet.exe" verify-release "$work"
+          if ($LASTEXITCODE -ne 0) { throw "freenet.exe verify-release failed with exit code $LASTEXITCODE" }
+
+          $freshLocal = Join-Path $work "fresh-localappdata"
+          $freshRoaming = Join-Path $work "fresh-appdata"
+          New-Item -ItemType Directory -Path $freshLocal, $freshRoaming -Force | Out-Null
+
+          function Run-NodeCheck($runId) {
+            $env:LOCALAPPDATA = $freshLocal
+            $env:APPDATA = $freshRoaming
+            $sw2 = [System.Diagnostics.Stopwatch]::StartNew()
+            $outLog = Join-Path $work "node_${runId}_out.log"
+            $errLog = Join-Path $work "node_${runId}_err.log"
+            $proc = Start-Process -FilePath "$work\freenet.exe" -ArgumentList "network" -NoNewWindow -PassThru -RedirectStandardOutput $outLog -RedirectStandardError $errLog
+            try {
+              $ready = $false
+              for ($i = 0; $i -lt 120; $i++) {
+                if ($proc.HasExited) { throw "Node exited prematurely during HTTP startup on run $runId (exit=$($proc.ExitCode))" }
+                try {
+                  $v = Invoke-RestMethod -Uri "http://127.0.0.1:7509/v1/version" -TimeoutSec 2
+                  Write-Host "run$runId version=$($v | ConvertTo-Json -Compress)"
+                  $ready = $true
+                  break
+                } catch {
+                  Start-Sleep -Milliseconds 500
+                }
+              }
+              Write-Host "TIMING win_run${runId}_http_ready_s=$([math]::Round($sw2.Elapsed.TotalSeconds, 2))"
+              if (-not $ready) { throw "HTTP 7509 failed to start on run $runId" }
+
+              $conn = $false
+              for ($i = 0; $i -lt 60; $i++) {
+                if ($proc.HasExited) { throw "Node exited prematurely while connecting on run $runId (exit=$($proc.ExitCode))" }
+                $d = (Invoke-WebRequest -Uri "http://127.0.0.1:7509/" -TimeoutSec 5).Content
+                if ($d -match 'Connected to [1-9]') {
+                  $conn = $true
+                  break
+                }
+                Start-Sleep -Seconds 2
+              }
+              Write-Host "TIMING win_run${runId}_connected=$conn elapsed_s=$([math]::Round($sw2.Elapsed.TotalSeconds, 2))"
+              if (-not $conn) { throw "Node did not connect to any peer within 120s on run $runId" }
+
+              $dash = (Invoke-WebRequest -Uri "http://127.0.0.1:7509/" -TimeoutSec 10).Content
+              if ($dash -match 'id="peer-id"[^>]*>([^<]+)<') {
+                $peerId = $Matches[1].Trim()
+              } else {
+                throw "Could not extract peer-id from dashboard on run $runId"
+              }
+              if (-not $peerId -or $peerId -eq "?") {
+                throw "Invalid peer-id extracted from dashboard on run ${runId}: '$peerId'"
+              }
+              Write-Host "win_run${runId}_peer_id=$peerId"
+
+              $swR = [System.Diagnostics.Stopwatch]::StartNew()
+              $riverOk = $false
+              $lastRiverErr = ""
+              for ($attempt = 1; $attempt -le 3; $attempt++) {
+                try {
+                  $r = Invoke-WebRequest -Uri "http://127.0.0.1:7509/v1/contract/web/raAqMhMG7KUpXBU2SxgCQ3Vh4PYjttxdSWd9ftV7RLv/" -TimeoutSec 60
+                  Write-Host "TIMING win_run${runId}_river_http=$($r.StatusCode) elapsed_s=$([math]::Round($swR.Elapsed.TotalSeconds, 2))"
+                  if ($r.StatusCode -eq 200 -and $r.Content.Length -gt 0) {
+                    $riverOk = $true
+                    break
+                  }
+                  $lastRiverErr = "HTTP $($r.StatusCode), length $($r.Content.Length)"
+                } catch {
+                  $lastRiverErr = "$_"
+                  Write-Host "River fetch attempt $attempt failed on run ${runId}: $lastRiverErr; retrying..."
+                  Start-Sleep -Seconds 3
+                }
+              }
+              if (-not $riverOk) { throw "River web contract fetch failed on run ${runId}: $lastRiverErr" }
+              return $peerId
+            } catch {
+              if (Test-Path $outLog) {
+                Write-Host "=== Tail of $outLog ==="
+                Get-Content $outLog -Tail 80
+              }
+              if (Test-Path $errLog) {
+                Write-Host "=== Tail of $errLog ==="
+                Get-Content $errLog -Tail 80
+              }
+              throw
+            } finally {
+              if (-not $proc.HasExited) {
+                Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+                $proc.WaitForExit(10000) | Out-Null
+              }
+            }
+          }
+
+          $p1 = Run-NodeCheck 1
+          Start-Sleep -Seconds 2
+          $p2 = Run-NodeCheck 2
+          Write-Host "Windows Peer ID persistence: run1=$p1 run2=$p2"
+          if ($p1 -ne $p2) { throw "Peer ID changed across restart: $p1 != $p2" }
+
+      - name: W2 - Test install.ps1 and service install/status/uninstall on Windows
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $false
+          $installDir = Join-Path $env:RUNNER_TEMP "freenet-ps1-bin"
+          $env:FREENET_INSTALL_DIR = $installDir
+          $env:FREENET_NO_SERVICE = "1"
+
+          $tag = $env:FREENET_RELEASE_TAG
+          if ($tag -eq "latest") {
+            Remove-Item Env:FREENET_VERSION -ErrorAction SilentlyContinue
+            Write-Host "=== Running irm https://freenet.org/install.ps1 | iex (latest) ==="
+          } elseif ($tag -match '^v[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.-]+)?$') {
+            $env:FREENET_VERSION = $tag.Substring(1)
+            Write-Host "=== Running install.ps1 pinned to FREENET_VERSION=$($env:FREENET_VERSION) ==="
+          } else {
+            throw "Invalid freenet_release_tag: $tag"
+          }
+
+          $sw = [System.Diagnostics.Stopwatch]::StartNew()
+          irm https://freenet.org/install.ps1 | iex
+          $sw.Stop()
+          Write-Host "TIMING win_install_ps1_s=$([math]::Round($sw.Elapsed.TotalSeconds, 2))"
+
+          $verOut = (& "$installDir\freenet.exe" --version | Out-String).Trim()
+          if ($LASTEXITCODE -ne 0) { throw "freenet.exe --version failed with exit code $LASTEXITCODE" }
+          Write-Host $verOut
+          if ($env:FREENET_VERSION -and $verOut -notlike "*$($env:FREENET_VERSION)*") {
+            throw "Expected installed freenet version $($env:FREENET_VERSION), got: $verOut"
+          }
+          & "$installDir\fdev.exe" --version
+          if ($LASTEXITCODE -ne 0) { throw "fdev.exe --version failed with exit code $LASTEXITCODE" }
+
+          Write-Host "=== Testing freenet.exe service install / status / uninstall ==="
+          & "$installDir\freenet.exe" service install
+          if ($LASTEXITCODE -ne 0) { throw "freenet.exe service install failed with exit code $LASTEXITCODE" }
+          try {
+            & "$installDir\freenet.exe" service status
+            $statusCode = $LASTEXITCODE
+            Write-Host "service status exit code: $statusCode"
+            $parsedVer = $null
+            if ($verOut -match '([0-9]+\.[0-9]+\.[0-9]+)') {
+              $parsedVer = [version]$Matches[1]
+            }
+            if ($parsedVer -and $parsedVer -ge [version]"0.2.175") {
+              # Since #6709, a registered-but-stopped Windows service must exit 3.
+              if ($statusCode -ne 3) {
+                throw "Expected service status exit code 3 (registered-but-stopped) for v$parsedVer, got $statusCode"
+              }
+            } else {
+              if ($statusCode -notin @(0, 3)) {
+                throw "Unexpected service status exit code $statusCode"
+              }
+            }
+          } finally {
+            & "$installDir\freenet.exe" service uninstall
+            if ($LASTEXITCODE -ne 0) { throw "freenet.exe service uninstall failed with exit code $LASTEXITCODE" }
+          }
+
+      - name: W3 - Verify River desktop artifacts on Windows
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $false
+          $work = Join-Path $env:RUNNER_TEMP "river-win-e2e"
+          New-Item -ItemType Directory -Path $work -Force | Out-Null
+          Set-Location $work
+
+          function Download-WithRetry {
+            param([string]$Uri, [string]$OutFile)
+            for ($attempt = 1; $attempt -le 3; $attempt++) {
+              try {
+                Invoke-WebRequest -Uri $Uri -OutFile $OutFile -TimeoutSec 180
+                return
+              } catch {
+                if ($attempt -eq 3) { throw }
+                Write-Host "Download failed (attempt $attempt) for ${Uri}: $_; retrying..."
+                Start-Sleep -Seconds 3
+              }
+            }
+          }
+
+          function Assert-AuthenticodeFreenet {
+            param([string]$Path, [string]$Label)
+            $sig = Get-AuthenticodeSignature -FilePath $Path
+            Write-Host "$Label Authenticode: Status=$($sig.Status) Subject=$($sig.SignerCertificate.Subject) Timestamper=$($null -ne $sig.TimeStamperCertificate)"
+            if ($sig.Status -ne "Valid") { throw "$Label Authenticode status not Valid: $($sig.Status)" }
+            if (-not $sig.TimeStamperCertificate) { throw "$Label Authenticode missing RFC3161 timestamp" }
+            if ($sig.SignerCertificate.Subject -notmatch '(^|,\s*)CN=Freenet Project Inc(,|$)') {
+              throw "$Label unexpected signer: $($sig.SignerCertificate.Subject)"
+            }
+          }
+
+          $manifestZipSha = $null
+          if ($env:RIVER_DESKTOP_VER -eq "latest") {
+            Download-WithRetry -Uri "https://freenet.org/river/update/stable/manifest.json" -OutFile "manifest.json"
+            $manifest = Get-Content "manifest.json" -Raw | ConvertFrom-Json
+            $ver = $manifest.version
+            $manifestZipSha = $manifest.artifacts.'windows-x86_64'.sha256.ToLower()
+            Write-Host "Resolved River desktop version from stable manifest: $ver"
+          } else {
+            $ver = $env:RIVER_DESKTOP_VER
+          }
+          if ($ver -notmatch '^[0-9]+\.[0-9]+\.[0-9]+$') {
+            throw "Invalid River desktop version: $ver"
+          }
+
+          $base = "https://github.com/freenet/river/releases/download/river-desktop-v$ver"
+          Download-WithRetry -Uri "$base/River-$ver-windows-x86_64.exe" -OutFile "River-$ver-windows-x86_64.exe"
+          Download-WithRetry -Uri "$base/River-$ver-windows-x86_64.zip" -OutFile "River-$ver-windows-x86_64.zip"
+          Download-WithRetry -Uri "$base/SHA256SUMS.txt" -OutFile "SHA256SUMS.txt"
+
+          foreach ($fname in @("River-$ver-windows-x86_64.exe", "River-$ver-windows-x86_64.zip")) {
+            $actual = (Get-FileHash -Path $fname -Algorithm SHA256).Hash.ToLower()
+            $hashMatches = @(Get-Content "SHA256SUMS.txt" | Where-Object { $_ -match "^\S+\s+\*?$([regex]::Escape($fname))$" } | ForEach-Object { ($_ -split '\s+')[0].ToLower() })
+            if ($hashMatches.Count -ne 1 -or $hashMatches[0] -notmatch '^[0-9a-f]{64}$') {
+              throw "Expected exactly 1 valid SHA-256 hash for $fname in SHA256SUMS.txt, found $($hashMatches.Count)"
+            }
+            $expected = $hashMatches[0]
+            Write-Host "$fname SHA256: expected=$expected actual=$actual"
+            if ($expected -ne $actual) { throw "SHA256 mismatch for $fname" }
+            if ($manifestZipSha -and $fname -eq "River-$ver-windows-x86_64.zip" -and $actual -ne $manifestZipSha) {
+              throw "SHA256 mismatch between manifest.json ($manifestZipSha) and $fname ($actual)"
+            }
+          }
+
+          Assert-AuthenticodeFreenet -Path (Join-Path $work "River-$ver-windows-x86_64.exe") -Label "River installer"
+
+          Expand-Archive -Path "River-$ver-windows-x86_64.zip" -DestinationPath "river-zip" -Force
+          $riverExe = Get-ChildItem -Path "river-zip" -Filter "river.exe" -Recurse | Select-Object -First 1
+          if (-not $riverExe) { throw "river.exe not found in zip" }
+          Assert-AuthenticodeFreenet -Path $riverExe.FullName -Label "river.exe"
+          & $riverExe.FullName --version
+          if ($LASTEXITCODE -ne 0) { throw "river.exe --version failed with exit code $LASTEXITCODE" }
