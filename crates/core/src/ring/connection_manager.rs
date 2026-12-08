@@ -3,9 +3,14 @@
 //! To prevent deadlocks, all `RwLock`-protected fields in [`ConnectionManager`] **must** be
 //! acquired in the following order whenever multiple locks are held simultaneously:
 //!
+//! 0. `unreachable_joiners` (nested above `location_for_peer`, `connections_by_location`,
+//!    and `pending_reservations` in `should_accept_first_hop_fallback`; never acquired
+//!    while holding any of those locks)
 //! 1. `location_for_peer`
 //! 2. `connections_by_location`
-//! 3. `pending_reservations`
+//! 3. `pending_reservations` (also acquired under `transient_order` via
+//!    `oldest_held_transient` -> `has_fresh_pending_reservation`; nothing acquires
+//!    `transient_order` while holding `pending_reservations`)
 //! 4. `own_addr` (nested under `connections_by_location` in `apply_observed_address`
 //!    and `prune_connection` -> `forget_pruned_peer`; never acquires any lock above)
 //!
@@ -106,8 +111,8 @@ const KLEINBERG_FILTER_MIN_CONNECTIONS: usize = 3;
 
 /// The share of `max_connections`, as numerator over
 /// [`UNREACHABLE_JOINER_FILL_DENOMINATOR`], up to which a first hop admits a
-/// joiner that no acceptor could reach (#6247,
-/// [`ConnectionManager::should_accept_unreachable_joiner`]), counting open
+/// stranded joiner (#6247 `ConnectFailed`, #6735 `Rejected`,
+/// [`ConnectionManager::should_accept_first_hop_fallback`]), counting open
 /// connections and pending reservations. The rest stays for connections chosen
 /// by the topology filter. Three quarters, not a half: the gateway in #6247
 /// held about 100 of its 200 connections when it left the joiner stranded, so
@@ -115,39 +120,44 @@ const KLEINBERG_FILTER_MIN_CONNECTIONS: usize = 3;
 const UNREACHABLE_JOINER_FILL_NUMERATOR: usize = 3;
 const UNREACHABLE_JOINER_FILL_DENOMINATOR: usize = 4;
 
-/// How many ring connections or pending reservations from one source (an IPv4
-/// address, or an IPv6 /48) a first hop may hold for the unreachable-joiner
-/// admission to still admit another joiner from that source (#6247). Users
-/// behind one carrier-grade NAT share an address, so the bound is above one,
-/// but one host cannot take more than this many slots by this path. IPv6 is
-/// grouped by /48, not by the /64 of the transient budget, because one
+/// How many live ring connections or pending reservations from one source (an
+/// IPv4 address, or an IPv6 /48) a first hop may hold, AND how many fallback
+/// admissions that source may take within [`UNREACHABLE_JOINER_REPORT_WINDOW`],
+/// for the first-hop fallback to still admit another joiner from that source
+/// (#6247, #6735). Users behind one carrier-grade NAT share an address, so the
+/// bound is above one, but one host cannot take more than this many slots or
+/// burn more than this many rate-window admissions by cycling connections. IPv6
+/// is grouped by /48, not by the /64 of the transient budget, because one
 /// subscriber is commonly delegated a /56 or a /48 and so holds hundreds of
 /// /64s; peer locations mask IPv6 to /48 for the same reason.
 const UNREACHABLE_JOINER_PER_SOURCE: usize = 2;
 
-/// Failed-acceptor reports for one joiner, within
+/// Failure reports (`ConnectFailed` under #6247, or failed downstream-rejected
+/// transactions under #6735) for one joiner, within
 /// [`UNREACHABLE_JOINER_REPORT_WINDOW`], after which a first hop takes the
-/// joiner itself (#6247).
+/// joiner itself.
 ///
 /// Three, because a stranded joiner produces few reports. The 2026-12-07
 /// joiner's CONNECT went through its gateway about 5 times before the gateway
 /// dropped its transient connection, and the regression simulation's
 /// partitioned node sends 5 reports in 600 s; a threshold above that never
-/// fires for the case it exists for. Ordinary joiners also fail punches and some will reach
-/// three; what bounds the gateway's cost of admitting them is the fill
-/// ceiling, the per-source bound and the admission rate, not this count.
+/// fires for the case it exists for. Ordinary joiners also see some punch
+/// failures or rejections; what bounds the gateway's cost of admitting them is
+/// the fill ceiling, the per-source bound and the admission rate, not this
+/// count.
 pub(crate) const UNREACHABLE_JOINER_MIN_REPORTS: u32 = 3;
 
-/// How long a first hop keeps a joiner's failed-acceptor reports
+/// How long a first hop keeps a joiner's fallback failure reports
 /// ([`UNREACHABLE_JOINER_MIN_REPORTS`]) counted from its most recent report.
 const UNREACHABLE_JOINER_REPORT_WINDOW: Duration = Duration::from_secs(600);
 
-/// How many joiners a first hop keeps reports for. At the bound the entry
-/// with the oldest last report is dropped, so a flood of addresses costs
-/// only reports, never memory or slots.
+/// How many joiners a first hop keeps fallback failure reports for. At the
+/// bound, expired entries are pruned first and then the oldest entry of the
+/// largest non-loopback source is dropped, so one address cycling ports cannot
+/// evict honest joiners' reports or grow memory past the cap.
 const UNREACHABLE_JOINER_MAX_TRACKED: usize = 1024;
 
-/// How many joiners the unreachable-joiner admission may admit per
+/// How many joiners the first-hop fallback may admit per
 /// [`UNREACHABLE_JOINER_REPORT_WINDOW`], as a divisor of `max_connections`
 /// (at least one): 20 per 10 minutes for a 200-connection gateway. The fill
 /// ceiling bounds how many such joiners a first hop holds; this bounds how
@@ -661,10 +671,10 @@ fn is_invalid_observed_addr(addr: &SocketAddr) -> bool {
 /// creation timestamp, and monotonic ownership token.
 type PendingReservationEntry = (Location, Instant, u64);
 
-/// The source unit of the unreachable-joiner per-source bound
+/// The source unit of the first-hop fallback per-source bound
 /// ([`UNREACHABLE_JOINER_PER_SOURCE`]): an IPv4 address (IPv4-mapped IPv6
 /// included) or an IPv6 /48.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum JoinerSource {
     V4(u32),
     V6Prefix48(u64),
@@ -682,19 +692,30 @@ impl JoinerSource {
     }
 }
 
-/// Outcome counts of the unreachable-joiner admission (#6247), cumulative
-/// since start, so how often it fires and which bound refuses can be read
-/// from the log line every decision emits.
+/// Which failure path triggered a first-hop fallback admission (#6247, #6735).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FirstHopFallbackCause {
+    /// Repeated `ConnectMsg::ConnectFailed` reports for relayed acceptors (#6247).
+    UnreachableAcceptor,
+    /// Repeated failed CONNECT transactions with downstream `ConnectMsg::Rejected` (#6735).
+    RepeatedRejected,
+}
+
+/// Outcome counts of the first-hop fallback admission (#6247, #6735),
+/// cumulative since start, so how often each path fires and which bound
+/// refuses can be read from the log line every decision emits.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct UnreachableJoinerCounts {
     pub admitted: u64,
+    pub admitted_unreachable: u64,
+    pub admitted_rejected: u64,
     pub refused_known: u64,
     pub refused_ceiling: u64,
     pub refused_source: u64,
     pub refused_rate: u64,
 }
 
-/// Which bound decided an unreachable-joiner admission.
+/// Which bound decided a first-hop fallback admission.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum UnreachableVerdict {
     Admitted,
@@ -706,10 +727,15 @@ enum UnreachableVerdict {
 
 #[derive(Default)]
 struct UnreachableJoiners {
-    /// Joiner address -> (failed-acceptor reports, time of the last report).
+    /// Joiner address -> (failure reports, time of the last report).
     reports: std::collections::HashMap<SocketAddr, (u32, Instant)>,
-    /// Start of the current admission rate window and admissions in it.
+    /// Start of the current admission rate window and total admissions in it.
     rate_window: Option<(Instant, usize)>,
+    /// Per-source admissions in the current `rate_window` (non-loopback only;
+    /// cleared when `rate_window` rolls over). Stops one IPv4 or IPv6 /48 from
+    /// burning the gateway's entire global rate cap by repeatedly admitting and
+    /// dropping its own slot. Bounded by `rate_cap` entries.
+    source_admissions: std::collections::HashMap<JoinerSource, usize>,
     counts: UnreachableJoinerCounts,
 }
 
@@ -729,8 +755,8 @@ pub(crate) struct ConnectionManager {
     /// monotonic ownership token so an exiting attempt can release only its
     /// own reservation without wiping a newer one.
     pending_reservations: Arc<RwLock<BTreeMap<SocketAddr, PendingReservationEntry>>>,
-    /// Failed-acceptor reports per joiner and the admission rate window for
-    /// the unreachable-joiner admission (#6247). Bounded by
+    /// Failure reports per joiner and the admission rate window for the
+    /// first-hop fallback admission (#6247, #6735). Bounded by
     /// [`UNREACHABLE_JOINER_MAX_TRACKED`]; entries expire after
     /// [`UNREACHABLE_JOINER_REPORT_WINDOW`].
     unreachable_joiners: Arc<Mutex<UnreachableJoiners>>,
@@ -1582,12 +1608,36 @@ impl ConnectionManager {
             });
         }
         if reports.len() >= UNREACHABLE_JOINER_MAX_TRACKED {
-            if let Some(oldest) = reports
-                .iter()
-                .min_by_key(|(_, (_, last))| *last)
-                .map(|(a, _)| *a)
-            {
-                reports.remove(&oldest);
+            // Prefer evicting the oldest entry from the largest non-loopback
+            // source (when any source holds multiple entries) so one host
+            // cycling ephemeral ports cannot evict honest joiners' reports.
+            let mut per_source: std::collections::HashMap<JoinerSource, usize> =
+                std::collections::HashMap::new();
+            for addr in reports.keys() {
+                if !addr.ip().to_canonical().is_loopback() {
+                    *per_source.entry(JoinerSource::of(*addr)).or_insert(0) += 1;
+                }
+            }
+            let dominant_source = per_source
+                .into_iter()
+                .filter(|(_, count)| *count > 1)
+                .max_by_key(|(_, count)| *count)
+                .map(|(src, _)| src);
+            let victim = match dominant_source {
+                Some(src) => reports
+                    .iter()
+                    .filter(|(a, _)| {
+                        !a.ip().to_canonical().is_loopback() && JoinerSource::of(**a) == src
+                    })
+                    .min_by_key(|(_, (_, last))| *last)
+                    .map(|(a, _)| *a),
+                None => reports
+                    .iter()
+                    .min_by_key(|(_, (_, last))| *last)
+                    .map(|(a, _)| *a),
+            };
+            if let Some(victim) = victim {
+                reports.remove(&victim);
             }
         }
         reports.insert(addr, (1, now));
@@ -1598,6 +1648,17 @@ impl ConnectionManager {
     #[cfg(test)]
     pub fn unreachable_joiner_counts(&self) -> UnreachableJoinerCounts {
         self.unreachable_joiners.lock().counts
+    }
+
+    /// Test convenience wrapper for [`Self::should_accept_first_hop_fallback`]
+    /// with [`FirstHopFallbackCause::UnreachableAcceptor`] (#6247).
+    #[cfg(test)]
+    pub fn should_accept_unreachable_joiner(&self, location: Location, addr: SocketAddr) -> bool {
+        self.should_accept_first_hop_fallback(
+            location,
+            addr,
+            FirstHopFallbackCause::UnreachableAcceptor,
+        )
     }
 
     /// Admission for a joiner this node can reach directly that no acceptor
@@ -1613,17 +1674,23 @@ impl ConnectionManager {
     /// above [`UNREACHABLE_JOINER_FILL_NUMERATOR`] /
     /// [`UNREACHABLE_JOINER_FILL_DENOMINATOR`] of `max_connections` counting
     /// pending reservations, never more than [`UNREACHABLE_JOINER_PER_SOURCE`]
-    /// ring connections or reservations from the joiner's source, and at most
-    /// `max_connections / UNREACHABLE_JOINER_ADMISSIONS_DIVISOR` admissions per
-    /// window. Loopback sources are exempt from the per-source bound: every
-    /// peer of a loopback network shares the address.
+    /// live ring connections/reservations OR admissions per window from the
+    /// joiner's source, and at most `max_connections /
+    /// UNREACHABLE_JOINER_ADMISSIONS_DIVISOR` total admissions per window.
+    /// Loopback sources are exempt from the per-source bound: every peer of a
+    /// loopback network shares the address.
     ///
     /// Admissions by this path are serialized by the `unreachable_joiners`
     /// lock, which nothing takes while holding another lock, so two of them
     /// cannot both pass the per-source or capacity check. A concurrent
     /// [`Self::should_accept_with_token`] for the same address is refused by
     /// the pending check made under the reservation guard.
-    pub fn should_accept_unreachable_joiner(&self, location: Location, addr: SocketAddr) -> bool {
+    pub(crate) fn should_accept_first_hop_fallback(
+        &self,
+        location: Location,
+        addr: SocketAddr,
+        cause: FirstHopFallbackCause,
+    ) -> bool {
         if self.get_own_addr() == Some(addr) {
             return false;
         }
@@ -1648,9 +1715,18 @@ impl ConnectionManager {
             };
             (locations.contains_key(&addr), same)
         };
-        let admitted_in_window = match state.rate_window {
-            Some((start, n)) if now.duration_since(start) <= UNREACHABLE_JOINER_REPORT_WINDOW => n,
-            _ => 0,
+        let window_active = state.rate_window.is_some_and(|(start, _)| {
+            now.duration_since(start) <= UNREACHABLE_JOINER_REPORT_WINDOW
+        });
+        let admitted_in_window = if window_active {
+            state.rate_window.map_or(0, |(_, n)| n)
+        } else {
+            0
+        };
+        let source_admitted_in_window = if !loopback && window_active {
+            state.source_admissions.get(&source).copied().unwrap_or(0)
+        } else {
+            0
         };
         let open = self.connection_count();
         let token = self
@@ -1680,7 +1756,9 @@ impl ConnectionManager {
                 UnreachableVerdict::Known
             } else if total >= ceiling {
                 UnreachableVerdict::Ceiling
-            } else if same_source >= UNREACHABLE_JOINER_PER_SOURCE {
+            } else if same_source >= UNREACHABLE_JOINER_PER_SOURCE
+                || source_admitted_in_window >= UNREACHABLE_JOINER_PER_SOURCE
+            {
                 UnreachableVerdict::Source
             } else if admitted_in_window >= rate_cap {
                 UnreachableVerdict::Rate
@@ -1693,15 +1771,26 @@ impl ConnectionManager {
         match verdict {
             UnreachableVerdict::Admitted => {
                 state.counts.admitted += 1;
-                state.reports.remove(&addr);
-                state.rate_window = Some(match state.rate_window {
-                    Some((start, n))
-                        if now.duration_since(start) <= UNREACHABLE_JOINER_REPORT_WINDOW =>
-                    {
-                        (start, n + 1)
+                match cause {
+                    FirstHopFallbackCause::UnreachableAcceptor => {
+                        state.counts.admitted_unreachable += 1;
                     }
-                    _ => (now, 1),
-                });
+                    FirstHopFallbackCause::RepeatedRejected => {
+                        state.counts.admitted_rejected += 1;
+                    }
+                }
+                state.reports.remove(&addr);
+                if window_active {
+                    if let Some((start, n)) = state.rate_window {
+                        state.rate_window = Some((start, n + 1));
+                    }
+                } else {
+                    state.source_admissions.clear();
+                    state.rate_window = Some((now, 1));
+                }
+                if !loopback {
+                    *state.source_admissions.entry(source).or_insert(0) += 1;
+                }
             }
             UnreachableVerdict::Known => state.counts.refused_known += 1,
             UnreachableVerdict::Ceiling => state.counts.refused_ceiling += 1,
@@ -1716,19 +1805,23 @@ impl ConnectionManager {
                 tracing::$level!(
             %addr,
             peer_location = %location,
+            ?cause,
             ?verdict,
             total,
             ceiling,
             same_source,
+            source_admitted_in_window,
             admitted_in_window,
             rate_cap,
             max_connections = self.max_connections,
             admitted_total = counts.admitted,
+            admitted_unreachable_total = counts.admitted_unreachable,
+            admitted_rejected_total = counts.admitted_rejected,
             refused_known_total = counts.refused_known,
             refused_ceiling_total = counts.refused_ceiling,
             refused_source_total = counts.refused_source,
             refused_rate_total = counts.refused_rate,
-            "Unreachable-joiner admission (#6247)"
+            "First-hop fallback admission (#6247, #6735)"
                 )
             };
         }
@@ -8100,6 +8193,8 @@ mod tests {
             cm.unreachable_joiner_counts(),
             UnreachableJoinerCounts {
                 admitted: 1,
+                admitted_unreachable: 1,
+                admitted_rejected: 0,
                 refused_known: 1,
                 refused_ceiling: 1,
                 refused_source: 0,
@@ -8309,6 +8404,83 @@ mod tests {
             "two reservations from one source must fill its bound"
         );
         assert_eq!(cm.unreachable_joiner_counts().refused_source, 1);
+    }
+
+    /// #6735: one non-loopback source cannot exhaust the global fallback rate
+    /// window by repeatedly admitting and dropping its own connection: it is
+    /// capped at `UNREACHABLE_JOINER_PER_SOURCE` admissions per window even
+    /// when its live connection count returns to zero, leaving the rest of the
+    /// gateway's window open for honest sources.
+    #[tokio::test(start_paused = true)]
+    async fn unreachable_joiner_source_rate_cap_survives_disconnect_cycling() {
+        // max_connections = 40 -> ceiling = 30, global rate_cap = 4 per 10 min.
+        let cm = make_connection_manager(Some(make_addr(9985)), 1, 40, true);
+        for port in [1000u16, 1001] {
+            let addr = public_addr(13, 1, port);
+            assert!(cm.should_accept_first_hop_fallback(
+                Location::from_address(&addr),
+                addr,
+                FirstHopFallbackCause::RepeatedRejected,
+            ));
+            // Drop immediately so live + pending for this source returns to 0.
+            cm.clear_pending_reservations_for(&[addr]);
+            cm.location_for_peer.write().remove(&addr);
+        }
+        // 3rd attempt from the SAME source in the same window must be refused
+        // even though live + pending for that source is 0.
+        let third_same_source = public_addr(13, 1, 1002);
+        assert!(
+            !cm.should_accept_first_hop_fallback(
+                Location::from_address(&third_same_source),
+                third_same_source,
+                FirstHopFallbackCause::RepeatedRejected,
+            ),
+            "one source must not burn more than UNREACHABLE_JOINER_PER_SOURCE admissions per window"
+        );
+        assert_eq!(cm.unreachable_joiner_counts().refused_source, 1);
+        // Another honest source still has room in the global rate window (2/4 used).
+        let honest = public_addr(13, 2, 1000);
+        assert!(cm.should_accept_first_hop_fallback(
+            Location::from_address(&honest),
+            honest,
+            FirstHopFallbackCause::UnreachableAcceptor,
+        ));
+        assert_eq!(cm.unreachable_joiner_counts().admitted, 3);
+        assert_eq!(cm.unreachable_joiner_counts().admitted_rejected, 2);
+        assert_eq!(cm.unreachable_joiner_counts().admitted_unreachable, 1);
+
+        // After the 10-minute window rolls over, the per-source window resets.
+        tokio::time::advance(UNREACHABLE_JOINER_REPORT_WINDOW + Duration::from_secs(1)).await;
+        assert!(cm.should_accept_first_hop_fallback(
+            Location::from_address(&third_same_source),
+            third_same_source,
+            FirstHopFallbackCause::RepeatedRejected,
+        ));
+    }
+
+    /// #6735: one source cycling ephemeral ports past `UNREACHABLE_JOINER_MAX_TRACKED`
+    /// evicts its own oldest entries first and cannot evict an honest joiner's
+    /// accumulated reports.
+    #[tokio::test(start_paused = true)]
+    async fn unreachable_joiner_reports_evict_largest_source_first() {
+        let cm = make_connection_manager(Some(make_addr(9990)), 1, 40, true);
+        let honest = public_addr(14, 1, 1000);
+        assert_eq!(cm.record_unreachable_joiner_report(honest), 1);
+        assert_eq!(cm.record_unreachable_joiner_report(honest), 2);
+        tokio::time::advance(Duration::from_secs(5)).await;
+
+        // One noisy IPv4 cycles UNREACHABLE_JOINER_MAX_TRACKED + 50 ports.
+        for port in 1000u16..(1000 + UNREACHABLE_JOINER_MAX_TRACKED as u16 + 50) {
+            let noisy = public_addr(14, 2, port);
+            cm.record_unreachable_joiner_report(noisy);
+        }
+        assert!(cm.unreachable_joiners.lock().reports.len() <= UNREACHABLE_JOINER_MAX_TRACKED);
+        // Honest joiner's 2 prior reports survived, so its next report reaches 3.
+        assert_eq!(
+            cm.record_unreachable_joiner_report(honest),
+            UNREACHABLE_JOINER_MIN_REPORTS,
+            "port-cycling flood from one source must not evict another source's reports"
+        );
     }
 
     /// Regression for the `add_connection` atomicity refactor's cap-bypass

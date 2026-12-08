@@ -162,7 +162,8 @@ use crate::node::OpManager;
 use crate::node::network_status::StartupRoundOutcome;
 use crate::operations::OpError;
 use crate::ring::{
-    KnownPeerKeyLocation, PeerAddr, PeerKeyLocation, UNREACHABLE_JOINER_MIN_REPORTS,
+    FirstHopFallbackCause, KnownPeerKeyLocation, PeerAddr, PeerKeyLocation,
+    UNREACHABLE_JOINER_MIN_REPORTS,
 };
 use crate::router::{EstimatorType, IsotonicEstimator, IsotonicEvent};
 use crate::transport::TransportKeypair;
@@ -583,10 +584,21 @@ pub(crate) trait RelayContext {
     /// Whether to accept a joiner this node reaches directly after repeated
     /// failed-acceptor reports (`ConnectFailed`, #6247) or downstream
     /// rejections (`Rejected`, #6735)
-    /// ([`RelayState::accept_unreachable_joiner`]). Skips the topology filter
+    /// ([`RelayState::accept_unreachable_joiner`] /
+    /// [`RelayState::accept_rejected_joiner`]). Skips the topology filter
     /// of [`Self::should_accept`] and keeps its hard limits; see
-    /// `ConnectionManager::should_accept_unreachable_joiner`.
+    /// `ConnectionManager::should_accept_first_hop_fallback`.
     fn should_accept_unreachable_joiner(&self, joiner: &KnownPeerKeyLocation) -> bool;
+
+    /// Cause-tagged first-hop fallback admission check (#6247, #6735).
+    /// Defaults to [`Self::should_accept_unreachable_joiner`] for test mocks.
+    fn should_accept_first_hop_fallback(
+        &self,
+        joiner: &KnownPeerKeyLocation,
+        _cause: FirstHopFallbackCause,
+    ) -> bool {
+        self.should_accept_unreachable_joiner(joiner)
+    }
 
     /// Records a first-hop fallback failure report (`ConnectFailed` or
     /// `Rejected`) for the joiner at `joiner_addr` and returns its reports in
@@ -1133,6 +1145,27 @@ impl RelayState {
         ctx: &C,
         backed: bool,
     ) -> Option<AcceptOutcome> {
+        self.accept_first_hop_fallback(ctx, backed, FirstHopFallbackCause::UnreachableAcceptor)
+    }
+
+    /// First-hop fallback entry point for repeated downstream `Rejected`
+    /// replies (#6735), sharing the same report table and hard admission
+    /// bounds as [`Self::accept_unreachable_joiner`] while tagging logs and
+    /// counters with [`FirstHopFallbackCause::RepeatedRejected`].
+    pub(crate) fn accept_rejected_joiner<C: RelayContext>(
+        &mut self,
+        ctx: &C,
+        backed: bool,
+    ) -> Option<AcceptOutcome> {
+        self.accept_first_hop_fallback(ctx, backed, FirstHopFallbackCause::RepeatedRejected)
+    }
+
+    fn accept_first_hop_fallback<C: RelayContext>(
+        &mut self,
+        ctx: &C,
+        backed: bool,
+        cause: FirstHopFallbackCause,
+    ) -> Option<AcceptOutcome> {
         if self.accepted_locally || !backed {
             return None;
         }
@@ -1153,17 +1186,18 @@ impl RelayState {
         // in practice nothing is declined here.
         let own_key = ctx.self_location().pub_key().clone();
         let plan = self.plan_native(ctx, &own_key);
-        if plan.declined().is_some() || !ctx.should_accept_unreachable_joiner(&joiner) {
+        if plan.declined().is_some() || !ctx.should_accept_first_hop_fallback(&joiner, cause) {
             return None;
         }
         self.accepted_locally = true;
         let acceptor = PeerKeyLocation::with_unknown_addr(own_key);
         let (native_decision, native_arm, native_admission) = self.native_decision(ctx, plan);
-        tracing::info!(
+        tracing::debug!(
             joiner_pub_key = %self.request.joiner.pub_key(),
             joiner_addr = %self.upstream_addr,
+            ?cause,
             reports,
-            "connect: first hop accepting a joiner its acceptors could not reach (#6247)"
+            "connect: first hop accepting stranded joiner locally (#6247, #6735)"
         );
         Some(AcceptOutcome {
             response: ConnectResponse {
@@ -1731,10 +1765,10 @@ impl RelayedAcceptors {
     }
 }
 
-/// The checks [`RelayEnv::should_accept_unreachable_joiner`] makes before
-/// the connection manager's admission (#6247): the operator blocklist binds
-/// here as it does in `should_accept`, and the joiner must have a transport at
-/// its own address on this node.
+/// The checks [`RelayEnv::should_accept_first_hop_fallback`] makes before
+/// the connection manager's admission (#6247, #6735): the operator blocklist
+/// binds here as it does in `should_accept`, and the joiner must have a
+/// transport at its own address on this node.
 fn unreachable_joiner_gate(
     blocked: Option<&std::collections::HashSet<SocketAddr>>,
     addr: SocketAddr,
@@ -1815,6 +1849,14 @@ impl RelayContext for RelayEnv<'_> {
     }
 
     fn should_accept_unreachable_joiner(&self, joiner: &KnownPeerKeyLocation) -> bool {
+        self.should_accept_first_hop_fallback(joiner, FirstHopFallbackCause::UnreachableAcceptor)
+    }
+
+    fn should_accept_first_hop_fallback(
+        &self,
+        joiner: &KnownPeerKeyLocation,
+        cause: FirstHopFallbackCause,
+    ) -> bool {
         let addr = joiner.socket_addr();
         let connections = &self.op_manager.ring.connection_manager;
         unreachable_joiner_gate(
@@ -1824,7 +1866,7 @@ impl RelayContext for RelayEnv<'_> {
             // connection to its key (`holds_transport_to` accepts either): the
             // admission promotes the connection this node already holds.
             connections.has_open_transport(addr) || connections.is_transient(addr),
-        ) && connections.should_accept_unreachable_joiner(joiner.location(), addr)
+        ) && connections.should_accept_first_hop_fallback(joiner.location(), addr, cause)
     }
 
     fn record_unreachable_joiner_report(&self, joiner_addr: SocketAddr) -> u32 {

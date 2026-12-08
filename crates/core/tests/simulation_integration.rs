@@ -9707,6 +9707,8 @@ fn test_late_joiner_in_saturated_ring_gets_gateway_ring_connection() {
         .await
     });
     sim.with_gateway_max_connections(GW_MAX_CONNECTIONS);
+    // Match #6735's motivating production shape (unmarked gateways joined over
+    // legacy UDP, as in `joiners_behind_one_address_recover_from_saturation_on_udp_gateway_joins`).
     sim.with_unmarked_gateways();
     sim.with_start_backoff(Duration::ZERO);
     sim.with_controlled_op_interval(Duration::from_secs(5));
@@ -9772,9 +9774,10 @@ fn test_late_joiner_in_saturated_ring_gets_gateway_ring_connection() {
         .count();
 
     // Non-vacuity premise: every early peer is full at PEER_ACCEPT_CAP
-    // (`should_accept` stops accepting once `open + 1 >= max_connections`) and
+    // (`should_accept` stops accepting once `open + 1 >= max_connections`),
     // the gateway has >= 3 peers (so Kleinberg filter / forwarding is active)
-    // while still having free slots below GW_MAX_CONNECTIONS * 3 / 4.
+    // while staying within its 3/4 fallback ceiling (9), and convergence did
+    // not finish before the late joiner actually started.
     assert_eq!(
         early_full,
         LATE_NODE - 1,
@@ -9783,13 +9786,19 @@ fn test_late_joiner_in_saturated_ring_gets_gateway_ring_connection() {
         LATE_NODE - 1,
     );
     assert!(
-        gw_conns >= 3 && gw_conns < GW_MAX_CONNECTIONS,
-        "premise: gateway must have >= 3 ring peers and free slots (gw_conns={gw_conns}, max={GW_MAX_CONNECTIONS})"
+        (3..=GW_MAX_CONNECTIONS * 3 / 4).contains(&gw_conns),
+        "premise: gateway must have >= 3 ring peers and stay within its 3/4 fallback ceiling \
+         (gw_conns={gw_conns}, max={GW_MAX_CONNECTIONS})"
     );
     let convergence = result
         .join_convergence
         .as_ref()
         .expect("join convergence recorded");
+    assert!(
+        convergence.waited >= LATE_START_DELAY - Duration::from_secs(5),
+        "premise: late joiner delay must take effect (waited={:?}, expected >= ~{LATE_START_DELAY:?})",
+        convergence.waited,
+    );
     assert!(
         convergence.reached && late_conns > 0,
         "late joiner {late_label} must join within {LATE_JOIN_BUDGET:?} after starting at \

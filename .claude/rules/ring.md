@@ -807,21 +807,35 @@ within 10 minutes, counted across the joiner's transactions:
     retry hops and normal terminus acceptance are exhausted, right before
     sending Rejected upstream), only when at least one real (non-synthetic)
     downstream Rejected arrived, no Response was already relayed in that
-    transaction, and the request arrived with non-degenerate routing budgets
-    (`ttl >= 2`, `uphill_budget > 0`).
+    transaction, the request arrived with non-degenerate routing budgets
+    (`ttl >= max_ttl.min(3)` and `>= 2`, `uphill_budget > 0`), and its incoming
+    `visited` bloom filter was sparse (`<= MAX_REJECTED_FALLBACK_VISITED_BITS`,
+    24 bits: `own` + `gateway` + at most ~4 failed addrs; this excludes both
+    crafted dense filters and already-connected peers with `>= 6` connections
+    in `initial_join_procedure`). Note: peers with 1..4 connections still in
+    `initial_join_procedure` below `min_connections` can still reach an
+    unconnected gateway with a sparse filter and cannot be distinguished from
+    0-connection joiners without an untrusted wire claim.
 Any node can be a first hop; on a gateway it is the common case. Not counted
-for a joiner that is already this node's ring peer (the first hop cannot
-observe a joiner's connections to other peers without an untrusted wire claim,
-so normal maintenance CONNECTs through existing ring peers are skipped via
-`location_for_peer`). Both paths share one report table and one admission gate
-(`ConnectionManager::should_accept_unreachable_joiner`): no topology filter,
-but at most 3/4 of max_connections (open + pending), 2 per source (IPv4
-address or IPv6 /48; loopback exempt), max_connections/10 admissions per 10
-minutes, and blocklist. Do not raise the report threshold without evidence
-that stranded joiners produce more reports (the observed #6247 case produced
-about 5 before its gateway dropped it), and do not widen this to non-first
-hops: most joiners fail some punches or rejections and still connect
-elsewhere, which the rate and fill bounds absorb.
+for a joiner that is already this node's ring peer (`location_for_peer` skips
+maintenance `acquire_new` / `LatticeProbe` CONNECTs). Both paths share one
+report table (1024 entries max, evicting the oldest entry of the largest
+non-loopback source first so one port-cycling IP cannot evict honest reports)
+and one admission gate (`ConnectionManager::should_accept_first_hop_fallback`,
+with per-cause counters and logs): no topology filter, at most 3/4 of
+max_connections (open + pending), at most 2 per source (IPv4 address or IPv6
+/48; loopback exempt) both live+pending AND admitted per 10-minute window
+(so one host cycling disconnects cannot exhaust the global rate cap, and a
+real non-loopback CGNAT burst admits at most 2 peers per IPv4 via this path),
+at most max_connections/10 total admissions per 10 minutes, and operator
+blocklist. Transients holding a fresh pending reservation are excluded from
+`oldest_held_transient` eviction (bounded by `PENDING_RESERVATION_TTL`, 60 s)
+so an admitted joiner is not dropped before `ExpectPeerConnection` promotes it.
+Do not raise the report threshold without evidence that stranded joiners
+produce more reports (the observed #6247 case produced about 5 before its
+gateway dropped it), and do not widen this to non-first hops: most joiners
+fail some punches or rejections and still connect elsewhere, which the rate
+and fill bounds absorb.
 ```
 
 ## Common Patterns
