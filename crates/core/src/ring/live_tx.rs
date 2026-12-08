@@ -267,6 +267,18 @@ impl LiveTransactionTracker {
         self.tx_per_peer.contains_key(&peer_addr)
     }
 
+    /// Returns true if `peer_addr` has at least one tracked transaction for
+    /// which `is_active` returns true.
+    pub(crate) fn has_active_transaction_for(
+        &self,
+        peer_addr: SocketAddr,
+        is_active: impl Fn(&Transaction) -> bool,
+    ) -> bool {
+        self.tx_per_peer
+            .get(&peer_addr)
+            .is_some_and(|txs| txs.iter().any(is_active))
+    }
+
     pub(crate) fn len(&self) -> usize {
         self.tx_per_peer.len()
     }
@@ -704,5 +716,25 @@ mod tests {
         let tb = Transaction::new::<GetMsg>();
         backward.record_start(tb, t0 + Duration::from_secs(10));
         assert_eq!(backward.elapsed(tb, t0), Some(Duration::ZERO));
+    }
+
+    #[test]
+    fn has_active_transaction_for_respects_predicate() {
+        let tracker = LiveTransactionTracker::new();
+        let peer: SocketAddr = "127.0.0.1:41001".parse().unwrap();
+        let stale_tx = Transaction::new::<GetMsg>();
+        let live_tx = Transaction::new::<GetMsg>();
+
+        assert!(!tracker.has_active_transaction_for(peer, |_| true));
+
+        tracker.add_transaction(peer, stale_tx);
+        assert!(!tracker.has_active_transaction_for(peer, |tx| *tx == live_tx));
+        assert!(tracker.has_active_transaction_for(peer, |tx| *tx == stale_tx));
+
+        tracker.add_transaction(peer, live_tx);
+        assert!(tracker.has_active_transaction_for(peer, |tx| *tx == live_tx));
+
+        tracker.remove_finished_transaction(live_tx);
+        assert!(!tracker.has_active_transaction_for(peer, |tx| *tx == live_tx));
     }
 }

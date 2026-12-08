@@ -8392,9 +8392,7 @@ fn gateway_version_probes_run_at_the_production_interval_unless_set() {
             .all(|(interval, _)| *interval == Duration::from_secs(10)),
         "the interval set on the network reaches every peer (interval and probes per peer: {set:?})"
     );
-    // Measured [1, 1, 1, 7]: the maintenance loop awaits each probe's
-    // CONNECT, so one slow probe holds a peer past the interval. Every peer
-    // probes, and the network more than once per peer.
+    // At a 10 s interval, every peer probes repeatedly in 150 s.
     assert!(
         set.iter().all(|(_, probes)| *probes >= 1)
             && set.iter().map(|(_, probes)| probes).sum::<u64>() > set.len() as u64,
@@ -8521,11 +8519,12 @@ fn joiners_behind_one_address_recover_from_saturation(
 /// At the production probe interval seeds 1 to 5 join in 70, 35, 45, 65 and
 /// 35 s with 9 to 12 evictions and at most 1 of one joiner in the CI build,
 /// and in 65, 35, 45, 65 and 95 s with 9 to 12 and at most 1 in the other.
-/// Each run takes 16 to 53 s of wall time in the CI build. Putting the 10 s
-/// interval back fails seed 5 in the CI build (33 evictions); the other seeds
-/// then evict 9 to 14 times, so the eviction bound is a coarse guard, and
-/// `gateway_version_probes_run_at_the_production_interval_unless_set` is the
-/// one that pins the interval.
+/// Each run takes 16 to 53 s of wall time in the CI build. Prior to #6703,
+/// putting the 10 s interval back failed seed 5 in the CI build (33 evictions)
+/// while the other seeds evicted 9 to 14 times; #6703 fixed probe link
+/// retention and added `native_gateway_version_probes_at_short_interval_bound_evictions`
+/// below, while `gateway_version_probes_run_at_the_production_interval_unless_set`
+/// still pins the default interval.
 ///
 /// These runs end once every node has a ring connection. Run on for 900 s,
 /// with every joiner still below its connection threshold and dialing, seeds
@@ -8607,6 +8606,1179 @@ fn joiners_behind_one_address_recover_from_saturation_on_udp_gateway_joins() {
         "premise: at least two saturated runs form slower than 75 s (join times {joined:?}), \
          or the seeds no longer reach the saturated shape"
     );
+}
+
+/// Native gateway joins with a short gateway version probe interval (10 s)
+/// against a saturated transient budget (8) and a gateway whose own ring is
+/// held full (`max_connections = 2`), followed by 120 s of sustained probing
+/// after every peer joins (#6703).
+///
+/// Without #6703's fix, every non-gateway peer without a gateway ring link
+/// holds a gateway transient slot for ~2 minutes per probe, turning short
+/// probes into the #6626 eviction chain. With the fix, each probe drops its
+/// non-ring gateway link as soon as it completes, keeping transient evictions
+/// bounded even when probes fire every 10 s.
+#[test]
+fn native_gateway_version_probes_at_short_interval_bound_evictions() {
+    use crate::node::testing_impl::{NodeLabel, SimNetwork};
+    use crate::ring::PeerConnectionBackoff;
+
+    const NAME: &str = "one-address-saturated-native-short-probe";
+    const SEED: u64 = 5;
+    const NODES: usize = 24;
+    const BUDGET: usize = 8;
+    let allowed = join_time_budget(NODES, BUDGET);
+    let post_join = Duration::from_secs(120);
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let mut sim = rt.block_on(SimNetwork::new(NAME, 1, NODES, 7, 3, 10, 2, SEED));
+    sim.with_start_backoff(Duration::ZERO);
+    sim.with_transient_budget(BUDGET);
+    sim.with_gateway_max_connections(2);
+    sim.with_gateway_version_probe_interval(Duration::from_secs(10));
+    sim.with_connect_backoff_base(PeerConnectionBackoff::DEFAULT_BASE_INTERVAL);
+    sim.wait_for_join_convergence_before_ops(1.0, allowed);
+
+    let result = sim.run_controlled_simulation(
+        SEED,
+        Vec::new(),
+        allowed + post_join + Duration::from_secs(60),
+        post_join,
+    );
+    assert!(
+        result.turmoil_result.is_ok(),
+        "[{NAME}] simulation must complete: {:?}",
+        result.turmoil_result.err()
+    );
+    assert_eq!(
+        result.node_rings.len(),
+        NODES + 1,
+        "[{NAME}] every node started"
+    );
+
+    let gateway = NodeLabel::gateway(NAME, 0);
+    let gw_cm = &result
+        .node_rings
+        .get(&gateway)
+        .expect("the gateway started")
+        .connection_manager;
+    let gw_ring_conns = gw_cm.connection_count();
+    assert!(
+        (1..=2).contains(&gw_ring_conns),
+        "[{NAME}] premise: gateway ring must stay capped at max_connections=2 \
+         (observed {gw_ring_conns} ring connections)"
+    );
+    let evicted = gw_cm.transient_evictions();
+    let evicted_by_all: u64 = result
+        .node_rings
+        .values()
+        .map(|ring| ring.connection_manager.transient_evictions())
+        .sum();
+    let most_evictions_of_one_joiner = gw_cm.max_transient_evictions_of_one_victim();
+    let probes_total: u64 = result
+        .node_rings
+        .iter()
+        .filter(|(label, _)| !label.is_gateway())
+        .map(|(_, ring)| ring.gateway_version_probes())
+        .sum();
+    let mut unconnected: Vec<NodeLabel> = result
+        .node_rings
+        .iter()
+        .filter(|(label, ring)| {
+            !label.is_gateway() && ring.connection_manager.connection_count() == 0
+        })
+        .map(|(label, _)| label.clone())
+        .collect();
+    unconnected.sort_by_key(|label| label.to_string());
+
+    assert!(
+        probes_total >= 48,
+        "[{NAME}] premise: peers must actually probe the gateway repeatedly during the run \
+         (observed {probes_total} probes)"
+    );
+    assert!(
+        evicted > 0,
+        "[{NAME}] premise: gateway transient budget must be reached during saturated join \
+         (observed {evicted} gateway evictions, {probes_total} probes)"
+    );
+    assert!(
+        result.join_convergence.as_ref().is_some_and(|c| c.reached),
+        "[{NAME}] not every node joined within {allowed:?}; unconnected={unconnected:?}, \
+         evicted={evicted}, evicted_by_all={evicted_by_all}, \
+         most_one={most_evictions_of_one_joiner}, probes={probes_total}"
+    );
+    assert!(
+        unconnected.is_empty(),
+        "[{NAME}] nodes with no ring connection at end: {unconnected:?}"
+    );
+    assert!(
+        most_evictions_of_one_joiner <= 4,
+        "[{NAME}] one joiner was evicted {most_evictions_of_one_joiner} times (bound 4; \
+         gateway evictions={evicted}, all={evicted_by_all}, probes={probes_total}); \
+         short-interval probes triggered an eviction chain (#6703)"
+    );
+    assert!(
+        evicted_by_all <= 20,
+        "[{NAME}] {evicted_by_all} transient evictions over all nodes, {evicted} at gateway \
+         (bound 20; most_one={most_evictions_of_one_joiner}, probes={probes_total}); \
+         probes held gateway transient slots (#6703)"
+    );
+}
+
+/// Probing an unsaturated, lattice-active gateway (`max_connections = 30`,
+/// `nn_lattice_active() == true`) from non-ring peers over BOTH QUIC-native
+/// and legacy UDP must NOT promote probing peers into the gateway's ring or
+/// leave one-sided ghost ring links on the gateway (#6703).
+///
+/// Uses 2 gateways and 8 non-gateway peers (`max_connections = 6`) probing both
+/// gateways at a 10 s interval over a 120 s run (180 s simulation cap).
+#[test]
+fn gateway_version_probes_do_not_promote_into_unsaturated_gateway_ring() {
+    use crate::node::testing_impl::{NodeLabel, SimNetwork};
+
+    for (label, unmarked) in [("native", false), ("udp", true)] {
+        let name: &'static str = if unmarked {
+            "unsat-gw-probe-udp"
+        } else {
+            "unsat-gw-probe-native"
+        };
+        const SEED: u64 = 0x6703_0002;
+        const GATEWAYS: usize = 2;
+        const NODES: usize = 8;
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let mut sim = rt.block_on(SimNetwork::new(name, GATEWAYS, NODES, 7, 3, 6, 2, SEED));
+        if unmarked {
+            sim.with_unmarked_gateways();
+        }
+        // Keep gateways unsaturated AND above NN_LATTICE_MIN_MAX_CONNECTIONS (25).
+        sim.with_gateway_max_connections(30);
+        sim.with_gateway_version_probe_interval(Duration::from_secs(10));
+        // Pin connect backoff base so local and CI (`FREENET_BACKOFF_BASE_SECS=5`)
+        // runs take identical trajectories.
+        sim.with_connect_backoff_base(Duration::from_secs(5));
+
+        let result = sim.run_controlled_simulation(
+            SEED,
+            Vec::new(),
+            Duration::from_secs(180),
+            Duration::from_secs(120),
+        );
+        assert!(
+            result.turmoil_result.is_ok(),
+            "[{label}] simulation must complete: {:?}",
+            result.turmoil_result.err()
+        );
+        assert_eq!(
+            result.node_rings.len(),
+            GATEWAYS + NODES,
+            "[{label}] every node started"
+        );
+        assert!(
+            result
+                .node_rings
+                .values()
+                .all(|ring| ring.connection_manager.connection_count() >= 1),
+            "[{label}] every node and gateway must have at least one ring connection (conns={:?})",
+            result
+                .node_rings
+                .iter()
+                .map(|(l, r)| (l.to_string(), r.connection_manager.connection_count()))
+                .collect::<Vec<_>>()
+        );
+
+        let probes_total: u64 = result
+            .node_rings
+            .iter()
+            .filter(|(n, _)| !n.is_gateway())
+            .map(|(_, ring)| ring.gateway_version_probes())
+            .sum();
+        assert!(
+            probes_total >= 40,
+            "[{label}] premise: peers must fire repeated probes (observed {probes_total})"
+        );
+
+        // Verify symmetry for every gateway AND non-vacuity (at least some
+        // non-gateway peers are not in a gateway's ring, so probes actually
+        // dial unsaturated gateways from outside their ring).
+        let mut non_ring_pairs = 0usize;
+        for gw_idx in 0..GATEWAYS {
+            let gw_label = NodeLabel::gateway(name, gw_idx);
+            let gw_ring = result
+                .node_rings
+                .get(&gw_label)
+                .expect("gateway ring present");
+            let gw_cm = &gw_ring.connection_manager;
+            let Some(gw_addr) = gw_cm.get_own_addr() else {
+                panic!("[{label}] gateway {gw_label} missing own addr");
+            };
+            assert!(
+                gw_cm.connection_count() < 30,
+                "[{label}] premise: gateway {gw_label} must remain unsaturated (conns={})",
+                gw_cm.connection_count()
+            );
+            for (peer_label, peer_ring) in &result.node_rings {
+                if peer_label.is_gateway() {
+                    continue;
+                }
+                let Some(peer_addr) = peer_ring.connection_manager.get_own_addr() else {
+                    continue;
+                };
+                if !peer_ring.connection_manager.is_in_ring(gw_addr) {
+                    non_ring_pairs += 1;
+                }
+                if gw_cm.is_in_ring(peer_addr) {
+                    assert!(
+                        peer_ring.connection_manager.is_in_ring(gw_addr),
+                        "[{label}] gateway {gw_label} ({gw_addr}) has one-sided ring entry \
+                         for {peer_label} ({peer_addr}) after version probes (#6703)"
+                    );
+                }
+            }
+        }
+        assert!(
+            non_ring_pairs > 0,
+            "[{label}] premise: some peers must lack a ring link to an unsaturated gateway \
+             so version probes exercise non-ring dials"
+        );
+    }
+}
+
+/// `P2pConnManager::probe_gateway_version` (#6703) dials transiently with
+/// `gateway_join = true` when no connection or dial exists, and skips (replying
+/// `Err(None)` without enqueuing a `HandshakeCommand::Connect`) when the node is
+/// a gateway, the gateway has no address, is already in the ring or has a
+/// pending ring reservation, has an open transport (by addr or pub_key), has a
+/// held native upgrade, or has a dial in flight.
+#[tokio::test]
+async fn probe_gateway_version_dials_transiently_and_skips_when_connected_or_dialing() {
+    // 1. Non-gateway peer with no connection dials transiently with gateway_join = true
+    // and marks the dial probe-only.
+    let mut h = Harness::with_non_gateway_ring("probe-gw-version-guards").await;
+    let addr: SocketAddr = "203.0.113.248:6551".parse().unwrap();
+    h.use_addr(addr);
+    let gw_key = key();
+    let gw = PeerKeyLocation::new(gw_key.clone(), addr);
+    let tx = Transaction::new::<crate::operations::connect::ConnectMsg>();
+    let (cb_tx, mut cb_rx) = mpsc::channel(1);
+    h.mgr
+        .probe_gateway_version(gw.clone(), tx, Box::new(cb_tx), &h.handshake, &mut h.state)
+        .await
+        .expect("probe_gateway_version");
+    match h.handshake_rx.try_recv() {
+        Ok(HandshakeCommand::Connect {
+            peer,
+            transient,
+            gateway_join,
+            ..
+        }) => {
+            assert_eq!(peer.socket_addr(), Some(addr));
+            assert!(transient, "probe dial must be transient");
+            assert!(gateway_join, "probe dial must use gateway_join");
+        }
+        other => panic!("expected HandshakeCommand::Connect, got {other:?}"),
+    }
+    assert!(
+        h.state.probe_only_dials.contains(&addr),
+        "probe_gateway_version must record probe_only_dials for launched dial"
+    );
+    assert!(
+        cb_rx.try_recv().is_err(),
+        "callback waits for handshake result"
+    );
+
+    // 2. While awaiting_connection holds the dial, a second probe skips immediately.
+    let (cb2_tx, mut cb2_rx) = mpsc::channel(1);
+    h.mgr
+        .probe_gateway_version(gw.clone(), tx, Box::new(cb2_tx), &h.handshake, &mut h.state)
+        .await
+        .expect("probe_gateway_version in-flight skip");
+    assert!(
+        matches!(cb2_rx.try_recv(), Ok(Err(None))),
+        "in-flight awaiting_connection dial must skip"
+    );
+    assert!(
+        h.handshake_rx.try_recv().is_err(),
+        "no second handshake command while dial in flight"
+    );
+
+    // Clear step 1 in-flight state and verify each remaining dial-state guard in isolation.
+    h.state.awaiting_connection.remove(&addr);
+    h.state.awaiting_connection_txs.remove(&addr);
+    h.state.probe_only_dials.remove(&addr);
+
+    // 2b. Closed callback (caller cancelled before dequeue) skips without dialing.
+    let (closed_cb_tx, closed_cb_rx) = mpsc::channel(1);
+    drop(closed_cb_rx);
+    h.mgr
+        .probe_gateway_version(
+            gw.clone(),
+            tx,
+            Box::new(closed_cb_tx),
+            &h.handshake,
+            &mut h.state,
+        )
+        .await
+        .expect("closed callback skip");
+    assert!(h.handshake_rx.try_recv().is_err());
+
+    // 2c. awaiting_connection_txs alone skips.
+    h.state.awaiting_connection_txs.insert(addr, vec![tx]);
+    let (cb2c_tx, mut cb2c_rx) = mpsc::channel(1);
+    h.mgr
+        .probe_gateway_version(
+            gw.clone(),
+            tx,
+            Box::new(cb2c_tx),
+            &h.handshake,
+            &mut h.state,
+        )
+        .await
+        .expect("awaiting_connection_txs skip");
+    assert!(matches!(cb2c_rx.try_recv(), Ok(Err(None))));
+    assert!(h.handshake_rx.try_recv().is_err());
+    h.state.awaiting_connection_txs.remove(&addr);
+
+    // 2d. native_pending alone skips.
+    h.state.native_pending.insert(addr);
+    let (cb2d_tx, mut cb2d_rx) = mpsc::channel(1);
+    h.mgr
+        .probe_gateway_version(
+            gw.clone(),
+            tx,
+            Box::new(cb2d_tx),
+            &h.handshake,
+            &mut h.state,
+        )
+        .await
+        .expect("native_pending skip");
+    assert!(matches!(cb2d_rx.try_recv(), Ok(Err(None))));
+    assert!(h.handshake_rx.try_recv().is_err());
+    h.state.native_pending.remove(&addr);
+
+    // 2e. udp_beside_native alone skips.
+    let (beside_cb, _beside_rx) = mpsc::channel(1);
+    h.state
+        .udp_beside_native
+        .insert(addr, vec![(tx, Box::new(beside_cb))]);
+    let (cb2e_tx, mut cb2e_rx) = mpsc::channel(1);
+    h.mgr
+        .probe_gateway_version(
+            gw.clone(),
+            tx,
+            Box::new(cb2e_tx),
+            &h.handshake,
+            &mut h.state,
+        )
+        .await
+        .expect("udp_beside_native skip");
+    assert!(matches!(cb2e_rx.try_recv(), Ok(Err(None))));
+    assert!(h.handshake_rx.try_recv().is_err());
+    h.state.udp_beside_native.remove(&addr);
+
+    // 3. Gateway with unknown address skips.
+    let unknown_gw = PeerKeyLocation::with_unknown_addr(gw_key.clone());
+    let (cb3_tx, mut cb3_rx) = mpsc::channel(1);
+    h.mgr
+        .probe_gateway_version(unknown_gw, tx, Box::new(cb3_tx), &h.handshake, &mut h.state)
+        .await
+        .expect("unknown addr skip");
+    assert!(matches!(cb3_rx.try_recv(), Ok(Err(None))));
+    assert!(h.handshake_rx.try_recv().is_err());
+
+    // 4a. Direct open unidentified transport at `addr` skips (`self.connections.contains_key`).
+    h.establish(addr, None, true).await;
+    let (cb4a_tx, mut cb4a_rx) = mpsc::channel(1);
+    h.mgr
+        .probe_gateway_version(
+            gw.clone(),
+            tx,
+            Box::new(cb4a_tx),
+            &h.handshake,
+            &mut h.state,
+        )
+        .await
+        .expect("same-addr connection skip");
+    assert!(matches!(cb4a_rx.try_recv(), Ok(Err(None))));
+    assert!(h.handshake_rx.try_recv().is_err());
+
+    // 4b. held_native entry alone skips (establish + hold_native, then drop base entry
+    // or test via held_native after removing base connection).
+    h.mgr
+        .hold_native(addr, Box::new(IdleConnection::new(addr)), gw_key.clone())
+        .await
+        .expect("hold_native");
+    let held = h
+        .mgr
+        .held_native
+        .remove(&addr)
+        .expect("held native present");
+    h.mgr.remove_connection(addr);
+    h.mgr.held_native.insert(addr, held);
+    let (cb4b_tx, mut cb4b_rx) = mpsc::channel(1);
+    h.mgr
+        .probe_gateway_version(
+            gw.clone(),
+            tx,
+            Box::new(cb4b_tx),
+            &h.handshake,
+            &mut h.state,
+        )
+        .await
+        .expect("held_native skip");
+    assert!(matches!(cb4b_rx.try_recv(), Ok(Err(None))));
+    assert!(h.handshake_rx.try_recv().is_err());
+    h.mgr.held_native.remove(&addr);
+
+    // 4c. Open transport for same pub_key at another addr skips (`connection_entry_by_pub_key`).
+    let alias_addr: SocketAddr = "203.0.113.247:6552".parse().unwrap();
+    h.establish(
+        alias_addr,
+        Some(PeerKeyLocation::new(gw_key.clone(), alias_addr)),
+        true,
+    )
+    .await;
+    let (cb4c_tx, mut cb4c_rx) = mpsc::channel(1);
+    h.mgr
+        .probe_gateway_version(
+            gw.clone(),
+            tx,
+            Box::new(cb4c_tx),
+            &h.handshake,
+            &mut h.state,
+        )
+        .await
+        .expect("pub_key alias skip");
+    assert!(matches!(cb4c_rx.try_recv(), Ok(Err(None))));
+    assert!(h.handshake_rx.try_recv().is_err());
+    h.mgr.remove_connection(alias_addr);
+
+    // 5. Pending ring reservation skips without releasing the reservation.
+    let cm = h.mgr.bridge.op_manager.ring.connection_manager.clone();
+    assert!(cm.should_accept(crate::ring::Location::from_address(&addr), addr));
+    let (cb5_tx, mut cb5_rx) = mpsc::channel(1);
+    h.mgr
+        .probe_gateway_version(gw.clone(), tx, Box::new(cb5_tx), &h.handshake, &mut h.state)
+        .await
+        .expect("pending reservation skip");
+    assert!(matches!(cb5_rx.try_recv(), Ok(Err(None))));
+    assert!(h.handshake_rx.try_recv().is_err());
+    assert!(
+        cm.has_connection_or_pending(addr),
+        "probe skip must preserve pending ring reservation"
+    );
+    cm.release_pending_reservation(addr);
+
+    // 6. A gateway node itself never probes (using its own unique address).
+    let mut gw_h = Harness::new("probe-gw-version-self-is-gw").await;
+    let gw_self_addr: SocketAddr = "203.0.113.246:6553".parse().unwrap();
+    gw_h.use_addr(gw_self_addr);
+    let gw_other = PeerKeyLocation::new(gw_key, gw_self_addr);
+    let (cb6_tx, mut cb6_rx) = mpsc::channel(1);
+    gw_h.mgr
+        .probe_gateway_version(
+            gw_other,
+            tx,
+            Box::new(cb6_tx),
+            &gw_h.handshake,
+            &mut gw_h.state,
+        )
+        .await
+        .expect("gateway node skip");
+    assert!(matches!(cb6_rx.try_recv(), Ok(Err(None))));
+    assert!(gw_h.handshake_rx.try_recv().is_err());
+}
+
+/// If a concurrent non-transient `ConnectPeer` (e.g. a relayed CONNECT acceptor
+/// dial to the gateway) coalesces onto an in-flight `probe_gateway_version` dial,
+/// `handle_successful_connection` must promote the gateway into the ring AND
+/// `drop_probe_gateway_link` must not tear down the accepted link (#6703).
+#[tokio::test]
+async fn coalesced_non_transient_connect_peer_promotes_probe_dial_and_prevents_probe_drop() {
+    let mut h = Harness::with_non_gateway_ring("probe-coalesced-promote").await;
+    let addr: SocketAddr = "203.0.113.245:6554".parse().unwrap();
+    h.use_addr(addr);
+    let gw = PeerKeyLocation::new(key(), addr);
+    let probe_tx = Transaction::new::<crate::operations::connect::ConnectMsg>();
+    let join_tx = Transaction::new::<crate::operations::connect::ConnectMsg>();
+
+    // 1. Version probe starts a transient dial.
+    let (probe_cb, mut probe_rx) = mpsc::channel(1);
+    h.mgr
+        .probe_gateway_version(
+            gw.clone(),
+            probe_tx,
+            Box::new(probe_cb),
+            &h.handshake,
+            &mut h.state,
+        )
+        .await
+        .expect("probe_gateway_version");
+    assert!(h.state.probe_only_dials.contains(&addr));
+
+    // 2. Concurrent non-transient ConnectPeer (is_gw = false, no pending
+    // reservation, matching `begin_acceptor_dial`) coalesces onto the dial.
+    let (join_cb, mut join_rx) = mpsc::channel(1);
+    h.mgr
+        .handle_connect_peer(
+            gw.clone(),
+            Box::new(join_cb),
+            join_tx,
+            &h.handshake,
+            &mut h.state,
+            false,
+            crate::transport::NatAttemptOrigin::ConnectJoiner,
+            crate::operations::connect::native::DialTransport::Udp,
+        )
+        .await
+        .expect("coalesced handle_connect_peer");
+    assert!(
+        !h.state.probe_only_dials.contains(&addr),
+        "coalescing a non-probe caller must clear probe_only_dials"
+    );
+    assert!(
+        h.state.awaiting_promote.contains(&addr),
+        "coalescing transient=false must mark awaiting_promote"
+    );
+
+    // 3. Handshake completes with the original `transient = true` flag.
+    h.mgr
+        .handle_successful_connection(
+            Some(gw.clone()),
+            Box::new(IdleConnection::new(addr)),
+            &mut h.state,
+            None,
+            true,
+            &h.handshake,
+            IdentitySource::Proven,
+            None,
+        )
+        .await
+        .expect("handle_successful_connection");
+
+    assert!(matches!(probe_rx.try_recv(), Ok(Ok((a, None))) if a == addr));
+    assert!(matches!(join_rx.try_recv(), Ok(Ok((a, None))) if a == addr));
+    assert_eq!(
+        h.ring_key_at(addr),
+        Some(gw.pub_key().clone()),
+        "coalesced non-transient requester must promote the gateway into the ring"
+    );
+    assert!(
+        !h.state.probe_only_links.contains_key(&addr),
+        "shared/promoted connection must not be recorded in probe_only_links"
+    );
+
+    // 4. Probe's follow-up DropProbeGatewayLink must spare the promoted link.
+    assert!(
+        !h.mgr
+            .drop_probe_gateway_link(addr, &mut h.state, &h.handshake)
+            .await,
+        "drop_probe_gateway_link must keep the coalesced ring link"
+    );
+    assert!(h.mgr.connections.contains_key(&addr));
+}
+
+/// If a version probe is cancelled or times out while its probe-only dial is in
+/// flight (so its callback is closed when `OutboundEstablished` arrives),
+/// `handle_successful_connection` closes the connection immediately without
+/// triggering native gateway cooldown (#6703).
+#[tokio::test]
+async fn cancelled_in_flight_probe_dial_drops_connection_on_establishment_without_cooldown() {
+    let addr: SocketAddr = "203.0.113.244:6555".parse().unwrap();
+    let gw = PeerKeyLocation::new(key(), addr);
+    let gw_for_cfg = gw.clone();
+    let mut h = Harness::build(
+        "probe-cancel-in-flight",
+        move |c| {
+            c.native_gateway_join_override = Some(100);
+            c.gateways.push(
+                crate::node::InitPeerNode::new(
+                    gw_for_cfg,
+                    crate::ring::Location::from_address(&addr),
+                )
+                .with_native(true),
+            );
+        },
+        false,
+    )
+    .await;
+    h.use_addr(addr);
+    let cm = h.mgr.bridge.op_manager.ring.connection_manager.clone();
+    let (_ep, watch) =
+        crate::transport::QuicAvailabilityWatch::for_test(crate::transport::QuicAvailability::Up);
+    cm.native_connect().set_endpoint(watch, true);
+    assert_eq!(
+        cm.native_connect()
+            .plan_gateway_join(&cm.pub_key, addr, gw.pub_key()),
+        crate::operations::connect::native::GatewayJoinPlan::NativeFirst,
+        "premise: marked gateway starts eligible for NativeFirst"
+    );
+
+    // Start probe dial, then drop its callback receiver (simulating cancel/timeout).
+    let tx = Transaction::new::<crate::operations::connect::ConnectMsg>();
+    let (probe_cb, probe_rx) = mpsc::channel(1);
+    h.mgr
+        .probe_gateway_version(
+            gw.clone(),
+            tx,
+            Box::new(probe_cb),
+            &h.handshake,
+            &mut h.state,
+        )
+        .await
+        .expect("probe_gateway_version");
+    assert!(matches!(
+        h.handshake_rx.try_recv(),
+        Ok(HandshakeCommand::Connect { .. })
+    ));
+    drop(probe_rx);
+
+    // Dial completes afterwards: connection must be dropped immediately without
+    // triggering native gateway cooldown.
+    h.mgr
+        .handle_successful_connection(
+            Some(gw.clone()),
+            Box::new(IdleConnection::new(addr)),
+            &mut h.state,
+            None,
+            true,
+            &h.handshake,
+            IdentitySource::Proven,
+            None,
+        )
+        .await
+        .expect("handle_successful_connection");
+
+    assert!(
+        !h.mgr.connections.contains_key(&addr),
+        "cancelled in-flight probe-only connection must be closed on establishment"
+    );
+    assert!(
+        matches!(
+            h.handshake_rx.try_recv(),
+            Ok(HandshakeCommand::DropConnection { addr: dropped }) if dropped == addr
+        ),
+        "DropConnection must be sent to handshake driver"
+    );
+    assert_eq!(
+        cm.native_connect()
+            .plan_gateway_join(&cm.pub_key, addr, gw.pub_key()),
+        crate::operations::connect::native::GatewayJoinPlan::NativeFirst,
+        "closing a cancelled probe-only link must not cool down the native gateway"
+    );
+}
+
+/// End-to-end test of the `probe_only_links` ownership state machine (#6703)
+/// without manually seeding `probe_only_links`: verifies automatic insertion
+/// after `probe_gateway_version` + `handle_successful_connection` with a live
+/// callback, normal teardown via `drop_probe_gateway_link`, cleanup on
+/// `TransportClosed`, claiming via `handle_connect_peer` reuse, claiming via
+/// `claim_probe_only_link` (outbound sends), stale `connection_id` mismatch on
+/// replacement, and `clear_probe_only_links` (`DropAllConnections`).
+#[tokio::test]
+async fn probe_ownership_lifecycle_insert_claim_close_and_drop() {
+    let mut h = Harness::with_non_gateway_ring("probe-ownership-lifecycle").await;
+    let addr: SocketAddr = "203.0.113.243:6556".parse().unwrap();
+    h.use_addr(addr);
+    let gw = PeerKeyLocation::new(key(), addr);
+
+    // Helper: run probe_gateway_version -> handle_successful_connection with a
+    // live callback, asserting automatic insertion into `probe_only_links`.
+    async fn open_probe_link(h: &mut Harness, gw: &PeerKeyLocation, addr: SocketAddr) -> u64 {
+        let tx = Transaction::new::<crate::operations::connect::ConnectMsg>();
+        let (cb_tx, mut cb_rx) = mpsc::channel(1);
+        h.mgr
+            .probe_gateway_version(gw.clone(), tx, Box::new(cb_tx), &h.handshake, &mut h.state)
+            .await
+            .expect("probe_gateway_version");
+        assert!(matches!(
+            h.handshake_rx.try_recv(),
+            Ok(HandshakeCommand::Connect {
+                transient: true,
+                gateway_join: true,
+                ..
+            })
+        ));
+        h.mgr
+            .handle_successful_connection(
+                Some(gw.clone()),
+                Box::new(IdleConnection::new(addr)),
+                &mut h.state,
+                None,
+                true,
+                &h.handshake,
+                IdentitySource::Proven,
+                None,
+            )
+            .await
+            .expect("handle_successful_connection");
+        assert!(matches!(cb_rx.try_recv(), Ok(Ok((a, None))) if a == addr));
+        let conn_id = h.mgr.connections.get(&addr).expect("open").connection_id;
+        assert_eq!(
+            h.state.probe_only_links.get(&addr),
+            Some(&conn_id),
+            "delivered probe dial must automatically register in probe_only_links"
+        );
+        conn_id
+    }
+
+    // 1. Happy path: probe establishes -> auto-registered -> drop_probe_gateway_link drops it.
+    let _conn_id = open_probe_link(&mut h, &gw, addr).await;
+    assert!(
+        h.mgr
+            .drop_probe_gateway_link(addr, &mut h.state, &h.handshake)
+            .await,
+        "auto-registered probe link must be dropped"
+    );
+    assert!(!h.mgr.connections.contains_key(&addr));
+    assert!(!h.state.probe_only_links.contains_key(&addr));
+    assert!(matches!(
+        h.handshake_rx.try_recv(),
+        Ok(HandshakeCommand::DropConnection { addr: dropped }) if dropped == addr
+    ));
+
+    // 2. TransportClosed clears probe_only_links.
+    let conn_id = open_probe_link(&mut h, &gw, addr).await;
+    h.mgr
+        .handle_transport_event(
+            Some(ConnEvent::TransportClosed {
+                remote_addr: addr,
+                error: crate::transport::TransportError::ConnectionClosed(addr),
+                connection_id: conn_id,
+                reason: crate::tracing::DisconnectReason::Timeout,
+            }),
+            &mut h.state,
+            &h.handshake,
+        )
+        .await
+        .expect("TransportClosed");
+    assert!(!h.mgr.connections.contains_key(&addr));
+    assert!(
+        !h.state.probe_only_links.contains_key(&addr),
+        "TransportClosed must remove probe_only_links entry"
+    );
+    while h.handshake_rx.try_recv().is_ok() {}
+    h.state.peer_backoff.record_success(addr);
+
+    // 3. Outbound send claim (`claim_probe_only_link`) clears probe_only_links
+    // and prevents drop_probe_gateway_link from dropping the link.
+    let _conn_id = open_probe_link(&mut h, &gw, addr).await;
+    h.state.claim_probe_only_link(addr);
+    assert!(!h.state.probe_only_links.contains_key(&addr));
+    assert!(
+        !h.mgr
+            .drop_probe_gateway_link(addr, &mut h.state, &h.handshake)
+            .await,
+        "claimed link must not be dropped by probe cleanup"
+    );
+    assert!(h.mgr.connections.contains_key(&addr));
+    h.mgr
+        .drop_connection_by_addr(
+            addr,
+            &h.handshake,
+            crate::tracing::DisconnectReason::Explicit("test_cleanup".into()),
+        )
+        .await;
+    while h.handshake_rx.try_recv().is_ok() {}
+
+    // 4. Stale connection_id mismatch: if a newer connection replaces the probe
+    // link at `addr`, drop_probe_gateway_link clears the stale entry and spares
+    // the replacement connection.
+    let old_conn_id = open_probe_link(&mut h, &gw, addr).await;
+    h.mgr
+        .handle_successful_connection(
+            Some(gw.clone()),
+            Box::new(IdleConnection::new(addr)),
+            &mut h.state,
+            None,
+            true,
+            &h.handshake,
+            IdentitySource::Dialled,
+            None,
+        )
+        .await
+        .expect("replacement connection");
+    let new_conn_id = h.mgr.connections.get(&addr).expect("open").connection_id;
+    assert_ne!(old_conn_id, new_conn_id);
+    assert!(
+        !h.mgr
+            .drop_probe_gateway_link(addr, &mut h.state, &h.handshake)
+            .await,
+        "stale probe conn_id must not drop a replacement connection"
+    );
+    assert!(h.mgr.connections.contains_key(&addr));
+    assert!(!h.state.probe_only_links.contains_key(&addr));
+    h.mgr
+        .drop_connection_by_addr(
+            addr,
+            &h.handshake,
+            crate::tracing::DisconnectReason::Explicit("test_cleanup".into()),
+        )
+        .await;
+    while h.handshake_rx.try_recv().is_ok() {}
+
+    // 5. clear_probe_only_links (DropAllConnections) clears ownership.
+    let _conn_id = open_probe_link(&mut h, &gw, addr).await;
+    h.state.clear_probe_only_links();
+    assert!(h.state.probe_only_links.is_empty());
+    assert!(
+        !h.mgr
+            .drop_probe_gateway_link(addr, &mut h.state, &h.handshake)
+            .await,
+        "cleared probe_only_links must prevent drop"
+    );
+    h.mgr
+        .drop_connection_by_addr(
+            addr,
+            &h.handshake,
+            crate::tracing::DisconnectReason::Explicit("test_cleanup".into()),
+        )
+        .await;
+    while h.handshake_rx.try_recv().is_ok() {}
+
+    // 6. Existing-connection reuse in handle_connect_peer promotes the link,
+    // clears probe_only_links, and spares it from drop_probe_gateway_link.
+    let _conn_id = open_probe_link(&mut h, &gw, addr).await;
+    let join_tx = Transaction::new::<crate::operations::connect::ConnectMsg>();
+    let (join_cb, mut join_rx) = mpsc::channel(1);
+    h.mgr
+        .handle_connect_peer(
+            gw.clone(),
+            Box::new(join_cb),
+            join_tx,
+            &h.handshake,
+            &mut h.state,
+            false,
+            crate::transport::NatAttemptOrigin::ConnectJoiner,
+            crate::operations::connect::native::DialTransport::Udp,
+        )
+        .await
+        .expect("handle_connect_peer reuse");
+    assert!(matches!(join_rx.try_recv(), Ok(Ok((a, None))) if a == addr));
+    assert!(!h.state.probe_only_links.contains_key(&addr));
+    assert_eq!(h.ring_key_at(addr), Some(gw.pub_key().clone()));
+    assert!(
+        !h.mgr
+            .drop_probe_gateway_link(addr, &mut h.state, &h.handshake)
+            .await,
+        "promoted link must not be dropped"
+    );
+    assert!(h.mgr.connections.contains_key(&addr));
+}
+
+/// `P2pConnManager::drop_probe_gateway_link` (#6703) drops an idle non-ring
+/// gateway connection without triggering native `gateway_link_closed` cooldown,
+/// ignores stale `live_tx_tracker`/`reply_sources` entries and closed waiters,
+/// returns `false` when already gone, and keeps the link whenever the gateway
+/// is in the ring, has a pending ring reservation, has a pending dial or held
+/// native upgrade, or has a live transaction waiter.
+#[tokio::test]
+async fn drop_probe_gateway_link_drops_idle_transient_and_keeps_ring_or_active_tx() {
+    let addr: SocketAddr = "203.0.113.249:6550".parse().unwrap();
+    let gw = PeerKeyLocation::new(key(), addr);
+    let gw_for_cfg = gw.clone();
+    let mut h = Harness::build(
+        "drop-probe-link-guards",
+        move |c| {
+            c.native_gateway_join_override = Some(100);
+            c.gateways.push(
+                crate::node::InitPeerNode::new(
+                    gw_for_cfg,
+                    crate::ring::Location::from_address(&addr),
+                )
+                .with_native(true),
+            );
+        },
+        false,
+    )
+    .await;
+    let cm = h.mgr.bridge.op_manager.ring.connection_manager.clone();
+
+    // 0. Already-gone address returns false without sending DropConnection.
+    assert!(
+        !h.mgr
+            .drop_probe_gateway_link(addr, &mut h.state, &h.handshake)
+            .await,
+        "absent address must return false"
+    );
+    assert!(h.handshake_rx.try_recv().is_err());
+
+    // 1. Idle non-ring native transient connection is dropped with
+    // HandshakeCommand::DropConnection and WITHOUT cooling the marked native
+    // gateway down to LegacyCoolingDown (no 600s native gateway cooldown).
+    let (_ep, watch) =
+        crate::transport::QuicAvailabilityWatch::for_test(crate::transport::QuicAvailability::Up);
+    cm.native_connect().set_endpoint(watch, true);
+    assert_eq!(
+        cm.native_connect()
+            .plan_gateway_join(&cm.pub_key, addr, gw.pub_key()),
+        crate::operations::connect::native::GatewayJoinPlan::NativeFirst,
+        "premise: marked gateway starts eligible for NativeFirst"
+    );
+    h.use_addr(addr);
+    h.mgr
+        .handle_successful_connection(
+            Some(gw.clone()),
+            Box::new(IdleConnection::new(addr)),
+            &mut h.state,
+            None,
+            true,
+            &h.handshake,
+            IdentitySource::Proven,
+            None,
+        )
+        .await
+        .expect("establish native transient link");
+    assert!(h.mgr.connections.contains_key(&addr));
+    assert!(
+        h.mgr
+            .connections
+            .get(&addr)
+            .is_some_and(|e| e.native && !e.frame_seen),
+        "premise: native transient entry starts with frame_seen=false"
+    );
+    assert_eq!(h.ring_key_at(addr), None, "premise: transient, not in ring");
+    // 1a. An UNOWNED idle transient connection (not recorded in
+    // probe_only_links) must NOT be dropped and must keep frame_seen=false.
+    assert!(
+        !h.mgr
+            .drop_probe_gateway_link(addr, &mut h.state, &h.handshake)
+            .await,
+        "unowned idle transient link must not be dropped by probe cleanup"
+    );
+    assert!(
+        h.mgr
+            .connections
+            .get(&addr)
+            .is_some_and(|e| e.native && !e.frame_seen),
+        "unowned link must stay open with frame_seen still false"
+    );
+    // 1b. Once owned by a version probe, dropping it succeeds without cooling
+    // the marked native gateway down.
+    let conn_id = h.mgr.connections.get(&addr).expect("open").connection_id;
+    h.state.probe_only_links.insert(addr, conn_id);
+    assert!(
+        h.mgr
+            .drop_probe_gateway_link(addr, &mut h.state, &h.handshake)
+            .await,
+        "probe-owned idle non-ring gateway link must be dropped"
+    );
+    assert!(
+        !h.mgr.connections.contains_key(&addr),
+        "connection removed from map"
+    );
+    assert!(
+        matches!(
+            h.handshake_rx.try_recv(),
+            Ok(HandshakeCommand::DropConnection { addr: dropped }) if dropped == addr
+        ),
+        "drop_probe_gateway_link must send HandshakeCommand::DropConnection"
+    );
+    assert_eq!(
+        cm.native_connect()
+            .plan_gateway_join(&cm.pub_key, addr, gw.pub_key()),
+        crate::operations::connect::native::GatewayJoinPlan::NativeFirst,
+        "intentional probe drop must not cool the marked native gateway down"
+    );
+
+    // 2. Stale live_tx_tracker entry, stale reply_sources entry, AND a closed
+    // pending_op_results sender must NOT block dropping a probe-owned link.
+    h.establish(addr, Some(gw.clone()), true).await;
+    let conn_id = h.mgr.connections.get(&addr).expect("open").connection_id;
+    h.state.probe_only_links.insert(addr, conn_id);
+    let stale_tx = Transaction::new::<crate::operations::connect::ConnectMsg>();
+    let closed_tx = Transaction::new::<crate::operations::connect::ConnectMsg>();
+    h.mgr
+        .bridge
+        .op_manager
+        .ring
+        .live_tx_tracker
+        .add_transaction(addr, stale_tx);
+    h.state.reply_sources.insert(
+        stale_tx,
+        ReplySources {
+            peers: HashSet::from([addr]),
+            last_sent: Instant::now(),
+        },
+    );
+    let (closed_waiter_tx, closed_waiter_rx) = mpsc::channel(1);
+    drop(closed_waiter_rx);
+    h.state
+        .pending_op_results
+        .insert(closed_tx, closed_waiter_tx);
+    h.mgr
+        .bridge
+        .op_manager
+        .ring
+        .live_tx_tracker
+        .add_transaction(addr, closed_tx);
+    h.state.reply_sources.insert(
+        closed_tx,
+        ReplySources {
+            peers: HashSet::from([addr]),
+            last_sent: Instant::now(),
+        },
+    );
+    assert!(
+        h.mgr
+            .drop_probe_gateway_link(addr, &mut h.state, &h.handshake)
+            .await,
+        "stale tracker/reply_sources and closed pending waiter must not block drop"
+    );
+    assert!(!h.mgr.connections.contains_key(&addr));
+    h.state.pending_op_results.remove(&closed_tx);
+    h.state.reply_sources.remove(&stale_tx);
+    h.state.reply_sources.remove(&closed_tx);
+
+    // 3. Active transaction in pending_op_results + live_tx_tracker keeps link
+    // even when probe-owned.
+    h.establish(addr, Some(gw.clone()), true).await;
+    let conn_id = h.mgr.connections.get(&addr).expect("open").connection_id;
+    h.state.probe_only_links.insert(addr, conn_id);
+    let active_tx = Transaction::new::<crate::operations::connect::ConnectMsg>();
+    let (waiter_tx, _waiter_rx) = mpsc::channel(1);
+    h.state.pending_op_results.insert(active_tx, waiter_tx);
+    h.mgr
+        .bridge
+        .op_manager
+        .ring
+        .live_tx_tracker
+        .add_transaction(addr, active_tx);
+    assert!(
+        !h.mgr
+            .drop_probe_gateway_link(addr, &mut h.state, &h.handshake)
+            .await,
+        "active live_tx_tracker waiter must keep link"
+    );
+    assert!(h.mgr.connections.contains_key(&addr));
+    h.mgr
+        .bridge
+        .op_manager
+        .ring
+        .live_tx_tracker
+        .remove_finished_transaction(active_tx);
+
+    // 4. Active transaction in pending_op_results + reply_sources keeps link
+    // even if live_tx_tracker was rebound away from addr.
+    h.state
+        .reply_sources
+        .entry(active_tx)
+        .or_insert_with(|| ReplySources {
+            peers: HashSet::new(),
+            last_sent: Instant::now(),
+        })
+        .peers
+        .insert(addr);
+    assert!(
+        !h.mgr
+            .drop_probe_gateway_link(addr, &mut h.state, &h.handshake)
+            .await,
+        "active reply_sources waiter must keep link"
+    );
+    assert!(h.mgr.connections.contains_key(&addr));
+    h.state.pending_op_results.remove(&active_tx);
+    h.state.reply_sources.remove(&active_tx);
+
+    // 5. Pending dial in awaiting_connection keeps link.
+    let (await_cb, _await_rx) = mpsc::channel(1);
+    h.state
+        .awaiting_connection
+        .insert(addr, vec![Box::new(await_cb)]);
+    assert!(
+        !h.mgr
+            .drop_probe_gateway_link(addr, &mut h.state, &h.handshake)
+            .await,
+        "pending dial in awaiting_connection must keep link"
+    );
+    assert!(h.mgr.connections.contains_key(&addr));
+    h.state.awaiting_connection.remove(&addr);
+
+    // 6. Pending dial in awaiting_connection_txs keeps link.
+    let dial_tx = Transaction::new::<crate::operations::connect::ConnectMsg>();
+    h.state.awaiting_connection_txs.insert(addr, vec![dial_tx]);
+    assert!(
+        !h.mgr
+            .drop_probe_gateway_link(addr, &mut h.state, &h.handshake)
+            .await,
+        "pending dial in awaiting_connection_txs must keep link"
+    );
+    assert!(h.mgr.connections.contains_key(&addr));
+    h.state.awaiting_connection_txs.remove(&addr);
+
+    // 7. Pending dial in udp_beside_native keeps link.
+    let (cb_tx, _cb_rx) = mpsc::channel(1);
+    h.state
+        .udp_beside_native
+        .insert(addr, vec![(dial_tx, Box::new(cb_tx))]);
+    assert!(
+        !h.mgr
+            .drop_probe_gateway_link(addr, &mut h.state, &h.handshake)
+            .await,
+        "pending dial in udp_beside_native must keep link"
+    );
+    assert!(h.mgr.connections.contains_key(&addr));
+    h.state.udp_beside_native.remove(&addr);
+
+    // 8. Pending dial in native_pending keeps link.
+    h.state.native_pending.insert(addr);
+    assert!(
+        !h.mgr
+            .drop_probe_gateway_link(addr, &mut h.state, &h.handshake)
+            .await,
+        "pending dial in native_pending must keep link"
+    );
+    assert!(h.mgr.connections.contains_key(&addr));
+    h.state.native_pending.remove(&addr);
+
+    // 9. Held native upgrade beside UDP keeps link.
+    h.mgr
+        .hold_native(
+            addr,
+            Box::new(IdleConnection::new(addr)),
+            gw.pub_key().clone(),
+        )
+        .await
+        .expect("hold_native");
+    assert!(
+        !h.mgr
+            .drop_probe_gateway_link(addr, &mut h.state, &h.handshake)
+            .await,
+        "held_native entry must keep link"
+    );
+    assert!(h.mgr.connections.contains_key(&addr));
+    h.mgr.held_native.remove(&addr);
+
+    // 10. Pending ring reservation keeps link.
+    assert!(cm.should_accept(crate::ring::Location::from_address(&addr), addr));
+    assert!(
+        !h.mgr
+            .drop_probe_gateway_link(addr, &mut h.state, &h.handshake)
+            .await,
+        "pending ring reservation must keep link"
+    );
+    assert!(h.mgr.connections.contains_key(&addr));
+    cm.release_pending_reservation(addr);
+
+    // 11. Ring connection is never dropped even if still listed in probe_only_links.
+    h.state.probe_only_links.insert(addr, conn_id);
+    assert!(cm.add_connection(
+        crate::ring::Location::from_address(&addr),
+        addr,
+        gw.pub_key().clone(),
+        true,
+    ));
+    assert!(
+        !h.mgr
+            .drop_probe_gateway_link(addr, &mut h.state, &h.handshake)
+            .await,
+        "ring connection must never be dropped"
+    );
+    assert!(h.mgr.connections.contains_key(&addr));
 }
 
 /// Removing a connection entry forgets the peer's recorded protocol version,

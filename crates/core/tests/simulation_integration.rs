@@ -9159,8 +9159,7 @@ fn test_gateway_version_probe_fires() {
         let logs = logs_handle.lock().await;
         // Count distinct Connect transactions, not raw events. Each CONNECT op
         // emits multiple log entries (sent/received/accepted) that share a Tx.
-        // Counting unique Tx values gives us the number of *operations*, which
-        // is what the probe code path actually generates.
+        // Counting unique Tx values gives us the number of *operations*.
         let mut seen = std::collections::HashSet::new();
         for log in logs.iter() {
             if log.kind.variant_name() == "Connect" {
@@ -9174,18 +9173,13 @@ fn test_gateway_version_probe_fires() {
     // CONNECT to the gateway, so the bootstrap floor is 3 unique transactions.
     // (Bootstrap may also retry on failure, but that just adds to the floor.)
     //
-    // Probe budget, if probes run: the interval is set to 10 s above, with
-    // a random initial delay in [0, 10)s and ±20% jitter per cycle. Over 30s
-    // of sim time, each non-gateway can fire 1–3 probes, so 3 nodes contribute
-    // an additional 3–9 unique CONNECT transactions on top of bootstrap.
-    //
-    // Asserting > 6 (bootstrap floor + at least one probe per node) is robust
-    // against the random initial delay. Bootstrap and connection acquisition
-    // can also produce more than 6 CONNECTs, so this shows the simulation runs
-    // with probes on, not that they fire.
+    // Bootstrap and ring-acquisition CONNECTs still proceed normally while
+    // 10 s handshake-only version probes run in connection_maintenance (#6703);
+    // probe execution itself is pinned by the lib test
+    // `gateway_version_probes_run_at_the_production_interval_unless_set`.
     assert!(
         unique_connect_txs > 6,
-        "Expected more than 6 CONNECT transactions (bootstrap, acquisition and probes), got {unique_connect_txs}"
+        "Expected more than 6 CONNECT transactions during simulation with probes enabled, got {unique_connect_txs}"
     );
 }
 
