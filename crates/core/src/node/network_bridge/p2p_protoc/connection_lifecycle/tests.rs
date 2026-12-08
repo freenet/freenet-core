@@ -333,6 +333,7 @@ impl Harness {
                 transient,
                 &self.handshake,
                 IdentitySource::Dialled,
+                None,
             )
             .await
             .expect("handle_successful_connection");
@@ -1892,6 +1893,7 @@ fn zombie_sweep_reap_of_a_native_transport_closes_it_for_the_remote() {
                     true,
                     &h.handshake,
                     IdentitySource::Dialled,
+                    None,
                 )
                 .await
                 .expect("handle_successful_connection");
@@ -2631,6 +2633,7 @@ impl Harness {
                 false,
                 &self.handshake,
                 IdentitySource::Dialled,
+                None,
             )
             .await
             .expect("handle_successful_connection");
@@ -2656,6 +2659,7 @@ impl Harness {
                 true,
                 &self.handshake,
                 IdentitySource::Claimed,
+                None,
             )
             .await
             .expect("handle_successful_connection");
@@ -8011,6 +8015,7 @@ async fn handle_successful_connection_gateway_transient_promotion_consumes_reser
             true,
             &h_cap.handshake,
             IdentitySource::Dialled,
+            None,
         )
         .await
         .expect("handle_successful_connection at cap");
@@ -8304,6 +8309,100 @@ join_liveness_test! {
     every_node_joins_the_ring_with_one_slot_per_peer_seed_2: 2,
 }
 
+/// The probe interval each non-gateway peer of a small network holds, and the
+/// gateway version probes it started in a 150 s run, with `interval` given to
+/// `SimNetwork::with_gateway_version_probe_interval`, or with the default.
+fn gateway_version_probes(name: &'static str, interval: Option<Duration>) -> Vec<(Duration, u64)> {
+    use crate::node::testing_impl::SimNetwork;
+    const SEED: u64 = 0x6626_0001;
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let mut sim = rt.block_on(SimNetwork::new(name, 1, 4, 7, 3, 10, 2, SEED));
+    if let Some(interval) = interval {
+        sim.with_gateway_version_probe_interval(interval);
+    }
+    let result = sim.run_controlled_simulation(
+        SEED,
+        Vec::new(),
+        Duration::from_secs(150),
+        Duration::from_secs(90),
+    );
+    assert!(
+        result.turmoil_result.is_ok(),
+        "[{name}] simulation must complete: {:?}",
+        result.turmoil_result.err()
+    );
+    assert_eq!(result.node_rings.len(), 5, "[{name}] every node started");
+    result
+        .node_rings
+        .iter()
+        .filter(|(label, _)| !label.is_gateway())
+        .map(|(_, ring)| {
+            (
+                ring.gateway_version_probe_interval(),
+                ring.gateway_version_probes(),
+            )
+        })
+        .collect()
+}
+
+/// A simulation probes the gateway for its version at the production
+/// interval (4 h) unless the test asks for another, and then probes at that
+/// one (#6626).
+///
+/// Simulations ran the probe every 10 s, 1440 times the production rate.
+/// Each probe from a peer with no connection to the gateway opens one, which
+/// the gateway holds outside its ring, so at a full transient budget each
+/// probe closed another peer's connection; with QUIC-native gateway joins that
+/// peer sees the close, and its own probe 10 s later closed the next. In the
+/// saturated one-address simulation (24 joiners, budget 8) probes started 27
+/// of 33 evictions on seed 5, and the chain decided how long the ring took to
+/// form.
+///
+/// The interval each peer's `Ring` holds is the check on the default: the
+/// simulation builds its nodes through `NodeConfig::new` and leaves the
+/// interval alone unless the test sets one. The probe counts corroborate it:
+/// at 4 h, with a start offset drawn from the whole interval, a 150 s run
+/// sees no probe on this seed (each peer has about a 1% chance of one), and
+/// with the old 10 s default every peer here probed. The run with an interval
+/// set checks that the setting reaches the probe loop.
+#[test]
+fn gateway_version_probes_run_at_the_production_interval_unless_set() {
+    assert!(
+        crate::ring::GATEWAY_VERSION_PROBE_INTERVAL >= Duration::from_secs(3600),
+        "the production probe interval is hours, not seconds"
+    );
+    let default = gateway_version_probes("gw-probe-default", None);
+    assert!(
+        default
+            .iter()
+            .all(|(interval, _)| *interval == crate::ring::GATEWAY_VERSION_PROBE_INTERVAL),
+        "a default simulation runs the probe at the production interval \
+         (interval and probes per peer: {default:?})"
+    );
+    assert!(
+        default.iter().all(|(_, probes)| *probes == 0),
+        "a default simulation probed the gateway (interval and probes per peer: {default:?})"
+    );
+    let set = gateway_version_probes("gw-probe-10s", Some(Duration::from_secs(10)));
+    assert!(
+        set.iter()
+            .all(|(interval, _)| *interval == Duration::from_secs(10)),
+        "the interval set on the network reaches every peer (interval and probes per peer: {set:?})"
+    );
+    // Measured [1, 1, 1, 7]: the maintenance loop awaits each probe's
+    // CONNECT, so one slow probe holds a peer past the interval. Every peer
+    // probes, and the network more than once per peer.
+    assert!(
+        set.iter().all(|(_, probes)| *probes >= 1)
+            && set.iter().map(|(_, probes)| probes).sum::<u64>() > set.len() as u64,
+        "with a 10 s interval every peer probes in 150 s, and some more than once \
+         (interval and probes per peer: {set:?})"
+    );
+}
+
 /// How long `nodes` joiners behind one address need to all get into a ring
 /// whose gateway holds `budget` transient connections, on the production
 /// connect-failure backoff, when an eviction is silent (UDP gateway joins).
@@ -8316,9 +8415,11 @@ join_liveness_test! {
 /// round for every round needed (`2 * rounds - 1`) and adds the 3 s the
 /// controlled-event client waits before it starts: 363 s for 24 and 8.
 ///
-/// This is a bound read off the retry schedule and checked against the seeds
-/// of the UDP saturation test, not a proof: nothing stops a joiner being
-/// evicted a third time.
+/// The native saturation tests use the same bound: with the gateway version
+/// probe at its production interval their joiners are evicted at most once,
+/// as over UDP. This is a bound read off the retry schedule and checked
+/// against the seeds of both saturation tests, not a proof: nothing stops a
+/// joiner being evicted a third time.
 fn join_time_budget(nodes: usize, budget: usize) -> Duration {
     use crate::ring::PeerConnectionBackoff;
     use crate::util::backoff::ExponentialBackoff;
@@ -8345,11 +8446,8 @@ fn join_time_budget(nodes: usize, budget: usize) -> Duration {
 /// changed with every recent change to the join path (#6576, #6618, #6625),
 /// and a single seed chosen to meet a premise stopped meeting it each time.
 ///
-/// The UDP variant bounds the join time with [`join_time_budget`], as main
-/// did. The native variant's fixed window and missing total eviction bound
-/// stand in for it until #6626 (an evicted native joiner re-dials and evicts
-/// the next) is fixed; after that it should get the derived bound and a total
-/// eviction bound again.
+/// Both variants bound the join time with [`join_time_budget`] and bound the
+/// total evictions.
 ///
 /// Every node gets the same transient budget, so the total is summed over
 /// every node; the most evictions of one joiner are read at the gateway.
@@ -8358,9 +8456,9 @@ fn join_time_budget(nodes: usize, budget: usize) -> Duration {
 /// and `simulation_tests,testing`) take different trajectories, so each
 /// variant's doc gives both, in that order. Only the CI unit build's figures
 /// matter for CI: these are lib tests, which only the Unit & Integration job
-/// runs. Measured at 4e39cdee3 (main 9d1d496ec, after #6625 and #6627) and
-/// again at 7b1df67b0 (main fcdc9788d, after #6625, #6633 and #6634), with the same figures, each test under its own network
-/// name as it runs now, unless a commit is named.
+/// runs. Measured on main d2b157cea with the gateway version probe at its
+/// production interval (#6626), each test under its own network name as it
+/// runs now.
 fn joiners_behind_one_address_recover_from_saturation(
     name: &'static str,
     seeds: &[u64],
@@ -8392,8 +8490,8 @@ fn joiners_behind_one_address_recover_from_saturation(
             assert!(
                 run.most_evictions_of_one_joiner <= most_evictions_of_one_joiner,
                 "[{name} seed {seed}] one joiner was evicted {} times (bound \
-                 {most_evictions_of_one_joiner}); an evicted joiner that re-dials and evicts \
-                 the next is #6626",
+                 {most_evictions_of_one_joiner}); a chain of evictions, each closed peer \
+                 dialling back in and closing the next, is #6626",
                 run.most_evictions_of_one_joiner
             );
             if let Some(evictions) = evictions {
@@ -8410,26 +8508,37 @@ fn joiners_behind_one_address_recover_from_saturation(
         .collect()
 }
 
-/// No bound on total evictions; a bound on the evictions of one joiner. With
-/// native gateway joins an eviction closes the joiner's connection, so it
-/// re-dials after its backoff and evicts the next unpromoted joiner while the
-/// budget stays full (#6626), and the tail has moved with unrelated changes:
-/// seed 2 went from 155 s, 43 evictions, at most 3 of one joiner, to 215 s,
-/// 69, 4 after #6576, and to 905 s, 287, 16 after #6618 in the CI build.
-/// Now, seeds 1 to 4 join in 35 s with 9 to 14 evictions and at most 1 of one
-/// joiner, and seed 5 in 100 s, 33, 2; in the other build seeds 1 to 3 take
-/// 35 s, seed 4 215 s, 64, 4 and seed 5 175 s, 61, 4. The window is the one
-/// used when a single seed took 500 s. The per-joiner bound of 12 is three
-/// times the most seen now (4), so the #6618-era storm (16 of one joiner)
-/// fails. Premise: at max_connections 20 every one of these seeds joins in
-/// 10 s in both builds, so each saturated run must take longer than 20 s; the
-/// fastest takes 35 s.
+/// The same bounds as the UDP variant below: every node joins within
+/// [`join_time_budget`] (363 s for 24 joiners and a budget of 8), at most 20
+/// transient evictions over all nodes, and at most 4 of one joiner.
 ///
-/// One test per seed, so they run in parallel: five saturated runs in one
-/// test took 196 s of wall time in the CI build, close to the 240 s the CI
-/// profile allows a test. One seed takes 16 to 41 s in the CI build (seed 5
-/// the longest) at load average 16 on 16 cores, and up to 130 s (seed 4) in
-/// the other build at load average 30.
+/// With native gateway joins an eviction closes the connection and the peer
+/// sees it. While simulations probed the gateway for its version every 10 s
+/// (production: 4 h), each probe from a peer with no gateway connection
+/// opened one and, at the full budget, closed another peer's, whose own probe
+/// 10 s later closed the next. That chain is #6626: seed 2 took 905 s with
+/// 287 evictions, 16 of one joiner, and these tests could only check liveness.
+/// At the production probe interval seeds 1 to 5 join in 70, 35, 45, 65 and
+/// 35 s with 9 to 12 evictions and at most 1 of one joiner in the CI build,
+/// and in 65, 35, 45, 65 and 95 s with 9 to 12 and at most 1 in the other.
+/// Each run takes 16 to 53 s of wall time in the CI build. Putting the 10 s
+/// interval back fails seed 5 in the CI build (33 evictions); the other seeds
+/// then evict 9 to 14 times, so the eviction bound is a coarse guard, and
+/// `gateway_version_probes_run_at_the_production_interval_unless_set` is the
+/// one that pins the interval.
+///
+/// These runs end once every node has a ring connection. Run on for 900 s,
+/// with every joiner still below its connection threshold and dialing, seeds
+/// 1 and 5 evicted no more after the first 115 s, also with the gateway's own
+/// ring held full (`with_gateway_max_connections(2)`), which keeps a new
+/// connection there transient: an evicted joiner's next dial does not start a
+/// chain of its own (measured for #6626, not pinned here).
+///
+/// Premise: the shape is saturated, so every run must take longer than 20 s.
+/// Unsaturated, at max_connections 20, every seed joins in 10 s. Evictions do
+/// not tell the two apart: the unsaturated runs also evict 10 to 12 times.
+///
+/// One test per seed, so they run in parallel.
 macro_rules! saturation_native_test {
     ($($test:ident: $seed:expr),+ $(,)?) => {$(
         #[test]
@@ -8439,9 +8548,9 @@ macro_rules! saturation_native_test {
                 concat!("one-address-saturated-", stringify!($test)),
                 &[seed],
                 false,
-                Duration::from_secs(1500),
-                None,
-                12,
+                join_time_budget(24, 8),
+                Some(20),
+                4,
             );
             assert!(
                 joined[0] > Duration::from_secs(20),
@@ -8462,26 +8571,23 @@ saturation_native_test! {
 }
 
 /// Today's production join path until gateways are marked native, over seeds
-/// 1 to 5 in one test, because its premise is over the set (120 s of wall
-/// time in the CI build; see `.config/nextest.toml` for its cap). Over UDP an
-/// eviction is silent, so evictions stay few: 6 to 8 per run and at most 1 of
-/// one joiner in the CI build, 6 to 15 and at most 2 in the other. The bounds
-/// per run (30 and 4) are twice the most seen in either build. Seeds 1 to 5
-/// joined in 100, 70, 85, 65 and 90 s, or 225, 220, 85, 100 and 90 s, inside
-/// [`join_time_budget`] (363 s for 24 joiners and a budget of 8), which bounds
-/// the join as on main: over UDP an eviction is silent, so #6626 does not
-/// apply.
+/// 1 to 5 in one test, because its premise is over the set (see
+/// `.config/nextest.toml` for its cap). Over UDP an eviction is silent, so
+/// evictions stay few: 7 to 9 per run and at most 1 of one joiner in both
+/// builds, against bounds of 20 and 4. Seeds 1 to 5 joined in 105, 90, 95,
+/// 95 and 125 s in the CI build, and 105, 90, 100, 65 and 100 s in the other,
+/// inside [`join_time_budget`] (363 s for 24 joiners and a budget of 8).
 ///
 /// Saturation does not always slow a UDP-joined ring: unsaturated, at
-/// max_connections 20, these seeds join in 60 to 70 s in both builds, because
-/// UDP gateway joins are slow anyway, and saturated seeds 2 and 4 joined in 70
-/// and 65 s in the CI build. So the premise is over the set: at least two
-/// seeds must take longer than 75 s. No unsaturated run does (70 s at most);
-/// in the CI build three saturated seeds do, the second slowest at 90 s, and
-/// in the other build all five. Join times move in 5 s steps, so this premise
-/// is one step from the unsaturated side and does not by itself tell a
-/// saturated run from an unsaturated one; what keeps a run from being
-/// vacuous is that every seed must evict (`evicted > 0`, checked per run).
+/// max_connections 20, these seeds join in 60 to 70 s, because UDP gateway
+/// joins are slow anyway, and saturated seed 4 joined in 65 s in the other
+/// build. So the premise is over the set: at least two seeds must take longer
+/// than 75 s. No unsaturated run does (70 s at most); in the CI build all five
+/// saturated seeds do, in the other four. Join times move in 5 s steps, so
+/// this premise is one step from the unsaturated side. Evictions do not tell
+/// the shapes apart either (the unsaturated runs evict 7 to 9 times), so the
+/// premise is the only check that the run is the saturated shape, and a weak
+/// one.
 #[test]
 fn joiners_behind_one_address_recover_from_saturation_on_udp_gateway_joins() {
     let joined = joiners_behind_one_address_recover_from_saturation(
@@ -8489,7 +8595,7 @@ fn joiners_behind_one_address_recover_from_saturation_on_udp_gateway_joins() {
         &[1, 2, 3, 4, 5],
         true,
         join_time_budget(24, 8),
-        Some(30),
+        Some(20),
         4,
     );
     let slow = joined

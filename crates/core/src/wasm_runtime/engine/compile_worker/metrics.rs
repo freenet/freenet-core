@@ -294,8 +294,8 @@ pub struct CompileTelemetry {
     pub accepted_set_hits: u64,
     pub accepted_set_misses: u64,
     pub accepted_set_size: u64,
-    /// Gauge `compile_isolation_degraded`: 1 while isolation was requested but is
-    /// not running (the startup probe failed), 0 otherwise.
+    /// Gauge `compile_isolation_degraded`: 1 while isolation is on (chosen or
+    /// the default) but not running (the startup probe failed), 0 otherwise.
     #[serde(default)]
     pub compile_isolation_degraded: u64,
     /// Gauge `compile_isolation_refusing_for_memory`: 1 while isolation is running

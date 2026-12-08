@@ -69,8 +69,8 @@ pub const EXIT_CODE_UPDATE_NEEDED: i32 = 42;
 /// If the panic comes only after 300 s or more of runtime, every run resets
 /// the in-process wrapper's failure count, so the count never reaches 3: the
 /// wrapper never gives up, restarts the node after its initial backoff each
-/// time, and runs `freenet update` for a 46 only while a probation marker
-/// exists.
+/// time, and runs `freenet update` for a 46 only while an unexpired
+/// probation marker exists.
 ///
 /// Not in the systemd unit's `SuccessExitStatus`, so the journal shows a
 /// failure; that list does not change the start limit, which counts every
@@ -4694,6 +4694,27 @@ mod tests {
         assert!(
             !rl_code.contains("record_check_time(") && !rl_code.contains("increase_backoff("),
             "the RateLimited arm must not record a check time or grow backoff"
+        );
+    }
+
+    /// The compile worker is this binary re-run with a hidden argument, so
+    /// `run_compile_worker_if_requested()` must be the first statement of
+    /// `main`, before logging or any config build: it is also what records that
+    /// this binary can serve as a worker, and without it the default
+    /// `compile-isolation` mode silently runs as `off` (see `compile_worker.rs`).
+    /// Comment lines are skipped, so commenting the call out fails this pin.
+    #[test]
+    fn compile_worker_entry_point_is_the_first_statement_of_main() {
+        let src = include_str!("../freenet.rs").replace("\r\n", "\n");
+        let body = fn_body(&src, "fn main() {");
+        let first = body
+            .lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty() && !l.starts_with("//"))
+            .expect("main has a statement");
+        assert_eq!(
+            first, "freenet::run_compile_worker_if_requested();",
+            "the first statement of main must be the compile worker entry point"
         );
     }
 

@@ -86,16 +86,34 @@ pub(crate) mod broadcast_coverage;
 mod broken_invariants;
 mod connection_backoff;
 mod connection_manager;
+
 pub(crate) mod contract_ban_list;
 pub(crate) mod contract_exec_metrics;
 pub(crate) mod delta_incompat;
 /// Shadow-mode detector for repairs that never converge (see the module docs).
 pub(crate) mod futile_repair;
+
+/// How often a peer probes a gateway for its version (#3677), unless its
+/// `NodeConfig` sets another interval.
+///
+/// The same in test builds. It was 10 s under `cfg(test)`, 1440 times the
+/// production rate, which made every lib-test simulation behave unlike the
+/// field. A probe from a peer with no connection to the gateway opens a new
+/// connection, which a gateway with a full ring holds outside it, and at a
+/// full transient budget each such probe closed another peer's connection.
+/// With QUIC-native gateway joins the close is seen, so that peer's next
+/// probe 10 s later closed another. In the saturated one-address simulation
+/// probes started 27 of 33 evictions on seed 5 (#6626). A test that needs
+/// probes sets an interval (`SimNetwork::with_gateway_version_probe_interval`).
+pub(crate) const GATEWAY_VERSION_PROBE_INTERVAL: Duration = Duration::from_secs(4 * 3600);
+
 pub(crate) use connection_manager::{
     ConnectionManager, ObservedAddrOutcome, TransientRefusal, TransientTtlOutcome,
 };
 // Address-scope classifier, shared with the CONNECT relay's scope rule (#6378).
 pub(crate) use connection_manager::is_non_global_observed_ip;
+// First-hop fallback threshold for a joiner no acceptor can reach (#6247).
+pub(crate) use connection_manager::UNREACHABLE_JOINER_MIN_REPORTS;
 // Nearest-neighbor ring lattice (successor+predecessor base edges).
 // `nn_lattice_active_for` is the full activation gate — the flag AND the
 // minimum-degree floor (`NN_LATTICE_MIN_MAX_CONNECTIONS`) — used by the
@@ -436,6 +454,11 @@ pub(crate) struct Ring {
     /// Whether this peer is a gateway or not. This will affect behavior of the node when acquiring
     /// and dropping connections.
     pub(crate) is_gateway: bool,
+    /// How often this peer probes a gateway for its version
+    /// (`NodeConfig::gateway_version_probe_interval`).
+    gateway_version_probe_interval: Duration,
+    /// Gateway version probes this peer has started.
+    gateway_version_probes: std::sync::atomic::AtomicU64,
     /// Shared connection backoff tracker for all connection failure types.
     connection_backoff: Arc<parking_lot::Mutex<ConnectionBackoff>>,
     /// Per-contract backoff for contract-directed CONNECT attempts.
@@ -925,6 +948,10 @@ impl Ring {
             event_register: Box::new(event_register),
             op_manager: RwLock::new(None),
             is_gateway,
+            gateway_version_probe_interval: config
+                .gateway_version_probe_interval
+                .unwrap_or(GATEWAY_VERSION_PROBE_INTERVAL),
+            gateway_version_probes: std::sync::atomic::AtomicU64::new(0),
             connection_backoff: Arc::new(Mutex::new(ConnectionBackoff::new())),
             contract_connect_backoff: Mutex::new(HashMap::new()),
             time_source,
@@ -1174,6 +1201,19 @@ impl Ring {
         self.is_gateway
     }
 
+    /// How often this peer probes a gateway for its version.
+    #[cfg(test)]
+    pub(crate) fn gateway_version_probe_interval(&self) -> Duration {
+        self.gateway_version_probe_interval
+    }
+
+    /// Gateway version probes this peer has started.
+    #[cfg(test)]
+    pub(crate) fn gateway_version_probes(&self) -> u64 {
+        self.gateway_version_probes
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     pub fn open_connections(&self) -> usize {
         self.connection_manager.connection_count()
     }
@@ -1390,12 +1430,32 @@ impl Ring {
     }
 
     /// Local monotonic milliseconds elapsed since `tx` was first seen on this
+    /// node, or `None` if `tx` was never recorded locally (#6707).
+    pub(crate) fn tx_elapsed_ms_opt(&self, tx: Transaction) -> Option<u64> {
+        self.live_tx_tracker
+            .tx_elapsed(tx, self.time_source.now())
+            .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+    }
+
+    /// Local monotonic milliseconds elapsed since `tx` was first seen on this
     /// node, or `0` if `tx` was never recorded (for example a local-cache hit
     /// or an unsolicited response).
     pub(crate) fn tx_elapsed_ms(&self, tx: Transaction) -> u64 {
-        self.live_tx_tracker
-            .tx_elapsed(tx, self.time_source.now())
-            .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+        self.tx_elapsed_ms_opt(tx).unwrap_or(0)
+    }
+
+    /// Whether `addr` matches one of this node's configured gateways
+    /// (normalized for IPv4-mapped IPv6 addresses). Per-node and DST-safe.
+    pub(crate) fn is_configured_gateway_addr(&self, addr: SocketAddr) -> bool {
+        let norm = crate::transport::normalize_mapped_addr(addr);
+        let om = self.op_manager.read().as_ref().and_then(Weak::upgrade);
+        om.is_some_and(|om| {
+            om.configured_gateways.iter().any(|gw| {
+                gw.socket_addr()
+                    .map(crate::transport::normalize_mapped_addr)
+                    == Some(norm)
+            })
+        })
     }
 
     /// Check if a contract-directed CONNECT is currently in backoff.
@@ -2267,6 +2327,7 @@ impl Ring {
             if let Some(a) = crate::node::network_status::stream_abort_counts() {
                 snapshot.stream_recv_aborts_inactivity_total = Some(a.recv_inactivity);
                 snapshot.stream_recv_aborts_cancelled_total = Some(a.recv_cancelled);
+                snapshot.stream_recv_aborts_below_min_rate_total = Some(a.recv_below_min_rate);
                 snapshot.stream_recv_aborts_claim_timeout_total = Some(a.recv_claim_timeout);
                 snapshot.stream_recv_aborts_deserialize_total = Some(a.recv_deserialize);
                 snapshot.stream_send_aborts_cwnd_total = Some(a.send_cwnd);
@@ -2331,8 +2392,10 @@ impl Ring {
             }
 
             // Connect-event emission counters (firehose-retirement precursor).
-            // Additive aggregate for a future net-negative retirement of the
-            // per-event `connect_connected` / `connect_rejected` firehose.
+            // Since #6707, `connect_connected` (`connect_accepts_emitted`)
+            // counts established ring additions rather than ConnectMsg::Response
+            // messages, so `connect_accepts_emitted` drops across that release
+            // boundary.
             if let Some((accepts, rejects)) = crate::node::network_status::connect_emit_counts() {
                 snapshot.connect_accepts_emitted = Some(accepts);
                 snapshot.connect_rejects_emitted = Some(rejects);
@@ -4346,6 +4409,20 @@ impl Ring {
         peer: PeerId,
         was_reserved: bool,
     ) -> AddConnectionOutcome {
+        self.add_connection_reporting_with_tx(loc, peer, was_reserved, None)
+            .await
+    }
+
+    /// [`Ring::add_connection_reporting`], attaching the originating CONNECT
+    /// transaction when available so `ConnectEvent::Connected` telemetry
+    /// carries transaction context and local monotonic `elapsed_ms` (#6707).
+    pub async fn add_connection_reporting_with_tx(
+        &self,
+        loc: Location,
+        peer: PeerId,
+        was_reserved: bool,
+        tx: Option<Transaction>,
+    ) -> AddConnectionOutcome {
         tracing::info!(
             peer = %peer,
             peer_location = %loc,
@@ -4358,10 +4435,10 @@ impl Ring {
 
         let addr = peer.socket_addr();
         let pub_key = peer.pub_key().clone();
-        let added = self
-            .connection_manager
-            .add_connection(loc, addr, pub_key, was_reserved);
-        if !added {
+        let add_result =
+            self.connection_manager
+                .add_connection_detailed(loc, addr, pub_key, was_reserved);
+        if !add_result.is_added() {
             tracing::warn!(
                 peer = %peer,
                 peer_location = %loc,
@@ -4380,8 +4457,25 @@ impl Ring {
         if let Some(own_loc) = self.connection_manager.own_location().location() {
             crate::node::network_status::set_own_location(own_loc.as_f64());
         }
-        // ConnectEvent::Connected telemetry is emitted by the CONNECT state
-        // machine with proper transaction context; not duplicated here (#3578).
+        // #6707: emit ConnectEvent::Connected here once the transport
+        // connection is actually established and added to the ring (not on
+        // ConnectMsg::Response before dialing). Emitted on `AddedNew` and
+        // `ReplacedKey` (atomic under `connections_by_location`), skipped on
+        // `UpdatedSamePeer` so relocations/re-adds do not duplicate.
+        // Only CONNECT transactions are attached: non-CONNECT dials (e.g.
+        // `RingPeerNoTransport` for GET/PUT/UPDATE/SUBSCRIBE) must not carry
+        // that operation's tx_id into `connect_connected`.
+        if add_result.is_new_peer() {
+            let connect_tx = tx.filter(|t| {
+                *t != *Transaction::NULL
+                    && t.transaction_type() == crate::message::TransactionType::Connect
+            });
+            if let Some(event) =
+                crate::tracing::NetEventLog::connected(connect_tx.as_ref(), self, &peer)
+            {
+                self.register_events(either::Either::Left(event)).await;
+            }
+        }
         self.refresh_density_request_cache();
 
         let is_ready = self.connection_manager.is_self_ready();
@@ -6376,12 +6470,8 @@ impl Ring {
         // Results are never dropped after connecting: the transport has no close
         // message, so a dropped link would sit dead on the far end until its
         // idle timeout. See `LatticeProbeScheduler`.
-        /// How often to probe a gateway for version discovery (#3677).
-        #[cfg(not(test))]
-        const GATEWAY_VERSION_PROBE_INTERVAL: Duration = Duration::from_secs(4 * 3600);
-        #[cfg(test)]
-        const GATEWAY_VERSION_PROBE_INTERVAL: Duration = Duration::from_secs(10);
         const GATEWAY_PROBE_JITTER_FACTOR: f64 = 0.2;
+        let probe_interval = self.gateway_version_probe_interval;
 
         // Deferred swap drops: (addr, queued_at) using time_source for
         // deterministic simulation support.
@@ -6449,8 +6539,7 @@ impl Ring {
 
         // Gateway version probe: random initial delay to prevent thundering herd.
         // The loop guard (`!is_gateway`) ensures gateways never probe themselves.
-        let initial_probe_delay_secs =
-            GlobalRng::random_u64() % GATEWAY_VERSION_PROBE_INTERVAL.as_secs();
+        let initial_probe_delay_secs = GlobalRng::random_u64() % probe_interval.as_secs().max(1);
         let mut next_gateway_probe =
             self.time_source.now() + Duration::from_secs(initial_probe_delay_secs);
 
@@ -6809,6 +6898,8 @@ impl Ring {
                 let gw_index =
                     GlobalRng::random_u64() as usize % op_manager.configured_gateways.len();
                 let gateway = &op_manager.configured_gateways[gw_index];
+                self.gateway_version_probes
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
                 if let Err(e) =
                     crate::operations::connect::gateway_version_probe(gateway, &op_manager).await
@@ -6820,7 +6911,7 @@ impl Ring {
                     );
                 }
 
-                let base_secs = GATEWAY_VERSION_PROBE_INTERVAL.as_secs() as f64;
+                let base_secs = probe_interval.as_secs() as f64;
                 let jitter_range = base_secs * GATEWAY_PROBE_JITTER_FACTOR;
                 let uniform_01 = (GlobalRng::random_u64() as f64) / (u64::MAX as f64);
                 let jittered_secs = base_secs + jitter_range * (2.0 * uniform_01 - 1.0);

@@ -456,6 +456,11 @@ impl ContractExecutor for Executor<Runtime> {
 impl Executor<Runtime> {
     /// Create an Executor for local-only mode (no network operations).
     /// Use this from the binary for local mode execution.
+    ///
+    /// Note: single-executor local mode runs both contracts and delegates on one
+    /// shared `Bounded` (256 MiB / 64 KiB) wasmtime `Engine`; only `RuntimePool`
+    /// (`PooledDelegateRunner`, network and hosted modes) uses the separate
+    /// 4 GiB guard-elided delegate engine (#6690).
     pub async fn from_config_local(config: Arc<Config>) -> anyhow::Result<Self> {
         Self::from_config(config, None).await
     }
@@ -620,7 +625,8 @@ impl Executor<Runtime> {
             // `default_wasmtime_cache_size_bytes_for_dir`.
             wasmtime_cache_dir: Some(wasmtime_cache_dir),
             wasmtime_cache_size_bytes,
-            compile_isolation: config.compile_isolation,
+            compile_isolation: config.compile_isolation_mode(),
+            compile_isolation_explicit: config.compile_isolation.is_some(),
             // On a hosted node delegate code is covered like contract code.
             compile_isolation_delegates: config.ws_api.hosted_mode,
             compile_metrics: op_manager
@@ -727,9 +733,11 @@ impl Executor<Runtime> {
             | ClientRequest::NodeQueries(_)
             | ClientRequest::Close
             | _) => {
+                // Display, not Debug: `Authenticate` carries a token and
+                // `StreamChunk` carries payload bytes (#6601).
                 tracing::warn!(
                     client = %id,
-                    request = ?other,
+                    request = %other,
                     "unsupported client request"
                 );
                 Err(ExecutorError::other(anyhow::anyhow!("not supported")))
@@ -862,12 +870,10 @@ impl Executor<Runtime> {
                 }
                 .into())
             }
-            other => {
-                tracing::warn!(
-                    client = %cli_id,
-                    request = ?other,
-                    "unsupported contract request"
-                );
+            _ => {
+                // Only a future `ContractRequest` variant reaches this arm, and
+                // its contents are unknown, so log none of them (#6601).
+                tracing::warn!(client = %cli_id, "unsupported contract request");
                 Err(ExecutorError::other(anyhow::anyhow!("not supported")))
             }
         };

@@ -22,6 +22,13 @@ pub(crate) const MAX_RESPONSE_BYTES: usize = 4 + 2 + 1 + 2 * 8 + 2 + MAX_REASON_
 
 /// Request flag: the node's engine consumes fuel (it changes the engine identity).
 pub(crate) const FLAG_CONSUME_FUEL: u8 = 1;
+/// Request flag: the node's delegate engine uses the 4 GiB linear-memory
+/// reservation + 32 MiB guard region for bounds-check elision (#6690).
+/// Changes the engine identity and Cranelift codegen.
+pub(crate) const FLAG_LARGE_MEMORY_RESERVATION: u8 = 2;
+/// Mask of all recognized `Identity::flags` bits; any unknown bit yields
+/// `Status::VersionMismatch`.
+pub(crate) const KNOWN_FLAGS_MASK: u8 = FLAG_CONSUME_FUEL | FLAG_LARGE_MEMORY_RESERVATION;
 
 /// What the worker found.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

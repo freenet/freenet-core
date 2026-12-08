@@ -33,13 +33,18 @@ The backend is designed for executing untrusted WASM code:
 - Restricted I/O (explicit imports/exports only)
 
 **Wasmtime Defense-in-Depth:**
-- Explicit bounds checks on every memory access (the per-instance
-  reservation is sized to the limiter cap, so guard-page-based check
-  elimination is intentionally disabled — see "Memory Management")
-- One-page guard region as a backstop for tiny-offset overruns
+- Explicit bounds checks with Spectre guards (`select_spectre_guard`) on every
+  contract memory access (contracts keep a 256 MiB reservation so guard-page
+  elimination is disabled)
+- Hardware guard-page bounds checking on delegates (on 64-bit hosts with
+  sufficient `RLIMIT_AS`, the single serialized delegate executor uses
+  wasmtime's 4 GiB reservation + 32 MiB pre/post guards with a 1-instance Store
+  refresh threshold; accesses past accessible length trap on `PROT_NONE` /
+  `PAGE_NOACCESS` pages, while offsets > 32 MiB and bulk memory ops keep
+  explicit bounds checks with `select_spectre_guard`, including
+  GHSA-2w65-gj86-pqc2 in wasmtime 48.0.11)
 - Stack overflow guard pages
 - Memory zeroing between instantiations
-- Spectre mitigations for memory bounds checks
 - Written in Rust (memory safety guarantees)
 
 ### Cranelift Compiler Security
@@ -68,24 +73,60 @@ Cranelift is explicitly hardened for compiling untrusted WASM modules:
 
 ### Compiler Optimization Level
 
-**Current choice: `OptLevel::None`**
-
-We disable Cranelift optimizations for maximum simplicity and safety:
+**Current choice: `OptLevel::Speed`** (wasmtime's default, since #6688)
 
 ```rust
-// Simpler compiler = smaller attack surface
-wasmtime_config.cranelift_opt_level(OptLevel::None);
+wasmtime_config.cranelift_opt_level(OptLevel::Speed);
 ```
 
-**Rationale:**
-- Optimization passes add complexity to the compiler
-- For untrusted code, simplicity > performance
-- Memory benefits come from compact code generation, not optimizations
+From February to December 2026 the node used `OptLevel::None` (#2966) to keep
+the compiler small for untrusted code. Measured on wasmtime 48 (#6688, x86-64
+only), `Speed` took the River chat delegate's 200-member update notification
+from 542-595 ms to 446-453 ms of CPU, produces 9-18% less machine code (so the
+module and compile caches hold more modules), and costs 3-16% more compile CPU
+on deployed modules, with lower peak compile memory. Synthetic modules shaped
+against the compile limits cost up to about 25% more compile CPU at `Speed`
+(less where the optimizer folds code), and the costliest stayed at 11 s against
+the compile worker's 30 s cap. The module
+docs of `engine/wasmtime_engine.rs` have the full figures.
 
-**Alternative considered:**
-- `OptLevel::SpeedAndSize` – more optimizations, slightly higher attack surface
-- Cranelift's optimizations are security-hardened, so this is also safe
-- We chose `None` to minimize risk for untrusted contracts
+Security: of the Cranelift advisories reviewed in #6688 (to wasmtime 48.0.11),
+all but one were in IR construction, instruction selection, register allocation
+or code emission, which run at every opt level. The one tied to an optimization
+pass (GHSA-pv4f-cfmc-gph7, LICM) affected fuel accounting only; it is fixed in
+48.0.11, and fuel is off by default (preemption uses epoch interruption). This
+is a judgement from the advisory record, not a proof.
+
+The 256 MiB linear-memory reservation (#3990) is kept for contracts although it
+forces an explicit bounds check on every memory access: removing the checks
+needs a 4 GiB reservation per instance, and a contract Store keeps the
+reservations of up to `STORE_REFRESH_THRESHOLD` (500) instances (fewer when
+instances hold much memory, since a Store is also refreshed at a byte bound),
+which would be up to about 2 TiB of address space per Store across up to 16
+contract Stores.
+
+Delegates run on a single serialized executor (`PooledDelegateRunner`) in
+network and hosted modes, so on 64-bit hosts (all 64-bit Windows and macOS
+hosts, and other 64-bit Unix hosts whose `RLIMIT_AS` is unlimited or at least
+64 GiB), the delegate executor uses a separate `Engine` with wasmtime's
+default 4 GiB reservation + 32 MiB pre/post guard (`4.0625 GiB` VA per instance,
+zero physical/swap/overcommit charge) paired with a 1-instance Store refresh
+threshold (`DELEGATE_STORE_REFRESH_THRESHOLD = 1`, #6690). Peak delegate VA is
+4.06 GiB active and 0 GiB idle (8.12 GiB transiently during a single
+overlapping wall-clock timeout handoff with a live epoch ticker, < 1.6% of a
+39-bit ARM64 kernel's 512 GiB VA; repeated timeouts under hung blocking host
+I/O or a dead epoch ticker can hold additional abandoned Stores until their
+blocking threads unwind). Single-executor local mode (`freenet local`,
+`Executor::from_config_local`) shares one `Bounded` (256 MiB / 64 KiB) engine
+between contracts and delegates and does not enable the 4 GiB reservation.
+Measured on x86-64 (wasmtime 48.0.11, `OptLevel::Speed`), this saves ~29% guest
+CPU on River's 200-member chat delegate notification (446-453 ms -> 316-318 ms,
+#6688), ~24% delegate compile CPU, and ~22% compiled delegate code size
+(3.16 MiB -> 2.48 MiB). On 32-bit hosts, Unix variants without `RLIMIT_AS`
+(such as OpenBSD), non-macOS Unix containers with `RLIMIT_AS < 64 GiB`, or when
+the delegate compile-worker startup probe fails on Linux, delegates fail closed
+to the 256 MiB / 64 KiB contract engine. Both engines share one cloned
+`wasmtime::Cache` and one compile-worker `MemoryBudget`.
 
 ### Acceptance rule
 
@@ -102,26 +143,38 @@ limits are a network-wide acceptance rule: a change to one is a rolling-upgrade
 event. The walk is a coarse pre-filter and not a cost bound: it keeps out
 modules whose shape is far outside anything real, and is loose enough never to
 refuse a real artifact. A single compile still runs on the contract-handling
-path. With `compile-isolation` on, a hard-capped worker process (CPU time,
-memory and wall time limits) judges each module first, and that is what bounds
-the cost of a module the walk lets through.
+path. With `compile-isolation` at its default, `enforce` (Linux), a
+hard-capped worker process (CPU time, memory and wall time limits) judges each
+module first, and that is what bounds the cost of a module the walk lets
+through. It needs a service memory limit of about 2.34 GiB or more, or none;
+under a smaller limit the node compiles without the bound and reports itself
+degraded: the `compile_isolation_degraded` gauge in either case; under the
+default, one warning in the log; when the operator chose the mode, an error
+once a minute and a status page banner. A `config.toml`
+holds the key only when the operator chose a mode, so a later default applies
+to everyone else; a saved `off` from a release before config format 2, when
+`off` was the default, is read as unset. A mode set through
+`FREENET_COMPILE_ISOLATION` or `--compile-isolation` is written to config.toml
+and counts as a choice from then on, so that node does not follow a later
+default change until the key is removed.
 
 ## Memory Management
 
 ### On-Demand Instance Allocation
 
-Uses wasmtime's on-demand allocation — each instance gets its own
-mmap'd memory region, allocated at instantiation. The per-instance
-reservation is bounded to `DEFAULT_MAX_MEMORY_PAGES * WASM_PAGE_SIZE`
-(256 MiB) instead of wasmtime's 4 GiB default; the trailing guard
-region is a single wasm page (64 KiB). This keeps virtual memory
-manageable on low-RAM hosts (#3986 — Pi 4 4 GB triggers `mmap failed
-to reserve` after a few concurrent contract instantiations under
-default tuning). The `ResourceLimiter` on `HostState` is the source
-of truth for the cap: it rejects any `memory.grow` past
-`DEFAULT_MAX_MEMORY_PAGES`, including the implicit grow-from-zero at
-instantiation. See `crates/core/src/wasm_runtime/engine/wasmtime_engine.rs`
-(`create_engine`) for the configuration.
+Uses wasmtime's on-demand allocation: each instance gets its own mmap'd memory
+region, allocated at instantiation. For contracts, the per-instance reservation
+is bounded to `DEFAULT_MAX_MEMORY_PAGES * WASM_PAGE_SIZE` (256 MiB) instead of
+wasmtime's 4 GiB default, with a single wasm page (64 KiB) guard region,
+keeping virtual memory manageable on 39-bit ARM64 and low-RAM hosts across up
+to 16 contract Stores (#3986). The single serialized delegate executor uses a
+separate 4 GiB / 32 MiB guard-elided `Engine` with a 1-instance Store refresh
+threshold on 64-bit hosts with sufficient `RLIMIT_AS` (#6690), falling back to
+256 MiB / 64 KiB otherwise. In both configurations, the `ResourceLimiter` on
+`HostState` is the source of truth for the accessible-memory cap: it rejects
+any `memory.grow` past `DEFAULT_MAX_MEMORY_PAGES` (256 MiB), including the
+implicit grow-from-zero at instantiation. See
+`crates/core/src/wasm_runtime/engine/wasmtime_engine.rs` for the configuration.
 
 ### Compact Code Generation (Cranelift)
 

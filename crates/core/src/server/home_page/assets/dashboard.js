@@ -48,7 +48,60 @@
     'data-theme',
     resolveTheme(pref, prefersLight),
   );
+  var storedDashTab = null;
+  try {
+    storedDashTab = sessionStorage.getItem('activeDashTab');
+  } catch (e) {
+    /* sessionStorage unavailable — resolve from hash or default */
+  }
+  document.documentElement.setAttribute(
+    'data-dash-tab',
+    resolveDashboardTab(window.location.hash, storedDashTab),
+  );
 })();
+
+var dashTabMemory = null;
+
+function dashTabGet() {
+  if (dashTabMemory !== null) return dashTabMemory;
+  try {
+    return sessionStorage.getItem('activeDashTab');
+  } catch (e) {
+    return null;
+  }
+}
+
+function dashTabSet(value) {
+  dashTabMemory = value;
+  try {
+    sessionStorage.setItem('activeDashTab', value);
+  } catch (e) {
+    /* memory copy above is the fallback */
+  }
+}
+
+/* dash-tab:BEGIN
+ *
+ * Resolves the top-level dashboard view ('apps' or 'diagnostics'). Extracted
+ * verbatim by `dashboard_tabs.test.mjs`. A recognised URL hash always wins
+ * over stored session state so deep links like `/#diagnostics` open directly. */
+function normalizeDashboardTab(value) {
+  if (value === 'diagnostics') return 'diagnostics';
+  if (value === 'apps') return 'apps';
+  return null;
+}
+
+function resolveDashboardTab(hash, storedTab) {
+  var rawHash =
+    typeof hash === 'string' ? hash.replace(/^#/, '').toLowerCase() : '';
+  var fromHash = normalizeDashboardTab(rawHash);
+  if (fromHash) return fromHash;
+  var fromStore = normalizeDashboardTab(
+    typeof storedTab === 'string' ? storedTab.toLowerCase() : '',
+  );
+  return fromStore || 'apps';
+}
+/* dash-tab:END */
 
 /* The theme preference, with an in-memory fallback.
  *
@@ -1116,6 +1169,145 @@ document.addEventListener('DOMContentLoaded', function () {
   updateThemeIcon();
   watchOsTheme();
 
+  /* Top-level dashboard tab switching (Apps default, Diagnostics secondary).
+     Lives on `/` only; subpages (/routing, /peer, /contract) lack #dash-panel-apps
+     and are untouched. */
+  function applyDashboardTab(tab, options) {
+    var appsPanel = document.getElementById('dash-panel-apps');
+    var diagPanel = document.getElementById('dash-panel-diagnostics');
+    if (!appsPanel || !diagPanel) return;
+    var prev = document.documentElement.getAttribute('data-dash-tab');
+    var resolved = normalizeDashboardTab(tab) || 'apps';
+    document.documentElement.setAttribute('data-dash-tab', resolved);
+    appsPanel.hidden = resolved !== 'apps';
+    diagPanel.hidden = resolved !== 'diagnostics';
+    document
+      .querySelectorAll('.dash-tab[data-dash-tab]')
+      .forEach(function (btn) {
+        var active = btn.getAttribute('data-dash-tab') === resolved;
+        btn.classList.toggle('dash-tab-active', active);
+        btn.setAttribute('aria-selected', active ? 'true' : 'false');
+        btn.setAttribute('tabindex', active ? '0' : '-1');
+      });
+    if (options && options.persist) {
+      dashTabSet(resolved);
+    }
+    if (options && options.updateHash && prev !== resolved) {
+      var targetHash = '#' + resolved;
+      if (window.location.hash !== targetHash && window.history) {
+        try {
+          window.history.pushState({ dashTab: resolved }, '', targetHash);
+        } catch (e) {
+          window.location.hash = targetHash;
+        }
+      }
+    }
+  }
+
+  function restoreDashboardTab() {
+    var tab = resolveDashboardTab(window.location.hash, dashTabGet());
+    applyDashboardTab(tab, { persist: false, updateHash: false });
+  }
+
+  var initialHashTab = normalizeDashboardTab(
+    window.location.hash.replace(/^#/, '').toLowerCase(),
+  );
+  var initialDashTab = resolveDashboardTab(window.location.hash, dashTabGet());
+  applyDashboardTab(initialDashTab, {
+    persist: initialHashTab !== null,
+    updateHash: false,
+  });
+  if (
+    document.getElementById('dash-panel-apps') &&
+    window.history &&
+    typeof window.history.replaceState === 'function'
+  ) {
+    try {
+      window.history.replaceState(
+        { dashTab: initialDashTab },
+        '',
+        window.location.href,
+      );
+    } catch (e) {
+      /* ignore restricted history environments */
+    }
+  }
+
+  window.addEventListener('hashchange', function () {
+    var raw = window.location.hash.replace(/^#/, '').toLowerCase();
+    var fromHash = normalizeDashboardTab(raw);
+    if (fromHash) {
+      applyDashboardTab(fromHash, { persist: true, updateHash: false });
+    } else if (raw === '') {
+      var fromState =
+        window.history && window.history.state && window.history.state.dashTab
+          ? normalizeDashboardTab(window.history.state.dashTab)
+          : null;
+      applyDashboardTab(fromState || 'apps', {
+        persist: true,
+        updateHash: false,
+      });
+    } else {
+      restoreDashboardTab();
+    }
+  });
+
+  window.addEventListener('popstate', function (ev) {
+    var fromState =
+      ev.state && ev.state.dashTab
+        ? normalizeDashboardTab(ev.state.dashTab)
+        : null;
+    if (fromState) {
+      applyDashboardTab(fromState, { persist: true, updateHash: false });
+      return;
+    }
+    var raw = window.location.hash.replace(/^#/, '').toLowerCase();
+    var fromHash = normalizeDashboardTab(raw);
+    if (fromHash) {
+      applyDashboardTab(fromHash, { persist: true, updateHash: false });
+    } else if (raw === '') {
+      applyDashboardTab('apps', { persist: true, updateHash: false });
+    } else {
+      restoreDashboardTab();
+    }
+  });
+
+  var dashNav = document.querySelector('.dash-nav');
+  if (dashNav) {
+    dashNav.addEventListener('keydown', function (ev) {
+      if (ev.altKey || ev.ctrlKey || ev.metaKey || ev.shiftKey) return;
+      if (
+        ev.key !== 'ArrowLeft' &&
+        ev.key !== 'ArrowRight' &&
+        ev.key !== 'Home' &&
+        ev.key !== 'End'
+      ) {
+        return;
+      }
+      var tabs = Array.prototype.slice.call(
+        dashNav.querySelectorAll('.dash-tab[data-dash-tab]'),
+      );
+      var idx = tabs.indexOf(document.activeElement);
+      if (idx === -1 || tabs.length === 0) return;
+      ev.preventDefault();
+      var next;
+      if (ev.key === 'Home') {
+        next = tabs[0];
+      } else if (ev.key === 'End') {
+        next = tabs[tabs.length - 1];
+      } else if (ev.key === 'ArrowRight') {
+        next = tabs[(idx + 1) % tabs.length];
+      } else {
+        next = tabs[(idx - 1 + tabs.length) % tabs.length];
+      }
+      next.focus();
+      applyDashboardTab(next.getAttribute('data-dash-tab'), {
+        persist: true,
+        updateHash: true,
+      });
+    });
+  }
+
   /* Restore active tab after page load / auto-refresh */
   function restoreTab() {
     try {
@@ -1327,6 +1519,16 @@ document.addEventListener('DOMContentLoaded', function () {
   });
 
   document.addEventListener('click', function (ev) {
+    var dashTab =
+      ev.target.closest && ev.target.closest('.dash-tab[data-dash-tab]');
+    if (dashTab) {
+      ev.preventDefault();
+      applyDashboardTab(dashTab.getAttribute('data-dash-tab'), {
+        persist: true,
+        updateHash: true,
+      });
+      return;
+    }
     /* The open button is inside <main>, which auto-refresh re-renders, so it
        must be handled via delegation to survive innerHTML swaps. */
     var importOpen = ev.target.closest && ev.target.closest('.import-open-btn');
@@ -1473,6 +1675,7 @@ document.addEventListener('DOMContentLoaded', function () {
            table re-expands roughly every five seconds — which browser
            validation caught and no Rust test could, since they never execute
            this file. */
+        restoreDashboardTab();
         restoreTab();
         restoreSort();
         restoreTableFilters(focusBeforeSwap);

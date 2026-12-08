@@ -14,12 +14,12 @@
 //! enough never to refuse a real artifact. What bounds the cost of a module that
 //! passes it is the worker's CPU, memory and wall limits.
 //!
-//! Modes (config `compile-isolation`): `off` (the default; nothing here runs),
+//! Modes (config `compile-isolation`): `off` (nothing here runs),
 //! `dry-run` (a worker judges the module on a thread of its own, beside the
 //! node's compile, and the verdict is only recorded: the node's compile is never
 //! delayed and never waits for it; if the one dry-run slot or the memory budget
 //! is busy the module is skipped and counted) and `enforce` (the worker judges
-//! first and a refused module is refused). Linux only.
+//! first and a refused module is refused; the default). Linux only.
 //!
 //! Only deterministic verdicts are remembered as refusals: the module is invalid,
 //! or it passed a cap that the kernel enforced and the worker or the kernel
@@ -39,15 +39,22 @@
 //! with the node's own resident memory they stay under 90% of the service limit.
 //!
 //! If the startup probe finds that no worker can run here, the node stays
-//! available with isolation off for the run, and says so: an error log at most
-//! once a minute while compiles go unchecked, the `compile_isolation_degraded`
-//! gauge, and a banner on the node's status page. The probe judges the node at
-//! the larger of its current memory and 1.5 GiB, so `enforce` needs a service
-//! memory limit of about 2.34 GiB or more (1.5 GiB plus the 624 MiB worker
-//! floor within 90% of the limit), or none. At runtime, a compile refused for want
-//! of headroom raises its own gauge (`compile_isolation_refusing_for_memory`) and
-//! banner, which say that isolation is on and compiles are refused for now (cleared
-//! by the next grant), and logs at most once a minute; in `enforce` it is refused
+//! available with isolation off for the run, and says so. The
+//! `compile_isolation_degraded` gauge is set either way. When the operator
+//! chose the mode, the status page shows a banner and the log has an error at
+//! most once a minute while compiles go unchecked; under the default mode
+//! there is one warning and no banner. A binary that does not call
+//! [`run_compile_worker_if_requested`] (a program embedding the library) cannot
+//! start a worker: there the default mode runs as `off` with one info log, and
+//! a chosen mode is degraded.
+//!
+//! The probe judges the node at the larger of its current memory and 1.5 GiB,
+//! so `enforce` needs a service memory limit of about 2.34 GiB or more (1.5 GiB
+//! plus the 624 MiB worker floor within 90% of the limit), or none. At runtime,
+//! a compile refused for want of headroom raises its own gauge
+//! (`compile_isolation_refusing_for_memory`) and banner, which say that
+//! isolation is on and compiles are refused for now (cleared by the next
+//! grant), and logs at most once a minute; in `enforce` it is refused
 //! transiently.
 //!
 //! Which compiles are covered: contract code always, when the mode is on;
@@ -77,11 +84,23 @@ pub(crate) use inert::Isolation;
 #[cfg(target_os = "linux")]
 pub(crate) use isolation::{Isolation, IsolationConfig};
 
+/// Set by [`run_compile_worker_if_requested`]: this binary can serve as its own
+/// compile worker. A program that embeds the library and never calls it cannot,
+/// so the default mode runs as `off` there (see `isolation.rs`).
+static WORKER_ENTRY_REGISTERED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(target_os = "linux")]
+fn worker_entry_registered() -> bool {
+    WORKER_ENTRY_REGISTERED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Entry point for the node binary. If the process was started as a compile
 /// worker (`freenet __compile-worker --parent-pid N`) this runs the worker and
 /// never returns; otherwise it returns immediately. Call it first in `main`,
 /// before any other work. Off Linux there is no worker and this does nothing.
 pub fn run_compile_worker_if_requested() {
+    WORKER_ENTRY_REGISTERED.store(true, std::sync::atomic::Ordering::Relaxed);
     #[cfg(target_os = "linux")]
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new(worker::WORKER_ARG)) {
         worker::worker_main_from_args();
@@ -98,14 +117,50 @@ pub fn production_worker_accepts_for_tests(
     exe: &std::path::Path,
     code: &[u8],
 ) -> Result<(), String> {
+    production_worker_accepts_with_reservation_for_tests(
+        exe,
+        code,
+        crate::wasm_runtime::engine::wasmtime_engine::MemoryReservation::Bounded,
+    )
+}
+
+/// Same as [`production_worker_accepts_for_tests`], selecting the delegate
+/// guard-elided large-reservation engine configuration (#6690).
+#[doc(hidden)]
+#[cfg(target_os = "linux")]
+pub fn production_worker_accepts_delegate_for_tests(
+    exe: &std::path::Path,
+    code: &[u8],
+) -> Result<(), String> {
+    production_worker_accepts_with_reservation_for_tests(
+        exe,
+        code,
+        crate::wasm_runtime::engine::wasmtime_engine::MemoryReservation::GuardElided,
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn production_worker_accepts_with_reservation_for_tests(
+    exe: &std::path::Path,
+    code: &[u8],
+    reservation: crate::wasm_runtime::engine::wasmtime_engine::MemoryReservation,
+) -> Result<(), String> {
     use supervisor::{Launcher, Verdict, classify, run_worker_once};
-    let engine =
-        crate::wasm_runtime::engine::wasmtime_engine::WasmtimeEngine::create_worker_engine(false)
-            .map_err(|e| format!("engine: {e}"))?;
+    let engine = crate::wasm_runtime::engine::wasmtime_engine::WasmtimeEngine::create_worker_engine_with_reservation(
+        false,
+        reservation,
+    )
+    .map_err(|e| format!("engine: {e}"))?;
+    let flags = match reservation {
+        crate::wasm_runtime::engine::wasmtime_engine::MemoryReservation::Bounded => 0,
+        crate::wasm_runtime::engine::wasmtime_engine::MemoryReservation::GuardElided => {
+            protocol::FLAG_LARGE_MEMORY_RESERVATION
+        }
+    };
     let identity = protocol::Identity {
         engine_compat_id: crate::wasm_runtime::engine::wasmtime_engine::engine_compat_id(&engine),
         build_id: worker::build_id(),
-        flags: 0,
+        flags,
     };
     let policy = caps::Policy::default();
     let caps = protocol::Caps {
@@ -144,6 +199,7 @@ mod inert {
     use crate::wasm_runtime::engine::WasmError;
     use crate::wasm_runtime::engine::compile_verdicts::CompileVerdictCache;
 
+    #[derive(Clone)]
     pub(crate) struct Isolation {
         metrics: Arc<CompileMetrics>,
         isolate_delegates: bool,
@@ -158,13 +214,26 @@ mod inert {
     impl Isolation {
         pub(crate) fn inert(
             mode: CompileIsolationMode,
+            explicit: bool,
             isolate_delegates: bool,
             metrics: Arc<CompileMetrics>,
         ) -> Self {
+            // A mode the operator chose gets a warning that it has no effect
+            // here. The default only a debug line: `enforce` is the default,
+            // so every node on this platform has it without asking.
             if mode != CompileIsolationMode::Off {
-                tracing::warn!(
-                    "compile-isolation is only available on Linux; it is ignored on this platform"
-                );
+                if explicit {
+                    tracing::warn!(
+                        ?mode,
+                        "compile-isolation is only available on Linux; the setting has no \
+                         effect on this platform"
+                    );
+                } else {
+                    tracing::debug!(
+                        "compile-isolation is only available on Linux; it is ignored on this \
+                         platform"
+                    );
+                }
             }
             Self {
                 metrics,
@@ -182,6 +251,10 @@ mod inert {
 
         pub(crate) fn metrics(&self) -> &Arc<CompileMetrics> {
             &self.metrics
+        }
+
+        pub(crate) fn try_derive_for_engine(&self, _engine_id: u64, _flags: u8) -> Option<Self> {
+            Some(self.clone())
         }
 
         pub(crate) fn admit(

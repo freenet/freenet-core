@@ -108,6 +108,14 @@ fn build_get_success_line(snap: &network_status::NetworkStatusSnapshot) -> Strin
     )
 }
 
+/// Shared check for whether any recorded gateway failure is a version mismatch,
+/// used by both the Diagnostics status card and the Apps tab status notice.
+pub(super) fn has_version_mismatch(snap: &network_status::NetworkStatusSnapshot) -> bool {
+    snap.failures
+        .iter()
+        .any(|f| f.reason_html.contains("Version mismatch"))
+}
+
 pub fn build_status_card(snap: &Option<network_status::NetworkStatusSnapshot>) -> String {
     let Some(snap) = snap else {
         return r#"<div class="card">
@@ -159,11 +167,7 @@ pub fn build_status_card(snap: &Option<network_status::NetworkStatusSnapshot>) -
             </div>"#
             .to_string(),
         network_status::HealthLevel::Trouble => {
-            let has_version_mismatch = snap
-                .failures
-                .iter()
-                .any(|f| f.reason_html.contains("Version mismatch"));
-            let detail = if has_version_mismatch {
+            let detail = if has_version_mismatch(snap) {
                 "Version mismatch — update required"
             } else {
                 "Unable to connect — check firewall and network settings"
@@ -177,10 +181,12 @@ pub fn build_status_card(snap: &Option<network_status::NetworkStatusSnapshot>) -
         }
     };
 
-    // Contract-compile isolation was requested but is not running: the node
+    // Contract-compile isolation the operator chose is not running: the node
     // compiles contract code without its hard limits. Said on the page so it is
-    // not found only in a log.
-    let health_banner = if snap.compile_isolation_degraded {
+    // not found only in a log. A node that cannot run the DEFAULT mode (a small
+    // or unreadable memory limit) gets no banner: it asked for nothing, and the
+    // `compile_isolation_degraded` gauge and one log warning still record it.
+    let health_banner = if snap.compile_isolation_degraded && snap.compile_isolation_explicit {
         format!(
             r#"{health_banner}<div class="health-banner health-degraded">
                     <span class="health-icon">&#x26A0;</span>

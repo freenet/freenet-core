@@ -145,3 +145,16 @@ fn the_river_room_contract_and_chat_delegate_are_accepted_under_the_default_caps
         accepted_by_the_production_worker(&code).unwrap_or_else(|e| panic!("{name}: {e}"));
     }
 }
+
+/// Real River chat delegate under the delegate guard-elided reservation flag
+/// (`FLAG_LARGE_MEMORY_RESERVATION`, #6690) and default worker caps.
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn the_production_worker_accepts_chat_delegate_with_large_memory_reservation() {
+    let _serial = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let exe = private_copy();
+    let code = asset("tests/data/compile_worker/chat_delegate.wasm");
+    let result = freenet::production_worker_accepts_delegate_for_tests(&exe, &code);
+    drop(std::fs::remove_dir_all(exe.parent().unwrap()));
+    result.expect("chat_delegate.wasm accepted with guard-elided reservation");
+}

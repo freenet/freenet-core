@@ -1210,7 +1210,11 @@ fn classify_matching_key(reply: NetMessage) -> AttemptOutcome<Terminal> {
             result: GetMsgResult::Found { value, .. },
             ..
         })) => {
-            tracing::warn!(?value, "get: Response{{Found}} arrived without state");
+            tracing::warn!(
+                has_state = value.state.is_some(),
+                has_contract = value.contract.is_some(),
+                "get: Response{{Found}} arrived without state"
+            );
             AttemptOutcome::Unexpected
         }
         NetMessage::V1(NetMessageV1::Get(GetMsg::Response {
@@ -1636,6 +1640,9 @@ impl AssemblyFailure {
                 format!("stream assembly: {e}"),
                 match e {
                     StreamError::InactivityTimeout => StreamAbortCause::InactivityTimeout,
+                    StreamError::BelowMinimumRate | StreamError::ThrottledBelowRate => {
+                        StreamAbortCause::BelowMinimumRate
+                    }
                     StreamError::Cancelled | StreamError::NotFound => StreamAbortCause::Cancelled,
                     StreamError::InvalidFragment { .. } => StreamAbortCause::PayloadInvalid,
                 },
@@ -1664,7 +1671,9 @@ pub(crate) enum StreamFailure {
 /// share. The relay's failures after a successful claim (assembling for the
 /// loopback delivery or for its own copy) label nothing, as before #5657.
 ///
-/// Every assembly failure is attributed, as before #5657. A stream is
+/// Every assembly failure is attributed, as before #5657, except
+/// `ThrottledBelowRate`: a stream ended below its progress floor while this
+/// node's own budget was throttling the path. A stream is
 /// cancelled when the connection it arrives on closes, from either side, or
 /// when the idle-stream sweep reclaims it, and a cancellation does not record
 /// which, so it cannot be told apart from the sender going away. A claim that
@@ -1684,8 +1693,12 @@ pub(crate) fn stream_failure_is_peer_caused(failure: &StreamFailure) -> bool {
             StreamError::Cancelled
             | StreamError::NotFound
             | StreamError::InactivityTimeout
+            | StreamError::BelowMinimumRate
             | StreamError::InvalidFragment { .. },
         ) => true,
+        // Ended while this node's own budget throttled the path: the
+        // shortfall may be ours, so the hop is not blamed.
+        StreamFailure::Assembly(StreamError::ThrottledBelowRate) => false,
     }
 }
 
@@ -2569,7 +2582,7 @@ async fn cache_contract_locally(
             Ok(other) => {
                 tracing::warn!(
                     %key,
-                    ?other,
+                    %other,
                     "get: PutQuery returned unexpected event"
                 );
                 (false, false)
@@ -13472,6 +13485,11 @@ mod route_attempt_driver_tests {
                 StreamFailure::Assembly(StreamError::InactivityTimeout),
                 true,
             ),
+            (StreamFailure::Assembly(StreamError::BelowMinimumRate), true),
+            (
+                StreamFailure::Assembly(StreamError::ThrottledBelowRate),
+                false,
+            ),
             (
                 StreamFailure::Assembly(StreamError::InvalidFragment {
                     message: "bad".into(),
@@ -13558,6 +13576,166 @@ mod route_attempt_driver_tests {
                 vec![]
             };
             assert_eq!(failed_addrs(&op_manager), expected, "{label}");
+        }
+    }
+
+    /// A stream that ends below its minimum progress rate is retried exactly
+    /// as one that ends in an inactivity timeout: the driver moves on to
+    /// another candidate, keeps the streaming header (so the op does not
+    /// surface a false NotFound), and records the distinct abort cause.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn below_minimum_rate_is_retried_like_an_inactivity_timeout() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let mut runs = Vec::new();
+        for (label, seed, error, cause) in [
+            (
+                "get-stream-inactive-retry",
+                156u8,
+                StreamError::InactivityTimeout,
+                StreamAbortCause::InactivityTimeout,
+            ),
+            (
+                "get-stream-below-min-rate-retry",
+                157u8,
+                StreamError::BelowMinimumRate,
+                StreamAbortCause::BelowMinimumRate,
+            ),
+        ] {
+            let (op_manager, rx, peers, _guards) = op_manager_with_peers(label, 3).await;
+            let instance_id = ContractInstanceId::new([seed; 32]);
+            assembly_fault_injection::inject_stream_failures(
+                key_for(instance_id),
+                1,
+                StreamFailure::Assembly(error),
+            );
+            let header_hop = peers[0].clone();
+            let stream_id = StreamId::next();
+            let attempts = Arc::new(AtomicUsize::new(0));
+            let seen = attempts.clone();
+            serve_attempts(
+                op_manager.clone(),
+                rx,
+                crate::message::TransactionType::Get,
+                move |i, msg, _| {
+                    seen.fetch_max(i + 1, Ordering::Relaxed);
+                    if i == 0 {
+                        Step {
+                            hop: Some(header_hop.clone()),
+                            answer: Answer::Reply(streaming_header(
+                                msg,
+                                instance_id,
+                                stream_id,
+                                64,
+                            )),
+                        }
+                    } else {
+                        Step {
+                            hop: None,
+                            answer: Answer::Reply(not_found(msg, instance_id)),
+                        }
+                    }
+                },
+            );
+            let client_tx = Transaction::new::<GetMsg>();
+            let mut driver = client_driver(&op_manager, client_tx, instance_id, peers[0].clone());
+            let (outcome, assembly) = run(&op_manager, client_tx, &mut driver).await;
+            drop(driver);
+            let attempts = attempts.load(Ordering::Relaxed);
+            assert!(attempts > 1, "{label}: the failure must be retried");
+            assert!(
+                matches!(outcome, RetryLoopOutcome::Done(Terminal::Streaming { .. })),
+                "{label}: a seen header is never surfaced as NotFound"
+            );
+            assert_eq!(assembly.abort_cause, Some(cause), "{label}");
+            assert_eq!(failed_addrs(&op_manager), vec![addr(&peers[0])], "{label}");
+            runs.push(attempts);
+        }
+        assert_eq!(runs[0], runs[1], "both failures get the same retries");
+    }
+
+    /// End to end through a real stream handle: a stream the transport
+    /// ended below its minimum progress rate fails the assembly (counted once
+    /// as `recv_below_min_rate`) and the GET retries. Ended by the UDP sweep,
+    /// the failure is labelled against the hop that sent it; ended by a QUIC
+    /// path this node throttled during the stream (`ThrottledBelowRate`), it
+    /// is not, since the shortfall may be this node's.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_stream_ended_below_its_floor_is_retried_and_labelled() {
+        use crate::transport::peer_connection::streaming::{QuicSourceEnd, StreamHandle};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        for (label, seed, throttled) in [
+            ("get-stream-below-floor-e2e", 158u8, false),
+            ("get-stream-below-floor-throttled-e2e", 159u8, true),
+        ] {
+            let _scope = crate::node::network_status::ScopedStatus::new();
+            crate::node::network_status::init(31343, Default::default(), "test".to_string());
+            let (op_manager, rx, peers, _guards) = op_manager_with_peers(label, 3).await;
+            let instance_id = ContractInstanceId::new([seed; 32]);
+            let stream_id = StreamId::next();
+            let handle = if throttled {
+                let handle = StreamHandle::new_quic(stream_id, 4096);
+                handle.end_quic_source(QuicSourceEnd::ThrottledBelowRate);
+                handle
+            } else {
+                let handle = StreamHandle::new(stream_id, 4096);
+                handle.end_below_floor();
+                handle
+            };
+            op_manager.orphan_stream_registry().register_test_orphan(
+                addr(&peers[0]),
+                stream_id,
+                handle,
+            );
+            let header_hop = peers[0].clone();
+            let attempts = Arc::new(AtomicUsize::new(0));
+            let seen = attempts.clone();
+            serve_attempts(
+                op_manager.clone(),
+                rx,
+                crate::message::TransactionType::Get,
+                move |i, msg, _| {
+                    seen.fetch_max(i + 1, Ordering::Relaxed);
+                    if i == 0 {
+                        Step {
+                            hop: Some(header_hop.clone()),
+                            answer: Answer::Reply(streaming_header(
+                                msg,
+                                instance_id,
+                                stream_id,
+                                4096,
+                            )),
+                        }
+                    } else {
+                        Step {
+                            hop: None,
+                            answer: Answer::Reply(not_found(msg, instance_id)),
+                        }
+                    }
+                },
+            );
+            let client_tx = Transaction::new::<GetMsg>();
+            let mut driver = client_driver(&op_manager, client_tx, instance_id, peers[0].clone());
+            let (outcome, _) = run(&op_manager, client_tx, &mut driver).await;
+            drop(driver);
+            assert!(
+                attempts.load(Ordering::Relaxed) > 1,
+                "{label}: the failure is retried"
+            );
+            assert!(
+                matches!(outcome, RetryLoopOutcome::Done(Terminal::Streaming { .. })),
+                "{label}: a seen header is never surfaced as NotFound"
+            );
+            let blamed = if throttled {
+                vec![]
+            } else {
+                vec![addr(&peers[0])]
+            };
+            assert_eq!(failed_addrs(&op_manager), blamed, "{label}");
+            let counts =
+                crate::node::network_status::stream_abort_counts().expect("scoped tracker");
+            assert_eq!(counts.recv_below_min_rate, 1, "{label}");
+            assert_eq!(counts.recv_inactivity, 0, "{label}");
+            assert_eq!(counts.recv_cancelled, 0, "{label}");
         }
     }
 

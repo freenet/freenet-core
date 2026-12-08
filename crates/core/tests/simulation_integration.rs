@@ -9115,6 +9115,12 @@ fn test_readiness_gating_with_message_loss() {
 /// Verify that the periodic gateway version probe does not break
 /// connection_maintenance. Actual version mismatch detection is not testable
 /// in simulation (all nodes share the same PROTOC_VERSION). (#3677)
+///
+/// This counts every CONNECT, so bootstrap and connection acquisition can meet
+/// its bound without a probe; it does not show that probes run. That is
+/// checked by the lib test
+/// `gateway_version_probes_run_at_the_production_interval_unless_set`, which
+/// reads the per-peer probe count (#6626).
 #[test]
 fn test_gateway_version_probe_fires() {
     const SEED: u64 = 0x6A7E_7AE9_0001;
@@ -9123,7 +9129,7 @@ fn test_gateway_version_probe_fires() {
 
     let rt = create_runtime();
 
-    let sim = rt.block_on(async {
+    let mut sim = rt.block_on(async {
         SimNetwork::new(
             "test-gw-version-probe",
             1,  // gateways
@@ -9136,6 +9142,10 @@ fn test_gateway_version_probe_fires() {
         )
         .await
     });
+
+    // Production probes every 4 h; a 30 s run needs a short interval to see
+    // any (#6626).
+    sim.with_gateway_version_probe_interval(Duration::from_secs(10));
 
     let logs_handle = sim.event_logs_handle();
 
@@ -9164,16 +9174,18 @@ fn test_gateway_version_probe_fires() {
     // CONNECT to the gateway, so the bootstrap floor is 3 unique transactions.
     // (Bootstrap may also retry on failure, but that just adds to the floor.)
     //
-    // Probe budget: cfg(test) sets GATEWAY_VERSION_PROBE_INTERVAL to 10s with
+    // Probe budget, if probes run: the interval is set to 10 s above, with
     // a random initial delay in [0, 10)s and ±20% jitter per cycle. Over 30s
     // of sim time, each non-gateway can fire 1–3 probes, so 3 nodes contribute
     // an additional 3–9 unique CONNECT transactions on top of bootstrap.
     //
     // Asserting > 6 (bootstrap floor + at least one probe per node) is robust
-    // against the random initial delay while still proving probes fire.
+    // against the random initial delay. Bootstrap and connection acquisition
+    // can also produce more than 6 CONNECTs, so this shows the simulation runs
+    // with probes on, not that they fire.
     assert!(
         unique_connect_txs > 6,
-        "Expected bootstrap (~3) + at least 4 probe CONNECTs, got {unique_connect_txs}"
+        "Expected more than 6 CONNECT transactions (bootstrap, acquisition and probes), got {unique_connect_txs}"
     );
 }
 
@@ -9514,6 +9526,148 @@ fn test_gateway_zombie_sweep_keeps_unjoined_peers_live_link() {
 }
 
 // =============================================================================
+// A Joiner Only Its Gateway Can Reach Gets a Ring Connection (#6247)
+// =============================================================================
+
+/// Regression test for #6247: a joiner whose hole punches to every acceptor
+/// fail, and that its gateway can reach, must not be left with no ring
+/// connection while the gateway has room.
+///
+/// **The bug.** The gateway is the joiner's first hop and holds a direct
+/// transport to it. When the gateway is not at the CONNECT's terminus (the
+/// usual case: the joiner targets a location away from the gateway's), it
+/// forwards the request to a closer peer, and on every `ConnectFailed` it
+/// re-routes to another one. It never accepts the joiner itself, and once its
+/// re-route budget is spent it rejects. A joiner behind a NAT that drops every
+/// peer's punch therefore ends with zero ring connections, although the
+/// gateway, which it can reach, has room. Seen on the netcheck getter on
+/// 2026-12-01 and 2026-12-07: gw2 held it as a transient connection at about
+/// 100 of 200 ring connections and never promoted it.
+///
+/// **The scenario.** 1 gateway + 8 nodes with `max_connections` 12, so the
+/// gateway always has room. Node 8 is cut off from every other regular node
+/// (a permanent partition), so every acceptor it is offered fails, as a
+/// punch-dropping NAT would make it, while the gateway can still reach it.
+/// The gateway PUTs a contract and node 8 then GETs it.
+///
+/// **What is checked.** Node 8 ends the run with a ring connection (which can
+/// only be the gateway, the one peer it can reach), its GET delivers the
+/// state, and the gateway stays within `max_connections`.
+#[test_log::test]
+fn test_unreachable_joiner_gets_gateway_ring_connection() {
+    use freenet::dev_tool::{NodeLabel, ScheduledOperation, SimOperation, register_crdt_contract};
+    use freenet::simulation::{FaultConfig, Partition};
+
+    const SEED: u64 = 0x6247_0000_0001;
+    const NETWORK_NAME: &str = "unreachable-joiner-gw";
+    const MAX_CONNECTIONS: usize = 12;
+    const STRANDED_NODE: usize = 8;
+    let num_nodes = 8;
+
+    setup_deterministic_state(SEED);
+    let rt = create_runtime();
+    let mut sim = rt.block_on(async {
+        SimNetwork::new(
+            NETWORK_NAME,
+            1,               // gateways
+            num_nodes,       // nodes
+            7,               // ring_max_htl
+            3,               // rnd_if_htl_above
+            MAX_CONNECTIONS, // max_connections
+            3,               // min_connections
+            SEED,
+        )
+        .await
+    });
+    sim.with_controlled_op_interval(Duration::from_secs(5));
+    let stranded_addr = sim
+        .node_address(&NodeLabel::node(NETWORK_NAME, STRANDED_NODE))
+        .expect("stranded node address");
+    let others: HashSet<SocketAddr> = (1..=num_nodes)
+        .filter(|i| *i != STRANDED_NODE)
+        .map(|i| {
+            sim.node_address(&NodeLabel::node(NETWORK_NAME, i))
+                .expect("node address")
+        })
+        .collect();
+    sim.with_fault_injection(
+        FaultConfig::builder()
+            .partition(Partition::new([stranded_addr].into_iter().collect(), others).permanent(0))
+            .build(),
+    );
+
+    let contract = SimOperation::create_test_contract(0x62);
+    let contract_id = *contract.key().id();
+    register_crdt_contract(contract_id);
+    let operations = vec![
+        ScheduledOperation::new(
+            NodeLabel::gateway(NETWORK_NAME, 0),
+            SimOperation::Put {
+                contract: contract.clone(),
+                state: SimOperation::create_crdt_state(1, 0x62),
+                subscribe: true,
+            },
+        ),
+        ScheduledOperation::new(
+            NodeLabel::node(NETWORK_NAME, STRANDED_NODE),
+            SimOperation::Get {
+                contract_id,
+                return_contract_code: true,
+                subscribe: false,
+            },
+        ),
+    ];
+
+    let result = sim.run_controlled_simulation(
+        SEED,
+        operations,
+        Duration::from_secs(600),
+        Duration::from_secs(120),
+    );
+    assert!(
+        result.turmoil_result.is_ok(),
+        "simulation failed: {:?}",
+        result.turmoil_result.err()
+    );
+
+    // `connection_count` reads 0 when unstamped, so require that the snapshot
+    // mechanism stamped other nodes, or the check below could fail for a
+    // reason unrelated to joining.
+    assert!(
+        result
+            .topology_snapshots
+            .iter()
+            .any(|snap| snap.peer_addr != stranded_addr && snap.connection_count > 0),
+        "no node's snapshot carries a connection count"
+    );
+    let count_of = |addr: SocketAddr| {
+        result
+            .topology_snapshots
+            .iter()
+            .find(|snap| snap.peer_addr == addr)
+            .map(|snap| snap.connection_count)
+    };
+    // The partition leaves the gateway as the only peer node 8 can reach, so
+    // any ring connection it holds is to the gateway: the first-hop fallback.
+    let stranded_connections = count_of(stranded_addr);
+    assert!(
+        stranded_connections.is_some_and(|n| n > 0),
+        "node {STRANDED_NODE}, reachable only by the gateway, must end with a ring \
+         connection while the gateway has room; got {stranded_connections:?} (#6247)"
+    );
+
+    let key = contract.key();
+    let stranded_has_state = result
+        .node_storages
+        .get(&NodeLabel::node(NETWORK_NAME, STRANDED_NODE))
+        .is_some_and(|s| s.get_stored_state(&key).is_some());
+    assert!(
+        stranded_has_state,
+        "node {STRANDED_NODE}'s GET must deliver the state through its gateway connection"
+    );
+}
+
+// =============================================================================
 // Connection Growth Stall Regression Test (PRs #3408, #3398, #3396, #3380)
 // =============================================================================
 
@@ -9798,6 +9952,13 @@ async fn test_connection_growth_stall_regression() {
 /// Like any test that re-runs `current_exe()`, it fails with `NotFound` if a
 /// concurrent `cargo` build replaces the test binary while it runs.
 fn run_alone_in_child_process(name: &str) -> bool {
+    run_alone_in_child_process_with_env(name, &[])
+}
+
+/// [`run_alone_in_child_process`], with `env` set in the child's environment:
+/// for a process-wide switch read once per process, such as
+/// `FREENET_TEST_NO_UDP_FALLBACK` (`breaker::udp_fallback()`).
+fn run_alone_in_child_process_with_env(name: &str, env: &[(&str, &str)]) -> bool {
     const IN_CHILD: &str = "FREENET_SIM_TEST_IN_CHILD";
     if std::env::var_os(IN_CHILD).is_some() {
         return false;
@@ -9805,6 +9966,7 @@ fn run_alone_in_child_process(name: &str) -> bool {
     let exe = std::env::current_exe().expect("the test binary");
     let output = std::process::Command::new(exe)
         .args(["--exact", name, "--nocapture", "--test-threads=1"])
+        .envs(env.iter().copied())
         .env(IN_CHILD, "1")
         .stdin(std::process::Stdio::null())
         .output()
@@ -12210,7 +12372,10 @@ fn test_bootstrap_acceptance_no_dead_zone() {
         for log in logs.iter() {
             if let Some(count) = log.kind.connect_peer_connection_count() {
                 peers_seen.insert(log.peer_id.clone());
-                if log.tx.created_at_ms() <= checkpoint_at_ms {
+                // Exclude Transaction::NULL (`created_at_ms() == 0`), which
+                // would otherwise pass `<= checkpoint_at_ms` for late tx-less
+                // ring additions (#6707).
+                if log.tx.created_at_ms() > 0 && log.tx.created_at_ms() <= checkpoint_at_ms {
                     let entry = max_count_by_peer.entry(log.peer_id.clone()).or_insert(0);
                     *entry = (*entry).max(count);
                 }
@@ -25214,13 +25379,18 @@ fn test_quic_native_at_the_shipped_percent_decides_most_pairs_native() {
     // joiners finish joining within milliseconds of each other and their
     // CONNECTs converge on the few early acceptors inside one dial window
     // (#6492). It is counted separately and must be the only refusal kind.
-    // Today a `Full` refusal decides UDP and the joiner dials UDP at once;
-    // once UDP is removed it has no UDP arm to fall to, so the joiner must
-    // retry natively instead (#6615, before D-9). Measured: 2 of 39
-    // decisions before #6625 and 1 of 35 after it; the ceiling is twice the 1.
+    // While UDP exists a `Full` refusal decides UDP and the joiner dials UDP
+    // at once, and nothing is declined. Without UDP the acceptor declines
+    // the joiner instead and the CONNECT goes on to another acceptor (#6615):
+    // `test_quic_native_full_acceptors_send_joiners_on_without_udp`.
+    // Measured: 2 of 39 decisions before #6625 and 1 of 35 after it; the
+    // ceiling is twice the 1.
     let causes = t.decision_causes();
     let refusals = t.setup_refusal_kinds();
-    println!("SHIPPED decision causes: {causes:?} setup refusals: {refusals:?}");
+    let declines = t.setup_decline_kinds();
+    println!(
+        "SHIPPED decision causes: {causes:?} setup refusals: {refusals:?} declines: {declines:?}"
+    );
     let all = t.decisions();
     let held = causes.get("held").copied().unwrap_or(0);
     let native_count = causes.get("native").copied().unwrap_or(0);
@@ -25241,6 +25411,10 @@ fn test_quic_native_at_the_shipped_percent_decides_most_pairs_native() {
         refused <= 2,
         "{refused} `Full` refusals, at most 2 allowed (1 measured, #6615): {causes:?}"
     );
+    assert!(
+        declines.is_empty(),
+        "nothing is declined while UDP exists (#6615): {declines:?}"
+    );
     assert_eq!(
         all.iter().filter(|(_, _, _, in_slice)| !in_slice).count() as u64,
         held,
@@ -25256,6 +25430,84 @@ fn test_quic_native_at_the_shipped_percent_decides_most_pairs_native() {
         "native share {share:.2} of {decided} decisions: at 100% most decided pairs go native"
     );
     assert_eq!(t.undecodable_closes(), 0);
+    let (peers, connected) = quic_mesh_peers_and_connected(&run.wire.mesh);
+    assert_eq!(peers.len(), run.wire.nodes, "every node joined");
+    assert!(connected);
+}
+
+/// #6615, after UDP is removed (`breaker::udp_fallback()` false): an acceptor
+/// whose native setups are at the cap declines the joiner and the CONNECT goes
+/// on to another acceptor, and no refused setup is decided UDP, which a node
+/// without UDP could not dial; every node still joins. Same network and seed
+/// as `test_quic_native_at_the_shipped_percent_decides_most_pairs_native`,
+/// where the same acceptors refuse as `Full` and decide UDP. Runs in a child
+/// process started with `FREENET_TEST_NO_UDP_FALLBACK`, read once per process.
+/// A partial no-UDP check: the switch removes UDP decisions and fallbacks the
+/// connect op makes, but a connection still has its UDP session until UDP is
+/// deleted (see `breaker::udp_fallback`).
+#[test_log::test]
+fn test_quic_native_full_acceptors_send_joiners_on_without_udp() {
+    let name = "test_quic_native_full_acceptors_send_joiners_on_without_udp";
+    if run_alone_in_child_process_with_env(name, &[("FREENET_TEST_NO_UDP_FALLBACK", "1")]) {
+        return;
+    }
+    assert!(
+        std::env::var_os("FREENET_TEST_NO_UDP_FALLBACK").is_some(),
+        "premise: the child runs without the UDP fallback"
+    );
+    const SEED: u64 = 0x0059_40A5_0013;
+    let run = run_native_connect_sim("native-connect-full-no-udp", SEED, 60, |_| {});
+    log_native_connect("full-no-udp", &run);
+    let t = &run.wire.trace;
+    let causes = t.decision_causes();
+    let declines = t.setup_decline_kinds();
+    println!("NO-UDP decision causes: {causes:?} declines: {declines:?}");
+    assert!(
+        declines.get("full").copied().unwrap_or(0) > 0,
+        "premise: acceptors without room declined joiners: {declines:?}"
+    );
+    assert_eq!(
+        causes.get("setup_refused").copied().unwrap_or(0),
+        0,
+        "a refused native setup was decided UDP with no UDP to dial: {causes:?}"
+    );
+    assert!(causes.get("native").copied().unwrap_or(0) > 0);
+    // The decline's point: a joiner a terminus declined and routed uphill
+    // is taken natively by another acceptor. The trace cannot tie a decision
+    // to the declined CONNECT (it has no transaction), so this asks that some
+    // uphill decline is followed by a Native decision for that joiner by a
+    // node other than the decliner; the unit tests show the routing itself.
+    // Not every one is: at this seed the last joiner, already connected
+    // natively to six peers, is declined while growing its connections when
+    // no acceptor is left (its uphill CONNECTs find none, and 4 declines are
+    // rejected outright, measured). Making a terminus reject declined joiners
+    // instead of routing them uphill fails the `uphill` premise below.
+    let declined = t.setup_declines();
+    let decided = t.native_decisions_directed();
+    let mut outcomes = std::collections::BTreeMap::new();
+    for (_, _, outcome, _) in &declined {
+        *outcomes.entry(*outcome).or_insert(0u32) += 1;
+    }
+    let taken_elsewhere: Vec<_> = declined
+        .iter()
+        .filter(|(decliner, joiner, outcome, at)| {
+            *outcome == "uphill"
+                && decided
+                    .iter()
+                    .any(|(acceptor, j, seq)| j == joiner && acceptor != decliner && seq > at)
+        })
+        .collect();
+    println!(
+        "NO-UDP decline outcomes: {outcomes:?} uphill declines taken natively elsewhere afterwards: {taken_elsewhere:?}"
+    );
+    assert!(
+        outcomes.contains_key("uphill"),
+        "premise: a terminus declined and routed uphill: {outcomes:?}"
+    );
+    assert!(
+        !taken_elsewhere.is_empty(),
+        "no joiner routed uphill after a decline was decided Native by another acceptor: {declined:?}"
+    );
     let (peers, connected) = quic_mesh_peers_and_connected(&run.wire.mesh);
     assert_eq!(peers.len(), run.wire.nodes, "every node joined");
     assert!(connected);
@@ -29837,6 +30089,139 @@ fn test_ghost_ring_entry_is_reaped_in_a_running_network() {
          wall {:?}",
         started.elapsed()
     );
+}
+
+/// #6707: `connect_connected` telemetry must only be emitted when a transport
+/// connection is actually established and added to the ring, never when a
+/// CONNECT `Response` arrives before the dial succeeds.
+///
+/// Setup: 1 gateway + 4 regular nodes where node 4 is permanently partitioned
+/// from nodes 1..=3 (while all nodes can still reach the gateway). Node 4
+/// sends CONNECT through the gateway, receives `ConnectMsg::Response` from one
+/// of nodes 1..=3 (`ResponseReceived`), and tries to dial it, which fails due
+/// to the partition. Asserts:
+/// 1. Node 4 actually received a `ResponseReceived` naming a partitioned peer
+///    (non-vacuity).
+/// 2. Zero `connect_connected` events exist between node 4 and any partitioned
+///    peer (from either side).
+/// 3. Real ring connections that formed in the reachable subgraph DO emit
+///    `connect_connected`.
+#[test_log::test]
+fn test_connect_connected_not_emitted_when_acceptor_dial_fails() {
+    use freenet::dev_tool::NodeLabel;
+    use freenet::simulation::{FaultConfig, Partition};
+
+    const SEED: u64 = 0x6707_0001;
+    const NETWORK_NAME: &str = "connect-connected-truth";
+    let num_nodes = 4;
+    let isolated_idx = 4;
+
+    setup_deterministic_state(SEED);
+    let rt = create_runtime();
+    let mut sim = rt.block_on(async {
+        SimNetwork::new(
+            NETWORK_NAME,
+            1,         // gateways
+            num_nodes, // nodes
+            4,         // ring_max_htl
+            2,         // rnd_if_htl_above
+            3,         // max_connections
+            2,         // min_connections
+            SEED,
+        )
+        .await
+    });
+
+    let isolated_addr = sim
+        .node_address(&NodeLabel::node(NETWORK_NAME, isolated_idx))
+        .expect("isolated node address");
+    let partitioned_peers: HashSet<SocketAddr> = (1..=num_nodes)
+        .filter(|i| *i != isolated_idx)
+        .map(|i| {
+            sim.node_address(&NodeLabel::node(NETWORK_NAME, i))
+                .expect("peer node address")
+        })
+        .collect();
+    sim.with_fault_injection(
+        FaultConfig::builder()
+            .partition(
+                Partition::new(
+                    [isolated_addr].into_iter().collect(),
+                    partitioned_peers.clone(),
+                )
+                .permanent(0),
+            )
+            .build(),
+    );
+
+    let logs_handle = sim.event_logs_handle();
+    drop(rt);
+
+    let result =
+        sim.run_simulation_direct::<rand::rngs::SmallRng>(SEED, 1, 1, Duration::from_secs(20));
+    assert!(result.is_ok(), "simulation should succeed: {result:?}");
+
+    let rt = create_runtime();
+    rt.block_on(async {
+        let logs = logs_handle.lock().await;
+
+        let saw_response_for_partitioned_peer = logs.iter().any(|log| {
+            log.peer_id.socket_addr() == isolated_addr
+                && log
+                    .kind
+                    .connect_response_received_acceptor_addr()
+                    .is_some_and(|acc| partitioned_peers.contains(&acc))
+        });
+        assert!(
+            saw_response_for_partitioned_peer,
+            "premise: isolated node must receive ConnectMsg::Response from a partitioned peer"
+        );
+
+        let phantom_connected: Vec<_> = logs
+            .iter()
+            .filter_map(|log| {
+                let (this, other) = log.kind.connect_connected_addrs()?;
+                let involves_partitioned_pair = (this == isolated_addr
+                    && partitioned_peers.contains(&other))
+                    || (other == isolated_addr && partitioned_peers.contains(&this));
+                involves_partitioned_pair.then_some((log.peer_id.socket_addr(), this, other))
+            })
+            .collect();
+        assert!(
+            phantom_connected.is_empty(),
+            "connect_connected must NOT be emitted for a partitioned peer that never connected; got {phantom_connected:?}"
+        );
+
+        let mut direct_p2p_with_tx = 0usize;
+        let mut gateway_connected = 0usize;
+        for log in logs.iter() {
+            if let Some((this, other)) = log.kind.connect_connected_addrs() {
+                assert_ne!(
+                    this, other,
+                    "connect_connected must never emit a self-edge ({this})"
+                );
+                let (is_gateway, elapsed_ms) = log
+                    .kind
+                    .connect_connected_meta()
+                    .expect("connect_connected must carry meta");
+                if is_gateway {
+                    gateway_connected += 1;
+                } else if partitioned_peers.contains(&this) && partitioned_peers.contains(&other) {
+                    if log.tx.created_at_ms() > 0 && elapsed_ms.is_some() {
+                        direct_p2p_with_tx += 1;
+                    }
+                }
+            }
+        }
+        assert!(
+            direct_p2p_with_tx > 0,
+            "direct P2P ring connections among reachable peers must emit connect_connected with a non-NULL CONNECT tx and elapsed_ms"
+        );
+        assert!(
+            gateway_connected > 0,
+            "gateway ring connections must emit connect_connected with ConnectionType::Gateway"
+        );
+    });
 }
 
 /// A peer that subscribes to more contracts than a node's hosting budget holds

@@ -3361,9 +3361,11 @@ impl<S: super::Socket, T: TimeSource> PeerConnection<S, T> {
         }
     }
 
-    /// Evict inbound streams that have been idle too long or have reached
-    /// their maximum age, on either reassembly path, then release the charges
-    /// of streams whose state is gone. Runs on the `timeout_check` tick.
+    /// Evict inbound streams that have been idle too long, have reached
+    /// their maximum age or have fallen below their progress floor
+    /// ([`inbound_budget::EvictionReason`]), on either reassembly path, then
+    /// release the charges of streams whose state is gone. Runs on the
+    /// `timeout_check` tick.
     fn sweep_inbound_streams(&mut self) {
         let now_nanos = self.time_source.now_nanos();
         let expired = self
@@ -3372,11 +3374,21 @@ impl<S: super::Socket, T: TimeSource> PeerConnection<S, T> {
             .take_expired(now_nanos, streaming_handle_idle_timeout());
         let mut evicted = Vec::with_capacity(expired.len());
         for (stream_id, reason) in &expired {
+            // A stream below its minimum progress rate ends with that reason,
+            // which its consumers (assembling, piping, or not yet claimed)
+            // report; any other eviction cancels it.
+            let end = |handle: &streaming::StreamHandle| {
+                if matches!(reason, inbound_budget::EvictionReason::BelowRate) {
+                    handle.end_below_floor();
+                } else {
+                    handle.cancel();
+                }
+            };
             if let Some((handle, _)) = self.streaming_handles.remove(stream_id) {
-                handle.cancel();
+                end(&handle);
             }
             if let Some(handle) = self.streaming_registry.remove(*stream_id) {
-                handle.cancel();
+                end(&handle);
             }
             // Dropping the sender alone would let the `recv_stream` task drain
             // fragments already queued, and still assemble and deliver the
@@ -3392,6 +3404,7 @@ impl<S: super::Socket, T: TimeSource> PeerConnection<S, T> {
             self.record_inbound_outcome(match reason {
                 inbound_budget::EvictionReason::Idle => O::EvictedIdle,
                 inbound_budget::EvictionReason::Age => O::EvictedAge,
+                inbound_budget::EvictionReason::BelowRate => O::EvictedBelowRate,
             });
             evicted.push(*reason);
         }

@@ -1269,9 +1269,10 @@ impl NetEventRegister for TelemetryReporter {
                 }
                 // Aggregate connect-emission counts onto the periodic
                 // RouterSnapshot (`connect_accepts_emitted`/`_rejects_emitted`).
-                // This is the exact point the per-event `connect_connected` /
-                // `connect_rejected` firehose (~92k events / 18 min) is emitted
-                // to the collector.
+                // Since #6707, `connect_connected` is emitted once per newly
+                // established ring connection (not on ConnectMsg::Response
+                // messages before dialing), so `connect_accepts_emitted` drops
+                // across that release boundary to reflect real ring additions.
                 //
                 // TODO(follow-up): retire per-event connect_rejected/
                 // connect_connected once the dashboard reads the snapshot
@@ -3441,6 +3442,14 @@ fn event_kind_to_json(kind: &EventKind) -> serde_json::Value {
                 serde_json::json!(snapshot.connect_native_admission_refused),
             );
             m.insert(
+                "connect_native_setup_declined".into(),
+                serde_json::json!(snapshot.connect_native_setup_declined),
+            );
+            m.insert(
+                "connect_native_refused_decided_udp".into(),
+                serde_json::json!(snapshot.connect_native_refused_decided_udp),
+            );
+            m.insert(
                 "connect_native_admission_control_dropped".into(),
                 serde_json::json!(snapshot.connect_native_admission_control_dropped),
             );
@@ -3723,6 +3732,10 @@ fn event_kind_to_json(kind: &EventKind) -> serde_json::Value {
             m.insert(
                 "inbound_stream_complete_charge_past_age".into(),
                 serde_json::json!(snapshot.inbound_stream_complete_charge_past_age),
+            );
+            m.insert(
+                "inbound_stream_evicted_below_rate".into(),
+                serde_json::json!(snapshot.inbound_stream_evicted_below_rate),
             );
             m.insert(
                 "nat_attempts_connect_joiner".into(),
@@ -4670,6 +4683,10 @@ fn event_kind_to_json(kind: &EventKind) -> serde_json::Value {
                     (
                         "stream_recv_aborts_cancelled_total",
                         snapshot.stream_recv_aborts_cancelled_total,
+                    ),
+                    (
+                        "stream_recv_aborts_below_min_rate_total",
+                        snapshot.stream_recv_aborts_below_min_rate_total,
                     ),
                     (
                         "stream_recv_aborts_claim_timeout_total",
@@ -5967,6 +5984,7 @@ mod tests {
             .expect("construct RouterSnapshotInfo for test");
         info.stream_recv_aborts_inactivity_total = Some(11);
         info.stream_recv_aborts_cancelled_total = Some(12);
+        info.stream_recv_aborts_below_min_rate_total = Some(16);
         info.stream_recv_aborts_claim_timeout_total = Some(13);
         info.stream_recv_aborts_deserialize_total = Some(14);
         info.stream_send_aborts_cwnd_total = Some(15);
@@ -5979,6 +5997,7 @@ mod tests {
         for (key, want) in [
             ("stream_recv_aborts_inactivity_total", 11),
             ("stream_recv_aborts_cancelled_total", 12),
+            ("stream_recv_aborts_below_min_rate_total", 16),
             ("stream_recv_aborts_claim_timeout_total", 13),
             ("stream_recv_aborts_deserialize_total", 14),
             ("stream_send_aborts_cwnd_total", 15),
@@ -9509,6 +9528,7 @@ mod tests {
             inbound_stream_evicted_age: 6,
             inbound_stream_stream_id_on_both_paths: 61,
             inbound_stream_complete_charge_past_age: 62,
+            inbound_stream_evicted_below_rate: 63,
             ..Default::default()
         };
         let reference = serde_json::to_value(&snapshot).unwrap();
@@ -9524,6 +9544,7 @@ mod tests {
             ("inbound_stream_evicted_age", 6),
             ("inbound_stream_stream_id_on_both_paths", 61),
             ("inbound_stream_complete_charge_past_age", 62),
+            ("inbound_stream_evicted_below_rate", 63),
         ] {
             assert_eq!(json[key], expected, "event-log value for {key}");
             assert_eq!(json[key], reference[key], "serde value for {key}");

@@ -415,6 +415,11 @@ pub struct NodeConfig {
     /// Base interval of the connect-failure backoff. `None` reads
     /// `FREENET_BACKOFF_BASE_SECS`, then the default. Set only by a simulation.
     pub(crate) connect_backoff_base: Option<Duration>,
+    /// How often this peer probes a gateway for its version. `None` is the
+    /// default (`ring::GATEWAY_VERSION_PROBE_INTERVAL`). Set only by a
+    /// simulation. `#[serde(skip)]`; never serialized.
+    #[serde(skip)]
+    pub(crate) gateway_version_probe_interval: Option<Duration>,
     pub(crate) transient_ttl: Duration,
     /// Minimum ring connections before this peer advertises readiness
     /// to accept non-CONNECT operations. `None` or `Some(0)` disables the gate.
@@ -1000,6 +1005,7 @@ impl NodeConfig {
             blocked_addresses: config.network_api.blocked_addresses.clone(),
             transient_budget: config.network_api.transient_budget,
             connect_backoff_base: None,
+            gateway_version_probe_interval: None,
             transient_ttl: Duration::from_secs(config.network_api.transient_ttl_secs),
             relay_ready_connections: if config.network_api.skip_load_from_network {
                 Some(0) // Local/test networks: disable relay gate
