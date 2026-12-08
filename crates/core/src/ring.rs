@@ -5807,7 +5807,11 @@ impl Ring {
             tier0_count_cap: stats.tier0_count_cap,
             tier0_contract_count,
             evictions_by_axis: stats.evictions_by_axis,
-            evictions_by_tier: diag.evictions_by_tier,
+            evictions_by_tier: [
+                stats.evictions_tier0_total,
+                stats.evictions_tier1_total,
+                stats.evictions_tier2_total,
+            ],
             shadow_prices: diag.shadow_prices,
             offer_declined_total,
             alt_retrievability_samples: diag.alt_retrievability_samples,
@@ -13455,7 +13459,7 @@ mod hosting_stats_mirror_source_tests {
     /// do not read it as evidence that anything was checked.
     const DELIBERATELY_NOT_MIRRORED: &[(&str, &str)] = &[(
         "evictions_by_axis",
-        "exported via OTel unified hosting gauges and local dashboard rather than extending RouterSnapshotInfo bincode fields",
+        "individual axes are mirrored onto scalar RouterSnapshotInfo fields (resident_overhead, cost, tier0_count) and exported as an axis-labelled OTel counter",
     )];
 
     /// Every field on `HostingCacheStats` (21 fields after #6636 unified solver
@@ -13735,6 +13739,39 @@ mod hosting_stats_mirror_source_tests {
             expected_mirror("read_count_hist"),
             "host_reads: hosting.read_count_hist,"
         );
+    }
+
+    /// Hosting decision telemetry fields sourced outside `HostingCacheStats`
+    /// (`offer_declined_total`, `tier0_contract_count`, and all 6 per-axis
+    /// shadow prices) must also be explicitly wired in
+    /// `emit_router_snapshot_telemetry` so none silently stay `None`.
+    #[test]
+    fn hosting_decision_telemetry_fields_are_all_mirrored() {
+        let body = item_body(
+            production_source(),
+            "async fn emit_router_snapshot_telemetry(",
+        );
+        let norm = strip_comments_and_normalize(body);
+
+        let expected = [
+            "snapshot.hosting_offer_declined_total = Some(ring.hosting_offer_declined_total());",
+            "snapshot.hosting_tier0_contract_count = Some(ring.hosting_tier0_contract_count());",
+            "snapshot.hosting_shadow_price_disk = Some(clean( diag.shadow_prices[hosting::ResourceAxis::DiskBytes.index()], ));",
+            "snapshot.hosting_shadow_price_mem = Some(clean( diag.shadow_prices[hosting::ResourceAxis::ResidentMemBytes.index()], ));",
+            "snapshot.hosting_shadow_price_cpu = Some(clean( diag.shadow_prices[hosting::ResourceAxis::UpdateCpuMicrosPerSec.index()], ));",
+            "snapshot.hosting_shadow_price_bw = Some(clean( diag.shadow_prices[hosting::ResourceAxis::FanoutBandwidthBytesPerSec.index()], ));",
+            "snapshot.hosting_shadow_price_msgs = Some(clean( diag.shadow_prices[hosting::ResourceAxis::UpdateMsgRatePerSec.index()], ));",
+            "snapshot.hosting_shadow_price_tier0_count = Some(clean( diag.shadow_prices[hosting::ResourceAxis::Tier0ContractCount.index()], ));",
+        ];
+
+        for stmt in expected {
+            // Compare ignoring spaces inside parentheses so formatting changes don't break the pin.
+            let compact = |s: &str| s.chars().filter(|c| !c.is_whitespace()).collect::<String>();
+            assert!(
+                compact(&norm).contains(&compact(stmt)),
+                "emit_router_snapshot_telemetry is missing expected hosting decision telemetry mirror: {stmt}"
+            );
+        }
     }
 }
 

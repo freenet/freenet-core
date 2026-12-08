@@ -383,6 +383,31 @@ pub fn solve_dual_prices(items: &[DecisionItem], capacities: &ResourceVec) -> Re
     prices
 }
 
+/// Net score `B_i - sum_r p_r * effective_cost(r, item)` for an item under
+/// shadow prices `p`, ensuring axes that never count subscribed copies
+/// (`Tier0ContractCount`) contribute `0.0` for Tier 1/2 items even if a direct
+/// caller populated a non-zero raw cost.
+#[inline]
+fn item_effective_net_score(item: &DecisionItem, prices: &ResourceVec) -> f64 {
+    let b = if item.benefit.is_finite() {
+        item.benefit
+    } else {
+        0.0
+    };
+    let mut penalty = 0.0;
+    for axis in ResourceAxis::ALL {
+        let price = prices[axis.index()];
+        let cost = effective_cost(axis, item);
+        if price.is_finite() && price > 0.0 && cost > 0.0 {
+            let term = price * cost;
+            if term.is_finite() {
+                penalty += term;
+            }
+        }
+    }
+    b - penalty
+}
+
 /// Net score `B_i - sum_r p_r * C_{i,r}` for an item under shadow prices `p`.
 /// Skips zero factors so `0.0 * inf` can never form `NaN`.
 #[inline]
@@ -503,8 +528,8 @@ pub fn plan_evictions(items: &[DecisionItem], capacities: &ResourceVec) -> Evict
     ranked.sort_by(|&a_idx, &b_idx| {
         let a = &items[a_idx];
         let b = &items[b_idx];
-        let score_a = item_net_score(a.benefit, &a.costs, &shadow_prices);
-        let score_b = item_net_score(b.benefit, &b.costs, &shadow_prices);
+        let score_a = item_effective_net_score(a, &shadow_prices);
+        let score_b = item_effective_net_score(b, &shadow_prices);
         a.tier
             .cmp(&b.tier)
             .then_with(|| a.local_sub_count.cmp(&b.local_sub_count))
@@ -684,11 +709,11 @@ pub fn evaluate_offer(
     let mut rem_usage = projected_tier0;
     let mut weaker: Vec<&DecisionItem> = tier0_plus[..tier0_plus.len() - 1]
         .iter()
-        .filter(|i| item_net_score(i.benefit, &i.costs, &prices) < cand_score)
+        .filter(|i| item_effective_net_score(i, &prices) < cand_score)
         .collect();
     weaker.sort_by(|a, b| {
-        let sa = item_net_score(a.benefit, &a.costs, &prices);
-        let sb = item_net_score(b.benefit, &b.costs, &prices);
+        let sa = item_effective_net_score(a, &prices);
+        let sb = item_effective_net_score(b, &prices);
         sa.total_cmp(&sb)
             .then_with(|| a.tiebreak_recency_seq.cmp(&b.tiebreak_recency_seq))
             .then_with(|| a.key.as_bytes().cmp(b.key.as_bytes()))
@@ -697,8 +722,9 @@ pub fn evaluate_offer(
         if offer_fits(&rem_usage) {
             return true;
         }
-        for (rem, &cost) in rem_usage.iter_mut().zip(&victim.costs) {
-            *rem = (*rem - cost.max(0.0)).max(0.0);
+        for axis in ResourceAxis::ALL {
+            let r = axis.index();
+            rem_usage[r] = (rem_usage[r] - effective_cost(axis, victim)).max(0.0);
         }
     }
     offer_fits(&rem_usage)
@@ -1620,5 +1646,180 @@ mod tests {
             [10.0, 10.0, 0.0, 0.0, 0.0],
         );
         assert!(!evaluate_offer(&[sub], &offer, &caps));
+    }
+
+    #[test]
+    fn tier0_count_bound_has_no_soft_headroom_floor_and_never_evicts_subscribed_under_protected_overflow()
+     {
+        // Mutation guard 1 (`is_hard_capacity` must include `Tier0ContractCount`):
+        // With cap=5 and 5 protected Tier-0 items, remaining capacity is 0 (NO 20%
+        // soft headroom floor of 1.0). The 1 unprotected Tier-0 item must be evicted
+        // and any new transit offer must be declined.
+        let caps = [1e9, 1e9, 1e9, 1e9, 1e9, 5.0];
+        let mut items: Vec<DecisionItem> = (1..=5u8)
+            .map(|i| {
+                let mut it = item(
+                    i,
+                    SubscriptionTier::Unsubscribed,
+                    10.0,
+                    [10.0, 10.0, 0.0, 0.0, 0.0],
+                );
+                it.protected = true;
+                it
+            })
+            .collect();
+        items.push(item(
+            6,
+            SubscriptionTier::Unsubscribed,
+            100.0,
+            [10.0, 10.0, 0.0, 0.0, 0.0],
+        ));
+        let plan = plan_evictions(&items, &caps);
+        assert_eq!(
+            plan.victims,
+            vec![(key(6), ResourceAxis::Tier0ContractCount)],
+            "Tier0ContractCount must not get a 20% soft headroom floor"
+        );
+        let offer = item(
+            7,
+            SubscriptionTier::Unsubscribed,
+            1000.0,
+            [10.0, 10.0, 0.0, 0.0, 0.0],
+        );
+        assert!(
+            !evaluate_offer(&items[..5], &offer, &caps),
+            "transit offer must decline when protected Tier-0 items saturate Tier0ContractCount"
+        );
+
+        // Mutation guard 2 (`can_evict_subscribed` must exclude `Tier0ContractCount`):
+        // With cap=1, 2 protected Tier-0 items (pinned_use > cap), 2 unprotected Tier-0
+        // items, and 2 subscribed items: both unprotected Tier-0 items are evicted in
+        // ascending benefit order with positive Tier0ContractCount shadow price, and
+        // subscribed items are untouched.
+        let tight_caps = [1e9, 1e9, 1e9, 1e9, 1e9, 1.0];
+        let mut p1 = item(
+            10,
+            SubscriptionTier::Unsubscribed,
+            5.0,
+            [10.0, 10.0, 0.0, 0.0, 0.0],
+        );
+        p1.protected = true;
+        let mut p2 = item(
+            11,
+            SubscriptionTier::Unsubscribed,
+            5.0,
+            [10.0, 10.0, 0.0, 0.0, 0.0],
+        );
+        p2.protected = true;
+        let u_low = item(
+            12,
+            SubscriptionTier::Unsubscribed,
+            1.0,
+            [10.0, 10.0, 0.0, 0.0, 0.0],
+        );
+        let u_hi = item(
+            13,
+            SubscriptionTier::Unsubscribed,
+            20.0,
+            [10.0, 10.0, 0.0, 0.0, 0.0],
+        );
+        let sub_1 = item(
+            14,
+            SubscriptionTier::DownstreamSubscribed,
+            0.01,
+            [10.0, 10.0, 0.0, 0.0, 0.0],
+        );
+        let sub_2 = item(
+            15,
+            SubscriptionTier::LocalSubscribed,
+            0.01,
+            [10.0, 10.0, 0.0, 0.0, 0.0],
+        );
+        let plan2 = plan_evictions(&[p1, p2, u_hi, u_low, sub_1, sub_2], &tight_caps);
+        assert_eq!(
+            plan2.victims,
+            vec![
+                (key(12), ResourceAxis::Tier0ContractCount),
+                (key(13), ResourceAxis::Tier0ContractCount),
+            ],
+            "unprotected Tier-0 items must be shed in ascending score order while subscribed items stay protected"
+        );
+        assert!(
+            plan2.shadow_prices[ResourceAxis::Tier0ContractCount.index()] > 0.0,
+            "Tier0ContractCount shadow price must stay positive when Tier 0 is over cap"
+        );
+    }
+
+    #[test]
+    fn tier0_count_and_disk_simultaneous_binding_and_subscribed_disk_overflow() {
+        // Simultaneous binding of DiskBytes (100) and Tier0ContractCount (2):
+        // - big_low: 90 disk, benefit 2.0 (poor benefit/disk)
+        // - tiny_low: 5 disk, benefit 0.5 (poor benefit/slot)
+        // - balanced_a: 45 disk, benefit 20.0
+        // - balanced_b: 45 disk, benefit 15.0
+        let caps = [100.0, 1e9, 1e9, 1e9, 1e9, 2.0];
+        let big_low = item(
+            1,
+            SubscriptionTier::Unsubscribed,
+            2.0,
+            [90.0, 10.0, 0.0, 0.0, 0.0],
+        );
+        let tiny_low = item(
+            2,
+            SubscriptionTier::Unsubscribed,
+            0.5,
+            [5.0, 10.0, 0.0, 0.0, 0.0],
+        );
+        let balanced_a = item(
+            3,
+            SubscriptionTier::Unsubscribed,
+            20.0,
+            [45.0, 10.0, 0.0, 0.0, 0.0],
+        );
+        let balanced_b = item(
+            4,
+            SubscriptionTier::Unsubscribed,
+            15.0,
+            [45.0, 10.0, 0.0, 0.0, 0.0],
+        );
+        let plan = plan_evictions(&[big_low, tiny_low, balanced_a, balanced_b], &caps);
+        assert!(plan.shadow_prices[ResourceAxis::DiskBytes.index()] > 0.0);
+        assert!(plan.shadow_prices[ResourceAxis::Tier0ContractCount.index()] > 0.0);
+        let victim_keys: Vec<ContractKey> = plan.victims.iter().map(|(k, _)| *k).collect();
+        assert_eq!(victim_keys.len(), 2);
+        assert!(victim_keys.contains(&key(1)));
+        assert!(victim_keys.contains(&key(2)));
+        assert!(!victim_keys.contains(&key(3)));
+        assert!(!victim_keys.contains(&key(4)));
+
+        // Hard DiskBytes overflow into subscribed items while Tier0ContractCount is finite:
+        // Tier-0 count shadow price must stay 0.0 so it never distorts Tier-1 Disk ranking.
+        let sub_caps = [100.0, 1e9, 1e9, 1e9, 1e9, 1.0];
+        let t0 = item(
+            10,
+            SubscriptionTier::Unsubscribed,
+            1000.0,
+            [1.0, 10.0, 0.0, 0.0, 0.0],
+        );
+        let t1_worse = item(
+            11,
+            SubscriptionTier::DownstreamSubscribed,
+            10.0,
+            [60.0, 10.0, 0.0, 0.0, 0.0],
+        );
+        let t1_better = item(
+            12,
+            SubscriptionTier::DownstreamSubscribed,
+            10.0,
+            [50.0, 10.0, 0.0, 0.0, 0.0],
+        );
+        let sub_plan = plan_evictions(&[t0, t1_worse, t1_better], &sub_caps);
+        assert_eq!(
+            sub_plan.shadow_prices[ResourceAxis::Tier0ContractCount.index()],
+            0.0
+        );
+        assert_eq!(sub_plan.victims.len(), 2);
+        assert_eq!(sub_plan.victims[0].0, key(10));
+        assert_eq!(sub_plan.victims[1], (key(11), ResourceAxis::DiskBytes));
     }
 }

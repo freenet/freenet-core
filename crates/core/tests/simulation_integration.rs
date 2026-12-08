@@ -30493,7 +30493,7 @@ fn test_tier0_count_bound_over_bound_node_comes_down_gradually() {
         );
     }
 
-    // 3. Final settled snapshot & live Ring snapshot: converged to cap=16 with
+    // 3. Final settled snapshot & live Ring snapshot: converged to cap=40 with
     //    all 8 subscribed contracts intact and zero Tier-1/Tier-2 evictions.
     let last = target_snapshots.last().unwrap();
     assert_eq!(last.tier0_count_cap, Some(TARGET_TIER0_CAP));

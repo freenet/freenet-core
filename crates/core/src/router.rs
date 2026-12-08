@@ -296,8 +296,9 @@ pub(crate) struct NetworkEfficiencyV1 {
     /// subscribed, recent-but-unsubscribed.
     pub evict_n: [[u64; STATE_SIZE_BUCKET_COUNT]; 3],
     pub evict_b: [[u64; STATE_SIZE_BUCKET_COUNT]; 3],
-    /// Monotonic actual eviction victims by byte-budget zero-demand,
-    /// byte-budget in-use, and cost-pressure reason × state-size bucket.
+    /// Monotonic actual eviction victims by hard-axis zero-demand (disk,
+    /// resident memory, or Tier-0 contract count), hard-axis in-use, and
+    /// ongoing cost-pressure reason x state-size bucket.
     pub vict_n: [[u64; STATE_SIZE_BUCKET_COUNT]; 3],
     pub vict_b: [[u64; STATE_SIZE_BUCKET_COUNT]; 3],
     /// Per cost axis: total rate, floor, max attributed rate, max eligible

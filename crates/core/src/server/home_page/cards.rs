@@ -1613,6 +1613,19 @@ pub fn build_hosting_card(snap: &Option<network_status::NetworkStatusSnapshot>) 
              back under.",
         });
     }
+    if let Some(u) = axis_utilisation(h.tier0_contract_count, h.tier0_count_cap) {
+        axes.push(LimitAxis {
+            name: "tier-0 contracts",
+            kind: CeilingKind::Cache,
+            utilisation: u,
+            detail: format!("{} of {}", h.tier0_contract_count, h.tier0_count_cap),
+            tooltip: "Hard bound on unsubscribed (Tier 0) hosted contracts derived from \
+             protocol digest and advertisement limits. Subscribed contracts are never \
+             counted against this ceiling.",
+            over_note: "Over the Tier-0 count bound; the node is pacing down lowest-value \
+             unsubscribed contracts across sweeps while keeping subscribed copies.",
+        });
+    }
     // Cost pressure (#4861) is deliberately absent: it is a sustained-rate
     // condition on a single offending contract, not a utilisation ratio, so it
     // has no comparable denominator to rank against these three.

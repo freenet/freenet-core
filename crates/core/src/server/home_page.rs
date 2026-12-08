@@ -3414,7 +3414,11 @@ mod tests {
             contracts: vec![mk_hosted_entry("A", false)],
             resident_overhead_budget_bytes: 100 * 1024 * 1024,
             resident_overhead_bytes: 30 * 1024 * 1024,
-            evictions_by_axis: [0, 7, 3, 2, 1, 0],
+            tier0_count_cap: 8_192,
+            tier0_contract_count: 25,
+            evictions_by_axis: [0, 7, 3, 2, 1, 9],
+            evictions_by_tier: [18, 3, 1],
+            shadow_prices: [0.0, 0.0, 0.0, 0.0, 0.0, 0.25],
             offer_declined_total: 5,
             alt_retrievability_samples: 40,
             alt_retrievability_skill: Some(0.18),
@@ -3428,6 +3432,15 @@ mod tests {
         assert!(
             html.contains(">70.0 MB<"),
             "memory headroom = budget(100 MB) - used(30 MB) — got:\n{html}"
+        );
+        assert!(
+            html.contains("25 unsubscribed / 8192 Tier-0 bound; 9 count-bound evictions"),
+            "Hosted tooltip must render Tier-0 count, cap, and count-bound evictions; got:\n{html}"
+        );
+        assert!(
+            html.contains("tier0_count=2.500e-1")
+                && html.contains("Victim tiers [unsub=18, down_sub=3, local_sub=1]"),
+            "shadow tooltip must render 6th axis shadow price and victim tier breakdown; got:\n{html}"
         );
         assert!(
             html.contains(

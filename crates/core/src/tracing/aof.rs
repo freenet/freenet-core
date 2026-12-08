@@ -1923,6 +1923,61 @@ mod tests {
         Ok(())
     }
 
+    /// Upgrade behaviour: a `RouterSnapshot` record written before the 13
+    /// trailing hosting-decision telemetry `Option` fields were appended has a
+    /// shorter positional bincode layout (13 fewer trailing `None` option tag
+    /// bytes). `read_all_events` must skip it cleanly and still return adjacent
+    /// records.
+    #[tokio::test]
+    async fn old_layout_router_snapshot_record_is_skipped_not_fatal() -> anyhow::Result<()> {
+        use crate::operations::get::GetMsg;
+        use crate::router::Router;
+
+        ensure_records_ts();
+        let dir = tempfile::tempdir()?;
+        let log_path = dir.path().join("router_snapshot_event_log");
+
+        let tx = Transaction::new::<GetMsg>();
+        let router = Router::new(&[]);
+        let record = || NetLogMessage {
+            tx,
+            datetime: chrono::Utc::now() + chrono::Duration::seconds(5),
+            peer_id: PeerId::random(),
+            kind: EventKind::RouterSnapshot(Box::new(router.snapshot())),
+        };
+
+        let good = record();
+        let (good_header, good_bytes) = LogFile::encode_log(&good)?;
+
+        // Old layout == the new record minus its 13 trailing `None` option tags.
+        let (mut old_header, mut old_bytes) = LogFile::encode_log(&record())?;
+        assert!(
+            old_bytes.ends_with(&[0u8; 13]),
+            "the 13 trailing Option fields must encode as 13 trailing zero tag bytes"
+        );
+        old_bytes.truncate(old_bytes.len() - 13);
+        DefaultEndian::write_u32(&mut old_header, old_bytes.len() as u32);
+
+        let mut payload = Vec::new();
+        for (h, b) in [
+            (good_header, good_bytes.clone()),
+            (old_header, old_bytes),
+            (good_header, good_bytes),
+        ] {
+            payload.extend_from_slice(&h);
+            payload.extend_from_slice(&b);
+        }
+        std::fs::write(&log_path, &payload)?;
+
+        let events = LogFile::read_all_events(&log_path).await?;
+        assert_eq!(
+            events.len(),
+            2,
+            "the pre-upgrade RouterSnapshot record is skipped, its neighbours are read"
+        );
+        Ok(())
+    }
+
     #[tokio::test]
     async fn rotate_segment_failure_keeps_active_file_open_and_write_all_never_panics()
     -> anyhow::Result<()> {

@@ -2638,8 +2638,14 @@ impl HostingManager {
             "remove_delegate_subscription: released"
         );
         // Same hook as a client disconnect: the contract may just have stopped
-        // being in use. Called with no subscription-map guard held.
-        self.maybe_record_abandonment(contract);
+        // being in use. Record abandonment and hold any excess Tier-0 count
+        // before running synchronous redb metadata persistence.
+        if self.maybe_record_abandonment_in_memory(contract) {
+            if became_empty {
+                self.hold_excess_tier0_count_until_paced();
+            }
+            self.persist_last_access_ms(contract, None, None);
+        }
     }
 
     /// Whether `client_id`'s disconnect has been swept already, so a
@@ -2673,6 +2679,7 @@ impl HostingManager {
             .collect();
         instance_ids_with_client.sort_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
 
+        let mut to_persist = Vec::new();
         for instance_id in instance_ids_with_client {
             self.remove_client_subscription(&instance_id, client_id);
 
@@ -2696,18 +2703,21 @@ impl HostingManager {
                 });
             if let Some(contract) = contract {
                 // Client disconnect may have just transitioned the contract to
-                // no-longer-in-use. Record abandonment so over-budget eviction
-                // does NOT shed it for an old last-read accrued while it was
-                // subscribed: `record_abandonment` resets its recency to the
-                // current frontier at termination, so the formerly-subscribed
-                // contract sorts LAST (freshest recency) and survives longest.
-                self.maybe_record_abandonment(&contract);
+                // no-longer-in-use. Record in-memory abandonment first so we
+                // can install the Tier-0 count hold before doing synchronous
+                // redb metadata writes.
+                if self.maybe_record_abandonment_in_memory(&contract) {
+                    to_persist.push(contract);
+                }
                 affected_contracts.push(contract);
             }
         }
 
         if !affected_contracts.is_empty() {
             self.hold_excess_tier0_count_until_paced();
+        }
+        for contract in &to_persist {
+            self.persist_last_access_ms(contract, None, None);
         }
 
         debug!(
@@ -2833,12 +2843,11 @@ impl HostingManager {
             self.downstream_subscribers
                 .remove_if(contract, |_, peers| peers.is_empty());
             // If the contract has just transitioned to no-longer-in-use, record
-            // abandonment: `record_abandonment` resets its recency to the current
-            // frontier at termination, so the formerly-subscribed contract sorts
-            // LAST (freshest recency) under over-budget eviction and survives
-            // longest, rather than being shed for an old last-read accrued while
-            // it was subscribed.
-            self.maybe_record_abandonment(contract);
+            // abandonment and hold any excess Tier-0 count before redb I/O.
+            if self.maybe_record_abandonment_in_memory(contract) {
+                self.hold_excess_tier0_count_until_paced();
+                self.persist_last_access_ms(contract, None, None);
+            }
         }
         removed
     }
@@ -3102,26 +3111,19 @@ impl HostingManager {
     /// lock. Callers must invoke this AFTER any subscription-map guard
     /// they hold has been dropped (the guard is needed to mutate state,
     /// not to read `contract_in_use`).
-    fn maybe_record_abandonment(&self, contract: &ContractKey) {
-        if !self.contract_in_use(contract) {
-            let was_recorded = {
-                let mut cache = self.hosting_cache.write();
-                let had_entry = cache
-                    .get(contract)
-                    .is_some_and(|e| e.abandoned_at.is_none());
-                cache.record_abandonment(contract);
-                if had_entry {
-                    cache.take_access_persist_due(contract, Duration::ZERO);
-                }
-                had_entry
-            };
-            if was_recorded {
-                // Persist fresh `last_access_ms` on abandonment so a restart
-                // shortly after the last subscriber leaves preserves the full
-                // post-abandonment IDLE_CONTRACT_TTL grace window.
-                self.persist_last_access_ms(contract, None, None);
-            }
+    fn maybe_record_abandonment_in_memory(&self, contract: &ContractKey) -> bool {
+        if self.contract_in_use(contract) {
+            return false;
         }
+        let mut cache = self.hosting_cache.write();
+        let had_entry = cache
+            .get(contract)
+            .is_some_and(|e| e.abandoned_at.is_none());
+        cache.record_abandonment(contract);
+        if had_entry {
+            cache.take_access_persist_due(contract, Duration::ZERO);
+        }
+        had_entry
     }
 
     /// Persist a refreshed `last_access_ms` (and optional `access_type` /
@@ -3178,6 +3180,7 @@ impl HostingManager {
             .collect();
 
         let mut any_became_empty = false;
+        let mut to_persist = Vec::new();
         for key in keys {
             let became_empty = if let Some(mut peers) = self.downstream_subscribers.get_mut(&key) {
                 let before = peers.len();
@@ -3200,17 +3203,19 @@ impl HostingManager {
             };
             if became_empty {
                 any_became_empty = true;
-                // Lease expiry may have just transitioned the contract to
-                // no-longer-in-use — record abandonment so the next over-budget
-                // sweep does NOT shed it for an old last-read: `record_abandonment`
-                // resets its recency to the current frontier at termination, so it
-                // sorts LAST (freshest recency) and survives longest.
-                self.maybe_record_abandonment(&key);
+                // Record in-memory abandonment first so we can install the
+                // Tier-0 count hold before doing synchronous redb writes.
+                if self.maybe_record_abandonment_in_memory(&key) {
+                    to_persist.push(key);
+                }
             }
         }
 
         if any_became_empty {
             self.hold_excess_tier0_count_until_paced();
+        }
+        for key in &to_persist {
+            self.persist_last_access_ms(key, None, None);
         }
 
         expired_counts
@@ -3419,9 +3424,11 @@ impl HostingManager {
             .unwrap_or(0);
         if removed > 0 {
             // Same as lease expiry: the contract may have just transitioned to
-            // no-longer-in-use — reset recency so the next over-budget sweep does
-            // not shed it for an old last-read.
-            self.maybe_record_abandonment(key);
+            // no-longer-in-use: record abandonment and hold excess Tier-0 count.
+            if self.maybe_record_abandonment_in_memory(key) {
+                self.hold_excess_tier0_count_until_paced();
+                self.persist_last_access_ms(key, None, None);
+            }
         }
         self.phantom_repair.remove(key);
         removed
@@ -3507,8 +3514,31 @@ impl HostingManager {
         self.local_get_forwards.load(Ordering::Relaxed)
     }
 
+    /// Whether a passive transit [`AdmissionPolicy::Offer`] for a not-yet-hosted
+    /// `key` must be declined during [`STARTUP_SHRINK_GRACE`] on a node holding
+    /// an over-bound restored set.
+    ///
+    /// Restored contracts whose last persisted access was `AccessType::Put`
+    /// (including active rooms written by UPDATE churn) restore with zero reads
+    /// and positive idle age (`lambda < cold_start_rate`), so incoming transit
+    /// offers would otherwise outscore and evict not-yet-resubscribed user
+    /// contracts during the 8-minute grace window.
+    fn should_decline_transit_offer_during_grace<T: TimeSource>(
+        &self,
+        cache: &HostingCache<T>,
+        key: &ContractKey,
+    ) -> bool {
+        if cache.contains(key) || !self.in_startup_grace() {
+            return false;
+        }
+        let target_tier0 = self.tier0_count_cap.load(Ordering::Relaxed);
+        let holding_tier0 = cache.tier0_count_cap() > target_tier0;
+        let holding_bytes = self.startup_hold_target.load(Ordering::Relaxed) != NO_STARTUP_HOLD;
+        holding_tier0 || holding_bytes
+    }
+
     /// Pre-check whether a transit [`AdmissionPolicy::Offer`] for `(key, size_bytes)`
-    /// should be admitted under the unified 5-axis decision (#4735, #6636).
+    /// should be admitted under the unified 6-axis decision (#4735, #6636).
     pub fn would_admit_offer(
         &self,
         key: &ContractKey,
@@ -3516,6 +3546,9 @@ impl HostingManager {
         own_location: Option<super::Location>,
     ) -> bool {
         let cache = self.hosting_cache.read();
+        if self.should_decline_transit_offer_during_grace(&cache, key) {
+            return false;
+        }
         cache.would_admit_offer(key, size_bytes, own_location, &|k: &ContractKey| {
             self.local_and_downstream_counts(k)
         })
@@ -3625,6 +3658,20 @@ impl HostingManager {
 
         let mut result = {
             let mut cache = self.hosting_cache.write();
+            if matches!(policy, AdmissionPolicy::Offer)
+                && self.should_decline_transit_offer_during_grace(&cache, &key)
+            {
+                drop(cache);
+                self.observations.lock().record_offer_declined();
+                return RecordAccessResult {
+                    admitted: false,
+                    is_new: false,
+                    evicted: Vec::new(),
+                    evicted_in_use: Vec::new(),
+                    evicted_in_use_teardown: Vec::new(),
+                    eviction_observations: Vec::new(),
+                };
+            }
             let result = cache.record_access_with_policy(
                 key,
                 size_bytes,
@@ -4242,7 +4289,7 @@ impl HostingManager {
 
     /// Unified periodic hosting sweep (#6636): refreshes neighbour summary
     /// bytes, updates per-contract ongoing cost rates and empirical-Bayes
-    /// read-rate priors, runs the single 5-axis Lagrangian dual eviction solver,
+    /// read-rate priors, runs the single 6-axis Lagrangian dual eviction solver,
     /// cleans zero-subscriber leases atomically under the cache write lock,
     /// tears down any last-resort subscribed victims, and removes persisted
     /// metadata.
@@ -10499,7 +10546,12 @@ mod tests {
     /// End to end from the memory limit to how many contracts a node keeps
     /// (#5647, #6636): a 2 GiB limit installs a 256 MiB budget at 1/8 RAM, and
     /// the unified solver enforces the resident memory ceiling immediately on
-    /// sweep (no legacy 150s debounce or #6635 rate cap).
+    /// sweep (no legacy 150s debounce or #6635 rate cap). In production on
+    /// hosts with at least 1 GiB of RAM, `Tier0ContractCount` (8,192) binds
+    /// ahead of resident memory for unsubscribed tiny contracts, leaving
+    /// resident memory to bound subscribed sets and neighbour summary overhead;
+    /// this test lifts the Tier-0 count cap to isolate the resident-memory
+    /// ceiling directly.
     #[test]
     fn memory_limit_sets_how_many_tiny_contracts_are_kept() {
         const GIB: u64 = 1024 * 1024 * 1024;
@@ -12473,5 +12525,134 @@ mod shrink_pacing_tests {
         }
         assert!(sweeps >= 15);
         assert_eq!(manager.tier0_contract_count(), target_cap);
+    }
+
+    /// When a large batch of downstream subscriber leases expire together in
+    /// `expire_stale_downstream_subscribers`, the newly-unsubscribed excess is
+    /// held immediately (before any mid-minute write can bulk-shed it) and
+    /// subsequent sweeps pace it down gradually.
+    #[test]
+    fn mass_downstream_lease_expiry_over_tier0_bound_paces_down_gradually() {
+        let clock = crate::util::time_source::SharedMockTimeSource::new();
+        let manager =
+            HostingManager::with_time_source(100 * GIB, std::sync::Arc::new(clock.clone()));
+        let target_cap = 10u64;
+        manager.configure_tier0_count_cap_for_test(target_cap, false);
+
+        let downstream_peer = crate::ring::interest::PeerKey(
+            crate::transport::TransportKeypair::new().public().clone(),
+        );
+        for i in 0..40u32 {
+            let k = key(i);
+            manager.record_contract_access(k, 1024, AccessType::Put, HostingCause::ClientPut);
+            let outcome = manager.add_downstream_subscriber(&k, downstream_peer.clone());
+            assert_eq!(outcome, super::AddSubscriberOutcome::NewAdd);
+        }
+        assert_eq!(manager.hosting_cache_stats().contract_count, 40);
+        assert_eq!(manager.tier0_contract_count(), 0);
+
+        // Advance past SUBSCRIPTION_LEASE_DURATION so all 40 downstream leases expire at once.
+        clock.advance_time(super::SUBSCRIPTION_LEASE_DURATION + std::time::Duration::from_secs(1));
+        let expired = manager.expire_stale_downstream_subscribers();
+        assert_eq!(expired.len(), 40);
+        assert_eq!(manager.tier0_contract_count(), 40);
+        assert_eq!(
+            manager.hosting_cache_stats().tier0_count_cap,
+            40,
+            "mass downstream lease expiry must hold excess Tier-0 count until paced"
+        );
+
+        // A mid-minute write sheds at most 1 contract, never the entire excess of 30.
+        manager.record_contract_access(key(999), 1024, AccessType::Put, HostingCause::ClientPut);
+        assert_eq!(manager.tier0_contract_count(), 40);
+
+        // Subsequent sweeps pace down gradually to target_cap.
+        let mut sweeps = 0u32;
+        while manager.tier0_contract_count() > target_cap {
+            sweeps += 1;
+            assert!(sweeps <= 60);
+            let before = manager.tier0_contract_count();
+            manager.sweep_expired_hosting();
+            let after = manager.tier0_contract_count();
+            assert!(after < before);
+            assert!(before - after <= before.div_ceil(SHRINK_PACE_DIVISOR));
+        }
+        assert!(sweeps >= 15);
+        assert_eq!(manager.tier0_contract_count(), target_cap);
+    }
+
+    /// During `STARTUP_SHRINK_GRACE` on a node restored above its Tier-0 count
+    /// bound, passive transit `AdmissionPolicy::Offer`s for unhosted contracts
+    /// must be declined (rather than displacing restored contracts whose
+    /// `AccessType::Put` recency looks colder than a fresh transit offer),
+    /// while refreshing an already-hosted key still succeeds.
+    #[tokio::test]
+    async fn passive_transit_offer_is_declined_during_startup_grace_on_over_bound_node() {
+        let dir = crate::util::tests::get_temp_dir();
+        let restored_total = 32u32;
+        let target_cap = 16u64;
+        let storage = restored_storage(&dir, restored_total).await;
+        let clock = crate::util::time_source::SharedMockTimeSource::new();
+        let manager =
+            HostingManager::with_time_source(100 * GIB, std::sync::Arc::new(clock.clone()));
+        manager.configure_tier0_count_cap_for_test(target_cap, false);
+        manager
+            .load_from_storage(&storage, |_| Some(CodeHash::new(CODE)))
+            .expect("load must succeed");
+
+        assert_eq!(manager.tier0_contract_count(), 32);
+        assert_eq!(manager.hosting_cache_stats().tier0_count_cap, 32);
+
+        let transit_new = key(500);
+        assert!(
+            !manager.would_admit_offer(&transit_new, 1024, None),
+            "would_admit_offer must decline unhosted transit offers during startup grace while over Tier-0 bound"
+        );
+        let offer_res = manager.record_contract_access_with_policy(
+            transit_new,
+            1024,
+            AccessType::Put,
+            HostingCause::TransitPut,
+            crate::ring::hosting::cache::DemandOrigin::TransitPut,
+            super::AdmissionPolicy::Offer,
+            None,
+        );
+        assert!(
+            !offer_res.admitted,
+            "record_contract_access_with_policy(Offer) must decline during startup grace"
+        );
+        assert!(offer_res.evicted.is_empty());
+        assert!(!manager.is_hosting_contract(&transit_new));
+        assert_eq!(manager.tier0_contract_count(), 32);
+        assert_eq!(manager.offer_declined_total(), 1);
+
+        // Refreshing an already-hosted restored contract via Offer still succeeds without eviction.
+        let existing = key(0);
+        assert!(manager.would_admit_offer(&existing, 1024, None));
+        let refresh_res = manager.record_contract_access_with_policy(
+            existing,
+            1024,
+            AccessType::Get,
+            HostingCause::TransitGet,
+            crate::ring::hosting::cache::DemandOrigin::TransitGet,
+            super::AdmissionPolicy::Offer,
+            None,
+        );
+        assert!(refresh_res.admitted);
+        assert!(refresh_res.evicted.is_empty());
+        assert_eq!(manager.offer_declined_total(), 1);
+
+        // If enough restored contracts re-subscribe during grace that Tier-0
+        // drops below target_cap, the installed cap clamps at target_cap and
+        // transit offers are admitted again.
+        let client = crate::client_events::ClientId::next();
+        for i in 0..20u32 {
+            manager.add_client_subscription(key(i).id(), client);
+        }
+        clock.advance_time(std::time::Duration::from_secs(60));
+        manager.sweep_expired_hosting();
+        assert_eq!(manager.tier0_contract_count(), 12);
+        assert_eq!(manager.hosting_cache_stats().tier0_count_cap, target_cap);
+        assert!(manager.would_admit_offer(&transit_new, 1024, None));
     }
 }

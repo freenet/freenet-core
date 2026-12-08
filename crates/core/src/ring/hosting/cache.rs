@@ -5,15 +5,16 @@
 //! ([`super::decision`], [`super::estimators`]):
 //!
 //! 1. **Single optimization decision**: maximizes expected retrievability
-//!    value `B_i = lambda_i * (1 - P_alt(d_i))` subject to 5 resource ceilings
+//!    value `B_i = lambda_i * (1 - P_alt(d_i))` subject to 6 resource ceilings
 //!    (disk state bytes, resident memory overhead, update CPU rate, broadcast
-//!    fan-out bandwidth rate, and broadcast update message rate).
+//!    fan-out bandwidth rate, broadcast update message rate, and Tier-0
+//!    unsubscribed hosted-contract count).
 //! 2. **Subscription-first tiering**: unsubscribed contracts (Tier 0) are always
 //!    evicted before downstream-subscribed contracts (Tier 1), which are always
 //!    evicted before locally-subscribed contracts (Tier 2). Passive transit
 //!    [`AdmissionPolicy::Offer`] can only displace strictly lower-value Tier 0
 //!    incumbents (never Tier 1 or Tier 2, fixing `#4735`).
-//! 3. **Zero slack eviction**: when all 5 resource ceilings are satisfied, all
+//! 3. **Zero slack eviction**: when all 6 resource ceilings are satisfied, all
 //!    shadow prices are `0.0` and zero contracts are evicted.
 //! 4. **Disk-sized state budget**: contract state lives on disk, so the default
 //!    state budget tracks available disk capacity (less WASM + compile-cache
@@ -215,7 +216,7 @@ pub(crate) fn resident_overhead_budget_for(total_ram: u64, mem_share: f64) -> u6
 }
 
 // =============================================================================
-// Ongoing resource-rate ceilings for the unified 5-axis solver (#6636)
+// Ongoing resource-rate ceilings for the unified 6-axis solver (#6636)
 // =============================================================================
 
 /// Minimum averaging window for per-contract cost-rate reads from the topology
@@ -359,7 +360,7 @@ pub(crate) struct HostingCacheStats {
     pub current_bytes: u64,
     /// Number of contracts currently in the hosting cache.
     pub contract_count: u64,
-    /// Monotonic count of all unified hosting evictions across all 5 resource axes.
+    /// Monotonic count of all unified hosting evictions across all 6 resource axes.
     pub budget_evictions_total: u64,
     /// Monotonic count of evictions whose victim had `read_count >= 2`.
     pub evictions_of_recently_read_total: u64,
@@ -387,7 +388,7 @@ pub(crate) struct HostingCacheStats {
     /// Monotonic evictions partitioned by dominant binding [`ResourceAxis`].
     pub evictions_by_axis: [u64; RESOURCE_AXIS_COUNT],
     /// Monotonic eviction victims by reason row x state-size bucket.
-    /// Rows: `0` = unsubscribed disk/memory, `1` = subscribed, `2` = ongoing cost axis.
+    /// Rows: `0` = unsubscribed disk/memory/Tier-0 count, `1` = subscribed, `2` = ongoing cost axis.
     pub eviction_victim_counts: [[u64; STATE_SIZE_BUCKET_COUNT]; 3],
     pub eviction_victim_bytes: [[u64; STATE_SIZE_BUCKET_COUNT]; 3],
     /// Monotonic hosting-BEGIN counts attributed by [`HostingCause`].
@@ -944,7 +945,7 @@ impl<T: TimeSource> HostingCache<T> {
         within_capacities(&usage, capacities)
     }
 
-    /// Run the single unified 5-axis eviction solver and execute selected evictions.
+    /// Run the single unified 6-axis eviction solver and execute selected evictions.
     fn run_unified_eviction<G>(
         &mut self,
         subscriber_counts: &G,
@@ -1099,7 +1100,7 @@ impl<T: TimeSource> HostingCache<T> {
     }
 
     /// Pre-check whether a passive transit [`AdmissionPolicy::Offer`] for
-    /// `(key, size_bytes)` should be admitted under the unified 5-axis solver
+    /// `(key, size_bytes)` should be admitted under the unified 6-axis solver
     /// without displacing any subscribed incumbent or equal-or-higher-value
     /// Tier 0 incumbent (#4735, #6636).
     ///
@@ -1389,7 +1390,7 @@ impl<T: TimeSource> HostingCache<T> {
     /// Periodic unified hosting sweep: refreshes neighbour summary bytes,
     /// ingests per-contract ongoing cost rates from the topology meter,
     /// updates empirical-Bayes read-rate priors via online MoM, prunes stale
-    /// post-eviction cost history, and runs the single unified 5-axis solver.
+    /// post-eviction cost history, and runs the single unified 6-axis solver.
     pub fn sweep_unified<G>(
         &mut self,
         subscriber_counts: G,
@@ -2821,5 +2822,79 @@ mod tests {
             final_stats.subscribed_evictions_total
         );
         assert_eq!(final_stats.tier0_count_evictions_total, 1);
+    }
+
+    #[test]
+    fn tier0_count_bound_offer_admission_declines_weaker_and_displaces_on_strictly_stronger() {
+        let (mut cache, time) = make_cache(10_000_000);
+        cache.set_tier0_count_cap(2);
+        let no_subs = |_: &ContractKey| (0usize, 0usize);
+
+        // Two incumbents: one read (`warm`), one unread PUT (`cold_incumbent`).
+        let warm = make_key(1);
+        let cold_incumbent = make_key(2);
+        cache.record_access(warm, 100, AccessType::Get, 1, no_subs);
+        cache.touch(&warm);
+        cache.record_access(cold_incumbent, 100, AccessType::Put, 1, no_subs);
+        assert_eq!(cache.count_tier0(no_subs), 2);
+
+        // Before any exposure elapses, `cold_incumbent` has rate == cold_lambda
+        // (tie) and `warm` is strictly hotter, so a fresh Offer must be declined.
+        let declined_key = make_key(4);
+        let declined = cache.record_access_with_policy(
+            declined_key,
+            100,
+            AccessType::Put,
+            1,
+            HostingCause::TransitPut,
+            DemandOrigin::TransitPut,
+            AdmissionPolicy::Offer,
+            None,
+            no_subs,
+        );
+        assert!(
+            !declined.admitted,
+            "tied/weaker Offer at Tier-0 cap must be declined"
+        );
+        assert!(declined.evicted.is_empty());
+        assert!(!cache.contains(&declined_key));
+        assert_eq!(cache.count_tier0(no_subs), 2);
+        assert_eq!(cache.stats().tier0_count_evictions_total, 0);
+
+        // Once `cold_incumbent` ages with zero reads, its empirical-Bayes read
+        // rate drops strictly below `cold_lambda`, while `warm` stays hotter.
+        // A fresh Offer must now be admitted and displace `cold_incumbent`,
+        // keeping Tier-0 count at cap=2.
+        time.advance_time(Duration::from_secs(3600));
+        cache.touch(&warm);
+
+        let stronger_key = make_key(5);
+        let admitted = cache.record_access_with_policy(
+            stronger_key,
+            100,
+            AccessType::Get,
+            1,
+            HostingCause::TransitGet,
+            DemandOrigin::TransitGet,
+            AdmissionPolicy::Offer,
+            None,
+            no_subs,
+        );
+        assert!(
+            admitted.admitted,
+            "fresh Offer must displace aged unread Tier-0 incumbent below cold_lambda"
+        );
+        assert_eq!(admitted.evicted.len(), 1);
+        assert_eq!(admitted.evicted[0].0, cold_incumbent);
+        assert_eq!(
+            admitted.eviction_observations[0].reason,
+            EvictionObservationReason::Tier0ContractCount
+        );
+        assert!(cache.contains(&stronger_key));
+        assert!(cache.contains(&warm));
+        assert!(!cache.contains(&cold_incumbent));
+        assert_eq!(cache.count_tier0(no_subs), 2);
+        assert_eq!(cache.stats().tier0_count_evictions_total, 1);
+        assert_eq!(cache.stats().evictions_tier0_total, 1);
     }
 }
