@@ -12,17 +12,13 @@
 //!   transport can be opened (`open_udp_transport`), and its tuning
 //!   (`UdpTransportConfig`: bandwidth limits, LEDBAT slow-start threshold,
 //!   congestion control) is UDP-specific.
-//! - [`InboundExpectations::expect_incoming`] takes a `SocketAddr` but keeps
-//!   only its IP, not a peer identity, and shares its set with outbound
-//!   connect.
 //! - The node matches an accepted connection to its pending expectations by
 //!   `SocketAddr` (`InboundMatcher` in `handshake.rs`).
 //! - [`ListenerExit::Error`] carries a UDP-shaped [`TransportError`], and the
 //!   event loop's log lines for a stopped listener still say "UDP listen
 //!   task".
-//! - [`OutboundConnector::connect`] carries UDP shape: it registers the
-//!   remote IP as an expected handshake source (overlapping the inbound
-//!   `expect_incoming`), it is split into enqueue and handshake stages
+//! - [`OutboundConnector::connect`] carries UDP shape: it is split into
+//!   enqueue and handshake stages
 //!   because the UDP listener takes requests through a bounded queue (a
 //!   QUIC transport would be a single `connect().await`), and it dials by
 //!   the X25519 [`TransportPublicKey`] where QUIC identifies a peer by its
@@ -310,8 +306,6 @@ pub(crate) struct TransportHandle {
     pub(crate) connector: Arc<dyn OutboundConnector>,
     /// Yields inbound connections.
     pub(crate) acceptor: Box<dyn InboundAcceptor>,
-    /// Registers peers expected to connect in.
-    pub(crate) expected_inbound: Arc<dyn InboundExpectations>,
     /// Resolves when the transport's listener stops. The node treats that as
     /// fatal.
     pub(crate) listener: ListenerLiveness,
@@ -325,15 +319,6 @@ pub(crate) struct TransportHandle {
     /// Shared live-reconfigurable egress cap attached to this transport's
     /// socket, if any.
     pub(crate) egress_cap: Option<Arc<super::EgressCap>>,
-}
-
-/// Registers peers the node expects to connect in, so the transport accepts
-/// their handshake. It shares its state with [`OutboundConnector::connect`],
-/// which registers the remote the same way when the node dials out.
-pub(crate) trait InboundExpectations: Send + Sync {
-    /// Expect a connection from `remote_addr`. The UDP transport keeps only
-    /// the IP: the port is discarded, so any port on that IP is expected.
-    fn expect_incoming(&self, remote_addr: SocketAddr);
 }
 
 /// Resolves, once, when the transport's listener stops.

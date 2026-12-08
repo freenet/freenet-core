@@ -204,6 +204,63 @@ const ASYM_DECRYPTION_RATE_LIMIT: Duration = Duration::from_secs(1);
 /// This prevents unbounded growth of the last_asym_attempt HashMap.
 const RATE_LIMIT_CLEANUP_INTERVAL: Duration = Duration::from_secs(60);
 
+/// Bounds on the work and state a gateway spends on legacy-UDP intros from
+/// senders it has not authenticated.
+///
+/// Per-sender counts are keyed by [`ip_group`], not by `IP:port`: IPv4
+/// senders share one count per address, IPv6 senders one per /64.
+///
+/// Smallest intro a released node sends: packet type (1), ephemeral X25519
+/// key (32), Poly1305 tag (16), protocol version (8) and session key (16).
+/// Anything shorter cannot start a handshake, so it is dropped before any
+/// decrypt.
+const GW_MIN_INTRO_LEN: usize = crate::transport::crypto::PACKET_TYPE_SIZE
+    + crate::transport::crypto::X25519_PUBLIC_KEY_SIZE
+    + 16
+    + PROTOC_VERSION.len()
+    + 16;
+/// Intro decrypts per second, across all senders. Every intro that reaches
+/// the X25519 operation takes a token first, whether or not it decrypts, so
+/// this bounds the listener's asymmetric work: one decrypt costs about 90 us
+/// of CPU, so 400/s is about 4% of one core. The bucket has no key, so no
+/// sender's share depends on whose address it is. It also bounds how fast
+/// handshakes can be admitted, which is what makes evicting the oldest pending
+/// handshake safe (see [`GW_MAX_PENDING_HANDSHAKES`]).
+const GW_INTRO_DECRYPTS_PER_SEC: u64 = 400;
+/// Most decrypt tokens the bucket holds. Spending all of them at once stalls
+/// the listener for about 9 ms.
+const GW_INTRO_DECRYPT_BURST: u64 = 100;
+/// Decrypts one group may cause per [`GW_INTRO_COUNT_WINDOW`] before it is
+/// demoted. Every decrypt counts, whether it succeeded or not; retransmitted
+/// copies of a pending handshake's intro are dropped before the decrypt and
+/// do not. A demoted group is never refused outright: it may take a decrypt
+/// token while the bucket is at least half full and, below that, one every
+/// [`GW_DEMOTED_LOW_TOKEN_INTERVAL`]. Demotion does not touch the restart
+/// ramp, where every group, demoted or not, takes at most half of each
+/// window.
+const GW_INTRO_DEMOTE_AFTER: u32 = 32;
+/// A demoted group may still take one token from the lower half of the
+/// bucket this often, so it competes like any other sender for at least one
+/// intro per interval.
+const GW_DEMOTED_LOW_TOKEN_INTERVAL: Duration = Duration::from_secs(1);
+/// Window over which [`GW_INTRO_DEMOTE_AFTER`] is counted.
+const GW_INTRO_COUNT_WINDOW: Duration = Duration::from_secs(10);
+/// Most groups whose decrypt count is tracked at once (~50 B each, <1 MB).
+/// The least recently charged group is forgotten at the limit, which only
+/// resets that group's count.
+const GW_MAX_TRACKED_INTRO_GROUPS: usize = 16_384;
+/// Gateway handshakes in progress at once, across all senders. At the limit
+/// the oldest pending handshake is evicted to admit a new one, never the new
+/// one refused. Admissions are capped by the decrypt bucket, and an entry is
+/// evicted only after this many newer admissions, so an admitted handshake
+/// lives at least `(1024 - 100) / 400 = 2.3 s` however fast intros arrive:
+/// longer than a joiner needs to answer the gateway's ack.
+const GW_MAX_PENDING_HANDSHAKES: usize = 1024;
+/// Most addresses remembered as running an incompatible version. The least
+/// recently added is forgotten at the limit, which only sends that address
+/// through the normal handshake path again.
+const MAX_OUTDATED_PEERS: usize = 4096;
+
 /// Duration to keep connections in RecentlyClosed state.
 /// Allows in-flight packets to drain without triggering asymmetric decryption.
 const RECENTLY_CLOSED_DURATION: Duration = Duration::from_secs(2);
@@ -1081,7 +1138,6 @@ pub(crate) fn udp_transport_handle<S: Socket>(
             != super::quic::liveness::QuicAvailability::Disabled,
         quic_availability: outbound.quic_availability(),
         egress_cap,
-        expected_inbound: Arc::new(outbound.expected_inbound_tracker()),
         connector: Arc::new(outbound),
         acceptor: Box::new(inbound),
         listener: Box::pin(listener_liveness(
@@ -1295,7 +1351,6 @@ async fn next_of_two<U, N>(
 /// Requests a new outbound connection to a remote peer.
 pub struct OutboundConnectionHandler<S = UdpSocket, TS: TimeSource = RealTime> {
     send_queue: mpsc::Sender<(SocketAddr, ConnectionEvent<S, TS>)>,
-    expected_non_gateway: Arc<crate::util::CompactDashSet<IpAddr>>,
     /// Whether this transport's QUIC endpoint is alive; `Disabled` when it
     /// has none (`transport-quic` off).
     quic_availability: super::quic::QuicAvailabilityWatch,
@@ -1315,7 +1370,6 @@ impl<S, TS: TimeSource> Clone for OutboundConnectionHandler<S, TS> {
     fn clone(&self) -> Self {
         Self {
             send_queue: self.send_queue.clone(),
-            expected_non_gateway: self.expected_non_gateway.clone(),
             quic_availability: self.quic_availability.clone(),
             upgrade_site: self.upgrade_site.clone(),
             egress_cap: self.egress_cap.clone(),
@@ -1439,7 +1493,6 @@ impl<S: Socket> OutboundConnectionHandler<S> {
         let (conn_handler_sender, conn_handler_receiver) = mpsc::channel(100);
         let (new_connection_sender, new_connection_notifier) =
             mpsc::channel(INBOUND_CONNECTION_HANDOFF);
-        let expected_non_gateway = Arc::new(crate::util::CompactDashSet::new());
         let endpoint_availability = quic_endpoint.as_ref().map_or_else(
             super::quic::QuicAvailabilityWatch::disabled,
             super::quic::QuicEndpoint::availability,
@@ -1564,7 +1617,6 @@ impl<S: Socket> OutboundConnectionHandler<S> {
             bandwidth_limit,
             global_bandwidth,
             ledbat_min_ssthresh,
-            expected_non_gateway: expected_non_gateway.clone(),
             recent_traversal_failures: RecentTraversalFailures::default(),
             // In simulation the admission ramp must advance with the network's
             // VirtualTime, not only the RealTime source this handler is built with
@@ -1580,6 +1632,11 @@ impl<S: Socket> OutboundConnectionHandler<S> {
                 time_source.clone(),
                 legacy_responder_override,
             ),
+            gw_decrypt_bucket: legacy_responder::DecryptBucket::new(
+                time_source.clone(),
+                GW_INTRO_DECRYPTS_PER_SEC,
+                GW_INTRO_DECRYPT_BURST,
+            ),
             time_source,
             congestion_config: Some(congestion_config.unwrap_or_default()),
             ack_version_floor_override,
@@ -1593,7 +1650,6 @@ impl<S: Socket> OutboundConnectionHandler<S> {
         };
         let connection_handler = OutboundConnectionHandler {
             send_queue: conn_handler_sender,
-            expected_non_gateway,
             quic_availability,
             upgrade_site,
             egress_cap,
@@ -1687,13 +1743,6 @@ impl<S: Socket> OutboundConnectionHandler<S> {
         origin: NatAttemptOrigin,
     ) -> Pin<Box<dyn Future<Output = Result<PeerConnection<S>, TransportError>> + Send>> {
         let upgrade_site = self.upgrade_site.clone();
-        if self.expected_non_gateway.insert(remote_addr.ip()) {
-            tracing::debug!(
-                peer_addr = %remote_addr,
-                direction = "outbound",
-                "Awaiting outbound handshake response from remote IP"
-            );
-        }
         let dialled_key = remote_public_key.clone();
         let (open_connection, recv_connection) = oneshot::channel();
         if self
@@ -1722,24 +1771,6 @@ impl<S: Socket> OutboundConnectionHandler<S> {
                 }),
             })
             .boxed()
-    }
-
-    pub fn expect_incoming(&self, remote_addr: SocketAddr) {
-        if self.expected_non_gateway.insert(remote_addr.ip()) {
-            tracing::debug!(
-                peer_addr = %remote_addr,
-                direction = "inbound",
-                "Registered expected inbound handshake from remote IP"
-            );
-        }
-    }
-
-    /// Returns a clone of the expected inbound tracker.
-    ///
-    /// This is used by `EventListenerState` to register expected inbound connections
-    /// without holding a reference to the entire `OutboundConnectionHandler`.
-    pub fn expected_inbound_tracker(&self) -> ExpectedInboundTracker {
-        ExpectedInboundTracker(self.expected_non_gateway.clone())
     }
 }
 
@@ -1792,38 +1823,6 @@ impl<S: Socket> super::OutboundConnector for OutboundConnectionHandler<S> {
     }
 }
 
-/// The UDP transport's expected-inbound IP set, shared with the outbound
-/// handler that registers dialled IPs in the same set. The node reaches it
-/// as `Arc<dyn InboundExpectations>`.
-#[derive(Clone)]
-pub struct ExpectedInboundTracker(Arc<crate::util::CompactDashSet<IpAddr>>);
-
-impl ExpectedInboundTracker {
-    /// Construct an empty tracker. Test-only; production code obtains one via
-    /// `OutboundConnectionHandler::expected_inbound_tracker`.
-    #[cfg(test)]
-    pub(crate) fn empty_for_test() -> Self {
-        ExpectedInboundTracker(Arc::new(crate::util::CompactDashSet::new()))
-    }
-
-    /// Register an expected inbound connection from the given address.
-    pub fn expect_incoming(&self, remote_addr: SocketAddr) {
-        if self.0.insert(remote_addr.ip()) {
-            tracing::debug!(
-                peer_addr = %remote_addr,
-                direction = "inbound",
-                "Registered expected inbound handshake from remote IP"
-            );
-        }
-    }
-}
-
-impl super::InboundExpectations for ExpectedInboundTracker {
-    fn expect_incoming(&self, remote_addr: SocketAddr) {
-        ExpectedInboundTracker::expect_incoming(self, remote_addr);
-    }
-}
-
 // VirtualTime-specific impl block for instant benchmark simulation (test/bench only)
 //
 // This impl block provides methods for creating and using OutboundConnectionHandler with VirtualTime.
@@ -1852,7 +1851,6 @@ impl<S: Socket> OutboundConnectionHandler<S, crate::simulation::VirtualTime> {
         let (conn_handler_sender, conn_handler_receiver) = mpsc::channel(100);
         let (new_connection_sender, new_connection_notifier) =
             mpsc::channel(INBOUND_CONNECTION_HANDOFF);
-        let expected_non_gateway = Arc::new(crate::util::CompactDashSet::new());
 
         let transport = UdpPacketsListener {
             accepted_keys: AcceptedKeys::default(),
@@ -1868,12 +1866,16 @@ impl<S: Socket> OutboundConnectionHandler<S, crate::simulation::VirtualTime> {
             bandwidth_limit,
             global_bandwidth,
             ledbat_min_ssthresh,
-            expected_non_gateway: expected_non_gateway.clone(),
             recent_traversal_failures: RecentTraversalFailures::default(),
             // This listener's `time_source` is already VirtualTime, so the admission
             // clock needs no override.
             gw_rate_limiter: GatewayConnectionRateLimiter::new(time_source.clone(), None),
             legacy_responder: legacy_responder::build(time_source.clone(), None),
+            gw_decrypt_bucket: legacy_responder::DecryptBucket::new(
+                time_source.clone(),
+                GW_INTRO_DECRYPTS_PER_SEC,
+                GW_INTRO_DECRYPT_BURST,
+            ),
             #[cfg(test)]
             quic_stack_for_test: std::sync::Weak::new(),
             _quic_rebuild_stop: None,
@@ -1888,7 +1890,6 @@ impl<S: Socket> OutboundConnectionHandler<S, crate::simulation::VirtualTime> {
         };
         let connection_handler = OutboundConnectionHandler {
             send_queue: conn_handler_sender,
-            expected_non_gateway,
             quic_availability: super::quic::QuicAvailabilityWatch::disabled(),
             upgrade_site: Default::default(),
             egress_cap: None,
@@ -1994,13 +1995,6 @@ impl<S: Socket> OutboundConnectionHandler<S, crate::simulation::VirtualTime> {
                 > + Send,
         >,
     > {
-        if self.expected_non_gateway.insert(remote_addr.ip()) {
-            tracing::debug!(
-                peer_addr = %remote_addr,
-                direction = "outbound",
-                "Awaiting outbound handshake response from remote IP"
-            );
-        }
         let dialled_key = remote_public_key.clone();
         let (open_connection, recv_connection) = oneshot::channel();
         if self
@@ -2029,21 +2023,6 @@ impl<S: Socket> OutboundConnectionHandler<S, crate::simulation::VirtualTime> {
                 }),
             })
             .boxed()
-    }
-
-    pub fn expect_incoming(&self, remote_addr: SocketAddr) {
-        if self.expected_non_gateway.insert(remote_addr.ip()) {
-            tracing::debug!(
-                peer_addr = %remote_addr,
-                direction = "inbound",
-                "Registered expected inbound handshake from remote IP"
-            );
-        }
-    }
-
-    /// Returns a clone of the expected inbound tracker.
-    pub fn expected_inbound_tracker(&self) -> ExpectedInboundTracker {
-        ExpectedInboundTracker(self.expected_non_gateway.clone())
     }
 }
 
@@ -2075,9 +2054,6 @@ struct UdpPacketsListener<S = UdpSocket, T: TimeSource = RealTime> {
     /// Minimum ssthresh floor for LEDBAT timeout recovery.
     /// Prevents ssthresh death spiral on high-latency paths.
     ledbat_min_ssthresh: Option<usize>,
-    /// IPs expected to connect as regular peers (not gateways).
-    /// Used to validate connection attempts and prevent gateway impersonation.
-    expected_non_gateway: Arc<crate::util::CompactDashSet<IpAddr>>,
     /// Outbound traversals that timed out (failure kind `NoResponse`,
     /// `Undecryptable` or `Incomplete`) in the last 10 s, to classify stray
     /// intros (telemetry only). Bounded by size and TTL.
@@ -2093,6 +2069,9 @@ struct UdpPacketsListener<S = UdpSocket, T: TimeSource = RealTime> {
     /// The stateless reply to a legacy intro, which replaces the gateway
     /// handshake when present. `None` (the handshake runs) until D-8.
     legacy_responder: Option<legacy_responder::LegacyResponder<T>>,
+    /// Global budget of gateway intro decrypts, see
+    /// [`GW_INTRO_DECRYPTS_PER_SEC`].
+    gw_decrypt_bucket: legacy_responder::DecryptBucket<T>,
     /// Test-only override for [`version_cmp::GATEWAY_ACK_VERSION_MIN_VERSION`]
     /// (#5161). `None` in production, where the real floor applies.
     ///
@@ -2144,18 +2123,39 @@ type OngoingConnectionResult<S, T> = Option<
     >,
 >;
 
-type GwOngoingConnectionResult<S, T> = Option<
-    Result<
-        Result<(RemoteConnection<S, T>, InboundRemoteConnection), (TransportError, SocketAddr)>,
-        tokio::task::JoinError,
-    >,
->;
+/// What a gateway handshake task returns.
+type GwTaskOutput<S, T> =
+    Result<(RemoteConnection<S, T>, InboundRemoteConnection), (TransportError, SocketAddr)>;
+
+/// A gateway handshake task, tagged with its handshake's `seq` (see
+/// [`ConnectionStateManager::complete_gateway_handshake`]).
+type GwHandshakeTask<S, T> =
+    BoxFuture<'static, (u64, Result<GwTaskOutput<S, T>, tokio::task::JoinError>)>;
+
+type GwOngoingConnectionResult<S, T> =
+    Option<(u64, Result<GwTaskOutput<S, T>, tokio::task::JoinError>)>;
+
+fn tag_gateway_task<S: 'static, T: TimeSource>(
+    task: tokio::task::JoinHandle<GwTaskOutput<S, T>>,
+    seq: u64,
+) -> GwHandshakeTask<S, T>
+where
+    GwTaskOutput<S, T>: Send,
+{
+    task.map(move |res| (seq, res)).boxed()
+}
 
 /// Unified connection state for a remote peer.
 enum ConnectionState<S, T: TimeSource> {
     /// Gateway is performing asymmetric handshake with a connecting peer.
     GatewayHandshake {
         packet_sender: mpsc::Sender<PacketData<UnknownEncryption>>,
+        /// Admission order, the key of this handshake in
+        /// `ConnectionStateManager::gw_pending`.
+        seq: u64,
+        /// Cancels the handshake task when it is evicted. `None` only in
+        /// unit tests that start a handshake without a task.
+        abort: Option<tokio::task::AbortHandle>,
     },
     /// Outbound NAT traversal handshake in progress.
     NatTraversal {
@@ -2185,7 +2185,127 @@ enum TrySendNatTraversalOutcome {
 struct ConnectionStateManager<S, T: TimeSource> {
     states: BTreeMap<SocketAddr, ConnectionState<S, T>>,
     last_asym_attempt: HashMap<SocketAddr, u64>,
+    /// Gateway intro decrypts per [`ip_group`], for demotion. Bounded by
+    /// [`GW_MAX_TRACKED_INTRO_GROUPS`].
+    intro_counts: lru::LruCache<IpAddr, IntroCount>,
+    /// Pending gateway handshakes in admission order (`seq` to address), so
+    /// the oldest can be evicted. Every `GatewayHandshake` state has an entry
+    /// here; an entry whose state has gone is skipped and removed when met.
+    gw_pending: BTreeMap<u64, SocketAddr>,
+    next_gw_seq: u64,
     time_source: T,
+}
+
+/// Intro decrypts counted for one [`ip_group`] in the window starting at
+/// `window_start_nanos`, and when the group last took a decrypt token from
+/// the lower half of the bucket while demoted.
+struct IntroCount {
+    window_start_nanos: u64,
+    count: u32,
+    last_low_token_nanos: Option<u64>,
+    /// Restart-ramp slots the group took in the ramp window that started at
+    /// `ramp_window_start`.
+    ramp_window_start: u64,
+    ramp_slots: u64,
+}
+
+/// A gateway intro refusal or eviction, counted in [`TRANSPORT_METRICS`].
+///
+/// [`TRANSPORT_METRICS`]: super::TRANSPORT_METRICS
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum GwIntroEvent {
+    BucketDrop,
+    DemotionDenied,
+    Eviction,
+    RampRefusal,
+}
+
+/// Test-only: the same events, per listener address, so a test can read the
+/// counts of its own gateway while other tests run in the same process.
+#[cfg(test)]
+mod gw_intro_test_counts {
+    use super::GwIntroEvent;
+    use std::collections::HashMap;
+    use std::net::SocketAddr;
+    use std::sync::{LazyLock, Mutex};
+
+    static COUNTS: LazyLock<Mutex<HashMap<(SocketAddr, GwIntroEvent), u64>>> =
+        LazyLock::new(Default::default);
+
+    pub(super) fn add(listener: SocketAddr, event: GwIntroEvent) {
+        *COUNTS.lock().unwrap().entry((listener, event)).or_default() += 1;
+    }
+
+    pub(super) fn get(listener: SocketAddr, event: GwIntroEvent) -> u64 {
+        COUNTS
+            .lock()
+            .unwrap()
+            .get(&(listener, event))
+            .copied()
+            .unwrap_or(0)
+    }
+}
+
+/// How a new gateway handshake fits the pending bound. Admission never
+/// refuses: at [`GW_MAX_PENDING_HANDSHAKES`] it evicts the oldest pending
+/// handshake.
+#[derive(Debug, PartialEq, Eq)]
+enum GatewayAdmission {
+    Admit,
+    /// [`GW_MAX_PENDING_HANDSHAKES`] are pending: evict the oldest overall.
+    EvictOldest(SocketAddr),
+}
+
+/// Addresses that sent an intro with an incompatible version, and when. Holds
+/// at most [`MAX_OUTDATED_PEERS`]; the least recently added is forgotten.
+fn outdated_peer_table() -> lru::LruCache<SocketAddr, u64> {
+    lru::LruCache::sparse(
+        std::num::NonZeroUsize::new(MAX_OUTDATED_PEERS).expect("non-zero constant"),
+    )
+}
+
+/// Decrypt a gateway intro with the node's static key. `None` if it does not
+/// decrypt or is too short to hold a protocol version and a session key.
+fn decrypt_intro(secret: &TransportSecretKey, intro: &[u8]) -> Option<Vec<u8>> {
+    let plain = secret.decrypt(intro).ok()?;
+    (plain.len() >= PROTOC_VERSION.len() + 16).then_some(plain)
+}
+
+/// Whether a decrypted intro (see [`decrypt_intro`]) carries a protocol
+/// version this node can talk to.
+fn intro_is_compatible(plain: &[u8]) -> bool {
+    plain
+        .get(..PROTOC_VERSION.len())
+        .and_then(|v| <[u8; 8]>::try_from(v).ok())
+        .is_some_and(|v| version_cmp::is_compatible(&PROTOC_VERSION, &v).is_ok())
+}
+
+/// The unit a sender is limited as: the IP, or the /64 for IPv6, with
+/// IPv4-mapped IPv6 addresses treated as the IPv4 address they carry.
+fn ip_group(ip: IpAddr) -> IpAddr {
+    match ip.to_canonical() {
+        IpAddr::V4(v4) => IpAddr::V4(v4),
+        IpAddr::V6(v6) => {
+            let masked = u128::from(v6) & !(u64::MAX as u128);
+            IpAddr::V6(masked.into())
+        }
+    }
+}
+
+/// Inclusive `SocketAddr` bounds covering every port of exactly `ip`.
+fn ip_bounds(ip: IpAddr) -> (SocketAddr, SocketAddr) {
+    match ip {
+        IpAddr::V4(v4) => (SocketAddr::from((v4, 0)), SocketAddr::from((v4, u16::MAX))),
+        IpAddr::V6(v6) => (
+            SocketAddr::V6(std::net::SocketAddrV6::new(v6, 0, 0, 0)),
+            SocketAddr::V6(std::net::SocketAddrV6::new(
+                v6,
+                u16::MAX,
+                u32::MAX,
+                u32::MAX,
+            )),
+        ),
+    }
 }
 
 impl<S, T: TimeSource> ConnectionStateManager<S, T> {
@@ -2193,6 +2313,12 @@ impl<S, T: TimeSource> ConnectionStateManager<S, T> {
         Self {
             states: BTreeMap::new(),
             last_asym_attempt: HashMap::new(),
+            intro_counts: lru::LruCache::sparse(
+                std::num::NonZeroUsize::new(GW_MAX_TRACKED_INTRO_GROUPS)
+                    .expect("non-zero constant"),
+            ),
+            gw_pending: BTreeMap::new(),
+            next_gw_seq: 0,
             time_source,
         }
     }
@@ -2230,23 +2356,150 @@ impl<S, T: TimeSource> ConnectionStateManager<S, T> {
     /// A range scan over `ip`'s entries only (`SocketAddr` orders by IP
     /// first, then port), so cheap enough for the listener's drop path.
     fn has_nat_traversal_to_ip(&self, ip: IpAddr) -> bool {
-        let (low, high) = match ip {
-            IpAddr::V4(v4) => (SocketAddr::from((v4, 0)), SocketAddr::from((v4, u16::MAX))),
-            // Bounds cover every flowinfo / scope id, whether or not the
-            // ordering compares them.
-            IpAddr::V6(v6) => (
-                SocketAddr::V6(std::net::SocketAddrV6::new(v6, 0, 0, 0)),
-                SocketAddr::V6(std::net::SocketAddrV6::new(
-                    v6,
-                    u16::MAX,
-                    u32::MAX,
-                    u32::MAX,
-                )),
-            ),
-        };
+        let (low, high) = ip_bounds(ip);
         self.states
             .range(low..=high)
             .any(|(_, state)| matches!(state, ConnectionState::NatTraversal { .. }))
+    }
+
+    /// The address pending gateway handshake `seq` holds, if it is still
+    /// pending there.
+    fn gateway_handshake_addr(&self, seq: u64) -> Option<SocketAddr> {
+        let addr = *self.gw_pending.get(&seq)?;
+        matches!(
+            self.states.get(&addr),
+            Some(ConnectionState::GatewayHandshake { seq: held, .. }) if *held == seq
+        )
+        .then_some(addr)
+    }
+
+    /// Gateway handshakes pending, across all senders.
+    fn gateway_pending(&self) -> usize {
+        self.gw_pending.len()
+    }
+
+    /// The oldest pending gateway handshake. Drops index entries whose
+    /// handshake has gone (they are skipped, so the count stays exact).
+    fn oldest_gateway_handshake(&mut self) -> Option<SocketAddr> {
+        while let Some((&seq, &addr)) = self.gw_pending.first_key_value() {
+            if matches!(
+                self.states.get(&addr),
+                Some(ConnectionState::GatewayHandshake { seq: s, .. }) if *s == seq
+            ) {
+                return Some(addr);
+            }
+            self.gw_pending.remove(&seq);
+        }
+        None
+    }
+
+    /// How a new gateway handshake fits the pending bound.
+    /// Read-only apart from dropping dead index entries; carry out the result
+    /// with [`Self::evict_gateway_handshake`].
+    fn gateway_admission(&mut self) -> GatewayAdmission {
+        if self.gateway_pending() >= GW_MAX_PENDING_HANDSHAKES {
+            if let Some(victim) = self.oldest_gateway_handshake() {
+                return GatewayAdmission::EvictOldest(victim);
+            }
+        }
+        GatewayAdmission::Admit
+    }
+
+    /// End the pending gateway handshake at `addr`: remove its state and
+    /// cancel its task. A task that had already finished still delivers its
+    /// result; that result carries the evicted handshake's `seq`, so it cannot
+    /// complete or fail a later handshake from the same address.
+    fn evict_gateway_handshake(&mut self, addr: &SocketAddr) {
+        if !matches!(
+            self.states.get(addr),
+            Some(ConnectionState::GatewayHandshake { .. })
+        ) {
+            return;
+        }
+        if let Some(ConnectionState::GatewayHandshake { seq, abort, .. }) = self.states.remove(addr)
+        {
+            self.gw_pending.remove(&seq);
+            if let Some(abort) = abort {
+                abort.abort();
+            }
+        }
+    }
+
+    /// True if the sender's group has caused [`GW_INTRO_DEMOTE_AFTER`]
+    /// decrypts in the current window. Read-only; see [`Self::charge_intro`].
+    fn intro_demoted(&self, addr: &SocketAddr) -> bool {
+        let now = self.time_source.now_nanos();
+        self.intro_counts
+            .peek(&ip_group(addr.ip()))
+            .is_some_and(|c| {
+                now.saturating_sub(c.window_start_nanos) < GW_INTRO_COUNT_WINDOW.as_nanos() as u64
+                    && c.count >= GW_INTRO_DEMOTE_AFTER
+            })
+    }
+
+    /// Count one decrypt against the sender's group. The table holds at most
+    /// [`GW_MAX_TRACKED_INTRO_GROUPS`]; past that the least recently charged
+    /// group is forgotten.
+    fn charge_intro(&mut self, addr: SocketAddr) {
+        let now = self.time_source.now_nanos();
+        let window = GW_INTRO_COUNT_WINDOW.as_nanos() as u64;
+        let count = self
+            .intro_counts
+            .get_or_insert_mut(ip_group(addr.ip()), || IntroCount {
+                window_start_nanos: now,
+                count: 0,
+                last_low_token_nanos: None,
+                ramp_window_start: 0,
+                ramp_slots: 0,
+            });
+        if now.saturating_sub(count.window_start_nanos) >= window {
+            count.window_start_nanos = now;
+            count.count = 0;
+        }
+        count.count = count.count.saturating_add(1);
+    }
+
+    /// Whether a demoted group may take one token from the lower half of the
+    /// bucket: at most one per [`GW_DEMOTED_LOW_TOKEN_INTERVAL`]. Read-only;
+    /// see [`Self::spend_demoted_token`].
+    fn demoted_token_due(&self, addr: &SocketAddr) -> bool {
+        let now = self.time_source.now_nanos();
+        self.intro_counts
+            .peek(&ip_group(addr.ip()))
+            .and_then(|c| c.last_low_token_nanos)
+            .is_none_or(|last| {
+                now.saturating_sub(last) >= GW_DEMOTED_LOW_TOKEN_INTERVAL.as_nanos() as u64
+            })
+    }
+
+    /// Record that a demoted group took a token from the lower half.
+    fn spend_demoted_token(&mut self, addr: SocketAddr) {
+        let now = self.time_source.now_nanos();
+        if let Some(count) = self.intro_counts.peek_mut(&ip_group(addr.ip())) {
+            count.last_low_token_nanos = Some(now);
+        }
+    }
+
+    /// Restart-ramp slots `addr`'s group has taken in the window that started
+    /// at `window_start`.
+    fn ramp_slots_used(&self, addr: &SocketAddr, window_start: u64) -> u64 {
+        self.intro_counts
+            .peek(&ip_group(addr.ip()))
+            .filter(|c| c.ramp_window_start == window_start)
+            .map_or(0, |c| c.ramp_slots)
+    }
+
+    /// Record that `addr`'s group took a slot in the window that started at
+    /// `window_start`. The group was charged for this intro's decrypt, so
+    /// its entry exists.
+    fn take_ramp_slot(&mut self, addr: SocketAddr, window_start: u64) {
+        if let Some(count) = self.intro_counts.peek_mut(&ip_group(addr.ip())) {
+            if count.ramp_window_start != window_start {
+                count.ramp_window_start = window_start;
+                count.ramp_slots = 0;
+            }
+            count.ramp_slots += 1;
+        }
     }
 
     /// Try to send a packet to an established connection.
@@ -2345,51 +2598,87 @@ impl<S, T: TimeSource> ConnectionStateManager<S, T> {
         }
     }
 
+    /// Whether [`Self::start_gateway_handshake`] would succeed for `addr`: no
+    /// state, or a `RecentlyClosed` one past its drain window. Checked before
+    /// anything is charged for the intro.
+    fn can_start_gateway_handshake(&self, addr: &SocketAddr) -> bool {
+        match self.states.get(addr) {
+            None => true,
+            Some(ConnectionState::RecentlyClosed { closed_at_nanos }) => {
+                self.time_source
+                    .now_nanos()
+                    .saturating_sub(*closed_at_nanos)
+                    >= RECENTLY_CLOSED_DURATION.as_nanos() as u64
+            }
+            Some(_) => false,
+        }
+    }
+
     /// Start a gateway handshake. Only succeeds if no active state exists.
+    /// `abort` cancels the handshake task if it is evicted. Returns the
+    /// handshake's `seq`, which its result must present to
+    /// [`Self::complete_gateway_handshake`] or [`Self::fail_gateway_handshake`].
     fn start_gateway_handshake(
         &mut self,
         addr: SocketAddr,
         packet_sender: mpsc::Sender<PacketData<UnknownEncryption>>,
-    ) -> bool {
-        use std::collections::btree_map::Entry;
+        abort: Option<tokio::task::AbortHandle>,
+    ) -> Option<u64> {
         let now = self.time_source.now_nanos();
+        let seq = self.next_gw_seq;
 
-        match self.states.entry(addr) {
-            Entry::Vacant(entry) => {
-                entry.insert(ConnectionState::GatewayHandshake { packet_sender });
-                true
-            }
-            Entry::Occupied(mut entry) => {
-                if let ConnectionState::RecentlyClosed { closed_at_nanos } = entry.get() {
-                    if now.saturating_sub(*closed_at_nanos)
-                        >= RECENTLY_CLOSED_DURATION.as_nanos() as u64
-                    {
-                        entry.insert(ConnectionState::GatewayHandshake { packet_sender });
-                        return true;
-                    } else {
-                        tracing::debug!(
-                            peer_addr = %addr,
-                            remaining_ms = (RECENTLY_CLOSED_DURATION.as_nanos() as u64 - now.saturating_sub(*closed_at_nanos)) / 1_000_000,
-                            "Rejecting gateway handshake - connection recently closed"
-                        );
-                    }
+        let reusable = match self.states.get(&addr) {
+            None => true,
+            Some(ConnectionState::RecentlyClosed { closed_at_nanos }) => {
+                let since_close = now.saturating_sub(*closed_at_nanos);
+                if since_close >= RECENTLY_CLOSED_DURATION.as_nanos() as u64 {
+                    true
+                } else {
+                    tracing::debug!(
+                        peer_addr = %addr,
+                        remaining_ms = (RECENTLY_CLOSED_DURATION.as_nanos() as u64 - since_close) / 1_000_000,
+                        "Rejecting gateway handshake - connection recently closed"
+                    );
+                    false
                 }
-                false
             }
+            Some(_) => false,
+        };
+        if !reusable {
+            return None;
         }
+        self.states.insert(
+            addr,
+            ConnectionState::GatewayHandshake {
+                packet_sender,
+                seq,
+                abort,
+            },
+        );
+        self.gw_pending.insert(seq, addr);
+        self.next_gw_seq += 1;
+        Some(seq)
     }
 
-    /// Complete gateway handshake atomically. Returns true if state was GatewayHandshake.
+    /// Complete gateway handshake `seq` atomically. Returns true if the
+    /// address still holds that handshake. A task that finished before its
+    /// handshake was evicted still delivers its result, and a newer handshake
+    /// may hold the address by then; matching `seq` keeps that result from
+    /// completing the newer one.
     fn complete_gateway_handshake(
         &mut self,
         addr: SocketAddr,
+        seq: u64,
         inbound_packet_sender: mpsc::Sender<InboundPacket>,
     ) -> bool {
         use std::collections::btree_map::Entry;
 
         match self.states.entry(addr) {
             Entry::Occupied(mut entry) => {
-                if matches!(entry.get(), ConnectionState::GatewayHandshake { .. }) {
+                if let ConnectionState::GatewayHandshake { seq: held, .. } = entry.get()
+                    && *held == seq
+                {
+                    self.gw_pending.remove(&seq);
                     entry.insert(ConnectionState::Established {
                         inbound_packet_sender,
                     });
@@ -2402,12 +2691,14 @@ impl<S, T: TimeSource> ConnectionStateManager<S, T> {
         }
     }
 
-    /// Fail a gateway handshake - remove state.
-    fn fail_gateway_handshake(&mut self, addr: &SocketAddr) {
+    /// Fail gateway handshake `seq`: remove its state if the address still
+    /// holds it (see [`Self::complete_gateway_handshake`]).
+    fn fail_gateway_handshake(&mut self, addr: &SocketAddr, seq: u64) {
         if matches!(
             self.states.get(addr),
-            Some(ConnectionState::GatewayHandshake { .. })
+            Some(ConnectionState::GatewayHandshake { seq: held, .. }) if *held == seq
         ) {
+            self.gw_pending.remove(&seq);
             self.states.remove(addr);
         }
     }
@@ -2538,6 +2829,9 @@ impl<S, T: TimeSource> ConnectionStateManager<S, T> {
                     },
                 );
             }
+            Some(ConnectionState::GatewayHandshake { seq, .. }) => {
+                self.gw_pending.remove(&seq);
+            }
             Some(ConnectionState::NatTraversal { result_sender, .. }) => {
                 // Receiver may have timed out; log but don't fail
                 if result_sender
@@ -2598,12 +2892,15 @@ impl<S, T: TimeSource> ConnectionStateManager<S, T> {
 
     /// Remove stale closed connections from the same IP.
     fn remove_stale_from_ip(&mut self, new_addr: SocketAddr) {
-        let remote_ip = new_addr.ip();
+        // Range scan over this IP's entries only: this runs for every
+        // datagram from an unknown address, so it must not visit every
+        // connection.
+        let (low, high) = ip_bounds(new_addr.ip());
         let stale_addrs: Vec<_> = self
             .states
-            .iter()
+            .range(low..=high)
             .filter_map(|(addr, state)| {
-                if addr.ip() == remote_ip && *addr != new_addr {
+                if *addr != new_addr {
                     if let ConnectionState::Established {
                         inbound_packet_sender,
                     } = state
@@ -2659,6 +2956,25 @@ impl<S, T: TimeSource> ConnectionStateManager<S, T> {
 
         self.last_asym_attempt.retain(|_, last_attempt_nanos| {
             now.saturating_sub(*last_attempt_nanos) < ASYM_DECRYPTION_RATE_LIMIT.as_nanos() as u64
+        });
+        let count_window = GW_INTRO_COUNT_WINDOW.as_nanos() as u64;
+        let expired: Vec<IpAddr> = self
+            .intro_counts
+            .iter()
+            .filter(|(_, c)| now.saturating_sub(c.window_start_nanos) >= count_window)
+            .map(|(group, _)| *group)
+            .collect();
+        for group in expired {
+            self.intro_counts.pop(&group);
+        }
+        // Index entries whose handshake ended by a path that did not remove
+        // them (none today) would otherwise only go when met as the oldest.
+        let states = &self.states;
+        self.gw_pending.retain(|seq, addr| {
+            matches!(
+                states.get(addr),
+                Some(ConnectionState::GatewayHandshake { seq: s, .. }) if s == seq
+            )
         });
     }
 }
@@ -2742,12 +3058,10 @@ impl<T: TimeSource> GatewayConnectionRateLimiter<T> {
         gw_ramp_rate(self.effective_elapsed_nanos())
     }
 
-    /// Check if a new connection should be accepted. Returns true if allowed.
-    fn try_accept(&mut self) -> bool {
-        let Some(max_rate) = self.current_rate_limit() else {
-            return true; // Unlimited phase
-        };
-
+    /// The current ramp window as (its start, slots it holds), starting a new
+    /// one when a second has passed; `None` in the unlimited phase.
+    fn window(&mut self) -> Option<(u64, u64)> {
+        let max_rate = self.current_rate_limit()?;
         let now = self.effective_elapsed_nanos();
         let window_elapsed = now.saturating_sub(self.window_start_effective_nanos);
 
@@ -2756,7 +3070,23 @@ impl<T: TimeSource> GatewayConnectionRateLimiter<T> {
             self.window_start_effective_nanos = now;
             self.window_count = 0;
         }
+        Some((self.window_start_effective_nanos, max_rate))
+    }
 
+    /// Check if a new connection should be accepted. Returns true if allowed.
+    #[cfg(test)]
+    fn try_accept(&mut self) -> bool {
+        let window = self.window();
+        self.accept_in(window)
+    }
+
+    /// Take a slot in `window`, as returned by [`Self::window`] for this
+    /// intro, without starting a new window: an intro checked against one
+    /// window is admitted or refused in that window.
+    fn accept_in(&mut self, window: Option<(u64, u64)>) -> bool {
+        let Some((_, max_rate)) = window else {
+            return true; // Unlimited phase
+        };
         if self.window_count < max_rate {
             self.window_count += 1;
             true
@@ -2816,7 +3146,7 @@ impl<S: Socket, T: TimeSource> UdpPacketsListener<S, T> {
         let mut buf = [0u8; RECV_BUF_SIZE];
         let mut connection_tasks = FuturesUnordered::new();
         let mut gw_connection_tasks = FuturesUnordered::new();
-        let mut outdated_peer: HashMap<SocketAddr, u64> = HashMap::new();
+        let mut outdated_peer = outdated_peer_table();
         let mut last_cleanup_nanos = self.time_source.now_nanos();
         let mut recv_errors = RecvErrorTracker::default();
 
@@ -2835,12 +3165,14 @@ impl<S: Socket, T: TimeSource> UdpPacketsListener<S, T> {
                         }
                         Ok(SocketRead::Datagram(size, remote_addr)) => {
                             recv_errors.on_success();
-                            if let Some(time_nanos) = outdated_peer.get(&remote_addr) {
+                            if let Some(time_nanos) = outdated_peer.peek(&remote_addr) {
                                 let now_nanos = self.time_source.now_nanos();
                                 if now_nanos.saturating_sub(*time_nanos) < OUTDATED_PEER_EXPIRY.as_nanos() as u64 {
                                     let packet_data = PacketData::<_, RECV_BUF_SIZE>::from_buf(&buf[..size]);
                                     if packet_data.is_intro_packet() {
-                                        if self.connections.is_rate_limited(&remote_addr) {
+                                        if self.connections.is_rate_limited(&remote_addr)
+                                            || !self.gw_decrypt_bucket.try_take()
+                                        {
                                             continue;
                                         }
                                         self.connections.record_asym_attempt(remote_addr);
@@ -2856,7 +3188,7 @@ impl<S: Socket, T: TimeSource> UdpPacketsListener<S, T> {
                                                             peer_addr = %remote_addr,
                                                             "Outdated peer upgraded. Allowing reconnection."
                                                         );
-                                                        outdated_peer.remove(&remote_addr);
+                                                        outdated_peer.pop(&remote_addr);
                                                         self.connections.clear_rate_limit(&remote_addr);
                                                     } else {
                                                         continue;
@@ -2874,7 +3206,7 @@ impl<S: Socket, T: TimeSource> UdpPacketsListener<S, T> {
                                         continue;
                                     }
                                 } else {
-                                    outdated_peer.remove(&remote_addr);
+                                    outdated_peer.pop(&remote_addr);
                                 }
                             }
                             let packet_data = PacketData::from_buf(&buf[..size]);
@@ -2888,40 +3220,46 @@ impl<S: Socket, T: TimeSource> UdpPacketsListener<S, T> {
                                 "Received packet from remote"
                             );
 
+                            // Set when an intro on an established session goes on
+                            // to the gateway intro path as a possible restart.
+                            let mut gateway_restart = false;
+
                             // Route packet based on connection state
                             if let Some(state) = self.connections.get_state(&remote_addr) {
                                 match state {
                                     ConnectionState::Established { .. } => {
-                                        // Check for new identity (peer restart).
-                                        // Both gateways and regular peers detect restart: a valid
+                                        // Check for new identity (peer restart): a valid
                                         // intro packet on an established connection means the remote
                                         // restarted and is attempting to reconnect (possibly reusing
                                         // an existing NAT hole). Tearing down the stale session
                                         // lets the new handshake proceed. Rate-limited to 1/sec per
-                                        // IP to prevent asymmetric decryption DoS.
-                                        let is_new_identity = self.is_restart_intro(remote_addr, &packet_data);
+                                        // IP:port to prevent asymmetric decryption DoS.
+                                        let restart_intro = if self.is_gateway {
+                                            gateway_restart = self.gateway_restart_candidate(remote_addr, &packet_data);
+                                            None
+                                        } else {
+                                            self.restart_intro(remote_addr, &packet_data)
+                                        };
 
-                                        if is_new_identity {
+                                        if let Some(intro) = restart_intro {
                                             tracing::info!(
                                                 peer_addr = %remote_addr,
-                                                is_gateway = self.is_gateway,
                                                 "Detected peer restart (new intro on established connection). Resetting session."
                                             );
                                             self.connections.clear_rate_limit(&remote_addr);
                                             self.connections.remove_established(&remote_addr);
-
-                                            if !self.is_gateway {
-                                                // Non-gateway: accept the restarted peer's intro
-                                                // using a server-side handshake (same as gateways).
-                                                // This lets the restarted peer reconnect directly
-                                                // via an existing NAT hole without full gateway
-                                                // re-bootstrap.
-                                                if let Some(task) = self.accept_restarted_peer(packet_data, remote_addr) {
-                                                    gw_connection_tasks.push(task);
-                                                }
-                                                continue;
+                                            // Non-gateway: accept the restarted peer's intro
+                                            // using a server-side handshake (same as gateways).
+                                            // This lets the restarted peer reconnect directly
+                                            // via an existing NAT hole without full gateway
+                                            // re-bootstrap.
+                                            if let Some(task) = self.accept_restarted_peer(intro, remote_addr) {
+                                                gw_connection_tasks.push(task);
                                             }
-                                            // Gateway: fall through to gateway handler for fresh session
+                                            continue;
+                                        } else if gateway_restart {
+                                            // Gateway: the intro path below decides, and
+                                            // ends this session only if it admits the intro.
                                         } else {
                                             match self.connections.try_send_established(&remote_addr, packet_data) {
                                                 Ok(true) => continue,
@@ -3001,9 +3339,12 @@ impl<S: Socket, T: TimeSource> UdpPacketsListener<S, T> {
                                     }
 
                                     ConnectionState::RecentlyClosed { .. } => {
-                                        if !self.is_gateway
-                                            && self.is_restart_intro(remote_addr, &packet_data)
-                                        {
+                                        let restart_intro = if self.is_gateway {
+                                            None
+                                        } else {
+                                            self.restart_intro(remote_addr, &packet_data)
+                                        };
+                                        if let Some(intro) = restart_intro {
                                             // The peer restarted after the session ended
                                             // (the closed `Established` entry was swept to
                                             // here). Accept it exactly as when the old
@@ -3019,7 +3360,7 @@ impl<S: Socket, T: TimeSource> UdpPacketsListener<S, T> {
                                             );
                                             self.connections.clear_rate_limit(&remote_addr);
                                             self.connections.remove_recently_closed(&remote_addr);
-                                            if let Some(task) = self.accept_restarted_peer(packet_data, remote_addr) {
+                                            if let Some(task) = self.accept_restarted_peer(intro, remote_addr) {
                                                 gw_connection_tasks.push(task);
                                             }
                                             continue;
@@ -3047,28 +3388,70 @@ impl<S: Socket, T: TimeSource> UdpPacketsListener<S, T> {
                                 // Clean up stale closed connections from same IP
                                 self.connections.remove_stale_from_ip(remote_addr);
 
-                                // Only process intro packets — check before rate limiters
-                                // to avoid wasting rate limit budget on non-intro packets.
-                                if !packet_data.is_intro_packet() {
+                                // Only intros long enough to start a handshake go on.
+                                if !packet_data.is_intro_packet() || size < GW_MIN_INTRO_LEN {
                                     tracing::trace!(peer_addr = %remote_addr, "Dropping non-intro packet from unknown address");
                                     continue;
                                 }
-
-                                // Rate limit intro attempts (per-IP).
-                                // NOTE: this per-IP throttle is still measured on the real
-                                // wall-clock `time_source`, unlike the gateway admission ramp
-                                // below which uses the simulation clock. It is deliberately left
-                                // on RealTime here (out of scope for the #4383 fix); see #4384.
-                                if self.connections.is_rate_limited(&remote_addr) {
-                                    tracing::trace!(peer_addr = %remote_addr, "Rate limiting gateway intro attempt");
+                                // A `RecentlyClosed` entry still draining: nothing is
+                                // charged for an intro that cannot start a handshake.
+                                if !gateway_restart && !self.connections.can_start_gateway_handshake(&remote_addr) {
                                     continue;
                                 }
+                                // During the restart ramp one group takes at most half
+                                // of each window (at least one slot), so other groups
+                                // keep the rest. Checked before any token is spent; a
+                                // slot is taken only once the intro has decrypted.
+                                let ramp = self.gw_rate_limiter.window();
+                                let group_full = ramp.is_some_and(|(start, slots)| {
+                                    self.connections.ramp_slots_used(&remote_addr, start) >= (slots / 2).max(1)
+                                });
+                                if group_full {
+                                    self.count_gw_intro(GwIntroEvent::RampRefusal);
+                                    tracing::trace!(peer_addr = %remote_addr, "Gateway intro deferred: group's ramp share used");
+                                    continue;
+                                }
+                                // A group that has caused many decrypts is demoted, never
+                                // refused: it may use the upper half of the bucket, and
+                                // below that one token per second.
+                                let demoted = self.connections.intro_demoted(&remote_addr);
+                                let below_half = demoted && !self.gw_decrypt_bucket.at_least_half_full();
+                                if below_half && !self.connections.demoted_token_due(&remote_addr) {
+                                    self.count_gw_intro(GwIntroEvent::DemotionDenied);
+                                    tracing::trace!(peer_addr = %remote_addr, "Gateway intro deferred: sender group demoted");
+                                    continue;
+                                }
+                                // Global decrypt budget, not keyed by sender.
+                                if !self.gw_decrypt_bucket.try_take() {
+                                    self.count_gw_intro(GwIntroEvent::BucketDrop);
+                                    tracing::trace!(peer_addr = %remote_addr, "Gateway intro decrypt budget used up");
+                                    continue;
+                                }
+                                if below_half {
+                                    self.connections.spend_demoted_token(remote_addr);
+                                }
+                                self.connections.charge_intro(remote_addr);
+                                let Some(intro) = decrypt_intro(&self.this_peer_keypair.secret, packet_data.data()) else {
+                                    tracing::debug!(peer_addr = %remote_addr, direction = "inbound", "Failed to decrypt intro packet");
+                                    continue;
+                                };
+                                // A restart must carry a compatible version, or the
+                                // working session is kept.
+                                if gateway_restart && !intro_is_compatible(&intro) {
+                                    continue;
+                                }
+
+                                // Bound handshakes in progress by evicting the oldest.
+                                // Decided before the ramp and carried out only once the
+                                // ramp admits.
+                                let admission = self.connections.gateway_admission();
 
                                 // Global rate limit: prevent thundering herd after gateway restart.
                                 // Gradually ramps up connection acceptance rate over 2 minutes.
                                 // Safe to drop: peers send multiple intro packets per attempt
                                 // and retry via initial_join_procedure's loop with jitter.
-                                if !self.gw_rate_limiter.try_accept() {
+                                if !self.gw_rate_limiter.accept_in(ramp) {
+                                    self.count_gw_intro(GwIntroEvent::RampRefusal);
                                     tracing::trace!(
                                         peer_addr = %remote_addr,
                                         max_rate = ?self.gw_rate_limiter.current_rate_limit(),
@@ -3076,30 +3459,54 @@ impl<S: Socket, T: TimeSource> UdpPacketsListener<S, T> {
                                     );
                                     continue;
                                 }
-
-                                self.connections.record_asym_attempt(remote_addr);
-
+                                if let Some((start, _)) = ramp {
+                                    self.connections.take_ramp_slot(remote_addr, start);
+                                }
                                 let Some(inbound_key_bytes) = self.accepted_keys.next() else {
                                     continue;
                                 };
-                                let (gw_ongoing_connection, packets_sender) = self.gateway_connection(packet_data, remote_addr, inbound_key_bytes);
-                                if !self.connections.start_gateway_handshake(remote_addr, packets_sender) {
-                                    continue; // State transition failed (e.g., RecentlyClosed still draining)
+
+                                if gateway_restart {
+                                    tracing::info!(
+                                        peer_addr = %remote_addr,
+                                        "Detected peer restart (new intro on established connection). Resetting session."
+                                    );
+                                    self.connections.remove_established(&remote_addr);
                                 }
+                                // A late or duplicated copy of this intro, arriving once
+                                // the session is up, is passed to the session for the
+                                // next second instead of restarting it.
+                                self.connections.record_asym_attempt(remote_addr);
+                                if let GatewayAdmission::EvictOldest(victim) = admission {
+                                    self.count_gw_intro(GwIntroEvent::Eviction);
+                                    tracing::debug!(
+                                        peer_addr = %remote_addr,
+                                        evicted = %victim,
+                                        "Evicting the oldest pending gateway handshake to admit a new one"
+                                    );
+                                    self.connections.evict_gateway_handshake(&victim);
+                                }
+                                let (gw_ongoing_connection, packets_sender) = self.gateway_connection(intro, remote_addr, inbound_key_bytes);
                                 let task = GlobalExecutor::spawn(gw_ongoing_connection
                                     .instrument(tracing::span!(tracing::Level::DEBUG, "gateway_connection"))
                                     .map_err(move |error| {
                                         tracing::debug!(peer_addr = %remote_addr, error = %error, "Gateway connection error");
                                         (error, remote_addr)
                                     }));
-                                gw_connection_tasks.push(task);
+                                // `start_gateway_handshake` is the authority on whether
+                                // the address can take a handshake; the checks above
+                                // make a refusal here unexpected, not impossible to add.
+                                let Some(seq) = self.connections.start_gateway_handshake(remote_addr, packets_sender, Some(task.abort_handle())) else {
+                                    task.abort();
+                                    continue;
+                                };
+                                gw_connection_tasks.push(tag_gateway_task(task, seq));
                                 continue;
                             } else {
                                 if packet_data.is_intro_packet() {
                                     self.count_stray_intro(remote_addr);
                                 }
-                                // Non-gateway peers: mark as expected and wait for the normal peer handshake flow.
-                                self.expected_non_gateway.insert(remote_addr.ip());
+                                // Non-gateway peers: wait for the normal peer handshake flow.
                                 tracing::trace!(
                                     peer_addr = %remote_addr,
                                     "Ignoring unknown packet (not an intro, no active connection)"
@@ -3154,7 +3561,7 @@ impl<S: Socket, T: TimeSource> UdpPacketsListener<S, T> {
                 },
                 // Handle completed gateway connection handshakes
                 gw_connection_handshake = gw_connection_tasks.next(), if !gw_connection_tasks.is_empty() => {
-                    let Some(res): GwOngoingConnectionResult<S, T> = gw_connection_handshake else {
+                    let Some((seq, res)): GwOngoingConnectionResult<S, T> = gw_connection_handshake else {
                         unreachable!("gw_connection_tasks.next() should only return None if empty, which is guarded");
                     };
                     // Issue #2725: Handle JoinError properly - tasks can be cancelled during
@@ -3174,6 +3581,12 @@ impl<S: Socket, T: TimeSource> UdpPacketsListener<S, T> {
                                     direction = "inbound",
                                     "Gateway connection task panicked: {join_error}"
                                 );
+                            }
+                            // An evicted (cancelled) handshake is already gone; a
+                            // panicked one would otherwise hold its address until
+                            // evicted.
+                            if let Some(addr) = self.connections.gateway_handshake_addr(seq) {
+                                self.connections.fail_gateway_handshake(&addr, seq);
                             }
                             continue;
                         }
@@ -3196,6 +3609,7 @@ impl<S: Socket, T: TimeSource> UdpPacketsListener<S, T> {
                                 Ok(permit) => {
                                     if self.connections.complete_gateway_handshake(
                                         remote_addr,
+                                        seq,
                                         inbound_remote_connection.inbound_packet_sender,
                                     ) {
                                         // `join_versions` (#5940): count the join here, where
@@ -3222,14 +3636,14 @@ impl<S: Socket, T: TimeSource> UdpPacketsListener<S, T> {
                                     }
                                 }
                                 Err(mpsc::error::TrySendError::Full(())) => {
-                                    self.connections.fail_gateway_handshake(&remote_addr);
+                                    self.connections.fail_gateway_handshake(&remote_addr, seq);
                                     tracing::warn!(
                                         peer_addr = %remote_addr,
                                         "Inbound connection notifier queue full; dropping completed gateway handshake"
                                     );
                                 }
                                 Err(mpsc::error::TrySendError::Closed(())) => {
-                                    self.connections.fail_gateway_handshake(&remote_addr);
+                                    self.connections.fail_gateway_handshake(&remote_addr, seq);
                                     tracing::error!(
                                         peer_addr = %remote_addr,
                                         "Failed to notify new gateway connection"
@@ -3245,10 +3659,13 @@ impl<S: Socket, T: TimeSource> UdpPacketsListener<S, T> {
                                 error,
                                 TransportError::ProtocolVersionMismatch { .. }
                                     | TransportError::PeerVersionOutdated { .. }
-                            ) {
-                                outdated_peer.insert(remote_addr, self.time_source.now_nanos());
+                            ) && self.connections.gateway_handshake_addr(seq) == Some(remote_addr)
+                            {
+                                // Only the handshake that still holds the address may
+                                // mark it outdated, not an evicted one's late result.
+                                outdated_peer.put(remote_addr, self.time_source.now_nanos());
                             }
-                            self.connections.fail_gateway_handshake(&remote_addr);
+                            self.connections.fail_gateway_handshake(&remote_addr, seq);
                         }
                     }
                 },
@@ -3282,7 +3699,6 @@ impl<S: Socket, T: TimeSource> UdpPacketsListener<S, T> {
                         // Successful NAT traversal
                         Ok((outbound_remote_conn, inbound_remote_connection, origin)) => {
                             let remote_addr = outbound_remote_conn.remote_addr;
-                            self.expected_non_gateway.remove(&remote_addr.ip());
 
                             // Atomic transition: NatTraversal -> Established
                             if let Some(result_sender) = self.connections.complete_nat_traversal(
@@ -3334,7 +3750,6 @@ impl<S: Socket, T: TimeSource> UdpPacketsListener<S, T> {
                                         .record_nat_traversal_failed_error();
                                 }
                             }
-                            self.expected_non_gateway.remove(&remote_addr.ip());
                             if let Some(result_sender) = self.connections.fail_nat_traversal(&remote_addr) {
                                 if result_sender.send(Err(error)).is_err() {
                                     tracing::debug!(peer_addr = %remote_addr, "NAT traversal failure result receiver already dropped");
@@ -3388,7 +3803,6 @@ impl<S: Socket, T: TimeSource> UdpPacketsListener<S, T> {
                     // here so the denominator matches the outcomes.
                     crate::transport::TRANSPORT_METRICS.record_nat_traversal_attempt(remote_addr, origin);
 
-                    self.expected_non_gateway.insert(remote_addr.ip());
                     let task = GlobalExecutor::spawn(ongoing_connection
                         .map_ok(move |(conn, inbound)| (conn, inbound, origin))
                         .map_err(move |err| (err, remote_addr, nat_observation, origin))
@@ -3406,73 +3820,90 @@ impl<S: Socket, T: TimeSource> UdpPacketsListener<S, T> {
                     last_cleanup_nanos = now_nanos;
 
                     let outdated_cutoff = now_nanos.saturating_sub(OUTDATED_PEER_EXPIRY.as_nanos() as u64);
-                    outdated_peer.retain(|_, timestamp| *timestamp > outdated_cutoff);
+                    let expired: Vec<SocketAddr> = outdated_peer
+                        .iter()
+                        .filter(|(_, timestamp)| **timestamp <= outdated_cutoff)
+                        .map(|(addr, _)| *addr)
+                        .collect();
+                    for addr in expired {
+                        outdated_peer.pop(&addr);
+                    }
                 }
             }
         }
     }
 
-    /// True if `packet_data` is a valid intro from a peer we hold (or just
-    /// held) a session with, which means the peer restarted and is
-    /// reconnecting, possibly through an existing NAT hole. Rate-limited to one
-    /// asymmetric decryption per second per IP.
-    fn is_restart_intro(
+    /// Non-gateway: the plaintext of `packet_data` if it is a valid,
+    /// compatible intro from a peer we hold (or just held) a session with,
+    /// which means the peer restarted and is reconnecting, possibly through an
+    /// existing NAT hole. Rate-limited to one asymmetric decryption per second
+    /// per `IP:port`. A gateway decides this on its intro path instead (see
+    /// [`Self::gateway_restart_candidate`]).
+    fn restart_intro(
+        &mut self,
+        remote_addr: SocketAddr,
+        packet_data: &PacketData<UnknownEncryption>,
+    ) -> Option<Vec<u8>> {
+        if !packet_data.is_intro_packet() || self.connections.is_rate_limited(&remote_addr) {
+            return None;
+        }
+        self.connections.record_asym_attempt(remote_addr);
+        let plain = decrypt_intro(&self.this_peer_keypair.secret, packet_data.data())?;
+        intro_is_compatible(&plain).then_some(plain)
+    }
+
+    /// Gateway: whether an intro on an established session may go on to the
+    /// gateway intro path as a possible restart. Rate-limited to one per
+    /// second per `IP:port`; the intro path then applies the global bounds,
+    /// decrypts once, and ends the old session only if it admits the new
+    /// handshake.
+    fn gateway_restart_candidate(
         &mut self,
         remote_addr: SocketAddr,
         packet_data: &PacketData<UnknownEncryption>,
     ) -> bool {
-        if !packet_data.is_intro_packet() || self.connections.is_rate_limited(&remote_addr) {
+        if !packet_data.is_intro_packet()
+            || packet_data.size < GW_MIN_INTRO_LEN
+            || self.connections.is_rate_limited(&remote_addr)
+        {
             return false;
         }
         self.connections.record_asym_attempt(remote_addr);
-        match packet_data.try_decrypt_asym(&self.this_peer_keypair.secret) {
-            Ok(decrypted) => {
-                let decrypted_data = decrypted.data();
-                let proto_len = PROTOC_VERSION.len();
-                decrypted_data.len() >= proto_len + 16
-                    && decrypted_data[..proto_len]
-                        .try_into()
-                        .ok()
-                        .map(|remote_ver: [u8; 8]| {
-                            version_cmp::is_compatible(&PROTOC_VERSION, &remote_ver).is_ok()
-                        })
-                        .unwrap_or(false)
-            }
-            Err(_) => false,
-        }
+        true
     }
 
     /// Non-gateway: accept a restarted peer's intro with a server-side
     /// handshake (as a gateway would), so it can reconnect directly through an
     /// existing NAT hole without a full gateway re-bootstrap. Returns the
     /// handshake task for the caller to track.
-    #[allow(clippy::type_complexity)]
     fn accept_restarted_peer(
         &mut self,
-        packet_data: PacketData<UnknownEncryption>,
+        intro: Vec<u8>,
         remote_addr: SocketAddr,
-    ) -> Option<
-        tokio::task::JoinHandle<
-            Result<(RemoteConnection<S, T>, InboundRemoteConnection), (TransportError, SocketAddr)>,
-        >,
-    > {
-        let inbound_key_bytes = self.accepted_keys.next()?;
-        let (gw_ongoing_connection, packets_sender) =
-            self.gateway_connection(packet_data, remote_addr, inbound_key_bytes);
-        if !self
-            .connections
-            .start_gateway_handshake(remote_addr, packets_sender)
-        {
+    ) -> Option<GwHandshakeTask<S, T>> {
+        if !self.connections.can_start_gateway_handshake(&remote_addr) {
             return None;
         }
-        Some(GlobalExecutor::spawn(
+        let inbound_key_bytes = self.accepted_keys.next()?;
+        let (gw_ongoing_connection, packets_sender) =
+            self.gateway_connection(intro, remote_addr, inbound_key_bytes);
+        let task = GlobalExecutor::spawn(
             gw_ongoing_connection
                 .instrument(tracing::span!(tracing::Level::DEBUG, "reconnect_accept"))
                 .map_err(move |error| {
                     tracing::debug!(peer_addr = %remote_addr, error = %error, "Reconnect accept error");
                     (error, remote_addr)
                 }),
-        ))
+        );
+        let Some(seq) = self.connections.start_gateway_handshake(
+            remote_addr,
+            packets_sender,
+            Some(task.abort_handle()),
+        ) else {
+            task.abort();
+            return None;
+        };
+        Some(tag_gateway_task(task, seq))
     }
 
     /// Answer a legacy intro without a handshake (see `legacy_responder`).
@@ -3508,6 +3939,19 @@ impl<S: Socket, T: TimeSource> UdpPacketsListener<S, T> {
         }
     }
 
+    /// Count a gateway intro refusal or eviction, at the point it is decided.
+    fn count_gw_intro(&self, event: GwIntroEvent) {
+        let metrics = &super::TRANSPORT_METRICS;
+        match event {
+            GwIntroEvent::BucketDrop => metrics.record_gw_intro_bucket_drop(),
+            GwIntroEvent::DemotionDenied => metrics.record_gw_intro_demotion_denied(),
+            GwIntroEvent::Eviction => metrics.record_gw_handshake_eviction(),
+            GwIntroEvent::RampRefusal => metrics.record_gw_ramp_refusal(),
+        }
+        #[cfg(test)]
+        gw_intro_test_counts::add(self.this_addr, event);
+    }
+
     /// Count an intro packet dropped because nothing exists for its exact
     /// address (non-gateways only; telemetry). Bounded cost: a hash lookup
     /// and a range scan over this IP's entries, no allocation.
@@ -3528,9 +3972,11 @@ impl<S: Socket, T: TimeSource> UdpPacketsListener<S, T> {
             .unwrap_or(version_cmp::GATEWAY_ACK_VERSION_MIN_VERSION)
     }
 
+    /// `decrypted_intro_packet` is the intro's plaintext ([`decrypt_intro`]):
+    /// the X25519 work is done by the caller, under its rate limits.
     fn gateway_connection(
         &mut self,
-        remote_intro_packet: PacketData<UnknownEncryption>,
+        decrypted_intro_packet: Vec<u8>,
         remote_addr: SocketAddr,
         inbound_key_bytes: [u8; 16],
     ) -> (
@@ -3550,18 +3996,6 @@ impl<S: Socket, T: TimeSource> UdpPacketsListener<S, T> {
         let (inbound_from_remote, mut next_inbound) =
             mpsc::channel::<PacketData<UnknownEncryption>>(100);
         let f = async move {
-            let decrypted_intro_packet =
-                secret
-                    .decrypt(remote_intro_packet.data())
-                    .inspect_err(|err| {
-                        tracing::debug!(
-                            peer_addr = %remote_addr,
-                            error = %err,
-                            direction = "inbound",
-                            "Failed to decrypt intro packet"
-                        );
-                    })?;
-
             let protoc = decrypted_intro_packet
                 .get(..PROTOC_VERSION.len())
                 .ok_or_else(|| TransportError::ConnectionEstablishmentFailure {
@@ -4723,8 +5157,8 @@ impl HandshakeSendFailures {
 /// `is_transient`; that predicate is for established connections.
 ///
 /// Inbound (gateway) failures log at `info!`: an unauthenticated intro with a
-/// spoofed source address can trigger them, limited only by the per-IP intro
-/// rate limit, so they must not flood the warn level.
+/// spoofed source address can trigger them, limited only by the gateway's
+/// global intro decrypt rate, so they must not flood the warn level.
 fn handshake_send_failed(
     remote_addr: SocketAddr,
     direction: &'static str,
@@ -4938,9 +5372,10 @@ impl AcceptedKeys {
         }
     }
 
-    /// A remote can trigger a draw only with an intro that passes the per-IP
-    /// intro throttle (gateway path) or the restart-intro rate limit (restart
-    /// path), so the draw rate a remote controls is bounded by those.
+    /// A remote can trigger a draw only with an intro that decrypts under the
+    /// gateway's global decrypt bucket (gateway path) or passes the
+    /// restart-intro rate limit (non-gateway restart path), so the draw rate a
+    /// remote controls is bounded by those.
     fn next(&mut self) -> Option<[u8; 16]> {
         let stream = self
             .base
@@ -5239,6 +5674,14 @@ pub mod mock_transport {
         order: u64,
     }
 
+    #[cfg(test)]
+    impl MockDatagram {
+        /// The datagram's bytes.
+        pub(crate) fn data(&self) -> &[u8] {
+            &self.data
+        }
+    }
+
     /// Send order for sockets without a link model.
     static SEND_ORDER: AtomicU64 = AtomicU64::new(0);
 
@@ -5312,6 +5755,8 @@ pub mod mock_transport {
         /// `total-bandwidth-limit`: unpaced sends are charged to it and paced
         /// ones send what they took. `None` for most tests.
         pub(crate) egress: Option<crate::transport::egress_cap::EgressCap>,
+        /// Datagrams `recv_from` has returned (see [`Self::delivered`]).
+        delivered: AtomicU64,
     }
 
     /// A VirtualTime sleep kept across `recv_from` calls.
@@ -5362,6 +5807,7 @@ pub mod mock_transport {
                 egress: None,
                 pending_inbound: std::sync::Mutex::new(PendingInbound::default()),
                 registered,
+                delivered: AtomicU64::new(0),
             }
         }
 
@@ -5395,6 +5841,7 @@ pub mod mock_transport {
                 egress: None,
                 pending_inbound: std::sync::Mutex::new(PendingInbound::default()),
                 registered,
+                delivered: AtomicU64::new(0),
             }
         }
     }
@@ -5446,6 +5893,7 @@ pub mod mock_transport {
                             continue;
                         };
                         buf[..packet.len()].copy_from_slice(&packet[..]);
+                        self.delivered.fetch_add(1, Ordering::Relaxed);
                         return Ok((packet.len(), remote));
                     }
                     (None, _) => match inbound.recv().await {
@@ -5501,6 +5949,20 @@ pub mod mock_transport {
     }
 
     impl MockSocket {
+        /// Datagrams handed to this socket's reader so far. Once it equals
+        /// the number sent to the socket, the listener has read them all.
+        #[cfg(test)]
+        pub(crate) fn delivered(&self) -> u64 {
+            self.delivered.load(Ordering::Relaxed)
+        }
+
+        /// Datagrams this socket has sent, including those to addresses no
+        /// socket listens at.
+        #[cfg(test)]
+        pub(crate) fn sent(&self) -> usize {
+            self.num_packets_sent.load(Ordering::Relaxed)
+        }
+
         /// A send through the link or the channels, not charged to the cap.
         async fn send_unmetered(&self, buf: &[u8], target: SocketAddr) -> std::io::Result<usize> {
             if self.link.is_some() {
@@ -5799,6 +6261,69 @@ pub mod mock_transport {
             None,
         )
         .await
+    }
+
+    /// A gateway on `vt`, returned with its socket so a test can wait until
+    /// the listener has read every datagram sent to it
+    /// ([`MockSocket::delivered`]).
+    #[cfg(test)]
+    #[allow(clippy::type_complexity)]
+    pub(crate) async fn create_mock_gateway_on(
+        channels: Channels,
+        vt: crate::simulation::VirtualTime,
+    ) -> (
+        TransportPublicKey,
+        OutboundConnectionHandler<MockSocket, crate::simulation::VirtualTime>,
+        mpsc::Receiver<PeerConnection<MockSocket, crate::simulation::VirtualTime>>,
+        SocketAddr,
+        Arc<MockSocket>,
+    ) {
+        let keypair = TransportKeypair::new();
+        let public = keypair.public.clone();
+        let port = MOCK_PEER_PORT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let addr: SocketAddr = (Ipv4Addr::LOCALHOST, port).into();
+        let socket = Arc::new(
+            MockSocket::with_time_source(
+                PacketDropPolicy::ReceiveAll,
+                PacketDelayPolicy::NoDelay,
+                addr,
+                channels,
+                Some(vt.clone()),
+            )
+            .await,
+        );
+        let (handler, conns) = OutboundConnectionHandler::new_test_with_congestion_config(
+            addr,
+            socket.clone(),
+            keypair,
+            true,
+            None,
+            vt,
+            None,
+        )
+        .expect("failed to create gateway");
+        (public, handler, conns, addr, socket)
+    }
+
+    /// Deliver `data` to the socket at `to` as if sent from `from`, which
+    /// need not be a registered address (a spoofed source).
+    #[cfg(test)]
+    pub(crate) fn inject_datagram(
+        channels: &Channels,
+        to: SocketAddr,
+        from: SocketAddr,
+        data: &[u8],
+    ) {
+        channels
+            .get(&to)
+            .expect("a socket is listening at the target")
+            .send(MockDatagram {
+                from,
+                data: data.to_vec(),
+                available_at_nanos: 0,
+                order: SEND_ORDER.fetch_add(1, Ordering::Relaxed),
+            })
+            .expect("the socket is open");
     }
 
     /// A mock node, a gateway or not, at a caller-chosen `addr` with a
@@ -8973,15 +9498,21 @@ pub mod mock_transport {
                 )
             })
         }
+        // An intro-typed datagram from an unknown address, which a
+        // non-gateway counts as a stray intro once it has read it.
         let from: SocketAddr = (Ipv4Addr::new(127, 0, 0, 9), 47_302).into();
+        let mut datagram = vec![0u8; 64];
+        datagram[0] = crate::transport::crypto::PACKET_TYPE_INTRO;
         let script = transient(13_000)
-            .chain([RecvStep::Packet(from, vec![0u8; 64])])
+            .chain([RecvStep::Packet(from, datagram)])
             .chain(transient(7_000))
             .collect();
-        let (survived, handler) = run_scripted_listener(script).await;
+        let (survived, _handler) = run_scripted_listener(script).await;
         assert!(survived, "transient errors must never end the listener");
         assert!(
-            handler.expected_non_gateway.contains(&from.ip()),
+            !crate::transport::TRANSPORT_METRICS
+                .stray_intros_from(from)
+                .is_empty(),
             "the datagram in the middle of the run must have been handled"
         );
     }
@@ -10183,7 +10714,8 @@ pub mod mock_transport {
                 let mut keys = Vec::new();
                 let mut conns = Vec::new();
                 for _ in 0..2 {
-                    // The per-IP intro throttle runs on the gateway's clock.
+                    // Space the two joins as real reconnects are, on the
+                    // gateway's clock.
                     vt.advance(Duration::from_secs(2));
                     let mut joiner_key = [0u8; 16];
                     GlobalRng::fill_bytes(&mut joiner_key);
@@ -10280,7 +10812,8 @@ pub mod mock_transport {
                     payload.extend_from_slice(&joiner_key);
                     let mut accepted = None;
                     for _ in 0..20 {
-                        // The per-IP intro throttle runs on the peer's clock.
+                        // The restart-intro rate limit (one per second per
+                        // IP:port) runs on the peer's clock.
                         vt.advance(Duration::from_secs(2));
                         let intro = PacketData::<_, MAX_PACKET_SIZE>::encrypt_with_pubkey(
                             &payload, &peer_pub,
@@ -10494,7 +11027,6 @@ mod native_dial_unavailable_tests {
         let (send_queue, _rx) = mpsc::channel(1);
         let handler: OutboundConnectionHandler = OutboundConnectionHandler {
             send_queue,
-            expected_non_gateway: Default::default(),
             quic_availability: super::super::quic::QuicAvailabilityWatch::disabled(),
             upgrade_site: Default::default(),
             egress_cap: None,

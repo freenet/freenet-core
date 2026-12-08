@@ -170,9 +170,12 @@ Alice                                                Bob
 
 ### DoS Protection
 
-**Rate Limiting on Asymmetric Operations:**
-- Minimum 1 second between intro packet decryption attempts per source IP
-- Prevents crypto exhaustion attacks
+**Bounds on Asymmetric Operations (gateway intros):**
+- A global decrypt bucket, 400 per second with a burst of 100, before any X25519 decrypt
+- A sender group (IPv4 address, IPv6 /64) that caused 32 decrypts in 10 s is demoted: it may use the upper half of the bucket, and one token per second below it
+- During the restart ramp each sender group takes at most half of each window (at least one slot), demoted or not
+- At most 1024 pending handshakes; at the limit the oldest is evicted
+- Restart intros on an established session: at most one decrypt per second per IP:port
 - Expired entries cleaned up every 60 seconds
 
 **Purpose:** X25519 operations are more expensive than symmetric crypto, so rate limiting prevents attackers from overwhelming the node with handshake attempts.

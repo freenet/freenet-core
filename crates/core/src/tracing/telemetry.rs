@@ -3365,6 +3365,22 @@ fn event_kind_to_json(kind: &EventKind) -> serde_json::Value {
                 serde_json::json!(snapshot.inbound_queue_drops),
             );
             m.insert(
+                "gw_intro_bucket_drops".into(),
+                serde_json::json!(snapshot.gw_intro_bucket_drops),
+            );
+            m.insert(
+                "gw_intro_demotion_denials".into(),
+                serde_json::json!(snapshot.gw_intro_demotion_denials),
+            );
+            m.insert(
+                "gw_handshake_evictions".into(),
+                serde_json::json!(snapshot.gw_handshake_evictions),
+            );
+            m.insert(
+                "gw_ramp_refusals".into(),
+                serde_json::json!(snapshot.gw_ramp_refusals),
+            );
+            m.insert(
                 "upgrade_control_received".into(),
                 serde_json::json!(snapshot.upgrade_control_received),
             );
@@ -9488,6 +9504,26 @@ mod tests {
             assert_eq!(json[key], expected, "event-log value for {key}");
             assert_eq!(uploaded[key], expected, "upload_json value for {key}");
         }
+    }
+
+    /// The event-log JSON carries each gateway intro counter under its own
+    /// key (distinct values, so a swapped key is caught).
+    #[test]
+    fn transport_snapshot_json_carries_gateway_intro_counters() {
+        let snapshot = crate::transport::metrics::TransportSnapshot {
+            gw_intro_bucket_drops: 2,
+            gw_intro_demotion_denials: 3,
+            gw_handshake_evictions: 5,
+            gw_ramp_refusals: 7,
+            ..Default::default()
+        };
+        let json = event_kind_to_json(&super::super::EventKind::TransportSnapshot(Box::new(
+            snapshot,
+        )));
+        assert_eq!(json["gw_intro_bucket_drops"], 2);
+        assert_eq!(json["gw_intro_demotion_denials"], 3);
+        assert_eq!(json["gw_handshake_evictions"], 5);
+        assert_eq!(json["gw_ramp_refusals"], 7);
     }
 
     /// The event-log JSON carries the dropped-handshake-packet count.

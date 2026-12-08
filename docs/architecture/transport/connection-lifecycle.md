@@ -56,7 +56,7 @@ sequenceDiagram
 **Parameters:**
 - 10 attempts over ~3 seconds
 - Exponential backoff: 50ms → 300ms → 1s → 5s
-- Rate limiting: Max 1 intro packet per second per source IP (DoS protection)
+- Gateway intro bounds: see "Intro Packet Reception" below
 
 **Why Aggressive:** UDP is stateless, and NAT devices need to see outbound traffic before allowing inbound. Multiple rapid attempts increase probability of successful hole-punch.
 
@@ -80,13 +80,13 @@ sequenceDiagram
 
 **Gateway Behavior:**
 1. Check if packet type is intro (0x01)
-2. Per-IP rate limit: Enforce 1 second minimum between intro packets from same IP
+2. Decrypt bounds: a global decrypt bucket (400/s, burst 100) before any X25519 decrypt; a group (IPv4 address, IPv6 /64) that has caused 32 decrypts in 10 s is demoted, never refused (upper half of the bucket, plus one token per second below it); during the restart ramp each group takes at most half of each window; at most 1024 pending handshakes, evicting the oldest at the limit
 3. Global rate limit: Connection acceptance ramp-up after gateway restart (5/s for 30s, 20/s for 2min, then unlimited) — prevents thundering herd when all peers reconnect simultaneously (native QUIC admission has its own ramp; see `crates/core/src/transport/ramp.rs`)
 4. Decrypt intro packet with local static secret key
 5. Extract protocol version and remote's symmetric key
 6. Validate protocol version
 
-**Why Rate Limiting:** Intro packet decryption (X25519 operations) is expensive. Rate limiting prevents crypto exhaustion DoS attacks.
+**Why the bounds:** Intro packet decryption (X25519 operations) is expensive, so the gateway spends a fixed global budget on it that no single sender group can take most of.
 
 ### 2. Response and Key Exchange
 

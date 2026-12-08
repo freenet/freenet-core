@@ -2889,6 +2889,13 @@ impl<S: super::Socket, T: TimeSource> PeerConnection<S, T> {
         self.remote_conn.remote_addr
     }
 
+    /// Whether the listener has let go of this connection's inbound channel,
+    /// for tests that check a session was or was not ended.
+    #[cfg(test)]
+    pub(crate) fn inbound_closed(&self) -> bool {
+        self.remote_conn.inbound_packet_recv.is_closed()
+    }
+
     /// The per-connection `bandwidth-limit` this connection applies on every
     /// rate update, for tests that check the listener hands it on (#6047).
     #[cfg(test)]

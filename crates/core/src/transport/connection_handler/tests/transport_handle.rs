@@ -36,16 +36,14 @@ async fn listener_exit_maps_each_join_result() {
 }
 
 /// The handle wires each part to the UDP transport's own: outbound connect
-/// and expected-inbound registration write ONE expected-IP set, the acceptor
-/// reads the transport's inbound queue, and the liveness future resolves with
-/// what the listen task returned.
+/// queues on the transport's send queue, the acceptor reads the transport's
+/// inbound queue, and the liveness future resolves with what the listen task
+/// returned.
 #[tokio::test]
-async fn udp_handle_shares_one_expected_ip_set_and_reports_the_listener() {
-    let expected = Arc::new(crate::util::CompactDashSet::new());
-    let (send_queue, _queue) = mpsc::channel(1);
+async fn udp_handle_wires_the_transport_and_reports_the_listener() {
+    let (send_queue, mut queue) = mpsc::channel(1);
     let outbound = OutboundConnectionHandler::<MockSocket> {
         send_queue,
-        expected_non_gateway: expected.clone(),
         quic_availability: crate::transport::quic::QuicAvailabilityWatch::disabled(),
         upgrade_site: Default::default(),
         egress_cap: None,
@@ -67,16 +65,11 @@ async fn udp_handle_shares_one_expected_ip_set_and_reports_the_listener() {
     let TransportHandle {
         connector,
         mut acceptor,
-        expected_inbound,
         listener,
         quic_endpoint: _,
         quic_availability: _,
         egress_cap: _,
     } = udp_transport_handle(outbound, inbound, listen_task, None);
-
-    let inbound_addr: SocketAddr = "192.0.2.10:1000".parse().unwrap();
-    expected_inbound.expect_incoming(inbound_addr);
-    assert!(expected.contains(&inbound_addr.ip()), "expect_incoming");
 
     let outbound_addr: SocketAddr = "192.0.2.11:1000".parse().unwrap();
     let _pending = connector
@@ -86,7 +79,8 @@ async fn udp_handle_shares_one_expected_ip_set_and_reports_the_listener() {
             NatAttemptOrigin::RingPeerNoTransport,
         )
         .await;
-    assert!(expected.contains(&outbound_addr.ip()), "connect");
+    let (queued, _) = queue.try_recv().expect("connect queues a start");
+    assert_eq!(queued, outbound_addr, "connect");
 
     drop(inbound_tx);
     assert!(acceptor.next_connection().await.is_none());
@@ -123,7 +117,6 @@ async fn listener_outlives_a_dropped_connector_while_a_clone_remains() {
     let TransportHandle {
         connector,
         acceptor: _acceptor,
-        expected_inbound: _expected,
         mut listener,
         quic_endpoint: _,
         quic_availability: _,

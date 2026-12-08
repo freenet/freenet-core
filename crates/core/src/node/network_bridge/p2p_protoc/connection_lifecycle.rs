@@ -385,7 +385,7 @@ impl P2pConnManager {
 
     /// `NodeEvent::ExpectPeerConnection`: a connect op expects a connection
     /// from `addr` and is dialling it under `peer_key`. Registers the address
-    /// with the transport and, with the key, with the handshake driver, so a
+    /// and the key with the handshake driver, so a
     /// matched inbound connection is bound to the key the connect op dialled
     /// and promoted under it. The match is by address only, so that binding is
     /// a claim: it is held back while another connection holds the key, and
@@ -393,7 +393,6 @@ impl P2pConnManager {
     pub(super) fn handle_expect_peer_connection(
         addr: SocketAddr,
         peer_key: TransportPublicKey,
-        state: &EventListenerState,
         handshake_cmd_sender: &HandshakeCommandSender,
     ) {
         tracing::debug!(
@@ -402,7 +401,6 @@ impl P2pConnManager {
             phase = "connect",
             "Expecting peer connection - registering with handshake handler"
         );
-        state.expected_inbound.expect_incoming(addr);
         // Non-blocking (#4145): this runs on the event-loop task, so a
         // `.send().await` that back-pressures on the handshake command channel
         // (cap 128) would stall the loop. Dropping the ExpectInbound
@@ -1189,7 +1187,6 @@ impl P2pConnManager {
                 state
                     .udp_beside_native
                     .insert(peer_addr, vec![(tx, callback)]);
-                state.expected_inbound.expect_incoming(peer_addr);
                 let origin = dial_origin(origin, peer_addr, &self.gateways);
                 if !handshake_commands.try_send(HandshakeCommand::Connect {
                     peer: peer.clone(),
@@ -1259,8 +1256,6 @@ impl P2pConnManager {
                 // not this dial's.
                 if transport.is_native() {
                     state.native_pending.insert(peer_addr);
-                } else {
-                    state.expected_inbound.expect_incoming(peer_addr);
                 }
             }
         }

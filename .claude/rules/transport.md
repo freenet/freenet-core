@@ -220,11 +220,11 @@ Mechanism detail: docs/architecture/transport/rules-reference.md § Shadow deman
 
 ### WHEN establishing connections
 
-- Intro rate limit 1 packet/second per source IP; gateway ramp-up 5/s for 30s, 20/s for 2min, unlimited after, per path (native admission has its own ramp, see the native admission rules below).
+- Gateway intros from unknown addresses (`connection_handler.rs`, `GW_*` constants): shorter than a real intro dropped free; a global decrypt bucket (400/s, burst 100) before any X25519; a group (IPv4 address, IPv6 /64) that has caused 32 decrypts in 10 s is demoted, never refused: it takes a decrypt token only while the bucket is at least half full (and below that one per second); demotion does not touch the restart ramp, where every group takes at most half of each window (at least one slot); at most 1024 pending handshakes, where the limit evicts the oldest rather than refusing the new one (no per-group pending limit: a per-group eviction lands after the ack went out). A refused intro uses no ramp slot; a handshake result is matched to its handshake by `seq`. Restart intros on a gateway take the same path and end the old session only once admitted; an admitted handshake records the address's 1/s restart slot, so a late copy of the join intro goes to the new session. Gateway ramp-up 5/s for 30s, 20/s for 2min, unlimited after, per path (native admission has its own ramp, see the native admission rules below).
 - Send multiple intro packets (`NAT_TRAVERSAL_MAX_ATTEMPTS`, 3 s overall deadline), backoff 50ms->300ms->1s->5s; the first relay observes our address (`ObservedAddress`).
 - A failed intro `send_to` counts as a lost datagram, NOT an abort; one-shot acks fail via `SendFailed` (#5871). NEVER map a send error to `ChannelClosed`.
 - Hole-punch completion (`traverse_nat` RemoteInbound) only on a packet under this attempt's inbound session key; drop others (`handshake_unauthenticated_dropped`) WITHOUT sending.
-- Restart detection (all peers, not just gateways): an intro on an established connection is decrypted (1/sec per IP); if valid, tear down the stale session and accept a fresh handshake (#3671).
+- Restart detection (all peers, not just gateways): an intro on an established connection is decrypted (1/sec per IP:port); if valid, tear down the stale session and accept a fresh handshake (#3671). On a gateway the decrypt and the teardown go through the gateway intro bounds above.
 
 Mechanism detail: docs/architecture/transport/rules-reference.md § WHEN establishing connections
 

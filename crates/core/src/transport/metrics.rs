@@ -1154,6 +1154,14 @@ pub struct TransportMetrics {
     /// and packets dropped because the channel was full (reset each snapshot).
     inbound_queue_depth_hwm: AtomicU32,
     inbound_queue_drops: AtomicU64,
+    /// Gateway legacy intros dropped undecrypted because the global decrypt bucket was empty.
+    gw_intro_bucket_drops: AtomicU64,
+    /// Gateway legacy intros deferred because their sender group was demoted and the decrypt bucket was under half full.
+    gw_intro_demotion_denials: AtomicU64,
+    /// Pending gateway handshakes evicted to admit a newer one at the pending limit.
+    gw_handshake_evictions: AtomicU64,
+    /// Decrypted gateway legacy intros refused by the post-restart admission ramp.
+    gw_ramp_refusals: AtomicU64,
 
     /// QUIC upgrade control messages received (#5940 e1, reset each
     /// snapshot).
@@ -1841,6 +1849,10 @@ impl TransportMetrics {
             transfer_ack_time_max_ms: AtomicU64::new(0),
             inbound_queue_depth_hwm: AtomicU32::new(0),
             inbound_queue_drops: AtomicU64::new(0),
+            gw_intro_bucket_drops: AtomicU64::new(0),
+            gw_intro_demotion_denials: AtomicU64::new(0),
+            gw_handshake_evictions: AtomicU64::new(0),
+            gw_ramp_refusals: AtomicU64::new(0),
             upgrade_control_received: AtomicU64::new(0),
             cumulative_upgrade_control_received: AtomicU64::new(0),
             upgrade_decline_suppressed: AtomicU64::new(0),
@@ -2208,6 +2220,27 @@ impl TransportMetrics {
     /// channel was full.
     pub(crate) fn record_inbound_queue_drop(&self) {
         self.inbound_queue_drops.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Gateway legacy intros dropped undecrypted because the global decrypt bucket was empty.
+    pub(crate) fn record_gw_intro_bucket_drop(&self) {
+        self.gw_intro_bucket_drops.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Gateway legacy intros deferred because their sender group was demoted and the decrypt bucket was under half full.
+    pub(crate) fn record_gw_intro_demotion_denied(&self) {
+        self.gw_intro_demotion_denials
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Pending gateway handshakes evicted to admit a newer one at the pending limit.
+    pub(crate) fn record_gw_handshake_eviction(&self) {
+        self.gw_handshake_evictions.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Decrypted gateway legacy intros refused by the post-restart admission ramp.
+    pub(crate) fn record_gw_ramp_refusal(&self) {
+        self.gw_ramp_refusals.fetch_add(1, Ordering::Relaxed);
     }
 
     /// A QUIC upgrade control message arrived on an established connection
@@ -3588,6 +3621,10 @@ impl TransportMetrics {
             max_transfer_ack_time_ms: (acked > 0).then_some(ack_max),
             inbound_queue_depth_hwm: get32(&self.inbound_queue_depth_hwm),
             inbound_queue_drops: get64(&self.inbound_queue_drops),
+            gw_intro_bucket_drops: get64(&self.gw_intro_bucket_drops),
+            gw_intro_demotion_denials: get64(&self.gw_intro_demotion_denials),
+            gw_handshake_evictions: get64(&self.gw_handshake_evictions),
+            gw_ramp_refusals: get64(&self.gw_ramp_refusals),
             upgrade_control_received: get64(&self.upgrade_control_received),
             upgrade_decline_suppressed: get64(&self.upgrade_decline_suppressed),
             handshake_unauthenticated_dropped: get64(&self.handshake_unauthenticated_dropped),
@@ -4315,6 +4352,14 @@ pub struct TransportSnapshot {
     pub inbound_queue_depth_hwm: u32,
     /// Inbound packets the listener dropped because that channel was full.
     pub inbound_queue_drops: u64,
+    /// Gateway legacy intros dropped undecrypted because the global decrypt bucket was empty.
+    pub gw_intro_bucket_drops: u64,
+    /// Gateway legacy intros deferred because their sender group was demoted and the decrypt bucket was under half full.
+    pub gw_intro_demotion_denials: u64,
+    /// Pending gateway handshakes evicted to admit a newer one at the pending limit.
+    pub gw_handshake_evictions: u64,
+    /// Decrypted gateway legacy intros refused by the post-restart admission ramp.
+    pub gw_ramp_refusals: u64,
     /// QUIC upgrade control messages received (#5940 e1).
     pub upgrade_control_received: u64,
     /// `Decline` replies to upgrade offers held back by the per-connection gate.
@@ -4829,6 +4874,10 @@ impl TransportSnapshot {
             max_transfer_ack_time_ms,
             inbound_queue_depth_hwm,
             inbound_queue_drops,
+            gw_intro_bucket_drops,
+            gw_intro_demotion_denials,
+            gw_handshake_evictions,
+            gw_ramp_refusals,
             upgrade_control_received,
             upgrade_decline_suppressed,
             handshake_unauthenticated_dropped,
@@ -5020,6 +5069,10 @@ impl TransportSnapshot {
         self.max_transfer_ack_time_ms = max_transfer_ack_time_ms;
         self.inbound_queue_depth_hwm = inbound_queue_depth_hwm;
         self.inbound_queue_drops = inbound_queue_drops;
+        self.gw_intro_bucket_drops = gw_intro_bucket_drops;
+        self.gw_intro_demotion_denials = gw_intro_demotion_denials;
+        self.gw_handshake_evictions = gw_handshake_evictions;
+        self.gw_ramp_refusals = gw_ramp_refusals;
         self.upgrade_control_received = upgrade_control_received;
         self.upgrade_decline_suppressed = upgrade_decline_suppressed;
         self.handshake_unauthenticated_dropped = handshake_unauthenticated_dropped;
@@ -5257,6 +5310,14 @@ struct SnapshotExtras {
     pub inbound_queue_depth_hwm: u32,
     /// Inbound packets the listener dropped because that channel was full.
     pub inbound_queue_drops: u64,
+    /// Gateway legacy intros dropped undecrypted because the global decrypt bucket was empty.
+    pub gw_intro_bucket_drops: u64,
+    /// Gateway legacy intros deferred because their sender group was demoted and the decrypt bucket was under half full.
+    pub gw_intro_demotion_denials: u64,
+    /// Pending gateway handshakes evicted to admit a newer one at the pending limit.
+    pub gw_handshake_evictions: u64,
+    /// Decrypted gateway legacy intros refused by the post-restart admission ramp.
+    pub gw_ramp_refusals: u64,
     /// QUIC upgrade control messages received (#5940 e1).
     pub upgrade_control_received: u64,
     /// `Decline` replies to upgrade offers held back by the per-connection gate.
@@ -5587,6 +5648,10 @@ impl SnapshotExtras {
             || self.observed_addr_reports != 0
             || self.transfers_acked != 0
             || self.inbound_queue_drops != 0
+            || self.gw_intro_bucket_drops != 0
+            || self.gw_intro_demotion_denials != 0
+            || self.gw_handshake_evictions != 0
+            || self.gw_ramp_refusals != 0
             || self.upgrade_control_received != 0
             || self.upgrade_decline_suppressed != 0
             || self.handshake_unauthenticated_dropped != 0
@@ -6682,6 +6747,38 @@ mod tests {
         let snap = metrics.take_snapshot().expect("a drop is activity");
         assert_eq!(snap.inbound_queue_depth_hwm, 17);
         assert_eq!(snap.inbound_queue_drops, 1);
+    }
+
+    /// Each gateway intro counter reaches its own snapshot field and resets.
+    #[test]
+    fn gateway_intro_counters_reach_snapshot_and_reset() {
+        let metrics = TransportMetrics::new();
+        metrics.record_gw_intro_bucket_drop();
+        metrics.record_gw_intro_bucket_drop();
+        for _ in 0..3 {
+            metrics.record_gw_intro_demotion_denied();
+        }
+        for _ in 0..5 {
+            metrics.record_gw_handshake_eviction();
+        }
+        for _ in 0..7 {
+            metrics.record_gw_ramp_refusal();
+        }
+        let snap = metrics.take_snapshot().expect("the counters are activity");
+        assert_eq!(snap.gw_intro_bucket_drops, 2);
+        assert_eq!(snap.gw_intro_demotion_denials, 3);
+        assert_eq!(snap.gw_handshake_evictions, 5);
+        assert_eq!(snap.gw_ramp_refusals, 7);
+        let again = metrics.take_snapshot().unwrap_or_default();
+        assert_eq!(
+            (
+                again.gw_intro_bucket_drops,
+                again.gw_intro_demotion_denials,
+                again.gw_handshake_evictions,
+                again.gw_ramp_refusals
+            ),
+            (0, 0, 0, 0)
+        );
     }
 
     /// The QUIC-native connect counters reach the snapshot by kind and reset;
@@ -8504,6 +8601,10 @@ mod tests {
             "max_transfer_ack_time_ms",
             "inbound_queue_depth_hwm",
             "inbound_queue_drops",
+            "gw_intro_bucket_drops",
+            "gw_intro_demotion_denials",
+            "gw_handshake_evictions",
+            "gw_ramp_refusals",
             "upgrade_control_received",
             "upgrade_decline_suppressed",
             "handshake_unauthenticated_dropped",

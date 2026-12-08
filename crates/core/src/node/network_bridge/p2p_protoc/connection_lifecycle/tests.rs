@@ -12,7 +12,7 @@ use super::*;
 use crate::message::Transaction;
 use crate::operations::VisitedPeers;
 use crate::operations::connect::ConnectRequest;
-use crate::transport::{ExpectedInboundTracker, StreamId, TransportKeypair};
+use crate::transport::{StreamId, TransportKeypair};
 use freenet_stdlib::prelude::ContractInstanceId;
 
 /// A connection that never delivers anything and accepts every send.
@@ -232,7 +232,7 @@ impl Harness {
         Self {
             token: NEXT_HARNESS.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             mgr,
-            state: EventListenerState::new(Arc::new(ExpectedInboundTracker::empty_for_test())),
+            state: EventListenerState::new(),
             handshake: HandshakeCommandSender::for_test(handshake_tx),
             handshake_rx,
             _conn_events_rx: conn_events_rx,
@@ -1383,11 +1383,10 @@ impl DriverRig {
 
     /// The connect op expects the peer, through the event loop's handler,
     /// and the driver has processed the registration when this returns.
-    async fn expect_peer(&self, h: &Harness) {
+    async fn expect_peer(&self) {
         P2pConnManager::handle_expect_peer_connection(
             self.peer_addr,
             self.peer_key.clone(),
-            &h.state,
             &self.commands,
         );
         let (done, processed) = tokio::sync::oneshot::channel();
@@ -1481,7 +1480,7 @@ async fn expected_inbound_matched_by_the_handshake_driver_gets_the_peer_key() {
     let mut rig = DriverRig::new(&h).await;
     h.watch(&[rig.peer_addr]);
 
-    rig.expect_peer(&h).await;
+    rig.expect_peer().await;
     let dial = rig.peer_dials();
     assert_eq!(rig.handle_next_event(&mut h).await, "inbound");
     assert!(dial.await.expect("dial task"), "the peer's dial completes");
@@ -1551,7 +1550,7 @@ async fn expected_inbound_after_a_failed_dial_is_promoted_under_the_dialled_key(
         .remove(&peer_addr)
         .expect("the peer is on the mock network");
 
-    rig.expect_peer(&h).await;
+    rig.expect_peer().await;
     let mut result = rig.connect_peer(&mut h).await;
     assert_eq!(rig.handle_next_event(&mut h).await, "outbound_failed");
     assert!(
@@ -1614,7 +1613,7 @@ async fn expected_inbound_after_the_window_is_not_bound_to_the_key() {
     h.watch(&[rig.peer_addr]);
     let peer_addr = rig.peer_addr;
 
-    rig.expect_peer(&h).await;
+    rig.expect_peer().await;
     clock.advance_time(
         crate::node::network_bridge::handshake::EXPECTED_INBOUND_WINDOW + Duration::from_secs(1),
     );
@@ -1665,7 +1664,7 @@ async fn driver_matched_claim_held_by_a_dial_is_bound_when_the_dial_closes() {
     h.watch(&[peer_addr]);
 
     h.dial(dialled_at, &rig.peer_key).await;
-    rig.expect_peer(&h).await;
+    rig.expect_peer().await;
     let dial = rig.peer_dials();
     assert_eq!(rig.handle_next_event(&mut h).await, "inbound");
     assert!(dial.await.expect("dial task"), "the peer's dial completes");
@@ -1697,7 +1696,7 @@ async fn inbound_after_a_successful_dial_is_unexpected() {
 
     h.watch(&[peer_addr]);
 
-    rig.expect_peer(&h).await;
+    rig.expect_peer().await;
     let mut result = rig.connect_peer(&mut h).await;
     assert_eq!(rig.handle_next_event(&mut h).await, "outbound_established");
     assert!(matches!(result.try_recv(), Ok(Ok(_))), "the dial succeeded");
@@ -2426,11 +2425,10 @@ impl RestartRig {
 
     /// A connect op expects the remote's address under `key`; the driver has
     /// processed the registration when this returns.
-    async fn expect_remote(&self, h: &Harness, key: &TransportPublicKey) {
+    async fn expect_remote(&self, key: &TransportPublicKey) {
         P2pConnManager::handle_expect_peer_connection(
             self.remote_addr,
             key.clone(),
-            &h.state,
             &self.commands,
         );
         let (done, processed) = tokio::sync::oneshot::channel();
@@ -2510,7 +2508,7 @@ async fn restart_accept_with_a_live_expectation_binds_a_claim() {
 
     rig.dial_remote(&mut h, &remote_key).await;
     assert_eq!(bound_source(&h, remote_addr), Some(IdentitySource::Dialled));
-    rig.expect_remote(&h, &remote_key).await;
+    rig.expect_remote(&remote_key).await;
 
     let dial = rig.restart_remote(remote_keypair).await;
     assert_eq!(
@@ -2546,7 +2544,7 @@ async fn restart_accept_by_another_peer_is_closed_when_it_names_itself() {
     h.watch(&[remote_addr]);
 
     rig.dial_remote(&mut h, &first_key).await;
-    rig.expect_remote(&h, &first_key).await;
+    rig.expect_remote(&first_key).await;
 
     let other_keypair = TransportKeypair::new();
     let other_key = other_keypair.public().clone();
@@ -8462,44 +8460,32 @@ saturation_native_test! {
 }
 
 /// Today's production join path until gateways are marked native, over seeds
-/// 1 to 5 in one test, because its premise is over the set (120 s of wall
-/// time in the CI build; see `.config/nextest.toml` for its cap). Over UDP an
-/// eviction is silent, so evictions stay few: 6 to 8 per run and at most 1 of
-/// one joiner in the CI build, 6 to 15 and at most 2 in the other. The bounds
-/// per run (30 and 4) are twice the most seen in either build. Seeds 1 to 5
-/// joined in 100, 70, 85, 65 and 90 s, or 225, 220, 85, 100 and 90 s, inside
-/// [`join_time_budget`] (363 s for 24 joiners and a budget of 8), which bounds
-/// the join as on main: over UDP an eviction is silent, so #6626 does not
-/// apply.
+/// 1 to 5 in one test (120 s of wall time in the CI build; see
+/// `.config/nextest.toml` for its cap). Over UDP an eviction is silent, so
+/// evictions stay few. Before the gateway's per-group ramp cap, runs saw 6
+/// to 8 evictions and at most 1 of one joiner in the CI build, 6 to 15 and
+/// at most 2 in the other; the bounds per run (30 and 4) are twice the most
+/// seen then, and still hold. Before the cap, seeds 1 to 5 joined in 100,
+/// 70, 85, 65 and 90 s, or 225, 220, 85, 100 and 90 s, inside
+/// [`join_time_budget`] (363 s for 24 joiners and a budget of 8), which
+/// bounds the join as on main: over UDP an eviction is silent, so #6626 does
+/// not apply.
 ///
-/// Saturation does not always slow a UDP-joined ring: unsaturated, at
-/// max_connections 20, these seeds join in 60 to 70 s in both builds, because
-/// UDP gateway joins are slow anyway, and saturated seeds 2 and 4 joined in 70
-/// and 65 s in the CI build. So the premise is over the set: at least two
-/// seeds must take longer than 75 s. No unsaturated run does (70 s at most);
-/// in the CI build three saturated seeds do, the second slowest at 90 s, and
-/// in the other build all five. Join times move in 5 s steps, so this premise
-/// is one step from the unsaturated side and does not by itself tell a
-/// saturated run from an unsaturated one; what keeps a run from being
-/// vacuous is that every seed must evict (`evicted > 0`, checked per run).
+/// During the restart ramp the gateway caps each address group at half of
+/// each ramp window, so joiners behind one address are paced and saturation
+/// no longer shows as a slower join: with that cap all five seeds join in
+/// 70 s. The test does not assert a join time beyond the budget; what keeps
+/// a run from being vacuous is that every seed must evict (`evicted > 0`,
+/// checked per run).
 #[test]
 fn joiners_behind_one_address_recover_from_saturation_on_udp_gateway_joins() {
-    let joined = joiners_behind_one_address_recover_from_saturation(
+    joiners_behind_one_address_recover_from_saturation(
         "one-address-saturated-udp-gw",
         &[1, 2, 3, 4, 5],
         true,
         join_time_budget(24, 8),
         Some(30),
         4,
-    );
-    let slow = joined
-        .iter()
-        .filter(|t| **t > Duration::from_secs(75))
-        .count();
-    assert!(
-        slow >= 2,
-        "premise: at least two saturated runs form slower than 75 s (join times {joined:?}), \
-         or the seeds no longer reach the saturated shape"
     );
 }
 

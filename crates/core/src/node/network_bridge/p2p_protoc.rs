@@ -31,10 +31,10 @@ use crate::ring::Location;
 #[cfg(feature = "simulation_tests")]
 use crate::ring::PeerKey;
 use crate::transport::{
-    CongestionControlConfig, InboundExpectations, ListenerExit, OutboundConnector,
-    PeerConnectionApi, Socket, StreamId, StreamSendOutcome, TransportError, TransportHandle,
-    TransportKeypair, TransportPublicKey, UdpTransportConfig, UdpTransportSocket,
-    global_bandwidth::GlobalBandwidthManager, open_udp_transport,
+    CongestionControlConfig, ListenerExit, OutboundConnector, PeerConnectionApi, Socket, StreamId,
+    StreamSendOutcome, TransportError, TransportHandle, TransportKeypair, TransportPublicKey,
+    UdpTransportConfig, UdpTransportSocket, global_bandwidth::GlobalBandwidthManager,
+    open_udp_transport,
 };
 use crate::util::time_source::{DynTimeSource, InstantTimeSrc};
 use crate::{
@@ -1933,7 +1933,6 @@ impl P2pConnManager {
         let TransportHandle {
             connector,
             acceptor,
-            expected_inbound,
             listener: mut listener_liveness,
             quic_endpoint: transport_has_quic,
             quic_availability,
@@ -1955,7 +1954,7 @@ impl P2pConnManager {
             "Network listener opened - ready to receive connections"
         );
 
-        let mut state = EventListenerState::new(expected_inbound);
+        let mut state = EventListenerState::new();
         state.peer_backoff =
             PeerConnectionBackoff::with_optional_base(op_manager.connect_backoff_base);
 
@@ -3144,7 +3143,6 @@ impl P2pConnManager {
                                 P2pConnManager::handle_expect_peer_connection(
                                     addr,
                                     peer_key,
-                                    &state,
                                     &handshake_cmd_sender,
                                 );
                             }
@@ -3887,7 +3885,6 @@ async fn fail_awaiting_connection(
 type BesideUdpRequester = (Transaction, Box<dyn ConnectResultSender>);
 
 struct EventListenerState {
-    expected_inbound: Arc<dyn InboundExpectations>,
     pending_from_executor: HashSet<Transaction>,
     /// Maps transactions to the set of clients waiting for their results.
     /// Cleaned up via `TransactionTimedOut` and `TransactionCompleted` handlers.
@@ -3972,9 +3969,8 @@ impl ReplySources {
 }
 
 impl EventListenerState {
-    fn new(expected_inbound: Arc<dyn InboundExpectations>) -> Self {
+    fn new() -> Self {
         Self {
-            expected_inbound,
             pending_from_executor: HashSet::new(),
             tx_to_client: HashMap::new(),
             client_waiting_transaction: Vec::new(),
@@ -6767,12 +6763,10 @@ pub(crate) mod tests {
     fn event_listener_state_drop_records_remaining_pending_op_removes() {
         use crate::config::GlobalTestMetrics;
         use crate::message::Transaction;
-        use crate::transport::ExpectedInboundTracker;
 
         let removes_before = GlobalTestMetrics::pending_op_removes();
 
-        let mut state =
-            super::EventListenerState::new(Arc::new(ExpectedInboundTracker::empty_for_test()));
+        let mut state = super::EventListenerState::new();
         for _ in 0..3 {
             let (callback, _rx) = mpsc::channel(1);
             state
@@ -6816,12 +6810,9 @@ pub(crate) mod tests {
     #[test]
     fn event_listener_state_drop_empty_records_nothing() {
         use crate::config::GlobalTestMetrics;
-        use crate::transport::ExpectedInboundTracker;
 
         let removes_before = GlobalTestMetrics::pending_op_removes();
-        drop(super::EventListenerState::new(Arc::new(
-            ExpectedInboundTracker::empty_for_test(),
-        )));
+        drop(super::EventListenerState::new());
         assert_eq!(GlobalTestMetrics::pending_op_removes(), removes_before);
     }
 
@@ -8839,11 +8830,9 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn connect_command_drop_fails_callbacks_without_backoff() {
         use crate::dev_tool::Transaction;
-        use crate::transport::ExpectedInboundTracker;
         use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
-        let mut state =
-            super::EventListenerState::new(Arc::new(ExpectedInboundTracker::empty_for_test()));
+        let mut state = super::EventListenerState::new();
         let peer_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 45678);
         let tx = Transaction::new::<crate::operations::connect::ConnectMsg>();
 
@@ -9051,11 +9040,9 @@ pub(crate) mod tests {
         use super::dispatch::{
             install_pending_op_callback, record_request_target, waiter_for_message,
         };
-        use crate::transport::ExpectedInboundTracker;
         use std::net::SocketAddr;
 
-        let mut state =
-            super::EventListenerState::new(Arc::new(ExpectedInboundTracker::empty_for_test()));
+        let mut state = super::EventListenerState::new();
         let tx = crate::dev_tool::Transaction::new::<crate::operations::connect::ConnectMsg>();
         let (request, rejected) = connect_request_and_rejection(tx);
         let downstream: SocketAddr = "203.0.113.50:5001".parse().unwrap();
@@ -9113,11 +9100,9 @@ pub(crate) mod tests {
         use super::dispatch::{
             install_pending_op_callback, record_request_target, waiter_for_message,
         };
-        use crate::transport::ExpectedInboundTracker;
         use std::net::SocketAddr;
 
-        let mut state =
-            super::EventListenerState::new(Arc::new(ExpectedInboundTracker::empty_for_test()));
+        let mut state = super::EventListenerState::new();
         let tx = crate::dev_tool::Transaction::new::<crate::operations::connect::ConnectMsg>();
         let (request, rejected) = connect_request_and_rejection(tx);
         let first: SocketAddr = "203.0.113.51:5001".parse().unwrap();
@@ -9148,11 +9133,9 @@ pub(crate) mod tests {
         use super::dispatch::{
             install_pending_op_callback, record_request_target, sweep_reply_sources,
         };
-        use crate::transport::ExpectedInboundTracker;
         use std::net::SocketAddr;
 
-        let mut state =
-            super::EventListenerState::new(Arc::new(ExpectedInboundTracker::empty_for_test()));
+        let mut state = super::EventListenerState::new();
         let peer: SocketAddr = "203.0.113.52:5001".parse().unwrap();
         let now = Instant::now();
         let waiting = crate::dev_tool::Transaction::new::<crate::operations::connect::ConnectMsg>();
@@ -9271,11 +9254,9 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn op_execution_payload_must_not_clobber_live_waiter() {
         use crate::message::MessageStats; // for `msg.id()`
-        use crate::transport::ExpectedInboundTracker;
         use tokio::sync::mpsc::error::TryRecvError;
 
-        let mut state =
-            super::EventListenerState::new(Arc::new(ExpectedInboundTracker::empty_for_test()));
+        let mut state = super::EventListenerState::new();
         let tx = crate::dev_tool::Transaction::new::<crate::operations::put::PutMsg>();
 
         // Step 1: the originator's live waiter (send_and_await's callback).
@@ -9340,10 +9321,7 @@ pub(crate) mod tests {
     /// about the INCUMBENT, and none observes what became of the newcomer.
     #[tokio::test]
     async fn install_pending_op_callback_drops_a_refused_newcomer() {
-        use crate::transport::ExpectedInboundTracker;
-
-        let mut state =
-            super::EventListenerState::new(Arc::new(ExpectedInboundTracker::empty_for_test()));
+        let mut state = super::EventListenerState::new();
         let tx = crate::dev_tool::Transaction::new::<crate::operations::put::PutMsg>();
 
         // A live incumbent holds the slot.
@@ -9386,10 +9364,7 @@ pub(crate) mod tests {
     /// this pins the decision itself.
     #[tokio::test]
     async fn install_pending_op_callback_skips_a_closed_incoming_callback() {
-        use crate::transport::ExpectedInboundTracker;
-
-        let mut state =
-            super::EventListenerState::new(Arc::new(ExpectedInboundTracker::empty_for_test()));
+        let mut state = super::EventListenerState::new();
         let tx = crate::dev_tool::Transaction::new::<crate::operations::put::PutMsg>();
 
         let (sender, receiver) = mpsc::channel::<crate::node::WaiterReply>(1);
@@ -9420,10 +9395,7 @@ pub(crate) mod tests {
     /// live; this test is what fails it.
     #[tokio::test]
     async fn install_pending_op_callback_replaces_a_closed_incumbent() {
-        use crate::transport::ExpectedInboundTracker;
-
-        let mut state =
-            super::EventListenerState::new(Arc::new(ExpectedInboundTracker::empty_for_test()));
+        let mut state = super::EventListenerState::new();
         let tx = crate::dev_tool::Transaction::new::<crate::operations::put::PutMsg>();
 
         // A stale incumbent whose receiver is already gone.
@@ -9475,10 +9447,7 @@ pub(crate) mod tests {
     /// so the extracted function's branch coverage is legible on its own.
     #[tokio::test]
     async fn install_pending_op_callback_inserts_when_the_slot_is_empty() {
-        use crate::transport::ExpectedInboundTracker;
-
-        let mut state =
-            super::EventListenerState::new(Arc::new(ExpectedInboundTracker::empty_for_test()));
+        let mut state = super::EventListenerState::new();
         let tx = crate::dev_tool::Transaction::new::<crate::operations::put::PutMsg>();
 
         let (sender, _rx) = mpsc::channel::<crate::node::WaiterReply>(1);

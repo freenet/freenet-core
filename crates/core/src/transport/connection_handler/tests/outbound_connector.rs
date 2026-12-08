@@ -8,7 +8,6 @@ fn handler() -> (OutboundConnectionHandler<MockSocket>, Queue) {
     let (send_queue, queue) = mpsc::channel(1);
     let handler = OutboundConnectionHandler {
         send_queue,
-        expected_non_gateway: Arc::new(crate::util::CompactDashSet::new()),
         quic_availability: crate::transport::quic::QuicAvailabilityWatch::disabled(),
         upgrade_site: Default::default(),
         egress_cap: None,
@@ -25,10 +24,8 @@ fn remote() -> (TransportPublicKey, SocketAddr) {
     )
 }
 
-/// The first stage queues a start for exactly the key and address given,
-/// and registers the remote IP as expected (so the transport accepts the
-/// peer's handshake reply); the second stage passes the transport's error
-/// through unchanged.
+/// The first stage queues a start for exactly the key and address given;
+/// the second stage passes the transport's error through unchanged.
 #[tokio::test]
 async fn connect_queues_the_start_and_passes_the_transport_error_through() {
     let (handler, mut queue) = handler();
@@ -39,7 +36,6 @@ async fn connect_queues_the_start_and_passes_the_transport_error_through() {
         .connect(key.clone(), addr, NatAttemptOrigin::ConnectAcceptor)
         .await;
 
-    assert!(handler.expected_non_gateway.contains(&addr.ip()));
     let (
         queued_addr,
         ConnectionEvent::ConnectionStart {
