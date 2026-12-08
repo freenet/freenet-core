@@ -129,9 +129,10 @@ pub(crate) const SHRINK_PACE_DIVISOR: u64 = 32;
 /// shed promptly rather than approached asymptotically.
 pub(crate) const SHRINK_PACE_MIN_STEP_BYTES: u64 = 128 * 1024 * 1024;
 
-/// Free space on the data-dir mount below which a shrink is NOT paced (1 GiB),
-/// even a cap-driven one: with the disk this full, freeing space slowly could
-/// let it fill.
+/// Free space on the data-dir mount below which a cap-driven shrink is no
+/// longer paced at its usual rate (1 GiB): with the disk this full, freeing
+/// space slowly could let it fill, so it sheds what the disk is short of this
+/// floor, at least one pace step, per sweep ([`short_disk_state_budget`]).
 pub(crate) const SHRINK_PACE_MIN_FREE_DISK_BYTES: u64 = 1024 * 1024 * 1024;
 
 /// Room over the disk budget that pre-write admission allows while the data-dir

@@ -3586,9 +3586,10 @@ impl Config {
                 "config.toml holds max-hosting-disk = {} (32 GiB), written \
                  automatically by a release before config format {PRESENCE_CONFIG_FORMAT}, \
                  when 32 GiB was every node's default, so it is read as unset. This node \
-                 now uses at most {} bytes of disk for hosting (contract state, code and \
+                 now budgets {} bytes of disk for hosting (contract state, code and \
                  compile cache; the desktop default is {} bytes), and sheds any excess \
-                 gradually. To host more, pass \
+                 gradually. Space freed inside the contract database is reused before \
+                 the file grows again. To host more, pass \
                  --max-hosting-disk <bytes>, set MAX_HOSTING_DISK, or set \
                  max-hosting-disk in the file",
                 crate::ring::LEGACY_DEFAULT_MAX_HOSTING_DISK_BYTES,
