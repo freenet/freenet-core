@@ -1594,7 +1594,8 @@ const RELAY_RECV_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_
 ///
 /// 1. A `Rejected` is forwarded upstream after retries are exhausted,
 /// 2. The transaction TTL expires (`should_exit_for_ttl`),
-/// 3. The downstream peer disconnects,
+/// 3. The downstream peer disconnects after a `Response` has been forwarded
+///    upstream (or an earlier peer disconnects after a retry rebind),
 /// 4. Or the bypass receiver closes (executor shutdown).
 ///
 /// Returns immediately after spawning. All side effects publish from
@@ -1801,11 +1802,98 @@ async fn run_relay_connect(
     op_manager.release_pending_op_slot(incoming_tx).await;
 }
 
+/// Outcome of attempting to dispatch a forwarded CONNECT `Request` downstream.
+enum ForwardDispatch {
+    /// Dispatched to the downstream peer (carrying a new reply receiver when
+    /// `install_receiver` was true: first successful forward, or after a
+    /// closed/orphaned waiter was cleared).
+    Sent(Option<mpsc::Receiver<WaiterReply>>),
+    /// Could not be sent to this peer (no socket address, or a non-shutdown
+    /// dispatch failure). Treated like a downstream failure for that peer so
+    /// the relay immediately tries another hop, accepts locally, or notifies
+    /// upstream instead of leaving upstream waiting until TTL (#6697).
+    Unsent,
+}
+
+async fn dispatch_relay_forward(
+    op_manager: &OpManager,
+    incoming_tx: Transaction,
+    peer: &PeerKeyLocation,
+    request: ConnectRequest,
+    install_receiver: bool,
+    context: &'static str,
+) -> Result<ForwardDispatch, OpError> {
+    let Some(addr) = peer.socket_addr() else {
+        tracing::warn!(
+            tx = %incoming_tx,
+            next_peer = %peer.pub_key(),
+            context,
+            "CONNECT relay: next hop has no socket address; treating forward as unsent"
+        );
+        return Ok(ForwardDispatch::Unsent);
+    };
+
+    let mut ctx = op_manager.op_ctx(incoming_tx);
+    let msg = NetMessage::V1(NetMessageV1::Connect(ConnectMsg::Request {
+        id: incoming_tx,
+        payload: request,
+    }));
+
+    let result = if install_receiver {
+        let capacity = compute_reply_capacity(op_manager.ring.connection_manager.min_connections);
+        ctx.send_to_and_collect_replies(addr, msg, capacity)
+            .await
+            .map(Some)
+    } else {
+        ctx.send_fire_and_forget(addr, msg).await.map(|()| None)
+    };
+
+    match result {
+        Ok(rx) => Ok(ForwardDispatch::Sent(rx)),
+        Err(e) => {
+            if matches!(e, OpError::NotificationError) {
+                tracing::warn!(
+                    tx = %incoming_tx,
+                    target = %addr,
+                    context,
+                    "CONNECT relay: failed to dispatch downstream Request (op_execution channel closed)"
+                );
+                Err(e)
+            } else {
+                // Defensive: `OpCtx` send methods currently only return
+                // `OpError::NotificationError`, so this branch is only reached
+                // if a future per-peer dispatch error variant is introduced.
+                tracing::warn!(
+                    tx = %incoming_tx,
+                    target = %addr,
+                    error = %e,
+                    context,
+                    "CONNECT relay: failed to dispatch downstream Request; treating forward as unsent"
+                );
+                Ok(ForwardDispatch::Unsent)
+            }
+        }
+    }
+}
+
 async fn drive_relay_connect(
     op_manager: &Arc<OpManager>,
     incoming_tx: Transaction,
     payload: ConnectRequest,
     upstream_addr: SocketAddr,
+) -> Result<(), OpError> {
+    drive_relay_connect_with_env(op_manager, incoming_tx, payload, upstream_addr, |om| {
+        RelayEnv::new(om)
+    })
+    .await
+}
+
+async fn drive_relay_connect_with_env<'a, C: super::RelayContext + 'a>(
+    op_manager: &'a Arc<OpManager>,
+    incoming_tx: Transaction,
+    payload: ConnectRequest,
+    upstream_addr: SocketAddr,
+    make_env: impl Fn(&'a Arc<OpManager>) -> C,
 ) -> Result<(), OpError> {
     let desired_location = payload.desired_location;
 
@@ -1850,6 +1938,7 @@ async fn drive_relay_connect(
     // RwLock, matching legacy semantics at connect.rs:1545.
     let estimator = op_manager.connect_forward_estimator.read().clone();
 
+    let initial_pre_budget = (state.request.ttl, state.request.uphill_budget);
     // Initial Request handling. Admission RAII guard scope is held only
     // across the decision (handle_request + initial outbound emits) so
     // the slot count tracks "concurrent admissions" not "in-flight
@@ -1893,7 +1982,7 @@ async fn drive_relay_connect(
             .recent_relay_connect_requests
             .record(incoming_tx, op_manager.ring.time_source.now());
 
-        let env = RelayEnv::new(op_manager);
+        let env = make_env(op_manager);
         let now = Instant::now();
         state.handle_request(&env, &recency, &mut forward_attempts, &estimator, now)
     };
@@ -1953,43 +2042,27 @@ async fn drive_relay_connect(
     // The downstream waiter is registered via `send_to_and_collect_replies`
     // BEFORE the request hits the wire, so any inbound reply for this tx
     // lands in `receiver` once the bypass at node.rs forwards it.
-    let downstream_receiver = match initial_actions.forward {
+    //
+    // If a forward cannot be sent to this peer (no socket address, or a
+    // non-shutdown dispatch error), feed a synthetic `ConnectMsg::Rejected`
+    // into the loop below so the relay records the failure and immediately
+    // retries another hop, accepts locally, or sends `Rejected` upstream
+    // instead of exiting silently (#6697).
+    let mut pre_forward_budget = initial_actions.forward.as_ref().map(|_| initial_pre_budget);
+    let mut active_connect_failed: Option<SocketAddr> = None;
+    let mut synthetic_msg: Option<ConnectMsg> = None;
+    let mut downstream_receiver = match initial_actions.forward {
         Some((next, request)) => {
             recency.insert(next.clone(), Instant::now());
-            match next.socket_addr() {
-                Some(addr) => {
-                    let mut ctx = op_manager.op_ctx(incoming_tx);
-                    let capacity =
-                        compute_reply_capacity(op_manager.ring.connection_manager.min_connections);
-                    match ctx
-                        .send_to_and_collect_replies(
-                            addr,
-                            NetMessage::V1(NetMessageV1::Connect(ConnectMsg::Request {
-                                id: incoming_tx,
-                                payload: request,
-                            })),
-                            capacity,
-                        )
-                        .await
-                    {
-                        Ok(rx) => Some(rx),
-                        Err(e) => {
-                            tracing::warn!(
-                                tx = %incoming_tx,
-                                target = %addr,
-                                error = %e,
-                                "CONNECT relay: failed to dispatch downstream Request"
-                            );
-                            None
-                        }
-                    }
-                }
-                None => {
-                    tracing::warn!(
-                        tx = %incoming_tx,
-                        next_peer = %next.pub_key(),
-                        "CONNECT relay: next hop has no socket address; skipping forward"
-                    );
+            match dispatch_relay_forward(op_manager, incoming_tx, &next, request, true, "initial")
+                .await?
+            {
+                ForwardDispatch::Sent(rx) => rx,
+                ForwardDispatch::Unsent => {
+                    synthetic_msg = Some(ConnectMsg::Rejected {
+                        id: incoming_tx,
+                        desired_location,
+                    });
                     None
                 }
             }
@@ -2054,14 +2127,14 @@ async fn drive_relay_connect(
         return Ok(());
     }
 
-    // No downstream waiter installed (forward target had no socket
-    // address, or no forward branch was selected and no accept either).
+    // No downstream waiter installed and no unsent forward to retry.
     // The driver has nothing more to do.
-    let Some(mut receiver) = downstream_receiver else {
+    if downstream_receiver.is_none() && synthetic_msg.is_none() {
         return Ok(());
-    };
+    }
 
-    // Drain re-entry replies until terminal-or-TTL.
+    // Drain re-entry replies (and any synthetic retry from an unsent or
+    // disconnected forward) until terminal-or-TTL.
     loop {
         if should_exit_for_ttl(&incoming_tx) {
             tracing::debug!(
@@ -2072,31 +2145,73 @@ async fn drive_relay_connect(
             return Ok(());
         }
 
-        let msg = match tokio::time::timeout(RELAY_RECV_POLL_INTERVAL, receiver.recv()).await {
-            Ok(Some(WaiterReply::Reply(msg))) => msg,
-            Ok(Some(WaiterReply::PeerDisconnected { peer })) => {
-                // Downstream peer pruned mid-flight (#4313); no further
-                // re-entry replies will arrive. End the relay driver.
-                tracing::debug!(
-                    tx = %incoming_tx,
-                    %peer,
-                    "CONNECT relay: downstream peer disconnected; exiting"
-                );
+        let (connect_msg, is_synthetic_retry) = if let Some(synthetic) = synthetic_msg.take() {
+            (synthetic, true)
+        } else {
+            let Some(receiver) = downstream_receiver.as_mut() else {
                 return Ok(());
-            }
-            Ok(None) => return Ok(()),
-            Err(_) => continue,
-        };
-
-        let connect_msg = match msg {
-            NetMessage::V1(NetMessageV1::Connect(c)) => c,
-            other => {
-                tracing::warn!(
-                    tx = %incoming_tx,
-                    "CONNECT relay: unexpected message kind: {:?}",
-                    other
-                );
-                continue;
+            };
+            match tokio::time::timeout(RELAY_RECV_POLL_INTERVAL, receiver.recv()).await {
+                Ok(Some(WaiterReply::Reply(msg))) => match msg {
+                    NetMessage::V1(NetMessageV1::Connect(c)) => (c, false),
+                    other => {
+                        tracing::warn!(
+                            tx = %incoming_tx,
+                            "CONNECT relay: unexpected message kind: {:?}",
+                            other
+                        );
+                        continue;
+                    }
+                },
+                Ok(Some(WaiterReply::PeerDisconnected { peer })) => {
+                    let matches_current = state
+                        .forwarded_to
+                        .as_ref()
+                        .and_then(|fwd| fwd.socket_addr())
+                        == Some(peer);
+                    if !state.response_forwarded && matches_current {
+                        // The downstream peer we forwarded to disconnected or
+                        // could not be resolved by OutboundMessageWithTarget
+                        // (orphaning this waiter). Clear the closed receiver so
+                        // a retry installs a fresh waiter, and retry on the
+                        // active path (ConnectFailed if re-routing a failed
+                        // acceptor, otherwise Rejected) (#6697).
+                        tracing::debug!(
+                            tx = %incoming_tx,
+                            %peer,
+                            active_connect_failed = ?active_connect_failed,
+                            "CONNECT relay: downstream peer disconnected before response; retrying"
+                        );
+                        downstream_receiver = None;
+                        let reentry = match active_connect_failed {
+                            Some(failed_acceptor_addr) => ConnectMsg::ConnectFailed {
+                                id: incoming_tx,
+                                failed_acceptor_addr,
+                            },
+                            None => ConnectMsg::Rejected {
+                                id: incoming_tx,
+                                desired_location,
+                            },
+                        };
+                        (reentry, true)
+                    } else {
+                        // Either a Response was already forwarded upstream or
+                        // the disconnect came from an earlier peer after a
+                        // retry rebind (the waiter slot is already removed by
+                        // orphan_transaction, so this driver cannot await
+                        // further replies) (#4313).
+                        tracing::debug!(
+                            tx = %incoming_tx,
+                            %peer,
+                            response_forwarded = state.response_forwarded,
+                            matches_current,
+                            "CONNECT relay: downstream peer disconnected; exiting"
+                        );
+                        return Ok(());
+                    }
+                }
+                Ok(None) => return Ok(()),
+                Err(_) => continue,
             }
         };
 
@@ -2130,6 +2245,8 @@ async fn drive_relay_connect(
                 .await?;
                 state.response_forwarded = true;
                 relayed_acceptors.relayed(relayed_acceptor);
+                pre_forward_budget = None;
+                active_connect_failed = None;
                 // Stay in the loop so a subsequent `ConnectFailed` can
                 // be re-routed downstream (legacy semantic). The driver
                 // exits naturally on TTL or channel closure.
@@ -2141,6 +2258,19 @@ async fn drive_relay_connect(
                 // Mirror connect.rs:2002-2114. Record forward failure;
                 // re-run handle_request for retry (different peer and/or
                 // accept locally, or forward Rejected upstream).
+                active_connect_failed = None;
+                if is_synthetic_retry {
+                    // Restore hop/uphill budget consumed by `handle_request` /
+                    // `forward_to_peer` on an unsent forward or pre-response
+                    // downstream disconnect (still bounded by
+                    // `MAX_RELAY_REJECT_RETRIES`).
+                    if let Some((ttl, uphill_budget)) = pre_forward_budget.take() {
+                        state.request.ttl = ttl;
+                        state.request.uphill_budget = uphill_budget;
+                    }
+                } else {
+                    pre_forward_budget = None;
+                }
                 let failed_peer = state.forwarded_to.take();
                 state.forwarded_at = None;
                 if let Some(ref fwd) = failed_peer {
@@ -2153,8 +2283,9 @@ async fn drive_relay_connect(
                 state.record_downstream_rejected();
 
                 let now = Instant::now();
-                let env = RelayEnv::new(op_manager);
+                let env = make_env(op_manager);
                 let estimator = op_manager.connect_forward_estimator.read().clone();
+                let retry_pre_budget = (state.request.ttl, state.request.uphill_budget);
                 let retry =
                     state.handle_request(&env, &recency, &mut forward_attempts, &estimator, now);
 
@@ -2162,6 +2293,7 @@ async fn drive_relay_connect(
                 let retry_accepted = retry.accept.is_some();
 
                 if let Some((peer, forward_req)) = retry.forward {
+                    pre_forward_budget = Some(retry_pre_budget);
                     recency.insert(peer.clone(), now);
                     tracing::debug!(
                         tx = %incoming_tx,
@@ -2169,16 +2301,36 @@ async fn drive_relay_connect(
                         retry_peer = %peer.pub_key(),
                         "CONNECT relay: retrying with different uphill peer after rejection"
                     );
-                    if let Some(addr) = peer.socket_addr() {
-                        let mut ctx = op_manager.op_ctx(incoming_tx);
-                        ctx.send_fire_and_forget(
-                            addr,
-                            NetMessage::V1(NetMessageV1::Connect(ConnectMsg::Request {
+                    // If the previous hop's disconnect already closed and
+                    // removed our pending waiter behind the `Rejected` reply,
+                    // clear `downstream_receiver` so the retry installs a fresh
+                    // waiter, `live_tx_tracker` entry, and reply source.
+                    if downstream_receiver
+                        .as_ref()
+                        .is_some_and(tokio::sync::mpsc::Receiver::is_closed)
+                    {
+                        downstream_receiver = None;
+                    }
+                    match dispatch_relay_forward(
+                        op_manager,
+                        incoming_tx,
+                        &peer,
+                        forward_req,
+                        downstream_receiver.is_none(),
+                        "rejected_retry",
+                    )
+                    .await?
+                    {
+                        ForwardDispatch::Sent(Some(rx)) => {
+                            downstream_receiver = Some(rx);
+                        }
+                        ForwardDispatch::Sent(None) => {}
+                        ForwardDispatch::Unsent => {
+                            synthetic_msg = Some(ConnectMsg::Rejected {
                                 id: incoming_tx,
-                                payload: forward_req,
-                            })),
-                        )
-                        .await?;
+                                desired_location: dl,
+                            });
+                        }
                     }
                 }
                 if let Some(accept) = retry.accept {
@@ -2290,84 +2442,111 @@ async fn drive_relay_connect(
                 //       (mark failed acceptor visited, retry forward and/or
                 //       accept locally, or propagate ConnectFailed upstream).
                 let now = Instant::now();
-                // #6247: the first hop reaches the joiner directly, so once
-                // enough acceptors have failed to reach the joiner (counted
-                // across its transactions) it takes the joiner itself when it
-                // has room, instead of only re-routing until its budget runs
-                // out. Re-routing below continues either way.
-                let backed = relayed_acceptors.take_backing(failed_acceptor_addr);
-                let unreachable_accept =
-                    state.accept_unreachable_joiner(&RelayEnv::new(op_manager), backed);
-                if let Some(accept) = unreachable_accept {
-                    tracing::info!(
-                        tx = %incoming_tx,
-                        failed_acceptor = %failed_acceptor_addr,
-                        "CONNECT relay: accepting unreachable joiner locally at first hop"
-                    );
-                    if let Some(event) = NetEventLog::connect_response_sent(
-                        &incoming_tx,
-                        &op_manager.ring,
-                        accept.response.acceptor.clone(),
-                        accept.joiner.clone(),
-                    ) {
-                        op_manager.ring.register_events(Either::Left(event)).await;
+                active_connect_failed = Some(failed_acceptor_addr);
+                if !is_synthetic_retry {
+                    // #6247: the first hop reaches the joiner directly, so once
+                    // enough acceptors have failed to reach the joiner (counted
+                    // across its transactions) it takes the joiner itself when
+                    // it has room, instead of only re-routing until its budget
+                    // runs out. Re-routing below continues either way. Gated on
+                    // `!is_synthetic_retry` so an unsent/disconnected re-route
+                    // hop cannot consume a second backing entry or double-count
+                    // the same `failed_acceptor_addr`.
+                    let backed = relayed_acceptors.take_backing(failed_acceptor_addr);
+                    let unreachable_accept =
+                        state.accept_unreachable_joiner(&RelayEnv::new(op_manager), backed);
+                    if let Some(accept) = unreachable_accept {
+                        tracing::info!(
+                            tx = %incoming_tx,
+                            failed_acceptor = %failed_acceptor_addr,
+                            "CONNECT relay: accepting unreachable joiner locally at first hop"
+                        );
+                        if let Some(event) = NetEventLog::connect_response_sent(
+                            &incoming_tx,
+                            &op_manager.ring,
+                            accept.response.acceptor.clone(),
+                            accept.joiner.clone(),
+                        ) {
+                            op_manager.ring.register_events(Either::Left(event)).await;
+                        }
+                        let joiner_addr = accept.joiner.socket_addr();
+                        dispatch_expect_connection_from(
+                            op_manager,
+                            incoming_tx,
+                            accept.joiner,
+                            accept.response.native_decision,
+                            accept.native_arm,
+                            accept.native_admission,
+                        )
+                        .await?;
+                        trace_accept(upstream_addr, &accept.response, joiner_addr, true);
+                        let mut ctx = op_manager.op_ctx(incoming_tx);
+                        ctx.send_fire_and_forget(
+                            upstream_addr,
+                            NetMessage::V1(NetMessageV1::Connect(ConnectMsg::Response {
+                                id: incoming_tx,
+                                payload: accept.response,
+                            })),
+                        )
+                        .await?;
                     }
-                    let joiner_addr = accept.joiner.socket_addr();
-                    dispatch_expect_connection_from(
-                        op_manager,
-                        incoming_tx,
-                        accept.joiner,
-                        accept.response.native_decision,
-                        accept.native_arm,
-                        accept.native_admission,
-                    )
-                    .await?;
-                    trace_accept(upstream_addr, &accept.response, joiner_addr, true);
-                    let mut ctx = op_manager.op_ctx(incoming_tx);
-                    ctx.send_fire_and_forget(
-                        upstream_addr,
-                        NetMessage::V1(NetMessageV1::Connect(ConnectMsg::Response {
-                            id: incoming_tx,
-                            payload: accept.response,
-                        })),
-                    )
-                    .await?;
                 }
-                if state.response_forwarded {
-                    if let Some(ref fwd) = state.forwarded_to {
-                        if let Some(fwd_addr) = fwd.socket_addr() {
-                            op_manager.ring.connection_manager.record_acceptor_outcome(
-                                failed_acceptor_addr,
-                                false,
-                                now,
-                            );
-                            tracing::debug!(
-                                tx = %incoming_tx,
-                                forwarded_to_addr = %fwd_addr,
-                                failed_acceptor = %failed_acceptor_addr,
-                                "CONNECT relay: forwarding ConnectFailed downstream"
-                            );
-                            let mut ctx = op_manager.op_ctx(incoming_tx);
-                            ctx.send_fire_and_forget(
-                                fwd_addr,
-                                NetMessage::V1(NetMessageV1::Connect(ConnectMsg::ConnectFailed {
-                                    id: incoming_tx,
+                if !is_synthetic_retry
+                    && !downstream_receiver
+                        .as_ref()
+                        .is_some_and(tokio::sync::mpsc::Receiver::is_closed)
+                {
+                    if state.response_forwarded {
+                        if let Some(ref fwd) = state.forwarded_to {
+                            if let Some(fwd_addr) = fwd.socket_addr() {
+                                op_manager.ring.connection_manager.record_acceptor_outcome(
                                     failed_acceptor_addr,
-                                })),
-                            )
-                            .await?;
-                            state.response_forwarded = false;
-                            continue;
+                                    false,
+                                    now,
+                                );
+                                tracing::debug!(
+                                    tx = %incoming_tx,
+                                    forwarded_to_addr = %fwd_addr,
+                                    failed_acceptor = %failed_acceptor_addr,
+                                    "CONNECT relay: forwarding ConnectFailed downstream"
+                                );
+                                let mut ctx = op_manager.op_ctx(incoming_tx);
+                                ctx.send_fire_and_forget(
+                                    fwd_addr,
+                                    NetMessage::V1(NetMessageV1::Connect(
+                                        ConnectMsg::ConnectFailed {
+                                            id: incoming_tx,
+                                            failed_acceptor_addr,
+                                        },
+                                    )),
+                                )
+                                .await?;
+                                state.response_forwarded = false;
+                                pre_forward_budget = None;
+                                continue;
+                            }
                         }
                     }
                 }
 
+                if is_synthetic_retry {
+                    // Restore hop/uphill budget consumed by `handle_request` /
+                    // `forward_to_peer` on an unsent forward or pre-response
+                    // downstream disconnect (still bounded by
+                    // `MAX_RELAY_CONNECT_FAILED_RETRIES`).
+                    if let Some((ttl, uphill_budget)) = pre_forward_budget.take() {
+                        state.request.ttl = ttl;
+                        state.request.uphill_budget = uphill_budget;
+                    }
+                } else {
+                    pre_forward_budget = None;
+                    op_manager.ring.connection_manager.record_acceptor_outcome(
+                        failed_acceptor_addr,
+                        false,
+                        now,
+                    );
+                }
                 let failed_peer = state.forwarded_to.clone();
-                op_manager.ring.connection_manager.record_acceptor_outcome(
-                    failed_acceptor_addr,
-                    false,
-                    now,
-                );
                 if let Some(ref fwd) = failed_peer {
                     op_manager.connect_forward_estimator.write().record(
                         fwd,
@@ -2383,8 +2562,9 @@ async fn drive_relay_connect(
                 state.response_forwarded = false;
                 state.record_connect_failed();
 
-                let env = RelayEnv::new(op_manager);
+                let env = make_env(op_manager);
                 let estimator = op_manager.connect_forward_estimator.read().clone();
+                let retry_pre_budget = (state.request.ttl, state.request.uphill_budget);
                 let retry =
                     state.handle_request(&env, &recency, &mut forward_attempts, &estimator, now);
 
@@ -2392,6 +2572,7 @@ async fn drive_relay_connect(
                 let retry_accepted = retry.accept.is_some();
 
                 if let Some((peer, forward_req)) = retry.forward {
+                    pre_forward_budget = Some(retry_pre_budget);
                     recency.insert(peer.clone(), now);
                     tracing::debug!(
                         tx = %incoming_tx,
@@ -2399,16 +2580,35 @@ async fn drive_relay_connect(
                         retry_peer = %peer.pub_key(),
                         "CONNECT relay: re-routing to different peer after ConnectFailed"
                     );
-                    if let Some(addr) = peer.socket_addr() {
-                        let mut ctx = op_manager.op_ctx(incoming_tx);
-                        ctx.send_fire_and_forget(
-                            addr,
-                            NetMessage::V1(NetMessageV1::Connect(ConnectMsg::Request {
+                    if downstream_receiver
+                        .as_ref()
+                        .is_some_and(tokio::sync::mpsc::Receiver::is_closed)
+                    {
+                        downstream_receiver = None;
+                    }
+                    match dispatch_relay_forward(
+                        op_manager,
+                        incoming_tx,
+                        &peer,
+                        forward_req,
+                        downstream_receiver.is_none(),
+                        "connect_failed_retry",
+                    )
+                    .await?
+                    {
+                        ForwardDispatch::Sent(Some(rx)) => {
+                            downstream_receiver = Some(rx);
+                        }
+                        ForwardDispatch::Sent(None) => {}
+                        ForwardDispatch::Unsent => {
+                            // Stay on the ConnectFailed path so retry caps,
+                            // `failed_acceptor_addr` propagation, and #5335
+                            // telemetry invariants are preserved (#6697).
+                            synthetic_msg = Some(ConnectMsg::ConnectFailed {
                                 id: incoming_tx,
-                                payload: forward_req,
-                            })),
-                        )
-                        .await?;
+                                failed_acceptor_addr,
+                            });
+                        }
                     }
                 }
                 if let Some(accept) = retry.accept {
@@ -2446,6 +2646,9 @@ async fn drive_relay_connect(
                         })),
                     )
                     .await?;
+                }
+                if !retry_forwarded {
+                    active_connect_failed = None;
                 }
                 if !retry_forwarded && !retry_accepted {
                     // KNOWN GAP (#5335): `retry.rejected` may carry a specific
@@ -2713,13 +2916,21 @@ mod tests {
     #[test]
     fn drive_relay_connect_handles_all_reentry_variants() {
         const SOURCE: &str = include_str!("op_ctx_task.rs");
-        let fn_start = SOURCE
+        let wrapper_start = SOURCE
             .find("async fn drive_relay_connect(")
             .expect("drive_relay_connect not found");
+        let fn_start = SOURCE
+            .find("async fn drive_relay_connect_with_env<")
+            .expect("drive_relay_connect_with_env not found");
+        let wrapper = &SOURCE[wrapper_start..fn_start];
+        assert!(
+            wrapper.contains("drive_relay_connect_with_env("),
+            "drive_relay_connect must delegate to drive_relay_connect_with_env"
+        );
         // Window ends at `should_exit_for_ttl` definition.
         let fn_end = SOURCE[fn_start..]
             .find("/// Decide whether the driver loop should exit")
-            .expect("drive_relay_connect has no successor function — guard outdated")
+            .expect("drive_relay_connect_with_env has no successor function — guard outdated")
             + fn_start;
         let body = &SOURCE[fn_start..fn_end];
 
@@ -2754,9 +2965,13 @@ mod tests {
     fn relay_driver_admission_guard_scoped_to_initial_actions() {
         const SOURCE: &str = include_str!("op_ctx_task.rs");
         let fn_start = SOURCE
-            .find("async fn drive_relay_connect(")
-            .expect("drive_relay_connect not found");
-        let body = &SOURCE[fn_start..];
+            .find("async fn drive_relay_connect_with_env<")
+            .expect("drive_relay_connect_with_env not found");
+        let fn_end = SOURCE[fn_start..]
+            .find("/// Decide whether the driver loop should exit")
+            .expect("drive_relay_connect_with_env has no successor function")
+            + fn_start;
+        let body = &SOURCE[fn_start..fn_end];
 
         let guard_decl_pos = body
             .find("let _admission = match op_manager.ring.connection_manager.try_admit_connect()")
@@ -7253,5 +7468,2133 @@ mod driver_timing_tests {
             !op_manager.active_relay_connect_txs.contains_key(&tx),
             "driver must exit after reply channel closes"
         );
+    }
+
+    /// Test wrapper around `RelayEnv` that injects addressless `PeerKeyLocation`
+    /// candidates into `select_next_hop` so `#6697` tests deterministically
+    /// exercise the `ForwardDispatch::Unsent` path even though production
+    /// `ConnectionManager::routing_candidates` already filters `None` addresses.
+    struct AddresslessRelayEnv<'a> {
+        inner: super::RelayEnv<'a>,
+        addressless_next_hops: Vec<PeerKeyLocation>,
+        prefer_inner_first: bool,
+        addressless_selected: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl super::super::RelayContext for AddresslessRelayEnv<'_> {
+        fn self_location(&self) -> &PeerKeyLocation {
+            self.inner.self_location()
+        }
+
+        fn should_accept(&self, joiner: &crate::ring::KnownPeerKeyLocation) -> bool {
+            self.inner.should_accept(joiner)
+        }
+
+        fn should_accept_unreachable_joiner(
+            &self,
+            joiner: &crate::ring::KnownPeerKeyLocation,
+        ) -> bool {
+            self.inner.should_accept_unreachable_joiner(joiner)
+        }
+
+        fn record_unreachable_joiner_report(&self, joiner_addr: SocketAddr) -> u32 {
+            self.inner.record_unreachable_joiner_report(joiner_addr)
+        }
+
+        fn select_next_hop(
+            &self,
+            desired_location: Location,
+            visited: &crate::operations::VisitedPeers,
+            scope: &super::super::ScopeFilter,
+            recency: &std::collections::HashMap<PeerKeyLocation, tokio::time::Instant>,
+            estimator: &super::super::ConnectForwardEstimator,
+        ) -> Option<PeerKeyLocation> {
+            if self.prefer_inner_first {
+                if let Some(peer) =
+                    self.inner
+                        .select_next_hop(desired_location, visited, scope, recency, estimator)
+                {
+                    return Some(peer);
+                }
+            }
+            for cand in &self.addressless_next_hops {
+                if !recency.contains_key(cand) {
+                    self.addressless_selected
+                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    return Some(cand.clone());
+                }
+            }
+            if !self.prefer_inner_first {
+                self.inner
+                    .select_next_hop(desired_location, visited, scope, recency, estimator)
+            } else {
+                None
+            }
+        }
+
+        fn select_uphill_hop(
+            &self,
+            desired_location: Location,
+            visited: &crate::operations::VisitedPeers,
+            scope: &super::super::ScopeFilter,
+            recency: &std::collections::HashMap<PeerKeyLocation, tokio::time::Instant>,
+        ) -> Option<PeerKeyLocation> {
+            self.inner
+                .select_uphill_hop(desired_location, visited, scope, recency)
+        }
+
+        fn native_readiness(&self) -> super::super::native::NativeReadiness {
+            self.inner.native_readiness()
+        }
+
+        fn holds_transport_to(&self, joiner: &PeerKeyLocation) -> bool {
+            self.inner.holds_transport_to(joiner)
+        }
+
+        fn admit_native_setup(
+            &self,
+            joiner: &PeerKeyLocation,
+        ) -> Result<super::super::native::SetupTicket, super::super::native::SetupAdmissionRefusal>
+        {
+            self.inner.admit_native_setup(joiner)
+        }
+
+        fn native_setup_room(
+            &self,
+            joiner: &PeerKeyLocation,
+        ) -> Result<(), super::super::native::SetupAdmissionRefusal> {
+            self.inner.native_setup_room(joiner)
+        }
+    }
+
+    fn find_uphill_peer(
+        own_loc: Location,
+        desired: Location,
+    ) -> (PeerKeyLocation, SocketAddr, Location) {
+        let own_dist = own_loc.distance(desired).as_f64();
+        for port in 25500..27500u16 {
+            let candidate = peer(port);
+            let addr = candidate.socket_addr().unwrap();
+            let loc = Location::from_address(&addr);
+            if loc.distance(desired).as_f64() > own_dist + 0.05 {
+                return (candidate, addr, loc);
+            }
+        }
+        panic!("could not find an uphill neighbor");
+    }
+
+    fn find_closer_peer(
+        own_loc: Location,
+        desired: Location,
+    ) -> (PeerKeyLocation, SocketAddr, Location) {
+        let own_dist = own_loc.distance(desired).as_f64();
+        for port in 25500..27500u16 {
+            let candidate = peer(port);
+            let addr = candidate.socket_addr().unwrap();
+            let loc = Location::from_address(&addr);
+            if loc.distance(desired).as_f64() < own_dist {
+                return (candidate, addr, loc);
+            }
+        }
+        panic!("could not find a closer neighbor");
+    }
+
+    /// #6697: when the initial forward target has no socket address, the relay
+    /// driver must treat the unsent forward like a downstream `Rejected`
+    /// instead of silently exiting `Ok(())` and leaving upstream waiting for
+    /// TTL. Covers all three retry outcomes with explicit non-vacuity checks
+    /// confirming the addressless peer was selected first:
+    /// 1. forwarding to another hop (installing a live downstream waiter so
+    ///    its `Response` forwards upstream),
+    /// 2. accepting locally at strict terminus (`ExpectPeerConnection` +
+    ///    `Response`), and
+    /// 3. sending `Rejected` upstream immediately when no other peer or local
+    ///    accept is available.
+    #[tokio::test(start_paused = true)]
+    async fn drive_relay_connect_unsent_initial_forward_retries_accepts_or_rejects() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let upstream = peer(25164).socket_addr().unwrap();
+
+        // Case 1: unsent initial forward -> retries uphill peer, installs live
+        // downstream waiter, and forwards its Response upstream.
+        {
+            let (op_manager, _events, mut op_execution) =
+                op_manager_with_channels("relay-unsent-init-retry-hop").await;
+            let own_loc = op_manager
+                .ring
+                .connection_manager
+                .own_location()
+                .location()
+                .expect("own location");
+            let desired_location = Location::new((own_loc.as_f64() + 0.10).rem_euclid(1.0));
+
+            // Joiner already in ring so relay refuses local accept and routes uphill.
+            let joiner = peer(25291);
+            let joiner_addr = joiner.socket_addr().unwrap();
+            assert!(op_manager.ring.connection_manager.add_connection(
+                Location::from_address(&joiner_addr),
+                joiner_addr,
+                joiner.pub_key().clone(),
+                false,
+            ));
+
+            let (uphill, uphill_addr, uphill_loc) = find_uphill_peer(own_loc, desired_location);
+            assert!(op_manager.ring.connection_manager.add_connection(
+                uphill_loc,
+                uphill_addr,
+                uphill.pub_key().clone(),
+                false,
+            ));
+
+            let addressless = PeerKeyLocation::with_unknown_addr(peer(25901).pub_key().clone());
+            let selected = Arc::new(AtomicUsize::new(0));
+            let tx = Transaction::new::<ConnectMsg>();
+            let mut visited = crate::operations::VisitedPeers::new(&tx);
+            visited.mark_visited(joiner_addr);
+            let payload = super::ConnectRequest {
+                desired_location,
+                joiner,
+                ttl: 6,
+                visited,
+                uphill_budget: 2,
+                native_offer: None,
+            };
+
+            let om_task = op_manager.clone();
+            let sel_task = selected.clone();
+            let driver = tokio::spawn(async move {
+                super::drive_relay_connect_with_env(&om_task, tx, payload, upstream, |om| {
+                    AddresslessRelayEnv {
+                        inner: super::RelayEnv::new(om),
+                        addressless_next_hops: vec![addressless.clone()],
+                        prefer_inner_first: false,
+                        addressless_selected: sel_task.clone(),
+                    }
+                })
+                .await
+            });
+
+            let (reply_tx, fwd_msg, fwd_target) =
+                tokio::time::timeout(Duration::from_secs(1), op_execution.recv())
+                    .await
+                    .expect("unsent initial forward must retry uphill peer")
+                    .expect("channel open");
+            assert_eq!(
+                selected.load(Ordering::SeqCst),
+                1,
+                "addressless peer must have been selected on initial forward"
+            );
+            assert_eq!(fwd_target, Some(uphill_addr));
+            assert!(matches!(
+                fwd_msg,
+                NetMessage::V1(NetMessageV1::Connect(ConnectMsg::Request { id, .. })) if id == tx
+            ));
+            assert!(
+                !reply_tx.is_closed(),
+                "retry forward after unsent initial forward must install a live downstream receiver"
+            );
+
+            // Downstream uphill peer responds -> relay forwards Response upstream.
+            let acceptor = peer(25902);
+            reply_tx
+                .send(WaiterReply::Reply(NetMessage::V1(NetMessageV1::Connect(
+                    ConnectMsg::Response {
+                        id: tx,
+                        payload: crate::operations::connect::ConnectResponse {
+                            acceptor,
+                            native_decision: None,
+                        },
+                    },
+                ))))
+                .await
+                .unwrap();
+
+            let (_, resp_msg, resp_target) =
+                tokio::time::timeout(Duration::from_secs(1), op_execution.recv())
+                    .await
+                    .expect("Response from retry hop must forward upstream")
+                    .expect("channel open");
+            assert_eq!(resp_target, Some(upstream));
+            assert!(matches!(
+                resp_msg,
+                NetMessage::V1(NetMessageV1::Connect(ConnectMsg::Response { id, .. })) if id == tx
+            ));
+            drop(reply_tx);
+            driver.await.unwrap().unwrap();
+        }
+
+        // Case 2: unsent initial forward -> no other peer, accepts locally.
+        {
+            let (op_manager, mut events, mut op_execution) =
+                op_manager_with_channels("relay-unsent-init-accept").await;
+            let own_loc = op_manager
+                .ring
+                .connection_manager
+                .own_location()
+                .location()
+                .expect("own location");
+            let desired_location = Location::new((own_loc.as_f64() + 0.10).rem_euclid(1.0));
+
+            let addressless = PeerKeyLocation::with_unknown_addr(peer(25903).pub_key().clone());
+            let selected = Arc::new(AtomicUsize::new(0));
+            let joiner = peer(25292);
+            let joiner_addr = joiner.socket_addr().unwrap();
+            let tx = Transaction::new::<ConnectMsg>();
+            let payload = super::ConnectRequest {
+                desired_location,
+                joiner,
+                ttl: 6,
+                visited: crate::operations::VisitedPeers::new(&tx),
+                uphill_budget: 0,
+                native_offer: None,
+            };
+
+            let om_task = op_manager.clone();
+            let sel_task = selected.clone();
+            let driver = tokio::spawn(async move {
+                super::drive_relay_connect_with_env(&om_task, tx, payload, upstream, |om| {
+                    AddresslessRelayEnv {
+                        inner: super::RelayEnv::new(om),
+                        addressless_next_hops: vec![addressless.clone()],
+                        prefer_inner_first: false,
+                        addressless_selected: sel_task.clone(),
+                    }
+                })
+                .await
+            });
+
+            let (_, resp_msg, resp_target) =
+                tokio::time::timeout(Duration::from_secs(1), op_execution.recv())
+                    .await
+                    .expect("unsent initial forward must fall back to local accept")
+                    .expect("channel open");
+            assert_eq!(
+                selected.load(Ordering::SeqCst),
+                1,
+                "addressless peer must have been selected on initial forward"
+            );
+            assert_eq!(resp_target, Some(upstream));
+            assert!(matches!(
+                resp_msg,
+                NetMessage::V1(NetMessageV1::Connect(ConnectMsg::Response { id, .. })) if id == tx
+            ));
+            let mut saw_expect = false;
+            while let Ok(ev) = events.try_recv() {
+                if matches!(
+                    ev,
+                    Either::Right(NodeEvent::ExpectPeerConnection { addr, .. }) if addr == joiner_addr
+                ) {
+                    saw_expect = true;
+                }
+            }
+            assert!(
+                saw_expect,
+                "local accept after unsent initial forward must dispatch ExpectPeerConnection"
+            );
+            driver.await.unwrap().unwrap();
+            if let Ok((_, extra, target)) = op_execution.try_recv() {
+                panic!("unexpected extra outbound message to {target:?}: {extra:?}");
+            }
+        }
+
+        // Case 3: unsent initial forward -> cannot accept locally, no other peer -> Rejected upstream.
+        {
+            let (op_manager, _events, mut op_execution) =
+                op_manager_with_channels("relay-unsent-init-reject").await;
+            let own_loc = op_manager
+                .ring
+                .connection_manager
+                .own_location()
+                .location()
+                .expect("own location");
+            let desired_location = Location::new((own_loc.as_f64() + 0.10).rem_euclid(1.0));
+
+            let joiner = peer(25293);
+            let joiner_addr = joiner.socket_addr().unwrap();
+            assert!(op_manager.ring.connection_manager.add_connection(
+                Location::from_address(&joiner_addr),
+                joiner_addr,
+                joiner.pub_key().clone(),
+                false,
+            ));
+
+            let addressless = PeerKeyLocation::with_unknown_addr(peer(25904).pub_key().clone());
+            let selected = Arc::new(AtomicUsize::new(0));
+            let tx = Transaction::new::<ConnectMsg>();
+            let mut visited = crate::operations::VisitedPeers::new(&tx);
+            visited.mark_visited(joiner_addr);
+            let payload = super::ConnectRequest {
+                desired_location,
+                joiner,
+                ttl: 6,
+                visited,
+                uphill_budget: 0,
+                native_offer: None,
+            };
+
+            let om_task = op_manager.clone();
+            let sel_task = selected.clone();
+            let driver = tokio::spawn(async move {
+                super::drive_relay_connect_with_env(&om_task, tx, payload, upstream, |om| {
+                    AddresslessRelayEnv {
+                        inner: super::RelayEnv::new(om),
+                        addressless_next_hops: vec![addressless.clone()],
+                        prefer_inner_first: false,
+                        addressless_selected: sel_task.clone(),
+                    }
+                })
+                .await
+            });
+
+            let (_, rej_msg, rej_target) =
+                tokio::time::timeout(Duration::from_secs(1), op_execution.recv())
+                    .await
+                    .expect(
+                        "unsent initial forward with no alternatives must send Rejected upstream",
+                    )
+                    .expect("channel open");
+            assert_eq!(
+                selected.load(Ordering::SeqCst),
+                1,
+                "addressless peer must have been selected on initial forward"
+            );
+            assert_eq!(rej_target, Some(upstream));
+            assert!(matches!(
+                rej_msg,
+                NetMessage::V1(NetMessageV1::Connect(ConnectMsg::Rejected { id, .. })) if id == tx
+            ));
+            driver.await.unwrap().unwrap();
+        }
+    }
+
+    /// #6697: in both retry arms (`Rejected` and `ConnectFailed`), when the
+    /// chosen retry peer has no socket address, the relay must treat that
+    /// unsent forward on the active retry path (retry another hop, or send
+    /// `Rejected` / propagate `ConnectFailed` upstream) instead of silently
+    /// skipping it and parking until TTL.
+    #[tokio::test(start_paused = true)]
+    async fn drive_relay_connect_unsent_retry_forward_after_rejected_and_connect_failed() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let upstream = peer(25165).socket_addr().unwrap();
+
+        for (label, is_connect_failed, with_uphill_fallback) in [
+            ("retry-unsent-rejected-to-uphill", false, true),
+            ("retry-unsent-rejected-to-upstream-reject", false, false),
+            ("retry-unsent-connect-failed-to-uphill", true, true),
+            (
+                "retry-unsent-connect-failed-propagates-upstream",
+                true,
+                false,
+            ),
+        ] {
+            let (op_manager, _events, mut op_execution) = op_manager_with_channels(label).await;
+            let own_loc = op_manager
+                .ring
+                .connection_manager
+                .own_location()
+                .location()
+                .expect("own location");
+            let desired_location = Location::new((own_loc.as_f64() + 0.10).rem_euclid(1.0));
+
+            let joiner = peer(25294);
+            let joiner_addr = joiner.socket_addr().unwrap();
+            assert!(op_manager.ring.connection_manager.add_connection(
+                Location::from_address(&joiner_addr),
+                joiner_addr,
+                joiner.pub_key().clone(),
+                false,
+            ));
+
+            let (first_peer, first_addr, first_loc) = find_closer_peer(own_loc, desired_location);
+            assert!(op_manager.ring.connection_manager.add_connection(
+                first_loc,
+                first_addr,
+                first_peer.pub_key().clone(),
+                false,
+            ));
+
+            let mut uphill_addr = None;
+            if with_uphill_fallback {
+                let (uphill, addr, loc) = find_uphill_peer(own_loc, desired_location);
+                assert!(op_manager.ring.connection_manager.add_connection(
+                    loc,
+                    addr,
+                    uphill.pub_key().clone(),
+                    false,
+                ));
+                uphill_addr = Some(addr);
+            }
+
+            let addressless = PeerKeyLocation::with_unknown_addr(peer(25905).pub_key().clone());
+            let selected = Arc::new(AtomicUsize::new(0));
+            let tx = Transaction::new::<ConnectMsg>();
+            let mut visited = crate::operations::VisitedPeers::new(&tx);
+            visited.mark_visited(joiner_addr);
+            let payload = super::ConnectRequest {
+                desired_location,
+                joiner,
+                ttl: 6,
+                visited,
+                uphill_budget: if with_uphill_fallback { 2 } else { 0 },
+                native_offer: None,
+            };
+
+            let om_task = op_manager.clone();
+            let sel_task = selected.clone();
+            let driver = tokio::spawn(async move {
+                super::drive_relay_connect_with_env(&om_task, tx, payload, upstream, |om| {
+                    AddresslessRelayEnv {
+                        inner: super::RelayEnv::new(om),
+                        addressless_next_hops: vec![addressless.clone()],
+                        prefer_inner_first: true,
+                        addressless_selected: sel_task.clone(),
+                    }
+                })
+                .await
+            });
+
+            let (reply_tx, first_msg, first_target) =
+                tokio::time::timeout(Duration::from_secs(1), op_execution.recv())
+                    .await
+                    .expect("initial forward to real closer peer")
+                    .expect("channel open");
+            assert_eq!(first_target, Some(first_addr));
+            assert!(matches!(
+                first_msg,
+                NetMessage::V1(NetMessageV1::Connect(ConnectMsg::Request { .. }))
+            ));
+            assert_eq!(
+                selected.load(Ordering::SeqCst),
+                0,
+                "{label}: addressless peer must not be picked on initial forward"
+            );
+
+            // Trigger the retry arm: inner closer peer is now visited, so retry picks `addressless`.
+            let trigger = if is_connect_failed {
+                ConnectMsg::ConnectFailed {
+                    id: tx,
+                    failed_acceptor_addr: first_addr,
+                }
+            } else {
+                ConnectMsg::Rejected {
+                    id: tx,
+                    desired_location,
+                }
+            };
+            reply_tx
+                .send(WaiterReply::Reply(NetMessage::V1(NetMessageV1::Connect(
+                    trigger,
+                ))))
+                .await
+                .unwrap();
+
+            let (_, next_msg, next_target) =
+                tokio::time::timeout(Duration::from_secs(1), op_execution.recv())
+                    .await
+                    .unwrap_or_else(|_| {
+                        panic!("{label}: unsent retry forward left upstream waiting")
+                    })
+                    .expect("channel open");
+            assert_eq!(
+                selected.load(Ordering::SeqCst),
+                1,
+                "{label}: addressless peer must have been selected on retry"
+            );
+            if let Some(expected_uphill) = uphill_addr {
+                assert_eq!(
+                    next_target,
+                    Some(expected_uphill),
+                    "{label}: must retry uphill peer after unsent addressless retry"
+                );
+                assert!(matches!(
+                    next_msg,
+                    NetMessage::V1(NetMessageV1::Connect(ConnectMsg::Request { id, .. })) if id == tx
+                ));
+            } else if is_connect_failed {
+                assert_eq!(
+                    next_target,
+                    Some(upstream),
+                    "{label}: must propagate ConnectFailed upstream when no retry peers remain"
+                );
+                assert!(matches!(
+                    next_msg,
+                    NetMessage::V1(NetMessageV1::Connect(ConnectMsg::ConnectFailed {
+                        id,
+                        failed_acceptor_addr,
+                    })) if id == tx && failed_acceptor_addr == first_addr
+                ));
+            } else {
+                assert_eq!(
+                    next_target,
+                    Some(upstream),
+                    "{label}: must send Rejected upstream when no retry peers remain"
+                );
+                assert!(matches!(
+                    next_msg,
+                    NetMessage::V1(NetMessageV1::Connect(ConnectMsg::Rejected { id, .. })) if id == tx
+                ));
+            }
+            drop(reply_tx);
+            driver.await.unwrap().unwrap();
+        }
+    }
+
+    /// #6697: multiple unsent forwards remain bounded by
+    /// `MAX_RELAY_REJECT_RETRIES` (1 initial + 2 retries = 3 attempts, never
+    /// picking the 4th addressless candidate) and send `Rejected` upstream
+    /// promptly; and a closed local `op_execution` channel returns
+    /// `Err(NotificationError)` without swallowing the error or dispatching an
+    /// orphaned `ExpectPeerConnection`.
+    #[tokio::test(start_paused = true)]
+    async fn drive_relay_connect_unsent_forwards_respect_retry_cap_and_closed_channel() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let upstream = peer(25166).socket_addr().unwrap();
+
+        // Subtest A: 4 addressless peers hit MAX_RELAY_REJECT_RETRIES and send Rejected upstream.
+        {
+            let (op_manager, _events, mut op_execution) =
+                op_manager_with_channels("relay-unsent-retry-cap").await;
+            let own_loc = op_manager
+                .ring
+                .connection_manager
+                .own_location()
+                .location()
+                .expect("own location");
+            let desired_location = Location::new((own_loc.as_f64() + 0.10).rem_euclid(1.0));
+
+            let joiner = peer(25295);
+            let joiner_addr = joiner.socket_addr().unwrap();
+            assert!(op_manager.ring.connection_manager.add_connection(
+                Location::from_address(&joiner_addr),
+                joiner_addr,
+                joiner.pub_key().clone(),
+                false,
+            ));
+
+            let addressless_peers: Vec<PeerKeyLocation> = (25910..25914u16)
+                .map(|port| PeerKeyLocation::with_unknown_addr(peer(port).pub_key().clone()))
+                .collect();
+            let selected = Arc::new(AtomicUsize::new(0));
+
+            let tx = Transaction::new::<ConnectMsg>();
+            let mut visited = crate::operations::VisitedPeers::new(&tx);
+            visited.mark_visited(joiner_addr);
+            let payload = super::ConnectRequest {
+                desired_location,
+                joiner,
+                ttl: 6,
+                visited,
+                uphill_budget: 4,
+                native_offer: None,
+            };
+
+            let om_task = op_manager.clone();
+            let sel_task = selected.clone();
+            let driver = tokio::spawn(async move {
+                super::drive_relay_connect_with_env(&om_task, tx, payload, upstream, |om| {
+                    AddresslessRelayEnv {
+                        inner: super::RelayEnv::new(om),
+                        addressless_next_hops: addressless_peers.clone(),
+                        prefer_inner_first: false,
+                        addressless_selected: sel_task.clone(),
+                    }
+                })
+                .await
+            });
+
+            let (_, rej_msg, rej_target) =
+                tokio::time::timeout(Duration::from_secs(1), op_execution.recv())
+                    .await
+                    .expect("unsent forwards must hit retry cap and send Rejected upstream")
+                    .expect("channel open");
+            assert_eq!(rej_target, Some(upstream));
+            assert!(matches!(
+                rej_msg,
+                NetMessage::V1(NetMessageV1::Connect(ConnectMsg::Rejected { id, .. })) if id == tx
+            ));
+            assert_eq!(
+                selected.load(Ordering::SeqCst),
+                super::super::MAX_RELAY_REJECT_RETRIES + 1,
+                "must stop after 1 initial + MAX_RELAY_REJECT_RETRIES attempts"
+            );
+            driver.await.unwrap().unwrap();
+        }
+
+        // Subtest B: closed op_execution channel returns Err(NotificationError)
+        // directly without swallowing the error or dispatching ExpectPeerConnection.
+        {
+            let (op_manager, mut events, op_execution) =
+                op_manager_with_channels("relay-closed-op-exec").await;
+            let own_loc = op_manager
+                .ring
+                .connection_manager
+                .own_location()
+                .location()
+                .expect("own location");
+            let desired_location = Location::new((own_loc.as_f64() + 0.10).rem_euclid(1.0));
+            let (closer, closer_addr, closer_loc) = find_closer_peer(own_loc, desired_location);
+            assert!(op_manager.ring.connection_manager.add_connection(
+                closer_loc,
+                closer_addr,
+                closer.pub_key().clone(),
+                false,
+            ));
+
+            // Drop op_execution receiver so send_to_and_collect_replies fails with NotificationError.
+            drop(op_execution);
+
+            let joiner = peer(25296);
+            let tx = Transaction::new::<ConnectMsg>();
+            let payload = super::ConnectRequest {
+                desired_location,
+                joiner,
+                ttl: 6,
+                visited: crate::operations::VisitedPeers::new(&tx),
+                uphill_budget: 0,
+                native_offer: None,
+            };
+            let result = super::drive_relay_connect(&op_manager, tx, payload, upstream).await;
+            assert!(
+                matches!(result, Err(crate::operations::OpError::NotificationError)),
+                "closed op_execution channel must return Err(NotificationError), got {result:?}"
+            );
+            while let Ok(ev) = events.try_recv() {
+                if matches!(ev, Either::Right(NodeEvent::ExpectPeerConnection { .. })) {
+                    panic!(
+                        "must not dispatch ExpectPeerConnection after op_execution channel closed"
+                    );
+                }
+            }
+        }
+    }
+
+    /// #6697 + #6698: when the initial decision produces BOTH a near-terminus
+    /// local accept AND an addressless forward, the local accept (`Response` +
+    /// `ExpectPeerConnection`) is preserved upstream AND the unsent forward
+    /// still retries the next closer peer (installing a live receiver).
+    #[tokio::test(start_paused = true)]
+    async fn drive_relay_connect_unsent_initial_forward_preserves_near_terminus_accept() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let _rng_guard = crate::config::GlobalRng::seed_guard(0x6697_0001);
+        let upstream = peer(25167).socket_addr().unwrap();
+
+        let mut hit_both = false;
+        for trial in 0..64u16 {
+            let (op_manager, mut events, mut op_execution) =
+                op_manager_with_channels(&format!("relay-unsent-init-near-terminus-{trial}")).await;
+            let own_loc = op_manager
+                .ring
+                .connection_manager
+                .own_location()
+                .location()
+                .expect("own location");
+            // Within NEAR_TERMINUS_DISTANCE (0.05) while leaving room for a closer peer.
+            let desired_location = Location::new((own_loc.as_f64() + 0.02).rem_euclid(1.0));
+            let (closer, closer_addr, closer_loc) = find_closer_peer(own_loc, desired_location);
+            assert!(op_manager.ring.connection_manager.add_connection(
+                closer_loc,
+                closer_addr,
+                closer.pub_key().clone(),
+                false,
+            ));
+
+            let addressless =
+                PeerKeyLocation::with_unknown_addr(peer(25920 + trial).pub_key().clone());
+            let selected = Arc::new(AtomicUsize::new(0));
+            let joiner = peer(25300 + trial);
+            let joiner_addr = joiner.socket_addr().unwrap();
+            let tx = Transaction::new::<ConnectMsg>();
+            let payload = super::ConnectRequest {
+                desired_location,
+                joiner,
+                ttl: 6,
+                visited: crate::operations::VisitedPeers::new(&tx),
+                uphill_budget: 0,
+                native_offer: None,
+            };
+
+            let om_task = op_manager.clone();
+            let sel_task = selected.clone();
+            let driver = tokio::spawn(async move {
+                super::drive_relay_connect_with_env(&om_task, tx, payload, upstream, |om| {
+                    AddresslessRelayEnv {
+                        inner: super::RelayEnv::new(om),
+                        addressless_next_hops: vec![addressless.clone()],
+                        prefer_inner_first: false,
+                        addressless_selected: sel_task.clone(),
+                    }
+                })
+                .await
+            });
+
+            let (first_reply_tx, first_msg, first_target) =
+                tokio::time::timeout(Duration::from_secs(1), op_execution.recv())
+                    .await
+                    .expect("must emit Response or retry Request")
+                    .expect("channel open");
+            assert_eq!(selected.load(Ordering::SeqCst), 1);
+
+            if first_target == Some(upstream)
+                && matches!(
+                    first_msg,
+                    NetMessage::V1(NetMessageV1::Connect(ConnectMsg::Response { id, .. })) if id == tx
+                )
+            {
+                // Near-terminus accept fired alongside the unsent addressless forward.
+                let mut saw_expect = false;
+                while let Ok(ev) = events.try_recv() {
+                    if matches!(
+                        ev,
+                        Either::Right(NodeEvent::ExpectPeerConnection { addr, .. }) if addr == joiner_addr
+                    ) {
+                        saw_expect = true;
+                    }
+                }
+                assert!(
+                    saw_expect,
+                    "near-terminus accept must dispatch ExpectPeerConnection"
+                );
+                let (retry_reply_tx, second_msg, second_target) =
+                    tokio::time::timeout(Duration::from_secs(1), op_execution.recv())
+                        .await
+                        .expect("unsent forward must still retry the closer neighbor")
+                        .expect("channel open");
+                assert_eq!(second_target, Some(closer_addr));
+                assert!(matches!(
+                    second_msg,
+                    NetMessage::V1(NetMessageV1::Connect(ConnectMsg::Request { id, .. })) if id == tx
+                ));
+                assert!(
+                    !retry_reply_tx.is_closed(),
+                    "retry forward must install a live downstream receiver"
+                );
+                drop(retry_reply_tx);
+                driver.await.unwrap().unwrap();
+                hit_both = true;
+                break;
+            } else {
+                // Near-terminus accept did not roll on this trial; retry forwarded to closer_addr.
+                assert_eq!(first_target, Some(closer_addr));
+                drop(first_reply_tx);
+                driver.await.unwrap().unwrap();
+            }
+        }
+        assert!(
+            hit_both,
+            "expected near-terminus accept + unsent forward within 64 trials"
+        );
+    }
+
+    /// #6697 production path: when the event loop cannot send to the forwarded
+    /// peer (no open transport) or the peer drops before answering, it delivers
+    /// `WaiterReply::PeerDisconnected` and removes the old waiter. The relay
+    /// driver must treat that like a downstream `Rejected` (retry another hop
+    /// with a fresh live waiter, accept locally, or reject upstream) when no
+    /// `Response` has been forwarded yet, and still exit cleanly without a
+    /// spurious `Rejected` once a `Response` was already forwarded or when an
+    /// unrelated peer disconnects.
+    #[tokio::test(start_paused = true)]
+    async fn drive_relay_connect_downstream_peer_disconnected_before_response_retries_accepts_or_rejects()
+     {
+        let upstream = peer(25168).socket_addr().unwrap();
+
+        // 1. Downstream disconnect before Response -> retries uphill peer with fresh live waiter.
+        {
+            let (op_manager, _events, mut op_execution) =
+                op_manager_with_channels("relay-peer-disc-retry").await;
+            let own_loc = op_manager
+                .ring
+                .connection_manager
+                .own_location()
+                .location()
+                .expect("own location");
+            let desired_location = Location::new((own_loc.as_f64() + 0.10).rem_euclid(1.0));
+
+            let joiner = peer(25297);
+            let joiner_addr = joiner.socket_addr().unwrap();
+            assert!(op_manager.ring.connection_manager.add_connection(
+                Location::from_address(&joiner_addr),
+                joiner_addr,
+                joiner.pub_key().clone(),
+                false,
+            ));
+
+            let (closer, closer_addr, closer_loc) = find_closer_peer(own_loc, desired_location);
+            assert!(op_manager.ring.connection_manager.add_connection(
+                closer_loc,
+                closer_addr,
+                closer.pub_key().clone(),
+                false,
+            ));
+            let (uphill, uphill_addr, uphill_loc) = find_uphill_peer(own_loc, desired_location);
+            assert!(op_manager.ring.connection_manager.add_connection(
+                uphill_loc,
+                uphill_addr,
+                uphill.pub_key().clone(),
+                false,
+            ));
+
+            let tx = Transaction::new::<ConnectMsg>();
+            let mut visited = crate::operations::VisitedPeers::new(&tx);
+            visited.mark_visited(joiner_addr);
+            let payload = super::ConnectRequest {
+                desired_location,
+                joiner,
+                ttl: 6,
+                visited,
+                uphill_budget: 2,
+                native_offer: None,
+            };
+            super::start_relay_connect(op_manager.clone(), tx, payload, upstream)
+                .await
+                .unwrap();
+
+            let (reply_tx1, first_msg, first_target) =
+                tokio::time::timeout(Duration::from_secs(1), op_execution.recv())
+                    .await
+                    .expect("initial forward")
+                    .expect("channel open");
+            assert_eq!(first_target, Some(closer_addr));
+            assert!(matches!(
+                first_msg,
+                NetMessage::V1(NetMessageV1::Connect(ConnectMsg::Request { .. }))
+            ));
+
+            // Event loop reports PeerDisconnected and drops the old waiter sender.
+            reply_tx1
+                .send(WaiterReply::PeerDisconnected { peer: closer_addr })
+                .await
+                .unwrap();
+            drop(reply_tx1);
+
+            let (reply_tx2, retry_msg, retry_target) =
+                tokio::time::timeout(Duration::from_secs(1), op_execution.recv())
+                    .await
+                    .expect("PeerDisconnected must retry uphill peer")
+                    .expect("channel open");
+            assert_eq!(retry_target, Some(uphill_addr));
+            assert!(matches!(
+                retry_msg,
+                NetMessage::V1(NetMessageV1::Connect(ConnectMsg::Request { id, .. })) if id == tx
+            ));
+            assert!(
+                !reply_tx2.is_closed(),
+                "retry after PeerDisconnected must install a fresh live receiver"
+            );
+
+            // Uphill peer answers -> Response forwards upstream.
+            reply_tx2
+                .send(WaiterReply::Reply(NetMessage::V1(NetMessageV1::Connect(
+                    ConnectMsg::Response {
+                        id: tx,
+                        payload: crate::operations::connect::ConnectResponse {
+                            acceptor: peer(25990),
+                            native_decision: None,
+                        },
+                    },
+                ))))
+                .await
+                .unwrap();
+            let (_, resp_msg, resp_target) =
+                tokio::time::timeout(Duration::from_secs(1), op_execution.recv())
+                    .await
+                    .expect("Response from retry hop must forward upstream")
+                    .expect("channel open");
+            assert_eq!(resp_target, Some(upstream));
+            assert!(matches!(
+                resp_msg,
+                NetMessage::V1(NetMessageV1::Connect(ConnectMsg::Response { id, .. })) if id == tx
+            ));
+
+            // Now a disconnect AFTER Response was forwarded must exit without sending Rejected.
+            reply_tx2
+                .send(WaiterReply::PeerDisconnected { peer: uphill_addr })
+                .await
+                .unwrap();
+            drop(reply_tx2);
+            for _ in 0..50 {
+                if !op_manager.active_relay_connect_txs.contains_key(&tx) {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+            assert!(
+                !op_manager.active_relay_connect_txs.contains_key(&tx),
+                "driver must exit cleanly after post-Response PeerDisconnected"
+            );
+            if let Ok((_, extra, target)) = op_execution.try_recv() {
+                panic!(
+                    "unexpected message after post-Response PeerDisconnected to {target:?}: {extra:?}"
+                );
+            }
+        }
+
+        // 2. Downstream disconnect with no other peers and joiner already connected -> Rejected upstream.
+        {
+            let (op_manager, _events, mut op_execution) =
+                op_manager_with_channels("relay-peer-disc-reject").await;
+            let own_loc = op_manager
+                .ring
+                .connection_manager
+                .own_location()
+                .location()
+                .expect("own location");
+            let desired_location = Location::new((own_loc.as_f64() + 0.10).rem_euclid(1.0));
+
+            let joiner = peer(25298);
+            let joiner_addr = joiner.socket_addr().unwrap();
+            assert!(op_manager.ring.connection_manager.add_connection(
+                Location::from_address(&joiner_addr),
+                joiner_addr,
+                joiner.pub_key().clone(),
+                false,
+            ));
+
+            let (closer, closer_addr, closer_loc) = find_closer_peer(own_loc, desired_location);
+            assert!(op_manager.ring.connection_manager.add_connection(
+                closer_loc,
+                closer_addr,
+                closer.pub_key().clone(),
+                false,
+            ));
+
+            let tx = Transaction::new::<ConnectMsg>();
+            let mut visited = crate::operations::VisitedPeers::new(&tx);
+            visited.mark_visited(joiner_addr);
+            let payload = super::ConnectRequest {
+                desired_location,
+                joiner,
+                ttl: 6,
+                visited,
+                uphill_budget: 0,
+                native_offer: None,
+            };
+            super::start_relay_connect(op_manager.clone(), tx, payload, upstream)
+                .await
+                .unwrap();
+
+            let (reply_tx, _, first_target) =
+                tokio::time::timeout(Duration::from_secs(1), op_execution.recv())
+                    .await
+                    .expect("initial forward")
+                    .expect("channel open");
+            assert_eq!(first_target, Some(closer_addr));
+
+            reply_tx
+                .send(WaiterReply::PeerDisconnected { peer: closer_addr })
+                .await
+                .unwrap();
+            drop(reply_tx);
+
+            let (_, rej_msg, rej_target) =
+                tokio::time::timeout(Duration::from_secs(1), op_execution.recv())
+                    .await
+                    .expect("PeerDisconnected with no alternatives must send Rejected upstream")
+                    .expect("channel open");
+            assert_eq!(rej_target, Some(upstream));
+            assert!(matches!(
+                rej_msg,
+                NetMessage::V1(NetMessageV1::Connect(ConnectMsg::Rejected { id, .. })) if id == tx
+            ));
+            for _ in 0..50 {
+                if !op_manager.active_relay_connect_txs.contains_key(&tx) {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+            assert!(
+                !op_manager.active_relay_connect_txs.contains_key(&tx),
+                "driver must exit cleanly after PeerDisconnected->Rejected"
+            );
+            if let Ok((_, extra, target)) = op_execution.try_recv() {
+                panic!(
+                    "unexpected message after PeerDisconnected->Rejected to {target:?}: {extra:?}"
+                );
+            }
+        }
+
+        // 3. Downstream disconnect when relay can accept locally -> local accept (ExpectPeerConnection + Response).
+        {
+            let (op_manager, mut events, mut op_execution) =
+                op_manager_with_channels("relay-peer-disc-accept").await;
+            let own_loc = op_manager
+                .ring
+                .connection_manager
+                .own_location()
+                .location()
+                .expect("own location");
+            let desired_location = Location::new((own_loc.as_f64() + 0.10).rem_euclid(1.0));
+            let (closer, closer_addr, closer_loc) = find_closer_peer(own_loc, desired_location);
+            assert!(op_manager.ring.connection_manager.add_connection(
+                closer_loc,
+                closer_addr,
+                closer.pub_key().clone(),
+                false,
+            ));
+
+            let joiner = peer(25299);
+            let joiner_addr = joiner.socket_addr().unwrap();
+            let tx = Transaction::new::<ConnectMsg>();
+            let payload = super::ConnectRequest {
+                desired_location,
+                joiner,
+                ttl: 6,
+                visited: crate::operations::VisitedPeers::new(&tx),
+                uphill_budget: 0,
+                native_offer: None,
+            };
+            super::start_relay_connect(op_manager.clone(), tx, payload, upstream)
+                .await
+                .unwrap();
+
+            let (reply_tx, _, first_target) =
+                tokio::time::timeout(Duration::from_secs(1), op_execution.recv())
+                    .await
+                    .expect("initial forward")
+                    .expect("channel open");
+            assert_eq!(first_target, Some(closer_addr));
+            while events.try_recv().is_ok() {}
+
+            reply_tx
+                .send(WaiterReply::PeerDisconnected { peer: closer_addr })
+                .await
+                .unwrap();
+            drop(reply_tx);
+
+            let (_, resp_msg, resp_target) =
+                tokio::time::timeout(Duration::from_secs(1), op_execution.recv())
+                    .await
+                    .expect("PeerDisconnected must fall back to local accept")
+                    .expect("channel open");
+            assert_eq!(resp_target, Some(upstream));
+            assert!(matches!(
+                resp_msg,
+                NetMessage::V1(NetMessageV1::Connect(ConnectMsg::Response { id, .. })) if id == tx
+            ));
+            let mut saw_expect = false;
+            while let Ok(ev) = events.try_recv() {
+                if matches!(
+                    ev,
+                    Either::Right(NodeEvent::ExpectPeerConnection { addr, .. }) if addr == joiner_addr
+                ) {
+                    saw_expect = true;
+                }
+            }
+            assert!(
+                saw_expect,
+                "local accept after PeerDisconnected must dispatch ExpectPeerConnection"
+            );
+            for _ in 0..50 {
+                if !op_manager.active_relay_connect_txs.contains_key(&tx) {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+            assert!(
+                !op_manager.active_relay_connect_txs.contains_key(&tx),
+                "driver must exit cleanly after PeerDisconnected->local accept"
+            );
+            if let Ok((_, extra, target)) = op_execution.try_recv() {
+                panic!(
+                    "unexpected message after PeerDisconnected->local accept to {target:?}: {extra:?}"
+                );
+            }
+        }
+
+        // 4. Mismatched peer in PeerDisconnected exits cleanly without blaming current hop or sending Rejected.
+        {
+            let (op_manager, _events, mut op_execution) =
+                op_manager_with_channels("relay-peer-disc-mismatch").await;
+            let own_loc = op_manager
+                .ring
+                .connection_manager
+                .own_location()
+                .location()
+                .expect("own location");
+            let desired_location = Location::new((own_loc.as_f64() + 0.10).rem_euclid(1.0));
+            let (closer, closer_addr, closer_loc) = find_closer_peer(own_loc, desired_location);
+            assert!(op_manager.ring.connection_manager.add_connection(
+                closer_loc,
+                closer_addr,
+                closer.pub_key().clone(),
+                false,
+            ));
+
+            let tx = Transaction::new::<ConnectMsg>();
+            let payload = super::ConnectRequest {
+                desired_location,
+                joiner: peer(25289),
+                ttl: 6,
+                visited: crate::operations::VisitedPeers::new(&tx),
+                uphill_budget: 0,
+                native_offer: None,
+            };
+            super::start_relay_connect(op_manager.clone(), tx, payload, upstream)
+                .await
+                .unwrap();
+
+            let (reply_tx, _, first_target) =
+                tokio::time::timeout(Duration::from_secs(1), op_execution.recv())
+                    .await
+                    .expect("initial forward")
+                    .expect("channel open");
+            assert_eq!(first_target, Some(closer_addr));
+
+            let unrelated = peer(25999).socket_addr().unwrap();
+            reply_tx
+                .send(WaiterReply::PeerDisconnected { peer: unrelated })
+                .await
+                .unwrap();
+            drop(reply_tx);
+
+            for _ in 0..50 {
+                if !op_manager.active_relay_connect_txs.contains_key(&tx) {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+            assert!(
+                !op_manager.active_relay_connect_txs.contains_key(&tx),
+                "driver must exit cleanly on mismatched PeerDisconnected"
+            );
+            if let Ok((_, extra, target)) = op_execution.try_recv() {
+                panic!(
+                    "mismatched PeerDisconnected must not emit outbound message to {target:?}: {extra:?}"
+                );
+            }
+        }
+    }
+
+    /// #6697 review fix: when Hop 1 sends `Rejected` and disconnects before
+    /// the relay pops `Rejected` (`orphan_transaction` drops the waiter sender
+    /// behind the reply so `downstream_receiver.is_closed() == true`), the
+    /// retry arm must clear `downstream_receiver` and install a fresh live
+    /// waiter for Hop 2 instead of sending fire-and-forget and exiting on the
+    /// stale trailing `PeerDisconnected`.
+    #[tokio::test(start_paused = true)]
+    async fn drive_relay_connect_closed_receiver_behind_rejected_reinstalls_waiter() {
+        let upstream = peer(25169).socket_addr().unwrap();
+        let (op_manager, _events, mut op_execution) =
+            op_manager_with_channels("relay-closed-rx-behind-rejected").await;
+        let own_loc = op_manager
+            .ring
+            .connection_manager
+            .own_location()
+            .location()
+            .expect("own location");
+        let desired_location = Location::new((own_loc.as_f64() + 0.10).rem_euclid(1.0));
+
+        let joiner = peer(25288);
+        let joiner_addr = joiner.socket_addr().unwrap();
+        assert!(op_manager.ring.connection_manager.add_connection(
+            Location::from_address(&joiner_addr),
+            joiner_addr,
+            joiner.pub_key().clone(),
+            false,
+        ));
+        let (closer, closer_addr, closer_loc) = find_closer_peer(own_loc, desired_location);
+        assert!(op_manager.ring.connection_manager.add_connection(
+            closer_loc,
+            closer_addr,
+            closer.pub_key().clone(),
+            false,
+        ));
+        let (uphill, uphill_addr, uphill_loc) = find_uphill_peer(own_loc, desired_location);
+        assert!(op_manager.ring.connection_manager.add_connection(
+            uphill_loc,
+            uphill_addr,
+            uphill.pub_key().clone(),
+            false,
+        ));
+
+        let tx = Transaction::new::<ConnectMsg>();
+        let mut visited = crate::operations::VisitedPeers::new(&tx);
+        visited.mark_visited(joiner_addr);
+        let payload = super::ConnectRequest {
+            desired_location,
+            joiner,
+            ttl: 6,
+            visited,
+            uphill_budget: 2,
+            native_offer: None,
+        };
+        super::start_relay_connect(op_manager.clone(), tx, payload, upstream)
+            .await
+            .unwrap();
+
+        let (reply_tx1, _, first_target) =
+            tokio::time::timeout(Duration::from_secs(1), op_execution.recv())
+                .await
+                .expect("initial forward")
+                .expect("channel open");
+        assert_eq!(first_target, Some(closer_addr));
+
+        // Enqueue Rejected followed immediately by PeerDisconnected and close
+        // sender (simulating orphan_transaction racing ahead of relay pop).
+        reply_tx1
+            .try_send(WaiterReply::Reply(NetMessage::V1(NetMessageV1::Connect(
+                ConnectMsg::Rejected {
+                    id: tx,
+                    desired_location,
+                },
+            ))))
+            .unwrap();
+        reply_tx1
+            .try_send(WaiterReply::PeerDisconnected { peer: closer_addr })
+            .expect("reply channel capacity >= 2");
+        drop(reply_tx1);
+
+        // Retry to uphill_addr MUST install a fresh live waiter (`!reply_tx2.is_closed()`).
+        let (reply_tx2, retry_msg, retry_target) =
+            tokio::time::timeout(Duration::from_secs(1), op_execution.recv())
+                .await
+                .expect("retry after Rejected+close")
+                .expect("channel open");
+        assert_eq!(retry_target, Some(uphill_addr));
+        assert!(matches!(
+            retry_msg,
+            NetMessage::V1(NetMessageV1::Connect(ConnectMsg::Request { id, .. })) if id == tx
+        ));
+        assert!(
+            !reply_tx2.is_closed(),
+            "retry with closed old receiver must install a fresh live waiter"
+        );
+
+        // Hop 2's Response arrives on the new waiter and forwards upstream.
+        reply_tx2
+            .send(WaiterReply::Reply(NetMessage::V1(NetMessageV1::Connect(
+                ConnectMsg::Response {
+                    id: tx,
+                    payload: crate::operations::connect::ConnectResponse {
+                        acceptor: peer(25991),
+                        native_decision: None,
+                    },
+                },
+            ))))
+            .await
+            .unwrap();
+        let (_, resp_msg, resp_target) =
+            tokio::time::timeout(Duration::from_secs(1), op_execution.recv())
+                .await
+                .expect("Hop 2 Response must forward upstream")
+                .expect("channel open");
+        assert_eq!(resp_target, Some(upstream));
+        assert!(matches!(
+            resp_msg,
+            NetMessage::V1(NetMessageV1::Connect(ConnectMsg::Response { id, .. })) if id == tx
+        ));
+        drop(reply_tx2);
+    }
+
+    /// #6697 review fix:
+    /// 1. `ttl == 1` with a disconnected/unsent closer peer and a live closer
+    ///    peer restores `ttl` before retry so the live peer receives `Request`
+    ///    (with `ttl == 0`) instead of failing with `TtlExhausted`.
+    /// 2. `ConnectFailed` retry whose downstream hop disconnects stays on the
+    ///    separate `connect_failed_retries` budget (even when `reject_retries`
+    ///    already reached `MAX_RELAY_REJECT_RETRIES`), retries another hop, and
+    ///    on exhaustion propagates `ConnectMsg::ConnectFailed { failed_acceptor_addr }`
+    ///    upstream without emitting `Rejected`.
+    #[tokio::test(start_paused = true)]
+    async fn drive_relay_connect_unsent_and_disconnected_preserve_ttl_and_connect_failed_budget() {
+        let upstream = peer(25170).socket_addr().unwrap();
+
+        // Subtest 1: ttl == 1 with 2 closer peers; first disconnects -> restores ttl and forwards to second.
+        {
+            let (op_manager, _events, mut op_execution) =
+                op_manager_with_channels("relay-ttl1-peer-disc-restore").await;
+            let own_loc = op_manager
+                .ring
+                .connection_manager
+                .own_location()
+                .location()
+                .expect("own location");
+            let desired_location = Location::new((own_loc.as_f64() + 0.15).rem_euclid(1.0));
+            let own_dist = own_loc.distance(desired_location).as_f64();
+
+            let joiner = peer(25287);
+            let joiner_addr = joiner.socket_addr().unwrap();
+            assert!(op_manager.ring.connection_manager.add_connection(
+                Location::from_address(&joiner_addr),
+                joiner_addr,
+                joiner.pub_key().clone(),
+                false,
+            ));
+
+            let mut closer_addrs = Vec::new();
+            for port in 25500..27500u16 {
+                let candidate = peer(port);
+                let addr = candidate.socket_addr().unwrap();
+                let loc = Location::from_address(&addr);
+                if loc.distance(desired_location).as_f64() < own_dist {
+                    assert!(op_manager.ring.connection_manager.add_connection(
+                        loc,
+                        addr,
+                        candidate.pub_key().clone(),
+                        false,
+                    ));
+                    closer_addrs.push(addr);
+                    if closer_addrs.len() == 2 {
+                        break;
+                    }
+                }
+            }
+            assert_eq!(closer_addrs.len(), 2, "need two distinct closer peers");
+
+            let tx = Transaction::new::<ConnectMsg>();
+            let mut visited = crate::operations::VisitedPeers::new(&tx);
+            visited.mark_visited(joiner_addr);
+            let payload = super::ConnectRequest {
+                desired_location,
+                joiner,
+                ttl: 1,
+                visited,
+                uphill_budget: 0,
+                native_offer: None,
+            };
+            super::start_relay_connect(op_manager.clone(), tx, payload, upstream)
+                .await
+                .unwrap();
+
+            let (reply_tx1, first_msg, first_target) =
+                tokio::time::timeout(Duration::from_secs(1), op_execution.recv())
+                    .await
+                    .expect("initial forward at ttl=1")
+                    .expect("channel open");
+            let first_addr = first_target.expect("first target");
+            assert!(closer_addrs.contains(&first_addr));
+            assert!(matches!(
+                first_msg,
+                NetMessage::V1(NetMessageV1::Connect(ConnectMsg::Request { ref payload, .. })) if payload.ttl == 0
+            ));
+
+            // First closer peer disconnects before answering.
+            reply_tx1
+                .send(WaiterReply::PeerDisconnected { peer: first_addr })
+                .await
+                .unwrap();
+            drop(reply_tx1);
+
+            let (reply_tx2, second_msg, second_target) =
+                tokio::time::timeout(Duration::from_secs(1), op_execution.recv())
+                    .await
+                    .expect("ttl must be restored so second closer peer is tried")
+                    .expect("channel open");
+            let second_addr = second_target.expect("second target");
+            assert_ne!(second_addr, first_addr);
+            assert!(closer_addrs.contains(&second_addr));
+            assert!(matches!(
+                second_msg,
+                NetMessage::V1(NetMessageV1::Connect(ConnectMsg::Request { ref payload, .. })) if payload.ttl == 0
+            ));
+            drop(reply_tx2);
+        }
+
+        // Subtest 2: exhaust MAX_RELAY_REJECT_RETRIES (2) first, then Hop 3
+        // returns Response, then ConnectFailed arrives and its retry hop
+        // disconnects -> must stay on connect_failed_retries (NOT trip
+        // MAX_RELAY_REJECT_RETRIES), try Hop 5, and when Hop 5 also disconnects
+        // propagate ConnectMsg::ConnectFailed upstream with failed_acceptor_addr.
+        {
+            let (op_manager, _events, mut op_execution) =
+                op_manager_with_channels("relay-cf-peer-disc-separate-budget").await;
+            let own_loc = op_manager
+                .ring
+                .connection_manager
+                .own_location()
+                .location()
+                .expect("own location");
+            let desired_location = Location::new((own_loc.as_f64() + 0.20).rem_euclid(1.0));
+            let own_dist = own_loc.distance(desired_location).as_f64();
+
+            let joiner = peer(25286);
+            let joiner_addr = joiner.socket_addr().unwrap();
+            assert!(op_manager.ring.connection_manager.add_connection(
+                Location::from_address(&joiner_addr),
+                joiner_addr,
+                joiner.pub_key().clone(),
+                false,
+            ));
+
+            let mut closer_addrs = Vec::new();
+            for port in 25500..28500u16 {
+                let candidate = peer(port);
+                let addr = candidate.socket_addr().unwrap();
+                let loc = Location::from_address(&addr);
+                if loc.distance(desired_location).as_f64() < own_dist {
+                    assert!(op_manager.ring.connection_manager.add_connection(
+                        loc,
+                        addr,
+                        candidate.pub_key().clone(),
+                        false,
+                    ));
+                    closer_addrs.push(addr);
+                    if closer_addrs.len() == 5 {
+                        break;
+                    }
+                }
+            }
+            assert_eq!(closer_addrs.len(), 5, "need 5 closer peers");
+
+            let tx = Transaction::new::<ConnectMsg>();
+            let mut visited = crate::operations::VisitedPeers::new(&tx);
+            visited.mark_visited(joiner_addr);
+            let payload = super::ConnectRequest {
+                desired_location,
+                joiner,
+                ttl: 8,
+                visited,
+                uphill_budget: 0,
+                native_offer: None,
+            };
+            super::start_relay_connect(op_manager.clone(), tx, payload, upstream)
+                .await
+                .unwrap();
+
+            let (reply_tx1, _, hop1) =
+                tokio::time::timeout(Duration::from_secs(1), op_execution.recv())
+                    .await
+                    .expect("hop 1")
+                    .expect("open");
+            assert!(hop1.is_some());
+
+            // Burn both reject_retries (Hop 1 Rejected -> Hop 2, Hop 2 Rejected -> Hop 3).
+            for _ in 0..super::super::MAX_RELAY_REJECT_RETRIES {
+                reply_tx1
+                    .send(WaiterReply::Reply(NetMessage::V1(NetMessageV1::Connect(
+                        ConnectMsg::Rejected {
+                            id: tx,
+                            desired_location,
+                        },
+                    ))))
+                    .await
+                    .unwrap();
+                let (_, msg, target) =
+                    tokio::time::timeout(Duration::from_secs(1), op_execution.recv())
+                        .await
+                        .expect("retry hop after Rejected")
+                        .expect("open");
+                assert!(target.is_some());
+                assert!(matches!(
+                    msg,
+                    NetMessage::V1(NetMessageV1::Connect(ConnectMsg::Request { .. }))
+                ));
+            }
+
+            // Hop 3 answers with Response (forwarded upstream).
+            let failed_acceptor = peer(25992);
+            let failed_acceptor_addr = failed_acceptor.socket_addr().unwrap();
+            reply_tx1
+                .send(WaiterReply::Reply(NetMessage::V1(NetMessageV1::Connect(
+                    ConnectMsg::Response {
+                        id: tx,
+                        payload: crate::operations::connect::ConnectResponse {
+                            acceptor: failed_acceptor,
+                            native_decision: None,
+                        },
+                    },
+                ))))
+                .await
+                .unwrap();
+            let (_, resp_msg, resp_target) =
+                tokio::time::timeout(Duration::from_secs(1), op_execution.recv())
+                    .await
+                    .expect("Response upstream")
+                    .expect("open");
+            assert_eq!(resp_target, Some(upstream));
+            assert!(matches!(
+                resp_msg,
+                NetMessage::V1(NetMessageV1::Connect(ConnectMsg::Response { .. }))
+            ));
+
+            // Upstream sends ConnectFailed -> mode (a) forwards downstream to Hop 3,
+            // clearing response_forwarded = false.
+            reply_tx1
+                .send(WaiterReply::Reply(NetMessage::V1(NetMessageV1::Connect(
+                    ConnectMsg::ConnectFailed {
+                        id: tx,
+                        failed_acceptor_addr,
+                    },
+                ))))
+                .await
+                .unwrap();
+            let (_, cf_fwd, hop3_target) =
+                tokio::time::timeout(Duration::from_secs(1), op_execution.recv())
+                    .await
+                    .expect("mode (a) forward ConnectFailed downstream")
+                    .expect("open");
+            let hop3_addr = hop3_target.expect("hop3 target");
+            assert!(matches!(
+                cf_fwd,
+                NetMessage::V1(NetMessageV1::Connect(ConnectMsg::ConnectFailed {
+                    failed_acceptor_addr: a,
+                    ..
+                })) if a == failed_acceptor_addr
+            ));
+
+            // Hop 3 disconnects right after receiving ConnectFailed -> must re-arm
+            // recovery on the ConnectFailed path (NOT burn reject_retries!) and try Hop 4.
+            reply_tx1
+                .send(WaiterReply::PeerDisconnected { peer: hop3_addr })
+                .await
+                .unwrap();
+            drop(reply_tx1);
+
+            let (reply_tx4, hop4_msg, hop4_target) =
+                tokio::time::timeout(Duration::from_secs(1), op_execution.recv())
+                    .await
+                    .expect("PeerDisconnected on ConnectFailed must retry Hop 4")
+                    .expect("open");
+            let hop4_addr = hop4_target.expect("hop4 target");
+            assert!(matches!(
+                hop4_msg,
+                NetMessage::V1(NetMessageV1::Connect(ConnectMsg::Request { id, .. })) if id == tx
+            ));
+            assert!(!reply_tx4.is_closed());
+
+            // Hop 4 disconnects -> retries Hop 5.
+            reply_tx4
+                .send(WaiterReply::PeerDisconnected { peer: hop4_addr })
+                .await
+                .unwrap();
+            drop(reply_tx4);
+
+            let (reply_tx5, hop5_msg, hop5_target) =
+                tokio::time::timeout(Duration::from_secs(1), op_execution.recv())
+                    .await
+                    .expect("PeerDisconnected on ConnectFailed retry must try Hop 5")
+                    .expect("open");
+            let hop5_addr = hop5_target.expect("hop5 target");
+            assert!(matches!(
+                hop5_msg,
+                NetMessage::V1(NetMessageV1::Connect(ConnectMsg::Request { id, .. })) if id == tx
+            ));
+            assert!(!reply_tx5.is_closed());
+
+            // Hop 5 disconnects -> no more peers -> must propagate ConnectMsg::ConnectFailed
+            // upstream with failed_acceptor_addr (NOT ConnectMsg::Rejected!).
+            reply_tx5
+                .send(WaiterReply::PeerDisconnected { peer: hop5_addr })
+                .await
+                .unwrap();
+            drop(reply_tx5);
+
+            let (_, up_msg, up_target) =
+                tokio::time::timeout(Duration::from_secs(1), op_execution.recv())
+                    .await
+                    .expect("exhausted ConnectFailed retries must propagate ConnectFailed upstream")
+                    .expect("open");
+            assert_eq!(up_target, Some(upstream));
+            assert!(matches!(
+                up_msg,
+                NetMessage::V1(NetMessageV1::Connect(ConnectMsg::ConnectFailed {
+                    id,
+                    failed_acceptor_addr: a,
+                })) if id == tx && a == failed_acceptor_addr
+            ));
+        }
+    }
+
+    /// #6697 review fix: multi-hop `WaiterReply::PeerDisconnected` coverage:
+    /// 1. `Rejected` retry (`send_fire_and_forget`, keeping existing receiver)
+    ///    followed by `PeerDisconnected { peer: second_hop }` clears the
+    ///    receiver, installs a fresh live waiter for hop 3, and forwards its
+    ///    `Response` upstream.
+    /// 2. Consecutive `PeerDisconnected`s across 4+ peers hit
+    ///    `MAX_RELAY_REJECT_RETRIES` (3 attempts) and emit `Rejected` upstream.
+    #[tokio::test(start_paused = true)]
+    async fn drive_relay_connect_multihop_peer_disconnected_and_retry_cap() {
+        let upstream = peer(25171).socket_addr().unwrap();
+
+        // 1. Rejected -> retry hop 2 (fire-and-forget) -> PeerDisconnected(hop2) -> hop 3 -> Response.
+        {
+            let (op_manager, _events, mut op_execution) =
+                op_manager_with_channels("relay-multihop-rej-then-disc").await;
+            let own_loc = op_manager
+                .ring
+                .connection_manager
+                .own_location()
+                .location()
+                .expect("own location");
+            let desired_location = Location::new((own_loc.as_f64() + 0.20).rem_euclid(1.0));
+            let own_dist = own_loc.distance(desired_location).as_f64();
+
+            let joiner = peer(25285);
+            let joiner_addr = joiner.socket_addr().unwrap();
+            assert!(op_manager.ring.connection_manager.add_connection(
+                Location::from_address(&joiner_addr),
+                joiner_addr,
+                joiner.pub_key().clone(),
+                false,
+            ));
+
+            let mut closer_count = 0;
+            for port in 25500..28000u16 {
+                let candidate = peer(port);
+                let addr = candidate.socket_addr().unwrap();
+                let loc = Location::from_address(&addr);
+                if loc.distance(desired_location).as_f64() < own_dist {
+                    assert!(op_manager.ring.connection_manager.add_connection(
+                        loc,
+                        addr,
+                        candidate.pub_key().clone(),
+                        false,
+                    ));
+                    closer_count += 1;
+                    if closer_count == 3 {
+                        break;
+                    }
+                }
+            }
+            assert_eq!(closer_count, 3);
+
+            let tx = Transaction::new::<ConnectMsg>();
+            let mut visited = crate::operations::VisitedPeers::new(&tx);
+            visited.mark_visited(joiner_addr);
+            let payload = super::ConnectRequest {
+                desired_location,
+                joiner,
+                ttl: 6,
+                visited,
+                uphill_budget: 0,
+                native_offer: None,
+            };
+            super::start_relay_connect(op_manager.clone(), tx, payload, upstream)
+                .await
+                .unwrap();
+
+            let (reply_tx1, _, hop1) =
+                tokio::time::timeout(Duration::from_secs(1), op_execution.recv())
+                    .await
+                    .expect("hop 1")
+                    .expect("open");
+            assert!(hop1.is_some());
+
+            // Hop 1 sends wire Rejected -> Hop 2 uses fire-and-forget on existing receiver.
+            reply_tx1
+                .send(WaiterReply::Reply(NetMessage::V1(NetMessageV1::Connect(
+                    ConnectMsg::Rejected {
+                        id: tx,
+                        desired_location,
+                    },
+                ))))
+                .await
+                .unwrap();
+            let (_, hop2_msg, hop2_target) =
+                tokio::time::timeout(Duration::from_secs(1), op_execution.recv())
+                    .await
+                    .expect("hop 2")
+                    .expect("open");
+            let hop2_addr = hop2_target.expect("hop 2 addr");
+            assert!(matches!(
+                hop2_msg,
+                NetMessage::V1(NetMessageV1::Connect(ConnectMsg::Request { .. }))
+            ));
+
+            // Hop 2 disconnects -> matches rebound forwarded_to -> installs fresh waiter for Hop 3.
+            reply_tx1
+                .send(WaiterReply::PeerDisconnected { peer: hop2_addr })
+                .await
+                .unwrap();
+            drop(reply_tx1);
+
+            let (reply_tx3, hop3_msg, hop3_target) =
+                tokio::time::timeout(Duration::from_secs(1), op_execution.recv())
+                    .await
+                    .expect("hop 3 after hop 2 PeerDisconnected")
+                    .expect("open");
+            assert!(hop3_target.is_some());
+            assert!(matches!(
+                hop3_msg,
+                NetMessage::V1(NetMessageV1::Connect(ConnectMsg::Request { id, .. })) if id == tx
+            ));
+            assert!(!reply_tx3.is_closed());
+
+            reply_tx3
+                .send(WaiterReply::Reply(NetMessage::V1(NetMessageV1::Connect(
+                    ConnectMsg::Response {
+                        id: tx,
+                        payload: crate::operations::connect::ConnectResponse {
+                            acceptor: peer(25993),
+                            native_decision: None,
+                        },
+                    },
+                ))))
+                .await
+                .unwrap();
+            let (_, resp_msg, resp_target) =
+                tokio::time::timeout(Duration::from_secs(1), op_execution.recv())
+                    .await
+                    .expect("hop 3 Response forwarded upstream")
+                    .expect("open");
+            assert_eq!(resp_target, Some(upstream));
+            assert!(matches!(
+                resp_msg,
+                NetMessage::V1(NetMessageV1::Connect(ConnectMsg::Response { id, .. })) if id == tx
+            ));
+            drop(reply_tx3);
+        }
+
+        // 2. Consecutive PeerDisconnected across 4 closer peers hits MAX_RELAY_REJECT_RETRIES (3 tries).
+        {
+            let (op_manager, _events, mut op_execution) =
+                op_manager_with_channels("relay-consecutive-peer-disc-cap").await;
+            let own_loc = op_manager
+                .ring
+                .connection_manager
+                .own_location()
+                .location()
+                .expect("own location");
+            let desired_location = Location::new((own_loc.as_f64() + 0.20).rem_euclid(1.0));
+            let own_dist = own_loc.distance(desired_location).as_f64();
+
+            let joiner = peer(25284);
+            let joiner_addr = joiner.socket_addr().unwrap();
+            assert!(op_manager.ring.connection_manager.add_connection(
+                Location::from_address(&joiner_addr),
+                joiner_addr,
+                joiner.pub_key().clone(),
+                false,
+            ));
+
+            let mut closer_count = 0;
+            for port in 25500..28500u16 {
+                let candidate = peer(port);
+                let addr = candidate.socket_addr().unwrap();
+                let loc = Location::from_address(&addr);
+                if loc.distance(desired_location).as_f64() < own_dist {
+                    assert!(op_manager.ring.connection_manager.add_connection(
+                        loc,
+                        addr,
+                        candidate.pub_key().clone(),
+                        false,
+                    ));
+                    closer_count += 1;
+                    if closer_count == 4 {
+                        break;
+                    }
+                }
+            }
+            assert_eq!(closer_count, 4);
+
+            let tx = Transaction::new::<ConnectMsg>();
+            let mut visited = crate::operations::VisitedPeers::new(&tx);
+            visited.mark_visited(joiner_addr);
+            let payload = super::ConnectRequest {
+                desired_location,
+                joiner,
+                ttl: 6,
+                visited,
+                uphill_budget: 4,
+                native_offer: None,
+            };
+            super::start_relay_connect(op_manager.clone(), tx, payload, upstream)
+                .await
+                .unwrap();
+
+            for attempt in 0..=super::super::MAX_RELAY_REJECT_RETRIES {
+                let (reply_tx, req_msg, target) =
+                    tokio::time::timeout(Duration::from_secs(1), op_execution.recv())
+                        .await
+                        .unwrap_or_else(|_| panic!("expected forward attempt {attempt}"))
+                        .expect("open");
+                let addr = target.expect("target addr");
+                assert!(matches!(
+                    req_msg,
+                    NetMessage::V1(NetMessageV1::Connect(ConnectMsg::Request { id, .. })) if id == tx
+                ));
+                assert!(!reply_tx.is_closed());
+                reply_tx
+                    .send(WaiterReply::PeerDisconnected { peer: addr })
+                    .await
+                    .unwrap();
+                drop(reply_tx);
+            }
+
+            // 4th attempt must NOT happen; relay hits MAX_RELAY_REJECT_RETRIES and emits Rejected upstream.
+            let (_, rej_msg, rej_target) =
+                tokio::time::timeout(Duration::from_secs(1), op_execution.recv())
+                    .await
+                    .expect("must emit Rejected upstream at MAX_RELAY_REJECT_RETRIES")
+                    .expect("open");
+            assert_eq!(rej_target, Some(upstream));
+            assert!(matches!(
+                rej_msg,
+                NetMessage::V1(NetMessageV1::Connect(ConnectMsg::Rejected { id, .. })) if id == tx
+            ));
+            for _ in 0..50 {
+                if !op_manager.active_relay_connect_txs.contains_key(&tx) {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+            assert!(
+                !op_manager.active_relay_connect_txs.contains_key(&tx),
+                "driver must exit cleanly after retry-cap Rejected"
+            );
+            if let Ok((_, extra, target)) = op_execution.try_recv() {
+                panic!(
+                    "unexpected extra message after retry-cap Rejected to {target:?}: {extra:?}"
+                );
+            }
+        }
+    }
+
+    /// #6697 re-review additions:
+    /// 1. `uphill_budget == 1` restoration: when the first uphill hop
+    ///    disconnects before responding, `uphill_budget` is restored so the
+    ///    second uphill hop receives `Request` with `uphill_budget == 0`
+    ///    instead of failing with `UphillBudgetExhausted`.
+    /// 2. `ConnectFailed` with already-closed `downstream_receiver` (e.g.,
+    ///    `orphan_transaction` dropped `PeerDisconnected` on a full channel
+    ///    behind `ConnectFailed`): mode (a) falls through to mode (b), clears
+    ///    the closed receiver, and installs a fresh live waiter for the
+    ///    re-routed hop whose `Response` forwards upstream.
+    #[tokio::test(start_paused = true)]
+    async fn drive_relay_connect_uphill_budget_restore_and_closed_rx_connect_failed() {
+        let upstream = peer(25172).socket_addr().unwrap();
+
+        // 1. uphill_budget == 1 with 2 uphill peers; first disconnects -> restores uphill_budget and tries second.
+        {
+            let (op_manager, _events, mut op_execution) =
+                op_manager_with_channels("relay-uphill-budget1-restore").await;
+            let own_loc = op_manager
+                .ring
+                .connection_manager
+                .own_location()
+                .location()
+                .expect("own location");
+            let desired_location = Location::new((own_loc.as_f64() + 0.15).rem_euclid(1.0));
+            let own_dist = own_loc.distance(desired_location).as_f64();
+
+            let joiner = peer(25283);
+            let joiner_addr = joiner.socket_addr().unwrap();
+            assert!(op_manager.ring.connection_manager.add_connection(
+                Location::from_address(&joiner_addr),
+                joiner_addr,
+                joiner.pub_key().clone(),
+                false,
+            ));
+
+            let mut uphill_addrs = Vec::new();
+            for port in 25500..28000u16 {
+                let candidate = peer(port);
+                let addr = candidate.socket_addr().unwrap();
+                let loc = Location::from_address(&addr);
+                if loc.distance(desired_location).as_f64() > own_dist + 0.05 {
+                    assert!(op_manager.ring.connection_manager.add_connection(
+                        loc,
+                        addr,
+                        candidate.pub_key().clone(),
+                        false,
+                    ));
+                    uphill_addrs.push(addr);
+                    if uphill_addrs.len() == 2 {
+                        break;
+                    }
+                }
+            }
+            assert_eq!(uphill_addrs.len(), 2, "need two uphill peers");
+
+            let tx = Transaction::new::<ConnectMsg>();
+            let mut visited = crate::operations::VisitedPeers::new(&tx);
+            visited.mark_visited(joiner_addr);
+            let payload = super::ConnectRequest {
+                desired_location,
+                joiner,
+                ttl: 6,
+                visited,
+                uphill_budget: 1,
+                native_offer: None,
+            };
+            super::start_relay_connect(op_manager.clone(), tx, payload, upstream)
+                .await
+                .unwrap();
+
+            let (reply_tx1, first_msg, first_target) =
+                tokio::time::timeout(Duration::from_secs(1), op_execution.recv())
+                    .await
+                    .expect("first uphill forward")
+                    .expect("open");
+            let first_addr = first_target.expect("first target");
+            assert!(uphill_addrs.contains(&first_addr));
+            assert!(matches!(
+                first_msg,
+                NetMessage::V1(NetMessageV1::Connect(ConnectMsg::Request { ref payload, .. }))
+                    if payload.uphill_budget == 0
+            ));
+
+            reply_tx1
+                .send(WaiterReply::PeerDisconnected { peer: first_addr })
+                .await
+                .unwrap();
+            drop(reply_tx1);
+
+            let (reply_tx2, second_msg, second_target) =
+                tokio::time::timeout(Duration::from_secs(1), op_execution.recv())
+                    .await
+                    .expect("uphill_budget must be restored so second uphill peer is tried")
+                    .expect("open");
+            let second_addr = second_target.expect("second target");
+            assert_ne!(second_addr, first_addr);
+            assert!(uphill_addrs.contains(&second_addr));
+            assert!(matches!(
+                second_msg,
+                NetMessage::V1(NetMessageV1::Connect(ConnectMsg::Request { ref payload, .. }))
+                    if payload.uphill_budget == 0
+            ));
+            assert!(!reply_tx2.is_closed());
+            drop(reply_tx2);
+        }
+
+        // 2. ConnectFailed arrives while response_forwarded == true and sender is
+        //    already closed -> mode (a) falls through to mode (b), reinstalls a
+        //    fresh live waiter for Hop 2, and forwards Hop 2's Response upstream.
+        {
+            let (op_manager, _events, mut op_execution) =
+                op_manager_with_channels("relay-cf-closed-rx-mode-a-fallthrough").await;
+            let own_loc = op_manager
+                .ring
+                .connection_manager
+                .own_location()
+                .location()
+                .expect("own location");
+            let desired_location = Location::new((own_loc.as_f64() + 0.15).rem_euclid(1.0));
+            let own_dist = own_loc.distance(desired_location).as_f64();
+
+            let joiner = peer(25282);
+            let joiner_addr = joiner.socket_addr().unwrap();
+            assert!(op_manager.ring.connection_manager.add_connection(
+                Location::from_address(&joiner_addr),
+                joiner_addr,
+                joiner.pub_key().clone(),
+                false,
+            ));
+
+            let mut closer_addrs = Vec::new();
+            for port in 25500..28000u16 {
+                let candidate = peer(port);
+                let addr = candidate.socket_addr().unwrap();
+                let loc = Location::from_address(&addr);
+                if loc.distance(desired_location).as_f64() < own_dist {
+                    assert!(op_manager.ring.connection_manager.add_connection(
+                        loc,
+                        addr,
+                        candidate.pub_key().clone(),
+                        false,
+                    ));
+                    closer_addrs.push(addr);
+                    if closer_addrs.len() == 2 {
+                        break;
+                    }
+                }
+            }
+            assert_eq!(closer_addrs.len(), 2, "need two closer peers");
+
+            let tx = Transaction::new::<ConnectMsg>();
+            let mut visited = crate::operations::VisitedPeers::new(&tx);
+            visited.mark_visited(joiner_addr);
+            let payload = super::ConnectRequest {
+                desired_location,
+                joiner,
+                ttl: 6,
+                visited,
+                uphill_budget: 0,
+                native_offer: None,
+            };
+            super::start_relay_connect(op_manager.clone(), tx, payload, upstream)
+                .await
+                .unwrap();
+
+            let (reply_tx1, _, first_target) =
+                tokio::time::timeout(Duration::from_secs(1), op_execution.recv())
+                    .await
+                    .expect("initial forward")
+                    .expect("open");
+            let first_addr = first_target.expect("first addr");
+
+            let failed_acceptor = peer(25994);
+            let failed_acceptor_addr = failed_acceptor.socket_addr().unwrap();
+            reply_tx1
+                .send(WaiterReply::Reply(NetMessage::V1(NetMessageV1::Connect(
+                    ConnectMsg::Response {
+                        id: tx,
+                        payload: crate::operations::connect::ConnectResponse {
+                            acceptor: failed_acceptor,
+                            native_decision: None,
+                        },
+                    },
+                ))))
+                .await
+                .unwrap();
+            let (_, resp_msg, resp_target) =
+                tokio::time::timeout(Duration::from_secs(1), op_execution.recv())
+                    .await
+                    .expect("Response upstream")
+                    .expect("open");
+            assert_eq!(resp_target, Some(upstream));
+            assert!(matches!(
+                resp_msg,
+                NetMessage::V1(NetMessageV1::Connect(ConnectMsg::Response { id, .. })) if id == tx
+            ));
+
+            // Queue ConnectFailed and drop sender immediately (simulating
+            // orphan_transaction closing the waiter behind ConnectFailed).
+            reply_tx1
+                .try_send(WaiterReply::Reply(NetMessage::V1(NetMessageV1::Connect(
+                    ConnectMsg::ConnectFailed {
+                        id: tx,
+                        failed_acceptor_addr,
+                    },
+                ))))
+                .expect("queue ConnectFailed");
+            drop(reply_tx1);
+
+            // Must skip dead mode (a) target and re-route to second closer peer with a live waiter.
+            let (reply_tx2, reroute_msg, reroute_target) =
+                tokio::time::timeout(Duration::from_secs(1), op_execution.recv())
+                    .await
+                    .expect("closed receiver must fall through mode (a) into mode (b) re-route")
+                    .expect("open");
+            let second_addr = reroute_target.expect("second addr");
+            assert_ne!(second_addr, first_addr);
+            assert!(closer_addrs.contains(&second_addr));
+            assert!(matches!(
+                reroute_msg,
+                NetMessage::V1(NetMessageV1::Connect(ConnectMsg::Request { id, .. })) if id == tx
+            ));
+            assert!(
+                !reply_tx2.is_closed(),
+                "mode (b) re-route after closed receiver must install a fresh live waiter"
+            );
+
+            reply_tx2
+                .send(WaiterReply::Reply(NetMessage::V1(NetMessageV1::Connect(
+                    ConnectMsg::Response {
+                        id: tx,
+                        payload: crate::operations::connect::ConnectResponse {
+                            acceptor: peer(25995),
+                            native_decision: None,
+                        },
+                    },
+                ))))
+                .await
+                .unwrap();
+            let (_, resp2_msg, resp2_target) =
+                tokio::time::timeout(Duration::from_secs(1), op_execution.recv())
+                    .await
+                    .expect("Hop 2 Response must forward upstream")
+                    .expect("open");
+            assert_eq!(resp2_target, Some(upstream));
+            assert!(matches!(
+                resp2_msg,
+                NetMessage::V1(NetMessageV1::Connect(ConnectMsg::Response { id, .. })) if id == tx
+            ));
+            drop(reply_tx2);
+        }
     }
 }
