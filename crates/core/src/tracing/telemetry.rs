@@ -4546,6 +4546,29 @@ fn event_kind_to_json(kind: &EventKind) -> serde_json::Value {
                     "phantom_in_use_contracts".to_string(),
                     serde_json::json!(snapshot.phantom_in_use_contracts),
                 );
+                // Contracts with a downstream subscriber that are not in the
+                // hosting cache; should read 0. Hand-mirrored like the gauges
+                // above. Pinned by
+                // `router_snapshot_json_includes_in_use_unhosted_gauge`.
+                obj.insert(
+                    "in_use_unhosted_contracts".to_string(),
+                    serde_json::json!(snapshot.in_use_unhosted_contracts),
+                );
+                // Relayed SUBSCRIBEs that registered no downstream subscriber,
+                // by cause. Hand-mirrored; pinned by
+                // `router_snapshot_json_includes_subscribe_unadmitted_counters`.
+                obj.insert(
+                    "subscribe_unadmitted_overload_total".to_string(),
+                    serde_json::json!(snapshot.subscribe_unadmitted_overload_total),
+                );
+                obj.insert(
+                    "subscribe_unadmitted_cannot_host_total".to_string(),
+                    serde_json::json!(snapshot.subscribe_unadmitted_cannot_host_total),
+                );
+                obj.insert(
+                    "subscribe_unadmitted_evicted_total".to_string(),
+                    serde_json::json!(snapshot.subscribe_unadmitted_evicted_total),
+                );
                 // Terminal advertisement-consult counters (hosting redesign
                 // piece C, #4646; exported per #4658). Same hand-mirrored
                 // footgun as the gauges above: a new `RouterSnapshotInfo` field
@@ -5773,6 +5796,42 @@ mod tests {
             json["phantom_in_use_contracts"], 7,
             "phantom_in_use_contracts must reach the OTLP body"
         );
+    }
+
+    /// Pin: the in-use-but-unhosted gauge must reach the hand-mirrored OTLP
+    /// body, or a regression of admit-before-register is invisible centrally.
+    #[test]
+    fn router_snapshot_json_includes_in_use_unhosted_gauge() {
+        use arbitrary::{Arbitrary, Unstructured};
+        let mut u = Unstructured::new(&[0u8; 4096]);
+        let mut info = crate::router::RouterSnapshotInfo::arbitrary(&mut u)
+            .expect("construct RouterSnapshotInfo for test");
+        info.in_use_unhosted_contracts = Some(3);
+        let json = event_kind_to_json(&EventKind::RouterSnapshot(Box::new(info)));
+        assert_eq!(
+            json["in_use_unhosted_contracts"], 3,
+            "in_use_unhosted_contracts must reach the OTLP body"
+        );
+    }
+
+    /// Pin: the unadmitted-subscribe counters must reach the hand-mirrored OTLP
+    /// body, so field data shows how often honest subscribes hit each cause.
+    #[test]
+    fn router_snapshot_json_includes_subscribe_unadmitted_counters() {
+        use arbitrary::{Arbitrary, Unstructured};
+        let mut u = Unstructured::new(&[0u8; 4096]);
+        let mut info = crate::router::RouterSnapshotInfo::arbitrary(&mut u)
+            .expect("construct RouterSnapshotInfo for test");
+        info.subscribe_unadmitted_overload_total = Some(5);
+        info.subscribe_unadmitted_cannot_host_total = Some(6);
+        info.subscribe_unadmitted_evicted_total = Some(7);
+        let json = event_kind_to_json(&EventKind::RouterSnapshot(Box::new(info)));
+        assert_eq!(
+            json["subscribe_unadmitted_overload_total"], 5,
+            "subscribe_unadmitted_overload_total must reach the OTLP body"
+        );
+        assert_eq!(json["subscribe_unadmitted_cannot_host_total"], 6);
+        assert_eq!(json["subscribe_unadmitted_evicted_total"], 7);
     }
 
     /// Pin: the version-gate refusal counters (#5156) must reach the

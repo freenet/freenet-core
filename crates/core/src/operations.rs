@@ -350,16 +350,57 @@ pub(crate) async fn admit_hosted_contract(
     verify_code_on_rehost: bool,
     is_relay: bool,
 ) -> AdmitHostedOutcome {
+    let (outcome, pending) = admit_hosted_contract_deferred(
+        op_manager,
+        key,
+        size_bytes,
+        access_type,
+        cause,
+        origin,
+        policy,
+        mark_local_client,
+        state_persisted_now,
+        verify_code_on_rehost,
+        is_relay,
+    )
+    .await;
+    if let Some(removed) = pending {
+        complete_host_formation(op_manager, key, removed).await;
+    }
+    outcome
+}
+
+/// [`admit_hosted_contract`] without the final [`complete_host_formation`]:
+/// the second value is `Some(removed)` when host formation is still to run
+/// (the caller then calls [`complete_host_formation`] with `removed`), so a
+/// caller that must reply first can do so before the network-bound announce.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn admit_hosted_contract_deferred(
+    op_manager: &OpManager,
+    key: ContractKey,
+    size_bytes: u64,
+    access_type: crate::ring::AccessType,
+    cause: crate::ring::HostingCause,
+    origin: crate::ring::DemandOrigin,
+    policy: crate::ring::AdmissionPolicy,
+    mark_local_client: bool,
+    state_persisted_now: bool,
+    verify_code_on_rehost: bool,
+    is_relay: bool,
+) -> (AdmitHostedOutcome, Option<Vec<ContractKey>>) {
     let access_result =
         op_manager
             .ring
             .admit_contract(key, size_bytes, access_type, cause, origin, policy);
     if !access_result.admitted {
-        return AdmitHostedOutcome {
-            admitted: false,
-            is_new: false,
-            forms_host: false,
-        };
+        return (
+            AdmitHostedOutcome {
+                admitted: false,
+                is_new: false,
+                forms_host: false,
+            },
+            None,
+        );
     }
 
     if mark_local_client {
@@ -410,17 +451,23 @@ pub(crate) async fn admit_hosted_contract(
         && (state_persisted_now || rehost_has_code)
         && op_manager.ring.is_hosting_contract(&key);
 
-    if forms_host {
-        complete_host_formation(op_manager, key, removed_contracts).await;
-    } else if !removed_contracts.is_empty() {
-        broadcast_change_interests(op_manager, Vec::new(), removed_contracts).await;
-    }
+    let pending = if forms_host {
+        Some(removed_contracts)
+    } else {
+        if !removed_contracts.is_empty() {
+            broadcast_change_interests(op_manager, Vec::new(), removed_contracts).await;
+        }
+        None
+    };
 
-    AdmitHostedOutcome {
-        admitted: true,
-        is_new: access_result.is_new,
-        forms_host,
-    }
+    (
+        AdmitHostedOutcome {
+            admitted: true,
+            is_new: access_result.is_new,
+            forms_host,
+        },
+        pending,
+    )
 }
 
 /// Side effects of a contract becoming hosted with its state held locally

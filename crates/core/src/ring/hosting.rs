@@ -790,6 +790,10 @@ pub(crate) struct HostingManager {
     /// `serves / (serves + forwards)`. Monotonic per-node scalars.
     local_get_serves: AtomicU64,
     local_get_forwards: AtomicU64,
+    /// Relayed SUBSCRIBEs that registered no downstream subscriber, by cause
+    /// (`UnadmittedCause`), at most one per request. Monotonic per-node
+    /// scalars, visible in release builds.
+    subscribe_unadmitted: [AtomicU64; 3],
     /// Local `UpdateNotification` delivery outcomes (#4681). PER-NODE, not
     /// process-global: the simulation harness runs many nodes as tasks inside
     /// ONE process, so a `static` counter here would report the aggregate
@@ -1000,6 +1004,7 @@ impl HostingManager {
             hosting_cache: RwLock::new(HostingCache::new(budget_bytes, time_source.clone())),
             local_get_serves: AtomicU64::new(0),
             local_get_forwards: AtomicU64::new(0),
+            subscribe_unadmitted: [const { AtomicU64::new(0) }; 3],
             notifications_dropped_channel_full: AtomicU64::new(0),
             notifications_dropped_channel_closed: AtomicU64::new(0),
             notifications_no_local_subscriber: AtomicU64::new(0),
@@ -2438,6 +2443,7 @@ impl HostingManager {
     /// hour, the Sybil-resistance equivalent of 30 distinct subscribers
     /// for a single rotating peer). See `Ring::add_downstream_subscriber`
     /// for the caller-side gating.
+    #[cfg(test)] // The unchecked insert: tests only; production uses `_if_hosted`.
     pub fn add_downstream_subscriber(
         &self,
         contract: &ContractKey,
@@ -2461,6 +2467,54 @@ impl HostingManager {
         } else {
             AddSubscriberOutcome::Renewal
         }
+    }
+
+    /// [`Self::add_downstream_subscriber`], but only while `contract` is in the
+    /// hosting cache; returns `None` (registering nothing) otherwise. The check
+    /// and the insert happen under the hosting-cache write lock, which eviction
+    /// also takes, so a contract cannot be evicted between them.
+    pub fn add_downstream_subscriber_if_hosted(
+        &self,
+        contract: &ContractKey,
+        peer: PeerKey,
+    ) -> Option<AddSubscriberOutcome> {
+        // A renewal (the peer is already tracked) only needs the cache read
+        // lock: holding it excludes eviction, which takes the write lock, and
+        // renewals are the common case.
+        {
+            let cache = self.hosting_cache.read();
+            if !cache.contains(contract) {
+                return None;
+            }
+            if let Some(mut peers) = self.downstream_subscribers.get_mut(contract) {
+                if let Some(lease) = peers.get_mut(&peer) {
+                    *lease = self.time_source.now();
+                    return Some(AddSubscriberOutcome::Renewal);
+                }
+            }
+        }
+        let mut cache = self.hosting_cache.write();
+        if !cache.contains(contract) {
+            return None;
+        }
+        let mut entry = self.downstream_subscribers.entry(*contract).or_default();
+        let is_new = !entry.contains_key(&peer);
+        if is_new && entry.len() >= MAX_DOWNSTREAM_SUBSCRIBERS_PER_CONTRACT {
+            tracing::warn!(
+                contract = %contract,
+                limit = MAX_DOWNSTREAM_SUBSCRIBERS_PER_CONTRACT,
+                "Downstream subscriber limit reached, rejecting peer"
+            );
+            return Some(AddSubscriberOutcome::Rejected);
+        }
+        entry.insert(peer, self.time_source.now());
+        drop(entry);
+        Some(if is_new {
+            cache.clear_abandonment(contract);
+            AddSubscriberOutcome::NewAdd
+        } else {
+            AddSubscriberOutcome::Renewal
+        })
     }
 
     /// Renew a downstream peer's subscription lease.
@@ -2901,14 +2955,30 @@ impl HostingManager {
             .count() as u64
     }
 
+    /// Number of contracts that have a downstream subscriber but are not in
+    /// the hosting cache. A node registers a downstream subscriber only for a
+    /// contract it hosts, so this should read 0 (modulo the instant between a
+    /// concurrent eviction and its teardown). Keys are collected before the
+    /// cache lock is taken so no `downstream_subscribers` shard guard is held
+    /// across it.
+    pub fn in_use_unhosted_count(&self) -> u64 {
+        let keys: Vec<ContractKey> = self
+            .downstream_subscribers
+            .iter()
+            .map(|entry| *entry.key())
+            .collect();
+        let cache = self.hosting_cache.read();
+        keys.iter().filter(|key| !cache.contains(key)).count() as u64
+    }
+
     /// Reconcile the downstream-driven in-use set against the state store
     /// (#4612 root fix, option b): enforce `in-use ⇒ has-state` as a repaired
     /// invariant rather than a persistent violation.
     ///
-    /// The transit-relay SUBSCRIBE path registers downstream subscribers on a
-    /// node that never fetched the contract's state (update forwarding needs
-    /// the registration, so it cannot simply be skipped — see
-    /// `register_downstream_subscriber`). That makes `contract_in_use` true
+    /// A downstream subscriber registered on a node that never fetched the
+    /// contract's state (update forwarding needed the registration, so it was
+    /// not skipped; registration now follows the fetch and the hosting
+    /// admission, see `register_downstream_subscriber_if_hosted`) made `contract_in_use` true
     /// with nothing on disk: a "phantom host" that is advertised to neighbors
     /// (GET dead-ends, #4404) and — before the #4610/#4611 gate — stormed the
     /// summarize loop. This sweep turns each phantom into one of:
@@ -3114,6 +3184,21 @@ impl HostingManager {
     /// Counterpart to [`record_local_get_serve`](Self::record_local_get_serve).
     pub(crate) fn record_local_get_forward(&self) {
         self.local_get_forwards.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Record a relayed SUBSCRIBE that registered no downstream subscriber,
+    /// under its cause.
+    pub(crate) fn record_subscribe_unadmitted(
+        &self,
+        cause: crate::operations::subscribe::UnadmittedCause,
+    ) {
+        self.subscribe_unadmitted[cause as usize].fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Monotonic counts of such SUBSCRIBEs: `[lane overload, cannot host,
+    /// evicted during registration]`.
+    pub(crate) fn subscribe_unadmitted_totals(&self) -> [u64; 3] {
+        std::array::from_fn(|i| self.subscribe_unadmitted[i].load(Ordering::Relaxed))
     }
 
     /// Monotonic count of local-client GETs served from local hosted state.

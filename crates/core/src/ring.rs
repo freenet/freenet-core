@@ -2181,6 +2181,13 @@ impl Ring {
             // above — invisible to the collector unless added to event_kind_to_json
             // too (pinned by router_snapshot_json_includes_phantom_in_use_gauge).
             snapshot.phantom_in_use_contracts = Some(ring.hosting_manager.phantom_in_use_count());
+            // Contracts with a downstream subscriber that are not in the
+            // hosting cache (admit-before-register falsifier): should read 0.
+            snapshot.in_use_unhosted_contracts = Some(ring.in_use_unhosted_count());
+            let [overload, cannot_host, evicted] = ring.subscribe_unadmitted_totals();
+            snapshot.subscribe_unadmitted_overload_total = Some(overload);
+            snapshot.subscribe_unadmitted_cannot_host_total = Some(cannot_host);
+            snapshot.subscribe_unadmitted_evicted_total = Some(evicted);
             // Local-client GET hit-rate (#4642 A3): served-locally vs routed to
             // the network. Driven by the real serve/forward decision in the
             // client GET handler, so it is read from the manager counters (not
@@ -4131,6 +4138,25 @@ impl Ring {
         self.hosting_manager.local_get_forwards()
     }
 
+    /// Contracts with a downstream subscriber that are not in the hosting cache.
+    /// Expected 0; see `HostingManager::in_use_unhosted_count`.
+    pub fn in_use_unhosted_count(&self) -> u64 {
+        self.hosting_manager.in_use_unhosted_count()
+    }
+
+    /// Record a relayed SUBSCRIBE that registered no downstream subscriber.
+    pub(crate) fn record_subscribe_unadmitted(
+        &self,
+        cause: crate::operations::subscribe::UnadmittedCause,
+    ) {
+        self.hosting_manager.record_subscribe_unadmitted(cause);
+    }
+
+    /// Monotonic counts of such SUBSCRIBEs by cause.
+    pub(crate) fn subscribe_unadmitted_totals(&self) -> [u64; 3] {
+        self.hosting_manager.subscribe_unadmitted_totals()
+    }
+
     /// Whether this node is hosting this contract (has it in cache).
     #[inline]
     pub fn is_hosting_contract(&self, key: &ContractKey) -> bool {
@@ -4987,6 +5013,17 @@ impl Ring {
 
     // ==================== Downstream Subscriber Tracking ====================
 
+    /// See `HostingManager::add_downstream_subscriber_if_hosted`.
+    pub fn add_downstream_subscriber_if_hosted(
+        &self,
+        contract: &ContractKey,
+        peer: PeerKey,
+    ) -> Option<crate::ring::hosting::AddSubscriberOutcome> {
+        self.hosting_manager
+            .add_downstream_subscriber_if_hosted(contract, peer)
+    }
+
+    #[cfg(test)] // The unchecked insert: tests only; production uses `_if_hosted`.
     pub fn add_downstream_subscriber(
         &self,
         contract: &ContractKey,

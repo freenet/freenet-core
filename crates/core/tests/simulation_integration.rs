@@ -29838,3 +29838,113 @@ fn test_ghost_ring_entry_is_reaped_in_a_running_network() {
         started.elapsed()
     );
 }
+
+/// A peer that subscribes to more contracts than a node's hosting budget holds
+/// must never leave that node with a downstream subscriber for a contract that
+/// is not in its hosting cache (`Ring::in_use_unhosted_count` stays 0), and its
+/// subscribes keep succeeding at the network baseline. A node registers a
+/// downstream subscriber only for a contract it hosts.
+///
+/// The deterministic simulation does not produce the refusal cases or the
+/// eviction between admission and registration; the unit tests in
+/// `operations/subscribe.rs` and `operations/subscribe/op_ctx_task.rs` cover
+/// them. This test is a regression guard under cache pressure and renewals.
+#[test]
+fn test_subscribe_under_tight_budget_leaves_no_in_use_unhosted_contract() {
+    use freenet::dev_tool::{NodeLabel, ScheduledOperation, SimOperation};
+
+    const NETWORK: &str = "sub-admit-before-register";
+    const SEED: u64 = 0x6D21_0001_CAFE;
+    const CONTRACTS: u8 = 10;
+
+    setup_deterministic_state(SEED);
+    let rt = create_runtime();
+
+    let gateway = NodeLabel::gateway(NETWORK, 0);
+    let subscriber = NodeLabel::node(NETWORK, 1);
+    let contracts: Vec<_> = (0..CONTRACTS)
+        .map(|i| SimOperation::create_test_contract(120 + i))
+        .collect();
+
+    let sim = rt.block_on(async {
+        let mut sim = SimNetwork::new(NETWORK, 1, 3, 7, 3, 10, 2, SEED).await;
+        // Holds a few 64-byte test states, so there are more subscribed
+        // contracts than the budget fits.
+        sim.with_hosting_budget(256);
+        sim.with_controlled_op_interval(Duration::from_secs(45));
+        sim
+    });
+
+    let mut ops = Vec::new();
+    for (i, c) in contracts.iter().enumerate() {
+        ops.push(ScheduledOperation::new(
+            gateway.clone(),
+            SimOperation::Put {
+                contract: c.clone(),
+                state: SimOperation::create_test_state(120 + i as u8),
+                subscribe: false,
+            },
+        ));
+    }
+    for c in &contracts {
+        ops.push(ScheduledOperation::new(
+            subscriber.clone(),
+            SimOperation::Subscribe {
+                contract_id: *c.key().id(),
+            },
+        ));
+    }
+    let logs_handle = sim.event_logs_handle();
+    // Run well past several 8-minute subscription lease renewals.
+    let result = sim.run_controlled_simulation(
+        SEED,
+        ops,
+        Duration::from_secs(3600),
+        Duration::from_secs(1500),
+    );
+    assert!(
+        result.turmoil_result.is_ok(),
+        "sim failed: {:?}",
+        result.turmoil_result.err()
+    );
+
+    let (successes, failures) = rt.block_on(async {
+        let logs = logs_handle.lock().await;
+        let (mut successes, mut failures) = (0u64, 0u64);
+        for log in logs.iter() {
+            match log.kind.subscribe_outcome() {
+                Some(true) => successes += 1,
+                Some(false) => failures += 1,
+                None => {}
+            }
+        }
+        (successes, failures)
+    });
+    let total = successes + failures;
+    assert!(
+        total >= CONTRACTS as u64,
+        "scenario sanity: expected at least {CONTRACTS} subscribe outcomes, saw {total}"
+    );
+    assert!(
+        successes as f64 / total as f64 >= 0.7,
+        "subscribe success rate {successes}/{total} is below the 70% baseline"
+    );
+
+    let labels = result.captured_node_labels();
+    assert_eq!(labels.len(), 4, "every peer must have published its Ring");
+    let subscribed_somewhere: usize = labels
+        .iter()
+        .map(|l| result.node_subscription_count(l))
+        .sum();
+    assert!(
+        subscribed_somewhere > 0,
+        "scenario sanity: the subscriptions must have landed"
+    );
+    for label in &labels {
+        assert_eq!(
+            result.node_in_use_unhosted_count(label),
+            Some(0),
+            "{label}: a contract with a downstream subscriber must be in the hosting cache"
+        );
+    }
+}

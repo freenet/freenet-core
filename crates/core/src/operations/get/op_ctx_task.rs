@@ -5924,26 +5924,14 @@ where
             );
         }
 
-        // Register interest for the requester (mirrors get.rs:1447-1476).
-        // register-after-state (step 10 §1a): safe to register BEFORE the cache
-        // call below because this is the local-hit arm — `local_value` is
-        // `Some`, so the contract's state is already present on disk. The
-        // phantom (contract_in_use && !state) is impossible here.
-        if subscribe {
-            crate::operations::subscribe::register_downstream_subscriber(
-                op_manager,
-                &key,
-                upstream_addr,
-                None,
-                None,
-                &incoming_tx,
-                " (relay loopback, piggybacked on GET)",
-            )
-            .await;
-        } else if let Some(pkl) = op_manager
-            .ring
-            .connection_manager
-            .get_peer_by_addr(upstream_addr)
+        // Register interest for the requester (mirrors get.rs:1447-1476). A
+        // `subscribe=true` requester is registered as a downstream subscriber
+        // after the cache call below instead, only if the contract is hosted.
+        if !subscribe
+            && let Some(pkl) = op_manager
+                .ring
+                .connection_manager
+                .get_peer_by_addr(upstream_addr)
         {
             let peer_key = crate::ring::interest::PeerKey::from(pkl.pub_key);
             // Refresh-if-present, register-if-absent (#4672). A bare
@@ -6044,6 +6032,19 @@ where
                 hosting_cause,
                 subscribe,
                 demand_origin,
+            )
+            .await;
+        }
+        // The subscriber is registered only for a contract this node hosts, so
+        // it follows the cache call (which admits it).
+        if subscribe {
+            crate::operations::subscribe::register_downstream_subscriber_if_hosted(
+                op_manager,
+                &key,
+                upstream_addr,
+                None,
+                &incoming_tx,
+                " (relay loopback, piggybacked on GET)",
             )
             .await;
         }
@@ -6877,11 +6878,10 @@ where
                 // On cache failure (put rejected / no contract code) we register
                 // NOTHING; the chain hole heals on the requester's next renewal.
                 if subscribe && state_present {
-                    crate::operations::subscribe::register_downstream_subscriber(
+                    crate::operations::subscribe::register_downstream_subscriber_if_hosted(
                         op_manager,
                         &key,
                         upstream_addr,
-                        None,
                         None,
                         &incoming_tx,
                         " (relay, inline Found GET response)",
@@ -7292,11 +7292,10 @@ where
                 //    assembly failure); the chain hole heals on the requester's
                 //    next renewal — acceptable (D-CACHE-RET).
                 if subscribe && state_present {
-                    crate::operations::subscribe::register_downstream_subscriber(
+                    crate::operations::subscribe::register_downstream_subscriber_if_hosted(
                         op_manager,
                         &key,
                         upstream_addr,
-                        None,
                         None,
                         &incoming_tx,
                         " (relay, streamed GET response)",
@@ -8917,7 +8916,10 @@ mod tests {
             "GET cache path must route admission through operations::admit_hosted_contract"
         );
         const OPS: &str = include_str!("../../operations.rs");
-        let admit_body = extract_fn_body(OPS, "pub(crate) async fn admit_hosted_contract(");
+        let admit_body = code_only(extract_fn_body(
+            OPS,
+            "pub(crate) async fn admit_hosted_contract_deferred(",
+        ));
         assert!(
             admit_body.contains("evicted_in_use_teardown"),
             "shared admission chokepoint must consume access_result.evicted_in_use_teardown"
@@ -8958,7 +8960,7 @@ mod tests {
         const OPS: &str = include_str!("../../operations.rs");
         let body = code_only(extract_fn_body(
             OPS,
-            "pub(crate) async fn admit_hosted_contract(",
+            "pub(crate) async fn admit_hosted_contract_deferred(",
         ));
         let gate = concat!(
             "letforms_host=access_result.is_new&&(state_persisted_now||rehost_has_code)",
@@ -8985,10 +8987,41 @@ mod tests {
             body.contains(gate),
             "forms_host must require is_new, held state and still hosted"
         );
-        let call = concat!("ifforms_host{", "complete_host_formation(");
+        // A forming host hands its formation back to the wrapper, which is the
+        // only place that runs the shared host-formation helper.
         assert!(
-            body.contains(call),
-            "a forming host must run the shared host-formation helper"
+            body.contains("letpending=ifforms_host{Some(removed_contracts)}"),
+            "a forming host must hand back the pending host formation"
+        );
+        let wrapper = code_only(extract_fn_body(
+            OPS,
+            "pub(crate) async fn admit_hosted_contract(",
+        ));
+        assert!(
+            wrapper.contains("admit_hosted_contract_deferred(op_manager,key,"),
+            "admit_hosted_contract must delegate to admit_hosted_contract_deferred"
+        );
+        assert!(
+            wrapper.contains("Some(removed)=pending{complete_host_formation("),
+            "admit_hosted_contract must run the shared host-formation helper for a forming host"
+        );
+    }
+
+    /// A `subscribe=true` GET registers its requester as a downstream
+    /// subscriber only for a contract this node hosts: all three relay sites go
+    /// through the hosted-only registration.
+    #[test]
+    fn get_relay_registers_downstream_subscribers_only_for_hosted_contracts() {
+        let src = code_only(production_source());
+        assert!(
+            !src.contains("ring.add_downstream_subscriber("),
+            "a GET relay must not add a downstream subscriber without the hosted check"
+        );
+        assert_eq!(
+            src.matches("subscribe::register_downstream_subscriber_if_hosted(")
+                .count(),
+            3,
+            "the three relay registration sites must use the hosted-only registration"
         );
     }
 
@@ -9076,7 +9109,7 @@ mod tests {
         const OPS: &str = include_str!("../../operations.rs");
         let admit = code_only(extract_fn_body(
             OPS,
-            "pub(crate) async fn admit_hosted_contract(",
+            "pub(crate) async fn admit_hosted_contract_deferred(",
         ));
         assert!(admit.contains(concat!(
             "if!op_manager.ring.is_hosting_contract(evicted_key)&&op_manager",
@@ -11121,9 +11154,11 @@ mod tests {
             "cache_contract_locally must not call mark_local_client_access directly"
         );
         const OPS: &str = include_str!("../../operations.rs");
-        let admit_body = extract_fn_body(OPS, "pub(crate) async fn admit_hosted_contract(");
-        let guarded_snippet =
-            "if mark_local_client {\n        op_manager.ring.mark_local_client_access";
+        let admit_body = code_only(extract_fn_body(
+            OPS,
+            "pub(crate) async fn admit_hosted_contract_deferred(",
+        ));
+        let guarded_snippet = "ifmark_local_client{op_manager.ring.mark_local_client_access";
         assert!(
             admit_body.contains(guarded_snippet),
             "admit_hosted_contract must gate mark_local_client_access inside \
@@ -12548,6 +12583,100 @@ mod route_attempt_driver_tests {
             "the sub-op attempted a hop"
         );
         assert!(failure_window(&op_manager).is_empty());
+    }
+
+    /// Driver-level test of the downstream registration of a subscribe=true
+    /// GET at a relay: the relay forwards to its greedy candidate, which
+    /// answers Found. With the contract code the relay hosts the contract and
+    /// registers the requester. Without it the relay cannot admit the contract,
+    /// registers nobody, and no contract is in use but unhosted.
+    async fn relay_subscribe_get_found(with_code: bool) -> (bool, bool, u64) {
+        let label = if with_code {
+            "get-relay-sub-hosted"
+        } else {
+            "get-relay-sub-refused"
+        };
+        let (op_manager, rx, peers, _guards, _store) =
+            op_manager_with_peers_and_store(label, 3).await;
+        let instance_id = coded_id();
+        let key = key_for(instance_id);
+        let own = op_manager.ring.connection_manager.get_own_addr().unwrap();
+        let upstream = peers[0].clone();
+        let greedy = op_manager
+            .ring
+            .k_closest_potentially_hosting(
+                crate::router::dataset::DecisionLog::Unlogged,
+                &instance_id,
+                [own, addr(&upstream)].as_slice(),
+                1,
+            )
+            .into_iter()
+            .next()
+            .expect("a greedy candidate");
+        let greedy_addr = addr(&greedy);
+        serve_attempts(
+            op_manager.clone(),
+            rx,
+            crate::message::TransactionType::Get,
+            move |_, msg, target| {
+                if !is_request(msg) {
+                    return Step {
+                        hop: None,
+                        answer: Answer::DropWaiter,
+                    };
+                }
+                let answer = if target == Some(greedy_addr) {
+                    Answer::Reply(if with_code {
+                        found_with_code(msg, instance_id)
+                    } else {
+                        found(msg, instance_id)
+                    })
+                } else {
+                    Answer::Never
+                };
+                Step { hop: None, answer }
+            },
+        );
+        let conn_manager = crate::operations::test_utils::MockNetworkBridge::new();
+        let incoming_tx = tx_without_bloom_false_positive(&op_manager, addr(&upstream));
+        let result = drive_relay_get_inner(
+            &op_manager,
+            &conn_manager,
+            incoming_tx,
+            instance_id,
+            3,
+            addr(&upstream),
+            false,
+            VisitedPeers::new(&incoming_tx),
+            false,
+            true,
+        )
+        .await;
+        assert!(result.is_ok(), "{result:?}");
+        (
+            op_manager.ring.is_hosting_contract(&key),
+            op_manager.ring.has_downstream_subscribers(&key),
+            op_manager.ring.in_use_unhosted_count(),
+        )
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn relay_subscribe_get_registers_the_requester_at_a_hosting_relay() {
+        let (hosted, registered, unhosted) = relay_subscribe_get_found(true).await;
+        assert!(
+            hosted,
+            "the relay admits a contract delivered with its code"
+        );
+        assert!(registered, "the requester is registered once it is hosted");
+        assert_eq!(unhosted, 0);
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn relay_subscribe_get_registers_nobody_when_admission_is_refused() {
+        let (hosted, registered, unhosted) = relay_subscribe_get_found(false).await;
+        assert!(!hosted, "scenario: a code-less delivery cannot be admitted");
+        assert!(!registered, "no downstream subscriber without hosting");
+        assert_eq!(unhosted, 0, "no contract in use but unhosted");
     }
 
     /// Driver-level relay test: `drive_relay_get_inner` forwards to its greedy
