@@ -1308,7 +1308,9 @@ impl ConfigArgs {
             // be in the file (a legacy file's old 32 GiB disk default was read as
             // unset, and an absent one deserializes to 32 GiB, not the desktop
             // default); on a gateway or hosted server an absent disk key is that
-            // profile's own 32 GiB default.
+            // profile's own 32 GiB default. From format 3 the key is written only
+            // when it differs from the disk cap, so a key the file sets is a
+            // choice whatever disk cap the node now runs with.
             let storage_profile = MemoryProfile::from_roles(
                 self.network_api.is_gateway || cfg.is_gateway,
                 self.ws_api.hosted_mode.unwrap_or(cfg.ws_api.hosted_mode),
@@ -1316,7 +1318,8 @@ impl ConfigArgs {
             let storage_is_default = cfg.max_hosting_storage
                 == crate::ring::LEGACY_FLAT_HOSTING_BUDGET_BYTES
                 || !file_meta.values.contains_key("max-hosting-storage")
-                || (cfg.max_hosting_storage == cfg.max_hosting_disk
+                || (file_meta.legacy
+                    && cfg.max_hosting_storage == cfg.max_hosting_disk
                     && (storage_profile != MemoryProfile::Desktop
                         || file_meta.values.contains_key("max-hosting-disk")));
             if !storage_is_default {
@@ -12455,8 +12458,8 @@ shutdown-drain-secs = 42
             .await;
             assert_eq!(disk, old_default, "gateway={gw}: raise bounded at 32 GiB");
         }
-        // An explicit 32 GiB state cap on a desktop peer. No release wrote
-        // `max-hosting-storage` at 32 GiB, so it is a choice there and raises
+        // An explicit 32 GiB state cap on a desktop peer. Releases wrote
+        // `max-hosting-storage` at 32 GiB only when chosen, so it is a choice and raises
         // the disk cap, in a format-3 file and beside a legacy file's old
         // disk default alike.
         for (persisted, format) in [(None, Some(CONFIG_FORMAT)), (Some(old_default), None)] {
@@ -12626,6 +12629,65 @@ shutdown-drain-secs = 42
                 "{role:?}: a chosen 32 GiB state cap must survive a flagless restart"
             );
         }
+    }
+
+    /// A gateway's 32 GiB state cap is kept when the file sets the key without
+    /// a disk key and the disk cap comes from the CLI, and when a legacy file
+    /// (no `config-format`) holds it under a larger disk cap. A missing disk
+    /// key deserializes to 32 GiB, which made the first read as "equal to the
+    /// disk cap", and the second was read as a server default.
+    #[tokio::test]
+    async fn a_gateway_keeps_a_32_gib_state_cap_from_a_trimmed_or_legacy_file() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        fn gateway(dir: &std::path::Path) -> ConfigArgs {
+            let mut a = clap_bare_args(dir);
+            a.network_api.is_gateway = true;
+            a.network_api.public_address = Some("1.2.3.4".parse().unwrap());
+            a.network_api.public_port = Some(31337);
+            a.network_api.location = Some(0.5);
+            a
+        }
+        // Format 3, the file sets only the state cap, the disk cap is a flag.
+        let dir = tempfile::tempdir().unwrap();
+        gateway(dir.path()).build().await.unwrap();
+        let path = dir.path().join("config.toml");
+        let mut table: toml::Table = std::fs::read_to_string(&path).unwrap().parse().unwrap();
+        assert!(!table.contains_key("max-hosting-disk"));
+        table.insert(
+            "max-hosting-storage".into(),
+            toml::Value::Integer((32 * GIB) as i64),
+        );
+        std::fs::write(&path, toml::to_string(&table).unwrap()).unwrap();
+        let mut second = gateway(dir.path());
+        second.max_hosting_disk = Some(64 * GIB);
+        let rebuilt = second.build().await.unwrap();
+        assert_eq!(
+            (rebuilt.max_hosting_disk, rebuilt.max_hosting_storage),
+            (64 * GIB, 32 * GIB),
+            "format 3: a state cap the file sets is a choice"
+        );
+
+        // Legacy: no config-format, storage 32 GiB under a 64 GiB disk cap.
+        let dir = tempfile::tempdir().unwrap();
+        gateway(dir.path()).build().await.unwrap();
+        let path = dir.path().join("config.toml");
+        let mut table: toml::Table = std::fs::read_to_string(&path).unwrap().parse().unwrap();
+        table.remove(CONFIG_FORMAT_KEY);
+        table.insert(
+            "max-hosting-storage".into(),
+            toml::Value::Integer((32 * GIB) as i64),
+        );
+        table.insert(
+            "max-hosting-disk".into(),
+            toml::Value::Integer((64 * GIB) as i64),
+        );
+        std::fs::write(&path, toml::to_string(&table).unwrap()).unwrap();
+        let rebuilt = gateway(dir.path()).build().await.unwrap();
+        assert_eq!(
+            (rebuilt.max_hosting_disk, rebuilt.max_hosting_storage),
+            (64 * GIB, 32 * GIB),
+            "legacy: 32 GiB under a larger disk cap was chosen"
+        );
     }
 
     #[tokio::test]
