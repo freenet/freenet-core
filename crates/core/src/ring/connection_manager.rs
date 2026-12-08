@@ -1646,11 +1646,11 @@ impl ConnectionManager {
                     .filter(|(a, _)| {
                         !a.ip().to_canonical().is_loopback() && JoinerSource::of(**a) == src
                     })
-                    .min_by_key(|(_, (_, last))| *last)
+                    .min_by_key(|(a, (_, last))| (*last, *a))
                     .map(|(a, _)| *a),
                 None => reports
                     .iter()
-                    .min_by_key(|(_, (_, last))| *last)
+                    .min_by_key(|(a, (_, last))| (*last, *a))
                     .map(|(a, _)| *a),
             };
             if let Some(victim) = victim {
@@ -1693,7 +1693,10 @@ impl ConnectionManager {
     /// pending reservations, never more than [`UNREACHABLE_JOINER_PER_SOURCE`]
     /// live ring connections/reservations OR admissions per window from the
     /// joiner's source, and at most `max_connections /
-    /// UNREACHABLE_JOINER_ADMISSIONS_DIVISOR` total admissions per window.
+    /// UNREACHABLE_JOINER_ADMISSIONS_DIVISOR` total admissions per window,
+    /// with [`FirstHopFallbackCause::RepeatedRejected`] further capped at
+    /// `(rate_cap / 2).max(1)` so saturation waves reserve half of `rate_cap`
+    /// for [`FirstHopFallbackCause::UnreachableAcceptor`] (#6247).
     /// Loopback sources are exempt from the per-source bound: every peer of a
     /// loopback network shares the address.
     ///
@@ -1846,6 +1849,8 @@ impl ConnectionManager {
             source_admitted_in_window,
             admitted_in_window,
             rate_cap,
+            rejected_admitted_in_window,
+            rejected_rate_cap,
             max_connections = self.max_connections,
             admitted_total = counts.admitted,
             admitted_unreachable_total = counts.admitted_unreachable,
@@ -8441,13 +8446,15 @@ mod tests {
 
     /// #6735: one non-loopback source cannot exhaust the global fallback rate
     /// window by repeatedly admitting and dropping its own connection: it is
-    /// capped at `UNREACHABLE_JOINER_PER_SOURCE` admissions per window even
-    /// when its live connection count returns to zero, leaving the rest of the
-    /// gateway's window open for honest sources.
+    /// capped at `UNREACHABLE_JOINER_PER_SOURCE` admissions per window across
+    /// both causes even when its live connection count returns to zero, leaving
+    /// the rest of the gateway's window open for honest sources.
     #[tokio::test(start_paused = true)]
     async fn unreachable_joiner_source_rate_cap_survives_disconnect_cycling() {
-        // max_connections = 40 -> ceiling = 30, global rate_cap = 4 per 10 min.
-        let cm = make_connection_manager(Some(make_addr(9985)), 1, 40, true);
+        // max_connections = 60 -> ceiling = 45, global rate_cap = 6,
+        // rejected_rate_cap = 3 (> UNREACHABLE_JOINER_PER_SOURCE = 2, so the
+        // per-source cap is strictly decoupled from the RepeatedRejected sub-cap).
+        let cm = make_connection_manager(Some(make_addr(9985)), 1, 60, true);
         for port in [1000u16, 1001] {
             let addr = public_addr(13, 1, port);
             assert!(cm.should_accept_first_hop_fallback(
@@ -8460,7 +8467,8 @@ mod tests {
             cm.location_for_peer.write().remove(&addr);
         }
         // 3rd attempt from the SAME source in the same window must be refused
-        // even though live + pending for that source is 0.
+        // for BOTH RepeatedRejected and UnreachableAcceptor (cross-cause source
+        // accounting), even though live + pending for that source is 0.
         let third_same_source = public_addr(13, 1, 1002);
         assert!(
             !cm.should_accept_first_hop_fallback(
@@ -8470,8 +8478,16 @@ mod tests {
             ),
             "one source must not burn more than UNREACHABLE_JOINER_PER_SOURCE admissions per window"
         );
-        assert_eq!(cm.unreachable_joiner_counts().refused_source, 1);
-        // Another honest source still has room in the global rate window (2/4 used).
+        assert!(
+            !cm.should_accept_first_hop_fallback(
+                Location::from_address(&third_same_source),
+                third_same_source,
+                FirstHopFallbackCause::UnreachableAcceptor,
+            ),
+            "source_admissions cap must apply across both fallback causes"
+        );
+        assert_eq!(cm.unreachable_joiner_counts().refused_source, 2);
+        // Another honest source still has room in the global rate window (2/6 used).
         let honest = public_addr(13, 2, 1000);
         assert!(cm.should_accept_first_hop_fallback(
             Location::from_address(&honest),
@@ -8482,24 +8498,53 @@ mod tests {
         assert_eq!(cm.unreachable_joiner_counts().admitted_rejected, 2);
         assert_eq!(cm.unreachable_joiner_counts().admitted_unreachable, 1);
 
-        // After the 10-minute window rolls over, the per-source window resets.
+        // After the 10-minute window rolls over, source_admissions must be
+        // cleared so the source gets a full fresh UNREACHABLE_JOINER_PER_SOURCE
+        // (2) quota, not just 1 call while !window_active, and is capped again
+        // on the 3rd attempt.
         tokio::time::advance(UNREACHABLE_JOINER_REPORT_WINDOW + Duration::from_secs(1)).await;
-        assert!(cm.should_accept_first_hop_fallback(
-            Location::from_address(&third_same_source),
-            third_same_source,
-            FirstHopFallbackCause::RepeatedRejected,
-        ));
+        for port in [1002u16, 1003] {
+            let addr = public_addr(13, 1, port);
+            assert!(
+                cm.should_accept_first_hop_fallback(
+                    Location::from_address(&addr),
+                    addr,
+                    FirstHopFallbackCause::RepeatedRejected,
+                ),
+                "post-rollover admission on port {port} must succeed (proves source_admissions cleared)"
+            );
+            cm.clear_pending_reservations_for(&[addr]);
+            cm.location_for_peer.write().remove(&addr);
+        }
+        let rollover_third = public_addr(13, 1, 1004);
+        assert!(
+            !cm.should_accept_first_hop_fallback(
+                Location::from_address(&rollover_third),
+                rollover_third,
+                FirstHopFallbackCause::RepeatedRejected,
+            ),
+            "3rd admission from the same source in the new window must be refused again"
+        );
+        assert_eq!(cm.unreachable_joiner_counts().refused_source, 3);
     }
 
     /// #6735: one source cycling ephemeral ports past `UNREACHABLE_JOINER_MAX_TRACKED`
     /// evicts its own oldest entries first and cannot evict an honest joiner's
-    /// accumulated reports.
+    /// (or 2-peer CGNAT source's) accumulated reports; equal-count sources break
+    /// ties by oldest entry timestamp, and equal-timestamp victims break ties
+    /// deterministically by `SocketAddr`.
     #[tokio::test(start_paused = true)]
     async fn unreachable_joiner_reports_evict_largest_source_first() {
         let cm = make_connection_manager(Some(make_addr(9990)), 1, 40, true);
-        let honest = public_addr(14, 1, 1000);
-        assert_eq!(cm.record_unreachable_joiner_report(honest), 1);
-        assert_eq!(cm.record_unreachable_joiner_report(honest), 2);
+        // Two honest peers sharing one CGNAT IPv4 (count = 2 > 1) so the
+        // `count > 1` comparator must genuinely choose the larger flooding
+        // source over the smaller honest multi-peer source.
+        let honest_a = public_addr(14, 1, 1000);
+        let honest_b = public_addr(14, 1, 1001);
+        assert_eq!(cm.record_unreachable_joiner_report(honest_a), 1);
+        assert_eq!(cm.record_unreachable_joiner_report(honest_a), 2);
+        assert_eq!(cm.record_unreachable_joiner_report(honest_b), 1);
+        assert_eq!(cm.record_unreachable_joiner_report(honest_b), 2);
         tokio::time::advance(Duration::from_secs(5)).await;
 
         // One noisy IPv4 cycles UNREACHABLE_JOINER_MAX_TRACKED + 50 ports.
@@ -8508,12 +8553,50 @@ mod tests {
             cm.record_unreachable_joiner_report(noisy);
         }
         assert!(cm.unreachable_joiners.lock().reports.len() <= UNREACHABLE_JOINER_MAX_TRACKED);
-        // Honest joiner's 2 prior reports survived, so its next report reaches 3.
+        // Both honest CGNAT peers' 2 prior reports survived, so their next reports reach 3.
         assert_eq!(
-            cm.record_unreachable_joiner_report(honest),
+            cm.record_unreachable_joiner_report(honest_a),
             UNREACHABLE_JOINER_MIN_REPORTS,
-            "port-cycling flood from one source must not evict another source's reports"
+            "port-cycling flood from a larger source must not evict a smaller multi-peer source's reports"
         );
+        assert_eq!(
+            cm.record_unreachable_joiner_report(honest_b),
+            UNREACHABLE_JOINER_MIN_REPORTS,
+            "second peer of the honest CGNAT source must also survive eviction"
+        );
+
+        // Equal-count tie-breaker: two sources with equal entry counts (512 each)
+        // must evict the older source first, and within the same timestamp pick
+        // the lexicographically smallest SocketAddr deterministically.
+        let cm_tie = make_connection_manager(Some(make_addr(9989)), 1, 40, true);
+        let half = UNREACHABLE_JOINER_MAX_TRACKED / 2;
+        for port in 2000u16..(2000 + half as u16) {
+            cm_tie.record_unreachable_joiner_report(public_addr(14, 3, port));
+        }
+        tokio::time::advance(Duration::from_secs(5)).await;
+        for port in 2000u16..(2000 + half as u16) {
+            cm_tie.record_unreachable_joiner_report(public_addr(14, 4, port));
+        }
+        tokio::time::advance(Duration::from_secs(5)).await;
+        // Trigger one eviction with a fresh 3rd source: older source (14, 3)
+        // must lose its lexicographically smallest equal-timestamp entry (port 2000),
+        // while newer equal-count source (14, 4) loses nothing.
+        cm_tie.record_unreachable_joiner_report(public_addr(14, 5, 2000));
+        {
+            let guard = cm_tie.unreachable_joiners.lock();
+            assert!(
+                !guard.reports.contains_key(&public_addr(14, 3, 2000)),
+                "older equal-count source must lose its smallest equal-timestamp SocketAddr first"
+            );
+            assert!(
+                guard.reports.contains_key(&public_addr(14, 3, 2001)),
+                "non-victim entry of older equal-count source must remain"
+            );
+            assert!(
+                guard.reports.contains_key(&public_addr(14, 4, 2000)),
+                "newer equal-count source must not be evicted before the older source"
+            );
+        }
 
         // Same fair eviction across IPv6 /64s within one /48 prefix.
         let cm_v6 = make_connection_manager(Some(make_addr(9991)), 1, 40, true);
@@ -8626,13 +8709,30 @@ mod tests {
         ));
         assert_eq!(cm.unreachable_joiner_counts().refused_rate, 2);
 
-        // Window rollover resets rejected_admitted_in_window too.
+        // Window rollover resets rejected_admitted_in_window so the full
+        // rejected_rate_cap (2) is available in the new window (not just 1 call
+        // while !window_active) and the 3rd RepeatedRejected is refused again.
         tokio::time::advance(UNREACHABLE_JOINER_REPORT_WINDOW + Duration::from_secs(1)).await;
-        assert!(cm.should_accept_first_hop_fallback(
-            Location::from_address(&third_rej),
-            third_rej,
-            FirstHopFallbackCause::RepeatedRejected,
-        ));
+        for addr in [third_rej, public_addr(15, 7, 1000)] {
+            assert!(
+                cm.should_accept_first_hop_fallback(
+                    Location::from_address(&addr),
+                    addr,
+                    FirstHopFallbackCause::RepeatedRejected,
+                ),
+                "post-rollover RepeatedRejected admission for {addr} must succeed"
+            );
+        }
+        let rollover_third_rej = public_addr(15, 8, 1000);
+        assert!(
+            !cm.should_accept_first_hop_fallback(
+                Location::from_address(&rollover_third_rej),
+                rollover_third_rej,
+                FirstHopFallbackCause::RepeatedRejected,
+            ),
+            "3rd RepeatedRejected in the new window must hit the sub-cap again"
+        );
+        assert_eq!(cm.unreachable_joiner_counts().refused_rate, 3);
     }
 
     /// Regression for the `add_connection` atomicity refactor's cap-bypass

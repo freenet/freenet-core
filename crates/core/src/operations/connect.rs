@@ -5422,8 +5422,10 @@ mod tests {
         /// Admit native setups through this real admission state instead of
         /// `admission`, so a test can see slots taken and released.
         real_admission: Option<std::sync::Arc<native::NativeConnectState>>,
-        /// What `should_accept_unreachable_joiner` answers (#6247).
+        /// What `should_accept_first_hop_fallback` answers (#6247, #6735).
         accept_unreachable: bool,
+        /// Last [`FirstHopFallbackCause`] passed to `should_accept_first_hop_fallback`.
+        last_fallback_cause: std::cell::Cell<Option<FirstHopFallbackCause>>,
         /// Failed-acceptor reports recorded for the joiner so far, as the
         /// connection manager would count them across transactions.
         unreachable_reports: std::cell::Cell<u32>,
@@ -5445,6 +5447,7 @@ mod tests {
                 should_accept_calls: std::cell::Cell::new(0),
                 real_admission: None,
                 accept_unreachable: true,
+                last_fallback_cause: std::cell::Cell::new(None),
                 unreachable_reports: std::cell::Cell::new(0),
             }
         }
@@ -5550,8 +5553,9 @@ mod tests {
         fn should_accept_first_hop_fallback(
             &self,
             _joiner: &KnownPeerKeyLocation,
-            _cause: FirstHopFallbackCause,
+            cause: FirstHopFallbackCause,
         ) -> bool {
+            self.last_fallback_cause.set(Some(cause));
             self.accept_unreachable
         }
 
@@ -5685,11 +5689,28 @@ mod tests {
             UNREACHABLE_JOINER_MIN_REPORTS
         );
         assert!(state.accepted_locally);
+        assert_eq!(
+            ctx.last_fallback_cause.get(),
+            Some(FirstHopFallbackCause::UnreachableAcceptor),
+            "accept_unreachable_joiner must pass FirstHopFallbackCause::UnreachableAcceptor"
+        );
         assert_eq!(accept.response.acceptor.pub_key(), self_loc.pub_key());
         assert_eq!(accept.joiner.socket_addr(), Some(state.upstream_addr));
         assert!(
             state.accept_unreachable_joiner(&ctx, true).is_none(),
             "accepts at most once per transaction"
+        );
+
+        // #6735: accept_rejected_joiner passes FirstHopFallbackCause::RepeatedRejected.
+        let mut rejected_state = first_hop_state("198.51.100.21:40000");
+        assert!(
+            rejected_state.accept_rejected_joiner(&ctx, true).is_some(),
+            "accept_rejected_joiner accepts once at threshold"
+        );
+        assert_eq!(
+            ctx.last_fallback_cause.get(),
+            Some(FirstHopFallbackCause::RepeatedRejected),
+            "accept_rejected_joiner must pass FirstHopFallbackCause::RepeatedRejected"
         );
     }
 

@@ -3372,10 +3372,12 @@ mod tests {
     /// `!retry_forwarded && !retry_accepted` branch before forwarding
     /// `Rejected` upstream), gated on a real (non-synthetic) downstream
     /// `Rejected`, no relayed `Response` in the transaction, non-degenerate
-    /// initial routing budgets (`ttl >= max_ttl.min(3)` and `>= 2`,
-    /// `uphill_budget > 0`), and a sparse incoming `visited` bloom filter.
+    /// initial routing budgets (`ttl >= max_ttl.min(MIN_REJECTED_FALLBACK_TTL)`
+    /// (5) and `>= 2`, `uphill_budget >= MIN_REJECTED_FALLBACK_UPHILL_BUDGET`
+    /// (4)), and a sparse incoming `visited` bloom filter
+    /// (`<= MAX_REJECTED_FALLBACK_VISITED_BITS` (40)).
     ///
-    /// Strips `//` comment lines and requires statement position so commenting
+    /// Strips `//` comments and requires statement position so commenting
     /// out any guard or call fails the pin.
     #[test]
     fn rejected_arm_counts_only_backed_reports_before_forwarding_rejected() {
@@ -3385,7 +3387,7 @@ mod tests {
             .expect("expected a `#[cfg(test)]` module in op_ctx_task.rs");
         let prod: String = SOURCE[..prod_end]
             .lines()
-            .filter(|line| !line.trim_start().starts_with("//"))
+            .map(|line| line.split_once("//").map_or(line, |(code, _)| code))
             .collect::<Vec<_>>()
             .join("\n");
 
@@ -10063,6 +10065,29 @@ mod driver_timing_tests {
         Location,
         Vec<SocketAddr>,
     ) {
+        first_hop_rejected_fixture_with_htl(
+            id,
+            max_connections,
+            blocked_addresses,
+            closer_count,
+            None,
+        )
+        .await
+    }
+
+    async fn first_hop_rejected_fixture_with_htl(
+        id: &str,
+        max_connections: usize,
+        blocked_addresses: Option<std::collections::HashSet<SocketAddr>>,
+        closer_count: usize,
+        max_hops_to_live: Option<usize>,
+    ) -> (
+        Arc<OpManager>,
+        mpsc::Receiver<Either<NetMessage, NodeEvent>>,
+        mpsc::Receiver<(mpsc::Sender<WaiterReply>, NetMessage, Option<SocketAddr>)>,
+        Location,
+        Vec<SocketAddr>,
+    ) {
         let config_args = crate::config::ConfigArgs {
             id: Some(id.to_string()),
             mode: Some(crate::contract::OperationMode::Local),
@@ -10076,6 +10101,7 @@ mod driver_timing_tests {
         node_config.is_gateway = true;
         node_config.max_number_conn = Some(max_connections);
         node_config.min_number_conn = Some(1);
+        node_config.max_hops_to_live = max_hops_to_live;
         let (notification_rx, notification_tx) = crate::node::event_loop_notification_channel();
         let (ops_ch_channel, ch_channel, _wait_for_event) =
             crate::contract::contract_handler_channel();
@@ -10982,10 +11008,32 @@ mod driver_timing_tests {
             joiner: &PeerKeyLocation,
             joiner_addr: SocketAddr,
             (ttl, uphill_budget, exact_visited_bits): (u8, u8, usize),
+            must_not_match: &[SocketAddr],
         ) -> (ConnectMsg, usize) {
-            let tx = Transaction::new::<ConnectMsg>();
-            let visited =
-                crate::operations::VisitedPeers::with_exact_set_bits(&tx, exact_visited_bits);
+            let own_addr = op_manager
+                .ring
+                .connection_manager
+                .get_own_addr()
+                .expect("own addr");
+            // Choose a transaction whose bloom hashes do not collide with any
+            // required forwarding peer after `handle_request` marks joiner and
+            // self, eliminating probabilistic false-positive flakiness.
+            let (tx, visited) = loop {
+                let candidate_tx = Transaction::new::<ConnectMsg>();
+                let candidate_visited = crate::operations::VisitedPeers::with_exact_set_bits(
+                    &candidate_tx,
+                    exact_visited_bits,
+                );
+                let mut probe = candidate_visited.clone();
+                probe.mark_visited(joiner_addr);
+                probe.mark_visited(own_addr);
+                if must_not_match
+                    .iter()
+                    .all(|addr| !probe.probably_visited(*addr))
+                {
+                    break (candidate_tx, candidate_visited);
+                }
+            };
             assert_eq!(visited.set_bits() as usize, exact_visited_bits);
             let payload = super::ConnectRequest {
                 desired_location: desired,
@@ -11060,6 +11108,7 @@ mod driver_timing_tests {
                 super::DEFAULT_UPHILL_BUDGET,
                 0,
             ),
+            &[],
         )
         .await;
         assert!(forwards >= 1, "premise: ttl=4 must forward downstream");
@@ -11076,6 +11125,7 @@ mod driver_timing_tests {
             &joiner,
             joiner_addr,
             (7, super::MIN_REJECTED_FALLBACK_UPHILL_BUDGET - 1, 0),
+            &[],
         )
         .await;
         assert!(forwards >= 1, "premise: uphill=3 must forward downstream");
@@ -11096,6 +11146,7 @@ mod driver_timing_tests {
                 super::DEFAULT_UPHILL_BUDGET,
                 super::MAX_REJECTED_FALLBACK_VISITED_BITS as usize + 1,
             ),
+            &_closer,
         )
         .await;
         assert!(
@@ -11119,7 +11170,7 @@ mod driver_timing_tests {
             .location()
             .unwrap();
         let uphill_own_dist = uphill_own_loc.distance(uphill_desired).as_f64();
-        let mut added_uphill = false;
+        let mut uphill_peer_addr = None;
         for second in 1u8..=250 {
             let addr: SocketAddr = format!("198.53.{second}.1:31337").parse().unwrap();
             let loc = Location::from_address(&addr);
@@ -11130,11 +11181,11 @@ mod driver_timing_tests {
                     crate::transport::TransportKeypair::new().public().clone(),
                     false,
                 ));
-                added_uphill = true;
+                uphill_peer_addr = Some(addr);
                 break;
             }
         }
-        assert!(added_uphill, "fixture must find one uphill ring peer");
+        let uphill_peer_addr = uphill_peer_addr.expect("fixture must find one uphill ring peer");
         assert!(
             uphill_om
                 .ring
@@ -11158,6 +11209,7 @@ mod driver_timing_tests {
                 super::MIN_REJECTED_FALLBACK_UPHILL_BUDGET,
                 super::MAX_REJECTED_FALLBACK_VISITED_BITS as usize,
             ),
+            &[uphill_peer_addr],
         )
         .await;
         assert_eq!(
@@ -11175,5 +11227,98 @@ mod driver_timing_tests {
         assert_eq!(counts.admitted, 1);
         assert_eq!(counts.admitted_rejected, 1);
         assert_eq!(counts.admitted_unreachable, 0);
+
+        // 5. Small max_hops_to_live = 3 ring: min_rejected_ttl clamps to 3, so
+        // ttl = 2 is refused while ttl = 3 admits.
+        let (small3_om, mut _small3_events, mut small3_exec, small3_desired, small3_closer) =
+            first_hop_rejected_fixture_with_htl(
+                "first-hop-rejected-small-htl-3",
+                20,
+                None,
+                2,
+                Some(3),
+            )
+            .await;
+        assert!(
+            small3_om
+                .ring
+                .connection_manager
+                .try_register_transient(joiner_addr, None)
+        );
+        for _ in 1..crate::ring::UNREACHABLE_JOINER_MIN_REPORTS {
+            small3_om
+                .ring
+                .connection_manager
+                .record_unreachable_joiner_report(joiner_addr);
+        }
+        let (msg, forwards) = drive_custom(
+            &small3_om,
+            &mut small3_exec,
+            small3_desired,
+            &joiner,
+            joiner_addr,
+            (2, super::DEFAULT_UPHILL_BUDGET, 0),
+            &small3_closer,
+        )
+        .await;
+        assert!(forwards >= 1, "premise: ttl=2 in max_ttl=3 ring forwards");
+        assert!(
+            matches!(msg, ConnectMsg::Rejected { .. }),
+            "ttl=2 below clamped min_rejected_ttl=3 must be refused, got {msg:?}"
+        );
+        let (msg, forwards) = drive_custom(
+            &small3_om,
+            &mut small3_exec,
+            small3_desired,
+            &joiner,
+            joiner_addr,
+            (3, super::DEFAULT_UPHILL_BUDGET, 0),
+            &small3_closer,
+        )
+        .await;
+        assert!(forwards >= 1, "premise: ttl=3 in max_ttl=3 ring forwards");
+        assert!(
+            matches!(msg, ConnectMsg::Response { .. }),
+            "ttl=3 matching clamped min_rejected_ttl=3 must admit, got {msg:?}"
+        );
+
+        // 6. Degenerate max_hops_to_live = 1 ring: initial_ttl >= 2 still
+        // refuses ttl = 1 even though min_rejected_ttl = 1.
+        let (small1_om, mut _small1_events, mut small1_exec, small1_desired, small1_closer) =
+            first_hop_rejected_fixture_with_htl(
+                "first-hop-rejected-small-htl-1",
+                20,
+                None,
+                1,
+                Some(1),
+            )
+            .await;
+        assert!(
+            small1_om
+                .ring
+                .connection_manager
+                .try_register_transient(joiner_addr, None)
+        );
+        for _ in 1..crate::ring::UNREACHABLE_JOINER_MIN_REPORTS {
+            small1_om
+                .ring
+                .connection_manager
+                .record_unreachable_joiner_report(joiner_addr);
+        }
+        let (msg, forwards) = drive_custom(
+            &small1_om,
+            &mut small1_exec,
+            small1_desired,
+            &joiner,
+            joiner_addr,
+            (1, super::DEFAULT_UPHILL_BUDGET, 0),
+            &small1_closer,
+        )
+        .await;
+        assert!(forwards >= 1, "premise: ttl=1 forwards to hop 2");
+        assert!(
+            matches!(msg, ConnectMsg::Rejected { .. }),
+            "ttl=1 must be refused by initial_ttl >= 2 even when max_ttl=1, got {msg:?}"
+        );
     }
 }
