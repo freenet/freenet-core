@@ -549,9 +549,10 @@ DON'T:
     piped like `ResponseStreaming` whenever the upstream takes code-hash
     replies and the relay is not the originator's loopback
     (`relay_pipes_code_hash_stream`). The relay does not fetch the code
-    first: it records the downstream as the code's source
-    (`CodeSourceHints`), and its `FetchCode` responder fetches the code from
-    there on a local miss when the upstream asks after the body
+    first: it fetches it after the body, for its own copy, and its
+    `FetchCode` responder answers the upstream from that same fetch
+    (`get::piped_code`), piping a fork of the code stream. The responder
+    never fetches on a requester's behalf
   - Buffer entire payload in memory (defeats streaming purpose)
   - Forget to claim orphan streams when fragments arrive first
 ```

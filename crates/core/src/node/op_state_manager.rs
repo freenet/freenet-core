@@ -377,10 +377,10 @@ pub(crate) struct OpManager {
     /// amplification observed in workflow run 24600634908 (6.8M spawns
     /// in 100s, 63GB RSS).
     pub(crate) active_relay_get_txs: Arc<crate::util::CompactDashSet<Transaction>>,
-    /// The downstream peer each recently piped code-hash GET stream came
-    /// from, so this node can answer an upstream's `FetchCode` for code it
-    /// never held (#6606).
-    pub(crate) code_source_hints: Arc<crate::operations::get::code_source_hints::CodeSourceHints>,
+    /// The code of each code-hash GET stream this relay is piping, as its own
+    /// code fetch receives it, so the `FetchCode` responder can answer the
+    /// upstream the body went to (#6606).
+    pub(crate) piped_code: Arc<crate::operations::get::piped_code::PipedCodeSlots>,
     /// Bytes of GET responses this node has serialized and not yet finished
     /// sending, per recipient source and node-wide. The relay dedup above
     /// does not bound how many responses one peer can have queued; this does.
@@ -522,7 +522,7 @@ impl Clone for OpManager {
             // one node look like two to the delegate-interest hold map.
             node_identity: self.node_identity,
             active_relay_get_txs: self.active_relay_get_txs.clone(),
-            code_source_hints: self.code_source_hints.clone(),
+            piped_code: self.piped_code.clone(),
             outbound_payload_budget: self.outbound_payload_budget.clone(),
             active_relay_update_txs: self.active_relay_update_txs.clone(),
             recent_relay_update_requests: self.recent_relay_update_requests.clone(),
@@ -1084,7 +1084,7 @@ impl OpManager {
             pending_contract_fetches,
             node_identity,
             active_relay_get_txs,
-            code_source_hints: Arc::default(),
+            piped_code: Arc::default(),
             outbound_payload_budget:
                 super::outbound_budget::OutboundPayloadBudget::for_memory_limit(
                     config.effective_memory_limit_bytes(

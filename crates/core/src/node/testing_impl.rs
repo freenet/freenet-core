@@ -11094,9 +11094,10 @@ mod tests {
     /// them.
     ///
     /// The code is the minimal 8-byte module, so every `FetchCode` is
-    /// answered inline and never budgeted. A relay answering one from the
-    /// piped stream's source is covered by
-    /// `fetch_code_miss_is_served_from_the_piped_stream_s_source`.
+    /// answered inline and never budgeted. A relay answering one from its own
+    /// code fetch, including by piping the code stream, is covered by
+    /// `fetch_code_miss_is_answered_from_the_relay_s_own_code_fetch` and
+    /// `relay_code_hash_pipe_without_code_and_failure_paths`.
     #[test]
     fn large_get_body_outlasting_relay_deadline_succeeds_through_relays_6606() {
         use crate::simulation::FaultConfig;
