@@ -4665,20 +4665,20 @@ impl HostingManager {
         let restored_bytes = cache.current_bytes();
         drop(cache);
 
-        // If migration restored rows that lacked HOSTING_METADATA_TABLE
-        // entries when ReDb::new ran (for example after a crash between
-        // synchronous metadata removal and async STATE_TABLE deletion), raise
-        // any lowered compaction-marker held baseline back up to `restored_bytes`
-        // so future evictions of these rows still lift the marker (#5853).
-        if migrated > 0 {
-            if let Err(e) = storage.raise_compaction_marker_held_bytes(restored_bytes) {
-                tracing::warn!(
-                    error = %e,
-                    migrated_legacy = migrated,
-                    restored_bytes,
-                    "Failed to raise compaction marker held baseline after migrating state"
-                );
-            }
+        // Raise any lowered compaction-marker held baseline up to
+        // `restored_bytes` (an O(1) read-only no-op in steady state when the
+        // stored baseline is already >= `restored_bytes` or absent). Calling
+        // unconditionally (not only when `migrated > 0`) both recovers after a
+        // crash between persisting migrated rows and updating the marker and
+        // keeps the baseline accurate if hosted state grew inside the 1.25x
+        // regrowth window before a later trim (#5853).
+        if let Err(e) = storage.raise_compaction_marker_held_bytes(restored_bytes) {
+            tracing::warn!(
+                error = %e,
+                migrated_legacy = migrated,
+                restored_bytes,
+                "Failed to raise compaction marker held baseline after loading hosted state"
+            );
         }
 
         if migrated > 0 || migration_failures > 0 {
@@ -7445,6 +7445,29 @@ mod tests {
             storage.test_compaction_marker_held_bytes(),
             Some(2_000),
             "migrating resurrected rows must raise settled_held_bytes to restored total"
+        );
+
+        // Steady-state restart (`migrated == 0`) with a lowered marker must
+        // also self-heal (e.g. crash after persisting migrated rows, or growth
+        // within the 1.25x regrowth window followed by restart).
+        storage.test_set_compaction_marker(20_000, Some(800));
+        let manager2 = HostingManager::new(DEFAULT_HOSTING_BUDGET_BYTES);
+        let loaded2 = manager2
+            .load_from_storage(&storage, |id| {
+                if *id == *resurrected.id() {
+                    Some(*resurrected.code_hash())
+                } else if *id == *kept.id() {
+                    Some(*kept.code_hash())
+                } else {
+                    None
+                }
+            })
+            .unwrap();
+        assert_eq!(loaded2, 2);
+        assert_eq!(
+            storage.test_compaction_marker_held_bytes(),
+            Some(2_000),
+            "even with migrated == 0, load_from_storage must raise a stale lower settled_held_bytes"
         );
     }
 
