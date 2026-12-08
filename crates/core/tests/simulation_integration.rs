@@ -13681,7 +13681,10 @@ fn test_get_reaches_single_host_after_it_goes_silent_on_native_connects() {
 /// it ended NotFound. Asserted: the GET issued in the silence succeeds and
 /// one of its attempts was handled by the host after it recovered, the
 /// requester's link to the host drops while that GET runs and is back before
-/// it ends.
+/// it ends. The re-link landing inside the GET's wait depends on the connect
+/// backoff the scenario pins (see `run_get_retry_single_host`); at the
+/// production 30 s base the GET can instead wait out its window and succeed
+/// through another peer.
 #[test_log::test]
 fn test_get_after_a_long_native_silence_waits_for_the_host_to_relink() {
     run_get_retry_single_host("get-single-host-native-long", SingleHostSilence::NativeLong);
@@ -13739,9 +13742,10 @@ fn run_get_retry_single_host(network_name: &str, silence: SingleHostSilence) {
         .await
     });
     // Whether the requester re-links to the host before its GET ends depends
-    // on connect backoff: peers whose dials to the host failed during the
-    // silence back off from it once it recovers, and the host's CONNECT
-    // requests route around them. With the production 30 s base the re-link
+    // on connect backoff: every peer whose connection to the host closed
+    // during the silence records a backoff for it on that closure (#3252), so
+    // after it recovers they do not dial it until the backoff runs out, and
+    // the host's CONNECT requests route around them. With the production 30 s base the re-link
     // can miss the GET's wait, which then falls back through another peer, so
     // the NativeLong arm's "back" branch is not reached. The Simulation job
     // leaves FREENET_BACKOFF_BASE_SECS unset and other jobs set it to 5, so
