@@ -402,6 +402,44 @@ impl<'a> NetEventLog<'a> {
         })
     }
 
+    /// Create a `ConnectEvent::Connected` event when a transport connection is
+    /// actually established and added to this peer's ring (#6707).
+    ///
+    /// Emitted once per newly added ring peer (never on `ConnectMsg::Response`
+    /// before dialing, and never duplicated on relocation/re-add).
+    pub fn connected(
+        tx: &'a Transaction,
+        ring: &Ring,
+        peer: &PeerId,
+        has_tx: bool,
+    ) -> Option<Self> {
+        let peer_id = Self::get_own_peer_id(ring)?;
+        let this_peer = ring.connection_manager.own_location();
+        let connected = PeerKeyLocation::new(peer.pub_key().clone(), peer.socket_addr());
+        let connection_type = if ring.connection_manager.is_gateway()
+            || ring.is_configured_gateway_addr(peer.socket_addr())
+        {
+            ConnectionType::Gateway
+        } else {
+            ConnectionType::Direct
+        };
+        let elapsed_ms = has_tx.then(|| ring.tx_elapsed_ms_opt(*tx)).flatten();
+        let this_peer_connection_count = ring.connection_manager.connection_count();
+        Some(NetEventLog {
+            tx,
+            peer_id,
+            kind: EventKind::Connect(ConnectEvent::Connected {
+                this: this_peer,
+                connected,
+                elapsed_ms,
+                connection_type,
+                latency_ms: None,
+                this_peer_connection_count,
+                initiated_by: None,
+            }),
+        })
+    }
+
     // ==================== PUT Operation Helpers ====================
 
     /// Create a Put request event.
@@ -1149,30 +1187,12 @@ impl<'a> NetEventLog<'a> {
             return Either::Right(vec![]);
         };
         let peer_id = PeerId::new(own_loc.pub_key().clone(), own_addr);
-        let connection_count = ring.connection_manager.connection_count();
-        let is_gateway = ring.connection_manager.is_gateway();
+        // ConnectMsg::Response does NOT emit ConnectEvent::Connected here:
+        // a Response only means an acceptor agreed to be dialled, not that a
+        // transport connection exists (#6707). ConnectEvent::Connected is
+        // emitted by Ring::add_connection_reporting_with_tx once the transport
+        // connection is established and added to the ring.
         let kind = match msg {
-            NetMessage::V1(NetMessageV1::Connect(connect::ConnectMsg::Response {
-                payload,
-                ..
-            })) => {
-                // With hop-by-hop routing, we (the joiner) are the target.
-                // The acceptor is in the payload.
-                let this_peer = ring.connection_manager.own_location();
-                EventKind::Connect(ConnectEvent::Connected {
-                    this: this_peer,
-                    connected: payload.acceptor.clone(),
-                    elapsed_ms: Some(ring.tx_elapsed_ms(*msg.id())),
-                    connection_type: if is_gateway {
-                        ConnectionType::Gateway
-                    } else {
-                        ConnectionType::Direct
-                    },
-                    latency_ms: None, // RTT not available in message path
-                    this_peer_connection_count: connection_count,
-                    initiated_by: Some(peer_id.clone()), // We (the joiner) initiated
-                })
-            }
             NetMessage::V1(NetMessageV1::Put(PutMsg::Response { id, key, .. })) => {
                 // Track outbound Put response for message routing visibility
                 let to = target_addr
@@ -1301,59 +1321,11 @@ impl<'a> NetEventLog<'a> {
         if Self::is_request_message(msg) {
             op_manager.ring.record_tx_start(*msg.id());
         }
-        let connection_count = op_manager.ring.connection_manager.connection_count();
-        let is_gateway = op_manager.ring.connection_manager.is_gateway();
+        // ConnectMsg::Response does NOT emit ConnectEvent::Connected here:
+        // the joiner has not dialled the acceptor yet (#6707).
+        // ConnectEvent::Connected is emitted when the established transport
+        // connection is added to the ring (Ring::add_connection_reporting_with_tx).
         let kind = match msg {
-            NetMessageV1::Connect(connect::ConnectMsg::Response { payload, .. }) => {
-                let acceptor = payload.acceptor.clone();
-                // With hop-by-hop routing, the target (joiner) is determined from op_manager
-                let this_peer = op_manager.ring.connection_manager.own_location();
-                // Skip event if addresses are unknown
-                let (Some(acceptor_addr), Some(this_addr)) =
-                    (acceptor.socket_addr(), this_peer.socket_addr())
-                else {
-                    return Either::Right(vec![]);
-                };
-                let acceptor_peer_id = PeerId::new(acceptor.pub_key().clone(), acceptor_addr);
-                let this_peer_id = PeerId::new(this_peer.pub_key().clone(), this_addr);
-                let elapsed_ms = Some(op_manager.ring.tx_elapsed_ms(*msg.id()));
-                // The joiner (this_peer) initiated the connection
-                let initiated_by = Some(this_peer_id.clone());
-                let connection_type = if is_gateway {
-                    ConnectionType::Gateway
-                } else {
-                    ConnectionType::Direct
-                };
-                let events = vec![
-                    NetEventLog {
-                        tx: msg.id(),
-                        peer_id: acceptor_peer_id,
-                        kind: EventKind::Connect(ConnectEvent::Connected {
-                            this: acceptor.clone(),
-                            connected: this_peer.clone(),
-                            elapsed_ms,
-                            connection_type,
-                            latency_ms: None,
-                            this_peer_connection_count: connection_count,
-                            initiated_by: initiated_by.clone(),
-                        }),
-                    },
-                    NetEventLog {
-                        tx: msg.id(),
-                        peer_id: this_peer_id,
-                        kind: EventKind::Connect(ConnectEvent::Connected {
-                            this: this_peer,
-                            connected: acceptor,
-                            elapsed_ms,
-                            connection_type,
-                            latency_ms: None,
-                            this_peer_connection_count: connection_count,
-                            initiated_by,
-                        }),
-                    },
-                ];
-                return Either::Right(events);
-            }
             NetMessageV1::Put(PutMsg::Request {
                 contract, id, htl, ..
             }) => {
@@ -3191,5 +3163,255 @@ mod monotonic_elapsed_ms_tests {
             !er_compact.contains("Transaction::elapsed"),
             "EventRegister must not call Transaction::elapsed (#6514)"
         );
+    }
+
+    /// Regression test for #6707: receiving or sending a `ConnectMsg::Response`
+    /// must NOT emit `ConnectEvent::Connected` because no transport connection
+    /// exists yet. Both the behavioural checks and the function-bounded source
+    /// check fail if either `from_inbound_msg_v1` or `from_outbound_msg`
+    /// constructs `ConnectEvent::Connected`.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn connect_response_messages_do_not_emit_connect_connected() {
+        let (op_manager, _keep_alive) =
+            test_op_manager("no-connected-on-response", Some(25210)).await;
+        let tx = Transaction::new::<connect::ConnectMsg>();
+        let acceptor = PeerKeyLocation::new(
+            crate::transport::TransportKeypair::new().public().clone(),
+            "127.0.0.1:25211".parse().unwrap(),
+        );
+        let resp_v1 = NetMessageV1::Connect(connect::ConnectMsg::Response {
+            id: tx,
+            payload: connect::ConnectResponse {
+                acceptor,
+                native_decision: None,
+            },
+        });
+
+        let has_connected = |either: Either<NetEventLog<'_>, Vec<NetEventLog<'_>>>| match either {
+            Either::Left(ev) => ev.kind.is_connect_connected(),
+            Either::Right(evs) => evs.iter().any(|ev| ev.kind.is_connect_connected()),
+        };
+
+        assert!(
+            !has_connected(NetEventLog::from_inbound_msg_v1(
+                &resp_v1,
+                &op_manager,
+                None
+            )),
+            "from_inbound_msg_v1 must not emit ConnectEvent::Connected on ConnectMsg::Response (#6707)"
+        );
+        let resp_msg = NetMessage::V1(resp_v1);
+        assert!(
+            !has_connected(NetEventLog::from_outbound_msg(
+                &resp_msg,
+                &op_manager.ring,
+                None
+            )),
+            "from_outbound_msg must not emit ConnectEvent::Connected on ConnectMsg::Response (#6707)"
+        );
+
+        const SOURCE: &str = include_str!("register.rs");
+        for fn_header in ["pub fn from_inbound_msg_v1(", "pub fn from_outbound_msg("] {
+            let body = extract_brace_block(SOURCE, fn_header);
+            assert!(
+                !body.contains("ConnectEvent::Connected"),
+                "{fn_header} must not construct ConnectEvent::Connected (#6707)"
+            );
+        }
+    }
+
+    /// Regression test for #6707: `Ring::add_connection_reporting_with_tx`
+    /// emits `ConnectEvent::Connected` once when a new peer is added to the
+    /// ring (carrying `tx` + monotonic `elapsed_ms` when present, `Transaction::NULL`
+    /// + `None` when absent, and `ConnectionType::Gateway` for configured
+    /// gateways), does not duplicate on re-add/relocation, and emits nothing
+    /// when `add_connection` rejects the peer or `own_addr` is unknown.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn ring_add_connection_emits_connect_connected_only_on_new_ring_add() {
+        struct CaptureRegister(Arc<tokio::sync::Mutex<Vec<NetLogMessage>>>);
+        impl NetEventRegister for CaptureRegister {
+            fn register_events<'a>(
+                &'a self,
+                logs: Either<NetEventLog<'a>, Vec<NetEventLog<'a>>>,
+            ) -> futures::future::BoxFuture<'a, ()> {
+                let msgs = NetLogMessage::to_log_message(logs);
+                Box::pin(async move {
+                    self.0.lock().await.extend(msgs);
+                })
+            }
+            fn trait_clone(&self) -> Box<dyn NetEventRegister> {
+                Box::new(Self(self.0.clone()))
+            }
+            fn notify_of_time_out(
+                &mut self,
+                _tx: Transaction,
+                _op_type: &str,
+                _target_peer: Option<String>,
+            ) -> futures::future::BoxFuture<'_, ()> {
+                Box::pin(async {})
+            }
+        }
+
+        let captured = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let config_args = crate::config::ConfigArgs {
+            id: Some("ring-connected-emit".to_string()),
+            mode: Some(crate::contract::OperationMode::Local),
+            ..Default::default()
+        };
+        let mut node_config =
+            crate::node::NodeConfig::new(config_args.build().await.expect("build Config"))
+                .await
+                .expect("build NodeConfig");
+        let gw_kp = crate::transport::TransportKeypair::new();
+        let gw_addr: std::net::SocketAddr = "127.0.0.1:25222".parse().unwrap();
+        let gw_loc = Location::from_address(&gw_addr);
+        node_config.gateways.push(crate::node::InitPeerNode::new(
+            PeerKeyLocation::new(gw_kp.public().clone(), gw_addr),
+            gw_loc,
+        ));
+        let (notification_rx, notification_tx) = crate::node::event_loop_notification_channel();
+        let (ops_ch_channel, ch_channel, wait_for_event) =
+            crate::contract::contract_handler_channel();
+        let connection_manager = crate::ring::ConnectionManager::new(&node_config);
+        let (result_router_tx, result_router_rx) = tokio::sync::mpsc::channel(32);
+        let task_monitor = crate::node::background_task_monitor::BackgroundTaskMonitor::new();
+        let op_manager = Arc::new(
+            OpManager::new(
+                notification_tx,
+                ops_ch_channel,
+                &node_config,
+                DynamicRegister::new(vec![Box::new(CaptureRegister(captured.clone()))]),
+                connection_manager,
+                result_router_tx,
+                &task_monitor,
+            )
+            .expect("build OpManager"),
+        );
+        op_manager.ring.attach_op_manager(&op_manager);
+        let own_addr: std::net::SocketAddr = "127.0.0.1:25220".parse().unwrap();
+        op_manager
+            .ring
+            .connection_manager
+            .set_own_addr_local_for_test(own_addr);
+
+        // 1. New direct peer with CONNECT tx emits ConnectEvent::Connected with monotonic elapsed_ms.
+        let tx = Transaction::new::<connect::ConnectMsg>();
+        op_manager.ring.record_tx_start(tx);
+        tokio::time::sleep(Duration::from_millis(45)).await;
+        let peer_kp = crate::transport::TransportKeypair::new();
+        let peer_addr: std::net::SocketAddr = "127.0.0.1:25221".parse().unwrap();
+        let peer_loc = Location::from_address(&peer_addr);
+        let peer_id = PeerId::new(peer_kp.public().clone(), peer_addr);
+        let outcome = op_manager
+            .ring
+            .add_connection_reporting_with_tx(peer_loc, peer_id.clone(), false, Some(tx))
+            .await;
+        assert!(outcome.added);
+        {
+            let logs = captured.lock().await;
+            assert_eq!(logs.len(), 1, "expected 1 ConnectEvent::Connected");
+            assert_eq!(logs[0].tx, tx);
+            assert_eq!(logs[0].peer_id.socket_addr(), own_addr);
+            match &logs[0].kind {
+                EventKind::Connect(ConnectEvent::Connected {
+                    this,
+                    connected,
+                    elapsed_ms,
+                    connection_type,
+                    this_peer_connection_count,
+                    ..
+                }) => {
+                    assert_eq!(this.socket_addr(), Some(own_addr));
+                    assert_eq!(connected.socket_addr(), Some(peer_addr));
+                    assert_eq!(*elapsed_ms, Some(45));
+                    assert_eq!(*connection_type, ConnectionType::Direct);
+                    assert_eq!(*this_peer_connection_count, 1);
+                }
+                other => panic!("expected ConnectEvent::Connected, got {other:?}"),
+            }
+        }
+
+        // 2. Re-adding the same peer (already in ring) must NOT emit a duplicate.
+        let outcome_readd = op_manager
+            .ring
+            .add_connection_reporting_with_tx(peer_loc, peer_id, false, Some(tx))
+            .await;
+        assert!(outcome_readd.added);
+        assert_eq!(
+            captured.lock().await.len(),
+            1,
+            "re-adding an existing ring peer must not emit a duplicate connect_connected"
+        );
+
+        // 3. Rejected add (own_addr) must NOT emit ConnectEvent::Connected.
+        let own_peer = PeerId::new(
+            (*op_manager.ring.connection_manager.pub_key).clone(),
+            own_addr,
+        );
+        let outcome_self = op_manager
+            .ring
+            .add_connection_reporting(Location::from_address(&own_addr), own_peer, false)
+            .await;
+        assert!(!outcome_self.added);
+        assert_eq!(
+            captured.lock().await.len(),
+            1,
+            "rejected ring add must not emit connect_connected"
+        );
+
+        // 4. Configured gateway added without tx emits Transaction::NULL, elapsed_ms: None, Gateway type.
+        let gw_peer = PeerId::new(gw_kp.public().clone(), gw_addr);
+        let outcome_gw = op_manager
+            .ring
+            .add_connection_reporting(gw_loc, gw_peer, false)
+            .await;
+        assert!(outcome_gw.added);
+        {
+            let logs = captured.lock().await;
+            assert_eq!(logs.len(), 2);
+            assert_eq!(logs[1].tx, *Transaction::NULL);
+            match &logs[1].kind {
+                EventKind::Connect(ConnectEvent::Connected {
+                    connected,
+                    elapsed_ms,
+                    connection_type,
+                    this_peer_connection_count,
+                    ..
+                }) => {
+                    assert_eq!(connected.socket_addr(), Some(gw_addr));
+                    assert_eq!(*elapsed_ms, None);
+                    assert_eq!(*connection_type, ConnectionType::Gateway);
+                    assert_eq!(*this_peer_connection_count, 2);
+                }
+                other => panic!("expected ConnectEvent::Connected for gateway, got {other:?}"),
+            }
+        }
+
+        // 5. Unknown own_addr skips emission cleanly without panicking.
+        op_manager.ring.connection_manager.clear_own_addr_for_test();
+        let peer3_kp = crate::transport::TransportKeypair::new();
+        let peer3_addr: std::net::SocketAddr = "127.0.0.1:25223".parse().unwrap();
+        let outcome3 = op_manager
+            .ring
+            .add_connection_reporting(
+                Location::from_address(&peer3_addr),
+                PeerId::new(peer3_kp.public().clone(), peer3_addr),
+                false,
+            )
+            .await;
+        assert!(outcome3.added);
+        assert_eq!(
+            captured.lock().await.len(),
+            2,
+            "unknown own_addr must skip connect_connected without panicking"
+        );
+
+        drop((
+            notification_rx,
+            ch_channel,
+            wait_for_event,
+            result_router_rx,
+            task_monitor,
+        ));
     }
 }

@@ -29945,3 +29945,115 @@ fn test_ghost_ring_entry_is_reaped_in_a_running_network() {
         started.elapsed()
     );
 }
+
+/// #6707: `connect_connected` telemetry must only be emitted when a transport
+/// connection is actually established and added to the ring, never when a
+/// CONNECT `Response` arrives before the dial succeeds.
+///
+/// Setup: 1 gateway + 4 regular nodes where node 4 is permanently partitioned
+/// from nodes 1..=3 (while all nodes can still reach the gateway). Node 4
+/// sends CONNECT through the gateway, receives `ConnectMsg::Response` from one
+/// of nodes 1..=3 (`ResponseReceived`), and tries to dial it, which fails due
+/// to the partition. Asserts:
+/// 1. Node 4 actually received a `ResponseReceived` naming a partitioned peer
+///    (non-vacuity).
+/// 2. Zero `connect_connected` events exist between node 4 and any partitioned
+///    peer (from either side).
+/// 3. Real ring connections that formed in the reachable subgraph DO emit
+///    `connect_connected`.
+#[test_log::test]
+fn test_connect_connected_not_emitted_when_acceptor_dial_fails() {
+    use freenet::dev_tool::NodeLabel;
+    use freenet::simulation::{FaultConfig, Partition};
+
+    const SEED: u64 = 0x6707_0001;
+    const NETWORK_NAME: &str = "connect-connected-truth";
+    let num_nodes = 4;
+    let isolated_idx = 4;
+
+    setup_deterministic_state(SEED);
+    let rt = create_runtime();
+    let mut sim = rt.block_on(async {
+        SimNetwork::new(
+            NETWORK_NAME,
+            1,         // gateways
+            num_nodes, // nodes
+            4,         // ring_max_htl
+            2,         // rnd_if_htl_above
+            3,         // max_connections
+            2,         // min_connections
+            SEED,
+        )
+        .await
+    });
+
+    let isolated_addr = sim
+        .node_address(&NodeLabel::node(NETWORK_NAME, isolated_idx))
+        .expect("isolated node address");
+    let partitioned_peers: HashSet<SocketAddr> = (1..=num_nodes)
+        .filter(|i| *i != isolated_idx)
+        .map(|i| {
+            sim.node_address(&NodeLabel::node(NETWORK_NAME, i))
+                .expect("peer node address")
+        })
+        .collect();
+    sim.with_fault_injection(
+        FaultConfig::builder()
+            .partition(
+                Partition::new(
+                    [isolated_addr].into_iter().collect(),
+                    partitioned_peers.clone(),
+                )
+                .permanent(0),
+            )
+            .build(),
+    );
+
+    let logs_handle = sim.event_logs_handle();
+    drop(rt);
+
+    let result =
+        sim.run_simulation_direct::<rand::rngs::SmallRng>(SEED, 1, 1, Duration::from_secs(20));
+    assert!(result.is_ok(), "simulation should succeed: {result:?}");
+
+    let rt = create_runtime();
+    rt.block_on(async {
+        let logs = logs_handle.lock().await;
+
+        let saw_response_for_partitioned_peer = logs.iter().any(|log| {
+            log.peer_id.socket_addr() == isolated_addr
+                && log
+                    .kind
+                    .connect_response_received_acceptor_addr()
+                    .is_some_and(|acc| partitioned_peers.contains(&acc))
+        });
+        assert!(
+            saw_response_for_partitioned_peer,
+            "premise: isolated node must receive ConnectMsg::Response from a partitioned peer"
+        );
+
+        let phantom_connected: Vec<_> = logs
+            .iter()
+            .filter_map(|log| {
+                let (this, other) = log.kind.connect_connected_addrs()?;
+                let involves_partitioned_pair = (this == isolated_addr
+                    && partitioned_peers.contains(&other))
+                    || (other == isolated_addr && partitioned_peers.contains(&this));
+                involves_partitioned_pair.then_some((log.peer_id.socket_addr(), this, other))
+            })
+            .collect();
+        assert!(
+            phantom_connected.is_empty(),
+            "connect_connected must NOT be emitted for a partitioned peer that never connected; got {phantom_connected:?}"
+        );
+
+        let real_connected = logs
+            .iter()
+            .filter(|log| log.kind.is_connect_connected())
+            .count();
+        assert!(
+            real_connected > 0,
+            "real established ring connections must still emit connect_connected"
+        );
+    });
+}

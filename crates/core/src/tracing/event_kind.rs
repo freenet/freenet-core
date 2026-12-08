@@ -541,6 +541,18 @@ impl EventKind {
         }
     }
 
+    /// The acceptor's address if this is a `ConnectEvent::ResponseReceived`
+    /// event with a known acceptor address; `None` otherwise.
+    #[allow(clippy::wildcard_enum_match_arm)]
+    pub fn connect_response_received_acceptor_addr(&self) -> Option<std::net::SocketAddr> {
+        match self {
+            EventKind::Connect(ConnectEvent::ResponseReceived { acceptor, .. }) => {
+                acceptor.socket_addr()
+            }
+            _ => None,
+        }
+    }
+
     /// Returns the contract instance id if this is an UnsubscribeReceived event.
     #[allow(clippy::wildcard_enum_match_arm)]
     pub fn unsubscribe_received_instance_id(&self) -> Option<&ContractInstanceId> {

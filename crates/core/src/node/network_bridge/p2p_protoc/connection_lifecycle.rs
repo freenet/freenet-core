@@ -737,7 +737,12 @@ impl P2pConnManager {
                 .bridge
                 .op_manager
                 .ring
-                .add_connection_reporting(loc, PeerId::new(key.clone(), peer_addr), true)
+                .add_connection_reporting_with_tx(
+                    loc,
+                    PeerId::new(key.clone(), peer_addr),
+                    true,
+                    tx,
+                )
                 .await;
             // Counted for a ConnectPeer only: a pending claim bound later
             // (`tx` is `None`) is a replacement, not a bootstrap promotion.
