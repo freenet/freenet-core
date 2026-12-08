@@ -2071,7 +2071,10 @@ impl ConfigArgs {
                 .unwrap_or_else(default_shutdown_drain_secs),
             disable_auto_update: self.disable_auto_update,
             compile_isolation_legacy_off,
-            hosting_disk_legacy_default,
+            // Noted only when the cap actually fell: an explicit state cap
+            // above the profile default keeps the old 32 GiB.
+            hosting_disk_legacy_default: hosting_disk_legacy_default
+                && resolved_max_hosting_disk < crate::ring::LEGACY_DEFAULT_MAX_HOSTING_DISK_BYTES,
             config_read_fallback,
             persist_failed: None,
             telemetry: TelemetryConfig {
@@ -2330,9 +2333,9 @@ pub struct Config {
     /// Defaults to `max_hosting_disk` (5 GiB on a desktop peer, 32 GiB on a
     /// gateway or hosted server, `#6636`), and
     /// `recompute_effective_budget` tracks `disk_budget - wasm_bytes -
-    /// compile_cache_bytes` up to this cap. `skip_serializing_if` omits the
-    /// default so restarts follow `--max-hosting-disk` unless the operator sets
-    /// an explicit smaller cap.
+    /// compile_cache_bytes` up to this cap. It is written to `config.toml`
+    /// only when chosen (config format 3), so restarts follow
+    /// `--max-hosting-disk` unless the operator sets an explicit cap.
     #[serde(
         default = "default_max_hosting_storage",
         rename = "max-hosting-storage",
@@ -2517,7 +2520,9 @@ pub struct Config {
 
     /// Set on the boot where a desktop peer's `max-hosting-disk` of 32 GiB,
     /// in a file below [`PRESENCE_CONFIG_FORMAT`], was read as the old
-    /// default (`STALE_DEFAULTS`). Recorded for
+    /// default (`STALE_DEFAULTS`) and the cap it resolved to is lower (an
+    /// explicit `max-hosting-storage` above the desktop default keeps the
+    /// 32 GiB, so nothing changed to note). Recorded for
     /// [`Config::log_config_file_notes`], like the field above.
     #[serde(skip)]
     pub hosting_disk_legacy_default: bool,
@@ -2948,8 +2953,10 @@ fn default_hosting_mem_share() -> f64 {
 }
 
 /// `skip_serializing_if` predicate for [`Config::max_hosting_storage`]: true
-/// when the resolved value equals the default 32 GiB cap so it is omitted from
-/// `config.toml`.
+/// at the gateway and hosted-server default of 32 GiB. Since config format 3
+/// (#6675) the file writer omits a setting by whether it was chosen
+/// (`resolved_defaults`), so this only shapes a serialization that bypasses
+/// that writer; a chosen 32 GiB is still written to `config.toml`.
 fn is_default_hosting_budget(v: &u64) -> bool {
     *v == default_max_hosting_storage()
 }
@@ -12393,7 +12400,7 @@ shutdown-drain-secs = 42
             (Some(old_default), None),
             (None, None),
         ] {
-            let (disk, storage, _) = restart(Restart {
+            let (disk, storage, written, noted) = restart_noted(Restart {
                 storage: Some(20 * GIB),
                 ..r(persisted, format, false, false)
             })
@@ -12408,7 +12415,30 @@ shutdown-drain-secs = 42
                 "an explicit state cap keeps the 32 GiB disk cap it ran under \
                  before ({persisted:?}, {format:?})"
             );
+            assert!(
+                written.contains("max-hosting-disk"),
+                "the raised disk cap is written, so dropping the state cap later \
+                 keeps it ({persisted:?}, {format:?}):\n{written}"
+            );
+            assert!(
+                noted.is_none(),
+                "the cap stayed at 32 GiB, so there is nothing to note \
+                 ({persisted:?}, {format:?})"
+            );
         }
+        // A legacy desktop file with the stale 32 GiB disk key and a chosen
+        // state cap under the desktop default: the stale key migrates, the
+        // state cap is kept, and the drop is noted.
+        let (disk, storage, _, noted) = restart_noted(Restart {
+            storage: Some(2 * GIB),
+            ..r(Some(old_default), None, false, false)
+        })
+        .await;
+        assert_eq!((disk, storage), (desktop_default, 2 * GIB));
+        assert!(
+            noted.is_some(),
+            "the disk cap fell from 32 GiB, so it is noted"
+        );
         // A state cap below the desktop default leaves the disk cap alone.
         let (disk, storage, _) = restart(Restart {
             storage: Some(2 * GIB),
