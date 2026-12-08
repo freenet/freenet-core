@@ -1939,11 +1939,18 @@ mod tests {
 
         let tx = Transaction::new::<GetMsg>();
         let router = Router::new(&[]);
-        let record = || NetLogMessage {
-            tx,
-            datetime: chrono::Utc::now() + chrono::Duration::seconds(5),
-            peer_id: PeerId::random(),
-            kind: EventKind::RouterSnapshot(Box::new(router.snapshot())),
+        // Set the field immediately preceding the 13 appended Option fields to
+        // `Some(1)` so the trailing-bytes assertion pins exact tail placement
+        // (not just 13 zeroes absorbed by earlier None fields).
+        let record = || {
+            let mut snap = router.snapshot();
+            snap.ghost_ring_entries_removed_by_sweep_total = Some(1);
+            NetLogMessage {
+                tx,
+                datetime: chrono::Utc::now() + chrono::Duration::seconds(5),
+                peer_id: PeerId::random(),
+                kind: EventKind::RouterSnapshot(Box::new(snap)),
+            }
         };
 
         let good = record();
@@ -1954,6 +1961,16 @@ mod tests {
         assert!(
             old_bytes.ends_with(&[0u8; 13]),
             "the 13 trailing Option fields must encode as 13 trailing zero tag bytes"
+        );
+        // The byte immediately before the 13 trailing None tags is the last
+        // byte of `ghost_ring_entries_removed_by_sweep_total = Some(1)` (little-
+        // endian u64: `[1, 0, 0, 0, 0, 0, 0, 0]` preceded by tag `1`), so the
+        // 9-byte span right before the 13 trailing zeroes starts with `[1, 1]`.
+        let pre_tail_start = old_bytes.len() - 13 - 9;
+        assert_eq!(
+            &old_bytes[pre_tail_start..pre_tail_start + 2],
+            &[1u8, 1u8],
+            "the 13 trailing None tags must sit immediately after ghost_ring_entries_removed_by_sweep_total"
         );
         old_bytes.truncate(old_bytes.len() - 13);
         DefaultEndian::write_u32(&mut old_header, old_bytes.len() as u32);

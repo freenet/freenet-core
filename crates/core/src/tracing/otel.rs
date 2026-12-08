@@ -2183,7 +2183,7 @@ mod tests {
             Some(crate::node::network_status::OtelUnifiedHostingSnapshot {
                 shadow_prices: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
                 evictions_by_axis: [1, 0, 0, 0, 0, 2],
-                evictions_by_tier: [3, 0, 0],
+                evictions_by_tier: [3, 5, 7],
                 offer_declined_total: 2,
                 alt_retrievability_samples: 30,
                 alt_retrievability_skill: Some(0.15),
@@ -3251,6 +3251,43 @@ mod tests {
             assert_eq!(
                 gauge("freenet.bootstrap.connect_attempts_before_first_connection").map(|(v, _)| v),
                 Some(3)
+            );
+
+            // Pin distinct per-tier eviction counter values so tier labels cannot be transposed.
+            #[allow(clippy::wildcard_enum_match_arm)]
+            let tier_counts: std::collections::BTreeMap<String, u64> = exported
+                .iter()
+                .flat_map(|rm| rm.scope_metrics())
+                .flat_map(|sm| sm.metrics())
+                .filter(|m| m.name() == "freenet.hosting.evictions_by_tier")
+                .flat_map(|m| match m.data() {
+                    AggregatedMetrics::U64(MetricData::Sum(s)) => s
+                        .data_points()
+                        .filter_map(|p| {
+                            let tier = p
+                                .attributes()
+                                .find(|kv| kv.key.as_str() == "tier")
+                                .map(|kv| kv.value.as_str().into_owned())?;
+                            Some((tier, p.value()))
+                        })
+                        .collect::<Vec<_>>(),
+                    _ => Vec::new(),
+                })
+                .collect();
+            assert_eq!(
+                tier_counts.get("unsubscribed").copied(),
+                Some(3),
+                "unsubscribed tier counter must match evictions_by_tier[0]"
+            );
+            assert_eq!(
+                tier_counts.get("downstream_subscribed").copied(),
+                Some(5),
+                "downstream_subscribed tier counter must match evictions_by_tier[1]"
+            );
+            assert_eq!(
+                tier_counts.get("local_subscribed").copied(),
+                Some(7),
+                "local_subscribed tier counter must match evictions_by_tier[2]"
             );
         }
 

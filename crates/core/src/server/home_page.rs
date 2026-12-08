@@ -3470,6 +3470,58 @@ mod tests {
         );
     }
 
+    /// When Tier-0 unsubscribed contracts are the closest ceiling (at or above
+    /// the installed cap), `tier-0 contracts` wins the Closest limit banner
+    /// with neutral cache styling, and over-cap renders `over_note`.
+    #[test]
+    fn hosting_card_renders_tier0_contracts_as_closest_limit_and_over_note() {
+        use crate::node::network_status::HostingSnapshot;
+
+        // At-cap case (8192 of 8192 = 100%) against low disk/mem utilisation.
+        let mut at_cap = base_snapshot();
+        at_cap.hosting = HostingSnapshot {
+            budget_bytes: 1024 * 1024 * 1024,
+            used_bytes: 10 * 1024 * 1024,
+            contract_count: 8_200,
+            resident_overhead_budget_bytes: 512 * 1024 * 1024,
+            resident_overhead_bytes: 64 * 1024 * 1024,
+            tier0_count_cap: 8_192,
+            tier0_contract_count: 8_192,
+            ..Default::default()
+        };
+        let html_at_cap = build_hosting_card(&Some(at_cap));
+        assert!(
+            html_at_cap.contains("Closest limit")
+                && html_at_cap.contains("tier-0 contracts")
+                && html_at_cap.contains("8192 of 8192"),
+            "tier-0 contracts must win the Closest limit strip at cap; got:\n{html_at_cap}"
+        );
+        assert!(
+            !html_at_cap.contains("Over the Tier-0 count bound"),
+            "at-cap (not strictly over) must not render over_note; got:\n{html_at_cap}"
+        );
+
+        // Over-cap case (12000 of 8192) renders over_note.
+        let mut over_cap = base_snapshot();
+        over_cap.hosting = HostingSnapshot {
+            budget_bytes: 1024 * 1024 * 1024,
+            used_bytes: 10 * 1024 * 1024,
+            contract_count: 12_000,
+            resident_overhead_budget_bytes: 512 * 1024 * 1024,
+            resident_overhead_bytes: 64 * 1024 * 1024,
+            tier0_count_cap: 8_192,
+            tier0_contract_count: 12_000,
+            ..Default::default()
+        };
+        let html_over = build_hosting_card(&Some(over_cap));
+        assert!(
+            html_over.contains("tier-0 contracts")
+                && html_over.contains("12000 of 8192")
+                && html_over.contains("Over the Tier-0 count bound"),
+            "over-cap tier-0 contracts must render over_note; got:\n{html_over}"
+        );
+    }
+
     /// The card shows several independent ceilings; it must say which one is
     /// closest to binding.
     ///

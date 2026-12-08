@@ -2174,7 +2174,13 @@ impl Ring {
             // budget-triggered eviction counter. These let us observe in
             // production whether the RAM-scaled budget keeps a small box off the
             // #4565 OOM path. Per-node aggregate scalars only.
-            let hosting = ring.hosting_manager.hosting_cache_stats();
+            // Read `HostingCacheStats`, `tier0_contract_count`, and
+            // `UnifiedHostingDiagnostics` under one `hosting_cache.read()`
+            // guard so a single snapshot never observes torn reads
+            // (`tier0_contract_count > contract_count` or mismatched shadow
+            // prices vs eviction totals).
+            let (hosting, tier0_contract_count, hosting_diag) =
+                ring.hosting_manager.hosting_telemetry_snapshot();
             snapshot.hosting_budget_bytes = Some(hosting.budget_bytes);
             snapshot.hosting_current_bytes = Some(hosting.current_bytes);
             snapshot.hosting_contract_count = Some(hosting.contract_count);
@@ -2225,27 +2231,28 @@ impl Ring {
             snapshot.hosting_evictions_tier1_total = Some(hosting.evictions_tier1_total);
             snapshot.hosting_evictions_tier2_total = Some(hosting.evictions_tier2_total);
             snapshot.hosting_offer_declined_total = Some(ring.hosting_offer_declined_total());
-            snapshot.hosting_tier0_contract_count = Some(ring.hosting_tier0_contract_count());
+            snapshot.hosting_tier0_contract_count = Some(tier0_contract_count);
             {
-                let diag = ring.hosting_manager.unified_diagnostics();
                 let clean = |v: f64| if v.is_finite() && v >= 0.0 { v } else { 0.0 };
                 snapshot.hosting_shadow_price_disk = Some(clean(
-                    diag.shadow_prices[hosting::ResourceAxis::DiskBytes.index()],
+                    hosting_diag.shadow_prices[hosting::ResourceAxis::DiskBytes.index()],
                 ));
                 snapshot.hosting_shadow_price_mem = Some(clean(
-                    diag.shadow_prices[hosting::ResourceAxis::ResidentMemBytes.index()],
+                    hosting_diag.shadow_prices[hosting::ResourceAxis::ResidentMemBytes.index()],
                 ));
                 snapshot.hosting_shadow_price_cpu = Some(clean(
-                    diag.shadow_prices[hosting::ResourceAxis::UpdateCpuMicrosPerSec.index()],
+                    hosting_diag.shadow_prices
+                        [hosting::ResourceAxis::UpdateCpuMicrosPerSec.index()],
                 ));
                 snapshot.hosting_shadow_price_bw = Some(clean(
-                    diag.shadow_prices[hosting::ResourceAxis::FanoutBandwidthBytesPerSec.index()],
+                    hosting_diag.shadow_prices
+                        [hosting::ResourceAxis::FanoutBandwidthBytesPerSec.index()],
                 ));
                 snapshot.hosting_shadow_price_msgs = Some(clean(
-                    diag.shadow_prices[hosting::ResourceAxis::UpdateMsgRatePerSec.index()],
+                    hosting_diag.shadow_prices[hosting::ResourceAxis::UpdateMsgRatePerSec.index()],
                 ));
                 snapshot.hosting_shadow_price_tier0_count = Some(clean(
-                    diag.shadow_prices[hosting::ResourceAxis::Tier0ContractCount.index()],
+                    hosting_diag.shadow_prices[hosting::ResourceAxis::Tier0ContractCount.index()],
                 ));
             }
             snapshot.hosting_resident_overhead_budget_bytes =
@@ -4290,14 +4297,9 @@ impl Ring {
         self.hosting_manager.offer_declined_total()
     }
 
-    /// Exact count of currently hosted Tier-0 (unsubscribed) contracts.
-    pub(crate) fn hosting_tier0_contract_count(&self) -> u64 {
-        self.hosting_manager.tier0_contract_count()
-    }
-
     /// Test/sim helper: override the target Tier-0 count bound on this node's
     /// hosting manager.
-    pub fn configure_tier0_count_cap_for_test(&self, cap: u64, hold_existing: bool) {
+    pub(crate) fn configure_tier0_count_cap_for_test(&self, cap: u64, hold_existing: bool) {
         self.hosting_manager
             .configure_tier0_count_cap_for_test(cap, hold_existing);
     }
@@ -5749,8 +5751,7 @@ impl Ring {
     pub fn dashboard_hosting_snapshot(&self) -> crate::node::network_status::HostingSnapshot {
         use crate::node::network_status as ns;
 
-        let stats = self.hosting_manager.hosting_cache_stats();
-        let diag = self.hosting_manager.unified_diagnostics();
+        let (stats, tier0_contract_count, diag) = self.hosting_manager.hosting_telemetry_snapshot();
         let own_loc = self.connection_manager.own_location().location();
         let contracts: Vec<ns::HostedContractEntry> = self
             .hosting_manager
@@ -5786,7 +5787,6 @@ impl Ring {
         let raw_disk_budget = self.hosting_manager.disk_budget_bytes();
         let disk_budget_bytes = (raw_disk_budget != u64::MAX).then_some(raw_disk_budget);
         let offer_declined_total = self.hosting_manager.offer_declined_total();
-        let tier0_contract_count = self.hosting_manager.tier0_contract_count();
 
         ns::HostingSnapshot {
             budget_bytes: stats.budget_bytes,
@@ -13452,11 +13452,9 @@ mod hosting_stats_mirror_source_tests {
     /// Fields deliberately NOT mirrored to telemetry. Each entry needs a reason:
     /// adding one is a decision to make a stat invisible to the collector, which
     /// is exactly what this pin exists to stop happening by accident.
-    ///
-    /// Empty today, so `not_mirrored_exclusions_carry_a_reason` below cannot
-    /// currently fail. That is deliberate — it arms the escape hatch before
-    /// anyone uses it — but it means the test name overstates present coverage;
-    /// do not read it as evidence that anything was checked.
+    /// `not_mirrored_exclusions_carry_a_reason` verifies every listed entry
+    /// explains why it is excluded (for example, mirrored onto scalar fields or
+    /// exported via another channel).
     const DELIBERATELY_NOT_MIRRORED: &[(&str, &str)] = &[(
         "evictions_by_axis",
         "individual axes are mirrored onto scalar RouterSnapshotInfo fields (resident_overhead, cost, tier0_count) and exported as an axis-labelled OTel counter",
@@ -13616,13 +13614,17 @@ mod hosting_stats_mirror_source_tests {
         );
         let norm = strip_comments_and_normalize(body);
 
-        // The mirror reads every stat off one binding. Anchoring on it gives a
-        // directed failure if the read moves, instead of 20 confusing ones.
+        // The mirror reads stats, tier0 count, and diagnostics off one
+        // single-lock snapshot binding. Anchoring on it gives a directed
+        // failure if the read moves, instead of 20 confusing ones.
         assert!(
-            norm.contains("let hosting = ring.hosting_manager.hosting_cache_stats();"),
-            "emit_router_snapshot_telemetry must bind the hosting stats as \
-             `hosting`; if that binding was renamed, update this pin's expected \
-             statements too — they all read through it."
+            norm.contains(
+                "let (hosting, tier0_contract_count, hosting_diag) = \
+                 ring.hosting_manager.hosting_telemetry_snapshot();"
+            ),
+            "emit_router_snapshot_telemetry must bind the single-lock hosting \
+             telemetry snapshot as `(hosting, tier0_contract_count, hosting_diag)`; \
+             if that binding was renamed, update this pin's expected statements too."
         );
 
         let mut missing = Vec::new();
@@ -13754,14 +13756,16 @@ mod hosting_stats_mirror_source_tests {
         let norm = strip_comments_and_normalize(body);
 
         let expected = [
+            "let (hosting, tier0_contract_count, hosting_diag) = ring.hosting_manager.hosting_telemetry_snapshot();",
+            "let clean = |v: f64| if v.is_finite() && v >= 0.0 { v } else { 0.0 };",
             "snapshot.hosting_offer_declined_total = Some(ring.hosting_offer_declined_total());",
-            "snapshot.hosting_tier0_contract_count = Some(ring.hosting_tier0_contract_count());",
-            "snapshot.hosting_shadow_price_disk = Some(clean( diag.shadow_prices[hosting::ResourceAxis::DiskBytes.index()], ));",
-            "snapshot.hosting_shadow_price_mem = Some(clean( diag.shadow_prices[hosting::ResourceAxis::ResidentMemBytes.index()], ));",
-            "snapshot.hosting_shadow_price_cpu = Some(clean( diag.shadow_prices[hosting::ResourceAxis::UpdateCpuMicrosPerSec.index()], ));",
-            "snapshot.hosting_shadow_price_bw = Some(clean( diag.shadow_prices[hosting::ResourceAxis::FanoutBandwidthBytesPerSec.index()], ));",
-            "snapshot.hosting_shadow_price_msgs = Some(clean( diag.shadow_prices[hosting::ResourceAxis::UpdateMsgRatePerSec.index()], ));",
-            "snapshot.hosting_shadow_price_tier0_count = Some(clean( diag.shadow_prices[hosting::ResourceAxis::Tier0ContractCount.index()], ));",
+            "snapshot.hosting_tier0_contract_count = Some(tier0_contract_count);",
+            "snapshot.hosting_shadow_price_disk = Some(clean( hosting_diag.shadow_prices[hosting::ResourceAxis::DiskBytes.index()], ));",
+            "snapshot.hosting_shadow_price_mem = Some(clean( hosting_diag.shadow_prices[hosting::ResourceAxis::ResidentMemBytes.index()], ));",
+            "snapshot.hosting_shadow_price_cpu = Some(clean( hosting_diag.shadow_prices[hosting::ResourceAxis::UpdateCpuMicrosPerSec.index()], ));",
+            "snapshot.hosting_shadow_price_bw = Some(clean( hosting_diag.shadow_prices[hosting::ResourceAxis::FanoutBandwidthBytesPerSec.index()], ));",
+            "snapshot.hosting_shadow_price_msgs = Some(clean( hosting_diag.shadow_prices[hosting::ResourceAxis::UpdateMsgRatePerSec.index()], ));",
+            "snapshot.hosting_shadow_price_tier0_count = Some(clean( hosting_diag.shadow_prices[hosting::ResourceAxis::Tier0ContractCount.index()], ));",
         ];
 
         for stmt in expected {

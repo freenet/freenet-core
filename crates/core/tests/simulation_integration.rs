@@ -30447,6 +30447,11 @@ fn test_tier0_count_bound_over_bound_node_comes_down_gradually() {
         Some(INITIAL_TIER0 as u64),
         "all {INITIAL_TIER0} unsubscribed contracts must still be held during grace (first={first:?})"
     );
+    assert_eq!(
+        first.tier0_count_cap,
+        Some(INITIAL_TIER0 as u64),
+        "installed Tier-0 cap must tighten from 72 to {INITIAL_TIER0} as the 8 subscriptions register during grace (first={first:?})"
+    );
 
     // 2. Trajectory must come down gradually across multiple 5-minute snapshots
     //    (not a single-sweep cliff), with positive Tier-0 shadow price while shedding.

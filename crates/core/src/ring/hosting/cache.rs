@@ -961,6 +961,28 @@ impl<T: TimeSource> HostingCache<T> {
             self.last_shadow_prices = [0.0; RESOURCE_AXIS_COUNT];
             return Vec::new();
         }
+        // When only the conservative `contracts.len()` Tier-0 proxy tripped
+        // (e.g. a subscribed-heavy node holding >8,192 total contracts with
+        // ample Tier-0 headroom), check exact Tier-0 count before paying for
+        // `build_decision_items` allocations and `exp()` calls.
+        let non_tier0_usage = [
+            self.current_bytes as f64,
+            self.resident_overhead_bytes() as f64,
+            self.tracked_cost_totals[0],
+            self.tracked_cost_totals[1],
+            self.tracked_cost_totals[2],
+            0.0,
+        ];
+        if within_capacities(&non_tier0_usage, &capacities) {
+            let tier0_cap = capacities[ResourceAxis::Tier0ContractCount.index()];
+            if !tier0_cap.is_finite()
+                || tier0_cap < 0.0
+                || (self.count_tier0(subscriber_counts) as f64) <= tier0_cap
+            {
+                self.last_shadow_prices = [0.0; RESOURCE_AXIS_COUNT];
+                return Vec::new();
+            }
+        }
         let now = self.time_source.now();
         let (items, sub_snapshot) = self.build_decision_items(
             now,
@@ -1159,6 +1181,18 @@ impl<T: TimeSource> HostingCache<T> {
                 <= capacities[ResourceAxis::Tier0ContractCount.index()];
         if disk_ok && mem_ok && soft_ok && tier0_count_ok {
             return true;
+        }
+        // If only the conservative `contracts.len()` Tier-0 proxy tripped on a
+        // subscribed-heavy node, check exact Tier-0 count before allocating
+        // `build_decision_items` and evaluating `exp()`.
+        if disk_ok && mem_ok && soft_ok {
+            let tier0_cap = capacities[ResourceAxis::Tier0ContractCount.index()];
+            if (self.count_tier0(subscriber_counts) as f64
+                + cand_costs[ResourceAxis::Tier0ContractCount.index()])
+                <= tier0_cap
+            {
+                return true;
+            }
         }
 
         let (incumbents, _) =
@@ -1745,13 +1779,17 @@ impl<T: TimeSource> HostingCache<T> {
     }
 
     /// Per-contract rows for the local dashboard ordered ascending by unified
-    /// net score `B_i - sum_r p_r * C_{i,r}` (with `recency_seq` and key-bytes
-    /// tiebreaks) so the front row matches the unified decision's next victim
-    /// within the unsubscribed tier.
-    pub(crate) fn eviction_ordered_scores(
+    /// net score `B_i - sum_r p_r * effective_cost(r, i)` (with `recency_seq`
+    /// and key-bytes tiebreaks) so the front row matches the unified decision's
+    /// next victim within the unsubscribed tier.
+    pub(crate) fn eviction_ordered_scores<F>(
         &self,
         own_location: Option<Location>,
-    ) -> Vec<HostingContractScore> {
+        is_subscribed: F,
+    ) -> Vec<HostingContractScore>
+    where
+        F: Fn(&ContractKey) -> bool,
+    {
         let now = self.time_source.now();
         let mut rows: Vec<HostingContractScore> = self
             .contracts
@@ -1764,13 +1802,14 @@ impl<T: TimeSource> HostingCache<T> {
                 let dist = Self::ring_distance(own_location, k);
                 let benefit = lambda * self.alt_retrievability.loss_weight(dist);
                 let resident_bytes = HOSTED_ENTRY_BYTES.saturating_add(v.interest_bytes);
+                let tier0_count_cost = if is_subscribed(k) { 0.0 } else { 1.0 };
                 let costs = sanitize_resource_vec([
                     v.size_bytes as f64,
                     resident_bytes as f64,
                     v.last_cost_rates[0],
                     v.last_cost_rates[1],
                     v.last_cost_rates[2],
-                    1.0,
+                    tier0_count_cost,
                 ]);
                 let net_score = item_net_score(benefit, &costs, &self.last_shadow_prices);
                 HostingContractScore {
@@ -1966,7 +2005,7 @@ mod tests {
         cache.record_access(k2, 100, AccessType::Put, 1, |_| (0, 0));
         cache.record_abandonment(&k1);
 
-        // Advance 30 days with ample headroom across all 5 axes: zero evictions.
+        // Advance 30 days with ample headroom across all 6 axes: zero evictions.
         time.advance_time(Duration::from_secs(30 * 24 * 3600));
         let evicted = cache.sweep_unified(|_| (0, 0), &ContractCostSnapshot::default(), None);
         assert!(evicted.is_empty(), "zero slack eviction invariant");
@@ -2590,7 +2629,7 @@ mod tests {
         cache.record_access(low, 200, AccessType::Put, 1, |_| (0, 0));
         cache.record_access(high, 200, AccessType::Get, 1, |_| (0, 0));
         cache.touch(&high);
-        let scores = cache.eviction_ordered_scores(None);
+        let scores = cache.eviction_ordered_scores(None, |_| false);
         assert_eq!(scores.len(), 2);
         assert_eq!(scores[0].key, low);
         assert_eq!(scores[1].key, high);
@@ -2794,6 +2833,11 @@ mod tests {
         assert_eq!(stats.evictions_tier0_total, 1);
         assert_eq!(stats.evictions_tier1_total, 0);
         assert_eq!(stats.evictions_tier2_total, 0);
+        assert_eq!(
+            stats.eviction_victim_counts[0].iter().sum::<u64>(),
+            1,
+            "Tier0ContractCount eviction must attribute to victim row 0"
+        );
         assert!(
             cache.unified_diagnostics().shadow_prices[ResourceAxis::Tier0ContractCount.index()]
                 > 0.0

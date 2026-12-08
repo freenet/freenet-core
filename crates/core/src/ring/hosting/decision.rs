@@ -259,14 +259,16 @@ pub fn total_usage(items: &[DecisionItem]) -> ResourceVec {
 /// Effective capacity available to Tier 0 (unsubscribed) contracts on `axis`
 /// after accounting for `pinned_usage` (Tier 1/2 + protected items).
 ///
-/// For hard physical ceilings (`DiskBytes`, `ResidentMemBytes`), pinned usage
-/// consumes real storage/memory directly (`(cap - pinned_usage).max(0.0)`).
-/// For soft ongoing cost-rate ceilings (`UpdateCpuMicrosPerSec`,
-/// `FanoutBandwidthBytesPerSec`, `UpdateMsgRatePerSec`), Tier 1/2 contracts are
-/// exempt from soft eviction, so Tier 0 retains at least
-/// `TIER0_SOFT_HEADROOM_FLOOR_FRAC * cap` of headroom. That way a busy
-/// subscribed River room cannot collapse Tier 0's soft budget to zero and wipe
-/// unrelated low-rate Tier 0 contracts.
+/// For hard capacity ceilings (`DiskBytes`, `ResidentMemBytes`,
+/// `Tier0ContractCount`), pinned usage consumes real storage/memory/slots
+/// directly (`(cap - pinned_usage).max(0.0)`), with `Tier0ContractCount`
+/// counting only protected Tier-0 items because subscribed items have
+/// `effective_cost == 0.0`. For soft ongoing cost-rate ceilings
+/// (`UpdateCpuMicrosPerSec`, `FanoutBandwidthBytesPerSec`,
+/// `UpdateMsgRatePerSec`), Tier 1/2 contracts are exempt from soft eviction,
+/// so Tier 0 retains at least `TIER0_SOFT_HEADROOM_FLOOR_FRAC * cap` of
+/// headroom. That way a busy subscribed River room cannot collapse Tier 0's
+/// soft budget to zero and wipe unrelated low-rate Tier 0 contracts.
 #[inline]
 pub fn tier0_axis_capacity(axis: ResourceAxis, cap: f64, pinned_usage: f64) -> f64 {
     if !cap.is_finite() || cap < 0.0 {
@@ -316,7 +318,7 @@ pub fn solve_dual_prices(items: &[DecisionItem], capacities: &ResourceVec) -> Re
         for axis in ResourceAxis::ALL {
             let r = axis.index();
             let cap = capacities[r];
-            if !cap.is_finite() || cap < 0.0 {
+            if !cap.is_finite() || cap < 0.0 || usage[r] <= cap {
                 prices[r] = 0.0;
                 continue;
             }
@@ -437,9 +439,10 @@ pub fn item_net_score(benefit: f64, costs: &ResourceVec, prices: &ResourceVec) -
 ///    `(tier, local_sub_count, downstream_sub_count, score_i, tiebreak_recency_seq, key_bytes)`
 ///    order so Tier 0 (unsubscribed) is always exhausted before Tier 1
 ///    (downstream-subscribed), and Tier 1 before Tier 2 (locally-subscribed).
-/// 4. **Soft-axis protection for subscribed contracts**: Tier 1/2 contracts are
-///    only evicted as a last resort on hard capacity axes (`DiskBytes`,
-///    `ResidentMemBytes`), never solely for soft ongoing cost-rate axes.
+/// 4. **Soft-axis and Tier-0-count protection for subscribed contracts**:
+///    Tier 1/2 contracts are only evicted as a last resort on hard physical
+///    capacity axes (`DiskBytes`, `ResidentMemBytes`), never for soft ongoing
+///    cost-rate axes or `Tier0ContractCount`.
 /// 5. **Targeted shedding**: only evicts an item if it actually relieves at
 ///    least one currently overloaded axis it is permitted to relieve.
 pub fn plan_evictions(items: &[DecisionItem], capacities: &ResourceVec) -> EvictionPlan {

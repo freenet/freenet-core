@@ -1628,7 +1628,7 @@ pub fn build_hosting_card(snap: &Option<network_status::NetworkStatusSnapshot>) 
     }
     // Cost pressure (#4861) is deliberately absent: it is a sustained-rate
     // condition on a single offending contract, not a utilisation ratio, so it
-    // has no comparable denominator to rank against these three.
+    // has no comparable denominator to rank against these four.
     //
     // The closest axis is always shown. Any OTHER axis that is in a warning
     // state is shown as well: a cache axis renders neutral however full it is,
@@ -1833,12 +1833,12 @@ pub fn build_hosting_card(snap: &Option<network_status::NetworkStatusSnapshot>) 
     let shadow_tooltip = format!(
         "Lagrangian dual shadow prices [disk={:.3e}, mem={:.3e}, cpu={:.3e}, bw={:.3e}, msgs={:.3e}, tier0_count={:.3e}]. \
          Victim tiers [unsub={}, down_sub={}, local_sub={}]. All shadow prices zero when all 6 ceilings have headroom.",
-        h.shadow_prices[0],
-        h.shadow_prices[1],
-        h.shadow_prices[2],
-        h.shadow_prices[3],
-        h.shadow_prices[4],
-        h.shadow_prices[5],
+        h.shadow_prices[crate::ring::ResourceAxis::DiskBytes.index()],
+        h.shadow_prices[crate::ring::ResourceAxis::ResidentMemBytes.index()],
+        h.shadow_prices[crate::ring::ResourceAxis::UpdateCpuMicrosPerSec.index()],
+        h.shadow_prices[crate::ring::ResourceAxis::FanoutBandwidthBytesPerSec.index()],
+        h.shadow_prices[crate::ring::ResourceAxis::UpdateMsgRatePerSec.index()],
+        h.shadow_prices[crate::ring::ResourceAxis::Tier0ContractCount.index()],
         h.evictions_by_tier[crate::ring::SubscriptionTier::Unsubscribed.index()],
         h.evictions_by_tier[crate::ring::SubscriptionTier::DownstreamSubscribed.index()],
         h.evictions_by_tier[crate::ring::SubscriptionTier::LocalSubscribed.index()],
