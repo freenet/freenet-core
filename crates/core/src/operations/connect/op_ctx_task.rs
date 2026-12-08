@@ -2152,6 +2152,9 @@ async fn drive_relay_connect(
                 let retry =
                     state.handle_request(&env, &recency, &mut forward_attempts, &estimator, now);
 
+                let retry_forwarded = retry.forward.is_some();
+                let retry_accepted = retry.accept.is_some();
+
                 if let Some((peer, forward_req)) = retry.forward {
                     recency.insert(peer.clone(), now);
                     tracing::debug!(
@@ -2171,7 +2174,8 @@ async fn drive_relay_connect(
                         )
                         .await?;
                     }
-                } else if let Some(accept) = retry.accept {
+                }
+                if let Some(accept) = retry.accept {
                     tracing::info!(
                         tx = %incoming_tx,
                         failed_peer = ?failed_peer,
@@ -2206,7 +2210,8 @@ async fn drive_relay_connect(
                         })),
                     )
                     .await?;
-                } else {
+                }
+                if !retry_forwarded && !retry_accepted {
                     tracing::debug!(
                         tx = %incoming_tx,
                         %upstream_addr,
@@ -2334,6 +2339,9 @@ async fn drive_relay_connect(
                 let retry =
                     state.handle_request(&env, &recency, &mut forward_attempts, &estimator, now);
 
+                let retry_forwarded = retry.forward.is_some();
+                let retry_accepted = retry.accept.is_some();
+
                 if let Some((peer, forward_req)) = retry.forward {
                     recency.insert(peer.clone(), now);
                     tracing::debug!(
@@ -2353,7 +2361,8 @@ async fn drive_relay_connect(
                         )
                         .await?;
                     }
-                } else if let Some(accept) = retry.accept {
+                }
+                if let Some(accept) = retry.accept {
                     tracing::info!(
                         tx = %incoming_tx,
                         failed_acceptor = %failed_acceptor_addr,
@@ -2388,7 +2397,8 @@ async fn drive_relay_connect(
                         })),
                     )
                     .await?;
-                } else {
+                }
+                if !retry_forwarded && !retry_accepted {
                     // KNOWN GAP (#5335): `retry.rejected` may carry a specific
                     // cause here, and this branch deliberately emits NO
                     // `connect_rejected` event. In a release build this
@@ -6531,5 +6541,232 @@ mod driver_timing_tests {
             saw_completed,
             "cancelled bootstrap round must release its pending_op_results slot"
         );
+    }
+
+    /// Helper for #6698: drives a relay whose own location is within
+    /// `NEAR_TERMINUS_DISTANCE` of `desired_location` with two closer
+    /// neighbors. Blocks local acceptance on the initial forward by
+    /// pre-reserving the joiner's address, then releases that reservation
+    /// before injecting `retry_trigger` (`Rejected` or `ConnectFailed`).
+    /// When the retry's `handle_request` returns both `retry.forward` and
+    /// `retry.accept`, verifies that BOTH are executed (downstream `Request`,
+    /// upstream `Response`, and `NodeEvent::ExpectPeerConnection`).
+    async fn assert_retry_handles_both_forward_and_accept(
+        label: &str,
+        make_trigger: impl Fn(Transaction, Location, SocketAddr) -> ConnectMsg,
+    ) {
+        let (op_manager, mut events, mut op_execution) = op_manager_with_channels(label).await;
+        let own_loc = op_manager
+            .ring
+            .connection_manager
+            .own_location()
+            .location()
+            .expect("addressed op_manager has own location");
+        // Place desired_location within NEAR_TERMINUS_DISTANCE (0.05) of own_loc
+        // so near-terminus acceptance can trigger while forwarding.
+        let desired_location = Location::new((own_loc.as_f64() + 0.02).rem_euclid(1.0));
+        let own_dist = own_loc.distance(desired_location).as_f64();
+
+        // Find two distinct neighbors whose real address-derived locations are
+        // strictly closer to desired_location than own_loc, so both the initial
+        // forward and the retry forward take the greedy next-hop branch.
+        let mut closer_neighbors = Vec::new();
+        for port in 25500..27000u16 {
+            let candidate = peer(port);
+            let addr = candidate.socket_addr().unwrap();
+            let loc = Location::from_address(&addr);
+            if loc.distance(desired_location).as_f64() < own_dist {
+                assert!(op_manager.ring.connection_manager.add_connection(
+                    loc,
+                    addr,
+                    candidate.pub_key().clone(),
+                    false,
+                ));
+                closer_neighbors.push(candidate);
+                if closer_neighbors.len() == 2 {
+                    break;
+                }
+            }
+        }
+        assert_eq!(
+            closer_neighbors.len(),
+            2,
+            "expected two neighbors strictly closer to desired_location than own_loc"
+        );
+        let neighbor_addrs = [
+            closer_neighbors[0].socket_addr().unwrap(),
+            closer_neighbors[1].socket_addr().unwrap(),
+        ];
+        let upstream = peer(25162).socket_addr().unwrap();
+
+        let mut hit_both = false;
+        for trial in 0..64u16 {
+            while events.try_recv().is_ok() {}
+            while op_execution.try_recv().is_ok() {}
+
+            let joiner = peer(25200 + trial);
+            let joiner_addr = joiner.socket_addr().unwrap();
+            let joiner_loc = Location::from_address(&joiner_addr);
+
+            // Prevent local acceptance on the initial forward so `accepted_locally`
+            // stays false when the retry triggers.
+            assert!(
+                op_manager
+                    .ring
+                    .connection_manager
+                    .should_accept(joiner_loc, joiner_addr),
+                "pre-reserve joiner address before initial forward"
+            );
+
+            let tx = Transaction::new::<ConnectMsg>();
+            let payload = super::ConnectRequest {
+                desired_location,
+                joiner,
+                ttl: 6,
+                visited: crate::operations::VisitedPeers::new(&tx),
+                uphill_budget: crate::operations::connect::DEFAULT_UPHILL_BUDGET,
+                native_offer: None,
+            };
+
+            super::start_relay_connect(op_manager.clone(), tx, payload, upstream)
+                .await
+                .unwrap();
+
+            let (reply_tx, first_msg, first_target) =
+                tokio::time::timeout(Duration::from_secs(1), op_execution.recv())
+                    .await
+                    .expect("driver emits initial forward")
+                    .expect("channel open");
+            let first_target = first_target.expect("initial forward has target");
+            assert!(neighbor_addrs.contains(&first_target));
+            assert!(matches!(
+                first_msg,
+                NetMessage::V1(NetMessageV1::Connect(ConnectMsg::Request { .. }))
+            ));
+
+            // Allow local acceptance on the retry.
+            assert!(
+                op_manager
+                    .ring
+                    .connection_manager
+                    .release_pending_reservation(joiner_addr),
+                "release pre-reservation before retry"
+            );
+            while events.try_recv().is_ok() {}
+
+            reply_tx
+                .send(WaiterReply::Reply(NetMessage::V1(NetMessageV1::Connect(
+                    make_trigger(tx, desired_location, first_target),
+                ))))
+                .await
+                .unwrap();
+
+            // Wait for the retry forward to the second neighbor.
+            let (_, retry_msg, retry_target) =
+                tokio::time::timeout(Duration::from_secs(1), op_execution.recv())
+                    .await
+                    .expect("driver emits retry forward")
+                    .expect("channel open");
+            let retry_target = retry_target.expect("retry forward has target");
+            assert!(
+                neighbor_addrs.contains(&retry_target) && retry_target != first_target,
+                "retry must forward to the other neighbor"
+            );
+            assert!(matches!(
+                retry_msg,
+                NetMessage::V1(NetMessageV1::Connect(ConnectMsg::Request { .. }))
+            ));
+
+            // Let the driver finish executing the retry arm (including any local accept).
+            for _ in 0..20 {
+                tokio::task::yield_now().await;
+            }
+
+            // If `handle_request` accepted locally alongside the forward,
+            // `should_accept` created a pending reservation for `joiner_addr`.
+            let accepted_in_handle_request = op_manager
+                .ring
+                .connection_manager
+                .has_connection_or_pending(joiner_addr);
+
+            if accepted_in_handle_request {
+                hit_both = true;
+                let mut saw_response_upstream = false;
+                while let Ok((_, msg, target)) = op_execution.try_recv() {
+                    if target == Some(upstream)
+                        && matches!(
+                            msg,
+                            NetMessage::V1(NetMessageV1::Connect(ConnectMsg::Response { id, .. }))
+                                if id == tx
+                        )
+                    {
+                        saw_response_upstream = true;
+                    }
+                }
+                let mut saw_expect_connection = false;
+                while let Ok(ev) = events.try_recv() {
+                    if matches!(
+                        ev,
+                        Either::Right(NodeEvent::ExpectPeerConnection { addr, .. })
+                            if addr == joiner_addr
+                    ) {
+                        saw_expect_connection = true;
+                    }
+                }
+                assert!(
+                    saw_response_upstream,
+                    "retry that both forwarded and accepted must still send ConnectMsg::Response upstream"
+                );
+                assert!(
+                    saw_expect_connection,
+                    "retry that both forwarded and accepted must still dispatch ExpectPeerConnection"
+                );
+            }
+
+            // Clean up driver and pending reservation for next trial.
+            drop(reply_tx);
+            for _ in 0..50 {
+                if !op_manager.active_relay_connect_txs.contains_key(&tx) {
+                    break;
+                }
+                tokio::task::yield_now().await;
+                tokio::time::advance(Duration::from_millis(10)).await;
+            }
+            op_manager
+                .ring
+                .connection_manager
+                .release_pending_reservation(joiner_addr);
+            if hit_both {
+                break;
+            }
+        }
+        assert!(
+            hit_both,
+            "expected near-terminus retry to return both forward and accept within 64 trials"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn drive_relay_connect_rejected_retry_handles_both_forward_and_accept() {
+        assert_retry_handles_both_forward_and_accept(
+            "relay-rejected-retry-both",
+            |tx, desired_location, _failed_target| ConnectMsg::Rejected {
+                id: tx,
+                desired_location,
+            },
+        )
+        .await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn drive_relay_connect_connect_failed_retry_handles_both_forward_and_accept() {
+        assert_retry_handles_both_forward_and_accept(
+            "relay-connect-failed-retry-both",
+            |tx, _desired_location, failed_target| ConnectMsg::ConnectFailed {
+                id: tx,
+                failed_acceptor_addr: failed_target,
+            },
+        )
+        .await;
     }
 }
