@@ -3208,7 +3208,14 @@ fn render_config_toml(config: &Config, explicit: &HashSet<String>) -> std::io::R
     let invalid = |e: &dyn std::fmt::Display| {
         std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string())
     };
-    let full: toml::Table = toml::Table::try_from(config).map_err(|e| invalid(&e))?;
+    let full: toml::Table = match toml::Table::try_from(config) {
+        Ok(full) => full,
+        // A value TOML's integers cannot hold (above `i64::MAX`, such as the
+        // `usize::MAX` streaming threshold simulations set) has no table form.
+        // Write the whole config as releases before format 3 did; no file
+        // holding such a value can be read back anyway.
+        Err(_) => return toml::to_string(config).map_err(|e| invalid(&e)),
+    };
     let ctx = ConfigFileContext {
         format: CONFIG_FORMAT,
         effective_profile: config.memory_profile(),
@@ -18432,6 +18439,19 @@ shutdown-drain-secs = 42
             toml::to_string(&first).unwrap()
         );
         assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+    }
+
+    /// Simulations set the streaming threshold to `usize::MAX`, which TOML's
+    /// integers cannot hold. `build` must still succeed, writing the whole
+    /// config as before format 3, rather than fail every simulated node.
+    #[tokio::test]
+    async fn a_setting_above_the_toml_integer_range_does_not_fail_the_build() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_server, index_url) = empty_gateways_index_server();
+        let mut args = ws_api_test_args(OperationMode::Network, dir.path());
+        args.network_api.streaming_threshold = Some(usize::MAX);
+        let cfg = rebuild(args, &index_url).await;
+        assert_eq!(cfg.network_api.streaming_threshold, usize::MAX);
     }
 
     /// The dashboard saves the bandwidth limit into the file, which makes it a
