@@ -2895,37 +2895,156 @@ pub(crate) fn resolve_probe_gateway_addr(
     })
 }
 
-/// Maximum time a periodic gateway version probe waits for a gateway reply
-/// before releasing its non-ring probe link (#6703).
-const GATEWAY_VERSION_PROBE_TIMEOUT: Duration = Duration::from_secs(15);
+/// Maximum time a periodic gateway version probe waits for the transient
+/// transport handshake to complete (#6703). Exceeds `GATEWAY_JOIN_BUDGET`
+/// (16 s) so a native-first dial that falls back to UDP completes before the
+/// probe times out.
+pub(crate) const GATEWAY_VERSION_PROBE_TIMEOUT: Duration = Duration::from_secs(20);
 
-/// Initiate a CONNECT to a gateway for version discovery (#3677).
+/// Bound on waiting for the event loop to drop a version probe's transient
+/// gateway link (#6703).
+const PROBE_LINK_DROP_WAIT: Duration = Duration::from_secs(2);
+
+/// RAII guard that queues a best-effort `NodeEvent::DropProbeGatewayLink` if
+/// [`gateway_version_probe`] is cancelled while awaiting the dial callback.
+struct ProbeLinkCleanupGuard<'a> {
+    op_manager: &'a OpManager,
+    gateway_addr: SocketAddr,
+    armed: bool,
+}
+
+impl Drop for ProbeLinkCleanupGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed
+            && !self
+                .op_manager
+                .ring
+                .connection_manager
+                .has_connection_or_pending(self.gateway_addr)
+        {
+            let (done, _rx) = tokio::sync::mpsc::channel(1);
+            if let Err(e) = self
+                .op_manager
+                .try_notify_node_event(NodeEvent::DropProbeGatewayLink {
+                    addr: self.gateway_addr,
+                    done,
+                })
+            {
+                tracing::debug!(
+                    gateway = %self.gateway_addr,
+                    error = %e,
+                    "gateway version probe: could not queue link drop on cancellation"
+                );
+            }
+        }
+    }
+}
+
+/// Release a non-ring gateway link opened for a periodic version probe (#6703),
+/// so the gateway does not hold a transient slot until the zombie sweep. Never
+/// drops a ring connection, a pending ring reservation, or a link with another
+/// active dial or transaction (checked on the event loop).
+async fn drop_probe_gateway_link(
+    op_manager: &OpManager,
+    tx: Transaction,
+    gateway_addr: SocketAddr,
+) {
+    if op_manager
+        .ring
+        .connection_manager
+        .has_connection_or_pending(gateway_addr)
+    {
+        return;
+    }
+    let (done, mut dropped) = tokio::sync::mpsc::channel(1);
+    if let Err(e) = op_manager.try_notify_node_event(NodeEvent::DropProbeGatewayLink {
+        addr: gateway_addr,
+        done,
+    }) {
+        tracing::debug!(
+            %tx,
+            gateway = %gateway_addr,
+            error = %e,
+            "gateway version probe: could not queue drop of probe gateway link"
+        );
+        return;
+    }
+    if tokio::time::timeout(PROBE_LINK_DROP_WAIT, dropped.recv())
+        .await
+        .is_err()
+    {
+        tracing::debug!(
+            %tx,
+            gateway = %gateway_addr,
+            "gateway version probe: probe gateway link drop not confirmed in time; continuing"
+        );
+    }
+}
+
+/// Probe a gateway for its protocol version via a handshake-only transient
+/// transport dial (#3677, #6703).
 ///
-/// Skips `should_accept()` so the probe runs even when the ring is full.
-/// The transport handshake exchanges version info via `report_peer_version()`
-/// / `signal_urgent_update()`. Called periodically from `connection_maintenance`.
+/// Both QUIC-native (`Hello` exchange) and legacy UDP (`AckConnectionV2`)
+/// report the gateway's version via `report_peer_version()` /
+/// `signal_urgent_update()` during the transport handshake before any
+/// application message is sent. Probing at the transport layer skips
+/// `ConnectMsg::Request` (so unsaturated or lattice-active gateways never
+/// promote the prober into their ring) and closes the transient link as soon
+/// as the handshake finishes, freeing the gateway's transient slot in ~1 RTT
+/// over QUIC-native instead of holding it until the zombie sweep.
+///
+/// Called periodically from `Ring::connection_maintenance`. Skips dialing when
+/// the gateway is already connected or has a pending dial.
 #[tracing::instrument(fields(peer = %op_manager.ring.connection_manager.pub_key), skip_all)]
 pub(crate) async fn gateway_version_probe(
     gateway: &PeerKeyLocation,
     op_manager: &OpManager,
 ) -> Result<(), OpError> {
     let gateway_addr = resolve_probe_gateway_addr(gateway)?;
-
-    let own = op_manager.ring.connection_manager.own_location();
-    let desired_location = own.location().unwrap_or_else(Location::random);
+    if op_manager
+        .ring
+        .connection_manager
+        .has_connection_or_pending(gateway_addr)
+    {
+        return Ok(());
+    }
 
     let tx = Transaction::new::<ConnectMsg>();
-    op_ctx_task::start_client_connect(
-        tx,
-        gateway.clone(),
-        gateway_addr,
+    let (callback, mut rx) = tokio::sync::mpsc::channel(1);
+    op_manager
+        .notify_node_event(NodeEvent::ProbeGatewayVersion {
+            gateway: gateway.clone(),
+            tx,
+            callback,
+        })
+        .await?;
+
+    let mut cleanup = ProbeLinkCleanupGuard {
         op_manager,
-        own,
-        desired_location,
-        Some(GATEWAY_VERSION_PROBE_TIMEOUT),
-        op_ctx_task::ClientConnectKind::VersionProbe,
-    )
-    .await
+        gateway_addr,
+        armed: true,
+    };
+
+    let connected_addr = match tokio::time::timeout(GATEWAY_VERSION_PROBE_TIMEOUT, rx.recv()).await
+    {
+        Ok(Some(Ok((addr, _)))) => Some(addr),
+        Ok(Some(Err(_))) | Ok(None) => None,
+        Err(_) => {
+            tracing::debug!(
+                %tx,
+                gateway = %gateway_addr,
+                timeout_secs = GATEWAY_VERSION_PROBE_TIMEOUT.as_secs(),
+                "gateway version probe timed out waiting for handshake"
+            );
+            Some(gateway_addr)
+        }
+    };
+    cleanup.armed = false;
+
+    if let Some(addr) = connected_addr {
+        drop_probe_gateway_link(op_manager, tx, addr).await;
+    }
+    Ok(())
 }
 
 /// When a gateway is in backoff but the node already has ring connections,

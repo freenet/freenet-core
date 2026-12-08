@@ -959,9 +959,20 @@ pub(crate) enum NodeEvent {
         addr: SocketAddr,
         done: tokio::sync::mpsc::Sender<()>,
     },
+    /// Open a transient transport connection to `gateway` solely to learn its
+    /// protocol version during the transport handshake (#3677, #6703), without
+    /// sending a `ConnectMsg::Request` or promoting the link into the ring.
+    /// Replies on `callback` once the handshake finishes (or `Err(None)` if
+    /// skipped or failed).
+    ProbeGatewayVersion {
+        gateway: PeerKeyLocation,
+        tx: Transaction,
+        callback: tokio::sync::mpsc::Sender<ConnectResult>,
+    },
     /// Drop a non-ring gateway link opened for a periodic version probe (#6703),
-    /// unless the gateway is now in the ring or another caller is actively
-    /// dialing or awaiting replies on it. `done` is signalled either way.
+    /// unless the gateway is now in the ring, has a pending ring reservation, or
+    /// another caller is actively dialing or awaiting replies on it. `done` is
+    /// signalled either way.
     DropProbeGatewayLink {
         addr: SocketAddr,
         done: tokio::sync::mpsc::Sender<()>,
@@ -1137,6 +1148,9 @@ impl Display for NodeEvent {
             }
             NodeEvent::DropStaleGatewayLink { addr, .. } => {
                 write!(f, "DropStaleGatewayLink (from {addr})")
+            }
+            NodeEvent::ProbeGatewayVersion { gateway, .. } => {
+                write!(f, "ProbeGatewayVersion (to {gateway})")
             }
             NodeEvent::DropProbeGatewayLink { addr, .. } => {
                 write!(f, "DropProbeGatewayLink (from {addr})")

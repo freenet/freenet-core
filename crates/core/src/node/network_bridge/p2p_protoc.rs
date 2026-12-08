@@ -3088,6 +3088,20 @@ impl P2pConnManager {
                                     );
                                 }
                             }
+                            NodeEvent::ProbeGatewayVersion {
+                                gateway,
+                                tx,
+                                callback,
+                            } => {
+                                ctx.probe_gateway_version(
+                                    gateway,
+                                    tx,
+                                    Box::new(callback),
+                                    &handshake_cmd_sender,
+                                    &mut state,
+                                )
+                                .await?;
+                            }
                             NodeEvent::DropProbeGatewayLink { addr, done } => {
                                 ctx.drop_probe_gateway_link(
                                     addr,

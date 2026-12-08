@@ -506,9 +506,72 @@ impl P2pConnManager {
         true
     }
 
+    /// Open a transient transport connection to `gateway` solely to learn its
+    /// protocol version during the transport handshake (#3677, #6703), without
+    /// sending a `ConnectMsg::Request` or promoting the connection into either
+    /// peer's ring.
+    ///
+    /// Skips dialing (and replies `Err(None)` on `callback`) when this node is
+    /// a gateway, `gateway` has no socket address, the gateway is already in
+    /// the ring or has a pending ring reservation, an open transport already
+    /// exists (by address or public key), or a dial is already in flight (the
+    /// existing dial will run the transport handshake on its own).
+    pub(super) async fn probe_gateway_version(
+        &mut self,
+        gateway: PeerKeyLocation,
+        tx: Transaction,
+        mut callback: Box<dyn ConnectResultSender>,
+        handshake_commands: &HandshakeCommandSender,
+        state: &mut EventListenerState,
+    ) -> anyhow::Result<()> {
+        let Some(addr) = gateway.socket_addr() else {
+            if callback.send_result(Err(None)).await.is_err() {
+                tracing::debug!(%tx, "probe_gateway_version: callback dropped before skip reply");
+            }
+            return Ok(());
+        };
+        let cm = &self.bridge.op_manager.ring.connection_manager;
+        if cm.is_gateway()
+            || cm.has_connection_or_pending(addr)
+            || self.connections.contains_key(&addr)
+            || self
+                .connection_entry_by_pub_key(gateway.pub_key())
+                .is_some()
+            || self.held_native.contains_key(&addr)
+            || has_in_flight_dial(state, &addr)
+            || state.awaiting_connection_txs.contains_key(&addr)
+        {
+            tracing::debug!(
+                %tx,
+                gateway = %addr,
+                "probe_gateway_version: gateway already connected or dial in flight; skipping"
+            );
+            if callback.send_result(Err(None)).await.is_err() {
+                tracing::debug!(
+                    %tx,
+                    gateway = %addr,
+                    "probe_gateway_version: callback dropped before skip reply"
+                );
+            }
+            return Ok(());
+        }
+        self.handle_connect_peer(
+            gateway,
+            callback,
+            tx,
+            handshake_commands,
+            state,
+            true,
+            crate::transport::NatAttemptOrigin::Gateway,
+            crate::operations::connect::native::DialTransport::Udp,
+        )
+        .await
+    }
+
     /// Drop a non-ring gateway connection opened for a version probe (#6703),
-    /// unless the gateway has entered the ring or another caller is actively
-    /// dialing or awaiting replies on it.
+    /// unless the gateway has entered the ring, has a pending ring reservation,
+    /// has a held native upgrade, or another caller is actively dialing or
+    /// awaiting replies on it.
     pub(super) async fn drop_probe_gateway_link(
         &mut self,
         addr: SocketAddr,
@@ -516,28 +579,33 @@ impl P2pConnManager {
         handshake_cmd_sender: &HandshakeCommandSender,
     ) -> bool {
         let ring = &self.bridge.op_manager.ring;
-        if ring.connection_manager.is_in_ring(addr) {
+        if ring.connection_manager.has_connection_or_pending(addr) {
             tracing::debug!(
                 peer_addr = %addr,
-                "Probe gateway link is a ring connection - keeping it"
+                "Probe gateway link is in ring or has a pending reservation - keeping it"
             );
             return false;
         }
-        if state.awaiting_connection.contains_key(&addr)
+        if has_in_flight_dial(state, &addr)
             || state.awaiting_connection_txs.contains_key(&addr)
-            || state.native_pending.contains(&addr)
-            || state.udp_beside_native.contains_key(&addr)
+            || self.held_native.contains_key(&addr)
         {
             tracing::debug!(
                 peer_addr = %addr,
-                "Probe gateway link has a pending dial - keeping it"
+                "Probe gateway link has an active dial or held native upgrade - keeping it"
             );
             return false;
         }
-        let has_active_tx = ring
-            .live_tx_tracker
-            .has_active_transaction_for(addr, |tx| state.pending_op_results.contains_key(tx))
-            || state.pending_op_results.keys().any(|tx| {
+        let has_active_tx = ring.live_tx_tracker.has_active_transaction_for(addr, |tx| {
+            state
+                .pending_op_results
+                .get(tx)
+                .is_some_and(|sender| !sender.is_closed())
+        }) || state
+            .pending_op_results
+            .iter()
+            .filter(|(_, sender)| !sender.is_closed())
+            .any(|(tx, _)| {
                 state
                     .reply_sources
                     .get(tx)
@@ -550,21 +618,26 @@ impl P2pConnManager {
             );
             return false;
         }
-        if !self
-            .drop_connection_by_addr(
-                addr,
-                handshake_cmd_sender,
-                crate::tracing::DisconnectReason::Explicit("gateway_version_probe".into()),
-            )
-            .await
-        {
+        if !self.connections.contains_key(&addr) {
             tracing::debug!(
                 peer_addr = %addr,
                 "Probe gateway link already gone - ignoring"
             );
             return false;
         }
-        true
+        if let Some(entry) = self.connections.get_mut(&addr) {
+            // A handshake-only version probe intentionally closes the link
+            // before exchanging an application frame; mark `frame_seen` so
+            // `remove_connection` does not record a failed native gateway join
+            // cooldown (#6703).
+            entry.frame_seen = true;
+        }
+        self.drop_connection_by_addr(
+            addr,
+            handshake_cmd_sender,
+            crate::tracing::DisconnectReason::Explicit("gateway_version_probe".into()),
+        )
+        .await
     }
 
     /// Drop a zombie transport connection using non-blocking sends to the handshake
