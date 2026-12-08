@@ -1031,6 +1031,10 @@ pub(crate) mod driver_test_support {
         PeerDisconnected,
         /// Wake the waiter with `PeerDisconnected` for some OTHER peer.
         PeerDisconnectedFor(SocketAddr),
+        /// Hold the attempt without answering for this long, then wake the
+        /// waiter with `PeerDisconnected` for the hop: a peer that went
+        /// silent and whose connection was then closed (#6637).
+        PeerDisconnectedAfter(std::time::Duration),
         /// Never answer, so the attempt times out.
         Never,
         /// Drop the waiter without an answer: the driver sees a local
@@ -1402,6 +1406,19 @@ pub(crate) mod driver_test_support {
                         reply_tx
                             .try_send(WaiterReply::PeerDisconnected { peer })
                             .expect("the attempt's waiter accepts the disconnect");
+                    }
+                    Answer::PeerDisconnectedAfter(delay) => {
+                        let peer = step
+                            .hop
+                            .as_ref()
+                            .and_then(|h| h.socket_addr())
+                            .unwrap_or_else(|| "127.0.0.1:1".parse().unwrap());
+                        tokio::spawn(async move {
+                            tokio::time::sleep(delay).await;
+                            // The driver may have stopped waiting (a test that
+                            // ends first): nothing to wake then.
+                            let _woken = reply_tx.try_send(WaiterReply::PeerDisconnected { peer });
+                        });
                     }
                     Answer::PeerDisconnectedFor(peer) => {
                         reply_tx

@@ -700,6 +700,27 @@ pub enum DisconnectReason {
     Unknown,
 }
 
+impl DisconnectReason {
+    /// Whether the connection ended because the peer went silent: the UDP
+    /// idle timeout or keep-alive, or a QUIC path closed by the
+    /// acknowledgement watch (the dark-path rule) or its stall count. Not a
+    /// peer that closed, a reset, or a drop this node decided (#6637).
+    pub(crate) fn is_peer_silence(&self) -> bool {
+        use crate::transport::QuicPathEnd;
+        match self {
+            Self::Timeout | Self::Unresponsive => true,
+            Self::Explicit(label) => QuicPathEnd::ALL
+                .iter()
+                .any(|end| end.label() == label && end.is_peer_silence()),
+            Self::Pruned
+            | Self::NetworkError(_)
+            | Self::RemoteDropped
+            | Self::ConnectionLimitReached
+            | Self::Unknown => false,
+        }
+    }
+}
+
 /// **Deprecated**: This conversion uses fragile substring matching which can break
 /// if error message formats change. Use DisconnectReason enum variants directly instead.
 ///
@@ -2205,4 +2226,77 @@ pub enum InterestSyncEvent {
         /// Blake3 hash of the current state (hex string).
         state_hash: String,
     },
+}
+
+#[cfg(test)]
+mod peer_silence_tests {
+    use super::DisconnectReason;
+    use crate::transport::QuicPathEnd;
+
+    /// The QUIC path ends listed in `QuicPathEnd::ALL` have distinct labels.
+    /// The match below lists every variant, so adding one fails to compile
+    /// here; whoever adds it must then also add it to `ALL` (a variant missing
+    /// from `ALL` reads as not silence, the behaviour before #6637).
+    #[test]
+    fn quic_path_end_labels_in_all_are_distinct_and_every_variant_is_matched() {
+        let labels: std::collections::HashSet<_> =
+            QuicPathEnd::ALL.iter().map(|end| end.label()).collect();
+        assert_eq!(labels.len(), QuicPathEnd::ALL.len());
+        for end in QuicPathEnd::ALL {
+            // A new variant fails to compile here: add it to `ALL` too.
+            match end {
+                QuicPathEnd::Stalled
+                | QuicPathEnd::NotAcknowledging
+                | QuicPathEnd::SendAborts
+                | QuicPathEnd::PeerOverBudget
+                | QuicPathEnd::RefusedData
+                | QuicPathEnd::PeerRefusedData
+                | QuicPathEnd::ReceiveTaskPanicked
+                | QuicPathEnd::ClosedByPeer
+                | QuicPathEnd::ClosedLocally
+                | QuicPathEnd::Lost => {}
+            }
+        }
+    }
+
+    /// #6637: only a close for the peer's silence counts; a GET waits for
+    /// such a peer and for no other.
+    #[test]
+    fn only_a_close_for_silence_is_peer_silence() {
+        for (reason, silent) in [
+            (DisconnectReason::Timeout, true),
+            (DisconnectReason::Unresponsive, true),
+            (
+                DisconnectReason::Explicit(QuicPathEnd::NotAcknowledging.label().into()),
+                true,
+            ),
+            (
+                DisconnectReason::Explicit(QuicPathEnd::Stalled.label().into()),
+                true,
+            ),
+            (
+                DisconnectReason::Explicit(QuicPathEnd::ClosedByPeer.label().into()),
+                false,
+            ),
+            (
+                DisconnectReason::Explicit(QuicPathEnd::ClosedLocally.label().into()),
+                false,
+            ),
+            (
+                DisconnectReason::Explicit(QuicPathEnd::Lost.label().into()),
+                false,
+            ),
+            (DisconnectReason::Explicit("evicted".into()), false),
+            (DisconnectReason::Pruned, false),
+            (DisconnectReason::RemoteDropped, false),
+            (
+                DisconnectReason::NetworkError("transport_closed".into()),
+                false,
+            ),
+            (DisconnectReason::ConnectionLimitReached, false),
+            (DisconnectReason::Unknown, false),
+        ] {
+            assert_eq!(reason.is_peer_silence(), silent, "{reason:?}");
+        }
+    }
 }
