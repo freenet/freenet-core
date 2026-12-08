@@ -6842,18 +6842,19 @@ impl Ring {
                 );
             }
 
-            // Periodic gateway version probe: initiate a CONNECT to a gateway so the
-            // transport handshake exchanges version info, even when the ring is full (#3677).
+            // Periodic gateway version probe: open a handshake-only transient
+            // transport connection to a gateway so the handshake exchanges
+            // version info, even when the ring is full (#3677, #6703), then
+            // close the probe-only link promptly.
             //
             // The combined predicate (`!is_gateway && !configured_gateways.is_empty() &&
             // now >= next_probe`) is extracted into `should_probe_gateway` so each branch
             // is unit-testable. Without the empty-gateways guard merged into the same
             // condition, the index/modulo on the next line would panic.
             //
-            // Not while isolated (#5858): the bootstrap rounds below are
-            // CONNECTs to the gateways already, paced and capped, and an
-            // unpaced probe CONNECT next to them would add a request the pacer
-            // does not count.
+            // Not while isolated (#5858): the bootstrap rounds below already
+            // dial the gateways (paced and capped), and an unpaced probe dial
+            // next to them would contend with bootstrap.
             if current_conn_count > 0
                 && should_probe_gateway(
                     is_gateway,

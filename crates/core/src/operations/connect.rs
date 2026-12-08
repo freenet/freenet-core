@@ -2984,14 +2984,16 @@ async fn drop_probe_gateway_link(
 /// Probe a gateway for its protocol version via a handshake-only transient
 /// transport dial (#3677, #6703).
 ///
-/// Both QUIC-native (`Hello` exchange) and legacy UDP (`AckConnectionV2`)
-/// report the gateway's version via `report_peer_version()` /
-/// `signal_urgent_update()` during the transport handshake before any
-/// application message is sent. Probing at the transport layer skips
-/// `ConnectMsg::Request` (so unsaturated or lattice-active gateways never
-/// promote the prober into their ring) and closes the transient link as soon
-/// as the handshake finishes, freeing the gateway's transient slot in ~1 RTT
-/// over QUIC-native instead of holding it until the zombie sweep.
+/// Both QUIC-native (`Hello` exchange, via `report_peer_version()` /
+/// `signal_urgent_update()`, or `signal_version_mismatch()` on
+/// `VersionIncompatible`) and legacy UDP (`AckConnectionV2` via
+/// `report_peer_version()`, or `AckError` via `signal_version_mismatch()`)
+/// exchange version info during the transport handshake before any application
+/// message is sent. Probing at the transport layer skips `ConnectMsg::Request`
+/// (so unsaturated or lattice-active gateways never promote the prober into
+/// their ring) and closes the probe-only transient link as soon as the
+/// handshake finishes, freeing the gateway's transient slot in ~1 RTT over
+/// QUIC-native instead of holding it until the zombie sweep.
 ///
 /// Called periodically from `Ring::connection_maintenance`. Skips dialing when
 /// the gateway is already connected or has a pending dial.
@@ -3836,7 +3838,7 @@ mod tests {
 
     /// While isolated the maintenance loop sends no version probe (#5858):
     /// the paced bootstrap rounds already reach the gateways, and an unpaced
-    /// probe CONNECT would be a request the pacer does not count.
+    /// probe dial next to them would contend with bootstrap.
     #[test]
     fn maintenance_skips_version_probes_while_isolated() {
         const RING: &str = include_str!("../ring.rs");
@@ -4358,10 +4360,10 @@ mod tests {
 
     /// #5858: `connect_attempts_before_first_connection` counts exactly one
     /// per `join_ring_request` that issues a CONNECT, and nothing else. The
-    /// gateway version probe goes through the same `start_client_connect` and
-    /// must NOT count (it is not an attempt to obtain a first connection), nor
-    /// may a join refused before it issues (`UnwantedConnection`). Lattice
-    /// probes and ring acquisition do not pass through `join_ring_request`.
+    /// gateway version probe runs via a handshake-only transient dial and must
+    /// NOT count (it is not an attempt to obtain a first connection), nor may a
+    /// join refused before it issues (`UnwantedConnection`). Lattice probes and
+    /// ring acquisition do not pass through `join_ring_request`.
     #[test]
     fn join_attempts_counted_once_per_dial_and_not_for_probes() {
         with_network_status_lock(async {

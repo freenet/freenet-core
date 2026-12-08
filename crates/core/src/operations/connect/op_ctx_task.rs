@@ -4258,6 +4258,35 @@ mod driver_timing_tests {
             .await
             .expect("join")
             .expect("timed out probe returns Ok");
+        assert!(
+            events.try_recv().is_err(),
+            "timed out probe must not emit DropStaleGatewayLink or extra events"
+        );
+
+        // Case 3b: Dropped callback (Ok(None)) does not emit DropProbeGatewayLink.
+        let probe_handle = tokio::spawn({
+            let op_manager = op_manager.clone();
+            let gateway = gateway.clone();
+            async move { super::super::gateway_version_probe(&gateway, &op_manager).await }
+        });
+        let probe_ev = tokio::time::timeout(Duration::from_secs(1), events.recv())
+            .await
+            .expect("ProbeGatewayVersion emitted")
+            .expect("channel open");
+        match probe_ev {
+            Either::Right(NodeEvent::ProbeGatewayVersion { callback, .. }) => {
+                drop(callback);
+            }
+            other => panic!("expected ProbeGatewayVersion, got {other:?}"),
+        }
+        probe_handle
+            .await
+            .expect("join")
+            .expect("probe returns Ok when callback closes");
+        assert!(
+            events.try_recv().is_err(),
+            "closed probe callback must not emit DropProbeGatewayLink"
+        );
 
         // Case 4: Cancelling the probe mid-flight queues best-effort
         // DropProbeGatewayLink via its RAII cleanup guard.
@@ -4291,8 +4320,20 @@ mod driver_timing_tests {
             "cancellation must emit DropProbeGatewayLink for gateway, got {cancel_drop:?}"
         );
 
-        // Case 5: Gateway already in ring skips ProbeGatewayVersion altogether.
-        assert!(op_manager.ring.connection_manager.add_connection(
+        // Case 5: Pending ring reservation AND established ring connection both
+        // skip ProbeGatewayVersion altogether.
+        let cm = &op_manager.ring.connection_manager;
+        assert!(cm.should_accept(Location::from_address(&gateway_addr), gateway_addr));
+        super::super::gateway_version_probe(&gateway, &op_manager)
+            .await
+            .expect("pending reservation probe returns Ok immediately");
+        assert!(
+            events.try_recv().is_err(),
+            "probe must skip when gateway has a pending ring reservation"
+        );
+        cm.release_pending_reservation(gateway_addr);
+
+        assert!(cm.add_connection(
             Location::from_address(&gateway_addr),
             gateway_addr,
             gateway.pub_key().clone(),

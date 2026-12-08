@@ -2388,6 +2388,9 @@ impl P2pConnManager {
 
                             match peer_connection {
                                 Some(peer_connection) => {
+                                    // Any outbound message sent over a connection claims it
+                                    // away from version-probe-only ownership (#6703).
+                                    state.probe_only_links.remove(&target_addr);
                                     // Short timeout avoids head-of-line blocking: if
                                     // the channel doesn't drain within 500ms the peer
                                     // is congested/dead, so we drop the message and
@@ -3118,6 +3121,7 @@ impl P2pConnManager {
                                 }
                             }
                             NodeEvent::DropAllConnections => {
+                                state.probe_only_links.clear();
                                 let all_addrs: Vec<SocketAddr> =
                                     ctx.connections.keys().copied().collect();
                                 tracing::warn!(
@@ -3718,6 +3722,8 @@ trait ConnectResultSender: Send {
         &mut self,
         result: crate::message::ConnectResult,
     ) -> Pin<Box<dyn Future<Output = Result<(), ()>> + Send + '_>>;
+
+    fn is_closed(&self) -> bool;
 }
 
 impl ConnectResultSender for mpsc::Sender<crate::message::ConnectResult> {
@@ -3726,6 +3732,10 @@ impl ConnectResultSender for mpsc::Sender<crate::message::ConnectResult> {
         result: crate::message::ConnectResult,
     ) -> Pin<Box<dyn Future<Output = Result<(), ()>> + Send + '_>> {
         async move { self.send(result).await.map_err(|_| ()) }.boxed()
+    }
+
+    fn is_closed(&self) -> bool {
+        mpsc::Sender::is_closed(self)
     }
 }
 
@@ -3878,6 +3888,8 @@ async fn fail_awaiting_connection(
 ) {
     // (2) drain both maps in lock-step.
     let pending_txs = state.awaiting_connection_txs.remove(&peer_addr);
+    state.probe_only_dials.remove(&peer_addr);
+    state.awaiting_promote.remove(&peer_addr);
 
     // (1) fail every awaiting callback — never leave one parked.
     if let Some(callbacks) = state.awaiting_connection.remove(&peer_addr) {
@@ -3925,6 +3937,19 @@ struct EventListenerState {
     awaiting_connection:
         crate::util::DecisionHashMap<SocketAddr, Vec<Box<dyn ConnectResultSender>>>,
     awaiting_connection_txs: HashMap<SocketAddr, Vec<Transaction>>,
+    /// Addresses whose in-flight dial in `awaiting_connection` was started
+    /// exclusively by `probe_gateway_version` and has not been joined by any
+    /// other caller (#6703).
+    probe_only_dials: HashSet<SocketAddr>,
+    /// Addresses whose in-flight `transient = true` dial in `awaiting_connection`
+    /// has been joined by a non-transient (`transient = false`) requester, so
+    /// `handle_successful_connection` must promote the connection into the ring
+    /// (#6703).
+    awaiting_promote: HashSet<SocketAddr>,
+    /// Connections (`addr -> connection_id`) opened exclusively by a gateway
+    /// version probe and not claimed by any other caller (#6703).
+    /// `drop_probe_gateway_link` only drops connections still recorded here.
+    probe_only_links: HashMap<SocketAddr, u64>,
     /// Addresses whose pending dial (`awaiting_connection`) is a QUIC-native
     /// one. Removed when that dial ends.
     native_pending: HashSet<SocketAddr>,
@@ -4012,6 +4037,9 @@ impl EventListenerState {
             reply_sources: HashMap::new(),
             last_pending_op_cleanup: Instant::now(),
             awaiting_connection_txs: HashMap::new(),
+            probe_only_dials: HashSet::new(),
+            awaiting_promote: HashSet::new(),
+            probe_only_links: HashMap::new(),
             native_pending: HashSet::new(),
             udp_beside_native: HashMap::new(),
             beside_udp_connected: HashSet::new(),
