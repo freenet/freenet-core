@@ -1000,7 +1000,7 @@ pub(super) fn home_dir_for_user(username: &str) -> std::path::PathBuf {
 /// If `--system` is passed, use system mode. Otherwise auto-detect based on
 /// which service file exists, defaulting to user mode.
 #[cfg(target_os = "linux")]
-fn use_system_mode(system_flag: bool) -> bool {
+pub(crate) fn use_system_mode(system_flag: bool) -> bool {
     // Auto-detect: if only system service exists, use system mode
     system_flag || (has_system_service() && !has_user_service())
 }
@@ -1264,8 +1264,9 @@ fn install_user_service(no_linger: bool) -> Result<()> {
     }
     println!("Logs will be written to: {}", log_dir.display());
 
-    // A user service implies a desktop user; register freenet:// links.
-    // (A --system service is a headless server, so it does not.)
+    // Register freenet:// links for desktop environments (a no-op on headless
+    // servers without xdg-open). For `--system` desktop installs, install.sh
+    // and node self-registration handle registration as the non-root user.
     super::super::url_handler::register_for_install();
 
     Ok(())
@@ -2017,17 +2018,68 @@ pub fn stop_and_remove_service(system: bool) -> Result<bool> {
     Ok(true)
 }
 
+/// Parse the `User=` directive from a systemd unit file, returning `None` if
+/// absent or empty.
+#[cfg(target_os = "linux")]
+fn parse_unit_user(unit_contents: &str) -> Option<&str> {
+    unit_contents
+        .lines()
+        .map(str::trim)
+        .find_map(|line| line.strip_prefix("User="))
+        .map(str::trim)
+        .filter(|u| !u.is_empty())
+}
+
+/// Resolve and validate the non-root service username from `unit_path`
+/// (`User=...`), falling back to `sudo_user` when the unit is absent or lacks
+/// a `User=` directive. Rejects invalid usernames (including `root`).
+#[cfg(target_os = "linux")]
+fn resolve_system_service_username(unit_path: &Path, sudo_user: Option<&str>) -> Option<String> {
+    let from_unit = std::fs::read_to_string(unit_path)
+        .ok()
+        .and_then(|c| parse_unit_user(&c).map(str::to_owned));
+    let username = from_unit.or_else(|| {
+        sudo_user
+            .map(str::trim)
+            .filter(|u| !u.is_empty())
+            .map(str::to_owned)
+    })?;
+    if validate_service_username(&username).is_err() {
+        return None;
+    }
+    Some(username)
+}
+
+/// Resolve the non-root `(uid, gid, home_dir)` of the Linux `--system` service
+/// user from `/etc/systemd/system/freenet.service` (falling back to
+/// `SUDO_USER`), so uninstalling a `--system` desktop install can clean up
+/// that user's `freenet://` handler without touching `/root`.
+#[cfg(target_os = "linux")]
+pub(crate) fn system_service_user_account() -> Option<(u32, u32, std::path::PathBuf)> {
+    let sudo_user = std::env::var("SUDO_USER").ok();
+    let username =
+        resolve_system_service_username(Path::new(SYSTEM_SERVICE_PATH), sudo_user.as_deref())?;
+    lookup_passwd_entry(&username)
+}
+
 #[cfg(target_os = "linux")]
 pub(super) fn uninstall_service(system: bool, purge: bool, keep_data: bool) -> Result<()> {
-    // Decided before removal: afterwards the user unit is gone, and the
-    // auto-detection would see only a system unit, if any.
+    // Decided before removal: afterwards the unit file is gone, so neither
+    // auto-detection nor reading `User=` from the system unit would work.
     let user_mode = !use_system_mode(system);
+    let system_account = if user_mode {
+        None
+    } else {
+        system_service_user_account()
+    };
     stop_and_remove_service(system)?;
 
     println!("Freenet service uninstalled.");
 
     if user_mode {
         super::super::url_handler::unregister_for_uninstall();
+    } else if let Some((uid, gid, home)) = system_account {
+        super::super::url_handler::unregister_for_system_uninstall(uid, gid, &home);
     }
 
     if super::purge::should_purge(purge, keep_data)? {
@@ -2102,9 +2154,79 @@ mod tests {
     use super::{
         LingerAction, generate_system_service_file, generate_system_service_file_with_memory_max,
         generate_user_service_file, generate_user_service_file_with_memory_max, linger_action,
-        parse_mem_total_bytes, unit_memory_max,
+        parse_mem_total_bytes, parse_unit_user, resolve_system_service_username, unit_memory_max,
     };
     use std::path::Path;
+
+    #[test]
+    fn parse_unit_user_extracts_generated_system_user() {
+        let unit = generate_system_service_file(
+            Path::new("/home/alice/.local/bin/freenet"),
+            Path::new("/home/alice/.local/state/freenet"),
+            "alice",
+            Path::new("/home/alice"),
+        );
+        assert_eq!(parse_unit_user(&unit), Some("alice"));
+        assert_eq!(parse_unit_user("[Service]\n# User=bob\n"), None);
+        assert_eq!(parse_unit_user("[Service]\nUser=\n"), None);
+        assert_eq!(
+            parse_unit_user("[Service]\n  User=carol  \n"),
+            Some("carol")
+        );
+    }
+
+    #[test]
+    fn resolve_system_service_username_prefers_unit_falls_back_to_sudo_and_rejects_invalid() {
+        let dir = tempfile::tempdir().unwrap();
+        let unit_path = dir.path().join("freenet.service");
+
+        assert_eq!(
+            resolve_system_service_username(&unit_path, Some("bob")),
+            Some("bob".to_string())
+        );
+        assert_eq!(resolve_system_service_username(&unit_path, None), None);
+        assert_eq!(
+            resolve_system_service_username(&unit_path, Some("  ")),
+            None
+        );
+
+        std::fs::write(&unit_path, "[Service]\nUser=alice\n").unwrap();
+        assert_eq!(
+            resolve_system_service_username(&unit_path, Some("bob")),
+            Some("alice".to_string())
+        );
+
+        std::fs::write(&unit_path, "[Service]\nExecStart=/bin/freenet network\n").unwrap();
+        assert_eq!(
+            resolve_system_service_username(&unit_path, Some("carol")),
+            Some("carol".to_string())
+        );
+
+        std::fs::write(&unit_path, "[Service]\nUser=root\n").unwrap();
+        assert_eq!(
+            resolve_system_service_username(&unit_path, Some("bob")),
+            None
+        );
+        std::fs::write(&unit_path, "[Service]\nUser=bad:user\n").unwrap();
+        assert_eq!(
+            resolve_system_service_username(&unit_path, Some("bob")),
+            None
+        );
+        std::fs::write(&unit_path, "[Service]\nUser=-flag\n").unwrap();
+        assert_eq!(
+            resolve_system_service_username(&unit_path, Some("bob")),
+            None
+        );
+        std::fs::remove_file(&unit_path).unwrap();
+        assert_eq!(
+            resolve_system_service_username(&unit_path, Some("root")),
+            None
+        );
+        assert_eq!(
+            resolve_system_service_username(&unit_path, Some("../evil")),
+            None
+        );
+    }
 
     #[test]
     fn mem_total_parses_kib_and_refuses_what_it_cannot_read() {
