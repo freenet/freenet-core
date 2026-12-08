@@ -3303,6 +3303,14 @@ mod tests {
                 "MIN_COMPACTION_RECLAIM_BYTES",
                 "threshold that decides whether redb compaction is worth running, not a budget",
             ),
+            (
+                "MIN_COMPACTION_FREE_DISK_BYTES",
+                "minimum free disk headroom required before running redb startup compaction, not memory",
+            ),
+            (
+                "MAX_COMPACTION_FREE_DISK_BYTES",
+                "ceiling on free disk headroom required before running redb startup compaction, not memory",
+            ),
             // Test-support harness, not a running node.
             (
                 "STANDALONE_CONTRACT_STORE_BYTES",
