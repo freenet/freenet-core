@@ -32,6 +32,8 @@ pub(crate) mod compile_worker;
 #[cfg(feature = "wasmtime-backend")]
 mod wasmtime_engine;
 
+#[cfg(all(test, feature = "wasmtime-backend"))]
+pub(crate) use wasmtime_engine::{MemoryReservation, delegate_memory_reservation};
 /// Retired-instance bytes ONE wasmtime Store may hold before it is refreshed, for
 /// a host with `total_ram` bytes and `pool_size` executors. Re-exported so
 /// executors can size each Store against the node's memory profile and
@@ -264,10 +266,14 @@ pub(crate) trait WasmEngine: Send {
 #[cfg(feature = "wasmtime-backend")]
 pub(crate) type Engine = wasmtime_engine::WasmtimeEngine;
 
-/// The underlying backend engine type shared across RuntimePool executors.
+/// The underlying backend engine type shared across executors that share a
+/// `ModuleCache`.
 ///
-/// All executors in a pool MUST share the same backend engine because compiled
-/// modules store references to the compiling engine's internal data structures.
-/// Using a Module compiled by one Engine with a different Engine can cause errors.
+/// All contract executors in a `RuntimePool` share one `BackendEngine`
+/// (`Bounded`), and the pool's dedicated `PooledDelegateRunner` owns a separate
+/// `BackendEngine` (`GuardElided` on eligible 64-bit hosts) with an isolated
+/// `ModuleCache` (#6690). Any executors sharing a `ModuleCache` MUST share the
+/// same `BackendEngine` because compiled modules store references to the
+/// compiling engine's internal data structures.
 #[cfg(feature = "wasmtime-backend")]
 pub(crate) type BackendEngine = wasmtime_engine::SharedBackend;

@@ -1199,6 +1199,16 @@ impl Runtime {
         self.engine.clone_backend_engine()
     }
 
+    #[cfg(test)]
+    pub(crate) fn contract_modules_for_tests(&self) -> &SharedModuleCache<CodeHash> {
+        &self.contract_modules
+    }
+
+    #[cfg(test)]
+    pub(crate) fn delegate_modules_for_tests(&self) -> &SharedModuleCache<CodeHash> {
+        &self.delegate_modules
+    }
+
     /// Set the state storage backend read by the delegate
     /// `local_contract_state` host function.
     pub fn set_state_store_db(&mut self, db: crate::contract::storages::Storage) {
@@ -1393,20 +1403,22 @@ impl Runtime {
         )
     }
 
-    /// Build a runtime that shares compiled module caches AND the backend engine
-    /// with other runtimes.
+    /// Build a runtime that shares a compiled module cache AND the corresponding
+    /// backend engine with peer executors.
     ///
     /// Used by `RuntimePool` to avoid duplicating compiled WASM modules across
-    /// pool executors. Each executor gets its own Store (runtime state:
-    /// memories, globals, instances), but all share the same backend engine
-    /// (compiler) and module cache.
+    /// contract pool executors while keeping `PooledDelegateRunner` on its own
+    /// delegate backend engine and isolated delegate module cache (#6690). Each
+    /// executor gets its own Store (runtime state: memories, globals,
+    /// instances), while executors that share a module cache share one backend
+    /// engine (compiler).
     ///
     /// # Safety requirement
     ///
     /// All runtimes sharing a module cache MUST use the same backend engine.
     /// Compiled modules store references to the compiling Engine's internal data
     /// structures. Using a Module compiled by one Engine in a Store backed by a
-    /// different Engine causes SIGSEGV.
+    /// different Engine causes errors or undefined behavior.
     // Each parameter is a distinct shared resource the pool wires through
     // explicitly; bundling them into a struct just to satisfy the lint
     // would obscure which executor sees which cache.

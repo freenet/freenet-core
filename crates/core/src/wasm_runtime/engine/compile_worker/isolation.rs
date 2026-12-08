@@ -1,6 +1,7 @@
 //! The worker machinery of one node (Linux): the decision layer between the
 //! node's compile path and the worker process.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -39,6 +40,10 @@ pub(crate) struct IsolationConfig {
     pub accepted_dir: Option<PathBuf>,
     /// Whether the node's engine consumes fuel (part of the engine identity).
     pub consume_fuel: bool,
+    /// Additional engine compat IDs whose accepted-modules `.bin` files must be
+    /// preserved in `accepted_dir` on startup (for example, the delegate engine
+    /// when it runs with a separate linear-memory reservation, #6690).
+    pub keep_engine_ids: Vec<u64>,
 }
 
 impl Default for IsolationConfig {
@@ -49,6 +54,7 @@ impl Default for IsolationConfig {
             isolate_delegates: false,
             accepted_dir: None,
             consume_fuel: false,
+            keep_engine_ids: Vec::new(),
         }
     }
 }
@@ -167,18 +173,17 @@ const DEGRADED_LOG_EVERY: Duration = Duration::from_secs(60);
 #[derive(Clone)]
 pub(crate) struct Isolation(Arc<Inner>);
 
-struct Inner {
+/// Node-wide state shared across every engine in the same node (contract and
+/// delegate engines share ONE `MemoryBudget`, ONE breaker, ONE metrics sink,
+/// and ONE process-wide status flag so two engines cannot double-spend the
+/// 90% cgroup memory bound or race on node status publication).
+struct Shared {
     mode: CompileIsolationMode,
     explicit: bool,
     isolate_delegates: bool,
     launcher: Option<Launcher>,
-    /// Cleared by a failed startup probe: isolation is then off for the run.
-    available: AtomicBool,
     policy: Policy,
     budget: MemoryBudget,
-    accepted: AcceptedModules,
-    identity: Identity,
-    caps_digest: [u8; 16],
     metrics: Arc<CompileMetrics>,
     /// Every deadline below (back-off, breaker, log throttles, reservation and
     /// stall timings) reads this clock, not the system clock directly. Only the
@@ -186,9 +191,6 @@ struct Inner {
     /// and a real condition variable, use the system clock (see `supervisor.rs`
     /// and `budget.rs`).
     time: DynTimeSource,
-    /// Per-module back-off (60 s doubling to 30 min, with the jitter
-    /// `TrackedBackoff` applies), bounded to `BACKOFF_CAPACITY` modules.
-    backoff: Mutex<TrackedBackoff<[u8; 32]>>,
     /// The global breaker: one unit key, 1 s doubling to 60 s with jitter.
     breaker: Mutex<TrackedBackoff<()>>,
     dry_run_inflight: AtomicUsize,
@@ -199,6 +201,41 @@ struct Inner {
     /// later grant clears them. The flag and both published values change under
     /// this one lock, so the published state cannot disagree with the flag.
     refusing_for_memory: Mutex<bool>,
+    /// Where accepted-modules `.bin` files live (`None` in tests/simulation).
+    accepted_dir: Option<PathBuf>,
+    /// Accepted-module counts per `engine_compat_id`, summed into the
+    /// `accepted_set_size` gauge so a second engine does not overwrite the
+    /// first engine's count.
+    accepted_counts: Mutex<HashMap<u64, usize>>,
+}
+
+struct Inner {
+    shared: Arc<Shared>,
+    /// Cleared by a failed startup probe for this engine: isolation is then
+    /// off for this engine for the run. Per-engine so a delegate-specific probe
+    /// failure cannot silently disable contract compile isolation.
+    available: AtomicBool,
+    accepted: AcceptedModules,
+    identity: Identity,
+    caps_digest: [u8; 16],
+    /// Per-module back-off (60 s doubling to 30 min, with the jitter
+    /// `TrackedBackoff` applies), bounded to `BACKOFF_CAPACITY` modules.
+    backoff: Mutex<TrackedBackoff<[u8; 32]>>,
+}
+
+impl Inner {
+    fn publish_accepted_count(&self) {
+        let mut counts = self
+            .shared
+            .accepted_counts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        counts.insert(self.identity.engine_compat_id, self.accepted.len());
+        let total: usize = counts.values().copied().sum();
+        // Publish while holding `counts` so concurrent contract + delegate
+        // accepts cannot reorder their gauge stores and leave the total stale.
+        self.shared.metrics.set_accepted_set_size(total);
+    }
 }
 
 /// Held for the span of one compile that went through [`Isolation::admit`].
@@ -225,14 +262,15 @@ impl Ticket {
     pub(crate) fn finish(self, compiled: bool) {
         let Some(iso) = &self.iso else { return };
         if let Some(started) = self.started {
-            iso.metrics
+            iso.shared
+                .metrics
                 .stall_ms
-                .record(iso.time.now().duration_since(started).as_millis() as u64);
+                .record(iso.shared.time.now().duration_since(started).as_millis() as u64);
         }
         if compiled {
             if let Some((hash, mib)) = self.worker_accepted {
                 if iso.accepted.insert(hash, mib) {
-                    iso.metrics.set_accepted_set_size(iso.accepted.len());
+                    iso.publish_accepted_count();
                 }
             }
         }
@@ -360,19 +398,33 @@ impl Isolation {
         };
         let accepted = match (&config.accepted_dir, config.mode) {
             (_, CompileIsolationMode::Off) => AcceptedModules::in_memory(stamp),
-            (Some(dir), _) => AcceptedModules::open(dir, stamp),
+            (Some(dir), _) => AcceptedModules::open_keeping(dir, stamp, &config.keep_engine_ids),
             (None, _) => AcceptedModules::in_memory(stamp),
         };
-        metrics.set_accepted_set_size(accepted.len());
         let max_workers = policy.max_gate.min(compile_concurrency()).max(1);
-        Self(Arc::new(Inner {
+        let shared = Arc::new(Shared {
             mode: config.mode,
             explicit: config.explicit,
             isolate_delegates: config.isolate_delegates,
             launcher,
-            available: AtomicBool::new(true),
             policy,
             budget: MemoryBudget::new(policy, max_workers, limits),
+            metrics,
+            time: Arc::new(InstantTimeSrc::new()),
+            breaker: Mutex::new(TrackedBackoff::new(
+                ExponentialBackoff::new(BREAKER_FIRST, BREAKER_MAX),
+                1,
+            )),
+            dry_run_inflight: AtomicUsize::new(0),
+            degraded_logged: Mutex::new(None),
+            headroom_logged: Mutex::new(None),
+            refusing_for_memory: Mutex::new(false),
+            accepted_dir: config.accepted_dir.clone(),
+            accepted_counts: Mutex::new(HashMap::new()),
+        });
+        let inner = Arc::new(Inner {
+            shared,
+            available: AtomicBool::new(true),
             accepted,
             identity: Identity {
                 engine_compat_id: engine_id,
@@ -384,25 +436,114 @@ impl Isolation {
                 },
             },
             caps_digest: digest,
-            metrics,
-            time: Arc::new(InstantTimeSrc::new()),
             backoff: Mutex::new(TrackedBackoff::new(
                 ExponentialBackoff::new(BACKOFF_FIRST, BACKOFF_MAX),
                 BACKOFF_CAPACITY,
             )),
-            breaker: Mutex::new(TrackedBackoff::new(
-                ExponentialBackoff::new(BREAKER_FIRST, BREAKER_MAX),
-                1,
+        });
+        inner.publish_accepted_count();
+        Self(inner)
+    }
+
+    /// Try to derive a sibling `Isolation` for a second engine on the same node
+    /// (such as the delegate engine with a distinct linear-memory reservation,
+    /// #6690).
+    ///
+    /// Shares the exact same `MemoryBudget`, global breaker, `CompileMetrics`,
+    /// and `network_status` publication with the parent `Isolation`, while
+    /// keeping its own `Identity` and its own `<engine_id>.bin` accepted-modules
+    /// file.
+    ///
+    /// On non-hosted `enforce` nodes (where `plan(CodeKind::Delegate)` does not
+    /// run the worker), this neither writes an unused `.bin` file nor spawns a
+    /// startup probe worker.
+    ///
+    /// When delegates use the worker and the parent engine is healthy, this runs
+    /// the startup probe for the derived engine before opening its `.bin` file.
+    /// If the derived probe fails, it returns `None` without flipping the shared
+    /// degraded status or metrics so the caller (`SharedBackend::for_delegates`)
+    /// can fail closed onto the healthy `Bounded` contract engine rather than
+    /// running delegates unisolated.
+    pub(crate) fn try_derive_for_engine(&self, engine_id: u64, flags: u8) -> Option<Self> {
+        let shared = Arc::clone(&self.0.shared);
+        let run_delegates = self.plan(CodeKind::Delegate).0;
+        let parent_available = self.0.available.load(Ordering::Relaxed);
+        let identity = Identity {
+            engine_compat_id: engine_id,
+            build_id: worker::build_id(),
+            flags,
+        };
+        // Only probe when delegates actually use the compile worker (dry-run or
+        // hosted enforce) and the parent probe succeeded; a failed parent probe
+        // has already degraded isolation and logged the status.
+        if run_delegates && parent_available && !Self::probe_identity(&shared, &identity) {
+            return None;
+        }
+        let digest = caps_digest(&shared.policy, engine_id);
+        let stamp = Stamp {
+            engine_compat_id: engine_id,
+            caps_digest: digest,
+        };
+        let keep_ids = [self.0.identity.engine_compat_id, engine_id];
+        let accepted = match (&shared.accepted_dir, run_delegates && parent_available) {
+            (_, false) => AcceptedModules::in_memory(stamp),
+            (Some(dir), true) => AcceptedModules::open_keeping(dir, stamp, &keep_ids),
+            (None, true) => AcceptedModules::in_memory(stamp),
+        };
+        let inner = Arc::new(Inner {
+            shared,
+            available: AtomicBool::new(parent_available),
+            accepted,
+            identity,
+            caps_digest: digest,
+            backoff: Mutex::new(TrackedBackoff::new(
+                ExponentialBackoff::new(BACKOFF_FIRST, BACKOFF_MAX),
+                BACKOFF_CAPACITY,
             )),
-            dry_run_inflight: AtomicUsize::new(0),
-            degraded_logged: Mutex::new(None),
-            headroom_logged: Mutex::new(None),
-            refusing_for_memory: Mutex::new(false),
-        }))
+        });
+        inner.publish_accepted_count();
+        Some(Self(inner))
     }
 
     pub(crate) fn metrics(&self) -> &Arc<CompileMetrics> {
-        &self.0.metrics
+        &self.0.shared.metrics
+    }
+
+    /// Run a startup probe worker for `identity` without mutating node-wide
+    /// degraded status.
+    fn probe_identity(shared: &Shared, identity: &Identity) -> bool {
+        if shared.mode == CompileIsolationMode::Off {
+            return true;
+        }
+        match &shared.launcher {
+            None => false,
+            Some(launcher) => {
+                let h = shared.budget.host();
+                // Memory too small for even the floor is a probe failure: with
+                // nothing running, no worker could ever start here. The node is
+                // judged at its expected size, not the small size of a node that
+                // has just started.
+                let node = h.node_rss.max(PROBE_NODE_ALLOWANCE);
+                // A cgroup whose memory limit cannot be read is not treated as
+                // having none: the budget would be host RAM, not the service limit.
+                match caps::worker_cap(&shared.policy, h.memory_limit, node, 0) {
+                    _ if h.limit_unreadable => false,
+                    None => false,
+                    Some(data_bytes) => {
+                        let caps = Caps {
+                            cpu_ms: shared.policy.cpu_ms,
+                            data_bytes,
+                            wall_ms: caps::wall_ms(&shared.policy, h.cores),
+                        };
+                        matches!(
+                            supervisor::run_worker_once(launcher, identity, &caps, &PROBE_MODULE)
+                                .map(|r| supervisor::classify(&r, &caps)),
+                            Ok(Verdict::Accepted { .. })
+                        )
+                    }
+                }
+            }
+        }
     }
 
     /// Run a worker on a trivial module with the production limits. If no worker
@@ -412,48 +553,16 @@ impl Isolation {
     /// [`Isolation::note_degraded`].
     pub(crate) fn probe(&self) {
         let inner = &self.0;
-        if inner.mode == CompileIsolationMode::Off {
+        let shared = &inner.shared;
+        if shared.mode == CompileIsolationMode::Off {
             return;
         }
-        let ok = match &inner.launcher {
-            None => false,
-            Some(launcher) => {
-                let h = inner.budget.host();
-                // Memory too small for even the floor is a probe failure: with
-                // nothing running, no worker could ever start here. The node is
-                // judged at its expected size, not the small size of a node that
-                // has just started.
-                let node = h.node_rss.max(PROBE_NODE_ALLOWANCE);
-                // A cgroup whose memory limit cannot be read is not treated as
-                // having none: the budget would be host RAM, not the service limit.
-                match caps::worker_cap(&inner.policy, h.memory_limit, node, 0) {
-                    _ if h.limit_unreadable => false,
-                    None => false,
-                    Some(data_bytes) => {
-                        let caps = Caps {
-                            cpu_ms: inner.policy.cpu_ms,
-                            data_bytes,
-                            wall_ms: caps::wall_ms(&inner.policy, h.cores),
-                        };
-                        matches!(
-                            supervisor::run_worker_once(
-                                launcher,
-                                &inner.identity,
-                                &caps,
-                                &PROBE_MODULE
-                            )
-                            .map(|r| supervisor::classify(&r, &caps)),
-                            Ok(Verdict::Accepted { .. })
-                        )
-                    }
-                }
-            }
-        };
+        let ok = Self::probe_identity(shared, &inner.identity);
         if !ok {
             inner.available.store(false, Ordering::Relaxed);
-            inner.metrics.count(Outcome::ProbeFailed);
-            inner.metrics.set_degraded(true);
-            crate::node::network_status::set_compile_isolation_degraded(true, inner.explicit);
+            shared.metrics.count(Outcome::ProbeFailed);
+            shared.metrics.set_degraded(true);
+            crate::node::network_status::set_compile_isolation_degraded(true, shared.explicit);
             self.note_degraded();
         }
     }
@@ -465,18 +574,18 @@ impl Isolation {
     /// reported once, at warning level, with no banner: the node was not asked
     /// for it, and the gauge keeps showing it.
     fn note_degraded(&self) {
-        let inner = &self.0;
-        inner.metrics.count(Outcome::Degraded);
-        let mut last = inner
+        let shared = &self.0.shared;
+        shared.metrics.count(Outcome::Degraded);
+        let mut last = shared
             .degraded_logged
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let now = inner.time.now();
-        if !inner.explicit {
+        let now = shared.time.now();
+        if !shared.explicit {
             if last.is_none() {
                 *last = Some(now);
                 tracing::warn!(
-                    mode = ?inner.mode,
+                    mode = ?shared.mode,
                     "compile isolation (on by default) cannot run on this node (the startup \
                      probe failed, the service memory limit could not be read, or too little \
                      memory is left under the service limit): contract code is compiled \
@@ -489,7 +598,7 @@ impl Isolation {
         if last.is_none_or(|t| now.duration_since(t) >= DEGRADED_LOG_EVERY) {
             *last = Some(now);
             tracing::error!(
-                mode = ?inner.mode,
+                mode = ?shared.mode,
                 "compile isolation is requested but cannot run on this node (the startup \
                  probe failed, the service memory limit could not be read, or too little \
                  memory is left under the service limit): contract \
@@ -518,20 +627,20 @@ impl Isolation {
     pub(crate) fn coarse_check_applies(&self, kind: CodeKind) -> bool {
         match kind {
             CodeKind::Contract => true,
-            CodeKind::Delegate => self.0.isolate_delegates,
+            CodeKind::Delegate => self.0.shared.isolate_delegates,
         }
     }
 
     /// Whether this kind of code goes through the worker under the current mode,
     /// and whether a refusal takes effect.
     fn plan(&self, kind: CodeKind) -> (bool, bool) {
-        let inner = &self.0;
-        match (inner.mode, kind) {
+        let shared = &self.0.shared;
+        match (shared.mode, kind) {
             (CompileIsolationMode::Off, _) => (false, false),
             (CompileIsolationMode::DryRun, _) => (true, false),
             (CompileIsolationMode::Enforce, CodeKind::Contract) => (true, true),
             (CompileIsolationMode::Enforce, CodeKind::Delegate) => {
-                (inner.isolate_delegates, inner.isolate_delegates)
+                (shared.isolate_delegates, shared.isolate_delegates)
             }
         }
     }
@@ -550,6 +659,7 @@ impl Isolation {
         verdicts: &CompileVerdictCache,
     ) -> Result<Ticket, WasmError> {
         let inner = &self.0;
+        let shared = &inner.shared;
         let (run, enforce) = self.plan(kind);
         if !run {
             return Ok(Ticket::none());
@@ -558,11 +668,11 @@ impl Isolation {
             self.note_degraded();
             return Ok(Ticket::none());
         }
-        let started = inner.time.now();
-        inner.metrics.module_bytes.record(code.len() as u64);
+        let started = shared.time.now();
+        shared.metrics.module_bytes.record(code.len() as u64);
         if inner.accepted.contains(input_hash) {
-            inner.metrics.accepted_set_lookup(true);
-            inner.metrics.count(Outcome::AcceptedSkip);
+            shared.metrics.accepted_set_lookup(true);
+            shared.metrics.count(Outcome::AcceptedSkip);
             // Accepted is not free: the node still compiles it in this process,
             // so a large one reserves memory like a worker does. Dry-run changes
             // nothing about the node's compile.
@@ -572,14 +682,14 @@ impl Isolation {
                 Ok(Ticket::none())
             };
         }
-        inner.metrics.accepted_set_lookup(false);
+        shared.metrics.accepted_set_lookup(false);
         if !enforce {
             self.start_dry_run(*input_hash, code);
             return Ok(Ticket::none());
         }
         let key = self.worker_key(input_hash);
         if let Some(refusal) = verdicts.get(&key) {
-            inner.metrics.count_cached_refusal(&refusal);
+            shared.metrics.count_cached_refusal(&refusal);
             return Err(WasmError::CompileRefused(refusal));
         }
         // A remembered memory refusal covering the cap this compile would get
@@ -588,29 +698,29 @@ impl Isolation {
         // check against `policy.data_ceiling` so a module already refused at
         // the maximum grantable cap is served from cache immediately instead
         // of blocking on the budget or tripping the global breaker.
-        let cap_hint = inner
+        let cap_hint = shared
             .budget
             .peek_worker_cap()
-            .unwrap_or(inner.policy.data_ceiling);
+            .unwrap_or(shared.policy.data_ceiling);
         if let Some(refusal) = verdicts.get_over_memory(&key, cap_hint) {
-            inner.metrics.count_cached_refusal(&refusal);
+            shared.metrics.count_cached_refusal(&refusal);
             return Err(WasmError::CompileRefused(refusal));
         }
         if self.in_backoff(input_hash) {
-            inner.metrics.count(Outcome::BackoffSkip);
+            shared.metrics.count(Outcome::BackoffSkip);
             return Err(WasmError::Compile(
                 "checking this module recently failed; try again later".into(),
             ));
         }
         if self.breaker_open() {
-            inner.metrics.count(Outcome::Busy);
+            shared.metrics.count(Outcome::Busy);
             return Err(WasmError::Compile(
                 "the module check is unavailable just now; try again later".into(),
             ));
         }
 
-        let wait_from = inner.time.now();
-        let reservation = match inner.budget.acquire_worker(self.max_wait()) {
+        let wait_from = shared.time.now();
+        let reservation = match shared.budget.acquire_worker(self.max_wait()) {
             Ok(r) => r,
             Err(denied) => return Err(self.not_enough_memory(denied)),
         };
@@ -618,21 +728,21 @@ impl Isolation {
         // callers must not start workers during the cooldown.
         if self.breaker_open() {
             drop(reservation);
-            inner.metrics.count(Outcome::Busy);
+            shared.metrics.count(Outcome::Busy);
             return Err(WasmError::Compile(
                 "the module check is unavailable just now; try again later".into(),
             ));
         }
         self.headroom_recovered();
-        inner
+        shared
             .metrics
             .gate_wait_ms
-            .record(inner.time.now().duration_since(wait_from).as_millis() as u64);
+            .record(shared.time.now().duration_since(wait_from).as_millis() as u64);
 
         let caps = self.caps_for(&reservation);
         if let Some(refusal) = verdicts.get_over_memory(&key, caps.data_bytes) {
             drop(reservation);
-            inner.metrics.count_cached_refusal(&refusal);
+            shared.metrics.count_cached_refusal(&refusal);
             return Err(WasmError::CompileRefused(refusal));
         }
         match self.judge(input_hash, code, &caps) {
@@ -667,15 +777,16 @@ impl Isolation {
     /// The longest a compile waits for a slot or for memory: ten seconds, or the
     /// worker's own wall limit when that is shorter.
     fn max_wait(&self) -> Duration {
-        Duration::from_millis(self.0.policy.wall_ms).min(SLOT_WAIT_MAX)
+        Duration::from_millis(self.0.shared.policy.wall_ms).min(SLOT_WAIT_MAX)
     }
 
     fn caps_for(&self, reservation: &Reservation) -> Caps {
-        let h = self.0.budget.host();
+        let shared = &self.0.shared;
+        let h = shared.budget.host();
         Caps {
-            cpu_ms: self.0.policy.cpu_ms,
+            cpu_ms: shared.policy.cpu_ms,
             data_bytes: reservation.bytes(),
-            wall_ms: caps::wall_ms(&self.0.policy, h.cores),
+            wall_ms: caps::wall_ms(&shared.policy, h.cores),
         }
     }
 
@@ -685,7 +796,7 @@ impl Isolation {
     /// at error level at most once a minute, and opens the global breaker so
     /// that requests do not each wait for memory.
     fn not_enough_memory(&self, denied: Denied) -> WasmError {
-        self.0.metrics.count(Outcome::Busy);
+        self.0.shared.metrics.count(Outcome::Busy);
         match denied {
             Denied::TooSmall { available } => {
                 self.note_headroom_degraded(available);
@@ -700,9 +811,9 @@ impl Isolation {
     }
 
     fn note_headroom_degraded(&self, available: u64) {
-        let inner = &self.0;
+        let shared = &self.0.shared;
         {
-            let mut refusing = inner
+            let mut refusing = shared
                 .refusing_for_memory
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
@@ -711,16 +822,16 @@ impl Isolation {
                 self.publish_refusing_for_memory(true);
             }
         }
-        let mut last = inner
+        let mut last = shared
             .headroom_logged
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let now = inner.time.now();
+        let now = shared.time.now();
         if last.is_none_or(|t| now.duration_since(t) >= DEGRADED_LOG_EVERY) {
             *last = Some(now);
             tracing::error!(
                 available,
-                floor = inner.policy.data_floor,
+                floor = shared.policy.data_floor,
                 "not enough memory is left under the service limit to check a module: new \
                  contract code is being refused for now and accepted again once the node's \
                  memory falls. See the compile_isolation_refusing_for_memory gauge and the \
@@ -732,8 +843,8 @@ impl Isolation {
     /// A grant was made: the headroom is back, so the runtime degradation raised
     /// by [`Self::note_headroom_degraded`] ends.
     fn headroom_recovered(&self) {
-        let inner = &self.0;
-        let mut refusing = inner
+        let shared = &self.0.shared;
+        let mut refusing = shared
             .refusing_for_memory
             .lock()
             .unwrap_or_else(|e| e.into_inner());
@@ -748,19 +859,29 @@ impl Isolation {
     fn publish_refusing_for_memory(&self, refusing: bool) {
         #[cfg(test)]
         tests_hook::between_flag_and_publish(self.id_for_tests());
-        self.0.metrics.set_refusing_for_memory(refusing);
+        self.0.shared.metrics.set_refusing_for_memory(refusing);
         crate::node::network_status::set_compile_isolation_refusing_for_memory(refusing);
     }
 
     fn breaker_open(&self) -> bool {
-        let b = self.0.breaker.lock().unwrap_or_else(|e| e.into_inner());
+        let b = self
+            .0
+            .shared
+            .breaker
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         b.is_in_backoff(&())
     }
 
     /// An environmental failure: no worker could give an answer about any module.
     /// Failures that arrive while the breaker is already open are the same event.
     fn breaker_trip(&self) {
-        let mut b = self.0.breaker.lock().unwrap_or_else(|e| e.into_inner());
+        let mut b = self
+            .0
+            .shared
+            .breaker
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         if b.is_in_backoff(&()) {
             return;
         }
@@ -769,7 +890,12 @@ impl Isolation {
 
     /// A worker answered about a module: the machinery works.
     fn breaker_close(&self) {
-        let mut b = self.0.breaker.lock().unwrap_or_else(|e| e.into_inner());
+        let mut b = self
+            .0
+            .shared
+            .breaker
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         b.record_success(&());
     }
 
@@ -777,7 +903,7 @@ impl Isolation {
     /// recorded when it was accepted (at least the floor, at most the ceiling),
     /// or the ceiling for a record that carries no figure.
     fn in_process_requirement(&self, input_hash: &[u8; 32]) -> u64 {
-        let p = &self.0.policy;
+        let p = &self.0.shared.policy;
         match self.0.accepted.requirement_mib(input_hash) {
             Some(mib) if mib > 0 => (u64::from(mib) << 20).clamp(p.data_floor, p.data_ceiling),
             _ => p.data_ceiling,
@@ -792,6 +918,7 @@ impl Isolation {
     ) -> Result<Ticket, WasmError> {
         let inner = &self.0;
         match inner
+            .shared
             .budget
             .acquire_in_process(self.in_process_requirement(input_hash), self.max_wait())
         {
@@ -812,28 +939,29 @@ impl Isolation {
     /// written here, and what it means for the module is returned.
     fn judge(&self, input_hash: &[u8; 32], code: &[u8], caps: &Caps) -> Judged {
         let inner = &self.0;
-        let Some(launcher) = &inner.launcher else {
+        let shared = &inner.shared;
+        let Some(launcher) = &shared.launcher else {
             return Judged::NotStarted;
         };
         let report = match supervisor::run_worker_once(launcher, &inner.identity, caps, code) {
             Ok(r) => r,
             Err(e) => {
-                inner.metrics.count(Outcome::SpawnFailed);
+                shared.metrics.count(Outcome::SpawnFailed);
                 self.breaker_trip();
                 tracing::error!(error = %e.0, "could not start the compile worker");
                 return Judged::NotStarted;
             }
         };
-        inner
+        shared
             .metrics
             .worker_wall_ms
             .record(report.wall.as_millis() as u64);
         let code_hash = blake3::Hash::from(*input_hash);
         match supervisor::classify(&report, caps) {
             Verdict::Accepted { vm_hwm_kib, cpu_ms } => {
-                inner.metrics.worker_cpu_ms.record(cpu_ms);
-                inner.metrics.worker_rss_mib.record(vm_hwm_kib / 1024);
-                inner.metrics.count(Outcome::Accepted);
+                shared.metrics.worker_cpu_ms.record(cpu_ms);
+                shared.metrics.worker_rss_mib.record(vm_hwm_kib / 1024);
+                shared.metrics.count(Outcome::Accepted);
                 self.breaker_close();
                 self.clear_backoff(input_hash);
                 Judged::Accepted {
@@ -849,13 +977,13 @@ impl Isolation {
                     CompileRefusal::OverMemory => Outcome::OverMemory,
                     _ => Outcome::RefusedFeature,
                 };
-                inner.metrics.count(outcome);
+                shared.metrics.count(outcome);
                 self.breaker_close();
                 self.clear_backoff(input_hash);
                 Judged::Refused(refusal)
             }
             Verdict::Timeout => {
-                inner.metrics.count(Outcome::Timeout);
+                shared.metrics.count(Outcome::Timeout);
                 self.breaker_close();
                 self.note_backoff(*input_hash);
                 tracing::info!(
@@ -869,7 +997,7 @@ impl Isolation {
                 }
             }
             Verdict::Crashed => {
-                inner.metrics.count(Outcome::Crashed);
+                shared.metrics.count(Outcome::Crashed);
                 self.breaker_close();
                 self.note_backoff(*input_hash);
                 tracing::warn!(
@@ -884,7 +1012,7 @@ impl Isolation {
                 }
             }
             Verdict::Interrupted => {
-                inner.metrics.count(Outcome::Busy);
+                shared.metrics.count(Outcome::Busy);
                 self.breaker_trip();
                 Judged::Transient {
                     message: "the module check was interrupted",
@@ -892,7 +1020,7 @@ impl Isolation {
                 }
             }
             Verdict::Busy(BusyReason::LimitsNotInstalled) => {
-                inner.metrics.count(Outcome::InfraFailure);
+                shared.metrics.count(Outcome::InfraFailure);
                 self.breaker_trip();
                 tracing::error!(
                     reason = %report
@@ -907,7 +1035,7 @@ impl Isolation {
                 }
             }
             Verdict::Busy(reason) => {
-                inner.metrics.count(Outcome::Busy);
+                shared.metrics.count(Outcome::Busy);
                 self.breaker_trip();
                 tracing::warn!(?reason, "the compile worker gave no verdict");
                 Judged::Transient {
@@ -928,17 +1056,17 @@ impl Isolation {
     /// the kernel chooses it as the victim, which is an outside kill and a
     /// transient outcome.
     fn start_dry_run(&self, input_hash: [u8; 32], code: &[u8]) {
-        let inner = &self.0;
-        let skip = |this: &Self| this.0.metrics.count(Outcome::DryRunSkipped);
+        let shared = &self.0.shared;
+        let skip = |this: &Self| this.0.shared.metrics.count(Outcome::DryRunSkipped);
         if self.in_backoff(&input_hash) || self.breaker_open() {
             return skip(self);
         }
-        if inner.dry_run_inflight.fetch_add(1, Ordering::AcqRel) >= DRY_RUN_MAX_INFLIGHT {
-            inner.dry_run_inflight.fetch_sub(1, Ordering::AcqRel);
+        if shared.dry_run_inflight.fetch_add(1, Ordering::AcqRel) >= DRY_RUN_MAX_INFLIGHT {
+            shared.dry_run_inflight.fetch_sub(1, Ordering::AcqRel);
             return skip(self);
         }
-        let Ok(reservation) = inner.budget.acquire_worker(Duration::ZERO) else {
-            inner.dry_run_inflight.fetch_sub(1, Ordering::AcqRel);
+        let Ok(reservation) = shared.budget.acquire_worker(Duration::ZERO) else {
+            shared.dry_run_inflight.fetch_sub(1, Ordering::AcqRel);
             return skip(self);
         };
         let this = self.clone();
@@ -947,13 +1075,14 @@ impl Isolation {
             .name("compile-worker-dry-run".into())
             .spawn(move || {
                 let caps = this.caps_for(&reservation);
-                let started = this.0.time.now();
+                let started = this.0.shared.time.now();
                 let judged = this.judge(&input_hash, &code, &caps);
                 let inner = &this.0;
+                let shared = &inner.shared;
                 match judged {
                     Judged::Accepted { requirement_mib } => {
                         if inner.accepted.insert(input_hash, requirement_mib) {
-                            inner.metrics.set_accepted_set_size(inner.accepted.len());
+                            inner.publish_accepted_count();
                         }
                     }
                     Judged::Refused(refusal) => {
@@ -964,25 +1093,25 @@ impl Isolation {
                             enforced = false,
                             "compile check would refuse this module"
                         );
-                        inner.metrics.count(Outcome::WouldRefuse);
+                        shared.metrics.count(Outcome::WouldRefuse);
                     }
                     Judged::Transient { would_refuse, .. } => {
                         if would_refuse {
-                            inner.metrics.count(Outcome::WouldRefuse);
+                            shared.metrics.count(Outcome::WouldRefuse);
                         }
                     }
                     Judged::NotStarted => {}
                 }
-                inner
+                shared
                     .metrics
                     .stall_ms
-                    .record(inner.time.now().duration_since(started).as_millis() as u64);
+                    .record(shared.time.now().duration_since(started).as_millis() as u64);
                 drop(reservation);
-                inner.dry_run_inflight.fetch_sub(1, Ordering::AcqRel);
+                shared.dry_run_inflight.fetch_sub(1, Ordering::AcqRel);
             });
         if spawned.is_err() {
             // The closure (and the reservation in it) was dropped with the error.
-            inner.dry_run_inflight.fetch_sub(1, Ordering::AcqRel);
+            shared.dry_run_inflight.fetch_sub(1, Ordering::AcqRel);
             skip(self);
         }
     }
@@ -1017,7 +1146,7 @@ impl Isolation {
     #[cfg(test)]
     pub(crate) fn wait_for_dry_runs(&self) {
         let deadline = Instant::now() + Duration::from_secs(120);
-        while self.0.dry_run_inflight.load(Ordering::Acquire) > 0 {
+        while self.0.shared.dry_run_inflight.load(Ordering::Acquire) > 0 {
             assert!(Instant::now() < deadline, "a dry-run worker never ended");
             std::thread::sleep(Duration::from_millis(10));
         }
@@ -1027,7 +1156,9 @@ impl Isolation {
     /// as a record of the earlier file format).
     #[cfg(test)]
     pub(crate) fn accept_for_tests(&self, hash: [u8; 32], mib: u32) {
-        self.0.accepted.insert(hash, mib);
+        if self.0.accepted.insert(hash, mib) {
+            self.0.publish_accepted_count();
+        }
     }
 
     /// The requirement recorded for `hash`, in MiB.
@@ -1038,7 +1169,7 @@ impl Isolation {
 
     #[cfg(test)]
     pub(crate) fn budget(&self) -> &MemoryBudget {
-        &self.0.budget
+        &self.0.shared.budget
     }
 
     #[cfg(test)]
@@ -1068,7 +1199,7 @@ impl Isolation {
 
     #[cfg(test)]
     pub(crate) fn id_for_tests(&self) -> usize {
-        Arc::as_ptr(&self.0) as usize
+        Arc::as_ptr(&self.0.shared) as usize
     }
 
     #[cfg(test)]
@@ -1090,6 +1221,7 @@ impl Isolation {
     pub(crate) fn refusing_for_memory_for_tests(&self) -> bool {
         *self
             .0
+            .shared
             .refusing_for_memory
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -1151,12 +1283,13 @@ mod breaker_tests {
     }
 
     fn left(i: &Isolation) -> Duration {
-        let b = i.0.breaker.lock().unwrap();
+        let b = i.0.shared.breaker.lock().unwrap();
         b.remaining_backoff(&()).unwrap_or(Duration::ZERO)
     }
 
     fn expire(i: &Isolation) {
-        i.0.breaker
+        i.0.shared
+            .breaker
             .lock()
             .unwrap()
             .set_retry_after(&(), Instant::now());
@@ -1177,7 +1310,7 @@ mod breaker_tests {
         assert!(within_jitter(left(&i), Duration::from_secs(1)));
         // The same event reported by a second in-flight worker does not double it.
         i.breaker_trip();
-        assert_eq!(i.0.breaker.lock().unwrap().failure_count(&()), 1);
+        assert_eq!(i.0.shared.breaker.lock().unwrap().failure_count(&()), 1);
         let mut want = 2;
         for _ in 0..9 {
             expire(&i);

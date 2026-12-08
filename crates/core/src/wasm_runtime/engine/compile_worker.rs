@@ -117,14 +117,50 @@ pub fn production_worker_accepts_for_tests(
     exe: &std::path::Path,
     code: &[u8],
 ) -> Result<(), String> {
+    production_worker_accepts_with_reservation_for_tests(
+        exe,
+        code,
+        crate::wasm_runtime::engine::wasmtime_engine::MemoryReservation::Bounded,
+    )
+}
+
+/// Same as [`production_worker_accepts_for_tests`], selecting the delegate
+/// guard-elided large-reservation engine configuration (#6690).
+#[doc(hidden)]
+#[cfg(target_os = "linux")]
+pub fn production_worker_accepts_delegate_for_tests(
+    exe: &std::path::Path,
+    code: &[u8],
+) -> Result<(), String> {
+    production_worker_accepts_with_reservation_for_tests(
+        exe,
+        code,
+        crate::wasm_runtime::engine::wasmtime_engine::MemoryReservation::GuardElided,
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn production_worker_accepts_with_reservation_for_tests(
+    exe: &std::path::Path,
+    code: &[u8],
+    reservation: crate::wasm_runtime::engine::wasmtime_engine::MemoryReservation,
+) -> Result<(), String> {
     use supervisor::{Launcher, Verdict, classify, run_worker_once};
-    let engine =
-        crate::wasm_runtime::engine::wasmtime_engine::WasmtimeEngine::create_worker_engine(false)
-            .map_err(|e| format!("engine: {e}"))?;
+    let engine = crate::wasm_runtime::engine::wasmtime_engine::WasmtimeEngine::create_worker_engine_with_reservation(
+        false,
+        reservation,
+    )
+    .map_err(|e| format!("engine: {e}"))?;
+    let flags = match reservation {
+        crate::wasm_runtime::engine::wasmtime_engine::MemoryReservation::Bounded => 0,
+        crate::wasm_runtime::engine::wasmtime_engine::MemoryReservation::GuardElided => {
+            protocol::FLAG_LARGE_MEMORY_RESERVATION
+        }
+    };
     let identity = protocol::Identity {
         engine_compat_id: crate::wasm_runtime::engine::wasmtime_engine::engine_compat_id(&engine),
         build_id: worker::build_id(),
-        flags: 0,
+        flags,
     };
     let policy = caps::Policy::default();
     let caps = protocol::Caps {
@@ -163,6 +199,7 @@ mod inert {
     use crate::wasm_runtime::engine::WasmError;
     use crate::wasm_runtime::engine::compile_verdicts::CompileVerdictCache;
 
+    #[derive(Clone)]
     pub(crate) struct Isolation {
         metrics: Arc<CompileMetrics>,
         isolate_delegates: bool,
@@ -214,6 +251,10 @@ mod inert {
 
         pub(crate) fn metrics(&self) -> &Arc<CompileMetrics> {
             &self.metrics
+        }
+
+        pub(crate) fn try_derive_for_engine(&self, _engine_id: u64, _flags: u8) -> Option<Self> {
+            Some(self.clone())
         }
 
         pub(crate) fn admit(

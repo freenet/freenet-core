@@ -456,6 +456,11 @@ impl ContractExecutor for Executor<Runtime> {
 impl Executor<Runtime> {
     /// Create an Executor for local-only mode (no network operations).
     /// Use this from the binary for local mode execution.
+    ///
+    /// Note: single-executor local mode runs both contracts and delegates on one
+    /// shared `Bounded` (256 MiB / 64 KiB) wasmtime `Engine`; only `RuntimePool`
+    /// (`PooledDelegateRunner`, network and hosted modes) uses the separate
+    /// 4 GiB guard-elided delegate engine (#6690).
     pub async fn from_config_local(config: Arc<Config>) -> anyhow::Result<Self> {
         Self::from_config(config, None).await
     }

@@ -265,13 +265,19 @@ struct ExecutorFactory {
     /// message reaches it via another. Pool-owned so a replacement executor
     /// inherits the live map. See `SharedInheritedOrigins`.
     shared_inherited_origins: crate::wasm_runtime::SharedInheritedOrigins,
-    /// Shared backend engine used by all executors.
+    /// Shared backend engine used by all contract pool executors.
     ///
-    /// All executors MUST share the same backend engine because compiled modules
-    /// store references to the compiling Engine's internal data structures. Using
-    /// a Module compiled by one Engine
-    /// in a Store backed by a different Engine causes SIGSEGV.
+    /// All contract executors MUST share the same backend engine and contract
+    /// module cache because compiled modules store references to the compiling
+    /// Engine's internal data structures.
     shared_backend_engine: BackendEngine,
+    /// Dedicated backend engine for the node's single serialized delegate
+    /// executor (`PooledDelegateRunner`, #6690). Uses a 4 GiB reservation +
+    /// 32 MiB guard on 64-bit hosts with sufficient `RLIMIT_AS` (paired with a
+    /// 1-instance Store refresh threshold) so Cranelift elides explicit bounds
+    /// checks on delegates without raising contract VA. Never shares a
+    /// `ModuleCache` with `shared_backend_engine`.
+    delegate_backend_engine: BackendEngine,
     /// Shared recovery guard for corrupted-state self-healing across all pool executors.
     shared_recovery_guard: super::CorruptedStateRecoveryGuard,
     /// Shared record of stored states already verified (see `StoredStateVerified`).
@@ -293,10 +299,19 @@ struct ExecutorFactory {
     pool_size: NonZeroUsize,
 }
 
+/// Empty unshared module cache given to the inactive side of an executor
+/// (delegate cache on contract pool executors; contract cache on the delegate
+/// executor) so modules compiled by the contract `Engine` and the delegate
+/// `Engine` can never cross into each other's `Store` (#6690).
+fn unused_module_cache() -> SharedModuleCache<CodeHash> {
+    Arc::new(Mutex::new(ModuleCache::new(1)))
+}
+
 impl ExecutorFactory {
     /// The delegate executor: a pool-shaped executor with its own small,
     /// fixed Store arena budget (`DELEGATE_STORE_ARENA_BYTES`), so it does not
-    /// take a share of the contract executors' RAM-scaled arena envelope.
+    /// take a share of the contract executors' RAM-scaled arena envelope, and
+    /// its own delegate backend engine (`delegate_backend_engine`, #6690).
     ///
     /// Its store is the only one that deletes temporary `.reg` records: it is
     /// built at start-up before the lane exists, or as a replacement while
@@ -306,7 +321,14 @@ impl ExecutorFactory {
             clean_delegate_tmp_records: true,
             ..self.shared_stores.clone()
         };
-        let mut executor = self.create_with(stores).await?;
+        let mut executor = self
+            .create_with(
+                stores,
+                unused_module_cache(),
+                self.shared_delegate_modules.clone(),
+                self.delegate_backend_engine.clone(),
+            )
+            .await?;
         executor
             .runtime
             .set_store_arena_budget_bytes(crate::wasm_runtime::DELEGATE_STORE_ARENA_BYTES as u64);
@@ -314,20 +336,32 @@ impl ExecutorFactory {
     }
 
     async fn create(&self) -> anyhow::Result<Executor<Runtime>> {
-        self.create_with(self.shared_stores.clone()).await
+        self.create_with(
+            self.shared_stores.clone(),
+            self.shared_contract_modules.clone(),
+            unused_module_cache(),
+            self.shared_backend_engine.clone(),
+        )
+        .await
     }
 
-    async fn create_with(&self, stores: SharedStores) -> anyhow::Result<Executor<Runtime>> {
+    async fn create_with(
+        &self,
+        stores: SharedStores,
+        contract_modules: SharedModuleCache<CodeHash>,
+        delegate_modules: SharedModuleCache<CodeHash>,
+        backend_engine: BackendEngine,
+    ) -> anyhow::Result<Executor<Runtime>> {
         let mut executor = Executor::from_config_with_shared_modules(
             self.config.clone(),
             self.shared_state_store.clone(),
             Some(self.op_manager.clone()),
-            self.shared_contract_modules.clone(),
-            self.shared_delegate_modules.clone(),
+            contract_modules,
+            delegate_modules,
             self.shared_delegate_contexts.clone(),
             self.shared_delegate_counter.clone(),
             self.shared_inherited_origins.clone(),
-            Some(self.shared_backend_engine.clone()),
+            Some(backend_engine),
             stores,
             self.pool_size,
         )
@@ -856,16 +890,19 @@ impl RuntimePool {
             Some(exec_metrics.delta_cache_gauges().clone()),
         );
 
-        // Create the first executor to obtain a backend engine, then share it
-        // with all subsequent executors. All executors MUST share the same backend
-        // engine because compiled modules store references tied to the compiling
-        // Engine's internal data structures.
+        // Create the first contract executor to obtain the contract backend
+        // engine, then share it with all subsequent contract executors. Contract
+        // executors never execute delegates (pinned by
+        // `every_delegate_process_runs_on_the_one_delegate_executor`), so each
+        // gets an empty unshared delegate cache while `PooledDelegateRunner`
+        // owns `shared_delegate_modules` with its dedicated delegate engine
+        // (#6690).
         let mut first_executor = Executor::from_config_with_shared_modules(
             config.clone(),
             shared_state_store.clone(),
             Some(op_manager.clone()),
             shared_contract_modules.clone(),
-            shared_delegate_modules.clone(),
+            unused_module_cache(),
             shared_delegate_contexts.clone(),
             shared_delegate_counter.clone(),
             shared_inherited_origins.clone(),
@@ -875,6 +912,8 @@ impl RuntimePool {
         )
         .await?;
         let shared_backend_engine = first_executor.runtime.clone_backend_engine();
+        let delegate_backend_engine =
+            shared_backend_engine.for_delegates(op_manager.interest_manager.time_source())?;
         first_executor.set_shared_notifications(
             shared_notifications.clone(),
             shared_summaries.clone(),
@@ -893,7 +932,7 @@ impl RuntimePool {
                 shared_state_store.clone(),
                 Some(op_manager.clone()),
                 shared_contract_modules.clone(),
-                shared_delegate_modules.clone(),
+                unused_module_cache(),
                 shared_delegate_contexts.clone(),
                 shared_delegate_counter.clone(),
                 shared_inherited_origins.clone(),
@@ -1011,6 +1050,7 @@ impl RuntimePool {
             shared_delegate_counter: shared_delegate_counter.clone(),
             shared_inherited_origins: shared_inherited_origins.clone(),
             shared_backend_engine: shared_backend_engine.clone(),
+            delegate_backend_engine: delegate_backend_engine.clone(),
             shared_recovery_guard: shared_recovery_guard.clone(),
             shared_stored_state_verified: shared_stored_state_verified.clone(),
             shared_summary_cache: shared_summary_cache.clone(),
@@ -2905,6 +2945,185 @@ mod tests {
         );
 
         // Explicitly hold the guards to end of scope.
+        drop(task_monitor);
+    }
+
+    /// Pin that `RuntimePool` isolates the contract and delegate engines and
+    /// their module caches (#6690):
+    /// - contract pool executors use `shared_backend_engine` (`Bounded`),
+    /// - `delegate_runner` uses `delegate_backend_engine` (`GuardElided` on
+    ///   64-bit hosts with sufficient `RLIMIT_AS`),
+    /// - contract pool executors do not share `shared_delegate_modules`, and
+    ///   `delegate_runner` does not share `shared_contract_modules`.
+    #[tokio::test]
+    async fn delegate_runner_uses_separate_delegate_backend_and_isolated_module_caches() {
+        let config_args = ConfigArgs {
+            id: Some("pool-delegate-backend-isolation".to_string()),
+            mode: Some(OperationMode::Local),
+            ..Default::default()
+        };
+        let node_config =
+            crate::node::NodeConfig::new(config_args.build().await.expect("build Config"))
+                .await
+                .expect("build NodeConfig");
+        let config = node_config.config.clone();
+        let (_notification_rx, notification_tx) = crate::node::event_loop_notification_channel();
+        let (ops_ch_channel, _ch_channel, _wait_for_event) =
+            crate::contract::contract_handler_channel();
+        let connection_manager = crate::ring::ConnectionManager::new(&node_config);
+        let (result_router_tx, _result_router_rx) = tokio::sync::mpsc::channel(100);
+        let task_monitor = crate::node::background_task_monitor::BackgroundTaskMonitor::new();
+        let op_manager = Arc::new(
+            OpManager::new(
+                notification_tx,
+                ops_ch_channel,
+                &node_config,
+                crate::tracing::DynamicRegister::new(vec![]),
+                connection_manager,
+                result_router_tx,
+                &task_monitor,
+            )
+            .expect("build OpManager"),
+        );
+        op_manager.ring.attach_op_manager(&op_manager);
+        let pool = RuntimePool::new(
+            config,
+            op_manager,
+            NonZeroUsize::new(2).expect("nonzero pool size"),
+        )
+        .await
+        .expect("build RuntimePool");
+
+        let contract_backend = &pool.delegate_runner.factory.shared_backend_engine;
+        let delegate_backend = &pool.delegate_runner.factory.delegate_backend_engine;
+
+        assert_eq!(
+            contract_backend.memory_reservation_for_tests(),
+            crate::wasm_runtime::engine::MemoryReservation::Bounded
+        );
+        assert_eq!(
+            delegate_backend.memory_reservation_for_tests(),
+            crate::wasm_runtime::engine::delegate_memory_reservation()
+        );
+        if delegate_backend.memory_reservation_for_tests()
+            == crate::wasm_runtime::engine::MemoryReservation::GuardElided
+        {
+            assert!(
+                !contract_backend.same_engine_for_tests(delegate_backend),
+                "guard-elided delegate backend must be a distinct wasmtime::Engine instance"
+            );
+            assert_ne!(
+                contract_backend.engine_compat_id_for_tests(),
+                delegate_backend.engine_compat_id_for_tests(),
+                "guard-elided delegate backend must have a distinct compat ID"
+            );
+        } else {
+            assert!(
+                contract_backend.same_engine_for_tests(delegate_backend),
+                "Bounded fallback must reuse the contract wasmtime::Engine instance"
+            );
+        }
+
+        for slot in &pool.runtimes {
+            let contract_exec = slot.as_ref().expect("contract worker present");
+            let exec_backend = contract_exec.runtime.clone_backend_engine();
+            assert_eq!(
+                exec_backend.memory_reservation_for_tests(),
+                contract_backend.memory_reservation_for_tests(),
+                "contract worker must run on the Bounded contract backend"
+            );
+            assert!(
+                exec_backend.same_engine_for_tests(contract_backend),
+                "contract worker must share the exact contract wasmtime::Engine"
+            );
+            assert!(
+                Arc::ptr_eq(
+                    contract_exec.runtime.contract_modules_for_tests(),
+                    &pool.delegate_runner.factory.shared_contract_modules
+                ),
+                "contract worker must share shared_contract_modules"
+            );
+            assert!(
+                !Arc::ptr_eq(
+                    contract_exec.runtime.delegate_modules_for_tests(),
+                    &pool.delegate_runner.factory.shared_delegate_modules
+                ),
+                "contract worker must not share shared_delegate_modules with delegate_runner"
+            );
+        }
+
+        let delegate_exec = pool.delegate_runner.executor.lock().await;
+        let del_exec_backend = delegate_exec.runtime.clone_backend_engine();
+        assert_eq!(
+            del_exec_backend.memory_reservation_for_tests(),
+            delegate_backend.memory_reservation_for_tests(),
+            "delegate_runner must run on the delegate backend"
+        );
+        assert!(
+            del_exec_backend.same_engine_for_tests(delegate_backend),
+            "delegate_runner must share the exact delegate wasmtime::Engine"
+        );
+        assert!(
+            Arc::ptr_eq(
+                delegate_exec.runtime.delegate_modules_for_tests(),
+                &pool.delegate_runner.factory.shared_delegate_modules
+            ),
+            "delegate_runner must share shared_delegate_modules"
+        );
+        assert!(
+            !Arc::ptr_eq(
+                delegate_exec.runtime.contract_modules_for_tests(),
+                &pool.delegate_runner.factory.shared_contract_modules
+            ),
+            "delegate_runner must not share shared_contract_modules with contract workers"
+        );
+        drop(delegate_exec);
+
+        // Replacement executors built by the factory after a panic/timeout must
+        // preserve the exact same backend-engine and module-cache isolation.
+        let replacement_contract = pool
+            .delegate_runner
+            .factory
+            .create()
+            .await
+            .expect("replacement contract executor");
+        let rep_c_backend = replacement_contract.runtime.clone_backend_engine();
+        assert_eq!(
+            rep_c_backend.memory_reservation_for_tests(),
+            contract_backend.memory_reservation_for_tests()
+        );
+        assert!(rep_c_backend.same_engine_for_tests(contract_backend));
+        assert!(Arc::ptr_eq(
+            replacement_contract.runtime.contract_modules_for_tests(),
+            &pool.delegate_runner.factory.shared_contract_modules
+        ));
+        assert!(!Arc::ptr_eq(
+            replacement_contract.runtime.delegate_modules_for_tests(),
+            &pool.delegate_runner.factory.shared_delegate_modules
+        ));
+
+        let replacement_delegate = pool
+            .delegate_runner
+            .factory
+            .create_delegate_executor()
+            .await
+            .expect("replacement delegate executor");
+        let rep_d_backend = replacement_delegate.runtime.clone_backend_engine();
+        assert_eq!(
+            rep_d_backend.memory_reservation_for_tests(),
+            delegate_backend.memory_reservation_for_tests()
+        );
+        assert!(rep_d_backend.same_engine_for_tests(delegate_backend));
+        assert!(Arc::ptr_eq(
+            replacement_delegate.runtime.delegate_modules_for_tests(),
+            &pool.delegate_runner.factory.shared_delegate_modules
+        ));
+        assert!(!Arc::ptr_eq(
+            replacement_delegate.runtime.contract_modules_for_tests(),
+            &pool.delegate_runner.factory.shared_contract_modules
+        ));
+        drop(replacement_contract);
+        drop(replacement_delegate);
         drop(task_monitor);
     }
 }
