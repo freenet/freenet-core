@@ -14,7 +14,8 @@
 //!   rejects a new state write that would push aggregate on-disk usage past the
 //!   disk budget.
 //!
-//! The disk budget is `clamp(0.5 * (used + available), 128 MiB, 32 GiB)`, tunable
+//! The disk budget is `clamp(0.5 * (used + available), 128 MiB, max-hosting-disk)`
+//! (5 GiB by default on a desktop peer, 32 GiB on a gateway or hosted server), tunable
 //! via `--hosting-disk-pct` / `--max-hosting-disk`. This module owns the
 //! accounting + telemetry those two decisions read.
 //!

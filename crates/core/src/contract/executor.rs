@@ -3240,6 +3240,26 @@ mod tests {
                 "DISK cap for hosted contracts, not resident memory",
             ),
             (
+                "DESKTOP_DEFAULT_MAX_HOSTING_DISK_BYTES",
+                "DISK cap for hosted contracts on desktop peers, not resident memory",
+            ),
+            (
+                "LEGACY_DEFAULT_MAX_HOSTING_DISK_BYTES",
+                "old persisted DISK-cap default recognised on upgrade, not a budget",
+            ),
+            (
+                "SHRINK_PACE_MIN_STEP_BYTES",
+                "per-sweep step of a paced hosting shrink, on disk, not memory",
+            ),
+            (
+                "SHRINK_PACE_MIN_FREE_DISK_BYTES",
+                "free-DISK threshold below which a hosting shrink is not paced",
+            ),
+            (
+                "SHRINK_PACE_ADMISSION_HEADROOM_BYTES",
+                "DISK admission headroom while a hosting shrink is paced, not memory",
+            ),
+            (
                 "DEFAULT_MAX_TOTAL_SNAPSHOT_BYTES",
                 "on-disk aggregate cap for delegate secret snapshots across all delegates/secrets, not resident memory",
             ),

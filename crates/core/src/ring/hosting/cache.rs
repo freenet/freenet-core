@@ -66,7 +66,7 @@ pub const DEFAULT_HOSTING_DISK_PCT: f64 = 0.5;
 /// gateway or hosted-mode server (`MemoryProfile::Server`): 32 GiB.
 /// Operator-overridable via `--max-hosting-disk`.
 ///
-/// Until 0.2.174 this was the default for EVERY node, and `config.toml`
+/// Through 0.2.174 this was the default for EVERY node, and `config.toml`
 /// persists `max-hosting-disk`, so every install from that era carries this
 /// value; see [`LEGACY_DEFAULT_MAX_HOSTING_DISK_BYTES`].
 pub const DEFAULT_MAX_HOSTING_DISK_BYTES: u64 = 32 * 1024 * 1024 * 1024;
@@ -118,7 +118,10 @@ pub(crate) const MIN_STATE_DISK_FLOOR_BYTES: u64 = 16 * 1024 * 1024;
 /// resident-overhead memory axis). When no explicit `--max-hosting-storage` cap
 /// is set, `HostingManager::recompute_effective_budget` sizes the live state
 /// budget directly to `disk_budget - wasm_bytes - compile_cache_bytes` (fixing
-/// `#5652`), up to [`DEFAULT_MAX_HOSTING_DISK_BYTES`].
+/// `#5652`), up to the node's `max-hosting-disk`. This value is only the
+/// serde fallback for `max-hosting-storage` and the budget before
+/// `configure_disk_budget` runs; `ConfigArgs::build` resolves the real default
+/// per profile ([`default_max_hosting_disk_bytes_for_profile`]).
 pub fn default_hosting_budget_bytes() -> u64 {
     DEFAULT_MAX_HOSTING_DISK_BYTES
 }
