@@ -446,13 +446,17 @@ emits no key and is invisible to both.
 without it is `LEGACY_CONFIG_FORMAT`, 1). It exists because releases before it
 wrote every key, so a saved value equal to the old default could not be told
 apart from an operator's choice (format 2 made `compile-isolation` written
-only when chosen, and reads a format-1 `off` as unset).
+only when chosen, and reads a format-1 `off` as unset; format 3,
+`PRESENCE_CONFIG_FORMAT`, does the same for every key, see the next section).
 
   - Bump `CONFIG_FORMAT` when a release stops writing a key whose saved value
-    was only the default.
-  - Key the migration on the EXACT format that wrote the ambiguous value
-    (`== LEGACY_CONFIG_FORMAT`), never on `< CONFIG_FORMAT`: the next bump
-    would otherwise reinterpret files that already tell a choice apart.
+    was only the default. Since format 3 no key is written as a default, so
+    this should be rare.
+  - Key the migration on a FIXED bound naming the formats that wrote the
+    ambiguous value (`== LEGACY_CONFIG_FORMAT`, or `< PRESENCE_CONFIG_FORMAT`
+    for "every format that wrote every key"), never on the moving
+    `< CONFIG_FORMAT`: the next bump would otherwise reinterpret files that
+    already tell a choice apart.
   - A release from before format 2 drops `config-format` when it rewrites the
     file, so a rollback and re-upgrade reads the file as format 1 again. Say
     what that does to your migration where you document it.
