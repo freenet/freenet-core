@@ -688,7 +688,7 @@ pub struct HostingCache<T: TimeSource> {
     contracts: crate::util::DecisionHashMap<ContractKey, HostedContract>,
     /// Monotonic access sequence for deterministic tiebreaking.
     access_seq: u64,
-    /// Total unified evictions across all 5 resource axes.
+    /// Total unified evictions across all 6 resource axes.
     budget_evictions_total: u64,
     /// Evictions whose victim had `read_count >= 2`.
     evictions_of_recently_read_total: u64,
@@ -2633,6 +2633,30 @@ mod tests {
         assert_eq!(scores.len(), 2);
         assert_eq!(scores[0].key, low);
         assert_eq!(scores[1].key, high);
+
+        // Under active Tier-0 count shadow price, a subscribed row's displayed
+        // net_score must NOT be penalized by `-shadow_prices[Tier0ContractCount]`.
+        cache.set_tier0_count_cap(1);
+        let t0_extra = make_key(12);
+        cache.record_access(t0_extra, 200, AccessType::Put, 1, |k| {
+            ((*k == low) as usize, 0)
+        });
+        let p_tier0 =
+            cache.unified_diagnostics().shadow_prices[ResourceAxis::Tier0ContractCount.index()];
+        assert!(p_tier0 > 0.0, "expected positive Tier-0 shadow price");
+        let scores_unsub = cache.eviction_ordered_scores(None, |_| false);
+        let scores_sub = cache.eviction_ordered_scores(None, |k| *k == low);
+        let low_as_unsub = scores_unsub
+            .iter()
+            .find(|r| r.key == low)
+            .unwrap()
+            .net_score;
+        let low_as_sub = scores_sub.iter().find(|r| r.key == low).unwrap().net_score;
+        assert!(
+            low_as_sub > low_as_unsub,
+            "subscribed row must have zero Tier-0 count cost in eviction_ordered_scores \
+             (sub={low_as_sub}, unsub={low_as_unsub}, p_tier0={p_tier0})"
+        );
     }
 
     /// `#6646` regression: `AdmissionPolicy::Offer` checks resident overhead,

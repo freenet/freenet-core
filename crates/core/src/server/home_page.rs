@@ -3490,18 +3490,23 @@ mod tests {
             ..Default::default()
         };
         let html_at_cap = build_hosting_card(&Some(at_cap));
+        let strips_at_cap = binding_strips(&html_at_cap);
         assert!(
-            html_at_cap.contains("Closest limit")
-                && html_at_cap.contains("tier-0 contracts")
-                && html_at_cap.contains("8192 of 8192"),
-            "tier-0 contracts must win the Closest limit strip at cap; got:\n{html_at_cap}"
+            strips_at_cap.contains("Closest limit")
+                && strips_at_cap.contains("tier-0 contracts")
+                && strips_at_cap.contains("8192 of 8192"),
+            "tier-0 contracts must win the Closest limit strip at cap; got:\n{strips_at_cap}"
         );
         assert!(
-            !html_at_cap.contains("Over the Tier-0 count bound"),
-            "at-cap (not strictly over) must not render over_note; got:\n{html_at_cap}"
+            !strips_at_cap.contains("var(--danger") && !strips_at_cap.contains("var(--warn"),
+            "tier-0 contracts is a cache ceiling and must render neutral at cap; got:\n{strips_at_cap}"
+        );
+        assert!(
+            !strips_at_cap.contains("Over the Tier-0 count bound"),
+            "at-cap (not strictly over) must not render over_note; got:\n{strips_at_cap}"
         );
 
-        // Over-cap case (12000 of 8192) renders over_note.
+        // Over-cap case (12000 of 8192) renders over_note with neutral cache styling.
         let mut over_cap = base_snapshot();
         over_cap.hosting = HostingSnapshot {
             budget_bytes: 1024 * 1024 * 1024,
@@ -3514,11 +3519,33 @@ mod tests {
             ..Default::default()
         };
         let html_over = build_hosting_card(&Some(over_cap));
+        let strips_over = binding_strips(&html_over);
         assert!(
-            html_over.contains("tier-0 contracts")
-                && html_over.contains("12000 of 8192")
-                && html_over.contains("Over the Tier-0 count bound"),
-            "over-cap tier-0 contracts must render over_note; got:\n{html_over}"
+            strips_over.contains("tier-0 contracts")
+                && strips_over.contains("12000 of 8192")
+                && strips_over.contains("Over the Tier-0 count bound"),
+            "over-cap tier-0 contracts must render over_note; got:\n{strips_over}"
+        );
+        assert!(
+            !strips_over.contains("var(--danger") && !strips_over.contains("var(--warn"),
+            "tier-0 contracts cache ceiling must stay neutral even when over cap; got:\n{strips_over}"
+        );
+
+        // Zero cap (`tier0_count_cap == 0`, e.g. default snapshot) skips the axis.
+        let mut zero_cap = base_snapshot();
+        zero_cap.hosting = HostingSnapshot {
+            budget_bytes: 1024 * 1024 * 1024,
+            used_bytes: 10 * 1024 * 1024,
+            contract_count: 50,
+            tier0_count_cap: 0,
+            tier0_contract_count: 50,
+            ..Default::default()
+        };
+        let html_zero = build_hosting_card(&Some(zero_cap));
+        let strips_zero = binding_strips(&html_zero);
+        assert!(
+            !strips_zero.contains("tier-0 contracts"),
+            "zero tier0_count_cap must skip tier-0 contracts from Closest limit; got:\n{strips_zero}"
         );
     }
 

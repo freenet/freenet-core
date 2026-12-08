@@ -2732,22 +2732,23 @@ impl Ring {
                     }
                 };
                 let cost_snapshot = ring.hosting_cost_snapshot();
-                let diag = ring.unified_hosting_diagnostics();
                 let eligibility = ring.hosting_manager.cost_eligibility_stats(&cost_snapshot);
                 let axis_rows = [
                     (
                         cost_snapshot.total_cpu_us_per_sec,
-                        diag.capacities[hosting::ResourceAxis::UpdateCpuMicrosPerSec.index()],
+                        hosting_diag.capacities
+                            [hosting::ResourceAxis::UpdateCpuMicrosPerSec.index()],
                         &cost_snapshot.per_contract_cpu,
                     ),
                     (
                         cost_snapshot.total_fanout_bw_bytes_per_sec,
-                        diag.capacities[hosting::ResourceAxis::FanoutBandwidthBytesPerSec.index()],
+                        hosting_diag.capacities
+                            [hosting::ResourceAxis::FanoutBandwidthBytesPerSec.index()],
                         &cost_snapshot.per_contract_fanout_bw,
                     ),
                     (
                         cost_snapshot.total_update_msgs_per_sec,
-                        diag.capacities[hosting::ResourceAxis::UpdateMsgRatePerSec.index()],
+                        hosting_diag.capacities[hosting::ResourceAxis::UpdateMsgRatePerSec.index()],
                         &cost_snapshot.per_contract_update_msgs,
                     ),
                 ];
@@ -2846,8 +2847,8 @@ impl Ring {
                     tel_t: telemetry_rows.tel_t,
                     // Hosting observability (#4642): WHY this peer began hosting
                     // each contract, and the two demand-signal gauges the
-                    // eviction ranking is built on. `hosting` is the same
-                    // `hosting_cache_stats()` read that feeds `vict_n`/`vict_b`
+                    // eviction ranking is built on. `hosting` comes from the same
+                    // `hosting_telemetry_snapshot()` read that feeds `vict_n`/`vict_b`
                     // above, so all four describe one consistent hosted set.
                     host_begin: hosting.hosting_begins,
                     host_reads: hosting.read_count_hist,
