@@ -252,11 +252,14 @@ mod tests {
         let gw = TransportKeypair::new();
         let mut plain = vec![7u8; 24];
         plain[..8].copy_from_slice(&version_cmp::PROTOC_VERSION);
-        for point in small_order_encodings() {
+        for (i, point) in small_order_encodings().iter().enumerate() {
             let vt = VirtualTime::new();
             let mut r = responder(&vt);
-            let intro = intro_sealed_under_zero_key(&point, &plain);
-            assert!(matches!(r.respond(&gw.secret, &intro), Outcome::Invalid));
+            let intro = intro_sealed_under_zero_key(point, &plain);
+            assert!(
+                matches!(r.respond(&gw.secret, &intro), Outcome::Invalid),
+                "encoding {i} must get no reply"
+            );
         }
     }
 

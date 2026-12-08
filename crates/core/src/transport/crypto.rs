@@ -760,10 +760,11 @@ mod packet_type_tests {
 pub(crate) mod contributory_tests {
     use super::*;
 
-    /// The small-order Curve25519 u-coordinates below 2^255 (RFC 7748
-    /// section 6.1): 0, 1, the two points of order 8, and p - 1, p, p + 1.
-    /// With any of them as the ephemeral key X25519 yields the all-zero
-    /// shared secret.
+    /// The u-coordinate encodings below 2^255 of the small-order Curve25519
+    /// points (the list libsodium blocks): 0, 1, the two points of order 8,
+    /// p - 1, and p and p + 1 (non-canonical encodings of 0 and 1). With any
+    /// of them as the ephemeral key X25519 yields the all-zero shared secret,
+    /// which RFC 7748 section 6.1 says to refuse.
     const SMALL_ORDER_U: [[u8; 32]; 7] = {
         let mut p = [[0u8; 32]; 7];
         // 0, then 1
