@@ -521,6 +521,25 @@ fn gateway_listener_applies_the_bounds_in_order() {
         .find("decrypt_intro(")
         .expect("the outdated path decrypts");
     assert!(take < decrypt, "a token before the outdated path's decrypt");
+    // A gateway sends restart intros to the bounded path above: the
+    // unbounded `restart_intro` is called only in the else arm of an
+    // `if self.is_gateway`.
+    let calls: Vec<usize> = body
+        .match_indices("self.restart_intro(")
+        .map(|(i, _)| i)
+        .collect();
+    assert_eq!(calls.len(), 2, "two restart_intro call sites");
+    for at in calls {
+        let before = &body[..at];
+        let branch = before
+            .rfind("if self.is_gateway {")
+            .expect("restart_intro under an is_gateway branch");
+        let arm = &before[branch..];
+        assert!(
+            arm.trim_end().ends_with("} else {") && arm.matches("if ").count() == 1,
+            "restart_intro only in the non-gateway arm: {arm}"
+        );
+    }
 }
 
 /// The scrape's comment stripper removes both comment forms, so the scrape
