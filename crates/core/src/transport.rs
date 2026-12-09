@@ -389,14 +389,11 @@ pub(crate) use self::quic::{QuicAvailability, QuicAvailabilityWatch};
 // read by `DisconnectReason::is_peer_silence` (#6637).
 pub(crate) use self::boundary::QuicPathEnd;
 pub(crate) use self::boundary::{
-    CloseReason, GatewayQuicRestart, InboundAcceptor, InboundExpectations, InboundStreamRegistry,
-    ListenerExit, NextConnection, ObservedSend, OutboundConnector, PeerConnectionApi,
-    PendingConnection, ReceiptStamp, StreamDeliveryCallback, StreamProgressObserver,
-    StreamSendOutcome,
+    CloseReason, GatewayQuicRestart, InboundAcceptor, InboundStreamRegistry, ListenerExit,
+    NextConnection, ObservedSend, OutboundConnector, PeerConnectionApi, PendingConnection,
+    ReceiptStamp, StreamDeliveryCallback, StreamProgressObserver, StreamSendOutcome,
 };
 pub use self::boundary::{IncomingChunks, IncomingStream, StreamIdentity};
-#[cfg(test)]
-pub(crate) use self::connection_handler::ExpectedInboundTracker;
 pub use self::connection_handler::create_connection_handler;
 pub(crate) use self::connection_handler::{UdpTransportConfig, open_udp_transport};
 pub use self::crypto::{TransportKeypair, TransportPublicKey};

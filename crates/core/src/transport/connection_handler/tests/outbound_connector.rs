@@ -9,7 +9,6 @@ fn handler() -> (OutboundConnectionHandler<MockSocket>, Queue) {
     let (send_queue, queue) = mpsc::channel(1);
     let handler = OutboundConnectionHandler {
         send_queue,
-        expected_non_gateway: Arc::new(crate::util::CompactDashSet::new()),
         time_source: RealTime::new(),
         quic_availability: crate::transport::quic::QuicAvailabilityWatch::disabled(),
         upgrade_site: Default::default(),
@@ -27,10 +26,8 @@ fn remote() -> (TransportPublicKey, SocketAddr) {
     )
 }
 
-/// The first stage queues a start for exactly the key and address given,
-/// and registers the remote IP as expected (so the transport accepts the
-/// peer's handshake reply); the second stage passes the transport's error
-/// through unchanged.
+/// The first stage queues a start for exactly the key and address given;
+/// the second stage passes the transport's error through unchanged.
 #[tokio::test]
 async fn connect_queues_the_start_and_passes_the_transport_error_through() {
     let (handler, mut queue) = handler();
@@ -41,7 +38,6 @@ async fn connect_queues_the_start_and_passes_the_transport_error_through() {
         .connect(key.clone(), addr, NatAttemptOrigin::ConnectAcceptor)
         .await;
 
-    assert!(handler.expected_non_gateway.contains(&addr.ip()));
     let (
         queued_addr,
         ConnectionEvent::ConnectionStart {
@@ -112,19 +108,14 @@ async fn connect_reports_a_closed_transport_as_channel_closed() {
         panic!("expected a failure");
     };
     assert!(matches!(err, TransportError::ChannelClosed), "{err:?}");
-    assert!(
-        !handler.expected_non_gateway.contains(&addr.ip()),
-        "closed transport must not register remote IP as expected"
-    );
 }
 
 /// When the UDP listener is alive (receiver not dropped) but stopped draining
 /// its send queue, `connect` must fail within the enqueue timeout instead of
-/// waiting forever, and must not leak the rejected peer's IP into
-/// `expected_non_gateway` (#5947).
+/// waiting forever, and must not queue the rejected peer (#5947).
 #[tokio::test(start_paused = true)]
 async fn connect_fails_promptly_when_send_queue_is_full() {
-    let (handler, _queue) = handler();
+    let (handler, mut queue) = handler();
     let (key1, addr1) = remote();
     let key2 = TransportKeypair::new().public().clone();
     let addr2: SocketAddr = "192.0.2.8:31337".parse().unwrap();
@@ -152,23 +143,20 @@ async fn connect_fails_promptly_when_send_queue_is_full() {
         "expected ConnectQueueFull({addr2}), got {err:?}"
     );
     assert_eq!(elapsed, CONNECT_ENQUEUE_TIMEOUT);
+    let (queued_addr, _) = queue.try_recv().expect("earlier peer stays queued");
+    assert_eq!(queued_addr, addr1);
     assert!(
-        !handler.expected_non_gateway.contains(&addr2.ip()),
-        "failed enqueue must not register remote IP as expected"
-    );
-    assert!(
-        handler.expected_non_gateway.contains(&addr1.ip()),
-        "earlier queued peer's expected IP must remain intact"
+        queue.try_recv().is_err(),
+        "failed enqueue must not queue a ConnectionStart"
     );
 }
 
 /// Externally cancelling a `connect()` while blocked waiting for room in
 /// `send_queue` (for example, when the handshake driver's outer timeout fires
-/// before `CONNECT_ENQUEUE_TIMEOUT`) must not leak a stale IP into
-/// `expected_non_gateway`, queue a ghost `ConnectionStart`, or lose a channel
-/// permit.
+/// before `CONNECT_ENQUEUE_TIMEOUT`) must not queue a ghost `ConnectionStart`
+/// or lose a channel permit.
 #[tokio::test(start_paused = true)]
-async fn connect_external_cancellation_leaves_no_stale_ip_or_lost_permit() {
+async fn connect_external_cancellation_leaves_no_ghost_start_or_lost_permit() {
     let (handler, mut queue) = handler();
     let (key1, addr1) = remote();
     let key2 = TransportKeypair::new().public().clone();
@@ -187,10 +175,6 @@ async fn connect_external_cancellation_leaves_no_stale_ip_or_lost_permit() {
     )
     .await;
     assert!(cancelled.is_err(), "outer timeout must cancel the wait");
-    assert!(
-        !handler.expected_non_gateway.contains(&addr2.ip()),
-        "cancelled enqueue must not register remote IP as expected"
-    );
 
     // Drain the first slot and confirm no ghost ConnectionStart was queued.
     let (first_addr, _) = queue.recv().await.expect("first item present");
@@ -240,7 +224,6 @@ async fn connect_reports_channel_closed_if_receiver_drops_while_waiting() {
     };
     assert!(matches!(err, TransportError::ChannelClosed), "{err:?}");
     assert_eq!(elapsed, Duration::from_millis(500));
-    assert!(!handler.expected_non_gateway.contains(&addr2.ip()));
 }
 
 /// If the listener drains the queue before the enqueue timeout expires,
@@ -267,7 +250,6 @@ async fn connect_succeeds_when_send_queue_drains_before_timeout() {
     let (pending, (first_addr, _)) = tokio::join!(second_fut, drain_fut);
     assert_eq!(first_addr, addr1);
     assert_eq!(start.elapsed(), Duration::from_secs(1));
-    assert!(handler.expected_non_gateway.contains(&addr2.ip()));
 
     let (
         queued_addr,
@@ -297,7 +279,6 @@ async fn virtual_time_connect_fails_promptly_when_send_queue_is_full() {
     )>(1);
     let mut handler = OutboundConnectionHandler::<MockSocket, crate::simulation::VirtualTime> {
         send_queue,
-        expected_non_gateway: Arc::new(crate::util::CompactDashSet::new()),
         time_source: vt.clone(),
         quic_availability: crate::transport::quic::QuicAvailabilityWatch::disabled(),
         upgrade_site: Default::default(),
@@ -350,10 +331,6 @@ async fn virtual_time_connect_fails_promptly_when_send_queue_is_full() {
         matches!(err, TransportError::ConnectQueueFull(addr) if addr == addr2),
         "expected ConnectQueueFull({addr2}), got {err:?}"
     );
-    assert!(
-        !handler.expected_non_gateway.contains(&addr2.ip()),
-        "failed enqueue must not register remote IP as expected"
-    );
 
     // Dropping a blocked VirtualTime connect before its deadline must cancel
     // the registered wakeup (`CancelableVirtualSleep::drop`).
@@ -371,9 +348,11 @@ async fn virtual_time_connect_fails_promptly_when_send_queue_is_full() {
 
 /// If a caller drops its pending connect while the `ConnectionStart` is still
 /// sitting in `send_queue`, `UdpPacketsListener` skips starting `traverse_nat`
-/// (emitting zero datagrams) and removes the IP from `expected_non_gateway`.
+/// (emitting zero datagrams).
 #[tokio::test]
 async fn listener_skips_cancelled_connection_start_without_starting_nat_traversal() {
+    // Thread-local capture: `#[tokio::test]` runs the listener on this thread.
+    let (logs, _log_guard) = crate::util::test_log_capture::install();
     let channels: mock_transport::Channels = Arc::new(DashMap::new());
     let local_addr: SocketAddr = "192.0.2.50:31337".parse().unwrap();
     let remote_addr: SocketAddr = "192.0.2.51:31337".parse().unwrap();
@@ -402,7 +381,6 @@ async fn listener_skips_cancelled_connection_start_without_starting_nat_traversa
 
     // Queue a connect before the listener starts, then immediately cancel it
     // by dropping the returned pending-connection future.
-    let expected = outbound.expected_non_gateway.clone();
     let pending = outbound
         .connect(
             TransportKeypair::new().public().clone(),
@@ -410,7 +388,6 @@ async fn listener_skips_cancelled_connection_start_without_starting_nat_traversa
             NatAttemptOrigin::RingPeerNoTransport,
         )
         .await;
-    assert!(expected.contains(&remote_addr.ip()));
     drop(pending);
 
     // Drop the sender so `listen()` drains the cancelled item and exits cleanly.
@@ -428,9 +405,17 @@ async fn listener_skips_cancelled_connection_start_without_starting_nat_traversa
         remote_rx.try_recv().is_err(),
         "cancelled ConnectionStart must not emit any NAT traversal packets"
     );
+    // Decisive check: the listener took the skip and never started a
+    // traversal (the packet check above depends on task scheduling).
+    let logs = logs.lock().unwrap();
     assert!(
-        !expected.contains(&remote_addr.ip()),
-        "cancelled ConnectionStart must clean up expected_non_gateway"
+        logs.iter()
+            .any(|l| l.contains("Dropping cancelled outbound connect request")),
+        "listener must take the cancelled-connect skip: {logs:?}"
+    );
+    assert!(
+        !logs.iter().any(|l| l.contains("Starting NAT traversal")),
+        "cancelled ConnectionStart must not start NAT traversal: {logs:?}"
     );
 }
 
@@ -441,6 +426,9 @@ async fn listener_skips_cancelled_connection_start_without_starting_nat_traversa
 /// `RecentlyClosed` grace period blocking immediate retries).
 #[tokio::test]
 async fn listener_removes_unclaimed_established_entry_when_caller_drops_during_traversal() {
+    // Thread-local capture: `#[tokio::test]` runs every task on this thread,
+    // so the peer listener's events land here.
+    let (logs, _log_guard) = crate::util::test_log_capture::install();
     let channels: mock_transport::Channels = Arc::new(DashMap::new());
     let gw_addr: SocketAddr = "192.0.2.60:31337".parse().unwrap();
     let gw_keys = TransportKeypair::new();
@@ -487,11 +475,16 @@ async fn listener_removes_unclaimed_established_entry_when_caller_drops_during_t
     }
 
     // Synchronize deterministically on the peer listener completing the
-    // unclaimed traversal: `expected_non_gateway.remove(&gw_addr.ip())` runs in
-    // the exact same select arm right before `complete_nat_traversal` +
-    // `remove_established`.
+    // unclaimed traversal: it logs "removed unclaimed connection" in the same
+    // select arm, right after `remove_established`.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    while peer_out.expected_non_gateway.contains(&gw_addr.ip()) {
+    let gw_addr_text = gw_addr.to_string();
+    while !logs
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|line| line.contains("removed unclaimed connection") && line.contains(&gw_addr_text))
+    {
         assert!(
             tokio::time::Instant::now() < deadline,
             "peer listener did not complete unclaimed traversal in time"

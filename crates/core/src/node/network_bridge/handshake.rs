@@ -289,8 +289,7 @@ struct ExpectedInbound {
 }
 
 /// Matches accepted connections to the connect operations that expect them,
-/// by socket address. Node-side bookkeeping, distinct from the transport's
-/// expected-IP set (`InboundExpectations`).
+/// by socket address. Node-side bookkeeping.
 ///
 /// Bounded by time: a registration older than [`EXPECTED_INBOUND_WINDOW`]
 /// is swept on the next registration or match, and at the latest by the

@@ -668,7 +668,7 @@ NAT traversal:
   1. Send multiple intro packets — `NAT_TRAVERSAL_MAX_ATTEMPTS` (40 in release builds, 10 under `cfg(test)`) at a ~250 ms cadence (200 ms receive wait + 50 ms `INITIAL_INTERVAL`), capped by a 3 s `overall_deadline` (so ~12 attempts at production settings)
   2. Use exponential backoff: 50ms → 300ms → 1s → 5s
   3. First relay observes external address (ObservedAddress msg)
-  4. Rate limit: 1 intro packet/second per source IP
+  4. Gateway intros from unknown addresses: a global decrypt bucket (400/s, burst 100) before any X25519 decrypt; a group (IPv4 address, IPv6 /64; in `test`/`testing` builds a loopback or unspecified sender is its own group per socket address, because every simulation node shares `::1` and would otherwise be one group held to half of each ramp window) that has caused 32 decrypts in 10 s is demoted (it takes a token only from the upper half of the bucket, plus one per second below it; demotion never stops a group entirely); during the restart ramp an intro arriving once the window's slots are taken is refused before decrypt, and each group takes at most half of each window, so a group can be refused for the rest of a window; at most 1024 pending handshakes, evicting the oldest at the limit. An intro from an address recently refused for its version takes the same path, after a 1/s per-IP:port limit, when the gateway has no state (or only a closed one) at the address; otherwise (a non-gateway, or a gateway with a live state such as a NAT traversal there) it is decrypted after that limit and a decrypt token, and a compatible one clears the entry and is routed as usual
   5. Gateway ramp-up: 5/s for 30s, 20/s for 2min, unlimited after (per path; native admission has its own ramp, see "WHEN admitting native joiners")
      (prevents thundering herd after gateway restart)
 
@@ -703,7 +703,11 @@ answered the remote's intro):
 
 Restart detection (all peers, not just gateways):
   → If an intro packet arrives on an established connection, attempt
-    asymmetric decryption (rate-limited to 1/sec per IP).
+    asymmetric decryption (at most once per second per IP:port; on a
+    gateway, also through the gateway intro bounds, and the stale session
+    ends only once the new handshake is admitted). For a second after a
+    gateway admits a handshake, further intros from that address go to
+    the session.
   → If valid: the remote peer restarted. Tear down stale session and
     accept a fresh handshake (server-side, same as gateway_connection).
   → This lets restarted peers reconnect via existing NAT holes without

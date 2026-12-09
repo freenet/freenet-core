@@ -242,8 +242,7 @@ slow-timeout = { period = "180s", terminate-after = 2 }
 retries = 0
 
 # Saturation on UDP gateway joins (#6492, connection_lifecycle tests): five
-# seeds in one test, because its premise is over the set (at least two seeds
-# must take longer than 75 s). Turmoil simulations on fixed seeds, so deterministic:
+# seeds in one test. Turmoil simulations on fixed seeds, so deterministic:
 # retries = 0. It is a lib test, so in CI it runs only in the Unit & Integration
 # job, built with that job's features; the `simulation_tests,testing` build's
 # timings do not apply. Measured on nova in the CI unit build: 98 to 120 s alone

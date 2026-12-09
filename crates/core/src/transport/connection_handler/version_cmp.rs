@@ -1207,8 +1207,8 @@ fn test_atomic_handshake_completion_no_packet_loss() {
     let (tx, _rx) = mpsc::channel::<PacketData<UnknownEncryption>>(16);
 
     // Start gateway handshake
-    let started = manager.start_gateway_handshake(addr, tx);
-    assert!(started, "Should start gateway handshake");
+    let started = manager.start_gateway_handshake(addr, tx, None);
+    assert!(started.is_some(), "Should start gateway handshake");
     assert!(
         manager.has_gateway_handshake(&addr),
         "Should be in GatewayHandshake state"
@@ -1219,7 +1219,7 @@ fn test_atomic_handshake_completion_no_packet_loss() {
         mpsc::channel::<crate::transport::peer_connection::InboundPacket>(16);
 
     // Complete the handshake atomically
-    let completed = manager.complete_gateway_handshake(addr, established_tx);
+    let completed = manager.complete_gateway_handshake(addr, started.unwrap(), established_tx);
     assert!(completed, "Should complete gateway handshake");
 
     // Verify state is Established (not None) - proves no gap
@@ -1254,10 +1254,10 @@ fn test_recently_closed_prevents_asymmetric_decryption() {
 
     // Create an established connection
     let (tx, _rx) = mpsc::channel::<PacketData<UnknownEncryption>>(16);
-    manager.start_gateway_handshake(addr, tx);
+    let seq = manager.start_gateway_handshake(addr, tx, None).unwrap();
     let (established_tx, _established_rx) =
         mpsc::channel::<crate::transport::peer_connection::InboundPacket>(16);
-    manager.complete_gateway_handshake(addr, established_tx);
+    manager.complete_gateway_handshake(addr, seq, established_tx);
     assert!(manager.is_established(&addr));
 
     // Close the connection
@@ -1408,10 +1408,10 @@ async fn test_try_send_established_never_blocks_when_full() {
 
     // Establish a connection with a tiny channel and no consumer ever reading from it.
     let (handshake_tx, _handshake_rx) = mpsc::channel::<PacketData<UnknownEncryption>>(CAPACITY);
-    let started = manager.start_gateway_handshake(addr, handshake_tx);
-    assert!(started, "Should start gateway handshake");
+    let started = manager.start_gateway_handshake(addr, handshake_tx, None);
+    assert!(started.is_some(), "Should start gateway handshake");
     let (tx, _rx) = mpsc::channel::<crate::transport::peer_connection::InboundPacket>(CAPACITY);
-    let completed = manager.complete_gateway_handshake(addr, tx);
+    let completed = manager.complete_gateway_handshake(addr, started.unwrap(), tx);
     assert!(completed, "Should complete gateway handshake");
 
     // Build a dummy packet to forward repeatedly.
@@ -1470,8 +1470,8 @@ async fn test_try_send_gateway_handshake_never_blocks_when_full() {
     let addr: SocketAddr = "127.0.0.1:8003".parse().unwrap();
 
     let (tx, _rx) = mpsc::channel::<PacketData<UnknownEncryption>>(CAPACITY);
-    let started = manager.start_gateway_handshake(addr, tx);
-    assert!(started, "Should start gateway handshake");
+    let started = manager.start_gateway_handshake(addr, tx, None);
+    assert!(started.is_some(), "Should start gateway handshake");
 
     let make_packet = || PacketData::<UnknownEncryption>::from_buf([0u8; 32]);
 
@@ -1585,6 +1585,20 @@ fn test_gateway_connection_rate_limiter() {
         limiter.try_accept(),
         "Should accept after window reset in phase 1"
     );
+
+    // An intro checked against a window is admitted or refused in that
+    // window: a slot taken with a window read before the boundary does not
+    // start a new one.
+    let full = limiter.window();
+    for _ in 1..GW_RAMP_PHASE1_RATE {
+        assert!(limiter.accept_in(full));
+    }
+    time.advance(Duration::from_millis(1001));
+    assert!(
+        !limiter.accept_in(full),
+        "the window the intro was checked against is full"
+    );
+    assert!(limiter.try_accept(), "a fresh read starts the next window");
 
     // Advance into phase 2 (past phase 1 boundary + past current window).
     // Use the SAME limiter to verify try_accept handles long time gaps
@@ -1728,9 +1742,11 @@ fn established_packets_are_stamped_when_queued() {
         ConnectionStateManager::new(time.clone());
     let addr: SocketAddr = "127.0.0.1:8003".parse().unwrap();
     let (handshake_tx, _handshake_rx) = mpsc::channel::<PacketData<UnknownEncryption>>(4);
-    assert!(manager.start_gateway_handshake(addr, handshake_tx));
+    let seq = manager
+        .start_gateway_handshake(addr, handshake_tx, None)
+        .unwrap();
     let (tx, mut rx) = mpsc::channel(4);
-    assert!(manager.complete_gateway_handshake(addr, tx));
+    assert!(manager.complete_gateway_handshake(addr, seq, tx));
 
     time.advance(Duration::from_millis(3));
     let first_at = time.now_nanos();
