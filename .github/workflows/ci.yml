@@ -984,8 +984,9 @@ jobs:
       # Conversely this step is the ONLY gate on the bench targets, which declare
       # `required-features = ["bench"]` and so build under no other invocation,
       # and on non-default-feature code (`sqlite`, `console-subscriber`,
-      # `test-network`, `jemalloc-prof`, `nightly_tests`). Do not "simplify" the
-      # two into one; neither subsumes the other.
+      # `jemalloc-prof`, `nightly_tests`), as well as the only clippy gate on
+      # `test-network` (which `test_unit` compiles and runs for loopback tests).
+      # Do not "simplify" the two into one; neither subsumes the other.
       #
       # KNOWN GAP, not closed here: `redb` is default-ON, so the ~16
       # `cfg(not(feature = "redb"))` / `cfg(all(feature = "sqlite",
@@ -1189,6 +1190,7 @@ jobs:
           fallback: none
 
       - name: Build
+        id: build
         env:
           # Use mold linker to avoid rust-lld crashes (see issue #2519)
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
@@ -1221,6 +1223,12 @@ jobs:
         # feature, breaking test code that uses Ping::insert().
         # Skip blocked_peers tests (run serially below — they spin up 3 real
         # nodes each and timeout under parallel resource contention).
+        # Also enable `freenet/test-network` here so the workspace compiles once
+        # with the same feature set, while skipping the test-network binaries in
+        # the parallel sweep: `gateway_inbound_identity` and
+        # `test_network_integration` run serially below (#6712), and
+        # `connection_cap` / `diagnose_connectivity` remain manual-only (the
+        # other four test-network files are `#[ignore]`).
         # `quic-panic-injection` (test builds only; it refuses to build without
         # debug assertions) lets graceful_shutdown_exit_code abort a unix peer
         # on an injected QUIC panic, the only real-process test of the peer
@@ -1231,8 +1239,35 @@ jobs:
         run: |
           cargo nextest run --workspace --exclude freenet-ping-types \
             --no-default-features \
-            --features trace,websocket,redb,wasmtime-backend,testing,freenet/quic-panic-injection \
-            --profile ci -E 'not test(blocked_peers)'
+            --features trace,websocket,redb,wasmtime-backend,testing,freenet/quic-panic-injection,freenet/test-network \
+            --profile ci -E 'not test(blocked_peers) and not binary(gateway_inbound_identity) and not binary(test_network_integration) and not binary(connection_cap) and not binary(diagnose_connectivity)'
+
+      - name: Test loopback test-network (serial)
+        # Continue after a `Test` failure so a red unit test does not hide this
+        # signal, while skipping if tool install or workspace `Build` failed.
+        # Placed immediately after `Test` (before `Test blocked-peers`) so Cargo
+        # reuses `Test`'s compiled workspace artifacts without re-linking
+        # `freenet-ping-app`.
+        if: ${{ !cancelled() && steps.install-nextest.conclusion == 'success' && steps.build.conclusion == 'success' }}
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C link-arg=-fuse-ld=mold
+          FREENET_BACKOFF_BASE_SECS: "5"
+          # Spawned child nodes inherit RUST_LOG and FREENET_LOG_TO_STDERR;
+          # sending info logs to stderr directs them into each node's `peer.log`
+          # so `freenet-test-network` failure dumps actually contain child logs
+          # (step-level env vars do not enter the rust-cache key).
+          RUST_LOG: info
+          FREENET_LOG_TO_STDERR: "1"
+        # Runs the loopback `test-network` integration tests (`gateway_inbound_identity`
+        # and `test_network_integration`, #6712) sequentially with the exact same
+        # workspace/feature flags as the main `Test` step so Cargo reuses all
+        # compiled artifacts without rebuilding `freenet`.
+        run: |
+          cargo nextest run --workspace --exclude freenet-ping-types \
+            --no-default-features \
+            --features trace,websocket,redb,wasmtime-backend,testing,freenet/quic-panic-injection,freenet/test-network \
+            --profile ci -E 'binary(gateway_inbound_identity) | binary(test_network_integration)' -j 1
 
       - name: Test blocked-peers (serial)
         # `!cancelled()` deliberately keeps this running after an earlier

@@ -71,8 +71,9 @@ Registered in `tracing/otel.rs::register_metrics`.
 | `freenet.bootstrap.completed` | gauge | — | `NetworkStatus::bootstrap_churn_stats` (#4787) |
 | `freenet.bootstrap.startup_rounds` | counter | `outcome` | `NetworkStatus::bootstrap_churn_stats` (#4787) |
 | `freenet.get.outbound_budget_refusals` | counter | `reason` | `node::outbound_budget::refused_totals_process` |
-| `freenet.hosting.shadow_price` | gauge | `axis` | `node::network_status::otel_unified_hosting` (#6636) |
-| `freenet.hosting.evictions` | counter | `axis` | `node::network_status::otel_unified_hosting` (#6636) |
+| `freenet.hosting.shadow_price` | gauge | `axis` | `node::network_status::otel_unified_hosting` (#6636, #6737) |
+| `freenet.hosting.evictions` | counter | `axis` | `node::network_status::otel_unified_hosting` (#6636, #6737) |
+| `freenet.hosting.evictions_by_tier` | counter | `tier` | `node::network_status::otel_unified_hosting` (#6737) |
 | `freenet.hosting.offer_declined` | counter | — | `node::network_status::otel_unified_hosting` (#6636) |
 | `freenet.hosting.alt_retrievability.skill` | gauge | — | `node::network_status::otel_unified_hosting` (#6636) |
 | `freenet.hosting.alt_retrievability.samples` | counter | — | `node::network_status::otel_unified_hosting` (#6636) |

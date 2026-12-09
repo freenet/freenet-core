@@ -795,24 +795,49 @@ WHY:   the connection lands wherever the request passed through, so the
        joiner's gap-targeted desired_location is ignored.
 See: RelayState::handle_request in operations/connect.rs
 
-EXCEPTION (#6247): a joiner no acceptor can reach. The FIRST hop (the joiner
-is its upstream and it holds a transport at the joiner's address) takes the
-joiner itself, away from the target, once the joiner has
-UNREACHABLE_JOINER_MIN_REPORTS (3) failed-acceptor reports within 10 minutes,
-counted across the joiner's transactions and only for ConnectFailed reports
-naming an acceptor whose answer this relay passed upstream, one report per
-answer (RelayedAcceptors, RelayState::accept_unreachable_joiner). Any node
-can be a first hop; on a gateway it is the common case. Not counted for a
-joiner that is already this node's ring peer. Without it, a joiner behind a NAT
-that drops every peer's hole punch ends with zero ring connections while its
-gateway has room. Admission is ConnectionManager::
-should_accept_unreachable_joiner: no topology filter, but at most 3/4 of
-max_connections (open + pending), 2 per source (IPv4 address or IPv6 /48;
-loopback exempt), max_connections/10 admissions per 10 minutes, blocklist.
-Do not raise the report threshold without evidence that stranded joiners
-produce more reports (the observed case produced about 5 before its gateway
-dropped it), and do not widen this to non-first hops: most joiners fail some
-punches and still connect elsewhere, which the rate and fill bounds absorb.
+EXCEPTION (#6247, #6735): a joiner no acceptor can reach or whose downstream
+relays are all full. The FIRST hop (the joiner is its upstream and it holds a
+transport at the joiner's address) takes the joiner itself, away from the
+target, once the joiner has UNREACHABLE_JOINER_MIN_REPORTS (3) failure reports
+within 10 minutes, counted across the joiner's transactions:
+  - #6247 (`ConnectFailed`): only for ConnectFailed reports naming an acceptor
+    whose answer this relay passed upstream, one report per answer
+    (RelayedAcceptors, RelayState::accept_unreachable_joiner).
+  - #6735 (`Rejected`): at most one report per failed transaction (when all
+    retry hops and normal terminus acceptance are exhausted, right before
+    sending Rejected upstream), only when at least one real (non-synthetic)
+    downstream Rejected arrived, no Response was already relayed in that
+    transaction, the request arrived with non-degenerate routing budgets
+    (`ttl >= max_ttl.min(MIN_REJECTED_FALLBACK_TTL)` where
+    `MIN_REJECTED_FALLBACK_TTL = 5` and `ttl >= 2`, plus
+    `uphill_budget >= MIN_REJECTED_FALLBACK_UPHILL_BUDGET` = 4), and its
+    incoming `visited` bloom filter was sparse
+    (`<= MAX_REJECTED_FALLBACK_VISITED_BITS`, 40 bits: `own` + `gateway` + up
+    to ~8 failed dials; this excludes both crafted dense filters and
+    well-connected peers with `>= 10` connections in `initial_join_procedure`).
+    Note: peers with 1..8 connections still in `initial_join_procedure` below
+    `min_connections` can still reach an unconnected gateway with a sparse
+    filter and cannot be distinguished from 0-connection joiners without an
+    untrusted wire claim.
+Any node can be a first hop; on a gateway it is the common case. Not counted
+for a joiner that is already this node's ring peer (`location_for_peer` skips
+maintenance `acquire_new` / `LatticeProbe` CONNECTs). Both paths share one
+report table (1024 entries max, evicting the oldest entry of the largest
+non-loopback source first with deterministic oldest-timestamp tie-breaking so
+one port-cycling IP cannot evict honest reports) and one admission gate
+(`ConnectionManager::should_accept_first_hop_fallback`, with per-cause counters
+and logs): no topology filter, at most 3/4 of max_connections (open + pending),
+at most 2 per source (IPv4 address or IPv6 /48; loopback exempt) both
+live+pending AND admitted per 10-minute window (so one host cycling disconnects
+cannot exhaust the global rate cap, and a real non-loopback CGNAT burst admits
+at most 2 peers per IPv4 via this path), at most max_connections/10 total
+admissions per 10 minutes (with `RepeatedRejected` capped at `(rate_cap / 2).max(1)`
+so saturation traffic cannot starve `#6247` strict-NAT joiners), and operator
+blocklist. Do not raise the report threshold without evidence that stranded
+joiners produce more reports (the observed #6247 case produced about 5 before
+its gateway dropped it), and do not widen this to non-first hops: most joiners
+fail some punches or rejections and still connect elsewhere, which the rate
+and fill bounds absorb.
 ```
 
 ## Common Patterns

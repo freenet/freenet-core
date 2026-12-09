@@ -35,6 +35,26 @@ pub(crate) fn state_size_bucket(size_bytes: u64) -> usize {
         .unwrap_or(STATE_SIZE_BUCKET_UPPER_BOUNDS.len())
 }
 
+/// Summary of hosting decision telemetry extracted from a `RouterSnapshot` event.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RouterSnapshotHostingDecision {
+    pub contract_count: Option<u64>,
+    pub tier0_contract_count: Option<u64>,
+    pub tier0_count_cap: Option<u64>,
+    pub tier0_count_evictions_total: Option<u64>,
+    pub offer_declined_total: Option<u64>,
+    pub evictions_tier0_total: Option<u64>,
+    pub evictions_tier1_total: Option<u64>,
+    pub evictions_tier2_total: Option<u64>,
+    pub subscribed_evictions_total: Option<u64>,
+    pub shadow_price_disk: Option<f64>,
+    pub shadow_price_mem: Option<f64>,
+    pub shadow_price_cpu: Option<f64>,
+    pub shadow_price_bw: Option<f64>,
+    pub shadow_price_msgs: Option<f64>,
+    pub shadow_price_tier0_count: Option<f64>,
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone)]
 #[cfg_attr(test, derive(arbitrary::Arbitrary))]
 #[non_exhaustive]
@@ -249,6 +269,44 @@ impl EventKind {
                 info.success_events,
                 info.prediction_active,
             )),
+            EventKind::Connect(_)
+            | EventKind::Put(_)
+            | EventKind::Get(_)
+            | EventKind::Subscribe(_)
+            | EventKind::Route(_)
+            | EventKind::Update(_)
+            | EventKind::Transfer(_)
+            | EventKind::Lifecycle(_)
+            | EventKind::Ignored
+            | EventKind::Disconnected { .. }
+            | EventKind::Timeout { .. }
+            | EventKind::TransportSnapshot(_)
+            | EventKind::InterestSync(_)
+            | EventKind::RoutingDecision(_) => None,
+        }
+    }
+
+    /// Extract hosting decision telemetry from a `RouterSnapshot` event for
+    /// simulation tests.
+    pub fn router_snapshot_hosting_decision(&self) -> Option<RouterSnapshotHostingDecision> {
+        match self {
+            EventKind::RouterSnapshot(info) => Some(RouterSnapshotHostingDecision {
+                contract_count: info.hosting_contract_count,
+                tier0_contract_count: info.hosting_tier0_contract_count,
+                tier0_count_cap: info.hosting_tier0_count_cap,
+                tier0_count_evictions_total: info.hosting_tier0_count_evictions_total,
+                offer_declined_total: info.hosting_offer_declined_total,
+                evictions_tier0_total: info.hosting_evictions_tier0_total,
+                evictions_tier1_total: info.hosting_evictions_tier1_total,
+                evictions_tier2_total: info.hosting_evictions_tier2_total,
+                subscribed_evictions_total: info.hosting_subscribed_evictions_total,
+                shadow_price_disk: info.hosting_shadow_price_disk,
+                shadow_price_mem: info.hosting_shadow_price_mem,
+                shadow_price_cpu: info.hosting_shadow_price_cpu,
+                shadow_price_bw: info.hosting_shadow_price_bw,
+                shadow_price_msgs: info.hosting_shadow_price_msgs,
+                shadow_price_tier0_count: info.hosting_shadow_price_tier0_count,
+            }),
             EventKind::Connect(_)
             | EventKind::Put(_)
             | EventKind::Get(_)

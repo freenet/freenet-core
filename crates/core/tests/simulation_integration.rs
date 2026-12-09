@@ -9661,6 +9661,167 @@ fn test_unreachable_joiner_gets_gateway_ring_connection() {
     );
 }
 
+/// #6735: a late zero-connection joiner arriving into a saturated ring where
+/// every non-gateway relay is full must still be admitted by its first hop
+/// (gateway) once its CONNECTs are repeatedly `Rejected`, while the gateway
+/// itself has room below the first-hop fallback fill ceiling (3/4 of
+/// `max_connections`).
+///
+/// Shape: 1 gateway (`max_connections = 12`, fallback ceiling 9) and 7 regular
+/// nodes (`max_connections = 3`, `min_connections = 3`) on loopback (note:
+/// loopback exempts `UNREACHABLE_JOINER_PER_SOURCE = 2`; on a real non-loopback
+/// CGNAT IPv4 address the gateway admits at most 2 peers per source), UDP
+/// gateway joins. `should_accept` stops accepting once
+/// `open + 1 >= max_connections`, so regular peers saturate at 2 connections
+/// (`PEER_MAX_CONNECTIONS - 1`). Nodes 1..=6 start at t = 0 and fill their
+/// caps; node 7 starts at t = 60 s when every early peer is full and the
+/// gateway still has spare slots below its 3/4 fallback ceiling. Without the
+/// #6735 fix, every relay returns `Rejected` and the gateway forwards without
+/// taking the late joiner itself; with the fix, the gateway admits node 7 after
+/// `UNREACHABLE_JOINER_MIN_REPORTS` (3) rejected transactions.
+#[test]
+fn test_late_joiner_in_saturated_ring_gets_gateway_ring_connection() {
+    use freenet::dev_tool::{NodeLabel, ScheduledOperation, SimOperation, register_crdt_contract};
+
+    const SEED: u64 = 0x6735_0000_0001;
+    const NETWORK_NAME: &str = "saturated-late-joiner-gw";
+    const NUM_NODES: usize = 7;
+    const LATE_NODE: usize = 7;
+    const PEER_MAX_CONNECTIONS: usize = 3;
+    const PEER_ACCEPT_CAP: usize = PEER_MAX_CONNECTIONS - 1;
+    const GW_MAX_CONNECTIONS: usize = 12;
+    const LATE_START_DELAY: Duration = Duration::from_secs(60);
+    const LATE_JOIN_BUDGET: Duration = Duration::from_secs(120);
+
+    setup_deterministic_state(SEED);
+    let rt = create_runtime();
+    let mut sim = rt.block_on(async {
+        SimNetwork::new(
+            NETWORK_NAME,
+            1,                    // gateways
+            NUM_NODES,            // nodes
+            7,                    // ring_max_htl
+            3,                    // rnd_if_htl_above
+            PEER_MAX_CONNECTIONS, // max_connections
+            PEER_MAX_CONNECTIONS, // min_connections (early peers actively fill to cap)
+            SEED,
+        )
+        .await
+    });
+    sim.with_gateway_max_connections(GW_MAX_CONNECTIONS);
+    // Match #6735's motivating production shape (unmarked gateways joined over
+    // legacy UDP, as in `joiners_behind_one_address_recover_from_saturation_on_udp_gateway_joins`).
+    sim.with_unmarked_gateways();
+    sim.with_start_backoff(Duration::ZERO);
+    sim.with_controlled_op_interval(Duration::from_secs(5));
+    let late_label = NodeLabel::node(NETWORK_NAME, LATE_NODE);
+    let gw_label = NodeLabel::gateway(NETWORK_NAME, 0);
+    let late_addr = sim.node_address(&late_label).expect("late joiner address");
+    let gw_addr = sim.node_address(&gw_label).expect("gateway address");
+    let early_addrs: Vec<SocketAddr> = (1..LATE_NODE)
+        .map(|i| {
+            sim.node_address(&NodeLabel::node(NETWORK_NAME, i))
+                .expect("early node address")
+        })
+        .collect();
+    sim.with_node_start_delay(late_label.clone(), LATE_START_DELAY);
+    sim.wait_for_join_convergence_before_ops(1.0, LATE_START_DELAY + LATE_JOIN_BUDGET);
+
+    let contract = SimOperation::create_test_contract(0x67);
+    let contract_id = *contract.key().id();
+    register_crdt_contract(contract_id);
+    let operations = vec![
+        ScheduledOperation::new(
+            gw_label.clone(),
+            SimOperation::Put {
+                contract: contract.clone(),
+                state: SimOperation::create_crdt_state(1, 0x67),
+                subscribe: true,
+            },
+        ),
+        ScheduledOperation::new(
+            late_label.clone(),
+            SimOperation::Get {
+                contract_id,
+                return_contract_code: true,
+                subscribe: false,
+            },
+        ),
+    ];
+
+    let result = sim.run_controlled_simulation(
+        SEED,
+        operations,
+        LATE_START_DELAY + LATE_JOIN_BUDGET + Duration::from_secs(90),
+        Duration::from_secs(30),
+    );
+    assert!(
+        result.turmoil_result.is_ok(),
+        "simulation failed: {:?}",
+        result.turmoil_result.err()
+    );
+
+    let count_of = |addr: SocketAddr| {
+        result
+            .topology_snapshots
+            .iter()
+            .find(|snap| snap.peer_addr == addr)
+            .map(|snap| snap.connection_count)
+    };
+    let gw_conns = count_of(gw_addr).expect("gateway topology snapshot");
+    let late_conns = count_of(late_addr).unwrap_or(0);
+    let early_full = early_addrs
+        .iter()
+        .filter(|&&addr| count_of(addr).is_some_and(|n| n >= PEER_ACCEPT_CAP))
+        .count();
+
+    // Non-vacuity premise: every early peer is full at PEER_ACCEPT_CAP
+    // (`should_accept` stops accepting once `open + 1 >= max_connections`),
+    // the gateway has >= 3 peers (so Kleinberg filter / forwarding is active)
+    // while staying within its 3/4 fallback ceiling (9), and convergence did
+    // not finish before the late joiner actually started.
+    assert_eq!(
+        early_full,
+        LATE_NODE - 1,
+        "premise: all early peers must saturate at accept cap {PEER_ACCEPT_CAP} \
+         (full={early_full}/{}; gw_conns={gw_conns}, late_conns={late_conns})",
+        LATE_NODE - 1,
+    );
+    assert!(
+        (3..=GW_MAX_CONNECTIONS * 3 / 4).contains(&gw_conns),
+        "premise: gateway must have >= 3 ring peers and stay within its 3/4 fallback ceiling \
+         (gw_conns={gw_conns}, max={GW_MAX_CONNECTIONS})"
+    );
+    let convergence = result
+        .join_convergence
+        .as_ref()
+        .expect("join convergence recorded");
+    assert!(
+        convergence.waited >= LATE_START_DELAY - Duration::from_secs(5),
+        "premise: late joiner delay must take effect (waited={:?}, expected >= ~{LATE_START_DELAY:?})",
+        convergence.waited,
+    );
+    assert!(
+        convergence.reached && late_conns > 0,
+        "late joiner {late_label} must join within {LATE_JOIN_BUDGET:?} after starting at \
+         {LATE_START_DELAY:?} (reached={}, waited={:?}, late_conns={late_conns}, \
+         gw_conns={gw_conns}, early_full={early_full}/{}) (#6735)",
+        convergence.reached,
+        convergence.waited,
+        LATE_NODE - 1,
+    );
+
+    let key = contract.key();
+    let late_has_state = result
+        .node_storages
+        .get(&late_label)
+        .is_some_and(|s| s.get_stored_state(&key).is_some());
+    assert!(
+        late_has_state,
+        "late joiner {late_label}'s GET must deliver the state through its promoted gateway connection (#6735)"
+    );
+}
+
 // =============================================================================
 // Connection Growth Stall Regression Test (PRs #3408, #3398, #3396, #3380)
 // =============================================================================
@@ -30328,4 +30489,207 @@ fn test_subscribe_under_tight_budget_leaves_no_in_use_unhosted_contract() {
             "{label}: a contract with a downstream subscriber must be in the hosting cache"
         );
     }
+}
+
+/// End-to-end Turmoil simulation of an over-bound node coming down gradually
+/// under the Tier-0 (unsubscribed) hosted-contract count bound.
+///
+/// Seeds `node 1` at startup with 64 unsubscribed (Tier 0) copies plus 8
+/// locally-subscribed copies against a target Tier-0 cap of 40 (`hold_existing =
+/// true`, mirroring an upgrading node restoring >8,192 contracts from storage).
+/// Runs across real 60 s `sweep_get_subscription_cache` maintenance ticks and
+/// real 5-minute `RouterSnapshot` emissions, verifying:
+/// 1. Nothing is shed during the 8-minute `STARTUP_SHRINK_GRACE` while client
+///    subscriptions register.
+/// 2. After the grace, the node steps down gradually across multiple 5-minute
+///    snapshots (~2 contracts per 60 s sweep, no single-sweep bulk cliff),
+///    reporting positive `hosting_shadow_price_tier0_count` while over bound.
+/// 3. The node converges to `tier0_contract_count == 40` and `tier0_count_cap == 40`
+///    while all 8 subscribed contracts remain hosted (`contract_count == 48`,
+///    zero Tier-1/Tier-2 evictions).
+/// 4. Decision telemetry on `RouterSnapshotInfo` reports exact per-axis and
+///    per-tier eviction counts (`tier0_count_evictions_total == 24`,
+///    `evictions_tier0_total == 24`, `evictions_tier1_total == 0`,
+///    `evictions_tier2_total == 0`, `shadow_price_tier0_count == 0.0` once settled).
+#[test_log::test]
+fn test_tier0_count_bound_over_bound_node_comes_down_gradually() {
+    use freenet::dev_tool::{NodeLabel, ScheduledOperation, SimNetwork, SimOperation};
+
+    const SEED: u64 = 0x6736_0001;
+    const NETWORK: &str = "tier0-count-bound-gradual";
+    const TARGET_TIER0_CAP: u64 = 40;
+    const INITIAL_TIER0: usize = 64;
+    const SUBSCRIBED_COUNT: usize = 8;
+
+    setup_deterministic_state(SEED);
+    let rt = create_runtime();
+    let mut sim = rt.block_on(async {
+        SimNetwork::new_with_node_locations(NETWORK, 1, 3, 8, 5, 8, 2, SEED, &[0.50, 0.15, 0.85])
+            .await
+    });
+    sim.with_tier0_count_cap(TARGET_TIER0_CAP, true);
+
+    let target_node = NodeLabel::node(NETWORK, 1);
+    let target_addr = sim
+        .node_address(&target_node)
+        .expect("target node must have an address");
+
+    let mut ops = Vec::with_capacity(INITIAL_TIER0 + SUBSCRIBED_COUNT * 2);
+    for i in 0..INITIAL_TIER0 {
+        let contract = SimOperation::create_test_contract(i as u8);
+        ops.push(ScheduledOperation::new(
+            target_node.clone(),
+            SimOperation::SeedDemandlessCopy {
+                contract,
+                state: vec![1, 2, 3, 4],
+            },
+        ));
+    }
+    let subscribed_contracts: Vec<_> = (0..SUBSCRIBED_COUNT)
+        .map(|i| SimOperation::create_test_contract((200 + i) as u8))
+        .collect();
+    for contract in &subscribed_contracts {
+        ops.push(ScheduledOperation::new(
+            target_node.clone(),
+            SimOperation::SeedHostedContract {
+                contract: contract.clone(),
+                state: vec![5, 6, 7, 8],
+            },
+        ));
+    }
+    for contract in &subscribed_contracts {
+        ops.push(ScheduledOperation::new(
+            target_node.clone(),
+            SimOperation::Subscribe {
+                contract_id: *contract.key().id(),
+            },
+        ));
+    }
+
+    let logs_handle = sim.event_logs_handle();
+    // 28 minutes virtual time: 8 min startup grace + ~12 min gradual shrink
+    // (~2 contracts per 60 s sweep from 64 down to 40) + ~8 min settled tail.
+    let result = sim.run_controlled_simulation(
+        SEED,
+        ops,
+        Duration::from_secs(2400),
+        Duration::from_secs(1680),
+    );
+    assert!(
+        result.turmoil_result.is_ok(),
+        "simulation failed: {:?}",
+        result.turmoil_result.err()
+    );
+
+    let target_snapshots = rt.block_on(async {
+        let logs = logs_handle.lock().await;
+        logs.iter()
+            .filter(|log| log.peer_id.socket_addr() == target_addr)
+            .filter_map(|log| log.kind.router_snapshot_hosting_decision())
+            .collect::<Vec<_>>()
+    });
+
+    assert!(
+        target_snapshots.len() >= 5,
+        "expected >= 5 periodic RouterSnapshot events over 28 min, got {}",
+        target_snapshots.len()
+    );
+
+    // 1. First snapshot (around t=5 min, inside the 8-minute startup grace):
+    //    must still hold the restored set without shedding.
+    let first = target_snapshots.first().unwrap();
+    assert_eq!(
+        first.tier0_count_evictions_total,
+        Some(0),
+        "startup grace must prevent Tier-0 count shedding before minute 8 (first={first:?})"
+    );
+    assert_eq!(
+        first.tier0_contract_count,
+        Some(INITIAL_TIER0 as u64),
+        "all {INITIAL_TIER0} unsubscribed contracts must still be held during grace (first={first:?})"
+    );
+    assert_eq!(
+        first.tier0_count_cap,
+        Some(INITIAL_TIER0 as u64),
+        "installed Tier-0 cap must tighten from 72 to {INITIAL_TIER0} as the 8 subscriptions register during grace (first={first:?})"
+    );
+
+    // 2. Trajectory must come down gradually across multiple 5-minute snapshots
+    //    (not a single-sweep cliff), with positive Tier-0 shadow price while shedding.
+    let intermediate_count = target_snapshots
+        .iter()
+        .filter(|s| {
+            s.tier0_contract_count
+                .is_some_and(|c| c > TARGET_TIER0_CAP && c < INITIAL_TIER0 as u64)
+        })
+        .count();
+    assert!(
+        intermediate_count >= 2,
+        "over-bound node must come down gradually across multiple 5-min snapshots, \
+         not in one sweep (intermediate={intermediate_count}, trajectory={:?})",
+        target_snapshots
+            .iter()
+            .map(|s| (
+                s.tier0_contract_count,
+                s.tier0_count_cap,
+                s.shadow_price_tier0_count
+            ))
+            .collect::<Vec<_>>()
+    );
+    let saw_positive_shadow = target_snapshots
+        .iter()
+        .any(|s| s.shadow_price_tier0_count.is_some_and(|p| p > 0.0));
+    assert!(
+        saw_positive_shadow,
+        "at least one RouterSnapshot during paced shrink must report positive Tier-0 shadow price"
+    );
+    // Monotonic non-increasing Tier-0 count and bounded per-5-min drop.
+    for pair in target_snapshots.windows(2) {
+        let prev = pair[0].tier0_contract_count.unwrap();
+        let next = pair[1].tier0_contract_count.unwrap();
+        assert!(
+            next <= prev,
+            "Tier-0 count should not climb during shrink ({prev} -> {next})"
+        );
+        // At most ~6 sweeps per 5-minute snapshot interval, each shedding ceil(prev/32).
+        let max_5min_drop = 6 * prev.div_ceil(32);
+        assert!(
+            prev - next <= max_5min_drop,
+            "drop between consecutive snapshots ({prev} -> {next}) exceeded paced bound {max_5min_drop}"
+        );
+    }
+
+    // 3. Final settled snapshot & live Ring snapshot: converged to cap=40 with
+    //    all 8 subscribed contracts intact and zero Tier-1/Tier-2 evictions.
+    let last = target_snapshots.last().unwrap();
+    assert_eq!(last.tier0_count_cap, Some(TARGET_TIER0_CAP));
+    assert_eq!(last.tier0_contract_count, Some(TARGET_TIER0_CAP));
+    assert_eq!(
+        last.contract_count,
+        Some(TARGET_TIER0_CAP + SUBSCRIBED_COUNT as u64),
+        "all {SUBSCRIBED_COUNT} subscribed contracts must stay hosted alongside the Tier-0 cap"
+    );
+    let expected_evicted = (INITIAL_TIER0 as u64) - TARGET_TIER0_CAP;
+    assert_eq!(last.tier0_count_evictions_total, Some(expected_evicted));
+    assert_eq!(last.evictions_tier0_total, Some(expected_evicted));
+    assert_eq!(last.evictions_tier1_total, Some(0));
+    assert_eq!(last.evictions_tier2_total, Some(0));
+    assert_eq!(last.subscribed_evictions_total, Some(0));
+    assert_eq!(
+        last.shadow_price_tier0_count,
+        Some(0.0),
+        "settled node at cap with no further overflow must report 0.0 shadow price"
+    );
+    assert!(last.offer_declined_total.is_some());
+
+    let ring_snap = result
+        .node_hosting_snapshot(&target_node)
+        .expect("target node must publish its Ring");
+    assert_eq!(ring_snap.tier0_count_cap, TARGET_TIER0_CAP);
+    assert_eq!(ring_snap.tier0_contract_count, TARGET_TIER0_CAP);
+    assert_eq!(
+        ring_snap.contract_count,
+        TARGET_TIER0_CAP + SUBSCRIBED_COUNT as u64
+    );
+    assert_eq!(ring_snap.evictions_by_tier, [expected_evicted, 0, 0]);
 }

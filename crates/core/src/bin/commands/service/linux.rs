@@ -1463,6 +1463,15 @@ pub fn generate_system_service_file(
 }
 
 /// The user unit with `MemoryMax={memory_max}`.
+///
+/// `Restart=always` relies on the default `RestartMode=normal` (do not set
+/// `RestartMode=` here): every restart starts a new unit run with a fresh
+/// `INVOCATION_ID`, which `rollback::take_running_node_record_at` uses to tell
+/// the stopped process's record from an earlier one (#6700). Measured on
+/// systemd 255 for user and system units; `RestartMode=direct` also gave a
+/// fresh ID there. This note is a Rust comment, not a `#` line in the unit,
+/// because any change to the unit text rewrites every deployed unit on its
+/// next update.
 #[cfg(target_os = "linux")]
 pub(crate) fn generate_user_service_file_with_memory_max(
     binary_path: &Path,
@@ -1760,6 +1769,10 @@ WantedBy=default.target
 }
 
 /// The system unit with `MemoryMax={memory_max}`.
+///
+/// `Restart=always` relies on the default `RestartMode=normal`, as for the
+/// user unit: see the note on [`generate_user_service_file_with_memory_max`]
+/// (#6700).
 #[cfg(target_os = "linux")]
 pub(crate) fn generate_system_service_file_with_memory_max(
     binary_path: &Path,

@@ -3240,6 +3240,26 @@ mod tests {
                 "DISK cap for hosted contracts, not resident memory",
             ),
             (
+                "DESKTOP_DEFAULT_MAX_HOSTING_DISK_BYTES",
+                "DISK cap for hosted contracts on desktop peers, not resident memory",
+            ),
+            (
+                "LEGACY_DEFAULT_MAX_HOSTING_DISK_BYTES",
+                "old persisted DISK-cap default recognised on upgrade, not a budget",
+            ),
+            (
+                "SHRINK_PACE_MIN_STEP_BYTES",
+                "per-sweep step of a paced hosting shrink, on disk, not memory",
+            ),
+            (
+                "SHRINK_PACE_MIN_FREE_DISK_BYTES",
+                "free-DISK threshold below which a hosting shrink is not paced",
+            ),
+            (
+                "WRITE_ADMISSION_HEADROOM_BYTES",
+                "DISK pre-write admission headroom over the hosting disk budget, not memory",
+            ),
+            (
                 "DEFAULT_MAX_TOTAL_SNAPSHOT_BYTES",
                 "on-disk aggregate cap for delegate secret snapshots across all delegates/secrets, not resident memory",
             ),
@@ -3282,6 +3302,14 @@ mod tests {
             (
                 "MIN_COMPACTION_RECLAIM_BYTES",
                 "threshold that decides whether redb compaction is worth running, not a budget",
+            ),
+            (
+                "MIN_COMPACTION_FREE_DISK_BYTES",
+                "minimum free disk headroom required before running redb startup compaction, not memory",
+            ),
+            (
+                "MAX_COMPACTION_FREE_DISK_BYTES",
+                "ceiling on free disk headroom required before running redb startup compaction, not memory",
             ),
             // Test-support harness, not a running node.
             (

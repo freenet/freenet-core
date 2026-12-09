@@ -606,6 +606,31 @@ impl UpdateCommand {
                     // Not a probation crash (clean/voluntary stop, no probation,
                     // or a stale marker): fall through to the normal update flow.
                 }
+                rollback::PostStopOutcome::NotChargedToProbation {
+                    stopped_version,
+                    probation_version,
+                } => {
+                    // #6700: the stopped process is attributed to a version
+                    // an install replaced while it ran, so its crash says
+                    // nothing about the version on probation. Said on stderr
+                    // so the journal shows why the count was left alone.
+                    stderr_line!(
+                        "Freenet: the node that stopped (status {status}) is recorded as \
+                         {stopped_version}, started before {probation_version} was installed; not \
+                         counting this stop against {probation_version}'s post-update probation."
+                    );
+                    tracing::warn!(
+                        stopped_version = %stopped_version,
+                        probation_version = %probation_version,
+                        node_stop_status = %status,
+                        "Crash of a replaced process not charged to probation (#6700)"
+                    );
+                    // Exit exactly as after a recorded crash: no update check
+                    // and no install. Only the count differs from before
+                    // #6700; what this run DOES is unchanged, so a release
+                    // that has not run yet is never replaced from here.
+                    std::process::exit(EXIT_CODE_ALREADY_UP_TO_DATE);
+                }
                 rollback::PostStopOutcome::CrashRecorded { crash_count } => {
                     // Critical brick-safety signal: emit on stderr even under
                     // --quiet (the supervisor routes it to the journal/log).
@@ -6144,6 +6169,51 @@ done
             assert!(
                 !opt_out_refuses(force, supervised, || panic!("{case}: record read")),
                 "{case}"
+            );
+        }
+    }
+
+    /// #6700: a crash not charged to probation must leave the post-stop run
+    /// doing exactly what it did for that crash before #6700 (exit "already up
+    /// to date" after a recorded crash), never fall through to the update
+    /// flow, which could install over a release that has not run yet. The
+    /// region is bounded by the arm's own pattern and the next arm's, and the
+    /// exit must be at statement position on a code line.
+    #[test]
+    fn a_crash_not_charged_to_probation_exits_without_updating() {
+        let src = include_str!("update.rs").replace("\r\n", "\n");
+        let production = src
+            .split_once(concat!("#[cfg(test)]\n", "mod tests {"))
+            .expect("test module")
+            .0;
+        let code: String = production
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let start = code
+            .find("rollback::PostStopOutcome::NotChargedToProbation {")
+            .expect("the NotChargedToProbation arm");
+        assert_eq!(
+            code.matches("rollback::PostStopOutcome::NotChargedToProbation {")
+                .count(),
+            1,
+            "one arm only"
+        );
+        let rest = &code[start..];
+        let end = rest
+            .find("rollback::PostStopOutcome::CrashRecorded {")
+            .expect("the CrashRecorded arm follows");
+        let arm = &rest[..end];
+        assert!(
+            arm.lines()
+                .any(|l| l.trim() == "std::process::exit(EXIT_CODE_ALREADY_UP_TO_DATE);"),
+            "the arm must exit as after a recorded crash:\n{arm}"
+        );
+        for forbidden in [".await", "probe_latest_tag", "replace_binary", "download"] {
+            assert!(
+                !arm.contains(forbidden),
+                "the arm must not reach `{forbidden}`"
             );
         }
     }

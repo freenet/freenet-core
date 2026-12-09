@@ -6,15 +6,17 @@
 //! the OOM valve) with ONE unified multi-resource optimization decision:
 //!
 //! - **Objective**: minimize expected retrievability loss
-//!   `B_i = lambda_i * (1 - P_alt(d_i))` subject to 5 resource constraints:
+//!   `B_i = lambda_i * (1 - P_alt(d_i))` subject to 6 resource constraints:
 //!   disk/state bytes, resident memory overhead, update CPU rate, fan-out
-//!   bandwidth rate, and update message rate.
+//!   bandwidth rate, update message rate, and Tier-0 (unsubscribed) hosted
+//!   contract count.
 //! - **Subscription-first tiering**: unsubscribed contracts (Tier 0) are always
 //!   evicted before downstream-subscribed contracts (Tier 1), which are always
 //!   evicted before locally-subscribed contracts (Tier 2). Passive transit
 //!   `AdmissionPolicy::Offer` can ONLY displace Tier 0 incumbents (never Tier 1
-//!   or Tier 2, fixing `#4735`).
-//! - **Zero slack eviction**: when all 5 resource ceilings are satisfied, all
+//!   or Tier 2, fixing `#4735`). Subscribed copies (Tier 1/2) are never counted
+//!   against the Tier-0 count bound and never evicted by it.
+//! - **Zero slack eviction**: when all 6 resource ceilings are satisfied, all
 //!   shadow prices `p_r = 0.0` and ZERO contracts are evicted.
 //! - **Lagrangian dual**: 8-pass coordinate ascent computes non-negative shadow
 //!   prices `p_r >= 0` across all tight constraints, ranking candidates by
@@ -34,7 +36,10 @@ use tokio::time::Instant;
 use crate::ring::hosting::estimators::READ_RATE_DECAY_PER_SEC;
 
 /// Number of resource constraints managed by the unified hosting decision.
-pub const RESOURCE_AXIS_COUNT: usize = 5;
+pub const RESOURCE_AXIS_COUNT: usize = 6;
+
+/// Number of subscription priority tiers (`Unsubscribed`, `DownstreamSubscribed`, `LocalSubscribed`).
+pub const SUBSCRIPTION_TIER_COUNT: usize = 3;
 
 /// Number of coordinate-ascent passes for Lagrangian dual shadow prices.
 pub const DUAL_SOLVER_PASSES: usize = 8;
@@ -49,7 +54,7 @@ pub const MAX_POST_EVICTION_COST_HISTORY: usize = 1024;
 /// near-key Tier 0 contracts, or blocking zero-cost transit offers.
 pub const TIER0_SOFT_HEADROOM_FLOOR_FRAC: f64 = 0.20;
 
-/// Number of resource axes: disk bytes, resident memory, update CPU, fanout BW, update msgs.
+/// Resource axes: disk bytes, resident memory, update CPU, fanout BW, update msgs, Tier-0 count.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(usize)]
 pub enum ResourceAxis {
@@ -63,16 +68,21 @@ pub enum ResourceAxis {
     FanoutBandwidthBytesPerSec = 3,
     /// Sustained broadcast update message rate (messages / sec).
     UpdateMsgRatePerSec = 4,
+    /// Hard bound on the number of unsubscribed (Tier 0) hosted contracts,
+    /// derived from protocol digest/advertisement limits. Subscribed (Tier 1/2)
+    /// copies are never counted against this axis and never evicted by it.
+    Tier0ContractCount = 5,
 }
 
 impl ResourceAxis {
-    /// All 5 resource axes in index order.
+    /// All 6 resource axes in index order.
     pub const ALL: [Self; RESOURCE_AXIS_COUNT] = [
         Self::DiskBytes,
         Self::ResidentMemBytes,
         Self::UpdateCpuMicrosPerSec,
         Self::FanoutBandwidthBytesPerSec,
         Self::UpdateMsgRatePerSec,
+        Self::Tier0ContractCount,
     ];
 
     /// Numeric index into `[f64; RESOURCE_AXIS_COUNT]`.
@@ -81,16 +91,35 @@ impl ResourceAxis {
         self as usize
     }
 
-    /// Whether this axis is a hard physical storage/memory capacity ceiling
-    /// (`DiskBytes`, `ResidentMemBytes`) where subscribed (Tier 1/2) items can
-    /// be shed as a last resort to prevent OOM or disk exhaustion. Soft ongoing
-    /// cost-rate axes (`UpdateCpuMicrosPerSec`, `FanoutBandwidthBytesPerSec`,
-    /// `UpdateMsgRatePerSec`) only shed Tier 0 (unsubscribed) contracts so
-    /// active local or downstream subscriptions are never dropped by an
-    /// update-rate ceiling.
+    /// Whether this axis is a hard ceiling (`DiskBytes`, `ResidentMemBytes`,
+    /// `Tier0ContractCount`) without the 20% soft-axis Tier-0 headroom floor.
+    /// Soft ongoing cost-rate axes (`UpdateCpuMicrosPerSec`,
+    /// `FanoutBandwidthBytesPerSec`, `UpdateMsgRatePerSec`) reserve
+    /// [`TIER0_SOFT_HEADROOM_FLOOR_FRAC`] for Tier 0 when subscribed contracts
+    /// saturate the soft ceiling.
     #[inline]
     pub const fn is_hard_capacity(self) -> bool {
+        matches!(
+            self,
+            Self::DiskBytes | Self::ResidentMemBytes | Self::Tier0ContractCount
+        )
+    }
+
+    /// Whether overflow on this axis may evict subscribed (Tier 1/2) contracts
+    /// as a last resort (`DiskBytes` and `ResidentMemBytes` only). Both the
+    /// soft ongoing cost-rate axes and the Tier-0 count bound shed only
+    /// unsubscribed (Tier 0) contracts.
+    #[inline]
+    pub const fn can_evict_subscribed(self) -> bool {
         matches!(self, Self::DiskBytes | Self::ResidentMemBytes)
+    }
+
+    /// Whether subscribed (Tier 1/2) contracts consume capacity on this axis.
+    /// False for `Tier0ContractCount`, which bounds unsubscribed contracts
+    /// independently of how many contracts have active subscriptions.
+    #[inline]
+    pub const fn counts_subscribed(self) -> bool {
+        !matches!(self, Self::Tier0ContractCount)
     }
 
     /// Stable label for telemetry and logs.
@@ -102,11 +131,12 @@ impl ResourceAxis {
             Self::UpdateCpuMicrosPerSec => "update_cpu_us_s",
             Self::FanoutBandwidthBytesPerSec => "fanout_bw_bytes_s",
             Self::UpdateMsgRatePerSec => "update_msgs_s",
+            Self::Tier0ContractCount => "tier0_contract_count",
         }
     }
 }
 
-/// 5-axis resource usage or capacity vector.
+/// 6-axis resource usage or capacity vector.
 pub type ResourceVec = [f64; RESOURCE_AXIS_COUNT];
 
 /// Subscription priority tier (higher tier is strictly more protected).
@@ -121,6 +151,13 @@ pub enum SubscriptionTier {
 }
 
 impl SubscriptionTier {
+    /// All 3 tiers in ascending protection order.
+    pub const ALL: [Self; SUBSCRIPTION_TIER_COUNT] = [
+        Self::Unsubscribed,
+        Self::DownstreamSubscribed,
+        Self::LocalSubscribed,
+    ];
+
     /// Classify a contract from `(local_subs, downstream_subs)`.
     #[inline]
     pub const fn from_counts(local_subs: usize, downstream_subs: usize) -> Self {
@@ -130,6 +167,22 @@ impl SubscriptionTier {
             Self::DownstreamSubscribed
         } else {
             Self::Unsubscribed
+        }
+    }
+
+    /// Numeric index into `[u64; SUBSCRIPTION_TIER_COUNT]`.
+    #[inline]
+    pub const fn index(self) -> usize {
+        self as usize
+    }
+
+    /// Stable label for telemetry and logs.
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Unsubscribed => "unsubscribed",
+            Self::DownstreamSubscribed => "downstream_subscribed",
+            Self::LocalSubscribed => "local_subscribed",
         }
     }
 }
@@ -148,7 +201,7 @@ pub struct DecisionItem {
     pub downstream_sub_count: usize,
     /// Expected retrievability loss if evicted (`lambda_i * (1 - P_alt(d_i))`).
     pub benefit: f64,
-    /// 5-axis resource cost vector `C_{i,r}`.
+    /// 6-axis resource cost vector `C_{i,r}`.
     pub costs: ResourceVec,
     /// Whether this item is protected by the op-scoped backstop (currently
     /// being admitted/served in the triggering operation).
@@ -180,12 +233,24 @@ pub fn sanitize_resource_vec(v: ResourceVec) -> ResourceVec {
     out
 }
 
+/// Effective cost of `item` on `axis`: `0.0` for subscribed items on axes that
+/// never count subscribed copies (`Tier0ContractCount`), sanitized non-negative
+/// otherwise.
+#[inline]
+fn effective_cost(axis: ResourceAxis, item: &DecisionItem) -> f64 {
+    if !axis.counts_subscribed() && item.tier != SubscriptionTier::Unsubscribed {
+        return 0.0;
+    }
+    let c = item.costs[axis.index()];
+    if c.is_finite() && c > 0.0 { c } else { 0.0 }
+}
+
 /// Compute aggregate resource usage across `items`.
 pub fn total_usage(items: &[DecisionItem]) -> ResourceVec {
     let mut sum = [0.0; RESOURCE_AXIS_COUNT];
     for item in items {
-        for (slot, &cost) in sum.iter_mut().zip(&item.costs) {
-            *slot += cost.max(0.0);
+        for axis in ResourceAxis::ALL {
+            sum[axis.index()] += effective_cost(axis, item);
         }
     }
     sum
@@ -194,14 +259,16 @@ pub fn total_usage(items: &[DecisionItem]) -> ResourceVec {
 /// Effective capacity available to Tier 0 (unsubscribed) contracts on `axis`
 /// after accounting for `pinned_usage` (Tier 1/2 + protected items).
 ///
-/// For hard physical ceilings (`DiskBytes`, `ResidentMemBytes`), pinned usage
-/// consumes real storage/memory directly (`(cap - pinned_usage).max(0.0)`).
-/// For soft ongoing cost-rate ceilings (`UpdateCpuMicrosPerSec`,
-/// `FanoutBandwidthBytesPerSec`, `UpdateMsgRatePerSec`), Tier 1/2 contracts are
-/// exempt from soft eviction, so Tier 0 retains at least
-/// `TIER0_SOFT_HEADROOM_FLOOR_FRAC * cap` of headroom. That way a busy
-/// subscribed River room cannot collapse Tier 0's soft budget to zero and wipe
-/// unrelated low-rate Tier 0 contracts.
+/// For hard capacity ceilings (`DiskBytes`, `ResidentMemBytes`,
+/// `Tier0ContractCount`), pinned usage consumes real storage/memory/slots
+/// directly (`(cap - pinned_usage).max(0.0)`), with `Tier0ContractCount`
+/// counting only protected Tier-0 items because subscribed items have
+/// `effective_cost == 0.0`. For soft ongoing cost-rate ceilings
+/// (`UpdateCpuMicrosPerSec`, `FanoutBandwidthBytesPerSec`,
+/// `UpdateMsgRatePerSec`), Tier 1/2 contracts are exempt from soft eviction,
+/// so Tier 0 retains at least `TIER0_SOFT_HEADROOM_FLOOR_FRAC * cap` of
+/// headroom. That way a busy subscribed River room cannot collapse Tier 0's
+/// soft budget to zero and wipe unrelated low-rate Tier 0 contracts.
 #[inline]
 pub fn tier0_axis_capacity(axis: ResourceAxis, cap: f64, pinned_usage: f64) -> f64 {
     if !cap.is_finite() || cap < 0.0 {
@@ -248,16 +315,18 @@ pub fn solve_dual_prices(items: &[DecisionItem], capacities: &ResourceVec) -> Re
 
     for _pass in 0..DUAL_SOLVER_PASSES {
         let mut changed = false;
-        for (r, &cap) in capacities.iter().enumerate() {
-            if !cap.is_finite() || cap < 0.0 {
+        for axis in ResourceAxis::ALL {
+            let r = axis.index();
+            let cap = capacities[r];
+            if !cap.is_finite() || cap < 0.0 || usage[r] <= cap {
                 prices[r] = 0.0;
                 continue;
             }
             ratios.clear();
             let mut protected_use = 0.0;
             for item in items {
-                let c_r = item.costs[r];
-                if !c_r.is_finite() || c_r <= 0.0 {
+                let c_r = effective_cost(axis, item);
+                if c_r <= 0.0 {
                     continue;
                 }
                 if item.protected {
@@ -265,8 +334,11 @@ pub fn solve_dual_prices(items: &[DecisionItem], capacities: &ResourceVec) -> Re
                     continue;
                 }
                 let mut other_cost = 0.0;
-                for (k, (&price_k, &cost_k)) in prices.iter().zip(&item.costs).enumerate() {
-                    if k != r && price_k > 0.0 && cost_k.is_finite() && cost_k > 0.0 {
+                for other_axis in ResourceAxis::ALL {
+                    let k = other_axis.index();
+                    let price_k = prices[k];
+                    let cost_k = effective_cost(other_axis, item);
+                    if k != r && price_k > 0.0 && cost_k > 0.0 {
                         let term = price_k * cost_k;
                         if term.is_finite() {
                             other_cost += term;
@@ -313,6 +385,31 @@ pub fn solve_dual_prices(items: &[DecisionItem], capacities: &ResourceVec) -> Re
     prices
 }
 
+/// Net score `B_i - sum_r p_r * effective_cost(r, item)` for an item under
+/// shadow prices `p`, ensuring axes that never count subscribed copies
+/// (`Tier0ContractCount`) contribute `0.0` for Tier 1/2 items even if a direct
+/// caller populated a non-zero raw cost.
+#[inline]
+fn item_effective_net_score(item: &DecisionItem, prices: &ResourceVec) -> f64 {
+    let b = if item.benefit.is_finite() {
+        item.benefit
+    } else {
+        0.0
+    };
+    let mut penalty = 0.0;
+    for axis in ResourceAxis::ALL {
+        let price = prices[axis.index()];
+        let cost = effective_cost(axis, item);
+        if price.is_finite() && price > 0.0 && cost > 0.0 {
+            let term = price * cost;
+            if term.is_finite() {
+                penalty += term;
+            }
+        }
+    }
+    b - penalty
+}
+
 /// Net score `B_i - sum_r p_r * C_{i,r}` for an item under shadow prices `p`.
 /// Skips zero factors so `0.0 * inf` can never form `NaN`.
 #[inline]
@@ -342,9 +439,10 @@ pub fn item_net_score(benefit: f64, costs: &ResourceVec, prices: &ResourceVec) -
 ///    `(tier, local_sub_count, downstream_sub_count, score_i, tiebreak_recency_seq, key_bytes)`
 ///    order so Tier 0 (unsubscribed) is always exhausted before Tier 1
 ///    (downstream-subscribed), and Tier 1 before Tier 2 (locally-subscribed).
-/// 4. **Soft-axis protection for subscribed contracts**: Tier 1/2 contracts are
-///    only evicted as a last resort on hard capacity axes (`DiskBytes`,
-///    `ResidentMemBytes`), never solely for soft ongoing cost-rate axes.
+/// 4. **Soft-axis and Tier-0-count protection for subscribed contracts**:
+///    Tier 1/2 contracts are only evicted as a last resort on hard physical
+///    capacity axes (`DiskBytes`, `ResidentMemBytes`), never for soft ongoing
+///    cost-rate axes or `Tier0ContractCount`.
 /// 5. **Targeted shedding**: only evicts an item if it actually relieves at
 ///    least one currently overloaded axis it is permitted to relieve.
 pub fn plan_evictions(items: &[DecisionItem], capacities: &ResourceVec) -> EvictionPlan {
@@ -353,12 +451,12 @@ pub fn plan_evictions(items: &[DecisionItem], capacities: &ResourceVec) -> Evict
     let mut pinned_use = [0.0; RESOURCE_AXIS_COUNT];
     for item in items {
         if item.tier == SubscriptionTier::Unsubscribed && !item.protected {
-            for (slot, &cost) in tier0_use.iter_mut().zip(&item.costs) {
-                *slot += cost.max(0.0);
+            for axis in ResourceAxis::ALL {
+                tier0_use[axis.index()] += effective_cost(axis, item);
             }
         } else {
-            for (slot, &cost) in pinned_use.iter_mut().zip(&item.costs) {
-                *slot += cost.max(0.0);
+            for axis in ResourceAxis::ALL {
+                pinned_use[axis.index()] += effective_cost(axis, item);
             }
         }
     }
@@ -369,23 +467,23 @@ pub fn plan_evictions(items: &[DecisionItem], capacities: &ResourceVec) -> Evict
         tier0_caps[r] = tier0_axis_capacity(axis, capacities[r], pinned_use[r]);
     }
 
-    let any_hard_over = ResourceAxis::ALL.iter().any(|axis| {
-        if !axis.is_hard_capacity() {
+    let any_hard_physical_over = ResourceAxis::ALL.iter().any(|axis| {
+        if !axis.can_evict_subscribed() {
             return false;
         }
         let r = axis.index();
         let cap = capacities[r];
         cap.is_finite() && cap >= 0.0 && total_use[r] > cap
     });
-    let any_soft_tier0_over = ResourceAxis::ALL.iter().any(|axis| {
-        if axis.is_hard_capacity() {
+    let any_tier0_only_over = ResourceAxis::ALL.iter().any(|axis| {
+        if axis.can_evict_subscribed() {
             return false;
         }
         let r = axis.index();
         let cap = tier0_caps[r];
         cap.is_finite() && cap >= 0.0 && tier0_use[r] > cap
     });
-    if !any_hard_over && !any_soft_tier0_over {
+    if !any_hard_physical_over && !any_tier0_only_over {
         return EvictionPlan::default();
     }
 
@@ -395,7 +493,7 @@ pub fn plan_evictions(items: &[DecisionItem], capacities: &ResourceVec) -> Evict
         .cloned()
         .collect();
     let tier0_can_resolve_hard = ResourceAxis::ALL.iter().all(|axis| {
-        if !axis.is_hard_capacity() {
+        if !axis.can_evict_subscribed() {
             return true;
         }
         let r = axis.index();
@@ -408,10 +506,10 @@ pub fn plan_evictions(items: &[DecisionItem], capacities: &ResourceVec) -> Evict
         // Hard-capacity overflow involving subscribed Tier 1/2 items: price ONLY
         // the hard physical axes over the non-Tier-0 items (Tier 0 items are
         // shed unconditionally before Tier 1/2, and Tier 1/2 are exempt from
-        // soft ongoing cost axes).
+        // soft ongoing cost axes and the Tier-0 count bound).
         let mut hard_only_caps = [f64::INFINITY; RESOURCE_AXIS_COUNT];
         for axis in ResourceAxis::ALL {
-            if axis.is_hard_capacity() {
+            if axis.can_evict_subscribed() {
                 hard_only_caps[axis.index()] = capacities[axis.index()];
             }
         }
@@ -433,8 +531,8 @@ pub fn plan_evictions(items: &[DecisionItem], capacities: &ResourceVec) -> Evict
     ranked.sort_by(|&a_idx, &b_idx| {
         let a = &items[a_idx];
         let b = &items[b_idx];
-        let score_a = item_net_score(a.benefit, &a.costs, &shadow_prices);
-        let score_b = item_net_score(b.benefit, &b.costs, &shadow_prices);
+        let score_a = item_effective_net_score(a, &shadow_prices);
+        let score_b = item_effective_net_score(b, &shadow_prices);
         a.tier
             .cmp(&b.tier)
             .then_with(|| a.local_sub_count.cmp(&b.local_sub_count))
@@ -452,11 +550,11 @@ pub fn plan_evictions(items: &[DecisionItem], capacities: &ResourceVec) -> Evict
         let mut dom: Option<(ResourceAxis, f64)> = None;
         for axis in ResourceAxis::ALL {
             let r = axis.index();
-            let cost = item.costs[r].max(0.0);
+            let cost = effective_cost(axis, item);
             if cost <= 0.0 {
                 continue;
             }
-            if axis.is_hard_capacity() {
+            if axis.can_evict_subscribed() {
                 let cap = capacities[r];
                 if cap.is_finite() && cap >= 0.0 && total_use[r] > cap {
                     let ratio = (total_use[r] - cap) / cap.max(1.0);
@@ -467,7 +565,13 @@ pub fn plan_evictions(items: &[DecisionItem], capacities: &ResourceVec) -> Evict
             } else if !is_subscribed {
                 let cap = tier0_caps[r];
                 if cap.is_finite() && cap >= 0.0 && tier0_use[r] > cap {
-                    let ratio = (tier0_use[r] - cap) / cap.max(1.0);
+                    // Normalize excess against the axis's real capacity
+                    // `capacities[r]` (matching the hard physical branch above),
+                    // so pinned/protected usage reducing `tier0_caps[r]` does not
+                    // inflate `Tier0ContractCount` or soft-axis overload ratios
+                    // above a simultaneously tied physical ceiling (e.g. the
+                    // 64 MiB resident-memory floor == 8,192 * 8 KiB).
+                    let ratio = (tier0_use[r] - cap) / capacities[r].max(1.0);
                     if dom.is_none_or(|(_, best)| ratio > best) {
                         dom = Some((axis, ratio));
                     }
@@ -477,12 +581,12 @@ pub fn plan_evictions(items: &[DecisionItem], capacities: &ResourceVec) -> Evict
         let Some((dom_axis, _)) = dom else {
             continue;
         };
-        for (used, &cost) in total_use.iter_mut().zip(&item.costs) {
-            *used = (*used - cost.max(0.0)).max(0.0);
-        }
-        if !is_subscribed {
-            for (used, &cost) in tier0_use.iter_mut().zip(&item.costs) {
-                *used = (*used - cost.max(0.0)).max(0.0);
+        for axis in ResourceAxis::ALL {
+            let r = axis.index();
+            let cost = effective_cost(axis, item);
+            total_use[r] = (total_use[r] - cost).max(0.0);
+            if !is_subscribed {
+                tier0_use[r] = (tier0_use[r] - cost).max(0.0);
             }
         }
         victims.push((item.key, dom_axis));
@@ -531,12 +635,12 @@ pub fn evaluate_offer(
     let mut tier0_usage = [0.0; RESOURCE_AXIS_COUNT];
     for item in incumbents {
         if item.tier != SubscriptionTier::Unsubscribed || item.protected {
-            for (slot, &cost) in pinned_usage.iter_mut().zip(&item.costs) {
-                *slot += cost.max(0.0);
+            for axis in ResourceAxis::ALL {
+                pinned_usage[axis.index()] += effective_cost(axis, item);
             }
         } else {
-            for (slot, &cost) in tier0_usage.iter_mut().zip(&item.costs) {
-                *slot += cost.max(0.0);
+            for axis in ResourceAxis::ALL {
+                tier0_usage[axis.index()] += effective_cost(axis, item);
             }
         }
     }
@@ -614,11 +718,11 @@ pub fn evaluate_offer(
     let mut rem_usage = projected_tier0;
     let mut weaker: Vec<&DecisionItem> = tier0_plus[..tier0_plus.len() - 1]
         .iter()
-        .filter(|i| item_net_score(i.benefit, &i.costs, &prices) < cand_score)
+        .filter(|i| item_effective_net_score(i, &prices) < cand_score)
         .collect();
     weaker.sort_by(|a, b| {
-        let sa = item_net_score(a.benefit, &a.costs, &prices);
-        let sb = item_net_score(b.benefit, &b.costs, &prices);
+        let sa = item_effective_net_score(a, &prices);
+        let sb = item_effective_net_score(b, &prices);
         sa.total_cmp(&sb)
             .then_with(|| a.tiebreak_recency_seq.cmp(&b.tiebreak_recency_seq))
             .then_with(|| a.key.as_bytes().cmp(b.key.as_bytes()))
@@ -627,8 +731,9 @@ pub fn evaluate_offer(
         if offer_fits(&rem_usage) {
             return true;
         }
-        for (rem, &cost) in rem_usage.iter_mut().zip(&victim.costs) {
-            *rem = (*rem - cost.max(0.0)).max(0.0);
+        for axis in ResourceAxis::ALL {
+            let r = axis.index();
+            rem_usage[r] = (rem_usage[r] - effective_cost(axis, victim)).max(0.0);
         }
     }
     offer_fits(&rem_usage)
@@ -768,11 +873,16 @@ mod tests {
         )
     }
 
-    fn item(id: u8, tier: SubscriptionTier, benefit: f64, costs: ResourceVec) -> DecisionItem {
+    fn item(id: u8, tier: SubscriptionTier, benefit: f64, costs5: [f64; 5]) -> DecisionItem {
         let (local_sub_count, downstream_sub_count) = match tier {
             SubscriptionTier::Unsubscribed => (0, 0),
             SubscriptionTier::DownstreamSubscribed => (0, 1),
             SubscriptionTier::LocalSubscribed => (1, 0),
+        };
+        let tier0_count = if tier == SubscriptionTier::Unsubscribed {
+            1.0
+        } else {
+            0.0
         };
         DecisionItem {
             key: key(id),
@@ -780,15 +890,26 @@ mod tests {
             local_sub_count,
             downstream_sub_count,
             benefit,
-            costs,
+            costs: [
+                costs5[0],
+                costs5[1],
+                costs5[2],
+                costs5[3],
+                costs5[4],
+                tier0_count,
+            ],
             protected: false,
             tiebreak_recency_seq: 0,
         }
     }
 
+    fn caps5(c: [f64; 5]) -> ResourceVec {
+        [c[0], c[1], c[2], c[3], c[4], f64::INFINITY]
+    }
+
     #[test]
     fn zero_slack_evictions_when_all_capacities_have_headroom() {
-        let caps = [1000.0, 1000.0, 1000.0, 1000.0, 1000.0];
+        let caps = caps5([1000.0, 1000.0, 1000.0, 1000.0, 1000.0]);
         let items = vec![
             item(
                 1,
@@ -810,7 +931,7 @@ mod tests {
 
     #[test]
     fn subscription_tier_ordering_protects_subscribed_over_high_benefit_unsubscribed() {
-        let caps = [100.0, 1000.0, 1000.0, 1000.0, 1000.0];
+        let caps = caps5([100.0, 1000.0, 1000.0, 1000.0, 1000.0]);
         let items = vec![
             item(
                 1,
@@ -840,7 +961,7 @@ mod tests {
     #[test]
     fn dual_prices_prefer_evicting_low_value_per_cpu_storm_over_quiet_valuable_contracts() {
         // CPU ceiling is 100 us/s; disk has huge slack.
-        let caps = [100_000.0, 100_000.0, 100.0, 100_000.0, 100_000.0];
+        let caps = caps5([100_000.0, 100_000.0, 100.0, 100_000.0, 100_000.0]);
         let items = vec![
             // Quiet contract with modest benefit and 10 us/s CPU.
             item(
@@ -878,7 +999,7 @@ mod tests {
 
     #[test]
     fn evaluate_offer_never_displaces_subscribed_or_higher_value_unsubscribed() {
-        let caps = [100.0, 1000.0, 1000.0, 1000.0, 1000.0];
+        let caps = caps5([100.0, 1000.0, 1000.0, 1000.0, 1000.0]);
 
         // Subscribed incumbent fills disk: even a high-benefit offer declines.
         let sub_only = vec![item(
@@ -955,7 +1076,7 @@ mod tests {
 
     #[test]
     fn soft_cost_axes_never_evict_subscribed_items_while_hard_axes_do_as_last_resort() {
-        let caps = [100.0, 1000.0, 100.0, 1000.0, 25.0];
+        let caps = caps5([100.0, 1000.0, 100.0, 1000.0, 25.0]);
         let subscribed_busy = item(
             1,
             SubscriptionTier::DownstreamSubscribed,
@@ -993,7 +1114,7 @@ mod tests {
     fn soft_axis_saturation_by_subscribed_allows_zero_cost_offers_and_protects_quiet_tier0() {
         // Gateway/desktop scenario: a busy subscribed River room emits 40 msgs/s
         // (> 25 msgs/s ceiling). Tier 0 retains a 20% headroom floor (5 msgs/s).
-        let caps = [1000.0, 1000.0, 250_000.0, 10_000_000.0, 25.0];
+        let caps = caps5([1000.0, 1000.0, 250_000.0, 10_000_000.0, 25.0]);
         let busy_sub = item(
             1,
             SubscriptionTier::DownstreamSubscribed,
@@ -1061,7 +1182,7 @@ mod tests {
         // - disk_hog: low benefit/disk (1.0 / 90)
         // - cpu_hog: low benefit/cpu (1.0 / 90)
         // - balanced: high benefit (20.0), fits within both caps (50 disk, 50 cpu)
-        let caps = [100.0, 1000.0, 100.0, 1000.0, 1000.0];
+        let caps = caps5([100.0, 1000.0, 100.0, 1000.0, 1000.0]);
         let disk_hog = item(
             1,
             SubscriptionTier::Unsubscribed,
@@ -1094,7 +1215,7 @@ mod tests {
 
     #[test]
     fn local_subscribed_outranks_downstream_and_prevents_sybil_inversion() {
-        let caps = [100.0, 1000.0, 1000.0, 1000.0, 1000.0];
+        let caps = caps5([100.0, 1000.0, 1000.0, 1000.0, 1000.0]);
         // Tier 2 with 2 local subs vs Tier 2 with 1 local + 50 downstream subs:
         // local_sub_count strictly outranks downstream_sub_count.
         let mut two_local = item(
@@ -1138,7 +1259,7 @@ mod tests {
 
     #[test]
     fn solve_dual_prices_handles_zero_cap_zero_benefit_and_subnormal_costs_without_nan() {
-        let caps = [0.0, 1000.0, 100.0, 1000.0, 1000.0];
+        let caps = caps5([0.0, 1000.0, 100.0, 1000.0, 1000.0]);
         let subnormal = item(
             1,
             SubscriptionTier::Unsubscribed,
@@ -1164,7 +1285,7 @@ mod tests {
 
     #[test]
     fn evaluate_offer_declines_equal_score_ties_and_sanitizes_non_finite_costs() {
-        let caps = [100.0, 1000.0, 1000.0, 1000.0, 1000.0];
+        let caps = caps5([100.0, 1000.0, 1000.0, 1000.0, 1000.0]);
         let incumbent = item(
             1,
             SubscriptionTier::Unsubscribed,
@@ -1233,7 +1354,7 @@ mod tests {
 
     #[test]
     fn hard_overflow_among_subscribed_items_is_not_distorted_by_soft_cost_axes() {
-        let caps = [100.0, 1000.0, 250_000.0, 10_000_000.0, 25.0];
+        let caps = caps5([100.0, 1000.0, 250_000.0, 10_000_000.0, 25.0]);
         // Both items are Tier 1 (DownstreamSubscribed) and together exceed Disk (10 + 95 > 100).
         // `high_val_busy` has huge benefit (100), tiny Disk (10), and high soft msg rate (40 > 25).
         // `low_val_big` has tiny benefit (1), huge Disk (95), and 0 msg rate.
@@ -1266,7 +1387,7 @@ mod tests {
 
     #[test]
     fn hard_overflow_among_subscribed_items_is_not_distorted_by_tier0_memory_usage() {
-        let caps = [100.0, 100.0, f64::INFINITY, f64::INFINITY, f64::INFINITY];
+        let caps = caps5([100.0, 100.0, f64::INFINITY, f64::INFINITY, f64::INFINITY]);
         // Tier 0 uses huge ResidentMem (1000 > 100), while the two Tier 1 items
         // fit ResidentMem (5 + 50 = 55 <= 100) and only overflow Disk (60 + 50 = 110 > 100).
         // Because Tier 0 is shed unconditionally before Tier 1, its memory usage must
@@ -1304,5 +1425,447 @@ mod tests {
             "among Tier 1 items under Disk-only overflow, lower benefit/Disk (key 2) must be shed"
         );
         assert_eq!(plan.victims[1].1, ResourceAxis::DiskBytes);
+    }
+
+    #[test]
+    fn tier0_count_bound_sheds_lowest_value_unsubscribed_and_never_counts_subscribed() {
+        let caps = [1e9, 1e9, 1e9, 1e9, 1e9, 2.0];
+        // Four subscribed items (even with explicit 1.0 in slot 5) must NOT count
+        // toward the Tier-0 cap of 2 and must NEVER be evicted by it.
+        let mut sub_local_1 = item(
+            1,
+            SubscriptionTier::LocalSubscribed,
+            0.001,
+            [10.0, 10.0, 0.0, 0.0, 0.0],
+        );
+        sub_local_1.costs[ResourceAxis::Tier0ContractCount.index()] = 1.0;
+        let mut sub_local_2 = item(
+            2,
+            SubscriptionTier::LocalSubscribed,
+            0.001,
+            [10.0, 10.0, 0.0, 0.0, 0.0],
+        );
+        sub_local_2.costs[ResourceAxis::Tier0ContractCount.index()] = 1.0;
+        let mut sub_down_1 = item(
+            3,
+            SubscriptionTier::DownstreamSubscribed,
+            0.001,
+            [10.0, 10.0, 0.0, 0.0, 0.0],
+        );
+        sub_down_1.costs[ResourceAxis::Tier0ContractCount.index()] = 1.0;
+        let mut sub_down_2 = item(
+            4,
+            SubscriptionTier::DownstreamSubscribed,
+            0.001,
+            [10.0, 10.0, 0.0, 0.0, 0.0],
+        );
+        sub_down_2.costs[ResourceAxis::Tier0ContractCount.index()] = 1.0;
+
+        // Two Tier-0 items fit exactly within cap 2: zero evictions, zero shadow prices.
+        let t0_hi = item(
+            10,
+            SubscriptionTier::Unsubscribed,
+            20.0,
+            [10.0, 10.0, 0.0, 0.0, 0.0],
+        );
+        let t0_mid = item(
+            11,
+            SubscriptionTier::Unsubscribed,
+            10.0,
+            [10.0, 10.0, 0.0, 0.0, 0.0],
+        );
+        let under = plan_evictions(
+            &[
+                sub_local_1.clone(),
+                sub_local_2.clone(),
+                sub_down_1.clone(),
+                sub_down_2.clone(),
+                t0_hi.clone(),
+                t0_mid.clone(),
+            ],
+            &caps,
+        );
+        assert!(
+            under.victims.is_empty(),
+            "subscribed items must not count toward Tier-0 cap"
+        );
+        assert_eq!(under.shadow_prices, [0.0; RESOURCE_AXIS_COUNT]);
+
+        // Adding two lower-value Tier-0 items (4 Tier-0 > cap 2) sheds only the two lowest-value Tier-0 items.
+        let t0_low = item(
+            12,
+            SubscriptionTier::Unsubscribed,
+            1.0,
+            [10.0, 10.0, 0.0, 0.0, 0.0],
+        );
+        let t0_med_low = item(
+            13,
+            SubscriptionTier::Unsubscribed,
+            5.0,
+            [10.0, 10.0, 0.0, 0.0, 0.0],
+        );
+        let over = plan_evictions(
+            &[
+                sub_local_1,
+                sub_local_2,
+                sub_down_1,
+                sub_down_2,
+                t0_hi,
+                t0_mid,
+                t0_low,
+                t0_med_low,
+            ],
+            &caps,
+        );
+        assert_eq!(over.victims.len(), 2);
+        assert_eq!(over.victims[0], (key(12), ResourceAxis::Tier0ContractCount));
+        assert_eq!(over.victims[1], (key(13), ResourceAxis::Tier0ContractCount));
+        assert!(over.shadow_prices[ResourceAxis::Tier0ContractCount.index()] > 0.0);
+        assert_eq!(over.shadow_prices[ResourceAxis::DiskBytes.index()], 0.0);
+    }
+
+    #[test]
+    fn tier0_count_bound_protected_tier0_counts_and_offers_compete_against_tier0_only() {
+        let caps = [1e9, 1e9, 1e9, 1e9, 1e9, 2.0];
+        let sub_1 = item(
+            1,
+            SubscriptionTier::LocalSubscribed,
+            0.001,
+            [10.0, 10.0, 0.0, 0.0, 0.0],
+        );
+        let sub_2 = item(
+            2,
+            SubscriptionTier::DownstreamSubscribed,
+            0.001,
+            [10.0, 10.0, 0.0, 0.0, 0.0],
+        );
+        let sub_3 = item(
+            3,
+            SubscriptionTier::LocalSubscribed,
+            0.001,
+            [10.0, 10.0, 0.0, 0.0, 0.0],
+        );
+        let t0_a = item(
+            10,
+            SubscriptionTier::Unsubscribed,
+            10.0,
+            [10.0, 10.0, 0.0, 0.0, 0.0],
+        );
+        let t0_b = item(
+            11,
+            SubscriptionTier::Unsubscribed,
+            20.0,
+            [10.0, 10.0, 0.0, 0.0, 0.0],
+        );
+
+        // Protected Tier-0 item (just admitted) consumes 1 of the 2 slots, so 1 unprotected Tier-0 is evicted.
+        let mut t0_new = item(
+            12,
+            SubscriptionTier::Unsubscribed,
+            1.0,
+            [10.0, 10.0, 0.0, 0.0, 0.0],
+        );
+        t0_new.protected = true;
+        let plan = plan_evictions(
+            &[
+                sub_1.clone(),
+                sub_2.clone(),
+                sub_3.clone(),
+                t0_a.clone(),
+                t0_b.clone(),
+                t0_new,
+            ],
+            &caps,
+        );
+        assert_eq!(
+            plan.victims,
+            vec![(key(10), ResourceAxis::Tier0ContractCount)]
+        );
+
+        // At cap=2 with 3 subscribed + 2 Tier-0 incumbents:
+        // weaker or equal offer declines; strictly stronger offer admits.
+        let incumbents = vec![sub_1.clone(), sub_2.clone(), sub_3.clone(), t0_a, t0_b];
+        let weak_offer = item(
+            20,
+            SubscriptionTier::Unsubscribed,
+            5.0,
+            [10.0, 10.0, 0.0, 0.0, 0.0],
+        );
+        let tied_offer = item(
+            21,
+            SubscriptionTier::Unsubscribed,
+            10.0,
+            [10.0, 10.0, 0.0, 0.0, 0.0],
+        );
+        let strong_offer = item(
+            22,
+            SubscriptionTier::Unsubscribed,
+            15.0,
+            [10.0, 10.0, 0.0, 0.0, 0.0],
+        );
+        assert!(!evaluate_offer(&incumbents, &weak_offer, &caps));
+        assert!(!evaluate_offer(&incumbents, &tied_offer, &caps));
+        assert!(evaluate_offer(&incumbents, &strong_offer, &caps));
+
+        // With 3 subscribed items and only 1 Tier-0 item (slack on Tier-0 count), even a tiny offer admits.
+        let slack_incumbents = vec![
+            sub_1,
+            sub_2,
+            sub_3,
+            item(
+                10,
+                SubscriptionTier::Unsubscribed,
+                100.0,
+                [10.0, 10.0, 0.0, 0.0, 0.0],
+            ),
+        ];
+        let tiny_offer = item(
+            23,
+            SubscriptionTier::Unsubscribed,
+            0.001,
+            [10.0, 10.0, 0.0, 0.0, 0.0],
+        );
+        assert!(evaluate_offer(&slack_incumbents, &tiny_offer, &caps));
+    }
+
+    #[test]
+    fn tier0_count_cap_zero_never_evicts_subscribed_and_declines_offers() {
+        let caps = [1e9, 1e9, 1e9, 1e9, 1e9, 0.0];
+        let sub = item(
+            1,
+            SubscriptionTier::LocalSubscribed,
+            0.001,
+            [10.0, 10.0, 0.0, 0.0, 0.0],
+        );
+        let t0 = item(
+            2,
+            SubscriptionTier::Unsubscribed,
+            100.0,
+            [10.0, 10.0, 0.0, 0.0, 0.0],
+        );
+        let plan = plan_evictions(&[sub.clone(), t0], &caps);
+        assert_eq!(
+            plan.victims,
+            vec![(key(2), ResourceAxis::Tier0ContractCount)]
+        );
+        let offer = item(
+            3,
+            SubscriptionTier::Unsubscribed,
+            1000.0,
+            [10.0, 10.0, 0.0, 0.0, 0.0],
+        );
+        assert!(!evaluate_offer(&[sub], &offer, &caps));
+    }
+
+    #[test]
+    fn tier0_count_bound_has_no_soft_headroom_floor_and_never_evicts_subscribed_under_protected_overflow()
+     {
+        // Mutation guard 1 (`is_hard_capacity` must include `Tier0ContractCount`):
+        // With cap=5 and 5 protected Tier-0 items, remaining capacity is 0 (NO 20%
+        // soft headroom floor of 1.0). The 1 unprotected Tier-0 item must be evicted
+        // and any new transit offer must be declined.
+        let caps = [1e9, 1e9, 1e9, 1e9, 1e9, 5.0];
+        let mut items: Vec<DecisionItem> = (1..=5u8)
+            .map(|i| {
+                let mut it = item(
+                    i,
+                    SubscriptionTier::Unsubscribed,
+                    10.0,
+                    [10.0, 10.0, 0.0, 0.0, 0.0],
+                );
+                it.protected = true;
+                it
+            })
+            .collect();
+        items.push(item(
+            6,
+            SubscriptionTier::Unsubscribed,
+            100.0,
+            [10.0, 10.0, 0.0, 0.0, 0.0],
+        ));
+        let plan = plan_evictions(&items, &caps);
+        assert_eq!(
+            plan.victims,
+            vec![(key(6), ResourceAxis::Tier0ContractCount)],
+            "Tier0ContractCount must not get a 20% soft headroom floor"
+        );
+        let offer = item(
+            7,
+            SubscriptionTier::Unsubscribed,
+            1000.0,
+            [10.0, 10.0, 0.0, 0.0, 0.0],
+        );
+        assert!(
+            !evaluate_offer(&items[..5], &offer, &caps),
+            "transit offer must decline when protected Tier-0 items saturate Tier0ContractCount"
+        );
+
+        // Mutation guard 2 (`can_evict_subscribed` must exclude `Tier0ContractCount`):
+        // With cap=1, 2 protected Tier-0 items (pinned_use > cap), 2 unprotected Tier-0
+        // items, and 2 subscribed items: both unprotected Tier-0 items are evicted in
+        // ascending benefit order with positive Tier0ContractCount shadow price, and
+        // subscribed items are untouched.
+        let tight_caps = [1e9, 1e9, 1e9, 1e9, 1e9, 1.0];
+        let mut p1 = item(
+            10,
+            SubscriptionTier::Unsubscribed,
+            5.0,
+            [10.0, 10.0, 0.0, 0.0, 0.0],
+        );
+        p1.protected = true;
+        let mut p2 = item(
+            11,
+            SubscriptionTier::Unsubscribed,
+            5.0,
+            [10.0, 10.0, 0.0, 0.0, 0.0],
+        );
+        p2.protected = true;
+        let u_low = item(
+            12,
+            SubscriptionTier::Unsubscribed,
+            1.0,
+            [10.0, 10.0, 0.0, 0.0, 0.0],
+        );
+        let u_hi = item(
+            13,
+            SubscriptionTier::Unsubscribed,
+            20.0,
+            [10.0, 10.0, 0.0, 0.0, 0.0],
+        );
+        let sub_1 = item(
+            14,
+            SubscriptionTier::DownstreamSubscribed,
+            0.01,
+            [10.0, 10.0, 0.0, 0.0, 0.0],
+        );
+        let sub_2 = item(
+            15,
+            SubscriptionTier::LocalSubscribed,
+            0.01,
+            [10.0, 10.0, 0.0, 0.0, 0.0],
+        );
+        let plan2 = plan_evictions(&[p1, p2, u_hi, u_low, sub_1, sub_2], &tight_caps);
+        assert_eq!(
+            plan2.victims,
+            vec![
+                (key(12), ResourceAxis::Tier0ContractCount),
+                (key(13), ResourceAxis::Tier0ContractCount),
+            ],
+            "unprotected Tier-0 items must be shed in ascending score order while subscribed items stay protected"
+        );
+        assert!(
+            plan2.shadow_prices[ResourceAxis::Tier0ContractCount.index()] > 0.0,
+            "Tier0ContractCount shadow price must stay positive when Tier 0 is over cap"
+        );
+    }
+
+    #[test]
+    fn tier0_count_and_disk_simultaneous_binding_and_subscribed_disk_overflow() {
+        // Simultaneous binding of DiskBytes (100) and Tier0ContractCount (2):
+        // - big_low: 90 disk, benefit 2.0 (poor benefit/disk)
+        // - tiny_low: 5 disk, benefit 0.5 (poor benefit/slot)
+        // - balanced_a: 45 disk, benefit 20.0
+        // - balanced_b: 45 disk, benefit 15.0
+        let caps = [100.0, 1e9, 1e9, 1e9, 1e9, 2.0];
+        let big_low = item(
+            1,
+            SubscriptionTier::Unsubscribed,
+            2.0,
+            [90.0, 10.0, 0.0, 0.0, 0.0],
+        );
+        let tiny_low = item(
+            2,
+            SubscriptionTier::Unsubscribed,
+            0.5,
+            [5.0, 10.0, 0.0, 0.0, 0.0],
+        );
+        let balanced_a = item(
+            3,
+            SubscriptionTier::Unsubscribed,
+            20.0,
+            [45.0, 10.0, 0.0, 0.0, 0.0],
+        );
+        let balanced_b = item(
+            4,
+            SubscriptionTier::Unsubscribed,
+            15.0,
+            [45.0, 10.0, 0.0, 0.0, 0.0],
+        );
+        let plan = plan_evictions(&[big_low, tiny_low, balanced_a, balanced_b], &caps);
+        assert!(plan.shadow_prices[ResourceAxis::DiskBytes.index()] > 0.0);
+        assert!(plan.shadow_prices[ResourceAxis::Tier0ContractCount.index()] > 0.0);
+        let victim_keys: Vec<ContractKey> = plan.victims.iter().map(|(k, _)| *k).collect();
+        assert_eq!(victim_keys.len(), 2);
+        assert!(victim_keys.contains(&key(1)));
+        assert!(victim_keys.contains(&key(2)));
+        assert!(!victim_keys.contains(&key(3)));
+        assert!(!victim_keys.contains(&key(4)));
+
+        // Hard DiskBytes overflow into subscribed items while Tier0ContractCount is finite:
+        // Tier-0 count shadow price must stay 0.0 so it never distorts Tier-1 Disk ranking.
+        let sub_caps = [100.0, 1e9, 1e9, 1e9, 1e9, 1.0];
+        let t0 = item(
+            10,
+            SubscriptionTier::Unsubscribed,
+            1000.0,
+            [1.0, 10.0, 0.0, 0.0, 0.0],
+        );
+        let t1_worse = item(
+            11,
+            SubscriptionTier::DownstreamSubscribed,
+            10.0,
+            [60.0, 10.0, 0.0, 0.0, 0.0],
+        );
+        let t1_better = item(
+            12,
+            SubscriptionTier::DownstreamSubscribed,
+            10.0,
+            [50.0, 10.0, 0.0, 0.0, 0.0],
+        );
+        let sub_plan = plan_evictions(&[t0, t1_worse, t1_better], &sub_caps);
+        assert_eq!(
+            sub_plan.shadow_prices[ResourceAxis::Tier0ContractCount.index()],
+            0.0
+        );
+        assert_eq!(sub_plan.victims.len(), 2);
+        assert_eq!(sub_plan.victims[0].0, key(10));
+        assert_eq!(sub_plan.victims[1], (key(11), ResourceAxis::DiskBytes));
+    }
+
+    #[test]
+    fn simultaneous_mem_and_tier0_tie_with_protected_insert_attributes_to_resident_mem() {
+        // Reproduces the 64 MiB resident-memory floor (8,192 * 8 KiB) tied with
+        // `Tier0ContractCount` (8,192) on a protected insert (`pinned_use = 1`).
+        // Normalizing both axes against `capacities[r]` gives an exact tie
+        // (`1 / N == 1 / N`), so physical `ResidentMemBytes` wins attribution
+        // rather than `Tier0ContractCount` winning via `1 / (N - 1) > 1 / N`.
+        const ENTRY_BYTES: f64 = 8192.0;
+        let caps = [1e12, 4.0 * ENTRY_BYTES, 1e9, 1e9, 1e9, 4.0];
+        let mut items: Vec<DecisionItem> = (1..=4u8)
+            .map(|id| {
+                item(
+                    id,
+                    SubscriptionTier::Unsubscribed,
+                    f64::from(id) * 10.0,
+                    [10.0, ENTRY_BYTES, 0.0, 0.0, 0.0],
+                )
+            })
+            .collect();
+        let mut protected_new = item(
+            5,
+            SubscriptionTier::Unsubscribed,
+            1.0,
+            [10.0, ENTRY_BYTES, 0.0, 0.0, 0.0],
+        );
+        protected_new.protected = true;
+        items.push(protected_new);
+
+        let plan = plan_evictions(&items, &caps);
+        assert_eq!(plan.victims.len(), 1);
+        assert_eq!(
+            plan.victims[0],
+            (key(1), ResourceAxis::ResidentMemBytes),
+            "exact tie between ResidentMemBytes and Tier0ContractCount must attribute to ResidentMemBytes"
+        );
     }
 }
