@@ -254,17 +254,17 @@ impl Stream for HandshakeHandler {
 /// is honoured. An acceptor registers when it accepts a joiner; the joiner
 /// may still be collecting acceptors for up to `OPERATION_TTL` before it
 /// dials them, keeps finishing those dials for up to `DIAL_DRAIN_LIMIT` after
-/// it stops collecting, and each dial's handshake may take up to
-/// `OUTBOUND_CONNECT_TIMEOUT`. A connection from that address after this
-/// window is not bound to the registration's key (the address may since
-/// belong to someone else).
+/// it stops collecting, and each dial may take up to
+/// `OUTBOUND_CONNECT_TIMEOUT` across both stages. A connection from that
+/// address after this window is not bound to the registration's key (the
+/// address may since belong to someone else).
 ///
 /// An inbound connection that arrives after the window starts without a key,
 /// as one did before matched connections were bound: a later ConnectRequest or
 /// ConnectPeer names it, or the unpromoted-connection sweep removes it.
 pub(crate) const EXPECTED_INBOUND_WINDOW: Duration = Duration::from_secs(100);
 
-// The window covers the joiner's collection, dial drain and one handshake.
+// The window covers the joiner's collection, dial drain and one outbound dial.
 // Compared in milliseconds so a sub-second part is not truncated away.
 const _: () = assert!(
     EXPECTED_INBOUND_WINDOW.as_millis()
@@ -761,16 +761,23 @@ async fn connect_outbound(
                             .min(GATEWAY_JOIN_BUDGET.saturating_sub(started.elapsed())),
                         None => OUTBOUND_CONNECT_TIMEOUT,
                     };
-                    let result = match tokio::time::timeout(connect_within, async {
-                        outbound
-                            .connect(peer.pub_key.clone(), addr, origin)
-                            .await
-                            .await
-                    })
-                    .await
-                    {
-                        Ok(res) => res.map_err(|err| err.into()),
-                        Err(_) => Err(ConnectionError::Timeout),
+                    // Short-circuit an already-exhausted join budget so
+                    // `tokio::time::timeout(Duration::ZERO, ...)` does not
+                    // poll stage 1 once and enqueue a doomed `ConnectionStart`.
+                    let result = if connect_within.is_zero() {
+                        Err(ConnectionError::Timeout)
+                    } else {
+                        match tokio::time::timeout(connect_within, async {
+                            outbound
+                                .connect(peer.pub_key.clone(), addr, origin)
+                                .await
+                                .await
+                        })
+                        .await
+                        {
+                            Ok(res) => res.map_err(|err| err.into()),
+                            Err(_) => Err(ConnectionError::Timeout),
+                        }
                     };
                     if joined.is_some() {
                         use crate::transport::metrics::GatewayNativeJoin;
@@ -1684,6 +1691,70 @@ mod tests {
         driver.await.unwrap();
     }
 
+    /// End-to-end seam test: `run_driver` backed by a real
+    /// `OutboundConnectionHandler` whose `send_queue` is full emits
+    /// `Event::OutboundFailed { error: ConnectionError::ConnectQueueFull(addr) }`
+    /// at the transport's 2 s enqueue bound instead of hanging (#5947).
+    #[tokio::test(start_paused = true)]
+    async fn driver_with_real_full_transport_queue_emits_connect_queue_full() {
+        let (handler, _keep_receiver_alive) = crate::transport::OutboundConnectionHandler::<
+            tokio::net::UdpSocket,
+        >::with_full_queue_for_test();
+        let (_conn_tx, conn_rx) = mpsc::channel(4);
+        let (cmd_tx, cmd_rx) = mpsc::channel(4);
+        let (event_tx, mut event_rx) = mpsc::channel(4);
+        let driver = GlobalExecutor::spawn(run_driver(
+            Box::new(ChannelAcceptor(conn_rx)),
+            Arc::new(handler),
+            cmd_rx,
+            event_tx,
+            None,
+            Arc::new(crate::util::time_source::InstantTimeSrc::new()),
+            None,
+        ));
+
+        let peer = make_peer(4203);
+        let addr = peer.socket_addr().unwrap();
+        let transaction = Transaction::new::<ConnectMsg>();
+        let start = tokio::time::Instant::now();
+        cmd_tx
+            .send(Command::Connect {
+                peer: peer.clone(),
+                transaction,
+                transient: false,
+                origin: RUN_ORIGIN,
+                transport: crate::operations::connect::native::DialTransport::Udp,
+                gateway_join: false,
+            })
+            .await
+            .unwrap();
+
+        let event = tokio::time::timeout(Duration::from_secs(10), event_rx.recv())
+            .await
+            .expect("driver must emit OutboundFailed instead of hanging")
+            .expect("driver event channel open");
+        let elapsed = start.elapsed();
+        let Event::OutboundFailed {
+            transaction: got_tx,
+            peer: got_peer,
+            error,
+            ..
+        } = event
+        else {
+            panic!("expected OutboundFailed, got {event:?}");
+        };
+        assert_eq!(got_tx, transaction);
+        assert_eq!(got_peer, peer);
+        assert!(
+            matches!(error, ConnectionError::ConnectQueueFull(got) if got == addr),
+            "expected ConnectQueueFull({addr}), got {error:?}"
+        );
+        assert_eq!(elapsed, Duration::from_secs(2));
+
+        drop(cmd_tx);
+        driver.await.unwrap();
+    }
+
     #[test]
     fn tracker_returns_registered_entry_exactly_once() {
         let mut tracker = matcher();
@@ -2364,6 +2435,96 @@ mod tests {
             policy.plan(Gateway, addr, gateway.pub_key()),
             GatewayJoinPlan::NativeFirst,
             "stalled fallback must not cool the gateway down"
+        );
+        assert_eq!(
+            gateway_join_events(&gateway),
+            ["Failed", "TimedOut", "FallbackFailed"]
+        );
+    }
+
+    /// If `GATEWAY_JOIN_BUDGET` is already exhausted when the UDP fallback
+    /// starts (`connect_within == Duration::ZERO`), `connect_outbound` must
+    /// fail immediately with `Timeout` without calling `outbound.connect`
+    /// (avoiding an orphaned `ConnectionStart` on a healthy send queue).
+    #[tokio::test(start_paused = true)]
+    async fn exhausted_gateway_join_budget_skips_udp_fallback_enqueue() {
+        use crate::transport::NatAttemptOrigin::Gateway;
+        let gateway = make_peer(4316);
+        let addr = gateway.socket_addr().unwrap();
+        let (policy, _endpoint) = gateway_policy(&[addr]);
+        // Advance Tokio time past `GATEWAY_JOIN_BUDGET` inside `connect_native`
+        // to simulate a long scheduler pause: `join_gateway_native` times out
+        // with `started.elapsed() >= GATEWAY_JOIN_BUDGET`, so `connect_within`
+        // saturates to `Duration::ZERO`.
+        struct YieldAfterNative {
+            udp_calls: std::sync::atomic::AtomicUsize,
+        }
+        impl OutboundConnector for YieldAfterNative {
+            #[allow(clippy::async_yields_async)]
+            fn connect(
+                &self,
+                _remote_public_key: crate::transport::TransportPublicKey,
+                _remote_addr: SocketAddr,
+                _origin: crate::transport::NatAttemptOrigin,
+            ) -> Pin<
+                Box<
+                    dyn std::future::Future<Output = crate::transport::PendingConnection>
+                        + Send
+                        + '_,
+                >,
+            > {
+                self.udp_calls
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Box::pin(async {
+                    let pending: crate::transport::PendingConnection =
+                        Box::pin(std::future::pending());
+                    pending
+                })
+            }
+
+            fn connect_native(
+                &self,
+                _dial: crate::transport::NativeDial,
+            ) -> crate::transport::NativeConnectFuture<'_> {
+                Box::pin(async {
+                    // Advance past GATEWAY_JOIN_BUDGET synchronously before
+                    // returning Err so `started.elapsed() >= GATEWAY_JOIN_BUDGET`
+                    // when `connect_outbound` computes `connect_within`.
+                    tokio::time::advance(GATEWAY_JOIN_BUDGET).await;
+                    Err(crate::transport::NativeSetupOutcome::TimedOut)
+                })
+            }
+        }
+        let connector = YieldAfterNative {
+            udp_calls: std::sync::atomic::AtomicUsize::new(0),
+        };
+        let event = connect_outbound(
+            &connector,
+            super::OutboundDial {
+                peer: gateway.clone(),
+                transaction: Transaction::new::<ConnectMsg>(),
+                transient: true,
+                origin: Gateway,
+                transport: crate::operations::connect::native::DialTransport::Udp,
+                join: true,
+            },
+            None,
+            Some(&policy),
+        )
+        .await;
+        assert!(matches!(
+            event,
+            Event::OutboundFailed {
+                error: ConnectionError::Timeout,
+                ..
+            }
+        ));
+        assert_eq!(
+            connector
+                .udp_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "exhausted budget must not call outbound.connect"
         );
     }
 

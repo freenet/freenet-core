@@ -133,6 +133,11 @@ pub(crate) enum ConnectionError {
     IOError(String),
     #[error("timeout error while waiting for a message")]
     Timeout,
+    /// Local transport connect queue remained full past the enqueue bound
+    /// (#5947). Releases pending-connect bookkeeping without penalizing the
+    /// remote peer with backoff or failed-address marks.
+    #[error("outbound connection to {0} not queued: transport connection queue full")]
+    ConnectQueueFull(SocketAddr),
 }
 
 impl From<std::io::Error> for ConnectionError {
@@ -143,7 +148,21 @@ impl From<std::io::Error> for ConnectionError {
 
 impl From<crate::transport::TransportError> for ConnectionError {
     fn from(err: crate::transport::TransportError) -> Self {
-        Self::TransportError(err.to_string())
+        use crate::transport::TransportError;
+        match err {
+            TransportError::ConnectQueueFull(addr) => Self::ConnectQueueFull(addr),
+            other @ (TransportError::ChannelClosed
+            | TransportError::ConnectionClosed(_)
+            | TransportError::ConnectionEstablishmentFailure { .. }
+            | TransportError::ProtocolVersionMismatch { .. }
+            | TransportError::PeerVersionOutdated { .. }
+            | TransportError::OutboundStreamFailed(_)
+            | TransportError::OutboundStreamInvalidLength(..)
+            | TransportError::SendQueueFull(_)
+            | TransportError::Other(_)
+            | TransportError::Udp(_)
+            | TransportError::Quic(_)) => Self::TransportError(other.to_string()),
+        }
     }
 }
 
@@ -155,6 +174,7 @@ impl Clone for ConnectionError {
             Self::SendNotCompleted(addr) => Self::SendNotCompleted(*addr),
             Self::IOError(err) => Self::IOError(err.clone()),
             Self::Timeout => Self::Timeout,
+            Self::ConnectQueueFull(addr) => Self::ConnectQueueFull(*addr),
             Self::UnexpectedReq => Self::UnexpectedReq,
             Self::TransportError(err) => Self::TransportError(err.clone()),
             Self::FailedConnectOp => Self::FailedConnectOp,
@@ -543,6 +563,7 @@ mod connection_error_tests {
             ConnectionError::AddressBlocked("127.0.0.1:8080".parse().unwrap()),
             ConnectionError::IOError("io error".to_string()),
             ConnectionError::Timeout,
+            ConnectionError::ConnectQueueFull("127.0.0.1:8080".parse().unwrap()),
         ];
 
         for error in errors {
@@ -569,7 +590,8 @@ mod connection_error_tests {
             | ConnectionError::FailedConnectOp
             | ConnectionError::UnwantedConnection
             | ConnectionError::AddressBlocked(_)
-            | ConnectionError::Timeout => panic!("Expected IOError variant"),
+            | ConnectionError::Timeout
+            | ConnectionError::ConnectQueueFull(_) => panic!("Expected IOError variant"),
         }
     }
 
@@ -611,7 +633,10 @@ mod connection_error_tests {
             | ConnectionError::UnwantedConnection
             | ConnectionError::AddressBlocked(_)
             | ConnectionError::IOError(_)
-            | ConnectionError::Timeout => panic!("Expected Serialization(None) after clone"),
+            | ConnectionError::Timeout
+            | ConnectionError::ConnectQueueFull(_) => {
+                panic!("Expected Serialization(None) after clone")
+            }
         }
     }
 

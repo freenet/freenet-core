@@ -9,6 +9,7 @@ fn handler() -> (OutboundConnectionHandler<MockSocket>, Queue) {
     let handler = OutboundConnectionHandler {
         send_queue,
         expected_non_gateway: Arc::new(crate::util::CompactDashSet::new()),
+        time_source: RealTime::new(),
         quic_availability: crate::transport::quic::QuicAvailabilityWatch::disabled(),
         upgrade_site: Default::default(),
         egress_cap: None,
@@ -146,18 +147,99 @@ async fn connect_fails_promptly_when_send_queue_is_full() {
         panic!("expected queue-full failure");
     };
     assert!(
-        matches!(err, TransportError::ConnectionEstablishmentFailure { .. }),
-        "expected ConnectionEstablishmentFailure, got {err:?}"
-    );
-    assert!(
-        err.to_string().contains("queue full"),
-        "error should explain the full queue: {err}"
+        matches!(err, TransportError::ConnectQueueFull(addr) if addr == addr2),
+        "expected ConnectQueueFull({addr2}), got {err:?}"
     );
     assert_eq!(elapsed, CONNECT_ENQUEUE_TIMEOUT);
     assert!(
         !handler.expected_non_gateway.contains(&addr2.ip()),
         "failed enqueue must not register remote IP as expected"
     );
+    assert!(
+        handler.expected_non_gateway.contains(&addr1.ip()),
+        "earlier queued peer's expected IP must remain intact"
+    );
+}
+
+/// Externally cancelling a `connect()` while blocked waiting for room in
+/// `send_queue` (for example, when the handshake driver's outer timeout fires
+/// before `CONNECT_ENQUEUE_TIMEOUT`) must not leak a stale IP into
+/// `expected_non_gateway`, queue a ghost `ConnectionStart`, or lose a channel
+/// permit.
+#[tokio::test(start_paused = true)]
+async fn connect_external_cancellation_leaves_no_stale_ip_or_lost_permit() {
+    let (handler, mut queue) = handler();
+    let (key1, addr1) = remote();
+    let key2 = TransportKeypair::new().public().clone();
+    let addr2: SocketAddr = "192.0.2.11:31337".parse().unwrap();
+    let key3 = TransportKeypair::new().public().clone();
+    let addr3: SocketAddr = "192.0.2.12:31337".parse().unwrap();
+    let connector: &dyn OutboundConnector = &handler;
+
+    let _first = connector
+        .connect(key1, addr1, NatAttemptOrigin::RingPeerNoTransport)
+        .await;
+
+    let cancelled = tokio::time::timeout(
+        Duration::from_millis(500),
+        connector.connect(key2, addr2, NatAttemptOrigin::RingPeerNoTransport),
+    )
+    .await;
+    assert!(cancelled.is_err(), "outer timeout must cancel the wait");
+    assert!(
+        !handler.expected_non_gateway.contains(&addr2.ip()),
+        "cancelled enqueue must not register remote IP as expected"
+    );
+
+    // Drain the first slot and confirm no ghost ConnectionStart was queued.
+    let (first_addr, _) = queue.recv().await.expect("first item present");
+    assert_eq!(first_addr, addr1);
+    assert!(
+        queue.try_recv().is_err(),
+        "cancelled connect must not leave a ghost ConnectionStart in the queue"
+    );
+
+    // A third connect must succeed immediately, confirming no permit was leaked.
+    let _third = tokio::time::timeout(
+        Duration::from_millis(10),
+        connector.connect(key3.clone(), addr3, NatAttemptOrigin::ConnectJoiner),
+    )
+    .await
+    .expect("no permit leaked after external cancellation");
+    let (queued_addr, _) = queue.recv().await.expect("third item queued");
+    assert_eq!(queued_addr, addr3);
+}
+
+/// If the listener drops the receiver while a second connect is blocked on a
+/// full queue, the connect fails immediately as `ChannelClosed` rather than
+/// waiting out `CONNECT_ENQUEUE_TIMEOUT`.
+#[tokio::test(start_paused = true)]
+async fn connect_reports_channel_closed_if_receiver_drops_while_waiting() {
+    let (handler, queue) = handler();
+    let (key1, addr1) = remote();
+    let key2 = TransportKeypair::new().public().clone();
+    let addr2: SocketAddr = "192.0.2.13:31337".parse().unwrap();
+    let connector: &dyn OutboundConnector = &handler;
+
+    let _first = connector
+        .connect(key1, addr1, NatAttemptOrigin::RingPeerNoTransport)
+        .await;
+
+    let start = tokio::time::Instant::now();
+    let connect_fut = connector.connect(key2, addr2, NatAttemptOrigin::RingPeerNoTransport);
+    let drop_fut = async move {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        drop(queue);
+    };
+    let (pending, ()) = tokio::join!(connect_fut, drop_fut);
+    let elapsed = start.elapsed();
+
+    let Err(err) = pending.await else {
+        panic!("expected ChannelClosed");
+    };
+    assert!(matches!(err, TransportError::ChannelClosed), "{err:?}");
+    assert_eq!(elapsed, Duration::from_millis(500));
+    assert!(!handler.expected_non_gateway.contains(&addr2.ip()));
 }
 
 /// If the listener drains the queue before the enqueue timeout expires,
@@ -202,9 +284,11 @@ async fn connect_succeeds_when_send_queue_drains_before_timeout() {
 }
 
 /// The `VirtualTime` `OutboundConnectionHandler::connect` path bounds its
-/// send-queue enqueue the same way as the production path (#5947).
-#[tokio::test(start_paused = true)]
+/// send-queue enqueue using its `VirtualTime` clock (not real wall-clock time)
+/// so virtual-time simulations and benchmarks remain deterministic (#5947).
+#[tokio::test]
 async fn virtual_time_connect_fails_promptly_when_send_queue_is_full() {
+    let vt = crate::simulation::VirtualTime::new();
     let (send_queue, _queue) = mpsc::channel::<(
         SocketAddr,
         ConnectionEvent<MockSocket, crate::simulation::VirtualTime>,
@@ -212,6 +296,7 @@ async fn virtual_time_connect_fails_promptly_when_send_queue_is_full() {
     let mut handler = OutboundConnectionHandler::<MockSocket, crate::simulation::VirtualTime> {
         send_queue,
         expected_non_gateway: Arc::new(crate::util::CompactDashSet::new()),
+        time_source: vt.clone(),
         quic_availability: crate::transport::quic::QuicAvailabilityWatch::disabled(),
         upgrade_site: Default::default(),
         egress_cap: None,
@@ -224,20 +309,42 @@ async fn virtual_time_connect_fails_promptly_when_send_queue_is_full() {
 
     let _first = handler.connect(key1, addr1).await;
 
-    let start = tokio::time::Instant::now();
-    let pending = tokio::time::timeout(Duration::from_secs(30), handler.connect(key2, addr2))
+    // Drive the timeout purely by advancing VirtualTime (Tokio time is NOT
+    // paused, so wall-clock time stays near zero).
+    let vt_advancer = vt.clone();
+    let advance_task = tokio::spawn(async move {
+        // Yield until `enqueue_connection_start` has registered its VirtualTime
+        // wakeup, then advance VirtualTime past `CONNECT_ENQUEUE_TIMEOUT`.
+        for _ in 0..100 {
+            if vt_advancer.next_wakeup_deadline().is_some() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            vt_advancer.next_wakeup_deadline().is_some(),
+            "enqueue timeout must register a VirtualTime wakeup"
+        );
+        vt_advancer.advance(CONNECT_ENQUEUE_TIMEOUT);
+    });
+
+    let wall_start = std::time::Instant::now();
+    let pending = tokio::time::timeout(Duration::from_secs(5), handler.connect(key2, addr2))
         .await
-        .expect("VirtualTime connect must not wait forever on a full send_queue");
-    let elapsed = start.elapsed();
+        .expect("VirtualTime connect must resolve when VirtualTime advances");
+    advance_task.await.unwrap();
+    assert!(
+        wall_start.elapsed() < Duration::from_secs(1),
+        "VirtualTime connect should not wait on wall-clock time"
+    );
 
     let Err(err) = pending.await else {
         panic!("expected queue-full failure");
     };
     assert!(
-        matches!(err, TransportError::ConnectionEstablishmentFailure { .. }),
-        "expected ConnectionEstablishmentFailure, got {err:?}"
+        matches!(err, TransportError::ConnectQueueFull(addr) if addr == addr2),
+        "expected ConnectQueueFull({addr2}), got {err:?}"
     );
-    assert_eq!(elapsed, CONNECT_ENQUEUE_TIMEOUT);
     assert!(
         !handler.expected_non_gateway.contains(&addr2.ip()),
         "failed enqueue must not register remote IP as expected"
