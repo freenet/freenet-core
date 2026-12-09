@@ -57,12 +57,13 @@ use crate::util::time_source::DynTimeSource;
 /// where the former flat 4 KiB/s took about 3.6 hours (#6592). The share
 /// binds for caps between about 200 KiB/s and 1.6 MB/s; below that the 4 KiB/s
 /// floor does, above it the 32 KiB/s ceiling. `NODE_CAP_SINGLE_CONTRACT_SHARE`
-/// binds only below about 20 KiB/s.
+/// binds between about 2.5 KiB/s and 20 KiB/s, and
+/// `MIN_CONTRACT_BUDGET_BYTES_PER_SEC` below that.
 ///
 /// The bound is per contract, not per node: about 50 contracts paced at the
 /// same time can claim a default peer's whole uplink (about 250 at the former
-/// 4 KiB/s). The offline replay of live traffic behind this choice is in the
-/// PR that introduced it (#6583).
+/// 4 KiB/s). The offline replay of live traffic behind this choice is in
+/// PR #6628 (which implemented #6583).
 pub(crate) const NODE_CAP_CONTRACT_RATE_SHARE: f64 = 0.02;
 
 /// Lower floor on the cap-derived rate: 4 KiB/s (~14.7 MB/h, ~350 MB/day per
@@ -194,7 +195,7 @@ impl ContractBucket {
         if elapsed > 0.0 {
             self.tokens = (self.tokens + elapsed * rate_bps).min(burst);
             self.last_refill = now;
-        } else if self.tokens > burst {
+        } else if now >= self.last_refill && self.tokens > burst {
             self.tokens = burst;
         }
     }
@@ -730,11 +731,15 @@ impl Drop for BudgetClaim {
 /// `ceiling`. Its inputs are node configuration only, nothing a contract
 /// controls.
 fn contract_rate_for_cap(cap: Option<usize>, ceiling: f64) -> f64 {
+    debug_assert!(
+        ceiling.is_finite() && ceiling >= MIN_CONTRACT_BUDGET_BYTES_PER_SEC,
+        "ceiling must be finite and at least MIN_CONTRACT_BUDGET_BYTES_PER_SEC"
+    );
     match cap {
         Some(cap_bps) => {
             let cap_bps = cap_bps as f64;
             (cap_bps * NODE_CAP_CONTRACT_RATE_SHARE)
-                .max(CONTRACT_BUDGET_FLOOR_BYTES_PER_SEC.min(ceiling))
+                .max(CONTRACT_BUDGET_FLOOR_BYTES_PER_SEC)
                 .min(ceiling)
                 .min(cap_bps * NODE_CAP_SINGLE_CONTRACT_SHARE)
                 .max(MIN_CONTRACT_BUDGET_BYTES_PER_SEC)
@@ -1149,20 +1154,49 @@ mod tests {
             CONTRACT_BUDGET_FLOOR_BYTES_PER_SEC
         );
         let just_above_floor = contract_rate_for_cap(Some(floor_cap + 1_000), ceiling);
+        assert_eq!(
+            just_above_floor,
+            (floor_cap + 1_000) as f64 * NODE_CAP_CONTRACT_RATE_SHARE
+        );
         assert!(just_above_floor > CONTRACT_BUDGET_FLOOR_BYTES_PER_SEC);
         let just_below_ceiling = contract_rate_for_cap(Some(ceiling_cap - 1_000), ceiling);
+        assert_eq!(
+            just_below_ceiling,
+            (ceiling_cap - 1_000) as f64 * NODE_CAP_CONTRACT_RATE_SHARE
+        );
         assert!(just_below_ceiling < ceiling && just_below_ceiling > just_above_floor);
+        assert_eq!(contract_rate_for_cap(Some(1_600_000), ceiling), 32_000.0);
         assert_eq!(
             contract_rate_for_cap(Some(ceiling_cap + 1_000), ceiling),
             ceiling
         );
+        // Boundary between the 20% share and the 4 KiB/s floor (20 KiB/s = 20,480 B/s).
+        assert_eq!(
+            contract_rate_for_cap(Some(20 * 1024 - 1), ceiling),
+            (20 * 1024 - 1) as f64 * NODE_CAP_SINGLE_CONTRACT_SHARE
+        );
+        assert_eq!(
+            contract_rate_for_cap(Some(20 * 1024), ceiling),
+            CONTRACT_BUDGET_FLOOR_BYTES_PER_SEC
+        );
         // A very small cap: 20% of the cap binds below the floor.
         assert_eq!(contract_rate_for_cap(Some(10_000), ceiling), 2_000.0);
-        // A tiny cap: the hard 512 B/s minimum.
+        // Boundary between the 512 B/s minimum and 20% of the cap (2,560 B/s).
+        assert_eq!(
+            contract_rate_for_cap(Some(2_560), ceiling),
+            MIN_CONTRACT_BUDGET_BYTES_PER_SEC
+        );
+        assert!(contract_rate_for_cap(Some(2_561), ceiling) > MIN_CONTRACT_BUDGET_BYTES_PER_SEC);
+        // Tiny / zero caps clamp safely to the hard 512 B/s minimum; usize::MAX stays finite.
         assert_eq!(
             contract_rate_for_cap(Some(100), ceiling),
             MIN_CONTRACT_BUDGET_BYTES_PER_SEC
         );
+        assert_eq!(
+            contract_rate_for_cap(Some(0), ceiling),
+            MIN_CONTRACT_BUDGET_BYTES_PER_SEC
+        );
+        assert_eq!(contract_rate_for_cap(Some(usize::MAX), ceiling), ceiling);
         // A test budget whose ceiling is below the floor keeps its ceiling.
         assert_eq!(contract_rate_for_cap(Some(1_000_000), 1_000.0), 1_000.0);
 
@@ -1188,6 +1222,11 @@ mod tests {
                 CONTRACT_BUDGET_FLOOR_BYTES_PER_SEC,
                 100_000.0 * BURST_UPLINK_SECONDS
             )
+        );
+        mgr.set_total_limit(usize::MAX);
+        assert_eq!(
+            budget.effective_limits(),
+            (ceiling, DEFAULT_CONTRACT_BURST_BYTES)
         );
     }
 
@@ -1230,7 +1269,7 @@ mod tests {
                 "cap {cap:?}: must still be deferred at {}s",
                 expected_secs - 1.0
             );
-            // One second after: the next leg goes out.
+            // One second after: the next leg (including a small tombstone) goes out.
             clock.advance_time(Duration::from_secs(2));
             let (now, rate, burst) = budget.snapshot();
             assert!(
@@ -1241,54 +1280,93 @@ mod tests {
                 "cap {cap:?}: debt must be clear by {}s",
                 expected_secs + 1.0
             );
+            assert!(
+                matches!(
+                    budget.try_acquire(&c, 8, &ns, &nl),
+                    BudgetDecision::Ready(_)
+                ),
+                "cap {cap:?}: try_acquire must admit a follow-up tombstone once debt clears"
+            );
         }
         assert_clears(Some(1_000_000), MAX_DEBT_BYTES / 20_000.0);
         assert_clears(None, MAX_DEBT_BYTES / (32.0 * 1024.0));
+        // A high cap hits the 32 KiB/s ceiling and clears in 1600 s, not faster.
+        assert_clears(Some(100_000_000), MAX_DEBT_BYTES / (32.0 * 1024.0));
         // A cap with 2% below the floor keeps the floor's 12,800 s.
         assert_clears(Some(100_000), MAX_DEBT_BYTES / (4.0 * 1024.0));
 
-        // A cap raised while a bucket is in debt: the rest of the debt is
-        // repaid at the new rate. 1000 s at 100 KB/s (4 KiB/s) repays
-        // 4,096,000 B; the remaining 48,332,800 B at 1 MB/s (20,000 B/s)
-        // take 2416.64 s.
-        let clock = SharedMockTimeSource::new();
-        let budget = Arc::new(BroadcastBudget::new(Arc::new(clock.clone())));
-        let mgr = Arc::new(GlobalBandwidthManager::new(100_000, None));
-        budget.attach_global_bandwidth(Arc::clone(&mgr));
-        let c = cid(10);
-        let (ns, nl) = notifies();
-        let (_, _, burst) = budget.snapshot();
-        match budget.try_acquire(&c, 1024, &ns, &nl) {
-            BudgetDecision::Ready(claim) => {
-                claim.commit_wire_bytes(burst as usize + MAX_DEBT_BYTES as usize)
+        // Live cap transitions while a bucket is in debt (with a periodic check
+        // standing in for `BroadcastQueue`'s `MAX_WAKE_POLL_INTERVAL` polling):
+        // 1. Cap raised (100 KB/s -> 1 MB/s): remaining debt clears at 20,000 B/s.
+        // 2. Cap lowered (1 MB/s -> 100 KB/s): remaining debt slows to 4 KiB/s.
+        // 3. Cap cleared to uncapped (1 MB/s -> 0): remaining debt clears at 32 KiB/s.
+        fn assert_cap_change_while_in_debt(
+            initial_cap: usize,
+            initial_rate: f64,
+            elapsed_before_change: f64,
+            new_cap: usize,
+            new_rate: f64,
+        ) {
+            let clock = SharedMockTimeSource::new();
+            let budget = Arc::new(BroadcastBudget::new(Arc::new(clock.clone())));
+            let mgr = Arc::new(GlobalBandwidthManager::new(initial_cap, None));
+            budget.attach_global_bandwidth(Arc::clone(&mgr));
+            let c = cid(10);
+            let (ns, nl) = notifies();
+            let (_, _, burst) = budget.snapshot();
+            match budget.try_acquire(&c, 1024, &ns, &nl) {
+                BudgetDecision::Ready(claim) => {
+                    claim.commit_wire_bytes(burst as usize + MAX_DEBT_BYTES as usize)
+                }
+                BudgetDecision::Deferred { .. } | BudgetDecision::InFlightSerialized => {
+                    panic!("a full bucket must admit the first leg")
+                }
             }
-            BudgetDecision::Deferred { .. } | BudgetDecision::InFlightSerialized => {
-                panic!("a full bucket must admit the first leg")
-            }
+            // While a deferred contract has queued legs, the queue re-checks it
+            // at least every `MAX_WAKE_POLL_INTERVAL`, which refills the bucket
+            // at the rate in force; one check here stands in for those.
+            clock.advance_time(Duration::from_secs_f64(elapsed_before_change));
+            let (now, rate, burst) = budget.snapshot();
+            assert!(matches!(
+                budget.check_ready_at(&c, 1024, now, rate, burst),
+                BudgetCheck::Deferred { .. }
+            ));
+            mgr.set_total_limit(new_cap);
+            let rest = (MAX_DEBT_BYTES - elapsed_before_change * initial_rate) / new_rate;
+            clock.advance_time(Duration::from_secs_f64(rest - 1.0));
+            let (now, rate, burst) = budget.snapshot();
+            assert!(matches!(
+                budget.check_ready_at(&c, 1024, now, rate, burst),
+                BudgetCheck::Deferred { .. }
+            ));
+            clock.advance_time(Duration::from_secs(2));
+            let (now, rate, burst) = budget.snapshot();
+            assert!(matches!(
+                budget.check_ready_at(&c, 1024, now, rate, burst),
+                BudgetCheck::Ready
+            ));
         }
-        // While a deferred contract has queued legs, the queue re-checks it
-        // at least every `MAX_WAKE_POLL_INTERVAL`, which refills the bucket
-        // at the rate in force; one check here stands in for those.
-        clock.advance_time(Duration::from_secs(1000));
-        let (now, rate, burst) = budget.snapshot();
-        assert!(matches!(
-            budget.check_ready_at(&c, 1024, now, rate, burst),
-            BudgetCheck::Deferred { .. }
-        ));
-        mgr.set_total_limit(1_000_000);
-        let rest = (MAX_DEBT_BYTES - 1000.0 * CONTRACT_BUDGET_FLOOR_BYTES_PER_SEC) / 20_000.0;
-        clock.advance_time(Duration::from_secs_f64(rest - 1.0));
-        let (now, rate, burst) = budget.snapshot();
-        assert!(matches!(
-            budget.check_ready_at(&c, 1024, now, rate, burst),
-            BudgetCheck::Deferred { .. }
-        ));
-        clock.advance_time(Duration::from_secs(2));
-        let (now, rate, burst) = budget.snapshot();
-        assert!(matches!(
-            budget.check_ready_at(&c, 1024, now, rate, burst),
-            BudgetCheck::Ready
-        ));
+        assert_cap_change_while_in_debt(
+            100_000,
+            CONTRACT_BUDGET_FLOOR_BYTES_PER_SEC,
+            1000.0,
+            1_000_000,
+            20_000.0,
+        );
+        assert_cap_change_while_in_debt(
+            1_000_000,
+            20_000.0,
+            1000.0,
+            100_000,
+            CONTRACT_BUDGET_FLOOR_BYTES_PER_SEC,
+        );
+        assert_cap_change_while_in_debt(
+            1_000_000,
+            20_000.0,
+            1000.0,
+            0,
+            UNCAPPED_CONTRACT_BUDGET_BYTES_PER_SEC,
+        );
     }
 
     #[test]
