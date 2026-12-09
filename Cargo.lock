@@ -1937,7 +1937,7 @@ dependencies = [
 
 [[package]]
 name = "fdev"
-version = "0.3.336"
+version = "0.3.337"
 dependencies = [
  "anyhow",
  "axum",
@@ -2116,7 +2116,7 @@ dependencies = [
 
 [[package]]
 name = "freenet"
-version = "0.2.174"
+version = "0.2.175"
 dependencies = [
  "aes-gcm",
  "ahash",
