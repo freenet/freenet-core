@@ -4305,6 +4305,16 @@ impl Ring {
         self.hosting_manager.offer_declined_total()
     }
 
+    /// Growing UPDATEs and re-PUT merges refused by the disk gate (#4868).
+    pub(crate) fn hosting_refused_growth_total(&self) -> u64 {
+        self.hosting_manager.refused_growth_total()
+    }
+
+    /// Contracts shed to make room for a refused growth (#4868).
+    pub(crate) fn hosting_refused_growth_evictions_total(&self) -> u64 {
+        self.hosting_manager.refused_growth_evictions_total()
+    }
+
     /// Test/sim helper: override the target Tier-0 count bound on this node's
     /// hosting manager.
     pub(crate) fn configure_tier0_count_cap_for_test(&self, cap: u64, hold_existing: bool) {

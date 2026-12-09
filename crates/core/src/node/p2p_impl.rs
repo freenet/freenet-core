@@ -607,6 +607,9 @@ impl NodeP2P {
                 evictions_by_axis: diag.evictions_by_axis,
                 evictions_by_tier: diag.evictions_by_tier,
                 offer_declined_total,
+                refused_growth_total: unified_ring.hosting_refused_growth_total(),
+                refused_growth_evictions_total: unified_ring
+                    .hosting_refused_growth_evictions_total(),
                 alt_retrievability_samples: diag.alt_retrievability_samples,
                 alt_retrievability_skill: diag.alt_retrievability_skill,
             }

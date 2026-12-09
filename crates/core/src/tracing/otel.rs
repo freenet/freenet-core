@@ -1510,6 +1510,26 @@ fn register_ring_metrics(meter: &opentelemetry::metrics::Meter, sources: RingSou
         })
         .build();
 
+    let _hosting_refused_growth = meter
+        .u64_observable_counter("freenet.hosting.refused_growth")
+        .with_description("Growing state writes refused by the hosting disk-budget gate (#4868)")
+        .with_callback(move |observer| {
+            if let Some(u) = (sources.unified_hosting)() {
+                observer.observe(u.refused_growth_total, &[]);
+            }
+        })
+        .build();
+
+    let _hosting_refused_growth_evictions = meter
+        .u64_observable_counter("freenet.hosting.refused_growth_evictions")
+        .with_description("Hosted contracts shed to make room for a refused state growth (#4868)")
+        .with_callback(move |observer| {
+            if let Some(u) = (sources.unified_hosting)() {
+                observer.observe(u.refused_growth_evictions_total, &[]);
+            }
+        })
+        .build();
+
     let _hosting_alt_skill = meter
         .f64_observable_gauge("freenet.hosting.alt_retrievability.skill")
         .with_description("Prequential Brier skill score of the P_alt(d) estimator")
@@ -2185,6 +2205,8 @@ mod tests {
                 evictions_by_axis: [1, 0, 0, 0, 0, 2],
                 evictions_by_tier: [3, 5, 7],
                 offer_declined_total: 2,
+                refused_growth_total: 4,
+                refused_growth_evictions_total: 3,
                 alt_retrievability_samples: 30,
                 alt_retrievability_skill: Some(0.15),
             })
@@ -3200,6 +3222,8 @@ mod tests {
             "freenet.hosting.evictions",
             "freenet.hosting.evictions_by_tier",
             "freenet.hosting.offer_declined",
+            "freenet.hosting.refused_growth",
+            "freenet.hosting.refused_growth_evictions",
             "freenet.hosting.alt_retrievability.skill",
             "freenet.hosting.alt_retrievability.samples",
             "freenet.connect.gateway_failures",
