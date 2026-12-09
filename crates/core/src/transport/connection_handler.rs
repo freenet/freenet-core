@@ -1630,6 +1630,13 @@ impl<S: Socket> OutboundConnectionHandler<S> {
                 time_source.clone(),
                 legacy_responder_override,
             ),
+            // The decrypt bucket and the demotion windows run on this
+            // handler's `time_source` alone (real time in production and in a
+            // SimNetwork node), unlike the ramp above, which also follows the
+            // network's VirtualTime. In a simulation whose VirtualTime runs
+            // ahead of real time, they refill and expire slower per simulated
+            // second, so they can only admit fewer intros than production
+            // would, never more.
             gw_decrypt_bucket: legacy_responder::DecryptBucket::new(
                 time_source.clone(),
                 GW_INTRO_DECRYPTS_PER_SEC,
