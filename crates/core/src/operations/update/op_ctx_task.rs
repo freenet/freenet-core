@@ -1282,70 +1282,81 @@ async fn drive_relay_request_update(
         _ => None,
     };
 
-    if state_before.is_some() && op_manager.ring.may_merge_relayed_update(&key) {
-        // ── Local apply path ──────────────────────────────────────────────
-        let hash_before = state_before.as_ref().map(state_hash_full);
+    // `'local_apply` is left early (`break 'local_apply`) when the contract
+    // is evicted between the gate below and the merge (#5809): the request
+    // then takes the forward path, as it would have had the eviction landed
+    // before the gate, instead of being dropped.
+    'local_apply: {
+        if state_before.is_some() && op_manager.ring.may_merge_relayed_update(&key) {
+            // ── Local apply path ──────────────────────────────────────────────
+            let hash_before = state_before.as_ref().map(state_hash_full);
 
-        // Note: legacy comment at update.rs:402-406 — RequestUpdate sender
-        // should NOT be excluded from broadcast. Sender is REQUESTING the
-        // update and needs to receive the result via subscription.
-        let UpdateExecution {
-            value: updated_value,
-            changed,
-        } = super::update_contract(
-            op_manager,
-            key,
-            UpdateData::State(State::from(value.clone())),
-            // A related-contract map received from a peer is forwarded onward
-            // unchanged but not applied here.
-            RelatedContracts::default(),
-            crate::contract::Priority::NetworkRelay,
-            crate::node::ApplyOrigin::NetworkRelay,
-            // #5147: a `RequestUpdate` names no delivery targets (it is a
-            // routed request, not a fan-out), so this apply attests to no
-            // coverage. Registering empty is deliberate — see the two
-            // client-local sites.
-            crate::ring::broadcast_coverage::BroadcastOrigin::local(),
-        )
-        .await?;
-
-        let hash_after = Some(state_hash_full(&updated_value));
-
-        // Telemetry: UPDATE succeeded at this peer (mirrors update.rs:428-444).
-        if let Some(requester_pkl) = op_manager
-            .ring
-            .connection_manager
-            .get_peer_by_addr(sender_addr)
-        {
-            if let Some(event) = NetEventLog::update_success(
-                &incoming_tx,
-                &op_manager.ring,
+            // Note: legacy comment at update.rs:402-406 — RequestUpdate sender
+            // should NOT be excluded from broadcast. Sender is REQUESTING the
+            // update and needs to receive the result via subscription.
+            let UpdateExecution {
+                value: updated_value,
+                changed,
+            } = match super::update_contract(
+                op_manager,
                 key,
-                requester_pkl,
-                hash_before,
-                hash_after,
-                Some(updated_value.len()),
-            ) {
-                op_manager.ring.register_events(Either::Left(event)).await;
-            }
-        }
+                UpdateData::State(State::from(value.clone())),
+                // A related-contract map received from a peer is forwarded onward
+                // unchanged but not applied here.
+                RelatedContracts::default(),
+                crate::contract::Priority::NetworkRelay,
+                crate::node::ApplyOrigin::NetworkRelay,
+                // #5147: a `RequestUpdate` names no delivery targets (it is a
+                // routed request, not a fan-out), so this apply attests to no
+                // coverage. Registering empty is deliberate — see the two
+                // client-local sites.
+                crate::ring::broadcast_coverage::BroadcastOrigin::local(),
+            )
+            .await
+            {
+                Ok(exec) => exec,
+                Err(OpError::RelayedApplyLostContract { .. }) => break 'local_apply,
+                Err(err) => return Err(err),
+            };
 
-        if !changed {
-            tracing::debug!(
-                tx = %incoming_tx,
-                %key,
-                "UPDATE relay: yielded no state change, skipping broadcast"
-            );
-        } else {
-            tracing::debug!(
-                tx = %incoming_tx,
-                %key,
-                "UPDATE relay: RequestUpdate succeeded, state changed"
-            );
+            let hash_after = Some(state_hash_full(&updated_value));
+
+            // Telemetry: UPDATE succeeded at this peer (mirrors update.rs:428-444).
+            if let Some(requester_pkl) = op_manager
+                .ring
+                .connection_manager
+                .get_peer_by_addr(sender_addr)
+            {
+                if let Some(event) = NetEventLog::update_success(
+                    &incoming_tx,
+                    &op_manager.ring,
+                    key,
+                    requester_pkl,
+                    hash_before,
+                    hash_after,
+                    Some(updated_value.len()),
+                ) {
+                    op_manager.ring.register_events(Either::Left(event)).await;
+                }
+            }
+
+            if !changed {
+                tracing::debug!(
+                    tx = %incoming_tx,
+                    %key,
+                    "UPDATE relay: yielded no state change, skipping broadcast"
+                );
+            } else {
+                tracing::debug!(
+                    tx = %incoming_tx,
+                    %key,
+                    "UPDATE relay: RequestUpdate succeeded, state changed"
+                );
+            }
+            // No `Finished`/`ReceivedRequest` bookkeeping: relay driver owns
+            // its lifetime; BroadcastStateChange fans out automatically.
+            return Ok(());
         }
-        // No `Finished`/`ReceivedRequest` bookkeeping: relay driver owns
-        // its lifetime; BroadcastStateChange fans out automatically.
-        return Ok(());
     }
 
     // ── Forward path: contract not local ──────────────────────────────────
@@ -2102,8 +2113,9 @@ fn count_receiver_skip(
 /// The eviction travels on the contract handler's control lane and overtakes
 /// the queued merge, so the merge finds no parameters. Nothing is wrong with
 /// the payload or the sender, so this:
-/// - counts `RxNotHosted`, the same outcome the gate would have recorded had
-///   the eviction landed a moment earlier, rather than a merge failure;
+/// - counts `RxNotHosted` and records no receiver terminal outcome, which is
+///   what the gate records had the eviction landed a moment earlier, rather
+///   than a merge failure;
 /// - forgets the payload's dedup entry, which `check_and_insert` recorded
 ///   before the merge: the payload was never applied, and leaving the entry
 ///   drops every other copy for `DEDUP_TTL`, including copies arriving after
@@ -2111,19 +2123,20 @@ fn count_receiver_skip(
 /// - sends no `ResyncRequest` and no auto-fetch: this node no longer holds
 ///   the contract, and `try_auto_fetch_contract` would refuse anyway (#4473).
 ///
+/// `update_contract` makes the decision (`OpError::RelayedApplyLostContract`).
 /// Missing parameters for a contract that is still hosted or in use is a
-/// real fault and is left to the caller's normal failure handling.
+/// real fault, comes back as the original error, and is left to the caller's
+/// normal failure handling.
 fn contract_evicted_during_relayed_apply(
     op_manager: &OpManager,
     key: &ContractKey,
     err: &OpError,
     payload_bytes: &[u8],
     is_delta: bool,
+    receiver_terminal: &mut crate::node::ReceiverTerminalGuard<'_>,
 ) -> bool {
-    if !super::relayed_apply_lost_its_contract(
-        err.is_missing_contract_parameters(),
-        op_manager.ring.may_merge_relayed_update(key),
-    ) {
+    // Decided once, by `update_contract`, which also chose the log level.
+    if !matches!(err, OpError::RelayedApplyLostContract { .. }) {
         return false;
     }
     op_manager
@@ -2134,6 +2147,7 @@ fn contract_evicted_during_relayed_apply(
         key,
         super::propagation_stats::PropagationEvent::RxNotHosted,
     );
+    receiver_terminal.mark_not_hosted();
     true
 }
 
@@ -2455,6 +2469,7 @@ async fn drive_relay_broadcast_to(
                 &err,
                 state_for_telemetry.as_ref(),
                 is_delta,
+                &mut receiver_terminal,
             ) {
                 return Ok(());
             }
@@ -3239,7 +3254,7 @@ async fn drive_relay_request_update_streaming(
     let UpdateExecution {
         value: updated_value,
         changed,
-    } = super::update_contract(
+    } = match super::update_contract(
         op_manager,
         key,
         UpdateData::State(State::from(value.clone())),
@@ -3251,7 +3266,25 @@ async fn drive_relay_request_update_streaming(
         // the non-streaming twin.
         crate::ring::broadcast_coverage::BroadcastOrigin::local(),
     )
-    .await?;
+    .await
+    {
+        Ok(exec) => exec,
+        // #5809: the contract was evicted after the gate above. Hand the
+        // request to the non-streaming driver, as the gate's own refusal
+        // does: it sees the contract is no longer held and forwards it.
+        Err(OpError::RelayedApplyLostContract { .. }) => {
+            return drive_relay_request_update(
+                op_manager,
+                incoming_tx,
+                key,
+                related_contracts,
+                value,
+                sender_addr,
+            )
+            .await;
+        }
+        Err(err) => return Err(err),
+    };
 
     // Step 5: telemetry.
     let hash_after = Some(state_hash_full(&updated_value));
@@ -3754,6 +3787,7 @@ async fn apply_streaming_broadcast(
                 &err,
                 state_for_telemetry.as_ref(),
                 false,
+                &mut receiver_terminal,
             ) {
                 return Ok(());
             }
@@ -5021,6 +5055,7 @@ mod tests {
                 )),
                 state_changed: false,
             }),
+            None,
         )
         .await
     }
@@ -5036,6 +5071,7 @@ mod tests {
         id: &str,
         override_clock: Option<crate::util::time_source::DynTimeSource>,
         respond: UpdateResponder,
+        held_state: Option<WrappedState>,
     ) -> (
         Arc<OpManager>,
         crate::node::EventLoopNotificationsReceiver,
@@ -5092,7 +5128,7 @@ mod tests {
                     ContractHandlerEvent::GetQuery { .. } => ContractHandlerEvent::GetResponse {
                         key: None,
                         response: Ok(StoreResponse {
-                            state: None,
+                            state: held_state.clone(),
                             contract: None,
                         }),
                     },
@@ -5456,6 +5492,21 @@ mod tests {
         crate::node::EventLoopNotificationsReceiver,
         Box<dyn std::any::Any>,
     ) {
+        build_evicted_during_merge_node_holding(id, evict, None).await
+    }
+
+    /// [`build_evicted_during_merge_node`] whose handler answers every
+    /// `GetQuery` with `held_state`, as a node holding the contract's state
+    /// does (the `RequestUpdate` relay applies locally only then).
+    async fn build_evicted_during_merge_node_holding(
+        id: &str,
+        evict: bool,
+        held_state: Option<WrappedState>,
+    ) -> (
+        Arc<OpManager>,
+        crate::node::EventLoopNotificationsReceiver,
+        Box<dyn std::any::Any>,
+    ) {
         build_test_node_with_update_response(
             id,
             None,
@@ -5472,6 +5523,7 @@ mod tests {
                     state_changed: false,
                 }
             }),
+            held_state,
         )
         .await
     }
@@ -5523,6 +5575,13 @@ mod tests {
             1
         );
         assert!(drain_resync_targets(&mut notification_rx, key).is_empty());
+        let terminal = op_manager.payload_mix.receiver_apply_stats();
+        assert_eq!(
+            terminal.terminal_counts.iter().flatten().sum::<u64>(),
+            0,
+            "the race ends like a hosting-gate skip, which records no terminal \
+             outcome, not as a failed merge"
+        );
         assert!(
             !op_manager.broadcast_dedup_cache.check_and_insert(
                 &key,
@@ -5572,6 +5631,13 @@ mod tests {
             1
         );
         assert!(drain_resync_targets(&mut notification_rx, key).is_empty());
+        let terminal = op_manager.payload_mix.receiver_apply_stats();
+        assert_eq!(
+            terminal.terminal_counts.iter().flatten().sum::<u64>(),
+            0,
+            "the race ends like a hosting-gate skip, which records no terminal \
+             outcome, not as a failed merge"
+        );
         assert!(
             !op_manager.broadcast_dedup_cache.check_and_insert(
                 &key,
@@ -5580,6 +5646,65 @@ mod tests {
                 op_manager.interest_manager.now(),
             ),
             "the payload was never applied, so its dedup entry must be gone"
+        );
+    }
+
+    /// #5809, routed `RequestUpdate`: when the contract is evicted between
+    /// the relay's hosting gate and the merge, the request is forwarded
+    /// toward the hosts, as it would have been had the eviction landed before
+    /// the gate. Before the fix the driver returned the merge error and the
+    /// client's write went nowhere.
+    #[tokio::test]
+    async fn request_update_whose_contract_is_evicted_before_the_merge_is_forwarded() {
+        let (op_manager, notification_rx, _guard) = build_evicted_during_merge_node_holding(
+            "evicted-during-merge-5809-request-update",
+            true,
+            Some(WrappedState::new(vec![4u8, 4, 4])),
+        )
+        .await;
+        let crate::node::EventLoopNotificationsReceiver {
+            notifications_receiver: _notifications,
+            mut op_execution_receiver,
+        } = notification_rx;
+        let key = ContractKey::from_id_and_code(
+            ContractInstanceId::new([37u8; 32]),
+            CodeHash::new([38u8; 32]),
+        );
+        let next_hop: SocketAddr = "127.0.0.1:12601".parse().unwrap();
+        assert!(op_manager.ring.connection_manager.add_connection(
+            crate::ring::Location::new(0.5),
+            next_hop,
+            crate::transport::TransportKeypair::new().public().clone(),
+            false,
+        ));
+        host_for_test(&op_manager, key);
+        let sender: SocketAddr = "127.0.0.1:12600".parse().unwrap();
+
+        let result = drive_relay_request_update(
+            &op_manager,
+            Transaction::new::<UpdateMsg>(),
+            key,
+            RelatedContracts::default(),
+            WrappedState::new(vec![5u8, 5, 5]),
+            sender,
+        )
+        .await;
+
+        assert!(result.is_ok(), "{result:?}");
+        assert!(!op_manager.ring.may_merge_relayed_update(&key));
+        let mut forwarded = Vec::new();
+        while let Ok((_reply, msg, target)) = op_execution_receiver.try_recv() {
+            if let NetMessage::V1(crate::message::NetMessageV1::Update(
+                UpdateMsg::RequestUpdate { .. },
+            )) = msg
+            {
+                forwarded.push(target);
+            }
+        }
+        assert_eq!(
+            forwarded,
+            vec![Some(next_hop)],
+            "the request must be forwarded to the next hop"
         );
     }
 
@@ -10259,6 +10384,38 @@ mod relay_request_loop_tests {
     fn call_at(body: &str, call: &str, what: &str) -> usize {
         body.find(call)
             .unwrap_or_else(|| panic!("{what}: no `{call}` in code (commented out or renamed?)"))
+    }
+
+    /// #5809: a `RequestUpdate` whose contract is evicted between the gate and
+    /// the merge must be forwarded, not dropped. The non-streaming driver is
+    /// covered behaviourally
+    /// (`request_update_whose_contract_is_evicted_before_the_merge_is_forwarded`);
+    /// the streaming driver needs a claimed stream to reach its merge, so its
+    /// hand-off to the non-streaming driver is pinned here.
+    #[test]
+    fn streaming_request_update_forwards_when_its_contract_is_evicted_mid_merge() {
+        let src = include_str!("op_ctx_task.rs");
+        let body = pinned_fn_body(src, "drive_relay_request_update_streaming");
+        let compact: String = body.chars().filter(|c| !c.is_whitespace()).collect();
+        let arm = "Err(OpError::RelayedApplyLostContract{..})=>{";
+        let at = compact
+            .find(arm)
+            .expect("the merge's eviction-race arm is gone (or commented out)");
+        let after = &compact[at + arm.len()..];
+        assert!(
+            after.starts_with("returndrive_relay_request_update("),
+            "the eviction-race arm must hand the request to the non-streaming \
+             driver, which forwards it"
+        );
+        let non_streaming = pinned_fn_body(src, "drive_relay_request_update");
+        let compact: String = non_streaming
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        assert!(
+            compact.contains("Err(OpError::RelayedApplyLostContract{..})=>break'local_apply,"),
+            "the non-streaming driver must fall through to its forward path"
+        );
     }
 
     /// Every driver that merges a relayed write into the local copy must ask

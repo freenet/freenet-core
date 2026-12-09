@@ -695,12 +695,23 @@ impl OpManager {
 /// The relay drivers check `may_merge_relayed_update` before the merge and the
 /// eviction runs on the contract handler's control lane, which overtakes the
 /// relay lane, so an eviction can land between the check and the merge. The
-/// merge then fails with "missing contract parameters". `still_held` is
-/// `may_merge_relayed_update` read AFTER the failure: when the contract is
+/// merge then fails with "missing contract parameters". `still_held` reads
+/// `may_merge_relayed_update` AFTER the failure, and is called only for a
+/// relayed apply that failed with missing parameters: when the contract is
 /// still hosted or in use, missing parameters is a real fault and keeps its
-/// ERROR log and auto-fetch.
-pub(crate) fn relayed_apply_lost_its_contract(missing_parameters: bool, still_held: bool) -> bool {
-    missing_parameters && !still_held
+/// ERROR log and auto-fetch. Only a relayed apply can lose its contract this
+/// way: a client's own update is not gated on hosting, so for it missing
+/// parameters is always reported as a failure.
+///
+/// `update_contract` evaluates this once and returns
+/// [`OpError::RelayedApplyLostContract`]; callers match on that variant and
+/// never re-read hosting state to decide again.
+pub(crate) fn relayed_apply_lost_its_contract(
+    origin: crate::node::ApplyOrigin,
+    missing_parameters: bool,
+    still_held: impl FnOnce() -> bool,
+) -> bool {
+    origin == crate::node::ApplyOrigin::NetworkRelay && missing_parameters && !still_held()
 }
 
 /// Logs the outcome of an `update_contract` failure with severity dependent on
@@ -714,7 +725,8 @@ pub(crate) fn relayed_apply_lost_its_contract(missing_parameters: bool, still_he
 /// `evicted_during_apply` is the #5809 case: a relayed update whose contract
 /// was evicted between the relay driver's hosting gate and the merge, so the
 /// merge found no parameters. That is the expected outcome of the race, not a
-/// fault, and it logs at DEBUG; the relay driver counts it as `RxNotHosted`.
+/// fault, and it logs at DEBUG. A broadcast receive counts it as
+/// `RxNotHosted`; a routed `RequestUpdate` forwards the request instead.
 /// Decide it with [`relayed_apply_lost_its_contract`].
 fn log_update_contract_failure(key: &ContractKey, err: &ExecutorError, evicted_during_apply: bool) {
     if evicted_during_apply {
@@ -1073,13 +1085,19 @@ pub(crate) async fn update_contract(
             new_value: Err(err),
             ..
         }) => {
-            let evicted_during_apply = origin == crate::node::ApplyOrigin::NetworkRelay
-                && relayed_apply_lost_its_contract(
-                    err.is_missing_contract_parameters(),
-                    op_manager.ring.may_merge_relayed_update(&key),
-                );
+            // Hosting state is read once, here: callers act on the returned
+            // variant rather than reading it a second time.
+            let evicted_during_apply = relayed_apply_lost_its_contract(
+                origin,
+                err.is_missing_contract_parameters(),
+                || op_manager.ring.may_merge_relayed_update(&key),
+            );
             log_update_contract_failure(&key, &err, evicted_during_apply);
-            Err(err.into())
+            if evicted_during_apply {
+                Err(OpError::RelayedApplyLostContract { key })
+            } else {
+                Err(err.into())
+            }
         }
         Ok(ContractHandlerEvent::UpdateNoChange { .. }) => {
             // #5062: recorded at the TOP of the arm, before the state-recovery
@@ -2625,10 +2643,24 @@ mod tests {
 
         #[test]
         fn relayed_apply_lost_its_contract_only_when_missing_and_no_longer_held() {
-            assert!(relayed_apply_lost_its_contract(true, false));
-            assert!(!relayed_apply_lost_its_contract(true, true));
-            assert!(!relayed_apply_lost_its_contract(false, false));
-            assert!(!relayed_apply_lost_its_contract(false, true));
+            use crate::node::ApplyOrigin;
+            let relay = ApplyOrigin::NetworkRelay;
+            assert!(relayed_apply_lost_its_contract(relay, true, || false));
+            assert!(!relayed_apply_lost_its_contract(relay, true, || true));
+            assert!(!relayed_apply_lost_its_contract(relay, false, || false));
+            assert!(!relayed_apply_lost_its_contract(relay, false, || true));
+        }
+
+        /// A client's own update for a contract this node does not hold is a
+        /// failure the client must see, not an eviction race: only relayed
+        /// applies passed a hosting gate that an eviction can overtake.
+        #[test]
+        fn a_non_relay_apply_never_counts_as_losing_its_contract() {
+            use crate::node::ApplyOrigin;
+            assert!(
+                !relayed_apply_lost_its_contract(ApplyOrigin::ClientLocal, true, || false),
+                "a client apply must keep its missing-parameters error"
+            );
         }
 
         #[test]

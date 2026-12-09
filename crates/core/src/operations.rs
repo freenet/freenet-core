@@ -140,6 +140,17 @@ pub(crate) enum OpError {
     /// a timeout.
     #[error("contract {instance_id} is banned on this node; request rejected")]
     ContractBanned { instance_id: ContractInstanceId },
+
+    /// #5809: a relayed merge failed with "missing contract parameters"
+    /// because the contract was evicted after the relay driver's hosting
+    /// check and before the merge ran (the eviction rides the contract
+    /// handler's control lane, which overtakes the relay lane). Decided once,
+    /// in `update::update_contract`, so its log level and the driver's
+    /// handling cannot disagree. Only `ApplyOrigin::NetworkRelay` applies
+    /// return it: a broadcast receive counts it as `RxNotHosted`, a routed
+    /// `RequestUpdate` forwards the request toward the hosts instead.
+    #[error("contract {key} was evicted before the relayed update could be merged")]
+    RelayedApplyLostContract { key: ContractKey },
 }
 
 impl OpError {

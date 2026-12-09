@@ -899,9 +899,20 @@ pub(crate) struct ReceiverTerminalGuard<'a> {
     is_delta: bool,
     payload_bytes: usize,
     outcome: ReceiverTerminalOutcome,
+    /// Set by [`Self::mark_not_hosted`]: the receive ends as if the hosting
+    /// gate had refused it, and the gate records no terminal outcome.
+    discarded: bool,
 }
 
 impl ReceiverTerminalGuard<'_> {
+    /// #5809: the contract was evicted between the hosting gate and the
+    /// merge. The gate itself records no terminal outcome for a not-hosted
+    /// broadcast (it runs before a guard exists), so this records none
+    /// either, rather than the default `Failed`.
+    pub(crate) fn mark_not_hosted(&mut self) {
+        self.discarded = true;
+    }
+
     pub(crate) fn mark_dedup(&mut self) {
         self.outcome = ReceiverTerminalOutcome::Dedup;
     }
@@ -929,6 +940,9 @@ impl ReceiverTerminalGuard<'_> {
 
 impl Drop for ReceiverTerminalGuard<'_> {
     fn drop(&mut self) {
+        if self.discarded {
+            return;
+        }
         self.mix
             .record_receiver_terminal(self.is_delta, self.outcome, self.payload_bytes);
     }
@@ -959,6 +973,7 @@ impl PayloadMix {
             is_delta,
             payload_bytes,
             outcome: ReceiverTerminalOutcome::Failed,
+            discarded: false,
         }
     }
 
@@ -1817,6 +1832,19 @@ mod tests {
         assert_eq!(stats.terminal_bytes[8][bucket], (large + 1) as u64);
         assert_eq!(stats.terminal_counts[9][bucket], 1);
         assert_eq!(stats.terminal_bytes[9][bucket], (large + 2) as u64);
+    }
+
+    /// #5809: a receive that lost its contract to an eviction mid-merge ends
+    /// like a hosting-gate skip, which records no terminal outcome at all.
+    #[test]
+    fn a_not_hosted_receive_records_no_terminal_outcome() {
+        let mix = PayloadMix::new();
+        let mut guard = mix.receiver_terminal_guard(true, 300);
+        guard.mark_not_hosted();
+        drop(guard);
+        let stats = mix.receiver_apply_stats();
+        assert_eq!(stats.terminal_counts.iter().flatten().sum::<u64>(), 0);
+        assert_eq!(stats.terminal_bytes.iter().flatten().sum::<u64>(), 0);
     }
 
     #[test]

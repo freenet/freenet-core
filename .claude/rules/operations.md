@@ -826,7 +826,10 @@ budget pacing episode, logged on its own `summary_budget` line when non-zero);
 `fanout_event_dropped` / `heal_event_dropped` (`try_notify` refused); `heal_target` (a heal's leg,
 registered when its peer resolves); and the receiver's `rx_dedup`,
 `rx_already_applied`, `rx_backoff`, `rx_not_hosted` (a broadcast for a
-contract this node does not host, skipped before the merge).
+contract this node does not host, skipped before the merge, or whose
+contract was evicted after that check so the merge failed for missing
+parameters, #5809; that receive records no receiver terminal outcome, the
+same as the pre-merge skip).
 
 `send_failed` is a leg the bridge refused (the send or stream dispatch
 returned `Err`, or the payload did not serialize); that leg has no `sent_*`.
