@@ -442,7 +442,7 @@ const PEER_INTEREST_HASH_CACHE_SIZE: usize = 256;
 /// Bound on distinct interest hashes cached per peer (16,384 hashes = 64 KiB
 /// exact payload in a sorted `Box<[u32]>`). Above this cap the peer's cache
 /// entry is dropped and future digests fall back safely to `InterestsRequest`.
-const MAX_CACHED_INTEREST_HASHES_PER_PEER: usize = 16_384;
+pub(crate) const MAX_CACHED_INTEREST_HASHES_PER_PEER: usize = 16_384;
 
 /// Hard byte cap for `InterestManager::peer_interest_hashes` (2 MiB, matching
 /// the `<= 2 MiB` ceiling of `VERDICT_CACHE_MAX_BYTES`; holds ~524k `u32`

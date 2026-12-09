@@ -605,6 +605,7 @@ impl NodeP2P {
             super::network_status::OtelUnifiedHostingSnapshot {
                 shadow_prices: diag.shadow_prices,
                 evictions_by_axis: diag.evictions_by_axis,
+                evictions_by_tier: diag.evictions_by_tier,
                 offer_declined_total,
                 alt_retrievability_samples: diag.alt_retrievability_samples,
                 alt_retrievability_skill: diag.alt_retrievability_skill,

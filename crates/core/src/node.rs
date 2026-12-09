@@ -654,6 +654,13 @@ pub struct NodeConfig {
     #[serde(skip)]
     pub(crate) update_rate_limit_time_source_override:
         Option<crate::util::time_source::DynTimeSource>,
+
+    /// Optional Tier-0 (unsubscribed) hosted-contract count ceiling override
+    /// `(cap, hold_existing)` for simulation tests (`SimNetwork::with_tier0_count_cap`).
+    /// Applied after startup contract seeding so a simulation can start a node
+    /// over-bound and observe gradual paced shrink. `None` in production.
+    #[serde(skip)]
+    pub(crate) tier0_count_cap_override: Option<(u64, bool)>,
 }
 
 /// True when the network listener is bound to loopback but at least one
@@ -1032,6 +1039,7 @@ impl NodeConfig {
             advertise_seeded_hosts: false,
             hosting_time_source_override: None,
             update_rate_limit_time_source_override: None,
+            tier0_count_cap_override: None,
         })
     }
 

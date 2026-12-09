@@ -30490,3 +30490,206 @@ fn test_subscribe_under_tight_budget_leaves_no_in_use_unhosted_contract() {
         );
     }
 }
+
+/// End-to-end Turmoil simulation of an over-bound node coming down gradually
+/// under the Tier-0 (unsubscribed) hosted-contract count bound.
+///
+/// Seeds `node 1` at startup with 64 unsubscribed (Tier 0) copies plus 8
+/// locally-subscribed copies against a target Tier-0 cap of 40 (`hold_existing =
+/// true`, mirroring an upgrading node restoring >8,192 contracts from storage).
+/// Runs across real 60 s `sweep_get_subscription_cache` maintenance ticks and
+/// real 5-minute `RouterSnapshot` emissions, verifying:
+/// 1. Nothing is shed during the 8-minute `STARTUP_SHRINK_GRACE` while client
+///    subscriptions register.
+/// 2. After the grace, the node steps down gradually across multiple 5-minute
+///    snapshots (~2 contracts per 60 s sweep, no single-sweep bulk cliff),
+///    reporting positive `hosting_shadow_price_tier0_count` while over bound.
+/// 3. The node converges to `tier0_contract_count == 40` and `tier0_count_cap == 40`
+///    while all 8 subscribed contracts remain hosted (`contract_count == 48`,
+///    zero Tier-1/Tier-2 evictions).
+/// 4. Decision telemetry on `RouterSnapshotInfo` reports exact per-axis and
+///    per-tier eviction counts (`tier0_count_evictions_total == 24`,
+///    `evictions_tier0_total == 24`, `evictions_tier1_total == 0`,
+///    `evictions_tier2_total == 0`, `shadow_price_tier0_count == 0.0` once settled).
+#[test_log::test]
+fn test_tier0_count_bound_over_bound_node_comes_down_gradually() {
+    use freenet::dev_tool::{NodeLabel, ScheduledOperation, SimNetwork, SimOperation};
+
+    const SEED: u64 = 0x6736_0001;
+    const NETWORK: &str = "tier0-count-bound-gradual";
+    const TARGET_TIER0_CAP: u64 = 40;
+    const INITIAL_TIER0: usize = 64;
+    const SUBSCRIBED_COUNT: usize = 8;
+
+    setup_deterministic_state(SEED);
+    let rt = create_runtime();
+    let mut sim = rt.block_on(async {
+        SimNetwork::new_with_node_locations(NETWORK, 1, 3, 8, 5, 8, 2, SEED, &[0.50, 0.15, 0.85])
+            .await
+    });
+    sim.with_tier0_count_cap(TARGET_TIER0_CAP, true);
+
+    let target_node = NodeLabel::node(NETWORK, 1);
+    let target_addr = sim
+        .node_address(&target_node)
+        .expect("target node must have an address");
+
+    let mut ops = Vec::with_capacity(INITIAL_TIER0 + SUBSCRIBED_COUNT * 2);
+    for i in 0..INITIAL_TIER0 {
+        let contract = SimOperation::create_test_contract(i as u8);
+        ops.push(ScheduledOperation::new(
+            target_node.clone(),
+            SimOperation::SeedDemandlessCopy {
+                contract,
+                state: vec![1, 2, 3, 4],
+            },
+        ));
+    }
+    let subscribed_contracts: Vec<_> = (0..SUBSCRIBED_COUNT)
+        .map(|i| SimOperation::create_test_contract((200 + i) as u8))
+        .collect();
+    for contract in &subscribed_contracts {
+        ops.push(ScheduledOperation::new(
+            target_node.clone(),
+            SimOperation::SeedHostedContract {
+                contract: contract.clone(),
+                state: vec![5, 6, 7, 8],
+            },
+        ));
+    }
+    for contract in &subscribed_contracts {
+        ops.push(ScheduledOperation::new(
+            target_node.clone(),
+            SimOperation::Subscribe {
+                contract_id: *contract.key().id(),
+            },
+        ));
+    }
+
+    let logs_handle = sim.event_logs_handle();
+    // 28 minutes virtual time: 8 min startup grace + ~12 min gradual shrink
+    // (~2 contracts per 60 s sweep from 64 down to 40) + ~8 min settled tail.
+    let result = sim.run_controlled_simulation(
+        SEED,
+        ops,
+        Duration::from_secs(2400),
+        Duration::from_secs(1680),
+    );
+    assert!(
+        result.turmoil_result.is_ok(),
+        "simulation failed: {:?}",
+        result.turmoil_result.err()
+    );
+
+    let target_snapshots = rt.block_on(async {
+        let logs = logs_handle.lock().await;
+        logs.iter()
+            .filter(|log| log.peer_id.socket_addr() == target_addr)
+            .filter_map(|log| log.kind.router_snapshot_hosting_decision())
+            .collect::<Vec<_>>()
+    });
+
+    assert!(
+        target_snapshots.len() >= 5,
+        "expected >= 5 periodic RouterSnapshot events over 28 min, got {}",
+        target_snapshots.len()
+    );
+
+    // 1. First snapshot (around t=5 min, inside the 8-minute startup grace):
+    //    must still hold the restored set without shedding.
+    let first = target_snapshots.first().unwrap();
+    assert_eq!(
+        first.tier0_count_evictions_total,
+        Some(0),
+        "startup grace must prevent Tier-0 count shedding before minute 8 (first={first:?})"
+    );
+    assert_eq!(
+        first.tier0_contract_count,
+        Some(INITIAL_TIER0 as u64),
+        "all {INITIAL_TIER0} unsubscribed contracts must still be held during grace (first={first:?})"
+    );
+    assert_eq!(
+        first.tier0_count_cap,
+        Some(INITIAL_TIER0 as u64),
+        "installed Tier-0 cap must tighten from 72 to {INITIAL_TIER0} as the 8 subscriptions register during grace (first={first:?})"
+    );
+
+    // 2. Trajectory must come down gradually across multiple 5-minute snapshots
+    //    (not a single-sweep cliff), with positive Tier-0 shadow price while shedding.
+    let intermediate_count = target_snapshots
+        .iter()
+        .filter(|s| {
+            s.tier0_contract_count
+                .is_some_and(|c| c > TARGET_TIER0_CAP && c < INITIAL_TIER0 as u64)
+        })
+        .count();
+    assert!(
+        intermediate_count >= 2,
+        "over-bound node must come down gradually across multiple 5-min snapshots, \
+         not in one sweep (intermediate={intermediate_count}, trajectory={:?})",
+        target_snapshots
+            .iter()
+            .map(|s| (
+                s.tier0_contract_count,
+                s.tier0_count_cap,
+                s.shadow_price_tier0_count
+            ))
+            .collect::<Vec<_>>()
+    );
+    let saw_positive_shadow = target_snapshots
+        .iter()
+        .any(|s| s.shadow_price_tier0_count.is_some_and(|p| p > 0.0));
+    assert!(
+        saw_positive_shadow,
+        "at least one RouterSnapshot during paced shrink must report positive Tier-0 shadow price"
+    );
+    // Monotonic non-increasing Tier-0 count and bounded per-5-min drop.
+    for pair in target_snapshots.windows(2) {
+        let prev = pair[0].tier0_contract_count.unwrap();
+        let next = pair[1].tier0_contract_count.unwrap();
+        assert!(
+            next <= prev,
+            "Tier-0 count should not climb during shrink ({prev} -> {next})"
+        );
+        // At most ~6 sweeps per 5-minute snapshot interval, each shedding ceil(prev/32).
+        let max_5min_drop = 6 * prev.div_ceil(32);
+        assert!(
+            prev - next <= max_5min_drop,
+            "drop between consecutive snapshots ({prev} -> {next}) exceeded paced bound {max_5min_drop}"
+        );
+    }
+
+    // 3. Final settled snapshot & live Ring snapshot: converged to cap=40 with
+    //    all 8 subscribed contracts intact and zero Tier-1/Tier-2 evictions.
+    let last = target_snapshots.last().unwrap();
+    assert_eq!(last.tier0_count_cap, Some(TARGET_TIER0_CAP));
+    assert_eq!(last.tier0_contract_count, Some(TARGET_TIER0_CAP));
+    assert_eq!(
+        last.contract_count,
+        Some(TARGET_TIER0_CAP + SUBSCRIBED_COUNT as u64),
+        "all {SUBSCRIBED_COUNT} subscribed contracts must stay hosted alongside the Tier-0 cap"
+    );
+    let expected_evicted = (INITIAL_TIER0 as u64) - TARGET_TIER0_CAP;
+    assert_eq!(last.tier0_count_evictions_total, Some(expected_evicted));
+    assert_eq!(last.evictions_tier0_total, Some(expected_evicted));
+    assert_eq!(last.evictions_tier1_total, Some(0));
+    assert_eq!(last.evictions_tier2_total, Some(0));
+    assert_eq!(last.subscribed_evictions_total, Some(0));
+    assert_eq!(
+        last.shadow_price_tier0_count,
+        Some(0.0),
+        "settled node at cap with no further overflow must report 0.0 shadow price"
+    );
+    assert!(last.offer_declined_total.is_some());
+
+    let ring_snap = result
+        .node_hosting_snapshot(&target_node)
+        .expect("target node must publish its Ring");
+    assert_eq!(ring_snap.tier0_count_cap, TARGET_TIER0_CAP);
+    assert_eq!(ring_snap.tier0_contract_count, TARGET_TIER0_CAP);
+    assert_eq!(
+        ring_snap.contract_count,
+        TARGET_TIER0_CAP + SUBSCRIBED_COUNT as u64
+    );
+    assert_eq!(ring_snap.evictions_by_tier, [expected_evicted, 0, 0]);
+}

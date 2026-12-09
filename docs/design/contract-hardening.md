@@ -1,6 +1,6 @@
 # Freenet Contract Hardening Plan
 
-> **Historical note (#6636):** The dormant MAD-based per-contract governance reaper (`GovernanceManager` / `contract/governance.rs` / `governance.rs`) described below was removed once the unified 5-axis hosting decision (`docs/design/hosting-eviction.md`) superseded it for CPU, fan-out bandwidth, and message-rate shedding. Front-line hardening mechanisms (`UpdateRateLimiter`, `ContractMergeBudget`, `MergeFailureBackoff`, `ResyncRateLimiter`, `ContractBanList` for operator bans) remain active.
+> **Historical note (#6636, #6737):** The dormant MAD-based per-contract governance reaper (`GovernanceManager` / `contract/governance.rs` / `governance.rs`) described below was removed once the unified 6-axis hosting decision (`docs/design/hosting-eviction.md`) superseded it for CPU, fan-out bandwidth, message-rate, and Tier-0 count shedding. Front-line hardening mechanisms (`UpdateRateLimiter`, `ContractMergeBudget`, `MergeFailureBackoff`, `ResyncRateLimiter`, `ContractBanList` for operator bans) remain active.
 
 > Draft for review · 2026-05-25 · context: tonight's `4PjqN5…` incident PRs (#4253, #4231, #4252, #4212)
 
@@ -38,8 +38,8 @@ Make a misbehaving contract bounded in its blast radius **without operator inter
 
 **Disk pressure** and **activity pressure** are different problems with different signals and different responses. Conflating them produces either a forgetful network (eviction too aggressive) or an exploitable one (subscribers grant immortality).
 
-- **Disk and resident memory pressure** — handled by the unified 5-axis hosting decision (`docs/design/hosting-eviction.md`, #6636): zero slack eviction preserves idle persistence while hard disk/memory ceilings shed lowest-value unsubscribed contracts first.
-- **Activity pressure** — handled by the same unified 5-axis solver's ongoing CPU, fan-out bandwidth, and update message rate axes (plus `ContractBanList` wire gates). Idle contracts have zero ongoing cost and are never evicted by activity axes.
+- **Disk, resident memory, and Tier-0 count pressure**: handled by the unified 6-axis hosting decision (`docs/design/hosting-eviction.md`, #6636, #6737): zero slack eviction preserves idle persistence while hard disk/memory ceilings and the 8,192 Tier-0 unsubscribed count ceiling shed lowest-value unsubscribed contracts first.
+- **Activity pressure**: handled by the same unified 6-axis solver's ongoing CPU, fan-out bandwidth, and update message rate axes (plus `ContractBanList` wire gates). Idle contracts have zero ongoing cost and are never evicted by activity axes.
 
 A contract with no active demand has near-zero activity cost in the meter. Governance never fires on idle contracts — the network's content-addressed persistence property is preserved by construction.
 

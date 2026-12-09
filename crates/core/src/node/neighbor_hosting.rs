@@ -68,17 +68,18 @@ use crate::transport::TransportPublicKey;
 /// (ANT-2026-N74RDRBN: 4 x 1,000,000 ids cost about 330 MiB).
 ///
 /// Sizing, from what an honest peer can advertise. A node advertises every
-/// contract it hosts, and the hosting cache bounds that count by memory: each
-/// hosted contract is charged at least `HOSTED_ENTRY_BYTES` (8 KiB) against a
-/// resident-overhead budget of 1/8 of the node's RAM. A 2 GiB node therefore
-/// tops out at 32,768 hosted contracts. Measured sets are far smaller: a
-/// `hosting_contract_count` telemetry sample (16,578 readings) had median 417
-/// and max 2,814, and a busy peer was seen hosting about 6,200. 65,536
-/// is twice the 2 GiB ceiling and about 10 times the largest measured set. A
-/// node with more than 16 GiB of RAM can hold more than this, and its
-/// neighbours then stop consulting it as a co-host for the overflow ids. That
-/// is the same best-effort outcome as a dropped announce: freshness of those
-/// contracts falls back to the subscription tree and InterestSync anti-entropy
+/// contract it hosts. Unsubscribed (Tier-0) hosted contracts are bounded by
+/// `DEFAULT_MAX_TIER0_HOSTED_CONTRACTS` (8,192, half of the 16,384-hash
+/// interest digest cap), and resident memory also bounds total hosted count
+/// (`HOSTED_ENTRY_BYTES` = 8 KiB against 1/8 of RAM, i.e., 32,768 on a 2 GiB
+/// node). Measured sets are far smaller: a `hosting_contract_count` telemetry
+/// sample (16,578 readings) had median 417 and max 2,814, and a busy peer was
+/// seen hosting about 6,200. 65,536 is 8x the Tier-0 count bound and twice the
+/// 2 GiB RAM ceiling. A node with more than 16 GiB of RAM and > 57k actively
+/// subscribed contracts can still exceed this, and its neighbours then stop
+/// consulting it as a co-host for the overflow ids. That is the same
+/// best-effort outcome as a dropped announce: freshness of those contracts
+/// falls back to the subscription tree and InterestSync anti-entropy
 /// (hosting-invariants 1), and nothing is evicted or forgotten elsewhere.
 ///
 /// Ids over the cap are not stored and the peer is not told. Saturation is
