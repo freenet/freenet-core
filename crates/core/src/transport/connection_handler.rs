@@ -208,7 +208,9 @@ const RATE_LIMIT_CLEANUP_INTERVAL: Duration = Duration::from_secs(60);
 /// senders it has not authenticated.
 ///
 /// Per-sender counts are keyed by [`intro_group`], not by `IP:port`: IPv4
-/// senders share one count per address, IPv6 senders one per /64.
+/// senders share one count per address, IPv6 senders one per /64 (test builds
+/// count a loopback or unspecified sender per socket address; see
+/// `IntroGroup::Exact`).
 ///
 /// Smallest intro a released node sends: packet type (1), ephemeral X25519
 /// key (32), Poly1305 tag (16), protocol version (8) and session key (16).
@@ -2403,8 +2405,7 @@ fn intro_is_compatible(plain: &[u8]) -> bool {
         .is_some_and(|v| version_cmp::is_compatible(&PROTOC_VERSION, &v).is_ok())
 }
 
-/// The unit a sender is limited as: the IP, or the /64 for IPv6, with
-/// IPv4-mapped IPv6 addresses treated as the IPv4 address they carry.
+/// A sender group, the key of the gateway intro counts.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 enum IntroGroup {
     Ip(IpAddr),
@@ -2417,6 +2418,8 @@ enum IntroGroup {
     Exact(SocketAddr),
 }
 
+/// The unit a sender is limited as: the IP, or the /64 for IPv6, with
+/// IPv4-mapped IPv6 addresses treated as the IPv4 address they carry.
 fn intro_group(addr: SocketAddr) -> IntroGroup {
     let ip = addr.ip().to_canonical();
     #[cfg(any(test, feature = "testing"))]
@@ -2569,10 +2572,12 @@ impl<S, T: TimeSource> ConnectionStateManager<S, T> {
     /// decrypts in the current window. Read-only; see [`Self::charge_intro`].
     fn intro_demoted(&self, addr: &SocketAddr) -> bool {
         let now = self.time_source.now_nanos();
-        self.intro_counts.peek(&intro_group(*addr)).is_some_and(|c| {
-            now.saturating_sub(c.window_start_nanos) < GW_INTRO_COUNT_WINDOW.as_nanos() as u64
-                && c.count >= GW_INTRO_DEMOTE_AFTER
-        })
+        self.intro_counts
+            .peek(&intro_group(*addr))
+            .is_some_and(|c| {
+                now.saturating_sub(c.window_start_nanos) < GW_INTRO_COUNT_WINDOW.as_nanos() as u64
+                    && c.count >= GW_INTRO_DEMOTE_AFTER
+            })
     }
 
     /// Count one decrypt against the sender's group. The table holds at most
