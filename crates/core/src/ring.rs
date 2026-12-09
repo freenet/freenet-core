@@ -154,6 +154,7 @@ pub(crate) use hosting::MIN_DEFAULT_HOSTING_BUDGET_BYTES;
 #[cfg(test)]
 pub(crate) use hosting::PROVISIONAL_RETRY_INTERVAL;
 pub(crate) use hosting::ReceivingUpdatesSource;
+pub(crate) use hosting::RefusedGrowthCounts;
 pub(crate) use hosting::StateHashToken;
 /// Single source of truth for the default hosted-contract-state budget.
 pub(crate) use hosting::default_hosting_budget_bytes;
@@ -2231,10 +2232,9 @@ impl Ring {
             snapshot.hosting_evictions_tier1_total = Some(hosting.evictions_tier1_total);
             snapshot.hosting_evictions_tier2_total = Some(hosting.evictions_tier2_total);
             snapshot.hosting_offer_declined_total = Some(ring.hosting_offer_declined_total());
-            snapshot.hosting_refused_growth_total =
-                Some(ring.hosting_manager.refused_growth_total());
-            snapshot.hosting_refused_growth_hosted_total =
-                Some(ring.hosting_manager.refused_growth_hosted_total());
+            let refused_growth = ring.hosting_manager.refused_growth_counts();
+            snapshot.hosting_refused_growth_total = Some(refused_growth.total);
+            snapshot.hosting_refused_growth_hosted_total = Some(refused_growth.hosted);
             snapshot.hosting_tier0_contract_count = Some(tier0_contract_count);
             {
                 let clean = |v: f64| if v.is_finite() && v >= 0.0 { v } else { 0.0 };
@@ -2933,9 +2933,9 @@ impl Ring {
                 upstream_computed_vs_stored_divergences =
                     ?snapshot.upstream_computed_vs_stored_divergences,
                 hosting_offer_declined_total = hosting_obs.offer_declined_total,
-                hosting_refused_growth_total = ring.hosting_manager.refused_growth_total(),
+                hosting_refused_growth_total = ?snapshot.hosting_refused_growth_total,
                 hosting_refused_growth_hosted_total =
-                    ring.hosting_manager.refused_growth_hosted_total(),
+                    ?snapshot.hosting_refused_growth_hosted_total,
                 hosting_eviction_observations_total = eviction_observations_total,
                 hosting_forwarded_get_not_hosted_found = forwarded_get_not_hosted_found,
                 hosting_forwarded_get_not_hosted_total = forwarded_get_not_hosted_total,
@@ -4324,8 +4324,7 @@ impl Ring {
             evictions_by_axis: diag.evictions_by_axis,
             evictions_by_tier: diag.evictions_by_tier,
             offer_declined_total: self.hosting_offer_declined_total(),
-            refused_growth_total: self.hosting_manager.refused_growth_total(),
-            refused_growth_hosted_total: self.hosting_manager.refused_growth_hosted_total(),
+            refused_growth: self.hosting_manager.refused_growth_counts(),
             alt_retrievability_samples: diag.alt_retrievability_samples,
             alt_retrievability_skill: diag.alt_retrievability_skill,
         }
@@ -13796,8 +13795,9 @@ mod hosting_stats_mirror_source_tests {
             "let (hosting, tier0_contract_count, hosting_diag) = ring.hosting_manager.hosting_telemetry_snapshot();",
             "let clean = |v: f64| if v.is_finite() && v >= 0.0 { v } else { 0.0 };",
             "snapshot.hosting_offer_declined_total = Some(ring.hosting_offer_declined_total());",
-            "snapshot.hosting_refused_growth_total = Some(ring.hosting_manager.refused_growth_total());",
-            "snapshot.hosting_refused_growth_hosted_total = Some(ring.hosting_manager.refused_growth_hosted_total());",
+            "let refused_growth = ring.hosting_manager.refused_growth_counts();",
+            "snapshot.hosting_refused_growth_total = Some(refused_growth.total);",
+            "snapshot.hosting_refused_growth_hosted_total = Some(refused_growth.hosted);",
             "snapshot.hosting_tier0_contract_count = Some(tier0_contract_count);",
             "snapshot.hosting_shadow_price_disk = Some(clean( hosting_diag.shadow_prices[hosting::ResourceAxis::DiskBytes.index()], ));",
             "snapshot.hosting_shadow_price_mem = Some(clean( hosting_diag.shadow_prices[hosting::ResourceAxis::ResidentMemBytes.index()], ));",

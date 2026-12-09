@@ -1518,10 +1518,12 @@ fn register_ring_metrics(meter: &opentelemetry::metrics::Meter, sources: RingSou
         )
         .with_callback(move |observer| {
             if let Some(u) = (sources.unified_hosting)() {
-                let hosted = u.refused_growth_hosted_total.min(u.refused_growth_total);
-                observer.observe(hosted, &[KeyValue::new("hosted", "true")]);
+                // `refused_growth` reads each disjoint atomic once, so both
+                // series are monotonic and the subtraction cannot underflow.
+                let r = u.refused_growth;
+                observer.observe(r.hosted, &[KeyValue::new("hosted", "true")]);
                 observer.observe(
-                    u.refused_growth_total - hosted,
+                    r.total.saturating_sub(r.hosted),
                     &[KeyValue::new("hosted", "false")],
                 );
             }
@@ -2203,8 +2205,10 @@ mod tests {
                 evictions_by_axis: [1, 0, 0, 0, 0, 2],
                 evictions_by_tier: [3, 5, 7],
                 offer_declined_total: 2,
-                refused_growth_total: 11,
-                refused_growth_hosted_total: 4,
+                refused_growth: crate::ring::RefusedGrowthCounts {
+                    total: 11,
+                    hosted: 4,
+                },
                 alt_retrievability_samples: 30,
                 alt_retrievability_skill: Some(0.15),
             })

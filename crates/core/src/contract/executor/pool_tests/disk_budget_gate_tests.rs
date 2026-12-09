@@ -1883,7 +1883,8 @@ async fn v1_growing_update_over_budget_is_refused_and_counted() {
         op_manager
             .ring
             .otel_unified_hosting_snapshot()
-            .refused_growth_total,
+            .refused_growth
+            .total,
         0
     );
 
@@ -1901,11 +1902,11 @@ async fn v1_growing_update_over_budget_is_refused_and_counted() {
     );
     let counted = op_manager.ring.otel_unified_hosting_snapshot();
     assert_eq!(
-        counted.refused_growth_total, 1,
+        counted.refused_growth.total, 1,
         "the executor's UPDATE path reaches the counted refusal"
     );
     assert_eq!(
-        counted.refused_growth_hosted_total, 0,
+        counted.refused_growth.hosted, 0,
         "this contract is not in the hosting cache, so it is not counted as hosted"
     );
 
@@ -1924,7 +1925,8 @@ async fn v1_growing_update_over_budget_is_refused_and_counted() {
         op_manager
             .ring
             .otel_unified_hosting_snapshot()
-            .refused_growth_total,
+            .refused_growth
+            .total,
         1
     );
 
@@ -1942,7 +1944,8 @@ async fn v1_growing_update_over_budget_is_refused_and_counted() {
         op_manager
             .ring
             .otel_unified_hosting_snapshot()
-            .refused_growth_total,
+            .refused_growth
+            .total,
         2
     );
 }

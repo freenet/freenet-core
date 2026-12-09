@@ -321,10 +321,9 @@ pub struct OtelUnifiedHostingSnapshot {
     pub evictions_by_axis: [u64; crate::ring::RESOURCE_AXIS_COUNT],
     pub evictions_by_tier: [u64; crate::ring::SUBSCRIPTION_TIER_COUNT],
     pub offer_declined_total: u64,
-    /// Growing UPDATEs and re-PUT merges refused by the disk gate (#4868).
-    pub refused_growth_total: u64,
-    /// The subset of `refused_growth_total` for hosted contracts.
-    pub refused_growth_hosted_total: u64,
+    /// Growth refusals by the hosting disk gate (#4868), read as one
+    /// consistent pair so `hosted <= total`.
+    pub refused_growth: crate::ring::RefusedGrowthCounts,
     pub alt_retrievability_samples: u64,
     pub alt_retrievability_skill: Option<f64>,
 }

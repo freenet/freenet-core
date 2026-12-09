@@ -5755,8 +5755,8 @@ mod tests {
         let mut info = crate::router::RouterSnapshotInfo::arbitrary(&mut u)
             .expect("construct RouterSnapshotInfo for test");
         info.hosting_offer_declined_total = Some(503);
-        info.hosting_refused_growth_total = Some(557);
-        info.hosting_refused_growth_hosted_total = Some(569);
+        info.hosting_refused_growth_total = Some(569);
+        info.hosting_refused_growth_hosted_total = Some(557);
         info.hosting_tier0_count_cap = Some(8192);
         info.hosting_tier0_contract_count = Some(509);
         info.hosting_tier0_count_evictions_total = Some(521);
@@ -5773,8 +5773,8 @@ mod tests {
         let json = event_kind_to_json(&EventKind::RouterSnapshot(Box::new(info.clone())));
         for (key, want) in [
             ("hosting_offer_declined_total", 503u64),
-            ("hosting_refused_growth_total", 557),
-            ("hosting_refused_growth_hosted_total", 569),
+            ("hosting_refused_growth_total", 569),
+            ("hosting_refused_growth_hosted_total", 557),
             ("hosting_tier0_count_cap", 8192),
             ("hosting_tier0_contract_count", 509),
             ("hosting_tier0_count_evictions_total", 521),

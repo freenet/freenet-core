@@ -917,6 +917,15 @@ pub(crate) struct StateHashToken {
     epoch: u64,
 }
 
+/// Growth refusals counted by [`HostingManager::admit_state_update`] (#4868).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct RefusedGrowthCounts {
+    /// Every refusal, hosted or not.
+    pub total: u64,
+    /// The refusals whose contract was in the hosting cache.
+    pub hosted: u64,
+}
+
 /// Manages contract hosting and subscription state.
 ///
 /// # Subscription Model
@@ -1158,14 +1167,18 @@ pub(crate) struct HostingManager {
     /// itself when free disk is short.
     write_admission_budget_bytes: AtomicU64,
     /// Growing UPDATEs and re-PUT merges refused by
-    /// [`Self::admit_state_update`] (#4868), hosted or not, repeats included.
-    /// Nothing else acts on a refusal: this count is how an operator sees a
-    /// node whose copies cannot take their next UPDATE or heal.
-    refused_growth_total: AtomicU64,
-    /// The subset of [`Self::refused_growth_total`] whose contract was in the
-    /// hosting cache when refused: copies this node serves, so the ones that
-    /// can go stale. The rest have state on disk but are not hosted.
-    refused_growth_hosted_total: AtomicU64,
+    /// [`Self::admit_state_update`] (#4868) whose contract was in the hosting
+    /// cache when refused: copies this node serves, so the ones that can go
+    /// stale. Repeats included. Nothing else acts on a refusal: this count is
+    /// how an operator sees a node whose copies cannot take their next UPDATE
+    /// or heal. New-contract PUTs refused by [`Self::admit_state_write`] are
+    /// not counted here.
+    refused_growth_hosted: AtomicU64,
+    /// The same refusals for contracts that were not in the hosting cache.
+    /// Kept disjoint from [`Self::refused_growth_hosted`], each refusal
+    /// bumping exactly one, so every exported series reads one monotonic
+    /// atomic and the total (their sum) can never read below the hosted part.
+    refused_growth_unhosted: AtomicU64,
 
     /// Target hard ceiling on unsubscribed (Tier 0) hosted contracts
     /// ([`DEFAULT_MAX_TIER0_HOSTED_CONTRACTS`] = 8,192 in production).
@@ -1263,8 +1276,8 @@ impl HostingManager {
             max_hosting_disk_bytes: AtomicU64::new(DEFAULT_MAX_HOSTING_DISK_BYTES),
             disk_budget_bytes: AtomicU64::new(u64::MAX),
             write_admission_budget_bytes: AtomicU64::new(u64::MAX),
-            refused_growth_total: AtomicU64::new(0),
-            refused_growth_hosted_total: AtomicU64::new(0),
+            refused_growth_hosted: AtomicU64::new(0),
+            refused_growth_unhosted: AtomicU64::new(0),
             tier0_count_cap: AtomicU64::new(DEFAULT_MAX_TIER0_HOSTED_CONTRACTS),
             startup_hold_target: AtomicU64::new(NO_STARTUP_HOLD),
             startup_grace_until: parking_lot::Mutex::new(None),
@@ -1872,8 +1885,9 @@ impl HostingManager {
     /// growth is subjected to the aggregate bound. No-op admit when the tracker
     /// is absent or unseeded, same as [`Self::admit_state_write`].
     ///
-    /// A refusal is counted in [`Self::refused_growth_total`] (#4868), and in
-    /// [`Self::refused_growth_hosted_total`] when the contract is hosted. A
+    /// A refusal is counted (#4868) in [`Self::refused_growth_counts`], as
+    /// hosted or unhosted by a hosting-cache read just after the verdict (a
+    /// contract evicted or admitted in between gets the other label). A
     /// refused relayed UPDATE is dropped and, while the local copy exists, the
     /// full-state heal that would repair it goes through this same gate, so on
     /// a node held at its budget a copy can stay stale until something else
@@ -1896,23 +1910,25 @@ impl HostingManager {
         // Release the tracker before the hosting-cache read below.
         drop(guard);
         if verdict.is_err() {
-            self.refused_growth_total.fetch_add(1, Ordering::Relaxed);
-            if self.is_hosting_contract(key) {
-                self.refused_growth_hosted_total
-                    .fetch_add(1, Ordering::Relaxed);
-            }
+            let counter = if self.is_hosting_contract(key) {
+                &self.refused_growth_hosted
+            } else {
+                &self.refused_growth_unhosted
+            };
+            counter.fetch_add(1, Ordering::Relaxed);
         }
         verdict
     }
 
-    /// Cumulative refusals by [`Self::admit_state_update`] (#4868).
-    pub(crate) fn refused_growth_total(&self) -> u64 {
-        self.refused_growth_total.load(Ordering::Relaxed)
-    }
-
-    /// Cumulative refusals of a hosted contract's growth (#4868).
-    pub(crate) fn refused_growth_hosted_total(&self) -> u64 {
-        self.refused_growth_hosted_total.load(Ordering::Relaxed)
+    /// Refused growth so far, as one consistent pair: each atomic is read
+    /// once, so `hosted <= total` always holds and both are monotonic.
+    pub(crate) fn refused_growth_counts(&self) -> RefusedGrowthCounts {
+        let hosted = self.refused_growth_hosted.load(Ordering::Relaxed);
+        let unhosted = self.refused_growth_unhosted.load(Ordering::Relaxed);
+        RefusedGrowthCounts {
+            total: hosted.saturating_add(unhosted),
+            hosted,
+        }
     }
 
     /// Pre-write admission gate for a newly-stored (deduped) WASM code blob
@@ -12532,17 +12548,17 @@ mod shrink_pacing_tests {
         let unhosted = key(40_000);
         assert!(!manager.is_hosting_contract(&unhosted));
         let too_big = cap + 2 * WRITE_ADMISSION_HEADROOM_BYTES;
-        assert_eq!(manager.refused_growth_total(), 0);
-        assert_eq!(manager.refused_growth_hosted_total(), 0);
+        assert_eq!(manager.refused_growth_counts().total, 0);
+        assert_eq!(manager.refused_growth_counts().hosted, 0);
 
         assert!(manager.admit_state_update(&hosted, too_big).is_err());
-        assert_eq!(manager.refused_growth_total(), 1);
-        assert_eq!(manager.refused_growth_hosted_total(), 1);
+        assert_eq!(manager.refused_growth_counts().total, 1);
+        assert_eq!(manager.refused_growth_counts().hosted, 1);
 
         assert!(manager.admit_state_update(&unhosted, too_big).is_err());
-        assert_eq!(manager.refused_growth_total(), 2);
+        assert_eq!(manager.refused_growth_counts().total, 2);
         assert_eq!(
-            manager.refused_growth_hosted_total(),
+            manager.refused_growth_counts().hosted,
             1,
             "an unhosted contract must not count as hosted"
         );
@@ -12552,8 +12568,12 @@ mod shrink_pacing_tests {
                 .admit_state_update(&hosted, CONTRACT_BYTES / 2)
                 .is_ok()
         );
-        assert_eq!(manager.refused_growth_total(), 2, "a shrink is not counted");
-        assert_eq!(manager.refused_growth_hosted_total(), 1);
+        assert_eq!(
+            manager.refused_growth_counts().total,
+            2,
+            "a shrink is not counted"
+        );
+        assert_eq!(manager.refused_growth_counts().hosted, 1);
     }
 
     /// A cap-driven shrink on a node whose free disk dips under the pacing
