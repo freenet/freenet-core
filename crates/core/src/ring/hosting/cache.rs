@@ -492,6 +492,41 @@ fn genuine_access_recency_bucket(age: Option<Duration>) -> usize {
     }
 }
 
+/// One INFO line per contract this node starts hosting, the counterpart of
+/// `hosting_eviction_event`. #5809: a contract with no subscribers was evicted
+/// on the update-rate axis and hosted again seconds later, about once a minute
+/// for ten hours on gw2, and no log said which path re-admitted it. `cause`,
+/// `origin` and `policy` name that path. Same 4-byte key prefix as the
+/// eviction event, never the full key. `remembered_msgs_s` is the decayed
+/// update rate remembered from an earlier eviction (0 if none).
+#[allow(clippy::too_many_arguments)]
+fn emit_admission_event(
+    key: &ContractKey,
+    cause: HostingCause,
+    origin: DemandOrigin,
+    policy: AdmissionPolicy,
+    size_bytes: u64,
+    remembered_msgs_s: f64,
+    local_subs: usize,
+    downstream_subs: usize,
+    evicted_count: usize,
+) {
+    let p = EvictionObservation::key_prefix(key);
+    tracing::info!(
+        target: "freenet::hosting::admission",
+        key_prefix = format_args!("{:02x}{:02x}{:02x}{:02x}", p[0], p[1], p[2], p[3]),
+        cause = ?cause,
+        origin = ?origin,
+        policy = ?policy,
+        state_bytes = size_bytes,
+        remembered_msgs_s,
+        local_subscribers = local_subs,
+        downstream_subscribers = downstream_subs,
+        evicted_count,
+        "hosting_admission_event"
+    );
+}
+
 /// Whether a hosting admission is mandatory or a decline-able transit offer (#6636).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum AdmissionPolicy {
@@ -1398,6 +1433,19 @@ impl<T: TimeSource> HostingCache<T> {
                 allow_evict_subscribed,
             );
 
+            let (local_subs, downstream_subs) = subscriber_counts(&key);
+            emit_admission_event(
+                &key,
+                cause,
+                origin,
+                policy,
+                size_bytes,
+                initial_cost_rates[2],
+                local_subs,
+                downstream_subs,
+                evicted.len(),
+            );
+
             let evicted_in_use: Vec<ContractKey> = evicted
                 .iter()
                 .filter(|e| e.was_in_use)
@@ -2265,6 +2313,60 @@ mod tests {
         assert!(!res.admitted);
         assert!(cache.contains(&sub));
         assert!(!cache.contains(&offer));
+    }
+
+    /// #5809: every new admission logs, at INFO (release builds keep it), the
+    /// path that admitted it: cause, origin and policy. A re-admission of a
+    /// contract that is already hosted logs nothing, and neither does a
+    /// declined offer.
+    #[test]
+    fn a_new_admission_logs_its_cause_origin_and_policy_at_info() {
+        // Order-independent capture (#4927): `TestLogger` loses this callsite
+        // when another test thread reaches it first.
+        let (logs, guard) = crate::util::test_log_capture::install();
+        let (mut cache, _) = make_cache(GIB);
+        let key = make_key(77);
+
+        let admit = |cache: &mut HostingCache<SharedMockTimeSource>| {
+            cache.record_access_with_policy(
+                key,
+                100,
+                AccessType::Put,
+                1,
+                HostingCause::TransitPut,
+                DemandOrigin::TransitPut,
+                AdmissionPolicy::Unconditional,
+                None,
+                |_| (0, 0),
+            )
+        };
+        assert!(admit(&mut cache).is_new);
+        assert!(!admit(&mut cache).is_new);
+        drop(guard);
+
+        let captured = logs.lock().unwrap();
+        let lines: Vec<&String> = captured
+            .iter()
+            .filter(|l| l.contains("hosting_admission_event"))
+            .collect();
+        assert_eq!(
+            lines.len(),
+            1,
+            "one line for the admission, none for the access to an already-hosted \
+             contract: {captured:?}"
+        );
+        let line = lines[0];
+        assert!(line.starts_with("INFO"), "{line}");
+        for field in [
+            "cause=TransitPut",
+            "origin=TransitPut",
+            "policy=Unconditional",
+            "local_subscribers=0",
+            "downstream_subscribers=0",
+            "key_prefix=4d4d4d4d",
+        ] {
+            assert!(line.contains(field), "missing {field}: {line}");
+        }
     }
 
     #[test]
