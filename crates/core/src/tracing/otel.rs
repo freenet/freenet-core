@@ -3313,6 +3313,8 @@ mod tests {
 
             // #4868: refused growth split by `hosted`, from a fixture of 11
             // refusals of which 4 hosted.
+            // The wildcard skips the instrument kinds this counter is not.
+            #[allow(clippy::wildcard_enum_match_arm)]
             let refused: std::collections::BTreeMap<String, u64> = exported
                 .iter()
                 .flat_map(|rm| rm.scope_metrics())
