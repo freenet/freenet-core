@@ -3202,9 +3202,11 @@ impl<S: Socket, T: TimeSource> UdpPacketsListener<S, T> {
                         Ok(SocketRead::Datagram(size, remote_addr)) => {
                             recv_errors.on_success();
                             // Set for an intro from an address that recently sent
-                            // an incompatible version. It goes to the gateway intro
-                            // path below, under the same bounds as any other intro,
-                            // and is decrypted there once.
+                            // an incompatible version, when it would reach the
+                            // gateway intro path anyway (a gateway with no state, or
+                            // only a closed one, at the address): it is bounded and
+                            // decrypted once there. Any other such intro is decrypted
+                            // here and, if compatible, routed as usual.
                             let mut outdated_intro = false;
                             if let Some(time_nanos) = outdated_peer.peek(&remote_addr) {
                                 let now_nanos = self.time_source.now_nanos();
@@ -3214,7 +3216,27 @@ impl<S: Socket, T: TimeSource> UdpPacketsListener<S, T> {
                                         continue;
                                     }
                                     self.connections.record_asym_attempt(remote_addr);
-                                    outdated_intro = true;
+                                    let to_gateway_path = self.is_gateway
+                                        && matches!(
+                                            self.connections.get_state(&remote_addr),
+                                            None | Some(ConnectionState::RecentlyClosed { .. })
+                                        );
+                                    if to_gateway_path {
+                                        outdated_intro = true;
+                                    } else {
+                                        if !self.gw_decrypt_bucket.try_take() {
+                                            self.count_gw_intro(GwIntroEvent::BucketDrop);
+                                            continue;
+                                        }
+                                        let compatible = decrypt_intro(&self.this_peer_keypair.secret, packet_data.data())
+                                            .is_some_and(|plain| intro_is_compatible(&plain));
+                                        if !compatible {
+                                            continue;
+                                        }
+                                        tracing::info!(peer_addr = %remote_addr, "Outdated peer upgraded. Allowing reconnection.");
+                                        outdated_peer.pop(&remote_addr);
+                                        self.connections.clear_rate_limit(&remote_addr);
+                                    }
                                 } else {
                                     outdated_peer.pop(&remote_addr);
                                 }
@@ -3234,10 +3256,8 @@ impl<S: Socket, T: TimeSource> UdpPacketsListener<S, T> {
                             // to the gateway intro path as a possible restart.
                             let mut gateway_restart = false;
 
-                            // Route packet based on connection state. An outdated
-                            // address's intro goes straight to the gateway intro path.
-                            let state = if outdated_intro { None } else { self.connections.get_state(&remote_addr) };
-                            if let Some(state) = state {
+                            // Route packet based on connection state
+                            if let Some(state) = self.connections.get_state(&remote_addr) {
                                 match state {
                                     ConnectionState::Established { .. } => {
                                         // Check for new identity (peer restart): a valid

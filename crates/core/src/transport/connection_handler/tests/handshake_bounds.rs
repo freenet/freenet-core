@@ -504,14 +504,23 @@ fn gateway_listener_applies_the_bounds_in_order() {
         !branch.contains("is_rate_limited"),
         "an intro from an unknown address is not throttled per IP:port"
     );
-    // The listener decrypts an intro in one place, so an intro from an
-    // outdated address is not decrypted outside the bounds above.
+    // Besides the gateway branch, the listener decrypts only an intro from an
+    // outdated address that does not go to that branch (a non-gateway, or an
+    // address with a live state), and it takes a bucket token first.
     assert_eq!(
         body.matches("decrypt_intro(").count(),
-        1,
-        "one decrypt site"
+        2,
+        "two decrypt sites"
     );
     assert!(!body.contains("try_decrypt_asym"), "no other decrypt");
+    let outdated = &body[..start];
+    let take = outdated
+        .find("if !self.gw_decrypt_bucket.try_take() {")
+        .expect("the outdated path takes a token");
+    let decrypt = outdated
+        .find("decrypt_intro(")
+        .expect("the outdated path decrypts");
+    assert!(take < decrypt, "a token before the outdated path's decrypt");
 }
 
 /// The scrape's comment stripper removes both comment forms, so the scrape
@@ -551,7 +560,7 @@ mod listener {
         addr: SocketAddr,
         socket: Arc<MockSocket>,
         conns: mpsc::Receiver<PeerConnection<MockSocket, VirtualTime>>,
-        _handler: OutboundConnectionHandler<MockSocket, VirtualTime>,
+        handler: OutboundConnectionHandler<MockSocket, VirtualTime>,
         sent: u64,
     }
 
@@ -568,7 +577,7 @@ mod listener {
                 addr,
                 socket,
                 conns,
-                _handler: handler,
+                handler,
                 sent: 0,
             }
         }
@@ -995,6 +1004,42 @@ mod listener {
         gw.settle().await;
         let accepted: Vec<_> = gw.accepted().iter().map(|c| c.remote_addr()).collect();
         assert_eq!(accepted, vec![joiner.addr]);
+    }
+
+    /// The gateway dials an address it recently refused for its version, and
+    /// the remote, now upgraded, sends its own intro (a simultaneous open).
+    /// The intro goes to the gateway's NAT traversal for that address, which
+    /// answers it, rather than to the gateway intro path, which would drop it
+    /// while that traversal holds the address.
+    #[tokio::test]
+    async fn an_outdated_address_the_gateway_dials_reaches_its_nat_traversal() {
+        let mut gw = Gw::past_ramp().await;
+        let mut remote = Joiner::new(&gw, addr("198.51.100.61:4000"));
+        let mut key = [0u8; 16];
+        GlobalRng::fill_bytes(&mut key);
+        gw.send(remote.addr, &incompatible_intro(&gw.public, key));
+        gw.settle().await;
+        assert!(remote.gateway_key().is_none(), "refused for its version");
+        gw.advance(Duration::from_millis(1100)).await;
+
+        let remote_public = TransportKeypair::new().public;
+        let sent_before = gw.socket.sent();
+        let dial = gw.handler.connect(remote_public, remote.addr).await;
+        let dial = GlobalExecutor::spawn(dial);
+        gw.settle().await;
+        assert!(
+            gw.socket.sent() > sent_before,
+            "premise: the gateway is dialling"
+        );
+
+        remote.send_intro(&mut gw);
+        gw.settle().await;
+        gw.advance(Duration::from_millis(250)).await;
+        assert!(
+            remote.gateway_key().is_some(),
+            "the gateway's traversal answers the remote's intro"
+        );
+        dial.abort();
     }
 
     async fn establish_key(gw: &mut Gw, joiner: &mut Joiner) -> [u8; 16] {
