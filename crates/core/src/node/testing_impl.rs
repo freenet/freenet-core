@@ -1718,6 +1718,9 @@ pub struct SimNetwork {
     max_connections: usize,
     min_connections: usize,
     start_backoff: Duration,
+    /// Per-node virtual-time start delays for `run_controlled_simulation`,
+    /// allowing late-joiner scenarios where early peers form a ring first.
+    node_start_delays: HashMap<NodeLabel, Duration>,
     /// Master seed for deterministic RNG - used to derive per-peer seeds
     seed: u64,
     /// VirtualTime for deterministic simulation - always enabled
@@ -2053,6 +2056,7 @@ impl SimNetwork {
             max_connections,
             min_connections,
             start_backoff: Duration::from_millis(1),
+            node_start_delays: HashMap::new(),
             seed,
             virtual_time,
             running_nodes: HashMap::new(),
@@ -3113,6 +3117,14 @@ impl Drop for QuicEndpointProbe {
 impl SimNetwork {
     pub fn with_start_backoff(&mut self, value: Duration) {
         self.start_backoff = value;
+    }
+
+    /// Make a specific node in `run_controlled_simulation` wait `delay` of
+    /// virtual time before starting, so it joins after earlier nodes have
+    /// already formed (or saturated) the ring.
+    pub fn with_node_start_delay(&mut self, label: NodeLabel, delay: Duration) -> &mut Self {
+        self.node_start_delays.insert(label, delay);
+        self
     }
 
     /// Enables the chaos driver which periodically crashes and restarts nodes.
@@ -6497,6 +6509,11 @@ impl SimNetwork {
             let shared_storage = Arc::new(Mutex::new(Some(shared_storage)));
             let contract_stores = contract_stores.clone();
             let label_for_closure = label.clone();
+            let start_delay = self
+                .node_start_delays
+                .get(&label)
+                .copied()
+                .unwrap_or(Duration::ZERO);
 
             sim.host(host_name, move || {
                 let node = node.clone();
@@ -6507,6 +6524,9 @@ impl SimNetwork {
                 let label = label_for_closure.clone();
 
                 async move {
+                    if !start_delay.is_zero() {
+                        tokio::time::sleep(start_delay).await;
+                    }
                     let node = node
                         .lock()
                         .unwrap()
@@ -6594,6 +6614,11 @@ impl SimNetwork {
             let shared_storage = Arc::new(Mutex::new(Some(shared_storage)));
             let contract_stores = contract_stores.clone();
             let label_for_closure = label.clone();
+            let start_delay = self
+                .node_start_delays
+                .get(&label)
+                .copied()
+                .unwrap_or(Duration::ZERO);
 
             sim.host(host_name, move || {
                 let node = node.clone();
@@ -6604,6 +6629,9 @@ impl SimNetwork {
                 let label = label_for_closure.clone();
 
                 async move {
+                    if !start_delay.is_zero() {
+                        tokio::time::sleep(start_delay).await;
+                    }
                     let node = node
                         .lock()
                         .unwrap()
