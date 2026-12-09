@@ -2233,6 +2233,8 @@ impl Ring {
             snapshot.hosting_offer_declined_total = Some(ring.hosting_offer_declined_total());
             snapshot.hosting_refused_growth_total =
                 Some(ring.hosting_manager.refused_growth_total());
+            snapshot.hosting_refused_growth_evictions_total =
+                Some(ring.hosting_manager.refused_growth_evictions_total());
             snapshot.hosting_tier0_contract_count = Some(tier0_contract_count);
             {
                 let clean = |v: f64| if v.is_finite() && v >= 0.0 { v } else { 0.0 };
@@ -2932,6 +2934,8 @@ impl Ring {
                     ?snapshot.upstream_computed_vs_stored_divergences,
                 hosting_offer_declined_total = hosting_obs.offer_declined_total,
                 hosting_refused_growth_total = ring.hosting_manager.refused_growth_total(),
+                hosting_refused_growth_evictions_total =
+                    ring.hosting_manager.refused_growth_evictions_total(),
                 hosting_eviction_observations_total = eviction_observations_total,
                 hosting_forwarded_get_not_hosted_found = forwarded_get_not_hosted_found,
                 hosting_forwarded_get_not_hosted_total = forwarded_get_not_hosted_total,
@@ -5295,6 +5299,10 @@ impl Ring {
     /// stall). Only genuine growth is subjected to the aggregate bound. Use this
     /// at UPDATE / re-PUT-merge chokepoints; PUT of a NEW contract keeps the hard
     /// [`Self::admit_state_write`] gate.
+    ///
+    /// Not read-only: a refusal is counted, and a refused growth of a hosted
+    /// contract makes the next hosting sweep shed unsubscribed copies to make
+    /// room for it (#4868, see `HostingManager::admit_state_update`).
     pub(crate) fn admit_state_update(
         &self,
         contract: &ContractKey,
@@ -5302,6 +5310,11 @@ impl Ring {
     ) -> Result<(), DiskBudgetExceeded> {
         self.hosting_manager
             .admit_state_update(contract, new_size as u64)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn refused_growth_total_for_test(&self) -> u64 {
+        self.hosting_manager.refused_growth_total()
     }
 
     /// Pre-write admission gate for a newly-stored (deduped) WASM code blob
@@ -13763,6 +13776,7 @@ mod hosting_stats_mirror_source_tests {
             "let clean = |v: f64| if v.is_finite() && v >= 0.0 { v } else { 0.0 };",
             "snapshot.hosting_offer_declined_total = Some(ring.hosting_offer_declined_total());",
             "snapshot.hosting_refused_growth_total = Some(ring.hosting_manager.refused_growth_total());",
+            "snapshot.hosting_refused_growth_evictions_total = Some(ring.hosting_manager.refused_growth_evictions_total());",
             "snapshot.hosting_tier0_contract_count = Some(tier0_contract_count);",
             "snapshot.hosting_shadow_price_disk = Some(clean( hosting_diag.shadow_prices[hosting::ResourceAxis::DiskBytes.index()], ));",
             "snapshot.hosting_shadow_price_mem = Some(clean( hosting_diag.shadow_prices[hosting::ResourceAxis::ResidentMemBytes.index()], ));",

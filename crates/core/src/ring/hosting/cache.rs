@@ -1650,14 +1650,16 @@ impl<T: TimeSource> HostingCache<T> {
         }
     }
 
-    /// Shed up to `bytes` of UNSUBSCRIBED copies to make room for a growth
+    /// Shed at least `bytes` of UNSUBSCRIBED copies to make room for a growth
     /// the disk gate refused (#4868), ranked by the unified solver against a
-    /// disk-bytes target `bytes` below what the cache holds now. Subscribed
-    /// contracts are never candidates: the bytes were never written, so they
-    /// are not a hard physical overflow. Sheds less (possibly nothing) when
-    /// fewer unsubscribed bytes are held. The installed budget and the
-    /// published shadow prices are restored afterwards, so this pass leaves
-    /// no trace beyond the evictions it returns.
+    /// disk-bytes target `bytes` below what the cache holds now (it stops at
+    /// the first victim that reaches the target). Subscribed contracts are
+    /// never candidates: the bytes were never written, so they are not a hard
+    /// physical overflow. All or nothing: when the unsubscribed copies held
+    /// could not cover `bytes`, nothing is shed, since shedding them all would
+    /// still not make the room. The installed budget and the published shadow
+    /// prices are restored afterwards; the evictions themselves are counted as
+    /// ordinary disk-budget evictions, and the caller counts them separately.
     pub fn shed_unsubscribed_bytes<G>(
         &mut self,
         bytes: u64,
@@ -1668,6 +1670,18 @@ impl<T: TimeSource> HostingCache<T> {
         G: Fn(&ContractKey) -> (usize, usize),
     {
         if bytes == 0 {
+            return Vec::new();
+        }
+        let unsubscribed: u64 = self
+            .contracts
+            .iter()
+            .filter(|(key, _)| {
+                let (local, downstream) = subscriber_counts(key);
+                SubscriptionTier::from_counts(local, downstream) == SubscriptionTier::Unsubscribed
+            })
+            .map(|(_, entry)| entry.size_bytes)
+            .sum();
+        if unsubscribed < bytes {
             return Vec::new();
         }
         let installed = self.budget_bytes;
@@ -2446,8 +2460,9 @@ mod tests {
     }
 
     /// `shed_unsubscribed_bytes` (#4868) sheds at least the requested bytes
-    /// of unsubscribed copies when it can, never a subscribed one, and puts
-    /// the installed budget back.
+    /// of unsubscribed copies when it can, never a subscribed one, puts the
+    /// installed budget and the published shadow prices back, and sheds
+    /// nothing when the unsubscribed copies could not cover the request.
     #[test]
     fn shed_unsubscribed_bytes_spares_subscribed_contracts() {
         let (mut cache, _) = make_cache(10_000);
@@ -2458,6 +2473,17 @@ mod tests {
         let counts = move |k: &ContractKey| if *k == subscribed { (1, 0) } else { (0, 0) };
         assert!(cache.shed_unsubscribed_bytes(0, counts, None).is_empty());
 
+        // Asking for more than the unsubscribed copies hold (5 x 400) sheds
+        // nothing: shedding them all would not make the room.
+        assert!(
+            cache
+                .shed_unsubscribed_bytes(2_001, counts, None)
+                .is_empty()
+        );
+        assert_eq!(cache.len(), 6);
+
+        let published = [0.25; RESOURCE_AXIS_COUNT];
+        cache.last_shadow_prices = published;
         let before = cache.current_bytes();
         let evicted = cache.shed_unsubscribed_bytes(700, counts, None);
         let freed = before - cache.current_bytes();
@@ -2473,10 +2499,15 @@ mod tests {
             10_000,
             "the installed budget is restored"
         );
+        assert_eq!(
+            cache.last_shadow_prices, published,
+            "the published shadow prices are restored"
+        );
 
-        // Asking for more than every unsubscribed copy holds sheds them all
-        // and still keeps the subscribed one.
-        let _ = cache.shed_unsubscribed_bytes(10_000, counts, None);
+        // Exactly what the unsubscribed copies hold sheds all of them and
+        // still keeps the subscribed one.
+        let left = cache.current_bytes() - 400;
+        let _ = cache.shed_unsubscribed_bytes(left, counts, None);
         assert!(cache.contains(&subscribed));
         assert_eq!(cache.current_bytes(), 400);
     }

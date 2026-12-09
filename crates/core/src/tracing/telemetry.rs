@@ -4847,6 +4847,10 @@ fn event_kind_to_json(kind: &EventKind) -> serde_json::Value {
                         "hosting_refused_growth_total",
                         snapshot.hosting_refused_growth_total,
                     ),
+                    (
+                        "hosting_refused_growth_evictions_total",
+                        snapshot.hosting_refused_growth_evictions_total,
+                    ),
                     ("hosting_tier0_count_cap", snapshot.hosting_tier0_count_cap),
                     (
                         "hosting_tier0_contract_count",
@@ -5752,6 +5756,7 @@ mod tests {
             .expect("construct RouterSnapshotInfo for test");
         info.hosting_offer_declined_total = Some(503);
         info.hosting_refused_growth_total = Some(557);
+        info.hosting_refused_growth_evictions_total = Some(563);
         info.hosting_tier0_count_cap = Some(8192);
         info.hosting_tier0_contract_count = Some(509);
         info.hosting_tier0_count_evictions_total = Some(521);
@@ -5769,6 +5774,7 @@ mod tests {
         for (key, want) in [
             ("hosting_offer_declined_total", 503u64),
             ("hosting_refused_growth_total", 557),
+            ("hosting_refused_growth_evictions_total", 563),
             ("hosting_tier0_count_cap", 8192),
             ("hosting_tier0_contract_count", 509),
             ("hosting_tier0_count_evictions_total", 521),
@@ -5800,13 +5806,14 @@ mod tests {
             "RouterSnapshot bincode encoding must be bit-identical after roundtrip"
         );
 
-        // Self-describing JSON backwards compatibility: stripping all 14 new
+        // Self-describing JSON backwards compatibility: stripping all 15 new
         // keys (a pre-upgrade JSON payload) deserializes cleanly with `None`.
         let mut raw_val = serde_json::to_value(&info).expect("serialize RouterSnapshotInfo");
         let obj = raw_val.as_object_mut().expect("JSON object");
         for key in [
             "hosting_offer_declined_total",
             "hosting_refused_growth_total",
+            "hosting_refused_growth_evictions_total",
             "hosting_tier0_count_cap",
             "hosting_tier0_contract_count",
             "hosting_tier0_count_evictions_total",
@@ -5829,6 +5836,7 @@ mod tests {
             serde_json::from_value(raw_val).expect("legacy JSON missing new fields must decode");
         assert_eq!(legacy.hosting_offer_declined_total, None);
         assert_eq!(legacy.hosting_refused_growth_total, None);
+        assert_eq!(legacy.hosting_refused_growth_evictions_total, None);
         assert_eq!(legacy.hosting_tier0_count_cap, None);
         assert_eq!(legacy.hosting_tier0_contract_count, None);
         assert_eq!(legacy.hosting_tier0_count_evictions_total, None);

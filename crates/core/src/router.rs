@@ -1560,14 +1560,20 @@ pub(crate) struct RouterSnapshotInfo {
     pub hosting_shadow_price_msgs: Option<f64>,
     #[serde(default)]
     pub hosting_shadow_price_tier0_count: Option<f64>,
-    /// Cumulative growing UPDATEs (and re-PUT merges) to an existing contract
-    /// refused by the disk-budget gate (#4868). Each refusal also charges the
-    /// refused size to the contract's hosting entry so the next sweep makes
-    /// room or sheds the copy; a count that keeps rising means that is not
-    /// happening. Appended last with `serde(default)`: the event log is
-    /// bincode, so field order is wire order.
+    /// Cumulative growing UPDATEs and re-PUT merges refused by the
+    /// disk-budget gate (#4868), hosted or not, repeats included. Read it
+    /// beside `hosting_refused_growth_evictions_total`: refusals rising with
+    /// no evictions means the node cannot make room (only subscribed copies,
+    /// or too few unsubscribed bytes), so a stale copy stays served.
+    /// Appended last with `serde(default)`: the event log is bincode, so
+    /// field order is wire order.
     #[serde(default)]
     pub hosting_refused_growth_total: Option<u64>,
+    /// Cumulative contracts shed to make room for a refused growth (#4868).
+    /// These are also counted in the ordinary disk-budget eviction totals.
+    /// Appended last with `serde(default)`.
+    #[serde(default)]
+    pub hosting_refused_growth_evictions_total: Option<u64>,
 }
 
 /// Plain-data lognormality check for one hierarchical log stage (#4485).
@@ -4501,6 +4507,7 @@ impl Router {
             hosting_shadow_price_msgs: None,
             hosting_shadow_price_tier0_count: None,
             hosting_refused_growth_total: None,
+            hosting_refused_growth_evictions_total: None,
         }
     }
 
