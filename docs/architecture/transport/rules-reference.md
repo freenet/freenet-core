@@ -284,6 +284,23 @@ sent_packet_tracker::held_cap_debt_cannot_stop_abandonment.
 ### Flight-size release invariant (issue #4345)
 
 ```
+Charge-side invariant (issue #5852):
+  - Every tracked UDP send (`packet_sending_paced` on both `Either::Left` and
+    `Either::Right`, and `UdpSender::send_tracked`) MUST call
+    `on_send_with_token(packet_size)` immediately before `report_sent_tagged`,
+    outside `sent_tracker.lock()`, with no `.await` between them, and ONLY
+    after `socket.send_to` / `send_to_paced` succeeds.
+  - Never pre-charge before serialization or `send_to`: serialization errors,
+    transient `send_to` errors, and dropped/cancelled futures then leave zero
+    bytes charged and do not mutate BBR's `delivery_sampler`.
+  - On `packet_sending_paced`'s `Either::Right` split-receipts branch, charging
+    right after the payload datagram succeeds (and before `send_untracked_receipts`)
+    ensures that if a trailing receipt `NoOp` fails, the sent payload stays
+    charged once and tracked once, avoiding both leaks and double-releases.
+  - Charging before `sent_tracker.lock()` establishes happens-before to any
+    concurrent ACK, abandon, or `drop_stream` release (even with `Relaxed`
+    flightsize atomics in LEDBAT/FixedRate).
+
 Flight size has THREE release paths. ACK is the normal one; the other two
 exist so a stream whose ACKs never arrive (lossy path / starved reverse-ACK
 channel) cannot pin flight size at cwnd and stall every subsequent stream
