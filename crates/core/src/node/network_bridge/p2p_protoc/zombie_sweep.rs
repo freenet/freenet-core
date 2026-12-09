@@ -701,10 +701,16 @@ pub(super) fn plan_sweep(
                 .link_use
                 .last_connect_request()
                 .map(|at| now.saturating_duration_since(at));
+            // Only a transport that was itself promoted into the ring is
+            // exempt as `in_ring`: an unpromoted transport sitting over a
+            // pre-existing ghost must remain zombie-collectible so `ghost_sweep`
+            // and `zombie_sweep` cannot mutually block each other (#6686).
+            let in_ring = entry.promoted && connection_manager.is_in_ring(*addr);
+            let has_pending = in_ring || connection_manager.has_fresh_pending_reservation(*addr);
             let verdict = zombie_verdict(
                 TransportActivity { age, idle },
-                connection_manager.is_in_ring(*addr),
-                connection_manager.has_connection_or_pending(*addr),
+                in_ring,
+                has_pending,
                 is_gateway,
                 transient_ttl,
             );
@@ -790,6 +796,11 @@ impl ZombieSweepState {
     #[cfg(test)]
     pub(super) fn eviction_lines_logged_total(&self) -> u64 {
         self.eviction_lines_logged_total
+    }
+
+    #[cfg(test)]
+    pub(super) fn dropped_since_report(&self) -> u64 {
+        self.dropped_since_report
     }
 
     /// Whether a cap eviction at `now` may log its own info line: at most
@@ -1003,6 +1014,7 @@ impl P2pConnManager {
         &mut self,
         handshake_cmd_sender: &HandshakeCommandSender,
         state: &mut ZombieSweepState,
+        ev_state: &mut EventListenerState,
         stats_tick: bool,
     ) {
         let started = Instant::now();
@@ -1026,9 +1038,18 @@ impl P2pConnManager {
             );
         }
 
-        let slice = plan.slice(MAX_ZOMBIE_CLEANUP_PER_CYCLE);
+        let mut slice = plan.slice(MAX_ZOMBIE_CLEANUP_PER_CYCLE);
+        let mut reaped = Vec::with_capacity(slice.reap.len());
+        let mut over_cap_dropped = 0usize;
         for addr in &slice.reap {
+            // An earlier drop in this slice may have released an identity that
+            // promoted a pending claimant at `addr` into the ring; do not reap
+            // the freshly promoted connection.
+            if self.is_in_ring_for_this_conn(*addr) {
+                continue;
+            }
             if plan.over_cap.contains(addr) {
+                over_cap_dropped += 1;
                 if let Some(c) = candidates.iter().find(|c| c.addr == *addr) {
                     if state.should_log_eviction(started) {
                         tracing::info!(
@@ -1041,9 +1062,12 @@ impl P2pConnManager {
                     }
                 }
             }
-            self.drop_zombie_connection(*addr, handshake_cmd_sender)
+            self.drop_zombie_connection(*addr, handshake_cmd_sender, ev_state)
                 .await;
+            reaped.push(*addr);
         }
+        slice.reap = reaped;
+        slice.over_cap_dropped = over_cap_dropped;
         state.record_plan(
             &plan,
             link_use_exempt_global_cap(connection_manager.max_connections),
@@ -1997,6 +2021,7 @@ mod tests {
                     remote_version: None,
                     native: false,
                     frame_seen: true,
+                    promoted: false,
                     _peer_stats: None,
                 },
             );
@@ -2068,6 +2093,7 @@ mod tests {
             remote_version: None,
             native: false,
             frame_seen: true,
+            promoted: false,
             _peer_stats: None,
         }
     }
@@ -2350,7 +2376,7 @@ mod tests {
             "the stats tick must sweep only when slice_due(now, true) allows it"
         );
         assert!(
-            squash(tick_guard).contains("&mutzombie_sweep_state,true)"),
+            squash(tick_guard).contains("&mutzombie_sweep_state,&mutstate,true)"),
             "the tick slice must be recorded as a tick slice"
         );
         assert_eq!(
@@ -2366,7 +2392,7 @@ mod tests {
             "a due backlog slice must run the sweep"
         );
         assert!(
-            squash(backlog_body).contains("&mutzombie_sweep_state,false)"),
+            squash(backlog_body).contains("&mutzombie_sweep_state,&mutstate,false)"),
             "the backlog slice must be recorded as a backlog slice"
         );
         assert_eq!(
@@ -3083,6 +3109,7 @@ mod tests {
                 remote_version: None,
                 native: false,
                 frame_seen: true,
+                promoted: false,
                 _peer_stats: None,
             },
         );

@@ -153,8 +153,10 @@ WHEN adding or changing a site where a GET/PUT/SUBSCRIBE attempt resolves
     count as an attempt on the peer; one beyond that budget does.
   → A client GET whose first hop's connection was closed for silence while
     it held an attempt (#6637) does not end when its retries run out.
-    "Closed for silence" is recorded at the one prune site,
-    `Ring::prune_connection`, from `DisconnectReason::is_peer_silence` (the
+    "Closed for silence" is recorded at the prune sites in `ring.rs`
+    (`Ring::prune_connection` / `Ring::prune_replaced_ghost` via
+    `prune_connection_inner`, and `Ring::prune_unpromoted_transport`), from
+    `DisconnectReason::is_peer_silence` (the
     native dark-path and stall closes, the UDP idle timeout) and read back
     with `ConnectionManager::closed_for_silence`; a peer that closed the
     connection itself or that this node dropped is not waited for.
@@ -723,7 +725,10 @@ at the dispatch site. Do NOT treat as an error.
 ### WHEN awaiting a reply on `pending_op_results[tx]` (#4313)
 
 When a connection is pruned, `handle_orphaned_transactions` wakes each
-parked driver. The PUT originator-loopback relay also emits
+parked driver (ghost removals in `p2p_protoc/ghost_sweep.rs` call
+`orphan_transaction` inline on the event-loop task with the same waiter
+semantics so no late `TransactionOrphaned` can wake a reused transaction).
+The PUT originator-loopback relay also emits
 `TransactionOrphaned` for a payload stream the transport dropped (`Dropped`, #6592),
 with the connection usually still up, so `PeerDisconnected` does not prove
 the connection is gone. The cause travels **through the waiter channel itself**:

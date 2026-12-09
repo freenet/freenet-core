@@ -665,6 +665,11 @@ struct ConnectionEntry {
     /// this for the native connection kept beside a UDP entry) rather than
     /// dropped, because only one end may have finished the native setup.
     frame_seen: bool,
+    /// Whether this `ConnectionEntry` itself has been promoted into the ring
+    /// (`add_connection_reporting_with_tx` accepted it). Distinguishes a live
+    /// ring transport from a newly-arrived unpromoted transport sitting at an
+    /// address that still holds a pre-existing ghost ring entry (#6686).
+    promoted: bool,
     /// Keeps `TRANSPORT_METRICS.per_peer_stats` live until the event loop
     /// finishes `Ring::prune_connection` on `TransportClosed` (which reads
     /// `connection_peer_bytes` after `peer_connection_listener` has already
@@ -2167,7 +2172,9 @@ impl P2pConnManager {
 
             if pending_claim_retry.take_due(Instant::now())
                 && ctx.addr_by_pub_key.may_have_pending_claims()
-                && ctx.retry_pending_claims(&handshake_cmd_sender).await
+                && ctx
+                    .retry_pending_claims(&handshake_cmd_sender, &mut state)
+                    .await
             {
                 // Work left: run the next pass as soon as no event waits.
                 pending_claim_retry.run_again_now(Instant::now());
@@ -2252,6 +2259,7 @@ impl P2pConnManager {
                     ctx.sweep_zombie_transports(
                         &handshake_cmd_sender,
                         &mut zombie_sweep_state,
+                        &mut state,
                         true,
                     )
                     .await;
@@ -2293,8 +2301,13 @@ impl P2pConnManager {
                     state.last_pending_op_cleanup = Instant::now();
                 }
             } else if zombie_sweep_state.slice_due(Instant::now(), false) {
-                ctx.sweep_zombie_transports(&handshake_cmd_sender, &mut zombie_sweep_state, false)
-                    .await;
+                ctx.sweep_zombie_transports(
+                    &handshake_cmd_sender,
+                    &mut zombie_sweep_state,
+                    &mut state,
+                    false,
+                )
+                .await;
             }
 
             // Native connections kept beside a UDP entry that waited too long
@@ -3050,6 +3063,7 @@ impl P2pConnManager {
                                         peer_addr,
                                         &handshake_cmd_sender,
                                         reason,
+                                        &mut state,
                                     )
                                     .await
                                 {
@@ -3063,14 +3077,11 @@ impl P2pConnManager {
                             NodeEvent::DropStaleGatewayLink { addr, done } => {
                                 // Checked here, not only by the sender: the
                                 // gateway may have become a ring connection
-                                // while this event was queued (#5858).
-                                if ctx
-                                    .bridge
-                                    .op_manager
-                                    .ring
-                                    .connection_manager
-                                    .is_in_ring(addr)
-                                {
+                                // while this event was queued (#5858). Check
+                                // per-connection promotion so a pre-existing
+                                // ghost at `addr` does not spare an unpromoted
+                                // stale gateway link (#6686).
+                                if ctx.is_in_ring_for_this_conn(addr) {
                                     tracing::debug!(
                                         peer_addr = %addr,
                                         "Stale gateway link is now a ring connection - keeping it"
@@ -3082,6 +3093,7 @@ impl P2pConnManager {
                                         crate::tracing::DisconnectReason::Explicit(
                                             "stale_gateway_link".into(),
                                         ),
+                                        &mut state,
                                     )
                                     .await
                                 {
@@ -3148,6 +3160,7 @@ impl P2pConnManager {
                                         crate::tracing::DisconnectReason::Explicit(
                                             "suspend_resume".into(),
                                         ),
+                                        &mut state,
                                     )
                                     .await;
                                 }
@@ -7005,6 +7018,7 @@ pub(crate) mod tests {
                 remote_version: None,
                 native: false,
                 frame_seen: true,
+                promoted: false,
                 _peer_stats: None,
             },
         );
@@ -7021,6 +7035,7 @@ pub(crate) mod tests {
                 remote_version: None,
                 native: false,
                 frame_seen: true,
+                promoted: false,
                 _peer_stats: None,
             },
         );

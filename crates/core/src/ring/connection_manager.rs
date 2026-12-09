@@ -55,7 +55,8 @@ pub(crate) struct TransientEntry {
     /// (`ConnectionManager::hold_transient`). Such an entry is exempt from
     /// age expiry: it is given back only when the connection is promoted
     /// (`drop_transient`, `add_connection`) or closed
-    /// (`Ring::prune_connection`, which every teardown path calls). Its life
+    /// (`Ring::prune_connection` or `Ring::prune_unpromoted_transport`, one of
+    /// which every teardown path calls). Its life
     /// is bounded ONLY by its connection closing, through the zombie sweep or
     /// the transport idle timeout; nothing guarantees that a connection held
     /// open indefinitely is ever closed, which is the known gap in #5922 (no
@@ -3763,6 +3764,35 @@ impl ConnectionManager {
                     }
                 }
             }
+            // Fallback when `location_for_peer` was missing or pointed to a
+            // stale bucket (mirrors `prune_connection` below, #6686 item 9):
+            // an established entry may still exist in `connections_by_location`.
+            // Extract it so a same-address relocation is treated as net-zero at
+            // `max_connections` instead of being rejected, and never inserts a
+            // duplicate `SocketAddr` below the cap.
+            if removed_established.is_none() {
+                let existing = cbl.iter().find_map(|(bucket_loc, conns)| {
+                    conns
+                        .iter()
+                        .position(|c| c.location.socket_addr() == Some(addr))
+                        .map(|pos| (*bucket_loc, pos))
+                });
+                if let Some((found_loc, pos)) = existing {
+                    tracing::warn!(
+                        addr = %addr,
+                        found_location = %found_loc,
+                        new_location = %loc,
+                        "add_connection: relocating an established connection with missing or stale location mapping"
+                    );
+                    if let Some(bucket) = cbl.get_mut(&found_loc) {
+                        let prev_conn = bucket.swap_remove(pos);
+                        removed_established = Some((found_loc, prev_conn));
+                        if bucket.is_empty() {
+                            cbl.remove(&found_loc);
+                        }
+                    }
+                }
+            }
 
             // `current` is the post-removal count. A genuine net-add (the peer was
             // not already an established ring connection) must respect the cap; a
@@ -3953,6 +3983,7 @@ impl ConnectionManager {
         };
 
         let mut removed_established = false;
+        let mut removed_loc = loc;
         let cbl = &mut *self.connections_by_location.write();
         if let Some(bucket) = cbl.get_mut(&loc) {
             if let Some(pos) = bucket
@@ -3964,6 +3995,33 @@ impl ConnectionManager {
                 if bucket.is_empty() {
                     cbl.remove(&loc);
                 }
+            }
+        }
+        // Fallback when `location_for_peer` pointed to a stale bucket (e.g. a
+        // pending reservation recorded after a lost mapping, #6686): scan
+        // `connections_by_location` so an established ghost at another bucket
+        // is actually removed rather than left behind while reporting pruned.
+        if is_alive && !removed_established {
+            let existing = cbl.iter().find_map(|(bucket_loc, conns)| {
+                conns
+                    .iter()
+                    .position(|c| c.location.socket_addr() == Some(addr))
+                    .map(|pos| (*bucket_loc, pos))
+            });
+            if let Some((found_loc, pos)) = existing {
+                tracing::warn!(
+                    addr = %addr,
+                    mapped_location = %loc,
+                    found_location = %found_loc,
+                    "prune_connection: removing an established connection whose location mapping pointed to a stale bucket"
+                );
+                if let Some(bucket) = cbl.get_mut(&found_loc) {
+                    bucket.swap_remove(pos);
+                    if bucket.is_empty() {
+                        cbl.remove(&found_loc);
+                    }
+                }
+                removed_loc = found_loc;
             }
         }
 
@@ -3980,7 +4038,7 @@ impl ConnectionManager {
 
         self.forget_pruned_peer(addr);
 
-        Some(loc)
+        Some(removed_loc)
     }
 
     /// Per-peer state cleared on prune, shared by the normal path, the
@@ -4192,6 +4250,17 @@ impl ConnectionManager {
         connections
             .values()
             .any(|conns| conns.iter().any(|c| c.location.socket_addr() == Some(addr)))
+    }
+
+    /// The public key recorded on the established ring entry at exactly `addr`,
+    /// if one exists. No location or /24 fallback, and does not clone the map.
+    pub(crate) fn ring_key_at(&self, addr: SocketAddr) -> Option<TransportPublicKey> {
+        let connections = self.connections_by_location.read();
+        connections
+            .values()
+            .flatten()
+            .find(|c| c.location.socket_addr() == Some(addr))
+            .map(|c| c.location.pub_key().clone())
     }
 
     pub fn has_connection_or_pending(&self, addr: SocketAddr) -> bool {
@@ -8919,8 +8988,9 @@ mod tests {
         let promote = fn_body(LIFECYCLE_SRC, "async fn promote_existing_connection(");
         let successful = fn_body(LIFECYCLE_SRC, "async fn handle_successful_connection(");
         assert!(
-            // Without `self`: rustfmt may break the call before the dot.
-            code_calls(connect_peer, ".promote_existing_connection(peer_addr"),
+            // Without `self` or arguments: rustfmt may wrap before the dot or
+            // after the opening paren.
+            code_calls(connect_peer, ".promote_existing_connection("),
             "handle_connect_peer must promote an existing connection through \
              promote_existing_connection, which holds the transient-promotion gate"
         );
