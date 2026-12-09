@@ -195,8 +195,9 @@ const INITIAL_INTERVAL: Duration = Duration::from_millis(50);
 /// of buffer headroom, up from ~1.1 seconds at capacity 1000.
 const INBOUND_CHANNEL_CAPACITY: usize = 2048;
 
-/// Capacity of the channel the listener uses to forward a joiner's packets to
-/// the gateway's handshake task.
+/// Capacity of the channel the listener uses to forward a remote's packets to
+/// the handshake task waiting for its ack (`gateway_connection`: a gateway
+/// admitting a joiner, or any peer accepting a restarted peer).
 const GATEWAY_HANDSHAKE_CHANNEL_CAPACITY: usize = 100;
 
 /// Minimum interval between asymmetric decryption attempts for the same address.
@@ -11076,8 +11077,9 @@ pub mod mock_transport {
             /// first handshake waits, intros from it are ignored as duplicates.
             /// The first attempt's ack, sent after that, completes nothing.
             /// Catches a fail-fast on the first stray packet (no drops are
-            /// counted) and a deadline restarted per packet (the first
-            /// handshake still waits at 7 s, so the fresh intro is ignored).
+            /// counted), a deadline restarted per packet, and a deadline of
+            /// 5.5 s or more: the first handshake still waits at 5.5 s, so the
+            /// fresh intro is ignored.
             #[tokio::test]
             async fn gateway_ack_wait_deadline_is_not_extended_by_stray_packets()
             -> anyhow::Result<()> {
@@ -11093,8 +11095,9 @@ pub mod mock_transport {
                     vt.advance(Duration::from_secs(1));
                 }
                 // t = 5 s, the original deadline, reached with nothing queued.
-                // Move past it, then show the first handshake has ended.
-                vt.advance(Duration::from_secs(2));
+                // Move just past it, then show the first handshake has ended:
+                // a deadline of 5.5 s or more fails here.
+                vt.advance(Duration::from_millis(500));
                 // The gateway's handshake task sees its deadline only when it
                 // is next polled, so an intro can still find it pending and be
                 // ignored as a duplicate. Resend it until it is answered; a

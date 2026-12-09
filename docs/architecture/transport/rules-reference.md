@@ -431,8 +431,9 @@ plus `egress_bytes`, `egress_bytes_waited`, `egress_wait_us_sum` / `_max`,
 (`upgrade_control_received`), Decline replies held back
 (`upgrade_decline_suppressed`) and handshake-completion packets
 (hole-punch, or the ack wait after answering an intro: a gateway admitting a
-joiner, or a peer accepting a restarted peer) dropped, one count per packet, because they were not encrypted under the attempt's inbound session
-key (`handshake_unauthenticated_dropped`), QUIC endpoint deaths
+joiner, or a peer accepting a restarted peer) dropped, one count per
+packet, because they were not encrypted under the attempt's inbound
+session key (`handshake_unauthenticated_dropped`), QUIC endpoint deaths
 (`quic_endpoint_down`), panics the QUIC socket adapter caught
 (`quic_adapter_panicked`, once per endpoint; the process keeps running
 and no breaker state is left), QUIC crash-loop breaker trips at startup
@@ -710,11 +711,18 @@ a joiner, or any peer accepting a restarted peer via accept_restarted_peer):
   → The deadline (5 s) is fixed when the wait starts and the sleep is
     created once, so dropped packets never extend it.
   → While the wait runs the listener ignores further intros from the
-    address as duplicates (uncounted), so a joiner whose ack was lost or
-    rejected starts a new handshake only after the deadline. Packets the
-    listener drops because the handshake's channel is full
-    (GATEWAY_HANDSHAKE_CHANNEL_CAPACITY) are not counted either, and an
-    eviction at the pending-handshake cap still ends the wait early.
+    address as duplicates (uncounted). Packets the listener drops because
+    the handshake's channel is full (GATEWAY_HANDSHAKE_CHANNEL_CAPACITY)
+    are not counted either.
+  → On a gateway, a joiner whose ack was lost or rejected starts a new
+    handshake only after the deadline, and an eviction at the
+    pending-handshake cap still ends the wait early.
+  → On the restart path (non-gateway) there is no pending cap (the 1/s
+    restart-intro limit bounds it), and a failed wait clears the address,
+    so the remote reconnects through CONNECT rather than another intro, as
+    before. If the intro was a late copy rather than a real restart, the
+    remote's old-session packets during the wait are counted in
+    `handshake_unauthenticated_dropped` too.
 
 Restart detection (all peers, not just gateways):
   → If an intro packet arrives on an established connection, attempt
