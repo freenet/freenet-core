@@ -54,7 +54,7 @@ pub async fn disconnect(client: &mut WebApi) {
 async fn drain_stray_responses(client: &mut WebApi) {
     loop {
         match tokio::time::timeout(Duration::from_millis(200), client.recv()).await {
-            Ok(Ok(resp)) => eprintln!("discarding stray response: {resp:?}"),
+            Ok(Ok(resp)) => eprintln!("discarding stray response: {resp}"),
             Ok(Err(err)) => eprintln!("discarding stray error: {err}"),
             Err(_) => break,
         }
@@ -205,7 +205,7 @@ fn classify_put(
             }
         }
         Ok(other) => Reaction::Ignore(format!(
-            "PUT {label}: skipping unexpected response: {other:?}"
+            "PUT {label}: skipping unexpected response: {other}"
         )),
         Err(e) => match error_about_another_contract(&e, expected_key.id()) {
             Some(other) => Reaction::IgnoredError(format!(
@@ -268,7 +268,7 @@ fn classify_get(
             }
         }
         Ok(other) => Reaction::Ignore(format!(
-            "GET {label}: skipping unexpected response: {other:?}"
+            "GET {label}: skipping unexpected response: {other}"
         )),
         Err(e) => match error_about_another_contract(&e, &id) {
             Some(other) => Reaction::IgnoredError(format!(
@@ -555,7 +555,7 @@ pub async fn wait_for_ring_join(
                     LastPoll::EmptyRing
                 }
                 Ok(Ok(other)) => {
-                    eprintln!("unexpected response to NodeDiagnostics: {other:?}");
+                    eprintln!("unexpected response to NodeDiagnostics: {other}");
                     LastPoll::UnexpectedResponse
                 }
                 Ok(Err(e)) => {
@@ -1433,5 +1433,39 @@ pub(crate) mod tests {
              {op_timeout:?} deadline, not a measurement",
             attempt.latency
         );
+    }
+
+    #[test]
+    fn unexpected_response_ignore_messages_do_not_dump_payload() {
+        use freenet_stdlib::prelude::{State, UpdateData};
+
+        let (contract, _state) = test_contract();
+        let expected_key = contract.key();
+        let big_notif = HostResponse::ContractResponse(ContractResponse::UpdateNotification {
+            key: expected_key,
+            update: UpdateData::State(State::from(vec![0xABu8; 256 * 1024])),
+        });
+
+        match classify_put(&expected_key, "small-0", Ok(big_notif.clone())) {
+            Reaction::Ignore(msg) => {
+                assert!(
+                    msg.len() < 1_024,
+                    "classify_put ignore text leaked payload: {} bytes",
+                    msg.len()
+                );
+            }
+            _ => panic!("expected Reaction::Ignore for UpdateNotification during PUT"),
+        }
+
+        match classify_get(*expected_key.id(), "small-0", Ok(big_notif)) {
+            Reaction::Ignore(msg) => {
+                assert!(
+                    msg.len() < 1_024,
+                    "classify_get ignore text leaked payload: {} bytes",
+                    msg.len()
+                );
+            }
+            _ => panic!("expected Reaction::Ignore for UpdateNotification during GET"),
+        }
     }
 }

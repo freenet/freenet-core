@@ -2622,7 +2622,7 @@ impl P2pConnManager {
                                                     tracing::error!(
                                                         tx = %tx,
                                                         peer_addr = %connected_addr,
-                                                        error = ?e,
+                                                        error = %e,
                                                         phase = "error",
                                                         "Failed to reschedule message after connection established"
                                                     );
@@ -3216,7 +3216,7 @@ impl P2pConnManager {
                                     Ok(Ok(())) => {}
                                     Ok(Err(send_error)) => {
                                         tracing::error!(
-                                            error = ?send_error,
+                                            error = %send_error,
                                             phase = "error",
                                             "Failed to send connections query result"
                                         );
@@ -3293,7 +3293,7 @@ impl P2pConnManager {
                                     Ok(Ok(())) => {}
                                     Ok(Err(send_error)) => {
                                         tracing::error!(
-                                            error = ?send_error,
+                                            error = %send_error,
                                             phase = "error",
                                             "Failed to send subscriptions query result"
                                         );
@@ -3477,7 +3477,7 @@ impl P2pConnManager {
                                     Ok(Ok(())) => {}
                                     Ok(Err(send_error)) => {
                                         tracing::error!(
-                                            error = ?send_error,
+                                            error = %send_error,
                                             phase = "error",
                                             "Failed to send node diagnostics query result"
                                         );
@@ -4094,7 +4094,6 @@ enum EventResult {
     Event(Box<ConnEvent>),
 }
 
-#[derive(Debug)]
 pub(super) enum ConnEvent {
     InboundMessage(IncomingMessage),
     OutboundMessage(NetMessage),
@@ -4157,6 +4156,78 @@ pub(super) enum ConnEvent {
     /// before it has been handled.
     #[cfg(test)]
     Barrier(tokio::sync::oneshot::Sender<()>),
+}
+
+impl std::fmt::Debug for ConnEvent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        use crate::util::bounded_debug::{BytesPreview, OptBytesPreview};
+        match self {
+            Self::InboundMessage(msg) => f.debug_tuple("InboundMessage").field(msg).finish(),
+            Self::OutboundMessage(msg) => f.debug_tuple("OutboundMessage").field(msg).finish(),
+            Self::OutboundMessageWithTarget { target_addr, msg } => f
+                .debug_struct("OutboundMessageWithTarget")
+                .field("target_addr", target_addr)
+                .field("msg", msg)
+                .finish(),
+            Self::NodeAction(action) => f.debug_tuple("NodeAction").field(action).finish(),
+            Self::ClosedChannel(reason) => f.debug_tuple("ClosedChannel").field(reason).finish(),
+            Self::NativeFirstFrame {
+                remote_addr,
+                connection_id,
+            } => f
+                .debug_struct("NativeFirstFrame")
+                .field("remote_addr", remote_addr)
+                .field("connection_id", connection_id)
+                .finish(),
+            Self::TransportClosed {
+                remote_addr,
+                error,
+                connection_id,
+                reason,
+            } => f
+                .debug_struct("TransportClosed")
+                .field("remote_addr", remote_addr)
+                .field("error", error)
+                .field("connection_id", connection_id)
+                .field("reason", reason)
+                .finish(),
+            Self::StreamSend {
+                target_addr,
+                stream_id,
+                data,
+                metadata,
+                completion_tx,
+                progress,
+                stream_kind,
+            } => f
+                .debug_struct("StreamSend")
+                .field("target_addr", target_addr)
+                .field("stream_id", stream_id)
+                .field("data", &BytesPreview(data))
+                .field("metadata", &OptBytesPreview(metadata.as_deref()))
+                .field("has_completion_tx", &completion_tx.is_some())
+                .field("has_progress", &progress.is_some())
+                .field("stream_kind", stream_kind)
+                .finish(),
+            Self::PipeStream {
+                target_addr,
+                outbound_stream_id,
+                inbound_handle,
+                metadata,
+                stream_kind,
+            } => f
+                .debug_struct("PipeStream")
+                .field("target_addr", target_addr)
+                .field("outbound_stream_id", outbound_stream_id)
+                .field("inbound_handle", inbound_handle)
+                .field("metadata", &OptBytesPreview(metadata.as_deref()))
+                .field("stream_kind", stream_kind)
+                .finish(),
+            Self::SetPeerIdentity(pk) => f.debug_tuple("SetPeerIdentity").field(pk).finish(),
+            #[cfg(test)]
+            Self::Barrier(_) => f.write_str("Barrier(..)"),
+        }
+    }
 }
 
 #[derive(Debug)]

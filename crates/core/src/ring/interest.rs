@@ -5095,8 +5095,7 @@ impl<T: TimeSource + Sync> InterestManager<T> {
                 DeltaUnavailable::ComputeFailed(format!("Delta computation failed: {}", e)),
             ),
             Ok(other) => Err(DeltaUnavailable::ComputeFailed(format!(
-                "Unexpected response to GetDeltaQuery: {:?}",
-                other
+                "Unexpected response to GetDeltaQuery: {other}"
             ))),
             Err(e) => Err(DeltaUnavailable::ComputeFailed(format!(
                 "Error computing delta: {}",

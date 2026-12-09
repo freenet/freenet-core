@@ -264,13 +264,26 @@ pub enum ExportError {
 }
 
 /// Outcome of an import: per-entry placed/skipped accounting.
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Default, PartialEq, Eq)]
 pub struct ImportReport {
     /// Secrets newly written (or overwritten, when `overwrite` was set).
     pub imported: usize,
     /// Secrets skipped because a value already existed and `overwrite` was
     /// false. Each is `(delegate_bs58, secret_bs58)`.
     pub skipped: Vec<(String, String)>,
+}
+
+impl std::fmt::Debug for ImportReport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self { imported, skipped } = self;
+        f.debug_struct("ImportReport")
+            .field("imported", imported)
+            .field(
+                "skipped",
+                &crate::util::bounded_debug::SliceCount(skipped.len()),
+            )
+            .finish()
+    }
 }
 
 /// Derive the 32-byte bundle key from the chosen secret material + salt,

@@ -1741,7 +1741,7 @@ async fn refresh_cache_if_due(
 }
 
 #[allow(clippy::too_many_arguments)]
-#[instrument(level = "debug", skip(request_sender, cache))]
+#[instrument(level = "debug", skip(request_sender, cache, query_string))]
 pub(super) async fn contract_home(
     key: String,
     request_sender: HttpClientApiRequest,
@@ -2424,7 +2424,7 @@ async fn handle_get_response(
             })
         }
         Ok(other) => {
-            // Never Debug-format `other`: it can carry contract state (#6601).
+            // Use a concise payload-free summary for logs and client-visible error_cause (#6601, #6653).
             let described = describe_host_callback_result(&other);
             tracing::error!("Unexpected node response: {described}");
             Err(WebSocketApiError::NodeError {
@@ -3393,7 +3393,7 @@ fn shell_page_for(
 ///
 /// The `sub_path` parameter allows serving pages other than `index.html` for
 /// multi-page websites. When `None`, defaults to `index.html`.
-#[instrument(level = "debug", skip(request_sender))]
+#[instrument(level = "debug", skip(request_sender, cache))]
 pub(super) async fn serve_sandbox_content(
     key: String,
     api_version: ApiVersion,

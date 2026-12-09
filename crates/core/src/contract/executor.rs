@@ -274,7 +274,6 @@ impl std::fmt::Display for DeferRelatedFetch {
 
 impl std::error::Error for DeferRelatedFetch {}
 
-#[derive(Debug)]
 pub struct ExecutorError {
     inner: Either<Box<RequestError>, anyhow::Error>,
     fatal: bool,
@@ -307,6 +306,36 @@ pub struct ExecutorError {
     /// `RuntimeInnerError::DelegateExecError(DelegateExecError::DelegateError(DelegateError::Deser(_)))`
     /// variant so guest `Other` error text cannot spoof it.
     delegate_deser: bool,
+}
+
+// `Display` remains untruncated for client-facing error propagation; `Debug`
+// preserves structured `RequestError` variants and `ContractKey` code hashes
+// while bounding cause strings and redacting `SecretsId` bytes.
+impl std::fmt::Debug for ExecutorError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        use crate::util::bounded_debug::{DisplayPreview, RequestErrorSummary};
+        let Self {
+            inner,
+            fatal,
+            host_timeout,
+            refusal,
+            delegate_deser,
+        } = self;
+        let mut ds = f.debug_struct("ExecutorError");
+        match inner {
+            Either::Left(req_err) => {
+                ds.field("inner", &RequestErrorSummary(req_err.as_ref()));
+            }
+            Either::Right(other) => {
+                ds.field("inner", &DisplayPreview(&format_args!("{other:#}")));
+            }
+        }
+        ds.field("fatal", fatal)
+            .field("host_timeout", host_timeout)
+            .field("refusal", refusal)
+            .field("delegate_deser", delegate_deser)
+            .finish()
+    }
 }
 
 /// A delegate request the node refused because of the request itself, before

@@ -160,13 +160,26 @@ async fn run_client_update(
     deliver_outcome(&op_manager, client_tx, outcome);
 }
 
-#[derive(Debug)]
 enum DriverOutcome {
     /// The driver produced a `HostResult` that must be published via
     /// `send_client_result`.
     Publish(HostResult),
     /// A genuine infrastructure failure escaped the driver.
     InfrastructureError(OpError),
+}
+
+impl std::fmt::Debug for DriverOutcome {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Publish(res) => f
+                .debug_tuple("Publish")
+                .field(&crate::util::bounded_debug::HostResultSummary(res))
+                .finish(),
+            Self::InfrastructureError(err) => {
+                f.debug_tuple("InfrastructureError").field(err).finish()
+            }
+        }
+    }
 }
 
 async fn drive_client_update(

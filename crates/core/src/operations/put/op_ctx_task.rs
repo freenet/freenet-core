@@ -364,13 +364,26 @@ pub(crate) const PUT_NO_REACHABLE_PEER_CAUSE: &str = "PUT was stored locally on 
 /// PUT driver has exactly two outcomes — no `SkipAlreadyDelivered` because
 /// PUT doesn't use `NodeEvent::LocalPutComplete` (the driver owns local
 /// completion delivery directly).
-#[derive(Debug)]
 enum DriverOutcome {
     /// The driver produced a `HostResult` that must be published via
     /// `result_router_tx`.
     Publish(HostResult),
     /// A genuine infrastructure failure escaped the driver loop.
     InfrastructureError(OpError),
+}
+
+impl std::fmt::Debug for DriverOutcome {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Publish(res) => f
+                .debug_tuple("Publish")
+                .field(&crate::util::bounded_debug::HostResultSummary(res))
+                .finish(),
+            Self::InfrastructureError(err) => {
+                f.debug_tuple("InfrastructureError").field(err).finish()
+            }
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

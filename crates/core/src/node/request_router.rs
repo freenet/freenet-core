@@ -16,7 +16,7 @@ use std::hash::{Hash, Hasher};
 use tracing::{debug, info};
 
 /// Resource identifier for deduplicating requests
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum RequestResource {
     /// GET requests with their parameters that affect the result
     /// Uses instance_id since clients may not know the full key
@@ -45,9 +45,8 @@ pub enum RequestResource {
 }
 
 /// Compact, payload-free rendering for logs: operation kind, contract
-/// key/instance and payload byte length. The derived `Debug` prints every
-/// payload byte as a decimal list (~4.5 log bytes per state byte), so never
-/// format a `RequestResource` with `?` at INFO or above (#6601).
+/// key/instance and payload byte length. Both `Display` and `Debug` stay O(1)
+/// in payload size (#6601, #6653).
 impl std::fmt::Display for RequestResource {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -73,6 +72,58 @@ impl std::fmt::Display for RequestResource {
             RequestResource::Update {
                 key, update_data, ..
             } => write!(f, "UPDATE key={key} payload_bytes={}", update_data.size()),
+        }
+    }
+}
+
+impl std::fmt::Debug for RequestResource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        use crate::util::bounded_debug::{
+            ContractContainerSummary, RelatedContractsSummary, UpdateDataSummary,
+        };
+        match self {
+            Self::Get {
+                key,
+                return_contract_code,
+                subscribe,
+            } => f
+                .debug_struct("Get")
+                .field("key", key)
+                .field("return_contract_code", return_contract_code)
+                .field("subscribe", subscribe)
+                .finish(),
+            Self::Put {
+                key,
+                contract,
+                related_contracts,
+                state,
+                subscribe,
+            } => f
+                .debug_struct("Put")
+                .field("key", key)
+                .field("contract", &ContractContainerSummary(contract))
+                .field(
+                    "related_contracts",
+                    &RelatedContractsSummary(related_contracts),
+                )
+                .field("state", state)
+                .field("state_bytes", &state.size())
+                .field("subscribe", subscribe)
+                .finish(),
+            Self::Subscribe { key } => f.debug_struct("Subscribe").field("key", key).finish(),
+            Self::Update {
+                key,
+                update_data,
+                related_contracts,
+            } => f
+                .debug_struct("Update")
+                .field("key", key)
+                .field("update_data", &UpdateDataSummary(update_data))
+                .field(
+                    "related_contracts",
+                    &RelatedContractsSummary(related_contracts),
+                )
+                .finish(),
         }
     }
 }
@@ -194,7 +245,7 @@ impl Hash for RequestResource {
 /// different `blocking_subscribe` values, only the first client's value is used
 /// for the actual operation. Subsequent clients share the same transaction and
 /// receive the result when the first client's operation completes.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 #[allow(dead_code)] // Phase 3a: Put variant no longer constructed from client_events; Phase 6 cleanup
 pub enum DeduplicatedRequest {
     Get {
@@ -242,6 +293,83 @@ pub enum DeduplicatedRequest {
         client_id: ClientId,
         request_id: RequestId,
     },
+}
+
+impl std::fmt::Debug for DeduplicatedRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        use crate::util::bounded_debug::{
+            ContractContainerSummary, RelatedContractsSummary, UpdateDataSummary,
+        };
+        match self {
+            Self::Get {
+                key,
+                return_contract_code,
+                subscribe,
+                blocking_subscribe,
+                client_id,
+                request_id,
+            } => f
+                .debug_struct("Get")
+                .field("key", key)
+                .field("return_contract_code", return_contract_code)
+                .field("subscribe", subscribe)
+                .field("blocking_subscribe", blocking_subscribe)
+                .field("client_id", client_id)
+                .field("request_id", request_id)
+                .finish(),
+            Self::Put {
+                key,
+                contract,
+                related_contracts,
+                state,
+                subscribe,
+                blocking_subscribe,
+                client_id,
+                request_id,
+            } => f
+                .debug_struct("Put")
+                .field("key", key)
+                .field("contract", &ContractContainerSummary(contract))
+                .field(
+                    "related_contracts",
+                    &RelatedContractsSummary(related_contracts),
+                )
+                .field("state", state)
+                .field("state_bytes", &state.size())
+                .field("subscribe", subscribe)
+                .field("blocking_subscribe", blocking_subscribe)
+                .field("client_id", client_id)
+                .field("request_id", request_id)
+                .finish(),
+            Self::Subscribe {
+                key,
+                client_id,
+                request_id,
+            } => f
+                .debug_struct("Subscribe")
+                .field("key", key)
+                .field("client_id", client_id)
+                .field("request_id", request_id)
+                .finish(),
+            Self::Update {
+                key,
+                update_data,
+                related_contracts,
+                client_id,
+                request_id,
+            } => f
+                .debug_struct("Update")
+                .field("key", key)
+                .field("update_data", &UpdateDataSummary(update_data))
+                .field(
+                    "related_contracts",
+                    &RelatedContractsSummary(related_contracts),
+                )
+                .field("client_id", client_id)
+                .field("request_id", request_id)
+                .finish(),
+        }
+    }
 }
 
 impl DeduplicatedRequest {
@@ -1476,5 +1604,66 @@ mod tests {
         assert!(shown.contains("payload_bytes=10000"));
         assert!(shown.len() < 300, "{shown}");
         assert!(!shown.contains("205, 205"));
+    }
+
+    #[test]
+    fn request_router_types_debug_is_bounded() {
+        let key = create_test_contract_key();
+        let big = vec![0xABu8; 256 * 1024];
+        let mut rel_map = std::collections::HashMap::new();
+        rel_map.insert(
+            ContractInstanceId::new([9u8; 32]),
+            Some(freenet_stdlib::prelude::State::from(big.clone())),
+        );
+        let big_related = RelatedContracts::from(rel_map);
+        let big_contract =
+            ContractContainer::Wasm(ContractWasmAPIVersion::V1(WrappedContract::new(
+                Arc::new(ContractCode::from(big.clone())),
+                Parameters::from(big.clone()),
+            )));
+
+        let update_res = RequestResource::Update {
+            key,
+            update_data: freenet_stdlib::prelude::UpdateData::State(
+                freenet_stdlib::prelude::State::from(big.clone()),
+            ),
+            related_contracts: big_related.clone(),
+        };
+        let rendered = format!("{update_res:?}");
+        assert!(
+            rendered.len() < 1_024,
+            "RequestResource::Update Debug is {} bytes: payload leaked",
+            rendered.len()
+        );
+
+        let put_res = RequestResource::Put {
+            key,
+            contract: big_contract,
+            related_contracts: big_related.clone(),
+            state: WrappedState::new(big.clone()),
+            subscribe: false,
+        };
+        let rendered = format!("{put_res:?}");
+        assert!(
+            rendered.len() < 1_024,
+            "RequestResource::Put Debug is {} bytes: payload leaked",
+            rendered.len()
+        );
+
+        let dedup_upd = DeduplicatedRequest::Update {
+            key,
+            update_data: freenet_stdlib::prelude::UpdateData::Delta(
+                freenet_stdlib::prelude::StateDelta::from(big),
+            ),
+            related_contracts: big_related,
+            client_id: create_test_client_id(),
+            request_id: RequestId::new(),
+        };
+        let rendered = format!("{dedup_upd:?}");
+        assert!(
+            rendered.len() < 1_024,
+            "DeduplicatedRequest::Update Debug is {} bytes: payload leaked",
+            rendered.len()
+        );
     }
 }

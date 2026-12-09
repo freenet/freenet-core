@@ -593,7 +593,6 @@ pub(crate) enum WaitingTransaction {
 
 /// Session message definitions for actor-based client management
 #[allow(dead_code)]
-#[derive(Debug)]
 pub enum SessionMessage {
     #[allow(dead_code)]
     RegisterClient {
@@ -630,6 +629,60 @@ pub enum SessionMessage {
     ClientDisconnect {
         client_id: ClientId,
     },
+}
+
+impl std::fmt::Debug for SessionMessage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        use crate::util::bounded_debug::HostResultSummary;
+        match self {
+            Self::RegisterClient {
+                client_id,
+                request_id,
+                transport_tx,
+                token,
+            } => f
+                .debug_struct("RegisterClient")
+                .field("client_id", client_id)
+                .field("request_id", request_id)
+                .field("transport_tx", transport_tx)
+                .field("token", token)
+                .finish(),
+            Self::RegisterTransaction {
+                tx,
+                client_id,
+                request_id,
+            } => f
+                .debug_struct("RegisterTransaction")
+                .field("tx", tx)
+                .field("client_id", client_id)
+                .field("request_id", request_id)
+                .finish(),
+            Self::DeliverResult { tx, result } => f
+                .debug_struct("DeliverResult")
+                .field("tx", tx)
+                .field("result", result)
+                .finish(),
+            Self::DeliverHostResponse { tx, response } => f
+                .debug_struct("DeliverHostResponse")
+                .field("tx", tx)
+                .field("response", &HostResultSummary(response))
+                .finish(),
+            Self::DeliverHostResponseWithRequestId {
+                tx,
+                response,
+                request_id,
+            } => f
+                .debug_struct("DeliverHostResponseWithRequestId")
+                .field("tx", tx)
+                .field("response", &HostResultSummary(response))
+                .field("request_id", request_id)
+                .finish(),
+            Self::ClientDisconnect { client_id } => f
+                .debug_struct("ClientDisconnect")
+                .field("client_id", client_id)
+                .finish(),
+        }
+    }
 }
 
 impl From<Transaction> for WaitingTransaction {
@@ -1297,10 +1350,22 @@ impl ContractHandlerChannel<ContractHandlerHalve> {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) struct StoreResponse {
     pub state: Option<WrappedState>,
     pub contract: Option<ContractContainer>,
+}
+
+impl std::fmt::Debug for StoreResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        use crate::util::bounded_debug::OptContractContainerSummary;
+        let Self { state, contract } = self;
+        f.debug_struct("StoreResponse")
+            .field("state", state)
+            .field("state_bytes", &state.as_ref().map(|s| s.size()))
+            .field("contract", &OptContractContainerSummary(contract.as_ref()))
+            .finish()
+    }
 }
 
 struct InternalCHEvent {
@@ -1314,7 +1379,7 @@ struct InternalCHEvent {
 
 /// A user token carried on a [`ContractHandlerEvent::ExportUserSecrets`] event,
 /// held in `Zeroizing` so it is wiped on drop. Its `Debug` redacts the bytes:
-/// `ContractHandlerEvent` derives `Debug` and is logged, and the token is a
+/// `ContractHandlerEvent`'s `Debug` formats this field and is logged, and the token is a
 /// high-value, durable credential that must NEVER reach a log line (mirrors how
 /// `UserSecretContext`'s `Debug` redacts its `dek_secret`).
 pub(crate) struct RedactedToken(zeroize::Zeroizing<Vec<u8>>);
@@ -1361,8 +1426,8 @@ pub(crate) enum ImportTargetScope {
 
 /// The raw bundle bytes carried on a [`ContractHandlerEvent::ImportSecrets`]
 /// event. Wraps `Vec<u8>` only so its `Debug` prints the byte LENGTH instead of
-/// dumping the (up-to-256-MiB) ciphertext into a log line — `ContractHandlerEvent`
-/// derives `Debug` and is logged. The bytes are encrypted-at-rest ciphertext
+/// dumping the (up-to-256-MiB) ciphertext into a log line — `ContractHandlerEvent`'s
+/// `Debug` formats this field and is logged. The bytes are encrypted-at-rest ciphertext
 /// (the plaintext is only ever materialized inside `import_bundle`'s `Zeroizing`
 /// buffers), not a secret; the wrapper exists purely to keep a multi-hundred-
 /// megabyte `?event` log line from ever forming.
@@ -1401,7 +1466,6 @@ pub(crate) enum PutOrigin {
     RelayedPutStore,
 }
 
-#[derive(Debug)]
 pub(crate) enum ContractHandlerEvent {
     DelegateRequest {
         req: DelegateRequest<'static>,
@@ -1603,6 +1667,238 @@ pub(crate) enum ContractHandlerEvent {
     },
 }
 
+impl std::fmt::Debug for ContractHandlerEvent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        use crate::util::bounded_debug::{
+            BytesPreview, DelegateRequestSummary, OptBytesPreview, OptContractContainerSummary,
+            RelatedContractsSummary, SliceCount, UpdateDataSummary,
+        };
+        match self {
+            Self::DelegateRequest {
+                req,
+                origin_contract,
+                connection_scope,
+                user_context,
+                lane_ticket,
+            } => f
+                .debug_struct("DelegateRequest")
+                .field("req", &DelegateRequestSummary(req))
+                .field("origin_contract", origin_contract)
+                .field("connection_scope", connection_scope)
+                .field("user_context", user_context)
+                .field("lane_ticket", lane_ticket)
+                .finish(),
+            Self::DelegateResponse(res) => match res {
+                Ok(msgs) => f
+                    .debug_tuple("DelegateResponse")
+                    .field(&Ok::<_, &ExecutorError>(SliceCount(msgs.len())))
+                    .finish(),
+                Err(e) => f
+                    .debug_tuple("DelegateResponse")
+                    .field(&Err::<(), _>(e))
+                    .finish(),
+            },
+            Self::ExportUserSecrets {
+                user_context,
+                token,
+            } => f
+                .debug_struct("ExportUserSecrets")
+                .field("user_context", user_context)
+                .field("token", token)
+                .finish(),
+            Self::ExportUserSecretsResponse(res) => match res {
+                Ok(bytes) => f
+                    .debug_tuple("ExportUserSecretsResponse")
+                    .field(&Ok::<_, &ExecutorError>(format_args!(
+                        "<{} bytes>",
+                        bytes.len()
+                    )))
+                    .finish(),
+                Err(e) => f
+                    .debug_tuple("ExportUserSecretsResponse")
+                    .field(&Err::<(), _>(e))
+                    .finish(),
+            },
+            Self::ImportSecrets {
+                target_scope,
+                bundle,
+                key_material,
+                key_kind,
+                overwrite,
+            } => f
+                .debug_struct("ImportSecrets")
+                .field("target_scope", target_scope)
+                .field("bundle", bundle)
+                .field("key_material", key_material)
+                .field("key_kind", key_kind)
+                .field("overwrite", overwrite)
+                .finish(),
+            Self::ImportSecretsResponse(res) => {
+                f.debug_tuple("ImportSecretsResponse").field(res).finish()
+            }
+            Self::PutQuery {
+                key,
+                state,
+                related_contracts,
+                contract,
+                origin,
+            } => f
+                .debug_struct("PutQuery")
+                .field("key", key)
+                .field("state", state)
+                .field("state_bytes", &state.size())
+                .field(
+                    "related_contracts",
+                    &RelatedContractsSummary(related_contracts),
+                )
+                .field("contract", &OptContractContainerSummary(contract.as_ref()))
+                .field("origin", origin)
+                .finish(),
+            Self::PutResponse {
+                new_value,
+                state_changed,
+            } => f
+                .debug_struct("PutResponse")
+                .field("new_value", new_value)
+                .field("state_changed", state_changed)
+                .finish(),
+            Self::GetQuery {
+                instance_id,
+                return_contract_code,
+            } => f
+                .debug_struct("GetQuery")
+                .field("instance_id", instance_id)
+                .field("return_contract_code", return_contract_code)
+                .finish(),
+            Self::GetResponse { key, response } => f
+                .debug_struct("GetResponse")
+                .field("key", key)
+                .field("response", response)
+                .finish(),
+            Self::UpdateQuery {
+                key,
+                data,
+                related_contracts,
+            } => f
+                .debug_struct("UpdateQuery")
+                .field("key", key)
+                .field("data", &UpdateDataSummary(data))
+                .field(
+                    "related_contracts",
+                    &RelatedContractsSummary(related_contracts),
+                )
+                .finish(),
+            Self::UpdateResponse {
+                new_value,
+                state_changed,
+            } => f
+                .debug_struct("UpdateResponse")
+                .field("new_value", new_value)
+                .field("state_changed", state_changed)
+                .finish(),
+            Self::UpdateNoChange { key } => {
+                f.debug_struct("UpdateNoChange").field("key", key).finish()
+            }
+            Self::RegisterSubscriberListener {
+                key,
+                client_id,
+                summary,
+                subscriber_listener,
+            } => f
+                .debug_struct("RegisterSubscriberListener")
+                .field("key", key)
+                .field("client_id", client_id)
+                .field(
+                    "summary",
+                    &OptBytesPreview(summary.as_ref().map(|s| s.as_ref())),
+                )
+                .field("subscriber_listener", subscriber_listener)
+                .finish(),
+            Self::RegisterSubscriberListenerResponse { result } => {
+                let mut ds = f.debug_struct("RegisterSubscriberListenerResponse");
+                match result {
+                    Ok(()) => ds.field("result", &Ok::<(), ()>(())),
+                    Err(e) => ds.field(
+                        "result",
+                        &Err::<(), _>(crate::util::bounded_debug::RequestErrorSummary(e.as_ref())),
+                    ),
+                };
+                ds.finish()
+            }
+            Self::QuerySubscriptions { callback } => f
+                .debug_struct("QuerySubscriptions")
+                .field("callback", callback)
+                .finish(),
+            Self::QuerySubscriptionsResponse => f.write_str("QuerySubscriptionsResponse"),
+            Self::GetSummaryQuery { key } => {
+                f.debug_struct("GetSummaryQuery").field("key", key).finish()
+            }
+            Self::GetSummaryResponse { key, summary } => {
+                let mut ds = f.debug_struct("GetSummaryResponse");
+                ds.field("key", key);
+                match summary {
+                    Ok(s) => ds.field(
+                        "summary",
+                        &Ok::<_, &ExecutorError>(BytesPreview(s.as_ref())),
+                    ),
+                    Err(e) => ds.field("summary", &Err::<(), _>(e)),
+                };
+                ds.finish()
+            }
+            Self::GetDeltaQuery { key, their_summary } => f
+                .debug_struct("GetDeltaQuery")
+                .field("key", key)
+                .field("their_summary", &BytesPreview(their_summary.as_ref()))
+                .finish(),
+            Self::GetDeltaResponse { key, delta } => {
+                let mut ds = f.debug_struct("GetDeltaResponse");
+                ds.field("key", key);
+                match delta {
+                    Ok(d) => ds.field("delta", &Ok::<_, &ExecutorError>(BytesPreview(d.as_ref()))),
+                    Err(e) => ds.field("delta", &Err::<(), _>(e)),
+                };
+                ds.finish()
+            }
+            Self::GetStateAndSummaryQuery { key } => f
+                .debug_struct("GetStateAndSummaryQuery")
+                .field("key", key)
+                .finish(),
+            Self::GetStateAndSummaryResponse { key, snapshot } => {
+                let mut ds = f.debug_struct("GetStateAndSummaryResponse");
+                ds.field("key", key);
+                match snapshot {
+                    Ok((state, summary)) => ds.field(
+                        "snapshot",
+                        &Ok::<_, &ExecutorError>((state, BytesPreview(summary.as_ref()))),
+                    ),
+                    Err(e) => ds.field("snapshot", &Err::<(), _>(e)),
+                };
+                ds.finish()
+            }
+            Self::ClientDisconnect { client_id } => f
+                .debug_struct("ClientDisconnect")
+                .field("client_id", client_id)
+                .finish(),
+            Self::EvictContract {
+                key,
+                expected_generation,
+            } => f
+                .debug_struct("EvictContract")
+                .field("key", key)
+                .field("expected_generation", expected_generation)
+                .finish(),
+            Self::FetchCodeByHash { code_hash } => f
+                .debug_struct("FetchCodeByHash")
+                .field("code_hash", code_hash)
+                .finish(),
+            Self::FetchCodeByHashResponse { code } => f
+                .debug_struct("FetchCodeByHashResponse")
+                .field("code", &code.as_ref().map(|c| (c.hash(), c.data().len())))
+                .finish(),
+        }
+    }
+}
+
 impl std::fmt::Display for ContractHandlerEvent {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -1629,7 +1925,8 @@ impl std::fmt::Display for ContractHandlerEvent {
                     use std::fmt::Write;
                     let mut params = String::new();
                     params.push_str("0x");
-                    for b in contract.params().as_ref().iter().take(8) {
+                    let param_bytes = crate::util::bounded_debug::contract_params_bytes(contract);
+                    for b in param_bytes.iter().take(8) {
                         write!(&mut params, "{b:02x}")?;
                     }
                     params.push_str("...");

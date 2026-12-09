@@ -207,13 +207,35 @@ struct RateBucket {
     count: u32,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 struct DeferredGraftHeal {
     tx: Transaction,
     key: ContractKey,
     sender_addr: SocketAddr,
     peer_pub_key: TransportPublicKey,
     receiver_summary: Option<Vec<u8>>,
+}
+
+impl std::fmt::Debug for DeferredGraftHeal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            tx,
+            key,
+            sender_addr,
+            peer_pub_key,
+            receiver_summary,
+        } = self;
+        f.debug_struct("DeferredGraftHeal")
+            .field("tx", tx)
+            .field("key", key)
+            .field("sender_addr", sender_addr)
+            .field("peer_pub_key", peer_pub_key)
+            .field(
+                "receiver_summary",
+                &crate::util::bounded_debug::OptBytesPreview(receiver_summary.as_deref()),
+            )
+            .finish()
+    }
 }
 
 /// Resolved connected co-host snapshot gathered outside `BroadcastTreeState`

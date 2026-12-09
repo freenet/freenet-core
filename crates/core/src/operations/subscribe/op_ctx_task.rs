@@ -556,7 +556,6 @@ fn classify_executor_subscribe_result(
 /// needed". Using an enum here instead of piggybacking on `OpManager::is_completed`
 /// makes the skip condition explicit and unshareable with any other path
 /// that might happen to mark the same tx completed (review finding M3).
-#[derive(Debug)]
 enum DriverOutcome {
     /// The driver produced a `HostResult` that must be published via
     /// `result_router_tx`.
@@ -572,6 +571,21 @@ enum DriverOutcome {
     /// (e.g., executor channel closed, unexpected reply variant).
     /// `deliver_outcome` converts this into a synthesized client error.
     InfrastructureError(OpError),
+}
+
+impl std::fmt::Debug for DriverOutcome {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Publish(res) => f
+                .debug_tuple("Publish")
+                .field(&crate::util::bounded_debug::HostResultSummary(res))
+                .finish(),
+            Self::SkipAlreadyDelivered => f.write_str("SkipAlreadyDelivered"),
+            Self::InfrastructureError(err) => {
+                f.debug_tuple("InfrastructureError").field(err).finish()
+            }
+        }
+    }
 }
 
 /// The inner driver: returns a [`DriverOutcome`] describing how the

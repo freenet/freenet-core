@@ -986,7 +986,7 @@ async fn drive_client_connect(
             other => {
                 tracing::warn!(
                     tx = %tx,
-                    "connect driver received unexpected message kind: {:?}",
+                    "connect driver received unexpected message kind: {}",
                     other
                 );
                 continue;
@@ -2204,7 +2204,7 @@ async fn drive_relay_connect_with_env<'a, C: super::RelayContext + 'a>(
                     other => {
                         tracing::warn!(
                             tx = %incoming_tx,
-                            "CONNECT relay: unexpected message kind: {:?}",
+                            "CONNECT relay: unexpected message kind: {}",
                             other
                         );
                         continue;

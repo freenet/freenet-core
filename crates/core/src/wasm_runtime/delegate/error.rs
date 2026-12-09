@@ -1,6 +1,6 @@
 use freenet_stdlib::prelude::{DelegateError, DelegateKey, SecretsId};
 
-#[derive(thiserror::Error, Debug)]
+#[derive(thiserror::Error)]
 #[non_exhaustive]
 pub enum DelegateExecError {
     /// Guest-returned errors reach this variant through the `From` impl, which
@@ -17,6 +17,23 @@ pub enum DelegateExecError {
 
     #[error("Received an unexpected message from the client apps: {0}")]
     UnexpectedMessage(&'static str),
+}
+
+impl std::fmt::Debug for DelegateExecError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::DelegateError(err) => f
+                .debug_tuple("DelegateError")
+                .field(&crate::util::bounded_debug::DisplayPreview(err))
+                .finish(),
+            Self::UnauthorizedSecretAccess { secret, delegate } => f
+                .debug_struct("UnauthorizedSecretAccess")
+                .field("secret", &format_args!("{secret}"))
+                .field("delegate", delegate)
+                .finish(),
+            Self::UnexpectedMessage(msg) => f.debug_tuple("UnexpectedMessage").field(msg).finish(),
+        }
+    }
 }
 
 impl From<DelegateError> for DelegateExecError {

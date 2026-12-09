@@ -65,12 +65,40 @@ pub(crate) enum InitCheckResult {
 }
 
 /// A queued operation waiting for contract initialization to complete
-#[derive(Debug)]
 pub(crate) struct QueuedOperation {
     pub update: Either<WrappedState, StateDelta<'static>>,
     pub related_contracts: RelatedContracts<'static>,
     /// When this operation was queued, as nanoseconds from the caller's time source
     pub queued_at_nanos: u64,
+}
+
+impl std::fmt::Debug for QueuedOperation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        use crate::util::bounded_debug::{BytesPreview, RelatedContractsSummary};
+        let Self {
+            update,
+            related_contracts,
+            queued_at_nanos,
+        } = self;
+        let mut ds = f.debug_struct("QueuedOperation");
+        match update {
+            Either::Left(state) => {
+                ds.field("update", &Either::<_, ()>::Left(state));
+            }
+            Either::Right(delta) => {
+                ds.field(
+                    "update",
+                    &Either::<(), _>::Right(BytesPreview(delta.as_ref())),
+                );
+            }
+        }
+        ds.field(
+            "related_contracts",
+            &RelatedContractsSummary(related_contracts),
+        )
+        .field("queued_at_nanos", queued_at_nanos)
+        .finish()
+    }
 }
 
 /// Information about completed initialization
