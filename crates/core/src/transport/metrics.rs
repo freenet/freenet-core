@@ -1163,8 +1163,14 @@ pub struct TransportMetrics {
     gw_intro_demotion_denials: AtomicU64,
     /// Pending gateway handshakes evicted to admit a newer one at the pending limit.
     gw_handshake_evictions: AtomicU64,
-    /// Decrypted gateway legacy intros refused by the post-restart admission ramp.
-    gw_ramp_refusals: AtomicU64,
+    /// Gateway legacy intros refused undecrypted because the current restart-ramp window had no slot left.
+    gw_ramp_window_full_refusals: AtomicU64,
+    /// Gateway legacy intros refused undecrypted because the sender's address group had used its share of the current restart-ramp window.
+    gw_ramp_group_share_refusals: AtomicU64,
+    /// Gateway legacy intros decrypted and then refused by the restart ramp's slot take (expected 0: the window-full check runs first).
+    gw_ramp_refusals_after_decrypt: AtomicU64,
+    /// Gateway legacy intros decrypted and admitted by the ramp but dropped because no session key could be drawn.
+    gw_intro_no_session_key: AtomicU64,
 
     /// QUIC upgrade control messages received (#5940 e1, reset each
     /// snapshot).
@@ -1879,7 +1885,10 @@ impl TransportMetrics {
             gw_intro_bucket_drops: AtomicU64::new(0),
             gw_intro_demotion_denials: AtomicU64::new(0),
             gw_handshake_evictions: AtomicU64::new(0),
-            gw_ramp_refusals: AtomicU64::new(0),
+            gw_ramp_window_full_refusals: AtomicU64::new(0),
+            gw_ramp_group_share_refusals: AtomicU64::new(0),
+            gw_ramp_refusals_after_decrypt: AtomicU64::new(0),
+            gw_intro_no_session_key: AtomicU64::new(0),
             upgrade_control_received: AtomicU64::new(0),
             cumulative_upgrade_control_received: AtomicU64::new(0),
             upgrade_decline_suppressed: AtomicU64::new(0),
@@ -2267,9 +2276,27 @@ impl TransportMetrics {
         self.gw_handshake_evictions.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Decrypted gateway legacy intros refused by the post-restart admission ramp.
-    pub(crate) fn record_gw_ramp_refusal(&self) {
-        self.gw_ramp_refusals.fetch_add(1, Ordering::Relaxed);
+    /// Gateway legacy intros refused undecrypted because the current restart-ramp window had no slot left.
+    pub(crate) fn record_gw_ramp_window_full(&self) {
+        self.gw_ramp_window_full_refusals
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Gateway legacy intros refused undecrypted because the sender's address group had used its share of the current restart-ramp window.
+    pub(crate) fn record_gw_ramp_group_share(&self) {
+        self.gw_ramp_group_share_refusals
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Gateway legacy intros decrypted and then refused by the restart ramp's slot take (expected 0: the window-full check runs first).
+    pub(crate) fn record_gw_ramp_refused_after_decrypt(&self) {
+        self.gw_ramp_refusals_after_decrypt
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Gateway legacy intros decrypted and admitted by the ramp but dropped because no session key could be drawn.
+    pub(crate) fn record_gw_intro_no_session_key(&self) {
+        self.gw_intro_no_session_key.fetch_add(1, Ordering::Relaxed);
     }
 
     /// A QUIC upgrade control message arrived on an established connection
@@ -3674,7 +3701,10 @@ impl TransportMetrics {
             gw_intro_bucket_drops: get64(&self.gw_intro_bucket_drops),
             gw_intro_demotion_denials: get64(&self.gw_intro_demotion_denials),
             gw_handshake_evictions: get64(&self.gw_handshake_evictions),
-            gw_ramp_refusals: get64(&self.gw_ramp_refusals),
+            gw_ramp_window_full_refusals: get64(&self.gw_ramp_window_full_refusals),
+            gw_ramp_group_share_refusals: get64(&self.gw_ramp_group_share_refusals),
+            gw_ramp_refusals_after_decrypt: get64(&self.gw_ramp_refusals_after_decrypt),
+            gw_intro_no_session_key: get64(&self.gw_intro_no_session_key),
             upgrade_control_received: get64(&self.upgrade_control_received),
             upgrade_decline_suppressed: get64(&self.upgrade_decline_suppressed),
             handshake_unauthenticated_dropped: get64(&self.handshake_unauthenticated_dropped),
@@ -4413,8 +4443,14 @@ pub struct TransportSnapshot {
     pub gw_intro_demotion_denials: u64,
     /// Pending gateway handshakes evicted to admit a newer one at the pending limit.
     pub gw_handshake_evictions: u64,
-    /// Decrypted gateway legacy intros refused by the post-restart admission ramp.
-    pub gw_ramp_refusals: u64,
+    /// Gateway legacy intros refused undecrypted because the current restart-ramp window had no slot left.
+    pub gw_ramp_window_full_refusals: u64,
+    /// Gateway legacy intros refused undecrypted because the sender's address group had used its share of the current restart-ramp window.
+    pub gw_ramp_group_share_refusals: u64,
+    /// Gateway legacy intros decrypted and then refused by the restart ramp's slot take (expected 0: the window-full check runs first).
+    pub gw_ramp_refusals_after_decrypt: u64,
+    /// Gateway legacy intros decrypted and admitted by the ramp but dropped because no session key could be drawn.
+    pub gw_intro_no_session_key: u64,
     /// QUIC upgrade control messages received (#5940 e1).
     pub upgrade_control_received: u64,
     /// `Decline` replies to upgrade offers held back by the per-connection gate.
@@ -4938,7 +4974,10 @@ impl TransportSnapshot {
             gw_intro_bucket_drops,
             gw_intro_demotion_denials,
             gw_handshake_evictions,
-            gw_ramp_refusals,
+            gw_ramp_window_full_refusals,
+            gw_ramp_group_share_refusals,
+            gw_ramp_refusals_after_decrypt,
+            gw_intro_no_session_key,
             upgrade_control_received,
             upgrade_decline_suppressed,
             handshake_unauthenticated_dropped,
@@ -5136,7 +5175,10 @@ impl TransportSnapshot {
         self.gw_intro_bucket_drops = gw_intro_bucket_drops;
         self.gw_intro_demotion_denials = gw_intro_demotion_denials;
         self.gw_handshake_evictions = gw_handshake_evictions;
-        self.gw_ramp_refusals = gw_ramp_refusals;
+        self.gw_ramp_window_full_refusals = gw_ramp_window_full_refusals;
+        self.gw_ramp_group_share_refusals = gw_ramp_group_share_refusals;
+        self.gw_ramp_refusals_after_decrypt = gw_ramp_refusals_after_decrypt;
+        self.gw_intro_no_session_key = gw_intro_no_session_key;
         self.upgrade_control_received = upgrade_control_received;
         self.upgrade_decline_suppressed = upgrade_decline_suppressed;
         self.handshake_unauthenticated_dropped = handshake_unauthenticated_dropped;
@@ -5383,8 +5425,14 @@ struct SnapshotExtras {
     pub gw_intro_demotion_denials: u64,
     /// Pending gateway handshakes evicted to admit a newer one at the pending limit.
     pub gw_handshake_evictions: u64,
-    /// Decrypted gateway legacy intros refused by the post-restart admission ramp.
-    pub gw_ramp_refusals: u64,
+    /// Gateway legacy intros refused undecrypted because the current restart-ramp window had no slot left.
+    pub gw_ramp_window_full_refusals: u64,
+    /// Gateway legacy intros refused undecrypted because the sender's address group had used its share of the current restart-ramp window.
+    pub gw_ramp_group_share_refusals: u64,
+    /// Gateway legacy intros decrypted and then refused by the restart ramp's slot take (expected 0: the window-full check runs first).
+    pub gw_ramp_refusals_after_decrypt: u64,
+    /// Gateway legacy intros decrypted and admitted by the ramp but dropped because no session key could be drawn.
+    pub gw_intro_no_session_key: u64,
     /// QUIC upgrade control messages received (#5940 e1).
     pub upgrade_control_received: u64,
     /// `Decline` replies to upgrade offers held back by the per-connection gate.
@@ -5724,7 +5772,10 @@ impl SnapshotExtras {
             || self.gw_intro_bucket_drops != 0
             || self.gw_intro_demotion_denials != 0
             || self.gw_handshake_evictions != 0
-            || self.gw_ramp_refusals != 0
+            || self.gw_ramp_window_full_refusals != 0
+            || self.gw_ramp_group_share_refusals != 0
+            || self.gw_ramp_refusals_after_decrypt != 0
+            || self.gw_intro_no_session_key != 0
             || self.upgrade_control_received != 0
             || self.upgrade_decline_suppressed != 0
             || self.handshake_unauthenticated_dropped != 0
@@ -6829,32 +6880,35 @@ mod tests {
     #[test]
     fn gateway_intro_counters_reach_snapshot_and_reset() {
         let metrics = TransportMetrics::new();
-        metrics.record_gw_intro_bucket_drop();
-        metrics.record_gw_intro_bucket_drop();
-        for _ in 0..3 {
-            metrics.record_gw_intro_demotion_denied();
+        let record: [(fn(&TransportMetrics), u64); 7] = [
+            (TransportMetrics::record_gw_intro_bucket_drop, 2),
+            (TransportMetrics::record_gw_intro_demotion_denied, 3),
+            (TransportMetrics::record_gw_handshake_eviction, 5),
+            (TransportMetrics::record_gw_ramp_window_full, 7),
+            (TransportMetrics::record_gw_ramp_group_share, 11),
+            (TransportMetrics::record_gw_ramp_refused_after_decrypt, 13),
+            (TransportMetrics::record_gw_intro_no_session_key, 17),
+        ];
+        for (f, n) in record {
+            for _ in 0..n {
+                f(&metrics);
+            }
         }
-        for _ in 0..5 {
-            metrics.record_gw_handshake_eviction();
-        }
-        for _ in 0..7 {
-            metrics.record_gw_ramp_refusal();
-        }
+        let fields = |snap: &TransportSnapshot| {
+            [
+                snap.gw_intro_bucket_drops,
+                snap.gw_intro_demotion_denials,
+                snap.gw_handshake_evictions,
+                snap.gw_ramp_window_full_refusals,
+                snap.gw_ramp_group_share_refusals,
+                snap.gw_ramp_refusals_after_decrypt,
+                snap.gw_intro_no_session_key,
+            ]
+        };
         let snap = metrics.take_snapshot().expect("the counters are activity");
-        assert_eq!(snap.gw_intro_bucket_drops, 2);
-        assert_eq!(snap.gw_intro_demotion_denials, 3);
-        assert_eq!(snap.gw_handshake_evictions, 5);
-        assert_eq!(snap.gw_ramp_refusals, 7);
+        assert_eq!(fields(&snap), [2, 3, 5, 7, 11, 13, 17]);
         let again = metrics.take_snapshot().unwrap_or_default();
-        assert_eq!(
-            (
-                again.gw_intro_bucket_drops,
-                again.gw_intro_demotion_denials,
-                again.gw_handshake_evictions,
-                again.gw_ramp_refusals
-            ),
-            (0, 0, 0, 0)
-        );
+        assert_eq!(fields(&again), [0; 7]);
     }
 
     /// The QUIC-native connect counters reach the snapshot by kind and reset;
@@ -8681,7 +8735,10 @@ mod tests {
             "gw_intro_bucket_drops",
             "gw_intro_demotion_denials",
             "gw_handshake_evictions",
-            "gw_ramp_refusals",
+            "gw_ramp_window_full_refusals",
+            "gw_ramp_group_share_refusals",
+            "gw_ramp_refusals_after_decrypt",
+            "gw_intro_no_session_key",
             "upgrade_control_received",
             "upgrade_decline_suppressed",
             "handshake_unauthenticated_dropped",

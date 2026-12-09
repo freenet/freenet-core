@@ -2214,10 +2214,22 @@ struct IntroCount {
 /// [`TRANSPORT_METRICS`]: super::TRANSPORT_METRICS
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum GwIntroEvent {
+    /// The global decrypt bucket was empty; not decrypted.
     BucketDrop,
+    /// The sender's group is demoted and the bucket was under half full;
+    /// not decrypted.
     DemotionDenied,
+    /// A pending handshake was evicted to admit a newer one.
     Eviction,
-    RampRefusal,
+    /// The current restart-ramp window had no slot left; not decrypted.
+    RampWindowFull,
+    /// The sender's group had used its share of the current ramp window;
+    /// not decrypted.
+    RampGroupShare,
+    /// Decrypted, then refused by the ramp's slot take.
+    RampRefusedAfterDecrypt,
+    /// Decrypted and admitted by the ramp, but no session key could be drawn.
+    NoSessionKey,
 }
 
 /// Test-only: the same events, per listener address, so a test can read the
@@ -2243,6 +2255,19 @@ mod gw_intro_test_counts {
             .get(&(listener, event))
             .copied()
             .unwrap_or(0)
+    }
+}
+
+/// Record `event` in its own counter of `metrics`.
+fn record_gw_intro(metrics: &super::metrics::TransportMetrics, event: GwIntroEvent) {
+    match event {
+        GwIntroEvent::BucketDrop => metrics.record_gw_intro_bucket_drop(),
+        GwIntroEvent::DemotionDenied => metrics.record_gw_intro_demotion_denied(),
+        GwIntroEvent::Eviction => metrics.record_gw_handshake_eviction(),
+        GwIntroEvent::RampWindowFull => metrics.record_gw_ramp_window_full(),
+        GwIntroEvent::RampGroupShare => metrics.record_gw_ramp_group_share(),
+        GwIntroEvent::RampRefusedAfterDecrypt => metrics.record_gw_ramp_refused_after_decrypt(),
+        GwIntroEvent::NoSessionKey => metrics.record_gw_intro_no_session_key(),
     }
 }
 
@@ -3388,7 +3413,7 @@ impl<S: Socket, T: TimeSource> UdpPacketsListener<S, T> {
                                 // once the intro has decrypted (`accept_in` below).
                                 let ramp = self.gw_rate_limiter.window();
                                 if self.gw_rate_limiter.is_full(ramp) {
-                                    self.count_gw_intro(GwIntroEvent::RampRefusal);
+                                    self.count_gw_intro(GwIntroEvent::RampWindowFull);
                                     tracing::trace!(peer_addr = %remote_addr, "Gateway intro deferred: ramp window full");
                                     continue;
                                 }
@@ -3398,7 +3423,7 @@ impl<S: Socket, T: TimeSource> UdpPacketsListener<S, T> {
                                     self.connections.ramp_slots_used(&remote_addr, start) >= (slots / 2).max(1)
                                 });
                                 if group_full {
-                                    self.count_gw_intro(GwIntroEvent::RampRefusal);
+                                    self.count_gw_intro(GwIntroEvent::RampGroupShare);
                                     tracing::trace!(peer_addr = %remote_addr, "Gateway intro deferred: group's ramp share used");
                                     continue;
                                 }
@@ -3449,7 +3474,7 @@ impl<S: Socket, T: TimeSource> UdpPacketsListener<S, T> {
                                 // Safe to drop: peers send multiple intro packets per attempt
                                 // and retry via initial_join_procedure's loop with jitter.
                                 if !self.gw_rate_limiter.accept_in(ramp) {
-                                    self.count_gw_intro(GwIntroEvent::RampRefusal);
+                                    self.count_gw_intro(GwIntroEvent::RampRefusedAfterDecrypt);
                                     tracing::trace!(
                                         peer_addr = %remote_addr,
                                         max_rate = ?self.gw_rate_limiter.current_rate_limit(),
@@ -3461,6 +3486,8 @@ impl<S: Socket, T: TimeSource> UdpPacketsListener<S, T> {
                                     self.connections.take_ramp_slot(remote_addr, start);
                                 }
                                 let Some(inbound_key_bytes) = self.accepted_keys.next() else {
+                                    self.count_gw_intro(GwIntroEvent::NoSessionKey);
+                                    tracing::debug!(peer_addr = %remote_addr, "Gateway intro dropped: no session key available");
                                     continue;
                                 };
 
@@ -3939,13 +3966,7 @@ impl<S: Socket, T: TimeSource> UdpPacketsListener<S, T> {
 
     /// Count a gateway intro refusal or eviction, at the point it is decided.
     fn count_gw_intro(&self, event: GwIntroEvent) {
-        let metrics = &super::TRANSPORT_METRICS;
-        match event {
-            GwIntroEvent::BucketDrop => metrics.record_gw_intro_bucket_drop(),
-            GwIntroEvent::DemotionDenied => metrics.record_gw_intro_demotion_denied(),
-            GwIntroEvent::Eviction => metrics.record_gw_handshake_eviction(),
-            GwIntroEvent::RampRefusal => metrics.record_gw_ramp_refusal(),
-        }
+        record_gw_intro(&super::TRANSPORT_METRICS, event);
         #[cfg(test)]
         gw_intro_test_counts::add(self.this_addr, event);
     }

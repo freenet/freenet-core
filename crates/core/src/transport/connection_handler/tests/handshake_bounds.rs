@@ -332,6 +332,40 @@ fn gateway_decrypt_bucket_reports_half_full() {
     assert!(bucket.at_least_half_full(), "refilled");
 }
 
+/// Each gateway intro event is recorded in its own counter.
+#[test]
+fn each_gateway_intro_event_records_its_own_counter() {
+    use crate::transport::metrics::TransportMetrics;
+    let metrics = TransportMetrics::new();
+    let events = [
+        (GwIntroEvent::BucketDrop, 2),
+        (GwIntroEvent::DemotionDenied, 3),
+        (GwIntroEvent::Eviction, 5),
+        (GwIntroEvent::RampWindowFull, 7),
+        (GwIntroEvent::RampGroupShare, 11),
+        (GwIntroEvent::RampRefusedAfterDecrypt, 13),
+        (GwIntroEvent::NoSessionKey, 17),
+    ];
+    for (event, n) in events {
+        for _ in 0..n {
+            record_gw_intro(&metrics, event);
+        }
+    }
+    let snap = metrics.take_snapshot().expect("counted events");
+    assert_eq!(
+        [
+            snap.gw_intro_bucket_drops,
+            snap.gw_intro_demotion_denials,
+            snap.gw_handshake_evictions,
+            snap.gw_ramp_window_full_refusals,
+            snap.gw_ramp_group_share_refusals,
+            snap.gw_ramp_refusals_after_decrypt,
+            snap.gw_intro_no_session_key,
+        ],
+        [2, 3, 5, 7, 11, 13, 17]
+    );
+}
+
 /// Source with comments removed (`//` to end of line, and `/* */`). String
 /// literals in the scraped region hold no `//` or `/*`.
 fn strip_comments(src: &str) -> String {
@@ -417,9 +451,9 @@ fn gateway_listener_applies_the_bounds_in_order() {
         "if !gateway_restart && !self.connections.can_start_gateway_handshake(&remote_addr) {",
         "let ramp = self.gw_rate_limiter.window();",
         "if self.gw_rate_limiter.is_full(ramp) {",
-        "self.count_gw_intro(GwIntroEvent::RampRefusal);",
+        "self.count_gw_intro(GwIntroEvent::RampWindowFull);",
         "if group_full {",
-        "self.count_gw_intro(GwIntroEvent::RampRefusal);",
+        "self.count_gw_intro(GwIntroEvent::RampGroupShare);",
         "let demoted = self.connections.intro_demoted(&remote_addr);",
         "let below_half = demoted && !self.gw_decrypt_bucket.at_least_half_full();",
         "if below_half && !self.connections.demoted_token_due(&remote_addr) {",
@@ -433,9 +467,10 @@ fn gateway_listener_applies_the_bounds_in_order() {
         "outdated_peer.pop(&remote_addr);",
         "let admission = self.connections.gateway_admission();",
         "if !self.gw_rate_limiter.accept_in(ramp) {",
-        "self.count_gw_intro(GwIntroEvent::RampRefusal);",
+        "self.count_gw_intro(GwIntroEvent::RampRefusedAfterDecrypt);",
         "self.connections.take_ramp_slot(remote_addr, start);",
         "let Some(inbound_key_bytes) = self.accepted_keys.next() else {",
+        "self.count_gw_intro(GwIntroEvent::NoSessionKey);",
         "if gateway_restart {",
         "self.connections.remove_established(&remote_addr);",
         "self.connections.record_asym_attempt(remote_addr);",
@@ -1144,7 +1179,7 @@ mod listener {
 
     /// A restart intro the ramp refuses leaves the session in place: during
     /// the restart ramp (5 joins per second), with the window's slots taken by
-    /// other groups, a restarted peer's intro is decrypted and refused, and
+    /// other groups, a restarted peer's intro is refused before decrypt, and
     /// the old session survives until a later window admits it.
     #[tokio::test]
     async fn a_restart_intro_the_ramp_refuses_keeps_the_session() {
@@ -1167,7 +1202,7 @@ mod listener {
         restarted.send_intro(&mut gw);
         gw.settle().await;
         assert!(restarted.gateway_key().is_none(), "the window is full");
-        assert_eq!(count(&gw, GwIntroEvent::RampRefusal), 1);
+        assert_eq!(count(&gw, GwIntroEvent::RampWindowFull), 1);
         assert!(
             !session.inbound_closed(),
             "a refused restart must not end the session"
@@ -1294,7 +1329,7 @@ mod listener {
             "at most two per window: {per_window:?}"
         );
         assert!(
-            count(&gw, GwIntroEvent::RampRefusal) > 0,
+            count(&gw, GwIntroEvent::RampGroupShare) > 0,
             "the ramp refused some"
         );
     }
@@ -1379,7 +1414,7 @@ mod listener {
         }
         gw.settle().await;
         assert_eq!(gw.socket.sent(), 2, "the group's two slots");
-        assert_eq!(count(&gw, GwIntroEvent::RampRefusal), 150);
+        assert_eq!(count(&gw, GwIntroEvent::RampGroupShare), 150);
         let mut others: Vec<Joiner> = (0..3)
             .map(|i| Joiner::new(&gw, v4(0xc633_6460 + i, 4000)))
             .collect();
@@ -1415,7 +1450,7 @@ mod listener {
         window(&mut gw, 10);
         gw.settle().await;
         assert_eq!(gw.socket.sent(), 2, "two of the group's ten are admitted");
-        assert_eq!(count(&gw, GwIntroEvent::RampRefusal), 8);
+        assert_eq!(count(&gw, GwIntroEvent::RampGroupShare), 8);
         let mut others: Vec<Joiner> = (0..4)
             .map(|i| Joiner::new(&gw, v4(0xc633_6430 + i, 4000)))
             .collect();
@@ -1488,7 +1523,7 @@ mod listener {
 
     /// Each refusal is counted once, where it is decided: during the restart
     /// ramp (5 per second) seven intros from seven groups at once give two
-    /// ramp refusals; past the ramp, a demoted sender below the half-full
+    /// window-full refusals before decrypt; past the ramp, a demoted sender below the half-full
     /// mark takes its one token for the second and is denied the next.
     #[tokio::test]
     async fn refusals_are_counted_where_they_are_decided() {
@@ -1502,7 +1537,9 @@ mod listener {
         gw.settle().await;
         let admitted = joiners.iter_mut().filter_map(|j| j.gateway_key()).count();
         assert_eq!(admitted, 5);
-        assert_eq!(count(&gw, GwIntroEvent::RampRefusal), 2);
+        assert_eq!(count(&gw, GwIntroEvent::RampWindowFull), 2);
+        assert_eq!(count(&gw, GwIntroEvent::RampGroupShare), 0);
+        assert_eq!(count(&gw, GwIntroEvent::RampRefusedAfterDecrypt), 0);
         assert_eq!(count(&gw, GwIntroEvent::BucketDrop), 0);
         assert_eq!(count(&gw, GwIntroEvent::DemotionDenied), 0);
 
@@ -1528,7 +1565,8 @@ mod listener {
         gw.settle().await;
         assert_eq!(count(&gw, GwIntroEvent::DemotionDenied), 1);
         assert_eq!(count(&gw, GwIntroEvent::BucketDrop), 0);
-        assert_eq!(count(&gw, GwIntroEvent::RampRefusal), 0);
+        assert_eq!(count(&gw, GwIntroEvent::RampWindowFull), 0);
+        assert_eq!(count(&gw, GwIntroEvent::RampGroupShare), 0);
     }
 
     /// Intros at an address whose session just closed cannot start a

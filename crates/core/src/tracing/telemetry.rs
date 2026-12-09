@@ -3378,8 +3378,20 @@ fn event_kind_to_json(kind: &EventKind) -> serde_json::Value {
                 serde_json::json!(snapshot.gw_handshake_evictions),
             );
             m.insert(
-                "gw_ramp_refusals".into(),
-                serde_json::json!(snapshot.gw_ramp_refusals),
+                "gw_ramp_window_full_refusals".into(),
+                serde_json::json!(snapshot.gw_ramp_window_full_refusals),
+            );
+            m.insert(
+                "gw_ramp_group_share_refusals".into(),
+                serde_json::json!(snapshot.gw_ramp_group_share_refusals),
+            );
+            m.insert(
+                "gw_ramp_refusals_after_decrypt".into(),
+                serde_json::json!(snapshot.gw_ramp_refusals_after_decrypt),
+            );
+            m.insert(
+                "gw_intro_no_session_key".into(),
+                serde_json::json!(snapshot.gw_intro_no_session_key),
             );
             m.insert(
                 "upgrade_control_received".into(),
@@ -9746,7 +9758,10 @@ mod tests {
             gw_intro_bucket_drops: 2,
             gw_intro_demotion_denials: 3,
             gw_handshake_evictions: 5,
-            gw_ramp_refusals: 7,
+            gw_ramp_window_full_refusals: 7,
+            gw_ramp_group_share_refusals: 11,
+            gw_ramp_refusals_after_decrypt: 13,
+            gw_intro_no_session_key: 17,
             ..Default::default()
         };
         let json = event_kind_to_json(&super::super::EventKind::TransportSnapshot(Box::new(
@@ -9755,7 +9770,10 @@ mod tests {
         assert_eq!(json["gw_intro_bucket_drops"], 2);
         assert_eq!(json["gw_intro_demotion_denials"], 3);
         assert_eq!(json["gw_handshake_evictions"], 5);
-        assert_eq!(json["gw_ramp_refusals"], 7);
+        assert_eq!(json["gw_ramp_window_full_refusals"], 7);
+        assert_eq!(json["gw_ramp_group_share_refusals"], 11);
+        assert_eq!(json["gw_ramp_refusals_after_decrypt"], 13);
+        assert_eq!(json["gw_intro_no_session_key"], 17);
     }
 
     /// The event-log JSON carries the dropped-handshake-packet count.
