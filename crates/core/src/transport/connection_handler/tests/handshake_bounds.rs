@@ -429,7 +429,8 @@ fn gateway_listener_applies_the_bounds_in_order() {
         "self.connections.spend_demoted_token(remote_addr);",
         "self.connections.charge_intro(remote_addr);",
         "let Some(intro) = decrypt_intro(&self.this_peer_keypair.secret, packet_data.data()) else {",
-        "if gateway_restart && !intro_is_compatible(&intro) {",
+        "if (gateway_restart || outdated_intro) && !intro_is_compatible(&intro) {",
+        "outdated_peer.pop(&remote_addr);",
         "let admission = self.connections.gateway_admission();",
         "if !self.gw_rate_limiter.accept_in(ramp) {",
         "self.count_gw_intro(GwIntroEvent::RampRefusal);",
@@ -468,6 +469,14 @@ fn gateway_listener_applies_the_bounds_in_order() {
         !branch.contains("is_rate_limited"),
         "an intro from an unknown address is not throttled per IP:port"
     );
+    // The listener decrypts an intro in one place, so an intro from an
+    // outdated address is not decrypted outside the bounds above.
+    assert_eq!(
+        body.matches("decrypt_intro(").count(),
+        1,
+        "one decrypt site"
+    );
+    assert!(!body.contains("try_decrypt_asym"), "no other decrypt");
 }
 
 /// The scrape's comment stripper removes both comment forms, so the scrape
@@ -848,6 +857,117 @@ mod listener {
             sessions.iter().all(|c| !c.inbound_closed()),
             "the established sessions are untouched"
         );
+    }
+
+    /// An intro carrying a version no node is compatible with (its sender
+    /// requires a newer release than any that exists).
+    fn incompatible_intro(gw: &TransportPublicKey, key: [u8; 16]) -> Vec<u8> {
+        let mut payload = vec![0xFF, 255, 255, 0xFF, 0xFF, 0xFF, 0xFF, 1];
+        assert_eq!(payload.len(), PROTOC_VERSION.len());
+        payload.extend_from_slice(&key);
+        PacketData::<_, MAX_PACKET_SIZE>::encrypt_with_pubkey(&payload, gw)
+            .data()
+            .to_vec()
+    }
+
+    /// Intros from addresses recently refused for their version are charged
+    /// to their group like any other: one address whose 600 ports are all in
+    /// the outdated table, each resending once every 1.2 s (500 intros a
+    /// second, more than the bucket refills), is demoted, so it uses only
+    /// the upper half of the bucket and joiners from other groups, one every
+    /// 100 ms with a single intro each, are all admitted.
+    #[tokio::test]
+    async fn outdated_addresses_are_charged_to_their_group() {
+        const PORTS: u16 = 600;
+        const STEP: Duration = Duration::from_millis(10);
+        const PER_STEP: u16 = 5; // each port every 1.2 s
+        let mut gw = Gw::past_ramp().await;
+        let ip = Ipv4Addr::new(192, 0, 2, 99);
+        let mut key = [0u8; 16];
+        GlobalRng::fill_bytes(&mut key);
+        let old = incompatible_intro(&gw.public, key);
+
+        // Each port's first intro is admitted and refused for its version,
+        // which puts the port in the outdated table. Batches of 40 stay
+        // within the upper half of the bucket once the group is demoted.
+        let before = gw.socket.sent();
+        for batch in 0..PORTS / 40 + 1 {
+            for port in batch * 40..((batch + 1) * 40).min(PORTS) {
+                gw.send(SocketAddr::from((ip, 10_000 + port)), &old);
+            }
+            gw.advance(Duration::from_millis(250)).await;
+        }
+        assert_eq!(
+            gw.socket.sent() - before,
+            PORTS as usize,
+            "every port was refused for its version"
+        );
+        // Past the demotion window and every port's one-second limit.
+        gw.advance(GW_INTRO_COUNT_WINDOW + Duration::from_secs(1))
+            .await;
+        let denied_before = count(&gw, GwIntroEvent::DemotionDenied);
+
+        let mut joiners = Vec::new();
+        let mut next_port = 0u16;
+        let mut lcg = 0x0bad_5eedu32;
+        for step in 0..300u32 {
+            let slot = if step % 10 == 5 {
+                lcg = lcg.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                Some((lcg >> 16) as u16 % (PER_STEP + 1))
+            } else {
+                None
+            };
+            for i in 0..=PER_STEP {
+                if slot == Some(i) {
+                    let joiner = Joiner::new(&gw, v4(0xc633_6500 + step, 4000));
+                    joiner.send_intro(&mut gw);
+                    joiners.push(joiner);
+                }
+                if i < PER_STEP {
+                    gw.send(SocketAddr::from((ip, 10_000 + next_port)), &old);
+                    next_port = (next_port + 1) % PORTS;
+                }
+            }
+            gw.advance(STEP).await;
+        }
+        assert!(
+            count(&gw, GwIntroEvent::DemotionDenied) > denied_before,
+            "the outdated ports' decrypts demote their group"
+        );
+        let unanswered: Vec<SocketAddr> = joiners
+            .iter_mut()
+            .filter_map(|j| j.gateway_key().is_none().then_some(j.addr))
+            .collect();
+        assert_eq!(joiners.len(), 30);
+        assert!(unanswered.is_empty(), "not admitted: {unanswered:?}");
+    }
+
+    /// An address refused for its version that then sends a compatible
+    /// intro is admitted and completes its handshake.
+    #[tokio::test]
+    async fn an_outdated_address_that_upgrades_joins() {
+        let mut gw = Gw::past_ramp().await;
+        let mut joiner = Joiner::new(&gw, addr("198.51.100.60:4000"));
+        let mut key = [0u8; 16];
+        GlobalRng::fill_bytes(&mut key);
+        gw.send(joiner.addr, &incompatible_intro(&gw.public, key));
+        gw.settle().await;
+        assert!(joiner.gateway_key().is_none(), "refused for its version");
+        gw.advance(Duration::from_millis(1100)).await;
+
+        let key = establish_key(&mut gw, &mut joiner).await;
+        joiner.complete(&mut gw, key);
+        gw.settle().await;
+        let accepted: Vec<_> = gw.accepted().iter().map(|c| c.remote_addr()).collect();
+        assert_eq!(accepted, vec![joiner.addr]);
+    }
+
+    async fn establish_key(gw: &mut Gw, joiner: &mut Joiner) -> [u8; 16] {
+        joiner.send_intro(gw);
+        gw.settle().await;
+        joiner
+            .gateway_key()
+            .expect("the upgraded address is admitted")
     }
 
     /// Full-length intros that do not decrypt.

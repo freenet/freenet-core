@@ -3171,46 +3171,20 @@ impl<S: Socket, T: TimeSource> UdpPacketsListener<S, T> {
                         }
                         Ok(SocketRead::Datagram(size, remote_addr)) => {
                             recv_errors.on_success();
+                            // Set for an intro from an address that recently sent
+                            // an incompatible version. It goes to the gateway intro
+                            // path below, under the same bounds as any other intro,
+                            // and is decrypted there once.
+                            let mut outdated_intro = false;
                             if let Some(time_nanos) = outdated_peer.peek(&remote_addr) {
                                 let now_nanos = self.time_source.now_nanos();
                                 if now_nanos.saturating_sub(*time_nanos) < OUTDATED_PEER_EXPIRY.as_nanos() as u64 {
                                     let packet_data = PacketData::<_, RECV_BUF_SIZE>::from_buf(&buf[..size]);
-                                    if packet_data.is_intro_packet() {
-                                        if self.connections.is_rate_limited(&remote_addr)
-                                            || !self.gw_decrypt_bucket.try_take()
-                                        {
-                                            continue;
-                                        }
-                                        self.connections.record_asym_attempt(remote_addr);
-                                        if let Ok(decrypted) = packet_data.try_decrypt_asym(&self.this_peer_keypair.secret) {
-                                            let decrypted_data = decrypted.data();
-                                            let proto_len = PROTOC_VERSION.len();
-                                            if decrypted_data.len() >= proto_len + 16 {
-                                                let protoc_bytes: Result<[u8; 8], _> =
-                                                    decrypted_data[..proto_len].try_into();
-                                                if let Ok(ref remote_ver) = protoc_bytes {
-                                                    if version_cmp::is_compatible(&PROTOC_VERSION, remote_ver).is_ok() {
-                                                        tracing::info!(
-                                                            peer_addr = %remote_addr,
-                                                            "Outdated peer upgraded. Allowing reconnection."
-                                                        );
-                                                        outdated_peer.pop(&remote_addr);
-                                                        self.connections.clear_rate_limit(&remote_addr);
-                                                    } else {
-                                                        continue;
-                                                    }
-                                                } else {
-                                                    continue;
-                                                }
-                                            } else {
-                                                continue;
-                                            }
-                                        } else {
-                                            continue;
-                                        }
-                                    } else {
+                                    if !packet_data.is_intro_packet() || self.connections.is_rate_limited(&remote_addr) {
                                         continue;
                                     }
+                                    self.connections.record_asym_attempt(remote_addr);
+                                    outdated_intro = true;
                                 } else {
                                     outdated_peer.pop(&remote_addr);
                                 }
@@ -3230,8 +3204,10 @@ impl<S: Socket, T: TimeSource> UdpPacketsListener<S, T> {
                             // to the gateway intro path as a possible restart.
                             let mut gateway_restart = false;
 
-                            // Route packet based on connection state
-                            if let Some(state) = self.connections.get_state(&remote_addr) {
+                            // Route packet based on connection state. An outdated
+                            // address's intro goes straight to the gateway intro path.
+                            let state = if outdated_intro { None } else { self.connections.get_state(&remote_addr) };
+                            if let Some(state) = state {
                                 match state {
                                     ConnectionState::Established { .. } => {
                                         // Check for new identity (peer restart): a valid
@@ -3451,9 +3427,16 @@ impl<S: Socket, T: TimeSource> UdpPacketsListener<S, T> {
                                     continue;
                                 };
                                 // A restart must carry a compatible version, or the
-                                // working session is kept.
-                                if gateway_restart && !intro_is_compatible(&intro) {
+                                // working session is kept; an address recently
+                                // refused for its version stays refused until it sends
+                                // a compatible one.
+                                if (gateway_restart || outdated_intro) && !intro_is_compatible(&intro) {
                                     continue;
+                                }
+                                if outdated_intro {
+                                    tracing::info!(peer_addr = %remote_addr, "Outdated peer upgraded. Allowing reconnection.");
+                                    outdated_peer.pop(&remote_addr);
+                                    self.connections.clear_rate_limit(&remote_addr);
                                 }
 
                                 // Bound handshakes in progress by evicting the oldest.
