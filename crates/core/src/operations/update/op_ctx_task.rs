@@ -2094,6 +2094,49 @@ fn count_receiver_skip(
     super::propagation_stats::record_received_event(op_manager, key, ev);
 }
 
+/// #5809: handle a relayed broadcast whose merge failed because the contract
+/// was evicted after this driver's `may_merge_relayed_update` gate. Returns
+/// `true` when that is what happened; the caller then ends the receive with
+/// `Ok(())`.
+///
+/// The eviction travels on the contract handler's control lane and overtakes
+/// the queued merge, so the merge finds no parameters. Nothing is wrong with
+/// the payload or the sender, so this:
+/// - counts `RxNotHosted`, the same outcome the gate would have recorded had
+///   the eviction landed a moment earlier, rather than a merge failure;
+/// - forgets the payload's dedup entry, which `check_and_insert` recorded
+///   before the merge: the payload was never applied, and leaving the entry
+///   drops every other copy for `DEDUP_TTL`, including copies arriving after
+///   the contract is hosted again;
+/// - sends no `ResyncRequest` and no auto-fetch: this node no longer holds
+///   the contract, and `try_auto_fetch_contract` would refuse anyway (#4473).
+///
+/// Missing parameters for a contract that is still hosted or in use is a
+/// real fault and is left to the caller's normal failure handling.
+fn contract_evicted_during_relayed_apply(
+    op_manager: &OpManager,
+    key: &ContractKey,
+    err: &OpError,
+    payload_bytes: &[u8],
+    is_delta: bool,
+) -> bool {
+    if !super::relayed_apply_lost_its_contract(
+        err.is_missing_contract_parameters(),
+        op_manager.ring.may_merge_relayed_update(key),
+    ) {
+        return false;
+    }
+    op_manager
+        .broadcast_dedup_cache
+        .forget(key, payload_bytes, is_delta);
+    count_receiver_skip(
+        op_manager,
+        key,
+        super::propagation_stats::PropagationEvent::RxNotHosted,
+    );
+    true
+}
+
 /// Inner driver for inline `BroadcastTo` / `BroadcastToV2` and streamed
 /// `BroadcastToDeltaStreaming` deltas. Mirrors `update.rs:595-825`.
 ///
@@ -2406,6 +2449,15 @@ async fn drive_relay_broadcast_to(
             result
         }
         Err(err) => {
+            if contract_evicted_during_relayed_apply(
+                op_manager,
+                &key,
+                &err,
+                state_for_telemetry.as_ref(),
+                is_delta,
+            ) {
+                return Ok(());
+            }
             // On benign stale-version rejection (not OOG/traps/validation
             // failures; see `is_invalid_update_rejection`), check once under
             // the per-contract summary throttle whether our local summary
@@ -3696,6 +3748,15 @@ async fn apply_streaming_broadcast(
             exec
         }
         Err(err) => {
+            if contract_evicted_during_relayed_apply(
+                op_manager,
+                &key,
+                &err,
+                state_for_telemetry.as_ref(),
+                false,
+            ) {
+                return Ok(());
+            }
             // Record poison-contract merge failures for the backoff (#4861),
             // same classification as the non-streaming driver: only genuine
             // contract-exec rejections, timeout → longer cooldown. #4864 round-6:
@@ -4951,6 +5012,35 @@ mod tests {
         crate::node::EventLoopNotificationsReceiver,
         Box<dyn std::any::Any>,
     ) {
+        build_test_node_with_update_response(
+            id,
+            override_clock,
+            Box::new(|_, _| ContractHandlerEvent::UpdateResponse {
+                new_value: Err(crate::contract::ExecutorError::other(
+                    crate::contract::ContractQueueFull,
+                )),
+                state_changed: false,
+            }),
+        )
+        .await
+    }
+
+    /// The stand-in contract handler's answer to an `UpdateQuery`. It gets the
+    /// node, so a test can change hosting state at the exact point the real
+    /// handler would run the merge.
+    type UpdateResponder = Box<dyn Fn(&OpManager, ContractKey) -> ContractHandlerEvent + Send>;
+
+    /// As [`build_queue_full_test_node_with_clock`], but every `UpdateQuery`
+    /// is answered by `respond`.
+    async fn build_test_node_with_update_response(
+        id: &str,
+        override_clock: Option<crate::util::time_source::DynTimeSource>,
+        respond: UpdateResponder,
+    ) -> (
+        Arc<OpManager>,
+        crate::node::EventLoopNotificationsReceiver,
+        Box<dyn std::any::Any>,
+    ) {
         // Distinct `id` per caller: `ConfigArgs::build` derives a Local-mode data
         // directory from it, so two concurrently-running tests sharing an id race
         // on that directory (flaky "No such file or directory").
@@ -4990,6 +5080,8 @@ mod tests {
             .connection_manager
             .set_own_addr_local_for_test(self_addr);
 
+        // Weak: the handler must not keep the node alive past the test.
+        let node = Arc::downgrade(&op_manager);
         let handler = tokio::spawn(async move {
             while let Ok((id, ev, _priority)) = ch_channel.recv_from_sender().await {
                 #[allow(
@@ -5004,13 +5096,9 @@ mod tests {
                             contract: None,
                         }),
                     },
-                    ContractHandlerEvent::UpdateQuery { .. } => {
-                        ContractHandlerEvent::UpdateResponse {
-                            new_value: Err(crate::contract::ExecutorError::other(
-                                crate::contract::ContractQueueFull,
-                            )),
-                            state_changed: false,
-                        }
+                    ContractHandlerEvent::UpdateQuery { key, .. } => {
+                        let Some(node) = node.upgrade() else { break };
+                        respond(&node, key)
                     }
                     other => panic!("unexpected handler event in stand-in: {other:?}"),
                 };
@@ -5338,6 +5426,211 @@ mod tests {
             crate::ring::AccessType::Get,
             crate::ring::HostingCause::Other,
         );
+    }
+
+    /// "missing contract parameters", the failure the real executor returns
+    /// when a merge runs for a contract whose parameters are gone.
+    fn missing_contract_parameters() -> crate::contract::ExecutorError {
+        use freenet_stdlib::client_api::{ContractError as StdContractError, RequestError};
+        let req: RequestError = StdContractError::Update {
+            key: ContractKey::from_id_and_code(
+                ContractInstanceId::new([0u8; 32]),
+                CodeHash::new([0u8; 32]),
+            ),
+            cause: "missing contract parameters".into(),
+        }
+        .into();
+        req.into()
+    }
+
+    /// A stand-in handler for the #5809 race. When `evict` is set it evicts
+    /// the contract on the unified hosting decision's soft msg-rate axis, the
+    /// eviction seen on gw2, at the moment the real handler would run the
+    /// merge (the eviction rides the control lane and overtakes the queued
+    /// merge). Either way the merge then fails with missing parameters.
+    async fn build_evicted_during_merge_node(
+        id: &str,
+        evict: bool,
+    ) -> (
+        Arc<OpManager>,
+        crate::node::EventLoopNotificationsReceiver,
+        Box<dyn std::any::Any>,
+    ) {
+        build_test_node_with_update_response(
+            id,
+            None,
+            Box::new(move |node, key| {
+                if evict {
+                    assert_eq!(
+                        node.ring.trigger_cost_eviction_for_test(&key),
+                        1,
+                        "the stand-in must actually evict the contract"
+                    );
+                }
+                ContractHandlerEvent::UpdateResponse {
+                    new_value: Err(missing_contract_parameters()),
+                    state_changed: false,
+                }
+            }),
+        )
+        .await
+    }
+
+    /// #5809, inline path: a broadcast that passed the hosting gate, then lost
+    /// its contract to an eviction before the merge ran, is counted as
+    /// `RxNotHosted`, sends no `ResyncRequest`, returns `Ok`, and does NOT
+    /// leave its payload in the dedup cache, so the next copy (from another
+    /// co-host, after the contract is hosted again) is merged rather than
+    /// dropped as a duplicate.
+    #[tokio::test]
+    async fn broadcast_whose_contract_is_evicted_before_the_merge_is_not_hosted_not_deduped() {
+        use crate::operations::update::propagation_stats::PropagationEvent as Ev;
+
+        let (op_manager, mut notification_rx, _guard) =
+            build_evicted_during_merge_node("evicted-during-merge-5809-inline", true).await;
+        let key = ContractKey::from_id_and_code(
+            ContractInstanceId::new([31u8; 32]),
+            CodeHash::new([32u8; 32]),
+        );
+        host_for_test(&op_manager, key);
+        assert!(op_manager.ring.may_merge_relayed_update(&key));
+        let delta = vec![9u8, 8, 7];
+
+        let result = drive_relay_broadcast_to(
+            &op_manager,
+            Transaction::new::<UpdateMsg>(),
+            key,
+            DeltaOrFullState::Delta(delta.clone()),
+            Vec::new(),
+            "127.0.0.1:12500".parse().unwrap(),
+            crate::ring::broadcast_coverage::CoveredPeers::empty(),
+            false,
+        )
+        .await;
+
+        assert!(
+            result.is_ok(),
+            "an eviction race is not a failure: {result:?}"
+        );
+        assert!(
+            !op_manager.ring.may_merge_relayed_update(&key),
+            "the stand-in evicted the contract"
+        );
+        assert_eq!(
+            op_manager
+                .payload_mix
+                .propagation_event_for_test(Ev::RxNotHosted),
+            1
+        );
+        assert!(drain_resync_targets(&mut notification_rx, key).is_empty());
+        assert!(
+            !op_manager.broadcast_dedup_cache.check_and_insert(
+                &key,
+                &delta,
+                true,
+                op_manager.interest_manager.now(),
+            ),
+            "the payload was never applied, so its dedup entry must be gone"
+        );
+    }
+
+    /// #5809, streaming full-state path: same outcome as the inline path.
+    #[tokio::test]
+    async fn streamed_broadcast_whose_contract_is_evicted_before_the_merge_is_not_hosted_not_deduped()
+     {
+        use crate::operations::update::propagation_stats::PropagationEvent as Ev;
+
+        let (op_manager, mut notification_rx, _guard) =
+            build_evicted_during_merge_node("evicted-during-merge-5809-streaming", true).await;
+        let key = ContractKey::from_id_and_code(
+            ContractInstanceId::new([33u8; 32]),
+            CodeHash::new([34u8; 32]),
+        );
+        host_for_test(&op_manager, key);
+        let state = vec![6u8, 5, 4];
+
+        let result = apply_streaming_broadcast(
+            &op_manager,
+            Transaction::new::<UpdateMsg>(),
+            key,
+            state.clone(),
+            Vec::new(),
+            "127.0.0.1:12501".parse().unwrap(),
+            crate::ring::broadcast_coverage::CoveredPeers::empty(),
+        )
+        .await;
+
+        assert!(
+            result.is_ok(),
+            "an eviction race is not a failure: {result:?}"
+        );
+        assert!(!op_manager.ring.may_merge_relayed_update(&key));
+        assert_eq!(
+            op_manager
+                .payload_mix
+                .propagation_event_for_test(Ev::RxNotHosted),
+            1
+        );
+        assert!(drain_resync_targets(&mut notification_rx, key).is_empty());
+        assert!(
+            !op_manager.broadcast_dedup_cache.check_and_insert(
+                &key,
+                &state,
+                false,
+                op_manager.interest_manager.now(),
+            ),
+            "the payload was never applied, so its dedup entry must be gone"
+        );
+    }
+
+    /// Control for the two tests above: missing parameters for a contract
+    /// that is STILL hosted is a real fault. It stays an error, is not
+    /// counted as `RxNotHosted`, and keeps its dedup entry (other copies of a
+    /// payload this node cannot apply would only fail the same way).
+    #[tokio::test]
+    async fn missing_parameters_for_a_still_hosted_contract_stays_an_error() {
+        use crate::operations::update::propagation_stats::PropagationEvent as Ev;
+
+        let (op_manager, _notification_rx, _guard) =
+            build_evicted_during_merge_node("missing-params-hosted-5809", false).await;
+        let key = ContractKey::from_id_and_code(
+            ContractInstanceId::new([35u8; 32]),
+            CodeHash::new([36u8; 32]),
+        );
+        host_for_test(&op_manager, key);
+        let delta = vec![1u8, 1, 2];
+
+        let result = drive_relay_broadcast_to(
+            &op_manager,
+            Transaction::new::<UpdateMsg>(),
+            key,
+            DeltaOrFullState::Delta(delta.clone()),
+            Vec::new(),
+            "127.0.0.1:12502".parse().unwrap(),
+            crate::ring::broadcast_coverage::CoveredPeers::empty(),
+            false,
+        )
+        .await;
+
+        assert!(
+            result
+                .as_ref()
+                .err()
+                .is_some_and(|e| e.is_missing_contract_parameters()),
+            "{result:?}"
+        );
+        assert_eq!(
+            op_manager
+                .payload_mix
+                .propagation_event_for_test(Ev::RxNotHosted),
+            0
+        );
+        assert!(op_manager.broadcast_dedup_cache.check_and_insert(
+            &key,
+            &delta,
+            true,
+            op_manager.interest_manager.now(),
+        ));
     }
 
     /// #6143: the other two receiver pre-merge skips, on both receive paths.
