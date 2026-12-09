@@ -4432,6 +4432,9 @@ mod broadcast_dedup_forget_tests {
         cache.forget(&a, b"x", true);
 
         assert!(!cache.check_and_insert(&a, b"x", true, now), "forgotten");
+        // The copy let through re-records the payload, so a further copy is a
+        // duplicate again: forgetting admits ONE more merge, never several.
+        assert!(cache.check_and_insert(&a, b"x", true, now), "re-recorded");
         assert!(
             cache.check_and_insert(&a, b"y", true, now),
             "other payload kept"
