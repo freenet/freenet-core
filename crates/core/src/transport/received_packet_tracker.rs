@@ -218,12 +218,17 @@ impl<T: TimeSource> ReceivedPacketTracker<T> {
 }
 
 impl<T: TimeSource> ReceivedPacketTracker<T> {
-    /// Shrink both structures when they hold at most a quarter of their
-    /// capacity, to twice the live length (hysteresis against churn),
-    /// rounded up to a power of two. `VecDeque` grows by doubling from the
-    /// capacity it holds, so only a power of two refills to the same
-    /// 65,536 slots a never-shrunk tracker has at the cap; 20,000 would
-    /// refill to 80,000 (`refill_after_partial_shrink_stays_within_bound`).
+    /// Ask both structures to shrink when they hold at most a quarter of
+    /// their capacity, to twice the live length (hysteresis against churn),
+    /// rounded up to a power of two. The rounding is for the deque:
+    /// `VecDeque` grows by doubling from the capacity it holds, so only a
+    /// power of two refills to the same 65,536 slots a never-shrunk tracker
+    /// has at the cap; 20,000 would refill to 80,000
+    /// (`refill_after_partial_shrink_stays_within_bound`). The map's bucket
+    /// count is a power of two anyway, and a target of `t` items needs about
+    /// `2t` buckets at 7/8 load, so the map only actually shrinks once the
+    /// live length is near an eighth of its buckets; until then its
+    /// `shrink_to` changes nothing.
     fn shrink_if_sparse(&mut self) {
         let len = self.packet_id_time.len();
         let target = len
@@ -546,8 +551,11 @@ pub(in crate::transport) mod tests {
     #[test]
     fn capacity_shrinks_after_drain() {
         let mut tracker = mock_received_packet_tracker();
-        let keep_above = 28_673; // above capacity/4 of both structures
-        let last = 16_000; // below capacity/4 of both structures
+        // Thresholds are the deque's (65,536 slots, so capacity/4 is
+        // 16,384). The map does not shrink until later (see
+        // `shrink_if_sparse`); only the deque is asserted mid-drain.
+        let keep_above = 28_673; // above the deque's capacity/4
+        let last = 16_000; // below the deque's capacity/4
         let first = MAX_TRACKED_PACKETS - keep_above;
         let second = keep_above - last;
         let mut next: PacketId = 0;
@@ -596,6 +604,9 @@ pub(in crate::transport) mod tests {
 
     /// Sustained evict-and-insert at the cap must not let the map rehash up
     /// to the next size class (tombstones), or the memory bound is wrong.
+    /// Depends on hashbrown rehashing in place when the items are at most
+    /// half its usable capacity: 57,344 sits exactly on that line (see
+    /// `MAX_TRACKED_PACKETS`), so a change there fails this test.
     #[test]
     fn churn_at_the_cap_keeps_storage_bounded() {
         let mut tracker = mock_received_packet_tracker();
@@ -638,8 +649,12 @@ pub(in crate::transport) mod tests {
             }
             tracker.time_source.advance_time(Duration::from_secs(step));
         }
-        // Expire the first group only: `live` entries remain, below
-        // capacity/4, so both structures shrink.
+        // Expire the first group only: `live` entries remain, below the
+        // deque's capacity/4, so the deque shrinks (to 32,768). The map's
+        // 65,536 buckets are already what a 32,768-item target needs, so it
+        // keeps them; its assertion below covers churn, not a shrink.
+        // Depends on `VecDeque` doubling from its current capacity, which
+        // std does not document.
         tracker
             .time_source
             .advance_time(RETAIN_TIME - Duration::from_secs(30) + Duration::from_secs(1));
@@ -663,7 +678,7 @@ pub(in crate::transport) mod tests {
         );
         assert!(
             tracker.time_by_packet_id.capacity() <= 114_688,
-            "map grew to {} items of capacity after a shrink and refill",
+            "map grew to {} items of capacity after a refill",
             tracker.time_by_packet_id.capacity()
         );
         assert_consistent(&tracker);

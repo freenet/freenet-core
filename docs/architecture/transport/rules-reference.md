@@ -1923,8 +1923,8 @@ quinn's endpoint-to-connection datagram queue, send-side packet records and
 the buffers behind sent data, allocators other than jemalloc, CRYPTO-frame
 reassembly (`crypto_buffer_size` 16 KiB, charged in the fixed charge). Some quinn terms depend on
 traffic rate and time rather than configuration, as the UDP transport's
-sent-packet tracker does (its dedup window is capped by count,
-`MAX_TRACKED_PACKETS`, but its size still depends on rate below the cap), so the per-path ceiling (memory
+dedup window (capped by count, `MAX_TRACKED_PACKETS`, but rate-dependent
+below the cap) and sent-packet tracker do, so the per-path ceiling (memory
 gate M2, #5940) cannot be the sum of these measurements alone. The node
 aggregate sums this memory as the fixed charge and floor grant per connection
 at the QUIC connection cap, plus the buffer budget (above). Shadow paths carry no data, so
