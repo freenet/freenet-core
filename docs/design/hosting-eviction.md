@@ -23,7 +23,7 @@ Hosting retention and transit offer admission are governed by one unified multi-
 
 ## Telemetry
 - Per-node aggregate gauges on `RouterSnapshotInfo` (mirroring unified total, resident-memory, ongoing-cost, and Tier-0 count evictions; Tier-0 count and installed cap; cumulative declined transit offers; per-axis shadow prices across all 6 axes; and monotonic eviction counts partitioned by victim subscription tier `Tier 0 / Tier 1 / Tier 2`; retired legacy counters remain `Option<u64>` `None` for 1-release positional bincode wire compatibility, and new fields are appended last with `#[serde(default)]`).
-- OTel provider-closure observable gauges (`freenet.hosting.shadow_price`, `freenet.hosting.evictions`, `freenet.hosting.evictions_by_tier`, `freenet.hosting.offer_declined`, `freenet.hosting.alt_retrievability.skill`, `freenet.hosting.alt_retrievability.samples`).
+- OTel provider-closure observable gauges (`freenet.hosting.shadow_price`, `freenet.hosting.evictions`, `freenet.hosting.evictions_by_tier`, `freenet.hosting.offer_declined`, `freenet.hosting.refused_growth`, `freenet.hosting.alt_retrievability.skill`, `freenet.hosting.alt_retrievability.samples`).
 - Bounded in-memory eviction and forwarded-GET observation buffers (`ring/hosting/observation.rs`).
 
 ## Validation

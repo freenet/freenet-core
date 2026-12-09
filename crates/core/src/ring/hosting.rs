@@ -1157,6 +1157,11 @@ pub(crate) struct HostingManager {
     /// measured from current usage during a paced shrink; the disk budget
     /// itself when free disk is short.
     write_admission_budget_bytes: AtomicU64,
+    /// Growing UPDATEs and re-PUT merges refused by
+    /// [`Self::admit_state_update`] (#4868), hosted or not, repeats included.
+    /// Nothing else acts on a refusal: this count is how an operator sees a
+    /// node whose copies cannot take their next UPDATE or heal.
+    refused_growth_total: AtomicU64,
 
     /// Target hard ceiling on unsubscribed (Tier 0) hosted contracts
     /// ([`DEFAULT_MAX_TIER0_HOSTED_CONTRACTS`] = 8,192 in production).
@@ -1254,6 +1259,7 @@ impl HostingManager {
             max_hosting_disk_bytes: AtomicU64::new(DEFAULT_MAX_HOSTING_DISK_BYTES),
             disk_budget_bytes: AtomicU64::new(u64::MAX),
             write_admission_budget_bytes: AtomicU64::new(u64::MAX),
+            refused_growth_total: AtomicU64::new(0),
             tier0_count_cap: AtomicU64::new(DEFAULT_MAX_TIER0_HOSTED_CONTRACTS),
             startup_hold_target: AtomicU64::new(NO_STARTUP_HOLD),
             startup_grace_until: parking_lot::Mutex::new(None),
@@ -1860,6 +1866,11 @@ impl HostingManager {
     /// would stall CRDT convergence without freeing any bytes. Only genuine
     /// growth is subjected to the aggregate bound. No-op admit when the tracker
     /// is absent or unseeded, same as [`Self::admit_state_write`].
+    ///
+    /// A refusal is counted in [`Self::refused_growth_total`] (#4868). A
+    /// refused relayed UPDATE is dropped and the full-state heal that would
+    /// repair it goes through this same gate, so on a node held at its budget
+    /// a copy can stay stale until something else frees room.
     pub(crate) fn admit_state_update(
         &self,
         key: &ContractKey,
@@ -1873,7 +1884,16 @@ impl HostingManager {
             return Ok(());
         }
         let budget = self.write_admission_budget_bytes.load(Ordering::Relaxed);
-        tracker.admit_state_update(key, new_size, budget)
+        let verdict = tracker.admit_state_update(key, new_size, budget);
+        if verdict.is_err() {
+            self.refused_growth_total.fetch_add(1, Ordering::Relaxed);
+        }
+        verdict
+    }
+
+    /// Cumulative refusals by [`Self::admit_state_update`] (#4868).
+    pub(crate) fn refused_growth_total(&self) -> u64 {
+        self.refused_growth_total.load(Ordering::Relaxed)
     }
 
     /// Pre-write admission gate for a newly-stored (deduped) WASM code blob

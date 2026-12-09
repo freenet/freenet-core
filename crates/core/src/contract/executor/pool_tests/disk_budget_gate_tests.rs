@@ -1850,3 +1850,52 @@ async fn executor_rejects_oversized_delta_and_drops_oversized_queued_replays_at_
         "exact MAX_STATE_SIZE queued delta must invoke WASM once"
     );
 }
+
+/// #4868: a growing UPDATE through the real executor reaches the disk gate's
+/// refusal path, so the refusal is counted. The gate's own arithmetic is
+/// tested in `ring/hosting/disk_usage.rs`.
+#[tokio::test(flavor = "current_thread")]
+async fn v1_growing_update_over_budget_is_refused_and_counted() {
+    let (op_manager, _guards) = build_op_manager("disk-budget-update-refused").await;
+
+    let contract = test_contract(b"disk_budget_update_refused_contract");
+    let key = contract.key();
+    let seed_key = test_contract(b"disk_budget_update_refused_seed").key();
+    let budget = MIN_DEFAULT_HOSTING_BUDGET_BYTES;
+    // Room for the code blob and a small state, not for a 64 KiB one.
+    let blob_len = blob_len_of(&contract);
+    install_tight_budget(&op_manager, seed_key, budget - blob_len - 4096, budget);
+
+    let mut executor =
+        Executor::new_mock_wasm("t", MockStateStorage::new(), None, Some(op_manager.clone()))
+            .await
+            .expect("build mock-wasm executor");
+    executor
+        .upsert_contract_state(
+            key,
+            Either::Left(WrappedState::new(vec![1u8; 32])),
+            RelatedContracts::default(),
+            Some(contract.clone()),
+        )
+        .await
+        .expect("a small initial state fits");
+    assert_eq!(op_manager.ring.refused_growth_total_for_test(), 0);
+
+    let grown = executor
+        .upsert_contract_state(
+            key,
+            Either::Left(WrappedState::new(vec![2u8; 64 * 1024])),
+            RelatedContracts::default(),
+            None,
+        )
+        .await;
+    assert!(
+        grown.is_err(),
+        "growth past the budget is refused: {grown:?}"
+    );
+    assert_eq!(
+        op_manager.ring.refused_growth_total_for_test(),
+        1,
+        "the executor's UPDATE path reaches the counted refusal"
+    );
+}

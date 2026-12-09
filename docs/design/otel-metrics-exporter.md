@@ -75,6 +75,7 @@ Registered in `tracing/otel.rs::register_metrics`.
 | `freenet.hosting.evictions` | counter | `axis` | `node::network_status::otel_unified_hosting` (#6636, #6737) |
 | `freenet.hosting.evictions_by_tier` | counter | `tier` | `node::network_status::otel_unified_hosting` (#6737) |
 | `freenet.hosting.offer_declined` | counter | — | `node::network_status::otel_unified_hosting` (#6636) |
+| `freenet.hosting.refused_growth` | counter | — | `node::network_status::otel_unified_hosting` (#4868) |
 | `freenet.hosting.alt_retrievability.skill` | gauge | — | `node::network_status::otel_unified_hosting` (#6636) |
 | `freenet.hosting.alt_retrievability.samples` | counter | — | `node::network_status::otel_unified_hosting` (#6636) |
 
