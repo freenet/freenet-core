@@ -2650,11 +2650,16 @@ mod tests {
         #[test]
         fn the_executor_still_reports_missing_parameters_in_the_text_the_race_matches() {
             let compact = |s: &str| s.chars().filter(|c| !c.is_whitespace()).collect::<String>();
-            let executor = compact(include_str!(
-                "../contract/executor/runtime/executor_impl.rs"
-            ));
+            // Comment lines dropped, so a commented-out copy cannot satisfy it.
+            let executor = compact(
+                &include_str!("../contract/executor/runtime/executor_impl.rs")
+                    .lines()
+                    .filter(|l| !l.trim_start().starts_with("//"))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            );
             assert!(
-                executor.contains("cause:\"missingcontractparameters\".into(),"),
+                executor.contains("cause:\"missingcontractparameters\".into()"),
                 "executor_impl.rs no longer reports \"missing contract parameters\"; \
                  update `is_missing_contract_parameters` and this pin together"
             );
@@ -2685,23 +2690,22 @@ mod tests {
 
         #[test]
         fn update_contract_failure_logs_error_for_real_failure() {
-            let logger = TestLogger::new().capture_logs().with_level("info").init();
+            // Order-independent capture (#4927), like its #5809 twin above.
+            let (logs, guard) = crate::util::test_log_capture::install();
 
             log_update_contract_failure(
                 &make_contract_key(2),
                 &missing_parameters_failure(),
                 false,
             );
+            drop(guard);
 
+            let captured = logs.lock().unwrap();
             assert!(
-                logger.contains("ERROR"),
-                "real failures must remain ERROR-level, got: {:?}",
-                logger.logs()
-            );
-            assert!(
-                logger.contains("Failed to update contract value"),
-                "expected ERROR message text, got: {:?}",
-                logger.logs()
+                captured.iter().any(
+                    |l| l.starts_with("ERROR") && l.contains("Failed to update contract value")
+                ),
+                "real failures must remain ERROR-level, got: {captured:?}"
             );
         }
 
