@@ -10,8 +10,11 @@
 //! 1. `location_for_peer`
 //! 2. `connections_by_location`
 //! 3. `pending_reservations`
-//! 4. `own_addr` (nested under `connections_by_location` in `apply_observed_address`
-//!    and `prune_connection` -> `forget_pruned_peer`; never acquires any lock above)
+//! 4. Leaf per-peer state (`own_addr`, `ready_peers`, `connected_since`,
+//!    `peer_health`), nested under `connections_by_location` in
+//!    `apply_observed_address`, `add_connection_detailed`, and
+//!    `prune_connection` -> `forget_pruned_peer`; none of these ever acquire
+//!    any lock above.
 //!
 //! Acquiring locks in any other order risks an ABBA deadlock. This ordering was established
 //! after a deadlock introduced in PR #3091 (fixed in PR #3095), where
@@ -3823,9 +3826,10 @@ impl ConnectionManager {
             cbl.entry(loc).or_default().push(conn);
 
             // Track connection time and initialize health while still holding
-            // the ring write locks (`location_for_peer` -> `connections_by_location`)
-            // so a concurrent `prune_connection` cannot interleave and leave
-            // orphaned `connected_since` / `peer_health` entries.
+            // the `connections_by_location` write lock so a concurrent
+            // `prune_connection` (which also holds `connections_by_location`
+            // across `forget_pruned_peer`) cannot interleave and leave
+            // orphaned `connected_since` or `peer_health` entries.
             self.connected_since.write().insert(addr, Instant::now());
             self.peer_health.lock().init_peer(addr);
 
@@ -3978,9 +3982,10 @@ impl ConnectionManager {
         Some(loc)
     }
 
-    /// Per-peer state every prune of an established connection clears,
-    /// shared by the normal path and the no-mapping (ghost) path so they
-    /// cannot drift apart.
+    /// Per-peer state every alive prune clears, shared by the normal path,
+    /// the no-mapping (ghost) path, and the no-ring-entry alive path (e.g. a
+    /// transient connection that delivered `ReadyState` before closing) so
+    /// they cannot drift apart.
     fn forget_pruned_peer(&self, addr: SocketAddr) {
         #[cfg(any(test, feature = "testing"))]
         if let Some(own) = self.get_own_addr() {
@@ -11706,6 +11711,91 @@ mod tests {
             (rel - (2.0 / 3.0)).abs() < 1e-9,
             "expired acceptor counts must reset on a new outcome (got {rel})"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_acceptor_reliability_cap_evicts_expired_then_oldest() {
+        let cm = make_connection_manager(Some(make_addr(8000)), 1, 10, false);
+        let cap = ConnectionManager::ACCEPTOR_STATS_MAX_ENTRIES;
+        let t0 = Instant::now();
+        let addr_of = |i: usize| -> SocketAddr {
+            SocketAddr::from(([10, 80, (i / 256) as u8, (i % 256) as u8], 9000))
+        };
+
+        // Record one entry at t0, then advance 10 seconds and fill the rest of
+        // the cap so `addr_of(0)` is the oldest entry.
+        cm.record_acceptor_outcome(addr_of(0), true, t0);
+        let t1 = t0 + Duration::from_secs(10);
+        for i in 1..cap {
+            cm.record_acceptor_outcome(addr_of(i), true, t1);
+        }
+        assert_eq!(cm.acceptor_reliability.read().len(), cap);
+
+        // Updating an already-tracked peer at capacity must not evict anyone.
+        cm.record_acceptor_outcome(addr_of(1), false, t1 + Duration::from_secs(1));
+        assert_eq!(cm.acceptor_reliability.read().len(), cap);
+        assert!(cm.acceptor_reliability.read().contains_key(&addr_of(0)));
+
+        // Inserting a brand-new peer when all entries are fresh evicts the
+        // oldest `last_updated` entry (`addr_of(0)`).
+        let fresh_new = addr_of(cap);
+        let t2 = t1 + Duration::from_secs(2);
+        cm.record_acceptor_outcome(fresh_new, true, t2);
+        {
+            let map = cm.acceptor_reliability.read();
+            assert_eq!(map.len(), cap);
+            assert!(
+                !map.contains_key(&addr_of(0)),
+                "oldest fresh acceptor must be evicted at capacity"
+            );
+            assert!(map.contains_key(&fresh_new));
+            assert!(map.contains_key(&addr_of(1)));
+        }
+
+        // Advance so `addr_of(2..cap)` at t1 expire while `addr_of(1)` and
+        // `fresh_new` remain fresh: inserting another new peer must sweep the
+        // expired entries first and spare the fresh ones.
+        let t3 = t1 + ConnectionManager::ACCEPTOR_STATS_TTL;
+        let another_new = addr_of(cap + 1);
+        cm.record_acceptor_outcome(another_new, true, t3);
+        let map = cm.acceptor_reliability.read();
+        assert!(map.contains_key(&addr_of(1)), "fresh peer must survive");
+        assert!(map.contains_key(&fresh_new), "fresh peer must survive");
+        assert!(map.contains_key(&another_new));
+        assert!(
+            !map.contains_key(&addr_of(2)),
+            "expired peers must be swept before evicting fresh ones"
+        );
+    }
+
+    #[test]
+    fn test_concurrent_add_and_prune_leaves_no_orphaned_per_peer_state() {
+        let cm = Arc::new(make_connection_manager(Some(make_addr(8000)), 1, 20, false));
+        let addr = make_addr(9610);
+        let key = TransportKeypair::new();
+        let pub_key = key.public().clone();
+
+        let cm_add = Arc::clone(&cm);
+        let add_thread = std::thread::spawn(move || {
+            for _ in 0..200 {
+                cm_add.add_connection(Location::new(0.4), addr, pub_key.clone(), false);
+            }
+        });
+        let cm_prune = Arc::clone(&cm);
+        let prune_thread = std::thread::spawn(move || {
+            for _ in 0..200 {
+                cm_prune.prune_alive_connection(addr);
+            }
+        });
+        add_thread.join().expect("add thread");
+        prune_thread.join().expect("prune thread");
+
+        // After a final prune, no per-peer entry may remain orphaned in any map.
+        cm.prune_alive_connection(addr);
+        assert!(!cm.is_in_ring(addr));
+        assert!(cm.connected_since(addr).is_none());
+        assert!(!cm.peer_health.lock().stats.contains_key(&addr));
+        assert!(!cm.is_marked_ready(addr));
     }
 }
 

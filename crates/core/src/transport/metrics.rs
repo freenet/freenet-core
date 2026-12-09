@@ -1130,8 +1130,10 @@ pub struct TransportMetrics {
 
     // Slow-path-only session refcounts and bounded closed-peer fence for
     // `per_peer_stats`. Hot-path updates hit `per_peer_stats.get(&addr)` and
-    // never acquire this lock. Strict lock order: `peer_lifecycle` -> `per_peer_stats`.
-    peer_lifecycle: parking_lot::Mutex<PeerLifecycle>,
+    // never acquire this lock; slow-path updates take a shared read lock so
+    // concurrent inserts/fenced probes do not serialize against each other.
+    // Strict lock order: `peer_lifecycle` -> `per_peer_stats`.
+    peer_lifecycle: parking_lot::RwLock<PeerLifecycle>,
 
     // Monotonically increasing tick stamped onto each per-peer entry on
     // update. Used purely for LRU ordering — no wall-clock semantics, so
@@ -1971,7 +1973,7 @@ impl TransportMetrics {
             per_peer_stats: crate::util::decision_dashmap_with_shards(
                 crate::util::VERY_HOT_DASHMAP_SHARDS,
             ),
-            peer_lifecycle: parking_lot::Mutex::new(PeerLifecycle::default()),
+            peer_lifecycle: parking_lot::RwLock::new(PeerLifecycle::default()),
             per_peer_tick: AtomicU64::new(0),
             loss: LossCounters::default(),
             nat_detail: NatDetailCounters::default(),
@@ -3548,12 +3550,11 @@ impl TransportMetrics {
     /// every byte we put on the wire (including NAT-traversal probes that
     /// never produce a stream).
     ///
-    /// `remote_addr` MUST be the canonical (un-mapped) form used elsewhere in
-    /// the system — the same form `recv_from` returns after
-    /// `normalize_mapped_addr`. Mismatched callers (e.g. passing a
-    /// `::ffff:x.x.x.x` mapped target on a dual-stack socket) would create a
-    /// duplicate per-peer entry that the dashboard cannot join against
-    /// `connected_peers[].address`.
+    /// `remote_addr` should be the canonical (un-mapped) form used elsewhere in
+    /// the system (the same form `recv_from` returns after
+    /// `normalize_mapped_addr`); `record_per_peer` also normalizes IPv4-mapped
+    /// IPv6 addresses defensively so mapped callers cannot create duplicate
+    /// per-peer entries.
     pub fn record_packet_sent(&self, remote_addr: SocketAddr, bytes: u64) {
         self.cumulative_bytes_sent
             .fetch_add(bytes, Ordering::Relaxed);
@@ -3681,10 +3682,12 @@ impl TransportMetrics {
             return;
         }
 
-        // Slow path: synchronize new insertions against session teardown so
-        // late in-flight packets (such as QUIC CONNECTION_CLOSE or draining
-        // replies) cannot recreate an entry after teardown.
-        let lifecycle = self.peer_lifecycle.lock();
+        // Slow path: take a shared read lock on `peer_lifecycle` so concurrent
+        // slow-path callers do not serialize against each other while still
+        // synchronizing atomically against `end_peer_session` (which takes a
+        // write lock before inserting into `closed` and removing from
+        // `per_peer_stats`).
+        let lifecycle = self.peer_lifecycle.read();
         if lifecycle.is_closed(&addr) {
             return;
         }
@@ -3733,7 +3736,7 @@ impl TransportMetrics {
     /// from 0 to 1 active sessions so a reconnect always starts fresh.
     pub(crate) fn begin_peer_session(&self, addr: SocketAddr) {
         let addr = super::normalize_mapped_addr(addr);
-        let mut lifecycle = self.peer_lifecycle.lock();
+        let mut lifecycle = self.peer_lifecycle.write();
         if lifecycle.begin(addr) {
             self.per_peer_stats.remove(&addr);
         }
@@ -3748,7 +3751,7 @@ impl TransportMetrics {
     pub(crate) fn end_peer_session(&self, addr: SocketAddr) {
         let addr = super::normalize_mapped_addr(addr);
         let tick = self.per_peer_tick.fetch_add(1, Ordering::Relaxed) + 1;
-        let mut lifecycle = self.peer_lifecycle.lock();
+        let mut lifecycle = self.peer_lifecycle.write();
         if lifecycle.end(addr, tick) {
             self.per_peer_stats.remove(&addr);
         }
@@ -3761,7 +3764,7 @@ impl TransportMetrics {
     /// instead of relying on LRU eviction to clean up stale entries.
     pub fn remove_peer(&self, addr: SocketAddr) {
         let addr = super::normalize_mapped_addr(addr);
-        let _lifecycle = self.peer_lifecycle.lock();
+        let _lifecycle = self.peer_lifecycle.write();
         self.per_peer_stats.remove(&addr);
     }
 
@@ -6927,23 +6930,107 @@ mod tests {
         assert_eq!(metrics.peer_bytes(addr), None);
         metrics.record_packet_sent(addr, 10);
         assert_eq!(metrics.peer_bytes(addr), None);
+
+        // Unmatched end_peer_session for an untracked peer must be a no-op and
+        // must not fence that peer.
+        let untracked: std::net::SocketAddr = "10.0.0.16:5016".parse().unwrap();
+        metrics.end_peer_session(untracked);
+        metrics.record_packet_sent(untracked, 77);
+        assert_eq!(metrics.peer_bytes(untracked), Some((77, 0)));
+
+        // Starting a fresh session (0 -> 1) clears any stale pre-session entry.
+        metrics.begin_peer_session(untracked);
+        assert_eq!(
+            metrics.peer_bytes(untracked),
+            None,
+            "0 -> 1 session start must clear stale pre-session per_peer_stats"
+        );
+        metrics.record_packet_sent(untracked, 12);
+        assert_eq!(metrics.peer_bytes(untracked), Some((12, 0)));
+
+        // remove_peer normalizes mapped IPv6 and clears stats without fencing
+        // the active session.
+        let untracked_mapped: std::net::SocketAddr = "[::ffff:10.0.0.16]:5016".parse().unwrap();
+        metrics.remove_peer(untracked_mapped);
+        assert_eq!(metrics.peer_bytes(untracked), None);
+        metrics.record_packet_sent(untracked, 24);
+        assert_eq!(metrics.peer_bytes(untracked), Some((24, 0)));
+        metrics.end_peer_session(untracked);
+        assert_eq!(metrics.peer_bytes(untracked), None);
     }
 
     #[test]
     fn test_peer_lifecycle_closed_fence_is_bounded() {
         let metrics = TransportMetrics::new();
-        for i in 0..(MAX_TRACKED_PEERS + 32) {
-            let addr: std::net::SocketAddr = format!("10.2.{}.{}:{}", i / 256, i % 256, 6000 + i)
+        let total = MAX_TRACKED_PEERS + 32;
+        let addr_of = |i: usize| -> std::net::SocketAddr {
+            format!("10.2.{}.{}:{}", i / 256, i % 256, 6000 + i)
                 .parse()
-                .unwrap();
+                .unwrap()
+        };
+        for i in 0..total {
+            let addr = addr_of(i);
             metrics.begin_peer_session(addr);
             metrics.record_packet_sent(addr, 10);
             metrics.end_peer_session(addr);
         }
         assert!(metrics.per_peer_snapshot().is_empty());
-        let lifecycle = metrics.peer_lifecycle.lock();
-        assert!(lifecycle.active.is_empty());
-        assert_eq!(lifecycle.closed.len(), MAX_TRACKED_PEERS);
+        {
+            let lifecycle = metrics.peer_lifecycle.read();
+            assert!(lifecycle.active.is_empty());
+            assert_eq!(lifecycle.closed.len(), MAX_TRACKED_PEERS);
+            for i in 0..32 {
+                assert!(
+                    !lifecycle.is_closed(&addr_of(i)),
+                    "oldest closed peer {i} must have been evicted"
+                );
+            }
+            for i in 32..total {
+                assert!(
+                    lifecycle.is_closed(&addr_of(i)),
+                    "newest closed peer {i} must remain fenced"
+                );
+            }
+        }
+        // Newest closed peers stay fenced against late sends.
+        let newest = addr_of(total - 1);
+        metrics.record_packet_sent(newest, 99);
+        assert_eq!(metrics.peer_bytes(newest), None);
+    }
+
+    #[test]
+    fn test_peer_lifecycle_concurrent_record_and_teardown_no_resurrection() {
+        use std::sync::Arc;
+        let metrics = Arc::new(TransportMetrics::new());
+        let addr: std::net::SocketAddr = "10.3.0.1:7001".parse().unwrap();
+
+        for _round in 0..32 {
+            metrics.begin_peer_session(addr);
+            let m_writer = Arc::clone(&metrics);
+            let m_reader = Arc::clone(&metrics);
+            let writer = std::thread::spawn(move || {
+                for _ in 0..200 {
+                    m_writer.record_packet_sent(addr, 16);
+                    m_writer.record_packet_received(addr, 16);
+                    m_writer.record_quic_received(Some(addr), 8);
+                }
+            });
+            let reader = std::thread::spawn(move || {
+                for _ in 0..50 {
+                    let _ = m_reader.per_peer_snapshot();
+                    let _ = m_reader.peer_bytes(addr);
+                }
+            });
+            std::thread::yield_now();
+            metrics.end_peer_session(addr);
+            writer.join().expect("writer");
+            reader.join().expect("reader");
+            assert_eq!(
+                metrics.peer_bytes(addr),
+                None,
+                "concurrent writers must not resurrect per_peer_stats after end_peer_session"
+            );
+        }
     }
 
     /// Sentinel values (`u32::MAX` / `u64::MAX`) must be mapped to 0 in the

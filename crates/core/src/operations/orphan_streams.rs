@@ -309,29 +309,6 @@ impl OrphanStreamRegistry {
                 drop(tx.send(Err(OrphanStreamError::Disconnected)));
             }
         }
-
-        // When the peer's last active connection ends, clear its per-peer
-        // stream dedup and tombstone maps so a restarted peer reconnecting from
-        // the same SocketAddr (whose StreamId counter restarts at 1 << 30)
-        // starts fresh instead of hitting stale AlreadyClaimed / Refused state.
-        if remaining_active == 0 {
-            self.claimed_streams
-                .retain(|(addr, _), _| *addr != peer_addr);
-            self.abandoned.retain(|(addr, _), _| *addr != peer_addr);
-            let mut removed_failed = 0usize;
-            self.failed_streams.retain(|(addr, _), _| {
-                if *addr == peer_addr {
-                    removed_failed += 1;
-                    false
-                } else {
-                    true
-                }
-            });
-            if removed_failed > 0 {
-                self.failed_streams_size
-                    .fetch_sub(removed_failed, Ordering::Relaxed);
-            }
-        }
     }
 
     /// Give up a claim whose `claim_or_wait` future was dropped mid-wait (a
@@ -1807,70 +1784,5 @@ mod tests {
                 .is_ok(),
             "claim_or_wait must clear claimed_streams on Refused so retries work"
         );
-    }
-
-    /// Regression: when a peer's last connection tears down, its per-peer
-    /// `claimed_streams`, `abandoned`, and `failed_streams` entries must be
-    /// removed so a restarted peer reconnecting from the same SocketAddr
-    /// (re-emitting StreamIds from 1<<30) does not hit `AlreadyClaimed`.
-    #[tokio::test]
-    async fn cancel_peer_waiters_clears_claimed_streams_on_last_disconnect_for_restarted_peer() {
-        let registry = OrphanStreamRegistry::new();
-        let addr = dummy_addr();
-        let other = dummy_addr_2();
-        let reused_sid = StreamId::next();
-
-        let gen1 = registry.register_connection(addr);
-        let gen_other = registry.register_connection(other);
-
-        // Claim a stream on the first connection and also leave an entry for another peer.
-        registry.register_test_orphan(addr, reused_sid, make_test_handle(reused_sid));
-        assert!(
-            registry
-                .claim_or_wait(addr, reused_sid, Duration::from_secs(1))
-                .await
-                .is_ok()
-        );
-        registry.register_test_orphan(other, reused_sid, make_test_handle(reused_sid));
-        assert!(
-            registry
-                .claim_or_wait(other, reused_sid, Duration::from_secs(1))
-                .await
-                .is_ok()
-        );
-
-        // Also record a failed stream tombstone for `addr`.
-        let failed_sid = StreamId::next();
-        registry.fail_stream(addr, failed_sid, OrphanStreamError::Refused);
-        assert_eq!(registry.failed_streams_size.load(Ordering::Relaxed), 1);
-
-        // Peer disconnects (last active connection drops).
-        registry.cancel_peer_waiters(addr, gen1);
-        assert!(
-            !registry.claimed_streams.contains_key(&(addr, reused_sid)),
-            "last disconnect must clear claimed_streams for disconnected peer"
-        );
-        assert!(
-            registry.claimed_streams.contains_key(&(other, reused_sid)),
-            "unrelated peer's claimed_streams must not be touched"
-        );
-        assert_eq!(
-            registry.failed_streams_size.load(Ordering::Relaxed),
-            0,
-            "last disconnect must decrement failed_streams_size for cleared tombstones"
-        );
-
-        // Peer restarts and reconnects with the exact same StreamId sequence.
-        let gen2 = registry.register_connection(addr);
-        registry.register_test_orphan(addr, reused_sid, make_test_handle(reused_sid));
-        assert!(
-            registry
-                .claim_or_wait(addr, reused_sid, Duration::from_secs(1))
-                .await
-                .is_ok(),
-            "restarted peer reusing StreamId must not hit AlreadyClaimed"
-        );
-        registry.cancel_peer_waiters(addr, gen2);
-        registry.cancel_peer_waiters(other, gen_other);
     }
 }

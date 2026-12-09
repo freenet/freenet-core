@@ -2934,10 +2934,15 @@ impl P2pConnManager {
                 .is_some();
 
             if was_transient {
-                // Clear dashboard connected_peers and reset per-peer transport
-                // bytes for the replaced transient connection so the new
-                // connection starts fresh and a failed transient re-registration
-                // below cannot leave a ghost entry in connected_peers.
+                // Clear dashboard connected_peers, per-peer readiness, and
+                // per-peer transport bytes for the replaced transient
+                // connection so the new connection starts fresh and a failed
+                // transient re-registration below cannot leave stale entries.
+                self.bridge
+                    .op_manager
+                    .ring
+                    .connection_manager
+                    .mark_peer_not_ready(peer_addr);
                 crate::node::network_status::record_peer_disconnected(peer_addr);
             } else {
                 // Old connection was ring-promoted — mirror TransportClosed cleanup

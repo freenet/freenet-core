@@ -9797,9 +9797,12 @@ async fn removing_a_connection_forgets_its_remote_version() {
 
 // ---- Ring entries with no transport ("ghosts", #6666) ----
 
-/// The ring's disconnect events, as `(peer address, reason)`.
+/// The ring's disconnect events, as `(peer address, reason, bytes_sent, bytes_received)`.
 #[derive(Clone, Default)]
-struct DisconnectRecorder(Arc<std::sync::Mutex<Vec<(SocketAddr, String)>>>);
+#[allow(clippy::type_complexity)]
+struct DisconnectRecorder(
+    Arc<std::sync::Mutex<Vec<(SocketAddr, String, Option<u64>, Option<u64>)>>>,
+);
 
 impl DisconnectRecorder {
     fn for_addr(&self, addr: SocketAddr) -> Vec<String> {
@@ -9807,8 +9810,18 @@ impl DisconnectRecorder {
             .lock()
             .unwrap()
             .iter()
-            .filter(|(a, _)| *a == addr)
-            .map(|(_, reason)| reason.clone())
+            .filter(|(a, _, _, _)| *a == addr)
+            .map(|(_, reason, _, _)| reason.clone())
+            .collect()
+    }
+
+    fn bytes_for_addr(&self, addr: SocketAddr) -> Vec<(Option<u64>, Option<u64>)> {
+        self.0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(a, _, _, _)| *a == addr)
+            .map(|(_, _, sent, recv)| (*sent, *recv))
             .collect()
     }
 }
@@ -9823,11 +9836,20 @@ impl crate::tracing::NetEventRegister for DisconnectRecorder {
             Either::Right(events) => events,
         };
         for event in events {
-            if let crate::tracing::EventKind::Disconnected { from, reason, .. } = &event.kind {
-                self.0
-                    .lock()
-                    .unwrap()
-                    .push((from.socket_addr(), format!("{reason:?}")));
+            if let crate::tracing::EventKind::Disconnected {
+                from,
+                reason,
+                bytes_sent,
+                bytes_received,
+                ..
+            } = &event.kind
+            {
+                self.0.lock().unwrap().push((
+                    from.socket_addr(),
+                    format!("{reason:?}"),
+                    *bytes_sent,
+                    *bytes_received,
+                ));
             }
         }
         Box::pin(async {})
@@ -11093,17 +11115,25 @@ async fn connect_queue_full_releases_bookkeeping_without_penalizing_peer() {
 }
 
 /// Regression for #6304: replacing a transient connection resets per-peer
-/// transport stats so the replacement starts fresh, and dropping a connection
-/// via `drop_connection_by_addr` removes and fences `per_peer_stats` against
-/// late in-flight packets.
+/// transport stats and readiness even while transport-layer `PeerStatsGuard`s
+/// remain live across the swap, and dropping a connection via
+/// `drop_connection_by_addr` or `TransportClosed` removes and fences
+/// `per_peer_stats` against late in-flight packets.
 #[tokio::test]
 async fn connection_lifecycle_teardown_and_transient_replacement_clean_per_peer_stats() {
     use crate::transport::TRANSPORT_METRICS;
 
+    let _scope = crate::node::network_status::ScopedStatus::new();
+    crate::node::network_status::init(31337, Default::default(), "test".to_string());
+
     let mut h = Harness::new("stats-teardown-transient-replace").await;
+    let cm = h.mgr.bridge.op_manager.ring.connection_manager.clone();
     let addr: SocketAddr = "100.64.63.4:6304".parse().unwrap();
 
-    // 1. Establish a transient inbound connection and record bytes on it.
+    // 1. Establish a transient inbound connection alongside a live transport
+    //    guard (matching production PeerConnection/QuicConnection), record
+    //    bytes, and mark the transient peer ready.
+    let transport_guard_1 = TRANSPORT_METRICS.track_peer(addr);
     h.handshake_event(HandshakeEvent::InboundConnection {
         transaction: None,
         matched: HandshakeInboundMatch::Unexpected,
@@ -11112,12 +11142,25 @@ async fn connection_lifecycle_teardown_and_transient_replacement_clean_per_peer_
     })
     .await;
     assert!(h.mgr.connections.contains_key(&addr));
+    assert!(
+        crate::node::network_status::get_snapshot()
+            .expect("status")
+            .peers
+            .iter()
+            .any(|p| p.address == addr),
+        "premise: peer is present in network_status"
+    );
+    cm.mark_peer_ready(addr);
+    assert!(cm.is_marked_ready(addr));
     TRANSPORT_METRICS.record_packet_sent(addr, 400);
     TRANSPORT_METRICS.record_packet_received(addr, 600);
     assert_eq!(TRANSPORT_METRICS.peer_bytes(addr), Some((400, 600)));
 
-    // 2. Replace the transient connection with a new transient connection at the
-    //    same address: old bytes must be cleared so the replacement starts fresh.
+    // 2. Replace the transient connection while `transport_guard_1` and the
+    //    new connection's `transport_guard_2` are both live (`active > 0`, so
+    //    `end_peer_session` does NOT fire). `if was_transient` must explicitly
+    //    clear `per_peer_stats` and `ready_peers` so the replacement starts fresh.
+    let transport_guard_2 = TRANSPORT_METRICS.track_peer(addr);
     h.handshake_event(HandshakeEvent::InboundConnection {
         transaction: None,
         matched: HandshakeInboundMatch::Unexpected,
@@ -11129,13 +11172,20 @@ async fn connection_lifecycle_teardown_and_transient_replacement_clean_per_peer_
     assert_eq!(
         TRANSPORT_METRICS.peer_bytes(addr),
         None,
-        "replacing a transient connection must clear stale per-peer stats"
+        "replacing a transient connection must clear stale per-peer stats even while transport guards stay active"
     );
+    assert!(
+        !cm.is_marked_ready(addr),
+        "replacing a transient connection must clear stale ready_peers"
+    );
+    // Dropping the replaced connection's transport guard must not wipe the
+    // replacement's stats.
     TRANSPORT_METRICS.record_packet_sent(addr, 80);
+    drop(transport_guard_1);
     assert_eq!(TRANSPORT_METRICS.peer_bytes(addr), Some((80, 0)));
 
-    // 3. Evict/drop via `drop_connection_by_addr`: per-peer entry must be
-    //    removed and late post-teardown packets must not recreate it.
+    // 3. Evict/drop via `drop_connection_by_addr`: once the transport guard
+    //    also drops, per-peer entry is removed and fenced against late packets.
     let handshake = h.handshake.clone();
     assert!(
         h.mgr
@@ -11146,6 +11196,7 @@ async fn connection_lifecycle_teardown_and_transient_replacement_clean_per_peer_
             )
             .await
     );
+    drop(transport_guard_2);
     assert_eq!(
         TRANSPORT_METRICS.peer_bytes(addr),
         None,
@@ -11200,7 +11251,7 @@ async fn connection_lifecycle_teardown_and_transient_replacement_clean_per_peer_
 }
 
 /// Regression for #6304: on `TransportClosed` for a ring connection,
-/// `Ring::prune_connection` must still read the final per-peer wire bytes for
+/// `Ring::prune_connection` must still emit the final per-peer wire bytes on
 /// the `Disconnected` telemetry event (even after the transport connection
 /// itself has dropped), and once `TransportClosed` finishes, the per-peer entry
 /// must be removed and fenced against late post-close packets.
@@ -11223,6 +11274,14 @@ async fn transport_closed_preserves_disconnect_bytes_then_removes_and_fences_sta
     .await;
     assert!(h.mgr.connections.contains_key(&addr));
     assert!(in_ring(&h, addr));
+    assert!(
+        crate::node::network_status::get_snapshot()
+            .expect("status")
+            .peers
+            .iter()
+            .any(|p| p.address == addr),
+        "premise: promoted peer must be in network_status before TransportClosed"
+    );
 
     // Simulate a live transport-layer guard alongside ConnectionEntry (as in
     // production where PeerConnection/QuicConnection also holds a guard).
@@ -11238,16 +11297,6 @@ async fn transport_closed_preserves_disconnect_bytes_then_removes_and_fences_sta
         TRANSPORT_METRICS.peer_bytes(addr),
         Some((320, 540)),
         "ConnectionEntry's guard must keep per-peer stats alive until TransportClosed prunes the ring"
-    );
-    assert_eq!(
-        h.mgr
-            .bridge
-            .op_manager
-            .ring
-            .connection_manager
-            .get_connection_bytes(addr, TRANSPORT_METRICS.connection_peer_bytes(addr)),
-        Some((Some(320), Some(540))),
-        "prune_connection must still see the connection's wire bytes after transport drop"
     );
 
     let conn_id = h.mgr.connections[&addr].connection_id;
@@ -11265,6 +11314,13 @@ async fn transport_closed_preserves_disconnect_bytes_then_removes_and_fences_sta
         )
         .await
         .expect("handle TransportClosed");
+
+    // Verify the emitted Disconnected telemetry event actually carried the final wire bytes.
+    assert_eq!(
+        disconnects.bytes_for_addr(addr),
+        vec![(Some(320), Some(540))],
+        "Disconnected telemetry event must preserve per-peer wire bytes across transport drop"
+    );
 
     // Verify per-peer stats were removed and fenced after TransportClosed.
     assert_eq!(

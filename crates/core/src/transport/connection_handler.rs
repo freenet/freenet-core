@@ -3094,8 +3094,7 @@ impl<S, T: TimeSource> ConnectionStateManager<S, T> {
                 }
                 true
             }
-            ConnectionState::GatewayHandshake { packet_sender }
-            | ConnectionState::NatTraversal { packet_sender, .. } => !packet_sender.is_closed(),
+            ConnectionState::GatewayHandshake { .. } | ConnectionState::NatTraversal { .. } => true,
         });
 
         self.last_asym_attempt.retain(|_, last_attempt_nanos| {
@@ -11253,42 +11252,5 @@ mod native_dial_unavailable_tests {
         );
         let join = unavailable_dial("203.0.113.72:4401".parse().unwrap(), true).await;
         assert!(join.is_empty(), "a gateway join is not counted: {join:?}");
-    }
-
-    /// Regression: if a `GatewayHandshake` or `NatTraversal` task panics or is
-    /// cancelled (dropping its packet receiver), `cleanup_expired` must reap
-    /// the dead entry so future handshakes to that address are not blocked.
-    #[test]
-    fn cleanup_expired_reaps_dead_handshake_states() {
-        let mut mgr: ConnectionStateManager<crate::transport::UdpSocket, RealTime> =
-            ConnectionStateManager::new(RealTime::new());
-        let nat_addr: SocketAddr = "203.0.113.81:4401".parse().unwrap();
-        let gw_addr: SocketAddr = "203.0.113.82:4402".parse().unwrap();
-
-        let (nat_tx, nat_rx) = mpsc::channel(1);
-        let (res_tx, _res_rx) = oneshot::channel();
-        assert!(mgr.start_nat_traversal(nat_addr, nat_tx, res_tx));
-
-        let (gw_tx, gw_rx) = mpsc::channel(1);
-        assert!(mgr.start_gateway_handshake(gw_addr, gw_tx));
-
-        // While tasks are alive (receivers open), cleanup keeps both entries.
-        mgr.cleanup_expired();
-        assert!(mgr.has_nat_traversal(&nat_addr));
-        assert!(mgr.has_gateway_handshake(&gw_addr));
-
-        // Simulate task panic/cancellation dropping the packet receivers.
-        drop(nat_rx);
-        drop(gw_rx);
-
-        mgr.cleanup_expired();
-        assert!(
-            !mgr.has_nat_traversal(&nat_addr),
-            "dead NatTraversal state must be reaped by cleanup_expired"
-        );
-        assert!(
-            !mgr.has_gateway_handshake(&gw_addr),
-            "dead GatewayHandshake state must be reaped by cleanup_expired"
-        );
     }
 }

@@ -1226,11 +1226,18 @@ data ramp reached 100%, the fleet upload/download ratio read 2.41.
 
 Fix shape: `recycle::PathReport::report` feeds the connection's authenticated
 stream-read byte count (`ConnRanges::read_bytes`) into
-`TransportMetrics::record_quic_received`. Do NOT use quinn's `udp_rx`: it is
+`TransportMetrics::record_quic_received` (skipping per-peer attribution once
+`quinn::Connection::close_reason()` is set, and on drop). Do NOT use quinn's `udp_rx`: it is
 incremented before decryption, so a datagram with a live connection ID and bad
 ciphertext inflates it (#3999). The cost is a unit difference: payload only, not
 the whole datagram the sent side counts (about 4% on a bulk transfer, more for
 ack-only traffic). Never call `record_packet_received` for QUIC (double count).
+Teardown cleanup is RAII-guarded via `TransportMetrics::track_peer`
+(`PeerStatsGuard`) on UDP handshakes/`RemoteConnection`, QUIC
+dials/accepts/`QuicConnection`, and `ConnectionEntry`: dropping the last guard
+for a peer removes its `per_peer_stats` slot and fences it against late
+in-flight updates (such as quinn's async `CONNECTION_CLOSE`) until a new session
+starts.
 Audit question when adding a transport: *for each direction, where is it
 metered, and is it the same layer?* Pinned by
 `received_wire_bytes_count_only_authenticated_reads` (real path lifecycle, forged
