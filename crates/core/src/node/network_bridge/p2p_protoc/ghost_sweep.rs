@@ -20,7 +20,8 @@
 //!
 //! A connection about to be promoted at an address the ring already holds
 //! replaces that entry first ([`P2pConnManager::replace_ring_entry_at`], in
-//! `handle_successful_connection`, before the cap check). The arriving
+//! `handle_successful_connection` and `promote_existing_connection`, before the
+//! cap check). The arriving
 //! transport is the only one at the address, so the entry there has no
 //! transport of its own. Under another key it is a ghost and goes through the
 //! full prune (cause [`GhostCause::Replaced`]) before the cap check, which
@@ -177,6 +178,19 @@ pub(crate) fn ghost_removal_totals() -> GhostRemovalTotals {
         after_dial_failed: REMOVED_AFTER_DIAL_FAILED.load(Relaxed),
         on_replace: REMOVED_ON_REPLACE.load(Relaxed),
     }
+}
+
+/// Outcome of [`P2pConnManager::replace_ring_entry_at`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct ReplaceRingEntryOutcome {
+    /// The ring already held an entry at the address under the arriving key
+    /// (the same peer coming back), left in place for relocation.
+    pub(super) same_key_held: bool,
+    /// Removing a different-key ghost dropped this node below
+    /// `min_ready_connections`. The caller defers broadcasting
+    /// `ReadyState(false)` until the promotion outcome is known so a net-zero
+    /// replacement does not churn readiness broadcasts (#6686).
+    pub(super) became_unready: bool,
 }
 
 /// What removed a ghost, for the log line.
@@ -361,7 +375,7 @@ impl P2pConnManager {
         for addr in due {
             let dial_in_flight = connection_lifecycle::has_in_flight_dial(state, &addr);
             if self
-                .remove_ghost(dial_in_flight, addr, GhostCause::Sweep, now)
+                .remove_ghost(state, dial_in_flight, addr, GhostCause::Sweep, now)
                 .await
             {
                 removed += 1;
@@ -374,7 +388,7 @@ impl P2pConnManager {
 
     /// The key the ring entry at exactly `addr` records, if there is one.
     /// No location or /24 fallback.
-    fn ring_key_at(&self, addr: SocketAddr) -> Option<TransportPublicKey> {
+    pub(super) fn ring_key_at(&self, addr: SocketAddr) -> Option<TransportPublicKey> {
         self.bridge
             .op_manager
             .ring
@@ -386,11 +400,24 @@ impl P2pConnManager {
             .map(|conn| conn.location.pub_key().clone())
     }
 
+    /// Whether `key` is currently bound to an open transport at an address
+    /// other than `exclude`.
+    fn key_bound_to_other_transport(&self, key: &TransportPublicKey, exclude: SocketAddr) -> bool {
+        self.addr_by_pub_key.get(key).copied().is_some_and(|bound| {
+            bound != exclude
+                && self
+                    .connections
+                    .get(&bound)
+                    .is_some_and(|entry| entry.pub_key() == Some(key))
+        })
+    }
+
     /// Remove the ring entry at `addr` through the same cleanup as a
     /// disconnect, if it is still there and nothing blocks it now. Returns
     /// whether it was removed.
     pub(super) async fn remove_ghost(
         &mut self,
+        state: &mut EventListenerState,
         dial_in_flight: bool,
         addr: SocketAddr,
         cause: GhostCause,
@@ -414,37 +441,71 @@ impl P2pConnManager {
             .first_seen(addr)
             .map(|first| now.saturating_duration_since(first).as_secs());
         self.ghost_sweep.forget(addr);
-        self.prune_ghost(addr, key, cause, observed_secs).await;
+        let became_unready = self
+            .prune_ghost(Some(state), addr, key, cause, observed_secs)
+            .await;
+        if became_unready {
+            self.handle_broadcast_ready_state(false).await;
+        }
         true
     }
 
     /// The full disconnect cleanup for the ring entry at `addr`, recorded
     /// under `key`, which has no transport of its own; counted and logged
-    /// under `cause`. Callers check that it may be removed.
+    /// under `cause`. Callers check that it may be removed and handle the
+    /// returned `became_unready` flag (immediate broadcast for sweep/dial
+    /// failure, deferred across promotion for replacement).
     async fn prune_ghost(
         &mut self,
+        state: Option<&mut EventListenerState>,
         addr: SocketAddr,
         key: TransportPublicKey,
         cause: GhostCause,
         observed_secs: Option<u64>,
-    ) {
-        let prune_result = self
-            .bridge
-            .op_manager
-            .ring
-            .prune_connection(
-                PeerId::new(key.clone(), addr),
-                crate::tracing::DisconnectReason::Explicit(GHOST_DISCONNECT_REASON.into()),
-            )
-            .await;
+    ) -> bool {
+        let peer = PeerId::new(key.clone(), addr);
+        let reason = crate::tracing::DisconnectReason::Explicit(GHOST_DISCONNECT_REASON.into());
+        let prune_result = if cause == GhostCause::Replaced {
+            // Do not touch address-keyed transport state (transient slot,
+            // dashboard entry, per-address byte counters) that already belongs
+            // to the arriving connection (#6686).
+            self.bridge
+                .op_manager
+                .ring
+                .prune_replaced_ghost(peer, reason)
+                .await
+        } else {
+            self.bridge
+                .op_manager
+                .ring
+                .prune_connection(peer, reason)
+                .await
+        };
         let orphaned = prune_result.orphaned_transactions.len();
-        self.bridge
-            .handle_orphaned_transactions(prune_result.orphaned_transactions, addr)
-            .await;
-        if prune_result.became_unready {
-            self.handle_broadcast_ready_state(false).await;
+        if let Some(state) = state {
+            // Orphan inline on the event-loop task rather than round-tripping
+            // through `notifications_sender`, so a late `TransactionOrphaned`
+            // cannot wake a transaction reused on the arriving connection
+            // before the notification queue drains (#6686).
+            let tracker = &self.bridge.op_manager.ring.live_tx_tracker;
+            for tx in prune_result.orphaned_transactions {
+                orphan_transaction(state, tracker, tx, addr);
+            }
+        } else {
+            self.bridge
+                .handle_orphaned_transactions(prune_result.orphaned_transactions, addr)
+                .await;
         }
-        self.forget_peer_state_unless_in_ring(&key, addr);
+        // On replacement, the ghost at `addr` must go because the arriving peer
+        // owns `addr`, even if `key` is bound to an open transport elsewhere
+        // awaiting promotion (`KeyBound`). Preserve `key`'s neighbour state in
+        // that case; if that transport closes without promoting, its own
+        // teardown forgets the state (#6686).
+        let keep_state_for_bound =
+            cause == GhostCause::Replaced && self.key_bound_to_other_transport(&key, addr);
+        if !keep_state_for_bound {
+            self.forget_peer_state_unless_in_ring(&key, addr);
+        }
         self.ghost_sweep.removed_total += 1;
         #[cfg(any(test, feature = "testing"))]
         REMOVED_THIS_THREAD.with(|c| {
@@ -494,6 +555,7 @@ impl P2pConnManager {
                 );
             }
         }
+        prune_result.became_unready
     }
 
     /// A connection under `arriving` at `addr` is about to be promoted into
@@ -506,25 +568,36 @@ impl P2pConnManager {
     /// `addr` is orphaned, including any that waited for the arriving
     /// connection: the tracker cannot tell them apart, and an orphaned
     /// driver retries, so orphaning too many is safe where keeping the
-    /// ghost's would not be. Returns whether the entry at `addr` is under
-    /// `arriving` (the same peer coming back), which is left in place for
-    /// the promotion to relocate.
+    /// ghost's would not be.
+    ///
+    /// Reports whether the entry at `addr` is under `arriving` (left in place
+    /// for relocation) and whether removing a different-key ghost dropped the
+    /// node below `min_ready_connections` (deferred until promotion outcome is
+    /// known).
     pub(super) async fn replace_ring_entry_at(
         &mut self,
+        state: Option<&mut EventListenerState>,
         addr: SocketAddr,
         arriving: &TransportPublicKey,
-    ) -> bool {
+    ) -> ReplaceRingEntryOutcome {
         let Some(key) = self.ring_key_at(addr) else {
-            return false;
+            return ReplaceRingEntryOutcome::default();
         };
         self.ghost_sweep.forget(addr);
         self.ghost_sweep.fallback_ran(addr);
         if key == *arriving {
-            return true;
+            return ReplaceRingEntryOutcome {
+                same_key_held: true,
+                became_unready: false,
+            };
         }
-        self.prune_ghost(addr, key, GhostCause::Replaced, None)
+        let became_unready = self
+            .prune_ghost(state, addr, key, GhostCause::Replaced, None)
             .await;
-        false
+        ReplaceRingEntryOutcome {
+            same_key_held: false,
+            became_unready,
+        }
     }
 
     /// A dial to `addr` ended without a connection and no transport is open
@@ -563,7 +636,7 @@ impl P2pConnManager {
         now: Instant,
     ) {
         let dial_in_flight = connection_lifecycle::has_in_flight_dial(state, &addr);
-        self.remove_ghost(dial_in_flight, addr, GhostCause::DialFailed, now)
+        self.remove_ghost(state, dial_in_flight, addr, GhostCause::DialFailed, now)
             .await;
     }
 }

@@ -6276,22 +6276,53 @@ impl Ring {
         peer: PeerId,
         reason: crate::tracing::DisconnectReason,
     ) -> PruneConnectionResult {
-        tracing::debug!(%peer, %reason, "Removing connection");
+        self.prune_connection_inner(peer, reason, true).await
+    }
+
+    /// Prune a ghost ring entry that is being replaced by an arriving
+    /// transport at the same address (#6686). Runs the ring prune, disconnect
+    /// event and transaction orphaning for the ghost without touching
+    /// address-keyed state that now belongs to the arriving transport
+    /// (transient slot, dashboard connected entry, or per-address transport
+    /// wire byte counters).
+    pub(crate) async fn prune_replaced_ghost(
+        &self,
+        peer: PeerId,
+        reason: crate::tracing::DisconnectReason,
+    ) -> PruneConnectionResult {
+        self.prune_connection_inner(peer, reason, false).await
+    }
+
+    async fn prune_connection_inner(
+        &self,
+        peer: PeerId,
+        reason: crate::tracing::DisconnectReason,
+        own_transport: bool,
+    ) -> PruneConnectionResult {
+        tracing::debug!(%peer, %reason, own_transport, "Removing connection");
         // This connection's wire bytes: the per-peer totals (read before
         // `record_peer_disconnected` frees the slot) minus the baseline taken
         // when the connection joined the ring. Best effort: `None` if the
-        // bounded per-peer table evicted this peer meanwhile.
-        let connection_bytes = self.connection_manager.get_connection_bytes(
-            peer.socket_addr(),
-            crate::transport::TRANSPORT_METRICS.connection_peer_bytes(peer.socket_addr()),
-        );
-        crate::node::network_status::record_peer_disconnected(peer.socket_addr());
-        // A connection kept outside the ring holds a slot in the transient
-        // budget for as long as it is open (`ConnectionManager::hold_transient`).
-        // Every path that closes a connection reaches this, so the slot is
-        // given back here, before the early return below for a connection the
-        // ring never held.
-        self.connection_manager.drop_transient(peer.socket_addr());
+        // bounded per-peer table evicted this peer meanwhile. Skipped when
+        // pruning a replaced ghost, whose address is already backed by the
+        // arriving peer's transport.
+        let connection_bytes = if own_transport {
+            self.connection_manager.get_connection_bytes(
+                peer.socket_addr(),
+                crate::transport::TRANSPORT_METRICS.connection_peer_bytes(peer.socket_addr()),
+            )
+        } else {
+            None
+        };
+        if own_transport {
+            crate::node::network_status::record_peer_disconnected(peer.socket_addr());
+            // A connection kept outside the ring holds a slot in the transient
+            // budget for as long as it is open (`ConnectionManager::hold_transient`).
+            // Every path that closes a connection reaches this, so the slot is
+            // given back here, before the early return below for a connection the
+            // ring never held.
+            self.connection_manager.drop_transient(peer.socket_addr());
+        }
         // Before the orphaned transactions are woken: a GET reads this when
         // its first hop's drop reaches it (#6637).
         self.connection_manager
