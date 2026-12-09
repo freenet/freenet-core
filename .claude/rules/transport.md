@@ -251,7 +251,8 @@ Keep-alive:
 
 - Ping / Pong are never acked. `AckConnection*` is acked on every arrival but NOT recorded for dedup; `ack_ok` answered at most ONCE per connection (else loops).
 - DO NOT start data at 0 again: data starts at `FIRST_DATA_PACKET_ID` (1) so an id-0 receipt is never credited to our first data packet.
-- `ShortMessage` / `StreamFragment` / `Upgrade` are acked within `ACK_CHECK_INTERVAL` and RE-ACKED on duplicate; never delivered twice. DO NOT stop re-acking duplicates: the only recovery for a lost receipt.
+- `ShortMessage` / `StreamFragment` / `Upgrade` are acked within `ACK_CHECK_INTERVAL` and RE-ACKED on duplicate; never delivered twice inside the dedup window. DO NOT stop re-acking duplicates: the only recovery for a lost receipt.
+- The dedup window is `RETAIN_TIME` and at most `MAX_TRACKED_PACKETS` ids; at the cap EVICT the oldest, NEVER refuse new ids (their receipts would be lost). A repeat past the window is processed again (a `ShortMessage` is dispatched again).
 - DO NOT make ack-only NoOps tracked again (`PeerConnection::noop`), and DO NOT ack NoOps from a remote at/above `UNTRACKED_ACK_NOOP_MIN_VERSION`: restores the ack-of-ack ping-pong.
 - NoOp is acked ONLY for a remote below `UNTRACKED_ACK_NOOP_MIN_VERSION` or of unknown version. Receipts that do not fit beside a payload go in separate untracked NoOps with FRESH ids.
 - `report_received_receipts` emits ack-info ONLY for ids still in `pending_receipts`, so receipts for untracked ids never touch flight size.

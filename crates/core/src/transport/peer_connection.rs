@@ -2275,7 +2275,14 @@ impl<S: super::Socket, T: TimeSource> PeerConnection<S, T> {
                             self.received_tracker.requeue_receipt(packet_id)
                         }
                         ReceiptPolicy::Ack { .. } => {
-                            self.received_tracker.report_received_packet(packet_id)
+                            let r = self.received_tracker.report_received_packet(packet_id);
+                            if self.received_tracker.take_first_cap_hit() {
+                                tracing::info!(
+                                    peer_addr = %self.remote_conn.remote_addr,
+                                    "received packet tracker reached its cap (expected under sustained load); evicting oldest entries"
+                                );
+                            }
+                            r
                         }
                     };
                     let flush_receipts = match report_result {
@@ -3523,12 +3530,18 @@ impl<S: super::Socket, T: TimeSource> PeerConnection<S, T> {
             AckConnection { result: Err(cause) } => {
                 Err(TransportError::ConnectionEstablishmentFailure { cause })
             }
-            // QUIC upgrade control (#5940). Reached only once per packet id,
-            // after dedup, so the count is of distinct messages. The global
-            // counter is checked by
-            // `upgrade_control_with_quic_off_is_counted_and_only_an_offer_is_answered` through
-            // the delta of its never-reset twin. It never closes the
-            // connection: the UDP session carries on whatever the message says.
+            // QUIC upgrade control (#5940). Reached once per packet id inside
+            // the dedup window; a retransmission arriving after its id left
+            // the window (past `RETAIN_TIME`, or evicted at the
+            // `ReceivedPacketTracker` cap) is processed again. That is safe:
+            // `pending_decline` is rate-limited by `decline_gate`, and with
+            // QUIC on the upgrade machine ignores a repeated message. The
+            // repeat is counted again by `record_upgrade_control_received`.
+            // That counter is checked by
+            // `upgrade_control_with_quic_off_is_counted_and_only_an_offer_is_answered`
+            // through the delta of its never-reset twin. This arm never
+            // closes the connection: the UDP session carries on whatever the
+            // message says.
             Upgrade(control) => {
                 super::TRANSPORT_METRICS.record_upgrade_control_received();
                 #[cfg(any(test, feature = "testing"))]
