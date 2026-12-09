@@ -11,7 +11,7 @@
 //! 2. `connections_by_location`
 //! 3. `pending_reservations`
 //! 4. Leaf per-peer state (`own_addr`, `ready_peers`, `connected_since`,
-//!    `peer_health`), nested under `connections_by_location` in
+//!    `peer_health`, `preseeded`), nested under `connections_by_location` in
 //!    `apply_observed_address`, `add_connection_detailed`, and
 //!    `prune_connection` -> `forget_pruned_peer`; none of these ever acquire
 //!    any lock above.
@@ -11788,23 +11788,40 @@ mod tests {
         let pub_key = key.public().clone();
         let mut observed_pruned = 0usize;
 
-        for _round in 0..200 {
+        for round in 0..200 {
             let start = Arc::new(Barrier::new(2));
             let cm_add = Arc::clone(&cm);
             let s_add = Arc::clone(&start);
             let pk = pub_key.clone();
-            let add_thread = std::thread::spawn(move || {
-                s_add.wait();
-                cm_add.add_connection(Location::new(0.4), addr, pk, false);
-            });
             let cm_prune = Arc::clone(&cm);
             let s_prune = Arc::clone(&start);
-            let prune_thread = std::thread::spawn(move || {
-                s_prune.wait();
-                cm_prune.prune_alive_connection(addr);
-            });
-            add_thread.join().expect("add thread");
-            prune_thread.join().expect("prune thread");
+            // Alternate spawn order across rounds so neither thread is
+            // systematically biased to release the barrier first on 1-2 vCPU runners.
+            let (t1, t2) = if round % 2 == 0 {
+                (
+                    std::thread::spawn(move || {
+                        s_add.wait();
+                        cm_add.add_connection(Location::new(0.4), addr, pk, false);
+                    }),
+                    std::thread::spawn(move || {
+                        s_prune.wait();
+                        cm_prune.prune_alive_connection(addr);
+                    }),
+                )
+            } else {
+                (
+                    std::thread::spawn(move || {
+                        s_prune.wait();
+                        cm_prune.prune_alive_connection(addr);
+                    }),
+                    std::thread::spawn(move || {
+                        s_add.wait();
+                        cm_add.add_connection(Location::new(0.4), addr, pk, false);
+                    }),
+                )
+            };
+            t1.join().expect("worker 1");
+            t2.join().expect("worker 2");
 
             // Check invariant directly WITHOUT calling a cleanup prune first:
             // whenever the peer is not in the ring, neither connected_since nor

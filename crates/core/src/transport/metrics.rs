@@ -3700,7 +3700,13 @@ impl TransportMetrics {
             entry.last_seen_tick.store(tick, Ordering::Relaxed);
             return;
         }
-        while self.per_peer_stats.len() >= MAX_TRACKED_PEERS {
+        // Bounded eviction loop: drains any transient concurrent overshoot
+        // without spinning indefinitely if other threads concurrently insert.
+        let to_evict = self
+            .per_peer_stats
+            .len()
+            .saturating_sub(MAX_TRACKED_PEERS - 1);
+        for _ in 0..to_evict {
             if !self.evict_oldest_peer() {
                 break;
             }
