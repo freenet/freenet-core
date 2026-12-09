@@ -11065,4 +11065,46 @@ async fn connect_queue_full_releases_bookkeeping_without_penalizing_peer() {
         in_ring(&h, addr),
         "owed fallback must survive local ConnectQueueFull"
     );
+
+    // Also test an ordinary ghost WITH NO owed fallback (and with a pending
+    // reservation): `ConnectQueueFull` must still release the pending
+    // reservation without triggering immediate ghost eviction via
+    // `remove_ghost_after_failed_dial` (guards `&& !local_queue_full` directly).
+    let unowed_ghost: SocketAddr = "100.64.66.100:6700".parse().unwrap();
+    add_ghost(&h, unowed_ghost);
+    let cm = &h.mgr.bridge.op_manager.ring.connection_manager;
+    cm.record_pending_location(
+        unowed_ghost,
+        crate::dev_tool::Location::from_address(&unowed_ghost),
+    );
+    h.handshake_event(HandshakeEvent::OutboundFailed {
+        transaction: Transaction::new::<ConnectMsg>(),
+        peer: PeerKeyLocation::new(key(), unowed_ghost),
+        error: ConnectionError::ConnectQueueFull(unowed_ghost),
+        transient: false,
+        transport: DialTransport::Udp,
+        native_outcome: None,
+        origin: crate::transport::NatAttemptOrigin::ConnectJoiner,
+    })
+    .await;
+    assert!(
+        in_ring(&h, unowed_ghost),
+        "ordinary ghost must NOT be evicted immediately on ConnectQueueFull"
+    );
+    assert!(
+        disconnects.for_addr(unowed_ghost).is_empty(),
+        "no disconnect cleanup for an ordinary ghost on ConnectQueueFull"
+    );
+    assert!(
+        !h.state.peer_backoff.is_in_backoff(unowed_ghost),
+        "no backoff for ordinary ghost on ConnectQueueFull"
+    );
+    assert!(
+        !failed_addrs(&h).contains(&unowed_ghost),
+        "no failed-addr mark for ordinary ghost on ConnectQueueFull"
+    );
+    assert!(
+        gateway_failure_addrs().is_empty(),
+        "no gateway failure diagnostics for ordinary ghost on ConnectQueueFull"
+    );
 }

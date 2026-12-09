@@ -695,10 +695,12 @@ async fn join_gateway_native(
 /// A UDP dial to a gateway may first try a native join
 /// ([`GatewayJoinPolicy`]). While `breaker::udp_fallback()` is true, a native
 /// failure runs the UDP dial at once and cools the gateway down only if that
-/// UDP fallback succeeds; a failed UDP dial during cooldown clears the stale
-/// cooldown. With `breaker::udp_fallback()` false, a failed native join fails
-/// directly without dialling UDP. The event names the transport that
-/// connected, so a native join reaches the event loop as a native connection.
+/// UDP fallback succeeds; a failed wire-level UDP dial during cooldown clears
+/// the stale cooldown (local `ConnectQueueFull` and an already-exhausted join
+/// budget preserve any existing cooldown). With `breaker::udp_fallback()`
+/// false, a failed native join fails directly without dialling UDP. The event
+/// names the transport that connected, so a native join reaches the event loop
+/// as a native connection.
 async fn connect_outbound(
     outbound: &dyn OutboundConnector,
     dial: OutboundDial,

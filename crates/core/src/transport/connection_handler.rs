@@ -1296,7 +1296,10 @@ async fn next_of_two<U, N>(
 /// listener's bounded `send_queue` (`mpsc::channel(100)`) before failing a
 /// connect attempt (#5947). Long enough to ride out a brief connect burst when
 /// the listener is healthy, short enough that neither the handshake driver nor
-/// direct callers can hang forever if the listener stalls.
+/// direct callers can hang forever if the listener stalls. Must stay well below
+/// `OUTBOUND_CONNECT_TIMEOUT` (10 s) and the worst-case gateway fallback
+/// remainder (7 s) so transient backpressure still leaves room for the 3 s
+/// `NAT_TRAVERSAL_DEADLINE`.
 pub(crate) const CONNECT_ENQUEUE_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Requests a new outbound connection to a remote peer.
@@ -1367,6 +1370,12 @@ impl<S, TS: TimeSource> OutboundConnectionHandler<S, TS> {
             }
             Err(mpsc::error::TrySendError::Full(())) => {
                 let mut deadline = self.time_source.sleep_cancelable(CONNECT_ENQUEUE_TIMEOUT);
+                // `biased;` arm order: poll `reserve()` before `deadline` so a
+                // slot that opens on the same tick as expiry wins over
+                // `ConnectQueueFull`. Nothing can starve because this select
+                // runs once per call (not in a loop), and both arms
+                // (`mpsc::Sender::reserve` and `sleep_cancelable`) are
+                // cancellation-safe.
                 tokio::select! {
                     biased;
                     reserved = self.send_queue.reserve() => match reserved {

@@ -422,6 +422,8 @@ async fn listener_skips_cancelled_connection_start_without_starting_nat_traversa
         matches!(exit, TransportError::ConnectionClosed(addr) if addr == local_addr),
         "{exit:?}"
     );
+    // Yield so any erroneously spawned `traverse_nat` task would run and emit a packet.
+    tokio::task::yield_now().await;
     assert!(
         remote_rx.try_recv().is_err(),
         "cancelled ConnectionStart must not emit any NAT traversal packets"
@@ -434,15 +436,16 @@ async fn listener_skips_cancelled_connection_start_without_starting_nat_traversa
 
 /// If the caller drops its pending connect while `traverse_nat` is already in
 /// flight and the handshake subsequently succeeds, `UdpPacketsListener` removes
-/// the unclaimed `Established` entry immediately (without entering
-/// `RecentlyClosed`), so an immediate retry to the same peer connects cleanly.
+/// the unclaimed `Established` entry immediately (without leaving a dead
+/// `Established` entry that a subsequent inbound datagram turns into a 2 s
+/// `RecentlyClosed` grace period blocking immediate retries).
 #[tokio::test]
 async fn listener_removes_unclaimed_established_entry_when_caller_drops_during_traversal() {
     let channels: mock_transport::Channels = Arc::new(DashMap::new());
     let gw_addr: SocketAddr = "192.0.2.60:31337".parse().unwrap();
     let gw_keys = TransportKeypair::new();
     let gw_pub = gw_keys.public().clone();
-    let (_gw_out, _gw_in) =
+    let (_gw_out, mut gw_in) =
         mock_transport::create_mock_node_at_addr(true, gw_addr, gw_keys, channels.clone())
             .await
             .expect("create mock gateway");
@@ -483,18 +486,68 @@ async fn listener_removes_unclaimed_established_entry_when_caller_drops_during_t
             .expect("deliver extra datagram to peer");
     }
 
-    // Let the listener process the completed traversal and remove the
-    // unclaimed `Established` entry; then verify an immediate retry succeeds
-    // (a stale `Established` or 2s `RecentlyClosed` entry would reject it).
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    let retry_conn = tokio::time::timeout(
-        Duration::from_secs(5),
-        peer_out
-            .connect(gw_pub, gw_addr, NatAttemptOrigin::Gateway)
-            .await,
-    )
-    .await
-    .expect("immediate retry after unclaimed completion must not time out")
-    .expect("immediate retry must succeed without hitting stale Established or RecentlyClosed");
-    assert_eq!(retry_conn.remote_addr(), gw_addr);
+    // Synchronize deterministically on the peer listener completing the
+    // unclaimed traversal: `expected_non_gateway.remove(&gw_addr.ip())` runs in
+    // the exact same select arm right before `complete_nat_traversal` +
+    // `remove_established`.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while peer_out.expected_non_gateway.contains(&gw_addr.ip()) {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "peer listener did not complete unclaimed traversal in time"
+        );
+        tokio::task::yield_now().await;
+    }
+
+    // Have the gateway send a real data packet to `peer_addr`. If the peer
+    // listener had leaked a dead `Established` entry instead of calling
+    // `remove_established`, receiving this packet would trip
+    // `try_send_established -> Err(()) -> mark_closed -> RecentlyClosed` (2 s),
+    // causing `start_nat_traversal` to reject the immediate retry below.
+    let mut gw_conn = tokio::time::timeout(Duration::from_secs(5), gw_in.recv())
+        .await
+        .expect("gateway must accept the peer's handshake")
+        .expect("gateway inbound channel open");
+    let (probe_tx, mut probe_rx) = mpsc::unbounded_channel();
+    channels.insert(peer_addr, probe_tx);
+    gw_conn
+        .send(b"probe-after-drop".to_vec())
+        .await
+        .expect("gateway sends probe datagram");
+    let probe = tokio::time::timeout(Duration::from_secs(5), probe_rx.recv())
+        .await
+        .expect("gateway probe datagram must arrive")
+        .expect("probe channel open");
+    channels.insert(peer_addr, real_peer_tx.clone());
+    real_peer_tx
+        .send(probe)
+        .expect("deliver gateway probe to peer listener");
+    // Give the peer listener turns to process the inbound datagram before the
+    // retry `ConnectionStart` arrives.
+    for _ in 0..16 {
+        tokio::task::yield_now().await;
+    }
+
+    // Intercept packets to `gw_addr` so we can verify immediately (without
+    // waiting out the gateway's 1 s `ASYM_DECRYPTION_RATE_LIMIT`) that the
+    // peer listener admitted `start_nat_traversal` and emitted a fresh intro.
+    let (gw_probe_tx, mut gw_probe_rx) = mpsc::unbounded_channel();
+    channels.insert(gw_addr, gw_probe_tx);
+    let retry_pending = peer_out
+        .connect(gw_pub, gw_addr, NatAttemptOrigin::Gateway)
+        .await;
+    tokio::select! {
+        biased;
+        intro = tokio::time::timeout(Duration::from_secs(2), gw_probe_rx.recv()) => {
+            let _intro = intro
+                .expect("retry must emit a fresh intro (not blocked by RecentlyClosed)")
+                .expect("gw probe channel open");
+        }
+        res = retry_pending => {
+            let err = res.err();
+            panic!(
+                "immediate retry was rejected (likely stale Established -> RecentlyClosed): {err:?}"
+            );
+        }
+    }
 }
