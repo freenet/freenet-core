@@ -565,7 +565,13 @@ pub fn plan_evictions(items: &[DecisionItem], capacities: &ResourceVec) -> Evict
             } else if !is_subscribed {
                 let cap = tier0_caps[r];
                 if cap.is_finite() && cap >= 0.0 && tier0_use[r] > cap {
-                    let ratio = (tier0_use[r] - cap) / cap.max(1.0);
+                    // Normalize excess against the axis's real capacity
+                    // `capacities[r]` (matching the hard physical branch above),
+                    // so pinned/protected usage reducing `tier0_caps[r]` does not
+                    // inflate `Tier0ContractCount` or soft-axis overload ratios
+                    // above a simultaneously tied physical ceiling (e.g. the
+                    // 64 MiB resident-memory floor == 8,192 * 8 KiB).
+                    let ratio = (tier0_use[r] - cap) / capacities[r].max(1.0);
                     if dom.is_none_or(|(_, best)| ratio > best) {
                         dom = Some((axis, ratio));
                     }
@@ -1824,5 +1830,42 @@ mod tests {
         assert_eq!(sub_plan.victims.len(), 2);
         assert_eq!(sub_plan.victims[0].0, key(10));
         assert_eq!(sub_plan.victims[1], (key(11), ResourceAxis::DiskBytes));
+    }
+
+    #[test]
+    fn simultaneous_mem_and_tier0_tie_with_protected_insert_attributes_to_resident_mem() {
+        // Reproduces the 64 MiB resident-memory floor (8,192 * 8 KiB) tied with
+        // `Tier0ContractCount` (8,192) on a protected insert (`pinned_use = 1`).
+        // Normalizing both axes against `capacities[r]` gives an exact tie
+        // (`1 / N == 1 / N`), so physical `ResidentMemBytes` wins attribution
+        // rather than `Tier0ContractCount` winning via `1 / (N - 1) > 1 / N`.
+        const ENTRY_BYTES: f64 = 8192.0;
+        let caps = [1e12, 4.0 * ENTRY_BYTES, 1e9, 1e9, 1e9, 4.0];
+        let mut items: Vec<DecisionItem> = (1..=4u8)
+            .map(|id| {
+                item(
+                    id,
+                    SubscriptionTier::Unsubscribed,
+                    f64::from(id) * 10.0,
+                    [10.0, ENTRY_BYTES, 0.0, 0.0, 0.0],
+                )
+            })
+            .collect();
+        let mut protected_new = item(
+            5,
+            SubscriptionTier::Unsubscribed,
+            1.0,
+            [10.0, ENTRY_BYTES, 0.0, 0.0, 0.0],
+        );
+        protected_new.protected = true;
+        items.push(protected_new);
+
+        let plan = plan_evictions(&items, &caps);
+        assert_eq!(plan.victims.len(), 1);
+        assert_eq!(
+            plan.victims[0],
+            (key(1), ResourceAxis::ResidentMemBytes),
+            "exact tie between ResidentMemBytes and Tier0ContractCount must attribute to ResidentMemBytes"
+        );
     }
 }

@@ -4352,7 +4352,14 @@ impl HostingManager {
     fn pace_tier0_count_cap<T: TimeSource>(&self, cache: &mut HostingCache<T>) {
         let target = self.tier0_count_cap.load(Ordering::Relaxed);
         let installed = cache.tier0_count_cap();
-        if (cache.len() as u64) <= target && installed == target {
+        // When `installed <= target`, both branches below collapse to `target`
+        // for every `current_tier0` (`target.min(c).max(target) == target` and
+        // `paced_tier0_count_cap(target, c.min(installed)) == target`). Skip
+        // the O(N) `count_tier0` scan on steady-state subscribed-heavy nodes.
+        if installed <= target {
+            if installed < target {
+                cache.set_tier0_count_cap(target);
+            }
             return;
         }
         let current_tier0 = cache.count_tier0(|key| self.local_and_downstream_counts(key));
@@ -12835,6 +12842,39 @@ mod shrink_pacing_tests {
         assert_eq!(manager2.tier0_contract_count(), 12);
         assert_eq!(manager2.hosting_cache_stats().tier0_count_cap, target_cap);
         assert!(manager2.would_admit_offer(&transit_new, 1024, None));
+
+        // 6. Verify `installed.min(current_tier0)` on the grace branch: after
+        //    tightening from 32 -> 24 during grace, single unsubscribes pushing
+        //    `current_tier0` to 26 must NOT re-inflate `installed` back to 26
+        //    on the next grace sweep.
+        let dir3 = crate::util::tests::get_temp_dir();
+        let storage3 = restored_storage(&dir3, restored_total).await;
+        let clock3 = crate::util::time_source::SharedMockTimeSource::new();
+        let manager3 =
+            HostingManager::with_time_source(100 * GIB, std::sync::Arc::new(clock3.clone()));
+        manager3.configure_tier0_count_cap_for_test(target_cap, false);
+        manager3
+            .load_from_storage(&storage3, |_| Some(CodeHash::new(CODE)))
+            .expect("load must succeed");
+        let peer3 = crate::ring::interest::PeerKey(
+            crate::transport::TransportKeypair::new().public().clone(),
+        );
+        for i in 0..8u32 {
+            manager3.add_downstream_subscriber(&key(i), peer3.clone());
+        }
+        clock3.advance_time(std::time::Duration::from_secs(60));
+        manager3.sweep_expired_hosting();
+        assert_eq!(manager3.hosting_cache_stats().tier0_count_cap, 24);
+        assert!(manager3.remove_downstream_subscriber(&key(0), &peer3));
+        assert!(manager3.remove_downstream_subscriber(&key(1), &peer3));
+        assert_eq!(manager3.tier0_contract_count(), 26);
+        clock3.advance_time(std::time::Duration::from_secs(60));
+        manager3.sweep_expired_hosting();
+        assert_eq!(
+            manager3.hosting_cache_stats().tier0_count_cap,
+            24,
+            "grace-branch sweep must clamp by `installed` and never re-inflate after tightening"
+        );
     }
 
     /// Single-contract unsubscribes (`remove_downstream_subscriber`,
@@ -12992,22 +13032,26 @@ mod shrink_pacing_tests {
         );
         assert_eq!(manager.tier0_contract_count(), expected_after_first_sweep);
 
-        // Verify a runtime batch drop does NOT lower an already-higher startup hold (> 16,384).
-        let manager2 =
-            HostingManager::with_time_source(100 * GIB, std::sync::Arc::new(clock.clone()));
-        manager2.recompute_resident_overhead_budget(64 * GIB);
+        // Verify a runtime batch drop does NOT lower an already-higher startup
+        // hold (> 16,384) even when `cache.len() > installed` (non-vacuous:
+        // forces `hold_excess_tier0_count_locked` past its `len <= installed`
+        // guard so only `if capped > installed` preserves `16_450`).
         let c2 = crate::client_events::ClientId::next();
-        for i in 0..10u32 {
+        manager.configure_tier0_count_cap_for_test(u64::MAX, false);
+        // Add 600 more subscribed contracts so total = 15,872 + 600 = 16,472 > 16,450.
+        for i in total..(total + 600) {
             let k = key(i);
-            manager2.add_client_subscription(k.id(), c2);
-            manager2.record_contract_access(k, 1, AccessType::Put, HostingCause::ClientPut);
+            manager.add_client_subscription(k.id(), c2);
+            manager.record_contract_access(k, 1, AccessType::Put, HostingCause::ClientPut);
         }
-        manager2.hosting_cache.write().set_tier0_count_cap(20_000);
-        manager2.remove_client_from_all_subscriptions(c2);
+        manager.configure_tier0_count_cap_for_test(target_cap, false);
+        manager.hosting_cache.write().set_tier0_count_cap(16_450);
+        assert!(manager.hosting_cache_stats().contract_count > 16_450);
+        manager.remove_client_from_all_subscriptions(c2);
         assert_eq!(
-            manager2.hosting_cache_stats().tier0_count_cap,
-            20_000,
-            "runtime batch drop must never shrink an existing higher startup hold"
+            manager.hosting_cache_stats().tier0_count_cap,
+            16_450,
+            "runtime batch drop must never shrink an existing higher startup hold when cache.len() > installed"
         );
     }
 }

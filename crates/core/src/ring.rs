@@ -13674,9 +13674,8 @@ mod hosting_stats_mirror_source_tests {
         }
     }
 
-    /// The exclusion list is an escape hatch, so make using it deliberate: an
-    /// entry with no reason is the shape that turns this pin ornamental. Note
-    /// this cannot fail while the list is empty — see the const's doc.
+    /// The exclusion list is an escape hatch, so make using it deliberate: every
+    /// entry in `DELIBERATELY_NOT_MIRRORED` must carry a substantive rationale.
     #[test]
     fn not_mirrored_exclusions_carry_a_reason() {
         for (name, reason) in DELIBERATELY_NOT_MIRRORED {
