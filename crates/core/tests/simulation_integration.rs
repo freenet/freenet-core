@@ -30195,6 +30195,7 @@ fn run_ghost_sim(
             by_sweep: after.by_sweep - removed_before.by_sweep,
             after_dial_failed: after.after_dial_failed - removed_before.after_dial_failed,
             on_replace: after.on_replace - removed_before.on_replace,
+            same_key_relocated: after.same_key_relocated - removed_before.same_key_relocated,
         };
         driver.abort();
         (counts, held, removed)

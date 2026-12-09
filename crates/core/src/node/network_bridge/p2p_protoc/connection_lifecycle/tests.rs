@@ -10633,7 +10633,17 @@ async fn at_the_cap_a_connection_to_a_ghosts_address_replaces_it() {
         tracker.has_live_connection(ghost),
         "its transaction is kept"
     );
-    assert_eq!(ghost_removals(), before, "not counted as a ghost");
+    let after = ghost_removals();
+    assert_eq!(
+        after.total(),
+        before.total(),
+        "not counted as a ghost removal"
+    );
+    assert_eq!(
+        after.same_key_relocated,
+        before.same_key_relocated + 1,
+        "same-key relocation over a ghost is counted (#6686 item 4)"
+    );
 }
 
 /// #6666 (round 2, M1): at `max_connections`, a DIFFERENT peer connecting at
@@ -11003,19 +11013,34 @@ async fn the_ghost_sweep_removes_a_real_ghost_beside_a_preseeded_entry() {
     assert!(disconnects.for_addr(preseeded).is_empty());
 }
 
-/// #6666: the router snapshot's ghost fields come from the by-cause totals:
-/// the total is their sum and the by-sweep field is the sweep's part.
+/// #6666 & #6686 (item 4): the router snapshot's ghost fields come from the
+/// by-cause totals: `removed_total` is the sum of the three removal causes,
+/// each individual cause is exposed, and `same_key_relocated` is reported
+/// separately without inflating `removed_total`.
 #[test]
 fn the_router_snapshot_reports_ghost_totals_by_cause() {
     let totals = crate::node::GhostRemovalTotals {
         by_sweep: 3,
         after_dial_failed: 5,
         on_replace: 7,
+        same_key_relocated: 11,
     };
     let mut snapshot = crate::router::Router::new(&[]).snapshot();
     totals.fill_router_snapshot(&mut snapshot);
     assert_eq!(snapshot.ghost_ring_entries_removed_total, Some(15));
     assert_eq!(snapshot.ghost_ring_entries_removed_by_sweep_total, Some(3));
+    assert_eq!(
+        snapshot.ghost_ring_entries_removed_after_dial_failed_total,
+        Some(5)
+    );
+    assert_eq!(
+        snapshot.ghost_ring_entries_removed_on_replace_total,
+        Some(7)
+    );
+    assert_eq!(
+        snapshot.ghost_ring_entries_same_key_relocated_total,
+        Some(11)
+    );
     let ring_src = include_str!("../../../../ring.rs");
     assert!(
         ring_src
@@ -12051,7 +12076,17 @@ async fn promote_and_bind_pending_claim_at_cap_relocate_same_key_ghost_and_deliv
         disconnects.for_addr(ghost).is_empty(),
         "no ghost disconnect"
     );
-    assert_eq!(ghost_removals(), before, "not counted as a ghost removal");
+    let after = ghost_removals();
+    assert_eq!(
+        after.total(),
+        before.total(),
+        "not counted as a ghost removal"
+    );
+    assert_eq!(
+        after.same_key_relocated,
+        before.same_key_relocated + 1,
+        "promote_existing_connection over same-key ghost counts same_key_relocated"
+    );
     assert_eq!(
         h.transport_keys(ghost).await,
         vec![ghost_key.clone()],
@@ -12097,7 +12132,13 @@ async fn promote_and_bind_pending_claim_at_cap_relocate_same_key_ghost_and_deliv
         "promoted transport must not be registered as transient"
     );
     assert!(disconnects2.for_addr(ghost2).is_empty());
-    assert_eq!(ghost_removals(), before2);
+    let after2 = ghost_removals();
+    assert_eq!(after2.total(), before2.total());
+    assert_eq!(
+        after2.same_key_relocated,
+        before2.same_key_relocated + 1,
+        "bind_pending_claim over same-key ghost counts same_key_relocated"
+    );
     assert_eq!(
         h2.transport_keys(ghost2).await,
         vec![ghost_key2],
@@ -13386,4 +13427,64 @@ async fn ghost_sweep_debug_assert_catches_stale_key_index_entry() {
     // Bypass `release_identity` to simulate a stale `addr_by_pub_key` entry.
     h.mgr.remove_connection(addr);
     ghost_sweep_at(&mut h, Instant::now()).await;
+}
+
+/// #6686 (item 4): `same_key_relocated` increments on genuine same-key ghost
+/// relocations (updating both thread-local and process-global totals), and
+/// does NOT increment on a repeat `promote_existing_connection` of an already
+/// promoted link or on promoting a simulation preseeded entry.
+#[tokio::test]
+async fn same_key_relocated_counts_only_genuine_same_key_ghost_relocations() {
+    let (mut h, _disconnects) = ghost_harness("ghost-same-key-telemetry").await;
+    let ghost_addr: SocketAddr = "100.64.76.81:7681".parse().unwrap();
+    let preseed_addr: SocketAddr = "100.64.76.82:7682".parse().unwrap();
+    let ghost_key = add_ghost(&h, ghost_addr);
+    let preseed_key = add_ghost(&h, preseed_addr);
+    h.mgr
+        .bridge
+        .op_manager
+        .ring
+        .connection_manager
+        .mark_preseeded(preseed_addr);
+
+    let thread_before = ghost_removals();
+    let global_before = crate::node::ghost_removal_totals();
+
+    // 1. Genuine same-key ghost relocation increments both thread and global totals.
+    h.handshake_event(
+        Arrival::OutboundUdp.event(&PeerKeyLocation::new(ghost_key.clone(), ghost_addr), false),
+    )
+    .await;
+    assert_eq!(
+        ghost_removals().same_key_relocated,
+        thread_before.same_key_relocated + 1
+    );
+    assert!(
+        crate::node::ghost_removal_totals().same_key_relocated > global_before.same_key_relocated
+    );
+
+    // 2. Re-promoting the already-promoted connection does NOT increment again.
+    let after_first = ghost_removals();
+    let p = h
+        .mgr
+        .promote_existing_connection(ghost_addr, &ghost_key, None, &mut h.state)
+        .await;
+    assert_eq!(p, Promotion::AlreadyInRing);
+    assert_eq!(
+        ghost_removals().same_key_relocated,
+        after_first.same_key_relocated,
+        "already-promoted connection must not increment same_key_relocated"
+    );
+
+    // 3. Promoting a simulation preseeded entry does NOT count as a ghost relocation.
+    h.handshake_event(Arrival::OutboundUdp.event(
+        &PeerKeyLocation::new(preseed_key.clone(), preseed_addr),
+        false,
+    ))
+    .await;
+    assert_eq!(
+        ghost_removals().same_key_relocated,
+        after_first.same_key_relocated,
+        "preseeded simulation entry must not increment same_key_relocated"
+    );
 }
