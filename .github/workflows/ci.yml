@@ -1226,6 +1226,10 @@ jobs:
               echo "::error::check-no-testing-feature.sh $mode failed without naming FREENET_BUILD_FEATURE_TESTING=enabled: $out"
               exit 1
             fi
+            if [[ "$out" == *"both markers compiled in"* ]]; then
+              echo "::error::check-no-testing-feature.sh $mode reported both markers compiled in (unexpected dual-marker build): $out"
+              exit 1
+            fi
             echo "ok   negative test ($mode): $out"
           done
 

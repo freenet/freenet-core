@@ -11,6 +11,23 @@ work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 fails=0
 
+find_python3() {
+    local candidate
+    for candidate in python3 python; do
+        if command -v "$candidate" >/dev/null 2>&1 \
+            && "$candidate" -c 'import sys; sys.exit(0 if sys.version_info[0] >= 3 else 1)' >/dev/null 2>&1; then
+            printf '%s\n' "$candidate"
+            return 0
+        fi
+    done
+    return 1
+}
+
+python_bin="$(find_python3)" || {
+    echo "not ok - python3 is required to run check-no-testing-feature_test.sh" >&2
+    exit 1
+}
+
 # expect EXIT_CODE OUTPUT_SUBSTRING DESCRIPTION -- ARGS...
 expect() {
     local want="$1" needle="$2" desc="$3" got output
@@ -156,11 +173,14 @@ chmod +x "$work/crlf_bin"
 expect 0 'testing feature is disabled (mode=run)' 'CRLF build-info output passes --run' --run "$work/crlf_bin"
 
 mkdir -p "$work/crlf_py"
-real_python3="$(command -v python3)"
+real_python3="$(command -v "$python_bin")"
 cat >"$work/crlf_py/python3" <<EOF
 #!/usr/bin/env bash
-# Emulates native Windows python.exe writing CRLF line endings on stdout.
-"$real_python3" "\$@" | sed 's/\$/\r/'
+# Emulates native Windows python.exe writing CRLF line endings on stdout,
+# using portable awk so this test passes on both Linux and macOS (BSD sed does
+# not interpret \\r in replacements).
+set -o pipefail
+"$real_python3" "\$@" | awk '{ printf "%s\r\n", \$0 }'
 EOF
 chmod +x "$work/crlf_py/python3"
 output="$(PATH="$work/crlf_py:$PATH" bash "$check" --run "$work/clean_bin" 2>&1)"
@@ -169,6 +189,23 @@ if [ "$got" -eq 0 ] && [[ "$output" == *"testing feature is disabled (mode=run)"
     echo "ok - CRLF Python scanner output passes --run"
 else
     echo "not ok - CRLF Python scanner output failed (exit $got): $output"
+    fails=1
+fi
+
+# Fallback from a failing python3 stub (like Windows Store alias) to `python`
+mkdir -p "$work/fallback_py"
+cat >"$work/fallback_py/python3" <<'EOF'
+#!/usr/bin/env bash
+exit 9009
+EOF
+chmod +x "$work/fallback_py/python3"
+ln -s "$real_python3" "$work/fallback_py/python"
+output="$(PATH="$work/fallback_py:$PATH" bash "$check" --static "$work/clean_bin" 2>&1)"
+got=$?
+if [ "$got" -eq 0 ] && [[ "$output" == *"testing feature is disabled (mode=static)"* ]]; then
+    echo "ok - failing python3 stub falls back to python"
+else
+    echo "not ok - python3->python fallback failed (exit $got): $output"
     fails=1
 fi
 
@@ -189,7 +226,7 @@ else
 fi
 
 # 11. Binary payloads with NUL bytes and markers straddling the 4 MiB chunk boundary
-python3 - "$work" <<'PY' || exit 1
+"$python_bin" - "$work" <<'PY' || exit 1
 import os, sys
 work = sys.argv[1]
 chunk = 4 * 1024 * 1024
@@ -202,15 +239,16 @@ with open(os.path.join(work, "nul_disabled.bin"), "wb") as f:
 with open(os.path.join(work, "nul_enabled.bin"), "wb") as f:
     f.write(b"\x00" * 64 + b"FREENET_BUILD_FEATURE_TESTING=enabled" + b"\x00" * 64)
 
-# Disabled marker straddling the exact 4 MiB read chunk boundary
+# Disabled marker (38 bytes) with 37 bytes in chunk 1 and 1 byte in chunk 2
+# (catches any off-by-one overlap reduction below max_len - 1).
 disabled = b"FREENET_BUILD_FEATURE_TESTING=disabled"
 with open(os.path.join(work, "boundary_disabled.bin"), "wb") as f:
-    f.write(b"\x00" * (chunk - 10) + disabled + b"\x00" * 32)
+    f.write(b"\x00" * (chunk - (len(disabled) - 1)) + disabled + b"\x00" * 32)
 
-# Enabled marker straddling the exact 4 MiB read chunk boundary
+# Enabled marker (37 bytes) with 36 bytes in chunk 1 and 1 byte in chunk 2.
 enabled = b"FREENET_BUILD_FEATURE_TESTING=enabled"
 with open(os.path.join(work, "boundary_enabled.bin"), "wb") as f:
-    f.write(b"\x00" * (chunk - 10) + enabled + b"\x00" * 32)
+    f.write(b"\x00" * (chunk - (len(enabled) - 1)) + enabled + b"\x00" * 32)
 PY
 
 expect 0 'testing feature is disabled (mode=static)' 'NUL-surrounded disabled marker passes --static' --static "$work/nul_disabled.bin"

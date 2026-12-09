@@ -6908,6 +6908,7 @@ mod auto_update_opt_out_tests {
             "open",
             "secrets",
             "verify-release",
+            "build-info",
         ]
         .map(String::from)
         .to_vec()

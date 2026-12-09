@@ -166,9 +166,10 @@ if [ "$has_disabled" -ne 1 ]; then
 fi
 
 if [ "$mode" = "--run" ]; then
-    # Normalize Windows drive/backslash paths on MSYS2 before `-x` / execution,
-    # and prefix bare filenames with `./` so we execute the exact file scanned
-    # above rather than another `freenet` earlier on `$PATH`.
+    # Normalize Windows drive/backslash paths on MSYS2 (which turns them into
+    # `/c/...`, containing `/`), then prefix any bare filename with `./` so we
+    # execute the exact file scanned above rather than another `freenet` earlier
+    # on `$PATH`.
     run_binary="$binary"
     if command -v cygpath >/dev/null 2>&1; then
         case "$run_binary" in
@@ -178,7 +179,7 @@ if [ "$mode" = "--run" ]; then
         esac
     fi
     case "$run_binary" in
-        */*|*\\*|[A-Za-z]:*) ;;
+        */*) ;;
         *) run_binary="./$run_binary" ;;
     esac
 
