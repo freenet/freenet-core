@@ -195,6 +195,11 @@ const INITIAL_INTERVAL: Duration = Duration::from_millis(50);
 /// of buffer headroom, up from ~1.1 seconds at capacity 1000.
 const INBOUND_CHANNEL_CAPACITY: usize = 2048;
 
+/// Capacity of the channel the listener uses to forward a remote's packets to
+/// the handshake task waiting for its ack (`gateway_connection`: a gateway
+/// admitting a joiner, or any peer accepting a restarted peer).
+const GATEWAY_HANDSHAKE_CHANNEL_CAPACITY: usize = 100;
+
 /// Minimum interval between asymmetric decryption attempts for the same address.
 /// Prevents CPU exhaustion from attackers sending intro-sized packets.
 /// Note: X25519 decryption is ~100x faster than RSA-2048, so this is very conservative.
@@ -4171,7 +4176,7 @@ impl<S: Socket, T: TimeSource> UdpPacketsListener<S, T> {
         let advertised_version = self.advertised_version;
 
         let (inbound_from_remote, mut next_inbound) =
-            mpsc::channel::<PacketData<UnknownEncryption>>(100);
+            mpsc::channel::<PacketData<UnknownEncryption>>(GATEWAY_HANDSHAKE_CHANNEL_CAPACITY);
         let f = async move {
             // Track per-peer stats once the intro packet is authenticated so
             // failed/timed-out handshakes clean up on drop and established
@@ -4264,38 +4269,53 @@ impl<S: Socket, T: TimeSource> UdpPacketsListener<S, T> {
                 .await
                 .map_err(|err| handshake_send_failed(remote_addr, "inbound", err))?;
 
-            // wait until the remote sends the ack packet
-            let timeout_result = crate::deterministic_select! {
-                result = next_inbound.recv() => Some(result),
-                _ = time_source.sleep(Duration::from_secs(5)) => None,
-            };
-            match timeout_result {
-                Some(Some(packet)) => {
-                    let _ = packet.try_decrypt_sym(&inbound_key).map_err(|_| {
-                        tracing::debug!(
-                            peer_addr = %remote_addr,
-                            direction = "inbound",
-                            packet_len = packet.data().len(),
-                            "Failed to decrypt packet with inbound key"
-                        );
-                        TransportError::ConnectionEstablishmentFailure {
-                            cause: "invalid symmetric key".into(),
+            // Wait until the remote sends the ack packet. The deadline is
+            // fixed once and the sleep is created once, so dropped packets do
+            // not extend the wait. Like `traverse_nat`'s RemoteInbound arm
+            // (#5977), a packet not encrypted under this attempt's inbound key
+            // is dropped and counted, and the wait continues until the
+            // deadline. An ack from an earlier attempt, under the old key, is
+            // dropped the same way. While this wait runs, further intros from
+            // the address are ignored as duplicates, so a joiner whose ack was
+            // lost or rejected can start a new handshake only after the
+            // deadline. The sleep is cancelable: a handshake that completes
+            // leaves no wakeup behind on a virtual clock.
+            let deadline_nanos = time_source.now_nanos() + Duration::from_secs(5).as_nanos() as u64;
+            let mut deadline_sleep = time_source.sleep_until_cancelable(deadline_nanos);
+            loop {
+                let timeout_result = crate::deterministic_select! {
+                    result = next_inbound.recv() => Some(result),
+                    _ = &mut deadline_sleep => None,
+                };
+                match timeout_result {
+                    Some(Some(packet)) => {
+                        if packet.try_decrypt_sym(&inbound_key).is_err() {
+                            tracing::debug!(
+                                peer_addr = %remote_addr,
+                                direction = "inbound",
+                                packet_len = packet.data().len(),
+                                "Dropped a packet not encrypted under the inbound key"
+                            );
+                            crate::transport::TRANSPORT_METRICS
+                                .record_handshake_unauthenticated_dropped(remote_addr);
+                            continue;
                         }
-                    })?;
-                    // Authenticated handshake-completion ACK; meter it just
-                    // like any other authenticated inbound packet (#3999).
-                    crate::transport::TRANSPORT_METRICS
-                        .record_packet_received(remote_addr, packet.data().len() as u64);
-                }
-                Some(None) => {
-                    return Err(TransportError::ConnectionEstablishmentFailure {
-                        cause: "connection closed".into(),
-                    });
-                }
-                None => {
-                    return Err(TransportError::ConnectionEstablishmentFailure {
-                        cause: "connection timed out waiting for response".into(),
-                    });
+                        // Authenticated handshake-completion ACK; meter it just
+                        // like any other authenticated inbound packet (#3999).
+                        crate::transport::TRANSPORT_METRICS
+                            .record_packet_received(remote_addr, packet.data().len() as u64);
+                        break;
+                    }
+                    Some(None) => {
+                        return Err(TransportError::ConnectionEstablishmentFailure {
+                            cause: "connection closed".into(),
+                        });
+                    }
+                    None => {
+                        return Err(TransportError::ConnectionEstablishmentFailure {
+                            cause: "connection timed out waiting for response".into(),
+                        });
+                    }
                 }
             }
 
@@ -10935,6 +10955,258 @@ pub mod mock_transport {
                 assert_ne!(
                     keys[0], keys[1],
                     "each handshake must get its own inbound key"
+                );
+                Ok(())
+            }
+
+            /// Starts a gateway handshake from the scripted joiner and returns
+            /// once the gateway has sent its ack, before the joiner's ack:
+            /// the gateway is now waiting for it. Returns the gateway's
+            /// connection receiver, its address and the two session keys
+            /// (gateway's inbound, joiner's inbound).
+            async fn gateway_waiting_for_ack(
+                remote: &mut ScriptedRemote,
+                channels: &Channels,
+                vt: VirtualTime,
+            ) -> anyhow::Result<(
+                mpsc::Receiver<PeerConnection<MockSocket, VirtualTime>>,
+                SocketAddr,
+                OutboundConnectionHandler<MockSocket, VirtualTime>,
+                TransportPublicKey,
+                [u8; 16],
+                [u8; 16],
+            )> {
+                let (gw_pub, (gw, gw_conns), gw_addr) = create_mock_peer_internal_vt(
+                    PacketDropPolicy::ReceiveAll,
+                    PacketDelayPolicy::NoDelay,
+                    true,
+                    channels.clone(),
+                    None,
+                    Some(vt),
+                )
+                .await?;
+                let (gw_key, joiner_key) = send_intro(remote, &gw_pub, gw_addr).await;
+                Ok((gw_conns, gw_addr, gw, gw_pub, gw_key, joiner_key))
+            }
+
+            /// Sends a join intro from the scripted joiner and returns once the
+            /// gateway answers it with a success ack: (gateway's inbound key,
+            /// joiner's inbound key).
+            async fn send_intro(
+                remote: &mut ScriptedRemote,
+                gw_pub: &TransportPublicKey,
+                gw_addr: SocketAddr,
+            ) -> ([u8; 16], [u8; 16]) {
+                let (intro, joiner_key) = join_intro(gw_pub);
+                remote.send(gw_addr, &intro);
+                let gw_key = await_ack(remote, joiner_key, WAIT)
+                    .await
+                    .expect("the gateway answers the intro");
+                (gw_key, joiner_key)
+            }
+
+            /// A join intro to the gateway and the joiner key it carries.
+            fn join_intro(gw_pub: &TransportPublicKey) -> (Vec<u8>, [u8; 16]) {
+                let mut joiner_key = [0u8; 16];
+                GlobalRng::fill_bytes(&mut joiner_key);
+                let mut payload = PROTOC_VERSION.to_vec();
+                payload.extend_from_slice(&joiner_key);
+                let intro = PacketData::<_, MAX_PACKET_SIZE>::encrypt_with_pubkey(&payload, gw_pub);
+                (intro.data().to_vec(), joiner_key)
+            }
+
+            /// The gateway's inbound key from its success ack to the intro
+            /// carrying `joiner_key`, or `None` if none arrives within `within`
+            /// (wall-clock).
+            async fn await_ack(
+                remote: &mut ScriptedRemote,
+                joiner_key: [u8; 16],
+                within: Duration,
+            ) -> Option<[u8; 16]> {
+                tokio::time::timeout(within, async {
+                    loop {
+                        if let Some(msg) = open(remote.recv().await, joiner_key) {
+                            let (key, _, _) = ack_ok_parts(&msg.payload)
+                                .expect("the gateway answers with a success ack");
+                            break key;
+                        }
+                    }
+                })
+                .await
+                .ok()
+            }
+
+            fn junk_packet() -> Vec<u8> {
+                let mut junk = vec![0u8; 64];
+                GlobalRng::fill_bytes(&mut junk);
+                junk[0] = crate::transport::crypto::PACKET_TYPE_SYMMETRIC;
+                junk
+            }
+
+            /// A packet from the joiner's address that does not decrypt under
+            /// the gateway's inbound key, arriving before the real ack, is
+            /// dropped; the gateway keeps waiting and the handshake completes.
+            #[tokio::test]
+            async fn gateway_ack_wait_skips_an_undecryptable_packet() -> anyhow::Result<()> {
+                let vt = VirtualTime::new();
+                let channels: Channels = Arc::new(crate::util::compact_dashmap());
+                let mut remote = ScriptedRemote::new(&channels);
+                let (mut gw_conns, gw_addr, _gw, _gw_pub, gw_key, joiner_key) =
+                    gateway_waiting_for_ack(&mut remote, &channels, vt.clone()).await?;
+
+                remote.send(gw_addr, &junk_packet());
+                let mut other_key = [0u8; 16];
+                GlobalRng::fill_bytes(&mut other_key);
+                let wrong_key_ack =
+                    SymmetricMessage::ack_ok(&cipher(other_key), joiner_key, gw_addr)?;
+                remote.send(gw_addr, wrong_key_ack.data());
+
+                let ack = SymmetricMessage::ack_ok(&cipher(gw_key), joiner_key, gw_addr)?;
+                remote.send(gw_addr, ack.data());
+                let conn = tokio::time::timeout(WAIT, gw_conns.recv())
+                    .await
+                    .expect("the handshake completes after the stray packets")
+                    .expect("the gateway hands over the connection");
+                assert_eq!(conn.remote_addr(), remote.addr);
+                assert_eq!(
+                    crate::transport::TRANSPORT_METRICS
+                        .handshake_unauthenticated_dropped_from(remote.addr),
+                    2,
+                    "both stray packets are counted, the real ack is not"
+                );
+                Ok(())
+            }
+
+            /// Stray packets do not extend the wait: the handshake still ends
+            /// at the original 5 s deadline. One stray packet per virtual
+            /// second until the deadline, each counted before the clock moves,
+            /// so nothing is queued when the deadline fires and the timeout is
+            /// the only ready arm. The proof the handshake ended is that the
+            /// gateway answers a fresh intro from the same address: while the
+            /// first handshake waits, intros from it are ignored as duplicates.
+            /// The first attempt's ack, sent after that, completes nothing.
+            /// Catches a fail-fast on the first stray packet (no drops are
+            /// counted), a deadline restarted per packet, and a deadline of
+            /// more than 5.5 s: the first handshake still waits at 5.5 s, so
+            /// the fresh intro is ignored.
+            #[tokio::test]
+            async fn gateway_ack_wait_deadline_is_not_extended_by_stray_packets()
+            -> anyhow::Result<()> {
+                let vt = VirtualTime::new();
+                let channels: Channels = Arc::new(crate::util::compact_dashmap());
+                let mut remote = ScriptedRemote::new(&channels);
+                let (mut gw_conns, gw_addr, _gw, gw_pub, gw_key, joiner_key) =
+                    gateway_waiting_for_ack(&mut remote, &channels, vt.clone()).await?;
+
+                for i in 0..5usize {
+                    remote.send(gw_addr, &junk_packet());
+                    wait_for_drops(remote.addr, i + 1).await;
+                    vt.advance(Duration::from_secs(1));
+                }
+                // t = 5 s, the original deadline, reached with nothing queued.
+                // Move just past it, then show the first handshake has ended:
+                // a deadline of more than 5.5 s fails here.
+                vt.advance(Duration::from_millis(500));
+                // The gateway's handshake task sees its deadline only when it
+                // is next polled, so an intro can still find it pending and be
+                // ignored as a duplicate. Resend it until it is answered; a
+                // handshake still waiting (a deadline that strays had
+                // extended) answers none of them.
+                // The same intro each time, so an ack that arrives after its
+                // try still carries the key the next try waits for.
+                let (intro, new_joiner_key) = join_intro(&gw_pub);
+                let mut answered = false;
+                for _ in 0..50 {
+                    remote.send(gw_addr, &intro);
+                    if await_ack(&mut remote, new_joiner_key, Duration::from_millis(100))
+                        .await
+                        .is_some()
+                    {
+                        answered = true;
+                        break;
+                    }
+                }
+                assert!(
+                    answered,
+                    "the first handshake must end at its 5 s deadline, freeing the address"
+                );
+
+                let late_ack = SymmetricMessage::ack_ok(&cipher(gw_key), joiner_key, gw_addr)?;
+                remote.send(gw_addr, late_ack.data());
+                // The new handshake drops it: it is not under the new key.
+                wait_for_drops(remote.addr, 6).await;
+                assert!(
+                    gw_conns.try_recv().is_err(),
+                    "the first attempt's ack must complete nothing after its deadline"
+                );
+                assert_eq!(
+                    crate::transport::TRANSPORT_METRICS
+                        .handshake_unauthenticated_dropped_from(remote.addr),
+                    6,
+                    "five strays while waiting, then the late ack in the new handshake"
+                );
+                Ok(())
+            }
+
+            /// Stray packets, then a valid ack at 4 s of virtual time: the
+            /// handshake completes. Catches a deadline shortened to 4 s or less:
+            /// one more stray at 4 s must be counted, and after counting it the
+            /// wait loops straight back to its deadline in the same poll, so a
+            /// deadline already passed ends the handshake before the ack.
+            #[tokio::test]
+            async fn gateway_ack_wait_completes_before_the_deadline() -> anyhow::Result<()> {
+                let vt = VirtualTime::new();
+                let channels: Channels = Arc::new(crate::util::compact_dashmap());
+                let mut remote = ScriptedRemote::new(&channels);
+                let (mut gw_conns, gw_addr, _gw, _gw_pub, gw_key, joiner_key) =
+                    gateway_waiting_for_ack(&mut remote, &channels, vt.clone()).await?;
+
+                for i in 0..3usize {
+                    remote.send(gw_addr, &junk_packet());
+                    wait_for_drops(remote.addr, i + 1).await;
+                }
+                vt.advance(Duration::from_secs(4));
+                remote.send(gw_addr, &junk_packet());
+                wait_for_drops(remote.addr, 4).await;
+                let ack = SymmetricMessage::ack_ok(&cipher(gw_key), joiner_key, gw_addr)?;
+                remote.send(gw_addr, ack.data());
+                let conn = tokio::time::timeout(WAIT, gw_conns.recv())
+                    .await
+                    .expect("the handshake completes before the deadline")
+                    .expect("the gateway hands over the connection");
+                assert_eq!(conn.remote_addr(), remote.addr);
+                Ok(())
+            }
+
+            /// Stray packets filling the handshake channel to capacity minus
+            /// one (99, then the valid ack) do not fail the handshake, and
+            /// every stray packet is counted. A stray past the capacity is
+            /// dropped by the listener before this wait sees it, as is any
+            /// other packet that finds the channel full.
+            #[tokio::test]
+            async fn gateway_ack_wait_tolerates_many_stray_packets() -> anyhow::Result<()> {
+                // The strays and the ack are all queued before the gateway reads
+                // any, so STRAYS + 1 must fit the handshake channel.
+                const STRAYS: usize = GATEWAY_HANDSHAKE_CHANNEL_CAPACITY - 1;
+                let vt = VirtualTime::new();
+                let channels: Channels = Arc::new(crate::util::compact_dashmap());
+                let mut remote = ScriptedRemote::new(&channels);
+                let (mut gw_conns, gw_addr, _gw, _gw_pub, gw_key, joiner_key) =
+                    gateway_waiting_for_ack(&mut remote, &channels, vt.clone()).await?;
+                for _ in 0..STRAYS {
+                    remote.send(gw_addr, &junk_packet());
+                }
+                let ack = SymmetricMessage::ack_ok(&cipher(gw_key), joiner_key, gw_addr)?;
+                remote.send(gw_addr, ack.data());
+                let conn = tokio::time::timeout(WAIT, gw_conns.recv())
+                    .await
+                    .expect("the handshake completes after the stray packets")
+                    .expect("the gateway hands over the connection");
+                assert_eq!(conn.remote_addr(), remote.addr);
+                assert_eq!(
+                    crate::transport::TRANSPORT_METRICS
+                        .handshake_unauthenticated_dropped_from(remote.addr),
+                    STRAYS
                 );
                 Ok(())
             }
