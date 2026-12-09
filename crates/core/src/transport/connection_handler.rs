@@ -207,7 +207,7 @@ const RATE_LIMIT_CLEANUP_INTERVAL: Duration = Duration::from_secs(60);
 /// Bounds on the work and state a gateway spends on legacy-UDP intros from
 /// senders it has not authenticated.
 ///
-/// Per-sender counts are keyed by [`ip_group`], not by `IP:port`: IPv4
+/// Per-sender counts are keyed by [`intro_group`], not by `IP:port`: IPv4
 /// senders share one count per address, IPv6 senders one per /64.
 ///
 /// Smallest intro a released node sends: packet type (1), ephemeral X25519
@@ -2283,9 +2283,9 @@ enum TrySendNatTraversalOutcome {
 struct ConnectionStateManager<S, T: TimeSource> {
     states: BTreeMap<SocketAddr, ConnectionState<S, T>>,
     last_asym_attempt: HashMap<SocketAddr, u64>,
-    /// Gateway intro decrypts per [`ip_group`], for demotion. Bounded by
+    /// Gateway intro decrypts per [`intro_group`], for demotion. Bounded by
     /// [`GW_MAX_TRACKED_INTRO_GROUPS`].
-    intro_counts: lru::LruCache<IpAddr, IntroCount>,
+    intro_counts: lru::LruCache<IntroGroup, IntroCount>,
     /// Pending gateway handshakes in admission order (`seq` to address), so
     /// the oldest can be evicted. Every `GatewayHandshake` state has an entry
     /// here; an entry whose state has gone is skipped and removed when met.
@@ -2294,7 +2294,7 @@ struct ConnectionStateManager<S, T: TimeSource> {
     time_source: T,
 }
 
-/// Intro decrypts counted for one [`ip_group`] in the window starting at
+/// Intro decrypts counted for one [`intro_group`] in the window starting at
 /// `window_start_nanos`, and when the group last took a decrypt token from
 /// the lower half of the bucket while demoted.
 struct IntroCount {
@@ -2405,12 +2405,29 @@ fn intro_is_compatible(plain: &[u8]) -> bool {
 
 /// The unit a sender is limited as: the IP, or the /64 for IPv6, with
 /// IPv4-mapped IPv6 addresses treated as the IPv4 address they carry.
-fn ip_group(ip: IpAddr) -> IpAddr {
-    match ip.to_canonical() {
-        IpAddr::V4(v4) => IpAddr::V4(v4),
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+enum IntroGroup {
+    Ip(IpAddr),
+    /// Test builds only: a loopback or unspecified sender, counted per socket
+    /// address, since a simulation or local test network runs every node on
+    /// one such address and one shared group would hold every joiner to half
+    /// of each restart-ramp window. A release counts it as one group, like any
+    /// other address (the same rule as `quic::native::punch::Destination`).
+    #[cfg(any(test, feature = "testing"))]
+    Exact(SocketAddr),
+}
+
+fn intro_group(addr: SocketAddr) -> IntroGroup {
+    let ip = addr.ip().to_canonical();
+    #[cfg(any(test, feature = "testing"))]
+    if ip.is_loopback() || ip.is_unspecified() {
+        return IntroGroup::Exact(SocketAddr::new(ip, addr.port()));
+    }
+    match ip {
+        IpAddr::V4(v4) => IntroGroup::Ip(IpAddr::V4(v4)),
         IpAddr::V6(v6) => {
             let masked = u128::from(v6) & !(u64::MAX as u128);
-            IpAddr::V6(masked.into())
+            IntroGroup::Ip(IpAddr::V6(masked.into()))
         }
     }
 }
@@ -2552,12 +2569,10 @@ impl<S, T: TimeSource> ConnectionStateManager<S, T> {
     /// decrypts in the current window. Read-only; see [`Self::charge_intro`].
     fn intro_demoted(&self, addr: &SocketAddr) -> bool {
         let now = self.time_source.now_nanos();
-        self.intro_counts
-            .peek(&ip_group(addr.ip()))
-            .is_some_and(|c| {
-                now.saturating_sub(c.window_start_nanos) < GW_INTRO_COUNT_WINDOW.as_nanos() as u64
-                    && c.count >= GW_INTRO_DEMOTE_AFTER
-            })
+        self.intro_counts.peek(&intro_group(*addr)).is_some_and(|c| {
+            now.saturating_sub(c.window_start_nanos) < GW_INTRO_COUNT_WINDOW.as_nanos() as u64
+                && c.count >= GW_INTRO_DEMOTE_AFTER
+        })
     }
 
     /// Count one decrypt against the sender's group. The table holds at most
@@ -2568,7 +2583,7 @@ impl<S, T: TimeSource> ConnectionStateManager<S, T> {
         let window = GW_INTRO_COUNT_WINDOW.as_nanos() as u64;
         let count = self
             .intro_counts
-            .get_or_insert_mut(ip_group(addr.ip()), || IntroCount {
+            .get_or_insert_mut(intro_group(addr), || IntroCount {
                 window_start_nanos: now,
                 count: 0,
                 last_low_token_nanos: None,
@@ -2588,7 +2603,7 @@ impl<S, T: TimeSource> ConnectionStateManager<S, T> {
     fn demoted_token_due(&self, addr: &SocketAddr) -> bool {
         let now = self.time_source.now_nanos();
         self.intro_counts
-            .peek(&ip_group(addr.ip()))
+            .peek(&intro_group(*addr))
             .and_then(|c| c.last_low_token_nanos)
             .is_none_or(|last| {
                 now.saturating_sub(last) >= GW_DEMOTED_LOW_TOKEN_INTERVAL.as_nanos() as u64
@@ -2598,7 +2613,7 @@ impl<S, T: TimeSource> ConnectionStateManager<S, T> {
     /// Record that a demoted group took a token from the lower half.
     fn spend_demoted_token(&mut self, addr: SocketAddr) {
         let now = self.time_source.now_nanos();
-        if let Some(count) = self.intro_counts.peek_mut(&ip_group(addr.ip())) {
+        if let Some(count) = self.intro_counts.peek_mut(&intro_group(addr)) {
             count.last_low_token_nanos = Some(now);
         }
     }
@@ -2607,7 +2622,7 @@ impl<S, T: TimeSource> ConnectionStateManager<S, T> {
     /// at `window_start`.
     fn ramp_slots_used(&self, addr: &SocketAddr, window_start: u64) -> u64 {
         self.intro_counts
-            .peek(&ip_group(addr.ip()))
+            .peek(&intro_group(*addr))
             .filter(|c| c.ramp_window_start == window_start)
             .map_or(0, |c| c.ramp_slots)
     }
@@ -2616,7 +2631,7 @@ impl<S, T: TimeSource> ConnectionStateManager<S, T> {
     /// `window_start`. The group was charged for this intro's decrypt, so
     /// its entry exists.
     fn take_ramp_slot(&mut self, addr: SocketAddr, window_start: u64) {
-        if let Some(count) = self.intro_counts.peek_mut(&ip_group(addr.ip())) {
+        if let Some(count) = self.intro_counts.peek_mut(&intro_group(addr)) {
             if count.ramp_window_start != window_start {
                 count.ramp_window_start = window_start;
                 count.ramp_slots = 0;
@@ -3081,7 +3096,7 @@ impl<S, T: TimeSource> ConnectionStateManager<S, T> {
             now.saturating_sub(*last_attempt_nanos) < ASYM_DECRYPTION_RATE_LIMIT.as_nanos() as u64
         });
         let count_window = GW_INTRO_COUNT_WINDOW.as_nanos() as u64;
-        let expired: Vec<IpAddr> = self
+        let expired: Vec<IntroGroup> = self
             .intro_counts
             .iter()
             .filter(|(_, c)| now.saturating_sub(c.window_start_nanos) >= count_window)

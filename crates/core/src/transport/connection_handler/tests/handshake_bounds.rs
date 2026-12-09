@@ -95,6 +95,28 @@ fn demotion_groups_ipv6_by_64_prefix() {
     );
 }
 
+/// Test builds only: a simulation runs every node on one loopback address, so
+/// loopback senders are grouped per socket address there (as the punch budget
+/// does); otherwise the whole simulation is one group held to half of each
+/// restart-ramp window. Release builds group loopback like any other address.
+#[test]
+fn test_builds_group_loopback_senders_per_socket_address() {
+    let (mut m, _time) = manager();
+    for _ in 0..GW_INTRO_DEMOTE_AFTER {
+        m.charge_intro(addr("[::1]:1000"));
+        m.charge_intro(addr("127.0.0.1:1000"));
+    }
+    assert!(m.intro_demoted(&addr("[::1]:1000")));
+    assert!(m.intro_demoted(&addr("127.0.0.1:1000")));
+    assert!(!m.intro_demoted(&addr("[::1]:1001")));
+    assert!(!m.intro_demoted(&addr("127.0.0.1:1001")));
+    assert_eq!(
+        intro_group(addr("[::ffff:127.0.0.1]:1000")),
+        intro_group(addr("127.0.0.1:1000")),
+        "a mapped loopback address is the IPv4 loopback it carries"
+    );
+}
+
 /// The count table cannot grow past its limit however many groups are
 /// charged; at the limit the least recently charged group is forgotten, and
 /// a new group is always recorded.
@@ -111,10 +133,10 @@ fn intro_count_table_is_bounded_and_forgets_the_least_recent() {
     let newcomer = addr("203.0.113.9:1000");
     m.charge_intro(newcomer);
     assert_eq!(m.intro_counts.len(), GW_MAX_TRACKED_INTRO_GROUPS);
-    assert!(m.intro_counts.contains(&newcomer.ip()));
-    assert!(m.intro_counts.contains(&v4(base, 0).ip()));
+    assert!(m.intro_counts.contains(&intro_group(newcomer)));
+    assert!(m.intro_counts.contains(&intro_group(v4(base, 0))));
     assert!(
-        !m.intro_counts.contains(&v4(base + 1, 0).ip()),
+        !m.intro_counts.contains(&intro_group(v4(base + 1, 0))),
         "the least recently charged group is the one forgotten"
     );
 }
