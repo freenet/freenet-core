@@ -651,7 +651,7 @@ NAT traversal:
   1. Send multiple intro packets — `NAT_TRAVERSAL_MAX_ATTEMPTS` (40 in release builds, 10 under `cfg(test)`) at a ~250 ms cadence (200 ms receive wait + 50 ms `INITIAL_INTERVAL`), capped by a 3 s `overall_deadline` (so ~12 attempts at production settings)
   2. Use exponential backoff: 50ms → 300ms → 1s → 5s
   3. First relay observes external address (ObservedAddress msg)
-  4. Gateway intros from unknown addresses: a global decrypt bucket (400/s, burst 100) before any X25519 decrypt; a group (IPv4 address, IPv6 /64) that has caused 32 decrypts in 10 s is demoted, never refused (upper half of the bucket, plus one token per second below it); during the restart ramp each group takes at most half of each window; at most 1024 pending handshakes, evicting the oldest at the limit
+  4. Gateway intros from unknown addresses: a global decrypt bucket (400/s, burst 100) before any X25519 decrypt; a group (IPv4 address, IPv6 /64) that has caused 32 decrypts in 10 s is demoted (it takes a token only from the upper half of the bucket, plus one per second below it; demotion never stops a group entirely); during the restart ramp an intro arriving once the window's slots are taken is refused before decrypt, and each group takes at most half of each window, so a group can be refused for the rest of a window; at most 1024 pending handshakes, evicting the oldest at the limit. An intro from an address recently refused for its version takes the same path, after a 1/s per-IP:port limit
   5. Gateway ramp-up: 5/s for 30s, 20/s for 2min, unlimited after (per path; native admission has its own ramp, see "WHEN admitting native joiners")
      (prevents thundering herd after gateway restart)
 

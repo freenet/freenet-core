@@ -125,7 +125,6 @@ ledbat-min-ssthresh = 524288  # 500KB
 
 **What's Implemented:**
 - Aggressive packet sending (10 attempts over 3 seconds for NAT hole-punching)
-- Expected inbound tracking for NAT traversal
 - Exponential backoff (50ms → 5s)
 - Gateway intro decrypt bounds (global bucket, demotion, pending limit)
 

@@ -221,23 +221,21 @@ const GW_MIN_INTRO_LEN: usize = crate::transport::crypto::PACKET_TYPE_SIZE
     + 16;
 /// Intro decrypts per second, across all senders. Every intro that reaches
 /// the X25519 operation takes a token first, whether or not it decrypts, so
-/// this bounds the listener's asymmetric work: one decrypt costs about 90 us
-/// of CPU, so 400/s is about 4% of one core. The bucket has no key, so no
+/// this bounds the listener's asymmetric work. The bucket has no key, so no
 /// sender's share depends on whose address it is. It also bounds how fast
 /// handshakes can be admitted, which is what makes evicting the oldest pending
 /// handshake safe (see [`GW_MAX_PENDING_HANDSHAKES`]).
 const GW_INTRO_DECRYPTS_PER_SEC: u64 = 400;
-/// Most decrypt tokens the bucket holds. Spending all of them at once stalls
-/// the listener for about 9 ms.
+/// Most decrypt tokens the bucket holds.
 const GW_INTRO_DECRYPT_BURST: u64 = 100;
 /// Decrypts one group may cause per [`GW_INTRO_COUNT_WINDOW`] before it is
 /// demoted. Every decrypt counts, whether it succeeded or not; retransmitted
 /// copies of a pending handshake's intro are dropped before the decrypt and
-/// do not. A demoted group is never refused outright: it may take a decrypt
+/// do not. Demotion never stops a group entirely: it may take a decrypt
 /// token while the bucket is at least half full and, below that, one every
 /// [`GW_DEMOTED_LOW_TOKEN_INTERVAL`]. Demotion does not touch the restart
 /// ramp, where every group, demoted or not, takes at most half of each
-/// window.
+/// window, so the ramp can refuse a group for the rest of a window.
 const GW_INTRO_DEMOTE_AFTER: u32 = 32;
 /// A demoted group may still take one token from the lower half of the
 /// bucket this often, so it competes like any other sender for at least one
@@ -2423,8 +2421,8 @@ impl<S, T: TimeSource> ConnectionStateManager<S, T> {
     /// with [`Self::evict_gateway_handshake`].
     fn gateway_admission(&mut self) -> GatewayAdmission {
         if self.gateway_pending() >= GW_MAX_PENDING_HANDSHAKES {
-            if let Some(victim) = self.oldest_gateway_handshake() {
-                return GatewayAdmission::EvictOldest(victim);
+            if let Some(oldest) = self.oldest_gateway_handshake() {
+                return GatewayAdmission::EvictOldest(oldest);
             }
         }
         GatewayAdmission::Admit
@@ -3502,14 +3500,14 @@ impl<S: Socket, T: TimeSource> UdpPacketsListener<S, T> {
                                 // the session is up, is passed to the session for the
                                 // next second instead of restarting it.
                                 self.connections.record_asym_attempt(remote_addr);
-                                if let GatewayAdmission::EvictOldest(victim) = admission {
+                                if let GatewayAdmission::EvictOldest(oldest) = admission {
                                     self.count_gw_intro(GwIntroEvent::Eviction);
                                     tracing::debug!(
                                         peer_addr = %remote_addr,
-                                        evicted = %victim,
+                                        evicted = %oldest,
                                         "Evicting the oldest pending gateway handshake to admit a new one"
                                     );
-                                    self.connections.evict_gateway_handshake(&victim);
+                                    self.connections.evict_gateway_handshake(&oldest);
                                 }
                                 let (gw_ongoing_connection, packets_sender) = self.gateway_connection(intro, remote_addr, inbound_key_bytes);
                                 let task = GlobalExecutor::spawn(gw_ongoing_connection

@@ -173,10 +173,14 @@ Alice                                                Bob
 **Bounds on Asymmetric Operations (gateway intros):**
 - A global decrypt bucket, 400 per second with a burst of 100, before any X25519 decrypt
 - A sender group (IPv4 address, IPv6 /64) that caused 32 decrypts in 10 s is demoted: it may use the upper half of the bucket, and one token per second below it
-- During the restart ramp each sender group takes at most half of each window (at least one slot), demoted or not
+- During the restart ramp an intro arriving once the window's slots are taken is refused before decrypt, and each sender group takes at most half of each window (at least one slot), demoted or not; a group can therefore be refused for the rest of a window
 - At most 1024 pending handshakes; at the limit the oldest is evicted
-- Restart intros on an established session: at most one decrypt per second per IP:port
+- Restart intros on an established session, and intros from an address recently refused for its version: at most one per second per IP:port, then the bounds above
 - Expired entries cleaned up every 60 seconds
+
+**Limits of these bounds:**
+- Grouping is by source address. Intros whose source addresses are not the sender's own get no grouping; for them only the global decrypt bucket and the pending-handshake limit apply.
+- With the bucket at 400 handshakes per second, a pending handshake is evicted only after about (1024 - 100) / 400 = 2.3 s of newer ones. That is a best case under saturation, not a guarantee: a joiner whose handshake takes longer to complete can be evicted and has to retry.
 
 **Purpose:** X25519 operations are more expensive than symmetric crypto, so rate limiting prevents attackers from overwhelming the node with handshake attempts.
 
@@ -307,7 +311,7 @@ Alice                                                Bob
 
 **Metrics to Monitor:**
 - Failed decryption rate (indicates tampering or key mismatch)
-- Intro packet rate per IP (DoS detection)
+- Gateway intro refusals by cause (`gw_intro_bucket_drops`, `gw_intro_demotion_denials`, `gw_ramp_window_full_refusals`, `gw_ramp_group_share_refusals`) and pending-handshake evictions (`gw_handshake_evictions`)
 - Connection rejections due to version mismatch
 - Unexpected disconnections (may indicate MITM attempts)
 

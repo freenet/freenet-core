@@ -474,9 +474,9 @@ fn gateway_listener_applies_the_bounds_in_order() {
         "if gateway_restart {",
         "self.connections.remove_established(&remote_addr);",
         "self.connections.record_asym_attempt(remote_addr);",
-        "if let GatewayAdmission::EvictOldest(victim) = admission {",
+        "if let GatewayAdmission::EvictOldest(oldest) = admission {",
         "self.count_gw_intro(GwIntroEvent::Eviction);",
-        "self.connections.evict_gateway_handshake(&victim);",
+        "self.connections.evict_gateway_handshake(&oldest);",
         "let (gw_ongoing_connection, packets_sender) = self.gateway_connection(intro, remote_addr, inbound_key_bytes);",
         "let Some(seq) = self.connections.start_gateway_handshake(remote_addr, packets_sender, Some(task.abort_handle())) else {",
     ];
@@ -1523,8 +1523,9 @@ mod listener {
 
     /// Each refusal is counted once, where it is decided: during the restart
     /// ramp (5 per second) seven intros from seven groups at once give two
-    /// window-full refusals before decrypt; past the ramp, a demoted sender below the half-full
-    /// mark takes its one token for the second and is denied the next.
+    /// window-full refusals before decrypt; past the ramp, a demoted sender
+    /// below the half-full mark takes its one token for the second and is
+    /// denied the next.
     #[tokio::test]
     async fn refusals_are_counted_where_they_are_decided() {
         let mut gw = Gw::start().await;
