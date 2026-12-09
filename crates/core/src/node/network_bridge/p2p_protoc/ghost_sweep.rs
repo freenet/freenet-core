@@ -8,9 +8,13 @@
 //! can outlive any amount of traffic to it. This is the reverse of the zombie
 //! sweep (`zombie_sweep`), which collects a transport with no ring entry.
 //!
-//! Every ghost is removed by [`P2pConnManager::remove_ghost`], which runs the
-//! same cleanup as a disconnect (`Ring::prune_connection`, orphaned
-//! transactions, the unready broadcast, the peer's state). Two callers:
+//! Every ghost is removed by [`P2pConnManager::remove_ghost`] (periodic sweep
+//! or failed UDP dial, through `Ring::prune_connection`) or
+//! [`P2pConnManager::replace_ring_entry_at`] (arriving transport replacement,
+//! through `Ring::prune_replaced_ghost` so the arriving transport's transient
+//! slot, dashboard entry, and per-address wire byte totals are preserved),
+//! running disconnect cleanup (inline orphaned-transaction wake, unready
+//! broadcast, and peer-state cleanup). Two non-replacement callers:
 //!
 //! - the periodic sweep ([`P2pConnManager::sweep_ghost_ring_entries`]), on
 //!   the event loop's stats tick: it removes an entry seen as a ghost with
@@ -21,14 +25,17 @@
 //! A connection about to be promoted at an address the ring already holds
 //! replaces that entry first ([`P2pConnManager::replace_ring_entry_at`], in
 //! `handle_successful_connection` and `promote_existing_connection`, before the
-//! cap check). The arriving
-//! transport is the only one at the address, so the entry there has no
-//! transport of its own. Under another key it is a ghost and goes through the
-//! full prune (cause [`GhostCause::Replaced`]) before the cap check, which
-//! then runs unexempted. Under the arriving key it is the same peer coming
-//! back: the promotion is a net-zero relocation, as `add_connection` treats
-//! it, so the cap check does not count it. The outbound
-//! pre-flight check does not count an address whose ring entry has no
+//! cap check). The arriving transport is the only one at the address, so the
+//! entry there has no transport of its own. Under another key it is a ghost
+//! and goes through `Ring::prune_replaced_ghost` (cause
+//! [`GhostCause::Replaced`]) before the cap check, which then runs unexempted;
+//! its `became_unready` broadcast is deferred across promotion so a net-zero
+//! replacement at `min_ready_connections` does not flap readiness, and the old
+//! key's neighbour state is kept if that key is bound to an open transport
+//! elsewhere awaiting promotion (`KeyBound`). Under the arriving key it is the
+//! same peer coming back: the promotion is a net-zero relocation, as
+//! `add_connection` treats it, so the cap check does not count it. The
+//! outbound pre-flight check does not count an address whose ring entry has no
 //! transport: a dial there can only be promoted through that replacement, so
 //! it adds no slot.
 //!
@@ -442,7 +449,7 @@ impl P2pConnManager {
             .map(|first| now.saturating_duration_since(first).as_secs());
         self.ghost_sweep.forget(addr);
         let became_unready = self
-            .prune_ghost(Some(state), addr, key, cause, observed_secs)
+            .prune_ghost(state, addr, key, cause, observed_secs)
             .await;
         if became_unready {
             self.handle_broadcast_ready_state(false).await;
@@ -457,7 +464,7 @@ impl P2pConnManager {
     /// failure, deferred across promotion for replacement).
     async fn prune_ghost(
         &mut self,
-        state: Option<&mut EventListenerState>,
+        state: &mut EventListenerState,
         addr: SocketAddr,
         key: TransportPublicKey,
         cause: GhostCause,
@@ -482,19 +489,13 @@ impl P2pConnManager {
                 .await
         };
         let orphaned = prune_result.orphaned_transactions.len();
-        if let Some(state) = state {
-            // Orphan inline on the event-loop task rather than round-tripping
-            // through `notifications_sender`, so a late `TransactionOrphaned`
-            // cannot wake a transaction reused on the arriving connection
-            // before the notification queue drains (#6686).
-            let tracker = &self.bridge.op_manager.ring.live_tx_tracker;
-            for tx in prune_result.orphaned_transactions {
-                orphan_transaction(state, tracker, tx, addr);
-            }
-        } else {
-            self.bridge
-                .handle_orphaned_transactions(prune_result.orphaned_transactions, addr)
-                .await;
+        // Orphan inline on the event-loop task rather than round-tripping
+        // through `notifications_sender`, so a late `TransactionOrphaned`
+        // cannot wake a transaction reused on the arriving connection before
+        // the notification queue drains (#6686).
+        let tracker = &self.bridge.op_manager.ring.live_tx_tracker;
+        for tx in prune_result.orphaned_transactions {
+            orphan_transaction(state, tracker, tx, addr);
         }
         // On replacement, the ghost at `addr` must go because the arriving peer
         // owns `addr`, even if `key` is bound to an open transport elsewhere
@@ -561,14 +562,17 @@ impl P2pConnManager {
     /// A connection under `arriving` at `addr` is about to be promoted into
     /// the ring, and its transport is the only one at `addr`. If the ring
     /// holds an entry at exactly `addr` under another key, that entry is a
-    /// ghost of a peer that is not here any more: remove it through the full
-    /// prune ([`GhostCause::Replaced`]), whatever would block the sweep (the
-    /// address now belongs to the arriving peer), so the cap check that
-    /// follows counts the ring as it will be. Every transaction tracked at
-    /// `addr` is orphaned, including any that waited for the arriving
-    /// connection: the tracker cannot tell them apart, and an orphaned
-    /// driver retries, so orphaning too many is safe where keeping the
-    /// ghost's would not be.
+    /// ghost of a peer that is not here any more: remove it through
+    /// `Ring::prune_replaced_ghost` ([`GhostCause::Replaced`]), preserving the
+    /// arriving transport's transient slot, dashboard entry, and byte counters
+    /// and keeping the old key's neighbour state if that key is bound to an
+    /// open transport elsewhere (`KeyBound`). Removal ignores sweep blockers
+    /// because the address now belongs to the arriving peer, so the cap check
+    /// that follows counts the ring as it will be. Every transaction tracked at
+    /// `addr` is orphaned inline on the event loop, including any that waited
+    /// for the arriving connection: the tracker cannot tell them apart, and an
+    /// orphaned driver retries, so orphaning too many is safe where keeping
+    /// the ghost's would not be.
     ///
     /// Reports whether the entry at `addr` is under `arriving` (left in place
     /// for relocation) and whether removing a different-key ghost dropped the
@@ -576,7 +580,7 @@ impl P2pConnManager {
     /// known).
     pub(super) async fn replace_ring_entry_at(
         &mut self,
-        state: Option<&mut EventListenerState>,
+        state: &mut EventListenerState,
         addr: SocketAddr,
         arriving: &TransportPublicKey,
     ) -> ReplaceRingEntryOutcome {

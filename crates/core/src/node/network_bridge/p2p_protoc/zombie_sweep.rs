@@ -1003,6 +1003,7 @@ impl P2pConnManager {
         &mut self,
         handshake_cmd_sender: &HandshakeCommandSender,
         state: &mut ZombieSweepState,
+        ev_state: &mut EventListenerState,
         stats_tick: bool,
     ) {
         let started = Instant::now();
@@ -1041,7 +1042,7 @@ impl P2pConnManager {
                     }
                 }
             }
-            self.drop_zombie_connection(*addr, handshake_cmd_sender)
+            self.drop_zombie_connection(*addr, handshake_cmd_sender, ev_state)
                 .await;
         }
         state.record_plan(
@@ -1997,6 +1998,7 @@ mod tests {
                     remote_version: None,
                     native: false,
                     frame_seen: true,
+                    promoted: false,
                     _peer_stats: None,
                 },
             );
@@ -2068,6 +2070,7 @@ mod tests {
             remote_version: None,
             native: false,
             frame_seen: true,
+            promoted: false,
             _peer_stats: None,
         }
     }
@@ -2350,7 +2353,7 @@ mod tests {
             "the stats tick must sweep only when slice_due(now, true) allows it"
         );
         assert!(
-            squash(tick_guard).contains("&mutzombie_sweep_state,true)"),
+            squash(tick_guard).contains("&mutzombie_sweep_state,&mutstate,true)"),
             "the tick slice must be recorded as a tick slice"
         );
         assert_eq!(
@@ -2366,7 +2369,7 @@ mod tests {
             "a due backlog slice must run the sweep"
         );
         assert!(
-            squash(backlog_body).contains("&mutzombie_sweep_state,false)"),
+            squash(backlog_body).contains("&mutzombie_sweep_state,&mutstate,false)"),
             "the backlog slice must be recorded as a backlog slice"
         );
         assert_eq!(
@@ -3083,6 +3086,7 @@ mod tests {
                 remote_version: None,
                 native: false,
                 frame_seen: true,
+                promoted: false,
                 _peer_stats: None,
             },
         );
