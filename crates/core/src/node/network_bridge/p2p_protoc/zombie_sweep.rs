@@ -701,10 +701,16 @@ pub(super) fn plan_sweep(
                 .link_use
                 .last_connect_request()
                 .map(|at| now.saturating_duration_since(at));
+            // Only a transport that was itself promoted into the ring is
+            // exempt as `in_ring`: an unpromoted transport sitting over a
+            // pre-existing ghost must remain zombie-collectible so `ghost_sweep`
+            // and `zombie_sweep` cannot mutually block each other (#6686).
+            let in_ring = entry.promoted && connection_manager.is_in_ring(*addr);
+            let has_pending = in_ring || connection_manager.has_fresh_pending_reservation(*addr);
             let verdict = zombie_verdict(
                 TransportActivity { age, idle },
-                connection_manager.is_in_ring(*addr),
-                connection_manager.has_connection_or_pending(*addr),
+                in_ring,
+                has_pending,
                 is_gateway,
                 transient_ttl,
             );

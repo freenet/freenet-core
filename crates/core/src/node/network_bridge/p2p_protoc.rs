@@ -3077,14 +3077,11 @@ impl P2pConnManager {
                             NodeEvent::DropStaleGatewayLink { addr, done } => {
                                 // Checked here, not only by the sender: the
                                 // gateway may have become a ring connection
-                                // while this event was queued (#5858).
-                                if ctx
-                                    .bridge
-                                    .op_manager
-                                    .ring
-                                    .connection_manager
-                                    .is_in_ring(addr)
-                                {
+                                // while this event was queued (#5858). Check
+                                // per-connection promotion so a pre-existing
+                                // ghost at `addr` does not spare an unpromoted
+                                // stale gateway link (#6686).
+                                if ctx.is_in_ring_for_this_conn(addr) {
                                     tracing::debug!(
                                         peer_addr = %addr,
                                         "Stale gateway link is now a ring connection - keeping it"

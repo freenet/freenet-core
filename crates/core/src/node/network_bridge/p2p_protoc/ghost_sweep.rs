@@ -400,11 +400,7 @@ impl P2pConnManager {
             .op_manager
             .ring
             .connection_manager
-            .get_connections_by_location()
-            .values()
-            .flatten()
-            .find(|conn| conn.location.socket_addr() == Some(addr))
-            .map(|conn| conn.location.pub_key().clone())
+            .ring_key_at(addr)
     }
 
     /// Whether `key` is currently bound to an open transport at an address

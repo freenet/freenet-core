@@ -723,7 +723,10 @@ at the dispatch site. Do NOT treat as an error.
 ### WHEN awaiting a reply on `pending_op_results[tx]` (#4313)
 
 When a connection is pruned, `handle_orphaned_transactions` wakes each
-parked driver. The PUT originator-loopback relay also emits
+parked driver (ghost removals in `p2p_protoc/ghost_sweep.rs` call
+`orphan_transaction` inline on the event-loop task with the same waiter
+semantics so no late `TransactionOrphaned` can wake a reused transaction).
+The PUT originator-loopback relay also emits
 `TransactionOrphaned` for a payload stream the transport dropped (`Dropped`, #6592),
 with the connection usually still up, so `PeerDisconnected` does not prove
 the connection is gone. The cause travels **through the waiter channel itself**:

@@ -4194,6 +4194,17 @@ impl ConnectionManager {
             .any(|conns| conns.iter().any(|c| c.location.socket_addr() == Some(addr)))
     }
 
+    /// The public key recorded on the established ring entry at exactly `addr`,
+    /// if one exists. No location or /24 fallback, and does not clone the map.
+    pub(crate) fn ring_key_at(&self, addr: SocketAddr) -> Option<TransportPublicKey> {
+        let connections = self.connections_by_location.read();
+        connections
+            .values()
+            .flatten()
+            .find(|c| c.location.socket_addr() == Some(addr))
+            .map(|c| c.location.pub_key().clone())
+    }
+
     pub fn has_connection_or_pending(&self, addr: SocketAddr) -> bool {
         // Drop the location_for_peer read-lock before acquiring connections_by_location
         // to avoid holding two read-locks across the dependent lookup (clippy:
