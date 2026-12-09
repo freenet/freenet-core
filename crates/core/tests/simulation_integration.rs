@@ -30202,23 +30202,25 @@ fn run_ghost_sim(
     })
 }
 
-/// #6666: a ring entry with no transport injected into a running network is
-/// removed, and the network ends with the same connection
+/// #6666 / #6686 (item 7): a ring entry with no transport injected into a
+/// running network is removed, and the network ends with the same connection
 /// counts as a clean run of the same seed. The clean run removes nothing, so
-/// the sweep does not touch healthy entries. On this seed traffic routed to
-/// the ghost dials it and the dial fails, so it is removed on the failed
-/// dial (the sweep's own path is covered by the `connection_lifecycle` unit
-/// tests). A control run injects the same
-/// entry marked preseeded (so the sweep keeps it), to tell an effect of the
-/// entry's presence from one of its removal.
+/// the sweep does not touch healthy entries. Either traffic routed to the ghost
+/// triggers a failed dial (`after_dial_failed`) or the periodic sweep reaps it
+/// (`by_sweep`), depending on seed and routing, so this test checks the
+/// seed-independent removal invariant (`total() == 1`, zero `on_replace` and
+/// zero `same_key_relocated`); [`test_ghost_ring_entry_is_reaped_by_sweep_in_a_running_network`]
+/// pins the periodic sweep path (`by_sweep == 1`) specifically. A control run
+/// injects the same entry marked preseeded (so the sweep keeps it), to tell an
+/// effect of the entry's presence from one of its removal.
 #[test_log::test]
 fn test_ghost_ring_entry_is_reaped_in_a_running_network() {
     let started = std::time::Instant::now();
     let (clean_counts, _, clean_removed) = run_ghost_sim(GhostRun::Clean);
     assert_eq!(
-        clean_removed.total(),
-        0,
-        "a clean run removes no ring entry"
+        clean_removed,
+        freenet::dev_tool::GhostRemovalTotals::default(),
+        "a clean run removes or relocates no ring entry"
     );
     let (clean_counts2, _, _) = run_ghost_sim(GhostRun::Clean);
     assert_eq!(
@@ -30228,12 +30230,17 @@ fn test_ghost_ring_entry_is_reaped_in_a_running_network() {
     let (counts, held, removed) = run_ghost_sim(GhostRun::Ghost);
     assert!(!held, "the injected ghost is removed");
     assert_eq!(
-        removed,
-        freenet::dev_tool::GhostRemovalTotals {
-            after_dial_failed: 1,
-            ..Default::default()
-        },
-        "exactly the injected ghost is removed, after a UDP dial to it failed"
+        removed.total(),
+        1,
+        "exactly the injected ghost is removed (by failed dial or by sweep): {removed:?}"
+    );
+    assert_eq!(
+        removed.on_replace, 0,
+        "nothing connected at the ghost's address, so it must not be removed on replace: {removed:?}"
+    );
+    assert_eq!(
+        removed.same_key_relocated, 0,
+        "nothing connected at the ghost's address, so no same-key relocation may occur: {removed:?}"
     );
     assert_eq!(
         counts, clean_counts,
@@ -30241,10 +30248,198 @@ fn test_ghost_ring_entry_is_reaped_in_a_running_network() {
     );
     let (blocked_counts, blocked_held, blocked_removed) = run_ghost_sim(GhostRun::BlockedGhost);
     assert!(blocked_held, "control: the preseeded entry is kept");
-    assert_eq!(blocked_removed.total(), 0, "control: nothing removed");
+    assert_eq!(
+        blocked_removed,
+        freenet::dev_tool::GhostRemovalTotals::default(),
+        "control: nothing removed or relocated"
+    );
     eprintln!(
         "ghost sim: clean {clean_counts:?}, ghost {counts:?}, blocked ghost {blocked_counts:?}, \
-         wall {:?}",
+         removed {removed:?}, wall {:?}",
+        started.elapsed()
+    );
+}
+
+/// One run for [`test_ghost_ring_entry_is_reaped_by_sweep_in_a_running_network`]:
+/// two gateways (`gw0` and `gw1`, each `min = 0, max = 1`) and one regular node
+/// (`node-2`, `min = 0, max = 2`), with `gw1` permanently partitioned from
+/// `gw0` and `node-2`. `node-2` connects only to `gw0` and reaches a quiet
+/// steady state (`low_usage_cap = 0`, no connection acquisition and no routed
+/// traffic to the ghost). Periodic gateway version probes toward the
+/// unconnected `gw1` wake `node-2`'s event loop so the 30 s stats tick runs
+/// `sweep_ghost_ring_entries` twice (`>= GHOST_CONFIRM_AFTER`). Returns final
+/// connection counts, whether the ghost is still present 15 s after injection
+/// (before two-sweep confirmation), whether it is still present 195 s after
+/// injection, and the ghost removal totals counted on this thread.
+fn run_ghost_sweep_sim(
+    run: GhostRun,
+) -> (
+    BTreeMap<String, usize>,
+    bool,
+    bool,
+    freenet::dev_tool::GhostRemovalTotals,
+) {
+    use freenet::dev_tool::NodeLabel;
+    use freenet::simulation::{FaultConfig, Partition};
+    const SEED: u64 = 0x6686_0602_0001;
+    let ghost: SocketAddr = "10.66.66.67:6667".parse().unwrap();
+    setup_deterministic_state(SEED);
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .start_paused(true)
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let mut sim = SimNetwork::new("ghost-ring-entry-sweep", 2, 1, 7, 3, 2, 1, SEED).await;
+        let gw0 = NodeLabel::gateway("ghost-ring-entry-sweep", 0);
+        let gw1 = NodeLabel::gateway("ghost-ring-entry-sweep", 1);
+        let node = NodeLabel::node("ghost-ring-entry-sweep", 2);
+        sim.with_node_connection_limits(&gw0, 0, 1);
+        sim.with_node_connection_limits(&gw1, 0, 1);
+        sim.with_node_connection_limits(&node, 0, 2);
+        sim.with_gateway_version_probe_interval(Duration::from_secs(10));
+        let all_addrs = sim.all_node_addresses();
+        let gw0_addr = all_addrs[&gw0];
+        let gw1_addr = all_addrs[&gw1];
+        let node_addr = all_addrs[&node];
+        sim.with_fault_injection(
+            FaultConfig::builder()
+                .partition(
+                    Partition::new(
+                        [gw1_addr].into_iter().collect(),
+                        [gw0_addr, node_addr].into_iter().collect(),
+                    )
+                    .permanent(0),
+                )
+                .build(),
+        );
+        let time = sim.virtual_time().clone();
+        let driver = tokio::spawn(async move {
+            let start = tokio::time::Instant::now();
+            loop {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+                time.advance_to(start.elapsed().as_nanos() as u64);
+            }
+        });
+        let _handles = sim
+            .start_with_rand_gen::<rand::rngs::SmallRng>(SEED, 0, 0)
+            .await;
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        assert_eq!(
+            sim.connection_count(&gw0),
+            Some(1),
+            "premise: gw0 is connected to node-2"
+        );
+        assert_eq!(
+            sim.connection_count(&gw1),
+            Some(0),
+            "premise: partitioned gw1 stays unconnected"
+        );
+        assert_eq!(
+            sim.connection_count(&node),
+            Some(1),
+            "premise: node-2 is connected only to gw0 before ghost injection"
+        );
+        let removed_before = freenet::dev_tool::ghost_ring_entries_removed_this_thread();
+        if run != GhostRun::Clean {
+            assert!(
+                sim.add_ring_entry_without_transport(&node, ghost),
+                "premise: the ghost is in node-2's ring"
+            );
+        }
+        if run == GhostRun::BlockedGhost {
+            assert!(
+                sim.mark_ring_entry_preseeded(&node, ghost),
+                "premise: marked preseeded"
+            );
+        }
+        // Strictly before two 30 s stats-tick sweeps can confirm the ghost.
+        tokio::time::sleep(Duration::from_secs(15)).await;
+        let held_early = sim.ring_holds(&node, ghost);
+        // Well past two 30 s stats ticks (>= GHOST_CONFIRM_AFTER = 30 s).
+        tokio::time::sleep(Duration::from_secs(180)).await;
+        let counts = sim
+            .all_node_addresses()
+            .keys()
+            .filter_map(|label| Some((format!("{label:?}"), sim.connection_count(label)?)))
+            .collect();
+        let held = sim.ring_holds(&node, ghost);
+        let after = freenet::dev_tool::ghost_ring_entries_removed_this_thread();
+        let removed = freenet::dev_tool::GhostRemovalTotals {
+            by_sweep: after.by_sweep - removed_before.by_sweep,
+            after_dial_failed: after.after_dial_failed - removed_before.after_dial_failed,
+            on_replace: after.on_replace - removed_before.on_replace,
+            same_key_relocated: after.same_key_relocated - removed_before.same_key_relocated,
+        };
+        driver.abort();
+        (counts, held_early, held, removed)
+    })
+}
+
+/// #6686 (item 6): end-to-end simulation of the periodic ghost sweep path.
+///
+/// Injects a ghost ring entry into a quiet, connected network (`gw0` +
+/// `node-2`, plus a partitioned `gw1` that periodic version probes target to
+/// wake `node-2`'s event loop) where no traffic routes to the ghost. Verifies
+/// that the entry remains present 15 s after injection (before
+/// `GHOST_CONFIRM_AFTER = 30 s`), is then removed specifically by the periodic
+/// sweep (`by_sweep == 1`, `after_dial_failed == 0`, `on_replace == 0`,
+/// `same_key_relocated == 0`), and leaves the live connection intact. A
+/// preseeded control confirms the sweep respects `GhostBlocker::Preseeded`.
+#[test_log::test]
+fn test_ghost_ring_entry_is_reaped_by_sweep_in_a_running_network() {
+    let started = std::time::Instant::now();
+    let (clean_counts, clean_held_early, clean_held, clean_removed) =
+        run_ghost_sweep_sim(GhostRun::Clean);
+    assert!(!clean_held_early && !clean_held);
+    assert_eq!(
+        clean_removed,
+        freenet::dev_tool::GhostRemovalTotals::default(),
+        "a clean run removes or relocates no ring entry"
+    );
+    let (clean_counts2, _, _, _) = run_ghost_sweep_sim(GhostRun::Clean);
+    assert_eq!(
+        clean_counts, clean_counts2,
+        "premise: a clean run is reproducible"
+    );
+
+    let (counts, held_early, held, removed) = run_ghost_sweep_sim(GhostRun::Ghost);
+    assert!(
+        held_early,
+        "premise: ghost is still present 15 s after injection (before two-sweep confirmation)"
+    );
+    assert!(!held, "the periodic sweep removes the injected ghost");
+    assert_eq!(
+        removed,
+        freenet::dev_tool::GhostRemovalTotals {
+            by_sweep: 1,
+            ..Default::default()
+        },
+        "the injected ghost must be removed specifically by the periodic sweep, not a failed dial"
+    );
+    assert_eq!(
+        counts, clean_counts,
+        "live connection counts match the clean run after sweep removal"
+    );
+
+    let (blocked_counts, blocked_held_early, blocked_held, blocked_removed) =
+        run_ghost_sweep_sim(GhostRun::BlockedGhost);
+    assert!(
+        blocked_held_early,
+        "control: preseeded entry is present early"
+    );
+    assert!(
+        blocked_held,
+        "control: preseeded entry is kept across sweeps"
+    );
+    assert_eq!(
+        blocked_removed,
+        freenet::dev_tool::GhostRemovalTotals::default(),
+        "control: preseeded entry is not removed or relocated"
+    );
+    eprintln!(
+        "ghost sweep sim: clean {clean_counts:?}, ghost {counts:?}, blocked ghost {blocked_counts:?}, \
+         removed {removed:?}, wall {:?}",
         started.elapsed()
     );
 }
