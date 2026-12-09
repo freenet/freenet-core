@@ -2279,7 +2279,7 @@ impl<S: super::Socket, T: TimeSource> PeerConnection<S, T> {
                             if self.received_tracker.take_first_cap_hit() {
                                 tracing::info!(
                                     peer_addr = %self.remote_conn.remote_addr,
-                                    "received packet tracker reached its cap; evicting oldest entries"
+                                    "received packet tracker reached its cap (expected under sustained load); evicting oldest entries"
                                 );
                             }
                             r

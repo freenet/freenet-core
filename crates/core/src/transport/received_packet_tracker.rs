@@ -18,10 +18,12 @@ const RETAIN_TIME: Duration = Duration::from_secs(60);
 /// 57,344 ids cover 6 s up to ~9,500 pkt/s, about 9x the ~1,000 pkt/s of
 /// default FixedRate pacing (~10 Mbps of ~1.2 KB packets). A sustained
 /// transfer at default pacing fills the 60 s window past the cap (~60,000
-/// ids), so a busy connection can hit it; eviction is then harmless because
-/// the remaining window is still far above the retransmit horizon. Faster
-/// congestion controllers (BBR, LEDBAT on a fast link) shorten the window
-/// further, towards that horizon.
+/// ids), so a busy connection can hit it; the remaining window is then still
+/// far above the retransmit horizon. In general the window is
+/// `57,344 / rate` and the horizon `12 x RTO`, so a fast sender with a large
+/// RTO (BBR startup, LEDBAT on a fast link) can have a window shorter than
+/// its own horizon. A retransmission that late needs many consecutive lost
+/// receipts, and is then processed once more (see below).
 ///
 /// Why 57,344: hashbrown allows 7/8 load, so 131,072 buckets hold 114,688
 /// items. Under constant evict-and-insert, tombstones force a rehash, and a
@@ -32,14 +34,17 @@ const RETAIN_TIME: Duration = Duration::from_secs(60);
 /// Memory: 24 bytes per `VecDeque` entry (`PacketId` + `Instant`, padded) at
 /// 65,536 slots = 1.5 MiB, plus 131,072 map buckets x ~25 bytes (24 + 1
 /// control byte) = ~3.1 MiB: about 4.6 MiB per connection at the cap.
-/// `cleanup` returns the space once the tracker drains.
+/// `cleanup` returns the space as entries expire; it also runs on the
+/// connection's periodic timeout check, so an idle connection drains too.
 ///
 /// At the cap the OLDEST entries are evicted rather than new ids refused, so
 /// receipts for new packets are never lost. The cost is a shorter duplicate
 /// window: a retransmission of an evicted id is processed once more, exactly
 /// as a repeat arriving after `RETAIN_TIME` already was. Stream fragments are
-/// idempotent in reassembly (`streaming_buffer::insert`) and the receipt is
-/// queued again, as for any duplicate.
+/// idempotent in reassembly (`streaming_buffer::insert`) and Upgrade control
+/// messages are ignored by the upgrade machine when repeated; a
+/// `ShortMessage` is dispatched again. The receipt is queued again, as for
+/// any duplicate.
 pub(super) const MAX_TRACKED_PACKETS: usize = 57_344;
 
 /// Evictions between repeats of the cap log line, per tracker.
@@ -120,6 +125,9 @@ impl<T: TimeSource> ReceivedPacketTracker<T> {
     /// Evict the oldest entries until there is room for one more id.
     /// O(1) per evicted id, no allocation.
     fn evict_over_cap(&mut self) {
+        // The caller checks the map's length and this loop the deque's; they
+        // are one count because every insert and removal touches both.
+        debug_assert_eq!(self.packet_id_time.len(), self.time_by_packet_id.len());
         while self.packet_id_time.len() >= MAX_TRACKED_PACKETS {
             let Some((old_id, _)) = self.packet_id_time.pop_front() else {
                 break;
@@ -211,10 +219,17 @@ impl<T: TimeSource> ReceivedPacketTracker<T> {
 
 impl<T: TimeSource> ReceivedPacketTracker<T> {
     /// Shrink both structures when they hold at most a quarter of their
-    /// capacity, to twice the live length (hysteresis against churn).
+    /// capacity, to twice the live length (hysteresis against churn),
+    /// rounded up to a power of two. `VecDeque` grows by doubling from the
+    /// capacity it holds, so only a power of two refills to the same
+    /// 65,536 slots a never-shrunk tracker has at the cap; 20,000 would
+    /// refill to 80,000 (`refill_after_partial_shrink_stays_within_bound`).
     fn shrink_if_sparse(&mut self) {
         let len = self.packet_id_time.len();
-        let target = len.saturating_mul(2).max(SHRINK_MIN_CAPACITY);
+        let target = len
+            .saturating_mul(2)
+            .max(SHRINK_MIN_CAPACITY)
+            .next_power_of_two();
         if self.packet_id_time.capacity() > SHRINK_MIN_CAPACITY
             && len <= self.packet_id_time.capacity() / 4
         {
@@ -433,6 +448,7 @@ pub(in crate::transport) mod tests {
             }
         }
         assert_eq!(tracker.dedup_len(), MAX_TRACKED_PACKETS);
+        assert_eq!(tracker.cap_evictions, (total - MAX_TRACKED_PACKETS) as u64);
         assert_consistent(&tracker);
     }
 
@@ -600,6 +616,57 @@ pub(in crate::transport) mod tests {
             "deque grew to {}",
             tracker.packet_id_time.capacity()
         );
+    }
+
+    /// A partial drain shrinks the deque; refilling to the cap must not then
+    /// grow it past the size a never-shrunk tracker reaches. `VecDeque`
+    /// grows by doubling from whatever capacity it holds, so a shrink to a
+    /// capacity that is not a power of two (20,000 here) refills to 80,000
+    /// slots, and the worst case is about 114,686.
+    #[test]
+    fn refill_after_partial_shrink_stays_within_bound() {
+        let mut tracker = mock_received_packet_tracker();
+        let live = 10_000;
+        let mut next: PacketId = 0;
+        for (count, step) in [(MAX_TRACKED_PACKETS - live, 30), (live, 0)] {
+            for _ in 0..count {
+                drop(tracker.report_received_packet(next));
+                next += 1;
+                if next % 10 == 0 {
+                    drop(tracker.get_receipts());
+                }
+            }
+            tracker.time_source.advance_time(Duration::from_secs(step));
+        }
+        // Expire the first group only: `live` entries remain, below
+        // capacity/4, so both structures shrink.
+        tracker
+            .time_source
+            .advance_time(RETAIN_TIME - Duration::from_secs(30) + Duration::from_secs(1));
+        tracker.cleanup();
+        assert_eq!(tracker.dedup_len(), live);
+        assert!(tracker.packet_id_time.capacity() < MAX_TRACKED_PACKETS);
+
+        // Refill to the cap and churn there.
+        for _ in 0..(2 * MAX_TRACKED_PACKETS) {
+            drop(tracker.report_received_packet(next));
+            next += 1;
+            if next % 10 == 0 {
+                drop(tracker.get_receipts());
+            }
+        }
+        assert_eq!(tracker.dedup_len(), MAX_TRACKED_PACKETS);
+        assert!(
+            tracker.packet_id_time.capacity() <= MAX_TRACKED_PACKETS.next_power_of_two(),
+            "deque grew to {} after a shrink and refill",
+            tracker.packet_id_time.capacity()
+        );
+        assert!(
+            tracker.time_by_packet_id.capacity() <= 114_688,
+            "map grew to {} items of capacity after a shrink and refill",
+            tracker.time_by_packet_id.capacity()
+        );
+        assert_consistent(&tracker);
     }
 
     /// The first cap hit is reported to the caller exactly once.

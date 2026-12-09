@@ -735,8 +735,15 @@ tracks for retransmission:
     one loops forever between two peers.
   → ShortMessage / StreamFragment / Upgrade: acked within
     ACK_CHECK_INTERVAL (100 ms), and RE-ACKED when a duplicate arrives (a
-    duplicate means our receipt was lost). A duplicate is never delivered
-    (or, for Upgrade, processed) twice.
+    duplicate means our receipt was lost). A duplicate inside the dedup
+    window is never delivered (or, for Upgrade, processed) twice. The window
+    is RETAIN_TIME (60 s) and at most MAX_TRACKED_PACKETS ids per connection
+    (received_packet_tracker.rs); at that count the OLDEST ids are evicted,
+    so a busy connection's window is shorter than 60 s. A repeat past the
+    window is processed again: stream fragments and Upgrade are idempotent,
+    a ShortMessage is dispatched again. DO NOT refuse new ids at the cap
+    instead: their receipts would be lost and the sender would retransmit
+    them to the end of its budget.
   → NoOp: acked only for a remote below UNTRACKED_ACK_NOOP_MIN_VERSION
     or of unknown version (old releases track their ack-only NoOps).
     From a remote at/above the floor it is fire-and-forget.
@@ -1916,7 +1923,8 @@ quinn's endpoint-to-connection datagram queue, send-side packet records and
 the buffers behind sent data, allocators other than jemalloc, CRYPTO-frame
 reassembly (`crypto_buffer_size` 16 KiB, charged in the fixed charge). Some quinn terms depend on
 traffic rate and time rather than configuration, as the UDP transport's
-dedup window and sent-packet tracker do, so the per-path ceiling (memory
+sent-packet tracker does (its dedup window is capped by count,
+`MAX_TRACKED_PACKETS`, but its size still depends on rate below the cap), so the per-path ceiling (memory
 gate M2, #5940) cannot be the sum of these measurements alone. The node
 aggregate sums this memory as the fixed charge and floor grant per connection
 at the QUIC connection cap, plus the buffer budget (above). Shadow paths carry no data, so
