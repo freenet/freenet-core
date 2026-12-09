@@ -417,13 +417,10 @@ pub(crate) trait OutboundConnector: Send + Sync {
     /// overlaps with registering an expected inbound connection.
     ///
     /// There are two stages. The returned future hands the attempt to the
-    /// transport, which may mean waiting for room in the UDP listener's
-    /// bounded queue. The [`PendingConnection`] it yields resolves when the
-    /// handshake completes or fails. The node's connect timeout covers only
-    /// the second stage; the enqueue stage is deliberately left unbounded to
-    /// match the behaviour before this trait existed. That is a known gap: a
-    /// stalled listener with a full queue makes the connect wait forever
-    /// (#5947).
+    /// transport, waiting up to the transport's bounded enqueue timeout for
+    /// room in the UDP listener's queue. The [`PendingConnection`] it yields
+    /// resolves when the handshake completes or fails. Both stages are covered
+    /// by the node's outbound connect timeout (#5947).
     fn connect(
         &self,
         remote_public_key: TransportPublicKey,

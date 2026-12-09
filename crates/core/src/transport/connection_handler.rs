@@ -1292,6 +1292,13 @@ async fn next_of_two<U, N>(
     }
 }
 
+/// Maximum time `OutboundConnectionHandler` waits for room in the UDP
+/// listener's bounded `send_queue` (`mpsc::channel(100)`) before failing a
+/// connect attempt (#5947). Long enough to ride out a brief connect burst when
+/// the listener is healthy, short enough that neither the handshake driver nor
+/// direct callers can hang forever if the listener stalls.
+const CONNECT_ENQUEUE_TIMEOUT: Duration = Duration::from_secs(2);
+
 /// Requests a new outbound connection to a remote peer.
 pub struct OutboundConnectionHandler<S = UdpSocket, TS: TimeSource = RealTime> {
     send_queue: mpsc::Sender<(SocketAddr, ConnectionEvent<S, TS>)>,
@@ -1328,6 +1335,55 @@ impl<S, TS: TimeSource> Clone for OutboundConnectionHandler<S, TS> {
 }
 
 impl<S, TS: TimeSource> OutboundConnectionHandler<S, TS> {
+    /// Reserve a slot in the listener's bounded `send_queue` within
+    /// [`CONNECT_ENQUEUE_TIMEOUT`], register `remote_addr`'s IP as an expected
+    /// handshake source, and enqueue `ConnectionStart`.
+    ///
+    /// Reserving before updating `expected_non_gateway` keeps both failure and
+    /// external cancellation (e.g. the handshake driver's outer timeout) clean:
+    /// `mpsc::Sender::reserve` is cancel-safe, and an attempt that never gets a
+    /// slot never inserts a stale IP.
+    async fn enqueue_connection_start(
+        &self,
+        remote_public_key: TransportPublicKey,
+        remote_addr: SocketAddr,
+        origin: NatAttemptOrigin,
+    ) -> Result<oneshot::Receiver<Result<RemoteConnection<S, TS>, TransportError>>, TransportError>
+    {
+        let permit =
+            match tokio::time::timeout(CONNECT_ENQUEUE_TIMEOUT, self.send_queue.reserve()).await {
+                Ok(Ok(permit)) => permit,
+                Ok(Err(_)) => return Err(TransportError::ChannelClosed),
+                Err(_) => {
+                    tracing::warn!(
+                        peer_addr = %remote_addr,
+                        timeout_secs = CONNECT_ENQUEUE_TIMEOUT.as_secs(),
+                        "Outbound connection send queue full; failing connect attempt"
+                    );
+                    return Err(TransportError::ConnectionEstablishmentFailure {
+                        cause: "transport connection queue full".into(),
+                    });
+                }
+            };
+        if self.expected_non_gateway.insert(remote_addr.ip()) {
+            tracing::debug!(
+                peer_addr = %remote_addr,
+                direction = "outbound",
+                "Awaiting outbound handshake response from remote IP"
+            );
+        }
+        let (open_connection, recv_connection) = oneshot::channel();
+        permit.send((
+            remote_addr,
+            ConnectionEvent::ConnectionStart {
+                remote_public_key,
+                open_connection,
+                origin,
+            },
+        ));
+        Ok(recv_connection)
+    }
+
     /// Whether this transport can use QUIC: `Disabled` with
     /// `transport-quic` off (no endpoint is built), else whether its
     /// endpoint is alive. e5 reads it before upgrading a connection.
@@ -1687,30 +1743,14 @@ impl<S: Socket> OutboundConnectionHandler<S> {
         origin: NatAttemptOrigin,
     ) -> Pin<Box<dyn Future<Output = Result<PeerConnection<S>, TransportError>> + Send>> {
         let upgrade_site = self.upgrade_site.clone();
-        if self.expected_non_gateway.insert(remote_addr.ip()) {
-            tracing::debug!(
-                peer_addr = %remote_addr,
-                direction = "outbound",
-                "Awaiting outbound handshake response from remote IP"
-            );
-        }
         let dialled_key = remote_public_key.clone();
-        let (open_connection, recv_connection) = oneshot::channel();
-        if self
-            .send_queue
-            .send((
-                remote_addr,
-                ConnectionEvent::ConnectionStart {
-                    remote_public_key,
-                    open_connection,
-                    origin,
-                },
-            ))
+        let recv_connection = match self
+            .enqueue_connection_start(remote_public_key, remote_addr, origin)
             .await
-            .is_err()
         {
-            return async { Err(TransportError::ChannelClosed) }.boxed();
-        }
+            Ok(recv) => recv,
+            Err(err) => return async move { Err(err) }.boxed(),
+        };
         recv_connection
             .map(move |res| match res {
                 Ok(Ok(remote_conn)) => Ok(PeerConnection::new(remote_conn)
@@ -1994,30 +2034,18 @@ impl<S: Socket> OutboundConnectionHandler<S, crate::simulation::VirtualTime> {
                 > + Send,
         >,
     > {
-        if self.expected_non_gateway.insert(remote_addr.ip()) {
-            tracing::debug!(
-                peer_addr = %remote_addr,
-                direction = "outbound",
-                "Awaiting outbound handshake response from remote IP"
-            );
-        }
         let dialled_key = remote_public_key.clone();
-        let (open_connection, recv_connection) = oneshot::channel();
-        if self
-            .send_queue
-            .send((
+        let recv_connection = match self
+            .enqueue_connection_start(
+                remote_public_key,
                 remote_addr,
-                ConnectionEvent::ConnectionStart {
-                    remote_public_key,
-                    open_connection,
-                    origin: NatAttemptOrigin::RingPeerNoTransport,
-                },
-            ))
+                NatAttemptOrigin::RingPeerNoTransport,
+            )
             .await
-            .is_err()
         {
-            return async { Err(TransportError::ChannelClosed) }.boxed();
-        }
+            Ok(recv) => recv,
+            Err(err) => return async move { Err(err) }.boxed(),
+        };
         recv_connection
             .map(|res| match res {
                 Ok(Ok(remote_conn)) => {

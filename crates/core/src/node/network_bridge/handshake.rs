@@ -259,10 +259,8 @@ impl Stream for HandshakeHandler {
 /// window is not bound to the registration's key (the address may since
 /// belong to someone else).
 ///
-/// No fixed window covers every honest case: the first stage of a dial
-/// (handing it to the transport) is not bounded (#5947). An inbound
-/// connection that arrives after the window starts without a key, as one
-/// did before matched connections were bound: a later ConnectRequest or
+/// An inbound connection that arrives after the window starts without a key,
+/// as one did before matched connections were bound: a later ConnectRequest or
 /// ConnectPeer names it, or the unpromoted-connection sweep removes it.
 pub(crate) const EXPECTED_INBOUND_WINDOW: Duration = Duration::from_secs(100);
 
@@ -581,9 +579,8 @@ fn spawn_outbound(
     });
 }
 
-/// How long the handshake stage of an outbound connect may take. It does not
-/// cover handing the attempt to the transport, as before (see
-/// [`OutboundConnector`]); that unbounded stage is #5947.
+/// How long an outbound UDP connect may take across both stages (handing the
+/// attempt to the transport and completing the handshake; #5947).
 const OUTBOUND_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The longest a native gateway join may run: the native setup's own window
@@ -754,15 +751,24 @@ async fn connect_outbound(
                     }
                 }
                 joined => {
-                    let connect_future = outbound.connect(peer.pub_key.clone(), addr, origin).await;
                     // After a native attempt the fallback shares the join's
-                    // budget (`GATEWAY_JOIN_BUDGET`).
+                    // budget (`GATEWAY_JOIN_BUDGET`). Cover both stages of
+                    // `OutboundConnector::connect` (queueing the attempt on the
+                    // transport and completing the handshake) under the same
+                    // deadline (#5947).
                     let connect_within = match joined {
                         Some(_) => OUTBOUND_CONNECT_TIMEOUT
                             .min(GATEWAY_JOIN_BUDGET.saturating_sub(started.elapsed())),
                         None => OUTBOUND_CONNECT_TIMEOUT,
                     };
-                    let result = match tokio::time::timeout(connect_within, connect_future).await {
+                    let result = match tokio::time::timeout(connect_within, async {
+                        outbound
+                            .connect(peer.pub_key.clone(), addr, origin)
+                            .await
+                            .await
+                    })
+                    .await
+                    {
                         Ok(res) => res.map_err(|err| err.into()),
                         Err(_) => Err(ConnectionError::Timeout),
                     };
@@ -1578,21 +1584,104 @@ mod tests {
         assert!(!run.ready);
     }
 
-    /// Pins CURRENT behaviour, not a requirement: the timeout covers only the
-    /// handshake stage, so an attempt that waits longer than the timeout to
-    /// be queued still connects. That leaves a stalled listener able to hang
-    /// the connect forever; when #5947 bounds the enqueue stage, change this
-    /// test to assert the bound.
+    /// Both stages of an outbound connect (enqueueing on the transport and
+    /// completing the handshake) are covered by `OUTBOUND_CONNECT_TIMEOUT`:
+    /// an attempt stalled in the enqueue stage fails as `Timeout` at 10 s
+    /// rather than waiting forever (#5947).
     #[tokio::test(start_paused = true)]
-    async fn outbound_connect_enqueue_stage_is_not_yet_under_the_timeout() {
+    async fn outbound_connect_enqueue_stage_is_bounded_by_the_timeout() {
         let run = run_connect(Duration::from_secs(15), Handshake::Succeeds).await;
+        let Event::OutboundFailed { error, .. } = run.event else {
+            panic!("expected OutboundFailed, got {:?}", run.event);
+        };
+        assert!(matches!(error, ConnectionError::Timeout), "{error:?}");
+        assert_eq!(run.elapsed, OUTBOUND_CONNECT_TIMEOUT);
+        assert!(!run.ready);
+    }
+
+    /// Enqueue time and handshake time share a single `OUTBOUND_CONNECT_TIMEOUT`
+    /// budget (not two separate 10 s windows).
+    #[tokio::test(start_paused = true)]
+    async fn outbound_connect_shares_one_timeout_across_enqueue_and_handshake() {
+        let timed_out = run_connect(Duration::from_secs(4), Handshake::Hangs).await;
+        let Event::OutboundFailed { error, .. } = timed_out.event else {
+            panic!("expected OutboundFailed, got {:?}", timed_out.event);
+        };
+        assert!(matches!(error, ConnectionError::Timeout), "{error:?}");
+        assert_eq!(timed_out.elapsed, OUTBOUND_CONNECT_TIMEOUT);
+        assert!(!timed_out.ready);
+
+        // When enqueue finishes inside the budget and the handshake completes
+        // immediately after, the connect still succeeds.
+        let succeeded = run_connect(Duration::from_secs(4), Handshake::Succeeds).await;
         assert!(
-            matches!(run.event, Event::OutboundEstablished { .. }),
+            matches!(succeeded.event, Event::OutboundEstablished { .. }),
             "{:?}",
-            run.event
+            succeeded.event
         );
-        assert_eq!(run.elapsed, Duration::from_secs(15));
-        assert!(run.ready);
+        assert_eq!(succeeded.elapsed, Duration::from_secs(4));
+        assert!(succeeded.ready);
+    }
+
+    /// A `Command::Connect` driven through `run_driver` emits `OutboundFailed`
+    /// even when the connector's enqueue stage never resolves, so the event
+    /// loop's pending-connect bookkeeping is always released (#5947).
+    #[tokio::test(start_paused = true)]
+    async fn driver_emits_outbound_failed_when_enqueue_stage_hangs() {
+        let (_conn_tx, conn_rx) = mpsc::channel(4);
+        let (cmd_tx, cmd_rx) = mpsc::channel(4);
+        let (event_tx, mut event_rx) = mpsc::channel(4);
+        let driver = GlobalExecutor::spawn(run_driver(
+            Box::new(ChannelAcceptor(conn_rx)),
+            Arc::new(ScriptedConnector {
+                enqueue: Duration::from_secs(3600),
+                handshake: Handshake::Succeeds,
+                origins: Default::default(),
+                native_dials: Default::default(),
+            }),
+            cmd_rx,
+            event_tx,
+            None,
+            Arc::new(crate::util::time_source::InstantTimeSrc::new()),
+            None,
+        ));
+
+        let peer = make_peer(4202);
+        let transaction = Transaction::new::<ConnectMsg>();
+        let start = tokio::time::Instant::now();
+        cmd_tx
+            .send(Command::Connect {
+                peer: peer.clone(),
+                transaction,
+                transient: false,
+                origin: RUN_ORIGIN,
+                transport: crate::operations::connect::native::DialTransport::Udp,
+                gateway_join: false,
+            })
+            .await
+            .unwrap();
+
+        let event = tokio::time::timeout(Duration::from_secs(30), event_rx.recv())
+            .await
+            .expect("driver must emit OutboundFailed instead of hanging")
+            .expect("driver event channel open");
+        let elapsed = start.elapsed();
+        let Event::OutboundFailed {
+            transaction: got_tx,
+            peer: got_peer,
+            error,
+            ..
+        } = event
+        else {
+            panic!("expected OutboundFailed, got {event:?}");
+        };
+        assert_eq!(got_tx, transaction);
+        assert_eq!(got_peer, peer);
+        assert!(matches!(error, ConnectionError::Timeout), "{error:?}");
+        assert_eq!(elapsed, OUTBOUND_CONNECT_TIMEOUT);
+
+        drop(cmd_tx);
+        driver.await.unwrap();
     }
 
     #[test]
@@ -1904,6 +1993,8 @@ mod tests {
         native_err: crate::transport::NativeSetupOutcome,
         /// How long the native setup takes before it ends.
         native_takes: Duration,
+        /// How long the UDP enqueue stage takes before returning the handshake future.
+        udp_enqueue: Duration,
         udp: Handshake,
         native_dials: parking_lot::Mutex<Vec<crate::transport::NativeDial>>,
         udp_origins: parking_lot::Mutex<Vec<crate::transport::NatAttemptOrigin>>,
@@ -1915,6 +2006,7 @@ mod tests {
                 native_ok,
                 native_err: crate::transport::NativeSetupOutcome::TimedOut,
                 native_takes: Duration::ZERO,
+                udp_enqueue: Duration::ZERO,
                 udp,
                 native_dials: Default::default(),
                 udp_origins: Default::default(),
@@ -1933,8 +2025,9 @@ mod tests {
             Box<dyn std::future::Future<Output = crate::transport::PendingConnection> + Send + '_>,
         > {
             self.udp_origins.lock().push(origin);
-            let udp = self.udp;
+            let (udp_enqueue, udp) = (self.udp_enqueue, self.udp);
             Box::pin(async move {
+                tokio::time::sleep(udp_enqueue).await;
                 let pending: crate::transport::PendingConnection = match udp {
                     Handshake::Succeeds => Box::pin(async move {
                         Ok(Box::new(NullConnection(remote_addr)) as Box<dyn PeerConnectionApi>)
@@ -2237,6 +2330,41 @@ mod tests {
         let event = dial_gateway(&connector, &unmarked, Gateway, Some(&policy)).await;
         assert!(matches!(event, Event::OutboundFailed { .. }));
         assert_eq!(start.elapsed(), OUTBOUND_CONNECT_TIMEOUT);
+    }
+
+    /// Even if the UDP fallback stalls in its enqueue stage after a failed
+    /// native gateway join, the whole join still ends within `GATEWAY_JOIN_BUDGET`
+    /// and does not cool the gateway down (#5947).
+    #[tokio::test(start_paused = true)]
+    async fn a_gateway_fallback_stalled_in_enqueue_ends_within_join_budget() {
+        use crate::operations::connect::native::GatewayJoinPlan;
+        use crate::transport::NatAttemptOrigin::Gateway;
+        let gateway = make_peer(4315);
+        let addr = gateway.socket_addr().unwrap();
+        let (policy, _endpoint) = gateway_policy(&[addr]);
+        let mut connector = GatewayConnector::new(false, Handshake::Succeeds);
+        connector.native_takes = Duration::from_secs(8);
+        connector.udp_enqueue = Duration::from_secs(3600);
+        let start = tokio::time::Instant::now();
+        let event = tokio::time::timeout(
+            Duration::from_secs(30),
+            dial_gateway(&connector, &gateway, Gateway, Some(&policy)),
+        )
+        .await
+        .expect("gateway fallback must not hang on stalled enqueue");
+        assert!(matches!(
+            event,
+            Event::OutboundFailed {
+                error: ConnectionError::Timeout,
+                ..
+            }
+        ));
+        assert_eq!(start.elapsed(), GATEWAY_JOIN_BUDGET);
+        assert_eq!(
+            policy.plan(Gateway, addr, gateway.pub_key()),
+            GatewayJoinPlan::NativeFirst,
+            "stalled fallback must not cool the gateway down"
+        );
     }
 
     /// The budget's margin is against the resend waiter in `p2p_protoc.rs`;
