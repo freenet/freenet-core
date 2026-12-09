@@ -530,15 +530,57 @@ fn cpu_soft_limit_ms(caps: &Caps) -> u64 {
 /// Whether a `SIGABRT` worker's stderr carries a known out-of-memory abort
 /// signature from Rust's allocation error hook, glibc, jemalloc, or mimalloc.
 ///
-/// Under multi-threaded Cranelift compilation, one rayon worker can exhaust
-/// `RLIMIT_DATA` while another thread registers its first TLS destructor via
-/// glibc's `__cxa_thread_atexit_impl`, whose `calloc` fails and aborts with
-/// `Fatal glibc error: failed to register TLS destructor: out of memory`.
+/// Checked per line so an unrelated allocator notice on one line cannot combine
+/// with text on another line. Under multi-threaded Cranelift compilation, one
+/// rayon worker can exhaust `RLIMIT_DATA` while another thread hits a libc or
+/// dynamic-linker OOM (for example glibc's `__cxa_thread_atexit_impl` TLS
+/// destructor `calloc`, which aborts with
+/// `Fatal glibc error: failed to register TLS destructor: out of memory`).
 fn allocation_failure(stderr: &str) -> bool {
-    (stderr.contains("memory allocation of") && stderr.contains("failed"))
-        || stderr.contains("Fatal glibc error: failed to register TLS destructor: out of memory")
-        || (stderr.contains("<jemalloc>: Error") && stderr.contains("out of memory"))
-        || (stderr.contains("mimalloc:") && stderr.contains("out of memory"))
+    stderr.lines().any(line_is_allocation_failure)
+}
+
+fn line_is_allocation_failure(line: &str) -> bool {
+    if line.contains("memory allocation of") && line.contains("failed") {
+        return true;
+    }
+    let lower = line.to_ascii_lowercase();
+    if lower.contains("fatal glibc error:")
+        && (lower.contains("out of memory") || lower.contains("cannot allocate"))
+    {
+        return true;
+    }
+    if line.contains("<jemalloc>:")
+        && (lower.contains("out of memory")
+            || lower.contains("cannot allocate memory")
+            || lower.contains("memory allocation failure"))
+    {
+        return true;
+    }
+    if lower.contains("mimalloc: error:")
+        && (lower.contains("unable to allocate")
+            || lower.contains("unable to reserve virtual memory")
+            || lower.contains("out of memory"))
+    {
+        return true;
+    }
+    false
+}
+
+/// Whether an exit-101 panic came from wasmtime's `PanicOnOom::panic_on_oom`,
+/// which formats `unhandled out-of-memory error: out of memory (failed to allocate N bytes)`.
+fn panic_allocation_failure(stderr: &str) -> bool {
+    stderr.lines().any(|line| {
+        line.contains("unhandled out-of-memory error: out of memory (failed to allocate ")
+    })
+}
+
+/// Whether an exit-127 death came from glibc's dynamic linker failing to
+/// allocate thread-local storage (`_dl_fatal_printf`).
+fn dl_tls_allocation_failure(stderr: &str) -> bool {
+    stderr
+        .lines()
+        .any(|line| line.contains("cannot allocate memory for thread-local data: ABORT"))
 }
 
 /// Turn one run into a verdict (the table in the design, one row per arm).
@@ -580,6 +622,12 @@ pub(crate) fn classify(report: &RunReport, caps: &Caps) -> Verdict {
             }
         }
         End::Signaled(s) if s == libc::SIGABRT && allocation_failure(&report.stderr_tail) => {
+            Verdict::Refused(CompileRefusal::OverMemory)
+        }
+        End::Exited(101) if panic_allocation_failure(&report.stderr_tail) => {
+            Verdict::Refused(CompileRefusal::OverMemory)
+        }
+        End::Exited(127) if dl_tls_allocation_failure(&report.stderr_tail) => {
             Verdict::Refused(CompileRefusal::OverMemory)
         }
         // The worker's own exits for a request it could not read, or an orphan:
@@ -701,9 +749,15 @@ mod tests {
         assert_eq!(classify(&r, &caps()), Verdict::Crashed);
         for oom_stderr in [
             "memory allocation of 4336 bytes failed\n",
+            "memory allocation of memory allocation of 16384 bytes failed\n",
             "Fatal glibc error: failed to register TLS destructor: out of memory\n",
+            "Fatal glibc error: Cannot allocate TLS block\n",
+            "Fatal glibc error: cannot allocate memory for find-object data\n",
+            "<jemalloc>: Cannot allocate memory for MADV_DONTNEED check\n",
+            "<jemalloc>: Memory allocation failure in malloc_stats_print\n",
             "<jemalloc>: Error in calloc(): out of memory\n",
-            "mimalloc: error: out of memory in 'new'\n",
+            "mimalloc: error: unable to allocate memory (65536 bytes)\n",
+            "mimalloc: error: unable to reserve virtual memory for the page map (65536 KiB)\n",
         ] {
             r.stderr_tail = oom_stderr.into();
             assert_eq!(
@@ -712,10 +766,44 @@ mod tests {
                 "expected OverMemory for stderr {oom_stderr:?}"
             );
         }
-        // Non-OOM glibc fatal aborts must still classify as crashes.
-        r.stderr_tail = "Fatal glibc error: rseq registration failed\n".into();
-        assert_eq!(classify(&r, &caps()), Verdict::Crashed);
-        // Other abnormal ends are crashes.
+        // Non-OOM fatal aborts, warnings, bare strings, and cross-line pairs
+        // must still classify as crashes.
+        for non_oom_stderr in [
+            "out of memory\n",
+            "Fatal glibc error: rseq registration failed\n",
+            "Fatal glibc error: cannot get entropy for arc4random\n",
+            "<jemalloc>: Error in pthread_atfork()\n",
+            "<jemalloc>: Error in pthread_atfork()\nout of memory\n",
+            "mimalloc: warning: unable to allocate OS memory\n",
+            "mimalloc: assertion failed: something\n",
+        ] {
+            r.stderr_tail = non_oom_stderr.into();
+            assert_eq!(
+                classify(&r, &caps()),
+                Verdict::Crashed,
+                "expected Crashed for stderr {non_oom_stderr:?}"
+            );
+        }
+        // Wasmtime PanicOnOom (exit 101) and glibc ld.so TLS OOM (exit 127).
+        let mut r101 = report(End::Exited(101));
+        r101.stderr_tail = "thread 'wasm-compile-0' panicked at wasmtime:\nunhandled out-of-memory error: out of memory (failed to allocate 1048576 bytes)\n".into();
+        assert_eq!(
+            classify(&r101, &caps()),
+            Verdict::Refused(CompileRefusal::OverMemory)
+        );
+        r101.stderr_tail = "thread 'main' panicked at foo: ordinary bug\n".into();
+        assert_eq!(classify(&r101, &caps()), Verdict::Crashed);
+
+        let mut r127 = report(End::Exited(127));
+        r127.stderr_tail = "cannot allocate memory for thread-local data: ABORT\n".into();
+        assert_eq!(
+            classify(&r127, &caps()),
+            Verdict::Refused(CompileRefusal::OverMemory)
+        );
+        r127.stderr_tail = "symbol lookup error\n".into();
+        assert_eq!(classify(&r127, &caps()), Verdict::Crashed);
+
+        // Non-SIGABRT abnormal ends carrying Rust OOM text stay Crashed (signal-gated).
         for end in [
             End::Signaled(libc::SIGSEGV),
             End::Signaled(libc::SIGBUS),
@@ -729,6 +817,9 @@ mod tests {
                 Verdict::Crashed,
                 "{end:?}"
             );
+            let mut with_oom = report(end.clone());
+            with_oom.stderr_tail = "memory allocation of 4336 bytes failed\n".into();
+            assert_eq!(classify(&with_oom, &caps()), Verdict::Crashed, "{end:?}");
         }
         // Orphaned worker, or one that could not read the request: not the bytes'.
         assert_eq!(

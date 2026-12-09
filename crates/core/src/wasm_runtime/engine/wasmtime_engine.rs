@@ -370,13 +370,28 @@ pub(crate) enum WorkerCompile {
 }
 
 /// Whether `error` (or anything in its chain) says the system ran out of memory.
-#[cfg(target_os = "linux")]
 fn is_out_of_memory(error: &wasmtime::Error) -> bool {
+    if error.is::<wasmtime::OutOfMemory>() {
+        return true;
+    }
     error.chain().any(|cause| {
+        // Typed OOM checks first (no heap allocation while already under OOM).
+        if cause.is::<wasmtime::OutOfMemory>() {
+            return true;
+        }
         if let Some(io) = cause.downcast_ref::<std::io::Error>() {
-            if io.raw_os_error() == Some(12) {
+            if io.kind() == std::io::ErrorKind::OutOfMemory {
                 return true;
             }
+            #[cfg(unix)]
+            if io.raw_os_error() == Some(libc::ENOMEM) {
+                return true;
+            }
+        }
+        // Never match untrusted module text embedded in wasmparser validation
+        // diagnostics (for example a duplicate export named "out of memory").
+        if cause.is::<wasmparser::BinaryReaderError>() {
+            return false;
         }
         // Lowercase so musl's `Out of memory` (capital O) matches even when an
         // `io::Error` was stringified before reaching this check.
@@ -387,27 +402,27 @@ fn is_out_of_memory(error: &wasmtime::Error) -> bool {
     })
 }
 
-/// Compile `code` on `pool` and classify how it ended; the compiled module is
-/// dropped. When `pool` failed to start, `Module::validate` is not called so
-/// wasmtime's `run_maybe_parallel` cannot touch rayon's unbounded global pool.
+/// Compile `code` on `pool` using `compile` and `validate`, and classify how it
+/// ended; the compiled module is dropped.
+///
+/// When `pool` failed to start, returns `WorkerCompile::Internal` directly
+/// without blaming the module (`OverMemory` would poison the 24-hour verdict
+/// cache on an environmental fault) and without calling `Module::validate` (so
+/// wasmtime's `run_maybe_parallel` cannot touch rayon's unbounded global pool).
 #[cfg(target_os = "linux")]
-fn compile_and_classify_in(
+fn compile_and_classify_with(
     pool: &Result<rayon::ThreadPool, String>,
     engine: &WorkerEngine,
     code: &[u8],
+    compile: impl FnOnce(&Engine, &[u8]) -> wasmtime::Result<Module> + Send,
+    validate: impl FnOnce(&Engine, &[u8]) -> wasmtime::Result<()> + Send,
 ) -> WorkerCompile {
     use super::compile_limits::bounded_text;
     let pool = match pool {
         Ok(pool) => pool,
-        Err(reason) => {
-            let error = wasmtime::Error::msg(reason.clone());
-            if is_out_of_memory(&error) {
-                return WorkerCompile::OutOfMemory(bounded_text(&error));
-            }
-            return WorkerCompile::Internal(bounded_text(&error));
-        }
+        Err(reason) => return WorkerCompile::Internal(bounded_text(reason)),
     };
-    match pool.install(|| Module::new(engine, code)) {
+    match pool.install(|| compile(engine, code)) {
         Ok(module) => {
             drop(module);
             WorkerCompile::Compiled
@@ -419,7 +434,7 @@ fn compile_and_classify_in(
             // Validate inside the bounded compile pool: `Module::validate` uses
             // `engine.run_maybe_parallel`, which would otherwise initialize
             // rayon's global thread pool (one thread per host core).
-            match pool.install(|| Module::validate(engine, code)) {
+            match pool.install(|| validate(engine, code)) {
                 Err(invalid) if is_out_of_memory(&invalid) => {
                     WorkerCompile::OutOfMemory(bounded_text(&invalid))
                 }
@@ -434,7 +449,13 @@ fn compile_and_classify_in(
 /// compiled module is dropped.
 #[cfg(target_os = "linux")]
 pub(crate) fn compile_and_classify(engine: &WorkerEngine, code: &[u8]) -> WorkerCompile {
-    compile_and_classify_in(compile_pool(), engine, code)
+    compile_and_classify_with(
+        compile_pool(),
+        engine,
+        code,
+        |e, c| Module::new(e, c),
+        Module::validate,
+    )
 }
 
 /// Run `f` so that wasmtime's parallel compilation uses [`compile_pool`].
@@ -518,13 +539,15 @@ enum CompileFailure {
 
 /// `validated` is the engine's own validation of the module whose compile
 /// failed with `error`. Only an invalid module is a property of the bytes; every
-/// other failure may be transient and is not remembered.
+/// other failure (including out-of-memory during validation) may be transient
+/// and is not remembered.
 fn classify_compile_failure(
     validated: wasmtime::Result<()>,
     error: &wasmtime::Error,
 ) -> CompileFailure {
     use super::compile_limits::{CompileRefusal, bounded_text};
     match validated {
+        Err(invalid) if is_out_of_memory(&invalid) => CompileFailure::Other(bounded_text(&invalid)),
         Err(invalid) => CompileFailure::Invalid(CompileRefusal::Malformed(bounded_text(&invalid))),
         Ok(()) => CompileFailure::Other(bounded_text(error)),
     }
@@ -558,6 +581,29 @@ fn compile_coalesced_with(
     kind: CodeKind,
     code: &[u8],
     new_module: &dyn Fn(&Engine, &[u8]) -> wasmtime::Result<Module>,
+) -> Result<Module, WasmError> {
+    compile_coalesced_in(
+        compile_pool(),
+        engine,
+        verdicts,
+        isolation,
+        kind,
+        code,
+        new_module,
+        &Module::validate,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compile_coalesced_in(
+    pool: &Result<rayon::ThreadPool, String>,
+    engine: &Engine,
+    verdicts: &CompileVerdictCache,
+    isolation: &Isolation,
+    kind: CodeKind,
+    code: &[u8],
+    new_module: &dyn Fn(&Engine, &[u8]) -> wasmtime::Result<Module>,
+    validate: &(dyn Fn(&Engine, &[u8]) -> wasmtime::Result<()> + Sync),
 ) -> Result<Module, WasmError> {
     use super::compile_limits::{check_input_size, check_module};
     // The coarse acceptance check covers contract code always and delegate code
@@ -637,21 +683,24 @@ fn compile_coalesced_with(
         Ok(module) => Ok(module),
         // Only a module the engine itself finds invalid is remembered: that is a
         // property of the bytes. Any other failure is not, so a transient fault
-        // never refuses valid code. Run validation inside the bounded compile
-        // pool so wasmtime's `run_maybe_parallel` cannot spawn rayon's global
-        // thread pool; if the pool did not start, treat the error as transient.
-        Err(error) => match compile_pool() {
-            Ok(pool) => match classify_compile_failure(
-                pool.install(|| Module::validate(engine, code)),
-                &error,
-            ) {
-                CompileFailure::Invalid(refusal) => {
-                    tracing::info!(reason = %refusal, "WASM module refused before compilation");
-                    verdicts.insert(input_hash, refusal.clone());
-                    Err(WasmError::CompileRefused(refusal))
+        // never refuses valid code. Skip validation when the compile error is
+        // already OOM or when the bounded compile pool did not start, and run
+        // validation inside the bounded pool so wasmtime's `run_maybe_parallel`
+        // cannot spawn rayon's global thread pool.
+        Err(error) if is_out_of_memory(&error) => Err(WasmError::Compile(
+            super::compile_limits::bounded_text(&error),
+        )),
+        Err(error) => match pool {
+            Ok(pool) => {
+                match classify_compile_failure(pool.install(|| validate(engine, code)), &error) {
+                    CompileFailure::Invalid(refusal) => {
+                        tracing::info!(reason = %refusal, "WASM module refused before compilation");
+                        verdicts.insert(input_hash, refusal.clone());
+                        Err(WasmError::CompileRefused(refusal))
+                    }
+                    CompileFailure::Other(message) => Err(WasmError::Compile(message)),
                 }
-                CompileFailure::Other(message) => Err(WasmError::Compile(message)),
-            },
+            }
             Err(_) => Err(WasmError::Compile(super::compile_limits::bounded_text(
                 &error,
             ))),
@@ -4794,15 +4843,27 @@ mod tests {
         assert_eq!(install_in(compile_pool(), || 7).unwrap(), 7);
     }
 
-    /// `is_out_of_memory` recognizes both glibc (`Cannot allocate memory`) and
-    /// musl (`Out of memory`, capital O) text even when stringified without an
-    /// `io::Error` in the chain, while rejecting non-OOM errors such as EAGAIN.
-    #[cfg(target_os = "linux")]
+    /// `is_out_of_memory` recognizes typed `wasmtime::OutOfMemory`, `io::Error`
+    /// OOM (including wrapped in `.context(...)`), and glibc/musl OOM text, while
+    /// rejecting `EAGAIN` and attacker-controlled `wasmparser::BinaryReaderError`
+    /// strings (such as a duplicate export named `"out of memory"`).
     #[test]
-    fn is_out_of_memory_recognizes_glibc_and_musl_text() {
+    fn is_out_of_memory_recognizes_typed_and_text_oom_without_wasmparser_spoofing() {
+        assert!(is_out_of_memory(&wasmtime::Error::from(
+            wasmtime::OutOfMemory::new(4096)
+        )));
+        assert!(is_out_of_memory(
+            &wasmtime::Error::from(std::io::Error::from(std::io::ErrorKind::OutOfMemory))
+                .context("alloc failed")
+        ));
+        #[cfg(unix)]
+        assert!(is_out_of_memory(
+            &wasmtime::Error::from(std::io::Error::from_raw_os_error(libc::ENOMEM))
+                .context("mmap failed")
+        ));
         for msg in [
-            "the compile thread pool did not start: Cannot allocate memory (os error 12)",
-            "the compile thread pool did not start: Out of memory (os error 12)",
+            "Cannot allocate memory (os error 12)",
+            "Out of memory (os error 12)",
             "allocator returned out of memory",
             "memory allocation of 4096 bytes failed",
         ] {
@@ -4817,40 +4878,170 @@ mod tests {
             )),
             "EAGAIN must not classify as OOM"
         );
+        #[cfg(unix)]
+        assert!(
+            !is_out_of_memory(&wasmtime::Error::from(std::io::Error::from_raw_os_error(
+                libc::EAGAIN
+            ))),
+            "io::Error EAGAIN must not classify as OOM"
+        );
+        // Crafted invalid WASM with duplicate exports named "out of memory"
+        // produces a `wasmparser::BinaryReaderError` containing that string; it
+        // must NOT classify as OOM.
+        let crafted = wat::parse_str(
+            r#"(module (func (export "out of memory")) (func (export "out of memory")))"#,
+        )
+        .expect("wat parses");
+        let engine = Engine::default();
+        let err = Module::validate(&engine, &crafted).expect_err("duplicate export is invalid");
+        assert!(
+            err.to_string()
+                .to_ascii_lowercase()
+                .contains("out of memory"),
+            "precondition: error text contains the export name: {err}"
+        );
+        assert!(
+            !is_out_of_memory(&err),
+            "wasmparser::BinaryReaderError with crafted export name must not classify as OOM"
+        );
     }
 
-    /// When the bounded compile pool failed to start, `compile_and_classify_in`
-    /// returns `OutOfMemory` (on ENOMEM) or `Internal` (on EAGAIN/other) directly
-    /// without invoking `Module::validate` (which would spawn rayon's global pool
-    /// or misclassify the failure as `Invalid`).
+    /// `compile_and_classify_with` never blames the module or invokes
+    /// `Module::validate` when `compile_pool()` failed to start (for either
+    /// ENOMEM or EAGAIN), runs `Module::validate` inside the bounded pool when
+    /// `Module::new` fails with a non-OOM error, and classifies an OOM from
+    /// `Module::validate` as `OutOfMemory` rather than `Invalid`.
     #[cfg(target_os = "linux")]
     #[test]
-    fn compile_and_classify_skips_validate_when_compile_pool_did_not_start() {
+    fn compile_and_classify_bounds_validation_and_handles_pool_and_oom_failures() {
         let engine = WasmtimeEngine::create_worker_engine(false).expect("worker engine");
-        // Invalid WASM bytes: if `Module::validate` ran, this would return `Invalid`.
         let invalid_bytes = b"\0asm\x01\0\0\0\xff";
 
-        let failed_oom: Result<rayon::ThreadPool, String> =
-            Err("the compile thread pool did not start: Out of memory (os error 12)".to_string());
-        assert!(matches!(
-            compile_and_classify_in(&failed_oom, &engine, invalid_bytes),
-            WorkerCompile::OutOfMemory(_)
-        ));
+        // Pool startup failures (whether ENOMEM or EAGAIN) are environmental
+        // (`Internal`), never cached as `OverMemory` or `Invalid`, and never
+        // call `validate` (which would touch rayon's global pool).
+        for reason in [
+            "the compile thread pool did not start: Out of memory (os error 12)",
+            "the compile thread pool did not start: Resource temporarily unavailable (os error 11)",
+        ] {
+            let failed: Result<rayon::ThreadPool, String> = Err(reason.to_string());
+            let out = compile_and_classify_with(
+                &failed,
+                &engine,
+                invalid_bytes,
+                |_, _| panic!("compile must not run when pool failed"),
+                |_, _| panic!("validate must not run when pool failed"),
+            );
+            assert!(
+                matches!(out, WorkerCompile::Internal(_)),
+                "expected Internal for pool error {reason:?}"
+            );
+        }
 
-        let failed_eagain: Result<rayon::ThreadPool, String> = Err(
-            "the compile thread pool did not start: Resource temporarily unavailable (os error 11)"
-                .to_string(),
+        // With a dedicated 1-thread pool, verify `validate` actually executes
+        // inside that pool (fails if `pool.install` is removed).
+        let custom_pool = Ok(rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .expect("1-thread pool"));
+        let validated_in_pool = std::sync::atomic::AtomicBool::new(false);
+        let out = compile_and_classify_with(
+            &custom_pool,
+            &engine,
+            invalid_bytes,
+            |_, _| Err(wasmtime::Error::msg("compile failed")),
+            |e, c| {
+                assert_eq!(rayon::current_num_threads(), 1);
+                assert!(rayon::current_thread_index().is_some());
+                validated_in_pool.store(true, Ordering::SeqCst);
+                Module::validate(e, c)
+            },
         );
-        assert!(matches!(
-            compile_and_classify_in(&failed_eagain, &engine, invalid_bytes),
-            WorkerCompile::Internal(_)
-        ));
+        assert!(validated_in_pool.load(Ordering::SeqCst));
+        assert!(matches!(out, WorkerCompile::Invalid(_)));
 
-        // With a working pool, the same invalid bytes are classified as `Invalid`.
-        assert!(matches!(
-            compile_and_classify_in(compile_pool(), &engine, invalid_bytes),
-            WorkerCompile::Invalid(_)
-        ));
+        // If `validate` itself hits OOM, classify as `OutOfMemory`, not `Invalid`.
+        let out = compile_and_classify_with(
+            &custom_pool,
+            &engine,
+            invalid_bytes,
+            |_, _| Err(wasmtime::Error::msg("compile failed")),
+            |_, _| Err(wasmtime::Error::from(wasmtime::OutOfMemory::new(4096))),
+        );
+        assert!(matches!(out, WorkerCompile::OutOfMemory(_)));
+    }
+
+    /// `compile_coalesced_in` runs `Module::validate` inside the supplied
+    /// bounded pool, skips validation when `pool` failed to start or when the
+    /// compile error is already OOM, and never caches an OOM from validation as
+    /// a permanent `Malformed` refusal.
+    #[test]
+    fn compile_coalesced_bounds_validation_and_never_caches_oom_as_malformed() {
+        let backend = WasmtimeEngine::new(&RuntimeConfig::default(), false).unwrap();
+        let valid_code = wat::parse_str("(module (func (export \"f\")))").unwrap();
+        let hash = *blake3::hash(&valid_code).as_bytes();
+
+        // 1. Failed pool: returns transient `Compile`, never calls `validate`, leaves cache empty.
+        let verdicts = CompileVerdictCache::new(
+            Arc::new(InstantTimeSrc::new()),
+            engine_compat_id(&backend.engine),
+        );
+        let failed_pool: Result<rayon::ThreadPool, String> = Err("no threads".to_string());
+        let err = compile_coalesced_in(
+            &failed_pool,
+            &backend.engine,
+            &verdicts,
+            &backend.isolation,
+            CodeKind::Contract,
+            &valid_code,
+            &|_, _| Err(wasmtime::Error::msg("pool failed")),
+            &|_, _| panic!("validate must not run when pool failed"),
+        )
+        .expect_err("must fail transiently");
+        assert!(matches!(err, WasmError::Compile(_)), "{err:?}");
+        assert!(verdicts.get(&hash).is_none());
+
+        // 2. OOM from `new_module`: short-circuits before `validate`, leaves cache empty.
+        let custom_pool = Ok(rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .expect("1-thread pool"));
+        let err = compile_coalesced_in(
+            &custom_pool,
+            &backend.engine,
+            &verdicts,
+            &backend.isolation,
+            CodeKind::Contract,
+            &valid_code,
+            &|_, _| Err(wasmtime::Error::from(wasmtime::OutOfMemory::new(8192))),
+            &|_, _| panic!("validate must not run when compile error is OOM"),
+        )
+        .expect_err("must fail transiently on OOM");
+        assert!(matches!(err, WasmError::Compile(_)), "{err:?}");
+        assert!(verdicts.get(&hash).is_none());
+
+        // 3. Non-OOM compile error + OOM from `validate`: runs inside `custom_pool`,
+        // returns transient `Compile`, and does NOT cache a permanent `Malformed` refusal.
+        let ran_in_pool = std::sync::atomic::AtomicBool::new(false);
+        let err = compile_coalesced_in(
+            &custom_pool,
+            &backend.engine,
+            &verdicts,
+            &backend.isolation,
+            CodeKind::Contract,
+            &valid_code,
+            &|_, _| Err(wasmtime::Error::msg("transient failure")),
+            &|_, _| {
+                assert_eq!(rayon::current_num_threads(), 1);
+                assert!(rayon::current_thread_index().is_some());
+                ran_in_pool.store(true, Ordering::SeqCst);
+                Err(wasmtime::Error::from(wasmtime::OutOfMemory::new(4096)))
+            },
+        )
+        .expect_err("must fail transiently");
+        assert!(ran_in_pool.load(Ordering::SeqCst));
+        assert!(matches!(err, WasmError::Compile(_)), "{err:?}");
+        assert!(verdicts.get(&hash).is_none());
     }
 
     /// The coarse acceptance check covers contract code on every node and
