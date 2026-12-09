@@ -13100,42 +13100,133 @@ async fn preseeded_ring_entry_backs_transient_and_inbound_transports_without_hol
     let (mut h, _disconnects) = ghost_harness_with("ghost-preseed-first-use", |_| {}, false).await;
     let gw_addr: SocketAddr = "100.64.76.69:7669".parse().unwrap();
     let peer_addr: SocketAddr = "100.64.76.70:7670".parse().unwrap();
+    let other_addr: SocketAddr = "100.64.76.71:7671".parse().unwrap();
+    let native_join_addr: SocketAddr = "100.64.76.72:7672".parse().unwrap();
+    let native_same_addr: SocketAddr = "100.64.76.73:7673".parse().unwrap();
     let gw_key = add_ghost(&h, gw_addr);
-    let _peer_key = add_ghost(&h, peer_addr);
+    let peer_key = add_ghost(&h, peer_addr);
+    let preseed_other_key = add_ghost(&h, other_addr);
+    let preseed_native_diff_key = add_ghost(&h, native_join_addr);
+    let preseed_native_same_key = add_ghost(&h, native_same_addr);
     let cm = h.mgr.bridge.op_manager.ring.connection_manager.clone();
     cm.mark_preseeded(gw_addr);
     cm.mark_preseeded(peer_addr);
+    cm.mark_preseeded(other_addr);
+    cm.mark_preseeded(native_join_addr);
+    cm.mark_preseeded(native_same_addr);
 
-    // Case 1: regular node opens a `transient: true` gateway bootstrap dial to
-    // its preseeded gateway (`promote_to_ring == false`).
-    h.establish(
-        gw_addr,
-        Some(PeerKeyLocation::new(gw_key.clone(), gw_addr)),
-        true,
-    )
-    .await;
+    // Case 1: regular node opens a `transient: true` QUIC-native gateway
+    // bootstrap dial (`IdentitySource::Proven`, `peer_id == Some`,
+    // `promote_to_ring == false`) to its preseeded gateway.
+    h.use_addr(gw_addr);
+    h.mgr
+        .handle_successful_connection(
+            Some(PeerKeyLocation::new(gw_key.clone(), gw_addr)),
+            Box::new(IdleConnection::new(gw_addr)),
+            &mut h.state,
+            None,
+            true,
+            &h.handshake,
+            IdentitySource::Proven,
+            None,
+        )
+        .await
+        .expect("handle_successful_connection");
     assert!(
         h.mgr.connections[&gw_addr].promoted,
-        "transient dial to preseeded gateway backs the preseeded ring entry"
+        "transient QUIC-native dial to preseeded gateway backs the preseeded ring entry"
     );
+    assert_eq!(h.mgr.connections[&gw_addr].pub_key(), Some(&gw_key));
     assert!(
         !cm.is_transient(gw_addr),
         "preseeded gateway must not be held as transient (k_closest would skip it)"
     );
 
     // Case 2: node receives an unidentified inbound lazy dial from a preseeded
-    // neighbor (`peer_id == None`, `promote_to_ring == false`).
+    // neighbor (`peer_id == None`, `IdentitySource::Claimed`,
+    // `promote_to_ring == false`). It binds `peer_key` and backs the preseeded
+    // ring entry.
     h.accept(peer_addr).await;
     assert!(
         h.mgr.connections[&peer_addr].promoted,
         "unidentified inbound from preseeded neighbor backs the preseeded ring entry"
+    );
+    assert_eq!(
+        h.mgr.connections[&peer_addr].pub_key(),
+        Some(&peer_key),
+        "promoted preseeded inbound must bind the preseeded ring key"
     );
     assert!(
         !cm.is_transient(peer_addr),
         "preseeded neighbor must not be held as transient"
     );
 
-    // Neither preseeded link is reaped by `zombie_sweep`.
+    // Case 3: a different-key transient arrival at a preseeded address does
+    // NOT mark `promoted = true` or drop its transient slot.
+    let wrong_key = key();
+    assert_ne!(wrong_key, preseed_other_key);
+    h.establish(
+        other_addr,
+        Some(PeerKeyLocation::new(wrong_key, other_addr)),
+        true,
+    )
+    .await;
+    assert!(
+        !h.mgr.connections[&other_addr].promoted,
+        "different-key transient over preseeded entry must stay unpromoted"
+    );
+    assert!(
+        cm.is_transient(other_addr),
+        "different-key transient over preseeded entry must keep its transient slot"
+    );
+
+    // Case 4: `accept_native_join` with a different proven key over a preseeded
+    // entry must NOT mark `promoted = true` and keeps its transient slot,
+    // whereas `accept_native_join` with the matching preseeded key binds the
+    // key, marks `promoted = true`, and drops its transient slot.
+    let wrong_native_key = key();
+    assert_ne!(wrong_native_key, preseed_native_diff_key);
+    h.use_addr(native_join_addr);
+    h.mgr
+        .accept_native_join(
+            Box::new(IdleConnection::new(native_join_addr)),
+            wrong_native_key.clone(),
+            &mut h.state,
+            &h.handshake,
+        )
+        .await
+        .expect("accept_native_join diff");
+    assert!(
+        !h.mgr.connections[&native_join_addr].promoted,
+        "different-key accept_native_join over preseeded entry must stay unpromoted"
+    );
+    assert!(cm.is_transient(native_join_addr));
+
+    h.use_addr(native_same_addr);
+    h.mgr
+        .accept_native_join(
+            Box::new(IdleConnection::new(native_same_addr)),
+            preseed_native_same_key.clone(),
+            &mut h.state,
+            &h.handshake,
+        )
+        .await
+        .expect("accept_native_join same");
+    assert!(
+        h.mgr.connections[&native_same_addr].promoted,
+        "matching-key accept_native_join over preseeded entry backs the preseeded ring entry"
+    );
+    assert_eq!(
+        h.mgr.connections[&native_same_addr].pub_key(),
+        Some(&preseed_native_same_key)
+    );
+    assert!(
+        !cm.is_transient(native_same_addr),
+        "matching-key preseeded native join must not remain transient"
+    );
+
+    // Preseeded links (Cases 1, 2, 4b) survive `zombie_sweep`, while the
+    // unpromoted different-key transports (Cases 3, 4a) are reaped.
     tokio::time::advance(Duration::from_secs(120)).await;
     let handshake = h.handshake.clone();
     let mut zstate = zombie_sweep::ZombieSweepState::new(Instant::now());
@@ -13144,4 +13235,7 @@ async fn preseeded_ring_entry_backs_transient_and_inbound_transports_without_hol
         .await;
     assert!(h.mgr.connections.contains_key(&gw_addr));
     assert!(h.mgr.connections.contains_key(&peer_addr));
+    assert!(h.mgr.connections.contains_key(&native_same_addr));
+    assert!(!h.mgr.connections.contains_key(&other_addr));
+    assert!(!h.mgr.connections.contains_key(&native_join_addr));
 }

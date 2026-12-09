@@ -896,8 +896,12 @@ impl P2pConnManager {
         let was_transient = connection_manager.transient_entry(peer_addr);
 
         // Hot-path fast return: this transport is already promoted in the ring
-        // and holds no transient entry, so there is nothing to replace or add.
-        if entry_promoted && was_transient.is_none() && connection_manager.is_in_ring(peer_addr) {
+        // under `key` and holds no transient entry, so there is nothing to
+        // replace or add.
+        if entry_promoted
+            && was_transient.is_none()
+            && self.ring_key_at(peer_addr).as_ref() == Some(&key)
+        {
             return Promotion::AlreadyInRing;
         }
 
@@ -951,6 +955,9 @@ impl P2pConnManager {
                     transient_expired,
                     "connect_peer: rejecting transient promotion to enforce cap"
                 );
+                if let Some(entry) = self.connections.get_mut(&peer_addr) {
+                    entry.promoted = false;
+                }
                 self.count_refused_promotion(peer_addr);
                 if replace.became_unready {
                     self.flush_deferred_ready_state(Some(false)).await;
@@ -995,6 +1002,9 @@ impl P2pConnManager {
                 "connect_peer: promoted to ring"
             );
             if !outcome.added && !self.is_in_ring_for_this_conn(peer_addr) {
+                if let Some(entry) = self.connections.get_mut(&peer_addr) {
+                    entry.promoted = false;
+                }
                 self.count_refused_promotion(peer_addr);
                 if replace.became_unready {
                     self.flush_deferred_ready_state(Some(false)).await;
@@ -2402,6 +2412,24 @@ impl P2pConnManager {
             self.replace_quiet_holder(quiet, &key, handshake_commands, state)
                 .await;
         }
+        // In simulation networks where `apply_preseeded_connections` injects
+        // ring entries with `mark_preseeded`, a native join whose proven key
+        // matches the preseeded ring entry at `remote_addr` (and bound cleanly)
+        // backs that preseeded ring entry directly rather than remaining held
+        // as a transient that `k_closest` skips (#4233, #6686).
+        #[cfg(any(test, feature = "testing", feature = "simulation_tests"))]
+        if matches!(
+            self.connections.get(&remote_addr).and_then(|e| e.pub_key()),
+            Some(bound) if bound == &key
+        ) {
+            let cm = &self.bridge.op_manager.ring.connection_manager;
+            if cm.is_preseeded(remote_addr) && cm.ring_key_at(remote_addr).as_ref() == Some(&key) {
+                if let Some(entry) = self.connections.get_mut(&remote_addr) {
+                    entry.promoted = true;
+                }
+                cm.drop_transient(remote_addr);
+            }
+        }
         if let Some(entry) = self.connections.get(&remote_addr) {
             watch_native_join(
                 entry.sender.downgrade(),
@@ -3357,23 +3385,51 @@ impl P2pConnManager {
             // unidentified inbound lazy dial) backs that preseeded ring entry
             // directly instead of being held as a transient that `k_closest`
             // skips and `zombie_sweep` reaps (#4233, #6686).
+            //
+            // Exclude `peer_id.is_none() && IdentitySource::Proven`
+            // (`accept_native_join` binds its proven key after
+            // `handle_successful_connection` returns), while still allowing
+            // outbound QUIC-native gateway dials where `peer_id` is already
+            // `Some` and bound above. Bind `ring_key` on unidentified inbounds
+            // so `entry.promoted => entry.pub_key() == Some(ring_key)` holds.
             #[cfg(any(test, feature = "testing", feature = "simulation_tests"))]
-            if !promote_to_ring && !held_back {
-                let backs_preseeded = connection_manager.is_preseeded(peer_addr)
-                    && connection_manager
-                        .ring_key_at(peer_addr)
-                        .is_some_and(|ring_key| {
-                            peer_id.as_ref().is_none_or(|p| p.pub_key() == &ring_key)
-                        });
-                if backs_preseeded {
-                    if let Some(entry) = self.connections.get_mut(&peer_addr) {
-                        entry.promoted = true;
-                    }
-                    if is_transient {
-                        connection_manager.drop_transient(peer_addr);
+            {
+                let pending_proven_join =
+                    peer_id.is_none() && matches!(source, IdentitySource::Proven);
+                if !promote_to_ring && !held_back && !pending_proven_join {
+                    let preseeded_ring_key = {
+                        let cm = &self.bridge.op_manager.ring.connection_manager;
+                        cm.is_preseeded(peer_addr)
+                            .then(|| cm.ring_key_at(peer_addr))
+                            .flatten()
+                    };
+                    if let Some(ring_key) = preseeded_ring_key {
+                        let key_ready = match peer_id.as_ref() {
+                            Some(p) => p.pub_key() == &ring_key,
+                            None => matches!(
+                                self.bind_identity(
+                                    peer_addr,
+                                    &ring_key,
+                                    IdentitySource::Claimed,
+                                    None
+                                ),
+                                BindOutcome::Bound | BindOutcome::Same
+                            ),
+                        };
+                        if key_ready {
+                            if let Some(entry) = self.connections.get_mut(&peer_addr) {
+                                entry.promoted = true;
+                            }
+                            self.bridge
+                                .op_manager
+                                .ring
+                                .connection_manager
+                                .drop_transient(peer_addr);
+                        }
                     }
                 }
             }
+            let connection_manager = &self.bridge.op_manager.ring.connection_manager;
             // Already in the ring when a quiet holder of its key was replaced
             // on arrival and this connection promoted in its place; that
             // promotion recorded its location and key, which this would erase.
