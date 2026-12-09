@@ -1834,23 +1834,50 @@ mod messages {
     ///
     /// Contains the same data as RequestUpdate but serialized for streaming.
     /// The metadata (key, stream_id, total_size) is sent via RequestUpdateStreaming message.
-    #[derive(Debug, Serialize, Deserialize)]
+    #[derive(Serialize, Deserialize)]
     pub(crate) struct UpdateStreamingPayload {
         #[serde(deserialize_with = "RelatedContracts::deser_related_contracts")]
         pub related_contracts: RelatedContracts<'static>,
         pub value: WrappedState,
     }
 
+    impl std::fmt::Debug for UpdateStreamingPayload {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            use crate::util::bounded_debug::RelatedContractsSummary;
+            f.debug_struct("UpdateStreamingPayload")
+                .field(
+                    "related_contracts",
+                    &RelatedContractsSummary(&self.related_contracts),
+                )
+                .field("value", &self.value)
+                .field("value_bytes", &self.value.size())
+                .finish()
+        }
+    }
+
     /// Payload for streaming broadcast updates.
     ///
     /// Contains full state for broadcasting to subscribers via streaming.
     /// Used when the full state is large (>streaming_threshold).
-    #[derive(Debug, Serialize, Deserialize)]
+    #[derive(Serialize, Deserialize)]
     pub(crate) struct BroadcastStreamingPayload {
         /// Full contract state bytes
         pub state_bytes: Vec<u8>,
         /// Sender's current state summary bytes
         pub sender_summary_bytes: Vec<u8>,
+    }
+
+    impl std::fmt::Debug for BroadcastStreamingPayload {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            use crate::util::bounded_debug::BytesPreview;
+            f.debug_struct("BroadcastStreamingPayload")
+                .field("state_bytes", &BytesPreview(&self.state_bytes))
+                .field(
+                    "sender_summary_bytes",
+                    &BytesPreview(&self.sender_summary_bytes),
+                )
+                .finish()
+        }
     }
 
     /// The sender's borrowed form of [`BroadcastStreamingPayload`].
@@ -1865,7 +1892,7 @@ mod messages {
         pub sender_summary_bytes: &'a [u8],
     }
 
-    #[derive(Debug, Serialize, Deserialize, Clone)]
+    #[derive(Serialize, Deserialize, Clone)]
     /// Update operation messages.
     ///
     /// Uses hop-by-hop routing for request forwarding. Broadcasting to subscribers
@@ -2028,6 +2055,136 @@ mod messages {
             total_size: u64,
             covered: crate::ring::broadcast_coverage::CoveredPeers,
         },
+    }
+
+    impl std::fmt::Debug for UpdateMsg {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            use crate::util::bounded_debug::{BytesPreview, RelatedContractsSummary};
+            match self {
+                Self::RequestUpdate {
+                    id,
+                    key,
+                    related_contracts,
+                    value,
+                } => f
+                    .debug_struct("RequestUpdate")
+                    .field("id", id)
+                    .field("key", key)
+                    .field(
+                        "related_contracts",
+                        &RelatedContractsSummary(related_contracts),
+                    )
+                    .field("value", value)
+                    .field("value_bytes", &value.size())
+                    .finish(),
+                Self::BroadcastTo {
+                    id,
+                    key,
+                    payload,
+                    sender_summary_bytes,
+                } => f
+                    .debug_struct("BroadcastTo")
+                    .field("id", id)
+                    .field("key", key)
+                    .field("payload", payload)
+                    .field("sender_summary_bytes", &BytesPreview(sender_summary_bytes))
+                    .finish(),
+                Self::RequestUpdateStreaming {
+                    id,
+                    stream_id,
+                    key,
+                    total_size,
+                } => f
+                    .debug_struct("RequestUpdateStreaming")
+                    .field("id", id)
+                    .field("stream_id", stream_id)
+                    .field("key", key)
+                    .field("total_size", total_size)
+                    .finish(),
+                Self::BroadcastToStreaming {
+                    id,
+                    stream_id,
+                    key,
+                    total_size,
+                } => f
+                    .debug_struct("BroadcastToStreaming")
+                    .field("id", id)
+                    .field("stream_id", stream_id)
+                    .field("key", key)
+                    .field("total_size", total_size)
+                    .finish(),
+                Self::BroadcastToV2 {
+                    id,
+                    key,
+                    payload,
+                    sender_summary_bytes,
+                    covered,
+                } => f
+                    .debug_struct("BroadcastToV2")
+                    .field("id", id)
+                    .field("key", key)
+                    .field("payload", payload)
+                    .field("sender_summary_bytes", &BytesPreview(sender_summary_bytes))
+                    .field("covered", covered)
+                    .finish(),
+                Self::BroadcastToStreamingV2 {
+                    id,
+                    stream_id,
+                    key,
+                    total_size,
+                    covered,
+                } => f
+                    .debug_struct("BroadcastToStreamingV2")
+                    .field("id", id)
+                    .field("stream_id", stream_id)
+                    .field("key", key)
+                    .field("total_size", total_size)
+                    .field("covered", covered)
+                    .finish(),
+                Self::OfferState {
+                    id,
+                    key,
+                    state_hash,
+                    total_size,
+                } => f
+                    .debug_struct("OfferState")
+                    .field("id", id)
+                    .field("key", key)
+                    .field("state_hash", &BytesPreview(state_hash))
+                    .field("total_size", total_size)
+                    .finish(),
+                Self::OfferResponse { id, key, decision } => f
+                    .debug_struct("OfferResponse")
+                    .field("id", id)
+                    .field("key", key)
+                    .field("decision", decision)
+                    .finish(),
+                Self::BroadcastPrune { id, key } => f
+                    .debug_struct("BroadcastPrune")
+                    .field("id", id)
+                    .field("key", key)
+                    .finish(),
+                Self::BroadcastGraft { id, key } => f
+                    .debug_struct("BroadcastGraft")
+                    .field("id", id)
+                    .field("key", key)
+                    .finish(),
+                Self::BroadcastToDeltaStreaming {
+                    id,
+                    stream_id,
+                    key,
+                    total_size,
+                    covered,
+                } => f
+                    .debug_struct("BroadcastToDeltaStreaming")
+                    .field("id", id)
+                    .field("stream_id", stream_id)
+                    .field("key", key)
+                    .field("total_size", total_size)
+                    .field("covered", covered)
+                    .finish(),
+            }
+        }
     }
 
     impl InnerMessage for UpdateMsg {

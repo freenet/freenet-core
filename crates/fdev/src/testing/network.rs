@@ -387,11 +387,22 @@ async fn process_message(message: Message, supervisor: &Arc<Supervisor>) -> anyh
             handle_peer_message(peer_msg, supervisor).await
         }
         Message::Text(error_msg) => {
-            tracing::error!("Received error message: {:?}", error_msg);
+            let preview: String = error_msg.chars().take(256).collect();
+            tracing::error!(
+                len = error_msg.len(),
+                preview = %preview,
+                "Received error message"
+            );
             Ok(())
         }
-        _ => {
-            tracing::error!("Received unexpected message: {:?}", message);
+        other => {
+            let (kind, len) = match &other {
+                Message::Ping(b) => ("Ping", b.len()),
+                Message::Pong(b) => ("Pong", b.len()),
+                Message::Close(frame) => ("Close", frame.as_ref().map_or(0, |f| f.reason.len())),
+                Message::Text(_) | Message::Binary(_) => unreachable!(),
+            };
+            tracing::error!(kind, len, "Received unexpected WebSocket message");
             Ok(())
         }
     }
@@ -404,7 +415,7 @@ async fn handle_peer_message(
     match peer_msg {
         PeerMessage::Event(event) => {
             // TODO: Implement actual event handling logic here.
-            tracing::info!("Received event: {:?}", event);
+            tracing::info!(event_bytes = event.len(), "Received event");
             Ok(())
         }
         // Handle Status messages.

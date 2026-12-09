@@ -1814,7 +1814,6 @@ impl<S: super::Socket, T: TimeSource> PeerConnection<S, T> {
                         tracing::debug!(
                             error = %error,
                             peer_addr = %self.remote_conn.remote_addr,
-                            inbound_key = ?self.remote_conn.inbound_symmetric_key_bytes,
                             packet_len = packet_data.data().len(),
                             packet_first_bytes = ?&packet_data.data()[..std::cmp::min(32, packet_data.data().len())],
                             "Failed to decrypt packet, might be an intro packet or a partial packet"

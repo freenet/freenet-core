@@ -2025,7 +2025,7 @@ where
                     _ => {
                         tracing::debug!(
                             tx = %op.id(),
-                            ?op,
+                            %op,
                             "PUT: non-dispatch variant ignored \
                              (Response/ResponseStreaming/Error/NeedCode/ProbeResponse \
                              already handled by bypass; ForwardingAck is no-op)"
@@ -2035,7 +2035,7 @@ where
             } else {
                 tracing::debug!(
                     tx = %op.id(),
-                    ?op,
+                    %op,
                     "PUT: no own_addr available — pre-handshake \
                      message ignored"
                 );
@@ -2138,7 +2138,7 @@ where
                     _ => {
                         tracing::debug!(
                             tx = %op.id(),
-                            ?op,
+                            %op,
                             "GET: non-dispatch variant ignored \
                              (Response/ResponseStreaming/ResponseCodeHash/\
                              ResponseCodeHashStreaming/CodeResponse/\
@@ -2151,7 +2151,7 @@ where
             } else {
                 tracing::debug!(
                     tx = %op.id(),
-                    ?op,
+                    %op,
                     "GET: no own_addr available — pre-handshake \
                      message ignored"
                 );
@@ -2804,7 +2804,7 @@ where
             } else {
                 tracing::debug!(
                     tx = %op.id(),
-                    ?op,
+                    %op,
                     "UPDATE: internal-source variant ignored"
                 );
             }

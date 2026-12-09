@@ -453,7 +453,7 @@ pub struct SubscribeHintMsg {
 ///
 /// This protocol allows neighbors to inform each other which contracts they are hosting,
 /// enabling UPDATE forwarding to hosts who may not be explicitly subscribed.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[allow(clippy::enum_variant_names)]
 pub enum NeighborHostingMessage {
     /// Announce changes to our hosted contracts.
@@ -489,6 +489,35 @@ pub enum NeighborHostingMessage {
     HostingStateUnchanged,
 }
 
+impl std::fmt::Debug for NeighborHostingMessage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        use crate::util::bounded_debug::SliceCount;
+        match self {
+            Self::HostingAnnounce {
+                added,
+                removed,
+                is_response,
+            } => f
+                .debug_struct("HostingAnnounce")
+                .field("added", &SliceCount(added.len()))
+                .field("removed", &SliceCount(removed.len()))
+                .field("is_response", is_response)
+                .finish(),
+            Self::HostingStateRequest => f.write_str("HostingStateRequest"),
+            Self::HostingStateResponse { contracts } => f
+                .debug_struct("HostingStateResponse")
+                .field("contracts", &SliceCount(contracts.len()))
+                .finish(),
+            Self::HostingStateDigestRequest { digest, count } => f
+                .debug_struct("HostingStateDigestRequest")
+                .field("digest", &format_args!("{digest:#018x}"))
+                .field("count", count)
+                .finish(),
+            Self::HostingStateUnchanged => f.write_str("HostingStateUnchanged"),
+        }
+    }
+}
+
 /// Messages for the delta-based interest synchronization protocol.
 ///
 /// This protocol enables peers to:
@@ -496,7 +525,7 @@ pub enum NeighborHostingMessage {
 /// 2. Exchange state summaries for delta computation
 /// 3. Track interest changes during the connection
 /// 4. Request full state resync when delta application fails
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub enum InterestMessage {
     /// Connection-time interest exchange.
     ///
@@ -633,6 +662,62 @@ pub enum InterestMessage {
     InterestsRequest,
 }
 
+impl std::fmt::Debug for InterestMessage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        use crate::util::bounded_debug::{BytesPreview, SliceCount};
+        match self {
+            Self::Interests { hashes } => f
+                .debug_struct("Interests")
+                .field("hashes", &SliceCount(hashes.len()))
+                .finish(),
+            Self::Summaries { entries, emitter } => {
+                let total_bytes: usize = entries
+                    .iter()
+                    .filter_map(|e| e.summary_bytes.as_ref().map(Vec::len))
+                    .sum();
+                f.debug_struct("Summaries")
+                    .field("entries", &SliceCount(entries.len()))
+                    .field("total_summary_bytes", &total_bytes)
+                    .field("emitter", emitter)
+                    .finish()
+            }
+            Self::ChangeInterests { added, removed } => f
+                .debug_struct("ChangeInterests")
+                .field("added", &SliceCount(added.len()))
+                .field("removed", &SliceCount(removed.len()))
+                .finish(),
+            Self::ResyncRequest { key } => {
+                f.debug_struct("ResyncRequest").field("key", key).finish()
+            }
+            Self::ResyncResponse {
+                key,
+                state_bytes,
+                summary_bytes,
+            } => f
+                .debug_struct("ResyncResponse")
+                .field("key", key)
+                .field("state_bytes", &BytesPreview(state_bytes))
+                .field("summary_bytes", &BytesPreview(summary_bytes))
+                .finish(),
+            Self::SummaryDigests { entries, emitter } => f
+                .debug_struct("SummaryDigests")
+                .field("entries", &SliceCount(entries.len()))
+                .field("emitter", emitter)
+                .finish(),
+            Self::SummaryRequest { hashes } => f
+                .debug_struct("SummaryRequest")
+                .field("hashes", &SliceCount(hashes.len()))
+                .finish(),
+            Self::InterestsDigest { digest, count } => f
+                .debug_struct("InterestsDigest")
+                .field("digest", &format_args!("{digest:#018x}"))
+                .field("count", count)
+                .finish(),
+            Self::InterestsRequest => f.write_str("InterestsRequest"),
+        }
+    }
+}
+
 /// Which code path built an [`InterestMessage::Summaries`] — a NON-WIRE
 /// provenance tag carried alongside the message so the outbound byte census
 /// can attribute it (#5052).
@@ -740,12 +825,24 @@ pub enum SummariesEmitter {
 
 /// A summary entry for the Summaries message.
 /// Uses owned bytes for wire serialization.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct SummaryEntry {
     /// Fast hash of the contract ID.
     pub hash: u32,
     /// Summary bytes, or None if we're interested but don't have state yet.
     pub summary_bytes: Option<Vec<u8>>,
+}
+
+impl std::fmt::Debug for SummaryEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SummaryEntry")
+            .field("hash", &self.hash)
+            .field(
+                "summary_bytes",
+                &crate::util::bounded_debug::OptBytesPreview(self.summary_bytes.as_deref()),
+            )
+            .finish()
+    }
 }
 
 impl SummaryEntry {
@@ -828,7 +925,7 @@ impl SummaryDigestEntry {
 /// NOTE: This type provides foundation infrastructure for delta-based updates.
 /// Methods are marked `#[allow(dead_code)]` because they will be used in
 /// follow-up PRs that integrate the full delta sync workflow.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[allow(dead_code)]
 pub enum DeltaOrFullState {
     /// A delta computed from the peer's cached summary.
@@ -844,6 +941,19 @@ pub enum DeltaOrFullState {
     ///
     /// Uses owned bytes for wire serialization.
     FullState(Vec<u8>),
+}
+
+impl std::fmt::Debug for DeltaOrFullState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        use crate::util::bounded_debug::BytesPreview;
+        match self {
+            Self::Delta(bytes) => f.debug_tuple("Delta").field(&BytesPreview(bytes)).finish(),
+            Self::FullState(bytes) => f
+                .debug_tuple("FullState")
+                .field(&BytesPreview(bytes))
+                .finish(),
+        }
+    }
 }
 
 #[allow(dead_code)]
@@ -1124,7 +1234,6 @@ pub struct NetworkDebugInfo {
     pub connected_peers: Vec<PeerKeyLocation>,
 }
 
-#[derive(Debug)]
 pub(crate) enum QueryResult {
     Connections(Vec<PeerKeyLocation>),
     GetResult {
@@ -1139,6 +1248,33 @@ pub(crate) enum QueryResult {
     },
     NetworkDebug(NetworkDebugInfo),
     NodeDiagnostics(freenet_stdlib::client_api::NodeDiagnosticsResponse),
+}
+
+impl std::fmt::Debug for QueryResult {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        use crate::util::bounded_debug::{HostResultSummary, OptContractContainerSummary};
+        match self {
+            Self::Connections(peers) => f.debug_tuple("Connections").field(peers).finish(),
+            Self::GetResult {
+                key,
+                state,
+                contract,
+            } => f
+                .debug_struct("GetResult")
+                .field("key", key)
+                .field("state", state)
+                .field("state_bytes", &state.size())
+                .field("contract", &OptContractContainerSummary(contract.as_ref()))
+                .finish(),
+            Self::DelegateResult { key, response } => f
+                .debug_struct("DelegateResult")
+                .field("key", key)
+                .field("response", &HostResultSummary(response))
+                .finish(),
+            Self::NetworkDebug(info) => f.debug_tuple("NetworkDebug").field(info).finish(),
+            Self::NodeDiagnostics(resp) => f.debug_tuple("NodeDiagnostics").field(resp).finish(),
+        }
+    }
 }
 
 impl Display for NodeEvent {

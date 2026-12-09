@@ -123,7 +123,7 @@ pub(crate) const QUIC_INGRESS_QUEUE_BYTES: usize = (QUIC_INGRESS_QUEUE_DATAGRAMS
 
 /// A QUIC-class datagram passed to the QUIC ingress: its bytes and its source
 /// address (IPv4-mapped IPv6 addresses already normalized to IPv4).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) struct QuicDatagram {
     pub bytes: Vec<u8>,
     pub from: SocketAddr,
@@ -131,6 +131,19 @@ pub(crate) struct QuicDatagram {
     /// ([`QUIC_INGRESS_JOINER_DATAGRAMS`]), fixed when it was queued, so the
     /// slot is given back even if its source was promoted since.
     pub(crate) joiner_slot: bool,
+}
+
+impl std::fmt::Debug for QuicDatagram {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("QuicDatagram")
+            .field(
+                "bytes",
+                &crate::util::bounded_debug::BytesPreview(&self.bytes),
+            )
+            .field("from", &self.from)
+            .field("joiner_slot", &self.joiner_slot)
+            .finish()
+    }
 }
 
 /// The state of a QUIC ingress shared by the socket (the sending side), the

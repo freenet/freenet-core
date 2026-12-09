@@ -1741,7 +1741,7 @@ async fn refresh_cache_if_due(
 }
 
 #[allow(clippy::too_many_arguments)]
-#[instrument(level = "debug", skip(request_sender, cache))]
+#[instrument(level = "debug", skip(request_sender, cache, query_string))]
 pub(super) async fn contract_home(
     key: String,
     request_sender: HttpClientApiRequest,
@@ -3393,7 +3393,7 @@ fn shell_page_for(
 ///
 /// The `sub_path` parameter allows serving pages other than `index.html` for
 /// multi-page websites. When `None`, defaults to `index.html`.
-#[instrument(level = "debug", skip(request_sender))]
+#[instrument(level = "debug", skip(request_sender, cache))]
 pub(super) async fn serve_sandbox_content(
     key: String,
     api_version: ApiVersion,

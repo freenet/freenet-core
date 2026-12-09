@@ -82,7 +82,6 @@ impl ApiVersion {
 /// `try_send` rather than blocking the event loop.
 pub(crate) const CLIENT_RESPONSE_CHANNEL_CAPACITY: usize = 1024;
 
-#[derive(Debug)]
 #[allow(clippy::large_enum_variant)]
 pub(crate) enum ClientConnection {
     NewConnection {
@@ -115,11 +114,46 @@ pub(crate) enum ClientConnection {
     },
 }
 
+impl std::fmt::Debug for ClientConnection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        use crate::util::bounded_debug::ClientRequestSummary;
+        match self {
+            Self::NewConnection {
+                callbacks,
+                assigned_token,
+                evict,
+            } => f
+                .debug_struct("NewConnection")
+                .field("callbacks", callbacks)
+                .field("assigned_token", assigned_token)
+                .field("evict", evict)
+                .finish(),
+            Self::Request {
+                client_id,
+                req,
+                auth_token,
+                origin_contract,
+                connection_scope,
+                user_context,
+                api_version,
+            } => f
+                .debug_struct("Request")
+                .field("client_id", client_id)
+                .field("req", &ClientRequestSummary(req))
+                .field("auth_token", auth_token)
+                .field("origin_contract", origin_contract)
+                .field("connection_scope", connection_scope)
+                .field("user_context", user_context)
+                .field("api_version", api_version)
+                .finish(),
+        }
+    }
+}
+
 // `Result` is the dominant variant (>99% of messages on this channel), so
 // keeping `result` inline avoids a heap allocation on every response frame.
 // `delegate_origin` is boxed so non-delegate responses pay only 8 bytes.
 #[allow(clippy::large_enum_variant)]
-#[derive(Debug)]
 pub(crate) enum HostCallbackResult {
     NewId {
         id: ClientId,
@@ -141,6 +175,31 @@ pub(crate) enum HostCallbackResult {
         key: String,
         callback: tokio::sync::mpsc::Receiver<HostResult>,
     },
+}
+
+impl std::fmt::Debug for HostCallbackResult {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        use crate::util::bounded_debug::HostResultSummary;
+        match self {
+            Self::NewId { id } => f.debug_struct("NewId").field("id", id).finish(),
+            Self::Result {
+                id,
+                result,
+                delegate_origin,
+            } => f
+                .debug_struct("Result")
+                .field("id", id)
+                .field("result", &HostResultSummary(result))
+                .field("delegate_origin", &delegate_origin.is_some())
+                .finish(),
+            Self::SubscriptionChannel { id, key, callback } => f
+                .debug_struct("SubscriptionChannel")
+                .field("id", id)
+                .field("key", key)
+                .field("callback", callback)
+                .finish(),
+        }
+    }
 }
 
 /// For a wildcard or loopback bind address, returns the equivalent address in

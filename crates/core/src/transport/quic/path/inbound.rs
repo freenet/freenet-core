@@ -188,12 +188,24 @@ impl InboundShort {
 ///
 /// `handle` is the transport-internal `StreamHandle`; the connection wraps it in
 /// a `boundary::IncomingStream` before anything above the transport sees it.
-#[derive(Debug)]
 pub(crate) struct InboundStreamArrival {
     pub(crate) stream_id: StreamId,
     /// The message announcing the stream, if the sender sent one.
     pub(crate) metadata: Option<Bytes>,
     pub(crate) handle: StreamHandle,
+}
+
+impl std::fmt::Debug for InboundStreamArrival {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("InboundStreamArrival")
+            .field("stream_id", &self.stream_id)
+            .field(
+                "metadata",
+                &crate::util::bounded_debug::OptBytesPreview(self.metadata.as_deref()),
+            )
+            .field("handle", &self.handle)
+            .finish()
+    }
 }
 
 /// Everything the receive task needs, shared by all its stream readers.

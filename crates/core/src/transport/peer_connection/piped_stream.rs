@@ -163,7 +163,7 @@ impl std::fmt::Display for PipedStreamError {
 impl std::error::Error for PipedStreamError {}
 
 /// A fragment ready to be forwarded to targets.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub(crate) struct ForwardFragment {
     /// The stream this fragment belongs to.
     pub(crate) stream_id: StreamId,
@@ -173,6 +173,20 @@ pub(crate) struct ForwardFragment {
     pub(crate) total_bytes: u64,
     /// Fragment payload.
     pub(crate) payload: Bytes,
+}
+
+impl std::fmt::Debug for ForwardFragment {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ForwardFragment")
+            .field("stream_id", &self.stream_id)
+            .field("fragment_number", &self.fragment_number)
+            .field("total_bytes", &self.total_bytes)
+            .field(
+                "payload",
+                &crate::util::bounded_debug::BytesPreview(&self.payload),
+            )
+            .finish()
+    }
 }
 
 /// Piped stream that forwards fragments to targets as they become available.

@@ -335,13 +335,26 @@ impl Drop for ClientGetCompletionGuard {
 }
 
 /// GET driver has exactly two outcomes, matching PUT 3a.
-#[derive(Debug)]
 enum DriverOutcome {
     /// The driver produced a `HostResult` that must be published via
     /// `result_router_tx`.
     Publish(HostResult),
     /// A genuine infrastructure failure escaped the driver loop.
     InfrastructureError(OpError),
+}
+
+impl std::fmt::Debug for DriverOutcome {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Publish(res) => f
+                .debug_tuple("Publish")
+                .field(&crate::util::bounded_debug::HostResultSummary(res))
+                .finish(),
+            Self::InfrastructureError(err) => {
+                f.debug_tuple("InfrastructureError").field(err).finish()
+            }
+        }
+    }
 }
 
 /// Map a GET that reached a terminal reply to its client-visible outcome.
@@ -1173,7 +1186,6 @@ struct GetRetryDriver<'a> {
 /// `process_message` Response{Found} branch performs at
 /// `get.rs:2329` — and (b) build the client-facing
 /// `HostResponse::GetResponse`.
-#[derive(Debug)]
 enum Terminal {
     /// Inline Response{Found}: state and optional contract arrived in
     /// the reply envelope; driver stores them locally via PutQuery.
@@ -1225,6 +1237,65 @@ enum Terminal {
         total_size: u64,
         hop_count: usize,
     },
+}
+
+impl std::fmt::Debug for Terminal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        use crate::util::bounded_debug::{BytesPreview, OptContractContainerSummary};
+        match self {
+            Self::InlineFound {
+                key,
+                state,
+                contract,
+                hop_count,
+            } => f
+                .debug_struct("InlineFound")
+                .field("key", key)
+                .field("state", state)
+                .field("state_bytes", &state.size())
+                .field("contract", &OptContractContainerSummary(contract.as_ref()))
+                .field("hop_count", hop_count)
+                .finish(),
+            Self::Streaming {
+                key,
+                stream_id,
+                includes_contract,
+                total_size,
+            } => f
+                .debug_struct("Streaming")
+                .field("key", key)
+                .field("stream_id", stream_id)
+                .field("includes_contract", includes_contract)
+                .field("total_size", total_size)
+                .finish(),
+            Self::LocalCompletion => f.write_str("LocalCompletion"),
+            Self::InlineCodeHash {
+                key,
+                state,
+                params,
+                hop_count,
+            } => f
+                .debug_struct("InlineCodeHash")
+                .field("key", key)
+                .field("state", state)
+                .field("state_bytes", &state.size())
+                .field("params", &BytesPreview(params.as_ref()))
+                .field("hop_count", hop_count)
+                .finish(),
+            Self::StreamingCodeHash {
+                key,
+                stream_id,
+                total_size,
+                hop_count,
+            } => f
+                .debug_struct("StreamingCodeHash")
+                .field("key", key)
+                .field("stream_id", stream_id)
+                .field("total_size", total_size)
+                .field("hop_count", hop_count)
+                .finish(),
+        }
+    }
 }
 
 /// Classify a reply into a driver outcome. Extracted from the

@@ -1484,7 +1484,7 @@ impl ClientEventsProxy for HttpClientApi {
         .boxed()
     }
 
-    #[instrument(level = "debug", skip(self))]
+    #[instrument(level = "debug", skip(self, result))]
     fn send(
         &mut self,
         id: ClientId,

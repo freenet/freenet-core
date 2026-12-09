@@ -786,7 +786,7 @@ pub async fn publish(
             println!("URL: http://127.0.0.1:7509/v1/contract/web/{response_key}/");
             Ok(())
         }
-        Ok(Ok(other)) => Err(anyhow::anyhow!("Unexpected response: {:?}", other)),
+        Ok(Ok(other)) => Err(anyhow::anyhow!("Unexpected response: {other}")),
         Ok(Err(e)) => Err(anyhow::anyhow!("Failed to receive response: {e}")),
         Err(_) => Err(ResponseTimeout {
             target: format!("website contract {key}"),

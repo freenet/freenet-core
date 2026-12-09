@@ -474,7 +474,7 @@ where
                         tracing::debug!(
                             client_id = %request.client_id,
                             request_id = %request.request_id,
-                            request_type = ?request.request,
+                            request_type = %request.request,
                             "Received client request"
                         );
                         request
@@ -1074,7 +1074,7 @@ async fn process_open_request(
                             request_id = %request_id,
                             peer = %peer_id,
                             contract = %key,
-                            data = ?data,
+                            data = ?crate::util::bounded_debug::UpdateDataSummary(&data),
                             phase = "starting",
                             "Starting UPDATE operation - passing delta to network layer"
                         );

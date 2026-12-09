@@ -121,7 +121,7 @@ impl StdInput {
                         cause: format!("{e}").into(),
                     }))
                 })?;
-                tracing::debug!("{cmd:?} value:\n{json_str}");
+                tracing::debug!("{cmd:?} value ({} bytes)", json_str.len());
                 Ok(json_str.into_bytes().into())
             }
             _ => {

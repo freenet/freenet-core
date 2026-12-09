@@ -37,7 +37,7 @@ use super::{
 };
 
 /// Tracking information for a peer's interest in a specific contract.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct PeerInterest {
     /// The peer's current state summary. `None` if interested but has no state
     /// yet. Shared with every other record of the same contract holding the
@@ -63,6 +63,28 @@ pub struct PeerInterest {
     /// Whether this peer is our upstream in the subscription tree.
     /// Internal routing hint, not exposed to protocol.
     pub is_upstream: bool,
+}
+
+impl std::fmt::Debug for PeerInterest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PeerInterest")
+            .field(
+                "summary",
+                &crate::util::bounded_debug::OptBytesPreview(
+                    self.summary.as_deref().map(|s| s.as_ref()),
+                ),
+            )
+            .field("summary_absence", &self.summary_absence)
+            .field("never_populated_origin", &self.never_populated_origin)
+            .field("never_populated_since", &self.never_populated_since)
+            .field(
+                "never_populated_send_starts",
+                &self.never_populated_send_starts,
+            )
+            .field("last_refreshed", &self.last_refreshed)
+            .field("is_upstream", &self.is_upstream)
+            .finish()
+    }
 }
 
 impl PeerInterest {
@@ -122,8 +144,15 @@ impl PeerInterest {
 
 /// Intern-table key: hashes and compares by the summary BYTES, so a lookup can
 /// use a borrowed `&[u8]` without allocating.
-#[derive(Debug)]
 struct InternedBytes(Arc<StateSummary<'static>>);
+
+impl std::fmt::Debug for InternedBytes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("InternedBytes")
+            .field(&crate::util::bounded_debug::BytesPreview(self.0.as_ref()))
+            .finish()
+    }
+}
 
 impl Borrow<[u8]> for InternedBytes {
     fn borrow(&self) -> &[u8] {
@@ -180,10 +209,21 @@ pub(super) struct ContractPeers {
 }
 
 /// One distinct summary and the number of records holding it.
-#[derive(Debug)]
 struct Slot {
     shared: Arc<StateSummary<'static>>,
     holders: usize,
+}
+
+impl std::fmt::Debug for Slot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Slot")
+            .field(
+                "shared",
+                &crate::util::bounded_debug::BytesPreview(self.shared.as_ref()),
+            )
+            .field("holders", &self.holders)
+            .finish()
+    }
 }
 
 impl Deref for ContractPeers {

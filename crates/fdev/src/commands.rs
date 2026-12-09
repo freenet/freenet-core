@@ -329,10 +329,10 @@ async fn put_contract(
             tracing::info!(%response_key, "Contract updated successfully");
             Ok(())
         }
-        Ok(Ok(HostResponse::ContractResponse(other))) => {
-            Err(anyhow::anyhow!("Unexpected contract response: {:?}", other))
+        Ok(Ok(other @ HostResponse::ContractResponse(_))) => {
+            Err(anyhow::anyhow!("Unexpected contract response: {other}"))
         }
-        Ok(Ok(other)) => Err(anyhow::anyhow!("Unexpected response type: {:?}", other)),
+        Ok(Ok(other)) => Err(anyhow::anyhow!("Unexpected response type: {other}")),
         Ok(Err(e)) => Err(anyhow::anyhow!("Failed to receive response: {e}")),
         Err(_) => Err(ResponseTimeout {
             target: format!("contract {key}"),
@@ -406,7 +406,7 @@ async fn put_delegate(
             tracing::info!(%key, response_count = values.len(), "Delegate registered successfully");
             Ok(())
         }
-        Ok(Ok(other)) => Err(anyhow::anyhow!("Unexpected response type: {:?}", other)),
+        Ok(Ok(other)) => Err(anyhow::anyhow!("Unexpected response type: {other}")),
         Ok(Err(e)) => Err(anyhow::anyhow!("Failed to receive response: {e}")),
         Err(_) => Err(ResponseTimeout {
             target: format!("delegate {}", delegate_key.encode()),
@@ -479,13 +479,17 @@ pub async fn update(config: UpdateConfig, other: BaseConfig) -> anyhow::Result<(
             key: response_key,
             summary,
         }))) => {
-            tracing::info!(%response_key, ?summary, "Contract updated successfully");
+            tracing::info!(
+                %response_key,
+                summary_bytes = summary.size(),
+                "Contract updated successfully"
+            );
             Ok(())
         }
-        Ok(Ok(HostResponse::ContractResponse(other))) => {
-            Err(anyhow::anyhow!("Unexpected contract response: {:?}", other))
+        Ok(Ok(other @ HostResponse::ContractResponse(_))) => {
+            Err(anyhow::anyhow!("Unexpected contract response: {other}"))
         }
-        Ok(Ok(other)) => Err(anyhow::anyhow!("Unexpected response type: {:?}", other)),
+        Ok(Ok(other)) => Err(anyhow::anyhow!("Unexpected response type: {other}")),
         Ok(Err(e)) => Err(anyhow::anyhow!("Failed to receive response: {e}")),
         Err(_) => Err(ResponseTimeout {
             target: format!("contract {key}"),
@@ -537,10 +541,10 @@ pub async fn get(config: GetConfig, other: BaseConfig) -> anyhow::Result<()> {
         Ok(Ok(HostResponse::ContractResponse(ContractResponse::NotFound { instance_id }))) => {
             Err(anyhow::anyhow!("Contract not found: {instance_id}"))
         }
-        Ok(Ok(HostResponse::ContractResponse(other))) => {
-            Err(anyhow::anyhow!("Unexpected contract response: {:?}", other))
+        Ok(Ok(other @ HostResponse::ContractResponse(_))) => {
+            Err(anyhow::anyhow!("Unexpected contract response: {other}"))
         }
-        Ok(Ok(other)) => Err(anyhow::anyhow!("Unexpected response type: {:?}", other)),
+        Ok(Ok(other)) => Err(anyhow::anyhow!("Unexpected response type: {other}")),
         Ok(Err(e)) => Err(anyhow::anyhow!("Failed to receive response: {e}")),
         Err(_) => Err(ResponseTimeout {
             target: format!("contract {key}"),
@@ -590,7 +594,7 @@ pub async fn subscribe(config: SubscribeConfig, other: BaseConfig) -> anyhow::Re
         }
         Ok(Ok(other)) => {
             close_api_client(&mut client).await;
-            return Err(anyhow::anyhow!("Unexpected response: {:?}", other));
+            return Err(anyhow::anyhow!("Unexpected response: {other}"));
         }
         Ok(Err(e)) => {
             close_api_client(&mut client).await;
@@ -633,7 +637,7 @@ pub async fn subscribe(config: SubscribeConfig, other: BaseConfig) -> anyhow::Re
                         }
                     }
                     Ok(other) => {
-                        tracing::debug!("Received non-update response: {:?}", other);
+                        tracing::debug!("Received non-update response: {other}");
                     }
                     Err(e) => {
                         close_api_client(&mut client).await;

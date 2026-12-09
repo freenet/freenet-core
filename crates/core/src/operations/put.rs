@@ -323,12 +323,27 @@ mod messages {
     /// Payload for streaming PUT requests.
     /// This struct is serialized and sent via the stream, while the metadata
     /// is sent via the RequestStreaming message.
-    #[derive(Debug, Serialize, Deserialize)]
+    #[derive(Serialize, Deserialize)]
     pub(crate) struct PutStreamingPayload {
         pub contract: ContractContainer,
         #[serde(deserialize_with = "RelatedContracts::deser_related_contracts")]
         pub related_contracts: RelatedContracts<'static>,
         pub value: WrappedState,
+    }
+
+    impl std::fmt::Debug for PutStreamingPayload {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            use crate::util::bounded_debug::{ContractContainerSummary, RelatedContractsSummary};
+            f.debug_struct("PutStreamingPayload")
+                .field("contract", &ContractContainerSummary(&self.contract))
+                .field(
+                    "related_contracts",
+                    &RelatedContractsSummary(&self.related_contracts),
+                )
+                .field("value", &self.value)
+                .field("value_bytes", &self.value.size())
+                .finish()
+        }
     }
 
     /// Deserializes a [`StateDelta`] into its owned (`'static`) form.
@@ -386,7 +401,7 @@ mod messages {
     /// If a PUT reaches a node that is already subscribed to the contract and the
     /// merged state differs from the input, an Update operation is triggered to
     /// propagate the change to other subscribers.
-    #[derive(Debug, Serialize, Deserialize, Clone)]
+    #[derive(Serialize, Deserialize, Clone)]
     #[non_exhaustive]
     pub(crate) enum PutMsg {
         /// Request to store a contract. Forwarded hop-by-hop toward contract location.
@@ -695,6 +710,159 @@ mod messages {
             id: Transaction,
             code_hash: CodeHash,
         },
+    }
+
+    impl std::fmt::Debug for PutMsg {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            use crate::util::bounded_debug::{
+                BytesPreview, ContractContainerSummary, OptBytesPreview, RelatedContractsSummary,
+            };
+            match self {
+                Self::Request {
+                    id,
+                    contract,
+                    related_contracts,
+                    value,
+                    htl,
+                    skip_list,
+                } => f
+                    .debug_struct("Request")
+                    .field("id", id)
+                    .field("contract", &ContractContainerSummary(contract))
+                    .field(
+                        "related_contracts",
+                        &RelatedContractsSummary(related_contracts),
+                    )
+                    .field("value", value)
+                    .field("value_bytes", &value.size())
+                    .field("htl", htl)
+                    .field("skip_list", skip_list)
+                    .finish(),
+                Self::Response { id, key, hop_count } => f
+                    .debug_struct("Response")
+                    .field("id", id)
+                    .field("key", key)
+                    .field("hop_count", hop_count)
+                    .finish(),
+                Self::RequestStreaming {
+                    id,
+                    stream_id,
+                    contract_key,
+                    total_size,
+                    htl,
+                    skip_list,
+                    subscribe,
+                } => f
+                    .debug_struct("RequestStreaming")
+                    .field("id", id)
+                    .field("stream_id", stream_id)
+                    .field("contract_key", contract_key)
+                    .field("total_size", total_size)
+                    .field("htl", htl)
+                    .field("skip_list", skip_list)
+                    .field("subscribe", subscribe)
+                    .finish(),
+                Self::ResponseStreaming {
+                    id,
+                    key,
+                    continue_forwarding,
+                    hop_count,
+                } => f
+                    .debug_struct("ResponseStreaming")
+                    .field("id", id)
+                    .field("key", key)
+                    .field("continue_forwarding", continue_forwarding)
+                    .field("hop_count", hop_count)
+                    .finish(),
+                Self::ForwardingAck { id, contract_key } => f
+                    .debug_struct("ForwardingAck")
+                    .field("id", id)
+                    .field("contract_key", contract_key)
+                    .finish(),
+                Self::Error { id, cause } => f
+                    .debug_struct("Error")
+                    .field("id", id)
+                    .field("cause", cause)
+                    .finish(),
+                Self::ProbeRequest {
+                    id,
+                    contract_key,
+                    summary,
+                    htl,
+                    skip_list,
+                } => f
+                    .debug_struct("ProbeRequest")
+                    .field("id", id)
+                    .field("contract_key", contract_key)
+                    .field("summary", &BytesPreview(summary.as_ref()))
+                    .field("htl", htl)
+                    .field("skip_list", skip_list)
+                    .finish(),
+                Self::ProbeResponse {
+                    id,
+                    key,
+                    holder_found,
+                    hop_count,
+                    holder_summary,
+                    reverse_delta,
+                } => f
+                    .debug_struct("ProbeResponse")
+                    .field("id", id)
+                    .field("key", key)
+                    .field("holder_found", holder_found)
+                    .field("hop_count", hop_count)
+                    .field(
+                        "holder_summary",
+                        &OptBytesPreview(holder_summary.as_ref().map(|s| s.as_ref())),
+                    )
+                    .field(
+                        "reverse_delta",
+                        &OptBytesPreview(reverse_delta.as_ref().map(|d| d.as_ref())),
+                    )
+                    .finish(),
+                Self::ProbeReconcile {
+                    id,
+                    key,
+                    delta,
+                    htl,
+                    skip_list,
+                } => f
+                    .debug_struct("ProbeReconcile")
+                    .field("id", id)
+                    .field("key", key)
+                    .field("delta", &BytesPreview(delta.as_ref()))
+                    .field("htl", htl)
+                    .field("skip_list", skip_list)
+                    .finish(),
+                Self::RequestCodeHash {
+                    id,
+                    key,
+                    params,
+                    related_contracts,
+                    value,
+                    htl,
+                    skip_list,
+                } => f
+                    .debug_struct("RequestCodeHash")
+                    .field("id", id)
+                    .field("key", key)
+                    .field("params", &BytesPreview(params.as_ref()))
+                    .field(
+                        "related_contracts",
+                        &RelatedContractsSummary(related_contracts),
+                    )
+                    .field("value", value)
+                    .field("value_bytes", &value.size())
+                    .field("htl", htl)
+                    .field("skip_list", skip_list)
+                    .finish(),
+                Self::NeedCode { id, code_hash } => f
+                    .debug_struct("NeedCode")
+                    .field("id", id)
+                    .field("code_hash", code_hash)
+                    .finish(),
+            }
+        }
     }
 
     impl InnerMessage for PutMsg {

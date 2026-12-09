@@ -3296,7 +3296,7 @@ impl ClientEventsProxy for WebSocketProxy {
                 Ok(other_response) => {
                     tracing::debug!(
                         client_id = %id,
-                        response = ?other_response,
+                        response = %other_response,
                         "WebSocket send() called with response"
                     );
                 }
