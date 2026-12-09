@@ -3306,7 +3306,7 @@ impl ClientEventsProxy for WebSocketProxy {
                 Err(error) => {
                     tracing::debug!(
                         client_id = %id,
-                        error = %error,
+                        error = %crate::util::bounded_debug::DisplayPreview(error),
                         "WebSocket send() called with error"
                     );
                 }

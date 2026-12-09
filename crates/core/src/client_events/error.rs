@@ -30,12 +30,12 @@ pub(crate) enum Error {
 
 impl std::fmt::Debug for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        use crate::util::bounded_debug::{DisplayPreview, StrPreview};
+        use crate::util::bounded_debug::{RequestErrorSummary, StrPreview};
         match self {
             Self::Disconnected => f.write_str("Disconnected"),
             Self::Registration(req_err) => f
                 .debug_tuple("Registration")
-                .field(&DisplayPreview(req_err.as_ref()))
+                .field(&RequestErrorSummary(req_err.as_ref()))
                 .finish(),
             Self::PeerNotJoined => f.write_str("PeerNotJoined"),
             Self::EmptyRing => f.write_str("EmptyRing"),

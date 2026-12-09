@@ -1809,10 +1809,17 @@ impl std::fmt::Debug for ContractHandlerEvent {
                 )
                 .field("subscriber_listener", subscriber_listener)
                 .finish(),
-            Self::RegisterSubscriberListenerResponse { result } => f
-                .debug_struct("RegisterSubscriberListenerResponse")
-                .field("result", result)
-                .finish(),
+            Self::RegisterSubscriberListenerResponse { result } => {
+                let mut ds = f.debug_struct("RegisterSubscriberListenerResponse");
+                match result {
+                    Ok(()) => ds.field("result", &Ok::<(), ()>(())),
+                    Err(e) => ds.field(
+                        "result",
+                        &Err::<(), _>(crate::util::bounded_debug::RequestErrorSummary(e.as_ref())),
+                    ),
+                };
+                ds.finish()
+            }
             Self::QuerySubscriptions { callback } => f
                 .debug_struct("QuerySubscriptions")
                 .field("callback", callback)

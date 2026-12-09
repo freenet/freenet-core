@@ -725,7 +725,10 @@ impl Executor<Runtime> {
             ),
             ClientRequest::Disconnect { cause } => {
                 if let Some(cause) = cause {
-                    tracing::info!("disconnecting cause: {cause}");
+                    tracing::info!(
+                        cause = %crate::util::bounded_debug::StrPreview(&cause),
+                        "disconnecting"
+                    );
                 }
                 Err(RequestError::Disconnect.into())
             }
@@ -733,11 +736,12 @@ impl Executor<Runtime> {
             | ClientRequest::NodeQueries(_)
             | ClientRequest::Close
             | _) => {
-                // Display, not Debug: `Authenticate` carries a token and
-                // `StreamChunk` carries payload bytes (#6601).
+                // Use ClientRequestSummary rather than Debug or raw Display:
+                // Debug dumps auth tokens and StreamChunk bytes (#6601), and
+                // ClientRequest::Display dumps NodeDiagnostics contract_keys (#6653).
                 tracing::warn!(
                     client = %id,
-                    request = %other,
+                    request = %crate::util::bounded_debug::ClientRequestSummary(&other),
                     "unsupported client request"
                 );
                 Err(ExecutorError::other(anyhow::anyhow!("not supported")))

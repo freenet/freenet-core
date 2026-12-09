@@ -308,9 +308,12 @@ pub struct ExecutorError {
     delegate_deser: bool,
 }
 
+// `Display` remains untruncated for client-facing error propagation; `Debug`
+// preserves structured `RequestError` variants and `ContractKey` code hashes
+// while bounding cause strings and redacting `SecretsId` bytes.
 impl std::fmt::Debug for ExecutorError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        use crate::util::bounded_debug::DisplayPreview;
+        use crate::util::bounded_debug::{DisplayPreview, RequestErrorSummary};
         let Self {
             inner,
             fatal,
@@ -321,10 +324,10 @@ impl std::fmt::Debug for ExecutorError {
         let mut ds = f.debug_struct("ExecutorError");
         match inner {
             Either::Left(req_err) => {
-                ds.field("inner", &DisplayPreview(req_err.as_ref()));
+                ds.field("inner", &RequestErrorSummary(req_err.as_ref()));
             }
             Either::Right(other) => {
-                ds.field("inner", &DisplayPreview(other));
+                ds.field("inner", &DisplayPreview(&format_args!("{other:#}")));
             }
         }
         ds.field("fatal", fatal)

@@ -7,7 +7,7 @@
 //! decimal list (~4.5 log bytes per payload byte). Wrapping them with the
 //! helpers below inside custom `Debug` implementations keeps formatted output
 //! O(1) in payload size at every log level, by construction.
-
+//!
 //! Note: `freenet-stdlib`'s `Display` for `ClientRequest` formats
 //! `ClientRequest::NodeQueries(query)` via `{:?}`, which prints
 //! `NodeDiagnosticsConfig::contract_keys` verbatim. Callers logging a
@@ -18,7 +18,8 @@ use std::borrow::Cow;
 use std::fmt;
 
 use freenet_stdlib::client_api::{
-    ClientRequest, DelegateRequest, HostResponse, NodeDiagnosticsConfig, NodeQuery,
+    ClientRequest, ContractError as StdContractError, DelegateError as StdDelegateError,
+    DelegateRequest, HostResponse, NodeDiagnosticsConfig, NodeQuery, RequestError,
 };
 use freenet_stdlib::prelude::{
     ContractContainer, ContractWasmAPIVersion, RelatedContracts, UpdateData,
@@ -120,7 +121,7 @@ struct BoundedWriter<'a, 'b> {
 
 impl fmt::Write for BoundedWriter<'_, '_> {
     fn write_str(&mut self, s: &str) -> fmt::Result {
-        self.total_bytes += s.len();
+        self.total_bytes = self.total_bytes.saturating_add(s.len());
         if self.truncated {
             return Ok(());
         }
@@ -182,6 +183,99 @@ impl fmt::Debug for NodeQuerySummary<'_> {
                 .field("config", &NodeDiagnosticsConfigSummary(config))
                 .finish(),
             NodeQuery::NeighborHostingInfo => f.write_str("NeighborHostingInfo"),
+        }
+    }
+}
+
+/// Structured, bounded `Debug` wrapper for [`RequestError`].
+///
+/// Preserves variant names and full [`freenet_stdlib::prelude::ContractKey`]
+/// `Debug` output (including `CodeHash`), while bounding `cause` strings via
+/// [`StrPreview`] and formatting `SecretsId` via base58 `Display` rather than
+/// raw key bytes.
+pub(crate) struct RequestErrorSummary<'a>(pub(crate) &'a RequestError);
+
+struct ContractErrorSummary<'a>(&'a StdContractError);
+
+impl fmt::Debug for ContractErrorSummary<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0 {
+            StdContractError::Get { key, cause } => f
+                .debug_struct("Get")
+                .field("key", key)
+                .field("cause", &StrPreview(cause))
+                .finish(),
+            StdContractError::Put { key, cause } => f
+                .debug_struct("Put")
+                .field("key", key)
+                .field("cause", &StrPreview(cause))
+                .finish(),
+            StdContractError::Update { key, cause } => f
+                .debug_struct("Update")
+                .field("key", key)
+                .field("cause", &StrPreview(cause))
+                .finish(),
+            StdContractError::Subscribe { key, cause } => f
+                .debug_struct("Subscribe")
+                .field("key", key)
+                .field("cause", &StrPreview(cause))
+                .finish(),
+            StdContractError::ContractStackOverflow { key } => f
+                .debug_struct("ContractStackOverflow")
+                .field("key", key)
+                .finish(),
+            StdContractError::MissingRelated { key } => {
+                f.debug_struct("MissingRelated").field("key", key).finish()
+            }
+            StdContractError::MissingContract { key } => {
+                f.debug_struct("MissingContract").field("key", key).finish()
+            }
+            other => fmt::Debug::fmt(&DisplayPreview(other), f),
+        }
+    }
+}
+
+struct DelegateErrorSummary<'a>(&'a StdDelegateError);
+
+impl fmt::Debug for DelegateErrorSummary<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0 {
+            StdDelegateError::RegisterError(key) => {
+                f.debug_tuple("RegisterError").field(key).finish()
+            }
+            StdDelegateError::ExecutionError(cause) => f
+                .debug_tuple("ExecutionError")
+                .field(&StrPreview(cause))
+                .finish(),
+            StdDelegateError::Missing(key) => f.debug_tuple("Missing").field(key).finish(),
+            StdDelegateError::MissingSecret { key, secret } => f
+                .debug_struct("MissingSecret")
+                .field("key", key)
+                .field("secret", &format_args!("{secret}"))
+                .finish(),
+            StdDelegateError::ForbiddenSecretAccess(secret) => f
+                .debug_tuple("ForbiddenSecretAccess")
+                .field(&format_args!("{secret}"))
+                .finish(),
+            other => fmt::Debug::fmt(&DisplayPreview(other), f),
+        }
+    }
+}
+
+impl fmt::Debug for RequestErrorSummary<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0 {
+            RequestError::ContractError(err) => f
+                .debug_tuple("ContractError")
+                .field(&ContractErrorSummary(err))
+                .finish(),
+            RequestError::DelegateError(err) => f
+                .debug_tuple("DelegateError")
+                .field(&DelegateErrorSummary(err))
+                .finish(),
+            RequestError::Disconnect => f.write_str("Disconnect"),
+            RequestError::Timeout => f.write_str("Timeout"),
+            other => fmt::Debug::fmt(&DisplayPreview(other), f),
         }
     }
 }
@@ -521,6 +615,22 @@ mod tests {
             format!("{}", DisplayPreview(&ChunkedDisplay(&[&a200, &b56, "Z"]))),
             format!("{a200}{b56}... (<257 bytes>)")
         );
+        // Mid-chunk truncation + subsequent chunks accumulate total_bytes cleanly.
+        let c100 = "c".repeat(100);
+        assert_eq!(
+            format!(
+                "{}",
+                DisplayPreview(&ChunkedDisplay(&[&a200, &c100, "extra"]))
+            ),
+            format!("{a200}{}... (<305 bytes>)", "c".repeat(56))
+        );
+        // Multi-byte UTF-8 across chunk boundary.
+        let e250 = "é".repeat(250);
+        let e20 = "é".repeat(20);
+        assert_eq!(
+            format!("{}", DisplayPreview(&ChunkedDisplay(&[&e250, &e20]))),
+            format!("{}... (<540 bytes>)", "é".repeat(256))
+        );
     }
 
     #[test]
@@ -782,7 +892,7 @@ mod tests {
 
         let exec_err = crate::contract::ExecutorError::request(
             freenet_stdlib::client_api::DelegateError::MissingSecret {
-                key: del_key,
+                key: del_key.clone(),
                 secret: secret_id.clone(),
             },
         );
@@ -792,11 +902,97 @@ mod tests {
             "ExecutorError leaked raw SecretsId bytes: {rendered_exec}"
         );
         assert!(rendered_exec.contains(&secret_id.encode()));
+        assert!(
+            rendered_exec.contains("DelegateError(MissingSecret"),
+            "ExecutorError should preserve structured variant name: {rendered_exec}"
+        );
         let del_resp_ev = crate::contract::ContractHandlerEvent::DelegateResponse(Err(exec_err));
         let rendered_del_resp = format!("{del_resp_ev:?}");
         assert!(
             !rendered_del_resp.contains("114, 97, 119"),
             "ContractHandlerEvent::DelegateResponse leaked raw SecretsId bytes: {rendered_del_resp}"
+        );
+
+        // ExecutorError::request preserves ContractError variant names & CodeHash while bounding cause.
+        let missing_exec = crate::contract::ExecutorError::request(
+            freenet_stdlib::client_api::ContractError::MissingContract { key: *key.id() },
+        );
+        let rendered_missing = format!("{missing_exec:?}");
+        assert!(
+            rendered_missing.contains("ContractError(MissingContract"),
+            "missing_contract shape must be preserved: {rendered_missing}"
+        );
+        let upd_exec = crate::contract::ExecutorError::request(
+            freenet_stdlib::client_api::ContractError::Update {
+                key,
+                cause: "U".repeat(4096).into(),
+            },
+        );
+        let rendered_upd_exec = format!("{upd_exec:?}");
+        assert_bounded("ExecutorError ContractError::Update", &rendered_upd_exec);
+        assert!(
+            rendered_upd_exec.contains(&format!("{:?}", key.code_hash())),
+            "ContractKey CodeHash must be preserved in Debug: {rendered_upd_exec}"
+        );
+
+        // ExecutorError::other (Either::Right(anyhow::Error)) redacts SecretsId & bounds long causes.
+        let other_secret_exec = crate::contract::ExecutorError::other(anyhow::Error::new(
+            crate::wasm_runtime::SecretStoreError::MissingSecret(secret_id.clone()),
+        ));
+        let rendered_other_secret = format!("{other_secret_exec:?}");
+        assert!(
+            !rendered_other_secret.contains("114, 97, 119"),
+            "ExecutorError::other leaked raw SecretsId bytes: {rendered_other_secret}"
+        );
+        assert!(rendered_other_secret.contains(&secret_id.encode()));
+        let other_big_exec =
+            crate::contract::ExecutorError::other(anyhow::anyhow!("x".repeat(4096)));
+        assert_bounded("ExecutorError::other big", &format!("{other_big_exec:?}"));
+
+        // client_events::Error::Debug bounds Registration & Node variants and redacts SecretsId.
+        let reg_err = crate::client_events::Error::Registration(Box::new(RequestError::from(
+            StdDelegateError::ForbiddenSecretAccess(secret_id.clone()),
+        )));
+        let rendered_reg_err = format!("{reg_err:?}");
+        assert!(
+            !rendered_reg_err.contains("114, 97, 119"),
+            "client_events::Error::Registration leaked SecretsId: {rendered_reg_err}"
+        );
+        assert!(rendered_reg_err.contains(&secret_id.encode()));
+        let node_err = crate::client_events::Error::Node("N".repeat(BIG_LEN));
+        assert_bounded("client_events::Error::Node Debug", &format!("{node_err:?}"));
+
+        // ContractHandlerEvent::RegisterSubscriberListenerResponse bounds RequestError & redacts SecretsId.
+        let sub_resp_ev =
+            crate::contract::ContractHandlerEvent::RegisterSubscriberListenerResponse {
+                result: Err(Box::new(RequestError::from(StdContractError::Subscribe {
+                    key,
+                    cause: "S".repeat(4096).into(),
+                }))),
+            };
+        assert_bounded(
+            "ContractHandlerEvent::RegisterSubscriberListenerResponse Debug",
+            &format!("{sub_resp_ev:?}"),
+        );
+
+        // OpenRequest::Display uses ClientRequestSummary so NodeDiagnostics with 2,000 keys stays bounded.
+        let open_req = crate::client_events::OpenRequest::new(
+            crate::client_events::ClientId::next(),
+            Box::new(ClientRequest::NodeQueries(NodeQuery::NodeDiagnostics {
+                config: NodeDiagnosticsConfig {
+                    include_node_info: true,
+                    include_network_info: true,
+                    include_subscriptions: true,
+                    contract_keys: vec![key; 2_000],
+                    include_system_metrics: true,
+                    include_detailed_peer_info: true,
+                    include_subscriber_peer_ids: true,
+                },
+            })),
+        );
+        assert_bounded(
+            "OpenRequest::Display NodeDiagnostics",
+            &format!("{open_req}"),
         );
     }
 
