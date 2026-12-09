@@ -30268,11 +30268,15 @@ fn test_ghost_ring_entry_is_reaped_in_a_running_network() {
 }
 
 /// Choose an unroutable IPv4 ghost address whose ring location satisfies three
-/// structural invariants relative to `node_loc` and `gw0_loc`:
-/// 1. Opposite half-ring of `node_loc` from `gw0_loc` (so under
+/// structural invariants relative to `node_loc` and `gw0_loc` (requiring
+/// `0 < node_loc.distance(gw0_loc) < 1/3`, which [`run_ghost_sweep_sim`]
+/// enforces at `< 0.25`):
+/// 1. Strictly opposite half-ring of `node_loc` from `gw0_loc` matching
+///    `protected_nearest_neighbors` (`gw_signed != 0.0 && ghost_signed != 0.0
+///    && (gw_signed > 0.0) != (ghost_signed > 0.0)`), so under
 ///    `nn_lattice_active()`, both `gw0` and `ghost` are protected nearest
 ///    neighbors and `TopologyManager::maybe_swap_connection` cannot swap
-///    either peer on any seed).
+///    either peer.
 /// 2. Strictly farther from `node_loc` than `gw0_loc` is (so `node`'s greedy
 ///    `lattice_probe` toward `node_loc` always selects `gw0`, never `ghost`).
 /// 3. Strictly farther from `gw0_loc` than `node_loc` is (so `gw0`'s
@@ -30284,12 +30288,16 @@ fn choose_unrouted_opposite_side_ghost(
 ) -> SocketAddr {
     let gw_signed = node_loc.signed_distance(gw0_loc);
     let node_to_gw = node_loc.distance(gw0_loc);
+    assert!(
+        gw_signed != 0.0 && node_to_gw.as_f64() < 0.25,
+        "precondition: node_loc ({node_loc:?}) and gw0_loc ({gw0_loc:?}) must be distinct and within 0.25 (got {node_to_gw:?})"
+    );
     for subnet in 1u8..=254 {
         // Vary the /24 subnet because `Location::from_address` masks IPv4 to /24.
         let candidate: SocketAddr = format!("10.66.{subnet}.67:6667").parse().unwrap();
         let ghost_loc = freenet::dev_tool::Location::from_address(&candidate);
         let ghost_signed = node_loc.signed_distance(ghost_loc);
-        let opposite_side = (gw_signed >= 0.0) != (ghost_signed >= 0.0);
+        let opposite_side = ghost_signed != 0.0 && (gw_signed > 0.0) != (ghost_signed > 0.0);
         if opposite_side
             && node_loc.distance(ghost_loc) > node_to_gw
             && gw0_loc.distance(ghost_loc) > node_to_gw
@@ -30307,30 +30315,36 @@ struct GhostSweepSimOutcome {
     removed_after_first_sweep: freenet::dev_tool::GhostRemovalTotals,
     held_final: bool,
     removed_final: freenet::dev_tool::GhostRemovalTotals,
-    removed_during_warmup: freenet::dev_tool::GhostRemovalTotals,
 }
 
 /// One run for [`test_ghost_ring_entry_is_reaped_by_sweep_in_a_running_network`]:
 /// one gateway (`gw0`) and one regular node (`node-1`), both configured with
 /// `min = 0, max = 25` (`low_usage_cap = 0` so `AddConnections` never runs,
 /// while `max = 25` enables `nn_lattice_active()` so nearest neighbors on each
-/// side are protected against `maybe_swap_connection`), and `ring_max_htl = 1`,
-/// `rnd_if_htl_above = 1` (greedy routing only, and `ttl = 1 < 2` blocks uphill
-/// forwarding).
+/// side are protected against `maybe_swap_connection`), and `ring_max_htl = 1`
+/// (giving `ttl = 1 < 2`, which blocks uphill forwarding; CONNECT's
+/// `select_next_hop` is already unconditionally greedy).
 ///
-/// The ghost is placed on the opposite half-ring of `node-1` from `gw0` and
-/// strictly farther from both than they are from each other. Periodic lattice
-/// probes at the 60 s maintenance ticks (`t = 60 s` and `t = 120 s`) exchange a
-/// 1-hop `CONNECT` / `Rejected` strictly between `gw0` and `node-1`, waking
-/// `node-1`'s event loop deterministically on every tick without ever routing
+/// `node-1` is placed within ring distance `< 0.25` of `gw0` (using
+/// `SimNetwork::new_with_node_locations` if the seed's default port falls
+/// farther), and the ghost is placed on the opposite half-ring strictly farther
+/// from both `node-1` and `gw0` than they are from each other. Periodic lattice
+/// probes at the 60 s maintenance ticks (aligned by `refresh_density_map`'s
+/// 60 s interval) exchange a 1-hop `CONNECT` / `Rejected` strictly between
+/// `gw0` and `node-1`, waking `node-1`'s event loop without ever routing
 /// traffic to the ghost:
-/// - `t = 10 s`: inject ghost into `node-1`.
-/// - `t = 60 s`: Sweep #1 runs (`60 s > STATS_LOG_INTERVAL = 30 s`) and records
+/// - `t = 10 s`: assert zero warmup removals, inject ghost into `node-1`.
+/// - `t = 60 s`: both peers are past failure #1 `ConnectionBackoff` (`<= 38 s`),
+///   so Sweep #1 always runs (`60 s > STATS_LOG_INTERVAL = 30 s`) and records
 ///   the ghost as first seen without removing it.
 /// - `t = 70 s`: sample `held_after_first_sweep` (non-vacuous proof of
 ///   two-sweep confirmation: breaking `GHOST_CONFIRM_AFTER` to zero fails here).
-/// - `t = 120 s`: Sweep #2 runs (`observed = 60 s >= GHOST_CONFIRM_AFTER = 30 s`)
-///   and removes the ghost with `by_sweep == 1`.
+/// - `t = 120 s` or `t = 180 s`: failure #2 `ConnectionBackoff` from `t = 60 s`
+///   sets `retry_after` in `[108 s, 132 s]`, so Sweep #2 runs at `t = 120 s`
+///   whenever at least one peer cleared backoff, and unconditionally by
+///   `t = 180 s` (`132 s < 180 s`) otherwise; sampling at `t = 195 s` guarantees
+///   Sweep #2 has run (`observed_secs >= 60 >= GHOST_CONFIRM_AFTER = 30 s`) and
+///   removed the ghost with `by_sweep == 1`.
 fn run_ghost_sweep_sim(run: GhostRun, seed: u64) -> GhostSweepSimOutcome {
     use freenet::dev_tool::{GhostRemovalTotals, Location, NodeLabel};
     setup_deterministic_state(seed);
@@ -30340,11 +30354,35 @@ fn run_ghost_sweep_sim(run: GhostRun, seed: u64) -> GhostSweepSimOutcome {
         .build()
         .unwrap();
     rt.block_on(async {
-        let mut sim = SimNetwork::new("ghost-ring-entry-sweep", 1, 1, 1, 1, 25, 0, seed).await;
         let gw0 = NodeLabel::gateway("ghost-ring-entry-sweep", 0);
         let node = NodeLabel::node("ghost-ring-entry-sweep", 1);
+        let mut sim = SimNetwork::new("ghost-ring-entry-sweep", 1, 1, 1, 1, 25, 0, seed).await;
+        let gw0_loc = Location::from_address(&sim.all_node_addresses()[&gw0]);
+        let node_loc = Location::from_address(&sim.all_node_addresses()[&node]);
+        if node_loc.distance(gw0_loc).as_f64() >= 0.25 || node_loc.signed_distance(gw0_loc) == 0.0 {
+            drop(sim);
+            setup_deterministic_state(seed);
+            let target = (gw0_loc.as_f64() + 0.15).rem_euclid(1.0);
+            sim = SimNetwork::new_with_node_locations(
+                "ghost-ring-entry-sweep",
+                1,
+                1,
+                1,
+                1,
+                25,
+                0,
+                seed,
+                &[target],
+            )
+            .await;
+        }
+        // `SimNetwork::config_nodes` does not apply `self.min_connections` to
+        // regular nodes, so set `(min = 0, max = 25)` explicitly on both peers.
         sim.with_node_connection_limits(&gw0, 0, 25);
         sim.with_node_connection_limits(&node, 0, 25);
+        // Pin `PeerConnectionBackoff` (`gateway_backoff`) against CI's
+        // `FREENET_BACKOFF_BASE_SECS=5` (separate from `ConnectionBackoff`,
+        // which hardcodes 30 s).
         sim.with_connect_backoff_base(Duration::from_secs(30));
 
         let all_addrs = sim.all_node_addresses();
@@ -30387,6 +30425,11 @@ fn run_ghost_sweep_sim(run: GhostRun, seed: u64) -> GhostSweepSimOutcome {
             same_key_relocated: removed_before.same_key_relocated
                 - removed_at_start.same_key_relocated,
         };
+        assert_eq!(
+            removed_during_warmup,
+            GhostRemovalTotals::default(),
+            "premise: nothing removed or relocated during warmup"
+        );
 
         if run != GhostRun::Clean {
             assert!(
@@ -30408,7 +30451,7 @@ fn run_ghost_sweep_sim(run: GhostRun, seed: u64) -> GhostSweepSimOutcome {
 
         // Advance to t = 70 s: past the t = 60 s maintenance tick (which fires
         // a 1-hop lattice probe between gw0 and node-1 and triggers Sweep #1)
-        // and strictly before the t = 120 s tick (Sweep #2).
+        // and strictly before the t = 120 s tick.
         tokio::time::sleep(Duration::from_secs(60)).await;
         let held_after_first_sweep = sim.ring_holds(&node, ghost);
         let mid_after = freenet::dev_tool::ghost_ring_entries_removed_this_thread();
@@ -30419,9 +30462,11 @@ fn run_ghost_sweep_sim(run: GhostRun, seed: u64) -> GhostSweepSimOutcome {
             same_key_relocated: mid_after.same_key_relocated - removed_before.same_key_relocated,
         };
 
-        // Advance to t = 135 s: past the t = 120 s maintenance tick (Sweep #2,
-        // observed_secs = 60 >= GHOST_CONFIRM_AFTER = 30 s).
-        tokio::time::sleep(Duration::from_secs(65)).await;
+        // Advance to t = 195 s: past both the t = 120 s and t = 180 s
+        // maintenance ticks so Sweep #2 is guaranteed to run even if both
+        // peers' failure #2 `ConnectionBackoff` (`<= 132 s`) deferred the
+        // `t = 120 s` probe to `t = 180 s`.
+        tokio::time::sleep(Duration::from_secs(125)).await;
         let counts = sim
             .all_node_addresses()
             .keys()
@@ -30442,7 +30487,6 @@ fn run_ghost_sweep_sim(run: GhostRun, seed: u64) -> GhostSweepSimOutcome {
             removed_after_first_sweep,
             held_final,
             removed_final,
-            removed_during_warmup,
         }
     })
 }
@@ -30452,28 +30496,50 @@ fn run_ghost_sweep_sim(run: GhostRun, seed: u64) -> GhostSweepSimOutcome {
 /// Injects an unrouted opposite-side ghost into `node-1` in a 1-gateway +
 /// 1-node network with swaps and uphill forwarding structurally prevented
 /// (see [`run_ghost_sweep_sim`]). Verifies:
-/// 1. Clean run is reproducible with zero removals or relocations (including
-///    during warmup).
+/// 1. Clean run is reproducible with `{gw0: 1, node-1: 1}` and zero removals
+///    or relocations (including during warmup).
 /// 2. Ghost survives Sweep #1 at `t = 60 s` (`held_after_first_sweep == true`,
 ///    proving two-sweep confirmation rather than single-sweep removal).
-/// 3. Ghost is removed by Sweep #2 at `t = 120 s` specifically with
-///    `by_sweep == 1` (`after_dial_failed == 0`, `on_replace == 0`,
-///    `same_key_relocated == 0`), restoring `counts == clean_counts`.
-/// 4. Preseeded control (`BlockedGhost`) keeps the ghost across both sweeps
-///    with zero removals or relocations and preserves the live `gw0` link
+/// 3. Ghost is removed by Sweep #2 (at `t = 120 s` or `t = 180 s`) specifically
+///    with `by_sweep == 1` (`after_dial_failed == 0`, `on_replace == 0`,
+///    `same_key_relocated == 0`), restoring `counts == expected_clean_counts`,
+///    across multiple seeds (covering both default and adjusted node locations
+///    and both `t = 120 s` and `t = 180 s` backoff jitter outcomes).
+/// 4. Preseeded control (`BlockedGhost`) keeps the ghost across sweeps with
+///    zero removals or relocations and preserves the live `gw0` link
 ///    (`gw0 == 1`, `node-1 == 2`).
 #[test_log::test]
 fn test_ghost_ring_entry_is_reaped_by_sweep_in_a_running_network() {
     use freenet::dev_tool::{GhostRemovalTotals, NodeLabel};
     const SEED: u64 = 0x6686_0602_0001;
 
+    let expected_clean_counts = BTreeMap::from([
+        (
+            format!("{:?}", NodeLabel::gateway("ghost-ring-entry-sweep", 0)),
+            1,
+        ),
+        (
+            format!("{:?}", NodeLabel::node("ghost-ring-entry-sweep", 1)),
+            1,
+        ),
+    ]);
+    let expected_blocked_counts = BTreeMap::from([
+        (
+            format!("{:?}", NodeLabel::gateway("ghost-ring-entry-sweep", 0)),
+            1,
+        ),
+        (
+            format!("{:?}", NodeLabel::node("ghost-ring-entry-sweep", 1)),
+            2,
+        ),
+    ]);
+
     let started = std::time::Instant::now();
     let clean = run_ghost_sweep_sim(GhostRun::Clean, SEED);
     assert!(!clean.held_after_first_sweep && !clean.held_final);
     assert_eq!(
-        clean.removed_during_warmup,
-        GhostRemovalTotals::default(),
-        "a clean run removes or relocates nothing during warmup"
+        clean.counts, expected_clean_counts,
+        "premise: clean run preserves the live gw0 <-> node-1 link"
     );
     assert_eq!(
         clean.removed_final,
@@ -30506,34 +30572,61 @@ fn test_ghost_ring_entry_is_reaped_by_sweep_in_a_running_network() {
         "the injected ghost must be removed specifically by the periodic sweep, not a failed dial"
     );
     assert_eq!(
-        ghost.counts, clean.counts,
+        ghost.counts, expected_clean_counts,
         "live connection counts match the clean run after sweep removal"
     );
+
+    // Confirm seed independence across additional seeds (covering both default
+    // and relocated `node-1` placements and both t = 120 s / t = 180 s wakeup
+    // outcomes under ConnectionBackoff jitter).
+    for extra_seed in (SEED + 1)..=(SEED + 5) {
+        let extra = run_ghost_sweep_sim(GhostRun::Ghost, extra_seed);
+        assert!(
+            extra.held_after_first_sweep,
+            "seed {extra_seed:#x}: ghost survives Sweep #1 at t = 60 s"
+        );
+        assert_eq!(
+            extra.removed_after_first_sweep,
+            GhostRemovalTotals::default(),
+            "seed {extra_seed:#x}: nothing removed after Sweep #1 alone"
+        );
+        assert!(
+            !extra.held_final,
+            "seed {extra_seed:#x}: Sweep #2 removes the injected ghost"
+        );
+        assert_eq!(
+            extra.removed_final,
+            GhostRemovalTotals {
+                by_sweep: 1,
+                ..Default::default()
+            },
+            "seed {extra_seed:#x}: ghost must be removed specifically by the periodic sweep"
+        );
+        assert_eq!(
+            extra.counts, expected_clean_counts,
+            "seed {extra_seed:#x}: live connection counts match clean run after sweep removal"
+        );
+    }
 
     let blocked = run_ghost_sweep_sim(GhostRun::BlockedGhost, SEED);
     assert!(
         blocked.held_after_first_sweep,
         "control: preseeded entry is present after Sweep #1"
     );
+    assert_eq!(
+        blocked.removed_after_first_sweep,
+        GhostRemovalTotals::default(),
+        "control: nothing removed or relocated after Sweep #1"
+    );
     assert!(
         blocked.held_final,
-        "control: preseeded entry is kept across both sweeps"
+        "control: preseeded entry is kept across sweeps"
     );
     assert_eq!(
         blocked.removed_final,
         GhostRemovalTotals::default(),
         "control: preseeded entry is not removed or relocated"
     );
-    let expected_blocked_counts = BTreeMap::from([
-        (
-            format!("{:?}", NodeLabel::gateway("ghost-ring-entry-sweep", 0)),
-            1,
-        ),
-        (
-            format!("{:?}", NodeLabel::node("ghost-ring-entry-sweep", 1)),
-            2,
-        ),
-    ]);
     assert_eq!(
         blocked.counts, expected_blocked_counts,
         "control: live gw0 link stays up and preseeded ghost retains its slot on node-1"
