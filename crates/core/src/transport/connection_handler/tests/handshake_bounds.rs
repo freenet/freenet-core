@@ -987,7 +987,10 @@ mod listener {
     }
 
     /// An address refused for its version that then sends a compatible
-    /// intro is admitted and completes its handshake.
+    /// intro is admitted and completes its handshake. The address is in the
+    /// outdated table in between: a second intro within a second of the
+    /// first is not answered (an unknown address's intro has no per-address
+    /// limit, so it would be).
     #[tokio::test]
     async fn an_outdated_address_that_upgrades_joins() {
         let mut gw = Gw::past_ramp().await;
@@ -997,6 +1000,13 @@ mod listener {
         gw.send(joiner.addr, &incompatible_intro(&gw.public, key));
         gw.settle().await;
         assert!(joiner.gateway_key().is_none(), "refused for its version");
+        gw.advance(Duration::from_millis(100)).await;
+        joiner.send_intro(&mut gw);
+        gw.settle().await;
+        assert!(
+            joiner.gateway_key().is_none(),
+            "the outdated address is limited to one intro per second"
+        );
         gw.advance(Duration::from_millis(1100)).await;
 
         let key = establish_key(&mut gw, &mut joiner).await;
