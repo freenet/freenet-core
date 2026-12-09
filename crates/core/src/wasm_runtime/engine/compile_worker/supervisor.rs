@@ -568,8 +568,9 @@ fn line_is_allocation_failure(line: &str) -> bool {
     false
 }
 
-/// Whether an exit-101 panic came from wasmtime's `PanicOnOom::panic_on_oom`,
-/// which formats `unhandled out-of-memory error: out of memory (failed to allocate N bytes)`.
+/// Whether a worker panic (exit 101, or `SIGABRT` under double-panic unwind /
+/// `panic = "abort"`) came from wasmtime's `PanicOnOom::panic_on_oom`, which
+/// formats `unhandled out-of-memory error: out of memory (failed to allocate N bytes)`.
 fn panic_allocation_failure(stderr: &str) -> bool {
     stderr.lines().any(|line| {
         line.contains("unhandled out-of-memory error: out of memory (failed to allocate ")
@@ -762,6 +763,7 @@ mod tests {
             "<jemalloc>: Memory allocation failure in malloc_stats_print\n",
             "<jemalloc>: Error in calloc(): out of memory\n",
             "mimalloc: error: unable to allocate memory (65536 bytes)\n",
+            "mimalloc: error: thread 0x7f1234: unable to allocate memory (65536 bytes)\n",
             "mimalloc: error: unable to allocate theap meta-data\n",
             "mimalloc: error: unable to reserve virtual memory for the page map (65536 KiB)\n",
             "mimalloc: error: out of memory in 'new'\n",
