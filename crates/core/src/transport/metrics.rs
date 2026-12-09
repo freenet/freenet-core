@@ -2256,9 +2256,10 @@ impl TransportMetrics {
             .fetch_add(1, Ordering::Relaxed);
     }
 
-    /// A packet from `remote` that would have completed a hole-punch
-    /// handshake was dropped because it was not encrypted under the
-    /// attempt's inbound session key (`remote` is never exported).
+    /// A packet from `remote` that would have completed a handshake (the
+    /// hole-punch ack, or the gateway's wait for the joiner's ack) was
+    /// dropped because it was not encrypted under the attempt's inbound
+    /// session key (`remote` is never exported).
     pub(crate) fn record_handshake_unauthenticated_dropped(&self, remote: SocketAddr) {
         #[cfg(test)]
         push_test_log(&self.nat_detail.handshake_unauthenticated_by_remote, remote);
