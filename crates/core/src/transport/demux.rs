@@ -135,13 +135,15 @@ pub(crate) struct QuicDatagram {
 
 impl std::fmt::Debug for QuicDatagram {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            bytes,
+            from,
+            joiner_slot,
+        } = self;
         f.debug_struct("QuicDatagram")
-            .field(
-                "bytes",
-                &crate::util::bounded_debug::BytesPreview(&self.bytes),
-            )
-            .field("from", &self.from)
-            .field("joiner_slot", &self.joiner_slot)
+            .field("bytes", &crate::util::bounded_debug::BytesPreview(bytes))
+            .field("from", from)
+            .field("joiner_slot", joiner_slot)
             .finish()
     }
 }

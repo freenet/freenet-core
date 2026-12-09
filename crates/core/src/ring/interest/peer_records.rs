@@ -67,22 +67,28 @@ pub struct PeerInterest {
 
 impl std::fmt::Debug for PeerInterest {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            summary,
+            summary_absence,
+            never_populated_origin,
+            never_populated_since,
+            never_populated_send_starts,
+            last_refreshed,
+            is_upstream,
+        } = self;
         f.debug_struct("PeerInterest")
             .field(
                 "summary",
                 &crate::util::bounded_debug::OptBytesPreview(
-                    self.summary.as_deref().map(|s| s.as_ref()),
+                    summary.as_deref().map(|s| s.as_ref()),
                 ),
             )
-            .field("summary_absence", &self.summary_absence)
-            .field("never_populated_origin", &self.never_populated_origin)
-            .field("never_populated_since", &self.never_populated_since)
-            .field(
-                "never_populated_send_starts",
-                &self.never_populated_send_starts,
-            )
-            .field("last_refreshed", &self.last_refreshed)
-            .field("is_upstream", &self.is_upstream)
+            .field("summary_absence", summary_absence)
+            .field("never_populated_origin", never_populated_origin)
+            .field("never_populated_since", never_populated_since)
+            .field("never_populated_send_starts", never_populated_send_starts)
+            .field("last_refreshed", last_refreshed)
+            .field("is_upstream", is_upstream)
             .finish()
     }
 }
@@ -216,12 +222,13 @@ struct Slot {
 
 impl std::fmt::Debug for Slot {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self { shared, holders } = self;
         f.debug_struct("Slot")
             .field(
                 "shared",
-                &crate::util::bounded_debug::BytesPreview(self.shared.as_ref()),
+                &crate::util::bounded_debug::BytesPreview(shared.as_ref()),
             )
-            .field("holders", &self.holders)
+            .field("holders", holders)
             .finish()
     }
 }

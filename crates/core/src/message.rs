@@ -835,11 +835,15 @@ pub struct SummaryEntry {
 
 impl std::fmt::Debug for SummaryEntry {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            hash,
+            summary_bytes,
+        } = self;
         f.debug_struct("SummaryEntry")
-            .field("hash", &self.hash)
+            .field("hash", hash)
             .field(
                 "summary_bytes",
-                &crate::util::bounded_debug::OptBytesPreview(self.summary_bytes.as_deref()),
+                &crate::util::bounded_debug::OptBytesPreview(summary_bytes.as_deref()),
             )
             .finish()
     }
@@ -1056,7 +1060,7 @@ pub(crate) type ConnectResult =
     Result<(SocketAddr, RemainingChecks), Option<crate::transport::NativeSetupOutcome>>;
 
 /// Internal node events emitted to the event loop.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub(crate) enum NodeEvent {
     /// Drop the given peer connection by socket address. The reason is
     /// reported on the `disconnect` telemetry event.
@@ -1217,6 +1221,141 @@ pub(crate) enum NodeEvent {
     },
 }
 
+impl std::fmt::Debug for NodeEvent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        use crate::util::bounded_debug::{NodeDiagnosticsConfigSummary, SliceCount};
+        match self {
+            Self::DropConnection(addr, reason) => f
+                .debug_tuple("DropConnection")
+                .field(addr)
+                .field(reason)
+                .finish(),
+            Self::DropStaleGatewayLink { addr, done } => f
+                .debug_struct("DropStaleGatewayLink")
+                .field("addr", addr)
+                .field("done", done)
+                .finish(),
+            Self::ProbeGatewayVersion {
+                gateway,
+                tx,
+                callback,
+            } => f
+                .debug_struct("ProbeGatewayVersion")
+                .field("gateway", gateway)
+                .field("tx", tx)
+                .field("callback", callback)
+                .finish(),
+            Self::DropProbeGatewayLink { addr, done } => f
+                .debug_struct("DropProbeGatewayLink")
+                .field("addr", addr)
+                .field("done", done)
+                .finish(),
+            Self::DropAllConnections => f.write_str("DropAllConnections"),
+            Self::ConnectPeer {
+                peer,
+                tx,
+                callback,
+                is_gw,
+                origin,
+                transport,
+            } => f
+                .debug_struct("ConnectPeer")
+                .field("peer", peer)
+                .field("tx", tx)
+                .field("callback", callback)
+                .field("is_gw", is_gw)
+                .field("origin", origin)
+                .field("transport", transport)
+                .finish(),
+            Self::Disconnect { cause } => {
+                f.debug_struct("Disconnect").field("cause", cause).finish()
+            }
+            Self::QueryConnections { callback } => f
+                .debug_struct("QueryConnections")
+                .field("callback", callback)
+                .finish(),
+            Self::QuerySubscriptions { callback } => f
+                .debug_struct("QuerySubscriptions")
+                .field("callback", callback)
+                .finish(),
+            Self::QueryNodeDiagnostics { config, callback } => f
+                .debug_struct("QueryNodeDiagnostics")
+                .field("config", &NodeDiagnosticsConfigSummary(config))
+                .field("callback", callback)
+                .finish(),
+            Self::TransactionTimedOut(tx) => {
+                f.debug_tuple("TransactionTimedOut").field(tx).finish()
+            }
+            Self::TransactionCompleted(tx) => {
+                f.debug_tuple("TransactionCompleted").field(tx).finish()
+            }
+            Self::TransactionOrphaned { tx, peer } => f
+                .debug_struct("TransactionOrphaned")
+                .field("tx", tx)
+                .field("peer", peer)
+                .finish(),
+            Self::LocalSubscribeComplete {
+                tx,
+                key,
+                subscribed,
+                is_renewal,
+            } => f
+                .debug_struct("LocalSubscribeComplete")
+                .field("tx", tx)
+                .field("key", key)
+                .field("subscribed", subscribed)
+                .field("is_renewal", is_renewal)
+                .finish(),
+            Self::ExpectPeerConnection { addr, peer_key } => f
+                .debug_struct("ExpectPeerConnection")
+                .field("addr", addr)
+                .field("peer_key", peer_key)
+                .finish(),
+            Self::BroadcastHostingUpdate { message } => f
+                .debug_struct("BroadcastHostingUpdate")
+                .field("message", message)
+                .finish(),
+            Self::BroadcastChangeInterests { added, removed } => f
+                .debug_struct("BroadcastChangeInterests")
+                .field("added", &SliceCount(added.len()))
+                .field("removed", &SliceCount(removed.len()))
+                .finish(),
+            Self::SendInterestMessage { target, message } => f
+                .debug_struct("SendInterestMessage")
+                .field("target", target)
+                .field("message", message)
+                .finish(),
+            Self::SendNetMessage { target, msg } => f
+                .debug_struct("SendNetMessage")
+                .field("target", target)
+                .field("msg", msg)
+                .finish(),
+            Self::BroadcastStateChange {
+                key,
+                new_state,
+                is_retry,
+                is_reemit,
+            } => f
+                .debug_struct("BroadcastStateChange")
+                .field("key", key)
+                .field("new_state", new_state)
+                .field("is_retry", is_retry)
+                .field("is_reemit", is_reemit)
+                .finish(),
+            Self::SyncStateToPeer {
+                key,
+                new_state,
+                target,
+            } => f
+                .debug_struct("SyncStateToPeer")
+                .field("key", key)
+                .field("new_state", new_state)
+                .field("target", target)
+                .finish(),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct SubscriptionInfo {
     pub instance_id: ContractInstanceId,
@@ -1252,9 +1391,14 @@ pub(crate) enum QueryResult {
 
 impl std::fmt::Debug for QueryResult {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        use crate::util::bounded_debug::{HostResultSummary, OptContractContainerSummary};
+        use crate::util::bounded_debug::{
+            HostResultSummary, OptContractContainerSummary, SliceCount,
+        };
         match self {
-            Self::Connections(peers) => f.debug_tuple("Connections").field(peers).finish(),
+            Self::Connections(peers) => f
+                .debug_tuple("Connections")
+                .field(&SliceCount(peers.len()))
+                .finish(),
             Self::GetResult {
                 key,
                 state,
@@ -1271,8 +1415,34 @@ impl std::fmt::Debug for QueryResult {
                 .field("key", key)
                 .field("response", &HostResultSummary(response))
                 .finish(),
-            Self::NetworkDebug(info) => f.debug_tuple("NetworkDebug").field(info).finish(),
-            Self::NodeDiagnostics(resp) => f.debug_tuple("NodeDiagnostics").field(resp).finish(),
+            Self::NetworkDebug(NetworkDebugInfo {
+                application_subscriptions,
+                network_subscriptions,
+                connected_peers,
+            }) => f
+                .debug_struct("NetworkDebug")
+                .field(
+                    "application_subscriptions",
+                    &SliceCount(application_subscriptions.len()),
+                )
+                .field(
+                    "network_subscriptions",
+                    &SliceCount(network_subscriptions.len()),
+                )
+                .field("connected_peers", &SliceCount(connected_peers.len()))
+                .finish(),
+            Self::NodeDiagnostics(resp) => f
+                .debug_struct("NodeDiagnostics")
+                .field("has_node_info", &resp.node_info.is_some())
+                .field("has_network_info", &resp.network_info.is_some())
+                .field("subscriptions", &SliceCount(resp.subscriptions.len()))
+                .field("contract_states", &SliceCount(resp.contract_states.len()))
+                .field("has_system_metrics", &resp.system_metrics.is_some())
+                .field(
+                    "connected_peers_detailed",
+                    &SliceCount(resp.connected_peers_detailed.len()),
+                )
+                .finish(),
         }
     }
 }

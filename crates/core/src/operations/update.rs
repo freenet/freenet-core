@@ -940,11 +940,19 @@ async fn contract_summary_or_empty(
             );
             StateSummary::from(Vec::new())
         }
-        other => {
+        Ok(other) => {
             tracing::debug!(
                 contract = %key,
-                response = ?other,
+                response = %other,
                 "client update: unexpected GetSummaryQuery response; returning empty summary"
+            );
+            StateSummary::from(Vec::new())
+        }
+        Err(err) => {
+            tracing::debug!(
+                contract = %key,
+                error = %err,
+                "client update: GetSummaryQuery channel failed; returning empty summary"
             );
             StateSummary::from(Vec::new())
         }
@@ -1844,13 +1852,17 @@ mod messages {
     impl std::fmt::Debug for UpdateStreamingPayload {
         fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
             use crate::util::bounded_debug::RelatedContractsSummary;
+            let Self {
+                related_contracts,
+                value,
+            } = self;
             f.debug_struct("UpdateStreamingPayload")
                 .field(
                     "related_contracts",
-                    &RelatedContractsSummary(&self.related_contracts),
+                    &RelatedContractsSummary(related_contracts),
                 )
-                .field("value", &self.value)
-                .field("value_bytes", &self.value.size())
+                .field("value", value)
+                .field("value_bytes", &value.size())
                 .finish()
         }
     }
@@ -1870,12 +1882,13 @@ mod messages {
     impl std::fmt::Debug for BroadcastStreamingPayload {
         fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
             use crate::util::bounded_debug::BytesPreview;
+            let Self {
+                state_bytes,
+                sender_summary_bytes,
+            } = self;
             f.debug_struct("BroadcastStreamingPayload")
-                .field("state_bytes", &BytesPreview(&self.state_bytes))
-                .field(
-                    "sender_summary_bytes",
-                    &BytesPreview(&self.sender_summary_bytes),
-                )
+                .field("state_bytes", &BytesPreview(state_bytes))
+                .field("sender_summary_bytes", &BytesPreview(sender_summary_bytes))
                 .finish()
         }
     }

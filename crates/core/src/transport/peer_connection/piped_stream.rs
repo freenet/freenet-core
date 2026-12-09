@@ -177,13 +177,19 @@ pub(crate) struct ForwardFragment {
 
 impl std::fmt::Debug for ForwardFragment {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            stream_id,
+            fragment_number,
+            total_bytes,
+            payload,
+        } = self;
         f.debug_struct("ForwardFragment")
-            .field("stream_id", &self.stream_id)
-            .field("fragment_number", &self.fragment_number)
-            .field("total_bytes", &self.total_bytes)
+            .field("stream_id", stream_id)
+            .field("fragment_number", fragment_number)
+            .field("total_bytes", total_bytes)
             .field(
                 "payload",
-                &crate::util::bounded_debug::BytesPreview(&self.payload),
+                &crate::util::bounded_debug::BytesPreview(payload),
             )
             .finish()
     }

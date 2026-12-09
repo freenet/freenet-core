@@ -31,13 +31,11 @@ pub(crate) struct GetResult {
 impl std::fmt::Debug for GetResult {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         use crate::util::bounded_debug::OptContractContainerSummary;
+        let Self { state, contract } = self;
         f.debug_struct("GetResult")
-            .field("state", &self.state)
-            .field("state_bytes", &self.state.size())
-            .field(
-                "contract",
-                &OptContractContainerSummary(self.contract.as_ref()),
-            )
+            .field("state", state)
+            .field("state_bytes", &state.size())
+            .field("contract", &OptContractContainerSummary(contract.as_ref()))
             .finish()
     }
 }
@@ -83,11 +81,12 @@ mod messages {
     impl std::fmt::Debug for GetCodeHashStreamingPayload {
         fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
             use crate::util::bounded_debug::BytesPreview;
+            let Self { key, state, params } = self;
             f.debug_struct("GetCodeHashStreamingPayload")
-                .field("key", &self.key)
-                .field("state", &self.state)
-                .field("state_bytes", &self.state.size())
-                .field("params", &BytesPreview(self.params.as_ref()))
+                .field("key", key)
+                .field("state", state)
+                .field("state_bytes", &state.size())
+                .field("params", &BytesPreview(params.as_ref()))
                 .finish()
         }
     }

@@ -3216,7 +3216,7 @@ impl P2pConnManager {
                                     Ok(Ok(())) => {}
                                     Ok(Err(send_error)) => {
                                         tracing::error!(
-                                            error = ?send_error,
+                                            error = %send_error,
                                             phase = "error",
                                             "Failed to send connections query result"
                                         );
@@ -3293,7 +3293,7 @@ impl P2pConnManager {
                                     Ok(Ok(())) => {}
                                     Ok(Err(send_error)) => {
                                         tracing::error!(
-                                            error = ?send_error,
+                                            error = %send_error,
                                             phase = "error",
                                             "Failed to send subscriptions query result"
                                         );
@@ -3477,7 +3477,7 @@ impl P2pConnManager {
                                     Ok(Ok(())) => {}
                                     Ok(Err(send_error)) => {
                                         tracing::error!(
-                                            error = ?send_error,
+                                            error = %send_error,
                                             phase = "error",
                                             "Failed to send node diagnostics query result"
                                         );

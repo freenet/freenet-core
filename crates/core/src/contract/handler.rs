@@ -1354,13 +1354,11 @@ pub(crate) struct StoreResponse {
 impl std::fmt::Debug for StoreResponse {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         use crate::util::bounded_debug::OptContractContainerSummary;
+        let Self { state, contract } = self;
         f.debug_struct("StoreResponse")
-            .field("state", &self.state)
-            .field("state_bytes", &self.state.as_ref().map(|s| s.size()))
-            .field(
-                "contract",
-                &OptContractContainerSummary(self.contract.as_ref()),
-            )
+            .field("state", state)
+            .field("state_bytes", &state.as_ref().map(|s| s.size()))
+            .field("contract", &OptContractContainerSummary(contract.as_ref()))
             .finish()
     }
 }
@@ -1376,7 +1374,7 @@ struct InternalCHEvent {
 
 /// A user token carried on a [`ContractHandlerEvent::ExportUserSecrets`] event,
 /// held in `Zeroizing` so it is wiped on drop. Its `Debug` redacts the bytes:
-/// `ContractHandlerEvent` derives `Debug` and is logged, and the token is a
+/// `ContractHandlerEvent`'s `Debug` formats this field and is logged, and the token is a
 /// high-value, durable credential that must NEVER reach a log line (mirrors how
 /// `UserSecretContext`'s `Debug` redacts its `dek_secret`).
 pub(crate) struct RedactedToken(zeroize::Zeroizing<Vec<u8>>);
@@ -1423,8 +1421,8 @@ pub(crate) enum ImportTargetScope {
 
 /// The raw bundle bytes carried on a [`ContractHandlerEvent::ImportSecrets`]
 /// event. Wraps `Vec<u8>` only so its `Debug` prints the byte LENGTH instead of
-/// dumping the (up-to-256-MiB) ciphertext into a log line — `ContractHandlerEvent`
-/// derives `Debug` and is logged. The bytes are encrypted-at-rest ciphertext
+/// dumping the (up-to-256-MiB) ciphertext into a log line — `ContractHandlerEvent`'s
+/// `Debug` formats this field and is logged. The bytes are encrypted-at-rest ciphertext
 /// (the plaintext is only ever materialized inside `import_bundle`'s `Zeroizing`
 /// buffers), not a secret; the wrapper exists purely to keep a multi-hundred-
 /// megabyte `?event` log line from ever forming.
@@ -1730,9 +1728,20 @@ impl std::fmt::Debug for ContractHandlerEvent {
                 .field("key_kind", key_kind)
                 .field("overwrite", overwrite)
                 .finish(),
-            Self::ImportSecretsResponse(res) => {
-                f.debug_tuple("ImportSecretsResponse").field(res).finish()
-            }
+            Self::ImportSecretsResponse(res) => match res {
+                Ok(report) => f
+                    .debug_tuple("ImportSecretsResponse")
+                    .field(&Ok::<_, &ExecutorError>(format_args!(
+                        "ImportReport {{ imported: {}, skipped: {:?} }}",
+                        report.imported,
+                        SliceCount(report.skipped.len())
+                    )))
+                    .finish(),
+                Err(e) => f
+                    .debug_tuple("ImportSecretsResponse")
+                    .field(&Err::<(), _>(e))
+                    .finish(),
+            },
             Self::PutQuery {
                 key,
                 state,
@@ -1915,7 +1924,8 @@ impl std::fmt::Display for ContractHandlerEvent {
                     use std::fmt::Write;
                     let mut params = String::new();
                     params.push_str("0x");
-                    for b in contract.params().as_ref().iter().take(8) {
+                    let param_bytes = crate::util::bounded_debug::contract_params_bytes(contract);
+                    for b in param_bytes.iter().take(8) {
                         write!(&mut params, "{b:02x}")?;
                     }
                     params.push_str("...");

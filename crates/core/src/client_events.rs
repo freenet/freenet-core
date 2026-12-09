@@ -474,7 +474,7 @@ where
                         tracing::debug!(
                             client_id = %request.client_id,
                             request_id = %request.request_id,
-                            request_type = %request.request,
+                            request_type = ?crate::util::bounded_debug::ClientRequestSummary(&request.request),
                             "Received client request"
                         );
                         request

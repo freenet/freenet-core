@@ -3303,7 +3303,7 @@ impl ClientEventsProxy for WebSocketProxy {
                 Err(error) => {
                     tracing::debug!(
                         client_id = %id,
-                        error = ?error,
+                        error = %error,
                         "WebSocket send() called with error"
                     );
                 }

@@ -334,14 +334,19 @@ mod messages {
     impl std::fmt::Debug for PutStreamingPayload {
         fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
             use crate::util::bounded_debug::{ContractContainerSummary, RelatedContractsSummary};
+            let Self {
+                contract,
+                related_contracts,
+                value,
+            } = self;
             f.debug_struct("PutStreamingPayload")
-                .field("contract", &ContractContainerSummary(&self.contract))
+                .field("contract", &ContractContainerSummary(contract))
                 .field(
                     "related_contracts",
-                    &RelatedContractsSummary(&self.related_contracts),
+                    &RelatedContractsSummary(related_contracts),
                 )
-                .field("value", &self.value)
-                .field("value_bytes", &self.value.size())
+                .field("value", value)
+                .field("value_bytes", &value.size())
                 .finish()
         }
     }
@@ -716,6 +721,7 @@ mod messages {
         fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
             use crate::util::bounded_debug::{
                 BytesPreview, ContractContainerSummary, OptBytesPreview, RelatedContractsSummary,
+                SliceCount, StrPreview,
             };
             match self {
                 Self::Request {
@@ -736,7 +742,7 @@ mod messages {
                     .field("value", value)
                     .field("value_bytes", &value.size())
                     .field("htl", htl)
-                    .field("skip_list", skip_list)
+                    .field("skip_list", &SliceCount(skip_list.len()))
                     .finish(),
                 Self::Response { id, key, hop_count } => f
                     .debug_struct("Response")
@@ -759,7 +765,7 @@ mod messages {
                     .field("contract_key", contract_key)
                     .field("total_size", total_size)
                     .field("htl", htl)
-                    .field("skip_list", skip_list)
+                    .field("skip_list", &SliceCount(skip_list.len()))
                     .field("subscribe", subscribe)
                     .finish(),
                 Self::ResponseStreaming {
@@ -782,7 +788,7 @@ mod messages {
                 Self::Error { id, cause } => f
                     .debug_struct("Error")
                     .field("id", id)
-                    .field("cause", cause)
+                    .field("cause", &StrPreview(cause))
                     .finish(),
                 Self::ProbeRequest {
                     id,
@@ -796,7 +802,7 @@ mod messages {
                     .field("contract_key", contract_key)
                     .field("summary", &BytesPreview(summary.as_ref()))
                     .field("htl", htl)
-                    .field("skip_list", skip_list)
+                    .field("skip_list", &SliceCount(skip_list.len()))
                     .finish(),
                 Self::ProbeResponse {
                     id,
@@ -832,7 +838,7 @@ mod messages {
                     .field("key", key)
                     .field("delta", &BytesPreview(delta.as_ref()))
                     .field("htl", htl)
-                    .field("skip_list", skip_list)
+                    .field("skip_list", &SliceCount(skip_list.len()))
                     .finish(),
                 Self::RequestCodeHash {
                     id,
@@ -854,7 +860,7 @@ mod messages {
                     .field("value", value)
                     .field("value_bytes", &value.size())
                     .field("htl", htl)
-                    .field("skip_list", skip_list)
+                    .field("skip_list", &SliceCount(skip_list.len()))
                     .finish(),
                 Self::NeedCode { id, code_hash } => f
                     .debug_struct("NeedCode")
@@ -950,7 +956,12 @@ mod messages {
                     write!(f, "PutForwardingAck(id: {}, key: {})", id, contract_key)
                 }
                 Self::Error { id, cause } => {
-                    write!(f, "PutError(id: {}, cause: {})", id, cause)
+                    write!(
+                        f,
+                        "PutError(id: {}, cause: {})",
+                        id,
+                        crate::util::bounded_debug::StrPreview(cause)
+                    )
                 }
                 Self::ProbeRequest {
                     id,

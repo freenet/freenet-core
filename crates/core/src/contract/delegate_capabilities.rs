@@ -342,14 +342,17 @@ pub(crate) struct DelegateRecord {
 
 impl std::fmt::Debug for DelegateRecord {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            manifest,
+            params,
+            apps,
+            installed_delivered,
+        } = self;
         f.debug_struct("DelegateRecord")
-            .field("manifest", &self.manifest)
-            .field(
-                "params",
-                &crate::util::bounded_debug::BytesPreview(&self.params),
-            )
-            .field("apps", &self.apps)
-            .field("installed_delivered", &self.installed_delivered)
+            .field("manifest", manifest)
+            .field("params", &crate::util::bounded_debug::BytesPreview(params))
+            .field("apps", &crate::util::bounded_debug::SliceCount(apps.len()))
+            .field("installed_delivered", installed_delivered)
             .finish()
     }
 }

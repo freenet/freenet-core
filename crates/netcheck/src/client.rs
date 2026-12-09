@@ -1434,4 +1434,38 @@ pub(crate) mod tests {
             attempt.latency
         );
     }
+
+    #[test]
+    fn unexpected_response_ignore_messages_do_not_dump_payload() {
+        use freenet_stdlib::prelude::{State, UpdateData};
+
+        let (contract, _state) = test_contract();
+        let expected_key = contract.key();
+        let big_notif = HostResponse::ContractResponse(ContractResponse::UpdateNotification {
+            key: expected_key,
+            update: UpdateData::State(State::from(vec![0xABu8; 256 * 1024])),
+        });
+
+        match classify_put(&expected_key, "small-0", Ok(big_notif.clone())) {
+            Reaction::Ignore(msg) => {
+                assert!(
+                    msg.len() < 1_024,
+                    "classify_put ignore text leaked payload: {} bytes",
+                    msg.len()
+                );
+            }
+            _ => panic!("expected Reaction::Ignore for UpdateNotification during PUT"),
+        }
+
+        match classify_get(*expected_key.id(), "small-0", Ok(big_notif)) {
+            Reaction::Ignore(msg) => {
+                assert!(
+                    msg.len() < 1_024,
+                    "classify_get ignore text leaked payload: {} bytes",
+                    msg.len()
+                );
+            }
+            _ => panic!("expected Reaction::Ignore for UpdateNotification during GET"),
+        }
+    }
 }

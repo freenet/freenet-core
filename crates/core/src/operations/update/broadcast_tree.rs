@@ -218,14 +218,21 @@ struct DeferredGraftHeal {
 
 impl std::fmt::Debug for DeferredGraftHeal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            tx,
+            key,
+            sender_addr,
+            peer_pub_key,
+            receiver_summary,
+        } = self;
         f.debug_struct("DeferredGraftHeal")
-            .field("tx", &self.tx)
-            .field("key", &self.key)
-            .field("sender_addr", &self.sender_addr)
-            .field("peer_pub_key", &self.peer_pub_key)
+            .field("tx", tx)
+            .field("key", key)
+            .field("sender_addr", sender_addr)
+            .field("peer_pub_key", peer_pub_key)
             .field(
                 "receiver_summary",
-                &crate::util::bounded_debug::OptBytesPreview(self.receiver_summary.as_deref()),
+                &crate::util::bounded_debug::OptBytesPreview(receiver_summary.as_deref()),
             )
             .finish()
     }

@@ -75,8 +75,13 @@ pub(crate) struct QueuedOperation {
 impl std::fmt::Debug for QueuedOperation {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         use crate::util::bounded_debug::{BytesPreview, RelatedContractsSummary};
+        let Self {
+            update,
+            related_contracts,
+            queued_at_nanos,
+        } = self;
         let mut ds = f.debug_struct("QueuedOperation");
-        match &self.update {
+        match update {
             Either::Left(state) => {
                 ds.field("update", &Either::<_, ()>::Left(state));
             }
@@ -89,9 +94,9 @@ impl std::fmt::Debug for QueuedOperation {
         }
         ds.field(
             "related_contracts",
-            &RelatedContractsSummary(&self.related_contracts),
+            &RelatedContractsSummary(related_contracts),
         )
-        .field("queued_at_nanos", &self.queued_at_nanos)
+        .field("queued_at_nanos", queued_at_nanos)
         .finish()
     }
 }

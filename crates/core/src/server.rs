@@ -190,7 +190,7 @@ impl std::fmt::Debug for HostCallbackResult {
                 .debug_struct("Result")
                 .field("id", id)
                 .field("result", &HostResultSummary(result))
-                .field("delegate_origin", &delegate_origin.is_some())
+                .field("has_delegate_origin", &delegate_origin.is_some())
                 .finish(),
             Self::SubscriptionChannel { id, key, callback } => f
                 .debug_struct("SubscriptionChannel")

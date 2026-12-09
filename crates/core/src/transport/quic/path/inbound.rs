@@ -197,13 +197,18 @@ pub(crate) struct InboundStreamArrival {
 
 impl std::fmt::Debug for InboundStreamArrival {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            stream_id,
+            metadata,
+            handle,
+        } = self;
         f.debug_struct("InboundStreamArrival")
-            .field("stream_id", &self.stream_id)
+            .field("stream_id", stream_id)
             .field(
                 "metadata",
-                &crate::util::bounded_debug::OptBytesPreview(self.metadata.as_deref()),
+                &crate::util::bounded_debug::OptBytesPreview(metadata.as_deref()),
             )
-            .field("handle", &self.handle)
+            .field("handle", handle)
             .finish()
     }
 }

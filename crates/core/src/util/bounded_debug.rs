@@ -8,15 +8,23 @@
 //! helpers below inside custom `Debug` implementations keeps formatted output
 //! O(1) in payload size at every log level, by construction.
 
+use std::borrow::Cow;
 use std::fmt;
 
-use freenet_stdlib::client_api::{ClientRequest, DelegateRequest, HostResponse};
-use freenet_stdlib::prelude::{ContractContainer, RelatedContracts, UpdateData};
+use freenet_stdlib::client_api::{
+    ClientRequest, DelegateRequest, HostResponse, NodeDiagnosticsConfig, NodeQuery,
+};
+use freenet_stdlib::prelude::{
+    ContractContainer, ContractWasmAPIVersion, RelatedContracts, UpdateData,
+};
 
 use crate::client_events::HostResult;
 
 /// Maximum number of leading payload bytes rendered in hex previews.
 const PREVIEW_BYTES: usize = 8;
+
+/// Maximum number of characters rendered before truncating arbitrary wire/error strings.
+const PREVIEW_CHARS: usize = 256;
 
 /// Formats a byte slice as `<N bytes, 0x0102030405060708...>` (or `<0 bytes>`
 /// when empty), keeping `Debug` output strictly O(1) regardless of slice size.
@@ -57,6 +65,73 @@ pub(crate) struct SliceCount(pub(crate) usize);
 impl fmt::Debug for SliceCount {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "<{} items>", self.0)
+    }
+}
+
+/// Formats an arbitrary string with a bounded character prefix so wire-supplied
+/// or guest-supplied strings cannot produce unbounded log lines.
+pub(crate) struct StrPreview<'a>(pub(crate) &'a str);
+
+impl StrPreview<'_> {
+    fn write_bounded(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0.char_indices().nth(PREVIEW_CHARS) {
+            None => f.write_str(self.0),
+            Some((byte_idx, _)) => {
+                write!(f, "{}... (<{} bytes>)", &self.0[..byte_idx], self.0.len())
+            }
+        }
+    }
+}
+
+impl fmt::Display for StrPreview<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.write_bounded(f)
+    }
+}
+
+impl fmt::Debug for StrPreview<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0.char_indices().nth(PREVIEW_CHARS) {
+            None => fmt::Debug::fmt(self.0, f),
+            Some((byte_idx, _)) => {
+                write!(f, "{:?}... (<{} bytes>)", &self.0[..byte_idx], self.0.len())
+            }
+        }
+    }
+}
+
+/// Borrows parameter bytes from a [`ContractContainer`] without cloning for V1
+/// contracts, falling back to an owned copy only for unknown future variants.
+pub(crate) fn contract_params_bytes(contract: &ContractContainer) -> Cow<'_, [u8]> {
+    if let ContractContainer::Wasm(ContractWasmAPIVersion::V1(v1)) = contract {
+        return Cow::Borrowed(v1.params().as_ref());
+    }
+    Cow::Owned(contract.params().into_bytes())
+}
+
+/// Bounded `Debug` wrapper for [`NodeDiagnosticsConfig`].
+pub(crate) struct NodeDiagnosticsConfigSummary<'a>(pub(crate) &'a NodeDiagnosticsConfig);
+
+impl fmt::Debug for NodeDiagnosticsConfigSummary<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let NodeDiagnosticsConfig {
+            include_node_info,
+            include_network_info,
+            include_subscriptions,
+            contract_keys,
+            include_system_metrics,
+            include_detailed_peer_info,
+            include_subscriber_peer_ids,
+        } = self.0;
+        f.debug_struct("NodeDiagnosticsConfig")
+            .field("include_node_info", include_node_info)
+            .field("include_network_info", include_network_info)
+            .field("include_subscriptions", include_subscriptions)
+            .field("contract_keys", &SliceCount(contract_keys.len()))
+            .field("include_system_metrics", include_system_metrics)
+            .field("include_detailed_peer_info", include_detailed_peer_info)
+            .field("include_subscriber_peer_ids", include_subscriber_peer_ids)
+            .finish()
     }
 }
 
@@ -132,7 +207,7 @@ pub(crate) struct ContractContainerSummary<'a>(pub(crate) &'a ContractContainer)
 
 impl fmt::Debug for ContractContainerSummary<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let params = self.0.params();
+        let params = contract_params_bytes(self.0);
         f.debug_struct("ContractContainer")
             .field("key", &self.0.key())
             .field("code_bytes", &self.0.data().len())
@@ -165,6 +240,12 @@ pub(crate) struct ClientRequestSummary<'a, 'b>(pub(crate) &'a ClientRequest<'b>)
 
 impl fmt::Debug for ClientRequestSummary<'_, '_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let ClientRequest::NodeQueries(NodeQuery::NodeDiagnostics { config }) = self.0 {
+            return f
+                .debug_struct("NodeDiagnostics")
+                .field("config", &NodeDiagnosticsConfigSummary(config))
+                .finish();
+        }
         fmt::Display::fmt(self.0, f)
     }
 }
@@ -192,7 +273,12 @@ impl fmt::Debug for HostResultSummary<'_> {
                 .debug_tuple("Ok")
                 .field(&HostResponseSummary(resp))
                 .finish(),
-            Err(err) => f.debug_tuple("Err").field(err).finish(),
+            Err(err) => {
+                // Format via Display (which prints SecretsId as base58 hash)
+                // and bound the length so guest/wire error text stays O(1).
+                let msg = err.to_string();
+                f.debug_tuple("Err").field(&StrPreview(&msg)).finish()
+            }
         }
     }
 }
@@ -220,8 +306,8 @@ impl fmt::Debug for DelegateRequestSummary<'_, '_> {
                 .debug_struct("RegisterDelegate")
                 .field("key", delegate.key())
                 .field("code_bytes", &delegate.code().as_ref().len())
-                .field("cipher", &"<redacted>")
-                .field("nonce", &"<redacted>")
+                .field("cipher", &format_args!("<redacted>"))
+                .field("nonce", &format_args!("<redacted>"))
                 .finish(),
             DelegateRequest::UnregisterDelegate(key) => {
                 f.debug_tuple("UnregisterDelegate").field(key).finish()
@@ -281,29 +367,253 @@ mod tests {
     }
 
     #[test]
-    fn bytes_preview_handles_empty_short_and_large() {
+    fn bytes_and_str_preview_handle_boundaries() {
         assert_eq!(format!("{:?}", BytesPreview(&[])), "<0 bytes>");
+        assert_eq!(format!("{:?}", BytesPreview(&[0x01])), "<1 bytes, 0x01>");
         assert_eq!(
             format!("{:?}", BytesPreview(&[0xDE, 0xAD, 0xBE, 0xEF])),
             "<4 bytes, 0xdeadbeef>"
         );
+        assert_eq!(
+            format!("{:?}", BytesPreview(&[1, 2, 3, 4, 5, 6, 7, 8])),
+            "<8 bytes, 0x0102030405060708>"
+        );
+        assert_eq!(
+            format!("{:?}", BytesPreview(&[1, 2, 3, 4, 5, 6, 7, 8, 9])),
+            "<9 bytes, 0x0102030405060708...>"
+        );
+        assert_eq!(format!("{:?}", OptBytesPreview(None)), "None");
+        assert_eq!(format!("{:?}", OptContractContainerSummary(None)), "None");
+
         let big = big_bytes(0xAB);
         let rendered = format!("{:?}", BytesPreview(&big));
         assert_eq!(
             rendered,
             format!("<{BIG_LEN} bytes, 0xabababababababab...>")
         );
+
+        let short = "ok";
+        assert_eq!(format!("{}", StrPreview(short)), "ok");
+        let exact = "x".repeat(PREVIEW_CHARS);
+        assert_eq!(format!("{}", StrPreview(&exact)), exact);
+        let long_utf8 = "é".repeat(PREVIEW_CHARS + 100);
+        let truncated = format!("{}", StrPreview(&long_utf8));
+        assert_bounded("StrPreview Display", &truncated);
+        assert!(truncated.contains(&format!("(<{} bytes>)", long_utf8.len())));
+        assert_bounded("StrPreview Debug", &format!("{:?}", StrPreview(&long_utf8)));
     }
 
     #[test]
-    fn net_message_debug_and_display_are_bounded() {
+    fn summary_helpers_cover_all_variants() {
+        use freenet_stdlib::client_api::{ClientError, ErrorKind, NodeQuery};
+        use freenet_stdlib::prelude::{
+            ApplicationMessage, Delegate, DelegateCode, DelegateContainer, DelegateKey,
+            DelegateWasmAPIVersion, InboundDelegateMsg, OutboundDelegateMsg, SecretsId,
+        };
+
+        let key = test_key();
+        let inst = *key.id();
+
+        // UpdateDataSummary across all 6 variants
+        let variants = [
+            UpdateData::State(State::from(big_bytes(0x10))),
+            UpdateData::Delta(StateDelta::from(big_bytes(0x11))),
+            UpdateData::StateAndDelta {
+                state: State::from(big_bytes(0x12)),
+                delta: StateDelta::from(big_bytes(0x13)),
+            },
+            UpdateData::RelatedState {
+                related_to: inst,
+                state: State::from(big_bytes(0x14)),
+            },
+            UpdateData::RelatedDelta {
+                related_to: inst,
+                delta: StateDelta::from(big_bytes(0x15)),
+            },
+            UpdateData::RelatedStateAndDelta {
+                related_to: inst,
+                state: State::from(big_bytes(0x16)),
+                delta: StateDelta::from(big_bytes(0x17)),
+            },
+        ];
+        for v in &variants {
+            assert_bounded("UpdateDataSummary", &format!("{:?}", UpdateDataSummary(v)));
+        }
+
+        // RelatedContractsSummary with mixed Some and None entries
+        let mut rel_map = std::collections::HashMap::new();
+        rel_map.insert(
+            ContractInstanceId::new([1u8; 32]),
+            Some(State::from(big_bytes(0x20))),
+        );
+        rel_map.insert(ContractInstanceId::new([2u8; 32]), None);
+        let rel = RelatedContracts::from(rel_map);
+        let rel_rendered = format!("{:?}", RelatedContractsSummary(&rel));
+        assert!(rel_rendered.contains("count: 2"), "{rel_rendered}");
+        assert!(
+            rel_rendered.contains(&format!("total_state_bytes: {BIG_LEN}")),
+            "{rel_rendered}"
+        );
+
+        // Zero-copy contract_params_bytes borrows for V1
+        let contract = big_contract();
+        assert!(matches!(contract_params_bytes(&contract), Cow::Borrowed(_)));
+
+        // DelegateRequestSummary across all 3 variants
+        let del_code = DelegateCode::from(big_bytes(0x30));
+        let del = Delegate::from((&del_code, &Parameters::from(big_bytes(0x31))));
+        let del_key = del.key().clone();
+        let del_container = DelegateContainer::Wasm(DelegateWasmAPIVersion::V1(del.into_owned()));
+
+        let reg_req = DelegateRequest::RegisterDelegate {
+            delegate: del_container.clone(),
+            cipher: [0x5A; 32],
+            nonce: [0xA5; 24],
+        };
+        let reg_rendered = format!("{:?}", DelegateRequestSummary(&reg_req));
+        assert_bounded("DelegateRequest::RegisterDelegate", &reg_rendered);
+        assert!(reg_rendered.contains("<redacted>"));
+        assert!(!reg_rendered.contains("90, 90, 90"), "cipher leaked");
+        assert!(!reg_rendered.contains("165, 165, 165"), "nonce leaked");
+        assert!(!reg_rendered.contains("a5a5"), "nonce hex leaked");
+
+        let app_req = DelegateRequest::ApplicationMessages {
+            key: del_key.clone(),
+            params: Parameters::from(big_bytes(0x32)),
+            inbound: vec![InboundDelegateMsg::ApplicationMessage(
+                ApplicationMessage::new(big_bytes(0x33)),
+            )],
+        };
+        assert_bounded(
+            "DelegateRequest::ApplicationMessages",
+            &format!("{:?}", DelegateRequestSummary(&app_req)),
+        );
+        let unreg_req = DelegateRequest::UnregisterDelegate(del_key.clone());
+        assert_bounded(
+            "DelegateRequest::UnregisterDelegate",
+            &format!("{:?}", DelegateRequestSummary(&unreg_req)),
+        );
+
+        // ClientRequestSummary across Put, Update, DelegateOp, Authenticate, StreamChunk, NodeDiagnostics
+        let big_keys: Vec<ContractKey> = (0..2_000u32)
+            .map(|i| {
+                let mut b = [0u8; 32];
+                b[..4].copy_from_slice(&i.to_le_bytes());
+                ContractKey::from_id_and_code(ContractInstanceId::new(b), CodeHash::new([2u8; 32]))
+            })
+            .collect();
+        let client_reqs: Vec<ClientRequest<'static>> = vec![
+            ClientRequest::ContractOp(ContractRequest::Put {
+                contract: big_contract(),
+                state: WrappedState::new(big_bytes(0x40)),
+                related_contracts: big_related(),
+                subscribe: false,
+                blocking_subscribe: false,
+            }),
+            ClientRequest::ContractOp(ContractRequest::Update {
+                key,
+                data: UpdateData::State(State::from(big_bytes(0x41))),
+            }),
+            ClientRequest::DelegateOp(reg_req),
+            ClientRequest::Authenticate {
+                token: "super-secret-token-value".to_owned(),
+            },
+            ClientRequest::StreamChunk {
+                stream_id: 1,
+                index: 0,
+                total: 1,
+                data: big_bytes(0x42).into(),
+            },
+            ClientRequest::NodeQueries(NodeQuery::NodeDiagnostics {
+                config: NodeDiagnosticsConfig {
+                    include_node_info: true,
+                    include_network_info: true,
+                    include_subscriptions: true,
+                    contract_keys: big_keys,
+                    include_system_metrics: true,
+                    include_detailed_peer_info: true,
+                    include_subscriber_peer_ids: true,
+                },
+            }),
+        ];
+        for req in &client_reqs {
+            let rendered = format!("{:?}", ClientRequestSummary(req));
+            assert_bounded("ClientRequestSummary", &rendered);
+            assert!(
+                !rendered.contains("super-secret-token-value"),
+                "auth token leaked: {rendered}"
+            );
+        }
+
+        // HostResultSummary across GetResponse, UpdateResponse, DelegateResponse, StreamChunk, Err
+        let secret_id = SecretsId::new(b"raw-secret-name-never-log".to_vec());
+        let host_results: Vec<HostResult> = vec![
+            Ok(HostResponse::ContractResponse(
+                ContractResponse::GetResponse {
+                    key,
+                    contract: Some(big_contract()),
+                    state: WrappedState::new(big_bytes(0x43)),
+                },
+            )),
+            Ok(HostResponse::ContractResponse(
+                ContractResponse::UpdateResponse {
+                    key,
+                    summary: StateSummary::from(big_bytes(0x44)),
+                },
+            )),
+            Ok(HostResponse::DelegateResponse {
+                key: del_key,
+                values: vec![OutboundDelegateMsg::ApplicationMessage(
+                    ApplicationMessage::new(big_bytes(0x45)),
+                )],
+            }),
+            Ok(HostResponse::StreamChunk {
+                stream_id: 1,
+                index: 0,
+                total: 1,
+                data: big_bytes(0x46).into(),
+            }),
+            Err(ClientError::from(ErrorKind::Unhandled {
+                cause: format!("err {secret_id} {}", "z".repeat(4096)).into(),
+            })),
+        ];
+        for hr in &host_results {
+            let rendered = format!("{:?}", HostResultSummary(hr));
+            assert_bounded("HostResultSummary", &rendered);
+            assert!(
+                !rendered.contains("raw-secret-name-never-log"),
+                "raw secret id key leaked: {rendered}"
+            );
+        }
+
+        // SecretStoreError and DelegateExecError do not leak SecretsId.key bytes
+        let store_err = crate::wasm_runtime::SecretStoreError::MissingSecret(secret_id.clone());
+        let rendered_store_err = format!("{store_err:?}");
+        assert!(
+            !rendered_store_err.contains("114, 97, 119"),
+            "SecretStoreError leaked raw SecretsId bytes: {rendered_store_err}"
+        );
+        let del_err = crate::wasm_runtime::DelegateExecError::UnauthorizedSecretAccess {
+            secret: secret_id,
+            delegate: DelegateKey::new([0x11; 32], CodeHash::new([0x22; 32])),
+        };
+        let rendered_del_err = format!("{del_err:?}");
+        assert!(
+            !rendered_del_err.contains("114, 97, 119"),
+            "DelegateExecError leaked raw SecretsId bytes: {rendered_del_err}"
+        );
+    }
+
+    #[test]
+    fn net_message_and_node_event_debug_and_display_are_bounded() {
         use crate::message::{
             DeltaOrFullState, InterestMessage, NeighborHostingMessage, NetMessage, NetMessageV1,
-            SummariesEmitter, SummaryEntry, Transaction,
+            NetworkDebugInfo, NodeEvent, QueryResult, SummariesEmitter, SummaryEntry, Transaction,
         };
         use crate::operations::get::{GetMsg, GetMsgResult};
         use crate::operations::put::PutMsg;
         use crate::operations::update::UpdateMsg;
+        use crate::ring::broadcast_coverage::CoveredPeers;
 
         let key = test_key();
 
@@ -355,15 +665,26 @@ mod tests {
         assert_bounded("NetMessage NeighborHosting Display", &format!("{hosting}"));
         assert_bounded("NetMessage NeighborHosting Debug", &format!("{hosting:?}"));
 
+        let skip_list: std::collections::HashSet<std::net::SocketAddr> = (1000..1500u16)
+            .map(|p| std::net::SocketAddr::from(([127, 0, 0, 1], p)))
+            .collect();
         let put_req = NetMessage::V1(NetMessageV1::Put(PutMsg::Request {
             id: Transaction::new::<PutMsg>(),
             contract: big_contract(),
             related_contracts: big_related(),
             value: WrappedState::new(big_bytes(0x44)),
             htl: 5,
-            skip_list: Default::default(),
+            skip_list,
         }));
         assert_bounded("NetMessage PutMsg::Request Debug", &format!("{put_req:?}"));
+        assert_bounded("NetMessage PutMsg::Request Display", &format!("{put_req}"));
+
+        let put_err = NetMessage::V1(NetMessageV1::Put(PutMsg::Error {
+            id: Transaction::new::<PutMsg>(),
+            cause: "E".repeat(BIG_LEN),
+        }));
+        assert_bounded("NetMessage PutMsg::Error Debug", &format!("{put_err:?}"));
+        assert_bounded("NetMessage PutMsg::Error Display", &format!("{put_err}"));
 
         let put_probe = NetMessage::V1(NetMessageV1::Put(PutMsg::ProbeResponse {
             id: Transaction::new::<PutMsg>(),
@@ -387,6 +708,10 @@ mod tests {
             "NetMessage GetMsg::CodeResponse Debug",
             &format!("{get_code:?}"),
         );
+        assert_bounded(
+            "NetMessage GetMsg::CodeResponse Display",
+            &format!("{get_code}"),
+        );
 
         let get_resp = NetMessage::V1(NetMessageV1::Get(GetMsg::Response {
             id: Transaction::new::<GetMsg>(),
@@ -405,23 +730,75 @@ mod tests {
             &format!("{get_resp:?}"),
         );
 
-        let upd_bcast = NetMessage::V1(NetMessageV1::Update(UpdateMsg::BroadcastTo {
+        let covered: CoveredPeers =
+            bincode::deserialize(&bincode::serialize(&vec![[0xAAu8; 8]; 200]).unwrap()).unwrap();
+        let upd_bcast = NetMessage::V1(NetMessageV1::Update(UpdateMsg::BroadcastToV2 {
             id: Transaction::new::<UpdateMsg>(),
             key,
             payload: DeltaOrFullState::FullState(big_bytes(0x66)),
             sender_summary_bytes: big_bytes(0x67),
+            covered,
         }));
         assert_bounded(
-            "NetMessage UpdateMsg::BroadcastTo Debug",
+            "NetMessage UpdateMsg::BroadcastToV2 Debug",
             &format!("{upd_bcast:?}"),
         );
+        assert_bounded(
+            "NetMessage UpdateMsg::BroadcastToV2 Display",
+            &format!("{upd_bcast}"),
+        );
+
+        // NodeEvent::BroadcastChangeInterests (2,000 hashes)
+        let change_ev = NodeEvent::BroadcastChangeInterests {
+            added: (0..2_000).collect(),
+            removed: (2_000..4_000).collect(),
+        };
+        assert_bounded(
+            "NodeEvent::BroadcastChangeInterests Debug",
+            &format!("{change_ev:?}"),
+        );
+        assert_bounded(
+            "NodeEvent::BroadcastChangeInterests Display",
+            &format!("{change_ev}"),
+        );
+
+        // QueryResult::NodeDiagnostics and NetworkDebug
+        let mut contract_states = std::collections::HashMap::new();
+        for i in 0..500u32 {
+            contract_states.insert(
+                format!("contract-{i}"),
+                freenet_stdlib::client_api::ContractState {
+                    subscribers: i,
+                    subscriber_peer_ids: vec![format!("peer-{i}")],
+                    size_bytes: 0,
+                },
+            );
+        }
+        let diag_res =
+            QueryResult::NodeDiagnostics(freenet_stdlib::client_api::NodeDiagnosticsResponse {
+                node_info: None,
+                network_info: None,
+                subscriptions: Vec::new(),
+                contract_states,
+                system_metrics: None,
+                connected_peers_detailed: Vec::new(),
+            });
+        assert_bounded(
+            "QueryResult::NodeDiagnostics Debug",
+            &format!("{diag_res:?}"),
+        );
+        let net_dbg = QueryResult::NetworkDebug(NetworkDebugInfo {
+            application_subscriptions: Vec::new(),
+            network_subscriptions: vec![(key, Vec::new()); 500],
+            connected_peers: Vec::new(),
+        });
+        assert_bounded("QueryResult::NetworkDebug Debug", &format!("{net_dbg:?}"));
     }
 
     #[test]
     fn handler_and_server_types_debug_are_bounded() {
-        use crate::client_events::ClientId;
         use crate::contract::{ContractHandlerEvent, StoreResponse};
-        use crate::server::{ClientConnection, HostCallbackResult};
+        use crate::wasm_runtime::secret_export::ImportReport;
 
         let key = test_key();
 
@@ -451,39 +828,61 @@ mod tests {
         );
 
         let export_ev = ContractHandlerEvent::ExportUserSecretsResponse(Ok(big_bytes(0x74)));
+        let rendered_export = format!("{export_ev:?}");
         assert_bounded(
             "ContractHandlerEvent::ExportUserSecretsResponse Debug",
-            &format!("{export_ev:?}"),
+            &rendered_export,
+        );
+        assert!(
+            !rendered_export.contains("7474"),
+            "ExportUserSecretsResponse must not render hex preview: {rendered_export}"
         );
 
-        let host_cb = HostCallbackResult::Result {
-            id: ClientId::next(),
-            result: Ok(HostResponse::ContractResponse(
-                ContractResponse::UpdateNotification {
-                    key,
-                    update: UpdateData::State(State::from(big_bytes(0x75))),
-                },
-            )),
-            delegate_origin: None,
-        };
-        assert_bounded("HostCallbackResult::Result Debug", &format!("{host_cb:?}"));
-
-        let client_conn = ClientConnection::Request {
-            client_id: ClientId::next(),
-            req: Box::new(ClientRequest::ContractOp(ContractRequest::Update {
-                key,
-                data: UpdateData::State(State::from(big_bytes(0x76))),
-            })),
-            auth_token: None,
-            origin_contract: None,
-            connection_scope: crate::client_events::ConnectionScope::Local,
-            user_context: None,
-            api_version: crate::server::ApiVersion::V1,
-        };
+        let import_resp = ContractHandlerEvent::ImportSecretsResponse(Ok(ImportReport {
+            imported: 1,
+            skipped: (0..1_000)
+                .map(|i| (format!("del-{i}"), format!("sec-{i}")))
+                .collect(),
+        }));
         assert_bounded(
-            "ClientConnection::Request Debug",
-            &format!("{client_conn:?}"),
+            "ContractHandlerEvent::ImportSecretsResponse Debug",
+            &format!("{import_resp:?}"),
         );
+
+        #[cfg(feature = "websocket")]
+        {
+            use crate::client_events::ClientId;
+            use crate::server::{ClientConnection, HostCallbackResult};
+
+            let host_cb = HostCallbackResult::Result {
+                id: ClientId::next(),
+                result: Ok(HostResponse::ContractResponse(
+                    ContractResponse::UpdateNotification {
+                        key,
+                        update: UpdateData::State(State::from(big_bytes(0x75))),
+                    },
+                )),
+                delegate_origin: None,
+            };
+            assert_bounded("HostCallbackResult::Result Debug", &format!("{host_cb:?}"));
+
+            let client_conn = ClientConnection::Request {
+                client_id: ClientId::next(),
+                req: Box::new(ClientRequest::ContractOp(ContractRequest::Update {
+                    key,
+                    data: UpdateData::State(State::from(big_bytes(0x76))),
+                })),
+                auth_token: None,
+                origin_contract: None,
+                connection_scope: crate::client_events::ConnectionScope::Local,
+                user_context: None,
+                api_version: crate::server::ApiVersion::V1,
+            };
+            assert_bounded(
+                "ClientConnection::Request Debug",
+                &format!("{client_conn:?}"),
+            );
+        }
 
         let delegate_code = freenet_stdlib::prelude::DelegateCode::from(big_bytes(0x77));
         let delegate = freenet_stdlib::prelude::Delegate::from((
@@ -516,6 +915,10 @@ mod tests {
         assert!(
             !rendered_delegate.contains("90, 90, 90"),
             "cipher bytes leaked into Debug: {rendered_delegate}"
+        );
+        assert!(
+            !rendered_delegate.contains("165, 165, 165") && !rendered_delegate.contains("a5a5"),
+            "nonce bytes leaked into Debug: {rendered_delegate}"
         );
     }
 

@@ -104,7 +104,7 @@ use super::kek_check::KEY_REGISTRY_FILE;
 /// families (River rooms, per-contact records) enumerate fully.
 const MAX_REGISTERED_KEYS_PER_SCOPE: usize = 4096;
 
-#[derive(Debug, thiserror::Error)]
+#[derive(thiserror::Error)]
 pub enum SecretStoreError {
     #[error("encryption error: {0}")]
     Encryption(EncryptionError),
@@ -169,6 +169,40 @@ pub enum SecretStoreError {
         limit: u64,
         attempted: u64,
     },
+}
+
+impl std::fmt::Debug for SecretStoreError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Encryption(err) => f.debug_tuple("Encryption").field(err).finish(),
+            Self::IO(err) => f.debug_tuple("IO").field(err).finish(),
+            Self::MissingCipher => f.write_str("MissingCipher"),
+            Self::MissingSecret(id) => f
+                .debug_tuple("MissingSecret")
+                .field(&format_args!("{id}"))
+                .finish(),
+            Self::ExistingBlobUnauthenticated(id) => f
+                .debug_tuple("ExistingBlobUnauthenticated")
+                .field(&format_args!("{id}"))
+                .finish(),
+            Self::KekMismatch => f.write_str("KekMismatch"),
+            Self::SnapshotNotFound { key, timestamp_ms } => f
+                .debug_struct("SnapshotNotFound")
+                .field("key", &format_args!("{key}"))
+                .field("timestamp_ms", timestamp_ms)
+                .finish(),
+            Self::QuotaExceeded {
+                used,
+                limit,
+                attempted,
+            } => f
+                .debug_struct("QuotaExceeded")
+                .field("used", used)
+                .field("limit", limit)
+                .field("attempted", attempted)
+                .finish(),
+        }
+    }
 }
 
 #[derive(Clone)]
