@@ -720,13 +720,6 @@ pub(super) async fn send_stream<S: super::super::Socket, T: TimeSource>(
         };
         let packet_id = last_packet_id.fetch_add(1, std::sync::atomic::Ordering::Release);
 
-        // Get token before sending (captures send-time state for BBR)
-        // This also updates the congestion controller's flightsize
-        let token = congestion_controller.on_send_with_token(packet_size);
-        // Sampled after cwnd admission, the token-bucket wait and `on_send`,
-        // so it is bytes actually in flight as this fragment goes out.
-        peak_flightsize = peak_flightsize.max(congestion_controller.flightsize());
-
         if let Err(e) = super::packet_sending_paced(
             destination_addr,
             &socket,
@@ -742,7 +735,7 @@ pub(super) async fn send_stream<S: super::super::Socket, T: TimeSource>(
             },
             sent_packet_tracker.as_ref(),
             packet_size,
-            token,
+            congestion_controller.as_ref(),
             PacketStream::Stream(stream_id),
             &last_packet_id,
             egress_take,
@@ -761,34 +754,17 @@ pub(super) async fn send_stream<S: super::super::Socket, T: TimeSource>(
                 TransferDirection::Send,
                 TransferTransport::Udp,
             );
-            // Release this stream's in-flight bytes (#4345). Two parts:
-            // (1) drop_stream releases the already-sent, tracked fragments;
-            // (2) the CURRENT fragment's on_send bytes were added to flight size
-            //     just above (`on_send_with_token`) but the send failed, so the
-            //     packet was never registered in the tracker — drop_stream can't
-            //     see it. Release packet_size explicitly so those bytes don't leak.
-            //
-            // CORRECTNESS GUARD: step (2) is correct ONLY because a failed send
-            // never registers the packet. `packet_sending` registers per
-            // successfully-sent packet; with the empty `confirm_receipt` used
-            // here it takes the single-packet path, so a send error means ZERO
-            // registrations and drop_stream cannot have already released this
-            // packet_id. If a future caller passes non-empty receipts (multi-
-            // packet path) some sub-packets could register before a later one
-            // fails — then drop_stream would release them AND this explicit call
-            // would double-count. The debug_assert pins the invariant so that
-            // change trips tests.
-            debug_assert!(
-                !sent_packet_tracker.lock().contains_packet(packet_id),
-                "mid-send failure: failed packet {packet_id} must be absent from \
-                 the tracker before explicit release (else double-release, #4345)"
-            );
+            // Release this stream's already-tracked in-flight bytes (#4345, #5852).
+            // `packet_sending_paced` charges `on_send_with_token` and registers
+            // the packet in `sent_packet_tracker` back-to-back only after
+            // `socket.send_to` succeeds: if this fragment failed before sending,
+            // it was never charged; if it was registered before a later error,
+            // `drop_stream` releases it exactly once.
             release_aborted_stream_flightsize(
                 stream_id,
                 sent_packet_tracker.as_ref(),
                 congestion_controller.as_ref(),
             );
-            congestion_controller.release_flightsize(packet_size);
             // Signal completion (error path) so broadcast queue can release the
             // permit. The transfer failed mid-flight, so report a drop (#4235):
             // the queue must NOT treat this as a delivery.
@@ -798,6 +774,11 @@ pub(super) async fn send_stream<S: super::super::Socket, T: TimeSource>(
             }
             return Err(e);
         }
+
+        // Sampled after cwnd admission, the token-bucket wait, and
+        // `packet_sending_paced`'s `on_send_with_token`, so it reflects bytes
+        // actually in flight as this fragment goes out.
+        peak_flightsize = peak_flightsize.max(congestion_controller.flightsize());
 
         next_fragment_number += 1;
         sent_so_far += 1;
@@ -1397,10 +1378,6 @@ where
         };
 
         let packet_id = last_packet_id.fetch_add(1, std::sync::atomic::Ordering::Release);
-        let token = congestion_controller.on_send_with_token(packet_size);
-        // Sampled after cwnd admission, the token-bucket wait and `on_send`,
-        // so it is bytes actually in flight as this fragment goes out.
-        peak_flightsize = peak_flightsize.max(congestion_controller.flightsize());
 
         if let Err(e) = super::packet_sending_paced(
             destination_addr,
@@ -1417,7 +1394,7 @@ where
             },
             sent_packet_tracker.as_ref(),
             packet_size,
-            token,
+            congestion_controller.as_ref(),
             PacketStream::Stream(outbound_stream_id),
             &last_packet_id,
             egress_take,
@@ -1434,31 +1411,23 @@ where
                 TransferDirection::Send,
                 TransferTransport::Udp,
             );
-            // Release this stream's in-flight bytes (#4345): drop_stream for the
-            // already-forwarded tracked fragments, plus packet_size for the
-            // CURRENT fragment whose on_send bytes were added just above but
-            // whose send failed (so it was never registered in the tracker).
-            //
-            // CORRECTNESS GUARD (same as send_stream's mid-send site): the
-            // explicit packet_size release is correct ONLY because a failed send
-            // never registers the packet — the empty `confirm_receipt` here
-            // forces the single-packet path, so a send error means ZERO
-            // registrations and drop_stream cannot have already released this
-            // packet_id. A future multi-packet wiring would break this; the
-            // debug_assert pins the invariant.
-            debug_assert!(
-                !sent_packet_tracker.lock().contains_packet(packet_id),
-                "mid-send failure: failed packet {packet_id} must be absent from \
-                 the tracker before explicit release (else double-release, #4345)"
-            );
+            // Release this stream's already-tracked in-flight bytes (#4345, #5852).
+            // `packet_sending_paced` charges `on_send_with_token` and registers
+            // the packet back-to-back only after `socket.send_to` succeeds, so a
+            // failed fragment was never charged and `drop_stream` releases every
+            // tracked fragment exactly once.
             release_aborted_stream_flightsize(
                 outbound_stream_id,
                 sent_packet_tracker.as_ref(),
                 congestion_controller.as_ref(),
             );
-            congestion_controller.release_flightsize(packet_size);
             return Err(e);
         }
+
+        // Sampled after cwnd admission, the token-bucket wait, and
+        // `packet_sending_paced`'s `on_send_with_token`, so it reflects bytes
+        // actually in flight as this fragment goes out.
+        peak_flightsize = peak_flightsize.max(congestion_controller.flightsize());
 
         sent_so_far += packet_size as u64;
         fragment_number += 1;
@@ -3216,27 +3185,20 @@ mod tests {
             Ok(crate::transport::StreamSendOutcome::Dropped),
             "a mid-flight send failure MUST signal Dropped (#4235)"
         );
-        // #4345 mid-send-failure release: the first fragment's on_send bytes were
-        // added to flight size, then its send failed (so it was NEVER registered
-        // in the tracker). The mid-send error path must release exactly those
-        // bytes — once, via the explicit release_flightsize(packet_size) — so
-        // flight size returns to 0. A double-release would saturate to 0 too, but
-        // a future multi-packet wiring (non-empty confirm_receipt) could register
-        // a packet AND hit this path, so the dedicated single-packet guard at the
-        // call site (debug_assert) protects against that; here we pin the net-0.
+        // #4345 / #5852 mid-send-failure release: `packet_sending_paced` charges
+        // flight size only after `socket.send_to` succeeds, so a failed fragment
+        // never adds to flight size and `drop_stream` releases any already-sent
+        // fragments of this stream, returning flight size to 0.
         assert_eq!(
             cc_handle.flightsize(),
             0,
-            "send_stream mid-send failure must release the failed fragment's bytes (net 0)"
+            "send_stream mid-send failure must leave flight size at net 0"
         );
         Ok(())
     }
 
-    /// #4345 mid-send-failure release for the PIPE path (outbound_stream.rs:692).
-    /// Mirror of `send_stream_failure_signals_dropped`'s flight-size assertion
-    /// but driving `pipe_stream`: a fragment is buffered, the socket fails on
-    /// send, and the mid-send error path must release the failed fragment's
-    /// on_send bytes exactly once so flight size returns to 0.
+    /// #4345 / #5852 mid-send-failure release for the PIPE path: a fragment is
+    /// buffered, the socket fails on send, and flight size stays at 0.
     #[tokio::test]
     async fn pipe_stream_mid_send_failure_releases_flightsize()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -3299,7 +3261,259 @@ mod tests {
         assert_eq!(
             cc_handle.flightsize(),
             0,
-            "pipe_stream mid-send failure must release the failed fragment's bytes (net 0)"
+            "pipe_stream mid-send failure must leave flight size at net 0"
+        );
+        Ok(())
+    }
+
+    /// Socket that allows a fixed number of `send_to` calls to succeed before
+    /// failing subsequent calls with `NetworkUnreachable`, for deterministic
+    /// partial-stream failure tests without task-scheduling races.
+    struct FailAfterNTestSocket {
+        sender: mpsc::Sender<(SocketAddr, Arc<[u8]>)>,
+        remaining_ok: std::sync::atomic::AtomicUsize,
+    }
+
+    impl crate::transport::Socket for FailAfterNTestSocket {
+        async fn bind(_addr: SocketAddr) -> std::io::Result<Self> {
+            unimplemented!()
+        }
+
+        async fn recv_from(&self, _buf: &mut [u8]) -> std::io::Result<(usize, SocketAddr)> {
+            unimplemented!()
+        }
+
+        async fn send_to(&self, buf: &[u8], target: SocketAddr) -> std::io::Result<usize> {
+            let allowed = self
+                .remaining_ok
+                .fetch_update(
+                    std::sync::atomic::Ordering::AcqRel,
+                    std::sync::atomic::Ordering::Acquire,
+                    |n| n.checked_sub(1),
+                )
+                .is_ok();
+            if !allowed {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::NetworkUnreachable,
+                    "simulated ENETUNREACH after budget exhausted",
+                ));
+            }
+            self.sender
+                .send((target, buf.into()))
+                .await
+                .map_err(|_| std::io::ErrorKind::ConnectionAborted)?;
+            Ok(buf.len())
+        }
+
+        fn send_to_blocking(&self, buf: &[u8], target: SocketAddr) -> std::io::Result<usize> {
+            let allowed = self
+                .remaining_ok
+                .fetch_update(
+                    std::sync::atomic::Ordering::AcqRel,
+                    std::sync::atomic::Ordering::Acquire,
+                    |n| n.checked_sub(1),
+                )
+                .is_ok();
+            if !allowed {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::NetworkUnreachable,
+                    "simulated ENETUNREACH after budget exhausted",
+                ));
+            }
+            self.sender
+                .blocking_send((target, buf.into()))
+                .map_err(|_| std::io::ErrorKind::ConnectionAborted)?;
+            Ok(buf.len())
+        }
+    }
+
+    /// Regression test for #5852 on `send_stream` over the paced (`EgressCap` /
+    /// `send_to_paced`) path with a non-zero prior flight size: fragment #1
+    /// succeeds (charging and tracking its bytes), then fragment #2 fails
+    /// deterministically at `socket.send_to_paced`. `send_stream` must release
+    /// fragment #1's bytes via `drop_stream` and never charge fragment #2,
+    /// returning flight size to the exact non-zero `prior` value (catching both
+    /// leaks and double-releases).
+    #[tokio::test]
+    async fn send_stream_partial_failure_restores_exact_prior_flightsize()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::transport::demux::DemuxSocket;
+        use crate::transport::egress_cap::EgressCap;
+
+        let (outbound_sender, mut outbound_receiver) = mpsc::channel(4);
+        let remote_addr = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 8080);
+        let message = vec![0x5Au8; 3 * MAX_DATA_SIZE];
+        let cipher = random_cipher();
+
+        let time_source = VirtualTime::new();
+        let sent_tracker = Arc::new(parking_lot::Mutex::new(
+            SentPacketTracker::new_with_time_source(time_source.clone()),
+        ));
+        let congestion_controller = CongestionControlConfig::from_ledbat_config(LedbatConfig {
+            initial_cwnd: 1_000_000,
+            min_cwnd: 1_000_000,
+            max_cwnd: 1_000_000_000,
+            ..Default::default()
+        })
+        .build_arc_with_time_source(time_source.clone());
+        let token_bucket = Arc::new(TokenBucket::new_with_time_source(
+            1_000_000,
+            10_000_000,
+            time_source.clone(),
+        ));
+
+        // Seed a non-zero prior flight size from an unrelated in-flight packet.
+        let prior = 777;
+        let _prior_token = congestion_controller.on_send_with_token(prior);
+        assert_eq!(congestion_controller.flightsize(), prior);
+
+        // Allow fragment #1 to succeed and deterministically fail fragment #2
+        // on the paced (`send_to_paced`) path through `DemuxSocket`.
+        let socket = Arc::new(DemuxSocket::wrap(
+            FailAfterNTestSocket {
+                sender: outbound_sender,
+                remaining_ok: std::sync::atomic::AtomicUsize::new(1),
+            },
+            Some(EgressCap::new(10_000_000, time_source.clone())),
+        ));
+
+        let cc_handle = congestion_controller.clone();
+        let tracker_handle = sent_tracker.clone();
+        let result = send_stream(
+            StreamId::next_transport_internal(),
+            Arc::new(AtomicU32::new(0)),
+            socket,
+            remote_addr,
+            Bytes::from(message),
+            cipher,
+            sent_tracker,
+            token_bucket,
+            congestion_controller,
+            time_source,
+            None,
+            None,
+            None,
+        )
+        .await;
+
+        assert!(
+            result.is_err(),
+            "send_stream must fail on fragment #2 when socket budget is exhausted"
+        );
+        assert!(
+            outbound_receiver.try_recv().is_ok(),
+            "premise: fragment #1 must have been sent before fragment #2 failed"
+        );
+        assert!(
+            outbound_receiver.try_recv().is_err(),
+            "exactly one fragment must have reached the wire"
+        );
+        assert_eq!(
+            cc_handle.flightsize(),
+            prior,
+            "partial send_stream failure must restore exact prior flightsize (no leak, no double-release)"
+        );
+        assert_eq!(
+            tracker_handle.lock().pending_len(),
+            0,
+            "drop_stream must remove fragment #1 from sent_tracker"
+        );
+        Ok(())
+    }
+
+    /// Mirror of `send_stream_partial_failure_restores_exact_prior_flightsize`
+    /// for `pipe_stream` over the paced (`EgressCap` / `send_to_paced`) path:
+    /// fragment #1 succeeds, fragment #2 fails deterministically, and flight
+    /// size returns to the exact non-zero `prior` value.
+    #[tokio::test]
+    async fn pipe_stream_partial_failure_restores_exact_prior_flightsize()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::transport::demux::DemuxSocket;
+        use crate::transport::egress_cap::EgressCap;
+        use crate::transport::peer_connection::streaming::StreamHandle;
+
+        let (outbound_sender, mut outbound_receiver) = mpsc::channel(4);
+        let remote_addr = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 8080);
+        let cipher = random_cipher();
+        let time_source = VirtualTime::new();
+
+        // Buffer two fragments so fragment #1 succeeds and fragment #2 hits the error path.
+        let inbound_stream_id = StreamId::next_transport_internal();
+        let handle = StreamHandle::new(inbound_stream_id, 2000);
+        handle
+            .push_fragment(1, Bytes::from(vec![0x11u8; 1000]))
+            .unwrap();
+        handle
+            .push_fragment(2, Bytes::from(vec![0x22u8; 1000]))
+            .unwrap();
+
+        let sent_tracker = Arc::new(parking_lot::Mutex::new(
+            SentPacketTracker::new_with_time_source(time_source.clone()),
+        ));
+        let congestion_controller = CongestionControlConfig::from_ledbat_config(LedbatConfig {
+            initial_cwnd: 1_000_000,
+            min_cwnd: 1_000_000,
+            max_cwnd: 1_000_000_000,
+            ..Default::default()
+        })
+        .build_arc_with_time_source(time_source.clone());
+        let token_bucket = Arc::new(TokenBucket::new_with_time_source(
+            1_000_000,
+            10_000_000,
+            time_source.clone(),
+        ));
+
+        let prior = 777;
+        let _prior_token = congestion_controller.on_send_with_token(prior);
+        assert_eq!(congestion_controller.flightsize(), prior);
+
+        let socket = Arc::new(DemuxSocket::wrap(
+            FailAfterNTestSocket {
+                sender: outbound_sender,
+                remaining_ok: std::sync::atomic::AtomicUsize::new(1),
+            },
+            Some(EgressCap::new(10_000_000, time_source.clone())),
+        ));
+
+        let cc_handle = congestion_controller.clone();
+        let tracker_handle = sent_tracker.clone();
+        let result = pipe_stream(
+            handle.into(),
+            StreamId::next_transport_internal(),
+            Arc::new(AtomicU32::new(0)),
+            socket,
+            remote_addr,
+            cipher,
+            sent_tracker,
+            token_bucket,
+            congestion_controller,
+            time_source,
+            None,
+            None,
+        )
+        .await;
+
+        assert!(
+            result.is_err(),
+            "pipe_stream must fail on fragment #2 when socket budget is exhausted"
+        );
+        assert!(
+            outbound_receiver.try_recv().is_ok(),
+            "premise: fragment #1 must have been forwarded before fragment #2 failed"
+        );
+        assert!(
+            outbound_receiver.try_recv().is_err(),
+            "exactly one fragment must have reached the wire"
+        );
+        assert_eq!(
+            cc_handle.flightsize(),
+            prior,
+            "partial pipe_stream failure must restore exact prior flightsize (no leak, no double-release)"
+        );
+        assert_eq!(
+            tracker_handle.lock().pending_len(),
+            0,
+            "drop_stream must remove fragment #1 from sent_tracker"
         );
         Ok(())
     }

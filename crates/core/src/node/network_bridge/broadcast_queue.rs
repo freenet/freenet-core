@@ -4036,6 +4036,149 @@ mod queue {
             }
         }
 
+        /// #6695 / #6592: after a relay commits a maximum-size leg into `-50 MiB`
+        /// debt on a default 1 MB/s peer (20,000 B/s refill), a queued large-lane
+        /// update is deferred, superseded in place by an 8-byte tombstone (re-laned
+        /// to Small), and delivered via `drain_lane` once the debt clears at
+        /// ~2,621.44 s (~44 min) instead of stalling for ~3.6 h at the old 4 KiB/s.
+        /// FALSIFY: set `NODE_CAP_CONTRACT_RATE_SHARE` to `0.0001` and the
+        /// tombstone stays deferred past 2,630 s.
+        #[tokio::test(start_paused = true)]
+        #[serial_test::serial(broadcast_queue_depth_gauge)]
+        async fn tombstone_supersedes_queued_large_update_and_delivers_after_50mib_debt_clears() {
+            use crate::node::network_bridge::broadcast_budget::DEFAULT_CONTRACT_BURST_BYTES;
+            use crate::transport::global_bandwidth::GlobalBandwidthManager;
+
+            let spacing = test_spacing();
+            let budget = Arc::new(BroadcastBudget::new(Arc::new(
+                crate::util::time_source::InstantTimeSrc::new(),
+            )));
+            let mgr = Arc::new(GlobalBandwidthManager::new(
+                crate::config::DEFAULT_PEER_TOTAL_BANDWIDTH_LIMIT,
+                None,
+            ));
+            budget.attach_global_bandwidth(Arc::clone(&mgr));
+            let queue =
+                BroadcastQueue::with_spacing_and_budget(Arc::clone(&spacing), Arc::clone(&budget));
+            let group = LaneGroup {
+                small_pool: Arc::new(Semaphore::new(4)),
+                large_pool: Arc::new(Semaphore::new(2)),
+                upgrade_slots: Arc::new(Semaphore::new(super::super::MAX_PARKED_LANE_UPGRADES)),
+                small_notify: queue.small_notify.clone(),
+                large_notify: queue.large_notify.clone(),
+                spacing,
+                budget: Arc::clone(&budget),
+                propagation_sink: None,
+                max_queue_depth: DEFAULT_MAX_QUEUE_DEPTH,
+            };
+
+            let cid_key = contract(0x95);
+            let peer = PeerKeyLocation::new(
+                crate::transport::TransportKeypair::new().public().clone(),
+                std::net::SocketAddr::from(([127, 0, 0, 1], 47695)),
+            );
+
+            // Spend the full 64 MiB burst plus a 50 MiB max-size leg so the
+            // contract sits at the -50 MiB debt floor.
+            let max_debt: usize = 50 * 1024 * 1024;
+            match budget.try_acquire(
+                cid_key.id(),
+                max_debt,
+                &group.small_notify,
+                &group.large_notify,
+            ) {
+                BudgetDecision::Ready(claim) => {
+                    claim.commit_wire_bytes(DEFAULT_CONTRACT_BURST_BYTES as usize + max_debt);
+                }
+                BudgetDecision::Deferred { .. } | BudgetDecision::InFlightSerialized => {
+                    panic!("full bucket must admit initial max-size leg")
+                }
+            }
+            assert!(budget.is_deferred(cid_key.id()));
+
+            let (tx, mut rx) =
+                tokio::sync::mpsc::unbounded_channel::<(QueuedPayloadClass, usize)>();
+            let tx_large = tx.clone();
+            let w_large = tokio::spawn(drain_lane(
+                QueuedPayloadClass::Large,
+                queue.queue.clone(),
+                group.clone(),
+                move |entry: BroadcastEntry, scheduling: QueueScheduling| {
+                    let tx = tx_large.clone();
+                    async move {
+                        scheduling.budget_claim.commit_wire_bytes(entry.state_size);
+                        let _ignored = tx.send((QueuedPayloadClass::Large, entry.state_size));
+                    }
+                },
+            ));
+            let w_small = tokio::spawn(drain_lane(
+                QueuedPayloadClass::Small,
+                queue.queue.clone(),
+                group.clone(),
+                move |entry: BroadcastEntry, scheduling: QueueScheduling| {
+                    let tx = tx.clone();
+                    async move {
+                        scheduling.budget_claim.commit_wire_bytes(entry.state_size);
+                        let _ignored = tx.send((QueuedPayloadClass::Small, entry.state_size));
+                    }
+                },
+            ));
+
+            // 1. Enqueue a Large-lane update while in -50 MiB debt and let the
+            //    worker scan and defer it.
+            let large_enq = queue
+                .enqueue_in_lane(
+                    QueuedPayloadClass::Large,
+                    cid_key,
+                    peer.clone(),
+                    WrappedState::new(vec![1u8; 64 * 1024]),
+                    super::super::no_fanout(),
+                )
+                .await;
+            assert!(!large_enq.superseded);
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            assert!(
+                rx.try_recv().is_err(),
+                "large update must remain deferred while in -50 MiB debt"
+            );
+
+            // 2. An 8-byte tombstone supersedes the queued large update in place
+            //    and re-lanes it into Small.
+            let tomb_enq = queue
+                .enqueue_in_lane(
+                    QueuedPayloadClass::Small,
+                    cid_key,
+                    peer.clone(),
+                    WrappedState::new(vec![0u8; 8]),
+                    super::super::no_fanout(),
+                )
+                .await;
+            assert!(
+                tomb_enq.superseded,
+                "tombstone must supersede the deferred large update"
+            );
+
+            // 3. One second before 50 MiB / 20,000 B/s = 2621.44 s (already slept 5 s):
+            //    still deferred.
+            tokio::time::sleep(Duration::from_secs(2615)).await;
+            assert!(
+                rx.try_recv().is_err(),
+                "tombstone must still be deferred at 2620 s (< 2621.44 s)"
+            );
+
+            // 4. Advance past 2621.44 s (allowing up to MAX_WAKE_POLL_INTERVAL = 5 s
+            //    for the lane's wake timer): tombstone delivers on the Small lane.
+            let delivered = tokio::time::timeout(Duration::from_secs(10), rx.recv())
+                .await
+                .expect("tombstone must deliver once 50 MiB debt clears at 20,000 B/s")
+                .expect("channel open");
+            assert_eq!(delivered, (QueuedPayloadClass::Small, 8));
+
+            group.shutdown();
+            w_large.await.expect("large worker stopped");
+            w_small.await.expect("small worker stopped");
+        }
+
         /// #5057: under queue capacity pressure, non-active entries belonging to
         /// a budget-paced contract are evicted before both unheld and `#5842`
         /// spacing-held healthy entries, across both Small and Large lanes, while
@@ -11599,19 +11742,20 @@ mod tests {
             let small_pool = Arc::new(Semaphore::new(1));
             let notify_small = Arc::new(Notify::new());
             let notify_large = Arc::new(Notify::new());
-            let budget_claim = match op_manager.broadcast_budget.try_acquire(
-                node.key.id(),
-                1024,
-                &notify_small,
-                &notify_large,
-            ) {
-                BudgetDecision::Ready(claim) => claim,
-                BudgetDecision::Deferred { .. } | BudgetDecision::InFlightSerialized => {
-                    panic!("fresh contract budget must admit first leg")
-                }
-            };
-            let tokens_before = op_manager
-                .broadcast_budget
+            let mock_clock = crate::util::time_source::SharedMockTimeSource::new();
+            let mock_budget = Arc::new(
+                crate::node::network_bridge::broadcast_budget::BroadcastBudget::new(Arc::new(
+                    mock_clock,
+                )),
+            );
+            let budget_claim =
+                match mock_budget.try_acquire(node.key.id(), 1024, &notify_small, &notify_large) {
+                    BudgetDecision::Ready(claim) => claim,
+                    BudgetDecision::Deferred { .. } | BudgetDecision::InFlightSerialized => {
+                        panic!("fresh contract budget must admit first leg")
+                    }
+                };
+            let tokens_before = mock_budget
                 .tokens_for_test(node.key.id())
                 .expect("bucket allocated");
             let scheduling = super::QueueScheduling {
@@ -11707,13 +11851,12 @@ mod tests {
             .expect("medium-state post-floor streamed delta completed");
 
             assert!(stream_len > 128 * 1024);
-            let tokens_after = op_manager
-                .broadcast_budget
+            let tokens_after = mock_budget
                 .tokens_for_test(node.key.id())
                 .expect("bucket exists");
             let debited = tokens_before - tokens_after;
-            assert!(
-                debited >= (128 * 1024) as f64 * 0.9 && debited <= stream_len as f64 + 1024.0,
+            assert_eq!(
+                debited, stream_len as f64,
                 "BroadcastBudget must debit streamed delta wire bytes: before={tokens_before}, after={tokens_after}, stream_len={stream_len}"
             );
             assert_eq!(
@@ -11949,19 +12092,20 @@ mod tests {
             let small_pool = Arc::new(Semaphore::new(1));
             let notify_small = Arc::new(Notify::new());
             let notify_large = Arc::new(Notify::new());
-            let budget_claim = match op_manager.broadcast_budget.try_acquire(
-                node.key.id(),
-                1024,
-                &notify_small,
-                &notify_large,
-            ) {
-                BudgetDecision::Ready(claim) => claim,
-                BudgetDecision::Deferred { .. } | BudgetDecision::InFlightSerialized => {
-                    panic!("fresh contract budget must admit first leg")
-                }
-            };
-            let tokens_before = op_manager
-                .broadcast_budget
+            let mock_clock = crate::util::time_source::SharedMockTimeSource::new();
+            let mock_budget = Arc::new(
+                crate::node::network_bridge::broadcast_budget::BroadcastBudget::new(Arc::new(
+                    mock_clock,
+                )),
+            );
+            let budget_claim =
+                match mock_budget.try_acquire(node.key.id(), 1024, &notify_small, &notify_large) {
+                    BudgetDecision::Ready(claim) => claim,
+                    BudgetDecision::Deferred { .. } | BudgetDecision::InFlightSerialized => {
+                        panic!("fresh contract budget must admit first leg")
+                    }
+                };
+            let tokens_before = mock_budget
                 .tokens_for_test(node.key.id())
                 .expect("bucket allocated");
             let scheduling = super::QueueScheduling {
@@ -12023,12 +12167,11 @@ mod tests {
                 rx.try_recv().is_err(),
                 "mid-leg downgrade must fail closed without emitting index 10 or inline delta"
             );
-            let tokens_after = op_manager
-                .broadcast_budget
+            let tokens_after = mock_budget
                 .tokens_for_test(node.key.id())
                 .expect("bucket exists");
-            assert!(
-                tokens_after >= tokens_before,
+            assert_eq!(
+                tokens_after, tokens_before,
                 "fail-closed mid-leg downgrade must not debit BroadcastBudget"
             );
             let evs = op_manager

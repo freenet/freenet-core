@@ -821,6 +821,17 @@ impl ControlledSimulationResult {
             .unwrap_or(0)
     }
 
+    /// Hosting snapshot for `label`'s node at the end of the run (`None` when
+    /// the node never published its Ring).
+    pub fn node_hosting_snapshot(
+        &self,
+        label: &NodeLabel,
+    ) -> Option<crate::node::network_status::HostingSnapshot> {
+        self.node_rings
+            .get(label)
+            .map(|ring| ring.dashboard_hosting_snapshot())
+    }
+
     /// Number of contracts `label`'s node had a downstream subscriber for while
     /// not hosting them, at the end of the run (0 is correct). `None` when the
     /// node never published its Ring. See
@@ -1718,6 +1729,9 @@ pub struct SimNetwork {
     max_connections: usize,
     min_connections: usize,
     start_backoff: Duration,
+    /// Per-node virtual-time start delays for `run_controlled_simulation`,
+    /// allowing late-joiner scenarios where early peers form a ring first.
+    node_start_delays: HashMap<NodeLabel, Duration>,
     /// Master seed for deterministic RNG - used to derive per-peer seeds
     seed: u64,
     /// VirtualTime for deterministic simulation - always enabled
@@ -1864,6 +1878,10 @@ pub struct SimNetwork {
     /// the capability-derived default, so a test can force cache pressure with a
     /// tiny budget and observe demand-driven eviction (#4642 piece A).
     hosting_budget_override: Option<u64>,
+    /// Optional Tier-0 (unsubscribed) hosted-contract count bound override
+    /// `(cap, hold_existing)` for every node this network builds
+    /// ([`SimNetwork::with_tier0_count_cap`]).
+    tier0_count_cap_override: Option<(u64, bool)>,
     /// Transient connection budget (`--transient-budget`) for every node this
     /// network builds, when set ([`SimNetwork::with_transient_budget`]).
     transient_budget_override: Option<usize>,
@@ -2053,6 +2071,7 @@ impl SimNetwork {
             max_connections,
             min_connections,
             start_backoff: Duration::from_millis(1),
+            node_start_delays: HashMap::new(),
             seed,
             virtual_time,
             running_nodes: HashMap::new(),
@@ -2088,6 +2107,7 @@ impl SimNetwork {
             plumtree_floor_override: None,
             hosting_clock: None,
             hosting_budget_override: None,
+            tier0_count_cap_override: None,
             transient_budget_override: None,
             connect_backoff_base_override: None,
             gateway_version_probe_interval_override: None,
@@ -3115,6 +3135,14 @@ impl SimNetwork {
         self.start_backoff = value;
     }
 
+    /// Make a specific node in `run_controlled_simulation` wait `delay` of
+    /// virtual time before starting, so it joins after earlier nodes have
+    /// already formed (or saturated) the ring.
+    pub fn with_node_start_delay(&mut self, label: NodeLabel, delay: Duration) -> &mut Self {
+        self.node_start_delays.insert(label, delay);
+        self
+    }
+
     /// Enables the chaos driver which periodically crashes and restarts nodes.
     pub fn with_churn(&mut self, config: ChurnConfig) -> &mut Self {
         self.churn_config = Some(config);
@@ -3234,6 +3262,22 @@ impl SimNetwork {
         }
         for (builder, _) in self.nodes.iter_mut() {
             std::sync::Arc::make_mut(&mut builder.config.config).max_hosting_storage = budget_bytes;
+        }
+        self
+    }
+
+    /// Override the Tier-0 (unsubscribed) hosted-contract count bound on every
+    /// node this network builds. When `hold_existing` is true, each node holds
+    /// its startup-seeded Tier-0 count through `STARTUP_SHRINK_GRACE` and then
+    /// paces down toward `cap` on each 60 s maintenance sweep, mirroring an
+    /// upgraded node restoring an over-bound set from storage.
+    pub fn with_tier0_count_cap(&mut self, cap: u64, hold_existing: bool) -> &mut Self {
+        self.tier0_count_cap_override = Some((cap, hold_existing));
+        for (builder, _) in self.gateways.iter_mut() {
+            builder.config.tier0_count_cap_override = Some((cap, hold_existing));
+        }
+        for (builder, _) in self.nodes.iter_mut() {
+            builder.config.tier0_count_cap_override = Some((cap, hold_existing));
         }
         self
     }
@@ -4233,6 +4277,7 @@ impl SimNetwork {
             if let Some(budget) = self.hosting_budget_override {
                 std::sync::Arc::make_mut(&mut config.config).max_hosting_storage = budget;
             }
+            config.tier0_count_cap_override = self.tier0_count_cap_override;
             if let Some(budget) = self.transient_budget_override {
                 config.transient_budget = budget;
             }
@@ -4362,6 +4407,7 @@ impl SimNetwork {
             if let Some(budget) = self.hosting_budget_override {
                 std::sync::Arc::make_mut(&mut config.config).max_hosting_storage = budget;
             }
+            config.tier0_count_cap_override = self.tier0_count_cap_override;
             if let Some(budget) = self.transient_budget_override {
                 config.transient_budget = budget;
             }
@@ -6497,6 +6543,11 @@ impl SimNetwork {
             let shared_storage = Arc::new(Mutex::new(Some(shared_storage)));
             let contract_stores = contract_stores.clone();
             let label_for_closure = label.clone();
+            let start_delay = self
+                .node_start_delays
+                .get(&label)
+                .copied()
+                .unwrap_or(Duration::ZERO);
 
             sim.host(host_name, move || {
                 let node = node.clone();
@@ -6507,6 +6558,9 @@ impl SimNetwork {
                 let label = label_for_closure.clone();
 
                 async move {
+                    if !start_delay.is_zero() {
+                        tokio::time::sleep(start_delay).await;
+                    }
                     let node = node
                         .lock()
                         .unwrap()
@@ -6594,6 +6648,11 @@ impl SimNetwork {
             let shared_storage = Arc::new(Mutex::new(Some(shared_storage)));
             let contract_stores = contract_stores.clone();
             let label_for_closure = label.clone();
+            let start_delay = self
+                .node_start_delays
+                .get(&label)
+                .copied()
+                .unwrap_or(Duration::ZERO);
 
             sim.host(host_name, move || {
                 let node = node.clone();
@@ -6604,6 +6663,9 @@ impl SimNetwork {
                 let label = label_for_closure.clone();
 
                 async move {
+                    if !start_delay.is_zero() {
+                        tokio::time::sleep(start_delay).await;
+                    }
                     let node = node
                         .lock()
                         .unwrap()

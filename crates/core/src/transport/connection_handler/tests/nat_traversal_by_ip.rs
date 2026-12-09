@@ -42,7 +42,10 @@ fn matches_every_port_of_the_ip_and_nothing_else() {
 fn only_a_traversal_counts() {
     let mut m = manager();
     let (packets, _) = mpsc::channel(1);
-    assert!(m.start_gateway_handshake("192.0.2.7:1".parse().unwrap(), packets));
+    assert!(
+        m.start_gateway_handshake("192.0.2.7:1".parse().unwrap(), packets, None)
+            .is_some()
+    );
     assert!(!m.has_nat_traversal_to_ip(ip("192.0.2.7")));
     start_traversal(&mut m, "192.0.2.7:2");
     assert!(m.has_nat_traversal_to_ip(ip("192.0.2.7")));

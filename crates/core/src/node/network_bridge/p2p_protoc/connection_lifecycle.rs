@@ -385,7 +385,7 @@ impl P2pConnManager {
 
     /// `NodeEvent::ExpectPeerConnection`: a connect op expects a connection
     /// from `addr` and is dialling it under `peer_key`. Registers the address
-    /// with the transport and, with the key, with the handshake driver, so a
+    /// and the key with the handshake driver, so a
     /// matched inbound connection is bound to the key the connect op dialled
     /// and promoted under it. The match is by address only, so that binding is
     /// a claim: it is held back while another connection holds the key, and
@@ -393,7 +393,6 @@ impl P2pConnManager {
     pub(super) fn handle_expect_peer_connection(
         addr: SocketAddr,
         peer_key: TransportPublicKey,
-        state: &EventListenerState,
         handshake_cmd_sender: &HandshakeCommandSender,
     ) {
         tracing::debug!(
@@ -402,7 +401,6 @@ impl P2pConnManager {
             phase = "connect",
             "Expecting peer connection - registering with handshake handler"
         );
-        state.expected_inbound.expect_incoming(addr);
         // Non-blocking (#4145): this runs on the event-loop task, so a
         // `.send().await` that back-pressures on the handshake command channel
         // (cap 128) would stall the loop. Dropping the ExpectInbound
@@ -1354,7 +1352,6 @@ impl P2pConnManager {
                 state
                     .udp_beside_native
                     .insert(peer_addr, vec![(tx, callback)]);
-                state.expected_inbound.expect_incoming(peer_addr);
                 let origin = dial_origin(origin, peer_addr, &self.gateways);
                 if !handshake_commands.try_send(HandshakeCommand::Connect {
                     peer: peer.clone(),
@@ -1436,8 +1433,6 @@ impl P2pConnManager {
                 // not this dial's.
                 if transport.is_native() {
                     state.native_pending.insert(peer_addr);
-                } else {
-                    state.expected_inbound.expect_incoming(peer_addr);
                 }
             }
         }
@@ -2062,6 +2057,13 @@ impl P2pConnManager {
                 // working neighbour.
                 let transport_live = self.connections.contains_key(&peer_addr);
                 debug_assert!(!(native && transport_live));
+                // Local transport queue contention (#5947) means no dial ever
+                // reached the wire: release pending-connect bookkeeping and
+                // notify awaiting callbacks, but do not blame the remote peer
+                // with failed-address marks, gateway failure diagnostics,
+                // backoff, or ghost eviction (same policy as
+                // `handshake_commands.try_send` full in `connect_peer`).
+                let local_queue_full = matches!(error, ConnectionError::ConnectQueueFull(_));
 
                 let failed_at = tokio::time::Instant::now();
                 let mut ghost = false;
@@ -2077,7 +2079,7 @@ impl P2pConnManager {
                     // entry here with no transport (a ghost) is not dropped
                     // with the bare in-transit prune, which skips the
                     // disconnect cleanup: see `release_failed_dial` (#6666).
-                    if !native && !beside_udp_failed {
+                    if !native && !beside_udp_failed && !local_queue_full {
                         // A UDP dial that was not the one beside a native
                         // dial: the owed fallback (if any) has now run.
                         self.ghost_sweep.fallback_ran(peer_addr);
@@ -2145,30 +2147,37 @@ impl P2pConnManager {
                 }
 
                 // Record failure for the connecting page diagnostics
-                let failure_reason = match &error {
-                    ConnectionError::TransportError(msg) => {
-                        crate::node::network_status::classify_transport_error(msg)
-                    }
-                    ConnectionError::Timeout => crate::node::network_status::FailureReason::Timeout,
-                    ConnectionError::IOError(msg) => {
-                        crate::node::network_status::FailureReason::Other(msg.clone())
-                    }
-                    other @ ConnectionError::LocationUnknown
-                    | other @ ConnectionError::SendNotCompleted(_)
-                    | other @ ConnectionError::UnexpectedReq
-                    | other @ ConnectionError::Serialization(_)
-                    | other @ ConnectionError::FailedConnectOp
-                    | other @ ConnectionError::UnwantedConnection
-                    | other @ ConnectionError::AddressBlocked(_) => {
-                        crate::node::network_status::FailureReason::Other(other.to_string())
-                    }
-                };
-                if !transport_live {
+                if !transport_live && !local_queue_full {
+                    let failure_reason = match &error {
+                        ConnectionError::TransportError(msg) => {
+                            crate::node::network_status::classify_transport_error(msg)
+                        }
+                        ConnectionError::Timeout => {
+                            crate::node::network_status::FailureReason::Timeout
+                        }
+                        ConnectionError::IOError(msg) => {
+                            crate::node::network_status::FailureReason::Other(msg.clone())
+                        }
+                        other @ ConnectionError::LocationUnknown
+                        | other @ ConnectionError::SendNotCompleted(_)
+                        | other @ ConnectionError::UnexpectedReq
+                        | other @ ConnectionError::Serialization(_)
+                        | other @ ConnectionError::FailedConnectOp
+                        | other @ ConnectionError::UnwantedConnection
+                        | other @ ConnectionError::AddressBlocked(_)
+                        | other @ ConnectionError::ConnectQueueFull(_) => {
+                            crate::node::network_status::FailureReason::Other(other.to_string())
+                        }
+                    };
                     crate::node::network_status::record_gateway_failure(peer_addr, failure_reason);
                 }
 
                 // Record failure for exponential backoff to prevent rapid retries
-                if !native && !transport_live && !peer_addr.ip().is_unspecified() {
+                if !native
+                    && !transport_live
+                    && !local_queue_full
+                    && !peer_addr.ip().is_unspecified()
+                {
                     state.peer_backoff.record_failure(peer_addr);
                 }
 
@@ -2222,9 +2231,10 @@ impl P2pConnManager {
 
                 // A UDP dial to a ghost failed: remove it now, through the
                 // full disconnect cleanup, unless something still blocks it
-                // (a native dial's owed fallback, another dial). After the
-                // callbacks, so the dial state they clear no longer blocks it.
-                if ghost && !native {
+                // (a native dial's owed fallback, another dial) or no dial
+                // actually ran due to local connect-queue contention. After
+                // the callbacks, so the dial state they clear no longer blocks it.
+                if ghost && !native && !local_queue_full {
                     self.remove_ghost_after_failed_dial(state, peer_addr, failed_at)
                         .await;
                 }
