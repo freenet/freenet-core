@@ -2152,26 +2152,28 @@ impl P2pConnManager {
                 }
 
                 // Record failure for the connecting page diagnostics
-                let failure_reason = match &error {
-                    ConnectionError::TransportError(msg) => {
-                        crate::node::network_status::classify_transport_error(msg)
-                    }
-                    ConnectionError::Timeout => crate::node::network_status::FailureReason::Timeout,
-                    ConnectionError::IOError(msg) => {
-                        crate::node::network_status::FailureReason::Other(msg.clone())
-                    }
-                    other @ ConnectionError::LocationUnknown
-                    | other @ ConnectionError::SendNotCompleted(_)
-                    | other @ ConnectionError::UnexpectedReq
-                    | other @ ConnectionError::Serialization(_)
-                    | other @ ConnectionError::FailedConnectOp
-                    | other @ ConnectionError::UnwantedConnection
-                    | other @ ConnectionError::AddressBlocked(_)
-                    | other @ ConnectionError::ConnectQueueFull(_) => {
-                        crate::node::network_status::FailureReason::Other(other.to_string())
-                    }
-                };
                 if !transport_live && !local_queue_full {
+                    let failure_reason = match &error {
+                        ConnectionError::TransportError(msg) => {
+                            crate::node::network_status::classify_transport_error(msg)
+                        }
+                        ConnectionError::Timeout => {
+                            crate::node::network_status::FailureReason::Timeout
+                        }
+                        ConnectionError::IOError(msg) => {
+                            crate::node::network_status::FailureReason::Other(msg.clone())
+                        }
+                        other @ ConnectionError::LocationUnknown
+                        | other @ ConnectionError::SendNotCompleted(_)
+                        | other @ ConnectionError::UnexpectedReq
+                        | other @ ConnectionError::Serialization(_)
+                        | other @ ConnectionError::FailedConnectOp
+                        | other @ ConnectionError::UnwantedConnection
+                        | other @ ConnectionError::AddressBlocked(_)
+                        | other @ ConnectionError::ConnectQueueFull(_) => {
+                            crate::node::network_status::FailureReason::Other(other.to_string())
+                        }
+                    };
                     crate::node::network_status::record_gateway_failure(peer_addr, failure_reason);
                 }
 

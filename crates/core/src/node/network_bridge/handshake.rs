@@ -787,7 +787,10 @@ async fn connect_outbound(
                             }
                             crate::transport::TRANSPORT_METRICS
                                 .record_gateway_native_join_time(started.elapsed(), addr);
-                        } else if let Some((policy, _)) = plan {
+                        } else if !connect_within.is_zero()
+                            && !matches!(result, Err(ConnectionError::ConnectQueueFull(_)))
+                            && let Some((policy, _)) = plan
+                        {
                             policy.native.clear_gateway_cooldown(addr);
                         }
                         #[cfg(any(test, feature = "testing"))]
@@ -807,6 +810,7 @@ async fn connect_outbound(
                         );
                     } else if let Some((policy, GatewayJoinPlan::LegacyCoolingDown)) = plan
                         && result.is_err()
+                        && !matches!(result, Err(ConnectionError::ConnectQueueFull(_)))
                     {
                         policy.native.clear_gateway_cooldown(addr);
                     }
@@ -1749,7 +1753,10 @@ mod tests {
             matches!(error, ConnectionError::ConnectQueueFull(got) if got == addr),
             "expected ConnectQueueFull({addr}), got {error:?}"
         );
-        assert_eq!(elapsed, Duration::from_secs(2));
+        assert_eq!(
+            elapsed,
+            crate::transport::connection_handler::CONNECT_ENQUEUE_TIMEOUT
+        );
 
         drop(cmd_tx);
         driver.await.unwrap();
@@ -2487,9 +2494,10 @@ mod tests {
                 _dial: crate::transport::NativeDial,
             ) -> crate::transport::NativeConnectFuture<'_> {
                 Box::pin(async {
-                    // Advance past GATEWAY_JOIN_BUDGET synchronously before
-                    // returning Err so `started.elapsed() >= GATEWAY_JOIN_BUDGET`
-                    // when `connect_outbound` computes `connect_within`.
+                    // Advance past `GATEWAY_JOIN_BUDGET` so `join_gateway_native`'s
+                    // outer `GATEWAY_NATIVE_JOIN_CAP` timeout cancels this future
+                    // with `started.elapsed() >= GATEWAY_JOIN_BUDGET`, leaving
+                    // `connect_within == Duration::ZERO`.
                     tokio::time::advance(GATEWAY_JOIN_BUDGET).await;
                     Err(crate::transport::NativeSetupOutcome::TimedOut)
                 })
@@ -2525,6 +2533,62 @@ mod tests {
                 .load(std::sync::atomic::Ordering::SeqCst),
             0,
             "exhausted budget must not call outbound.connect"
+        );
+        assert_eq!(
+            gateway_join_events(&gateway),
+            ["Failed", "TimedOut", "FallbackFailed"]
+        );
+    }
+
+    /// Local connect-queue contention (`ConnectQueueFull`) during a gateway's
+    /// `LegacyCoolingDown` window never reached the wire, so it must NOT clear
+    /// the cooldown and send the next join back into a broken native path.
+    #[tokio::test(start_paused = true)]
+    async fn connect_queue_full_during_gateway_cooldown_preserves_cooldown() {
+        use crate::operations::connect::native::GatewayJoinPlan;
+        use crate::transport::NatAttemptOrigin::Gateway;
+        let gateway = make_peer(4317);
+        let addr = gateway.socket_addr().unwrap();
+        let (policy, _endpoint) = gateway_policy(&[addr]);
+
+        // Enter cooldown via a failed native attempt rescued by UDP.
+        let rescue = GatewayConnector::new(false, Handshake::Succeeds);
+        let event = dial_gateway(&rescue, &gateway, Gateway, Some(&policy)).await;
+        assert!(!connected_transport(&event).is_native());
+        assert_eq!(
+            policy.plan(Gateway, addr, gateway.pub_key()),
+            GatewayJoinPlan::LegacyCoolingDown
+        );
+
+        // Next join hits a locally full transport send_queue.
+        let (full_handler, _keep_rx) = crate::transport::OutboundConnectionHandler::<
+            tokio::net::UdpSocket,
+        >::with_full_queue_for_test();
+        let event = connect_outbound(
+            &full_handler,
+            super::OutboundDial {
+                peer: gateway.clone(),
+                transaction: Transaction::new::<ConnectMsg>(),
+                transient: true,
+                origin: Gateway,
+                transport: crate::operations::connect::native::DialTransport::Udp,
+                join: true,
+            },
+            None,
+            Some(&policy),
+        )
+        .await;
+        assert!(matches!(
+            event,
+            Event::OutboundFailed {
+                error: ConnectionError::ConnectQueueFull(got),
+                ..
+            } if got == addr
+        ));
+        assert_eq!(
+            policy.plan(Gateway, addr, gateway.pub_key()),
+            GatewayJoinPlan::LegacyCoolingDown,
+            "local ConnectQueueFull must not clear gateway cooldown"
         );
     }
 

@@ -1,6 +1,7 @@
-use super::super::mock_transport::MockSocket;
+use super::super::mock_transport::{MockSocket, PacketDelayPolicy, PacketDropPolicy};
 use super::super::*;
 use crate::transport::OutboundConnector;
+use dashmap::DashMap;
 
 type Queue = mpsc::Receiver<(SocketAddr, ConnectionEvent<MockSocket>)>;
 
@@ -284,8 +285,9 @@ async fn connect_succeeds_when_send_queue_drains_before_timeout() {
 }
 
 /// The `VirtualTime` `OutboundConnectionHandler::connect` path bounds its
-/// send-queue enqueue using its `VirtualTime` clock (not real wall-clock time)
-/// so virtual-time simulations and benchmarks remain deterministic (#5947).
+/// send-queue enqueue using its `VirtualTime` clock (not real wall-clock time),
+/// stays pending right up to `CONNECT_ENQUEUE_TIMEOUT`, fires at the exact
+/// deadline, and cancels its `VirtualTime` wakeup cleanly on drop (#5947).
 #[tokio::test]
 async fn virtual_time_connect_fails_promptly_when_send_queue_is_full() {
     let vt = crate::simulation::VirtualTime::new();
@@ -309,34 +311,37 @@ async fn virtual_time_connect_fails_promptly_when_send_queue_is_full() {
 
     let _first = handler.connect(key1, addr1).await;
 
-    // Drive the timeout purely by advancing VirtualTime (Tokio time is NOT
-    // paused, so wall-clock time stays near zero).
-    let vt_advancer = vt.clone();
-    let advance_task = tokio::spawn(async move {
-        // Yield until `enqueue_connection_start` has registered its VirtualTime
-        // wakeup, then advance VirtualTime past `CONNECT_ENQUEUE_TIMEOUT`.
-        for _ in 0..100 {
-            if vt_advancer.next_wakeup_deadline().is_some() {
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
+    // Drive `connect` deterministically on this task via `futures::poll!`
+    // (no wall-clock timer or spin loop).
+    let pending = {
+        let mut fut = Box::pin(handler.connect(key2.clone(), addr2));
         assert!(
-            vt_advancer.next_wakeup_deadline().is_some(),
-            "enqueue timeout must register a VirtualTime wakeup"
+            futures::poll!(&mut fut).is_pending(),
+            "full queue must block until VirtualTime reaches CONNECT_ENQUEUE_TIMEOUT"
         );
-        vt_advancer.advance(CONNECT_ENQUEUE_TIMEOUT);
-    });
+        assert_eq!(
+            vt.next_wakeup_deadline(),
+            Some(CONNECT_ENQUEUE_TIMEOUT.as_nanos() as u64),
+            "enqueue timeout must register a VirtualTime wakeup at CONNECT_ENQUEUE_TIMEOUT"
+        );
 
-    let wall_start = std::time::Instant::now();
-    let pending = tokio::time::timeout(Duration::from_secs(5), handler.connect(key2, addr2))
-        .await
-        .expect("VirtualTime connect must resolve when VirtualTime advances");
-    advance_task.await.unwrap();
-    assert!(
-        wall_start.elapsed() < Duration::from_secs(1),
-        "VirtualTime connect should not wait on wall-clock time"
-    );
+        // 1 ms before the deadline: still pending.
+        vt.advance(CONNECT_ENQUEUE_TIMEOUT - Duration::from_millis(1));
+        assert!(
+            futures::poll!(&mut fut).is_pending(),
+            "must remain pending before CONNECT_ENQUEUE_TIMEOUT"
+        );
+
+        // At the exact deadline: resolves with ConnectQueueFull.
+        vt.advance(Duration::from_millis(1));
+        match futures::poll!(&mut fut) {
+            std::task::Poll::Ready(pending) => pending,
+            std::task::Poll::Pending => {
+                panic!("VirtualTime connect must resolve at CONNECT_ENQUEUE_TIMEOUT")
+            }
+        }
+    };
+    assert_eq!(vt.pending_wakeup_count(), 0);
 
     let Err(err) = pending.await else {
         panic!("expected queue-full failure");
@@ -349,4 +354,147 @@ async fn virtual_time_connect_fails_promptly_when_send_queue_is_full() {
         !handler.expected_non_gateway.contains(&addr2.ip()),
         "failed enqueue must not register remote IP as expected"
     );
+
+    // Dropping a blocked VirtualTime connect before its deadline must cancel
+    // the registered wakeup (`CancelableVirtualSleep::drop`).
+    {
+        let mut cancelled = Box::pin(handler.connect(key2, addr2));
+        assert!(futures::poll!(&mut cancelled).is_pending());
+        assert_eq!(vt.pending_wakeup_count(), 1);
+    }
+    assert_eq!(
+        vt.pending_wakeup_count(),
+        0,
+        "dropping blocked connect must cancel its VirtualTime wakeup"
+    );
+}
+
+/// If a caller drops its pending connect while the `ConnectionStart` is still
+/// sitting in `send_queue`, `UdpPacketsListener` skips starting `traverse_nat`
+/// (emitting zero datagrams) and removes the IP from `expected_non_gateway`.
+#[tokio::test]
+async fn listener_skips_cancelled_connection_start_without_starting_nat_traversal() {
+    let channels: mock_transport::Channels = Arc::new(DashMap::new());
+    let local_addr: SocketAddr = "192.0.2.50:31337".parse().unwrap();
+    let remote_addr: SocketAddr = "192.0.2.51:31337".parse().unwrap();
+    let (remote_tx, mut remote_rx) = mpsc::unbounded_channel();
+    channels.insert(remote_addr, remote_tx);
+
+    let socket = Arc::new(
+        MockSocket::new(
+            PacketDropPolicy::ReceiveAll,
+            PacketDelayPolicy::NoDelay,
+            local_addr,
+            channels,
+        )
+        .await,
+    );
+    let (mut transport, outbound, _inbound) = OutboundConnectionHandler::new_listener(
+        socket,
+        TransportKeypair::new(),
+        false,
+        local_addr,
+        UdpTransportConfig::default(),
+        None,
+        None,
+    );
+    transport.accepted_keys = AcceptedKeys::for_new_listener();
+
+    // Queue a connect before the listener starts, then immediately cancel it
+    // by dropping the returned pending-connection future.
+    let expected = outbound.expected_non_gateway.clone();
+    let pending = outbound
+        .connect(
+            TransportKeypair::new().public().clone(),
+            remote_addr,
+            NatAttemptOrigin::RingPeerNoTransport,
+        )
+        .await;
+    assert!(expected.contains(&remote_addr.ip()));
+    drop(pending);
+
+    // Drop the sender so `listen()` drains the cancelled item and exits cleanly.
+    drop(outbound);
+    let exit = tokio::time::timeout(Duration::from_secs(5), transport.listen())
+        .await
+        .expect("listener must drain cancelled item and exit");
+    assert!(
+        matches!(exit, TransportError::ConnectionClosed(addr) if addr == local_addr),
+        "{exit:?}"
+    );
+    assert!(
+        remote_rx.try_recv().is_err(),
+        "cancelled ConnectionStart must not emit any NAT traversal packets"
+    );
+    assert!(
+        !expected.contains(&remote_addr.ip()),
+        "cancelled ConnectionStart must clean up expected_non_gateway"
+    );
+}
+
+/// If the caller drops its pending connect while `traverse_nat` is already in
+/// flight and the handshake subsequently succeeds, `UdpPacketsListener` removes
+/// the unclaimed `Established` entry immediately (without entering
+/// `RecentlyClosed`), so an immediate retry to the same peer connects cleanly.
+#[tokio::test]
+async fn listener_removes_unclaimed_established_entry_when_caller_drops_during_traversal() {
+    let channels: mock_transport::Channels = Arc::new(DashMap::new());
+    let gw_addr: SocketAddr = "192.0.2.60:31337".parse().unwrap();
+    let gw_keys = TransportKeypair::new();
+    let gw_pub = gw_keys.public().clone();
+    let (_gw_out, _gw_in) =
+        mock_transport::create_mock_node_at_addr(true, gw_addr, gw_keys, channels.clone())
+            .await
+            .expect("create mock gateway");
+
+    let peer_addr: SocketAddr = "192.0.2.61:31337".parse().unwrap();
+    let (peer_out, _peer_in) = mock_transport::create_mock_node_at_addr(
+        false,
+        peer_addr,
+        TransportKeypair::new(),
+        channels.clone(),
+    )
+    .await
+    .expect("create mock peer");
+
+    // Intercept packets addressed to `peer_addr` so we can deterministically
+    // drop the first `pending` future AFTER `traverse_nat` starts and BEFORE
+    // it receives the gateway's ACK.
+    let (intercept_tx, mut intercept_rx) = mpsc::unbounded_channel();
+    let real_peer_tx = channels
+        .insert(peer_addr, intercept_tx)
+        .expect("peer socket registered in channels");
+
+    let pending = peer_out
+        .connect(gw_pub.clone(), gw_addr, NatAttemptOrigin::Gateway)
+        .await;
+    let ack = tokio::time::timeout(Duration::from_secs(5), intercept_rx.recv())
+        .await
+        .expect("gateway must send handshake ACK while traversal is in flight")
+        .expect("intercept channel open");
+
+    // Caller times out / drops its receiver right before the ACK lands.
+    drop(pending);
+    channels.insert(peer_addr, real_peer_tx.clone());
+    real_peer_tx.send(ack).expect("deliver ACK to peer");
+    while let Ok(extra) = intercept_rx.try_recv() {
+        real_peer_tx
+            .send(extra)
+            .expect("deliver extra datagram to peer");
+    }
+
+    // Let the listener process the completed traversal and remove the
+    // unclaimed `Established` entry; then verify an immediate retry succeeds
+    // (a stale `Established` or 2s `RecentlyClosed` entry would reject it).
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let retry_conn = tokio::time::timeout(
+        Duration::from_secs(5),
+        peer_out
+            .connect(gw_pub, gw_addr, NatAttemptOrigin::Gateway)
+            .await,
+    )
+    .await
+    .expect("immediate retry after unclaimed completion must not time out")
+    .expect("immediate retry must succeed without hitting stale Established or RecentlyClosed");
+    assert_eq!(retry_conn.remote_addr(), gw_addr);
 }

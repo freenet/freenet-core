@@ -647,4 +647,23 @@ mod connection_error_tests {
         assert!(!debug.is_empty());
         assert!(debug.contains("FailedConnectOp"));
     }
+
+    #[test]
+    fn test_connection_error_from_transport_error() {
+        use crate::transport::TransportError;
+        let addr: SocketAddr = "192.0.2.50:31337".parse().unwrap();
+
+        let queue_full: ConnectionError = TransportError::ConnectQueueFull(addr).into();
+        assert!(
+            matches!(queue_full, ConnectionError::ConnectQueueFull(got) if got == addr),
+            "ConnectQueueFull must preserve its typed variant: {queue_full:?}"
+        );
+        assert!(queue_full.to_string().contains("queue full"));
+
+        let closed: ConnectionError = TransportError::ChannelClosed.into();
+        assert!(matches!(closed, ConnectionError::TransportError(_)));
+
+        let send_full: ConnectionError = TransportError::SendQueueFull(addr).into();
+        assert!(matches!(send_full, ConnectionError::TransportError(_)));
+    }
 }

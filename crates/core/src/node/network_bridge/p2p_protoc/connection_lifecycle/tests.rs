@@ -10991,6 +10991,11 @@ async fn connect_queue_full_releases_bookkeeping_without_penalizing_peer() {
     let (mut h, disconnects) = ghost_harness("connect-queue-full-no-penalty").await;
     let addr: SocketAddr = "100.64.66.99:6699".parse().unwrap();
     add_ghost(&h, addr);
+    // Mark a UDP fallback as owed (as after a failed native dial): local
+    // connect-queue saturation never ran a dial on the wire, so the owed
+    // fallback must survive `OutboundFailed`.
+    let now = Instant::now();
+    h.mgr.ghost_sweep.owe_fallback(addr, now);
 
     let (cb_tx, mut cb_rx) = tokio::sync::mpsc::channel(1);
     let tx = Transaction::new::<ConnectMsg>();
@@ -11031,7 +11036,8 @@ async fn connect_queue_full_releases_bookkeeping_without_penalizing_peer() {
         "awaiting callback must be notified of the failed attempt"
     );
 
-    // Local contention must NOT penalize the remote peer or evict its ghost.
+    // Local contention must NOT penalize the remote peer, record gateway
+    // failure diagnostics, clear an owed fallback, or evict its ghost.
     assert!(
         !h.state.peer_backoff.is_in_backoff(addr),
         "local queue full must not record peer backoff"
@@ -11041,11 +11047,22 @@ async fn connect_queue_full_releases_bookkeeping_without_penalizing_peer() {
         "local queue full must not blacklist remote addr"
     );
     assert!(
+        gateway_failure_addrs().is_empty(),
+        "local queue full must not record gateway failure diagnostics"
+    );
+    assert!(
         in_ring(&h, addr),
         "local queue full must leave ghost eviction to the ghost sweep"
     );
     assert!(
         disconnects.for_addr(addr).is_empty(),
         "no disconnect cleanup for an un-sent dial"
+    );
+    // Two ghost sweeps while the owed fallback window is still active must
+    // keep the ghost, proving `ghost_sweep.fallback_ran` was NOT called.
+    two_ghost_sweeps(&mut h, now).await;
+    assert!(
+        in_ring(&h, addr),
+        "owed fallback must survive local ConnectQueueFull"
     );
 }

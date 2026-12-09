@@ -1297,7 +1297,7 @@ async fn next_of_two<U, N>(
 /// connect attempt (#5947). Long enough to ride out a brief connect burst when
 /// the listener is healthy, short enough that neither the handshake driver nor
 /// direct callers can hang forever if the listener stalls.
-const CONNECT_ENQUEUE_TIMEOUT: Duration = Duration::from_secs(2);
+pub(crate) const CONNECT_ENQUEUE_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Requests a new outbound connection to a remote peer.
 pub struct OutboundConnectionHandler<S = UdpSocket, TS: TimeSource = RealTime> {
@@ -3450,6 +3450,9 @@ impl<S: Socket, T: TimeSource> UdpPacketsListener<S, T> {
                     // an orphaned NAT traversal that would emit packets and
                     // block retries via `has_nat_traversal`.
                     if open_connection.is_closed() {
+                        if !self.connections.has_nat_traversal_to_ip(remote_addr.ip()) {
+                            self.expected_non_gateway.remove(&remote_addr.ip());
+                        }
                         tracing::debug!(
                             peer_addr = %remote_addr,
                             "Dropping cancelled outbound connect request before NAT traversal"
@@ -3481,9 +3484,11 @@ impl<S: Socket, T: TimeSource> UdpPacketsListener<S, T> {
                         continue;
                     }
 
-                    // Admitted: a traversal task is now spawned and will emit
-                    // exactly one established/failed outcome. Count the attempt
-                    // here so the denominator matches the outcomes.
+                    // Admitted: a traversal task is now spawned. Count the
+                    // attempt here (note: if the caller drops its receiver
+                    // while traversal is in flight and traversal succeeds, the
+                    // unclaimed connection is removed without recording
+                    // `nat_traversal_established`).
                     crate::transport::TRANSPORT_METRICS.record_nat_traversal_attempt(remote_addr, origin);
 
                     self.expected_non_gateway.insert(remote_addr.ip());
