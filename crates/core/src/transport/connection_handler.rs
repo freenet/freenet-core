@@ -11078,8 +11078,8 @@ pub mod mock_transport {
             /// The first attempt's ack, sent after that, completes nothing.
             /// Catches a fail-fast on the first stray packet (no drops are
             /// counted), a deadline restarted per packet, and a deadline of
-            /// 5.5 s or more: the first handshake still waits at 5.5 s, so the
-            /// fresh intro is ignored.
+            /// more than 5.5 s: the first handshake still waits at 5.5 s, so
+            /// the fresh intro is ignored.
             #[tokio::test]
             async fn gateway_ack_wait_deadline_is_not_extended_by_stray_packets()
             -> anyhow::Result<()> {
@@ -11096,7 +11096,7 @@ pub mod mock_transport {
                 }
                 // t = 5 s, the original deadline, reached with nothing queued.
                 // Move just past it, then show the first handshake has ended:
-                // a deadline of 5.5 s or more fails here.
+                // a deadline of more than 5.5 s fails here.
                 vt.advance(Duration::from_millis(500));
                 // The gateway's handshake task sees its deadline only when it
                 // is next polled, so an intro can still find it pending and be

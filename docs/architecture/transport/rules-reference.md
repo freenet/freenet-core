@@ -717,10 +717,11 @@ a joiner, or any peer accepting a restarted peer via accept_restarted_peer):
   → On a gateway, a joiner whose ack was lost or rejected starts a new
     handshake only after the deadline, and an eviction at the
     pending-handshake cap still ends the wait early.
-  → On the restart path (non-gateway) there is no pending cap (the 1/s
-    restart-intro limit bounds it), and a failed wait clears the address,
-    so the remote reconnects through CONNECT rather than another intro, as
-    before. If the intro was a late copy rather than a real restart, the
+  → On the restart path (non-gateway) there is no pending cap: a restart
+    needs an established or recently closed connection at the address, so
+    there is at most one such wait per address. A failed wait clears the
+    address, so the remote reconnects through CONNECT rather than another
+    intro, as before. If the intro was a late copy rather than a real restart, the
     remote's old-session packets during the wait are counted in
     `handshake_unauthenticated_dropped` too.
 
