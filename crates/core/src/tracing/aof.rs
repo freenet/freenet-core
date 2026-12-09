@@ -1923,9 +1923,9 @@ mod tests {
         Ok(())
     }
 
-    /// Upgrade behaviour: a `RouterSnapshot` record written before the 13
+    /// Upgrade behaviour: a `RouterSnapshot` record written before the 15
     /// trailing hosting-decision telemetry `Option` fields were appended has a
-    /// shorter positional bincode layout (13 fewer trailing `None` option tag
+    /// shorter positional bincode layout (15 fewer trailing `None` option tag
     /// bytes). `read_all_events` must skip it cleanly and still return adjacent
     /// records.
     #[tokio::test]
