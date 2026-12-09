@@ -6880,7 +6880,8 @@ mod tests {
     #[test]
     fn gateway_intro_counters_reach_snapshot_and_reset() {
         let metrics = TransportMetrics::new();
-        let record: [(fn(&TransportMetrics), u64); 7] = [
+        type Record = fn(&TransportMetrics);
+        let record: [(Record, u64); 7] = [
             (TransportMetrics::record_gw_intro_bucket_drop, 2),
             (TransportMetrics::record_gw_intro_demotion_denied, 3),
             (TransportMetrics::record_gw_handshake_eviction, 5),
