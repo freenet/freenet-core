@@ -156,7 +156,7 @@ async fn connect_fails_promptly_when_send_queue_is_full() {
 /// before `CONNECT_ENQUEUE_TIMEOUT`) must not queue a ghost `ConnectionStart`
 /// or lose a channel permit.
 #[tokio::test(start_paused = true)]
-async fn connect_external_cancellation_leaves_no_stale_ip_or_lost_permit() {
+async fn connect_external_cancellation_leaves_no_ghost_start_or_lost_permit() {
     let (handler, mut queue) = handler();
     let (key1, addr1) = remote();
     let key2 = TransportKeypair::new().public().clone();
@@ -351,6 +351,8 @@ async fn virtual_time_connect_fails_promptly_when_send_queue_is_full() {
 /// (emitting zero datagrams).
 #[tokio::test]
 async fn listener_skips_cancelled_connection_start_without_starting_nat_traversal() {
+    // Thread-local capture: `#[tokio::test]` runs the listener on this thread.
+    let (logs, _log_guard) = crate::util::test_log_capture::install();
     let channels: mock_transport::Channels = Arc::new(DashMap::new());
     let local_addr: SocketAddr = "192.0.2.50:31337".parse().unwrap();
     let remote_addr: SocketAddr = "192.0.2.51:31337".parse().unwrap();
@@ -402,6 +404,18 @@ async fn listener_skips_cancelled_connection_start_without_starting_nat_traversa
     assert!(
         remote_rx.try_recv().is_err(),
         "cancelled ConnectionStart must not emit any NAT traversal packets"
+    );
+    // Decisive check: the listener took the skip and never started a
+    // traversal (the packet check above depends on task scheduling).
+    let logs = logs.lock().unwrap();
+    assert!(
+        logs.iter()
+            .any(|l| l.contains("Dropping cancelled outbound connect request")),
+        "listener must take the cancelled-connect skip: {logs:?}"
+    );
+    assert!(
+        !logs.iter().any(|l| l.contains("Starting NAT traversal")),
+        "cancelled ConnectionStart must not start NAT traversal: {logs:?}"
     );
 }
 

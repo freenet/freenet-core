@@ -397,11 +397,6 @@ pub(crate) trait OutboundConnector: Send + Sync {
     /// Ask the transport to connect to `remote_addr`, whose transport key is
     /// `remote_public_key`. `origin` says why, for telemetry only.
     ///
-    /// Contract: once the attempt is accepted onto the transport's connect
-    /// queue, the first stage registers `remote_addr`'s IP as an expected
-    /// handshake source, so the transport accepts the peer's reply; this
-    /// overlaps with registering an expected inbound connection.
-    ///
     /// There are two stages. The returned future hands the attempt to the
     /// transport, waiting up to the transport's bounded enqueue timeout for
     /// room in the UDP listener's queue. The [`PendingConnection`] it yields
