@@ -218,20 +218,22 @@ const NO_STARTUP_HOLD: u64 = u64::MAX;
 
 /// How long a restored set is kept whole after startup before any paced
 /// shrink starts: one subscription lease. Tier comes only from live
-/// subscriptions, and none exist at restart, so without this the shrink would
-/// rank the contracts the user was subscribed to as unsubscribed, often with
-/// no recorded reads, and shed them among the first. Within a lease, the
-/// user's client and downstream subscribers re-register.
+/// subscriptions. At restart the only ones are the delegate subscriptions
+/// restored for contracts this node hosts, which `contract::delegate_restore`
+/// re-registers before the event loop runs (#6733). Without this grace the
+/// shrink would rank every other contract the user was subscribed to as
+/// unsubscribed, often with no recorded reads, and shed them among the first.
+/// Within a lease, the user's client and downstream subscribers re-register.
 ///
 /// It applies to every restored set, not only one above its configured cap:
 /// a set below the cap can still be above the state budget once code and the
 /// compile cache are subtracted from the disk cap. A write during the grace
 /// still evicts at the held budget (one contract per write at most, ranked
-/// without subscription tiers); the grace defers the bulk shed, not that.
+/// by whatever subscriptions have re-registered so far); the grace defers the
+/// bulk shed, not that.
 ///
-/// One lease is a heuristic: subscriptions a delegate restores can take longer
-/// to re-register, and until they do their contracts rank as unsubscribed
-/// (#6733).
+/// One lease is a heuristic: a client that stays closed past it never
+/// re-registers, and its contracts then rank as unsubscribed.
 pub(crate) const STARTUP_SHRINK_GRACE: Duration = SUBSCRIPTION_LEASE_DURATION;
 
 /// Startup guard for a paced shrink: when the state restored from storage

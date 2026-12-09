@@ -55,8 +55,9 @@
 //! [`restore_from_storage`] replays the durable set into memory at startup
 //! (`NetworkContractHandler::build`), through the SAME admission path a live
 //! subscribe uses, so the per-delegate cap applies on restore exactly as on
-//! add. Re-establishing the interest and network subscription a live subscribe
-//! takes is done off-loop by `contract::delegate_restore`.
+//! add. Re-establishing the demand a live subscribe takes is done by
+//! `contract::delegate_restore`: at once for contracts this node hosts with
+//! state, and through paced background network subscribes for the rest.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;

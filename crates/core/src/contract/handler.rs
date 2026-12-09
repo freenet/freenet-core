@@ -195,10 +195,15 @@ impl ContractHandler for NetworkContractHandler {
         // hits a locally hosted contract sees it as local; BEFORE this
         // function returns, which is before the event loop exists, so no
         // delegate can run while its subscriptions are still missing. The
-        // registry half is synchronous; the network half is paced in the
-        // background (`delegate_restore`). Inert when nothing was persisted.
+        // registry half is synchronous, and so is the local demand for pairs
+        // whose contract this node hosts with state (#6733), which is why this
+        // must stay after the rehydrate above. The other pairs' network
+        // subscribes are paced in the background (`delegate_restore`). Inert
+        // when nothing was persisted.
         let restored = crate::wasm_runtime::delegate_subscriptions::restore_from_storage(&storage);
-        super::delegate_restore::spawn_reestablish(op_manager.clone(), restored);
+        super::delegate_restore::spawn_reestablish(op_manager.clone(), restored, |id| {
+            executor.code_hash_from_id(id)
+        });
 
         Ok(Self { executor, channel })
     }
