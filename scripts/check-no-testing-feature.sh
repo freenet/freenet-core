@@ -32,6 +32,9 @@ set -euo pipefail
 
 MARKER_DISABLED="FREENET_BUILD_FEATURE_TESTING=disabled"
 MARKER_ENABLED="FREENET_BUILD_FEATURE_TESTING=enabled"
+# Stored in a variable so `"${var%"$cr"}"` strips CR portably on macOS Bash 3.2
+# as well as Bash 4/5 (double-quoted `$'\r'` is not expanded in Bash 3.2).
+cr=$'\r'
 
 usage() {
     echo "usage: $0 <--run|--static> BINARY" >&2
@@ -76,16 +79,18 @@ python_bin="$(find_python3)" || {
     exit 1
 }
 
-# On Windows Git Bash (MSYS2), convert POSIX paths (e.g. /tmp/...) to native
-# Windows paths so native python.exe can open the file.
+# On Windows Git Bash (MSYS2), convert POSIX paths (e.g. /tmp/...) to mixed
+# Windows paths (C:/...) so both native Windows python.exe and MSYS2 python
+# open the file reliably.
 py_binary="$binary"
 if command -v cygpath >/dev/null 2>&1; then
-    py_binary="$(cygpath -w "$binary")"
+    py_binary="$(cygpath -m -- "$binary")"
 fi
 
 # Raw binary byte search in 4 MiB chunks with boundary overlap. Unlike BSD grep
 # on macOS, this never truncates at NUL bytes in Mach-O / ELF / PE read-only
-# data sections and uses constant memory regardless of binary size.
+# data sections and uses constant memory regardless of binary size. Writes raw
+# LF bytes to stdout.buffer so native Windows Python does not emit CRLF.
 scan_result="$(
     "$python_bin" - "$py_binary" "$MARKER_DISABLED" "$MARKER_ENABLED" <<'PY'
 import sys
@@ -110,12 +115,17 @@ with open(path, "rb") as f:
             found_enabled = True
         prev = buf[-overlap:] if overlap > 0 else b""
 
-print(f"disabled={int(found_disabled)} enabled={int(found_enabled)}")
+sys.stdout.buffer.write(
+    f"disabled={int(found_disabled)} enabled={int(found_enabled)}\n".encode("ascii")
+)
 PY
 )" || {
     echo "FAIL $binary: static marker scan failed" >&2
     exit 1
 }
+
+# Belt-and-suspenders: strip a trailing CR even if a wrapper/Python emits CRLF.
+scan_result="${scan_result%"$cr"}"
 
 has_disabled=0
 has_enabled=0
@@ -156,18 +166,26 @@ if [ "$has_disabled" -ne 1 ]; then
 fi
 
 if [ "$mode" = "--run" ]; then
-    if [ ! -x "$binary" ]; then
+    # Normalize Windows drive/backslash paths on MSYS2 before `-x` / execution,
+    # and prefix bare filenames with `./` so we execute the exact file scanned
+    # above rather than another `freenet` earlier on `$PATH`.
+    run_binary="$binary"
+    if command -v cygpath >/dev/null 2>&1; then
+        case "$run_binary" in
+            *\\*|[A-Za-z]:*)
+                run_binary="$(cygpath -u -- "$run_binary")"
+                ;;
+        esac
+    fi
+    case "$run_binary" in
+        */*|*\\*|[A-Za-z]:*) ;;
+        *) run_binary="./$run_binary" ;;
+    esac
+
+    if [ ! -x "$run_binary" ]; then
         echo "FAIL $binary: binary is not executable" >&2
         exit 1
     fi
-
-    # Prefix bare filenames with ./ so we execute the exact file scanned above,
-    # never a different `freenet` found earlier on $PATH.
-    run_binary="$binary"
-    case "$run_binary" in
-        */*) ;;
-        *) run_binary="./$run_binary" ;;
-    esac
 
     rc=0
     out="$("$run_binary" build-info)" || rc=$?
@@ -181,7 +199,7 @@ if [ "$mode" = "--run" ]; then
     saw_marker_disabled=0
     saw_marker_enabled=0
     while IFS= read -r line || [ -n "$line" ]; do
-        line="${line%$'\r'}"
+        line="${line%"$cr"}"
         case "$line" in
             "testing=false") saw_testing_false=1 ;;
             "testing=true") saw_testing_true=1 ;;

@@ -1210,18 +1210,24 @@ jobs:
       # Negative test for #6748: the whole-workspace `cargo build --locked`
       # above includes `fdev`, which unifies `freenet/testing` onto
       # `target/debug/freenet` (the exact #4606 failure mode). Confirm both
-      # --run and --static reject that binary, at zero extra build cost.
-      - name: Negative test: workspace-unified freenet fails no-testing check
+      # --run and --static reject that binary with exit 1 and name the enabled
+      # marker (never passing vacuously on an unrelated error).
+      - name: Negative test (workspace-unified freenet fails no-testing check)
         run: |
           set -euo pipefail
-          if bash scripts/check-no-testing-feature.sh --run target/debug/freenet; then
-            echo "::error::check-no-testing-feature.sh --run unexpectedly passed on workspace-unified target/debug/freenet"
-            exit 1
-          fi
-          if bash scripts/check-no-testing-feature.sh --static target/debug/freenet; then
-            echo "::error::check-no-testing-feature.sh --static unexpectedly passed on workspace-unified target/debug/freenet"
-            exit 1
-          fi
+          for mode in --run --static; do
+            rc=0
+            out="$(bash scripts/check-no-testing-feature.sh "$mode" target/debug/freenet 2>&1)" || rc=$?
+            if [ "$rc" -ne 1 ]; then
+              echo "::error::check-no-testing-feature.sh $mode on workspace-unified target/debug/freenet exited $rc (expected 1): $out"
+              exit 1
+            fi
+            if [[ "$out" != *"FREENET_BUILD_FEATURE_TESTING=enabled"* ]]; then
+              echo "::error::check-no-testing-feature.sh $mode failed without naming FREENET_BUILD_FEATURE_TESTING=enabled: $out"
+              exit 1
+            fi
+            echo "ok   negative test ($mode): $out"
+          done
 
       - name: Clean test directories
         run: |

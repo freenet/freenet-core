@@ -540,12 +540,18 @@ pub const TESTING_FEATURE: bool = false;
 /// Checked both dynamically (`freenet build-info`) on native release runners and
 /// statically (raw byte search) on cross-compile runners that cannot execute the
 /// target binary (such as `x86_64-apple-darwin` built on Apple Silicon).
+/// Because this is a `const &str`, `freenet build-info` must keep printing it
+/// so the linker retains the bytes across LTO, `--gc-sections`, and Mach-O
+/// `-dead_strip`.
 #[cfg(feature = "testing")]
 #[doc(hidden)]
 pub const TESTING_FEATURE_MARKER: &str = "FREENET_BUILD_FEATURE_TESTING=enabled";
 
 /// Compile-time marker embedded in the `freenet` binary's read-only data and
 /// printed by `freenet build-info` (#6748).
+///
+/// Kept live across LTO, `--gc-sections`, and Mach-O `-dead_strip` via
+/// `Command::BuildInfo` in `crates/core/src/bin/freenet.rs`.
 #[cfg(not(feature = "testing"))]
 #[doc(hidden)]
 pub const TESTING_FEATURE_MARKER: &str = "FREENET_BUILD_FEATURE_TESTING=disabled";

@@ -2407,6 +2407,10 @@ fn freenet_main() -> anyhow::Result<()> {
         Some(Command::Uninstall(cmd)) => cmd.run(),
         Some(Command::VerifyRelease(cmd)) => cmd.run(),
         Some(Command::BuildInfo) => {
+            // Printing `TESTING_FEATURE_MARKER` here keeps its bytes referenced
+            // from `main()`, preventing LTO / `--gc-sections` / Mach-O
+            // `-dead_strip` from dropping the static marker scanned on
+            // cross-compile runners (#6748). Do not drop the `marker=` line.
             print!(
                 "{}",
                 format_build_info_output(
@@ -3394,6 +3398,7 @@ mod tests {
             "open",
             "secrets",
             "verify-release",
+            "build-info",
         ] {
             assert!(subs.iter().any(|s| s == sub), "`{sub}` is a subcommand");
             assert!(!starts(&[sub]), "`{sub}` starts no node");
@@ -5790,15 +5795,19 @@ mod tests {
         use std::ffi::OsString;
 
         let parser = super::Cli::command();
+        let build_info_cmd = parser
+            .get_subcommands()
+            .find(|c| c.get_name() == "build-info")
+            .expect("hidden build-info subcommand must appear in parser.get_subcommands()");
+        assert!(
+            build_info_cmd.is_hide_set(),
+            "build-info must stay hidden from everyday --help output"
+        );
         let subcommands: Vec<String> = parser
             .get_subcommands()
             .flat_map(|c| std::iter::once(c.get_name()).chain(c.get_all_aliases()))
             .map(str::to_string)
             .collect();
-        assert!(
-            subcommands.iter().any(|s| s == "build-info"),
-            "hidden build-info subcommand must appear in parser.get_subcommands()"
-        );
 
         let argv: Vec<OsString> = ["freenet", "build-info"]
             .into_iter()
@@ -5814,12 +5823,22 @@ mod tests {
         assert!(matches!(cli.command, Some(super::Command::BuildInfo)));
 
         let out = super::format_build_info_output(
-            super::build_info::VERSION,
-            super::build_info::GIT_COMMIT,
-            super::build_info::GIT_DIRTY,
-            super::build_info::BUILD_TIMESTAMP,
+            "0.2.174",
+            "abc123def456",
+            "-dirty",
+            "2026-12-09T00:00:00Z",
             freenet::TESTING_FEATURE,
             freenet::TESTING_FEATURE_MARKER,
+        );
+        assert!(out.lines().any(|l| l == "version=0.2.174"), "{out}");
+        assert!(
+            out.lines().any(|l| l == "git_commit=abc123def456-dirty"),
+            "{out}"
+        );
+        assert!(
+            out.lines()
+                .any(|l| l == "build_timestamp=2026-12-09T00:00:00Z"),
+            "{out}"
         );
         let expected_testing = format!("testing={}", cfg!(feature = "testing"));
         assert!(

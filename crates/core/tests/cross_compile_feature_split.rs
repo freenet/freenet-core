@@ -4,19 +4,27 @@
 //! Context (PR #4605 / the 0.2.81 telemetry blackout / issue #6748): `fdev`
 //! depends on `freenet` with `features = ["testing"]`. If the cross-compile
 //! workflow compiles `freenet` and `fdev` in the SAME `cargo build` invocation
-//! — either explicitly (`-p freenet -p fdev`) or implicitly (a bare `cargo
-//! build` that compiles the whole workspace, the original macOS/Windows form) —
+//! -- either explicitly (`-p freenet -p fdev`) or implicitly (a bare `cargo
+//! build` that compiles the whole workspace, the original macOS/Windows form) --
 //! Cargo resolver-v2 feature unification turns the `testing` feature ON for the
 //! SHIPPED `freenet` binary.
 //!
 //! This test file pins three layers of defense:
 //! 1. Every `cargo build` in `cross-compile.yml` compiles `freenet` and `fdev`
 //!    separately.
-//! 2. Every platform build job in `cross-compile.yml` (plus the native Intel
-//!    `verify-x86_64-macos` job) runs `scripts/check-no-testing-feature.sh`
-//!    against its `freenet` binary before uploading (and before Azure signing on
-//!    Windows; after ad-hoc codesign on arm64 macOS), with mutation tests
-//!    proving each workflow pin fails when violated.
+//! 2. Every platform build job in `cross-compile.yml` (auto-discovered from
+//!    `-p freenet` builds so new targets fail closed) plus the native Intel
+//!    `verify-x86_64-macos` job runs `scripts/check-no-testing-feature.sh`
+//!    unconditionally (no `if:`, no `continue-on-error:`, no `|| true`)
+//!    against its `freenet` binary before uploading:
+//!    - after ad-hoc `codesign` on `build-arm64-macos` (Apple Silicon kills
+//!      unsigned binaries);
+//!    - before `azure/login` on `build-x86_64-windows` (Authenticode signing
+//!      only appends a PE signature table and cannot alter compiled Rust
+//!      features; failing before signing avoids spending Azure signing quota
+//!      on a broken build and keeps the check active on `main` pushes) with
+//!      explicit `shell: bash`;
+//!    - after `actions/download-artifact` on `verify-x86_64-macos`.
 //! 3. Against the real compiled `freenet` binary (`CARGO_BIN_EXE_freenet`),
 //!    `freenet build-info` and `scripts/check-no-testing-feature.sh` (`--run`
 //!    and `--static`) pass when compiled without `testing` and FAIL when
@@ -39,28 +47,63 @@ fn cross_compile_yml() -> String {
     std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("failed to read {path:?}: {e}"))
 }
 
+/// All top-level job blocks `(job_name, start_line, end_line)` under `jobs:`.
+fn all_jobs(yml: &str) -> Vec<(String, usize, usize)> {
+    let lines: Vec<&str> = yml.lines().collect();
+    let Some(jobs_idx) = lines.iter().position(|l| l.trim_end() == "jobs:") else {
+        return Vec::new();
+    };
+    let mut headers: Vec<(String, usize)> = Vec::new();
+    for (i, line) in lines.iter().enumerate().skip(jobs_idx + 1) {
+        let trimmed_start = line.trim_start();
+        if trimmed_start.is_empty() || trimmed_start.starts_with('#') {
+            continue;
+        }
+        if !line.starts_with(' ') {
+            // Left the `jobs:` top-level mapping.
+            break;
+        }
+        if line.starts_with("  ") && !line.starts_with("   ") && line.trim_end().ends_with(':') {
+            let name = line.trim().trim_end_matches(':').to_string();
+            headers.push((name, i));
+        }
+    }
+    let mut out = Vec::with_capacity(headers.len());
+    for (idx, (name, start)) in headers.iter().enumerate() {
+        let end = headers
+            .get(idx + 1)
+            .map(|(_, next_start)| *next_start)
+            .unwrap_or(lines.len());
+        out.push((name.clone(), *start, end));
+    }
+    out
+}
+
 /// Line range `[start, end)` of a top-level job block (jobs sit at indent 2).
 fn job_range(yml: &str, job: &str) -> Result<(usize, usize), String> {
+    all_jobs(yml)
+        .into_iter()
+        .find(|(name, _, _)| name == job)
+        .map(|(_, start, end)| (start, end))
+        .ok_or_else(|| format!("job `{job}` not found in cross-compile.yml"))
+}
+
+/// Line range `[start, end)` of the step block containing `line_idx` inside
+/// `job_range` (steps begin with `      - ` at indent 6).
+fn step_range(yml: &str, range: (usize, usize), line_idx: usize) -> Result<(usize, usize), String> {
     let lines: Vec<&str> = yml.lines().collect();
-    let header = format!("  {job}:");
-    let start = lines
-        .iter()
-        .position(|l| *l == header)
-        .ok_or_else(|| format!("job `{job}` not found in cross-compile.yml"))?;
-
-    let end = lines
-        .iter()
-        .enumerate()
-        .skip(start + 1)
-        .find(|(_, l)| {
-            l.starts_with("  ")
-                && !l.starts_with("   ")
-                && l.trim_end().ends_with(':')
-                && !l.trim_start().starts_with('#')
-        })
-        .map(|(i, _)| i)
-        .unwrap_or(lines.len());
-
+    let start = (range.0..=line_idx)
+        .rev()
+        .find(|i| lines[*i].starts_with("      - "))
+        .ok_or_else(|| {
+            format!(
+                "could not locate enclosing step header for line {}",
+                line_idx + 1
+            )
+        })?;
+    let end = (start + 1..range.1)
+        .find(|i| lines[*i].starts_with("      - "))
+        .unwrap_or(range.1);
     Ok((start, end))
 }
 
@@ -69,6 +112,80 @@ fn non_comment_hits(yml: &str, range: (usize, usize), needle: &str) -> Vec<usize
     (range.0..range.1)
         .filter(|i| lines[*i].contains(needle) && !lines[*i].trim_start().starts_with('#'))
         .collect()
+}
+
+/// True when `line` is a non-comment `cargo build` invocation selecting the
+/// exact package `pkg` (e.g. `-p freenet` without matching `-p freenet-release-sign`).
+fn line_builds_package(line: &str, pkg: &str) -> bool {
+    let trimmed = line.trim();
+    if trimmed.starts_with('#') || !trimmed.contains("cargo build") {
+        return false;
+    }
+    let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+    tokens
+        .windows(2)
+        .any(|w| (w[0] == "-p" || w[0] == "--package") && w[1] == pkg)
+}
+
+/// Assert the enclosing step block is unconditional and cannot swallow failures.
+fn check_gate_step_not_neutered(
+    yml: &str,
+    job: &str,
+    job_rng: (usize, usize),
+    check_line: usize,
+    require_shell_bash: bool,
+) -> Result<(), String> {
+    let lines: Vec<&str> = yml.lines().collect();
+    let step_rng = step_range(yml, job_rng, check_line)?;
+
+    // Reject error-swallowing on the command line itself (e.g. `|| true`, `|| :`).
+    let cmd_line = lines[check_line];
+    if cmd_line.contains("||") {
+        return Err(format!(
+            "job `{job}` check-no-testing-feature command at line {} contains `||` (could swallow failures): {}",
+            check_line + 1,
+            cmd_line.trim()
+        ));
+    }
+
+    let mut saw_shell_bash = false;
+    for (idx, line) in lines.iter().enumerate().take(step_rng.1).skip(step_rng.0) {
+        let trimmed = line.trim();
+        if trimmed.starts_with('#') {
+            continue;
+        }
+        // Step-level YAML keys sit at indent 8 (or indent 6 after `- `).
+        let is_step_key = (line.starts_with("        ") && !line.starts_with("         "))
+            || line.starts_with("      - ");
+        if !is_step_key {
+            continue;
+        }
+        let key_part = trimmed.strip_prefix("- ").unwrap_or(trimmed);
+        if key_part.starts_with("continue-on-error:") {
+            return Err(format!(
+                "job `{job}` check-no-testing-feature step (line {}) sets `continue-on-error:`",
+                idx + 1
+            ));
+        }
+        if key_part.starts_with("if:") {
+            return Err(format!(
+                "job `{job}` check-no-testing-feature step (line {}) is gated by `if:`",
+                idx + 1
+            ));
+        }
+        if key_part == "shell: bash" {
+            saw_shell_bash = true;
+        }
+    }
+
+    if require_shell_bash && !saw_shell_bash {
+        return Err(format!(
+            "job `{job}` check-no-testing-feature step (line {}) must declare `shell: bash` on Windows",
+            check_line + 1
+        ));
+    }
+
+    Ok(())
 }
 
 /// Verify that every shipped-binary build job in `cross-compile.yml` (and the
@@ -98,6 +215,20 @@ fn check_no_testing_feature_gates(yml: &str) -> Result<(), String> {
         ),
     ];
 
+    // Auto-discover every job in cross-compile.yml that builds `-p freenet` so
+    // adding a new release target fails closed unless it is gated here too.
+    let lines: Vec<&str> = yml.lines().collect();
+    for (job_name, start, end) in all_jobs(yml) {
+        let builds_freenet = (start..end).any(|i| line_builds_package(lines[i], "freenet"));
+        if builds_freenet && !build_jobs.iter().any(|(known, _)| *known == job_name) {
+            return Err(format!(
+                "job `{job_name}` builds `-p freenet` in cross-compile.yml but is not listed \
+                 in check_no_testing_feature_gates; add a `check-no-testing-feature.sh` step \
+                 and register `{job_name}` in this guard"
+            ));
+        }
+    }
+
     for (job, expected_cmd) in build_jobs {
         let range = job_range(yml, job)?;
         let check_hits = non_comment_hits(yml, range, expected_cmd);
@@ -108,6 +239,8 @@ fn check_no_testing_feature_gates(yml: &str) -> Result<(), String> {
             ));
         }
         let check_line = check_hits[0];
+
+        check_gate_step_not_neutered(yml, job, range, check_line, job == "build-x86_64-windows")?;
 
         let upload_hits = non_comment_hits(yml, range, "actions/upload-artifact");
         if upload_hits.is_empty() {
@@ -156,7 +289,7 @@ fn check_no_testing_feature_gates(yml: &str) -> Result<(), String> {
     }
 
     // Native Intel verification on release tags must also execute `--run` on
-    // the cross-compiled x86_64 macOS artifact.
+    // the cross-compiled x86_64 macOS artifact after downloading it.
     let intel_range = job_range(yml, "verify-x86_64-macos")?;
     let intel_hits = non_comment_hits(
         yml,
@@ -167,6 +300,15 @@ fn check_no_testing_feature_gates(yml: &str) -> Result<(), String> {
         return Err(format!(
             "job `verify-x86_64-macos` must run `scripts/check-no-testing-feature.sh --run _bin/freenet` once (found {})",
             intel_hits.len()
+        ));
+    }
+    let intel_line = intel_hits[0];
+    check_gate_step_not_neutered(yml, "verify-x86_64-macos", intel_range, intel_line, false)?;
+    let dl_hits = non_comment_hits(yml, intel_range, "actions/download-artifact");
+    if dl_hits.len() != 1 || intel_line < dl_hits[0] {
+        return Err(format!(
+            "job `verify-x86_64-macos` must run check-no-testing-feature.sh (line {}) AFTER download-artifact",
+            intel_line + 1
         ));
     }
 
@@ -267,30 +409,117 @@ fn cross_compile_no_testing_gate_pin_rejects_removed_or_misordered_checks() {
         );
     }
 
+    // Helper: move the entire step containing `step_needle` before or after `anchor_needle`.
+    let move_step = |step_needle: &str, anchor_needle: &str, place_after: bool| -> String {
+        let lines: Vec<&str> = yml.lines().collect();
+        let hit = lines
+            .iter()
+            .position(|l| l.contains(step_needle))
+            .expect("step needle");
+        let job_rng = all_jobs(&yml)
+            .into_iter()
+            .find(|(_, s, e)| hit >= *s && hit < *e)
+            .map(|(_, s, e)| (s, e))
+            .expect("enclosing job");
+        let step_rng = step_range(&yml, job_rng, hit).expect("enclosing step");
+        let block: Vec<&str> = lines[step_rng.0..step_rng.1].to_vec();
+        let remaining: Vec<&str> = lines
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| *i < step_rng.0 || *i >= step_rng.1)
+            .map(|(_, l)| *l)
+            .collect();
+        let anchor_idx = remaining
+            .iter()
+            .position(|l| l.contains(anchor_needle))
+            .expect("anchor needle");
+        let insert_at = if place_after {
+            anchor_idx + 1
+        } else {
+            anchor_idx
+        };
+        let mut out = Vec::with_capacity(lines.len());
+        out.extend_from_slice(&remaining[..insert_at]);
+        out.extend_from_slice(&block);
+        out.extend_from_slice(&remaining[insert_at..]);
+        out.join("\n")
+    };
+
     // Mutation 2: moving the x86_64 Linux check after upload-artifact must fail.
-    let linux_needle = "scripts/check-no-testing-feature.sh --run target/x86_64-unknown-linux-musl/release/freenet";
-    let lines: Vec<&str> = yml.lines().collect();
-    let check_idx = lines
-        .iter()
-        .position(|l| l.contains(linux_needle))
-        .expect("x86_64 linux check line");
-    let upload_idx = lines
-        .iter()
-        .position(|l| l.contains("name: binaries-x86_64-linux-fdev"))
-        .expect("x86_64 linux upload line");
-    let mut moved: Vec<&str> = Vec::with_capacity(lines.len());
-    for (i, line) in lines.iter().enumerate() {
-        if i == check_idx {
-            continue;
-        }
-        moved.push(line);
-        if i == upload_idx {
-            moved.push(lines[check_idx]);
-        }
-    }
-    let err = check_no_testing_feature_gates(&moved.join("\n"))
+    let moved_linux = move_step(
+        "scripts/check-no-testing-feature.sh --run target/x86_64-unknown-linux-musl/release/freenet",
+        "name: binaries-x86_64-linux-fdev",
+        true,
+    );
+    let err = check_no_testing_feature_gates(&moved_linux)
         .expect_err("check after upload-artifact must fail");
     assert!(err.contains("AFTER upload-artifact"), "{err}");
+
+    // Mutation 3: moving the arm64 macOS check BEFORE ad-hoc codesign must fail.
+    let moved_macos = move_step(
+        "scripts/check-no-testing-feature.sh --run target/release/freenet",
+        "- name: Ad-hoc sign binaries",
+        false,
+    );
+    let err = check_no_testing_feature_gates(&moved_macos)
+        .expect_err("arm64 macOS check before codesign must fail");
+    assert!(err.contains("BEFORE ad-hoc codesign"), "{err}");
+
+    // Mutation 4: moving the Windows check AFTER azure/login must fail.
+    let moved_windows = move_step(
+        "scripts/check-no-testing-feature.sh --run target/release/freenet.exe",
+        "subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}",
+        true,
+    );
+    let err = check_no_testing_feature_gates(&moved_windows)
+        .expect_err("Windows check after azure/login must fail");
+    assert!(err.contains("AFTER azure/login"), "{err}");
+
+    // Mutation 5: adding `continue-on-error: true` to a gate step must fail.
+    let coe_mutated = yml.replacen(
+        "run: bash scripts/check-no-testing-feature.sh --run target/x86_64-unknown-linux-musl/release/freenet",
+        "continue-on-error: true\n        run: bash scripts/check-no-testing-feature.sh --run target/x86_64-unknown-linux-musl/release/freenet",
+        1,
+    );
+    let err = check_no_testing_feature_gates(&coe_mutated)
+        .expect_err("continue-on-error: true must fail");
+    assert!(err.contains("continue-on-error:"), "{err}");
+
+    // Mutation 6: adding `if: false` to a gate step must fail.
+    let if_mutated = yml.replacen(
+        "run: bash scripts/check-no-testing-feature.sh --static target/x86_64-apple-darwin/release/freenet",
+        "if: false\n        run: bash scripts/check-no-testing-feature.sh --static target/x86_64-apple-darwin/release/freenet",
+        1,
+    );
+    let err = check_no_testing_feature_gates(&if_mutated).expect_err("if: false must fail");
+    assert!(err.contains("gated by `if:`"), "{err}");
+
+    // Mutation 7: appending `|| true` to a gate command must fail.
+    let or_true_mutated = yml.replacen(
+        "run: bash scripts/check-no-testing-feature.sh --run target/aarch64-unknown-linux-musl/release/freenet",
+        "run: bash scripts/check-no-testing-feature.sh --run target/aarch64-unknown-linux-musl/release/freenet || true",
+        1,
+    );
+    let err = check_no_testing_feature_gates(&or_true_mutated).expect_err("`|| true` must fail");
+    assert!(err.contains("`||`"), "{err}");
+
+    // Mutation 8: dropping `shell: bash` from the Windows gate step must fail.
+    let no_shell_mutated = yml.replacen(
+        "      - name: Assert freenet binary was built without the testing feature\n        shell: bash\n        run: bash scripts/check-no-testing-feature.sh --run target/release/freenet.exe",
+        "      - name: Assert freenet binary was built without the testing feature\n        run: bash scripts/check-no-testing-feature.sh --run target/release/freenet.exe",
+        1,
+    );
+    let err = check_no_testing_feature_gates(&no_shell_mutated)
+        .expect_err("dropping `shell: bash` on Windows must fail");
+    assert!(err.contains("shell: bash"), "{err}");
+
+    // Mutation 9: adding an uncovered build job running `cargo build --release -p freenet` must fail.
+    let extra_job = format!(
+        "{yml}\n  build-riscv64-linux:\n    runs-on: ubuntu-24.04\n    steps:\n      - name: Compile\n        run: cargo build --release -p freenet\n"
+    );
+    let err = check_no_testing_feature_gates(&extra_job)
+        .expect_err("uncovered job building `-p freenet` must fail");
+    assert!(err.contains("build-riscv64-linux"), "{err}");
 }
 
 #[test]

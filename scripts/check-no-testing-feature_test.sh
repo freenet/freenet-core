@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Self-tests for scripts/check-no-testing-feature.sh (#6748).
 # Exercises both --run and --static modes against positive, negative,
-# dual-marker, missing-marker, NUL-byte, chunk-boundary, CRLF, and error fixtures.
+# dual-marker, missing-marker, partial-output, NUL-byte, chunk-boundary,
+# CRLF (both build-info and Python scanner output), PATH-hijack, and error fixtures.
 set -uo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -74,7 +75,7 @@ chmod +x "$work/no_marker_bin"
 expect 1 'missing required marker' 'missing-marker binary fails --static' --static "$work/no_marker_bin"
 expect 1 'missing required marker' 'missing-marker binary fails --run' --run "$work/no_marker_bin"
 
-# 5. Binary whose static marker is disabled, but runtime build-info reports testing=true
+# 5. Static marker disabled, runtime reports testing=true / marker=enabled / contradictory lines
 cat >"$work/runtime_true_bin" <<'EOF'
 #!/usr/bin/env bash
 # FREENET_BUILD_FEATURE_TESTING=disabled
@@ -84,7 +85,48 @@ chmod +x "$work/runtime_true_bin"
 
 expect 1 'reports the '\''testing'\'' feature is ENABLED' 'runtime testing=true fails --run' --run "$work/runtime_true_bin"
 
-# 6. Binary whose static marker is disabled, but build-info exits non-zero
+# Runtime emits marker=FREENET_BUILD_FEATURE_TESTING=enabled dynamically (assembled
+# with %s so static bytes only contain the disabled marker) while testing=false.
+cat >"$work/runtime_marker_enabled_bin" <<'EOF'
+#!/usr/bin/env bash
+# FREENET_BUILD_FEATURE_TESTING=disabled
+state="en""abled"
+printf 'version=0.2.174\ntesting=false\nmarker=FREENET_BUILD_FEATURE_TESTING=%s\n' "$state"
+EOF
+chmod +x "$work/runtime_marker_enabled_bin"
+
+expect 1 'reports the '\''testing'\'' feature is ENABLED' 'runtime marker=enabled alone fails --run' --run "$work/runtime_marker_enabled_bin"
+
+# Runtime emits contradictory testing=false AND testing=true lines.
+cat >"$work/runtime_contradictory_bin" <<'EOF'
+#!/usr/bin/env bash
+# FREENET_BUILD_FEATURE_TESTING=disabled
+printf 'testing=false\ntesting=true\nmarker=FREENET_BUILD_FEATURE_TESTING=disabled\n'
+EOF
+chmod +x "$work/runtime_contradictory_bin"
+
+expect 1 'reports the '\''testing'\'' feature is ENABLED' 'contradictory testing=false + testing=true fails --run' --run "$work/runtime_contradictory_bin"
+
+# 6. Partial build-info output (guards against || -> && mutation on required lines)
+cat >"$work/only_testing_false_bin" <<'EOF'
+#!/usr/bin/env bash
+# FREENET_BUILD_FEATURE_TESTING=disabled
+printf 'version=0.2.174\ntesting=false\n'
+EOF
+chmod +x "$work/only_testing_false_bin"
+
+expect 1 'did not report testing=false and marker=' 'testing=false without marker= line fails --run' --run "$work/only_testing_false_bin"
+
+cat >"$work/only_marker_disabled_bin" <<'EOF'
+#!/usr/bin/env bash
+# FREENET_BUILD_FEATURE_TESTING=disabled
+printf 'version=0.2.174\nmarker=FREENET_BUILD_FEATURE_TESTING=disabled\n'
+EOF
+chmod +x "$work/only_marker_disabled_bin"
+
+expect 1 'did not report testing=false and marker=' 'marker=disabled without testing=false line fails --run' --run "$work/only_marker_disabled_bin"
+
+# 7. Binary whose static marker is disabled, but build-info exits non-zero
 cat >"$work/failing_cmd_bin" <<'EOF'
 #!/usr/bin/env bash
 # FREENET_BUILD_FEATURE_TESTING=disabled
@@ -94,7 +136,7 @@ chmod +x "$work/failing_cmd_bin"
 
 expect 1 'exited 2' 'non-zero build-info exit fails --run' --run "$work/failing_cmd_bin"
 
-# 7. Binary whose build-info prints empty output (must fail closed)
+# 8. Binary whose build-info prints empty output (must fail closed)
 cat >"$work/empty_out_bin" <<'EOF'
 #!/usr/bin/env bash
 # FREENET_BUILD_FEATURE_TESTING=disabled
@@ -104,7 +146,7 @@ chmod +x "$work/empty_out_bin"
 
 expect 1 'did not report testing=false' 'empty build-info output fails --run' --run "$work/empty_out_bin"
 
-# 8. Windows CRLF line endings in build-info output pass --run
+# 9. Windows CRLF line endings in build-info output AND from Python scanner stdout
 cat >"$work/crlf_bin" <<'EOF'
 #!/usr/bin/env bash
 printf 'version=0.2.174\r\ntesting=false\r\nmarker=FREENET_BUILD_FEATURE_TESTING=disabled\r\n'
@@ -113,7 +155,40 @@ chmod +x "$work/crlf_bin"
 
 expect 0 'testing feature is disabled (mode=run)' 'CRLF build-info output passes --run' --run "$work/crlf_bin"
 
-# 9. Binary payloads with NUL bytes and markers straddling the 4 MiB chunk boundary
+mkdir -p "$work/crlf_py"
+real_python3="$(command -v python3)"
+cat >"$work/crlf_py/python3" <<EOF
+#!/usr/bin/env bash
+# Emulates native Windows python.exe writing CRLF line endings on stdout.
+"$real_python3" "\$@" | sed 's/\$/\r/'
+EOF
+chmod +x "$work/crlf_py/python3"
+output="$(PATH="$work/crlf_py:$PATH" bash "$check" --run "$work/clean_bin" 2>&1)"
+got=$?
+if [ "$got" -eq 0 ] && [[ "$output" == *"testing feature is disabled (mode=run)"* ]]; then
+    echo "ok - CRLF Python scanner output passes --run"
+else
+    echo "not ok - CRLF Python scanner output failed (exit $got): $output"
+    fails=1
+fi
+
+# 10. Bare filename resolves ./<name>, never a poisoned binary earlier on $PATH
+mkdir -p "$work/poison_path"
+cat >"$work/poison_path/clean_bin" <<'EOF'
+#!/usr/bin/env bash
+printf 'testing=true\nmarker=FREENET_BUILD_FEATURE_TESTING=enabled\n'
+EOF
+chmod +x "$work/poison_path/clean_bin"
+output="$(cd "$work" && PATH="$work/poison_path:$PATH" bash "$check" --run clean_bin 2>&1)"
+got=$?
+if [ "$got" -eq 0 ] && [[ "$output" == *"testing feature is disabled (mode=run)"* ]]; then
+    echo "ok - bare filename executes ./clean_bin rather than poisoned PATH entry"
+else
+    echo "not ok - bare filename PATH hijack guard failed (exit $got): $output"
+    fails=1
+fi
+
+# 11. Binary payloads with NUL bytes and markers straddling the 4 MiB chunk boundary
 python3 - "$work" <<'PY' || exit 1
 import os, sys
 work = sys.argv[1]
@@ -143,17 +218,21 @@ expect 1 'FREENET_BUILD_FEATURE_TESTING=enabled' 'NUL-surrounded enabled marker 
 expect 0 'testing feature is disabled (mode=static)' '4 MiB boundary-straddling disabled marker passes --static' --static "$work/boundary_disabled.bin"
 expect 1 'FREENET_BUILD_FEATURE_TESTING=enabled' '4 MiB boundary-straddling enabled marker fails --static' --static "$work/boundary_enabled.bin"
 
-# 10. Non-executable file fails --run, passes --static
+# 12. Non-executable file fails --run, passes --static
 cp "$work/clean_bin" "$work/non_exec_bin"
 chmod -x "$work/non_exec_bin"
 expect 1 'not executable' 'non-executable binary fails --run' --run "$work/non_exec_bin"
 expect 0 'testing feature is disabled (mode=static)' 'non-executable binary passes --static' --static "$work/non_exec_bin"
 
-# 11. Usage and missing/empty file errors
+# 13. Usage, empty/missing/directory file errors
 : >"$work/empty_file"
 expect 64 'usage:' 'missing arguments is a usage error'
+expect 64 'usage:' 'one argument is a usage error' --static
+expect 64 'usage:' 'three arguments is a usage error' --static "$work/clean_bin" extra
+expect 64 'usage:' 'empty binary argument is a usage error' --static ''
 expect 64 'usage:' 'unknown mode is a usage error' --bogus "$work/clean_bin"
 expect 1 'does not exist or is empty' 'missing file fails' --static "$work/does_not_exist"
 expect 1 'does not exist or is empty' 'empty file fails' --static "$work/empty_file"
+expect 1 'does not exist or is empty' 'directory path fails' --static "$work"
 
 exit "$fails"

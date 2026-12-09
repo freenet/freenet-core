@@ -4,3 +4,7 @@ crates/core/src/generated/* linguist-generated=true
 # conversion on a Windows checkout would break the signatures.
 crates/core/src/bin/commands/update/release-keys/** -text
 scripts/testdata/release-keys/** -text
+# #6748: shell scripts executed under Windows Git Bash (such as
+# scripts/check-no-testing-feature.sh) must keep LF endings so `set -euo
+# pipefail` and heredoc delimiters are not broken by CRLF checkouts.
+*.sh text eol=lf
