@@ -10121,7 +10121,10 @@ mod driver_timing_tests {
             .expect("build OpManager"),
         );
         let own_addr: SocketAddr = "203.0.113.1:31337".parse().unwrap();
-        op_manager.ring.connection_manager.set_own_addr(own_addr);
+        op_manager
+            .ring
+            .connection_manager
+            .set_own_addr_local_for_test(own_addr);
         let own_loc = op_manager
             .ring
             .connection_manager
