@@ -365,6 +365,11 @@ impl P2pConnManager {
         state: &mut EventListenerState,
         now: Instant,
     ) {
+        // Guard `GhostBlocker::KeyBound` against unbounded blocking: every
+        // indexed key must belong to a live entry in `connections` (and vice
+        // versa, #6686 item 8).
+        self.addr_by_pub_key
+            .debug_assert_matches_connections(&self.connections);
         let ghosts = self.ring_entries_without_transport();
         let mut clean = BTreeSet::new();
         let mut blocked = 0usize;

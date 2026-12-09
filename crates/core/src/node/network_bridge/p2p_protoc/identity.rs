@@ -145,6 +145,41 @@ impl KeyIndex {
     pub(super) fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
+
+    /// Check that the key-to-address index and `connections` agree in both
+    /// directions: every `(key, addr)` in this index points to an open entry in
+    /// `connections` bound to `key`, and every bound entry in `connections` is
+    /// indexed at its address (#6686 item 8).
+    ///
+    /// `ghost_sweep`'s `GhostBlocker::KeyBound` relies on this invariant so a
+    /// stale index entry can never block ghost collection indefinitely.
+    pub(super) fn debug_assert_matches_connections(&self, connections: &ConnectionMap) {
+        #[cfg(debug_assertions)]
+        {
+            for (key, addr) in &self.0 {
+                debug_assert!(
+                    connections
+                        .get(addr)
+                        .is_some_and(|entry| entry.pub_key() == Some(key)),
+                    "addr_by_pub_key maps {key} -> {addr}, but connections[{addr}] has {:?} \
+                     (stale KeyIndex entry would block GhostBlocker::KeyBound indefinitely)",
+                    connections.get(addr).map(|e| e.pub_key()),
+                );
+            }
+            for (addr, entry) in connections.iter() {
+                if let Some(key) = entry.pub_key() {
+                    debug_assert_eq!(
+                        self.0.get(key),
+                        Some(addr),
+                        "connections[{addr}] is bound to {key}, but addr_by_pub_key maps it to {:?}",
+                        self.0.get(key),
+                    );
+                }
+            }
+        }
+        #[cfg(not(debug_assertions))]
+        let _ = connections;
+    }
 }
 
 /// The outcome of [`bind`].
@@ -885,5 +920,62 @@ mod tests {
             t.bind(addr(71), &k, IdentitySource::Claimed, Some(true)),
             BindOutcome::Held(addr(70))
         );
+    }
+
+    #[test]
+    fn debug_assert_matches_connections_passes_for_consistent_table() {
+        let mut t = Table::new();
+        let (k1, k2) = (key(), key());
+        t.open(addr(90), None);
+        t.open(addr(91), None);
+        t.open(addr(92), None);
+        t.bind(addr(90), &k1, IdentitySource::Dialled, None);
+        t.bind(addr(91), &k2, IdentitySource::Claimed, None);
+        // Unbound / pending connections are allowed alongside bound entries.
+        t.bind(addr(92), &k1, IdentitySource::Claimed, Some(true));
+        t.index.debug_assert_matches_connections(&t.connections);
+        // After closing and releasing k1, the pending claimant takes over cleanly.
+        assert_eq!(t.close(addr(90), &k1), Release::Released);
+        t.bind(addr(92), &k1, IdentitySource::Claimed, None);
+        t.index.debug_assert_matches_connections(&t.connections);
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "addr_by_pub_key maps")]
+    fn debug_assert_matches_connections_catches_stale_index_entry_without_connection() {
+        let mut t = Table::new();
+        let k = key();
+        t.open(addr(93), None);
+        t.bind(addr(93), &k, IdentitySource::Dialled, None);
+        // Remove connection without releasing the key from the index.
+        t.connections.remove(addr(93));
+        t.index.debug_assert_matches_connections(&t.connections);
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "addr_by_pub_key maps")]
+    fn debug_assert_matches_connections_catches_index_pointing_to_mismatched_key() {
+        let mut t = Table::new();
+        let (k1, k2) = (key(), key());
+        t.open(addr(94), None);
+        t.bind(addr(94), &k1, IdentitySource::Dialled, None);
+        // Corrupt the index to point `k2` at the connection bound to `k1`.
+        t.index.0.insert(k2, addr(94));
+        t.index.debug_assert_matches_connections(&t.connections);
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "connections[")]
+    fn debug_assert_matches_connections_catches_bound_connection_missing_from_index() {
+        let mut t = Table::new();
+        let k = key();
+        t.open(addr(95), None);
+        t.bind(addr(95), &k, IdentitySource::Dialled, None);
+        // Corrupt the index by dropping `k` while the connection remains bound.
+        t.index.0.remove(&k);
+        t.index.debug_assert_matches_connections(&t.connections);
     }
 }

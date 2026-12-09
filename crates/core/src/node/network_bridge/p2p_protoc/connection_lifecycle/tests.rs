@@ -13296,3 +13296,94 @@ async fn promote_existing_connection_mismatched_key_replaces_or_clears_promoted_
         "refused transport must be counted in transient_connections"
     );
 }
+
+/// #6686 (item 8): every production connection teardown/replacement path keeps
+/// `addr_by_pub_key` synchronized with `connections`, verified by the
+/// `debug_assert_matches_connections` check in `sweep_ghost_ring_entries`.
+#[tokio::test(start_paused = true)]
+async fn ghost_sweep_key_index_invariant_holds_across_all_teardown_and_replacement_paths() {
+    let (mut h, _disconnects) =
+        ghost_harness_with("ghost-key-index-lifecycle", |_| {}, false).await;
+    let addr_closed: SocketAddr = "100.64.76.76:7676".parse().unwrap();
+    let addr_drop: SocketAddr = "100.64.76.77:7677".parse().unwrap();
+    let addr_zombie: SocketAddr = "100.64.76.78:7678".parse().unwrap();
+    let addr_replace: SocketAddr = "100.64.76.79:7679".parse().unwrap();
+    let k_closed = key();
+    let k_drop = key();
+    let k_zombie = key();
+    let k_replace_old = key();
+    let k_replace_new = key();
+
+    // 1. `TransportClosed` path.
+    h.dial(addr_closed, &k_closed).await;
+    h.transport_closed(addr_closed).await;
+    ghost_sweep_at(&mut h, Instant::now()).await;
+
+    // 2. `drop_connection_by_addr` path.
+    h.dial(addr_drop, &k_drop).await;
+    let handshake = h.handshake.clone();
+    assert!(
+        h.mgr
+            .drop_connection_by_addr(
+                addr_drop,
+                &handshake,
+                crate::tracing::DisconnectReason::ConnectionLimitReached,
+                &mut h.state,
+            )
+            .await
+    );
+    ghost_sweep_at(&mut h, Instant::now()).await;
+
+    // 3. `drop_zombie_connection` path (non-gateway keyed transient stays
+    //    unpromoted and bound to `k_zombie`, then gets zombie-reaped).
+    h.establish(
+        addr_zombie,
+        Some(PeerKeyLocation::new(k_zombie.clone(), addr_zombie)),
+        true,
+    )
+    .await;
+    assert!(
+        !h.mgr.connections[&addr_zombie].promoted,
+        "premise: unpromoted"
+    );
+    assert_eq!(h.mgr.addr_by_pub_key.get(&k_zombie), Some(&addr_zombie));
+    tokio::time::advance(Duration::from_secs(120)).await;
+    let mut zstate = zombie_sweep::ZombieSweepState::new(Instant::now());
+    h.mgr
+        .sweep_zombie_transports(&handshake, &mut zstate, &mut h.state, true)
+        .await;
+    assert!(
+        !h.mgr.connections.contains_key(&addr_zombie),
+        "zombie sweep must reap the aged unpromoted transport"
+    );
+    ghost_sweep_at(&mut h, Instant::now()).await;
+
+    // 4. `handle_successful_connection` replacement path.
+    h.dial(addr_replace, &k_replace_old).await;
+    h.dial(addr_replace, &k_replace_new).await;
+    ghost_sweep_at(&mut h, Instant::now()).await;
+
+    assert!(h.mgr.addr_by_pub_key.get(&k_closed).is_none());
+    assert!(h.mgr.addr_by_pub_key.get(&k_drop).is_none());
+    assert!(h.mgr.addr_by_pub_key.get(&k_zombie).is_none());
+    assert!(h.mgr.addr_by_pub_key.get(&k_replace_old).is_none());
+    assert_eq!(
+        h.mgr.addr_by_pub_key.get(&k_replace_new),
+        Some(&addr_replace)
+    );
+}
+
+/// #6686 (item 8): `sweep_ghost_ring_entries` catches a stale `addr_by_pub_key`
+/// entry whose connection was removed without releasing its identity.
+#[cfg(debug_assertions)]
+#[tokio::test]
+#[should_panic(expected = "addr_by_pub_key maps")]
+async fn ghost_sweep_debug_assert_catches_stale_key_index_entry() {
+    let (mut h, _disconnects) = ghost_harness("ghost-key-index-stale-panic").await;
+    let addr: SocketAddr = "100.64.76.80:7680".parse().unwrap();
+    let k = key();
+    h.dial(addr, &k).await;
+    // Bypass `release_identity` to simulate a stale `addr_by_pub_key` entry.
+    h.mgr.remove_connection(addr);
+    ghost_sweep_at(&mut h, Instant::now()).await;
+}
