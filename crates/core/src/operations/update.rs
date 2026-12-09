@@ -699,9 +699,11 @@ impl OpManager {
 /// `may_merge_relayed_update` AFTER the failure, and is called only for a
 /// relayed apply that failed with missing parameters: when the contract is
 /// still hosted or in use, missing parameters is a real fault and keeps its
-/// ERROR log and auto-fetch. Only a relayed apply can lose its contract this
-/// way: a client's own update is not gated on hosting, so for it missing
-/// parameters is always reported as a failure.
+/// ERROR log and auto-fetch. Only an apply tagged `NetworkRelay` is
+/// classified: a client's own update is not gated on hosting, so for it
+/// missing parameters is always reported as a failure. (The PUT originator's
+/// reverse-delta apply is tagged `NetworkRelay` without a hosting gate; see
+/// [`OpError::RelayedApplyLostContract`].)
 ///
 /// `update_contract` evaluates this once and returns
 /// [`OpError::RelayedApplyLostContract`]; callers match on that variant and

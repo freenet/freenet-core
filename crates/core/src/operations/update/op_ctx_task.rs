@@ -2127,7 +2127,7 @@ fn count_receiver_skip(
 /// Missing parameters for a contract that is still hosted or in use is a
 /// real fault, comes back as the original error, and is left to the caller's
 /// normal failure handling.
-fn contract_evicted_during_relayed_apply(
+fn end_receive_if_contract_evicted_mid_merge(
     op_manager: &OpManager,
     key: &ContractKey,
     err: &OpError,
@@ -2463,7 +2463,7 @@ async fn drive_relay_broadcast_to(
             result
         }
         Err(err) => {
-            if contract_evicted_during_relayed_apply(
+            if end_receive_if_contract_evicted_mid_merge(
                 op_manager,
                 &key,
                 &err,
@@ -3781,7 +3781,7 @@ async fn apply_streaming_broadcast(
             exec
         }
         Err(err) => {
-            if contract_evicted_during_relayed_apply(
+            if end_receive_if_contract_evicted_mid_merge(
                 op_manager,
                 &key,
                 &err,
@@ -5530,67 +5530,95 @@ mod tests {
 
     /// #5809, inline path: a broadcast that passed the hosting gate, then lost
     /// its contract to an eviction before the merge ran, is counted as
-    /// `RxNotHosted`, sends no `ResyncRequest`, returns `Ok`, and does NOT
-    /// leave its payload in the dedup cache, so the next copy (from another
-    /// co-host, after the contract is hosted again) is merged rather than
-    /// dropped as a duplicate.
+    /// `RxNotHosted`, sends no `ResyncRequest`, returns `Ok`, logs nothing at
+    /// WARN or ERROR, and does NOT leave its payload in the dedup cache, so the
+    /// next copy (from another co-host, after the contract is hosted again) is
+    /// merged rather than dropped as a duplicate. Run for a delta and for a
+    /// full state, since the dedup entry is keyed on the payload kind.
     #[tokio::test]
     async fn broadcast_whose_contract_is_evicted_before_the_merge_is_not_hosted_not_deduped() {
         use crate::operations::update::propagation_stats::PropagationEvent as Ev;
 
-        let (op_manager, mut notification_rx, _guard) =
-            build_evicted_during_merge_node("evicted-during-merge-5809-inline", true).await;
-        let key = ContractKey::from_id_and_code(
-            ContractInstanceId::new([31u8; 32]),
-            CodeHash::new([32u8; 32]),
-        );
-        host_for_test(&op_manager, key);
-        assert!(op_manager.ring.may_merge_relayed_update(&key));
-        let delta = vec![9u8, 8, 7];
-
-        let result = drive_relay_broadcast_to(
-            &op_manager,
-            Transaction::new::<UpdateMsg>(),
-            key,
-            DeltaOrFullState::Delta(delta.clone()),
-            Vec::new(),
-            "127.0.0.1:12500".parse().unwrap(),
-            crate::ring::broadcast_coverage::CoveredPeers::empty(),
-            false,
-        )
-        .await;
-
-        assert!(
-            result.is_ok(),
-            "an eviction race is not a failure: {result:?}"
-        );
-        assert!(
-            !op_manager.ring.may_merge_relayed_update(&key),
-            "the stand-in evicted the contract"
-        );
-        assert_eq!(
-            op_manager
-                .payload_mix
-                .propagation_event_for_test(Ev::RxNotHosted),
-            1
-        );
-        assert!(drain_resync_targets(&mut notification_rx, key).is_empty());
-        let terminal = op_manager.payload_mix.receiver_apply_stats();
-        assert_eq!(
-            terminal.terminal_counts.iter().flatten().sum::<u64>(),
-            0,
-            "the race ends like a hosting-gate skip, which records no terminal \
-             outcome, not as a failed merge"
-        );
-        assert!(
-            !op_manager.broadcast_dedup_cache.check_and_insert(
-                &key,
-                &delta,
+        for (n, is_delta) in [(0u8, true), (1u8, false)] {
+            let (op_manager, mut notification_rx, _guard) = build_evicted_during_merge_node(
+                &format!("evicted-during-merge-5809-inline-{n}"),
                 true,
-                op_manager.interest_manager.now(),
-            ),
-            "the payload was never applied, so its dedup entry must be gone"
-        );
+            )
+            .await;
+            let key = ContractKey::from_id_and_code(
+                ContractInstanceId::new([31u8 + n; 32]),
+                CodeHash::new([32u8; 32]),
+            );
+            host_for_test(&op_manager, key);
+            assert!(op_manager.ring.may_merge_relayed_update(&key));
+            let bytes = vec![9u8, 8, 7];
+            let payload = if is_delta {
+                DeltaOrFullState::Delta(bytes.clone())
+            } else {
+                DeltaOrFullState::FullState(bytes.clone())
+            };
+
+            let (logs, log_guard) = crate::util::test_log_capture::install();
+            let result = drive_relay_broadcast_to(
+                &op_manager,
+                Transaction::new::<UpdateMsg>(),
+                key,
+                payload,
+                Vec::new(),
+                "127.0.0.1:12500".parse().unwrap(),
+                crate::ring::broadcast_coverage::CoveredPeers::empty(),
+                false,
+            )
+            .await;
+            drop(log_guard);
+
+            assert!(
+                result.is_ok(),
+                "is_delta={is_delta}: an eviction race is not a failure: {result:?}"
+            );
+            assert!(
+                !op_manager.ring.may_merge_relayed_update(&key),
+                "the stand-in evicted the contract"
+            );
+            assert_eq!(
+                op_manager
+                    .payload_mix
+                    .propagation_event_for_test(Ev::RxNotHosted),
+                1
+            );
+            assert!(drain_resync_targets(&mut notification_rx, key).is_empty());
+            let terminal = op_manager.payload_mix.receiver_apply_stats();
+            assert_eq!(
+                terminal.terminal_counts.iter().flatten().sum::<u64>(),
+                0,
+                "the race ends like a hosting-gate skip, which records no terminal \
+                 outcome, not as a failed merge"
+            );
+            assert!(
+                !op_manager.broadcast_dedup_cache.check_and_insert(
+                    &key,
+                    &bytes,
+                    is_delta,
+                    op_manager.interest_manager.now(),
+                ),
+                "is_delta={is_delta}: the payload was never applied, so its dedup \
+                 entry must be gone"
+            );
+            let captured = logs.lock().unwrap();
+            assert!(
+                captured
+                    .iter()
+                    .any(|l| l.contains("event=\"evicted_during_relay\"")
+                        || l.contains("event=evicted_during_relay")),
+                "the race is logged as such: {captured:?}"
+            );
+            assert!(
+                !captured
+                    .iter()
+                    .any(|l| l.starts_with("ERROR") || l.starts_with("WARN")),
+                "an eviction race must not log at WARN or ERROR: {captured:?}"
+            );
+        }
     }
 
     /// #5809, streaming full-state path: same outcome as the inline path.
@@ -5754,6 +5782,53 @@ mod tests {
             &key,
             &delta,
             true,
+            op_manager.interest_manager.now(),
+        ));
+    }
+
+    /// Streaming twin of the control above: missing parameters for a contract
+    /// that is still hosted stays an error on the streaming receive too.
+    #[tokio::test]
+    async fn streamed_missing_parameters_for_a_still_hosted_contract_stays_an_error() {
+        use crate::operations::update::propagation_stats::PropagationEvent as Ev;
+
+        let (op_manager, _notification_rx, _guard) =
+            build_evicted_during_merge_node("missing-params-hosted-5809-streaming", false).await;
+        let key = ContractKey::from_id_and_code(
+            ContractInstanceId::new([39u8; 32]),
+            CodeHash::new([40u8; 32]),
+        );
+        host_for_test(&op_manager, key);
+        let state = vec![2u8, 3, 4];
+
+        let result = apply_streaming_broadcast(
+            &op_manager,
+            Transaction::new::<UpdateMsg>(),
+            key,
+            state.clone(),
+            Vec::new(),
+            "127.0.0.1:12503".parse().unwrap(),
+            crate::ring::broadcast_coverage::CoveredPeers::empty(),
+        )
+        .await;
+
+        assert!(
+            result
+                .as_ref()
+                .err()
+                .is_some_and(|e| e.is_missing_contract_parameters()),
+            "{result:?}"
+        );
+        assert_eq!(
+            op_manager
+                .payload_mix
+                .propagation_event_for_test(Ev::RxNotHosted),
+            0
+        );
+        assert!(op_manager.broadcast_dedup_cache.check_and_insert(
+            &key,
+            &state,
+            false,
             op_manager.interest_manager.now(),
         ));
     }
@@ -10403,9 +10478,12 @@ mod relay_request_loop_tests {
             .expect("the merge's eviction-race arm is gone (or commented out)");
         let after = &compact[at + arm.len()..];
         assert!(
-            after.starts_with("returndrive_relay_request_update("),
-            "the eviction-race arm must hand the request to the non-streaming \
-             driver, which forwards it"
+            after.starts_with(
+                "returndrive_relay_request_update(op_manager,incoming_tx,key,\
+                 related_contracts,value,sender_addr,)"
+            ),
+            "the eviction-race arm must hand the request, with the peer's \
+             related-contract map, to the non-streaming driver, which forwards it"
         );
         let non_streaming = pinned_fn_body(src, "drive_relay_request_update");
         let compact: String = non_streaming

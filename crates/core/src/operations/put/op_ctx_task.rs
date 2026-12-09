@@ -8140,17 +8140,26 @@ async fn drive_relay_probe_reconcile(
     // A probe reconcile merges into the local copy like a relayed UPDATE, so
     // it follows the same rule: an evicted copy awaiting reclamation is not
     // merged into (`Ring::may_merge_relayed_update`), the reconcile is routed
-    // on instead.
-    if op_manager.ring.is_receiving_updates(&key) && op_manager.ring.may_merge_relayed_update(&key)
-    {
+    // on instead. That includes a copy evicted after this check and before the
+    // merge ran (#5809, `OpError::RelayedApplyLostContract`): `'local_merge`
+    // is left early and the reconcile takes the routing path below, as it
+    // would have had the eviction landed a moment earlier.
+    'local_merge: {
+        if !(op_manager.ring.is_receiving_updates(&key)
+            && op_manager.ring.may_merge_relayed_update(&key))
+        {
+            break 'local_merge;
+        }
         // Merge via the same path an UPDATE uses; the contract executor
         // fans the change out to the rest of the subscriber mesh
         // automatically on a real state change (`BroadcastStateChange`,
         // see `contract.rs`) — no explicit broadcast call needed here.
-        if let Err(err) = crate::operations::update::update_contract(
+        // The delta is cloned so it can still be routed on if the copy is
+        // evicted mid-merge.
+        match crate::operations::update::update_contract(
             op_manager,
             key,
-            UpdateData::Delta(delta),
+            UpdateData::Delta(delta.clone()),
             RelatedContracts::default(),
             crate::contract::Priority::NetworkRelay,
             crate::node::ApplyOrigin::NetworkRelay,
@@ -8163,13 +8172,17 @@ async fn drive_relay_probe_reconcile(
         )
         .await
         {
-            tracing::debug!(
-                tx = %incoming_tx,
-                contract = %key,
-                error = %err,
-                phase = "relay_probe_reconcile_merge_failed",
-                "PUT probe-reconcile: delta merge failed (best-effort)"
-            );
+            Ok(_) => {}
+            Err(OpError::RelayedApplyLostContract { .. }) => break 'local_merge,
+            Err(err) => {
+                tracing::debug!(
+                    tx = %incoming_tx,
+                    contract = %key,
+                    error = %err,
+                    phase = "relay_probe_reconcile_merge_failed",
+                    "PUT probe-reconcile: delta merge failed (best-effort)"
+                );
+            }
         }
         return Ok(());
     }
@@ -12922,6 +12935,39 @@ mod tests {
             body.contains("update::update_contract("),
             "drive_relay_probe_reconcile must merge via update::update_contract \
              so normal UPDATE fan-out propagates the delta"
+        );
+    }
+
+    /// #5809: a probe reconcile whose copy is evicted between the hosting
+    /// check and the merge is routed on, like one that found no copy, rather
+    /// than dropped. Whitespace-stripped so a rustfmt reflow cannot disarm it.
+    #[test]
+    fn drive_relay_probe_reconcile_routes_on_when_evicted_mid_merge() {
+        let src = include_str!("op_ctx_task.rs");
+        let start = src
+            .find("async fn drive_relay_probe_reconcile(")
+            .expect("drive_relay_probe_reconcile not found");
+        let end = src[start..]
+            .find("\n// ── End of relay PROBE driver")
+            .expect("end of drive_relay_probe_reconcile section not found")
+            + start;
+        let code: String = src[start..end]
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .collect::<String>()
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        assert!(
+            code.contains("Err(OpError::RelayedApplyLostContract{..})=>break'local_merge,"),
+            "an eviction mid-merge must leave the merge block for the routing path"
+        );
+        let block_end = code
+            .find("returnOk(());}letmutnew_skip_list")
+            .expect("the merge block must end just before the routing path");
+        assert!(
+            code[..block_end].contains("'local_merge:{"),
+            "the merge must sit in the `'local_merge` block the break leaves"
         );
     }
 
