@@ -527,22 +527,22 @@ fn cpu_soft_limit_ms(caps: &Caps) -> u64 {
     caps.cpu_ms.div_ceil(1000).max(1) * 1000
 }
 
-/// Whether a `SIGABRT` worker's stderr carries a known out-of-memory abort
-/// signature from Rust's allocation error hook, glibc, jemalloc, or mimalloc.
+/// Whether a `SIGABRT` worker's stderr carries a known runtime out-of-memory
+/// abort signature from Rust's allocation error hook, glibc, jemalloc, or
+/// mimalloc.
 ///
 /// Checked per line so an unrelated allocator notice on one line cannot combine
 /// with text on another line. Under multi-threaded Cranelift compilation, one
-/// rayon worker can exhaust `RLIMIT_DATA` while another thread hits a libc or
-/// dynamic-linker OOM (for example glibc's `__cxa_thread_atexit_impl` TLS
-/// destructor `calloc`, which aborts with
-/// `Fatal glibc error: failed to register TLS destructor: out of memory`).
+/// rayon worker can exhaust `RLIMIT_DATA` while another thread registers its
+/// first TLS destructor via glibc's `__cxa_thread_atexit_impl`, whose `calloc`
+/// fails and aborts with
+/// `Fatal glibc error: failed to register TLS destructor: out of memory`.
+///
+/// Startup-only pre-`main` allocator/linker OOM messages (before `apply_caps`
+/// and `read_wasm`) are intentionally excluded so transient host/execve memory
+/// pressure stays `Verdict::Crashed` instead of poisoning the 24h verdict cache.
 fn allocation_failure(stderr: &str) -> bool {
     stderr.lines().any(line_is_allocation_failure)
-}
-
-fn glibc_fatal_oom(lower: &str) -> bool {
-    lower.contains("fatal glibc error:")
-        && (lower.contains("out of memory") || lower.contains("cannot allocate"))
 }
 
 fn line_is_allocation_failure(line: &str) -> bool {
@@ -550,20 +550,17 @@ fn line_is_allocation_failure(line: &str) -> bool {
         return true;
     }
     let lower = line.to_ascii_lowercase();
-    if glibc_fatal_oom(&lower) {
+    if lower.contains("fatal glibc error: failed to register tls destructor: out of memory") {
         return true;
     }
     if lower.contains("<jemalloc>:")
-        && (lower.contains("out of memory")
-            || lower.contains("cannot allocate memory")
-            || lower.contains("memory allocation failure"))
+        && (lower.contains("out of memory") || lower.contains("memory allocation failure"))
     {
         return true;
     }
     if lower.contains("mimalloc: error:")
         && (lower.contains("unable to allocate memory")
             || lower.contains("unable to allocate theap")
-            || lower.contains("unable to reserve virtual memory")
             || lower.contains("out of memory"))
     {
         return true;
@@ -580,13 +577,13 @@ fn panic_allocation_failure(stderr: &str) -> bool {
     })
 }
 
-/// Whether an exit-127 death came from glibc's dynamic linker (`_dl_fatal_printf`)
-/// failing to allocate memory or thread-local storage.
-fn dl_allocation_failure(stderr: &str) -> bool {
-    stderr.lines().any(|line| {
-        line.contains("cannot allocate memory for thread-local data: ABORT")
-            || glibc_fatal_oom(&line.to_ascii_lowercase())
-    })
+/// Whether an exit-127 death came from glibc's runtime lazy dynamic TLS
+/// allocator (`elf/dl-tls.c`, `__tls_get_addr`) running out of memory under
+/// `RLIMIT_DATA`. Pre-`main` `ld.so` startup failures are excluded.
+fn dl_tls_allocation_failure(stderr: &str) -> bool {
+    stderr
+        .lines()
+        .any(|line| line.contains("cannot allocate memory for thread-local data: ABORT"))
 }
 
 /// Turn one run into a verdict (the table in the design, one row per arm).
@@ -637,7 +634,7 @@ pub(crate) fn classify(report: &RunReport, caps: &Caps) -> Verdict {
         End::Exited(101) if panic_allocation_failure(&report.stderr_tail) => {
             Verdict::Refused(CompileRefusal::OverMemory)
         }
-        End::Exited(127) if dl_allocation_failure(&report.stderr_tail) => {
+        End::Exited(127) if dl_tls_allocation_failure(&report.stderr_tail) => {
             Verdict::Refused(CompileRefusal::OverMemory)
         }
         // The worker's own exits for a request it could not read, or an orphan:
@@ -760,16 +757,12 @@ mod tests {
         for oom_stderr in [
             "memory allocation of 4336 bytes failed\n",
             "memory allocation of memory allocation of 16384 bytes failed\n",
-            "Fatal glibc error: failed to register TLS destructor: out of memory\n",
-            "Fatal glibc error: Cannot allocate TLS block\n",
-            "Fatal glibc error: cannot allocate memory for find-object data\n",
-            "<jemalloc>: Cannot allocate memory for MADV_DONTNEED check\n",
+            "prefix line\nFatal glibc error: failed to register TLS destructor: out of memory\n",
             "<jemalloc>: Memory allocation failure in malloc_stats_print\n",
             "<jemalloc>: Error in calloc(): out of memory\n",
             "mimalloc: error: unable to allocate memory (65536 bytes)\n",
             "mimalloc: error: thread 0x7f1234: unable to allocate memory (65536 bytes)\n",
             "mimalloc: error: unable to allocate theap meta-data\n",
-            "mimalloc: error: unable to reserve virtual memory for the page map (65536 KiB)\n",
             "mimalloc: error: out of memory in 'new'\n",
             "unhandled out-of-memory error: out of memory (failed to allocate 1048576 bytes)\n",
         ] {
@@ -780,16 +773,20 @@ mod tests {
                 "expected OverMemory for stderr {oom_stderr:?}"
             );
         }
-        // Non-OOM fatal aborts, warnings, bare strings, EFAULT errors, and
-        // cross-line pairs must still classify as crashes.
+        // Non-OOM fatal aborts, pre-main allocator/linker boot OOMs, warnings,
+        // bare strings, EFAULT errors, and cross-line pairs must stay Crashed.
         for non_oom_stderr in [
             "out of memory\n",
             "memory allocation of 4096 bytes\nassertion failed\n",
             "Fatal glibc error: rseq registration failed\n",
             "Fatal glibc error: cannot get entropy for arc4random\n",
+            "Fatal glibc error: Cannot allocate TLS block\n",
+            "Fatal glibc error: cannot allocate memory for find-object data\n",
+            "<jemalloc>: Cannot allocate memory for MADV_DONTNEED check\n",
             "<jemalloc>: Error in pthread_atfork()\n",
             "<jemalloc>: Error in pthread_atfork()\nout of memory\n",
             "mimalloc: warning: unable to allocate OS memory\n",
+            "mimalloc: error: unable to reserve virtual memory for the page map (65536 KiB)\n",
             "mimalloc: error: unable to allocate pthread keys (error 11)\n",
             "mimalloc: error: unable to allocate fast TLS user slot (0x10)\n",
             "mimalloc: assertion failed: something\n",
@@ -801,8 +798,8 @@ mod tests {
                 "expected Crashed for stderr {non_oom_stderr:?}"
             );
         }
-        // Wasmtime PanicOnOom (exit 101) and glibc ld.so TLS OOM (exit 127),
-        // with exit-code gating checked on unrelated exits/signals.
+        // Wasmtime PanicOnOom (exit 101) and runtime glibc ld.so lazy TLS OOM
+        // (exit 127), with exit-code gating checked on unrelated exits/signals.
         let panic_oom = "thread 'wasm-compile-0' panicked at wasmtime:\nunhandled out-of-memory error: out of memory (failed to allocate 1048576 bytes)\n";
         let mut r101 = report(End::Exited(101));
         r101.stderr_tail = panic_oom.into();
@@ -815,21 +812,17 @@ mod tests {
 
         let dl_oom = "cannot allocate memory for thread-local data: ABORT\n";
         let mut r127 = report(End::Exited(127));
-        for ld_oom in [
-            dl_oom,
-            "Fatal glibc error: Cannot allocate TLS block\n",
-            "Fatal glibc error: cannot allocate memory for find-object data\n",
-        ] {
-            r127.stderr_tail = ld_oom.into();
-            assert_eq!(
-                classify(&r127, &caps()),
-                Verdict::Refused(CompileRefusal::OverMemory),
-                "expected OverMemory for exit-127 stderr {ld_oom:?}"
-            );
-        }
+        r127.stderr_tail = dl_oom.into();
+        assert_eq!(
+            classify(&r127, &caps()),
+            Verdict::Refused(CompileRefusal::OverMemory)
+        );
+        // Pre-main ld.so boot failures on exit 127 stay Crashed (environmental).
         for ld_non_oom in [
             "symbol lookup error\n",
             "Fatal glibc error: Too many audit modules requested\n",
+            "Fatal glibc error: Cannot allocate TLS block\n",
+            "Fatal glibc error: cannot allocate memory for find-object data\n",
         ] {
             r127.stderr_tail = ld_non_oom.into();
             assert_eq!(
