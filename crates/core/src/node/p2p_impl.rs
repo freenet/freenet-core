@@ -600,17 +600,7 @@ impl NodeP2P {
         }));
         let unified_ring = self.op_manager.ring.clone();
         super::network_status::set_unified_hosting_provider(std::sync::Arc::new(move || {
-            let diag = unified_ring.unified_hosting_diagnostics();
-            let offer_declined_total = unified_ring.hosting_offer_declined_total();
-            super::network_status::OtelUnifiedHostingSnapshot {
-                shadow_prices: diag.shadow_prices,
-                evictions_by_axis: diag.evictions_by_axis,
-                evictions_by_tier: diag.evictions_by_tier,
-                offer_declined_total,
-                refused_growth_total: unified_ring.hosting_refused_growth_total(),
-                alt_retrievability_samples: diag.alt_retrievability_samples,
-                alt_retrievability_skill: diag.alt_retrievability_skill,
-            }
+            unified_ring.otel_unified_hosting_snapshot()
         }));
         // Same pattern for the contract ban list (#4302) — dashboard
         // reads the canonical `Ring::contract_ban_list` so the count

@@ -1879,7 +1879,13 @@ async fn v1_growing_update_over_budget_is_refused_and_counted() {
         )
         .await
         .expect("a small initial state fits");
-    assert_eq!(op_manager.ring.refused_growth_total_for_test(), 0);
+    assert_eq!(
+        op_manager
+            .ring
+            .otel_unified_hosting_snapshot()
+            .refused_growth_total,
+        0
+    );
 
     let grown = executor
         .upsert_contract_state(
@@ -1893,9 +1899,50 @@ async fn v1_growing_update_over_budget_is_refused_and_counted() {
         grown.is_err(),
         "growth past the budget is refused: {grown:?}"
     );
+    let counted = op_manager.ring.otel_unified_hosting_snapshot();
     assert_eq!(
-        op_manager.ring.refused_growth_total_for_test(),
-        1,
+        counted.refused_growth_total, 1,
         "the executor's UPDATE path reaches the counted refusal"
+    );
+    assert_eq!(
+        counted.refused_growth_hosted_total, 0,
+        "this contract is not in the hosting cache, so it is not counted as hosted"
+    );
+
+    // A shrinking UPDATE is admitted and not counted, so the count does not
+    // measure every gate call.
+    executor
+        .upsert_contract_state(
+            key,
+            Either::Left(WrappedState::new(vec![3u8; 16])),
+            RelatedContracts::default(),
+            None,
+        )
+        .await
+        .expect("a shrinking update is admitted");
+    assert_eq!(
+        op_manager
+            .ring
+            .otel_unified_hosting_snapshot()
+            .refused_growth_total,
+        1
+    );
+
+    // Every refusal counts, repeats included.
+    let again = executor
+        .upsert_contract_state(
+            key,
+            Either::Left(WrappedState::new(vec![4u8; 64 * 1024])),
+            RelatedContracts::default(),
+            None,
+        )
+        .await;
+    assert!(again.is_err(), "still over budget: {again:?}");
+    assert_eq!(
+        op_manager
+            .ring
+            .otel_unified_hosting_snapshot()
+            .refused_growth_total,
+        2
     );
 }

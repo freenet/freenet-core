@@ -1512,10 +1512,18 @@ fn register_ring_metrics(meter: &opentelemetry::metrics::Meter, sources: RingSou
 
     let _hosting_refused_growth = meter
         .u64_observable_counter("freenet.hosting.refused_growth")
-        .with_description("Growing state writes refused by the hosting disk-budget gate (#4868)")
+        .with_description(
+            "Growing UPDATEs and re-PUT merges refused by the hosting disk-budget gate, \
+             by whether the contract was hosted (#4868)",
+        )
         .with_callback(move |observer| {
             if let Some(u) = (sources.unified_hosting)() {
-                observer.observe(u.refused_growth_total, &[]);
+                let hosted = u.refused_growth_hosted_total.min(u.refused_growth_total);
+                observer.observe(hosted, &[KeyValue::new("hosted", "true")]);
+                observer.observe(
+                    u.refused_growth_total - hosted,
+                    &[KeyValue::new("hosted", "false")],
+                );
             }
         })
         .build();
@@ -2195,7 +2203,8 @@ mod tests {
                 evictions_by_axis: [1, 0, 0, 0, 0, 2],
                 evictions_by_tier: [3, 5, 7],
                 offer_declined_total: 2,
-                refused_growth_total: 4,
+                refused_growth_total: 11,
+                refused_growth_hosted_total: 4,
                 alt_retrievability_samples: 30,
                 alt_retrievability_skill: Some(0.15),
             })
@@ -3301,6 +3310,30 @@ mod tests {
                 Some(7),
                 "local_subscribed tier counter must match evictions_by_tier[2]"
             );
+
+            // #4868: refused growth split by `hosted`, from a fixture of 11
+            // refusals of which 4 hosted.
+            let refused: std::collections::BTreeMap<String, u64> = exported
+                .iter()
+                .flat_map(|rm| rm.scope_metrics())
+                .flat_map(|sm| sm.metrics())
+                .filter(|m| m.name() == "freenet.hosting.refused_growth")
+                .flat_map(|m| match m.data() {
+                    AggregatedMetrics::U64(MetricData::Sum(s)) => s
+                        .data_points()
+                        .filter_map(|p| {
+                            let hosted = p
+                                .attributes()
+                                .find(|kv| kv.key.as_str() == "hosted")
+                                .map(|kv| kv.value.as_str().into_owned())?;
+                            Some((hosted, p.value()))
+                        })
+                        .collect::<Vec<_>>(),
+                    _ => Vec::new(),
+                })
+                .collect();
+            assert_eq!(refused.get("true").copied(), Some(4), "hosted refusals");
+            assert_eq!(refused.get("false").copied(), Some(7), "unhosted refusals");
         }
 
         // ...and by attribute, since a collector-side dashboard filters on

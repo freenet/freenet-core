@@ -44,6 +44,7 @@ pub struct RouterSnapshotHostingDecision {
     pub tier0_count_evictions_total: Option<u64>,
     pub offer_declined_total: Option<u64>,
     pub refused_growth_total: Option<u64>,
+    pub refused_growth_hosted_total: Option<u64>,
     pub evictions_tier0_total: Option<u64>,
     pub evictions_tier1_total: Option<u64>,
     pub evictions_tier2_total: Option<u64>,
@@ -298,6 +299,7 @@ impl EventKind {
                 tier0_count_evictions_total: info.hosting_tier0_count_evictions_total,
                 offer_declined_total: info.hosting_offer_declined_total,
                 refused_growth_total: info.hosting_refused_growth_total,
+                refused_growth_hosted_total: info.hosting_refused_growth_hosted_total,
                 evictions_tier0_total: info.hosting_evictions_tier0_total,
                 evictions_tier1_total: info.hosting_evictions_tier1_total,
                 evictions_tier2_total: info.hosting_evictions_tier2_total,
@@ -2358,5 +2360,29 @@ mod peer_silence_tests {
         ] {
             assert_eq!(reason.is_peer_silence(), silent, "{reason:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod hosting_decision_tests {
+    use super::EventKind;
+
+    /// #4868: the simulation summary carries the refused-growth counters from
+    /// their own snapshot fields.
+    #[test]
+    fn router_snapshot_hosting_decision_carries_refused_growth() {
+        use arbitrary::{Arbitrary, Unstructured};
+        let mut u = Unstructured::new(&[0u8; 4096]);
+        let mut info = crate::router::RouterSnapshotInfo::arbitrary(&mut u)
+            .expect("construct RouterSnapshotInfo for test");
+        info.hosting_offer_declined_total = Some(3);
+        info.hosting_refused_growth_total = Some(11);
+        info.hosting_refused_growth_hosted_total = Some(4);
+        let decision = EventKind::RouterSnapshot(Box::new(info))
+            .router_snapshot_hosting_decision()
+            .expect("a router snapshot has a hosting decision summary");
+        assert_eq!(decision.refused_growth_total, Some(11));
+        assert_eq!(decision.refused_growth_hosted_total, Some(4));
+        assert_eq!(decision.offer_declined_total, Some(3));
     }
 }

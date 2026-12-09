@@ -1162,6 +1162,10 @@ pub(crate) struct HostingManager {
     /// Nothing else acts on a refusal: this count is how an operator sees a
     /// node whose copies cannot take their next UPDATE or heal.
     refused_growth_total: AtomicU64,
+    /// The subset of [`Self::refused_growth_total`] whose contract was in the
+    /// hosting cache when refused: copies this node serves, so the ones that
+    /// can go stale. The rest have state on disk but are not hosted.
+    refused_growth_hosted_total: AtomicU64,
 
     /// Target hard ceiling on unsubscribed (Tier 0) hosted contracts
     /// ([`DEFAULT_MAX_TIER0_HOSTED_CONTRACTS`] = 8,192 in production).
@@ -1260,6 +1264,7 @@ impl HostingManager {
             disk_budget_bytes: AtomicU64::new(u64::MAX),
             write_admission_budget_bytes: AtomicU64::new(u64::MAX),
             refused_growth_total: AtomicU64::new(0),
+            refused_growth_hosted_total: AtomicU64::new(0),
             tier0_count_cap: AtomicU64::new(DEFAULT_MAX_TIER0_HOSTED_CONTRACTS),
             startup_hold_target: AtomicU64::new(NO_STARTUP_HOLD),
             startup_grace_until: parking_lot::Mutex::new(None),
@@ -1867,10 +1872,13 @@ impl HostingManager {
     /// growth is subjected to the aggregate bound. No-op admit when the tracker
     /// is absent or unseeded, same as [`Self::admit_state_write`].
     ///
-    /// A refusal is counted in [`Self::refused_growth_total`] (#4868). A
-    /// refused relayed UPDATE is dropped and the full-state heal that would
-    /// repair it goes through this same gate, so on a node held at its budget
-    /// a copy can stay stale until something else frees room.
+    /// A refusal is counted in [`Self::refused_growth_total`] (#4868), and in
+    /// [`Self::refused_growth_hosted_total`] when the contract is hosted. A
+    /// refused relayed UPDATE is dropped and, while the local copy exists, the
+    /// full-state heal that would repair it goes through this same gate, so on
+    /// a node held at its budget a copy can stay stale until something else
+    /// frees room. A shrinking or size-holding write is admitted and not
+    /// counted.
     pub(crate) fn admit_state_update(
         &self,
         key: &ContractKey,
@@ -1885,8 +1893,14 @@ impl HostingManager {
         }
         let budget = self.write_admission_budget_bytes.load(Ordering::Relaxed);
         let verdict = tracker.admit_state_update(key, new_size, budget);
+        // Release the tracker before the hosting-cache read below.
+        drop(guard);
         if verdict.is_err() {
             self.refused_growth_total.fetch_add(1, Ordering::Relaxed);
+            if self.is_hosting_contract(key) {
+                self.refused_growth_hosted_total
+                    .fetch_add(1, Ordering::Relaxed);
+            }
         }
         verdict
     }
@@ -1894,6 +1908,11 @@ impl HostingManager {
     /// Cumulative refusals by [`Self::admit_state_update`] (#4868).
     pub(crate) fn refused_growth_total(&self) -> u64 {
         self.refused_growth_total.load(Ordering::Relaxed)
+    }
+
+    /// Cumulative refusals of a hosted contract's growth (#4868).
+    pub(crate) fn refused_growth_hosted_total(&self) -> u64 {
+        self.refused_growth_hosted_total.load(Ordering::Relaxed)
     }
 
     /// Pre-write admission gate for a newly-stored (deduped) WASM code blob
@@ -12490,6 +12509,51 @@ mod shrink_pacing_tests {
             before.difference(&after).next().is_some(),
             "an unsubscribed copy must have been shed to make room"
         );
+    }
+
+    /// A refused growth is counted once in the total, and also in the hosted
+    /// subset only when the contract is in the hosting cache. An admitted
+    /// write (a shrink) is counted in neither (#4868).
+    #[tokio::test]
+    async fn refused_growth_counts_split_by_whether_the_contract_is_hosted() {
+        let dir = crate::util::tests::get_temp_dir();
+        let cap = GIB;
+        let manager = restored_node(&dir, 2, cap).await;
+        manager.seed_disk_tracker_for_test(
+            manager
+                .hosting_contract_keys()
+                .into_iter()
+                .map(|k| (k, CONTRACT_BYTES)),
+        );
+        manager
+            .recompute_effective_budget(100 * GIB)
+            .expect("seeded tracker");
+        let hosted = manager.hosting_contract_keys()[0];
+        let unhosted = key(40_000);
+        assert!(!manager.is_hosting_contract(&unhosted));
+        let too_big = cap + 2 * WRITE_ADMISSION_HEADROOM_BYTES;
+        assert_eq!(manager.refused_growth_total(), 0);
+        assert_eq!(manager.refused_growth_hosted_total(), 0);
+
+        assert!(manager.admit_state_update(&hosted, too_big).is_err());
+        assert_eq!(manager.refused_growth_total(), 1);
+        assert_eq!(manager.refused_growth_hosted_total(), 1);
+
+        assert!(manager.admit_state_update(&unhosted, too_big).is_err());
+        assert_eq!(manager.refused_growth_total(), 2);
+        assert_eq!(
+            manager.refused_growth_hosted_total(),
+            1,
+            "an unhosted contract must not count as hosted"
+        );
+
+        assert!(
+            manager
+                .admit_state_update(&hosted, CONTRACT_BYTES / 2)
+                .is_ok()
+        );
+        assert_eq!(manager.refused_growth_total(), 2, "a shrink is not counted");
+        assert_eq!(manager.refused_growth_hosted_total(), 1);
     }
 
     /// A cap-driven shrink on a node whose free disk dips under the pacing

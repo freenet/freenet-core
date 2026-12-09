@@ -1568,6 +1568,11 @@ pub(crate) struct RouterSnapshotInfo {
     /// log is bincode, so field order is wire order.
     #[serde(default)]
     pub hosting_refused_growth_total: Option<u64>,
+    /// The subset of `hosting_refused_growth_total` whose contract was in the
+    /// hosting cache when refused (#4868): copies this node serves. Counts
+    /// attempts, so one stuck copy adds one per heal attempt. Appended last.
+    #[serde(default)]
+    pub hosting_refused_growth_hosted_total: Option<u64>,
 }
 
 /// Plain-data lognormality check for one hierarchical log stage (#4485).
@@ -4501,6 +4506,7 @@ impl Router {
             hosting_shadow_price_msgs: None,
             hosting_shadow_price_tier0_count: None,
             hosting_refused_growth_total: None,
+            hosting_refused_growth_hosted_total: None,
         }
     }
 

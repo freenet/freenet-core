@@ -1939,9 +1939,9 @@ mod tests {
 
         let tx = Transaction::new::<GetMsg>();
         let router = Router::new(&[]);
-        // Set the field immediately preceding the 14 appended Option fields to
+        // Set the field immediately preceding the 15 appended Option fields to
         // `Some(1)` so the trailing-bytes assertion pins exact tail placement
-        // (not just 14 zeroes absorbed by earlier None fields).
+        // (not just 15 zeroes absorbed by earlier None fields).
         let record = || {
             let mut snap = router.snapshot();
             snap.ghost_ring_entries_removed_by_sweep_total = Some(1);
@@ -1956,23 +1956,23 @@ mod tests {
         let good = record();
         let (good_header, good_bytes) = LogFile::encode_log(&good)?;
 
-        // Old layout == the new record minus its 14 trailing `None` option tags.
+        // Old layout == the new record minus its 15 trailing `None` option tags.
         let (mut old_header, mut old_bytes) = LogFile::encode_log(&record())?;
         assert!(
-            old_bytes.ends_with(&[0u8; 14]),
-            "the 14 trailing Option fields must encode as 14 trailing zero tag bytes"
+            old_bytes.ends_with(&[0u8; 15]),
+            "the 15 trailing Option fields must encode as 15 trailing zero tag bytes"
         );
-        // The byte immediately before the 14 trailing None tags is the last
+        // The byte immediately before the 15 trailing None tags is the last
         // byte of `ghost_ring_entries_removed_by_sweep_total = Some(1)` (little-
         // endian u64: `[1, 0, 0, 0, 0, 0, 0, 0]` preceded by tag `1`), so the
-        // 9-byte span right before the 14 trailing zeroes starts with `[1, 1]`.
-        let pre_tail_start = old_bytes.len() - 14 - 9;
+        // 9-byte span right before the 15 trailing zeroes starts with `[1, 1]`.
+        let pre_tail_start = old_bytes.len() - 15 - 9;
         assert_eq!(
             &old_bytes[pre_tail_start..pre_tail_start + 2],
             &[1u8, 1u8],
-            "the 14 trailing None tags must sit immediately after ghost_ring_entries_removed_by_sweep_total"
+            "the 15 trailing None tags must sit immediately after ghost_ring_entries_removed_by_sweep_total"
         );
-        old_bytes.truncate(old_bytes.len() - 14);
+        old_bytes.truncate(old_bytes.len() - 15);
         DefaultEndian::write_u32(&mut old_header, old_bytes.len() as u32);
 
         let mut payload = Vec::new();
