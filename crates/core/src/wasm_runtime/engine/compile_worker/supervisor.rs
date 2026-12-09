@@ -527,8 +527,18 @@ fn cpu_soft_limit_ms(caps: &Caps) -> u64 {
     caps.cpu_ms.div_ceil(1000).max(1) * 1000
 }
 
+/// Whether a `SIGABRT` worker's stderr carries a known out-of-memory abort
+/// signature from Rust's allocation error hook, glibc, jemalloc, or mimalloc.
+///
+/// Under multi-threaded Cranelift compilation, one rayon worker can exhaust
+/// `RLIMIT_DATA` while another thread registers its first TLS destructor via
+/// glibc's `__cxa_thread_atexit_impl`, whose `calloc` fails and aborts with
+/// `Fatal glibc error: failed to register TLS destructor: out of memory`.
 fn allocation_failure(stderr: &str) -> bool {
-    stderr.contains("memory allocation of") && stderr.contains("failed")
+    (stderr.contains("memory allocation of") && stderr.contains("failed"))
+        || stderr.contains("Fatal glibc error: failed to register TLS destructor: out of memory")
+        || (stderr.contains("<jemalloc>: Error") && stderr.contains("out of memory"))
+        || (stderr.contains("mimalloc:") && stderr.contains("out of memory"))
 }
 
 /// Turn one run into a verdict (the table in the design, one row per arm).
@@ -686,14 +696,25 @@ mod tests {
             classify(&r, &caps()),
             Verdict::Refused(CompileRefusal::OverCpu)
         );
-        // Abort with and without the allocation-failure message.
+        // Abort with and without an allocation-failure message.
         let mut r = report(End::Signaled(libc::SIGABRT));
         assert_eq!(classify(&r, &caps()), Verdict::Crashed);
-        r.stderr_tail = "memory allocation of 4336 bytes failed\n".into();
-        assert_eq!(
-            classify(&r, &caps()),
-            Verdict::Refused(CompileRefusal::OverMemory)
-        );
+        for oom_stderr in [
+            "memory allocation of 4336 bytes failed\n",
+            "Fatal glibc error: failed to register TLS destructor: out of memory\n",
+            "<jemalloc>: Error in calloc(): out of memory\n",
+            "mimalloc: error: out of memory in 'new'\n",
+        ] {
+            r.stderr_tail = oom_stderr.into();
+            assert_eq!(
+                classify(&r, &caps()),
+                Verdict::Refused(CompileRefusal::OverMemory),
+                "expected OverMemory for stderr {oom_stderr:?}"
+            );
+        }
+        // Non-OOM glibc fatal aborts must still classify as crashes.
+        r.stderr_tail = "Fatal glibc error: rseq registration failed\n".into();
+        assert_eq!(classify(&r, &caps()), Verdict::Crashed);
         // Other abnormal ends are crashes.
         for end in [
             End::Signaled(libc::SIGSEGV),
