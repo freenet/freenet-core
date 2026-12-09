@@ -28,7 +28,7 @@ use freenet_stdlib::prelude::{
 use crate::client_events::HostResult;
 
 /// Maximum number of leading payload bytes rendered in hex previews.
-const PREVIEW_BYTES: usize = 8;
+const HEX_PREVIEW_LEN: usize = 8;
 
 /// Maximum number of characters rendered before truncating arbitrary wire/error strings.
 const PREVIEW_CHARS: usize = 256;
@@ -44,10 +44,10 @@ impl fmt::Debug for BytesPreview<'_> {
             return f.write_str("<0 bytes>");
         }
         write!(f, "<{len} bytes, 0x")?;
-        for b in self.0.iter().take(PREVIEW_BYTES) {
+        for b in self.0.iter().take(HEX_PREVIEW_LEN) {
             write!(f, "{b:02x}")?;
         }
-        if len > PREVIEW_BYTES {
+        if len > HEX_PREVIEW_LEN {
             f.write_str("...")?;
         }
         f.write_str(">")
@@ -593,7 +593,12 @@ mod tests {
         let truncated = format!("{}", StrPreview(&long_utf8));
         assert_bounded("StrPreview Display", &truncated);
         assert!(truncated.contains(&format!("(<{} bytes>)", long_utf8.len())));
-        assert_bounded("StrPreview Debug", &format!("{:?}", StrPreview(&long_utf8)));
+        let truncated_debug = format!("{:?}", StrPreview(&long_utf8));
+        assert_bounded("StrPreview Debug", &truncated_debug);
+        assert!(
+            truncated_debug.contains(&format!("... (<{} bytes>)", long_utf8.len())),
+            "StrPreview Debug must truncate and include byte count: {truncated_debug}"
+        );
 
         // DisplayPreview streaming across multiple write_str chunks
         struct ChunkedDisplay<'a>(&'a [&'a str]);
@@ -974,6 +979,18 @@ mod tests {
             "ContractHandlerEvent::RegisterSubscriberListenerResponse Debug",
             &format!("{sub_resp_ev:?}"),
         );
+        let sub_secret_ev =
+            crate::contract::ContractHandlerEvent::RegisterSubscriberListenerResponse {
+                result: Err(Box::new(RequestError::from(
+                    StdDelegateError::ForbiddenSecretAccess(secret_id.clone()),
+                ))),
+            };
+        let rendered_sub_secret = format!("{sub_secret_ev:?}");
+        assert!(
+            !rendered_sub_secret.contains("114, 97, 119"),
+            "RegisterSubscriberListenerResponse leaked SecretsId: {rendered_sub_secret}"
+        );
+        assert!(rendered_sub_secret.contains(&secret_id.encode()));
 
         // OpenRequest::Display uses ClientRequestSummary so NodeDiagnostics with 2,000 keys stays bounded.
         let open_req = crate::client_events::OpenRequest::new(
