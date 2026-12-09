@@ -121,6 +121,11 @@ enum Command {
     /// (#6564), not for everyday use.
     #[command(hide = true)]
     VerifyRelease(VerifyReleaseCommand),
+    /// Print compile-time build metadata and feature state. Release-pipeline
+    /// gate (#6748) asserting shipped binaries were built without the `testing`
+    /// feature; not for everyday use.
+    #[command(hide = true)]
+    BuildInfo,
 }
 
 /// Build metadata embedded at compile time
@@ -130,6 +135,15 @@ mod build_info {
     pub const GIT_DIRTY: &str = env!("GIT_DIRTY");
     pub const BUILD_TIMESTAMP: &str = env!("BUILD_TIMESTAMP");
 }
+
+// Belt-and-suspenders: the `freenet` binary and library crates belong to the
+// same package, so Cargo resolves `testing` identically for both; pin it at
+// compile time so `freenet build-info` cannot ever disagree with the library
+// crate's `#[cfg(feature = "testing")]` sites (#6748).
+const _: () = assert!(
+    freenet::TESTING_FEATURE == cfg!(feature = "testing"),
+    "freenet binary and library crates must agree on the `testing` feature"
+);
 
 /// Raise the process's `RLIMIT_NOFILE` (open file-descriptor) soft limit up to
 /// its hard limit, so a busy node does not hit `EMFILE` ("No file descriptors
@@ -2163,6 +2177,20 @@ pub(crate) fn format_version_output(
     )
 }
 
+/// Format the key=value stdout emitted by `freenet build-info` (#6748).
+pub(crate) fn format_build_info_output(
+    version: &str,
+    git_commit: &str,
+    git_dirty: &str,
+    build_timestamp: &str,
+    testing: bool,
+    testing_marker: &str,
+) -> String {
+    format!(
+        "version={version}\ngit_commit={git_commit}{git_dirty}\nbuild_timestamp={build_timestamp}\ntesting={testing}\nmarker={testing_marker}\n"
+    )
+}
+
 fn run_node(config_args: ConfigArgs) -> anyhow::Result<()> {
     if config_args.version {
         print!(
@@ -2378,6 +2406,20 @@ fn freenet_main() -> anyhow::Result<()> {
         }
         Some(Command::Uninstall(cmd)) => cmd.run(),
         Some(Command::VerifyRelease(cmd)) => cmd.run(),
+        Some(Command::BuildInfo) => {
+            print!(
+                "{}",
+                format_build_info_output(
+                    build_info::VERSION,
+                    build_info::GIT_COMMIT,
+                    build_info::GIT_DIRTY,
+                    build_info::BUILD_TIMESTAMP,
+                    freenet::TESTING_FEATURE,
+                    freenet::TESTING_FEATURE_MARKER,
+                )
+            );
+            Ok(())
+        }
         // Launched by the OS with an untrusted link from any website: no
         // config build (it fetches gateways), no node, no setup wizard.
         Some(Command::Open(cmd)) => cmd.run(cli.config.config_paths.config_dir.as_deref()),
@@ -5740,5 +5782,54 @@ mod tests {
                 "runtime builder must wire {expected}"
             );
         }
+    }
+
+    #[test]
+    fn build_info_subcommand_parses_and_does_not_clear_auto_update_opt_out() {
+        use clap::{CommandFactory, Parser};
+        use std::ffi::OsString;
+
+        let parser = super::Cli::command();
+        let subcommands: Vec<String> = parser
+            .get_subcommands()
+            .flat_map(|c| std::iter::once(c.get_name()).chain(c.get_all_aliases()))
+            .map(str::to_string)
+            .collect();
+        assert!(
+            subcommands.iter().any(|s| s == "build-info"),
+            "hidden build-info subcommand must appear in parser.get_subcommands()"
+        );
+
+        let argv: Vec<OsString> = ["freenet", "build-info"]
+            .into_iter()
+            .map(OsString::from)
+            .collect();
+        assert!(
+            !super::commands::auto_update::is_node_start_without_opt_out(&argv, &subcommands),
+            "freenet build-info must not clear the auto-update opt-out record"
+        );
+
+        let cli = super::Cli::try_parse_from(["freenet", "build-info"])
+            .expect("freenet build-info must parse cleanly");
+        assert!(matches!(cli.command, Some(super::Command::BuildInfo)));
+
+        let out = super::format_build_info_output(
+            super::build_info::VERSION,
+            super::build_info::GIT_COMMIT,
+            super::build_info::GIT_DIRTY,
+            super::build_info::BUILD_TIMESTAMP,
+            freenet::TESTING_FEATURE,
+            freenet::TESTING_FEATURE_MARKER,
+        );
+        let expected_testing = format!("testing={}", cfg!(feature = "testing"));
+        assert!(
+            out.lines().any(|l| l == expected_testing),
+            "build-info output missing `{expected_testing}`:\n{out}"
+        );
+        let expected_marker = format!("marker={}", freenet::TESTING_FEATURE_MARKER);
+        assert!(
+            out.lines().any(|l| l == expected_marker),
+            "build-info output missing `{expected_marker}`:\n{out}"
+        );
     }
 }

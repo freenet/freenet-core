@@ -310,6 +310,13 @@ jobs:
       - name: Self-test x86-64 baseline check
         run: bash scripts/check-x86-64-baseline_test.sh
 
+      # Regression gate for #6748 / #4606: release CI asserts every shipped
+      # freenet binary was built without the `testing` feature. This tests the
+      # checker script against positive, negative, dual-marker, and NUL-byte
+      # fixtures.
+      - name: Self-test no-testing-feature check
+        run: bash scripts/check-no-testing-feature_test.sh
+
       # Which RustSec findings gate the advisory watch (rustsec-watch.yml):
       # the WASM runtime and the QUIC/TLS stack gate, a baseline entry is
       # tolerated through its expiry and fails after it. Runs the real
@@ -472,7 +479,7 @@ jobs:
       # clean when they landed but were not actually in this list, so nothing
       # held them to it. `-x` because the two test scripts `source` the canary.
       - name: Lint install/uninstall scripts (shellcheck)
-        run: shellcheck -x scripts/check-x86-64-baseline.sh scripts/check-x86-64-baseline_test.sh scripts/rustsec-watch_test.sh scripts/install.sh scripts/uninstall.sh scripts/test-install-sh.sh scripts/test-uninstall-sh.sh scripts/macos-url-scheme-e2e.sh scripts/auto-update-canary.sh scripts/auto-update-canary_test.sh scripts/auto-update-canary_lifecycle_test.sh scripts/release_wait_for_binaries_test.sh scripts/release_canary_wiring_test.sh scripts/rule_lint_shell_assertion_counter_test.sh scripts/release.sh scripts/pr-backlog-sweep.sh scripts/pr-backlog-sweep_test.sh scripts/release-rollback.sh scripts/release_rollback_test.sh scripts/resolve_release_mode.sh scripts/release_dry_run_test.sh nix/freenet-node.sh scripts/nix-node-wrapper_test.sh scripts/wan-bench-classify.sh scripts/wan-bench-classify_test.sh scripts/cache_warm_parity_test.sh scripts/simulation_schedule_test.sh scripts/check_quic_data_ramp_t0.sh scripts/check_quic_data_ramp_t0_test.sh scripts/check_release_preflight.sh scripts/check_release_preflight_test.sh scripts/apply_version_bump.sh scripts/release_lib.sh scripts/resolve_release_ship.sh scripts/resolve_release_ship_test.sh scripts/wait_for_release_ci.sh scripts/wait_for_release_ci_test.sh scripts/release_sync.sh scripts/release_sync_test.sh scripts/verify_release_checkout.sh scripts/release_mergequeue_test.sh scripts/release_publish_steps_test.sh scripts/check_crate_size.sh scripts/check_crate_size_test.sh scripts/gateway-auto-update.sh scripts/release-agent/gateway-auto-update_test.sh scripts/release-agent/verify-version-decision.sh scripts/release-agent/verify-version-decision_test.sh docker/freenet-gateway/freenet-gateway-startup.sh docker/freenet-gateway/generate-keypair.sh docker/freenet-gateway/generate-keypair_test.sh docker/freenet-gateway/gateway-docker_test.sh
+        run: shellcheck -x scripts/check-x86-64-baseline.sh scripts/check-x86-64-baseline_test.sh scripts/check-no-testing-feature.sh scripts/check-no-testing-feature_test.sh scripts/rustsec-watch_test.sh scripts/install.sh scripts/uninstall.sh scripts/test-install-sh.sh scripts/test-uninstall-sh.sh scripts/macos-url-scheme-e2e.sh scripts/auto-update-canary.sh scripts/auto-update-canary_test.sh scripts/auto-update-canary_lifecycle_test.sh scripts/release_wait_for_binaries_test.sh scripts/release_canary_wiring_test.sh scripts/rule_lint_shell_assertion_counter_test.sh scripts/release.sh scripts/pr-backlog-sweep.sh scripts/pr-backlog-sweep_test.sh scripts/release-rollback.sh scripts/release_rollback_test.sh scripts/resolve_release_mode.sh scripts/release_dry_run_test.sh nix/freenet-node.sh scripts/nix-node-wrapper_test.sh scripts/wan-bench-classify.sh scripts/wan-bench-classify_test.sh scripts/cache_warm_parity_test.sh scripts/simulation_schedule_test.sh scripts/check_quic_data_ramp_t0.sh scripts/check_quic_data_ramp_t0_test.sh scripts/check_release_preflight.sh scripts/check_release_preflight_test.sh scripts/apply_version_bump.sh scripts/release_lib.sh scripts/resolve_release_ship.sh scripts/resolve_release_ship_test.sh scripts/wait_for_release_ci.sh scripts/wait_for_release_ci_test.sh scripts/release_sync.sh scripts/release_sync_test.sh scripts/verify_release_checkout.sh scripts/release_mergequeue_test.sh scripts/release_publish_steps_test.sh scripts/check_crate_size.sh scripts/check_crate_size_test.sh scripts/gateway-auto-update.sh scripts/release-agent/gateway-auto-update_test.sh scripts/release-agent/verify-version-decision.sh scripts/release-agent/verify-version-decision_test.sh docker/freenet-gateway/freenet-gateway-startup.sh docker/freenet-gateway/generate-keypair.sh docker/freenet-gateway/generate-keypair_test.sh docker/freenet-gateway/gateway-docker_test.sh
       # The PR-backlog sweep reports stalled PRs (see
       # .github/workflows/pr-backlog-sweep.yml). Its self-test drives the ABORT
       # paths -- failed query, empty listing the REST probe contradicts,
@@ -1200,6 +1207,22 @@ jobs:
           export PATH="$PWD/target/debug:$PATH"
           make -C apps/freenet-ping -f run-ping.mk build
 
+      # Negative test for #6748: the whole-workspace `cargo build --locked`
+      # above includes `fdev`, which unifies `freenet/testing` onto
+      # `target/debug/freenet` (the exact #4606 failure mode). Confirm both
+      # --run and --static reject that binary, at zero extra build cost.
+      - name: Negative test: workspace-unified freenet fails no-testing check
+        run: |
+          set -euo pipefail
+          if bash scripts/check-no-testing-feature.sh --run target/debug/freenet; then
+            echo "::error::check-no-testing-feature.sh --run unexpectedly passed on workspace-unified target/debug/freenet"
+            exit 1
+          fi
+          if bash scripts/check-no-testing-feature.sh --static target/debug/freenet; then
+            echo "::error::check-no-testing-feature.sh --static unexpectedly passed on workspace-unified target/debug/freenet"
+            exit 1
+          fi
+
       - name: Clean test directories
         run: |
           # Remove freenet test directories from /tmp to avoid permission issues
@@ -1380,6 +1403,10 @@ jobs:
       - name: Build freenet bin
         run: cargo build --locked -p freenet --bin freenet
 
+      # #6748. Real macOS Mach-O positive test (no extra build).
+      - name: Assert freenet bin reports testing feature disabled
+        run: bash scripts/check-no-testing-feature.sh --run target/debug/freenet
+
       - name: Test service commands
         run: cargo nextest run -p freenet --bin freenet --profile ci -E 'test(commands::service) | test(commands::url_handler) | test(commands::open_link)'
 
@@ -1468,6 +1495,12 @@ jobs:
       # so the job compiles the crate once.
       - name: Build freenet bin
         run: cargo build --locked -p freenet --bin freenet --features quic-panic-injection
+
+      # #6748. Real Windows PE positive test (no extra build; exercises Git Bash
+      # + Windows Python path conversion + CRLF handling).
+      - name: Assert freenet bin reports testing feature disabled
+        shell: bash
+        run: bash scripts/check-no-testing-feature.sh --run target/debug/freenet.exe
 
       - name: Test service commands
         run: cargo nextest run -p freenet --bin freenet --profile ci --features quic-panic-injection -E 'test(commands::service) | test(commands::url_handler) | test(commands::open_link)'

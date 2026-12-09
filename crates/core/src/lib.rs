@@ -521,4 +521,33 @@ pub mod dev_tool {
 #[cfg(any(test, feature = "testing"))]
 pub mod deadlock_detection;
 
+/// Whether this build of the `freenet` crate was compiled with the `testing` feature.
+///
+/// Selected via `#[cfg]` (not `cfg!()`) alongside [`TESTING_FEATURE_MARKER`] so
+/// only the active state's marker string exists in the compiled binary (#6748).
+#[cfg(feature = "testing")]
+#[doc(hidden)]
+pub const TESTING_FEATURE: bool = true;
+
+/// Whether this build of the `freenet` crate was compiled with the `testing` feature.
+#[cfg(not(feature = "testing"))]
+#[doc(hidden)]
+pub const TESTING_FEATURE: bool = false;
+
+/// Compile-time marker embedded in the `freenet` binary's read-only data and
+/// printed by `freenet build-info` (#6748).
+///
+/// Checked both dynamically (`freenet build-info`) on native release runners and
+/// statically (raw byte search) on cross-compile runners that cannot execute the
+/// target binary (such as `x86_64-apple-darwin` built on Apple Silicon).
+#[cfg(feature = "testing")]
+#[doc(hidden)]
+pub const TESTING_FEATURE_MARKER: &str = "FREENET_BUILD_FEATURE_TESTING=enabled";
+
+/// Compile-time marker embedded in the `freenet` binary's read-only data and
+/// printed by `freenet build-info` (#6748).
+#[cfg(not(feature = "testing"))]
+#[doc(hidden)]
+pub const TESTING_FEATURE_MARKER: &str = "FREENET_BUILD_FEATURE_TESTING=disabled";
+
 pub mod test_utils;
