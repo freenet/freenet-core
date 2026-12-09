@@ -54,6 +54,9 @@ pub(crate) use network_bridge::{
 // (The module-cache metrics were a sibling process-global until #4488 made them
 // a per-node `Arc`.)
 pub(crate) use network_bridge::broadcast_queue::BROADCAST_STREAM_METRICS;
+// The UPDATE receive drivers hand their terminal-outcome guard to a helper
+// that ends a receive as not-hosted (#5809).
+pub(crate) use network_bridge::broadcast_payload_mix::ReceiverTerminalGuard;
 pub(crate) use network_bridge::broadcast_queue_metrics::BROADCAST_QUEUE_EFFICIENCY_METRICS;
 // Re-export the summary-first PUT version gate (#4642 step 3-bis) so
 // `ring::connection_manager::ConnectionManager::supports_summary_first_put`
