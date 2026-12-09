@@ -446,6 +446,11 @@ pub enum TransportError {
     /// the operation layer retries or gives up as for a lost message.
     #[error("message to {0} not sent: the connection's send queue is full")]
     SendQueueFull(SocketAddr),
+    /// An outbound connection attempt was not queued because the UDP
+    /// listener's bounded connect queue stayed full past the enqueue timeout
+    /// (#5947). Local backpressure rather than a remote peer failure.
+    #[error("outbound connection to {0} not queued: transport connection queue full")]
+    ConnectQueueFull(SocketAddr),
     #[error(transparent)]
     Other(#[from] anyhow::Error),
     /// An error only the UDP transport produces (a socket send or I/O
@@ -691,6 +696,7 @@ impl TransportError {
         match self {
             TransportError::OutboundStreamFailed(..)
             | TransportError::SendQueueFull(..)
+            | TransportError::ConnectQueueFull(..)
             | TransportError::Udp(UdpError(UdpErrorKind::SendFailed(..))) => ErrorScope::Transient,
             TransportError::Quic(QuicError(QuicErrorKind::Stopped { code }))
                 if quic::error::stop_is_retryable(*code) =>
@@ -1268,6 +1274,7 @@ mod tests {
                 }
                 TransportError::OutboundStreamFailed(_) => (ErrorScope::Transient, true, false),
                 TransportError::SendQueueFull(_) => (ErrorScope::Transient, true, false),
+                TransportError::ConnectQueueFull(_) => (ErrorScope::Transient, true, false),
                 TransportError::OutboundStreamInvalidLength(..) => {
                     (ErrorScope::Stream, false, false)
                 }
@@ -1322,6 +1329,7 @@ mod tests {
             TransportError::send_failed(addr, io::ErrorKind::NetworkUnreachable),
             TransportError::OutboundStreamFailed(addr),
             TransportError::SendQueueFull(addr),
+            TransportError::ConnectQueueFull(addr),
             TransportError::OutboundStreamInvalidLength(addr, 0),
             TransportError::from(io::Error::other("x")),
             TransportError::Other(anyhow::anyhow!("x")),

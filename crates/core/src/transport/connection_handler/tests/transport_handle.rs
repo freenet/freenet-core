@@ -44,6 +44,7 @@ async fn udp_handle_wires_the_transport_and_reports_the_listener() {
     let (send_queue, mut queue) = mpsc::channel(1);
     let outbound = OutboundConnectionHandler::<MockSocket> {
         send_queue,
+        time_source: RealTime::new(),
         quic_availability: crate::transport::quic::QuicAvailabilityWatch::disabled(),
         upgrade_site: Default::default(),
         egress_cap: None,

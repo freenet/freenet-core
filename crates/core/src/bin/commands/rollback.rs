@@ -88,7 +88,9 @@
 //!    #5244); the marker then stays armed, nothing retries within the process,
 //!    and [`commit_announcement`] says so rather than reporting a disarm that
 //!    did not happen. A marker naming a DIFFERENT version is also removed here,
-//!    and that removal can fail the same way — but it is a materially different
+//!    unless it was installed at or after this process started (#6739): that
+//!    marker protects the binary that replaced this one and is left for it.
+//!    The removal can fail the same way — but it is a materially different
 //!    situation (that marker could never have rolled this node back, see step
 //!    3), so the two failures are distinct outcomes with distinct wording.
 //! 3. **Detect + revert**: a crash during probation increments the marker's
@@ -887,17 +889,38 @@ pub(crate) fn commit_announcement(
              which will also block capturing a rollback target for the next update. Check its \
              permissions and free space."
         )),
+        // Not silent: the commit timer otherwise announces every outcome that
+        // touches the marker, and an operator reading the journal after a
+        // manual update should see why this one did not.
+        CommitOutcome::KeptForLaterInstall { marker_version } => Some(format!(
+            "Freenet {current_version}: left the post-update probation marker for \
+             {marker_version} in place; it was installed after this process started, so it \
+             protects the binary that replaced this one (#6739)."
+        )),
         CommitOutcome::Nothing => None,
     }
 }
 
 /// Clear probation if the running version matches the marker (it has proven
 /// healthy). A marker for a DIFFERENT version is stale (e.g. an external install
-/// replaced the binary, or two binaries share a `$HOME`) and is also removed.
+/// replaced the binary, or two binaries share a `$HOME`) and is also removed,
+/// unless it was written after this process started (#6739): then this process
+/// is the one an install replaced, and the marker protects the new binary.
 ///
-/// Both outcomes DISARM rollback for the marker's version, so both are announced
-/// on stderr as well as through `tracing` — see [`commit_announcement`] for why
-/// stderr specifically.
+/// Committing and clearing a stale marker both DISARM rollback for the marker's
+/// version, so both are announced on stderr as well as through `tracing` — see
+/// [`commit_announcement`] for why stderr specifically. Keeping a later install's
+/// marker disarms nothing and is announced so the operator is not left guessing.
+///
+/// The #6739 keep only helps when the process making the decision has this
+/// fix: an older release still running when a fixed release is installed
+/// clears the new marker as before, so the fix protects upgrades FROM a release
+/// that contains it, as the #6700 record does.
+///
+/// The start time is this process's own ([`note_process_start`]), not the #6700
+/// `running_node.json` record's: that record is written only under systemd and
+/// is consumed or overwritten by other starts, while this decision is needed on
+/// every platform and concerns only this process.
 ///
 /// Reached only from the node's commit timer, so "survived the window ⇒
 /// committed" holds for a process that actually ran the network. A node parked
@@ -908,6 +931,14 @@ pub(crate) fn commit_announcement(
 /// evidence the mechanism does not have.
 pub fn commit_probation(current_version: &str) {
     if let Some(dir) = state_dir() {
+        commit_probation_in(dir.as_path(), current_version);
+    }
+}
+
+/// [`commit_probation`] for a given state directory, with this process's
+/// recorded start time. Split out so a test can drive the real wiring.
+fn commit_probation_in(dir: &Path, current_version: &str) {
+    {
         // Ordering: transition, then log, then announce. The stderr write goes
         // LAST because it is the only step that can fail or block.
         //
@@ -926,7 +957,7 @@ pub fn commit_probation(current_version: &str) {
         // The message is built up front because the `match` below consumes
         // `outcome`; building a string cannot fail, so doing it early costs
         // nothing.
-        let outcome = commit_probation_at(dir.as_path(), current_version);
+        let outcome = commit_probation_at(dir, current_version, process_started_at_unix());
         let announcement = commit_announcement(&outcome, current_version);
         match outcome {
             CommitOutcome::Committed => tracing::info!(
@@ -960,6 +991,12 @@ pub fn commit_probation(current_version: &str) {
                 error = %error,
                 "A stale probation marker for another version could not be removed; rollback is \
                  not armed for the running version, but the state directory is not writable."
+            ),
+            CommitOutcome::KeptForLaterInstall { marker_version } => tracing::info!(
+                running = current_version,
+                marker = %marker_version,
+                "Left the probation marker of a version installed after this process started \
+                 (#6739)."
             ),
             CommitOutcome::Nothing => {}
         }
@@ -1020,11 +1057,19 @@ pub(crate) enum CommitOutcome {
         marker_version: String,
         error: String,
     },
+    /// A marker for a DIFFERENT version was left in place because it was
+    /// installed after this process started (#6739): this process is the one
+    /// the install replaced, and the marker protects the binary now on disk.
+    KeptForLaterInstall { marker_version: String },
     /// No probation marker present.
     Nothing,
 }
 
-pub(crate) fn commit_probation_at(dir: &Path, current_version: &str) -> CommitOutcome {
+pub(crate) fn commit_probation_at(
+    dir: &Path,
+    current_version: &str,
+    process_started_at_unix: Option<u64>,
+) -> CommitOutcome {
     match read_probation_at(dir) {
         Some(state) if state.new_version == current_version => match remove_probation_at(dir) {
             Ok(()) => CommitOutcome::Committed,
@@ -1033,9 +1078,26 @@ pub(crate) fn commit_probation_at(dir: &Path, current_version: &str) -> CommitOu
                 error: e.to_string(),
             },
         },
+        // #6739: a marker for another version written AFTER this process
+        // started belongs to an install that replaced this process's binary
+        // while it ran (a manual `freenet update` inside the first
+        // COMMIT_HEALTHY_UPTIME_SECS). It protects the binary on disk, which
+        // has not run yet, so it is not stale. Equal seconds keep it: keeping a
+        // stale marker costs at most its PROBATION_MAX_AGE_SECS TTL, removing a
+        // live one leaves that release with no rollback at all. An unknown
+        // start time clears it as before.
+        Some(state)
+            if process_started_at_unix
+                .is_some_and(|started| started <= state.installed_at_unix) =>
+        {
+            CommitOutcome::KeptForLaterInstall {
+                marker_version: state.new_version,
+            }
+        }
         Some(state) => {
-            // Running a different version healthily than the marker describes:
-            // the marker can no longer protect anything, so drop it.
+            // Running a different version healthily than the marker describes,
+            // and this process started after that marker was written: the
+            // marker can no longer protect anything, so drop it.
             match remove_probation_at(dir) {
                 Ok(()) => CommitOutcome::ClearedStale {
                     marker_version: state.new_version,
@@ -2411,6 +2473,29 @@ fn set_executable(path: &Path) {
     }
 }
 
+/// When this process started, for [`commit_probation`] (#6739). Set once by
+/// [`note_process_start`]; unset means "unknown", which keeps the behaviour
+/// from before #6739.
+static PROCESS_STARTED_AT_UNIX: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+
+/// Record this process's start time. Called first in `freenet_main`, so an
+/// install that lands after it is always seen as later than this process. The
+/// first call wins. A clock that cannot be read leaves the time unknown rather
+/// than 0, since 0 would keep every other-version marker.
+///
+/// A clock that is wrong when the process starts (behind real time and then
+/// stepped forward) can keep a marker that is really stale. That costs at most
+/// the marker's TTL, and the next post-stop run by another version removes it.
+pub fn note_process_start() {
+    if let Ok(since_epoch) = SystemTime::now().duration_since(UNIX_EPOCH) {
+        let _already = PROCESS_STARTED_AT_UNIX.set(since_epoch.as_secs());
+    }
+}
+
+fn process_started_at_unix() -> Option<u64> {
+    PROCESS_STARTED_AT_UNIX.get().copied()
+}
+
 fn now_unix() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -2507,10 +2592,16 @@ pub(crate) mod tests {
         assert_eq!(state.rollback_sha256.len(), 64);
 
         // Committing the matching version clears the marker.
-        assert_eq!(commit_probation_at(dir, "0.2.84"), CommitOutcome::Committed);
+        assert_eq!(
+            commit_probation_at(dir, "0.2.84", None),
+            CommitOutcome::Committed
+        );
         assert!(read_probation_at(dir).is_none());
         // Idempotent.
-        assert_eq!(commit_probation_at(dir, "0.2.84"), CommitOutcome::Nothing);
+        assert_eq!(
+            commit_probation_at(dir, "0.2.84", None),
+            CommitOutcome::Nothing
+        );
     }
 
     /// Both marker-clearing outcomes MUST announce themselves, and `Nothing`
@@ -2783,7 +2874,7 @@ pub(crate) mod tests {
             "a missing marker means the post-condition already holds"
         );
         assert_eq!(
-            commit_probation_at(dir.path(), "0.2.123"),
+            commit_probation_at(dir.path(), "0.2.123", None),
             CommitOutcome::Nothing
         );
     }
@@ -2826,10 +2917,10 @@ pub(crate) mod tests {
         perms.set_mode(0o555);
         std::fs::set_permissions(dir.path(), perms).unwrap();
 
-        let outcome = commit_probation_at(dir.path(), "0.2.123");
+        let outcome = commit_probation_at(dir.path(), "0.2.123", None);
         // Same locked directory, same unremovable marker, but now the marker
         // names a version we are NOT running — the stale arm.
-        let stale_outcome = commit_probation_at(dir.path(), "0.2.124");
+        let stale_outcome = commit_probation_at(dir.path(), "0.2.124", None);
 
         // Restore before asserting so a failure cannot leave an undeletable
         // tempdir behind.
@@ -2844,6 +2935,7 @@ pub(crate) mod tests {
             other @ (CommitOutcome::Committed
             | CommitOutcome::ClearedStale { .. }
             | CommitOutcome::CommitFailed { .. }
+            | CommitOutcome::KeptForLaterInstall { .. }
             | CommitOutcome::Nothing) => panic!(
                 "an unremovable marker for ANOTHER version must report as StaleClearFailed: \
                  reporting it as CommitFailed announces a probation this version never sat and \
@@ -2865,6 +2957,7 @@ pub(crate) mod tests {
             other @ (CommitOutcome::Committed
             | CommitOutcome::ClearedStale { .. }
             | CommitOutcome::StaleClearFailed { .. }
+            | CommitOutcome::KeptForLaterInstall { .. }
             | CommitOutcome::Nothing) => panic!(
                 "an unremovable marker must NOT report as committed — rollback is still armed. \
                  Got: {other:?}"
@@ -2920,12 +3013,154 @@ pub(crate) mod tests {
         let dir = tmp.path();
         setup_probation(dir, "0.2.84", "0.2.83");
         // A different version is running healthily → stale marker removed.
-        let CommitOutcome::ClearedStale { marker_version } = commit_probation_at(dir, "0.2.85")
+        let CommitOutcome::ClearedStale { marker_version } =
+            commit_probation_at(dir, "0.2.85", None)
         else {
             panic!("expected ClearedStale");
         };
         assert_eq!(marker_version, "0.2.84");
         assert!(read_probation_at(dir).is_none());
+    }
+
+    /// #6739: the commit timer of the OLD process fires after an install of a
+    /// newer version landed inside its first window. It must leave that
+    /// version's marker armed, so the new version's own crash loop still rolls
+    /// back. Before the fix this returned `ClearedStale` and the rollback below
+    /// found no marker.
+    #[test]
+    fn an_old_process_keeps_the_marker_of_a_version_installed_while_it_ran() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let live = setup_probation(dir, "0.2.84", "0.2.83");
+        let installed = read_probation_at(dir).unwrap().installed_at_unix;
+        // Started before the install, and in the same second (kept: a stale
+        // marker costs at most its TTL, a removed live one costs the rollback).
+        for started in [installed - 30, installed] {
+            assert_eq!(
+                commit_probation_at(dir, "0.2.83", Some(started)),
+                CommitOutcome::KeptForLaterInstall {
+                    marker_version: "0.2.84".to_string()
+                },
+                "started {started}, installed {installed}"
+            );
+        }
+        let marker = read_probation_at(dir).expect("the marker for 0.2.84 must survive");
+        assert_eq!(marker.new_version, "0.2.84");
+        assert_eq!(marker.crash_count, 0);
+
+        for expected in 1..ROLLBACK_CRASH_THRESHOLD {
+            assert_eq!(
+                handle_post_stop_at(dir, "101", "0.2.84", None),
+                PostStopOutcome::CrashRecorded {
+                    crash_count: expected
+                }
+            );
+        }
+        assert!(matches!(
+            handle_post_stop_at(dir, "101", "0.2.84", None),
+            PostStopOutcome::RolledBack { .. }
+        ));
+        assert_eq!(std::fs::read(&live).unwrap(), b"GOOD-BINARY");
+    }
+
+    /// The stale case #6739 must not break: a process of another version that
+    /// started AFTER the marker was written (an external install over the new
+    /// binary, two binaries sharing a state directory) still clears it, and an
+    /// unknown start time keeps the behaviour from before #6739.
+    #[test]
+    fn a_marker_older_than_the_process_or_of_unknown_age_is_still_cleared() {
+        // Started this many seconds after the install, or unknown.
+        for after_install in [Some(1u64), Some(PROBATION_MAX_AGE_SECS), None] {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path();
+            setup_probation(dir, "0.2.84", "0.2.83");
+            let installed = read_probation_at(dir).unwrap().installed_at_unix;
+            let started = after_install.map(|secs| installed + secs);
+            assert_eq!(
+                commit_probation_at(dir, "0.2.85", started),
+                CommitOutcome::ClearedStale {
+                    marker_version: "0.2.84".to_string()
+                },
+                "{started:?}"
+            );
+            assert!(read_probation_at(dir).is_none());
+        }
+    }
+
+    /// The real wiring: `note_process_start` records a start time between two
+    /// clock reads and keeps the first one, and `commit_probation_in` (what the
+    /// node's commit timer reaches) decides with it. The only test that touches
+    /// the process-global start time, so plain `cargo test` cannot race it.
+    #[test]
+    fn the_commit_timer_decides_with_the_recorded_process_start() {
+        let before = now_unix();
+        note_process_start();
+        let after = now_unix();
+        let started = process_started_at_unix().expect("start time recorded");
+        assert!(
+            (before..=after).contains(&started),
+            "{before} <= {started} <= {after}"
+        );
+        note_process_start();
+        assert_eq!(process_started_at_unix(), Some(started), "first call wins");
+
+        // Installed at or after the start: kept for the new binary.
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        setup_probation(dir, "0.2.84", "0.2.83");
+        set_installed_at(dir, started);
+        commit_probation_in(dir, "0.2.85");
+        assert_eq!(
+            read_probation_at(dir).map(|m| m.new_version),
+            Some("0.2.84".to_string()),
+            "a marker installed after this process started must be kept"
+        );
+
+        // Installed before the start: stale, cleared as before.
+        set_installed_at(dir, started - 1);
+        commit_probation_in(dir, "0.2.85");
+        assert!(
+            read_probation_at(dir).is_none(),
+            "an older marker is cleared"
+        );
+    }
+
+    /// The version on probation commits whatever its start time says: #6739
+    /// only changes the other-version arm.
+    #[test]
+    fn the_running_version_commits_whatever_its_start_time() {
+        for offset in [None, Some(-30i64), Some(0), Some(30)] {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path();
+            setup_probation(dir, "0.2.84", "0.2.83");
+            let installed = read_probation_at(dir).unwrap().installed_at_unix;
+            let started = offset.map(|o| installed.saturating_add_signed(o));
+            assert_eq!(
+                commit_probation_at(dir, "0.2.84", started),
+                CommitOutcome::Committed,
+                "{offset:?}"
+            );
+            assert!(read_probation_at(dir).is_none());
+        }
+    }
+
+    #[test]
+    fn a_kept_marker_is_announced_without_claiming_a_change() {
+        let line = commit_announcement(
+            &CommitOutcome::KeptForLaterInstall {
+                marker_version: "0.2.84".to_string(),
+            },
+            "0.2.83",
+        )
+        .expect("announced");
+        assert!(
+            line.contains("0.2.84") && line.contains("in place"),
+            "{line}"
+        );
+        assert!(
+            !line.contains("discarded") && !line.contains("disarmed"),
+            "{line}"
+        );
     }
 
     #[test]

@@ -2304,6 +2304,10 @@ fn quic_ignore_crash_breaker_from(matches: &clap::ArgMatches) -> Option<bool> {
 }
 
 fn freenet_main() -> anyhow::Result<()> {
+    // #6739: first, so an install that lands while this process runs is always
+    // dated after it; the probation commit uses this to tell a marker that
+    // protects the binary that replaced this process from a stale one.
+    commands::rollback::note_process_start();
     // Parsed in two steps so the node arms can see where a value came from
     // (`quic_ignore_crash_breaker_from`); errors exit as `Cli::parse` does.
     // Decided before parsing, which would reject arguments macOS adds (#6093).
@@ -3556,6 +3560,22 @@ mod tests {
                 "commands::rollback::record_running_node(build_info::VERSION);"
             )),
             "record_running_node must be the first statement of the `network` arm (#6700)"
+        );
+    }
+
+    /// #6739: `freenet_main` records the process start time as its FIRST
+    /// statement. Recorded later, an install landing in between would be dated
+    /// before this process and its marker discarded as stale again. Line
+    /// comments are stripped first, so a commented-out call does not satisfy
+    /// this.
+    #[test]
+    fn freenet_main_records_the_process_start_first() {
+        let src = strip_line_comments(include_str!("freenet.rs"));
+        let prod = production_region(&src);
+        let body = braced_block(prod, "fn freenet_main() -> anyhow::Result<()> {");
+        assert!(
+            squeeze(body).starts_with(&squeeze("commands::rollback::note_process_start();")),
+            "note_process_start must be the first statement of freenet_main (#6739)"
         );
     }
 
