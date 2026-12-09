@@ -319,6 +319,7 @@ pub fn set_hosting_reason_provider(provider: HostingReasonProvider) {
 pub struct OtelUnifiedHostingSnapshot {
     pub shadow_prices: [f64; crate::ring::RESOURCE_AXIS_COUNT],
     pub evictions_by_axis: [u64; crate::ring::RESOURCE_AXIS_COUNT],
+    pub evictions_by_tier: [u64; crate::ring::SUBSCRIPTION_TIER_COUNT],
     pub offer_declined_total: u64,
     pub alt_retrievability_samples: u64,
     pub alt_retrievability_skill: Option<f64>,
@@ -2467,9 +2468,16 @@ pub struct HostingSnapshot {
     pub resident_overhead_budget_bytes: u64,
     /// Bytes hosted contracts currently hold in RAM (#5647).
     pub resident_overhead_bytes: u64,
+    /// Installed Tier-0 (unsubscribed) hosted-contract count ceiling.
+    pub tier0_count_cap: u64,
+    /// Current count of unsubscribed (Tier 0) hosted contracts.
+    pub tier0_contract_count: u64,
     /// Monotonic evictions partitioned by dominant binding resource axis (#6636).
     pub evictions_by_axis: [u64; crate::ring::RESOURCE_AXIS_COUNT],
-    /// Latest Lagrangian dual shadow prices `[disk, mem, cpu, bw, msgs]` (#6636).
+    /// Monotonic evictions partitioned by victim subscription tier
+    /// `[Unsubscribed, DownstreamSubscribed, LocalSubscribed]`.
+    pub evictions_by_tier: [u64; crate::ring::SUBSCRIPTION_TIER_COUNT],
+    /// Latest Lagrangian dual shadow prices `[disk, mem, cpu, bw, msgs, tier0_count]` (#6636).
     pub shadow_prices: [f64; crate::ring::RESOURCE_AXIS_COUNT],
     /// Cumulative declined passive transit hosting offers (#4735, #6636).
     pub offer_declined_total: u64,

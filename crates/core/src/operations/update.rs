@@ -88,14 +88,7 @@ impl BroadcastDedupCache {
         is_delta: bool,
         now: Instant,
     ) -> bool {
-        use ahash::AHasher;
-        use std::hash::Hasher;
-
-        let mut hasher = AHasher::default();
-        // Include payload type discriminant to avoid delta/full-state collisions
-        hasher.write_u8(if is_delta { 1 } else { 0 });
-        hasher.write(payload_bytes);
-        let delta_hash = hasher.finish();
+        let delta_hash = Self::payload_hash(payload_bytes, is_delta);
 
         let mut entry = self.entries.entry(*key).or_default();
         let queue = entry.value_mut();
@@ -125,6 +118,36 @@ impl BroadcastDedupCache {
         });
 
         false // Not a duplicate
+    }
+
+    /// Remove the entry `check_and_insert` recorded for this payload, so the
+    /// next copy of it is merged instead of dropped as a duplicate.
+    ///
+    /// `check_and_insert` records a payload BEFORE its merge runs. When the
+    /// merge then fails because the contract was not there (#5809: evicted
+    /// between the hosting gate and the apply), the payload was never applied,
+    /// and leaving the entry in place drops every other copy of it for
+    /// `DEDUP_TTL`, including copies that arrive after the contract is hosted
+    /// again. Those drops also count as duplicates against honest senders
+    /// (`maybe_send_prune_on_duplicate`).
+    pub fn forget(&self, key: &ContractKey, payload_bytes: &[u8], is_delta: bool) {
+        let delta_hash = Self::payload_hash(payload_bytes, is_delta);
+        if let Some(mut entry) = self.entries.get_mut(key) {
+            entry.retain(|e| e.delta_hash != delta_hash);
+        }
+        // Do not hold the shard guard into `remove_if`: it takes the same shard.
+        self.entries.remove_if(key, |_, queue| queue.is_empty());
+    }
+
+    fn payload_hash(payload_bytes: &[u8], is_delta: bool) -> u64 {
+        use ahash::AHasher;
+        use std::hash::Hasher;
+
+        let mut hasher = AHasher::default();
+        // Include payload type discriminant to avoid delta/full-state collisions
+        hasher.write_u8(if is_delta { 1 } else { 0 });
+        hasher.write(payload_bytes);
+        hasher.finish()
     }
 }
 
@@ -666,6 +689,33 @@ impl OpManager {
     }
 }
 
+/// #5809: did a relayed merge fail only because the contract was evicted while
+/// the update waited for it?
+///
+/// The relay drivers check `may_merge_relayed_update` before the merge and the
+/// eviction runs on the contract handler's control lane, which overtakes the
+/// relay lane, so an eviction can land between the check and the merge. The
+/// merge then fails with "missing contract parameters". `still_held` reads
+/// `may_merge_relayed_update` AFTER the failure, and is called only for a
+/// relayed apply that failed with missing parameters: when the contract is
+/// still hosted or in use, missing parameters is a real fault and keeps its
+/// ERROR log and auto-fetch. Only an apply tagged `NetworkRelay` is
+/// classified: a client's own update is not gated on hosting, so for it
+/// missing parameters is always reported as a failure. (The PUT originator's
+/// reverse-delta apply is tagged `NetworkRelay` without a hosting gate; see
+/// [`OpError::RelayedApplyLostContract`].)
+///
+/// `update_contract` evaluates this once and returns
+/// [`OpError::RelayedApplyLostContract`]; callers match on that variant and
+/// never re-read hosting state to decide again.
+pub(crate) fn relayed_apply_lost_its_contract(
+    origin: crate::node::ApplyOrigin,
+    missing_parameters: bool,
+    still_held: impl FnOnce() -> bool,
+) -> bool {
+    origin == crate::node::ApplyOrigin::NetworkRelay && missing_parameters && !still_held()
+}
+
 /// Logs the outcome of an `update_contract` failure with severity dependent on
 /// whether the rejection is a benign stale-state rejection (INFO) or a real
 /// failure (ERROR). See PR #3914.
@@ -673,8 +723,22 @@ impl OpManager {
 /// The narrow predicate `is_invalid_update_rejection` matches the contract
 /// WASM's typed "InvalidUpdate{,WithInfo}" rejection EXCLUSIVELY — OOG /
 /// traps / timeouts stay at ERROR.
-fn log_update_contract_failure(key: &ContractKey, err: &ExecutorError) {
-    if err.is_invalid_update_rejection() {
+///
+/// `evicted_during_apply` is the #5809 case: a relayed update whose contract
+/// was evicted between the relay driver's hosting gate and the merge, so the
+/// merge found no parameters. That is the expected outcome of the race, not a
+/// fault, and it logs at DEBUG. A broadcast receive counts it as
+/// `RxNotHosted`; a routed `RequestUpdate` forwards the request instead.
+/// Decide it with [`relayed_apply_lost_its_contract`].
+fn log_update_contract_failure(key: &ContractKey, err: &ExecutorError, evicted_during_apply: bool) {
+    if evicted_during_apply {
+        tracing::debug!(
+            contract = %key,
+            error = %err,
+            event = "evicted_during_relay",
+            "Relayed update not applied: contract evicted before the merge ran"
+        );
+    } else if err.is_invalid_update_rejection() {
         tracing::info!(
             contract = %key,
             error = %err,
@@ -1023,8 +1087,19 @@ pub(crate) async fn update_contract(
             new_value: Err(err),
             ..
         }) => {
-            log_update_contract_failure(&key, &err);
-            Err(err.into())
+            // Hosting state is read once, here: callers act on the returned
+            // variant rather than reading it a second time.
+            let evicted_during_apply = relayed_apply_lost_its_contract(
+                origin,
+                err.is_missing_contract_parameters(),
+                || op_manager.ring.may_merge_relayed_update(&key),
+            );
+            log_update_contract_failure(&key, &err, evicted_during_apply);
+            if evicted_during_apply {
+                Err(OpError::RelayedApplyLostContract { key })
+            } else {
+                Err(err.into())
+            }
         }
         Ok(ContractHandlerEvent::UpdateNoChange { .. }) => {
             // #5062: recorded at the TOP of the arm, before the state-recovery
@@ -2524,7 +2599,7 @@ mod tests {
         fn update_contract_failure_logs_info_for_invalid_update_rejection() {
             let logger = TestLogger::new().capture_logs().with_level("info").init();
 
-            log_update_contract_failure(&make_contract_key(1), &invalid_update_rejection());
+            log_update_contract_failure(&make_contract_key(1), &invalid_update_rejection(), false);
 
             assert!(
                 logger.contains("merge_rejected_invalid_update"),
@@ -2543,21 +2618,94 @@ mod tests {
             );
         }
 
+        /// #5809: a relayed update whose contract was evicted before the
+        /// merge is the expected outcome of a race, not a fault: DEBUG, never
+        /// ERROR. The same error for a contract still held stays ERROR (the
+        /// test below).
         #[test]
-        fn update_contract_failure_logs_error_for_real_failure() {
-            let logger = TestLogger::new().capture_logs().with_level("info").init();
+        fn update_contract_failure_logs_debug_when_evicted_during_apply() {
+            // Order-independent capture (#4927): `TestLogger` loses a callsite
+            // another test thread reached first.
+            let (logs, guard) = crate::util::test_log_capture::install();
 
-            log_update_contract_failure(&make_contract_key(2), &missing_parameters_failure());
+            log_update_contract_failure(&make_contract_key(2), &missing_parameters_failure(), true);
+            drop(guard);
 
+            let captured = logs.lock().unwrap();
             assert!(
-                logger.contains("ERROR"),
-                "real failures must remain ERROR-level, got: {:?}",
-                logger.logs()
+                captured.iter().any(|l| l.contains("evicted_during_relay")),
+                "expected the eviction-race event, got: {captured:?}"
             );
             assert!(
-                logger.contains("Failed to update contract value"),
-                "expected ERROR message text, got: {:?}",
-                logger.logs()
+                !captured
+                    .iter()
+                    .any(|l| l.starts_with("ERROR") || l.starts_with("WARN")),
+                "an eviction race must not log at WARN or ERROR, got: {captured:?}"
+            );
+        }
+
+        /// #5809: the race is recognised by the executor's error text, so pin
+        /// that the executor still produces it where a contract's parameters
+        /// are missing, and that the test fixture uses the same text.
+        #[test]
+        fn the_executor_still_reports_missing_parameters_in_the_text_the_race_matches() {
+            let compact = |s: &str| s.chars().filter(|c| !c.is_whitespace()).collect::<String>();
+            // Comment lines dropped, so a commented-out copy cannot satisfy it.
+            let executor = compact(
+                &include_str!("../contract/executor/runtime/executor_impl.rs")
+                    .lines()
+                    .filter(|l| !l.trim_start().starts_with("//"))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            );
+            assert!(
+                executor.contains("cause:\"missingcontractparameters\".into()"),
+                "executor_impl.rs no longer reports \"missing contract parameters\"; \
+                 update `is_missing_contract_parameters` and this pin together"
+            );
+            assert!(missing_parameters_failure().is_missing_contract_parameters());
+        }
+
+        #[test]
+        fn relayed_apply_lost_its_contract_only_when_missing_and_no_longer_held() {
+            use crate::node::ApplyOrigin;
+            let relay = ApplyOrigin::NetworkRelay;
+            assert!(relayed_apply_lost_its_contract(relay, true, || false));
+            assert!(!relayed_apply_lost_its_contract(relay, true, || true));
+            assert!(!relayed_apply_lost_its_contract(relay, false, || false));
+            assert!(!relayed_apply_lost_its_contract(relay, false, || true));
+        }
+
+        /// A client's own update for a contract this node does not hold is a
+        /// failure the client must see, not an eviction race: only relayed
+        /// applies passed a hosting gate that an eviction can overtake.
+        #[test]
+        fn a_non_relay_apply_never_counts_as_losing_its_contract() {
+            use crate::node::ApplyOrigin;
+            assert!(
+                !relayed_apply_lost_its_contract(ApplyOrigin::ClientLocal, true, || false),
+                "a client apply must keep its missing-parameters error"
+            );
+        }
+
+        #[test]
+        fn update_contract_failure_logs_error_for_real_failure() {
+            // Order-independent capture (#4927), like its #5809 twin above.
+            let (logs, guard) = crate::util::test_log_capture::install();
+
+            log_update_contract_failure(
+                &make_contract_key(2),
+                &missing_parameters_failure(),
+                false,
+            );
+            drop(guard);
+
+            let captured = logs.lock().unwrap();
+            assert!(
+                captured.iter().any(
+                    |l| l.starts_with("ERROR") && l.contains("Failed to update contract value")
+                ),
+                "real failures must remain ERROR-level, got: {captured:?}"
             );
         }
 
@@ -2571,7 +2719,7 @@ mod tests {
         fn update_contract_failure_logs_error_for_out_of_gas() {
             let logger = TestLogger::new().capture_logs().with_level("info").init();
 
-            log_update_contract_failure(&make_contract_key(1), &out_of_gas_failure());
+            log_update_contract_failure(&make_contract_key(1), &out_of_gas_failure(), false);
 
             assert!(
                 logger.contains("ERROR"),
@@ -2656,7 +2804,7 @@ mod tests {
         fn update_contract_failure_logs_debug_for_queue_full() {
             let logger = TestLogger::new().capture_logs().with_level("debug").init();
 
-            log_update_contract_failure(&make_contract_key(1), &queue_full_failure());
+            log_update_contract_failure(&make_contract_key(1), &queue_full_failure(), false);
 
             assert!(
                 logger.contains("queue_full"),
@@ -2822,7 +2970,7 @@ mod tests {
         fn update_contract_failure_logs_debug_for_scheduler_timeout() {
             let (messages, guard) = crate::util::test_log_capture::install();
 
-            log_update_contract_failure(&make_contract_key(1), &scheduler_timeout_failure());
+            log_update_contract_failure(&make_contract_key(1), &scheduler_timeout_failure(), false);
             drop(guard);
 
             let logs = messages.lock().unwrap().clone();
@@ -4309,5 +4457,65 @@ mod tests {
                 && !uc_body.contains("notify_contract_handler_prioritized("),
             "update_contract must route all contract-handler calls through notify_contract_handler_for_priority"
         );
+    }
+}
+
+#[cfg(test)]
+mod broadcast_dedup_forget_tests {
+    use super::BroadcastDedupCache;
+    use freenet_stdlib::prelude::{CodeHash, ContractInstanceId, ContractKey};
+    use tokio::time::Instant;
+
+    fn key(seed: u8) -> ContractKey {
+        ContractKey::from_id_and_code(
+            ContractInstanceId::new([seed; 32]),
+            CodeHash::new([seed; 32]),
+        )
+    }
+
+    /// #5809: `forget` removes exactly the forgotten payload, for its own
+    /// contract and payload kind, and leaves every other entry a duplicate.
+    #[test]
+    fn forget_removes_only_that_payload() {
+        let cache = BroadcastDedupCache::new();
+        let now = Instant::now();
+        let (a, b) = (key(1), key(2));
+        assert!(!cache.check_and_insert(&a, b"x", true, now));
+        assert!(!cache.check_and_insert(&a, b"y", true, now));
+        assert!(!cache.check_and_insert(&a, b"x", false, now));
+        assert!(!cache.check_and_insert(&b, b"x", true, now));
+
+        cache.forget(&a, b"x", true);
+
+        assert!(!cache.check_and_insert(&a, b"x", true, now), "forgotten");
+        // The copy let through re-records the payload, so a further copy is a
+        // duplicate again: forgetting admits ONE more merge, never several.
+        assert!(cache.check_and_insert(&a, b"x", true, now), "re-recorded");
+        assert!(
+            cache.check_and_insert(&a, b"y", true, now),
+            "other payload kept"
+        );
+        assert!(
+            cache.check_and_insert(&a, b"x", false, now),
+            "full-state twin kept"
+        );
+        assert!(
+            cache.check_and_insert(&b, b"x", true, now),
+            "other contract kept"
+        );
+    }
+
+    /// Forgetting the last entry drops the contract's queue, and forgetting
+    /// something never recorded is a no-op.
+    #[test]
+    fn forget_drops_an_emptied_contract_and_ignores_unknown_payloads() {
+        let cache = BroadcastDedupCache::new();
+        let now = Instant::now();
+        let a = key(3);
+        cache.forget(&a, b"never", true);
+        assert!(!cache.entries.contains_key(&a));
+        assert!(!cache.check_and_insert(&a, b"x", true, now));
+        cache.forget(&a, b"x", true);
+        assert!(!cache.entries.contains_key(&a));
     }
 }

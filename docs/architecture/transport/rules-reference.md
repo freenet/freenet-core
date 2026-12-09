@@ -284,6 +284,23 @@ sent_packet_tracker::held_cap_debt_cannot_stop_abandonment.
 ### Flight-size release invariant (issue #4345)
 
 ```
+Charge-side invariant (issue #5852):
+  - Every tracked UDP send (`packet_sending_paced` on both `Either::Left` and
+    `Either::Right`, and `UdpSender::send_tracked`) MUST call
+    `on_send_with_token(packet_size)` immediately before `report_sent_tagged`,
+    outside `sent_tracker.lock()`, with no `.await` between them, and ONLY
+    after `socket.send_to` / `send_to_paced` succeeds.
+  - Never pre-charge before serialization or `send_to`: serialization errors,
+    transient `send_to` errors, and dropped/cancelled futures then leave zero
+    bytes charged and do not mutate BBR's `delivery_sampler`.
+  - On `packet_sending_paced`'s `Either::Right` split-receipts branch, charging
+    right after the payload datagram succeeds (and before `send_untracked_receipts`)
+    ensures that if a trailing receipt `NoOp` fails, the sent payload stays
+    charged once and tracked once, avoiding both leaks and double-releases.
+  - Charging before `sent_tracker.lock()` establishes happens-before to any
+    concurrent ACK, abandon, or `drop_stream` release (even with `Relaxed`
+    flightsize atomics in LEDBAT/FixedRate).
+
 Flight size has THREE release paths. ACK is the normal one; the other two
 exist so a stream whose ACKs never arrive (lossy path / starved reverse-ACK
 channel) cannot pin flight size at cwnd and stall every subsequent stream
@@ -651,7 +668,7 @@ NAT traversal:
   1. Send multiple intro packets — `NAT_TRAVERSAL_MAX_ATTEMPTS` (40 in release builds, 10 under `cfg(test)`) at a ~250 ms cadence (200 ms receive wait + 50 ms `INITIAL_INTERVAL`), capped by a 3 s `overall_deadline` (so ~12 attempts at production settings)
   2. Use exponential backoff: 50ms → 300ms → 1s → 5s
   3. First relay observes external address (ObservedAddress msg)
-  4. Rate limit: 1 intro packet/second per source IP
+  4. Gateway intros from unknown addresses: a global decrypt bucket (400/s, burst 100) before any X25519 decrypt; a group (IPv4 address, IPv6 /64; in `test`/`testing` builds a loopback or unspecified sender is its own group per socket address, because every simulation node shares `::1` and would otherwise be one group held to half of each ramp window) that has caused 32 decrypts in 10 s is demoted (it takes a token only from the upper half of the bucket, plus one per second below it; demotion never stops a group entirely); during the restart ramp an intro arriving once the window's slots are taken is refused before decrypt, and each group takes at most half of each window, so a group can be refused for the rest of a window; at most 1024 pending handshakes, evicting the oldest at the limit. An intro from an address recently refused for its version takes the same path, after a 1/s per-IP:port limit, when the gateway has no state (or only a closed one) at the address; otherwise (a non-gateway, or a gateway with a live state such as a NAT traversal there) it is decrypted after that limit and a decrypt token, and a compatible one clears the entry and is routed as usual
   5. Gateway ramp-up: 5/s for 30s, 20/s for 2min, unlimited after (per path; native admission has its own ramp, see "WHEN admitting native joiners")
      (prevents thundering herd after gateway restart)
 
@@ -686,7 +703,11 @@ answered the remote's intro):
 
 Restart detection (all peers, not just gateways):
   → If an intro packet arrives on an established connection, attempt
-    asymmetric decryption (rate-limited to 1/sec per IP).
+    asymmetric decryption (at most once per second per IP:port; on a
+    gateway, also through the gateway intro bounds, and the stale session
+    ends only once the new handshake is admitted). For a second after a
+    gateway admits a handshake, further intros from that address go to
+    the session.
   → If valid: the remote peer restarted. Tear down stale session and
     accept a fresh handshake (server-side, same as gateway_connection).
   → This lets restarted peers reconnect via existing NAT holes without
@@ -963,7 +984,7 @@ Token reservation:
 ### WHEN a joiner dials a gateway natively (#5940, phase B; on since the floor release, `GATEWAY_NATIVE_JOIN_PERCENT`)
 
 - **The joiner alone decides**, in the handshake driver (`handshake::connect_outbound`, `GatewayJoinPolicy`): a UDP dial with origin `Gateway` tries a native join first only if `NativeConnectState::plan_gateway_join` says `NativeFirst` (can dial native, gateway marked `native = true` in the index, pair bucket below the percent, and not cooling down while `breaker::udp_fallback()` is true). Do not move the decision into the connect op or the event loop.
-- **Fallback and cooldown are gated on `breaker::udp_fallback()`.** While `breaker::udp_fallback()` is true, a failed native join runs the ordinary UDP dial at once in the same task, and cools that gateway down for `GATEWAY_NATIVE_FAILURE_COOLDOWN` ONLY when the UDP fallback succeeds (if UDP also fails, such as during a gateway restart, transient outage, or a phase D gateway rejecting legacy UDP, no cooldown is recorded). If a UDP dial during `LegacyCoolingDown` fails, the stale cooldown is cleared immediately so the next join retries QUIC native. When `breaker::udp_fallback()` is false, `plan_gateway_join` never returns `LegacyCoolingDown`, `record_gateway_join` (including via `gateway_link_closed`) never inserts a cooldown, and a failed native gateway join fails directly (`ConnectionError::Timeout` on `TimedOut`, `ConnectionError::FailedConnectOp` otherwise) without dialling UDP, keeping `DialTransport::Udp` and `native_outcome = None` on `Event::OutboundFailed` so lifecycle peer backoff still applies without affecting P2P native metrics.
+- **Fallback and cooldown are gated on `breaker::udp_fallback()`.** While `breaker::udp_fallback()` is true, a failed native join runs the ordinary UDP dial at once in the same task, and cools that gateway down for `GATEWAY_NATIVE_FAILURE_COOLDOWN` ONLY when the UDP fallback succeeds (if UDP also fails on the wire, such as during a gateway restart, transient outage, or a phase D gateway rejecting legacy UDP, no cooldown is recorded and any concurrent cooldown is cleared). If a wire-level UDP dial during `LegacyCoolingDown` fails, the stale cooldown is cleared immediately so the next join retries QUIC native; local non-wire failures (`ConnectionError::ConnectQueueFull` or an already-exhausted join budget) preserve any existing cooldown. When `breaker::udp_fallback()` is false, `plan_gateway_join` never returns `LegacyCoolingDown`, `record_gateway_join` (including via `gateway_link_closed`) never inserts a cooldown, and a failed native gateway join fails directly (`ConnectionError::Timeout` on `TimedOut`, `ConnectionError::FailedConnectOp` otherwise) without dialling UDP, keeping `DialTransport::Udp` and `native_outcome = None` on `Event::OutboundFailed` so lifecycle peer backoff still applies without affecting P2P native metrics.
 - **The emitted event names the transport that connected** (`DialTransport::native_now()` on a native join), so the lifecycle's native arm handles it; `connection_lifecycle.rs` needs no gateway-join special case.
 - **`setup::join_native` is the client whatever the key order and never punches**; `NativeDial::join` selects it in `QuicUpgrades::run_native_setup`. Its ends are counted as `gateway_native_join_*` by the driver, never as `connect_native_setup_*` (the peer-to-peer comparison reads only that).
 - **A gateway hands a completed native join to the node** (`QuicUpgrades::hand_off_join`, `try_send` onto the listener's `native_joins` queue; full or no node: closed, `quic_gateway_admission_handoff_full`; finished after its stack was replaced by an endpoint rebuild: closed, `stack_gone`). Every stack the listener builds, the first and each rebuilt one, gets the same hand-off (`start_quic_stack`'s `join_handoff`). The connection holds the joiner's charge until the node promotes it under the proven key (`set_peer_identity` calls `JoinerCharge::promote`), and drops it with the connection. Do not mark a gateway in the index before it runs a release with this hand-off: an older gateway closes a completed join after the Hello, and a joiner whose setup succeeded has no fallback.

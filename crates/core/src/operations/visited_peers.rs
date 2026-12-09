@@ -140,7 +140,7 @@ pub struct VisitedPeers {
 
 impl std::fmt::Debug for VisitedPeers {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let set_bits = self.bits.iter().map(|b| b.count_ones()).sum::<u32>();
+        let set_bits = self.set_bits();
         f.debug_struct("VisitedPeers")
             .field("set_bits", &set_bits)
             .field("total_bits", &BLOOM_BITS)
@@ -149,6 +149,23 @@ impl std::fmt::Debug for VisitedPeers {
 }
 
 impl VisitedPeers {
+    /// Number of set bits in this bloom filter (0..=512). Used by the first-hop
+    /// `Rejected` fallback (#6735) to distinguish freshly bootstrapping joiners
+    /// from already-connected peers or requests carrying a dense bloom filter.
+    pub(crate) fn set_bits(&self) -> u32 {
+        self.bits.iter().map(|b| b.count_ones()).sum()
+    }
+
+    /// Test helper: construct a `VisitedPeers` with exactly `bit_count` bits
+    /// set (clamped to `BLOOM_BITS`), for testing exact bloom-density boundaries.
+    #[cfg(test)]
+    pub(crate) fn with_exact_set_bits(tx: &Transaction, bit_count: usize) -> Self {
+        let mut filter = Self::new(tx);
+        for bit in 0..bit_count.min(BLOOM_BITS) {
+            filter.bits[bit / 8] |= 1 << (bit % 8);
+        }
+        filter
+    }
     /// Creates a new empty bloom filter using the transaction ID as hash key.
     ///
     /// The transaction ID is used to derive hash keys, ensuring that:

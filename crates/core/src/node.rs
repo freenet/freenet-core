@@ -54,6 +54,9 @@ pub(crate) use network_bridge::{
 // (The module-cache metrics were a sibling process-global until #4488 made them
 // a per-node `Arc`.)
 pub(crate) use network_bridge::broadcast_queue::BROADCAST_STREAM_METRICS;
+// The UPDATE receive drivers hand their terminal-outcome guard to a helper
+// that ends a receive as not-hosted (#5809).
+pub(crate) use network_bridge::broadcast_payload_mix::ReceiverTerminalGuard;
 pub(crate) use network_bridge::broadcast_queue_metrics::BROADCAST_QUEUE_EFFICIENCY_METRICS;
 // Re-export the summary-first PUT version gate (#4642 step 3-bis) so
 // `ring::connection_manager::ConnectionManager::supports_summary_first_put`
@@ -654,6 +657,13 @@ pub struct NodeConfig {
     #[serde(skip)]
     pub(crate) update_rate_limit_time_source_override:
         Option<crate::util::time_source::DynTimeSource>,
+
+    /// Optional Tier-0 (unsubscribed) hosted-contract count ceiling override
+    /// `(cap, hold_existing)` for simulation tests (`SimNetwork::with_tier0_count_cap`).
+    /// Applied after startup contract seeding so a simulation can start a node
+    /// over-bound and observe gradual paced shrink. `None` in production.
+    #[serde(skip)]
+    pub(crate) tier0_count_cap_override: Option<(u64, bool)>,
 }
 
 /// True when the network listener is bound to loopback but at least one
@@ -1032,6 +1042,7 @@ impl NodeConfig {
             advertise_seeded_hosts: false,
             hosting_time_source_override: None,
             update_rate_limit_time_source_override: None,
+            tier0_count_cap_override: None,
         })
     }
 

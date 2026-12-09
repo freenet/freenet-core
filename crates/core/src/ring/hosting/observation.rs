@@ -65,10 +65,12 @@ pub enum EvictionObservationReason {
     FanoutBandwidthBytesPerSec,
     /// Evicted while broadcast update message rate was the dominant overloaded axis.
     UpdateMsgRatePerSec,
+    /// Evicted while the Tier-0 (unsubscribed) contract count bound was the dominant overloaded axis.
+    Tier0ContractCount,
 }
 
 impl EvictionObservationReason {
-    pub const COUNT: usize = 5;
+    pub const COUNT: usize = 6;
 
     #[inline]
     pub const fn from_axis(axis: ResourceAxis) -> Self {
@@ -78,6 +80,7 @@ impl EvictionObservationReason {
             ResourceAxis::UpdateCpuMicrosPerSec => Self::UpdateCpuMicrosPerSec,
             ResourceAxis::FanoutBandwidthBytesPerSec => Self::FanoutBandwidthBytesPerSec,
             ResourceAxis::UpdateMsgRatePerSec => Self::UpdateMsgRatePerSec,
+            ResourceAxis::Tier0ContractCount => Self::Tier0ContractCount,
         }
     }
 
@@ -89,6 +92,7 @@ impl EvictionObservationReason {
             Self::UpdateCpuMicrosPerSec => 2,
             Self::FanoutBandwidthBytesPerSec => 3,
             Self::UpdateMsgRatePerSec => 4,
+            Self::Tier0ContractCount => 5,
         }
     }
 
@@ -100,6 +104,7 @@ impl EvictionObservationReason {
             Self::UpdateCpuMicrosPerSec => "update_cpu_us_s",
             Self::FanoutBandwidthBytesPerSec => "fanout_bw_bytes_s",
             Self::UpdateMsgRatePerSec => "update_msgs_s",
+            Self::Tier0ContractCount => "tier0_contract_count",
         }
     }
 }

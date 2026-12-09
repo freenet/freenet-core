@@ -15,9 +15,11 @@ fn establish(
 ) -> mpsc::Receiver<InboundPacket> {
     let addr: SocketAddr = addr.parse().unwrap();
     let (packets, _) = mpsc::channel(1);
-    assert!(manager.start_gateway_handshake(addr, packets));
+    let seq = manager
+        .start_gateway_handshake(addr, packets, None)
+        .expect("handshake starts");
     let (inbound, rx) = mpsc::channel(1);
-    assert!(manager.complete_gateway_handshake(addr, inbound));
+    assert!(manager.complete_gateway_handshake(addr, seq, inbound));
     rx
 }
 
@@ -83,7 +85,7 @@ fn cleanup_expired_keeps_handshakes_in_progress() {
     let gw: SocketAddr = "192.0.2.3:1".parse().unwrap();
     let nat: SocketAddr = "192.0.2.4:1".parse().unwrap();
     let (gw_packets, _gw_rx) = mpsc::channel(1);
-    assert!(m.start_gateway_handshake(gw, gw_packets));
+    assert!(m.start_gateway_handshake(gw, gw_packets, None).is_some());
     let (nat_packets, _nat_rx) = mpsc::channel(1);
     let (result, _result_rx) = oneshot::channel();
     assert!(m.start_nat_traversal(nat, nat_packets, result));

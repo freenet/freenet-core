@@ -359,7 +359,8 @@ async fn report_op_init_error(
         | OpError::IncorrectTxType(..)
         | OpError::OpNotPresent(_)
         | OpError::StreamCancelled
-        | OpError::OrphanStreamClaimFailed => ErrorKind::OperationError {
+        | OpError::OrphanStreamClaimFailed
+        | OpError::RelayedApplyLostContract { .. } => ErrorKind::OperationError {
             cause: format!("{op_name} operation failed: {err}").into(),
         },
     };

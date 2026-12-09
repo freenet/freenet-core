@@ -3366,6 +3366,34 @@ fn event_kind_to_json(kind: &EventKind) -> serde_json::Value {
                 serde_json::json!(snapshot.inbound_queue_drops),
             );
             m.insert(
+                "gw_intro_bucket_drops".into(),
+                serde_json::json!(snapshot.gw_intro_bucket_drops),
+            );
+            m.insert(
+                "gw_intro_demotion_denials".into(),
+                serde_json::json!(snapshot.gw_intro_demotion_denials),
+            );
+            m.insert(
+                "gw_handshake_evictions".into(),
+                serde_json::json!(snapshot.gw_handshake_evictions),
+            );
+            m.insert(
+                "gw_ramp_window_full_refusals".into(),
+                serde_json::json!(snapshot.gw_ramp_window_full_refusals),
+            );
+            m.insert(
+                "gw_ramp_group_share_refusals".into(),
+                serde_json::json!(snapshot.gw_ramp_group_share_refusals),
+            );
+            m.insert(
+                "gw_ramp_refusals_after_decrypt".into(),
+                serde_json::json!(snapshot.gw_ramp_refusals_after_decrypt),
+            );
+            m.insert(
+                "gw_intro_no_session_key".into(),
+                serde_json::json!(snapshot.gw_intro_no_session_key),
+            );
+            m.insert(
                 "upgrade_control_received".into(),
                 serde_json::json!(snapshot.upgrade_control_received),
             );
@@ -4811,6 +4839,31 @@ fn event_kind_to_json(kind: &EventKind) -> serde_json::Value {
                         "ghost_ring_entries_removed_by_sweep_total",
                         snapshot.ghost_ring_entries_removed_by_sweep_total,
                     ),
+                    (
+                        "hosting_offer_declined_total",
+                        snapshot.hosting_offer_declined_total,
+                    ),
+                    ("hosting_tier0_count_cap", snapshot.hosting_tier0_count_cap),
+                    (
+                        "hosting_tier0_contract_count",
+                        snapshot.hosting_tier0_contract_count,
+                    ),
+                    (
+                        "hosting_tier0_count_evictions_total",
+                        snapshot.hosting_tier0_count_evictions_total,
+                    ),
+                    (
+                        "hosting_evictions_tier0_total",
+                        snapshot.hosting_evictions_tier0_total,
+                    ),
+                    (
+                        "hosting_evictions_tier1_total",
+                        snapshot.hosting_evictions_tier1_total,
+                    ),
+                    (
+                        "hosting_evictions_tier2_total",
+                        snapshot.hosting_evictions_tier2_total,
+                    ),
                     ("connect_accepts_emitted", snapshot.connect_accepts_emitted),
                     ("connect_rejects_emitted", snapshot.connect_rejects_emitted),
                     (
@@ -4868,6 +4921,34 @@ fn event_kind_to_json(kind: &EventKind) -> serde_json::Value {
                     "bootstrap_time_to_min_connections_secs".to_string(),
                     serde_json::json!(snapshot.bootstrap_time_to_min_connections_secs),
                 );
+                // Per-axis unified hosting decision shadow prices (`Option<f64>`).
+                // Same hand-mirror footgun: pinned by
+                // `router_snapshot_json_includes_hosting_decision_telemetry`.
+                for (key, value) in [
+                    (
+                        "hosting_shadow_price_disk",
+                        snapshot.hosting_shadow_price_disk,
+                    ),
+                    (
+                        "hosting_shadow_price_mem",
+                        snapshot.hosting_shadow_price_mem,
+                    ),
+                    (
+                        "hosting_shadow_price_cpu",
+                        snapshot.hosting_shadow_price_cpu,
+                    ),
+                    ("hosting_shadow_price_bw", snapshot.hosting_shadow_price_bw),
+                    (
+                        "hosting_shadow_price_msgs",
+                        snapshot.hosting_shadow_price_msgs,
+                    ),
+                    (
+                        "hosting_shadow_price_tier0_count",
+                        snapshot.hosting_shadow_price_tier0_count,
+                    ),
+                ] {
+                    obj.insert(key.to_string(), serde_json::json!(value));
+                }
                 // Disambiguates the `null` above: `false` = this node has never
                 // reached min_connections, absent = the field wasn't reported.
                 obj.insert(
@@ -5653,6 +5734,105 @@ mod tests {
         ] {
             assert_eq!(json[key], want, "{key} must reach the OTLP body");
         }
+    }
+
+    /// Pin: all 13 hosting decision telemetry fields (offer-declines, Tier-0
+    /// count cap/gauge/evictions, victim tiers, and 6-axis shadow prices) must
+    /// reach the hand-mirrored OTLP JSON body under their exact keys, and must
+    /// preserve bincode roundtrip + legacy JSON backwards compatibility.
+    #[test]
+    fn router_snapshot_json_includes_hosting_decision_telemetry() {
+        use arbitrary::{Arbitrary, Unstructured};
+        let mut u = Unstructured::new(&[0u8; 4096]);
+        let mut info = crate::router::RouterSnapshotInfo::arbitrary(&mut u)
+            .expect("construct RouterSnapshotInfo for test");
+        info.hosting_offer_declined_total = Some(503);
+        info.hosting_tier0_count_cap = Some(8192);
+        info.hosting_tier0_contract_count = Some(509);
+        info.hosting_tier0_count_evictions_total = Some(521);
+        info.hosting_evictions_tier0_total = Some(523);
+        info.hosting_evictions_tier1_total = Some(541);
+        info.hosting_evictions_tier2_total = Some(547);
+        info.hosting_shadow_price_disk = Some(0.125);
+        info.hosting_shadow_price_mem = Some(0.25);
+        info.hosting_shadow_price_cpu = Some(0.5);
+        info.hosting_shadow_price_bw = Some(1.5);
+        info.hosting_shadow_price_msgs = Some(2.5);
+        info.hosting_shadow_price_tier0_count = Some(3.5);
+
+        let json = event_kind_to_json(&EventKind::RouterSnapshot(Box::new(info.clone())));
+        for (key, want) in [
+            ("hosting_offer_declined_total", 503u64),
+            ("hosting_tier0_count_cap", 8192),
+            ("hosting_tier0_contract_count", 509),
+            ("hosting_tier0_count_evictions_total", 521),
+            ("hosting_evictions_tier0_total", 523),
+            ("hosting_evictions_tier1_total", 541),
+            ("hosting_evictions_tier2_total", 547),
+        ] {
+            assert_eq!(json[key], want, "{key} must reach the OTLP body");
+        }
+        for (key, want) in [
+            ("hosting_shadow_price_disk", 0.125f64),
+            ("hosting_shadow_price_mem", 0.25),
+            ("hosting_shadow_price_cpu", 0.5),
+            ("hosting_shadow_price_bw", 1.5),
+            ("hosting_shadow_price_msgs", 2.5),
+            ("hosting_shadow_price_tier0_count", 3.5),
+        ] {
+            assert_eq!(json[key], want, "{key} must reach the OTLP body");
+        }
+
+        // Bincode roundtrip: new fields are appended last and roundtrip cleanly.
+        let event = EventKind::RouterSnapshot(Box::new(info.clone()));
+        let encoded = bincode::serialize(&event).expect("bincode serialize RouterSnapshot");
+        let decoded: EventKind =
+            bincode::deserialize(&encoded).expect("bincode deserialize RouterSnapshot");
+        assert_eq!(
+            bincode::serialize(&decoded).expect("re-encode"),
+            encoded,
+            "RouterSnapshot bincode encoding must be bit-identical after roundtrip"
+        );
+
+        // Self-describing JSON backwards compatibility: stripping all 13 new
+        // keys (a pre-upgrade JSON payload) deserializes cleanly with `None`.
+        let mut raw_val = serde_json::to_value(&info).expect("serialize RouterSnapshotInfo");
+        let obj = raw_val.as_object_mut().expect("JSON object");
+        for key in [
+            "hosting_offer_declined_total",
+            "hosting_tier0_count_cap",
+            "hosting_tier0_contract_count",
+            "hosting_tier0_count_evictions_total",
+            "hosting_evictions_tier0_total",
+            "hosting_evictions_tier1_total",
+            "hosting_evictions_tier2_total",
+            "hosting_shadow_price_disk",
+            "hosting_shadow_price_mem",
+            "hosting_shadow_price_cpu",
+            "hosting_shadow_price_bw",
+            "hosting_shadow_price_msgs",
+            "hosting_shadow_price_tier0_count",
+        ] {
+            assert!(
+                obj.remove(key).is_some(),
+                "expected {key} in serialized JSON"
+            );
+        }
+        let legacy: crate::router::RouterSnapshotInfo =
+            serde_json::from_value(raw_val).expect("legacy JSON missing new fields must decode");
+        assert_eq!(legacy.hosting_offer_declined_total, None);
+        assert_eq!(legacy.hosting_tier0_count_cap, None);
+        assert_eq!(legacy.hosting_tier0_contract_count, None);
+        assert_eq!(legacy.hosting_tier0_count_evictions_total, None);
+        assert_eq!(legacy.hosting_evictions_tier0_total, None);
+        assert_eq!(legacy.hosting_evictions_tier1_total, None);
+        assert_eq!(legacy.hosting_evictions_tier2_total, None);
+        assert_eq!(legacy.hosting_shadow_price_disk, None);
+        assert_eq!(legacy.hosting_shadow_price_mem, None);
+        assert_eq!(legacy.hosting_shadow_price_cpu, None);
+        assert_eq!(legacy.hosting_shadow_price_bw, None);
+        assert_eq!(legacy.hosting_shadow_price_msgs, None);
+        assert_eq!(legacy.hosting_shadow_price_tier0_count, None);
     }
 
     /// Pin: the aggregate on-disk usage gauges (#4683) must also reach the
@@ -9568,6 +9748,32 @@ mod tests {
             assert_eq!(json[key], expected, "event-log value for {key}");
             assert_eq!(uploaded[key], expected, "upload_json value for {key}");
         }
+    }
+
+    /// The event-log JSON carries each gateway intro counter under its own
+    /// key (distinct values, so a swapped key is caught).
+    #[test]
+    fn transport_snapshot_json_carries_gateway_intro_counters() {
+        let snapshot = crate::transport::metrics::TransportSnapshot {
+            gw_intro_bucket_drops: 2,
+            gw_intro_demotion_denials: 3,
+            gw_handshake_evictions: 5,
+            gw_ramp_window_full_refusals: 7,
+            gw_ramp_group_share_refusals: 11,
+            gw_ramp_refusals_after_decrypt: 13,
+            gw_intro_no_session_key: 17,
+            ..Default::default()
+        };
+        let json = event_kind_to_json(&super::super::EventKind::TransportSnapshot(Box::new(
+            snapshot,
+        )));
+        assert_eq!(json["gw_intro_bucket_drops"], 2);
+        assert_eq!(json["gw_intro_demotion_denials"], 3);
+        assert_eq!(json["gw_handshake_evictions"], 5);
+        assert_eq!(json["gw_ramp_window_full_refusals"], 7);
+        assert_eq!(json["gw_ramp_group_share_refusals"], 11);
+        assert_eq!(json["gw_ramp_refusals_after_decrypt"], 13);
+        assert_eq!(json["gw_intro_no_session_key"], 17);
     }
 
     /// The event-log JSON carries the dropped-handshake-packet count.

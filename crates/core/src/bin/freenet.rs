@@ -121,6 +121,11 @@ enum Command {
     /// (#6564), not for everyday use.
     #[command(hide = true)]
     VerifyRelease(VerifyReleaseCommand),
+    /// Print compile-time build metadata and feature state. Release-pipeline
+    /// gate (#6748) asserting shipped binaries were built without the `testing`
+    /// feature; not for everyday use.
+    #[command(hide = true)]
+    BuildInfo,
 }
 
 /// Build metadata embedded at compile time
@@ -130,6 +135,15 @@ mod build_info {
     pub const GIT_DIRTY: &str = env!("GIT_DIRTY");
     pub const BUILD_TIMESTAMP: &str = env!("BUILD_TIMESTAMP");
 }
+
+// Belt-and-suspenders: the `freenet` binary and library crates belong to the
+// same package, so Cargo resolves `testing` identically for both; pin it at
+// compile time so `freenet build-info` cannot ever disagree with the library
+// crate's `#[cfg(feature = "testing")]` sites (#6748).
+const _: () = assert!(
+    freenet::TESTING_FEATURE == cfg!(feature = "testing"),
+    "freenet binary and library crates must agree on the `testing` feature"
+);
 
 /// Raise the process's `RLIMIT_NOFILE` (open file-descriptor) soft limit up to
 /// its hard limit, so a busy node does not hit `EMFILE` ("No file descriptors
@@ -2163,6 +2177,20 @@ pub(crate) fn format_version_output(
     )
 }
 
+/// Format the key=value stdout emitted by `freenet build-info` (#6748).
+pub(crate) fn format_build_info_output(
+    version: &str,
+    git_commit: &str,
+    git_dirty: &str,
+    build_timestamp: &str,
+    testing: bool,
+    testing_marker: &str,
+) -> String {
+    format!(
+        "version={version}\ngit_commit={git_commit}{git_dirty}\nbuild_timestamp={build_timestamp}\ntesting={testing}\nmarker={testing_marker}\n"
+    )
+}
+
 fn run_node(config_args: ConfigArgs) -> anyhow::Result<()> {
     if config_args.version {
         print!(
@@ -2304,6 +2332,10 @@ fn quic_ignore_crash_breaker_from(matches: &clap::ArgMatches) -> Option<bool> {
 }
 
 fn freenet_main() -> anyhow::Result<()> {
+    // #6739: first, so an install that lands while this process runs is always
+    // dated after it; the probation commit uses this to tell a marker that
+    // protects the binary that replaced this process from a stale one.
+    commands::rollback::note_process_start();
     // Parsed in two steps so the node arms can see where a value came from
     // (`quic_ignore_crash_breaker_from`); errors exit as `Cli::parse` does.
     // Decided before parsing, which would reject arguments macOS adds (#6093).
@@ -2374,6 +2406,24 @@ fn freenet_main() -> anyhow::Result<()> {
         }
         Some(Command::Uninstall(cmd)) => cmd.run(),
         Some(Command::VerifyRelease(cmd)) => cmd.run(),
+        Some(Command::BuildInfo) => {
+            // Printing `TESTING_FEATURE_MARKER` here keeps its bytes referenced
+            // from `main()`, preventing LTO / `--gc-sections` / Mach-O
+            // `-dead_strip` from dropping the static marker scanned on
+            // cross-compile runners (#6748). Do not drop the `marker=` line.
+            print!(
+                "{}",
+                format_build_info_output(
+                    build_info::VERSION,
+                    build_info::GIT_COMMIT,
+                    build_info::GIT_DIRTY,
+                    build_info::BUILD_TIMESTAMP,
+                    freenet::TESTING_FEATURE,
+                    freenet::TESTING_FEATURE_MARKER,
+                )
+            );
+            Ok(())
+        }
         // Launched by the OS with an untrusted link from any website: no
         // config build (it fetches gateways), no node, no setup wizard.
         Some(Command::Open(cmd)) => cmd.run(cli.config.config_paths.config_dir.as_deref()),
@@ -3348,6 +3398,7 @@ mod tests {
             "open",
             "secrets",
             "verify-release",
+            "build-info",
         ] {
             assert!(subs.iter().any(|s| s == sub), "`{sub}` is a subcommand");
             assert!(!starts(&[sub]), "`{sub}` starts no node");
@@ -3556,6 +3607,22 @@ mod tests {
                 "commands::rollback::record_running_node(build_info::VERSION);"
             )),
             "record_running_node must be the first statement of the `network` arm (#6700)"
+        );
+    }
+
+    /// #6739: `freenet_main` records the process start time as its FIRST
+    /// statement. Recorded later, an install landing in between would be dated
+    /// before this process and its marker discarded as stale again. Line
+    /// comments are stripped first, so a commented-out call does not satisfy
+    /// this.
+    #[test]
+    fn freenet_main_records_the_process_start_first() {
+        let src = strip_line_comments(include_str!("freenet.rs"));
+        let prod = production_region(&src);
+        let body = braced_block(prod, "fn freenet_main() -> anyhow::Result<()> {");
+        assert!(
+            squeeze(body).starts_with(&squeeze("commands::rollback::note_process_start();")),
+            "note_process_start must be the first statement of freenet_main (#6739)"
         );
     }
 
@@ -5720,5 +5787,68 @@ mod tests {
                 "runtime builder must wire {expected}"
             );
         }
+    }
+
+    #[test]
+    fn build_info_subcommand_parses_and_does_not_clear_auto_update_opt_out() {
+        use clap::{CommandFactory, Parser};
+        use std::ffi::OsString;
+
+        let parser = super::Cli::command();
+        let build_info_cmd = parser
+            .get_subcommands()
+            .find(|c| c.get_name() == "build-info")
+            .expect("hidden build-info subcommand must appear in parser.get_subcommands()");
+        assert!(
+            build_info_cmd.is_hide_set(),
+            "build-info must stay hidden from everyday --help output"
+        );
+        let subcommands: Vec<String> = parser
+            .get_subcommands()
+            .flat_map(|c| std::iter::once(c.get_name()).chain(c.get_all_aliases()))
+            .map(str::to_string)
+            .collect();
+
+        let argv: Vec<OsString> = ["freenet", "build-info"]
+            .into_iter()
+            .map(OsString::from)
+            .collect();
+        assert!(
+            !super::commands::auto_update::is_node_start_without_opt_out(&argv, &subcommands),
+            "freenet build-info must not clear the auto-update opt-out record"
+        );
+
+        let cli = super::Cli::try_parse_from(["freenet", "build-info"])
+            .expect("freenet build-info must parse cleanly");
+        assert!(matches!(cli.command, Some(super::Command::BuildInfo)));
+
+        let out = super::format_build_info_output(
+            "0.2.174",
+            "abc123def456",
+            "-dirty",
+            "2026-12-09T00:00:00Z",
+            freenet::TESTING_FEATURE,
+            freenet::TESTING_FEATURE_MARKER,
+        );
+        assert!(out.lines().any(|l| l == "version=0.2.174"), "{out}");
+        assert!(
+            out.lines().any(|l| l == "git_commit=abc123def456-dirty"),
+            "{out}"
+        );
+        assert!(
+            out.lines()
+                .any(|l| l == "build_timestamp=2026-12-09T00:00:00Z"),
+            "{out}"
+        );
+        let expected_testing = format!("testing={}", cfg!(feature = "testing"));
+        assert!(
+            out.lines().any(|l| l == expected_testing),
+            "build-info output missing `{expected_testing}`:\n{out}"
+        );
+        let expected_marker = format!("marker={}", freenet::TESTING_FEATURE_MARKER);
+        assert!(
+            out.lines().any(|l| l == expected_marker),
+            "build-info output missing `{expected_marker}`:\n{out}"
+        );
     }
 }
