@@ -1510,6 +1510,26 @@ fn register_ring_metrics(meter: &opentelemetry::metrics::Meter, sources: RingSou
         })
         .build();
 
+    let _hosting_refused_growth = meter
+        .u64_observable_counter("freenet.hosting.refused_growth")
+        .with_description(
+            "Growing UPDATEs and re-PUT merges refused by the hosting disk-budget gate, \
+             by whether the contract was hosted (#4868)",
+        )
+        .with_callback(move |observer| {
+            if let Some(u) = (sources.unified_hosting)() {
+                // `refused_growth` reads each disjoint atomic once, so both
+                // series are monotonic and the subtraction cannot underflow.
+                let r = u.refused_growth;
+                observer.observe(r.hosted, &[KeyValue::new("hosted", "true")]);
+                observer.observe(
+                    r.total.saturating_sub(r.hosted),
+                    &[KeyValue::new("hosted", "false")],
+                );
+            }
+        })
+        .build();
+
     let _hosting_alt_skill = meter
         .f64_observable_gauge("freenet.hosting.alt_retrievability.skill")
         .with_description("Prequential Brier skill score of the P_alt(d) estimator")
@@ -2185,6 +2205,10 @@ mod tests {
                 evictions_by_axis: [1, 0, 0, 0, 0, 2],
                 evictions_by_tier: [3, 5, 7],
                 offer_declined_total: 2,
+                refused_growth: crate::ring::RefusedGrowthCounts {
+                    total: 11,
+                    hosted: 4,
+                },
                 alt_retrievability_samples: 30,
                 alt_retrievability_skill: Some(0.15),
             })
@@ -3200,6 +3224,7 @@ mod tests {
             "freenet.hosting.evictions",
             "freenet.hosting.evictions_by_tier",
             "freenet.hosting.offer_declined",
+            "freenet.hosting.refused_growth",
             "freenet.hosting.alt_retrievability.skill",
             "freenet.hosting.alt_retrievability.samples",
             "freenet.connect.gateway_failures",
@@ -3289,6 +3314,32 @@ mod tests {
                 Some(7),
                 "local_subscribed tier counter must match evictions_by_tier[2]"
             );
+
+            // #4868: refused growth split by `hosted`, from a fixture of 11
+            // refusals of which 4 hosted.
+            // The wildcard skips the instrument kinds this counter is not.
+            #[allow(clippy::wildcard_enum_match_arm)]
+            let refused: std::collections::BTreeMap<String, u64> = exported
+                .iter()
+                .flat_map(|rm| rm.scope_metrics())
+                .flat_map(|sm| sm.metrics())
+                .filter(|m| m.name() == "freenet.hosting.refused_growth")
+                .flat_map(|m| match m.data() {
+                    AggregatedMetrics::U64(MetricData::Sum(s)) => s
+                        .data_points()
+                        .filter_map(|p| {
+                            let hosted = p
+                                .attributes()
+                                .find(|kv| kv.key.as_str() == "hosted")
+                                .map(|kv| kv.value.as_str().into_owned())?;
+                            Some((hosted, p.value()))
+                        })
+                        .collect::<Vec<_>>(),
+                    _ => Vec::new(),
+                })
+                .collect();
+            assert_eq!(refused.get("true").copied(), Some(4), "hosted refusals");
+            assert_eq!(refused.get("false").copied(), Some(7), "unhosted refusals");
         }
 
         // ...and by attribute, since a collector-side dashboard filters on

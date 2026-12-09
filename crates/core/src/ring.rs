@@ -154,6 +154,7 @@ pub(crate) use hosting::MIN_DEFAULT_HOSTING_BUDGET_BYTES;
 #[cfg(test)]
 pub(crate) use hosting::PROVISIONAL_RETRY_INTERVAL;
 pub(crate) use hosting::ReceivingUpdatesSource;
+pub(crate) use hosting::RefusedGrowthCounts;
 pub(crate) use hosting::StateHashToken;
 /// Single source of truth for the default hosted-contract-state budget.
 pub(crate) use hosting::default_hosting_budget_bytes;
@@ -2231,6 +2232,9 @@ impl Ring {
             snapshot.hosting_evictions_tier1_total = Some(hosting.evictions_tier1_total);
             snapshot.hosting_evictions_tier2_total = Some(hosting.evictions_tier2_total);
             snapshot.hosting_offer_declined_total = Some(ring.hosting_offer_declined_total());
+            let refused_growth = ring.hosting_manager.refused_growth_counts();
+            snapshot.hosting_refused_growth_total = Some(refused_growth.total);
+            snapshot.hosting_refused_growth_hosted_total = Some(refused_growth.hosted);
             snapshot.hosting_tier0_contract_count = Some(tier0_contract_count);
             {
                 let clean = |v: f64| if v.is_finite() && v >= 0.0 { v } else { 0.0 };
@@ -2929,6 +2933,9 @@ impl Ring {
                 upstream_computed_vs_stored_divergences =
                     ?snapshot.upstream_computed_vs_stored_divergences,
                 hosting_offer_declined_total = hosting_obs.offer_declined_total,
+                hosting_refused_growth_total = ?snapshot.hosting_refused_growth_total,
+                hosting_refused_growth_hosted_total =
+                    ?snapshot.hosting_refused_growth_hosted_total,
                 hosting_eviction_observations_total = eviction_observations_total,
                 hosting_forwarded_get_not_hosted_found = forwarded_get_not_hosted_found,
                 hosting_forwarded_get_not_hosted_total = forwarded_get_not_hosted_total,
@@ -4305,6 +4312,24 @@ impl Ring {
         self.hosting_manager.offer_declined_total()
     }
 
+    /// The OTel unified-hosting snapshot (`network_status::otel_unified_hosting`),
+    /// built here so the provider closure in `p2p_impl.rs` has no field
+    /// mapping of its own for a test to miss.
+    pub(crate) fn otel_unified_hosting_snapshot(
+        &self,
+    ) -> crate::node::network_status::OtelUnifiedHostingSnapshot {
+        let diag = self.unified_hosting_diagnostics();
+        crate::node::network_status::OtelUnifiedHostingSnapshot {
+            shadow_prices: diag.shadow_prices,
+            evictions_by_axis: diag.evictions_by_axis,
+            evictions_by_tier: diag.evictions_by_tier,
+            offer_declined_total: self.hosting_offer_declined_total(),
+            refused_growth: self.hosting_manager.refused_growth_counts(),
+            alt_retrievability_samples: diag.alt_retrievability_samples,
+            alt_retrievability_skill: diag.alt_retrievability_skill,
+        }
+    }
+
     /// Test/sim helper: override the target Tier-0 count bound on this node's
     /// hosting manager.
     pub(crate) fn configure_tier0_count_cap_for_test(&self, cap: u64, hold_existing: bool) {
@@ -5299,6 +5324,10 @@ impl Ring {
     /// stall). Only genuine growth is subjected to the aggregate bound. Use this
     /// at UPDATE / re-PUT-merge chokepoints; PUT of a NEW contract keeps the hard
     /// [`Self::admit_state_write`] gate.
+    ///
+    /// Not read-only: a refusal is counted in `hosting_refused_growth_total`
+    /// and, for a hosted contract, `hosting_refused_growth_hosted_total`
+    /// (#4868, see `HostingManager::admit_state_update`).
     pub(crate) fn admit_state_update(
         &self,
         contract: &ContractKey,
@@ -13821,6 +13850,9 @@ mod hosting_stats_mirror_source_tests {
             "let (hosting, tier0_contract_count, hosting_diag) = ring.hosting_manager.hosting_telemetry_snapshot();",
             "let clean = |v: f64| if v.is_finite() && v >= 0.0 { v } else { 0.0 };",
             "snapshot.hosting_offer_declined_total = Some(ring.hosting_offer_declined_total());",
+            "let refused_growth = ring.hosting_manager.refused_growth_counts();",
+            "snapshot.hosting_refused_growth_total = Some(refused_growth.total);",
+            "snapshot.hosting_refused_growth_hosted_total = Some(refused_growth.hosted);",
             "snapshot.hosting_tier0_contract_count = Some(tier0_contract_count);",
             "snapshot.hosting_shadow_price_disk = Some(clean( hosting_diag.shadow_prices[hosting::ResourceAxis::DiskBytes.index()], ));",
             "snapshot.hosting_shadow_price_mem = Some(clean( hosting_diag.shadow_prices[hosting::ResourceAxis::ResidentMemBytes.index()], ));",

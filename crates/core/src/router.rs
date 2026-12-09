@@ -1560,6 +1560,19 @@ pub(crate) struct RouterSnapshotInfo {
     pub hosting_shadow_price_msgs: Option<f64>,
     #[serde(default)]
     pub hosting_shadow_price_tier0_count: Option<f64>,
+    /// Cumulative growing UPDATEs and re-PUT merges refused by the
+    /// disk-budget gate (#4868), hosted or not, repeats included. A refused
+    /// relayed UPDATE is dropped and its full-state heal goes through the
+    /// same gate, so a count that keeps rising on a node means copies there
+    /// can be served stale. Appended last with `serde(default)`: the event
+    /// log is bincode, so field order is wire order.
+    #[serde(default)]
+    pub hosting_refused_growth_total: Option<u64>,
+    /// The subset of `hosting_refused_growth_total` whose contract was in the
+    /// hosting cache when refused (#4868): copies this node serves. Counts
+    /// attempts, so one stuck copy adds one per heal attempt. Appended last.
+    #[serde(default)]
+    pub hosting_refused_growth_hosted_total: Option<u64>,
 }
 
 /// Plain-data lognormality check for one hierarchical log stage (#4485).
@@ -4492,6 +4505,8 @@ impl Router {
             hosting_shadow_price_bw: None,
             hosting_shadow_price_msgs: None,
             hosting_shadow_price_tier0_count: None,
+            hosting_refused_growth_total: None,
+            hosting_refused_growth_hosted_total: None,
         }
     }
 
