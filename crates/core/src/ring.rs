@@ -4271,6 +4271,13 @@ impl Ring {
         self.hosting_manager.subscribe_unadmitted_totals()
     }
 
+    /// The eviction ranking's subscription counts for `key`, as
+    /// `(local, downstream)`.
+    #[cfg(test)]
+    pub(crate) fn local_and_downstream_counts(&self, key: &ContractKey) -> (usize, usize) {
+        self.hosting_manager.local_and_downstream_counts(key)
+    }
+
     /// Whether this node is hosting this contract (has it in cache).
     #[inline]
     pub fn is_hosting_contract(&self, key: &ContractKey) -> bool {
