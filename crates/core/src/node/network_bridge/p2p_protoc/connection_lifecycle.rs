@@ -175,11 +175,12 @@ impl P2pConnManager {
         identity::release(&self.connections, &mut self.addr_by_pub_key, addr, key)
     }
 
-    /// Whether an open connection other than `exclude` is bound to `key` and
-    /// in the ring.
+    /// Whether an open promoted connection other than `exclude` is bound to
+    /// `key` and holds its ring slot under `key`.
     fn key_in_ring(&self, key: &TransportPublicKey, exclude: Option<SocketAddr>) -> bool {
         self.connections.iter().any(|(addr, entry)| {
             Some(*addr) != exclude
+                && entry.promoted
                 && entry.pub_key() == Some(key)
                 && self.ring_key_at(*addr).as_ref() == Some(key)
         })
@@ -952,7 +953,7 @@ impl P2pConnManager {
                 );
                 self.count_refused_promotion(peer_addr);
                 if replace.became_unready {
-                    self.handle_broadcast_ready_state(false).await;
+                    self.flush_deferred_ready_state(Some(false)).await;
                 }
                 return Promotion::Refused;
             }
@@ -1055,8 +1056,8 @@ impl P2pConnManager {
             // `false` + `true` flap when a ghost replacement crossed the
             // threshold down and right back up (#6686).
             match (replace.became_unready, just_became_ready) {
-                (false, true) => self.handle_broadcast_ready_state(true).await,
-                (true, false) => self.handle_broadcast_ready_state(false).await,
+                (false, true) => self.flush_deferred_ready_state(Some(true)).await,
+                (true, false) => self.flush_deferred_ready_state(Some(false)).await,
                 (true, true) | (false, false) => {}
             }
             return promotion;
@@ -3334,12 +3335,16 @@ impl P2pConnManager {
         // holds its key releases the reservation the connect op made for it,
         // which would otherwise wait for its expiry. One left out of the ring
         // for another reason (a transient connection) keeps its reservation.
-        if held_back
-            && !promote_to_ring
-            && !connection_manager.is_in_ring(peer_addr)
-            && connection_manager.has_connection_or_pending(peer_addr)
-        {
-            connection_manager.prune_in_transit_connection(peer_addr);
+        if held_back && !promote_to_ring && !self.is_in_ring_for_this_conn(peer_addr) {
+            if !connection_manager.is_in_ring(peer_addr)
+                && connection_manager.has_connection_or_pending(peer_addr)
+            {
+                connection_manager.prune_in_transit_connection(peer_addr);
+            } else if connection_manager.is_in_ring(peer_addr)
+                && !has_in_flight_dial(state, &peer_addr)
+            {
+                connection_manager.release_pending_reservation(peer_addr);
+            }
         }
 
         if newly_inserted {

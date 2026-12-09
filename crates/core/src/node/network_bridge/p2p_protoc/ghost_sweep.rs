@@ -328,12 +328,12 @@ impl P2pConnManager {
         let cm = &self.bridge.op_manager.ring.connection_manager;
         if let Some(bound) = self.addr_by_pub_key.get(key).copied() {
             // Blocks unless the peer holds its slot at `bound` under this
-            // key: the transport there carries the key and the ring entry
-            // there is recorded under it.
+            // key: the transport there is promoted and carries the key, and
+            // the ring entry there is recorded under it.
             let holds_slot_there = self
                 .connections
                 .get(&bound)
-                .is_some_and(|conn| conn.pub_key() == Some(key))
+                .is_some_and(|conn| conn.promoted && conn.pub_key() == Some(key))
                 && self.ring_key_at(bound).as_ref() == Some(key);
             if !holds_slot_there {
                 return Some(GhostBlocker::KeyBound);

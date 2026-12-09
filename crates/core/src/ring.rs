@@ -6296,9 +6296,10 @@ impl Ring {
     /// Clean up an unpromoted transport at `addr` when a pre-existing ghost
     /// occupies `addr` in `connections_by_location` (#6686). Releases only the
     /// transport's own address-keyed state (dashboard/per-peer stats, transient
-    /// slot, close silence record, tracked transactions) without touching the
-    /// ring entry, so `ghost_sweep` or `replace_ring_entry_at` handles the
-    /// ghost under its real key with all `GhostBlocker` checks intact.
+    /// slot, readiness mark, close silence record, tracked transactions)
+    /// without touching the ring entry, so `ghost_sweep` or
+    /// `replace_ring_entry_at` handles the ghost under its real key with all
+    /// `GhostBlocker` checks intact.
     pub(crate) fn prune_unpromoted_transport(
         &self,
         addr: SocketAddr,
@@ -6306,6 +6307,7 @@ impl Ring {
     ) -> PruneConnectionResult {
         crate::node::network_status::record_peer_disconnected(addr);
         self.connection_manager.drop_transient(addr);
+        self.connection_manager.mark_peer_not_ready(addr);
         self.connection_manager
             .record_close(addr, reason.is_peer_silence());
         let orphaned_transactions = self.live_tx_tracker.prune_transactions_from_peer(addr);

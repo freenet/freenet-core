@@ -55,7 +55,8 @@ pub(crate) struct TransientEntry {
     /// (`ConnectionManager::hold_transient`). Such an entry is exempt from
     /// age expiry: it is given back only when the connection is promoted
     /// (`drop_transient`, `add_connection`) or closed
-    /// (`Ring::prune_connection`, which every teardown path calls). Its life
+    /// (`Ring::prune_connection` or `Ring::prune_unpromoted_transport`, one of
+    /// which every teardown path calls). Its life
     /// is bounded ONLY by its connection closing, through the zombie sweep or
     /// the transport idle timeout; nothing guarantees that a connection held
     /// open indefinitely is ever closed, which is the known gap in #5922 (no
@@ -3760,6 +3761,35 @@ impl ConnectionManager {
                     }
                     if prev_list.is_empty() {
                         cbl.remove(&prev_loc);
+                    }
+                }
+            }
+            // Fallback when `location_for_peer` was missing or pointed to a
+            // stale bucket (mirrors `prune_connection` below, #6686 item 9):
+            // an established entry may still exist in `connections_by_location`.
+            // Extract it so a same-address relocation is treated as net-zero at
+            // `max_connections` instead of being rejected, and never inserts a
+            // duplicate `SocketAddr` below the cap.
+            if removed_established.is_none() {
+                let existing = cbl.iter().find_map(|(bucket_loc, conns)| {
+                    conns
+                        .iter()
+                        .position(|c| c.location.socket_addr() == Some(addr))
+                        .map(|pos| (*bucket_loc, pos))
+                });
+                if let Some((found_loc, pos)) = existing {
+                    tracing::warn!(
+                        addr = %addr,
+                        found_location = %found_loc,
+                        new_location = %loc,
+                        "add_connection: relocating an established connection with missing or stale location mapping"
+                    );
+                    if let Some(bucket) = cbl.get_mut(&found_loc) {
+                        let prev_conn = bucket.swap_remove(pos);
+                        removed_established = Some((found_loc, prev_conn));
+                        if bucket.is_empty() {
+                            cbl.remove(&found_loc);
+                        }
                     }
                 }
             }
