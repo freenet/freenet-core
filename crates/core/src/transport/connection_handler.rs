@@ -10987,27 +10987,33 @@ pub mod mock_transport {
                 gw_pub: &TransportPublicKey,
                 gw_addr: SocketAddr,
             ) -> ([u8; 16], [u8; 16]) {
-                try_intro(remote, gw_pub, gw_addr, WAIT)
+                let (intro, joiner_key) = join_intro(gw_pub);
+                remote.send(gw_addr, &intro);
+                let gw_key = await_ack(remote, joiner_key, WAIT)
                     .await
-                    .expect("the gateway answers the intro")
+                    .expect("the gateway answers the intro");
+                (gw_key, joiner_key)
             }
 
-            /// As `send_intro`, but `None` if the gateway sends no success ack
-            /// within `within` (wall-clock): a gateway with a handshake already
-            /// pending for the address ignores the intro.
-            async fn try_intro(
-                remote: &mut ScriptedRemote,
-                gw_pub: &TransportPublicKey,
-                gw_addr: SocketAddr,
-                within: Duration,
-            ) -> Option<([u8; 16], [u8; 16])> {
+            /// A join intro to the gateway and the joiner key it carries.
+            fn join_intro(gw_pub: &TransportPublicKey) -> (Vec<u8>, [u8; 16]) {
                 let mut joiner_key = [0u8; 16];
                 GlobalRng::fill_bytes(&mut joiner_key);
                 let mut payload = PROTOC_VERSION.to_vec();
                 payload.extend_from_slice(&joiner_key);
                 let intro = PacketData::<_, MAX_PACKET_SIZE>::encrypt_with_pubkey(&payload, gw_pub);
-                remote.send(gw_addr, intro.data());
-                let gw_key = tokio::time::timeout(within, async {
+                (intro.data().to_vec(), joiner_key)
+            }
+
+            /// The gateway's inbound key from its success ack to the intro
+            /// carrying `joiner_key`, or `None` if none arrives within `within`
+            /// (wall-clock).
+            async fn await_ack(
+                remote: &mut ScriptedRemote,
+                joiner_key: [u8; 16],
+                within: Duration,
+            ) -> Option<[u8; 16]> {
+                tokio::time::timeout(within, async {
                     loop {
                         if let Some(msg) = open(remote.recv().await, joiner_key) {
                             let (key, _, _) = ack_ok_parts(&msg.payload)
@@ -11017,8 +11023,7 @@ pub mod mock_transport {
                     }
                 })
                 .await
-                .ok()?;
-                Some((gw_key, joiner_key))
+                .ok()
             }
 
             fn junk_packet() -> Vec<u8> {
@@ -11092,12 +11097,16 @@ pub mod mock_transport {
                 vt.advance(Duration::from_secs(2));
                 // The gateway's handshake task sees its deadline only when it
                 // is next polled, so an intro can still find it pending and be
-                // ignored as a duplicate. Resend until one is answered; a
+                // ignored as a duplicate. Resend it until it is answered; a
                 // handshake still waiting (a deadline that strays had
                 // extended) answers none of them.
+                // The same intro each time, so an ack that arrives after its
+                // try still carries the key the next try waits for.
+                let (intro, new_joiner_key) = join_intro(&gw_pub);
                 let mut answered = false;
                 for _ in 0..50 {
-                    if try_intro(&mut remote, &gw_pub, gw_addr, Duration::from_millis(100))
+                    remote.send(gw_addr, &intro);
+                    if await_ack(&mut remote, new_joiner_key, Duration::from_millis(100))
                         .await
                         .is_some()
                     {
@@ -11128,7 +11137,10 @@ pub mod mock_transport {
             }
 
             /// Stray packets, then a valid ack at 4 s of virtual time: the
-            /// handshake completes. Catches a deadline shortened below 5 s.
+            /// handshake completes. Catches a deadline shortened to 4 s or less:
+            /// one more stray at 4 s must be counted, and after counting it the
+            /// wait loops straight back to its deadline in the same poll, so a
+            /// deadline already passed ends the handshake before the ack.
             #[tokio::test]
             async fn gateway_ack_wait_completes_before_the_deadline() -> anyhow::Result<()> {
                 let vt = VirtualTime::new();
@@ -11142,6 +11154,8 @@ pub mod mock_transport {
                     wait_for_drops(remote.addr, i + 1).await;
                 }
                 vt.advance(Duration::from_secs(4));
+                remote.send(gw_addr, &junk_packet());
+                wait_for_drops(remote.addr, 4).await;
                 let ack = SymmetricMessage::ack_ok(&cipher(gw_key), joiner_key, gw_addr)?;
                 remote.send(gw_addr, ack.data());
                 let conn = tokio::time::timeout(WAIT, gw_conns.recv())
