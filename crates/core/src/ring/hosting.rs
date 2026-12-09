@@ -1156,6 +1156,11 @@ pub(crate) struct HostingManager {
     /// itself when free disk is short.
     write_admission_budget_bytes: AtomicU64,
 
+    /// Growing UPDATEs (or re-PUT merges) to an existing contract refused by
+    /// [`Self::admit_state_update`] (#4868). Counted by the gate itself, on
+    /// every refusal.
+    refused_growth_total: AtomicU64,
+
     /// Target hard ceiling on unsubscribed (Tier 0) hosted contracts
     /// ([`DEFAULT_MAX_TIER0_HOSTED_CONTRACTS`] = 8,192 in production).
     /// Stored separately from `hosting_cache.tier0_count_cap` so an over-bound
@@ -1252,6 +1257,7 @@ impl HostingManager {
             max_hosting_disk_bytes: AtomicU64::new(DEFAULT_MAX_HOSTING_DISK_BYTES),
             disk_budget_bytes: AtomicU64::new(u64::MAX),
             write_admission_budget_bytes: AtomicU64::new(u64::MAX),
+            refused_growth_total: AtomicU64::new(0),
             tier0_count_cap: AtomicU64::new(DEFAULT_MAX_TIER0_HOSTED_CONTRACTS),
             startup_hold_target: AtomicU64::new(NO_STARTUP_HOLD),
             startup_grace_until: parking_lot::Mutex::new(None),
@@ -1822,6 +1828,12 @@ impl HostingManager {
         self.observations.lock().offer_declined_total()
     }
 
+    /// Monotonic count of growing UPDATEs refused by the disk-budget gate
+    /// (#4868). See [`Self::admit_state_update`].
+    pub(crate) fn refused_growth_total(&self) -> u64 {
+        self.refused_growth_total.load(Ordering::Relaxed)
+    }
+
     /// Pre-write admission gate for a state write (#4683, live since #4702): reject the write
     /// if replacing `key`'s tracked state size with `new_size` would push
     /// aggregate on-disk usage past the write admission budget (the disk
@@ -1858,20 +1870,46 @@ impl HostingManager {
     /// would stall CRDT convergence without freeing any bytes. Only genuine
     /// growth is subjected to the aggregate bound. No-op admit when the tracker
     /// is absent or unseeded, same as [`Self::admit_state_write`].
+    ///
+    /// A refusal is not the end of it (#4868). The refused contract keeps its
+    /// old state, so it can no longer converge, and nothing else would make
+    /// room: eviction holds state at its budget and only sheds when the
+    /// hosting cache is over it, and a refused write never reaches
+    /// `commit_state_write`, so the cache never sees the growth. With free
+    /// disk under [`SHRINK_PACE_MIN_FREE_DISK_BYTES`] the gate is the budget
+    /// itself, so every growth on a full node was refused, and so was the
+    /// full-state heal that goes through the same gate, while the node kept
+    /// serving the stale copy. So a refusal charges the refused size to the
+    /// contract's hosting-cache entry (raise only, see
+    /// [`HostingCache::raise_entry_size`]). The next sweep then sees the
+    /// cache over its budget and the unified solver picks what to shed: a
+    /// lower-value copy, after whose deletion the next UPDATE or heal fits,
+    /// or this copy itself if it ranks lowest, so a copy that cannot be
+    /// updated stops being served. The write itself is still refused here,
+    /// and nothing retries it inline: evicted bytes stay on the tracker
+    /// until their deletion runs.
     pub(crate) fn admit_state_update(
         &self,
         key: &ContractKey,
         new_size: u64,
     ) -> Result<(), DiskBudgetExceeded> {
-        let guard = self.disk_tracker.read();
-        let Some(tracker) = guard.as_ref() else {
-            return Ok(());
+        let verdict = {
+            let guard = self.disk_tracker.read();
+            let Some(tracker) = guard.as_ref() else {
+                return Ok(());
+            };
+            if !tracker.is_seeded() {
+                return Ok(());
+            }
+            let budget = self.write_admission_budget_bytes.load(Ordering::Relaxed);
+            tracker.admit_state_update(key, new_size, budget)
         };
-        if !tracker.is_seeded() {
-            return Ok(());
+        // The tracker lock is released before the cache lock is taken.
+        if verdict.is_err() {
+            self.refused_growth_total.fetch_add(1, Ordering::Relaxed);
+            self.hosting_cache.write().raise_entry_size(key, new_size);
         }
-        let budget = self.write_admission_budget_bytes.load(Ordering::Relaxed);
-        tracker.admit_state_update(key, new_size, budget)
+        verdict
     }
 
     /// Pre-write admission gate for a newly-stored (deduped) WASM code blob
@@ -12510,6 +12548,128 @@ mod shrink_pacing_tests {
         assert!(manager.admit_wasm_write(MIB).is_err(), "nor code admission");
         manager.sweep_expired_hosting();
         assert!(held_bytes(&manager) <= installed);
+    }
+
+    /// A node full to its disk budget with free disk under
+    /// [`SHRINK_PACE_MIN_FREE_DISK_BYTES`], where the write gate is the budget
+    /// itself. 102 contracts of 10 MiB (1020 MiB) against a 1022 MiB budget:
+    /// any growth of 16 MiB is refused. Returns the manager and the free-disk
+    /// reading to recompute with.
+    async fn full_node_short_of_disk(dir: &tempfile::TempDir) -> (HostingManager, u64) {
+        let manager = restored_node(dir, 102, GIB).await;
+        manager.seed_disk_tracker_for_test(
+            manager
+                .hosting_contract_keys()
+                .into_iter()
+                .map(|k| (k, CONTRACT_BYTES)),
+        );
+        let free = SHRINK_PACE_MIN_FREE_DISK_BYTES - 1;
+        manager
+            .recompute_effective_budget(free)
+            .expect("seeded tracker");
+        (manager, free)
+    }
+
+    /// Sweep, then do what production does for every evicted contract:
+    /// delete its state, so the disk tracker stops counting it.
+    fn sweep_and_reclaim(manager: &HostingManager) -> Vec<ContractKey> {
+        let before: std::collections::HashSet<ContractKey> =
+            manager.hosting_contract_keys().into_iter().collect();
+        manager.sweep_expired_hosting();
+        let after: std::collections::HashSet<ContractKey> =
+            manager.hosting_contract_keys().into_iter().collect();
+        let gone: Vec<ContractKey> = before.difference(&after).copied().collect();
+        for k in &gone {
+            manager.record_state_removed(k);
+        }
+        gone
+    }
+
+    /// #4868: on a node short of free disk, a growing UPDATE to a subscribed
+    /// contract was refused, and so was the full-state heal (same gate), and
+    /// nothing ever made room, because the refused size never reached the
+    /// hosting cache and the sweep found the cache within its budget. The
+    /// node kept serving a copy it could not update. A refusal now charges
+    /// the refused size to the entry, so the next sweep sheds lower-value
+    /// copies, and once their state is deleted the growth fits.
+    #[tokio::test]
+    async fn a_refused_growth_makes_room_on_a_node_short_of_disk() {
+        let dir = crate::util::tests::get_temp_dir();
+        let (manager, free) = full_node_short_of_disk(&dir).await;
+        let mine = key(0);
+        manager.add_client_subscription(mine.id(), crate::client_events::ClientId::next());
+        let grown = CONTRACT_BYTES + 16 * MIB;
+
+        assert!(
+            manager.admit_state_update(&mine, grown).is_err(),
+            "growth past a budget with no headroom is refused"
+        );
+        assert_eq!(manager.refused_growth_total(), 1);
+        assert_eq!(
+            manager.hosting_contract_size(&mine),
+            grown,
+            "the refused size is charged to the hosted entry"
+        );
+        // The full-state heal carries at least the grown size: refused too.
+        assert!(manager.admit_state_update(&mine, grown).is_err());
+        assert_eq!(manager.refused_growth_total(), 2);
+
+        let gone = sweep_and_reclaim(&manager);
+        assert!(
+            !gone.is_empty(),
+            "the sweep must make room for the refused growth"
+        );
+        assert!(
+            manager.is_hosting_contract(&mine),
+            "a subscribed contract is kept; unsubscribed copies are shed for it"
+        );
+        // Deleting the shed copies frees their disk.
+        manager.recompute_effective_budget(free + gone.len() as u64 * CONTRACT_BYTES);
+        assert!(
+            manager.admit_state_update(&mine, grown).is_ok(),
+            "after the shed copies are deleted, the growth (or the heal) fits"
+        );
+    }
+
+    /// The other outcome #4868 allows: an unsubscribed copy whose growth is
+    /// refused must not stay hosted AND un-updatable. Either the sweep sheds
+    /// it (so it stops being served) or it makes room for it.
+    #[tokio::test]
+    async fn a_refused_growth_of_an_unsubscribed_copy_never_leaves_it_stale() {
+        let dir = crate::util::tests::get_temp_dir();
+        let (manager, free) = full_node_short_of_disk(&dir).await;
+        // The oldest copy, the lowest-ranked one.
+        let copy = key(101);
+        let grown = CONTRACT_BYTES + 16 * MIB;
+        assert!(manager.admit_state_update(&copy, grown).is_err());
+
+        let gone = sweep_and_reclaim(&manager);
+        manager.recompute_effective_budget(free + gone.len() as u64 * CONTRACT_BYTES);
+        assert!(
+            !manager.is_hosting_contract(&copy) || manager.admit_state_update(&copy, grown).is_ok(),
+            "a copy whose growth was refused is either shed or able to take it"
+        );
+    }
+
+    /// A refusal for a contract this node does not host changes no hosting
+    /// state (there is no entry to charge), but is still counted; a
+    /// shrinking or size-holding UPDATE is never refused and charges nothing.
+    #[tokio::test]
+    async fn a_refusal_for_an_unhosted_contract_only_counts() {
+        let dir = crate::util::tests::get_temp_dir();
+        let (manager, _) = full_node_short_of_disk(&dir).await;
+        let before = held_bytes(&manager);
+        let stranger = key(50_000);
+        assert!(manager.admit_state_update(&stranger, 32 * MIB).is_err());
+        assert_eq!(manager.refused_growth_total(), 1);
+        assert!(!manager.is_hosting_contract(&stranger));
+        assert_eq!(held_bytes(&manager), before);
+
+        let hosted = key(1);
+        assert!(manager.admit_state_update(&hosted, CONTRACT_BYTES).is_ok());
+        assert!(manager.admit_state_update(&hosted, MIB).is_ok());
+        assert_eq!(manager.refused_growth_total(), 1, "admits are not counted");
+        assert_eq!(manager.hosting_contract_size(&hosted), CONTRACT_BYTES);
     }
 
     /// A budget that drops because free disk shrank (the percentage binds, not

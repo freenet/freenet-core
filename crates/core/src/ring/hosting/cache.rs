@@ -1650,6 +1650,23 @@ impl<T: TimeSource> HostingCache<T> {
         }
     }
 
+    /// Charge a hosted contract for a growth the disk gate refused (#4868), so
+    /// the next sweep makes room for it or sheds it. Raises the entry's size
+    /// to `size_bytes` and never lowers it: the size describes a state this
+    /// node was asked to hold, and a smaller refused write must not undo a
+    /// larger one. A no-op for a contract that is not hosted. The next
+    /// successful write sets the real size through
+    /// [`Self::refresh_entry_size`].
+    pub fn raise_entry_size(&mut self, key: &ContractKey, size_bytes: u64) {
+        let current = match self.contracts.get(key) {
+            Some(existing) => existing.size_bytes,
+            None => return,
+        };
+        if size_bytes > current {
+            self.refresh_entry_size(key, size_bytes);
+        }
+    }
+
     /// Check if a contract is hosted.
     pub fn contains(&self, key: &ContractKey) -> bool {
         self.contracts.contains_key(key)
@@ -2414,6 +2431,36 @@ mod tests {
             !admissions.iter().any(|l| l.contains("key_prefix=02020202")),
             "a declined offer logs no admission: {captured:?}"
         );
+    }
+
+    /// `raise_entry_size` (#4868) only ever raises: a smaller refused write
+    /// must not undo a larger one, and an unhosted key is left alone.
+    #[test]
+    fn raise_entry_size_only_raises_and_ignores_unhosted_keys() {
+        let (mut cache, _) = make_cache(10_000);
+        let k1 = make_key(1);
+        cache.record_access(k1, 400, AccessType::Put, 1, |_| (0, 0));
+
+        cache.raise_entry_size(&k1, 900);
+        assert_eq!(cache.current_bytes(), 900);
+        cache.raise_entry_size(&k1, 600);
+        assert_eq!(
+            cache.current_bytes(),
+            900,
+            "a smaller size does not lower it"
+        );
+
+        cache.raise_entry_size(&make_key(2), 5_000);
+        assert_eq!(
+            cache.current_bytes(),
+            900,
+            "an unhosted key charges nothing"
+        );
+        assert!(!cache.contains(&make_key(2)));
+
+        // The next successful write sets the real size, lower included.
+        cache.refresh_entry_size(&k1, 500);
+        assert_eq!(cache.current_bytes(), 500);
     }
 
     #[test]

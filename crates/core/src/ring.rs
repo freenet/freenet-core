@@ -2231,6 +2231,8 @@ impl Ring {
             snapshot.hosting_evictions_tier1_total = Some(hosting.evictions_tier1_total);
             snapshot.hosting_evictions_tier2_total = Some(hosting.evictions_tier2_total);
             snapshot.hosting_offer_declined_total = Some(ring.hosting_offer_declined_total());
+            snapshot.hosting_refused_growth_total =
+                Some(ring.hosting_manager.refused_growth_total());
             snapshot.hosting_tier0_contract_count = Some(tier0_contract_count);
             {
                 let clean = |v: f64| if v.is_finite() && v >= 0.0 { v } else { 0.0 };
@@ -2929,6 +2931,7 @@ impl Ring {
                 upstream_computed_vs_stored_divergences =
                     ?snapshot.upstream_computed_vs_stored_divergences,
                 hosting_offer_declined_total = hosting_obs.offer_declined_total,
+                hosting_refused_growth_total = ring.hosting_manager.refused_growth_total(),
                 hosting_eviction_observations_total = eviction_observations_total,
                 hosting_forwarded_get_not_hosted_found = forwarded_get_not_hosted_found,
                 hosting_forwarded_get_not_hosted_total = forwarded_get_not_hosted_total,
@@ -13759,6 +13762,7 @@ mod hosting_stats_mirror_source_tests {
             "let (hosting, tier0_contract_count, hosting_diag) = ring.hosting_manager.hosting_telemetry_snapshot();",
             "let clean = |v: f64| if v.is_finite() && v >= 0.0 { v } else { 0.0 };",
             "snapshot.hosting_offer_declined_total = Some(ring.hosting_offer_declined_total());",
+            "snapshot.hosting_refused_growth_total = Some(ring.hosting_manager.refused_growth_total());",
             "snapshot.hosting_tier0_contract_count = Some(tier0_contract_count);",
             "snapshot.hosting_shadow_price_disk = Some(clean( hosting_diag.shadow_prices[hosting::ResourceAxis::DiskBytes.index()], ));",
             "snapshot.hosting_shadow_price_mem = Some(clean( hosting_diag.shadow_prices[hosting::ResourceAxis::ResidentMemBytes.index()], ));",
