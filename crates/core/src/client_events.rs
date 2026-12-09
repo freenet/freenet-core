@@ -2267,7 +2267,7 @@ async fn process_open_request(
                 tracing::debug!(
                     client_id = %client_id,
                     request_id = %request_id,
-                    query = ?query,
+                    query = ?crate::util::bounded_debug::NodeQuerySummary(&query),
                     "Received node query from client"
                 );
 

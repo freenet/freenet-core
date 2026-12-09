@@ -2622,7 +2622,7 @@ impl P2pConnManager {
                                                     tracing::error!(
                                                         tx = %tx,
                                                         peer_addr = %connected_addr,
-                                                        error = ?e,
+                                                        error = %e,
                                                         phase = "error",
                                                         "Failed to reschedule message after connection established"
                                                     );

@@ -2987,7 +2987,10 @@ async fn process_client_request(
     // The request is still forwarded so older stdlib clients receive no
     // unexpected error (client_events.rs treats Authenticate as a no-op).
 
-    tracing::debug!(req = %req, "received client request");
+    tracing::debug!(
+        req = %crate::util::bounded_debug::ClientRequestSummary(&req),
+        "received client request"
+    );
     request_sender
         .send(ClientConnection::Request {
             client_id,

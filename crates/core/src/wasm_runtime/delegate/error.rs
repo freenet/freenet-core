@@ -22,12 +22,10 @@ pub enum DelegateExecError {
 impl std::fmt::Debug for DelegateExecError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::DelegateError(err) => {
-                let msg = err.to_string();
-                f.debug_tuple("DelegateError")
-                    .field(&crate::util::bounded_debug::StrPreview(&msg))
-                    .finish()
-            }
+            Self::DelegateError(err) => f
+                .debug_tuple("DelegateError")
+                .field(&crate::util::bounded_debug::DisplayPreview(err))
+                .finish(),
             Self::UnauthorizedSecretAccess { secret, delegate } => f
                 .debug_struct("UnauthorizedSecretAccess")
                 .field("secret", &format_args!("{secret}"))

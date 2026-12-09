@@ -1267,9 +1267,13 @@ impl std::fmt::Debug for NodeEvent {
                 .field("origin", origin)
                 .field("transport", transport)
                 .finish(),
-            Self::Disconnect { cause } => {
-                f.debug_struct("Disconnect").field("cause", cause).finish()
-            }
+            Self::Disconnect { cause } => f
+                .debug_struct("Disconnect")
+                .field(
+                    "cause",
+                    &cause.as_deref().map(crate::util::bounded_debug::StrPreview),
+                )
+                .finish(),
             Self::QueryConnections { callback } => f
                 .debug_struct("QueryConnections")
                 .field("callback", callback)
@@ -1363,7 +1367,7 @@ pub struct SubscriptionInfo {
     pub last_update: Option<std::time::SystemTime>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct NetworkDebugInfo {
     /// Application-level subscriptions (WebSocket clients subscribed to contracts)
     pub application_subscriptions: Vec<SubscriptionInfo>,
@@ -1371,6 +1375,28 @@ pub struct NetworkDebugInfo {
     #[allow(dead_code)] // Used for debugging purposes, not exposed via stdlib API yet
     pub network_subscriptions: Vec<(ContractKey, Vec<SocketAddr>)>,
     pub connected_peers: Vec<PeerKeyLocation>,
+}
+
+impl std::fmt::Debug for NetworkDebugInfo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        use crate::util::bounded_debug::SliceCount;
+        let Self {
+            application_subscriptions,
+            network_subscriptions,
+            connected_peers,
+        } = self;
+        f.debug_struct("NetworkDebugInfo")
+            .field(
+                "application_subscriptions",
+                &SliceCount(application_subscriptions.len()),
+            )
+            .field(
+                "network_subscriptions",
+                &SliceCount(network_subscriptions.len()),
+            )
+            .field("connected_peers", &SliceCount(connected_peers.len()))
+            .finish()
+    }
 }
 
 pub(crate) enum QueryResult {
@@ -1415,32 +1441,24 @@ impl std::fmt::Debug for QueryResult {
                 .field("key", key)
                 .field("response", &HostResultSummary(response))
                 .finish(),
-            Self::NetworkDebug(NetworkDebugInfo {
-                application_subscriptions,
-                network_subscriptions,
-                connected_peers,
+            Self::NetworkDebug(info) => f.debug_tuple("NetworkDebug").field(info).finish(),
+            Self::NodeDiagnostics(freenet_stdlib::client_api::NodeDiagnosticsResponse {
+                node_info,
+                network_info,
+                subscriptions,
+                contract_states,
+                system_metrics,
+                connected_peers_detailed,
             }) => f
-                .debug_struct("NetworkDebug")
-                .field(
-                    "application_subscriptions",
-                    &SliceCount(application_subscriptions.len()),
-                )
-                .field(
-                    "network_subscriptions",
-                    &SliceCount(network_subscriptions.len()),
-                )
-                .field("connected_peers", &SliceCount(connected_peers.len()))
-                .finish(),
-            Self::NodeDiagnostics(resp) => f
                 .debug_struct("NodeDiagnostics")
-                .field("has_node_info", &resp.node_info.is_some())
-                .field("has_network_info", &resp.network_info.is_some())
-                .field("subscriptions", &SliceCount(resp.subscriptions.len()))
-                .field("contract_states", &SliceCount(resp.contract_states.len()))
-                .field("has_system_metrics", &resp.system_metrics.is_some())
+                .field("has_node_info", &node_info.is_some())
+                .field("has_network_info", &network_info.is_some())
+                .field("subscriptions", &SliceCount(subscriptions.len()))
+                .field("contract_states", &SliceCount(contract_states.len()))
+                .field("has_system_metrics", &system_metrics.is_some())
                 .field(
                     "connected_peers_detailed",
-                    &SliceCount(resp.connected_peers_detailed.len()),
+                    &SliceCount(connected_peers_detailed.len()),
                 )
                 .finish(),
         }
@@ -1469,7 +1487,11 @@ impl Display for NodeEvent {
                 write!(f, "ConnectPeer (to {peer})")
             }
             NodeEvent::Disconnect { cause: Some(cause) } => {
-                write!(f, "Disconnect node, reason: {cause}")
+                write!(
+                    f,
+                    "Disconnect node, reason: {}",
+                    crate::util::bounded_debug::StrPreview(cause)
+                )
             }
             NodeEvent::Disconnect { cause: None } => {
                 write!(f, "Disconnect node, reason: unknown")

@@ -2424,7 +2424,7 @@ async fn handle_get_response(
             })
         }
         Ok(other) => {
-            // Never Debug-format `other`: it can carry contract state (#6601).
+            // Use a concise payload-free summary for logs and client-visible error_cause (#6601, #6653).
             let described = describe_host_callback_result(&other);
             tracing::error!("Unexpected node response: {described}");
             Err(WebSocketApiError::NodeError {

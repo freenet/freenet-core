@@ -1728,20 +1728,9 @@ impl std::fmt::Debug for ContractHandlerEvent {
                 .field("key_kind", key_kind)
                 .field("overwrite", overwrite)
                 .finish(),
-            Self::ImportSecretsResponse(res) => match res {
-                Ok(report) => f
-                    .debug_tuple("ImportSecretsResponse")
-                    .field(&Ok::<_, &ExecutorError>(format_args!(
-                        "ImportReport {{ imported: {}, skipped: {:?} }}",
-                        report.imported,
-                        SliceCount(report.skipped.len())
-                    )))
-                    .finish(),
-                Err(e) => f
-                    .debug_tuple("ImportSecretsResponse")
-                    .field(&Err::<(), _>(e))
-                    .finish(),
-            },
+            Self::ImportSecretsResponse(res) => {
+                f.debug_tuple("ImportSecretsResponse").field(res).finish()
+            }
             Self::PutQuery {
                 key,
                 state,

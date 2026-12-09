@@ -154,8 +154,9 @@ struct InternedBytes(Arc<StateSummary<'static>>);
 
 impl std::fmt::Debug for InternedBytes {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self(inner) = self;
         f.debug_tuple("InternedBytes")
-            .field(&crate::util::bounded_debug::BytesPreview(self.0.as_ref()))
+            .field(&crate::util::bounded_debug::BytesPreview(inner.as_ref()))
             .finish()
     }
 }

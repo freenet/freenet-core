@@ -6954,7 +6954,12 @@ async fn run_local_node_impl(
             user_context,
             ..
         } = req;
-        tracing::debug!(client_id = %id, ?token, "Received OpenRequest -> {request}");
+        tracing::debug!(
+            client_id = %id,
+            ?token,
+            request = %crate::util::bounded_debug::ClientRequestSummary(&request),
+            "Received OpenRequest"
+        );
 
         let res = match *request {
             ClientRequest::ContractOp(op) => {
@@ -7001,7 +7006,10 @@ async fn run_local_node_impl(
             }
             ClientRequest::Disconnect { cause } => {
                 if let Some(cause) = cause {
-                    tracing::info!("disconnecting cause: {cause}");
+                    tracing::info!(
+                        cause = %crate::util::bounded_debug::StrPreview(&cause),
+                        "disconnecting"
+                    );
                 }
                 continue;
             }
