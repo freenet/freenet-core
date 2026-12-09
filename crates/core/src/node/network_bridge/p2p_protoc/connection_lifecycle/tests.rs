@@ -12662,11 +12662,10 @@ async fn replacing_a_promoted_connection_with_transient_arrival_prunes_old_ring_
 }
 
 /// #6686 (item 9): when an established ring entry has lost its
-/// `location_for_peer` mapping (or holds a stale bucket mapping),
-/// `add_connection_detailed` scans `connections_by_location` to relocate it in
-/// place:
+/// `location_for_peer` mapping, `add_connection_detailed` scans
+/// `connections_by_location` to relocate it in place:
 /// - below cap, re-adding at a new location does not insert a duplicate entry
-///   while repairing `location_for_peer` (for both missing and stale buckets);
+///   while repairing `location_for_peer`;
 /// - at cap, `promote_existing_connection` over an unmapped same-key ghost
 ///   succeeds (`Promotion::Promoted`), marks `entry.promoted = true`, repairs
 ///   `location_for_peer`, delivers `SetPeerIdentity`, and survives
@@ -13087,4 +13086,62 @@ async fn zombie_sweep_skips_claimant_promoted_earlier_in_same_slice() {
         1,
         "only the actually dropped holder is counted in slice drops"
     );
+}
+
+/// #4233 / #6686: in simulation networks where `apply_preseeded_connections`
+/// injects ring entries with `mark_preseeded` (replacing only the CONNECT
+/// handshake), the first transport opened for a preseeded peer without
+/// promoting through CONNECT (a regular node's transient gateway bootstrap
+/// dial, or an unidentified inbound lazy dial) backs the preseeded ring entry
+/// directly (`promoted == true`, not held as transient so `k_closest` does not
+/// skip it and `zombie_sweep` does not reap it).
+#[tokio::test(start_paused = true)]
+async fn preseeded_ring_entry_backs_transient_and_inbound_transports_without_holding_transient() {
+    let (mut h, _disconnects) = ghost_harness_with("ghost-preseed-first-use", |_| {}, false).await;
+    let gw_addr: SocketAddr = "100.64.76.69:7669".parse().unwrap();
+    let peer_addr: SocketAddr = "100.64.76.70:7670".parse().unwrap();
+    let gw_key = add_ghost(&h, gw_addr);
+    let _peer_key = add_ghost(&h, peer_addr);
+    let cm = h.mgr.bridge.op_manager.ring.connection_manager.clone();
+    cm.mark_preseeded(gw_addr);
+    cm.mark_preseeded(peer_addr);
+
+    // Case 1: regular node opens a `transient: true` gateway bootstrap dial to
+    // its preseeded gateway (`promote_to_ring == false`).
+    h.establish(
+        gw_addr,
+        Some(PeerKeyLocation::new(gw_key.clone(), gw_addr)),
+        true,
+    )
+    .await;
+    assert!(
+        h.mgr.connections[&gw_addr].promoted,
+        "transient dial to preseeded gateway backs the preseeded ring entry"
+    );
+    assert!(
+        !cm.is_transient(gw_addr),
+        "preseeded gateway must not be held as transient (k_closest would skip it)"
+    );
+
+    // Case 2: node receives an unidentified inbound lazy dial from a preseeded
+    // neighbor (`peer_id == None`, `promote_to_ring == false`).
+    h.accept(peer_addr).await;
+    assert!(
+        h.mgr.connections[&peer_addr].promoted,
+        "unidentified inbound from preseeded neighbor backs the preseeded ring entry"
+    );
+    assert!(
+        !cm.is_transient(peer_addr),
+        "preseeded neighbor must not be held as transient"
+    );
+
+    // Neither preseeded link is reaped by `zombie_sweep`.
+    tokio::time::advance(Duration::from_secs(120)).await;
+    let handshake = h.handshake.clone();
+    let mut zstate = zombie_sweep::ZombieSweepState::new(Instant::now());
+    h.mgr
+        .sweep_zombie_transports(&handshake, &mut zstate, &mut h.state, true)
+        .await;
+    assert!(h.mgr.connections.contains_key(&gw_addr));
+    assert!(h.mgr.connections.contains_key(&peer_addr));
 }

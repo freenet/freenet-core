@@ -3349,6 +3349,31 @@ impl P2pConnManager {
 
         if newly_inserted {
             tracing::info!(peer_id = ?peer_id, %peer_addr, is_transient, "handle_successful_connection: inserted new connection entry");
+            // In simulation networks, `apply_preseeded_connections` injects
+            // ring entries with no transport (`ConnectionManager::mark_preseeded`)
+            // and replaces only the CONNECT handshake. The first transport
+            // opened for a preseeded peer without promoting through CONNECT
+            // (e.g. a regular node's transient gateway bootstrap dial, or an
+            // unidentified inbound lazy dial) backs that preseeded ring entry
+            // directly instead of being held as a transient that `k_closest`
+            // skips and `zombie_sweep` reaps (#4233, #6686).
+            #[cfg(any(test, feature = "testing", feature = "simulation_tests"))]
+            if !promote_to_ring && !held_back {
+                let backs_preseeded = connection_manager.is_preseeded(peer_addr)
+                    && connection_manager
+                        .ring_key_at(peer_addr)
+                        .is_some_and(|ring_key| {
+                            peer_id.as_ref().is_none_or(|p| p.pub_key() == &ring_key)
+                        });
+                if backs_preseeded {
+                    if let Some(entry) = self.connections.get_mut(&peer_addr) {
+                        entry.promoted = true;
+                    }
+                    if is_transient {
+                        connection_manager.drop_transient(peer_addr);
+                    }
+                }
+            }
             // Already in the ring when a quiet holder of its key was replaced
             // on arrival and this connection promoted in its place; that
             // promotion recorded its location and key, which this would erase.
