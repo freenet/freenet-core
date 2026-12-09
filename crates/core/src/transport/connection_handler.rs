@@ -1292,10 +1292,23 @@ async fn next_of_two<U, N>(
     }
 }
 
+/// Maximum time `OutboundConnectionHandler` waits for room in the UDP
+/// listener's bounded `send_queue` (`mpsc::channel(100)`) before failing a
+/// connect attempt (#5947). Long enough to ride out a brief connect burst when
+/// the listener is healthy, short enough that neither the handshake driver nor
+/// direct callers can hang forever if the listener stalls. Must stay well below
+/// `OUTBOUND_CONNECT_TIMEOUT` (10 s) and the worst-case gateway fallback
+/// remainder (7 s) so transient backpressure still leaves room for the 3 s
+/// `NAT_TRAVERSAL_DEADLINE`.
+pub(crate) const CONNECT_ENQUEUE_TIMEOUT: Duration = Duration::from_secs(2);
+
 /// Requests a new outbound connection to a remote peer.
 pub struct OutboundConnectionHandler<S = UdpSocket, TS: TimeSource = RealTime> {
     send_queue: mpsc::Sender<(SocketAddr, ConnectionEvent<S, TS>)>,
     expected_non_gateway: Arc<crate::util::CompactDashSet<IpAddr>>,
+    /// Clock used to bound waiting on `send_queue` (`CONNECT_ENQUEUE_TIMEOUT`),
+    /// so `VirtualTime` tests and benchmarks stay deterministic.
+    time_source: TS,
     /// Whether this transport's QUIC endpoint is alive; `Disabled` when it
     /// has none (`transport-quic` off).
     quic_availability: super::quic::QuicAvailabilityWatch,
@@ -1316,6 +1329,7 @@ impl<S, TS: TimeSource> Clone for OutboundConnectionHandler<S, TS> {
         Self {
             send_queue: self.send_queue.clone(),
             expected_non_gateway: self.expected_non_gateway.clone(),
+            time_source: self.time_source.clone(),
             quic_availability: self.quic_availability.clone(),
             upgrade_site: self.upgrade_site.clone(),
             egress_cap: self.egress_cap.clone(),
@@ -1328,6 +1342,76 @@ impl<S, TS: TimeSource> Clone for OutboundConnectionHandler<S, TS> {
 }
 
 impl<S, TS: TimeSource> OutboundConnectionHandler<S, TS> {
+    /// Reserve a slot in the listener's bounded `send_queue` within
+    /// [`CONNECT_ENQUEUE_TIMEOUT`], register `remote_addr`'s IP as an expected
+    /// handshake source, and enqueue `ConnectionStart`.
+    ///
+    /// Fast-paths with `try_reserve()` so uncontended connects allocate no
+    /// timer. When the queue is full, waits on `self.time_source` (keeping
+    /// `VirtualTime` deterministic) and returns
+    /// [`TransportError::ConnectQueueFull`] on expiry so callers can release
+    /// pending-connect bookkeeping without penalizing the remote peer.
+    ///
+    /// Reserving before updating `expected_non_gateway` keeps both failure and
+    /// external cancellation (e.g. the handshake driver's outer timeout) clean:
+    /// `mpsc::Sender::reserve` is cancel-safe, and an attempt that never gets a
+    /// slot never inserts a stale IP.
+    async fn enqueue_connection_start(
+        &self,
+        remote_public_key: TransportPublicKey,
+        remote_addr: SocketAddr,
+        origin: NatAttemptOrigin,
+    ) -> Result<oneshot::Receiver<Result<RemoteConnection<S, TS>, TransportError>>, TransportError>
+    {
+        let permit = match self.send_queue.try_reserve() {
+            Ok(permit) => permit,
+            Err(mpsc::error::TrySendError::Closed(())) => {
+                return Err(TransportError::ChannelClosed);
+            }
+            Err(mpsc::error::TrySendError::Full(())) => {
+                let mut deadline = self.time_source.sleep_cancelable(CONNECT_ENQUEUE_TIMEOUT);
+                // `biased;` arm order: poll `reserve()` before `deadline` so a
+                // slot that opens on the same tick as expiry wins over
+                // `ConnectQueueFull`. Nothing can starve because this select
+                // runs once per call (not in a loop), and both arms
+                // (`mpsc::Sender::reserve` and `sleep_cancelable`) are
+                // cancellation-safe.
+                tokio::select! {
+                    biased;
+                    reserved = self.send_queue.reserve() => match reserved {
+                        Ok(permit) => permit,
+                        Err(_) => return Err(TransportError::ChannelClosed),
+                    },
+                    () = &mut deadline => {
+                        tracing::warn!(
+                            peer_addr = %remote_addr,
+                            timeout_secs = CONNECT_ENQUEUE_TIMEOUT.as_secs(),
+                            "Outbound connection send queue full; failing connect attempt"
+                        );
+                        return Err(TransportError::ConnectQueueFull(remote_addr));
+                    }
+                }
+            }
+        };
+        if self.expected_non_gateway.insert(remote_addr.ip()) {
+            tracing::debug!(
+                peer_addr = %remote_addr,
+                direction = "outbound",
+                "Awaiting outbound handshake response from remote IP"
+            );
+        }
+        let (open_connection, recv_connection) = oneshot::channel();
+        permit.send((
+            remote_addr,
+            ConnectionEvent::ConnectionStart {
+                remote_public_key,
+                open_connection,
+                origin,
+            },
+        ));
+        Ok(recv_connection)
+    }
+
     /// Whether this transport can use QUIC: `Disabled` with
     /// `transport-quic` off (no endpoint is built), else whether its
     /// endpoint is alive. e5 reads it before upgrading a connection.
@@ -1594,6 +1678,7 @@ impl<S: Socket> OutboundConnectionHandler<S> {
         let connection_handler = OutboundConnectionHandler {
             send_queue: conn_handler_sender,
             expected_non_gateway,
+            time_source: transport.time_source.clone(),
             quic_availability,
             upgrade_site,
             egress_cap,
@@ -1662,6 +1747,37 @@ impl<S: Socket> OutboundConnectionHandler<S> {
         Ok((handler, inbound.new_connection_notifier))
     }
 
+    /// Test-only: builds a real `OutboundConnectionHandler` whose 1-slot
+    /// `send_queue` is already full and whose receiver is kept alive in the
+    /// returned guard (so outbound connects hit `CONNECT_ENQUEUE_TIMEOUT`
+    /// rather than `ChannelClosed`).
+    #[cfg(test)]
+    pub(crate) fn with_full_queue_for_test() -> (Self, Box<dyn Send>) {
+        let (send_queue, queue) = mpsc::channel(1);
+        let (open_connection, _recv) = oneshot::channel();
+        send_queue
+            .try_send((
+                "192.0.2.1:31337".parse().unwrap(),
+                ConnectionEvent::ConnectionStart {
+                    remote_public_key: TransportKeypair::new().public().clone(),
+                    open_connection,
+                    origin: NatAttemptOrigin::RingPeerNoTransport,
+                },
+            ))
+            .expect("1-slot queue accepts the sentinel item");
+        let handler = OutboundConnectionHandler {
+            send_queue,
+            expected_non_gateway: Arc::new(crate::util::CompactDashSet::new()),
+            time_source: RealTime::new(),
+            quic_availability: super::quic::QuicAvailabilityWatch::disabled(),
+            upgrade_site: Default::default(),
+            egress_cap: None,
+            quic_endpoint: None,
+            quic_stack: std::sync::Weak::new(),
+        };
+        (handler, Box::new(queue))
+    }
+
     /// Connect with no node-level origin (tests, benchmarks); the attempt
     /// is tagged [`NatAttemptOrigin::RingPeerNoTransport`]. The node connects through
     /// [`super::OutboundConnector::connect`], which carries the real origin.
@@ -1687,30 +1803,14 @@ impl<S: Socket> OutboundConnectionHandler<S> {
         origin: NatAttemptOrigin,
     ) -> Pin<Box<dyn Future<Output = Result<PeerConnection<S>, TransportError>> + Send>> {
         let upgrade_site = self.upgrade_site.clone();
-        if self.expected_non_gateway.insert(remote_addr.ip()) {
-            tracing::debug!(
-                peer_addr = %remote_addr,
-                direction = "outbound",
-                "Awaiting outbound handshake response from remote IP"
-            );
-        }
         let dialled_key = remote_public_key.clone();
-        let (open_connection, recv_connection) = oneshot::channel();
-        if self
-            .send_queue
-            .send((
-                remote_addr,
-                ConnectionEvent::ConnectionStart {
-                    remote_public_key,
-                    open_connection,
-                    origin,
-                },
-            ))
+        let recv_connection = match self
+            .enqueue_connection_start(remote_public_key, remote_addr, origin)
             .await
-            .is_err()
         {
-            return async { Err(TransportError::ChannelClosed) }.boxed();
-        }
+            Ok(recv) => recv,
+            Err(err) => return async move { Err(err) }.boxed(),
+        };
         recv_connection
             .map(move |res| match res {
                 Ok(Ok(remote_conn)) => Ok(PeerConnection::new(remote_conn)
@@ -1889,6 +1989,7 @@ impl<S: Socket> OutboundConnectionHandler<S, crate::simulation::VirtualTime> {
         let connection_handler = OutboundConnectionHandler {
             send_queue: conn_handler_sender,
             expected_non_gateway,
+            time_source: transport.time_source.clone(),
             quic_availability: super::quic::QuicAvailabilityWatch::disabled(),
             upgrade_site: Default::default(),
             egress_cap: None,
@@ -1994,30 +2095,18 @@ impl<S: Socket> OutboundConnectionHandler<S, crate::simulation::VirtualTime> {
                 > + Send,
         >,
     > {
-        if self.expected_non_gateway.insert(remote_addr.ip()) {
-            tracing::debug!(
-                peer_addr = %remote_addr,
-                direction = "outbound",
-                "Awaiting outbound handshake response from remote IP"
-            );
-        }
         let dialled_key = remote_public_key.clone();
-        let (open_connection, recv_connection) = oneshot::channel();
-        if self
-            .send_queue
-            .send((
+        let recv_connection = match self
+            .enqueue_connection_start(
+                remote_public_key,
                 remote_addr,
-                ConnectionEvent::ConnectionStart {
-                    remote_public_key,
-                    open_connection,
-                    origin: NatAttemptOrigin::RingPeerNoTransport,
-                },
-            ))
+                NatAttemptOrigin::RingPeerNoTransport,
+            )
             .await
-            .is_err()
         {
-            return async { Err(TransportError::ChannelClosed) }.boxed();
-        }
+            Ok(recv) => recv,
+            Err(err) => return async move { Err(err) }.boxed(),
+        };
         recv_connection
             .map(|res| match res {
                 Ok(Ok(remote_conn)) => {
@@ -3289,11 +3378,17 @@ impl<S: Socket, T: TimeSource> UdpPacketsListener<S, T> {
                                 remote_addr,
                                 inbound_remote_connection.inbound_packet_sender,
                             ) {
-                                tracing::info!(peer_addr = %remote_addr, "NAT traversal connection established");
-                                crate::transport::TRANSPORT_METRICS
-                                    .record_nat_traversal_established(remote_addr, origin);
                                 if result_sender.send(Ok(outbound_remote_conn)).is_err() {
-                                    tracing::debug!(peer_addr = %remote_addr, "NAT traversal result receiver already dropped");
+                                    // Caller timed out or dropped the pending
+                                    // connect while traversal was in flight; do
+                                    // not leave a dead `Established` entry or
+                                    // falsely count an established traversal.
+                                    self.connections.remove_established(&remote_addr);
+                                    tracing::debug!(peer_addr = %remote_addr, "NAT traversal result receiver already dropped; removed unclaimed connection");
+                                } else {
+                                    tracing::info!(peer_addr = %remote_addr, "NAT traversal connection established");
+                                    crate::transport::TRANSPORT_METRICS
+                                        .record_nat_traversal_established(remote_addr, origin);
                                 }
                             } else {
                                 tracing::debug!(peer_addr = %remote_addr, "Connection state changed during NAT traversal");
@@ -3328,7 +3423,7 @@ impl<S: Socket, T: TimeSource> UdpPacketsListener<S, T> {
                                     crate::transport::TRANSPORT_METRICS
                                         .record_nat_traversal_failed_version();
                                 }
-                                TransportError::ChannelClosed | TransportError::ConnectionClosed(_) | TransportError::ConnectionEstablishmentFailure { .. } | TransportError::Udp(UdpError(UdpErrorKind::SendFailed(..))) | TransportError::OutboundStreamFailed(_) | TransportError::OutboundStreamInvalidLength(..) | TransportError::SendQueueFull(_) | TransportError::Udp(UdpError(UdpErrorKind::IO(_))) | TransportError::Other(_) | TransportError::Udp(UdpError(UdpErrorKind::PubKeyDecryptionError(_))) | TransportError::Udp(UdpError(UdpErrorKind::Serialization(_))) | TransportError::Quic(_) => {
+                                TransportError::ChannelClosed | TransportError::ConnectionClosed(_) | TransportError::ConnectionEstablishmentFailure { .. } | TransportError::Udp(UdpError(UdpErrorKind::SendFailed(..))) | TransportError::OutboundStreamFailed(_) | TransportError::OutboundStreamInvalidLength(..) | TransportError::SendQueueFull(_) | TransportError::ConnectQueueFull(_) | TransportError::Udp(UdpError(UdpErrorKind::IO(_))) | TransportError::Other(_) | TransportError::Udp(UdpError(UdpErrorKind::PubKeyDecryptionError(_))) | TransportError::Udp(UdpError(UdpErrorKind::Serialization(_))) | TransportError::Quic(_) => {
                                     tracing::error!(error = %error, peer_addr = %remote_addr, "Failed NAT traversal");
                                     crate::transport::TRANSPORT_METRICS
                                         .record_nat_traversal_failed_error();
@@ -3359,6 +3454,21 @@ impl<S: Socket, T: TimeSource> UdpPacketsListener<S, T> {
                     tracing::debug!(peer_addr = %remote_addr, "Received connection event");
                     let ConnectionEvent::ConnectionStart { remote_public_key, open_connection, origin } = event;
 
+                    // Caller already timed out or dropped the pending connect
+                    // while this request waited in `send_queue`. Skip starting
+                    // an orphaned NAT traversal that would emit packets and
+                    // block retries via `has_nat_traversal`.
+                    if open_connection.is_closed() {
+                        if !self.connections.has_nat_traversal_to_ip(remote_addr.ip()) {
+                            self.expected_non_gateway.remove(&remote_addr.ip());
+                        }
+                        tracing::debug!(
+                            peer_addr = %remote_addr,
+                            "Dropping cancelled outbound connect request before NAT traversal"
+                        );
+                        continue;
+                    }
+
                     // Check for existing NAT traversal in progress
                     if self.connections.has_nat_traversal(&remote_addr) {
                         tracing::debug!(peer_addr = %remote_addr, "NAT traversal already in progress");
@@ -3383,9 +3493,11 @@ impl<S: Socket, T: TimeSource> UdpPacketsListener<S, T> {
                         continue;
                     }
 
-                    // Admitted: a traversal task is now spawned and will emit
-                    // exactly one established/failed outcome. Count the attempt
-                    // here so the denominator matches the outcomes.
+                    // Admitted: a traversal task is now spawned. Count the
+                    // attempt here (note: if the caller drops its receiver
+                    // while traversal is in flight and traversal succeeds, the
+                    // unclaimed connection is removed without recording
+                    // `nat_traversal_established`).
                     crate::transport::TRANSPORT_METRICS.record_nat_traversal_attempt(remote_addr, origin);
 
                     self.expected_non_gateway.insert(remote_addr.ip());
@@ -4559,6 +4671,7 @@ fn classify_nat_failure(
         | TransportError::OutboundStreamFailed(_)
         | TransportError::OutboundStreamInvalidLength(..)
         | TransportError::SendQueueFull(_)
+        | TransportError::ConnectQueueFull(_)
         | TransportError::Udp(UdpError(UdpErrorKind::IO(_)))
         | TransportError::Other(_)
         | TransportError::Udp(UdpError(UdpErrorKind::PubKeyDecryptionError(_)))
@@ -5148,6 +5261,7 @@ pub mod mock_transport {
             | TransportError::OutboundStreamFailed(_)
             | TransportError::OutboundStreamInvalidLength(..)
             | TransportError::SendQueueFull(_)
+            | TransportError::ConnectQueueFull(_)
             | TransportError::Udp(UdpError(UdpErrorKind::IO(_)))
             | TransportError::Other(_)
             | TransportError::Udp(UdpError(UdpErrorKind::PubKeyDecryptionError(_)))
@@ -5215,6 +5329,7 @@ pub mod mock_transport {
             | TransportError::OutboundStreamFailed(_)
             | TransportError::OutboundStreamInvalidLength(..)
             | TransportError::SendQueueFull(_)
+            | TransportError::ConnectQueueFull(_)
             | TransportError::Udp(UdpError(UdpErrorKind::IO(_)))
             | TransportError::Other(_)
             | TransportError::Udp(UdpError(UdpErrorKind::PubKeyDecryptionError(_)))
@@ -10495,6 +10610,7 @@ mod native_dial_unavailable_tests {
         let handler: OutboundConnectionHandler = OutboundConnectionHandler {
             send_queue,
             expected_non_gateway: Default::default(),
+            time_source: RealTime::new(),
             quic_availability: super::super::quic::QuicAvailabilityWatch::disabled(),
             upgrade_site: Default::default(),
             egress_cap: None,

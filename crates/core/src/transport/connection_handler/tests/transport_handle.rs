@@ -46,6 +46,7 @@ async fn udp_handle_shares_one_expected_ip_set_and_reports_the_listener() {
     let outbound = OutboundConnectionHandler::<MockSocket> {
         send_queue,
         expected_non_gateway: expected.clone(),
+        time_source: RealTime::new(),
         quic_availability: crate::transport::quic::QuicAvailabilityWatch::disabled(),
         upgrade_site: Default::default(),
         egress_cap: None,

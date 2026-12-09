@@ -8652,7 +8652,7 @@ fn unbiased_selects(file: &str, source: &str) -> (usize, Vec<String>) {
 
 /// The select sites [`every_quic_select_is_biased`] must see, per file.
 const EXPECTED_SELECT_SITES: &[(&str, usize)] = &[
-    ("connection_handler.rs", 2),
+    ("connection_handler.rs", 3),
     ("quic.rs", 2),
     ("quic/native/setup.rs", 4),
     ("quic/path.rs", 9),
