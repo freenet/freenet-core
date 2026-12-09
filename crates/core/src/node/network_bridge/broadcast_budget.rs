@@ -401,9 +401,13 @@ impl BroadcastBudget {
     }
 
     /// Snapshot `(now, rate_bps, burst_bytes)` once for batch queue scans.
+    /// Samples `now` before `effective_limits()` (matching `try_acquire` and
+    /// `finish_claim`) so a snapshot cannot pair a pre-cap-raise burst with a
+    /// post-cap-raise timestamp.
     pub(crate) fn snapshot(&self) -> (Instant, f64, f64) {
+        let now = self.time_source.now();
         let (rate, burst) = self.effective_limits();
-        (self.time_source.now(), rate, burst)
+        (now, rate, burst)
     }
 
     /// Fast read-only check used by `QueueState::evict_oldest` to identify
@@ -1127,8 +1131,8 @@ mod tests {
 
     /// #6583 option B: the sustained rate is 2% of the node's configured
     /// upload cap, at least 4 KiB/s and at most 32 KiB/s; an uncapped node
-    /// gets 32 KiB/s. FALSIFY: set `NODE_CAP_CONTRACT_RATE_SHARE` to 0 and the
-    /// 1 MB/s case falls back to the 4 KiB/s floor.
+    /// gets 32 KiB/s. FALSIFY: set `NODE_CAP_CONTRACT_RATE_SHARE` to `0.0001`
+    /// and the 1 MB/s case falls back to the 4 KiB/s floor.
     #[test]
     fn contract_rate_is_two_percent_of_the_cap_between_floor_and_ceiling() {
         let ceiling = UNCAPPED_CONTRACT_BUDGET_BYTES_PER_SEC;
@@ -1235,8 +1239,8 @@ mod tests {
     /// the debt is repaid. At the default 1 MB/s cap that takes
     /// 50 MiB / 20,000 B/s = 2621.44 s (about 44 minutes); uncapped,
     /// 50 MiB / 32 KiB/s = 1600 s. The former flat 4 KiB/s took 12,800 s.
-    /// FALSIFY: set `NODE_CAP_CONTRACT_RATE_SHARE` to 0 and the capped relay
-    /// is still deferred at 2622 s.
+    /// FALSIFY: set `NODE_CAP_CONTRACT_RATE_SHARE` to `0.0001` and the capped
+    /// relay is still deferred at 2622 s.
     #[test]
     fn a_maximum_size_relay_debt_clears_in_the_expected_time() {
         fn assert_clears(cap: Option<usize>, expected_secs: f64) {
@@ -1467,6 +1471,35 @@ mod tests {
         clamp_claim.commit_wire_bytes(expected_smaller_burst as usize + 1);
         assert!(budget.is_deferred(&c_clamp));
         assert_eq!(budget.tokens_for_test(&c_clamp), Some(-1.0));
+
+        // A stale `pop_ready` snapshot `(stale_now, old_rate, old_burst)` taken
+        // before a concurrent cap raise must not truncate a bucket refilled at
+        // a later timestamp `t1 > stale_now` back down to `old_burst`.
+        // FALSIFY: remove `now >= self.last_refill` from `ContractBucket::refill`
+        // and `tokens_for_test(&c_stale)` drops to `old_burst`.
+        let stale_clock = SharedMockTimeSource::new();
+        let stale_budget = Arc::new(BroadcastBudget::new(Arc::new(stale_clock.clone())));
+        let stale_mgr = Arc::new(GlobalBandwidthManager::new(100_000, None));
+        stale_budget.attach_global_bandwidth(Arc::clone(&stale_mgr));
+        let (stale_now, old_rate, old_burst) = stale_budget.snapshot();
+        assert!(old_burst < DEFAULT_CONTRACT_BURST_BYTES);
+        stale_mgr.set_total_limit(0);
+        stale_clock.advance_time(Duration::from_secs(1));
+        let c_stale = cid(8);
+        match stale_budget.try_acquire(&c_stale, 100, &ns, &nl) {
+            BudgetDecision::Ready(c) => drop(c),
+            BudgetDecision::Deferred { .. } | BudgetDecision::InFlightSerialized => {
+                panic!("expected ready after cap raise")
+            }
+        }
+        assert!(matches!(
+            stale_budget.check_ready_at(&c_stale, 100, stale_now, old_rate, old_burst),
+            BudgetCheck::Ready
+        ));
+        assert_eq!(
+            stale_budget.tokens_for_test(&c_stale),
+            Some(DEFAULT_CONTRACT_BURST_BYTES)
+        );
     }
 
     #[test]

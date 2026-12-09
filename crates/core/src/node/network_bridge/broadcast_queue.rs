@@ -4042,7 +4042,7 @@ mod queue {
         /// to Small), and delivered via `drain_lane` once the debt clears at
         /// ~2,621.44 s (~44 min) instead of stalling for ~3.6 h at the old 4 KiB/s.
         /// FALSIFY: set `NODE_CAP_CONTRACT_RATE_SHARE` to `0.0001` and the
-        /// tombstone stays deferred past 2,625 s.
+        /// tombstone stays deferred past 2,630 s.
         #[tokio::test(start_paused = true)]
         #[serial_test::serial(broadcast_queue_depth_gauge)]
         async fn tombstone_supersedes_queued_large_update_and_delivers_after_50mib_debt_clears() {
