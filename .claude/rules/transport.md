@@ -121,6 +121,7 @@ BEFORE changing LEDBAT++ parameters:
 
 ### Flight-size release invariant (issue #4345)
 
+- Charge-side invariant (issue #5852): `on_send_with_token` MUST run immediately before `report_sent_tagged`, outside `sent_tracker.lock()`, with no `.await` between them, and only after `socket.send_to` / `send_to_paced` succeeds (both `packet_sending_paced` and `UdpSender::send_tracked`). Never pre-charge before serialization or `send_to`.
 - Flight size has THREE release paths: ACK, ABANDON (`release_flightsize`), STREAM ABORT (`release_aborted_stream_flightsize` via `SentPacketTracker::drop_stream`). A stream with no ACKs must not pin flight at cwnd.
 - Each in-flight packet is released EXACTLY ONCE: each path REMOVES it from `pending_receipts`.
 - `on_timeout()` MUST NOT change flight size. Do NOT reintroduce a decrement-on-RTO + re-add-on-resend pair (net-zero, never drains a never-ACKed packet).

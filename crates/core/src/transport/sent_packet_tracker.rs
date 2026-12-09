@@ -771,18 +771,15 @@ impl<T: TimeSource> SentPacketTracker<T> {
         None
     }
 
-    /// Whether `packet_id` is currently tracked (present in `pending_receipts`,
-    /// i.e. in flight). Used by the mid-send-failure abort sites to
-    /// `debug_assert` that a packet whose send failed was never registered
-    /// before they explicitly release its `on_send` bytes (issue #4345) — which
-    /// would otherwise double-release if a future multi-packet send path
-    /// registered the packet and then failed.
     /// Packets still tracked for a receipt.
     #[cfg(test)]
     pub(super) fn pending_len(&self) -> usize {
         self.pending_receipts.len()
     }
 
+    /// Whether `packet_id` is currently tracked (present in `pending_receipts`,
+    /// i.e. in flight).
+    #[cfg(test)]
     pub(super) fn contains_packet(&self, packet_id: PacketId) -> bool {
         self.pending_receipts.contains_key(&packet_id)
     }
