@@ -3686,7 +3686,9 @@ impl TransportMetrics {
         // slow-path callers do not serialize against each other while still
         // synchronizing atomically against `end_peer_session` (which takes a
         // write lock before inserting into `closed` and removing from
-        // `per_peer_stats`).
+        // `per_peer_stats`). Concurrent inserts under the read lock may
+        // transiently overshoot `MAX_TRACKED_PEERS` by a small burst, and the
+        // `while` loop drains any overshoot back down on subsequent inserts.
         let lifecycle = self.peer_lifecycle.read();
         if lifecycle.is_closed(&addr) {
             return;
@@ -3698,8 +3700,10 @@ impl TransportMetrics {
             entry.last_seen_tick.store(tick, Ordering::Relaxed);
             return;
         }
-        if self.per_peer_stats.len() >= MAX_TRACKED_PEERS {
-            self.evict_oldest_peer();
+        while self.per_peer_stats.len() >= MAX_TRACKED_PEERS {
+            if !self.evict_oldest_peer() {
+                break;
+            }
         }
         let entry = self.per_peer_stats.entry(addr).or_default();
         field(&entry).fetch_add(bytes, Ordering::Relaxed);
@@ -3708,15 +3712,25 @@ impl TransportMetrics {
 
     /// Remove the per-peer entry whose `last_seen_tick` is smallest.
     ///
-    /// O(MAX_TRACKED_PEERS) but called only on insert into a full table.
-    fn evict_oldest_peer(&self) {
+    /// Projects `(addr, tick)` per entry so each shard read guard is released
+    /// as iteration advances across shards rather than pinning the minimum
+    /// shard's read lock for the entire scan. Returns `false` if the map was
+    /// empty (or the chosen entry was concurrently removed).
+    fn evict_oldest_peer(&self) -> bool {
         let oldest = self
             .per_peer_stats
             .iter()
-            .min_by_key(|entry| entry.value().last_seen_tick.load(Ordering::Relaxed))
-            .map(|entry| *entry.key());
-        if let Some(addr) = oldest {
-            self.per_peer_stats.remove(&addr);
+            .map(|entry| {
+                (
+                    *entry.key(),
+                    entry.value().last_seen_tick.load(Ordering::Relaxed),
+                )
+            })
+            .min_by_key(|(_, tick)| *tick)
+            .map(|(addr, _)| addr);
+        match oldest {
+            Some(addr) => self.per_peer_stats.remove(&addr).is_some(),
+            None => false,
         }
     }
 
@@ -6949,12 +6963,19 @@ mod tests {
         assert_eq!(metrics.peer_bytes(untracked), Some((12, 0)));
 
         // remove_peer normalizes mapped IPv6 and clears stats without fencing
-        // the active session.
+        // the active session; begin/end also normalize mapped IPv6.
         let untracked_mapped: std::net::SocketAddr = "[::ffff:10.0.0.16]:5016".parse().unwrap();
         metrics.remove_peer(untracked_mapped);
         assert_eq!(metrics.peer_bytes(untracked), None);
         metrics.record_packet_sent(untracked, 24);
         assert_eq!(metrics.peer_bytes(untracked), Some((24, 0)));
+        metrics.end_peer_session(untracked_mapped);
+        assert_eq!(metrics.peer_bytes(untracked), None);
+        metrics.record_packet_sent(untracked, 10);
+        assert_eq!(metrics.peer_bytes(untracked), None);
+        metrics.begin_peer_session(untracked_mapped);
+        metrics.record_packet_sent(untracked, 15);
+        assert_eq!(metrics.peer_bytes(untracked), Some((15, 0)));
         metrics.end_peer_session(untracked);
         assert_eq!(metrics.peer_bytes(untracked), None);
     }
@@ -7000,28 +7021,33 @@ mod tests {
 
     #[test]
     fn test_peer_lifecycle_concurrent_record_and_teardown_no_resurrection() {
-        use std::sync::Arc;
+        use std::sync::{Arc, Barrier};
         let metrics = Arc::new(TransportMetrics::new());
         let addr: std::net::SocketAddr = "10.3.0.1:7001".parse().unwrap();
 
         for _round in 0..32 {
             metrics.begin_peer_session(addr);
+            let start = Arc::new(Barrier::new(3));
             let m_writer = Arc::clone(&metrics);
-            let m_reader = Arc::clone(&metrics);
+            let s_writer = Arc::clone(&start);
             let writer = std::thread::spawn(move || {
+                s_writer.wait();
                 for _ in 0..200 {
                     m_writer.record_packet_sent(addr, 16);
                     m_writer.record_packet_received(addr, 16);
                     m_writer.record_quic_received(Some(addr), 8);
                 }
             });
+            let m_reader = Arc::clone(&metrics);
+            let s_reader = Arc::clone(&start);
             let reader = std::thread::spawn(move || {
+                s_reader.wait();
                 for _ in 0..50 {
                     let _ = m_reader.per_peer_snapshot();
                     let _ = m_reader.peer_bytes(addr);
                 }
             });
-            std::thread::yield_now();
+            start.wait();
             metrics.end_peer_session(addr);
             writer.join().expect("writer");
             reader.join().expect("reader");

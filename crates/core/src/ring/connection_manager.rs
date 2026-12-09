@@ -972,7 +972,8 @@ pub(crate) struct ConnectionManager {
     connect_jitter_failures: Arc<parking_lot::Mutex<(u32, Option<Instant>)>>,
     /// Per-peer CONNECT acceptor reliability. Tracks success/attempt counts
     /// to estimate the probability that a peer can successfully accept a
-    /// connection (primarily: NAT hole-punch success rate).
+    /// connection (primarily: NAT hole-punch success rate). Bounded to
+    /// [`Self::ACCEPTOR_STATS_MAX_ENTRIES`] entries between periodic sweeps.
     ///
     /// Key: peer socket address
     /// Value: AcceptorStats (successes, attempts, last_updated)
@@ -3982,8 +3983,8 @@ impl ConnectionManager {
         Some(loc)
     }
 
-    /// Per-peer state every alive prune clears, shared by the normal path,
-    /// the no-mapping (ghost) path, and the no-ring-entry alive path (e.g. a
+    /// Per-peer state cleared on prune, shared by the normal path, the
+    /// no-mapping (ghost) path, and the no-ring-entry alive path (e.g. a
     /// transient connection that delivered `ReadyState` before closing) so
     /// they cannot drift apart.
     fn forget_pruned_peer(&self, addr: SocketAddr) {
@@ -4557,7 +4558,7 @@ impl ConnectionManager {
         if success {
             entry.successes = entry.successes.saturating_add(1);
         }
-        entry.last_updated = now;
+        entry.last_updated = entry.last_updated.max(now);
     }
 
     /// Return the estimated reliability of `addr` as a CONNECT acceptor.
@@ -11759,6 +11760,11 @@ mod tests {
         let another_new = addr_of(cap + 1);
         cm.record_acceptor_outcome(another_new, true, t3);
         let map = cm.acceptor_reliability.read();
+        assert_eq!(
+            map.len(),
+            3,
+            "all expired entries must be swept at capacity, leaving only the 3 fresh peers"
+        );
         assert!(map.contains_key(&addr_of(1)), "fresh peer must survive");
         assert!(map.contains_key(&fresh_new), "fresh peer must survive");
         assert!(map.contains_key(&another_new));
@@ -11766,36 +11772,59 @@ mod tests {
             !map.contains_key(&addr_of(2)),
             "expired peers must be swept before evicting fresh ones"
         );
+        assert!(
+            !map.contains_key(&addr_of(3)),
+            "all expired peers must be swept, not only the smallest key"
+        );
     }
 
     #[test]
     fn test_concurrent_add_and_prune_leaves_no_orphaned_per_peer_state() {
+        use std::sync::Barrier;
+
         let cm = Arc::new(make_connection_manager(Some(make_addr(8000)), 1, 20, false));
         let addr = make_addr(9610);
         let key = TransportKeypair::new();
         let pub_key = key.public().clone();
+        let mut observed_pruned = 0usize;
 
-        let cm_add = Arc::clone(&cm);
-        let add_thread = std::thread::spawn(move || {
-            for _ in 0..200 {
-                cm_add.add_connection(Location::new(0.4), addr, pub_key.clone(), false);
-            }
-        });
-        let cm_prune = Arc::clone(&cm);
-        let prune_thread = std::thread::spawn(move || {
-            for _ in 0..200 {
+        for _round in 0..200 {
+            let start = Arc::new(Barrier::new(2));
+            let cm_add = Arc::clone(&cm);
+            let s_add = Arc::clone(&start);
+            let pk = pub_key.clone();
+            let add_thread = std::thread::spawn(move || {
+                s_add.wait();
+                cm_add.add_connection(Location::new(0.4), addr, pk, false);
+            });
+            let cm_prune = Arc::clone(&cm);
+            let s_prune = Arc::clone(&start);
+            let prune_thread = std::thread::spawn(move || {
+                s_prune.wait();
                 cm_prune.prune_alive_connection(addr);
-            }
-        });
-        add_thread.join().expect("add thread");
-        prune_thread.join().expect("prune thread");
+            });
+            add_thread.join().expect("add thread");
+            prune_thread.join().expect("prune thread");
 
-        // After a final prune, no per-peer entry may remain orphaned in any map.
-        cm.prune_alive_connection(addr);
-        assert!(!cm.is_in_ring(addr));
-        assert!(cm.connected_since(addr).is_none());
-        assert!(!cm.peer_health.lock().stats.contains_key(&addr));
-        assert!(!cm.is_marked_ready(addr));
+            // Check invariant directly WITHOUT calling a cleanup prune first:
+            // whenever the peer is not in the ring, neither connected_since nor
+            // peer_health may retain an orphaned entry from a racing add.
+            if !cm.is_in_ring(addr) {
+                observed_pruned += 1;
+                assert!(
+                    cm.connected_since(addr).is_none(),
+                    "orphaned connected_since entry left after racing add + prune"
+                );
+                assert!(
+                    !cm.peer_health.lock().stats.contains_key(&addr),
+                    "orphaned peer_health entry left after racing add + prune"
+                );
+            }
+        }
+        assert!(
+            observed_pruned > 0,
+            "test must observe at least one round ending with peer pruned"
+        );
     }
 }
 

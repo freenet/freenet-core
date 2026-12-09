@@ -6278,8 +6278,9 @@ fn a_path_report_tick_on_closed_connection_skips_per_peer_table() {
 
 /// Regression test for #6304: tearing down a QUIC connection must remove its
 /// per-peer entry from `TRANSPORT_METRICS` on both server and client sides,
-/// prevent late sends (including real async quinn `CONNECTION_CLOSE` frames)
-/// from recreating it, and let a reconnected QUIC session start fresh.
+/// prevent late post-teardown sends/reports (simulated explicitly here since
+/// `test_net`'s in-memory socket does not meter `record_packet_sent`) from
+/// recreating it, and let a reconnected QUIC session start fresh.
 #[test]
 fn closed_quic_connection_leaves_no_per_peer_entry_and_reconnect_starts_fresh() {
     use crate::transport::TRANSPORT_METRICS;
