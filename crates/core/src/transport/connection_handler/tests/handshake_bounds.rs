@@ -385,9 +385,9 @@ fn method_body<'a>(src: &'a str, signature: &str) -> &'a str {
 }
 
 /// The listener's gateway branch applies every bound, in this order: cheap
-/// drops first, the group's ramp share before any token is spent, demotion
-/// before the global decrypt bucket, the group charge
-/// before the decrypt, the admission plan before the ramp, and the session
+/// drops first, a full ramp window and the group's ramp share before any
+/// token is spent, demotion before the global decrypt bucket, the group
+/// charge before the decrypt, the admission plan before the ramp, and the session
 /// teardown (for a restart) and eviction only once the ramp admitted and a
 /// session key was drawn, and the address's restart slot recorded once the
 /// handshake is admitted. A source scrape bounded to the listener method,
@@ -416,6 +416,8 @@ fn gateway_listener_applies_the_bounds_in_order() {
         "if !packet_data.is_intro_packet() || size < GW_MIN_INTRO_LEN {",
         "if !gateway_restart && !self.connections.can_start_gateway_handshake(&remote_addr) {",
         "let ramp = self.gw_rate_limiter.window();",
+        "if self.gw_rate_limiter.is_full(ramp) {",
+        "self.count_gw_intro(GwIntroEvent::RampRefusal);",
         "if group_full {",
         "self.count_gw_intro(GwIntroEvent::RampRefusal);",
         "let demoted = self.connections.intro_demoted(&remote_addr);",

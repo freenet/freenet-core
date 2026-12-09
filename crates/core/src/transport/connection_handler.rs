@@ -3080,6 +3080,12 @@ impl<T: TimeSource> GatewayConnectionRateLimiter<T> {
         self.accept_in(window)
     }
 
+    /// Whether `window`, as returned by [`Self::window`] for this intro, has
+    /// no slot left. Takes nothing; [`Self::accept_in`] takes the slot.
+    fn is_full(&self, window: Option<(u64, u64)>) -> bool {
+        window.is_some_and(|(_, max_rate)| self.window_count >= max_rate)
+    }
+
     /// Take a slot in `window`, as returned by [`Self::window`] for this
     /// intro, without starting a new window: an intro checked against one
     /// window is admitted or refused in that window.
@@ -3398,11 +3404,20 @@ impl<S: Socket, T: TimeSource> UdpPacketsListener<S, T> {
                                 if !gateway_restart && !self.connections.can_start_gateway_handshake(&remote_addr) {
                                     continue;
                                 }
-                                // During the restart ramp one group takes at most half
-                                // of each window (at least one slot), so other groups
-                                // keep the rest. Checked before any token is spent; a
-                                // slot is taken only once the intro has decrypted.
+                                // During the restart ramp an intro arriving once the
+                                // window's slots are taken is refused before it takes a
+                                // decrypt token or is counted against its group, so
+                                // intros the ramp would refuse anyway neither use the
+                                // bucket nor demote their group. A slot is taken only
+                                // once the intro has decrypted (`accept_in` below).
                                 let ramp = self.gw_rate_limiter.window();
+                                if self.gw_rate_limiter.is_full(ramp) {
+                                    self.count_gw_intro(GwIntroEvent::RampRefusal);
+                                    tracing::trace!(peer_addr = %remote_addr, "Gateway intro deferred: ramp window full");
+                                    continue;
+                                }
+                                // One group takes at most half of each window (at
+                                // least one slot), so other groups keep the rest.
                                 let group_full = ramp.is_some_and(|(start, slots)| {
                                     self.connections.ramp_slots_used(&remote_addr, start) >= (slots / 2).max(1)
                                 });
