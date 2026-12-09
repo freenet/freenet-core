@@ -665,6 +665,12 @@ struct ConnectionEntry {
     /// this for the native connection kept beside a UDP entry) rather than
     /// dropped, because only one end may have finished the native setup.
     frame_seen: bool,
+    /// Keeps `TRANSPORT_METRICS.per_peer_stats` live until the event loop
+    /// finishes `Ring::prune_connection` on `TransportClosed` (which reads
+    /// `connection_peer_bytes` after `peer_connection_listener` has already
+    /// dropped the transport connection). Dropping both this entry and the
+    /// transport connection removes and fences the per-peer stats slot.
+    _peer_stats: Option<crate::transport::metrics::PeerStatsGuard>,
 }
 
 /// A QUIC-native connection kept beside the UDP entry for the same peer
@@ -6928,6 +6934,7 @@ pub(crate) mod tests {
                 remote_version: None,
                 native: false,
                 frame_seen: true,
+                _peer_stats: None,
             },
         );
         let (tx2, _rx2) = mpsc::channel(1);
@@ -6943,6 +6950,7 @@ pub(crate) mod tests {
                 remote_version: None,
                 native: false,
                 frame_seen: true,
+                _peer_stats: None,
             },
         );
 

@@ -262,6 +262,10 @@ pub(in crate::transport) async fn connect_native<T: TimeSource>(
             true,
         )
         .map_err(NativeSetupError::OverBudget)?;
+    // Track per-peer transport stats across the whole dial + punch window
+    // (symmetric with `accept_native`) so overlapping attempts never briefly
+    // drop active count to 0 and timed-out dials clean up and fence `peer.addr`.
+    let _peer_stats = crate::transport::TRANSPORT_METRICS.track_peer(peer.addr);
     // One attempt: a dial with the native ALPN, then the Hello exchange on
     // its connection. Each dial is a new connection (a new DCID).
     let attempt = || async {
@@ -310,6 +314,10 @@ pub(in crate::transport) async fn join_native<T: TimeSource>(
             true,
         )
         .map_err(NativeSetupError::OverBudget)?;
+    // Track per-peer transport stats across the whole dial window (symmetric
+    // with `connect_native` and `accept_native`) so overlapping attempts never
+    // briefly drop active count to 0 and timed-out joins clean up and fence `peer.addr`.
+    let _peer_stats = crate::transport::TRANSPORT_METRICS.track_peer(peer.addr);
     let attempt = || async {
         let connection = endpoint.dial_native(peer.addr, peer.key).await?;
         finish(connection, peer, caps, endpoint.hello_version(), clock, end).await
@@ -406,6 +414,9 @@ pub(in crate::transport) async fn accept_native<T: TimeSource>(
     budget
         .charge_dial(peer.addr, peer.key, PUNCH_BYTES_PER_DIAL, clock.now(), true)
         .map_err(NativeSetupError::OverBudget)?;
+    // Track per-peer transport stats before `punch_until` emits hole-punch
+    // datagrams so a timed-out `accept_native` cleans up and fences the peer.
+    let _peer_stats = crate::transport::TRANSPORT_METRICS.track_peer(peer.addr);
     // Up to MAX_IN_FLIGHT attempts' handshakes run at once (a client whose
     // first attempt stalls starts a second, design 6.2); the first to
     // complete is the connection, and the others are dropped with their

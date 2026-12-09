@@ -4173,6 +4173,11 @@ impl<S: Socket, T: TimeSource> UdpPacketsListener<S, T> {
         let (inbound_from_remote, mut next_inbound) =
             mpsc::channel::<PacketData<UnknownEncryption>>(100);
         let f = async move {
+            // Track per-peer stats once the intro packet is authenticated so
+            // failed/timed-out handshakes clean up on drop and established
+            // connections inherit the guard without a zero-count gap.
+            let peer_stats = crate::transport::TRANSPORT_METRICS.track_peer(remote_addr);
+
             let protoc = decrypted_intro_packet
                 .get(..PROTOC_VERSION.len())
                 .ok_or_else(|| TransportError::ConnectionEstablishmentFailure {
@@ -4374,6 +4379,7 @@ impl<S: Socket, T: TimeSource> UdpPacketsListener<S, T> {
                 token_bucket,
                 socket,
                 rolling_rtt_stats,
+                _peer_stats: peer_stats,
                 time_source,
             };
 
@@ -4500,6 +4506,7 @@ impl<S: Socket, T: TimeSource> UdpPacketsListener<S, T> {
         let ack_version_floor = self.ack_version_floor();
         let advertised_version = self.advertised_version;
         let f = async move {
+            let peer_stats = crate::transport::TRANSPORT_METRICS.track_peer(remote_addr);
             tracing::info!(
                 peer_addr = %remote_addr,
                 direction = "outbound",
@@ -4821,6 +4828,7 @@ impl<S: Socket, T: TimeSource> UdpPacketsListener<S, T> {
                                                     global_bandwidth: global_bandwidth.clone(),
                                                     bandwidth_limit: effective_bw_limit,
                                                     rolling_rtt_stats,
+                                                    _peer_stats: peer_stats,
                                                     time_source: time_source.clone(),
                                                 },
                                                 InboundRemoteConnection {
@@ -5007,6 +5015,7 @@ impl<S: Socket, T: TimeSource> UdpPacketsListener<S, T> {
                                         global_bandwidth: global_bandwidth.clone(),
                                         bandwidth_limit: effective_bw_limit,
                                         rolling_rtt_stats,
+                                        _peer_stats: peer_stats,
                                         time_source: time_source.clone(),
                                     },
                                     InboundRemoteConnection {

@@ -2601,10 +2601,12 @@ impl PathReport {
             let total = read.read_bytes();
             let delta = total.saturating_sub(self.read_reported);
             self.read_reported = total;
-            // The final report (no clock) runs after the connection is gone:
-            // it must not recreate the peer's entry in the per-peer table.
+            // The final report (no clock), or any tick racing after quinn has
+            // already closed the connection, updates only the cumulative
+            // counter so it cannot recreate a removed per-peer entry.
+            let live = now.filter(|_| self.connection.close_reason().is_none());
             self.wire
-                .record_quic_received(now.map(|_| self.remote), delta);
+                .record_quic_received(live.map(|_| self.remote), delta);
         }
         self.bytes = next;
         let (next, delta) = self.loss.step(PathLoss::of(&stats));
