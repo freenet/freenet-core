@@ -5200,9 +5200,9 @@ impl HandshakeSendFailures {
 /// error was lost. No consumer of a handshake result classifies it with
 /// `is_transient`; that predicate is for established connections.
 ///
-/// Inbound (gateway) failures log at `info!`: an unauthenticated intro with a
-/// source address that has not authenticated can trigger them, limited only
-/// by the gateway's global intro decrypt rate, so they stay below warn level.
+/// Inbound (gateway) failures log at `info!`: an intro from any source address
+/// can trigger them, limited only by the gateway's global intro decrypt rate,
+/// so they stay below warn level.
 fn handshake_send_failed(
     remote_addr: SocketAddr,
     direction: &'static str,

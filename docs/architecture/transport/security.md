@@ -311,7 +311,7 @@ Alice                                                Bob
 
 **Metrics to Monitor:**
 - Failed decryption rate (indicates tampering or key mismatch)
-- Gateway intro refusals by cause (`gw_intro_bucket_drops`, `gw_intro_demotion_denials`, `gw_ramp_window_full_refusals`, `gw_ramp_group_share_refusals`) and pending-handshake evictions (`gw_handshake_evictions`)
+- Gateway intro refusals by cause (`gw_intro_bucket_drops`, `gw_intro_demotion_denials`, `gw_ramp_window_full_refusals`, `gw_ramp_group_share_refusals`, `gw_ramp_refusals_after_decrypt`, `gw_intro_no_session_key`) and pending-handshake evictions (`gw_handshake_evictions`)
 - Connection rejections due to version mismatch
 - Unexpected disconnections (may indicate MITM attempts)
 
