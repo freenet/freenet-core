@@ -540,17 +540,20 @@ fn allocation_failure(stderr: &str) -> bool {
     stderr.lines().any(line_is_allocation_failure)
 }
 
+fn glibc_fatal_oom(lower: &str) -> bool {
+    lower.contains("fatal glibc error:")
+        && (lower.contains("out of memory") || lower.contains("cannot allocate"))
+}
+
 fn line_is_allocation_failure(line: &str) -> bool {
     if line.contains("memory allocation of") && line.contains("failed") {
         return true;
     }
     let lower = line.to_ascii_lowercase();
-    if lower.contains("fatal glibc error:")
-        && (lower.contains("out of memory") || lower.contains("cannot allocate"))
-    {
+    if glibc_fatal_oom(&lower) {
         return true;
     }
-    if line.contains("<jemalloc>:")
+    if lower.contains("<jemalloc>:")
         && (lower.contains("out of memory")
             || lower.contains("cannot allocate memory")
             || lower.contains("memory allocation failure"))
@@ -577,12 +580,13 @@ fn panic_allocation_failure(stderr: &str) -> bool {
     })
 }
 
-/// Whether an exit-127 death came from glibc's dynamic linker failing to
-/// allocate thread-local storage (`_dl_fatal_printf`).
-fn dl_tls_allocation_failure(stderr: &str) -> bool {
-    stderr
-        .lines()
-        .any(|line| line.contains("cannot allocate memory for thread-local data: ABORT"))
+/// Whether an exit-127 death came from glibc's dynamic linker (`_dl_fatal_printf`)
+/// failing to allocate memory or thread-local storage.
+fn dl_allocation_failure(stderr: &str) -> bool {
+    stderr.lines().any(|line| {
+        line.contains("cannot allocate memory for thread-local data: ABORT")
+            || glibc_fatal_oom(&line.to_ascii_lowercase())
+    })
 }
 
 /// Turn one run into a verdict (the table in the design, one row per arm).
@@ -633,7 +637,7 @@ pub(crate) fn classify(report: &RunReport, caps: &Caps) -> Verdict {
         End::Exited(101) if panic_allocation_failure(&report.stderr_tail) => {
             Verdict::Refused(CompileRefusal::OverMemory)
         }
-        End::Exited(127) if dl_tls_allocation_failure(&report.stderr_tail) => {
+        End::Exited(127) if dl_allocation_failure(&report.stderr_tail) => {
             Verdict::Refused(CompileRefusal::OverMemory)
         }
         // The worker's own exits for a request it could not read, or an orphan:
@@ -811,13 +815,29 @@ mod tests {
 
         let dl_oom = "cannot allocate memory for thread-local data: ABORT\n";
         let mut r127 = report(End::Exited(127));
-        r127.stderr_tail = dl_oom.into();
-        assert_eq!(
-            classify(&r127, &caps()),
-            Verdict::Refused(CompileRefusal::OverMemory)
-        );
-        r127.stderr_tail = "symbol lookup error\n".into();
-        assert_eq!(classify(&r127, &caps()), Verdict::Crashed);
+        for ld_oom in [
+            dl_oom,
+            "Fatal glibc error: Cannot allocate TLS block\n",
+            "Fatal glibc error: cannot allocate memory for find-object data\n",
+        ] {
+            r127.stderr_tail = ld_oom.into();
+            assert_eq!(
+                classify(&r127, &caps()),
+                Verdict::Refused(CompileRefusal::OverMemory),
+                "expected OverMemory for exit-127 stderr {ld_oom:?}"
+            );
+        }
+        for ld_non_oom in [
+            "symbol lookup error\n",
+            "Fatal glibc error: Too many audit modules requested\n",
+        ] {
+            r127.stderr_tail = ld_non_oom.into();
+            assert_eq!(
+                classify(&r127, &caps()),
+                Verdict::Crashed,
+                "expected Crashed for exit-127 stderr {ld_non_oom:?}"
+            );
+        }
 
         // Non-SIGABRT abnormal ends carrying Rust OOM text stay Crashed, and
         // PanicOnOom / ld.so TLS OOM messages do not match unrelated ends.

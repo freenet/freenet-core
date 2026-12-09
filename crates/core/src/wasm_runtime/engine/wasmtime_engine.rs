@@ -4915,6 +4915,10 @@ mod tests {
             );
         }
         assert!(
+            !is_out_of_memory(&wasmtime::Error::msg("memory allocation of 4096 bytes")),
+            "truncated phrase without 'failed' must not classify as OOM"
+        );
+        assert!(
             !is_out_of_memory(&wasmtime::Error::msg(
                 "the compile thread pool did not start: Resource temporarily unavailable (os error 11)"
             )),
@@ -5402,25 +5406,29 @@ mod tests {
         let engine = WasmtimeEngine::new(&RuntimeConfig::default(), false).unwrap();
         let code = nested_blocks(3);
         let hash = *blake3::hash(&code).as_bytes();
-        let failing = |_: &Engine, _: &[u8]| -> wasmtime::Result<Module> {
-            Err(wasmtime::Error::msg("out of memory"))
-        };
-        let result = compile_coalesced_with(
-            &engine.engine,
-            &engine.verdicts,
-            &engine.isolation,
-            CodeKind::Contract,
-            &code,
-            &failing,
-        );
-        assert!(
-            matches!(result, Err(WasmError::Compile(_))),
-            "a failure of a valid module is a compile error, not a refusal"
-        );
-        assert!(
-            engine.verdicts.get(&hash).is_none(),
-            "a transient failure must not be remembered"
-        );
+        // Exercise both an OOM transient error (short-circuits before validation)
+        // and a non-OOM transient error (runs `Module::validate` inside `compile_pool`).
+        for msg in ["out of memory", "disk I/O error"] {
+            let failing = |_: &Engine, _: &[u8]| -> wasmtime::Result<Module> {
+                Err(wasmtime::Error::msg(msg))
+            };
+            let result = compile_coalesced_with(
+                &engine.engine,
+                &engine.verdicts,
+                &engine.isolation,
+                CodeKind::Contract,
+                &code,
+                &failing,
+            );
+            assert!(
+                matches!(result, Err(WasmError::Compile(_))),
+                "a failure ({msg}) of a valid module is a compile error, not a refusal"
+            );
+            assert!(
+                engine.verdicts.get(&hash).is_none(),
+                "a transient failure ({msg}) must not be remembered"
+            );
+        }
         // The same bytes compile once the fault is gone.
         let ok = |e: &Engine, c: &[u8]| Module::new(e, c);
         assert!(
