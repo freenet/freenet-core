@@ -1177,6 +1177,70 @@ mod listener {
         );
     }
 
+    /// During the first ramp phase (5 joins per second), 150 joiners from
+    /// their own addresses and 150 joiners behind one address each resend
+    /// every 200 ms until answered, spread over the 200 ms, so intros keep
+    /// arriving after each second's slots are taken (about 1500 per second,
+    /// more than the decrypt bucket refills). An intro arriving once the
+    /// second's slots are taken is refused before it is decrypted or counted
+    /// against its group, so the group is not demoted by intros the ramp
+    /// refuses, and it gets close to its share of the slots: half of the 100
+    /// slots in 20 s, capped at two per second, is 40. The test asks for at
+    /// least 30 (35 with the refusal before decrypt, 26 without it).
+    #[tokio::test]
+    async fn a_large_group_gets_its_share_of_a_full_ramp() {
+        const SINGLES: u32 = 150;
+        const GROUP: u16 = 150;
+        const STEP: Duration = Duration::from_millis(10);
+        const RESEND_STEPS: u32 = 20; // 200 ms
+        const STEPS: u32 = 2000; // 20 s, all in the first phase
+        let mut gw = Gw::start().await;
+        let group_ip = Ipv4Addr::new(203, 0, 113, 77);
+        let mut lcg = 0x5eed_1234u32;
+        let mut phase = || {
+            lcg = lcg.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (lcg >> 8) % RESEND_STEPS
+        };
+        // (joiner, in the group, resend phase, answered)
+        let mut peers: Vec<(Joiner, bool, u32, bool)> = Vec::new();
+        for i in 0..SINGLES {
+            let joiner = Joiner::new(&gw, v4(0xc633_7000 + i, 4000));
+            peers.push((joiner, false, phase(), false));
+        }
+        for p in 0..GROUP {
+            let joiner = Joiner::new(&gw, SocketAddr::from((group_ip, 5000 + p)));
+            peers.push((joiner, true, phase(), false));
+        }
+        for step in 0..STEPS {
+            for (joiner, _, at, answered) in &peers {
+                if !*answered && step % RESEND_STEPS == *at {
+                    joiner.send_intro(&mut gw);
+                }
+            }
+            gw.settle().await;
+            for (joiner, _, _, answered) in &mut peers {
+                if !*answered && joiner.gateway_key().is_some() {
+                    *answered = true;
+                }
+            }
+            if step + 1 < STEPS {
+                gw.advance(STEP).await;
+            }
+        }
+        let group_slots = peers.iter().filter(|(_, g, _, a)| *g && *a).count();
+        let all_slots = peers.iter().filter(|(_, _, _, a)| *a).count();
+        assert_eq!(
+            count(&gw, GwIntroEvent::DemotionDenied),
+            0,
+            "the group is not demoted by intros the ramp refuses \
+             (it got {group_slots} of {all_slots} slots)"
+        );
+        assert!(
+            group_slots >= 30,
+            "the group got {group_slots} of {all_slots} slots"
+        );
+    }
+
     /// An intro refused because its group's ramp share is used spends no
     /// decrypt token: during the restart ramp a group takes its two slots,
     /// then sends 150 more valid intros in the same window, more than the
