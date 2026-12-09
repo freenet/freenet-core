@@ -558,7 +558,8 @@ fn line_is_allocation_failure(line: &str) -> bool {
         return true;
     }
     if lower.contains("mimalloc: error:")
-        && (lower.contains("unable to allocate")
+        && (lower.contains("unable to allocate memory")
+            || lower.contains("unable to allocate theap")
             || lower.contains("unable to reserve virtual memory")
             || lower.contains("out of memory"))
     {
@@ -621,7 +622,11 @@ pub(crate) fn classify(report: &RunReport, caps: &Caps) -> Verdict {
                 Verdict::Interrupted
             }
         }
-        End::Signaled(s) if s == libc::SIGABRT && allocation_failure(&report.stderr_tail) => {
+        End::Signaled(s)
+            if s == libc::SIGABRT
+                && (allocation_failure(&report.stderr_tail)
+                    || panic_allocation_failure(&report.stderr_tail)) =>
+        {
             Verdict::Refused(CompileRefusal::OverMemory)
         }
         End::Exited(101) if panic_allocation_failure(&report.stderr_tail) => {
@@ -757,7 +762,10 @@ mod tests {
             "<jemalloc>: Memory allocation failure in malloc_stats_print\n",
             "<jemalloc>: Error in calloc(): out of memory\n",
             "mimalloc: error: unable to allocate memory (65536 bytes)\n",
+            "mimalloc: error: unable to allocate theap meta-data\n",
             "mimalloc: error: unable to reserve virtual memory for the page map (65536 KiB)\n",
+            "mimalloc: error: out of memory in 'new'\n",
+            "unhandled out-of-memory error: out of memory (failed to allocate 1048576 bytes)\n",
         ] {
             r.stderr_tail = oom_stderr.into();
             assert_eq!(
@@ -766,15 +774,18 @@ mod tests {
                 "expected OverMemory for stderr {oom_stderr:?}"
             );
         }
-        // Non-OOM fatal aborts, warnings, bare strings, and cross-line pairs
-        // must still classify as crashes.
+        // Non-OOM fatal aborts, warnings, bare strings, EFAULT errors, and
+        // cross-line pairs must still classify as crashes.
         for non_oom_stderr in [
             "out of memory\n",
+            "memory allocation of 4096 bytes\nassertion failed\n",
             "Fatal glibc error: rseq registration failed\n",
             "Fatal glibc error: cannot get entropy for arc4random\n",
             "<jemalloc>: Error in pthread_atfork()\n",
             "<jemalloc>: Error in pthread_atfork()\nout of memory\n",
             "mimalloc: warning: unable to allocate OS memory\n",
+            "mimalloc: error: unable to allocate pthread keys (error 11)\n",
+            "mimalloc: error: unable to allocate fast TLS user slot (0x10)\n",
             "mimalloc: assertion failed: something\n",
         ] {
             r.stderr_tail = non_oom_stderr.into();
@@ -784,9 +795,11 @@ mod tests {
                 "expected Crashed for stderr {non_oom_stderr:?}"
             );
         }
-        // Wasmtime PanicOnOom (exit 101) and glibc ld.so TLS OOM (exit 127).
+        // Wasmtime PanicOnOom (exit 101) and glibc ld.so TLS OOM (exit 127),
+        // with exit-code gating checked on unrelated exits/signals.
+        let panic_oom = "thread 'wasm-compile-0' panicked at wasmtime:\nunhandled out-of-memory error: out of memory (failed to allocate 1048576 bytes)\n";
         let mut r101 = report(End::Exited(101));
-        r101.stderr_tail = "thread 'wasm-compile-0' panicked at wasmtime:\nunhandled out-of-memory error: out of memory (failed to allocate 1048576 bytes)\n".into();
+        r101.stderr_tail = panic_oom.into();
         assert_eq!(
             classify(&r101, &caps()),
             Verdict::Refused(CompileRefusal::OverMemory)
@@ -794,8 +807,9 @@ mod tests {
         r101.stderr_tail = "thread 'main' panicked at foo: ordinary bug\n".into();
         assert_eq!(classify(&r101, &caps()), Verdict::Crashed);
 
+        let dl_oom = "cannot allocate memory for thread-local data: ABORT\n";
         let mut r127 = report(End::Exited(127));
-        r127.stderr_tail = "cannot allocate memory for thread-local data: ABORT\n".into();
+        r127.stderr_tail = dl_oom.into();
         assert_eq!(
             classify(&r127, &caps()),
             Verdict::Refused(CompileRefusal::OverMemory)
@@ -803,12 +817,14 @@ mod tests {
         r127.stderr_tail = "symbol lookup error\n".into();
         assert_eq!(classify(&r127, &caps()), Verdict::Crashed);
 
-        // Non-SIGABRT abnormal ends carrying Rust OOM text stay Crashed (signal-gated).
+        // Non-SIGABRT abnormal ends carrying Rust OOM text stay Crashed, and
+        // PanicOnOom / ld.so TLS OOM messages do not match unrelated ends.
         for end in [
             End::Signaled(libc::SIGSEGV),
             End::Signaled(libc::SIGBUS),
             End::Signaled(libc::SIGILL),
             End::Exited(101),
+            End::Exited(127),
             End::Exited(7),
             End::Exited(0),
         ] {
@@ -820,7 +836,24 @@ mod tests {
             let mut with_oom = report(end.clone());
             with_oom.stderr_tail = "memory allocation of 4336 bytes failed\n".into();
             assert_eq!(classify(&with_oom, &caps()), Verdict::Crashed, "{end:?}");
+            if end != End::Exited(101) {
+                let mut with_panic_oom = report(end.clone());
+                with_panic_oom.stderr_tail = panic_oom.into();
+                assert_eq!(
+                    classify(&with_panic_oom, &caps()),
+                    Verdict::Crashed,
+                    "{end:?}"
+                );
+            }
+            if end != End::Exited(127) {
+                let mut with_dl_oom = report(end.clone());
+                with_dl_oom.stderr_tail = dl_oom.into();
+                assert_eq!(classify(&with_dl_oom, &caps()), Verdict::Crashed, "{end:?}");
+            }
         }
+        // `dl_oom` on SIGABRT also stays Crashed (gated on Exited(127)).
+        r.stderr_tail = dl_oom.into();
+        assert_eq!(classify(&r, &caps()), Verdict::Crashed);
         // Orphaned worker, or one that could not read the request: not the bytes'.
         assert_eq!(
             classify(&report(End::Exited(3)), &caps()),
