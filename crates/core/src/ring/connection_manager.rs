@@ -3813,11 +3813,21 @@ impl ConnectionManager {
                         }
                         RingAddOutcome::UpdatedSamePeer
                     } else {
+                        // A different peer key now owns this address; do not
+                        // inherit stale readiness from the replaced peer.
+                        self.ready_peers.remove(&addr);
                         RingAddOutcome::ReplacedKey
                     }
                 }
             };
             cbl.entry(loc).or_default().push(conn);
+
+            // Track connection time and initialize health while still holding
+            // the ring write locks (`location_for_peer` -> `connections_by_location`)
+            // so a concurrent `prune_connection` cannot interleave and leave
+            // orphaned `connected_since` / `peer_health` entries.
+            self.connected_since.write().insert(addr, Instant::now());
+            self.peer_health.lock().init_peer(addr);
 
             // Count AFTER the insert, still under the same write guard. Because the
             // count-check above and this insert are now atomic, the ceiling holds
@@ -3871,12 +3881,6 @@ impl ConnectionManager {
             self.note_transient_promoted(&entry);
         }
 
-        // Track connection time for optimistic readiness timeout.
-        self.connected_since.write().insert(addr, Instant::now());
-
-        // Initialize health tracking for the new peer.
-        self.peer_health.lock().init_peer(addr);
-
         outcome
     }
 
@@ -3922,10 +3926,13 @@ impl ConnectionManager {
                             cbl.remove(&loc);
                         }
                     }
-                    drop(locations_for_peer);
                     self.forget_pruned_peer(addr);
                     return Some(loc);
                 }
+                // Even when no ring entry existed (e.g. a transient link that
+                // delivered `ReadyState` before disconnecting), clear any
+                // stale per-peer readiness/health/timestamp entries.
+                self.forget_pruned_peer(addr);
                 tracing::debug!("no location found for peer, skip pruning");
                 return None;
             } else {
@@ -4511,15 +4518,36 @@ impl ConnectionManager {
     /// After this period the peer reverts to the unknown-reliability prior (0.5).
     const ACCEPTOR_STATS_TTL: Duration = Duration::from_secs(30 * 60);
 
+    /// Upper bound on tracked acceptor reliability entries between periodic sweeps.
+    const ACCEPTOR_STATS_MAX_ENTRIES: usize = 1024;
+
     /// Record the outcome of a CONNECT attempt where `addr` was the acceptor.
     /// Increments the attempt count and, if `success`, the success count.
     pub fn record_acceptor_outcome(&self, addr: SocketAddr, success: bool, now: Instant) {
         let mut map = self.acceptor_reliability.write();
+        if !map.contains_key(&addr) && map.len() >= Self::ACCEPTOR_STATS_MAX_ENTRIES {
+            map.retain(|_, stats| {
+                now.duration_since(stats.last_updated) < Self::ACCEPTOR_STATS_TTL
+            });
+            if map.len() >= Self::ACCEPTOR_STATS_MAX_ENTRIES {
+                if let Some(oldest) = map
+                    .iter()
+                    .min_by_key(|(_, stats)| stats.last_updated)
+                    .map(|(a, _)| *a)
+                {
+                    map.remove(&oldest);
+                }
+            }
+        }
         let entry = map.entry(addr).or_insert(AcceptorStats {
             successes: 0,
             attempts: 0,
             last_updated: now,
         });
+        if now.duration_since(entry.last_updated) >= Self::ACCEPTOR_STATS_TTL {
+            entry.successes = 0;
+            entry.attempts = 0;
+        }
         entry.attempts = entry.attempts.saturating_add(1);
         if success {
             entry.successes = entry.successes.saturating_add(1);
@@ -11615,6 +11643,68 @@ mod tests {
         assert!(
             !take_captured.iter().any(|line| line.starts_with("WARN ")),
             "take_pending_reservation must not warn when absent; captured: {take_captured:?}"
+        );
+    }
+
+    #[test]
+    fn test_prune_alive_without_location_cleans_stale_ready_peer() {
+        let cm = make_connection_manager_with_readiness(Some(make_addr(8000)), 1, 10, false, 2);
+        let transient_addr = make_addr(9601);
+
+        // Simulate a ReadyState arriving on an unpromoted/transient link.
+        cm.mark_peer_ready(transient_addr);
+        assert!(cm.is_marked_ready(transient_addr));
+
+        // Tearing down the connection must clear ready_peers even when the peer
+        // never had an entry in location_for_peer.
+        cm.prune_alive_connection(transient_addr);
+        assert!(
+            !cm.is_marked_ready(transient_addr),
+            "prune_alive_connection must clear stale ready_peers entry without location mapping"
+        );
+    }
+
+    #[test]
+    fn test_add_connection_replaced_key_clears_stale_ready_state() {
+        let cm = make_connection_manager_with_readiness(Some(make_addr(8000)), 1, 10, false, 2);
+        let addr = make_addr(9602);
+        let key1 = TransportKeypair::new();
+        let key2 = TransportKeypair::new();
+
+        cm.add_connection(Location::new(0.25), addr, key1.public().clone(), false);
+        cm.mark_peer_ready(addr);
+        assert!(cm.is_marked_ready(addr));
+
+        // A different peer key taking over the same address must not inherit
+        // the replaced peer's readiness.
+        let outcome =
+            cm.add_connection_detailed(Location::new(0.25), addr, key2.public().clone(), false);
+        assert_eq!(outcome, RingAddOutcome::ReplacedKey);
+        assert!(
+            !cm.is_marked_ready(addr),
+            "ReplacedKey must clear stale ready_peers entry"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_acceptor_reliability_resets_expired_counts_on_new_outcome() {
+        let cm = make_connection_manager(Some(make_addr(8000)), 1, 10, false);
+        let acceptor = make_addr(9603);
+        let t0 = Instant::now();
+
+        for _ in 0..5 {
+            cm.record_acceptor_outcome(acceptor, false, t0);
+        }
+
+        // Advance past TTL without running periodic cleanup first.
+        let t1 = t0 + ConnectionManager::ACCEPTOR_STATS_TTL + Duration::from_secs(1);
+        cm.record_acceptor_outcome(acceptor, true, t1);
+
+        // Expected fresh window: (1 + 1) / (1 + 2) = 2/3, not (1 + 1) / (6 + 2) = 2/8.
+        let rel = cm.peer_acceptor_reliability(acceptor, t1);
+        assert!(
+            (rel - (2.0 / 3.0)).abs() < 1e-9,
+            "expired acceptor counts must reset on a new outcome (got {rel})"
         );
     }
 }

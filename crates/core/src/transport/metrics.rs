@@ -1128,6 +1128,11 @@ pub struct TransportMetrics {
     // entry (LRU on `last_seen_tick`).
     per_peer_stats: crate::util::DecisionDashMap<SocketAddr, PeerTransferStats>,
 
+    // Slow-path-only session refcounts and bounded closed-peer fence for
+    // `per_peer_stats`. Hot-path updates hit `per_peer_stats.get(&addr)` and
+    // never acquire this lock. Strict lock order: `peer_lifecycle` -> `per_peer_stats`.
+    peer_lifecycle: parking_lot::Mutex<PeerLifecycle>,
+
     // Monotonically increasing tick stamped onto each per-peer entry on
     // update. Used purely for LRU ordering — no wall-clock semantics, so
     // simulation determinism is unaffected.
@@ -1831,6 +1836,98 @@ impl Default for PeerTransferStats {
     }
 }
 
+/// Tracks active per-peer transport sessions and recently torn-down peers.
+///
+/// Only acquired on the slow path (inserting a previously absent address into
+/// `per_peer_stats`, or opening/closing/removing a peer session). Never
+/// acquired on the hot path where `per_peer_stats` already holds `addr`.
+/// Strict lock order: `peer_lifecycle` -> `per_peer_stats`.
+#[derive(Debug, Default)]
+struct PeerLifecycle {
+    /// Active session / connection handle refcounts per normalized peer address.
+    /// Entries are deleted as soon as the count returns to 0.
+    active: std::collections::BTreeMap<SocketAddr, usize>,
+    /// Recently torn-down peers whose `per_peer_stats` entry must not be
+    /// recreated by late in-flight packets (such as QUIC `CONNECTION_CLOSE`,
+    /// draining replies, or late `PathReport` ticks) until a new session starts
+    /// for that address. Bounded to `MAX_TRACKED_PEERS` (oldest-tick eviction).
+    closed: std::collections::BTreeMap<SocketAddr, u64>,
+}
+
+impl PeerLifecycle {
+    fn is_closed(&self, addr: &SocketAddr) -> bool {
+        self.closed.contains_key(addr)
+    }
+
+    /// Register a new active session handle for `addr`.
+    /// Returns `true` if `addr` transitioned from 0 to 1 active handles.
+    fn begin(&mut self, addr: SocketAddr) -> bool {
+        self.closed.remove(&addr);
+        let count = self.active.entry(addr).or_insert(0);
+        *count += 1;
+        *count == 1
+    }
+
+    /// Release one active session handle for `addr`.
+    /// Returns `true` if this was the last active handle (`1 -> 0`) and `addr`
+    /// is now fenced in `closed`.
+    fn end(&mut self, addr: SocketAddr, tick: u64) -> bool {
+        let last = match self.active.entry(addr) {
+            std::collections::btree_map::Entry::Occupied(mut entry) => {
+                let count = entry.get_mut();
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    entry.remove();
+                    true
+                } else {
+                    false
+                }
+            }
+            std::collections::btree_map::Entry::Vacant(_) => false,
+        };
+        if last {
+            if !self.closed.contains_key(&addr) && self.closed.len() >= MAX_TRACKED_PEERS {
+                if let Some(oldest) = self
+                    .closed
+                    .iter()
+                    .min_by_key(|(_, closed_tick)| **closed_tick)
+                    .map(|(a, _)| *a)
+                {
+                    self.closed.remove(&oldest);
+                }
+            }
+            self.closed.insert(addr, tick);
+        }
+        last
+    }
+}
+
+/// RAII handle keeping a peer's `per_peer_stats` session open for the lifetime
+/// of a connection or handshake attempt.
+///
+/// When the last guard for an address drops, its `per_peer_stats` entry is
+/// removed and late in-flight updates for that address cannot recreate it until
+/// a new session begins.
+#[derive(Debug)]
+pub(crate) struct PeerStatsGuard {
+    metrics: &'static TransportMetrics,
+    addr: SocketAddr,
+}
+
+impl PeerStatsGuard {
+    pub(crate) fn new(metrics: &'static TransportMetrics, addr: SocketAddr) -> Self {
+        let addr = super::normalize_mapped_addr(addr);
+        metrics.begin_peer_session(addr);
+        Self { metrics, addr }
+    }
+}
+
+impl Drop for PeerStatsGuard {
+    fn drop(&mut self) {
+        self.metrics.end_peer_session(self.addr);
+    }
+}
+
 impl Default for TransportMetrics {
     fn default() -> Self {
         Self::new()
@@ -1874,6 +1971,7 @@ impl TransportMetrics {
             per_peer_stats: crate::util::decision_dashmap_with_shards(
                 crate::util::VERY_HOT_DASHMAP_SHARDS,
             ),
+            peer_lifecycle: parking_lot::Mutex::new(PeerLifecycle::default()),
             per_peer_tick: AtomicU64::new(0),
             loss: LossCounters::default(),
             nat_detail: NatDetailCounters::default(),
@@ -3076,6 +3174,7 @@ impl TransportMetrics {
     /// tracked in the per-peer table. `None` if the peer is not tracked (it
     /// was evicted by LRU or already removed).
     pub fn peer_bytes(&self, addr: SocketAddr) -> Option<(u64, u64)> {
+        let addr = super::normalize_mapped_addr(addr);
         self.per_peer_stats.get(&addr).map(|s| {
             (
                 s.bytes_sent.load(Ordering::Relaxed),
@@ -3573,6 +3672,7 @@ impl TransportMetrics {
         bytes: u64,
         field: impl Fn(&PeerTransferStats) -> &AtomicU64,
     ) {
+        let addr = super::normalize_mapped_addr(addr);
         let tick = self.per_peer_tick.fetch_add(1, Ordering::Relaxed) + 1;
 
         if let Some(entry) = self.per_peer_stats.get(&addr) {
@@ -3581,9 +3681,20 @@ impl TransportMetrics {
             return;
         }
 
-        // The capacity check / eviction / insert isn't atomic across threads,
-        // so the table may transiently hold up to MAX_TRACKED_PEERS + a small
-        // burst — acceptable for a dashboard counter.
+        // Slow path: synchronize new insertions against session teardown so
+        // late in-flight packets (such as QUIC CONNECTION_CLOSE or draining
+        // replies) cannot recreate an entry after teardown.
+        let lifecycle = self.peer_lifecycle.lock();
+        if lifecycle.is_closed(&addr) {
+            return;
+        }
+        // Re-check after acquiring the lifecycle lock in case another writer
+        // inserted concurrently while we waited.
+        if let Some(entry) = self.per_peer_stats.get(&addr) {
+            field(&entry).fetch_add(bytes, Ordering::Relaxed);
+            entry.last_seen_tick.store(tick, Ordering::Relaxed);
+            return;
+        }
         if self.per_peer_stats.len() >= MAX_TRACKED_PEERS {
             self.evict_oldest_peer();
         }
@@ -3606,12 +3717,51 @@ impl TransportMetrics {
         }
     }
 
+    /// Begin tracking a transport session or connection for `addr`.
+    ///
+    /// Returns an RAII guard that removes `addr` from `per_peer_stats` and
+    /// fences it against late in-flight updates when the last active guard for
+    /// `addr` drops.
+    pub(crate) fn track_peer(&'static self, addr: SocketAddr) -> PeerStatsGuard {
+        PeerStatsGuard::new(self, addr)
+    }
+
+    /// Begin a per-peer stats session for `addr`.
+    ///
+    /// Clears any post-teardown fence so a reconnected peer records traffic
+    /// normally, and drops any stale `per_peer_stats` entry when transitioning
+    /// from 0 to 1 active sessions so a reconnect always starts fresh.
+    pub(crate) fn begin_peer_session(&self, addr: SocketAddr) {
+        let addr = super::normalize_mapped_addr(addr);
+        let mut lifecycle = self.peer_lifecycle.lock();
+        if lifecycle.begin(addr) {
+            self.per_peer_stats.remove(&addr);
+        }
+    }
+
+    /// End one per-peer stats session for `addr`.
+    ///
+    /// When the last active session for `addr` ends, removes its
+    /// `per_peer_stats` entry and records `addr` in the bounded closed fence
+    /// so late in-flight updates cannot recreate the entry until a new session
+    /// begins.
+    pub(crate) fn end_peer_session(&self, addr: SocketAddr) {
+        let addr = super::normalize_mapped_addr(addr);
+        let tick = self.per_peer_tick.fetch_add(1, Ordering::Relaxed) + 1;
+        let mut lifecycle = self.peer_lifecycle.lock();
+        if lifecycle.end(addr, tick) {
+            self.per_peer_stats.remove(&addr);
+        }
+    }
+
     /// Remove a peer's per-peer stats.
     ///
-    /// Called when the connection to `addr` is torn down so the slot becomes
-    /// available for a new peer immediately, instead of relying on LRU
-    /// eviction to clean up after the connection-level state is gone.
+    /// Called when the connection to `addr` is torn down or replaced so the
+    /// slot becomes available immediately and a replacement starts fresh,
+    /// instead of relying on LRU eviction to clean up stale entries.
     pub fn remove_peer(&self, addr: SocketAddr) {
+        let addr = super::normalize_mapped_addr(addr);
+        let _lifecycle = self.peer_lifecycle.lock();
         self.per_peer_stats.remove(&addr);
     }
 
@@ -6721,6 +6871,79 @@ mod tests {
         metrics.remove_peer(addr);
         metrics.remove_peer(addr); // second remove must be a no-op
         assert!(metrics.per_peer_snapshot().is_empty());
+    }
+
+    #[test]
+    fn test_peer_session_teardown_fences_late_updates_and_reconnect_starts_fresh() {
+        let metrics = TransportMetrics::new();
+        let addr: std::net::SocketAddr = "10.0.0.15:5015".parse().unwrap();
+        let mapped: std::net::SocketAddr = "[::ffff:10.0.0.15]:5015".parse().unwrap();
+
+        // Session 1 starts and exchanges traffic in both directions (UDP + QUIC).
+        metrics.begin_peer_session(addr);
+        metrics.record_packet_sent(addr, 100);
+        metrics.record_packet_received(addr, 200);
+        metrics.record_quic_received(Some(addr), 50);
+        assert_eq!(metrics.peer_bytes(addr), Some((100, 250)));
+        assert_eq!(metrics.peer_bytes(mapped), Some((100, 250)));
+
+        // Teardown removes the per-peer entry immediately while preserving cumulative totals.
+        metrics.end_peer_session(addr);
+        assert_eq!(metrics.peer_bytes(addr), None);
+        assert!(metrics.per_peer_snapshot().is_empty());
+        assert_eq!(metrics.cumulative_bytes_sent(), 100);
+        assert_eq!(metrics.cumulative_bytes_received(), 250);
+
+        // Late in-flight updates after teardown (e.g. QUIC CONNECTION_CLOSE or
+        // racing PathReport tick) still update cumulative counters, but MUST NOT
+        // recreate the per-peer entry.
+        metrics.record_packet_sent(addr, 42);
+        metrics.record_packet_sent(mapped, 18);
+        metrics.record_packet_received(addr, 30);
+        metrics.record_quic_received(Some(addr), 20);
+        assert_eq!(metrics.peer_bytes(addr), None);
+        assert!(metrics.per_peer_snapshot().is_empty());
+        assert_eq!(metrics.cumulative_bytes_sent(), 160);
+        assert_eq!(metrics.cumulative_bytes_received(), 300);
+
+        // Reconnect unfences the address and starts fresh with only new bytes.
+        metrics.begin_peer_session(addr);
+        assert_eq!(metrics.peer_bytes(addr), None);
+        metrics.record_packet_sent(addr, 64);
+        metrics.record_quic_received(Some(addr), 128);
+        assert_eq!(metrics.peer_bytes(addr), Some((64, 128)));
+
+        // Overlapping handles (e.g. ConnectionEntry + PeerConnection, or
+        // held_native / QUIC upgrade): ending one handle must not remove or
+        // fence the peer while another handle remains active.
+        metrics.begin_peer_session(addr);
+        metrics.end_peer_session(addr);
+        assert_eq!(metrics.peer_bytes(addr), Some((64, 128)));
+        metrics.record_packet_sent(addr, 16);
+        assert_eq!(metrics.peer_bytes(addr), Some((80, 128)));
+
+        // Ending the last handle removes and fences again.
+        metrics.end_peer_session(addr);
+        assert_eq!(metrics.peer_bytes(addr), None);
+        metrics.record_packet_sent(addr, 10);
+        assert_eq!(metrics.peer_bytes(addr), None);
+    }
+
+    #[test]
+    fn test_peer_lifecycle_closed_fence_is_bounded() {
+        let metrics = TransportMetrics::new();
+        for i in 0..(MAX_TRACKED_PEERS + 32) {
+            let addr: std::net::SocketAddr = format!("10.2.{}.{}:{}", i / 256, i % 256, 6000 + i)
+                .parse()
+                .unwrap();
+            metrics.begin_peer_session(addr);
+            metrics.record_packet_sent(addr, 10);
+            metrics.end_peer_session(addr);
+        }
+        assert!(metrics.per_peer_snapshot().is_empty());
+        let lifecycle = metrics.peer_lifecycle.lock();
+        assert!(lifecycle.active.is_empty());
+        assert_eq!(lifecycle.closed.len(), MAX_TRACKED_PEERS);
     }
 
     /// Sentinel values (`u32::MAX` / `u64::MAX`) must be mapped to 0 in the

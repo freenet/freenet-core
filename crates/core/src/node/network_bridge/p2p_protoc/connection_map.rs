@@ -134,6 +134,7 @@ mod tests {
             remote_version: None,
             native: false,
             frame_seen: true,
+            _peer_stats: None,
         }
     }
 

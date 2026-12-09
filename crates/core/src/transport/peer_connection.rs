@@ -190,6 +190,9 @@ pub(crate) struct RemoteConnection<S = super::UdpSocket, T: TimeSource = RealTim
     /// ACK; the cross-connection aggregator reads via the registry.
     /// Does not feed back into congestion control.
     pub(crate) rolling_rtt_stats: super::rolling_rtt_stats::RollingRttStatsHandle<T>,
+    /// Keeps `TRANSPORT_METRICS.per_peer_stats` active for this connection's
+    /// lifetime and removes + fences the peer on drop.
+    pub(super) _peer_stats: super::metrics::PeerStatsGuard,
     /// Time source for deterministic simulation support
     pub(super) time_source: T,
 }
@@ -6574,6 +6577,7 @@ mod tests {
             global_bandwidth: None,
             bandwidth_limit: None,
             rolling_rtt_stats,
+            _peer_stats: crate::transport::TRANSPORT_METRICS.track_peer(remote_addr),
             time_source,
         };
 
@@ -6705,6 +6709,7 @@ mod tests {
             global_bandwidth: None,
             bandwidth_limit: None,
             rolling_rtt_stats,
+            _peer_stats: crate::transport::TRANSPORT_METRICS.track_peer(remote_addr),
             time_source: time_source.clone(),
         };
 
@@ -6799,6 +6804,7 @@ mod tests {
             global_bandwidth: None,
             bandwidth_limit: None,
             rolling_rtt_stats,
+            _peer_stats: crate::transport::TRANSPORT_METRICS.track_peer(remote_addr),
             time_source,
         };
 
@@ -6870,6 +6876,105 @@ mod tests {
         crate::transport::TRANSPORT_METRICS.remove_peer(remote_addr);
     }
 
+    /// Regression test for #6304: dropping a UDP `PeerConnection` must remove
+    /// its per-peer entry from `TRANSPORT_METRICS`, block late in-flight
+    /// updates from recreating it, and let a reconnect to the same address
+    /// start fresh.
+    #[tokio::test]
+    async fn peer_connection_drop_removes_per_peer_stats_and_reconnect_starts_fresh() {
+        use crate::transport::crypto::TransportKeypair;
+        use crate::util::time_source::SharedMockTimeSource;
+
+        let remote_addr = SocketAddr::new(Ipv4Addr::new(10, 99, 99, 104).into(), 50104);
+        let make_conn = || {
+            let time_source = SharedMockTimeSource::new();
+            let (_inbound_tx, inbound_rx) = mpsc::channel(16);
+            let mut key = [0u8; 16];
+            crate::config::GlobalRng::fill_bytes(&mut key);
+            let cipher = Aes128Gcm::new(&key.into());
+            let keypair = TransportKeypair::new();
+            let sent_tracker = Arc::new(parking_lot::Mutex::new(
+                SentPacketTracker::new_with_time_source(time_source.clone()),
+            ));
+            let congestion_controller =
+                crate::transport::congestion_control::CongestionControlConfig::default()
+                    .build_arc_with_time_source(time_source.clone());
+            let token_bucket = Arc::new(TokenBucket::new_with_time_source(
+                10_000,
+                10_000_000,
+                time_source.clone(),
+            ));
+            let socket = Arc::new(TestSocket::new(
+                mpsc::channel::<(SocketAddr, Arc<[u8]>)>(16).0,
+            ));
+            let rolling_rtt_stats = crate::transport::rolling_rtt_stats::RollingRttStatsHandle::new(
+                remote_addr,
+                time_source.clone(),
+            );
+            PeerConnection::new(RemoteConnection {
+                outbound_symmetric_key: cipher.clone(),
+                remote_addr,
+                sent_tracker,
+                last_packet_id: crate::transport::connection_handler::data_packet_ids(),
+                inbound_packet_recv: inbound_rx,
+                inbound_symmetric_key: cipher,
+                inbound_symmetric_key_bytes: key,
+                my_address: None,
+                remote_protoc_version: None,
+                transport_secret_key: keypair.secret,
+                congestion_controller,
+                token_bucket,
+                socket,
+                global_bandwidth: None,
+                bandwidth_limit: None,
+                rolling_rtt_stats,
+                _peer_stats: crate::transport::TRANSPORT_METRICS.track_peer(remote_addr),
+                time_source,
+            })
+        };
+
+        let conn1 = make_conn();
+        crate::transport::TRANSPORT_METRICS.record_packet_sent(remote_addr, 250);
+        crate::transport::TRANSPORT_METRICS.record_packet_received(remote_addr, 400);
+        assert_eq!(
+            crate::transport::TRANSPORT_METRICS.peer_bytes(remote_addr),
+            Some((250, 400))
+        );
+
+        drop(conn1);
+        assert_eq!(
+            crate::transport::TRANSPORT_METRICS.peer_bytes(remote_addr),
+            None,
+            "dropping PeerConnection must remove its per-peer stats entry"
+        );
+
+        // Late in-flight packet after teardown must not recreate the entry.
+        crate::transport::TRANSPORT_METRICS.record_packet_sent(remote_addr, 64);
+        assert_eq!(
+            crate::transport::TRANSPORT_METRICS.peer_bytes(remote_addr),
+            None,
+            "in-flight update after teardown must not recreate the removed entry"
+        );
+
+        // Reconnect to the same peer starts fresh and records new traffic.
+        let conn2 = make_conn();
+        assert_eq!(
+            crate::transport::TRANSPORT_METRICS.peer_bytes(remote_addr),
+            None
+        );
+        crate::transport::TRANSPORT_METRICS.record_packet_sent(remote_addr, 32);
+        assert_eq!(
+            crate::transport::TRANSPORT_METRICS.peer_bytes(remote_addr),
+            Some((32, 0)),
+            "reconnected peer must start fresh with only new bytes"
+        );
+        drop(conn2);
+        assert_eq!(
+            crate::transport::TRANSPORT_METRICS.peer_bytes(remote_addr),
+            None
+        );
+    }
+
     /// The receipt stamp the bridge reads (`receipt_stamp`) advances only on
     /// a packet that authenticates: a packet that fails decryption leaves it
     /// where it was, and an authenticated one moves it to now.
@@ -6921,6 +7026,7 @@ mod tests {
                 remote_addr,
                 time_source.clone(),
             ),
+            _peer_stats: crate::transport::TRANSPORT_METRICS.track_peer(remote_addr),
             time_source: time_source.clone(),
         };
         let mut conn = PeerConnection::new(remote_conn);
@@ -7050,6 +7156,7 @@ mod tests {
             global_bandwidth: None,
             bandwidth_limit: None,
             rolling_rtt_stats,
+            _peer_stats: crate::transport::TRANSPORT_METRICS.track_peer(remote_addr),
             time_source,
         };
         let mut conn = PeerConnection::new(remote_conn);
@@ -7193,6 +7300,7 @@ mod tests {
             global_bandwidth: None,
             bandwidth_limit: None,
             rolling_rtt_stats,
+            _peer_stats: crate::transport::TRANSPORT_METRICS.track_peer(remote_addr),
             time_source,
         };
 
@@ -7364,6 +7472,7 @@ mod tests {
             global_bandwidth: None,
             bandwidth_limit: None,
             rolling_rtt_stats,
+            _peer_stats: crate::transport::TRANSPORT_METRICS.track_peer(remote_addr),
             time_source,
         };
         let conn = PeerConnection::new(remote_conn);
@@ -7792,6 +7901,7 @@ mod tests {
             global_bandwidth: None,
             bandwidth_limit,
             rolling_rtt_stats,
+            _peer_stats: crate::transport::TRANSPORT_METRICS.track_peer(remote_addr),
             time_source,
         });
         (conn, inbound_tx)
@@ -8188,6 +8298,7 @@ mod tests {
             global_bandwidth: None,
             bandwidth_limit: None,
             rolling_rtt_stats,
+            _peer_stats: crate::transport::TRANSPORT_METRICS.track_peer(remote_addr),
             time_source: time_source.clone(),
         };
 

@@ -815,6 +815,8 @@ async fn attempt(
                             ServerTls::Shared(tls) => tls,
                             ServerTls::Pinned => unreachable!("matched above"),
                         };
+                        let peer_stats =
+                            crate::transport::TRANSPORT_METRICS.track_peer(incoming.source());
                         let connection =
                             super::socket::with_poller_holds(&incoming.cap_holds, || {
                                 incoming.incoming.accept_with(Arc::new(config))
@@ -827,6 +829,7 @@ async fn attempt(
                             incoming.peer,
                             incoming.health,
                             incoming.cap_holds,
+                            peer_stats,
                         ))
                     }
                 }
@@ -6217,6 +6220,54 @@ fn a_path_report_counts_stream_reads_per_peer_on_ticks_and_cumulative_on_drop() 
             "the final report leaves the per-peer table alone"
         );
         assert_eq!(wire.cumulative_bytes_sent(), 0, "sent is the socket's");
+    })
+}
+
+/// Regression test for #6304: tearing down a QUIC connection must remove its
+/// per-peer entry from `TRANSPORT_METRICS`, prevent late sends (such as
+/// quinn's async CONNECTION_CLOSE) or post-close reports from recreating it,
+/// and let a reconnected QUIC session to the same address start fresh.
+#[test]
+fn closed_quic_connection_leaves_no_per_peer_entry_and_reconnect_starts_fresh() {
+    use crate::transport::TRANSPORT_METRICS;
+    bounded(|| async move {
+        let _seed = GlobalRng::seed_guard(SEED);
+        let net = crate::transport::test_net::subnet();
+        let rig = pair("quic-teardown-stats", net.addr(1), net.addr(2), None).await;
+        let (client, server) = connected(&rig).await;
+        let peer_addr = rig.a_addr;
+
+        TRANSPORT_METRICS.record_packet_sent(peer_addr, 500);
+        TRANSPORT_METRICS.record_quic_received(Some(peer_addr), 700);
+        assert_eq!(TRANSPORT_METRICS.peer_bytes(peer_addr), Some((500, 700)));
+
+        // Close and drop both ends so no active QUIC connection remains for peer_addr.
+        drop(server);
+        drop(client);
+        assert_eq!(
+            TRANSPORT_METRICS.peer_bytes(peer_addr),
+            None,
+            "dropping QUIC connection must remove its per-peer stats entry"
+        );
+
+        // Simulate late async CONNECTION_CLOSE / in-flight update after drop.
+        TRANSPORT_METRICS.record_packet_sent(peer_addr, 48);
+        TRANSPORT_METRICS.record_quic_received(Some(peer_addr), 120);
+        assert_eq!(
+            TRANSPORT_METRICS.peer_bytes(peer_addr),
+            None,
+            "late post-teardown QUIC updates must not recreate the removed entry"
+        );
+
+        // Reconnect to the same peer starts fresh.
+        let (_client2, _server2) = connected(&rig).await;
+        assert_eq!(TRANSPORT_METRICS.peer_bytes(peer_addr), None);
+        TRANSPORT_METRICS.record_packet_sent(peer_addr, 64);
+        assert_eq!(
+            TRANSPORT_METRICS.peer_bytes(peer_addr),
+            Some((64, 0)),
+            "reconnected QUIC peer must start fresh"
+        );
     })
 }
 

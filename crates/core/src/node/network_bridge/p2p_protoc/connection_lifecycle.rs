@@ -2933,7 +2933,13 @@ impl P2pConnManager {
                 .drop_transient(peer_addr)
                 .is_some();
 
-            if !was_transient {
+            if was_transient {
+                // Clear dashboard connected_peers and reset per-peer transport
+                // bytes for the replaced transient connection so the new
+                // connection starts fresh and a failed transient re-registration
+                // below cannot leave a ghost entry in connected_peers.
+                crate::node::network_status::record_peer_disconnected(peer_addr);
+            } else {
                 // Old connection was ring-promoted — mirror TransportClosed cleanup
                 let prune_result = self
                     .bridge
@@ -3051,6 +3057,7 @@ impl P2pConnManager {
                 // A UDP connection's handshake was a round trip; a native
                 // connection has to carry a frame first.
                 frame_seen: !matches!(source, IdentitySource::Proven),
+                _peer_stats: Some(crate::transport::TRANSPORT_METRICS.track_peer(peer_addr)),
             },
         );
         #[cfg(any(test, feature = "testing"))]

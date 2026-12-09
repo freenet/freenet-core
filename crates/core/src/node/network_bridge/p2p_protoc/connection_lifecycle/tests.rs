@@ -7131,6 +7131,7 @@ fn insert_synthetic_connection(
             remote_version: None,
             native: false,
             frame_seen: true,
+            _peer_stats: None,
         },
     );
     rx
@@ -11089,4 +11090,202 @@ async fn connect_queue_full_releases_bookkeeping_without_penalizing_peer() {
         gateway_failure_addrs().is_empty(),
         "no gateway failure diagnostics for ordinary ghost on ConnectQueueFull"
     );
+}
+
+/// Regression for #6304: replacing a transient connection resets per-peer
+/// transport stats so the replacement starts fresh, and dropping a connection
+/// via `drop_connection_by_addr` removes and fences `per_peer_stats` against
+/// late in-flight packets.
+#[tokio::test]
+async fn connection_lifecycle_teardown_and_transient_replacement_clean_per_peer_stats() {
+    use crate::transport::TRANSPORT_METRICS;
+
+    let mut h = Harness::new("stats-teardown-transient-replace").await;
+    let addr: SocketAddr = "100.64.63.4:6304".parse().unwrap();
+
+    // 1. Establish a transient inbound connection and record bytes on it.
+    h.handshake_event(HandshakeEvent::InboundConnection {
+        transaction: None,
+        matched: HandshakeInboundMatch::Unexpected,
+        connection: Box::new(IdleConnection::new(addr)),
+        transient: true,
+    })
+    .await;
+    assert!(h.mgr.connections.contains_key(&addr));
+    TRANSPORT_METRICS.record_packet_sent(addr, 400);
+    TRANSPORT_METRICS.record_packet_received(addr, 600);
+    assert_eq!(TRANSPORT_METRICS.peer_bytes(addr), Some((400, 600)));
+
+    // 2. Replace the transient connection with a new transient connection at the
+    //    same address: old bytes must be cleared so the replacement starts fresh.
+    h.handshake_event(HandshakeEvent::InboundConnection {
+        transaction: None,
+        matched: HandshakeInboundMatch::Unexpected,
+        connection: Box::new(IdleConnection::new(addr)),
+        transient: true,
+    })
+    .await;
+    assert!(h.mgr.connections.contains_key(&addr));
+    assert_eq!(
+        TRANSPORT_METRICS.peer_bytes(addr),
+        None,
+        "replacing a transient connection must clear stale per-peer stats"
+    );
+    TRANSPORT_METRICS.record_packet_sent(addr, 80);
+    assert_eq!(TRANSPORT_METRICS.peer_bytes(addr), Some((80, 0)));
+
+    // 3. Evict/drop via `drop_connection_by_addr`: per-peer entry must be
+    //    removed and late post-teardown packets must not recreate it.
+    let handshake = h.handshake.clone();
+    assert!(
+        h.mgr
+            .drop_connection_by_addr(
+                addr,
+                &handshake,
+                crate::tracing::DisconnectReason::ConnectionLimitReached,
+            )
+            .await
+    );
+    assert_eq!(
+        TRANSPORT_METRICS.peer_bytes(addr),
+        None,
+        "drop_connection_by_addr must remove the per-peer stats entry"
+    );
+    TRANSPORT_METRICS.record_packet_sent(addr, 42);
+    assert_eq!(
+        TRANSPORT_METRICS.peer_bytes(addr),
+        None,
+        "late post-teardown packet must not recreate removed per-peer entry"
+    );
+
+    // 4. Reconnecting the same peer after teardown starts fresh and records
+    //    only new traffic.
+    h.handshake_event(HandshakeEvent::InboundConnection {
+        transaction: None,
+        matched: HandshakeInboundMatch::Unexpected,
+        connection: Box::new(IdleConnection::new(addr)),
+        transient: true,
+    })
+    .await;
+    TRANSPORT_METRICS.record_packet_sent(addr, 55);
+    assert_eq!(TRANSPORT_METRICS.peer_bytes(addr), Some((55, 0)));
+
+    // 5. Remote-initiated teardown (`TransportClosed`): per-peer entry must be
+    //    removed and fenced against late post-close packets.
+    let conn_id = h.mgr.connections[&addr].connection_id;
+    h.mgr
+        .handle_transport_event(
+            Some(ConnEvent::TransportClosed {
+                remote_addr: addr,
+                error: crate::transport::TransportError::ConnectionClosed(addr),
+                connection_id: conn_id,
+                reason: crate::tracing::DisconnectReason::Timeout,
+            }),
+            &mut h.state,
+            &handshake,
+        )
+        .await
+        .expect("handle TransportClosed");
+    assert_eq!(
+        TRANSPORT_METRICS.peer_bytes(addr),
+        None,
+        "TransportClosed must remove per-peer stats"
+    );
+    TRANSPORT_METRICS.record_packet_sent(addr, 33);
+    assert_eq!(
+        TRANSPORT_METRICS.peer_bytes(addr),
+        None,
+        "late packet after TransportClosed must not recreate per-peer stats"
+    );
+}
+
+/// Regression for #6304: on `TransportClosed` for a ring connection,
+/// `Ring::prune_connection` must still read the final per-peer wire bytes for
+/// the `Disconnected` telemetry event (even after the transport connection
+/// itself has dropped), and once `TransportClosed` finishes, the per-peer entry
+/// must be removed and fenced against late post-close packets.
+#[tokio::test]
+async fn transport_closed_preserves_disconnect_bytes_then_removes_and_fences_stats() {
+    use crate::transport::TRANSPORT_METRICS;
+
+    let _scope = crate::node::network_status::ScopedStatus::new();
+    crate::node::network_status::init(31337, Default::default(), "test".to_string());
+
+    let (mut h, disconnects) =
+        ghost_harness_with("stats-transport-closed-bytes", |_| {}, false).await;
+    let peer_key = key();
+    let addr: SocketAddr = "100.64.63.5:6305".parse().unwrap();
+
+    // Establish and promote an outbound connection into the ring.
+    h.handshake_event(
+        Arrival::OutboundUdp.event(&PeerKeyLocation::new(peer_key.clone(), addr), false),
+    )
+    .await;
+    assert!(h.mgr.connections.contains_key(&addr));
+    assert!(in_ring(&h, addr));
+
+    // Simulate a live transport-layer guard alongside ConnectionEntry (as in
+    // production where PeerConnection/QuicConnection also holds a guard).
+    let transport_guard = TRANSPORT_METRICS.track_peer(addr);
+    TRANSPORT_METRICS.record_packet_sent(addr, 320);
+    TRANSPORT_METRICS.record_packet_received(addr, 540);
+    assert_eq!(TRANSPORT_METRICS.peer_bytes(addr), Some((320, 540)));
+
+    // Simulate peer_connection_listener dropping the transport connection BEFORE
+    // the event loop processes TransportClosed.
+    drop(transport_guard);
+    assert_eq!(
+        TRANSPORT_METRICS.peer_bytes(addr),
+        Some((320, 540)),
+        "ConnectionEntry's guard must keep per-peer stats alive until TransportClosed prunes the ring"
+    );
+    assert_eq!(
+        h.mgr
+            .bridge
+            .op_manager
+            .ring
+            .connection_manager
+            .get_connection_bytes(addr, TRANSPORT_METRICS.connection_peer_bytes(addr)),
+        Some((Some(320), Some(540))),
+        "prune_connection must still see the connection's wire bytes after transport drop"
+    );
+
+    let conn_id = h.mgr.connections[&addr].connection_id;
+    let handshake = h.handshake.clone();
+    h.mgr
+        .handle_transport_event(
+            Some(ConnEvent::TransportClosed {
+                remote_addr: addr,
+                error: crate::transport::TransportError::ConnectionClosed(addr),
+                connection_id: conn_id,
+                reason: crate::tracing::DisconnectReason::Timeout,
+            }),
+            &mut h.state,
+            &handshake,
+        )
+        .await
+        .expect("handle TransportClosed");
+
+    // Verify per-peer stats were removed and fenced after TransportClosed.
+    assert_eq!(
+        TRANSPORT_METRICS.peer_bytes(addr),
+        None,
+        "TransportClosed must remove per-peer stats once ConnectionEntry drops"
+    );
+    TRANSPORT_METRICS.record_packet_sent(addr, 48);
+    assert_eq!(
+        TRANSPORT_METRICS.peer_bytes(addr),
+        None,
+        "late async packet after TransportClosed must not recreate per-peer stats"
+    );
+    assert!(
+        !crate::node::network_status::get_snapshot()
+            .expect("status")
+            .peers
+            .iter()
+            .any(|p| p.address == addr),
+        "TransportClosed must remove peer from network_status::connected_peers"
+    );
+    let events = disconnects.for_addr(addr);
+    assert_eq!(events.len(), 1, "expected exactly one disconnect event");
 }

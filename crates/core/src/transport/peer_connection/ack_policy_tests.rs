@@ -165,6 +165,7 @@ fn end_with_options(
             remote_addr,
             time_source.clone(),
         ),
+        _peer_stats: crate::transport::TRANSPORT_METRICS.track_peer(remote_addr),
         time_source,
     };
     End {
