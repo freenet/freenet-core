@@ -2428,9 +2428,10 @@ impl P2pConnManager {
                     entry.promoted = true;
                 }
                 cm.drop_transient(remote_addr);
+                self.tell_transport_peer_identity(remote_addr, &key);
             }
         }
-        if let Some(entry) = self.connections.get(&remote_addr) {
+        if let Some(entry) = self.connections.get(&remote_addr).filter(|e| !e.promoted) {
             watch_native_join(
                 entry.sender.downgrade(),
                 entry.link_use.clone(),
@@ -3425,6 +3426,7 @@ impl P2pConnManager {
                                 .ring
                                 .connection_manager
                                 .drop_transient(peer_addr);
+                            self.tell_transport_peer_identity(peer_addr, &ring_key);
                         }
                     }
                 }

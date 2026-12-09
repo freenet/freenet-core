@@ -13143,9 +13143,8 @@ async fn preseeded_ring_entry_backs_transient_and_inbound_transports_without_hol
     );
 
     // Case 2: node receives an unidentified inbound lazy dial from a preseeded
-    // neighbor (`peer_id == None`, `IdentitySource::Claimed`,
-    // `promote_to_ring == false`). It binds `peer_key` and backs the preseeded
-    // ring entry.
+    // neighbor (`peer_id == None`, non-`Proven`, `promote_to_ring == false`).
+    // It binds `peer_key` and backs the preseeded ring entry.
     h.accept(peer_addr).await;
     assert!(
         h.mgr.connections[&peer_addr].promoted,
@@ -13225,17 +13224,75 @@ async fn preseeded_ring_entry_backs_transient_and_inbound_transports_without_hol
         "matching-key preseeded native join must not remain transient"
     );
 
-    // Preseeded links (Cases 1, 2, 4b) survive `zombie_sweep`, while the
-    // unpromoted different-key transports (Cases 3, 4a) are reaped.
+    // Preseeded links (Cases 1, 2, 4b) survive `zombie_sweep` AND their
+    // listener channels remain open past `NATIVE_JOIN_REQUEST_WITHIN` (5s)
+    // without `watch_native_join` closing Case 4b; the unpromoted
+    // different-key transports (Cases 3, 4a) are reaped.
     tokio::time::advance(Duration::from_secs(120)).await;
+    tokio::task::yield_now().await;
     let handshake = h.handshake.clone();
     let mut zstate = zombie_sweep::ZombieSweepState::new(Instant::now());
     h.mgr
         .sweep_zombie_transports(&handshake, &mut zstate, &mut h.state, true)
         .await;
-    assert!(h.mgr.connections.contains_key(&gw_addr));
-    assert!(h.mgr.connections.contains_key(&peer_addr));
-    assert!(h.mgr.connections.contains_key(&native_same_addr));
+    for (addr, expected_key) in [
+        (gw_addr, &gw_key),
+        (peer_addr, &peer_key),
+        (native_same_addr, &preseed_native_same_key),
+    ] {
+        assert!(h.mgr.connections.contains_key(&addr));
+        assert!(
+            !h.mgr.connections[&addr].sender.is_closed(),
+            "promoted preseeded transport at {addr} must stay open past NATIVE_JOIN_REQUEST_WITHIN"
+        );
+        assert_eq!(
+            h.transport_keys(addr).await,
+            vec![expected_key.clone()],
+            "promoted preseeded transport at {addr} must receive SetPeerIdentity"
+        );
+    }
     assert!(!h.mgr.connections.contains_key(&other_addr));
     assert!(!h.mgr.connections.contains_key(&native_join_addr));
+}
+
+/// #6686 (review round 7): `promote_existing_connection` must not fast-return
+/// `AlreadyInRing` when `entry.promoted == true` and `was_transient == None`
+/// if `ring_key_at(peer_addr)` holds a different key; on cap refusal after
+/// replacing that mismatched entry, `entry.promoted` must be cleared to
+/// `false` so `count_refused_promotion` registers a transient slot.
+#[tokio::test]
+async fn promote_existing_connection_mismatched_key_replaces_or_clears_promoted_on_refusal() {
+    let addr: SocketAddr = "100.64.76.74:7674".parse().unwrap();
+    let extra: SocketAddr = "100.64.76.75:7675".parse().unwrap();
+    let (mut h, _disconnects, old_key) = ghost_at_cap("ghost-promote-mismatch-reset", addr).await;
+    let cm = h.mgr.bridge.op_manager.ring.connection_manager.clone();
+    // Third entry past cap so promotion stays refused even after replacing `old_key`.
+    cm.insert_raw_connection_for_test(
+        Location::from_address(&extra),
+        PeerKeyLocation::new(key(), extra),
+    );
+    let _rx = insert_synthetic_connection(&mut h, addr, 8);
+    h.mgr.connections.get_mut(&addr).unwrap().promoted = true;
+    assert!(!cm.is_transient(addr), "premise: was_transient == None");
+
+    let new_key = key();
+    assert_ne!(new_key, old_key);
+    let promotion = h
+        .mgr
+        .promote_existing_connection(addr, &new_key, None, &mut h.state)
+        .await;
+    assert_eq!(
+        promotion,
+        Promotion::Refused,
+        "mismatched ring key must bypass fast return, replace old_key, and hit cap refusal"
+    );
+    assert!(
+        !h.mgr.connections[&addr].promoted,
+        "refusal must reset entry.promoted to false"
+    );
+    assert!(!in_ring(&h, addr), "old mismatched ring entry was removed");
+    assert!(
+        cm.is_transient(addr),
+        "refused transport must be counted in transient_connections"
+    );
 }
