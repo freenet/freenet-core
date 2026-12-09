@@ -7308,14 +7308,13 @@ mod tests {
 
     fn build_flightsize_test_conn<S: crate::transport::Socket>(
         socket: Arc<S>,
-    ) -> (
-        PeerConnection<S, crate::util::time_source::SharedMockTimeSource>,
-        Aes128Gcm,
-    ) {
+    ) -> (PeerConnection<S, crate::simulation::VirtualTime>, Aes128Gcm) {
+        use crate::simulation::VirtualTime;
         use crate::transport::crypto::TransportKeypair;
-        use crate::util::time_source::SharedMockTimeSource;
 
-        let time_source = SharedMockTimeSource::new();
+        // `VirtualTime` returns `supports_keepalive() == false`, so no
+        // keepalive task spawns and tests never race a background Ping.
+        let time_source = VirtualTime::new();
         let (_inbound_tx, inbound_rx) = mpsc::channel(16);
         let remote_addr = SocketAddr::new(Ipv4Addr::new(10, 99, 99, 4).into(), 50004);
 
@@ -7360,10 +7359,7 @@ mod tests {
             rolling_rtt_stats,
             time_source,
         };
-        let mut conn = PeerConnection::new(remote_conn);
-        if let Some(handle) = conn.keep_alive_handle.take() {
-            handle.abort();
-        }
+        let conn = PeerConnection::new(remote_conn);
         (conn, cipher)
     }
 
@@ -7387,7 +7383,13 @@ mod tests {
         assert_eq!(prior, 140, "baseline short message charges payload + 40B");
         assert_eq!(conn.remote_conn.sent_tracker.lock().pending_len(), 1);
 
-        // Fail a burst of short-message sends: flight size and tracker must not drift.
+        // Fail a burst of short-message sends: flight size, tracker, and BBR's
+        // delivery_sampler (app_limited) must not be mutated.
+        conn.remote_conn
+            .congestion_controller
+            .as_bbr()
+            .expect("BBR controller")
+            .set_app_limited(true);
         fail_sends.store(true, std::sync::atomic::Ordering::Relaxed);
         for _ in 0..5 {
             let err = conn
@@ -7404,6 +7406,14 @@ mod tests {
                 conn.remote_conn.sent_tracker.lock().pending_len(),
                 1,
                 "failed outbound_short_message must not register an unsent packet"
+            );
+            assert!(
+                conn.remote_conn
+                    .congestion_controller
+                    .bbr_stats()
+                    .expect("BBR stats")
+                    .is_app_limited,
+                "failed outbound_short_message must not call BbrController::on_send"
             );
         }
     }
@@ -7425,6 +7435,11 @@ mod tests {
         let prior = conn.remote_conn.congestion_controller.flightsize();
         assert_eq!(prior, 140);
 
+        conn.remote_conn
+            .congestion_controller
+            .as_bbr()
+            .expect("BBR controller")
+            .set_app_limited(true);
         let err = conn
             .outbound_short_message(vec![0xAAu8; packet_data::MAX_DATA_SIZE + 1])
             .await
@@ -7444,6 +7459,14 @@ mod tests {
             "serialization failure in outbound_short_message must not leak flightsize (#5852)"
         );
         assert_eq!(conn.remote_conn.sent_tracker.lock().pending_len(), 1);
+        assert!(
+            conn.remote_conn
+                .congestion_controller
+                .bbr_stats()
+                .expect("BBR stats")
+                .is_app_limited,
+            "serialization failure must not call BbrController::on_send"
+        );
     }
 
     /// Regression test for #5852 on the `Either::Right` split path (payload +
@@ -7475,6 +7498,11 @@ mod tests {
             );
         }
 
+        conn.remote_conn
+            .congestion_controller
+            .as_bbr()
+            .expect("BBR controller")
+            .set_app_limited(true);
         fail_sends.store(true, std::sync::atomic::Ordering::Relaxed);
         let err = conn
             .outbound_short_message(vec![3u8; 700])
@@ -7487,6 +7515,14 @@ mod tests {
             "failed payload send on Either::Right must not leak flightsize (#5852)"
         );
         assert_eq!(conn.remote_conn.sent_tracker.lock().pending_len(), 1);
+        assert!(
+            conn.remote_conn
+                .congestion_controller
+                .bbr_stats()
+                .expect("BBR stats")
+                .is_app_limited,
+            "failed Either::Right payload send must not call BbrController::on_send"
+        );
     }
 
     /// Regression test for #5852 on the `Either::Right` split path when the
@@ -7539,6 +7575,10 @@ mod tests {
             .try_decrypt_sym(&cipher)
             .expect("decrypt sent payload");
         let msg = SymmetricMessage::deser(decrypted.data()).expect("deser sent payload");
+        assert!(
+            msg.confirm_receipt.is_empty(),
+            "Either::Right payload datagram must carry no piggybacked receipts"
+        );
 
         assert_eq!(
             conn.remote_conn.sent_tracker.lock().pending_len(),
@@ -7594,6 +7634,12 @@ mod tests {
         let prior = conn.remote_conn.congestion_controller.flightsize();
         assert_eq!(prior, 140);
 
+        conn.remote_conn
+            .congestion_controller
+            .as_bbr()
+            .expect("BBR controller")
+            .set_app_limited(true);
+
         // Poll `outbound_short_message` once: it enters `socket.send_to().await`,
         // suspends because the channel is full, and is then dropped.
         let mut fut = Box::pin(conn.outbound_short_message(vec![5u8; 250]));
@@ -7610,6 +7656,14 @@ mod tests {
             "dropping outbound_short_message mid-send must not leak flightsize (#5852)"
         );
         assert_eq!(conn.remote_conn.sent_tracker.lock().pending_len(), 1);
+        assert!(
+            conn.remote_conn
+                .congestion_controller
+                .bbr_stats()
+                .expect("BBR stats")
+                .is_app_limited,
+            "cancelled outbound_short_message must not call BbrController::on_send"
+        );
         let _ = sock_rx.try_recv().expect("baseline packet still present");
         assert!(sock_rx.try_recv().is_err(), "cancelled send sent nothing");
     }

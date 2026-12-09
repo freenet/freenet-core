@@ -3261,26 +3261,88 @@ mod tests {
         assert_eq!(
             cc_handle.flightsize(),
             0,
-            "pipe_stream mid-send failure must release the failed fragment's bytes (net 0)"
+            "pipe_stream mid-send failure must leave flight size at net 0"
         );
         Ok(())
     }
 
-    /// Regression test for #5852 on `send_stream` with a non-zero prior flight
-    /// size: fragment #1 succeeds (charging and tracking its bytes), then
-    /// fragment #2 fails at `socket.send_to`. `send_stream` must release
+    /// Socket that allows a fixed number of `send_to` calls to succeed before
+    /// failing subsequent calls with `NetworkUnreachable`, for deterministic
+    /// partial-stream failure tests without task-scheduling races.
+    struct FailAfterNTestSocket {
+        sender: mpsc::Sender<(SocketAddr, Arc<[u8]>)>,
+        remaining_ok: std::sync::atomic::AtomicUsize,
+    }
+
+    impl crate::transport::Socket for FailAfterNTestSocket {
+        async fn bind(_addr: SocketAddr) -> std::io::Result<Self> {
+            unimplemented!()
+        }
+
+        async fn recv_from(&self, _buf: &mut [u8]) -> std::io::Result<(usize, SocketAddr)> {
+            unimplemented!()
+        }
+
+        async fn send_to(&self, buf: &[u8], target: SocketAddr) -> std::io::Result<usize> {
+            let allowed = self
+                .remaining_ok
+                .fetch_update(
+                    std::sync::atomic::Ordering::AcqRel,
+                    std::sync::atomic::Ordering::Acquire,
+                    |n| n.checked_sub(1),
+                )
+                .is_ok();
+            if !allowed {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::NetworkUnreachable,
+                    "simulated ENETUNREACH after budget exhausted",
+                ));
+            }
+            self.sender
+                .send((target, buf.into()))
+                .await
+                .map_err(|_| std::io::ErrorKind::ConnectionAborted)?;
+            Ok(buf.len())
+        }
+
+        fn send_to_blocking(&self, buf: &[u8], target: SocketAddr) -> std::io::Result<usize> {
+            let allowed = self
+                .remaining_ok
+                .fetch_update(
+                    std::sync::atomic::Ordering::AcqRel,
+                    std::sync::atomic::Ordering::Acquire,
+                    |n| n.checked_sub(1),
+                )
+                .is_ok();
+            if !allowed {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::NetworkUnreachable,
+                    "simulated ENETUNREACH after budget exhausted",
+                ));
+            }
+            self.sender
+                .blocking_send((target, buf.into()))
+                .map_err(|_| std::io::ErrorKind::ConnectionAborted)?;
+            Ok(buf.len())
+        }
+    }
+
+    /// Regression test for #5852 on `send_stream` over the paced (`EgressCap` /
+    /// `send_to_paced`) path with a non-zero prior flight size: fragment #1
+    /// succeeds (charging and tracking its bytes), then fragment #2 fails
+    /// deterministically at `socket.send_to_paced`. `send_stream` must release
     /// fragment #1's bytes via `drop_stream` and never charge fragment #2,
     /// returning flight size to the exact non-zero `prior` value (catching both
     /// leaks and double-releases).
     #[tokio::test]
     async fn send_stream_partial_failure_restores_exact_prior_flightsize()
     -> Result<(), Box<dyn std::error::Error>> {
-        let (outbound_sender, mut outbound_receiver) = mpsc::channel(1);
+        use crate::transport::demux::DemuxSocket;
+        use crate::transport::egress_cap::EgressCap;
+
+        let (outbound_sender, mut outbound_receiver) = mpsc::channel(4);
         let remote_addr = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 8080);
-        // Large enough for >= 4 fragments so even if one fragment enters the
-        // 1-slot buffer before `drop(outbound_receiver)`, a later fragment
-        // deterministically fails with `ConnectionAborted`.
-        let message = vec![0x5Au8; 4 * MAX_DATA_SIZE];
+        let message = vec![0x5Au8; 3 * MAX_DATA_SIZE];
         let cipher = random_cipher();
 
         let time_source = VirtualTime::new();
@@ -3305,18 +3367,22 @@ mod tests {
         let _prior_token = congestion_controller.on_send_with_token(prior);
         assert_eq!(congestion_controller.flightsize(), prior);
 
-        // Drain exactly 1 fragment, then drop the receiver so fragment #2 fails.
-        let drain_one = GlobalExecutor::spawn(async move {
-            let _ = outbound_receiver.recv().await;
-            drop(outbound_receiver);
-        });
+        // Allow fragment #1 to succeed and deterministically fail fragment #2
+        // on the paced (`send_to_paced`) path through `DemuxSocket`.
+        let socket = Arc::new(DemuxSocket::wrap(
+            FailAfterNTestSocket {
+                sender: outbound_sender,
+                remaining_ok: std::sync::atomic::AtomicUsize::new(1),
+            },
+            Some(EgressCap::new(10_000_000, time_source.clone())),
+        ));
 
         let cc_handle = congestion_controller.clone();
         let tracker_handle = sent_tracker.clone();
         let result = send_stream(
             StreamId::next_transport_internal(),
             Arc::new(AtomicU32::new(0)),
-            Arc::new(TestSocket::new(outbound_sender)),
+            socket,
             remote_addr,
             Bytes::from(message),
             cipher,
@@ -3329,16 +3395,120 @@ mod tests {
             None,
         )
         .await;
-        drain_one.await?;
 
         assert!(
             result.is_err(),
-            "send_stream must fail once receiver drops after fragment #1"
+            "send_stream must fail on fragment #2 when socket budget is exhausted"
+        );
+        assert!(
+            outbound_receiver.try_recv().is_ok(),
+            "premise: fragment #1 must have been sent before fragment #2 failed"
+        );
+        assert!(
+            outbound_receiver.try_recv().is_err(),
+            "exactly one fragment must have reached the wire"
         );
         assert_eq!(
             cc_handle.flightsize(),
             prior,
             "partial send_stream failure must restore exact prior flightsize (no leak, no double-release)"
+        );
+        assert_eq!(
+            tracker_handle.lock().pending_len(),
+            0,
+            "drop_stream must remove fragment #1 from sent_tracker"
+        );
+        Ok(())
+    }
+
+    /// Mirror of `send_stream_partial_failure_restores_exact_prior_flightsize`
+    /// for `pipe_stream` over the paced (`EgressCap` / `send_to_paced`) path:
+    /// fragment #1 succeeds, fragment #2 fails deterministically, and flight
+    /// size returns to the exact non-zero `prior` value.
+    #[tokio::test]
+    async fn pipe_stream_partial_failure_restores_exact_prior_flightsize()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::transport::demux::DemuxSocket;
+        use crate::transport::egress_cap::EgressCap;
+        use crate::transport::peer_connection::streaming::StreamHandle;
+
+        let (outbound_sender, mut outbound_receiver) = mpsc::channel(4);
+        let remote_addr = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 8080);
+        let cipher = random_cipher();
+        let time_source = VirtualTime::new();
+
+        // Buffer two fragments so fragment #1 succeeds and fragment #2 hits the error path.
+        let inbound_stream_id = StreamId::next_transport_internal();
+        let handle = StreamHandle::new(inbound_stream_id, 2000);
+        handle
+            .push_fragment(1, Bytes::from(vec![0x11u8; 1000]))
+            .unwrap();
+        handle
+            .push_fragment(2, Bytes::from(vec![0x22u8; 1000]))
+            .unwrap();
+
+        let sent_tracker = Arc::new(parking_lot::Mutex::new(
+            SentPacketTracker::new_with_time_source(time_source.clone()),
+        ));
+        let congestion_controller = CongestionControlConfig::from_ledbat_config(LedbatConfig {
+            initial_cwnd: 1_000_000,
+            min_cwnd: 1_000_000,
+            max_cwnd: 1_000_000_000,
+            ..Default::default()
+        })
+        .build_arc_with_time_source(time_source.clone());
+        let token_bucket = Arc::new(TokenBucket::new_with_time_source(
+            1_000_000,
+            10_000_000,
+            time_source.clone(),
+        ));
+
+        let prior = 777;
+        let _prior_token = congestion_controller.on_send_with_token(prior);
+        assert_eq!(congestion_controller.flightsize(), prior);
+
+        let socket = Arc::new(DemuxSocket::wrap(
+            FailAfterNTestSocket {
+                sender: outbound_sender,
+                remaining_ok: std::sync::atomic::AtomicUsize::new(1),
+            },
+            Some(EgressCap::new(10_000_000, time_source.clone())),
+        ));
+
+        let cc_handle = congestion_controller.clone();
+        let tracker_handle = sent_tracker.clone();
+        let result = pipe_stream(
+            handle.into(),
+            StreamId::next_transport_internal(),
+            Arc::new(AtomicU32::new(0)),
+            socket,
+            remote_addr,
+            cipher,
+            sent_tracker,
+            token_bucket,
+            congestion_controller,
+            time_source,
+            None,
+            None,
+        )
+        .await;
+
+        assert!(
+            result.is_err(),
+            "pipe_stream must fail on fragment #2 when socket budget is exhausted"
+        );
+        assert!(
+            outbound_receiver.try_recv().is_ok(),
+            "premise: fragment #1 must have been forwarded before fragment #2 failed"
+        );
+        assert!(
+            outbound_receiver.try_recv().is_err(),
+            "exactly one fragment must have reached the wire"
+        );
+        assert_eq!(
+            cc_handle.flightsize(),
+            prior,
+            "partial pipe_stream failure must restore exact prior flightsize (no leak, no double-release)"
         );
         assert_eq!(
             tracker_handle.lock().pending_len(),
