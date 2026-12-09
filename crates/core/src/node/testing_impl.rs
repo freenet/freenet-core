@@ -1718,10 +1718,6 @@ pub struct SimNetwork {
     max_connections: usize,
     min_connections: usize,
     start_backoff: Duration,
-    /// Virtual time every regular (non-gateway) node waits before starting
-    /// in `run_controlled_simulation`; gateways start at once. Zero by
-    /// default. See `with_peer_start_delay`.
-    peer_start_delay: Duration,
     /// Master seed for deterministic RNG - used to derive per-peer seeds
     seed: u64,
     /// VirtualTime for deterministic simulation - always enabled
@@ -2057,7 +2053,6 @@ impl SimNetwork {
             max_connections,
             min_connections,
             start_backoff: Duration::from_millis(1),
-            peer_start_delay: Duration::ZERO,
             seed,
             virtual_time,
             running_nodes: HashMap::new(),
@@ -3118,17 +3113,6 @@ impl Drop for QuicEndpointProbe {
 impl SimNetwork {
     pub fn with_start_backoff(&mut self, value: Duration) {
         self.start_backoff = value;
-    }
-
-    /// Make every regular (non-gateway) node in `run_controlled_simulation`
-    /// wait `delay` of virtual time before it starts, so it first reaches
-    /// gateways that have been up that long (for example, past a gateway's
-    /// restart admission ramp). Gateways start at once. The join barrier of
-    /// `wait_for_join_convergence_before_ops` counts this delay in its
-    /// `waited` time and `max_wait`.
-    pub fn with_peer_start_delay(&mut self, delay: Duration) -> &mut Self {
-        self.peer_start_delay = delay;
-        self
     }
 
     /// Enables the chaos driver which periodically crashes and restarts nodes.
@@ -6094,7 +6078,6 @@ impl SimNetwork {
             let span = Arc::new(Mutex::new(Some(span)));
             let shared_storage = Arc::new(Mutex::new(Some(shared_storage)));
 
-            let peer_start_delay = self.peer_start_delay;
             sim.host(host_name, move || {
                 let node = node.clone();
                 let user_events = user_events.clone();
@@ -6102,9 +6085,6 @@ impl SimNetwork {
                 let shared_storage = shared_storage.clone();
 
                 async move {
-                    if !peer_start_delay.is_zero() {
-                        tokio::time::sleep(peer_start_delay).await;
-                    }
                     let node = node
                         .lock()
                         .unwrap()

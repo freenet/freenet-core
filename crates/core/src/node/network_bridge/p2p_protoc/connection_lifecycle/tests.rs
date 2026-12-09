@@ -6253,7 +6253,6 @@ fn join_behind_one_address(
     max_connections: usize,
     unmarked: bool,
     allowed: Duration,
-    peer_start_delay: Duration,
 ) -> OneAddressJoin {
     use crate::node::testing_impl::{NodeLabel, SimNetwork};
     use crate::ring::PeerConnectionBackoff;
@@ -6277,14 +6276,12 @@ fn join_behind_one_address(
     sim.with_start_backoff(Duration::ZERO);
     sim.with_transient_budget(budget);
     sim.with_connect_backoff_base(PeerConnectionBackoff::DEFAULT_BASE_INTERVAL);
-    sim.with_peer_start_delay(peer_start_delay);
-    // Ends the run as soon as every node has a ring connection. The barrier's
-    // clock includes the joiners' start delay.
-    sim.wait_for_join_convergence_before_ops(1.0, peer_start_delay + allowed);
+    // Ends the run as soon as every node has a ring connection.
+    sim.wait_for_join_convergence_before_ops(1.0, allowed);
     let result = sim.run_controlled_simulation(
         seed,
         Vec::new(),
-        peer_start_delay + allowed + Duration::from_secs(60),
+        allowed + Duration::from_secs(60),
         Duration::ZERO,
     );
     assert!(
@@ -6324,7 +6321,7 @@ fn join_behind_one_address(
             .join_convergence
             .as_ref()
             .filter(|c| c.reached)
-            .map(|c| c.waited.saturating_sub(peer_start_delay)),
+            .map(|c| c.waited),
         unconnected,
     }
 }
@@ -6384,7 +6381,6 @@ macro_rules! joiners_behind_one_address_test {
                 20,
                 false,
                 Duration::from_secs(60),
-                Duration::ZERO,
             );
             assert!(
                 run.evicted > 0,
@@ -8466,21 +8462,11 @@ fn joiners_behind_one_address_recover_from_saturation(
     joined_within: Duration,
     evictions: Option<u64>,
     most_evictions_of_one_joiner: u64,
-    peer_start_delay: Duration,
 ) -> Vec<Duration> {
     seeds
         .iter()
         .map(|&seed| {
-            let run = join_behind_one_address(
-                name,
-                seed,
-                24,
-                8,
-                10,
-                unmarked,
-                joined_within,
-                peer_start_delay,
-            );
+            let run = join_behind_one_address(name, seed, 24, 8, 10, unmarked, joined_within);
             assert!(
                 run.evicted > 0,
                 "[{name} seed {seed}] the gateway's transient budget was never reached (no eviction)"
@@ -8562,7 +8548,6 @@ macro_rules! saturation_native_test {
                 join_time_budget(24, 8),
                 Some(20),
                 4,
-                Duration::ZERO,
             );
             assert!(
                 joined[0] > Duration::from_secs(20),
@@ -8602,9 +8587,6 @@ fn joiners_behind_one_address_recover_from_saturation_on_udp_gateway_joins() {
         join_time_budget(24, 8),
         Some(20),
         4,
-        // Joiners start once the gateway's restart admission ramp is over
-        // (see the doc above and #6735).
-        crate::transport::ramp::GW_RAMP_PHASE2_DURATION + Duration::from_secs(5),
     );
 }
 
